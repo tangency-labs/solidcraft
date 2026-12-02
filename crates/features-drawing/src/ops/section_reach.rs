@@ -1,24 +1,20 @@
 //! What a drawing's offset section measures and decides of plain numbers: how far a box
 //! reaches along a direction, where the section's hatch lines are anchored, which faces lie on
 //! its cutting planes, and how its jogs' edges are drawn. Solidcore measures and decides
-//! ([`solidcore::geom::section_reach`]); ops converts records' numbers and forwards.
+//! ([`crate::section_reach`]); ops converts records' numbers and forwards.
 
-use solidcore::geom::section_reach::{self as kernel, CutPlane};
+use crate::section_reach::{self as kernel, CutPlane};
 use solidcore::geom::vector3d::Vec3;
 use solidcore_record::{Plane, Region2, Seg2};
 
-pub use solidcore::geom::section_reach::JogEdge;
+pub use crate::section_reach::JogEdge;
 
 fn v3(p: solidcore_record::Vec3) -> Vec3 {
     Vec3::new(p.x, p.y, p.z)
 }
 
 fn plane(p: &Plane) -> CutPlane {
-    CutPlane {
-        origin: v3(p.origin),
-        x: v3(p.x),
-        y: v3(p.y),
-    }
+    CutPlane { origin: v3(p.origin), x: v3(p.x), y: v3(p.y) }
 }
 
 /// How far a box with half sizes `half`, its sides along the axes, reaches along the direction
@@ -31,11 +27,7 @@ pub fn box_reach(half: [f64; 3], axis: [f64; 3]) -> f64 {
 /// The anchor of a section's hatch lines: the middle of the widest gap between the heights of
 /// the outline's vertices `starts` along `normal`, modulo `spacing`.
 #[must_use]
-pub fn hatch_origin(
-    normal: [f64; 2],
-    starts: impl IntoIterator<Item = [f64; 2]>,
-    spacing: f64,
-) -> [f64; 2] {
+pub fn hatch_origin(normal: [f64; 2], starts: impl IntoIterator<Item = [f64; 2]>, spacing: f64) -> [f64; 2] {
     kernel::hatch_origin(normal, starts, spacing)
 }
 
@@ -63,23 +55,14 @@ pub fn box_depths(first: &Plane, centre: solidcore_record::Vec3, half: [f64; 3])
 /// Whether `p` lies on the side of the jog `jog` that the leg starting at `next_leg` is on
 /// ([`CutPlane::past_middle`]).
 #[must_use]
-pub fn on_next_leg_side(
-    jog: &Plane,
-    next_leg: solidcore_record::Vec3,
-    p: solidcore_record::Vec3,
-) -> bool {
+pub fn on_next_leg_side(jog: &Plane, next_leg: solidcore_record::Vec3, p: solidcore_record::Vec3) -> bool {
     plane(jog).past_middle(v3(p), v3(next_leg))
 }
 
 /// The depths on `first` of an edge's ends `a` and `b`, in that order, or none for ends `tol`
 /// apart at most ([`kernel::depth_span`]).
 #[must_use]
-pub fn depth_span(
-    first: &Plane,
-    a: solidcore_record::Vec3,
-    b: solidcore_record::Vec3,
-    tol: f64,
-) -> Option<[f64; 2]> {
+pub fn depth_span(first: &Plane, a: solidcore_record::Vec3, b: solidcore_record::Vec3, tol: f64) -> Option<[f64; 2]> {
     kernel::depth_span(&plane(first), v3(a), v3(b), tol)
 }
 
@@ -87,21 +70,11 @@ pub fn depth_span(
 /// the straight sides of `material` (in `face`'s coordinates) along the jog
 /// ([`kernel::spans_at_jog`]).
 #[must_use]
-pub fn spans_at_jog(
-    face: &Plane,
-    material: &[Region2],
-    at: solidcore_record::Vec3,
-    first: &Plane,
-    tol: f64,
-) -> Vec<[f64; 2]> {
-    let sides = material
-        .iter()
-        .flat_map(Region2::loops)
-        .flat_map(|l| &l.segs)
-        .filter_map(|seg| match *seg {
-            Seg2::Line { a, b } => Some([[a.x, a.y], [b.x, b.y]]),
-            _ => None,
-        });
+pub fn spans_at_jog(face: &Plane, material: &[Region2], at: solidcore_record::Vec3, first: &Plane, tol: f64) -> Vec<[f64; 2]> {
+    let sides = material.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).filter_map(|seg| match *seg {
+        Seg2::Line { a, b } => Some([[a.x, a.y], [b.x, b.y]]),
+        _ => None,
+    });
     kernel::spans_at_jog(&plane(face), sides, v3(at), &plane(first), tol)
 }
 
@@ -115,10 +88,7 @@ pub fn edge_material(ends: [f64; 2], face: Option<Vec<[f64; 2]>>, tol: f64) -> V
 /// The depths of a jog that cut material covers on both sides
 /// ([`kernel::covered_on_both_sides`]).
 #[must_use]
-pub fn covered_on_both_sides(
-    edges: impl IntoIterator<Item = (bool, [f64; 2])>,
-    tol: f64,
-) -> Vec<[f64; 2]> {
+pub fn covered_on_both_sides(edges: impl IntoIterator<Item = (bool, [f64; 2])>, tol: f64) -> Vec<[f64; 2]> {
     kernel::covered_on_both_sides(edges, tol)
 }
 

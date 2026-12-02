@@ -1,18 +1,18 @@
 //! Snapping a field to the lattice: each straight edge moves onto the nearest lattice line of
 //! its direction on the solid side, so fields shrink and keep-outs grow, never the other way.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::TAU;
 
-use crate::math::Vec2;
-use crate::prism::profile::cross2;
+use solidcore::math::Vec2;
+use solidcore::prism::profile::cross2;
 
 use super::vec::Vec2Ext;
 
 use super::vec::{ring_next, ring_prev};
 
 use super::lattice::Lattice;
-use super::region::{circle_segment_points, line_intersection, Loop, Prim, Region, EPS};
+use super::region::{EPS, Loop, Prim, Region, circle_segment_points, line_intersection};
 
 /// A snapped edge: lattice direction index, direction vector, left normal and offset.
 #[derive(Clone, Copy)]
@@ -104,8 +104,7 @@ pub(super) fn piece_hits(p: &Prim, q: &Prim) -> Vec<Vec2> {
                 hits.extend([c, d].into_iter().filter(|&x| on(x, a, b)));
             }
         }
-        (Prim::Line { a, b, .. }, Prim::Arc { c, r, .. })
-        | (Prim::Arc { c, r, .. }, Prim::Line { a, b, .. }) => {
+        (Prim::Line { a, b, .. }, Prim::Arc { c, r, .. }) | (Prim::Arc { c, r, .. }, Prim::Line { a, b, .. }) => {
             let arc = if matches!(p, Prim::Arc { .. }) { p } else { q };
             hits.extend(
                 {
@@ -128,11 +127,7 @@ pub(super) fn piece_hits(p: &Prim, q: &Prim) -> Vec<Vec2> {
                 let off = if off_sq > 0.0 { off_sq.sqrt() } else { 0.0 };
                 let (u, w) = (d / dist, Vec2::new(-d.y, d.x) / dist);
                 let mid = c0 + u * along;
-                hits.extend(
-                    [mid + w * off, mid - w * off]
-                        .into_iter()
-                        .filter(|&x| on_arc(p, x) && on_arc(q, x)),
-                );
+                hits.extend([mid + w * off, mid - w * off].into_iter().filter(|&x| on_arc(p, x) && on_arc(q, x)));
             }
         }
     }
@@ -156,22 +151,7 @@ fn overlap(p: &Prim, q: &Prim) -> bool {
             let hi = sc.max(sd).min(a.distance(b));
             hi - lo > EPS
         }
-        (
-            Prim::Arc {
-                c: c0,
-                r: r0,
-                a0: s0,
-                sweep: w0,
-                ..
-            },
-            Prim::Arc {
-                c: c1,
-                r: r1,
-                a0: s1,
-                sweep: w1,
-                ..
-            },
-        ) => {
+        (Prim::Arc { c: c0, r: r0, a0: s0, sweep: w0, .. }, Prim::Arc { c: c1, r: r1, a0: s1, sweep: w1, .. }) => {
             if c0.distance(c1) > EPS || (r0 - r1).abs() > EPS {
                 return false;
             }
@@ -215,18 +195,11 @@ pub(super) fn simple(prims: &[Prim]) -> bool {
             // The joints the pair really shares: a hit there is the loop passing from one piece
             // to the next.
             let joints: Vec<Vec2> = if adjacent {
-                [(p.end(), q.start()), (q.end(), p.start())]
-                    .into_iter()
-                    .filter(|(x, y)| x.distance(*y) <= EPS)
-                    .map(|(x, _)| x)
-                    .collect()
+                [(p.end(), q.start()), (q.end(), p.start())].into_iter().filter(|(x, y)| x.distance(*y) <= EPS).map(|(x, _)| x).collect()
             } else {
                 Vec::new()
             };
-            if piece_hits(p, q)
-                .into_iter()
-                .any(|x| !joints.iter().any(|j| j.distance(x) <= EPS))
-            {
+            if piece_hits(p, q).into_iter().any(|x| !joints.iter().any(|j| j.distance(x) <= EPS)) {
                 return false;
             }
         }
@@ -264,11 +237,7 @@ fn meet_fixed(line: &Line, fixed: &Prim, near: Vec2) -> Option<Vec2> {
             }
             let half = half_sq.sqrt();
             let (p, q) = (foot + line.d * half, foot - line.d * half);
-            Some(if p.distance(near) <= q.distance(near) {
-                p
-            } else {
-                q
-            })
+            Some(if p.distance(near) <= q.distance(near) { p } else { q })
         }
     }
 }
@@ -329,9 +298,7 @@ fn snapped_vertices(mut items: Vec<Item>) -> Result<(Vec<Item>, Vec<Vec2>), &'st
         }
         let mut zero = None;
         for k in 0..n {
-            let (Some(&v0), Some(&v1), Some(item)) =
-                (verts.get(k), verts.get(ring_next(k, n)), items.get(k))
-            else {
+            let (Some(&v0), Some(&v1), Some(item)) = (verts.get(k), verts.get(ring_next(k, n)), items.get(k)) else {
                 return Err(COLLAPSED);
             };
             let Some(l) = item.snapped else { continue };
@@ -353,45 +320,20 @@ fn snapped_vertices(mut items: Vec<Item>) -> Result<(Vec<Item>, Vec<Vec2>), &'st
 
 /// `items` without the one at `k`.
 fn without<T>(items: Vec<T>, k: usize) -> Vec<T> {
-    items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, x)| (i != k).then_some(x))
-        .collect()
+    items.into_iter().enumerate().filter_map(|(i, x)| (i != k).then_some(x)).collect()
 }
 
 /// A piece kept as drawn, with its ends moved to `a` and `b` (they lie on it).
 fn refit(prim: &Prim, a: Vec2, b: Vec2) -> Option<Prim> {
     match *prim {
         Prim::Line { lattice, .. } => Some(Prim::Line { a, b, lattice }),
-        Prim::Arc {
-            c,
-            r,
-            sweep,
-            p0,
-            p1,
-            ..
-        } => {
+        Prim::Arc { c, r, sweep, p0, p1, .. } => {
             if a.distance(p0) <= EPS && b.distance(p1) <= EPS {
                 return Some(*prim);
             }
-            let (s, e) = (
-                det::atan2((a - c).y, (a - c).x),
-                det::atan2((b - c).y, (b - c).x),
-            );
-            let turn = if sweep >= 0.0 {
-                (e - s).rem_euclid(TAU)
-            } else {
-                -(s - e).rem_euclid(TAU)
-            };
-            (turn.abs() > EPS && turn.abs() < TAU - EPS).then_some(Prim::Arc {
-                c,
-                r,
-                a0: s,
-                sweep: turn,
-                p0: a,
-                p1: b,
-            })
+            let (s, e) = (det::atan2((a - c).y, (a - c).x), det::atan2((b - c).y, (b - c).x));
+            let turn = if sweep >= 0.0 { (e - s).rem_euclid(TAU) } else { -(s - e).rem_euclid(TAU) };
+            (turn.abs() > EPS && turn.abs() < TAU - EPS).then_some(Prim::Arc { c, r, a0: s, sweep: turn, p0: a, p1: b })
         }
     }
 }
@@ -417,27 +359,14 @@ pub(crate) fn snap_loop(lp: &Loop, lat: &Lattice, inset: u32) -> Result<Loop, &'
                     // The next line in: the nearest one more than EPS further.
                     c = lat.snap_up(k, c, -EPS);
                 }
-                Line {
-                    k,
-                    d: Vec2::new(nl.y, -nl.x),
-                    nl,
-                    c,
-                }
+                Line { k, d: Vec2::new(nl.y, -nl.x), nl, c }
             }),
             Prim::Arc { .. } => None,
         };
-        items.push(Item {
-            snapped,
-            prim: *p,
-            start: p.start(),
-        });
+        items.push(Item { snapped, prim: *p, start: p.start() });
     }
     if items.iter().all(|i| i.snapped.is_none()) {
-        return Err(if prims.iter().any(|p| matches!(p, Prim::Arc { .. })) {
-            "has curves"
-        } else {
-            "edge off the lattice directions"
-        });
+        return Err(if prims.iter().any(|p| matches!(p, Prim::Arc { .. })) { "has curves" } else { "edge off the lattice directions" });
     }
     let (items, verts) = snapped_vertices(items)?;
     let n = verts.len();
@@ -447,11 +376,7 @@ pub(crate) fn snap_loop(lp: &Loop, lat: &Lattice, inset: u32) -> Result<Loop, &'
             return Err(COLLAPSED);
         };
         out_prims.push(match item.snapped {
-            Some(_) => Prim::Line {
-                a,
-                b,
-                lattice: true,
-            },
+            Some(_) => Prim::Line { a, b, lattice: true },
             None => refit(&item.prim, a, b).ok_or(COLLAPSED)?,
         });
     }
@@ -470,19 +395,12 @@ pub(crate) fn snap_loop(lp: &Loop, lat: &Lattice, inset: u32) -> Result<Loop, &'
 fn merge_straight_runs(prims: &[Prim]) -> Vec<Prim> {
     let Some(first_arc) = prims.iter().position(|p| matches!(p, Prim::Arc { .. })) else {
         let segs = prims.iter().map(|p| (p.start(), p.end())).collect();
-        return merge_collinear(segs)
-            .into_iter()
-            .map(|(a, b)| Prim::line(a, b))
-            .collect();
+        return merge_collinear(segs).into_iter().map(|(a, b)| Prim::line(a, b)).collect();
     };
     let mut out: Vec<Prim> = Vec::new();
     let mut run: Vec<(Vec2, Vec2)> = Vec::new();
     let flush = |run: &mut Vec<(Vec2, Vec2)>, out: &mut Vec<Prim>| {
-        out.extend(
-            merge_forward(std::mem::take(run))
-                .into_iter()
-                .map(|(a, b)| Prim::line(a, b)),
-        );
+        out.extend(merge_forward(std::mem::take(run)).into_iter().map(|(a, b)| Prim::line(a, b)));
     };
     // Start at an arc, so a run of straight pieces is never split by the start of the ring.
     for p in prims.iter().cycle().skip(first_arc).take(prims.len()) {
@@ -518,12 +436,7 @@ fn mark_lattice_segments(lp: &Loop, lat: &Lattice) -> Loop {
 }
 
 /// Snaps every loop that can (the fields, the keep-outs, or both, as asked). Returns the region and a warning for each loop that collapsed.
-pub(crate) fn snap_region(
-    region: &Region,
-    lat: &Lattice,
-    (snap_fields, snap_keepouts): (bool, bool),
-    inset: u32,
-) -> (Region, Vec<String>) {
+pub(crate) fn snap_region(region: &Region, lat: &Lattice, (snap_fields, snap_keepouts): (bool, bool), inset: u32) -> (Region, Vec<String>) {
     let mut warnings = Vec::new();
     let mut parts = Vec::new();
     for (outer, holes) in &region.parts {
@@ -535,11 +448,7 @@ pub(crate) fn snap_region(
                 continue;
             }
             // A loop with a flattened curve is followed, never snapped.
-            let tried = if lp.flattened {
-                Err("has curves")
-            } else {
-                snap_loop(lp, lat, if keepout { 0 } else { inset })
-            };
+            let tried = if lp.flattened { Err("has curves") } else { snap_loop(lp, lat, if keepout { 0 } else { inset }) };
             let snapped = match tried {
                 Ok(s) => s,
                 Err(why) => {

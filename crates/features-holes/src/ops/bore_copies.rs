@@ -1,13 +1,13 @@
 //! Whether round bores of one feature are one hole or several, and how a hole's faces are bounded:
 //! what a hole callout reads of the copies a pattern or mirror makes. The relation of two bores is
-//! solidcore's ([`solidcore::geom::bore_copies::relate`]); how a face is bounded is read from the
+//! solidcore's ([`crate::bore_copies::relate`]); how a face is bounded is read from the
 //! record's loops ([`face_loops`]). Ops adapts plain numbers and walks the record.
 
-use solidcore::geom::bore_copies as k;
+use crate::bore_copies as k;
 use solidcore::Vec3;
 use solidcore_record::brep::{Brep, Loop};
 
-pub use k::{Relation, PARALLEL_DEG};
+pub use k::{PARALLEL_DEG, Relation};
 
 /// A round bore: a point on its axis, the unit axis, the radius, and for a blind one the floor and
 /// the start on the axis (none: through).
@@ -30,12 +30,7 @@ fn vec3([x, y, z]: [f64; 3]) -> Vec3 {
 /// How `a` and `b` stand to each other ([`Relation`]).
 #[must_use]
 pub fn relate(a: &Bore, b: &Bore) -> Relation {
-    let kernel = |b: &Bore| k::Bore {
-        origin: vec3(b.origin),
-        axis: vec3(b.axis),
-        radius: b.radius,
-        ends: b.ends.map(|[f, s]| [vec3(f), vec3(s)]),
-    };
+    let kernel = |b: &Bore| k::Bore { origin: vec3(b.origin), axis: vec3(b.axis), radius: b.radius, ends: b.ends.map(|[f, s]| [vec3(f), vec3(s)]) };
     k::relate(&kernel(a), &kernel(b))
 }
 
@@ -80,14 +75,8 @@ pub fn extent(record: &Brep, faces: &[usize], origin: [f64; 3], axis: [f64; 3]) 
             let p = record.vertices.get(v as usize)?.point;
             let (t, r) = (level(origin, axis, p), across(origin, axis, p));
             out = Some(match out {
-                None => Extent {
-                    span: [t, t],
-                    reach: r,
-                },
-                Some(x) => Extent {
-                    span: [x.span[0].min(t), x.span[1].max(t)],
-                    reach: x.reach.max(r),
-                },
+                None => Extent { span: [t, t], reach: r },
+                Some(x) => Extent { span: [x.span[0].min(t), x.span[1].max(t)], reach: x.reach.max(r) },
             });
         }
     }
@@ -128,21 +117,14 @@ pub fn face_loops(record: &Brep, face: usize, group: &[usize]) -> Option<Vec<[us
         if let Loop::Edges { edges } = l {
             for u in edges {
                 let edge = record.edges.get(u.edge as usize)?;
-                let others: Vec<usize> = edge
-                    .uses
-                    .iter()
-                    .map(|x| x.face as usize)
-                    .filter(|f| *f != face)
-                    .collect();
+                let others: Vec<usize> = edge.uses.iter().map(|x| x.face as usize).filter(|f| *f != face).collect();
                 marks.push(if others.is_empty() && edge.uses.len() > 1 {
                     None
                 } else {
-                    Some(
-                        match others.iter().copied().filter(|f| group.contains(f)).min() {
-                            Some(g) => (0, Some(g)),
-                            None => (1, others.iter().copied().min()),
-                        },
-                    )
+                    Some(match others.iter().copied().filter(|f| group.contains(f)).min() {
+                        Some(g) => (0, Some(g)),
+                        None => (1, others.iter().copied().min()),
+                    })
                 });
             }
         }
@@ -182,21 +164,13 @@ mod tests {
 
     #[test]
     fn plain_numbers_read_as_the_kernel_reads_them() {
-        let at = |x: f64| Bore {
-            origin: [x, 0.0, 0.0],
-            axis: [0.0, 0.0, 1.0],
-            radius: 3.0,
-            ends: None,
-        };
+        let at = |x: f64| Bore { origin: [x, 0.0, 0.0], axis: [0.0, 0.0, 1.0], radius: 3.0, ends: None };
         assert_eq!(relate(&at(0.0), &at(0.0)), Relation::Same);
         assert_eq!(relate(&at(0.0), &at(4.0)), Relation::RunTogether);
         assert_eq!(relate(&at(0.0), &at(7.0)), Relation::Apart);
         assert_eq!(along([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]), Some(-1.0));
         assert_eq!(along([0.0, 0.0, 1.0], [0.0, 0.0, 3.0]), Some(1.0));
         assert_eq!(along([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]), None);
-        assert_eq!(
-            across([1.0, 0.0, 0.0], [0.0, 0.0, 2.0], [4.0, 4.0, 9.0]),
-            5.0
-        );
+        assert_eq!(across([1.0, 0.0, 0.0], [0.0, 0.0, 2.0], [4.0, 4.0, 9.0]), 5.0);
     }
 }

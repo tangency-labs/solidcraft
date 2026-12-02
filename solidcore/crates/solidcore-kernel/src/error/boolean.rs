@@ -764,7 +764,7 @@ impl crate::SolidError {
 
     /// [`crate::SolidError::Failed`] for `failure`, with its status.
     #[track_caller]
-    pub(crate) fn boolean(operation: &'static str, failure: BooleanFailure) -> Self {
+    pub fn boolean(operation: &'static str, failure: BooleanFailure) -> Self {
         super::Failure::new(operation, failure).into_error()
     }
 

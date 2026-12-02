@@ -1,7 +1,7 @@
 //! Exact line/arc stock paths: terminal tangents, traversal, section frames and bend clearance.
 //!
 //! Moved from SolidCraft's frame-member evaluator. The sweep itself remains
-//! [`super::segments::sweep_along_segments`]; this module prepares its exact inputs.
+//! [`solidcore::sweep::segments::sweep_along_segments`]; this module prepares its exact inputs.
 //! Frames follow Bishop's parallel transport: constant on a line, Rodrigues rotation on an
 //! arc, carrying the previous span's frame into the next (docs/procedural-sweep.md §3.2).
 //! Section enclosures use the convex-hull property (Piegl and Tiller, The NURBS Book, §4.2).
@@ -9,13 +9,14 @@
 //! (docs/definitions-and-certificates.md §4.2).
 //! Not upstream. Deviations: none. No recursion; at most 1000 path pieces.
 
-use crate::blend::fillet_section::interval::Ivl;
-use crate::curve::path::Segment;
-use crate::eval::Frame;
-use crate::math::det;
-use crate::math::{Point2, Point3, Vec3};
-use crate::prism::profile::{Region2, Seg2};
-use crate::surface::procedural_sweep::path::rodrigues as rotate;
+use solidcore::blend::fillet_section::interval::Ivl;
+use solidcore::curve::path::Segment;
+pub use solidcore::error::frame_member::Refusal;
+use solidcore::eval::Frame;
+use solidcore::math::det;
+use solidcore::math::{Point2, Point3, Vec3};
+use solidcore::prism::profile::{Region2, Seg2};
+use solidcore::surface::procedural_sweep::path::rodrigues as rotate;
 
 /// Minimum stock length and radius (mm), as the frame-member command has always used.
 pub const MIN_LENGTH: f64 = 1e-6;
@@ -29,40 +30,6 @@ pub const VERTICAL_TOLERANCE: f64 = 1e-6;
 /// tangents that run on exactly from each other still pass [`orient`]'s tangency test, whose
 /// cosine margin is `1 - cos(1e-6)`, about 5e-13.
 pub const PARTS_TOLERANCE: f64 = 1e-13;
-
-/// Why an exact stock path or its section cannot be used.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum Refusal {
-    /// A line has no finite direction or has coordinates outside the model's range.
-    #[error("the line has no length or has invalid coordinates")]
-    Line,
-    /// The circle data do not define one finite open arc.
-    #[error("the arc needs a finite, open circular path")]
-    Arc,
-    /// No finite frame can be laid square to the starting tangent.
-    #[error("no plane square to the member")]
-    Frame,
-    /// Two consecutive curves do not meet; the index names the later curve.
-    #[error(
-        "curve {0} is not connected end to end in path order; pick the curves in order along the path"
-    )]
-    Connection(usize),
-    /// Two consecutive curves do not have the same tangent; the index names the later curve.
-    #[error("curve {0} is not tangent to the previous curve; draw a bend arc")]
-    Tangency(usize),
-    /// Stock must have two distinct ends.
-    #[error("not supported yet: a continuous member must have two open ends")]
-    Closed,
-    /// The section reaches the bend axis; the index names that arc.
-    #[error("arc {0}: the bend radius is too small for the anchored profile")]
-    Bend(usize),
-    /// The section has no finite certified directional enclosure.
-    #[error("not supported yet: the profile has no certified bound for bend clearance")]
-    Profile,
-    /// The path is empty or exceeds the command's bound.
-    #[error("a member path needs 1 to 1000 curves")]
-    Count,
-}
 
 /// A validated exact segment and its terminal data, independent of display polylines.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,32 +66,18 @@ impl Piece {
     /// # Errors
     /// [`Refusal::Line`] for a collapsed line or invalid coordinates.
     pub fn line(a: Point3, b: Point3) -> Result<Self, Refusal> {
-        let t = unit(b - a)
-            .filter(|_| a.distance(b) > MIN_LENGTH)
-            .ok_or(Refusal::Line)?;
+        let t = unit(b - a).filter(|_| a.distance(b) > MIN_LENGTH).ok_or(Refusal::Line)?;
         if !point_ok(a) || !point_ok(b) {
             return Err(Refusal::Line);
         }
-        Ok(Self {
-            a,
-            b,
-            t0: t,
-            t1: t,
-            segment: Segment::Line { start: a, end: b },
-        })
+        Ok(Self { a, b, t0: t, t1: t, segment: Segment::Line { start: a, end: b } })
     }
 
     /// An open arc through its two ends, swept positively about `axis` by `angle` radians.
     ///
     /// # Errors
     /// [`Refusal::Arc`] if its data disagree or are not finite.
-    pub fn arc(
-        a: Point3,
-        b: Point3,
-        center: Point3,
-        axis: Vec3,
-        angle: f64,
-    ) -> Result<Self, Refusal> {
+    pub fn arc(a: Point3, b: Point3, center: Point3, axis: Vec3, angle: f64) -> Result<Self, Refusal> {
         let k = unit(axis).ok_or(Refusal::Arc)?;
         let radius = a.distance(center);
         if !point_ok(a)
@@ -147,36 +100,15 @@ impl Piece {
         }
         let t0 = unit(k.cross(a - center)).ok_or(Refusal::Arc)?;
         let t1 = unit(k.cross(b - center)).ok_or(Refusal::Arc)?;
-        Ok(Self {
-            a,
-            b,
-            t0,
-            t1,
-            segment: Segment::Arc {
-                start: a,
-                centre: center,
-                axis: k,
-                angle,
-            },
-        })
+        Ok(Self { a, b, t0, t1, segment: Segment::Arc { start: a, centre: center, axis: k, angle } })
     }
 
     /// A spatial circle's open positive arc, with its angle derived from its exact ends.
     ///
     /// # Errors
     /// [`Refusal::Arc`] for inconsistent circle data or a closed arc.
-    pub fn spatial_arc(
-        a: Point3,
-        b: Point3,
-        center: Point3,
-        normal: Vec3,
-        radius: f64,
-    ) -> Result<Self, Refusal> {
-        if !radius.is_finite()
-            || !finite(normal)
-            || (normal.length() - 1.0).abs() > 1e-6
-            || (a.distance(center) - radius).abs() > 1e-6
-        {
+    pub fn spatial_arc(a: Point3, b: Point3, center: Point3, normal: Vec3, radius: f64) -> Result<Self, Refusal> {
+        if !radius.is_finite() || !finite(normal) || (normal.length() - 1.0).abs() > 1e-6 || (a.distance(center) - radius).abs() > 1e-6 {
             return Err(Refusal::Arc);
         }
         let u = a - center;
@@ -196,13 +128,9 @@ impl Piece {
         let at = |p: Point2| Vec3::from(plane.origin) + x * p.x + y * p.y;
         match *segment {
             Seg2::Line { a, b } => Self::line(at(a), at(b)),
-            Seg2::Arc { center, sweep, .. } => Self::arc(
-                at(segment.start()),
-                at(segment.end()),
-                at(center),
-                x.cross(y) * sweep.signum(),
-                sweep.abs(),
-            ),
+            Seg2::Arc { center, sweep, .. } => {
+                Self::arc(at(segment.start()), at(segment.end()), at(center), x.cross(y) * sweep.signum(), sweep.abs())
+            }
             _ => Err(Refusal::Arc),
         }
     }
@@ -227,21 +155,10 @@ impl Piece {
     /// # Errors
     /// [`Refusal::Line`] for a line, or [`Refusal::Arc`] for an arc, that the constructor
     /// refuses or whose ends, axis or tangents disagree with it.
-    pub fn from_parts(
-        a: Point3,
-        b: Point3,
-        t0: Vec3,
-        t1: Vec3,
-        segment: Segment,
-    ) -> Result<Self, Refusal> {
+    pub fn from_parts(a: Point3, b: Point3, t0: Vec3, t1: Vec3, segment: Segment) -> Result<Self, Refusal> {
         let (made, refusal) = match segment {
             Segment::Line { start, end } => (Self::line(start, end), Refusal::Line),
-            Segment::Arc {
-                start,
-                centre,
-                axis,
-                angle,
-            } => (Self::arc(start, b, centre, axis, angle), Refusal::Arc),
+            Segment::Arc { start, centre, axis, angle } => (Self::arc(start, b, centre, axis, angle), Refusal::Arc),
         };
         let made = made?;
         // NaN compares false, so a non-finite tangent or axis is refused here.
@@ -253,33 +170,14 @@ impl Piece {
         if made.a != a || made.b != b || !axis_kept || !near(made.t0, t0) || !near(made.t1, t1) {
             return Err(refusal);
         }
-        Ok(Self {
-            a,
-            b,
-            t0,
-            t1,
-            segment,
-        })
+        Ok(Self { a, b, t0, t1, segment })
     }
 
     /// Reverse the traversal while keeping the same exact geometric locus.
     pub fn reverse(&mut self) {
         self.segment = match self.segment {
-            Segment::Line { start, end } => Segment::Line {
-                start: end,
-                end: start,
-            },
-            Segment::Arc {
-                centre,
-                axis,
-                angle,
-                ..
-            } => Segment::Arc {
-                start: self.b,
-                centre,
-                axis: -axis,
-                angle,
-            },
+            Segment::Line { start, end } => Segment::Line { start: end, end: start },
+            Segment::Arc { centre, axis, angle, .. } => Segment::Arc { start: self.b, centre, axis: -axis, angle },
         };
         std::mem::swap(&mut self.a, &mut self.b);
         let old = self.t0;
@@ -303,8 +201,7 @@ pub fn orient(pieces: &mut [Piece]) -> Result<(), Refusal> {
         return Err(Refusal::Count);
     }
     if let (Some(first), Some(next)) = (pieces.first(), pieces.get(1)) {
-        let flip = first.a.distance(next.a).min(first.a.distance(next.b))
-            < first.b.distance(next.a).min(first.b.distance(next.b));
+        let flip = first.a.distance(next.a).min(first.a.distance(next.b)) < first.b.distance(next.a).min(first.b.distance(next.b));
         if flip {
             if let Some(first) = pieces.first_mut() {
                 first.reverse();
@@ -326,11 +223,7 @@ pub fn orient(pieces: &mut [Piece]) -> Result<(), Refusal> {
         }
         end = Some((p.b, p.t1));
     }
-    if pieces
-        .first()
-        .zip(pieces.last())
-        .is_some_and(|(a, b)| a.a.distance(b.b) <= 1e-6)
-    {
+    if pieces.first().zip(pieces.last()).is_some_and(|(a, b)| a.a.distance(b.b) <= 1e-6) {
         return Err(Refusal::Closed);
     }
     Ok(())
@@ -365,11 +258,7 @@ pub fn section_plane(first: &Piece, at: Point2, turn: f64) -> Result<Frame, Refu
     if !finite(origin) {
         return Err(Refusal::Frame);
     }
-    Ok(Frame {
-        origin: origin.to_array(),
-        x_axis: x.to_array(),
-        y_axis: y.to_array(),
-    })
+    Ok(Frame { origin: origin.to_array(), x_axis: x.to_array(), y_axis: y.to_array() })
 }
 
 /// Both terminal section planes. The same rigid arc rotations as the exact sweep carry
@@ -406,19 +295,13 @@ pub fn terminal_planes(path: &[Piece], at: Point2, turn: f64) -> Result<[Frame; 
     if !finite(origin) {
         return Err(Refusal::Frame);
     }
-    let end = Frame {
-        origin: origin.to_array(),
-        x_axis: x.to_array(),
-        y_axis: y.to_array(),
-    };
+    let end = Frame { origin: origin.to_array(), x_axis: x.to_array(), y_axis: y.to_array() };
     Ok([start, end])
 }
 
 fn section_inward(region: &Region2, at: Point2, dx: Ivl, dy: Ivl) -> Result<f64, Refusal> {
     let mut lo = f64::INFINITY;
-    let project = |p: Point2| {
-        (Ivl::from(p.x) - Ivl::from(at.x)) * dx + (Ivl::from(p.y) - Ivl::from(at.y)) * dy
-    };
+    let project = |p: Point2| (Ivl::from(p.x) - Ivl::from(at.x)) * dx + (Ivl::from(p.y) - Ivl::from(at.y)) * dy;
     let extend = |p: Point2| {
         if !p.x.is_finite() || !p.y.is_finite() {
             return Err(Refusal::Profile);
@@ -434,12 +317,7 @@ fn section_inward(region: &Region2, at: Point2, dx: Ivl, dy: Ivl) -> Result<f64,
             Seg2::Line { a, b } => {
                 lo = lo.min(extend(a)?).min(extend(b)?);
             }
-            Seg2::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            } => {
+            Seg2::Arc { center, radius, start, sweep } => {
                 if !radius.is_finite() || !start.is_finite() || !sweep.is_finite() {
                     return Err(Refusal::Profile);
                 }
@@ -482,12 +360,7 @@ fn section_inward(region: &Region2, at: Point2, dx: Ivl, dy: Ivl) -> Result<f64,
 ///
 /// # Errors
 /// [`Refusal::Count`], [`Refusal::Frame`], [`Refusal::Profile`] or [`Refusal::Bend`].
-pub fn check_bend_clearance(
-    path: &[Piece],
-    region: &Region2,
-    at: Point2,
-    turn: f64,
-) -> Result<(), Refusal> {
+pub fn check_bend_clearance(path: &[Piece], region: &Region2, at: Point2, turn: f64) -> Result<(), Refusal> {
     if path.len() > 1000 {
         return Err(Refusal::Count);
     }
@@ -499,19 +372,9 @@ pub fn check_bend_clearance(
     // Validate the section even for a path without bends.
     section_inward(region, at, Ivl::from(1.0), Ivl::from(0.0))?;
     for (i, p) in path.iter().enumerate() {
-        if let Segment::Arc {
-            centre,
-            axis,
-            angle,
-            ..
-        } = p.segment
-        {
+        if let Segment::Arc { centre, axis, angle, .. } = p.segment {
             let radial = unit(p.a - centre).ok_or(Refusal::Arc)?;
-            let dot = |v: Vec3| {
-                Ivl::from(v.x) * Ivl::from(radial.x)
-                    + Ivl::from(v.y) * Ivl::from(radial.y)
-                    + Ivl::from(v.z) * Ivl::from(radial.z)
-            };
+            let dot = |v: Vec3| Ivl::from(v.x) * Ivl::from(radial.x) + Ivl::from(v.y) * Ivl::from(radial.y) + Ivl::from(v.z) * Ivl::from(radial.z);
             let inward = section_inward(region, at, dot(x), dot(y))?;
             if p.a.distance(centre) + inward <= MIN_LENGTH + 2e-3 {
                 return Err(Refusal::Bend(i));
@@ -526,42 +389,21 @@ pub fn check_bend_clearance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::Vec2;
-    use crate::prism::profile::Loop2;
+    use solidcore::math::Vec2;
+    use solidcore::prism::profile::Loop2;
     use std::f64::consts::FRAC_PI_2;
 
     fn compound_path() -> Vec<Piece> {
         vec![
             Piece::line(Vec3::new(100.0, -200.0, 0.0), Vec3::new(100.0, 0.0, 0.0)).unwrap(),
-            Piece::arc(
-                Vec3::new(100.0, 0.0, 0.0),
-                Vec3::new(0.0, 100.0, 0.0),
-                Vec3::ZERO,
-                Vec3::Z,
-                FRAC_PI_2,
-            )
-            .unwrap(),
-            Piece::arc(
-                Vec3::new(0.0, 100.0, 0.0),
-                Vec3::new(-100.0, 100.0, 100.0),
-                Vec3::new(0.0, 100.0, 100.0),
-                Vec3::Y,
-                FRAC_PI_2,
-            )
-            .unwrap(),
-            Piece::line(
-                Vec3::new(-100.0, 100.0, 100.0),
-                Vec3::new(-100.0, 100.0, 300.0),
-            )
-            .unwrap(),
+            Piece::arc(Vec3::new(100.0, 0.0, 0.0), Vec3::new(0.0, 100.0, 0.0), Vec3::ZERO, Vec3::Z, FRAC_PI_2).unwrap(),
+            Piece::arc(Vec3::new(0.0, 100.0, 0.0), Vec3::new(-100.0, 100.0, 100.0), Vec3::new(0.0, 100.0, 100.0), Vec3::Y, FRAC_PI_2).unwrap(),
+            Piece::line(Vec3::new(-100.0, 100.0, 100.0), Vec3::new(-100.0, 100.0, 300.0)).unwrap(),
         ]
     }
 
     fn near(actual: Vec3, expected: Vec3) {
-        assert!(
-            actual.distance(expected) < 1e-10,
-            "{actual:?} vs {expected:?}"
-        );
+        assert!(actual.distance(expected) < 1e-10, "{actual:?} vs {expected:?}");
     }
 
     #[test]
@@ -583,40 +425,13 @@ mod tests {
         let nan = Vec3::new(f64::NAN, 0.0, 0.0);
         assert_eq!(parts(line.a, line.b, line.t0, nan), Err(Refusal::Line));
         let arc = compound_path()[1];
-        let Segment::Arc {
-            start,
-            centre,
-            axis,
-            ..
-        } = arc.segment
-        else {
-            panic!("an arc")
-        };
-        let turned = Segment::Arc {
-            start,
-            centre,
-            axis,
-            angle: 1.0,
-        };
-        assert_eq!(
-            Piece::from_parts(arc.a, arc.b, arc.t0, arc.t1, turned),
-            Err(Refusal::Arc)
-        );
-        assert_eq!(
-            Piece::from_parts(arc.a, arc.b, arc.t1, arc.t1, arc.segment),
-            Err(Refusal::Arc)
-        );
+        let Segment::Arc { start, centre, axis, .. } = arc.segment else { panic!("an arc") };
+        let turned = Segment::Arc { start, centre, axis, angle: 1.0 };
+        assert_eq!(Piece::from_parts(arc.a, arc.b, arc.t0, arc.t1, turned), Err(Refusal::Arc));
+        assert_eq!(Piece::from_parts(arc.a, arc.b, arc.t1, arc.t1, arc.segment), Err(Refusal::Arc));
         // an arc's axis is the unit axis the constructor keeps: twice it is refused
-        let doubled = Segment::Arc {
-            start,
-            centre,
-            axis: axis * 2.0,
-            angle: FRAC_PI_2,
-        };
-        assert_eq!(
-            Piece::from_parts(arc.a, arc.b, arc.t0, arc.t1, doubled),
-            Err(Refusal::Arc)
-        );
+        let doubled = Segment::Arc { start, centre, axis: axis * 2.0, angle: FRAC_PI_2 };
+        assert_eq!(Piece::from_parts(arc.a, arc.b, arc.t0, arc.t1, doubled), Err(Refusal::Arc));
         // a tangent off its unit length by more than the tolerance is refused, so a piece taken
         // back always passes orient's tangency test
         let short = line.t1 * (1.0 - 5e-10);
@@ -634,10 +449,7 @@ mod tests {
         path.swap(1, 2);
         assert_eq!(orient(&mut path), Err(Refusal::Connection(1)));
 
-        let mut corner = [
-            Piece::line(Vec3::ZERO, Vec3::X).unwrap(),
-            Piece::line(Vec3::X, Vec3::X + Vec3::Y).unwrap(),
-        ];
+        let mut corner = [Piece::line(Vec3::ZERO, Vec3::X).unwrap(), Piece::line(Vec3::X, Vec3::X + Vec3::Y).unwrap()];
         assert_eq!(orient(&mut corner), Err(Refusal::Tangency(1)));
     }
 
@@ -651,14 +463,8 @@ mod tests {
         near(Vec3::from(end.origin), Vec3::new(-107.0, 103.0, 300.0));
         near(Vec3::from(end.x_axis), -Vec3::Y);
         near(Vec3::from(end.y_axis), Vec3::X);
-        near(
-            Vec3::from(start.x_axis).cross(Vec3::from(start.y_axis)),
-            Vec3::Y,
-        );
-        near(
-            Vec3::from(end.x_axis).cross(Vec3::from(end.y_axis)),
-            Vec3::Z,
-        );
+        near(Vec3::from(start.x_axis).cross(Vec3::from(start.y_axis)), Vec3::Y);
+        near(Vec3::from(end.x_axis).cross(Vec3::from(end.y_axis)), Vec3::Z);
 
         let [start, end] = terminal_planes(&path, Vec2::ZERO, 0.0).unwrap();
         near(Vec3::from(start.origin), path[0].a);
@@ -673,14 +479,8 @@ mod tests {
         let [start, end] = terminal_planes(&path, Vec2::ZERO, 0.0).unwrap();
         near(Vec3::from(start.origin), Vec3::new(-100.0, 100.0, 300.0));
         near(Vec3::from(end.origin), Vec3::new(100.0, -200.0, 0.0));
-        near(
-            Vec3::from(start.x_axis).cross(Vec3::from(start.y_axis)),
-            -Vec3::Z,
-        );
-        near(
-            Vec3::from(end.x_axis).cross(Vec3::from(end.y_axis)),
-            -Vec3::Y,
-        );
+        near(Vec3::from(start.x_axis).cross(Vec3::from(start.y_axis)), -Vec3::Z);
+        near(Vec3::from(end.x_axis).cross(Vec3::from(end.y_axis)), -Vec3::Y);
     }
 
     fn rectangle(half_width: f64) -> Region2 {
@@ -689,14 +489,7 @@ mod tests {
         let c = Vec2::new(half_width, 2.0);
         let d = Vec2::new(-half_width, 2.0);
         Region2 {
-            outer: Loop2 {
-                segs: vec![
-                    Seg2::Line { a, b },
-                    Seg2::Line { a: b, b: c },
-                    Seg2::Line { a: c, b: d },
-                    Seg2::Line { a: d, b: a },
-                ],
-            },
+            outer: Loop2 { segs: vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }, Seg2::Line { a: c, b: d }, Seg2::Line { a: d, b: a }] },
             holes: vec![],
         }
     }
@@ -705,14 +498,8 @@ mod tests {
     fn bend_clearance_accounts_for_the_anchored_section_enclosure() {
         let path = compound_path();
         check_bend_clearance(&path, &rectangle(10.0), Vec2::ZERO, 0.0).unwrap();
-        assert_eq!(
-            check_bend_clearance(&path, &rectangle(101.0), Vec2::ZERO, 0.0),
-            Err(Refusal::Bend(1))
-        );
-        assert_eq!(
-            check_bend_clearance(&path, &rectangle(10.0), Vec2::new(-91.0, 0.0), 0.0),
-            Err(Refusal::Bend(1))
-        );
+        assert_eq!(check_bend_clearance(&path, &rectangle(101.0), Vec2::ZERO, 0.0), Err(Refusal::Bend(1)));
+        assert_eq!(check_bend_clearance(&path, &rectangle(10.0), Vec2::new(-91.0, 0.0), 0.0), Err(Refusal::Bend(1)));
     }
 
     #[test]
@@ -723,15 +510,9 @@ mod tests {
         // A relative 1e-6 radius check admits this 0.5 mm gap. The following
         // tangent line would meet the stored endpoint but not the swept circle.
         let displaced = b + Vec3::Y * 0.5;
-        assert_eq!(
-            Piece::spatial_arc(a, displaced, Vec3::ZERO, Vec3::Z, radius),
-            Err(Refusal::Arc)
-        );
+        assert_eq!(Piece::spatial_arc(a, displaced, Vec3::ZERO, Vec3::Z, radius), Err(Refusal::Arc));
         for displaced in [displaced, b + Vec3::X * 0.5] {
-            assert_eq!(
-                Piece::arc(a, displaced, Vec3::ZERO, Vec3::Z, FRAC_PI_2),
-                Err(Refusal::Arc)
-            );
+            assert_eq!(Piece::arc(a, displaced, Vec3::ZERO, Vec3::Z, FRAC_PI_2), Err(Refusal::Arc));
         }
 
         // The exact quarter circle still connects to its tangent line. Its
@@ -741,77 +522,38 @@ mod tests {
         orient(&mut path).unwrap();
         let [_, end] = terminal_planes(&[arc], Vec2::ZERO, 0.0).unwrap();
         near(Vec3::from(end.origin), b);
-        near(
-            Vec3::from(end.x_axis).cross(Vec3::from(end.y_axis)),
-            -Vec3::X,
-        );
+        near(Vec3::from(end.x_axis).cross(Vec3::from(end.y_axis)), -Vec3::X);
         let mut reversed = arc;
         reversed.reverse();
         let [_, end] = terminal_planes(&[reversed], Vec2::ZERO, 0.0).unwrap();
         near(Vec3::from(end.origin), a);
-        near(
-            Vec3::from(end.x_axis).cross(Vec3::from(end.y_axis)),
-            -Vec3::Y,
-        );
+        near(Vec3::from(end.x_axis).cross(Vec3::from(end.y_axis)), -Vec3::Y);
     }
 
     #[test]
     fn round_section_clearance_is_independent_of_section_rotation() {
         let path = [compound_path()[1]];
         let circle = |radius| Region2 {
-            outer: Loop2 {
-                segs: vec![Seg2::Arc {
-                    center: Vec2::ZERO,
-                    radius,
-                    start: 0.0,
-                    sweep: std::f64::consts::TAU,
-                }],
-            },
+            outer: Loop2 { segs: vec![Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep: std::f64::consts::TAU }] },
             holes: vec![],
         };
         // The true inward reach is 80 for every rotation: the bend clears
         // its axis by 100 - 80 = 20 mm. A rotated box reaches 80 sqrt(2).
         for turn in [0.0, std::f64::consts::FRAC_PI_4, FRAC_PI_2] {
-            assert_eq!(
-                check_bend_clearance(&path, &circle(80.0), Vec2::ZERO, turn),
-                Ok(())
-            );
+            assert_eq!(check_bend_clearance(&path, &circle(80.0), Vec2::ZERO, turn), Ok(()));
             // Actual axis contact remains a refusal, including after rotation.
-            assert_eq!(
-                check_bend_clearance(&path, &circle(100.0), Vec2::ZERO, turn),
-                Err(Refusal::Bend(0))
-            );
+            assert_eq!(check_bend_clearance(&path, &circle(100.0), Vec2::ZERO, turn), Err(Refusal::Bend(0)));
         }
     }
 
     #[test]
     fn nonfinite_circle_and_retained_line_data_are_refused() {
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert_eq!(
-                Piece::spatial_arc(Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::Z, value),
-                Err(Refusal::Arc)
-            );
-            assert_eq!(
-                Piece::arc(Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::Z, value),
-                Err(Refusal::Arc)
-            );
-            assert_eq!(
-                Piece::retained_line(Vec3::ZERO, Vec3::X, [0.0, value]),
-                Err(Refusal::Line)
-            );
-            assert_eq!(
-                check_bend_clearance(
-                    &compound_path(),
-                    &rectangle(10.0),
-                    Vec2::new(value, 0.0),
-                    0.0
-                ),
-                Err(Refusal::Frame)
-            );
+            assert_eq!(Piece::spatial_arc(Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::Z, value), Err(Refusal::Arc));
+            assert_eq!(Piece::arc(Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::Z, value), Err(Refusal::Arc));
+            assert_eq!(Piece::retained_line(Vec3::ZERO, Vec3::X, [0.0, value]), Err(Refusal::Line));
+            assert_eq!(check_bend_clearance(&compound_path(), &rectangle(10.0), Vec2::new(value, 0.0), 0.0), Err(Refusal::Frame));
         }
-        assert_eq!(
-            Piece::spatial_arc(Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::Z * 2.0, 1.0),
-            Err(Refusal::Arc)
-        );
+        assert_eq!(Piece::spatial_arc(Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::Z * 2.0, 1.0), Err(Refusal::Arc));
     }
 }

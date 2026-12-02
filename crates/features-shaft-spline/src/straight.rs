@@ -28,15 +28,15 @@
 //! Lengths are millimetres, the flank angle of a serration degrees, angles of an outline radians.
 //! No proportions here are taken from a standard.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::{PI, TAU};
 
-use crate::error::teeth::{TeethFailure, Why};
-use crate::teeth::mesh::Material;
-use crate::teeth::outline::{checked_tolerance, rotated, Outline, Piece, Point, Role};
-use crate::teeth::pair::{Motion, Pair, Part};
-use crate::teeth::{in_range, zero_up_to, MAX_LENGTH, MAX_TEETH};
-use crate::SolidError;
+use crate::mesh::Material;
+use crate::outline::{Outline, Piece, Point, Role, checked_tolerance, rotated};
+use crate::pair::{Motion, Pair, Part};
+use crate::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
+use solidcore::SolidError;
+use solidcore::error::teeth::{TeethFailure, Why};
 
 // -------------------------------------------------------------------------------------------------
 // Plane geometry
@@ -77,35 +77,17 @@ fn mirrored(p: Point) -> Point {
 /// An angle brought into the range from minus a half turn to a half turn.
 fn wrapped(angle: f64) -> f64 {
     let a = (angle + PI).rem_euclid(TAU) - PI;
-    if a <= -PI {
-        a + TAU
-    } else {
-        a
-    }
+    if a <= -PI { a + TAU } else { a }
 }
 
 /// A line or an arc turned about the origin. Other pieces are returned as they are (this module
 /// makes none).
 pub(super) fn turned_piece(piece: &Piece, angle: f64) -> Piece {
     match piece {
-        Piece::Line { from, to, role } => Piece::Line {
-            from: rotated(*from, angle),
-            to: rotated(*to, angle),
-            role: *role,
-        },
-        Piece::Arc {
-            centre,
-            radius,
-            start,
-            sweep,
-            role,
-        } => Piece::Arc {
-            centre: rotated(*centre, angle),
-            radius: *radius,
-            start: start + angle,
-            sweep: *sweep,
-            role: *role,
-        },
+        Piece::Line { from, to, role } => Piece::Line { from: rotated(*from, angle), to: rotated(*to, angle), role: *role },
+        Piece::Arc { centre, radius, start, sweep, role } => {
+            Piece::Arc { centre: rotated(*centre, angle), radius: *radius, start: start + angle, sweep: *sweep, role: *role }
+        }
         other => other.clone(),
     }
 }
@@ -115,21 +97,9 @@ pub(super) fn turned_piece(piece: &Piece, angle: f64) -> Piece {
 /// pitch.
 pub(super) fn pieces_near(outline: &Outline) -> Vec<Piece> {
     let teeth = outline.teeth();
-    let turns: Vec<i64> = if teeth < 5 {
-        (0..i64::from(teeth)).collect()
-    } else {
-        (-2..=2).collect()
-    };
+    let turns: Vec<i64> = if teeth < 5 { (0..i64::from(teeth)).collect() } else { (-2..=2).collect() };
     let pitch = outline.pitch_angle();
-    turns
-        .into_iter()
-        .flat_map(|k| {
-            outline
-                .tooth()
-                .iter()
-                .map(move |piece| turned_piece(piece, pitch * k as f64))
-        })
-        .collect()
+    turns.into_iter().flat_map(|k| outline.tooth().iter().map(move |piece| turned_piece(piece, pitch * k as f64))).collect()
 }
 
 /// Whether `q`, a point on the circle or the line of `piece`, lies within the piece, to `within`
@@ -145,13 +115,7 @@ fn within_piece(piece: &Piece, q: Point, within: f64) -> bool {
             let t = dot(sub(q, *from), along) / long;
             t >= -within && t <= long + within
         }
-        Piece::Arc {
-            centre,
-            radius,
-            start,
-            sweep,
-            ..
-        } => {
+        Piece::Arc { centre, radius, start, sweep, .. } => {
             if !(*radius > within) {
                 return length(sub(q, *centre)) <= radius + within;
             }
@@ -176,11 +140,7 @@ fn turns_to(p: Point, sense: f64, towards: f64, ratio: f64) -> Vec<f64> {
         .into_iter()
         .map(|x| {
             let turn = (sense * (towards + x - from)).rem_euclid(TAU);
-            if turn > TAU - 1e-12 {
-                0.0
-            } else {
-                turn
-            }
+            if turn > TAU - 1e-12 { 0.0 } else { turn }
         })
         .collect()
 }
@@ -202,12 +162,7 @@ fn onto_circle(p: Point, sense: f64, centre: Point, radius: f64) -> Vec<f64> {
     if !(r > 0.0 && c > 1e-12 * (1.0 + r)) {
         return Vec::new();
     }
-    turns_to(
-        p,
-        sense,
-        angle_of(centre),
-        (r * r + c * c - radius * radius) / (2.0 * r * c),
-    )
+    turns_to(p, sense, angle_of(centre), (r * r + c * c - radius * radius) / (2.0 * r * c))
 }
 
 /// The line of a straight piece as its unit normal (to the right of the direction of travel) and
@@ -233,13 +188,7 @@ fn line_of(from: Point, to: Point) -> Option<(Point, f64)> {
 /// first of them is the answer. Pieces that turn on themselves (arcs about the origin) never come
 /// into contact by turning and are passed over.
 pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Option<f64> {
-    let size = fixed
-        .iter()
-        .chain(turning)
-        .flat_map(|p| [p.start(), p.end()])
-        .flatten()
-        .map(length)
-        .fold(1.0, f64::max);
+    let size = fixed.iter().chain(turning).flat_map(|p| [p.start(), p.end()]).flatten().map(length).fold(1.0, f64::max);
     let within = 1e-9 * size;
     let mut best: Option<f64> = None;
     let mut keep = |turn: f64| {
@@ -247,28 +196,16 @@ pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Opt
             best = Some(turn);
         }
     };
-    let corners = |pieces: &[Piece]| -> Vec<Point> {
-        pieces
-            .iter()
-            .flat_map(|p| [p.start(), p.end()])
-            .flatten()
-            .collect()
-    };
+    let corners = |pieces: &[Piece]| -> Vec<Point> { pieces.iter().flat_map(|p| [p.start(), p.end()]).flatten().collect() };
     // A corner of one part reaching a piece of the other, the other standing still: a corner of the
     // turning part turns forwards, a corner of the fixed part backwards as seen from the turning
     // part.
-    for (corners, pieces, sense) in [
-        (corners(turning), fixed, 1.0),
-        (corners(fixed), turning, -1.0),
-    ] {
+    for (corners, pieces, sense) in [(corners(turning), fixed, 1.0), (corners(fixed), turning, -1.0)] {
         for &corner in &corners {
             for piece in pieces {
                 let turns = match piece {
-                    Piece::Line { from, to, .. } => line_of(*from, *to)
-                        .map_or(Vec::new(), |(n, k)| onto_line(corner, sense, n, k)),
-                    Piece::Arc { centre, radius, .. } => {
-                        onto_circle(corner, sense, *centre, *radius)
-                    }
+                    Piece::Line { from, to, .. } => line_of(*from, *to).map_or(Vec::new(), |(n, k)| onto_line(corner, sense, n, k)),
+                    Piece::Arc { centre, radius, .. } => onto_circle(corner, sense, *centre, *radius),
                     _ => Vec::new(),
                 };
                 for turn in turns {
@@ -281,12 +218,7 @@ pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Opt
     }
     // A round of the turning part coming to touch a line or a round of the fixed part.
     for round in turning {
-        let Piece::Arc {
-            centre: ct,
-            radius: e,
-            ..
-        } = round
-        else {
+        let Piece::Arc { centre: ct, radius: e, .. } = round else {
             continue;
         };
         if !(length(*ct) > within && *e > 0.0) {
@@ -298,24 +230,15 @@ pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Opt
                     let Some((n, k)) = line_of(*from, *to) else {
                         continue;
                     };
-                    for turn in [k + e, k - e]
-                        .into_iter()
-                        .flat_map(|level| onto_line(*ct, 1.0, n, level))
-                    {
+                    for turn in [k + e, k - e].into_iter().flat_map(|level| onto_line(*ct, 1.0, n, level)) {
                         let at = rotated(*ct, turn);
                         let q = sub(at, scaled(n, dot(n, at) - k));
-                        if within_piece(piece, q, within)
-                            && within_piece(round, rotated(q, -turn), within)
-                        {
+                        if within_piece(piece, q, within) && within_piece(round, rotated(q, -turn), within) {
                             keep(turn);
                         }
                     }
                 }
-                Piece::Arc {
-                    centre: cf,
-                    radius: d,
-                    ..
-                } => {
+                Piece::Arc { centre: cf, radius: d, .. } => {
                     for (reach, outward) in [(d + e, true), ((d - e).abs(), d > e)] {
                         if !(reach > 0.0) {
                             continue;
@@ -326,12 +249,9 @@ pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Opt
                             if !(apart > 0.0) {
                                 continue;
                             }
-                            let toward =
-                                scaled(sub(at, *cf), if outward { d / apart } else { -d / apart });
+                            let toward = scaled(sub(at, *cf), if outward { d / apart } else { -d / apart });
                             let q = add(*cf, toward);
-                            if within_piece(piece, q, within)
-                                && within_piece(round, rotated(q, -turn), within)
-                            {
+                            if within_piece(piece, q, within) && within_piece(round, rotated(q, -turn), within) {
                                 keep(turn);
                             }
                         }
@@ -343,12 +263,7 @@ pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Opt
     }
     // A round of the fixed part coming to touch a line of the turning part.
     for round in fixed {
-        let Piece::Arc {
-            centre: cf,
-            radius: d,
-            ..
-        } = round
-        else {
+        let Piece::Arc { centre: cf, radius: d, .. } = round else {
             continue;
         };
         if !(length(*cf) > within && *d > 0.0) {
@@ -361,10 +276,7 @@ pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Opt
             let Some((n, k)) = line_of(*from, *to) else {
                 continue;
             };
-            for turn in [k + d, k - d]
-                .into_iter()
-                .flat_map(|level| onto_line(*cf, -1.0, n, level))
-            {
+            for turn in [k + d, k - d].into_iter().flat_map(|level| onto_line(*cf, -1.0, n, level)) {
                 let at = rotated(*cf, -turn);
                 let q = sub(at, scaled(n, dot(n, at) - k));
                 if within_piece(line, q, within) && within_piece(round, rotated(q, turn), within) {
@@ -380,12 +292,8 @@ pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Opt
 /// counter-clockwise from where it stands before it touches the first.
 pub(super) fn play_of(pair: &Pair) -> Result<f64, TeethFailure> {
     let fixed = pieces_near(&pair.first.outline);
-    let turning: Vec<Piece> = pieces_near(&pair.second.outline)
-        .iter()
-        .map(|p| turned_piece(p, pair.second_start))
-        .collect();
-    first_touch(&fixed, &turning, pair.cycle.abs().min(TAU))
-        .ok_or(TeethFailure::Invalid(Why::TurnsFreely))
+    let turning: Vec<Piece> = pieces_near(&pair.second.outline).iter().map(|p| turned_piece(p, pair.second_start)).collect();
+    first_touch(&fixed, &turning, pair.cycle.abs().min(TAU)).ok_or(TeethFailure::Invalid(Why::TurnsFreely))
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -426,21 +334,15 @@ impl Corner {
                 0.0 => Corner::Plain,
                 size => Corner::Chamfer(size),
             },
-            TipCorner::Round { radius } => {
-                match zero_up_to("tip round radius", radius, MAX_LENGTH)? {
-                    0.0 => Corner::Plain,
-                    radius => Corner::Round(radius),
-                }
-            }
+            TipCorner::Round { radius } => match zero_up_to("tip round radius", radius, MAX_LENGTH)? {
+                0.0 => Corner::Plain,
+                radius => Corner::Round(radius),
+            },
         })
     }
 
     fn round(radius: f64) -> Corner {
-        if radius > 0.0 {
-            Corner::Round(radius)
-        } else {
-            Corner::Plain
-        }
+        if radius > 0.0 { Corner::Round(radius) } else { Corner::Plain }
     }
 }
 
@@ -526,10 +428,7 @@ impl Profile {
             return None;
         }
         let along = -(radius * radius - level * level).sqrt();
-        Some(add(
-            scaled(self.normal, level),
-            scaled(self.inward(), along),
-        ))
+        Some(add(scaled(self.normal, level), scaled(self.inward(), along)))
     }
 
     fn laid(&self) -> Result<Laid, TeethFailure> {
@@ -546,37 +445,21 @@ impl Profile {
                     return Err(TeethFailure::Invalid(Why::ChamferTooLarge));
                 }
                 let way = scaled(sub([0.0, 0.0], add(w, n)), std::f64::consts::FRAC_1_SQRT_2);
-                let (b, k) = (
-                    dot(on_flank, way),
-                    dot(on_flank, on_flank) - self.outer * self.outer,
-                );
+                let (b, k) = (dot(on_flank, way), dot(on_flank, on_flank) - self.outer * self.outer);
                 let on_circle = add(on_flank, scaled(way, -b + (b * b - k).max(0.0).sqrt()));
-                (
-                    on_flank,
-                    angle_of(on_circle),
-                    OuterLaid::Chamfer {
-                        on_flank,
-                        on_circle,
-                    },
-                )
+                (on_flank, angle_of(on_circle), OuterLaid::Chamfer { on_flank, on_circle })
             }
             Corner::Round(radius) => {
                 let centre = self
                     .crossing(c - radius, self.outer - radius)
                     .filter(|_| radius < self.outer)
                     .ok_or(TeethFailure::Invalid(Why::MajorRoundTooLarge))?;
-                (
-                    add(centre, scaled(n, radius)),
-                    angle_of(centre),
-                    OuterLaid::Round { centre, radius },
-                )
+                (add(centre, scaled(n, radius)), angle_of(centre), OuterLaid::Round { centre, radius })
             }
         };
         let (flank_inner, inner_half, inner_centre) = if self.inner_round > 0.0 {
             let rho = self.inner_round;
-            let centre = self
-                .crossing(c + rho, self.inner + rho)
-                .ok_or(TeethFailure::Invalid(Why::MinorRoundTooLarge))?;
+            let centre = self.crossing(c + rho, self.inner + rho).ok_or(TeethFailure::Invalid(Why::MinorRoundTooLarge))?;
             (sub(centre, scaled(n, rho)), angle_of(centre), Some(centre))
         } else {
             (inner_apex, angle_of(inner_apex), None)
@@ -616,35 +499,16 @@ impl Profile {
                 tooth.push(Piece::Line { from, to, role });
             }
         };
-        line(
-            &mut tooth,
-            mirrored(laid.flank_inner),
-            mirrored(laid.flank_outer),
-            Role::Flank,
-        );
+        line(&mut tooth, mirrored(laid.flank_inner), mirrored(laid.flank_outer), Role::Flank);
         let up = angle_of(self.normal);
         let round_sweep = |centre: Point| wrapped(up - angle_of(centre));
         match laid.outer {
             OuterLaid::Plain => {}
-            OuterLaid::Chamfer {
-                on_flank,
-                on_circle,
-            } => {
-                line(
-                    &mut tooth,
-                    mirrored(on_flank),
-                    mirrored(on_circle),
-                    kind.outer_corner,
-                );
+            OuterLaid::Chamfer { on_flank, on_circle } => {
+                line(&mut tooth, mirrored(on_flank), mirrored(on_circle), kind.outer_corner);
             }
             OuterLaid::Round { centre, radius } => {
-                tooth.push(Piece::Arc {
-                    centre: mirrored(centre),
-                    radius,
-                    start: -up,
-                    sweep: round_sweep(centre),
-                    role: kind.outer_corner,
-                });
+                tooth.push(Piece::Arc { centre: mirrored(centre), radius, start: -up, sweep: round_sweep(centre), role: kind.outer_corner });
             }
         }
         if laid.outer_half > 1e-15 {
@@ -658,47 +522,22 @@ impl Profile {
         }
         match laid.outer {
             OuterLaid::Plain => {}
-            OuterLaid::Chamfer {
-                on_flank,
-                on_circle,
-            } => line(&mut tooth, on_circle, on_flank, kind.outer_corner),
+            OuterLaid::Chamfer { on_flank, on_circle } => line(&mut tooth, on_circle, on_flank, kind.outer_corner),
             OuterLaid::Round { centre, radius } => {
-                tooth.push(Piece::Arc {
-                    centre,
-                    radius,
-                    start: angle_of(centre),
-                    sweep: round_sweep(centre),
-                    role: kind.outer_corner,
-                });
+                tooth.push(Piece::Arc { centre, radius, start: angle_of(centre), sweep: round_sweep(centre), role: kind.outer_corner });
             }
         }
         line(&mut tooth, laid.flank_outer, laid.flank_inner, Role::Flank);
         let inner_round = laid.inner_centre.map(|centre| {
             let start = angle_of(scaled(self.normal, -1.0));
-            (
-                centre,
-                start,
-                wrapped(angle_of(scaled(centre, -1.0)) - start),
-            )
+            (centre, start, wrapped(angle_of(scaled(centre, -1.0)) - start))
         });
         if let Some((centre, start, sweep)) = inner_round {
-            tooth.push(Piece::Arc {
-                centre,
-                radius: self.inner_round,
-                start,
-                sweep,
-                role: kind.inner_round,
-            });
+            tooth.push(Piece::Arc { centre, radius: self.inner_round, start, sweep, role: kind.inner_round });
         }
         let inner_sweep = pitch - 2.0 * laid.inner_half;
         if inner_sweep > 1e-15 {
-            tooth.push(Piece::Arc {
-                centre: [0.0, 0.0],
-                radius: self.inner,
-                start: laid.inner_half,
-                sweep: inner_sweep,
-                role: kind.inner_arc,
-            });
+            tooth.push(Piece::Arc { centre: [0.0, 0.0], radius: self.inner, start: laid.inner_half, sweep: inner_sweep, role: kind.inner_arc });
         }
         if let Some((centre, start, sweep)) = inner_round {
             tooth.push(Piece::Arc {
@@ -724,10 +563,7 @@ impl Profile {
 fn outer_circles(laid: &Laid) -> Vec<(Point, f64)> {
     match laid.outer {
         OuterLaid::Plain => vec![(laid.outer_apex, 0.0)],
-        OuterLaid::Chamfer {
-            on_flank,
-            on_circle,
-        } => vec![(on_flank, 0.0), (on_circle, 0.0)],
+        OuterLaid::Chamfer { on_flank, on_circle } => vec![(on_flank, 0.0), (on_circle, 0.0)],
         OuterLaid::Round { centre, radius } => vec![(centre, radius)],
     }
 }
@@ -739,19 +575,12 @@ fn outer_circles(laid: &Laid) -> Vec<(Point, f64)> {
 /// corner is rounded, a circle that sits in the corner, beyond the two lines through the round's
 /// centre at right angles to the flank and to the major circle, lies inside the space when it lies
 /// inside the round. At the inner corner the same holds for the hub's tooth in the shaft's space.
-fn corners_keep(
-    shaft: &Profile,
-    shaft_laid: &Laid,
-    hub: &Profile,
-    hub_laid: &Laid,
-    gap: f64,
-) -> Result<(), TeethFailure> {
+fn corners_keep(shaft: &Profile, shaft_laid: &Laid, hub: &Profile, hub_laid: &Laid, gap: f64) -> Result<(), TeethFailure> {
     let (n, w) = (shaft.normal, shaft.inward());
     let slack = 1e-9 * (1.0 + hub.outer);
     for (q, own) in outer_circles(shaft_laid) {
         let need = own + gap;
-        let mut fits =
-            dot(q, n) <= hub.offset - need + slack && length(q) <= hub.outer - need + slack;
+        let mut fits = dot(q, n) <= hub.offset - need + slack && length(q) <= hub.outer - need + slack;
         if let OuterLaid::Round { centre, radius } = hub_laid.outer {
             if radius > need {
                 let in_corner = dot(sub(q, centre), w) <= 0.0 && cross(centre, q) >= 0.0;
@@ -762,13 +591,9 @@ fn corners_keep(
             return Err(TeethFailure::Invalid(Why::HubRootRoundsTooClose));
         }
     }
-    let (q, own) = (
-        hub_laid.inner_centre.unwrap_or(hub_laid.inner_apex),
-        hub.inner_round,
-    );
+    let (q, own) = (hub_laid.inner_centre.unwrap_or(hub_laid.inner_apex), hub.inner_round);
     let need = own + gap;
-    let mut fits =
-        dot(q, n) >= shaft.offset + need - slack && length(q) >= shaft.inner + need - slack;
+    let mut fits = dot(q, n) >= shaft.offset + need - slack && length(q) >= shaft.inner + need - slack;
     if let Some(centre) = shaft_laid.inner_centre {
         if shaft.inner_round > need {
             let in_corner = dot(sub(q, centre), w) >= 0.0 && cross(centre, q) <= 0.0;
@@ -785,12 +610,7 @@ fn checked_teeth(teeth: u32) -> Result<u32, TeethFailure> {
     if (2..=MAX_TEETH).contains(&teeth) {
         Ok(teeth)
     } else {
-        Err(TeethFailure::OutOfRange {
-            what: "teeth",
-            value: f64::from(teeth),
-            above: 1.0,
-            up_to: f64::from(MAX_TEETH),
-        })
+        Err(TeethFailure::OutOfRange { what: "teeth", value: f64::from(teeth), above: 1.0, up_to: f64::from(MAX_TEETH) })
     }
 }
 
@@ -855,16 +675,8 @@ fn hub_profile(shaft: &Profile, fit: &Fit) -> Result<Profile, TeethFailure> {
 
 fn pair_of(shaft: &Profile, hub: &Profile, tolerance: f64) -> Result<Pair, TeethFailure> {
     Ok(Pair {
-        first: Part {
-            outline: shaft.outline(tolerance)?,
-            material: Material::Inside,
-            axis: [0.0, 0.0],
-        },
-        second: Part {
-            outline: hub.outline(tolerance)?,
-            material: Material::Outside,
-            axis: [0.0, 0.0],
-        },
+        first: Part { outline: shaft.outline(tolerance)?, material: Material::Inside, axis: [0.0, 0.0] },
+        second: Part { outline: hub.outline(tolerance)?, material: Material::Outside, axis: [0.0, 0.0] },
         motion: Motion::Turning { ratio: 1.0 },
         second_start: 0.0,
         cycle: TAU / f64::from(shaft.teeth),
@@ -921,9 +733,8 @@ impl StraightSpline {
 
     /// The outline of the shaft, a tooth centred on the x axis: all exact lines and arcs. The
     /// `tolerance` (millimetres) only says how finely [`Outline::points`] cuts the arcs.
-    pub fn outline(&self, tolerance: f64) -> crate::Result<Outline> {
-        self.outline_typed(tolerance)
-            .map_err(|e| SolidError::teeth("teeth::straight::StraightSpline::outline", e))
+    pub fn outline(&self, tolerance: f64) -> solidcore::Result<Outline> {
+        self.outline_typed(tolerance).map_err(|e| SolidError::teeth("teeth::straight::StraightSpline::outline", e))
     }
 
     /// [`Self::outline`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -974,9 +785,8 @@ impl StraightHub {
     }
 
     /// The outline of the hub's opening, a space centred on the x axis: all exact lines and arcs.
-    pub fn outline(&self, tolerance: f64) -> crate::Result<Outline> {
-        self.outline_typed(tolerance)
-            .map_err(|e| SolidError::teeth("teeth::straight::StraightHub::outline", e))
+    pub fn outline(&self, tolerance: f64) -> solidcore::Result<Outline> {
+        self.outline_typed(tolerance).map_err(|e| SolidError::teeth("teeth::straight::StraightHub::outline", e))
     }
 
     /// [`Self::outline`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -992,15 +802,12 @@ impl StraightHub {
 ///
 /// Refused when the hub cannot be made (its spaces would meet, its rounds do not fit) or when its
 /// rounds would come closer to the shaft than the smallest of the three clearances.
-pub fn hub_for(shaft: &StraightSpline, fit: &Fit) -> crate::Result<StraightHub> {
+pub fn hub_for(shaft: &StraightSpline, fit: &Fit) -> solidcore::Result<StraightHub> {
     hub_for_typed(shaft, fit).map_err(|e| SolidError::teeth("teeth::straight::hub_for", e))
 }
 
 /// [`hub_for`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn hub_for_typed(
-    shaft: &StraightSpline,
-    fit: &Fit,
-) -> Result<StraightHub, TeethFailure> {
+pub(crate) fn hub_for_typed(shaft: &StraightSpline, fit: &Fit) -> Result<StraightHub, TeethFailure> {
     let hub = hub_profile(&shaft.profile()?, fit)?;
     Ok(StraightHub {
         teeth: shaft.teeth,
@@ -1015,26 +822,20 @@ pub(crate) fn hub_for_typed(
 /// A straight-sided spline and the hub that fits it ([`hub_for`]) as a pair on one axis. They turn
 /// as one; adding to [`Pair::second_start`] turns the hub on the shaft. The smallest gap between
 /// them is the smallest of the three clearances.
-pub fn spline_pair(shaft: &StraightSpline, fit: &Fit, tolerance: f64) -> crate::Result<Pair> {
-    spline_pair_typed(shaft, fit, tolerance)
-        .map_err(|e| SolidError::teeth("teeth::straight::spline_pair", e))
+pub fn spline_pair(shaft: &StraightSpline, fit: &Fit, tolerance: f64) -> solidcore::Result<Pair> {
+    spline_pair_typed(shaft, fit, tolerance).map_err(|e| SolidError::teeth("teeth::straight::spline_pair", e))
 }
 
 /// [`spline_pair`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn spline_pair_typed(
-    shaft: &StraightSpline,
-    fit: &Fit,
-    tolerance: f64,
-) -> Result<Pair, TeethFailure> {
+pub(crate) fn spline_pair_typed(shaft: &StraightSpline, fit: &Fit, tolerance: f64) -> Result<Pair, TeethFailure> {
     let profile = shaft.profile()?;
     pair_of(&profile, &hub_profile(&profile, fit)?, tolerance)
 }
 
 /// How far, in radians, the hub of [`spline_pair`] turns on its shaft either way from centred
 /// before a flank touches: found exactly from the lines and arcs of the two outlines.
-pub fn turning_play(shaft: &StraightSpline, fit: &Fit) -> crate::Result<f64> {
-    turning_play_typed(shaft, fit)
-        .map_err(|e| SolidError::teeth("teeth::straight::turning_play", e))
+pub fn turning_play(shaft: &StraightSpline, fit: &Fit) -> solidcore::Result<f64> {
+    turning_play_typed(shaft, fit).map_err(|e| SolidError::teeth("teeth::straight::turning_play", e))
 }
 
 /// [`turning_play`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -1097,9 +898,8 @@ impl Serration {
 
     /// The outline of the shaft, a tooth centred on the x axis: all exact lines and arcs. The
     /// `tolerance` (millimetres) only says how finely [`Outline::points`] cuts the arcs.
-    pub fn outline(&self, tolerance: f64) -> crate::Result<Outline> {
-        self.outline_typed(tolerance)
-            .map_err(|e| SolidError::teeth("teeth::straight::Serration::outline", e))
+    pub fn outline(&self, tolerance: f64) -> solidcore::Result<Outline> {
+        self.outline_typed(tolerance).map_err(|e| SolidError::teeth("teeth::straight::Serration::outline", e))
     }
 
     /// [`Self::outline`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -1110,9 +910,8 @@ impl Serration {
 
     /// Where the two flanks of a tooth, carried on, would meet: the radius of the sharp point of a
     /// tooth.
-    pub fn sharp_tip_radius(&self) -> crate::Result<f64> {
-        self.sharp_tip_radius_typed()
-            .map_err(|e| SolidError::teeth("teeth::straight::Serration::sharp_tip_radius", e))
+    pub fn sharp_tip_radius(&self) -> solidcore::Result<f64> {
+        self.sharp_tip_radius_typed().map_err(|e| SolidError::teeth("teeth::straight::Serration::sharp_tip_radius", e))
     }
 
     /// [`Self::sharp_tip_radius`] with its failure as a [`TeethFailure`], for the tooth module's
@@ -1143,9 +942,8 @@ pub struct SerratedHub {
 
 impl SerratedHub {
     /// The outline of the hub's opening, a space centred on the x axis: all exact lines and arcs.
-    pub fn outline(&self, tolerance: f64) -> crate::Result<Outline> {
-        self.outline_typed(tolerance)
-            .map_err(|e| SolidError::teeth("teeth::straight::SerratedHub::outline", e))
+    pub fn outline(&self, tolerance: f64) -> solidcore::Result<Outline> {
+        self.outline_typed(tolerance).map_err(|e| SolidError::teeth("teeth::straight::SerratedHub::outline", e))
     }
 
     /// [`Self::outline`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -1155,9 +953,8 @@ impl SerratedHub {
     }
 
     /// The diameter at the bottom of the hub's spaces, in millimetres.
-    pub fn major_diameter(&self) -> crate::Result<f64> {
-        self.major_diameter_typed()
-            .map_err(|e| SolidError::teeth("teeth::straight::SerratedHub::major_diameter", e))
+    pub fn major_diameter(&self) -> solidcore::Result<f64> {
+        self.major_diameter_typed().map_err(|e| SolidError::teeth("teeth::straight::SerratedHub::major_diameter", e))
     }
 
     /// [`Self::major_diameter`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -1167,9 +964,8 @@ impl SerratedHub {
     }
 
     /// The diameter over the tips of the hub's teeth, in millimetres.
-    pub fn minor_diameter(&self) -> crate::Result<f64> {
-        self.minor_diameter_typed()
-            .map_err(|e| SolidError::teeth("teeth::straight::SerratedHub::minor_diameter", e))
+    pub fn minor_diameter(&self) -> solidcore::Result<f64> {
+        self.minor_diameter_typed().map_err(|e| SolidError::teeth("teeth::straight::SerratedHub::minor_diameter", e))
     }
 
     /// [`Self::minor_diameter`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -1185,45 +981,32 @@ impl SerratedHub {
 ///
 /// Refused when the hub cannot be made or its rounds would come closer to the shaft than the
 /// smallest clearance.
-pub fn serration_hub_for(shaft: &Serration, fit: &Fit) -> crate::Result<SerratedHub> {
-    serration_hub_for_typed(shaft, fit)
-        .map_err(|e| SolidError::teeth("teeth::straight::serration_hub_for", e))
+pub fn serration_hub_for(shaft: &Serration, fit: &Fit) -> solidcore::Result<SerratedHub> {
+    serration_hub_for_typed(shaft, fit).map_err(|e| SolidError::teeth("teeth::straight::serration_hub_for", e))
 }
 
 /// [`serration_hub_for`] with its failure as a [`TeethFailure`], for the tooth module's own
 /// callers.
-pub(crate) fn serration_hub_for_typed(
-    shaft: &Serration,
-    fit: &Fit,
-) -> Result<SerratedHub, TeethFailure> {
+pub(crate) fn serration_hub_for_typed(shaft: &Serration, fit: &Fit) -> Result<SerratedHub, TeethFailure> {
     hub_profile(&shaft.profile()?, fit)?;
-    Ok(SerratedHub {
-        shaft: *shaft,
-        fit: *fit,
-    })
+    Ok(SerratedHub { shaft: *shaft, fit: *fit })
 }
 
 /// A serrated shaft and the hub that fits it as a pair on one axis, turning as one.
-pub fn serration_pair(shaft: &Serration, fit: &Fit, tolerance: f64) -> crate::Result<Pair> {
-    serration_pair_typed(shaft, fit, tolerance)
-        .map_err(|e| SolidError::teeth("teeth::straight::serration_pair", e))
+pub fn serration_pair(shaft: &Serration, fit: &Fit, tolerance: f64) -> solidcore::Result<Pair> {
+    serration_pair_typed(shaft, fit, tolerance).map_err(|e| SolidError::teeth("teeth::straight::serration_pair", e))
 }
 
 /// [`serration_pair`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn serration_pair_typed(
-    shaft: &Serration,
-    fit: &Fit,
-    tolerance: f64,
-) -> Result<Pair, TeethFailure> {
+pub(crate) fn serration_pair_typed(shaft: &Serration, fit: &Fit, tolerance: f64) -> Result<Pair, TeethFailure> {
     let profile = shaft.profile()?;
     pair_of(&profile, &hub_profile(&profile, fit)?, tolerance)
 }
 
 /// How far, in radians, the hub of [`serration_pair`] turns on its shaft either way from centred
 /// before a flank touches: found exactly from the lines and arcs of the two outlines.
-pub fn serration_play(shaft: &Serration, fit: &Fit) -> crate::Result<f64> {
-    serration_play_typed(shaft, fit)
-        .map_err(|e| SolidError::teeth("teeth::straight::serration_play", e))
+pub fn serration_play(shaft: &Serration, fit: &Fit) -> solidcore::Result<f64> {
+    serration_play_typed(shaft, fit).map_err(|e| SolidError::teeth("teeth::straight::serration_play", e))
 }
 
 /// [`serration_play`] with its failure as a [`TeethFailure`], for the tooth module's own callers.

@@ -99,7 +99,9 @@ pub mod boolean;
 pub mod curve;
 pub mod datum;
 pub mod defeature;
+pub mod dome;
 pub mod fill;
+pub mod frame_member;
 pub mod geom;
 pub mod heal;
 pub mod intersect;
@@ -152,7 +154,7 @@ pub(crate) fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
 /// [`SolidError::PreparationRequired`], [`SolidError::PortInvariant`] (an owner, handle
 /// or identity the port could not resolve) and [`SolidError::NotFound`] (a stale typed
 /// id, where upstream follows a pointer).
-pub(crate) fn native_failure<T>(r: Result<T>) -> Result<Option<T>> {
+pub fn native_failure<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.is_not_certified() => Err(e),
@@ -629,7 +631,7 @@ impl TargetEdge {
     /// The edge `edge` of the caller's body, named by an operation that works on that body
     /// itself (a weld bead's refusal, #15129).
     #[must_use]
-    pub(crate) const fn of_target(edge: EdgeId) -> Self {
+    pub const fn of_target(edge: EdgeId) -> Self {
         Self(edge)
     }
 
@@ -673,7 +675,7 @@ impl TargetFace {
     /// The face `face` of the caller's body, named by an operation that works on that body
     /// itself (a weld bead's refusal, #15129).
     #[must_use]
-    pub(crate) const fn of_target(face: FaceId) -> Self {
+    pub const fn of_target(face: FaceId) -> Self {
         Self(face)
     }
 }
@@ -694,7 +696,7 @@ impl TargetVertex {
     /// The vertex `vertex` of the caller's body, named by an operation that works on that
     /// body itself (a weld bead's refusal, #15129).
     #[must_use]
-    pub(crate) const fn of_target(vertex: VertexId) -> Self {
+    pub const fn of_target(vertex: VertexId) -> Self {
         Self(vertex)
     }
 
@@ -1122,7 +1124,7 @@ pub enum Reason {
     Blend(blend::BlendFailure),
     /// A channel fill cannot be built as asked (`prism::fill`; not upstream, #18500).
     Fill(fill::FillFailure),
-    /// A tooth outline, fit or shaft-spline plan refused (`crate::teeth`).
+    /// A tooth outline, fit or shaft-spline plan refused (`solidcraft_features_shaft_spline`).
     Teeth(teeth::TeethFailure),
     /// A screw thread, its size, class or tap drill refused (`crate::threads`).
     Threads(threads::ThreadFailure),

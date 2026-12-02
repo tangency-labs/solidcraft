@@ -5,42 +5,24 @@
 //! must run clear; each they refuse for an overlap is put together by hand, turned, and must
 //! overlap.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::{PI, TAU};
 
 use super::basics::old_sampled;
-use super::common::{failure, lift, not_proved, operation, typed_why, why, Dice};
-use crate::blend::fillet_section::interval::Ivl;
-use crate::error::teeth::{TeethFailure, Why, FILLET_SEPARATION};
-use crate::teeth::bound::Bend;
-use crate::teeth::involute::{hub_for, inv, spline_pair, External, Fillet, Fit, Internal, Wedge};
-use crate::teeth::outline::{rotated, sampled};
-use crate::teeth::{Gaps, Material, Outline, Pair, Part, Piece, Point, Role};
+use super::common::{Dice, failure, lift, not_proved, operation, typed_why, why};
+use crate::bound::Bend;
+use crate::involute::{External, Fillet, Fit, Internal, Wedge, hub_for, inv, spline_pair};
+use crate::outline::{rotated, sampled};
+use crate::{Gaps, Material, Outline, Pair, Part, Piece, Point, Role};
+use solidcore::blend::fillet_section::interval::Ivl;
+use solidcore::error::teeth::{FILLET_SEPARATION, TeethFailure, Why};
 
 fn shaft_of(module: f64, teeth: u32, shift: f64) -> External {
-    External {
-        module,
-        teeth,
-        pressure_angle: 20.0,
-        addendum: 1.0,
-        dedendum: 1.25,
-        shift,
-        tool_tip_radius: 0.3,
-        thinning: 0.0,
-    }
+    External { module, teeth, pressure_angle: 20.0, addendum: 1.0, dedendum: 1.25, shift, tool_tip_radius: 0.3, thinning: 0.0 }
 }
 
 fn spline_shaft() -> External {
-    External {
-        module: 1.5,
-        teeth: 20,
-        pressure_angle: 30.0,
-        addendum: 0.5,
-        dedendum: 0.85,
-        shift: 0.0,
-        tool_tip_radius: 0.4,
-        thinning: 0.0,
-    }
+    External { module: 1.5, teeth: 20, pressure_angle: 30.0, addendum: 0.5, dedendum: 0.85, shift: 0.0, tool_tip_radius: 0.4, thinning: 0.0 }
 }
 
 /// A spread of teeth: plain, shifted, few (undercut), steep flanks, a sharp tool, thinned.
@@ -52,34 +34,10 @@ fn cases() -> Vec<(&'static str, External)> {
         ("shaft 10 shifted", shaft_of(3.0, 10, 0.5)),
         ("shaft 120", shaft_of(0.5, 120, 0.2)),
         ("spline shaft", spline_shaft()),
-        (
-            "sharp tool",
-            External {
-                tool_tip_radius: 0.0,
-                ..shaft_of(2.0, 30, 0.0)
-            },
-        ),
-        (
-            "sharp tool, undercut",
-            External {
-                tool_tip_radius: 0.0,
-                ..shaft_of(2.0, 8, 0.0)
-            },
-        ),
-        (
-            "thinned",
-            External {
-                thinning: 0.12,
-                ..shaft_of(2.5, 17, 0.1)
-            },
-        ),
-        (
-            "full round",
-            External {
-                tool_tip_radius: 0.47,
-                ..shaft_of(2.0, 24, 0.0)
-            },
-        ),
+        ("sharp tool", External { tool_tip_radius: 0.0, ..shaft_of(2.0, 30, 0.0) }),
+        ("sharp tool, undercut", External { tool_tip_radius: 0.0, ..shaft_of(2.0, 8, 0.0) }),
+        ("thinned", External { thinning: 0.12, ..shaft_of(2.5, 17, 0.1) }),
+        ("full round", External { tool_tip_radius: 0.47, ..shaft_of(2.0, 24, 0.0) }),
     ]
 }
 
@@ -88,7 +46,7 @@ fn dist(a: Point, b: Point) -> f64 {
 }
 
 #[test]
-fn the_circles_of_a_plain_shaft() -> crate::Result<()> {
+fn the_circles_of_a_plain_shaft() -> solidcore::Result<()> {
     let g = shaft_of(2.0, 20, 0.0);
     assert!((g.pitch_radius()? - 20.0).abs() < 1e-12);
     assert!((g.base_radius()? - 20.0 * det::cos(20f64.to_radians())).abs() < 1e-12);
@@ -109,9 +67,7 @@ fn the_involute_function() {
     assert!((inv(20f64.to_radians()) - 0.014904).abs() < 1e-6);
     assert_eq!(inv(0.0), 0.0);
     // It rises with the angle.
-    let values: Vec<f64> = [0.5, 5.0, 14.5, 20.0, 30.0, 45.0, 60.0, 80.0]
-        .map(|d: f64| inv(d.to_radians()))
-        .to_vec();
+    let values: Vec<f64> = [0.5, 5.0, 14.5, 20.0, 30.0, 45.0, 60.0, 80.0].map(|d: f64| inv(d.to_radians())).to_vec();
     assert!(values.windows(2).all(|w| w[0] < w[1]), "{values:?}");
 }
 
@@ -121,58 +77,25 @@ fn check_chain(name: &str, outline: &Outline) {
     let tooth = outline.tooth();
     for pair in tooth.windows(2) {
         let (end, start) = (pair[0].end().unwrap(), pair[1].start().unwrap());
-        assert!(
-            dist(end, start) < 1e-9,
-            "{name}: pieces {:?} and {:?} do not join",
-            pair[0].role(),
-            pair[1].role()
-        );
+        assert!(dist(end, start) < 1e-9, "{name}: pieces {:?} and {:?} do not join", pair[0].role(), pair[1].role());
     }
-    let (first, last) = (
-        tooth.first().unwrap().start().unwrap(),
-        tooth.last().unwrap().end().unwrap(),
-    );
-    assert!(
-        dist(last, rotated(first, outline.pitch_angle())) < 1e-9,
-        "{name}: the tooth does not close"
-    );
+    let (first, last) = (tooth.first().unwrap().start().unwrap(), tooth.last().unwrap().end().unwrap());
+    assert!(dist(last, rotated(first, outline.pitch_angle())) < 1e-9, "{name}: the tooth does not close");
 }
 
 #[test]
-fn every_outline_is_a_closed_chain_between_root_and_tip() -> crate::Result<()> {
+fn every_outline_is_a_closed_chain_between_root_and_tip() -> solidcore::Result<()> {
     for (name, e) in cases() {
         let outline = e.outline(1e-6)?;
         check_chain(name, &outline);
         let roles: Vec<Role> = outline.tooth().iter().map(Piece::role).collect();
-        assert_eq!(
-            roles.get(..5),
-            Some(
-                &[
-                    Role::Fillet,
-                    Role::Flank,
-                    Role::Tip,
-                    Role::Flank,
-                    Role::Fillet
-                ][..]
-            ),
-            "{name}"
-        );
+        assert_eq!(roles.get(..5), Some(&[Role::Fillet, Role::Flank, Role::Tip, Role::Flank, Role::Fillet][..]), "{name}");
         let (low, high) = outline.radii();
-        assert!(
-            (low - e.root_radius()?).abs() < 1e-9,
-            "{name}: lowest {low}"
-        );
-        assert!(
-            (high - e.tip_radius()?).abs() < 1e-9,
-            "{name}: highest {high}"
-        );
+        assert!((low - e.root_radius()?).abs() < 1e-9, "{name}: lowest {low}");
+        assert!((high - e.tip_radius()?).abs() < 1e-9, "{name}: highest {high}");
         // Counter-clockwise, and as many teeth as asked for.
         let points = outline.points();
-        let doubled: f64 = points
-            .iter()
-            .zip(points.iter().cycle().skip(1))
-            .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
-            .sum();
+        let doubled: f64 = points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
         assert!(doubled > 0.0, "{name}");
         assert_eq!(outline.teeth(), e.teeth);
     }
@@ -180,35 +103,22 @@ fn every_outline_is_a_closed_chain_between_root_and_tip() -> crate::Result<()> {
 }
 
 #[test]
-fn the_flank_is_the_involute_of_the_base_circle() -> crate::Result<()> {
+fn the_flank_is_the_involute_of_the_base_circle() -> solidcore::Result<()> {
     for (name, e) in cases() {
         let outline = e.outline(1e-3)?;
         let (r, rb) = (e.pitch_radius()?, e.base_radius()?);
         let half_at_pitch = e.tooth_thickness()? / (2.0 * r);
         for piece in outline.tooth() {
-            let Piece::Curve {
-                points,
-                role: Role::Flank,
-            } = piece
-            else {
+            let Piece::Curve { points, role: Role::Flank } = piece else {
                 continue;
             };
             for &[x, y] in points {
                 let radius = det::hypot(x, y);
-                assert!(
-                    radius >= rb * (1.0 - 1e-12),
-                    "{name}: a flank point below the base circle"
-                );
+                assert!(radius >= rb * (1.0 - 1e-12), "{name}: a flank point below the base circle");
                 let at_radius = det::acos((rb / radius).min(1.0));
                 let expected = half_at_pitch + inv(e.pressure_angle.to_radians()) - inv(at_radius);
-                assert!(
-                    (det::atan2(y, x).abs() - expected).abs() < 1e-11,
-                    "{name}: off the involute at radius {radius}"
-                );
-                assert!(
-                    (e.half_angle_at(radius)? - expected).abs() < 1e-11,
-                    "{name}"
-                );
+                assert!((det::atan2(y, x).abs() - expected).abs() < 1e-11, "{name}: off the involute at radius {radius}");
+                assert!((e.half_angle_at(radius)? - expected).abs() < 1e-11, "{name}");
             }
         }
     }
@@ -216,36 +126,21 @@ fn the_flank_is_the_involute_of_the_base_circle() -> crate::Result<()> {
 }
 
 #[test]
-fn the_fillet_runs_into_the_flank_smoothly_unless_the_tooth_is_undercut() -> crate::Result<()> {
+fn the_fillet_runs_into_the_flank_smoothly_unless_the_tooth_is_undercut() -> solidcore::Result<()> {
     for (name, e) in cases() {
         let outline = e.outline(1e-8)?;
-        let [Piece::Curve { points: fillet, .. }, Piece::Curve { points: flank, .. }, ..] =
-            outline.tooth()
-        else {
+        let [Piece::Curve { points: fillet, .. }, Piece::Curve { points: flank, .. }, ..] = outline.tooth() else {
             panic!("{name}: the tooth does not start with fillet and flank");
         };
         let n = fillet.len();
-        let into = [
-            fillet[n - 1][0] - fillet[n - 2][0],
-            fillet[n - 1][1] - fillet[n - 2][1],
-        ];
+        let into = [fillet[n - 1][0] - fillet[n - 2][0], fillet[n - 1][1] - fillet[n - 2][1]];
         let out_of = [flank[1][0] - flank[0][0], flank[1][1] - flank[0][1]];
-        let turn = det::atan2(
-            into[0] * out_of[1] - into[1] * out_of[0],
-            into[0] * out_of[0] + into[1] * out_of[1],
-        )
-        .abs();
+        let turn = det::atan2(into[0] * out_of[1] - into[1] * out_of[0], into[0] * out_of[0] + into[1] * out_of[1]).abs();
         if e.is_undercut()? {
-            assert!(
-                turn > 0.05,
-                "{name}: an undercut tooth has a corner where the fillet cuts the flank ({turn})"
-            );
+            assert!(turn > 0.05, "{name}: an undercut tooth has a corner where the fillet cuts the flank ({turn})");
             assert!(e.form_radius()? > e.base_radius()?, "{name}");
         } else {
-            assert!(
-                turn < 0.02,
-                "{name}: the fillet should run into the flank without a corner ({turn})"
-            );
+            assert!(turn < 0.02, "{name}: the fillet should run into the flank without a corner ({turn})");
         }
     }
     assert!(shaft_of(3.0, 7, 0.0).is_undercut()?);
@@ -282,15 +177,7 @@ impl Rack {
         // towards its tip.
         let across = rho - depth; // height of the rounds' centres
         let along = thickness / 2.0 + (rho - across * sin) / cos;
-        Rack {
-            r: m * f64::from(e.teeth) / 2.0,
-            pitch,
-            sin,
-            cos,
-            rho,
-            left: [along, across],
-            right: [pitch - along, across],
-        }
+        Rack { r: m * f64::from(e.teeth) / 2.0, pitch, sin, cos, rho, left: [along, across], right: [pitch - along, across] }
     }
 
     /// The distance from a point of the rack's plane to the surface of one rack tooth, negative
@@ -302,21 +189,12 @@ impl Rack {
             let t = ((u - c[0]) * dir[0] + (v - c[1]) * dir[1]).max(0.0);
             det::hypot(u - c[0] - t * dir[0], v - c[1] - t * dir[1])
         };
-        let between = det::hypot(
-            u - u.clamp(self.left[0], self.right[0].max(self.left[0])),
-            v - self.left[1],
-        );
-        let to_drawn_in = ray(self.left, [-self.sin, self.cos])
-            .min(ray(self.right, [self.sin, self.cos]))
-            .min(between);
+        let between = det::hypot(u - u.clamp(self.left[0], self.right[0].max(self.left[0])), v - self.left[1]);
+        let to_drawn_in = ray(self.left, [-self.sin, self.cos]).min(ray(self.right, [self.sin, self.cos])).min(between);
         let inside = (u - self.left[0]) * self.cos + (v - self.left[1]) * self.sin >= 0.0
             && (self.right[0] - u) * self.cos + (v - self.right[1]) * self.sin >= 0.0
             && v >= self.left[1];
-        if inside {
-            -to_drawn_in - self.rho
-        } else {
-            to_drawn_in - self.rho
-        }
+        if inside { -to_drawn_in - self.rho } else { to_drawn_in - self.rho }
     }
 
     /// The distance from a point of the shaft to the rack when the rack has rolled to the angle
@@ -326,9 +204,7 @@ impl Rack {
         let u = self.r * phi + (-g[0] * sn + g[1] * cs);
         let v = g[0] * cs + g[1] * sn - self.r;
         let u = u.rem_euclid(self.pitch);
-        self.one_tooth(u, v)
-            .min(self.one_tooth(u - self.pitch, v))
-            .min(self.one_tooth(u + self.pitch, v))
+        self.one_tooth(u, v).min(self.one_tooth(u - self.pitch, v)).min(self.one_tooth(u + self.pitch, v))
     }
 
     /// The closest the rack ever comes to a point of the shaft while it rolls past.
@@ -358,7 +234,7 @@ impl Rack {
 }
 
 #[test]
-fn an_external_tooth_is_exactly_what_the_rack_leaves() -> crate::Result<()> {
+fn an_external_tooth_is_exactly_what_the_rack_leaves() -> solidcore::Result<()> {
     for (name, e) in cases() {
         let rack = Rack::of(&e);
         let outline = e.outline(2e-3)?;
@@ -374,25 +250,16 @@ fn an_external_tooth_is_exactly_what_the_rack_leaves() -> crate::Result<()> {
                     let (start, end) = (piece.start().unwrap(), piece.end().unwrap());
                     let (a0, a1) = (det::atan2(start[1], start[0]), det::atan2(end[1], end[0]));
                     let radius = det::hypot(start[0], start[1]);
-                    (0..=8)
-                        .map(|i| a0 + (a1 - a0) * f64::from(i) / 8.0)
-                        .map(|a| [radius * det::cos(a), radius * det::sin(a)])
-                        .collect()
+                    (0..=8).map(|i| a0 + (a1 - a0) * f64::from(i) / 8.0).map(|a| [radius * det::cos(a), radius * det::sin(a)]).collect()
                 }
             };
             for g in points {
                 let closest = rack.closest(g, window);
                 match piece.role() {
                     // The rack never reaches the top of the tooth: that is the blank's own surface.
-                    Role::Tip => assert!(
-                        closest > -tolerance,
-                        "{name}: the rack cuts into the tip ({closest})"
-                    ),
+                    Role::Tip => assert!(closest > -tolerance, "{name}: the rack cuts into the tip ({closest})"),
                     // Everywhere else the rack touches each point once and never passes through it.
-                    role => assert!(
-                        closest.abs() < tolerance,
-                        "{name}: {role:?} at {g:?} is {closest} from the rack"
-                    ),
+                    role => assert!(closest.abs() < tolerance, "{name}: {role:?} at {g:?} is {closest} from the rack"),
                 }
             }
         }
@@ -405,44 +272,16 @@ fn what_cannot_be_cut_is_refused() {
     let ok = shaft_of(2.0, 20, 0.0);
     let refused = |e: External| e.outline(1e-3).is_err() && e.pitch_radius().is_err();
     assert!(refused(External { module: 0.0, ..ok }));
-    assert!(refused(External {
-        module: f64::NAN,
-        ..ok
-    }));
+    assert!(refused(External { module: f64::NAN, ..ok }));
     assert!(refused(External { teeth: 2, ..ok }));
-    assert!(refused(External {
-        pressure_angle: 0.0,
-        ..ok
-    }));
-    assert!(refused(External {
-        pressure_angle: 89.0,
-        ..ok
-    }));
-    assert!(refused(External {
-        tool_tip_radius: 0.6,
-        ..ok
-    })); // the two rounds of the tool would overlap
-    assert!(refused(External {
-        tool_tip_radius: 1.3,
-        ..ok
-    })); // the round would end above the pitch circle
-    assert!(refused(External {
-        addendum: 4.0,
-        ..ok
-    })); // pointed long before the tip circle
-    assert!(refused(External {
-        dedendum: 4.9,
-        teeth: 5,
-        ..ok
-    })); // the tool's tooth is not that long
-    assert!(refused(External {
-        thinning: 10.0,
-        ..ok
-    }));
-    assert!(refused(External {
-        shift: f64::INFINITY,
-        ..ok
-    }));
+    assert!(refused(External { pressure_angle: 0.0, ..ok }));
+    assert!(refused(External { pressure_angle: 89.0, ..ok }));
+    assert!(refused(External { tool_tip_radius: 0.6, ..ok })); // the two rounds of the tool would overlap
+    assert!(refused(External { tool_tip_radius: 1.3, ..ok })); // the round would end above the pitch circle
+    assert!(refused(External { addendum: 4.0, ..ok })); // pointed long before the tip circle
+    assert!(refused(External { dedendum: 4.9, teeth: 5, ..ok })); // the tool's tooth is not that long
+    assert!(refused(External { thinning: 10.0, ..ok }));
+    assert!(refused(External { shift: f64::INFINITY, ..ok }));
     assert!(ok.outline(0.0).is_err() && ok.outline(-1.0).is_err() && ok.outline(f64::NAN).is_err());
     // Finer than a curve can be given with a reasonable count of points
     assert!(ok.outline(1e-13).is_err());
@@ -454,75 +293,38 @@ fn what_cannot_be_cut_is_refused() {
 // -------------------------------------------------------------------------------------------------
 
 fn fit() -> Fit {
-    Fit {
-        side_clearance: 0.06,
-        hub_addendum: 0.5,
-        tip_clearance: 0.2,
-        hub_fillet_radius: 0.3,
-        form_clearance: 0.05,
-    }
+    Fit { side_clearance: 0.06, hub_addendum: 0.5, tip_clearance: 0.2, hub_fillet_radius: 0.3, form_clearance: 0.05 }
 }
 
 #[test]
-fn an_internal_outline_is_a_closed_chain_with_round_corners_that_touch() -> crate::Result<()> {
+fn an_internal_outline_is_a_closed_chain_with_round_corners_that_touch() -> solidcore::Result<()> {
     for rho in [0.3, 0.0, 0.05] {
-        let hub = hub_for(
-            &spline_shaft(),
-            &Fit {
-                hub_fillet_radius: rho,
-                ..fit()
-            },
-        )?;
+        let hub = hub_for(&spline_shaft(), &Fit { hub_fillet_radius: rho, ..fit() })?;
         let outline = hub.outline(1e-7)?;
         check_chain("hub", &outline);
         let (low, high) = outline.radii();
-        assert!(
-            (low - hub.minor_radius).abs() < 1e-9 && (high - hub.major_radius).abs() < 1e-7,
-            "{low} {high}"
-        );
+        assert!((low - hub.minor_radius).abs() < 1e-9 && (high - hub.major_radius).abs() < 1e-7, "{low} {high}");
         // The rounds leave the flank and reach the root circle without a corner.
         let tooth = outline.tooth();
         for (i, piece) in tooth.iter().enumerate() {
-            let Piece::Arc {
-                centre,
-                radius,
-                start,
-                sweep,
-                role: Role::Fillet,
-            } = piece
-            else {
+            let Piece::Arc { centre, radius, start, sweep, role: Role::Fillet } = piece else {
                 continue;
             };
-            let tangent = |angle: f64| {
-                [
-                    -det::sin(angle) * sweep.signum(),
-                    det::cos(angle) * sweep.signum(),
-                ]
-            };
+            let tangent = |angle: f64| [-det::sin(angle) * sweep.signum(), det::cos(angle) * sweep.signum()];
             let (leaving, arriving) = (tangent(*start), tangent(start + sweep));
-            let angle_between = |a: Point, b: Point| {
-                det::atan2(a[0] * b[1] - a[1] * b[0], a[0] * b[0] + a[1] * b[1]).abs()
-            };
+            let angle_between = |a: Point, b: Point| det::atan2(a[0] * b[1] - a[1] * b[0], a[0] * b[0] + a[1] * b[1]).abs();
             // The neighbour that is a flank: compare with the flank's own direction there.
-            for (neighbour, mine, at_start) in
-                [(i.wrapping_sub(1), leaving, true), (i + 1, arriving, false)]
-            {
+            for (neighbour, mine, at_start) in [(i.wrapping_sub(1), leaving, true), (i + 1, arriving, false)] {
                 let Some(Piece::Curve { points, .. }) = tooth.get(neighbour) else {
                     continue;
                 };
                 let n = points.len();
                 let theirs = if at_start {
-                    [
-                        points[n - 1][0] - points[n - 2][0],
-                        points[n - 1][1] - points[n - 2][1],
-                    ]
+                    [points[n - 1][0] - points[n - 2][0], points[n - 1][1] - points[n - 2][1]]
                 } else {
                     [points[1][0] - points[0][0], points[1][1] - points[0][1]]
                 };
-                assert!(
-                    angle_between(mine, theirs) < 0.01,
-                    "a corner between round and flank"
-                );
+                assert!(angle_between(mine, theirs) < 0.01, "a corner between round and flank");
             }
             // The round touches the root circle from inside.
             assert!((det::hypot(centre[0], centre[1]) + radius - hub.major_radius).abs() < 1e-9);
@@ -532,92 +334,33 @@ fn an_internal_outline_is_a_closed_chain_with_round_corners_that_touch() -> crat
 }
 
 #[test]
-fn a_hub_follows_its_shaft() -> crate::Result<()> {
+fn a_hub_follows_its_shaft() -> solidcore::Result<()> {
     let shaft = spline_shaft();
     let hub = hub_for(&shaft, &fit())?;
-    assert_eq!(
-        (hub.teeth, hub.module, hub.pressure_angle),
-        (shaft.teeth, shaft.module, shaft.pressure_angle)
-    );
+    assert_eq!((hub.teeth, hub.module, hub.pressure_angle), (shaft.teeth, shaft.module, shaft.pressure_angle));
     assert!((hub.space_width - (shaft.tooth_thickness()? + 0.06)).abs() < 1e-12);
     assert!((hub.major_radius - (shaft.tip_radius()? + 0.2)).abs() < 1e-12);
     assert!((hub.minor_radius - (shaft.pitch_radius()? - 0.75)).abs() < 1e-12);
     assert!(hub.minor_radius >= shaft.form_radius()? + 0.05);
     // A hub whose teeth would reach into the shaft's root fillet is refused.
-    assert!(hub_for(
-        &shaft,
-        &Fit {
-            hub_addendum: 0.7,
-            ..fit()
-        }
-    )
-    .is_err());
-    assert!(hub_for(
-        &shaft,
-        &Fit {
-            side_clearance: -0.1,
-            ..fit()
-        }
-    )
-    .is_err());
-    assert!(hub_for(
-        &shaft,
-        &Fit {
-            hub_fillet_radius: 5.0,
-            ..fit()
-        }
-    )
-    .is_err());
+    assert!(hub_for(&shaft, &Fit { hub_addendum: 0.7, ..fit() }).is_err());
+    assert!(hub_for(&shaft, &Fit { side_clearance: -0.1, ..fit() }).is_err());
+    assert!(hub_for(&shaft, &Fit { hub_fillet_radius: 5.0, ..fit() }).is_err());
     Ok(())
 }
 
 #[test]
-fn internal_teeth_that_cannot_be_made_are_refused() -> crate::Result<()> {
+fn internal_teeth_that_cannot_be_made_are_refused() -> solidcore::Result<()> {
     let ok = hub_for(&spline_shaft(), &fit())?;
     assert!(ok.outline(1e-3).is_ok());
-    assert!(Internal {
-        space_width: 0.0,
-        ..ok
-    }
-    .outline(1e-3)
-    .is_err());
-    assert!(Internal {
-        space_width: 100.0,
-        ..ok
-    }
-    .outline(1e-3)
-    .is_err());
-    assert!(Internal {
-        minor_radius: 10.0,
-        ..ok
-    }
-    .outline(1e-3)
-    .is_err()); // below the base circle
-    assert!(Internal {
-        major_radius: ok.minor_radius,
-        ..ok
-    }
-    .outline(1e-3)
-    .is_err());
-    assert!(Internal {
-        fillet_radius: 1.6,
-        ..ok
-    }
-    .outline(1e-3)
-    .is_err()); // the rounds would overlap
-    assert!(Internal {
-        fillet_radius: 1.8,
-        ..ok
-    }
-    .outline(1e-3)
-    .is_err()); // nothing of the flank would be left
+    assert!(Internal { space_width: 0.0, ..ok }.outline(1e-3).is_err());
+    assert!(Internal { space_width: 100.0, ..ok }.outline(1e-3).is_err());
+    assert!(Internal { minor_radius: 10.0, ..ok }.outline(1e-3).is_err()); // below the base circle
+    assert!(Internal { major_radius: ok.minor_radius, ..ok }.outline(1e-3).is_err());
+    assert!(Internal { fillet_radius: 1.6, ..ok }.outline(1e-3).is_err()); // the rounds would overlap
+    assert!(Internal { fillet_radius: 1.8, ..ok }.outline(1e-3).is_err()); // nothing of the flank would be left
     assert!(Internal { teeth: 0, ..ok }.outline(1e-3).is_err());
-    assert!(Internal {
-        module: f64::NAN,
-        ..ok
-    }
-    .pitch_radius()
-    .is_err());
+    assert!(Internal { module: f64::NAN, ..ok }.pitch_radius().is_err());
     assert!((TAU / 20.0 - ok.outline(1e-3)?.pitch_angle()).abs() < 1e-15);
     Ok(())
 }
@@ -635,28 +378,12 @@ fn cut_through(e: &External) -> bool {
 /// rack never reaches the middle of the tooth; a little more, it passes through it. Undercut teeth
 /// that still stand (the cases above) are cut.
 #[test]
-fn a_tooth_the_rack_would_cut_through_at_its_root_is_refused_exactly_there() -> crate::Result<()> {
+fn a_tooth_the_rack_would_cut_through_at_its_root_is_refused_exactly_there() -> solidcore::Result<()> {
     let families = [
-        External {
-            pressure_angle: 14.5,
-            tool_tip_radius: 0.0,
-            ..shaft_of(2.0, 6, 0.0)
-        },
-        External {
-            pressure_angle: 14.5,
-            ..shaft_of(2.0, 6, 0.0)
-        },
-        External {
-            pressure_angle: 20.0,
-            thinning: 0.3,
-            dedendum: 1.6,
-            ..shaft_of(1.5, 9, 0.0)
-        },
-        External {
-            pressure_angle: 17.5,
-            tool_tip_radius: 0.1,
-            ..shaft_of(3.0, 5, 0.0)
-        },
+        External { pressure_angle: 14.5, tool_tip_radius: 0.0, ..shaft_of(2.0, 6, 0.0) },
+        External { pressure_angle: 14.5, ..shaft_of(2.0, 6, 0.0) },
+        External { pressure_angle: 20.0, thinning: 0.3, dedendum: 1.6, ..shaft_of(1.5, 9, 0.0) },
+        External { pressure_angle: 17.5, tool_tip_radius: 0.1, ..shaft_of(3.0, 5, 0.0) },
     ];
     for family in families {
         let at = |shift: f64| External { shift, ..family };
@@ -681,45 +408,29 @@ fn a_tooth_the_rack_would_cut_through_at_its_root_is_refused_exactly_there() -> 
             }
         }
         let (kept, lost) = (at(standing + 1e-3), at(standing - 1e-3));
-        assert!(
-            kept.outline(1e-3).is_ok() && cut_through(&lost),
-            "{family:?}"
-        );
+        assert!(kept.outline(1e-3).is_ok() && cut_through(&lost), "{family:?}");
         // Where the two fillets of the kept tooth come closest to the middle of the tooth.
         let outline = kept.outline(1e-6)?;
-        let Piece::Curve { points, .. } = &outline.tooth()[4] else {
-            panic!("the upper fillet")
-        };
-        let nearest = points
-            .iter()
-            .min_by(|a, b| det::atan2(a[1], a[0]).total_cmp(&det::atan2(b[1], b[0])))
-            .unwrap();
+        let Piece::Curve { points, .. } = &outline.tooth()[4] else { panic!("the upper fillet") };
+        let nearest = points.iter().min_by(|a, b| det::atan2(a[1], a[0]).total_cmp(&det::atan2(b[1], b[0]))).unwrap();
         let radius = det::hypot(nearest[0], nearest[1]);
         let deepest = |e: &External| {
             let rack = Rack::of(e);
-            let window =
-                det::acos((e.root_radius().unwrap_or(radius * 0.5) / radius).min(1.0)) + 0.3;
+            let window = det::acos((e.root_radius().unwrap_or(radius * 0.5) / radius).min(1.0)) + 0.3;
             (0..=100)
                 .map(|i| radius * (0.9 + 0.2 * f64::from(i) / 100.0))
                 .map(|along| rack.closest([along, 0.0], window))
                 .fold(f64::INFINITY, f64::min)
         };
-        let lost_root =
-            family.module * (f64::from(family.teeth) / 2.0 - (family.dedendum - lost.shift));
-        assert!(
-            deepest(&kept) > 0.0,
-            "{family:?}: the rack reaches the middle of a tooth that is kept"
-        );
+        let lost_root = family.module * (f64::from(family.teeth) / 2.0 - (family.dedendum - lost.shift));
+        assert!(deepest(&kept) > 0.0, "{family:?}: the rack reaches the middle of a tooth that is kept");
         let lost_rack = Rack::of(&lost);
         let window = det::acos((lost_root.max(1e-3) / radius).min(1.0)) + 0.3;
         let through_the_middle = (0..=100)
             .map(|i| radius * (0.9 + 0.2 * f64::from(i) / 100.0))
             .map(|along| lost_rack.closest([along, 0.0], window))
             .fold(f64::INFINITY, f64::min);
-        assert!(
-            through_the_middle < 0.0,
-            "{family:?}: the rack never reaches the middle of a refused tooth"
-        );
+        assert!(through_the_middle < 0.0, "{family:?}: the rack never reaches the middle of a refused tooth");
     }
     Ok(())
 }
@@ -731,9 +442,7 @@ fn a_tooth_the_rack_would_cut_through_at_its_root_is_refused_exactly_there() -> 
 /// Whether the chord from `p` to `q` crosses the chord from `u` to `v`, each passing from one side
 /// of the other to the other side.
 fn crosses(p: Point, q: Point, u: Point, v: Point) -> bool {
-    let side = |f: Point, t: Point, o: Point| {
-        (t[0] - f[0]) * (o[1] - f[1]) - (t[1] - f[1]) * (o[0] - f[0])
-    };
+    let side = |f: Point, t: Point, o: Point| (t[0] - f[0]) * (o[1] - f[1]) - (t[1] - f[1]) * (o[0] - f[0]);
     side(u, v, p) * side(u, v, q) < 0.0 && side(p, q, u) * side(p, q, v) < 0.0
 }
 
@@ -781,23 +490,11 @@ fn least(gaps: &Gaps) -> f64 {
 fn an_undercut_tooth_cut_through_at_its_root_is_refused_and_no_accepted_outline_crosses_itself() {
     // A shaft of six teeth drawn back so far that its outline would cross itself in twelve places
     // at the root: refused with the reason.
-    let twelve_crossings = External {
-        module: 2.0,
-        teeth: 6,
-        pressure_angle: 14.5,
-        addendum: 1.0,
-        dedendum: 1.25,
-        shift: -0.6,
-        tool_tip_radius: 0.0,
-        thinning: 0.0,
-    };
+    let twelve_crossings =
+        External { module: 2.0, teeth: 6, pressure_angle: 14.5, addendum: 1.0, dedendum: 1.25, shift: -0.6, tool_tip_radius: 0.0, thinning: 0.0 };
     for tool_tip_radius in [0.0, 0.3] {
         for thinning in [0.0, 0.1] {
-            let e = External {
-                tool_tip_radius,
-                thinning,
-                ..twelve_crossings
-            };
+            let e = External { tool_tip_radius, thinning, ..twelve_crossings };
             assert_eq!(why(&e.outline(2e-3)), Some(Why::CutThrough), "{e:?}");
         }
     }
@@ -808,14 +505,7 @@ fn an_undercut_tooth_cut_through_at_its_root_is_refused_and_no_accepted_outline_
             for shift in [-0.6, -0.4, -0.2, 0.0] {
                 for tool_tip_radius in [0.0, 0.3] {
                     for thinning in [0.0, 0.1] {
-                        let e = External {
-                            teeth,
-                            pressure_angle,
-                            shift,
-                            tool_tip_radius,
-                            thinning,
-                            ..twelve_crossings
-                        };
+                        let e = External { teeth, pressure_angle, shift, tool_tip_radius, thinning, ..twelve_crossings };
                         if let Ok(outline) = e.outline(2e-3) {
                             accepted += 1;
                             assert_eq!(crossing(&outline), 0, "{e:?}");
@@ -828,36 +518,19 @@ fn an_undercut_tooth_cut_through_at_its_root_is_refused_and_no_accepted_outline_
     assert!(accepted > 150, "{accepted}");
     // Two random sweeps: any numbers, and plausible ones.
     let mut dice = Dice(99);
-    let mut pick =
-        |low: f64, high: f64| low + (high - low) * (dice.roll() % 10_000) as f64 / 10_000.0;
+    let mut pick = |low: f64, high: f64| low + (high - low) * (dice.roll() % 10_000) as f64 / 10_000.0;
     let mut accepted = 0;
     for i in 0..3000 {
         let wide = i % 3 == 0;
         let e = External {
             module: pick(0.5, 4.0),
-            teeth: if wide {
-                3 + (pick(0.0, 40.0) as u32)
-            } else {
-                8 + (pick(0.0, 40.0) as u32)
-            },
-            pressure_angle: if wide {
-                pick(8.0, 40.0)
-            } else {
-                pick(14.0, 25.0)
-            },
+            teeth: if wide { 3 + (pick(0.0, 40.0) as u32) } else { 8 + (pick(0.0, 40.0) as u32) },
+            pressure_angle: if wide { pick(8.0, 40.0) } else { pick(14.0, 25.0) },
             addendum: pick(0.3, 1.8),
             dedendum: pick(0.5, 2.0),
-            shift: if wide {
-                pick(-1.5, 2.0)
-            } else {
-                pick(-0.5, 1.0)
-            },
+            shift: if wide { pick(-1.5, 2.0) } else { pick(-0.5, 1.0) },
             tool_tip_radius: pick(0.0, 0.8),
-            thinning: if wide {
-                pick(0.0, 0.4)
-            } else {
-                pick(0.0, 0.15)
-            },
+            thinning: if wide { pick(0.0, 0.4) } else { pick(0.0, 0.15) },
         };
         if let Ok(outline) = e.outline(0.01 * e.module) {
             accepted += 1;
@@ -876,17 +549,10 @@ fn an_undercut_tooth_cut_through_at_its_root_is_refused_and_no_accepted_outline_
 /// stands; larger, the hub and shaft overlap once the hub is turned on the shaft as far as the side
 /// clearance lets it. Small rounds leave the side play asked for.
 #[test]
-fn a_hub_whose_root_rounds_would_reach_the_shafts_tips_is_refused_exactly_there(
-) -> crate::Result<()> {
+fn a_hub_whose_root_rounds_would_reach_the_shafts_tips_is_refused_exactly_there() -> solidcore::Result<()> {
     let shaft = spline_shaft();
     for (side, tip) in [(0.0, 0.05), (0.02, 0.05), (0.06, 0.1)] {
-        let fit = |round: f64| Fit {
-            side_clearance: side,
-            hub_addendum: 0.5,
-            tip_clearance: tip,
-            hub_fillet_radius: round,
-            form_clearance: 0.05,
-        };
+        let fit = |round: f64| Fit { side_clearance: side, hub_addendum: 0.5, tip_clearance: tip, hub_fillet_radius: round, form_clearance: 0.05 };
         let (mut fits, mut reaches) = (0.0, 1.0);
         assert!(hub_for(&shaft, &fit(fits)).is_ok() && hub_for(&shaft, &fit(reaches)).is_err());
         for _ in 0..50 {
@@ -899,50 +565,31 @@ fn a_hub_whose_root_rounds_would_reach_the_shafts_tips_is_refused_exactly_there(
         }
         let play = side * det::cos(30f64.to_radians()) / 2.0;
         let small = spline_pair(&shaft, &fit(0.2 * fits), 1e-6)?.through_a_cycle(4, 0.3)?;
-        assert!(
-            (least(&small) - play).abs() < 2e-5,
-            "{side} {tip}: {small:?}"
-        );
+        assert!((least(&small) - play).abs() < 2e-5, "{side} {tip}: {small:?}");
         // The hub turns on the shaft by half the side clearance, as an arc on the pitch circle,
         // until the flanks touch.
         let turn = side / 2.0 / shaft.pitch_radius()?;
         let kept_pair = spline_pair(&shaft, &fit(fits - 2e-3), 1e-6)?;
         let kept = kept_pair.through_a_cycle(4, 0.3)?;
-        assert!(
-            least(&kept) > -2e-5 && least(&kept) <= play + 2e-5,
-            "{side} {tip}: {kept:?}"
-        );
+        assert!(least(&kept) > -2e-5 && least(&kept) <= play + 2e-5, "{side} {tip}: {kept:?}");
         for by in [turn, -turn] {
             let mut turned = kept_pair.clone();
             turned.second_start += by;
             let found = least(&turned.through_a_cycle(4, 0.3)?);
-            assert!(
-                found > -2e-5,
-                "{side} {tip}: turned by {by}, the kept hub overlaps by {found}"
-            );
+            assert!(found > -2e-5, "{side} {tip}: turned by {by}, the kept hub overlaps by {found}");
         }
         let refused = hub_for(&shaft, &fit(fits + 2e-3));
         assert_eq!(why(&refused), Some(Why::HubRoundsReachTips), "{refused:?}");
         // A hub made by hand with rounds a little past the limit, turned as far as it goes: the
         // rounds are in the shaft's tip corners.
-        let hub = Internal {
-            fillet_radius: fits + 0.02,
-            ..hub_for(&shaft, &fit(fits - 2e-3))?
-        };
+        let hub = Internal { fillet_radius: fits + 0.02, ..hub_for(&shaft, &fit(fits - 2e-3))? };
         let mut pair = Pair {
-            second: Part {
-                outline: hub.outline(1e-6)?,
-                material: Material::Outside,
-                axis: [0.0, 0.0],
-            },
+            second: Part { outline: hub.outline(1e-6)?, material: Material::Outside, axis: [0.0, 0.0] },
             ..spline_pair(&shaft, &fit(fits - 2e-3), 1e-6)?
         };
         pair.second_start += turn;
         let found = least(&pair.through_a_cycle(4, 0.3)?);
-        assert!(
-            found < -1e-5,
-            "{side} {tip}: rounds past the limit, yet the least gap is {found}"
-        );
+        assert!(found < -1e-5, "{side} {tip}: rounds past the limit, yet the least gap is {found}");
     }
     Ok(())
 }
@@ -959,16 +606,7 @@ fn corpus() -> Vec<External> {
         for pressure_angle in [14.5, 20.0, 25.0, 30.0] {
             for shift in [-0.8, -0.4, 0.0, 0.4, 0.8] {
                 for tool_tip_radius in [0.0, 0.1, 0.25, 0.4] {
-                    out.push(External {
-                        module: 1.0,
-                        teeth,
-                        pressure_angle,
-                        addendum: 1.0,
-                        dedendum: 1.25,
-                        shift,
-                        tool_tip_radius,
-                        thinning: 0.0,
-                    });
+                    out.push(External { module: 1.0, teeth, pressure_angle, addendum: 1.0, dedendum: 1.25, shift, tool_tip_radius, thinning: 0.0 });
                 }
             }
         }
@@ -985,9 +623,7 @@ fn old_fillet_angles(fillet: &Fillet) -> (f64, f64) {
         let [x, y] = fillet.point(phi);
         det::atan2(y, x)
     };
-    let at = |i: u32| {
-        fillet.phi_root + (fillet.phi_join - fillet.phi_root) * f64::from(i) / f64::from(STEPS)
-    };
+    let at = |i: u32| fillet.phi_root + (fillet.phi_join - fillet.phi_root) * f64::from(i) / f64::from(STEPS);
     // The extreme among the steps, then closer between its neighbours (the curve is smooth
     // there).
     let extreme = |sign: f64| {
@@ -1028,9 +664,7 @@ fn proved(fillet: &Fillet) -> Decision {
         Ok(()) => Decision::Kept,
         Err(TeethFailure::Invalid(Why::CutThrough)) => Decision::CutThrough,
         Err(TeethFailure::Invalid(Why::FilletsCross)) => Decision::FilletsCross,
-        Err(TeethFailure::NotProved { what, .. }) if what == FILLET_SEPARATION => {
-            Decision::NotProved
-        }
+        Err(TeethFailure::NotProved { what, .. }) if what == FILLET_SEPARATION => Decision::NotProved,
         Err(_) => Decision::Other,
     }
 }
@@ -1069,19 +703,11 @@ fn the_fillet_proof_decides_as_the_old_sampling_did() {
         }
         // The old sampling never leaves a fillet unproved, so a NotProved always differs.
         if new != old {
-            first
-                .get_or_insert_with(|| format!("{e:?}: old {old:?}, new {new:?}, margin {margin}"));
+            first.get_or_insert_with(|| format!("{e:?}: old {old:?}, new {new:?}, margin {margin}"));
         }
     }
-    assert!(
-        checked > 0 && near < 880,
-        "checked {checked}, near the edge {near}"
-    );
-    assert_eq!(
-        (differ, unproved),
-        (0, 0),
-        "near the edge: {near} of {checked}; first: {first:?}"
-    );
+    assert!(checked > 0 && near < 880, "checked {checked}, near the edge {near}");
+    assert_eq!((differ, unproved), (0, 0), "near the edge: {near} of {checked}; first: {first:?}");
 }
 
 /// Teeth whose root fillet reaches the root circle just short of the middle of the space, by the
@@ -1089,7 +715,7 @@ fn the_fillet_proof_decides_as_the_old_sampling_did() {
 /// at `pitch/2 (1 - eps)`): the first two are made; the last is made or named unproved, never
 /// refused as crossing.
 #[test]
-fn a_fillet_near_the_edge_is_proved_or_named_unproved() -> crate::Result<()> {
+fn a_fillet_near_the_edge_is_proved_or_named_unproved() -> solidcore::Result<()> {
     for (teeth, pressure_angle) in [(24, 20.0), (30, 25.0), (40, 30.0)] {
         for eps in [1e-6, 1e-8, 1e-12] {
             let (m, z) = (1.0, f64::from(teeth));
@@ -1099,36 +725,16 @@ fn a_fillet_near_the_edge_is_proved_or_named_unproved() -> crate::Result<()> {
             let s = half_pitch;
             let depth = 1.25 * m;
             let rho = ((half_pitch * (1.0 - eps) - s / 2.0) * cos - depth * sin) / (1.0 - sin);
-            let e = External {
-                module: m,
-                teeth,
-                pressure_angle,
-                addendum: 1.0,
-                dedendum: 1.25,
-                shift: 0.0,
-                tool_tip_radius: rho / m,
-                thinning: 0.0,
-            };
+            let e = External { module: m, teeth, pressure_angle, addendum: 1.0, dedendum: 1.25, shift: 0.0, tool_tip_radius: rho / m, thinning: 0.0 };
             // The fillet reaches the root circle at pi/z (1 - eps), as asked.
             let fillet = lift(e.fillet())?;
             let margin = (PI / z - fillet.phi_root) / (PI / z);
-            assert!(
-                (margin / eps - 1.0).abs() < 0.05,
-                "{teeth} {pressure_angle} {eps}: margin {margin}"
-            );
+            assert!((margin / eps - 1.0).abs() < 0.05, "{teeth} {pressure_angle} {eps}: margin {margin}");
             let made = e.outline(1e-4);
             if eps >= 1e-8 {
-                assert!(
-                    made.is_ok(),
-                    "{teeth} {pressure_angle} {eps}: {:?}",
-                    made.err()
-                );
+                assert!(made.is_ok(), "{teeth} {pressure_angle} {eps}: {:?}", made.err());
             } else {
-                assert!(
-                    made.is_ok() || not_proved(&made) == Some(FILLET_SEPARATION),
-                    "{teeth} {pressure_angle} {eps}: {:?}",
-                    made.err()
-                );
+                assert!(made.is_ok() || not_proved(&made) == Some(FILLET_SEPARATION), "{teeth} {pressure_angle} {eps}: {:?}", made.err());
             }
         }
     }
@@ -1161,10 +767,7 @@ fn derivatives(curve: &dyn Fn(f64) -> Point, t: f64, scale: f64) -> [(Point, f64
             ((4.0 * narrow - wide) / 3.0, (narrow - wide).abs())
         };
         let (f0, f1, s0, s1) = (first(0), first(1), second(0), second(1));
-        let found = [
-            ([f0.0, f1.0], f0.1.max(f1.1) + 1e-14 * size / h),
-            ([s0.0, s1.0], s0.1.max(s1.1) + 1e-13 * size / (h * h)),
-        ];
+        let found = [([f0.0, f1.0], f0.1.max(f1.1) + 1e-14 * size / h), ([s0.0, s1.0], s0.1.max(s1.1) + 1e-13 * size / (h * h))];
         for (kept, new) in best.iter_mut().zip(found) {
             if new.1 < kept.1 {
                 *kept = new;
@@ -1188,10 +791,7 @@ fn the_fillet_enclosures_hold_every_dense_point() {
     let mut teeth = 0;
     for fillet in fillets.iter().step_by(every).take(20) {
         teeth += 1;
-        let (lo, hi) = (
-            fillet.phi_root.min(fillet.phi_join),
-            fillet.phi_root.max(fillet.phi_join),
-        );
+        let (lo, hi) = (fillet.phi_root.min(fillet.phi_join), fillet.phi_root.max(fillet.phi_join));
         let beta = PI / fillet.z;
         let curve = |phi: f64| fillet.point(phi);
         for k in 0..64 {
@@ -1223,8 +823,7 @@ fn the_fillet_enclosures_hold_every_dense_point() {
                 let [(first, first_error), (second, second_error)] = derivatives(&curve, t, scale);
                 let fits = |i: usize| {
                     let (f, s) = (bend.first[i], bend.second[i]);
-                    holds(f, first[i], 1e-6 * f.mag() + 1e-9 + first_error)
-                        && holds(s, second[i], 1e-6 * s.mag() + 1e-9 + second_error)
+                    holds(f, first[i], 1e-6 * f.mag() + 1e-9 + first_error) && holds(s, second[i], 1e-6 * s.mag() + 1e-9 + second_error)
                 };
                 assert!(
                     fits(0) && fits(1),
@@ -1241,47 +840,24 @@ fn the_fillet_enclosures_hold_every_dense_point() {
 /// same words, by the function asked, and the proof alone gives that reason.
 #[test]
 fn a_deeply_undercut_tooth_is_refused_in_the_same_words() {
-    let twelve_crossings = External {
-        module: 2.0,
-        teeth: 6,
-        pressure_angle: 14.5,
-        addendum: 1.0,
-        dedendum: 1.25,
-        shift: -0.6,
-        tool_tip_radius: 0.0,
-        thinning: 0.0,
-    };
+    let twelve_crossings =
+        External { module: 2.0, teeth: 6, pressure_angle: 14.5, addendum: 1.0, dedendum: 1.25, shift: -0.6, tool_tip_radius: 0.0, thinning: 0.0 };
     for tool_tip_radius in [0.0, 0.3] {
         for thinning in [0.0, 0.1] {
             for tolerance in [2e-3, 1e-5] {
-                let e = External {
-                    tool_tip_radius,
-                    thinning,
-                    ..twelve_crossings
-                };
+                let e = External { tool_tip_radius, thinning, ..twelve_crossings };
                 let refused = e.outline(tolerance);
                 assert_eq!(why(&refused), Some(Why::CutThrough), "{e:?}");
                 assert_eq!(
-                    failure(&refused)
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .as_deref(),
+                    failure(&refused).as_ref().map(ToString::to_string).as_deref(),
                     Some(
                         "the undercut would cut the tooth through at its root: its two root \
                          fillets would meet"
                     ),
                     "{e:?}"
                 );
-                assert_eq!(
-                    operation(&refused),
-                    Some("teeth::involute::External::outline"),
-                    "{e:?}"
-                );
-                assert_eq!(
-                    typed_why(&e.fillet().and_then(|f| f.separation())),
-                    Some(Why::CutThrough),
-                    "{e:?}"
-                );
+                assert_eq!(operation(&refused), Some("teeth::involute::External::outline"), "{e:?}");
+                assert_eq!(typed_why(&e.fillet().and_then(|f| f.separation())), Some(Why::CutThrough), "{e:?}");
             }
         }
     }
@@ -1352,51 +928,25 @@ fn to_polyline(p: Point, line: &[Point], from: &mut usize) -> f64 {
 /// chain, and the points at a quarter, a half and three quarters of each chord within the
 /// tolerance of the dense points' polyline plus that polyline's own sag; each allowing for the
 /// rounding of the points.
-fn assert_within(
-    name: &str,
-    chain: &[Point],
-    at: &dyn Fn(f64) -> Point,
-    from: f64,
-    to: f64,
-    tolerance: f64,
-) {
-    let dense: Vec<Point> = (0..=DENSE)
-        .map(|i| at(from + (to - from) * i as f64 / DENSE as f64))
-        .collect();
+fn assert_within(name: &str, chain: &[Point], at: &dyn Fn(f64) -> Point, from: f64, to: f64, tolerance: f64) {
+    let dense: Vec<Point> = (0..=DENSE).map(|i| at(from + (to - from) * i as f64 / DENSE as f64)).collect();
     let size = dense.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
     let slack = 1e-12 * (1.0 + size);
     // A chord's sag is about an eighth of the second difference of its neighbours; a quarter is
     // taken.
-    let sag = dense
-        .windows(3)
-        .map(|w| {
-            det::hypot(
-                w[0][0] - 2.0 * w[1][0] + w[2][0],
-                w[0][1] - 2.0 * w[1][1] + w[2][1],
-            )
-        })
-        .fold(0.0_f64, f64::max)
-        / 4.0;
+    let sag =
+        dense.windows(3).map(|w| det::hypot(w[0][0] - 2.0 * w[1][0] + w[2][0], w[0][1] - 2.0 * w[1][1] + w[2][1])).fold(0.0_f64, f64::max) / 4.0;
     let mut k = 0;
     for (i, &p) in dense.iter().enumerate() {
         let d = to_polyline(p, chain, &mut k);
-        assert!(
-            d <= tolerance + slack,
-            "{name}: the dense point {i} is {d} from the chain (tolerance {tolerance})"
-        );
+        assert!(d <= tolerance + slack, "{name}: the dense point {i} is {d} from the chain (tolerance {tolerance})");
     }
     let mut k = 0;
     for (i, pair) in chain.windows(2).enumerate() {
         for s in [0.25, 0.5, 0.75] {
-            let c = [
-                pair[0][0] + s * (pair[1][0] - pair[0][0]),
-                pair[0][1] + s * (pair[1][1] - pair[0][1]),
-            ];
+            let c = [pair[0][0] + s * (pair[1][0] - pair[0][0]), pair[0][1] + s * (pair[1][1] - pair[0][1])];
             let d = to_polyline(c, &dense, &mut k);
-            assert!(
-                d <= tolerance + sag + slack,
-                "{name}: chord {i} at {s} is {d} from the curve (tolerance {tolerance}, sag {sag})"
-            );
+            assert!(d <= tolerance + sag + slack, "{name}: chord {i} at {s} is {d} from the curve (tolerance {tolerance}, sag {sag})");
         }
     }
 }
@@ -1421,24 +971,18 @@ fn compare_chains(
         Ok(proved) => proved,
         Err(e) => {
             counts.refused += 1;
-            counts
-                .first
-                .get_or_insert_with(|| format!("{name}: refused, {e}"));
+            counts.first.get_or_insert_with(|| format!("{name}: refused, {e}"));
             return;
         }
     };
     let n = old.len();
     if proved.len() < n {
         counts.coarser += 1;
-        counts
-            .first
-            .get_or_insert_with(|| format!("{name}: {} points, old {n}", proved.len()));
+        counts.first.get_or_insert_with(|| format!("{name}: {} points, old {n}", proved.len()));
     }
     if proved.len() > 4 * n + 16 {
         counts.too_many += 1;
-        counts
-            .first
-            .get_or_insert_with(|| format!("{name}: {} points, old {n}", proved.len()));
+        counts.first.get_or_insert_with(|| format!("{name}: {} points, old {n}", proved.len()));
     }
     if proved != old {
         counts.grew += 1;
@@ -1453,7 +997,7 @@ fn compare_chains(
 /// corpus and the hubs of 40 of them, at 1e-3, 1e-5 and 1e-7 of the module. No curve is refused.
 /// Each proved chain is checked against 20,000 points of its curve.
 #[test]
-fn the_flank_and_fillet_chains_are_proved_and_never_coarser() -> crate::Result<()> {
+fn the_flank_and_fillet_chains_are_proved_and_never_coarser() -> solidcore::Result<()> {
     const TOLERANCES: [f64; 3] = [1e-3, 1e-5, 1e-7];
     let mut counts = Chains::default();
     let mut hubs = Vec::new();
@@ -1505,11 +1049,7 @@ fn the_flank_and_fillet_chains_are_proved_and_never_coarser() -> crate::Result<(
         }
     }
     assert!(counts.curves > 0, "{counts:?}");
-    assert_eq!(
-        (counts.coarser, counts.too_many, counts.refused),
-        (0, 0, 0),
-        "{counts:?}"
-    );
+    assert_eq!((counts.coarser, counts.too_many, counts.refused), (0, 0, 0), "{counts:?}");
     Ok(())
 }
 
@@ -1522,15 +1062,7 @@ fn the_flank_and_fillet_chains_are_proved_and_never_coarser() -> crate::Result<(
 /// difference measured.
 #[test]
 fn a_fillet_close_to_the_line_of_rolling_counts_its_conditioning() {
-    let fillet = |vc: f64| Fillet {
-        r: 10.0,
-        uc: 0.4,
-        vc,
-        rho: 0.3,
-        z: 20.0,
-        phi_root: 0.0,
-        phi_join: 0.1,
-    };
+    let fillet = |vc: f64| Fillet { r: 10.0, uc: 0.4, vc, rho: 0.3, z: 20.0, phi_root: 0.0, phi_join: 0.1 };
     // The point as `Fillet::point` computes it, with the rolling rounded once instead of twice.
     let reference = |f: &Fillet, phi: f64| -> Point {
         let (du, dv) = (f.r.mul_add(phi, -f.uc), -f.vc);
@@ -1549,10 +1081,7 @@ fn a_fillet_close_to_the_line_of_rolling_counts_its_conditioning() {
         let (p, q) = (close.point(phi), reference(&close, phi));
         let moved = det::hypot(p[0] - q[0], p[1] - q[1]);
         let proved = close.off(phi, p);
-        assert!(
-            moved <= proved + 1e-13,
-            "at {phi}: moved {moved:e}, proved {proved:e}"
-        );
+        assert!(moved <= proved + 1e-13, "at {phi}: moved {moved:e}, proved {proved:e}");
         worst = worst.max(moved);
     }
     // A fillet well below the line, whose sizes are no smaller, has its points proved within a
@@ -1560,14 +1089,8 @@ fn a_fillet_close_to_the_line_of_rolling_counts_its_conditioning() {
     let plain = fillet(-0.9);
     let without = plain.off(angle(0), plain.point(angle(0)));
     assert!(without > 0.0 && without < 1e-12, "{without:e}");
-    assert!(
-        worst > 1e3 * without,
-        "moved {worst:e}, well placed {without:e}"
-    );
+    assert!(worst > 1e3 * without, "moved {worst:e}, well placed {without:e}");
     // With the centre on the line of rolling, under the point of contact, nothing is proved.
     let on_line = fillet(0.0);
-    assert_eq!(
-        on_line.off(angle(0), on_line.point(angle(0))),
-        f64::INFINITY
-    );
+    assert_eq!(on_line.off(angle(0), on_line.point(angle(0))), f64::INFINITY);
 }

@@ -1,15 +1,15 @@
 //! The outline of a toothed part: one tooth as a chain of pieces, repeated around the axis.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::TAU;
 
-use crate::blend::fillet_section::interval::Ivl;
-use crate::error::teeth::{TeethFailure, Why, CHORD};
-use crate::geom::certified::{gamma, next_up};
-use crate::nurbs::math::UNIT;
-use crate::teeth::bound::{self, Bend};
-use crate::teeth::{bspline, in_range, MAX_CURVE_POINTS, MAX_LENGTH, MAX_OUTLINE_POINTS};
-use crate::SolidError;
+use crate::bound::{self, Bend};
+use crate::{MAX_CURVE_POINTS, MAX_LENGTH, MAX_OUTLINE_POINTS, bspline, in_range};
+use solidcore::SolidError;
+use solidcore::blend::fillet_section::interval::Ivl;
+use solidcore::error::teeth::{CHORD, TeethFailure, Why};
+use solidcore::geom::certified::{gamma, next_up};
+use solidcore::nurbs::math::UNIT;
 
 /// A point of the plane of the teeth, in millimetres. The part's axis is at the origin.
 pub type Point = [f64; 2];
@@ -64,7 +64,7 @@ pub enum Piece {
         role: Role,
     },
     /// A curve that is neither a line nor an arc, as one smooth B-spline that stays within the
-    /// outline's tolerance of the true curve (see [`crate::teeth::bspline`]): what a CAD kernel can
+    /// outline's tolerance of the true curve (see [`crate::bspline`]): what a CAD kernel can
     /// hold as a single edge.
     Spline {
         /// The degree of the spline.
@@ -82,10 +82,7 @@ impl Piece {
     /// What the piece is on the part.
     pub fn role(&self) -> Role {
         match self {
-            Piece::Arc { role, .. }
-            | Piece::Line { role, .. }
-            | Piece::Curve { role, .. }
-            | Piece::Spline { role, .. } => *role,
+            Piece::Arc { role, .. } | Piece::Line { role, .. } | Piece::Curve { role, .. } | Piece::Spline { role, .. } => *role,
         }
     }
 
@@ -93,20 +90,10 @@ impl Piece {
     /// which no function of these modules makes).
     pub fn start(&self) -> Option<Point> {
         match self {
-            Piece::Arc {
-                centre,
-                radius,
-                start,
-                ..
-            } => Some(on_circle(*centre, *radius, *start)),
+            Piece::Arc { centre, radius, start, .. } => Some(on_circle(*centre, *radius, *start)),
             Piece::Line { from, .. } => Some(*from),
             Piece::Curve { points, .. } => points.first().copied(),
-            Piece::Spline {
-                degree,
-                knots,
-                control,
-                ..
-            } => {
+            Piece::Spline { degree, knots, control, .. } => {
                 let (from, _) = bspline::range_typed(*degree, knots, control).ok()?;
                 bspline::point_typed(*degree, knots, control, from).ok()
             }
@@ -116,21 +103,10 @@ impl Piece {
     /// The last point of the piece.
     pub fn end(&self) -> Option<Point> {
         match self {
-            Piece::Arc {
-                centre,
-                radius,
-                start,
-                sweep,
-                ..
-            } => Some(on_circle(*centre, *radius, start + sweep)),
+            Piece::Arc { centre, radius, start, sweep, .. } => Some(on_circle(*centre, *radius, start + sweep)),
             Piece::Line { to, .. } => Some(*to),
             Piece::Curve { points, .. } => points.last().copied(),
-            Piece::Spline {
-                degree,
-                knots,
-                control,
-                ..
-            } => {
+            Piece::Spline { degree, knots, control, .. } => {
                 let (_, to) = bspline::range_typed(*degree, knots, control).ok()?;
                 bspline::point_typed(*degree, knots, control, to).ok()
             }
@@ -143,13 +119,7 @@ impl Piece {
     pub(super) fn chain(&self, tolerance: f64) -> Result<Vec<Point>, TeethFailure> {
         const TOO_FINE: TeethFailure = TeethFailure::Invalid(Why::CurveTooFine);
         match self {
-            Piece::Arc {
-                centre,
-                radius,
-                start,
-                sweep,
-                ..
-            } => {
+            Piece::Arc { centre, radius, start, sweep, .. } => {
                 let steps = arc_steps(*centre, *radius, *start, *sweep, tolerance)?;
                 if steps > MAX_CURVE_POINTS {
                     return Err(TOO_FINE);
@@ -171,17 +141,8 @@ impl Piece {
                 Ok(out)
             }
             Piece::Line { from, .. } => Ok(vec![*from]),
-            Piece::Curve { points, .. } => Ok(points
-                .iter()
-                .take(points.len().saturating_sub(1))
-                .copied()
-                .collect()),
-            Piece::Spline {
-                degree,
-                knots,
-                control,
-                ..
-            } => {
+            Piece::Curve { points, .. } => Ok(points.iter().take(points.len().saturating_sub(1)).copied().collect()),
+            Piece::Spline { degree, knots, control, .. } => {
                 // Each stretch between two knots is one polynomial: the Bezier points of a part of
                 // it bound its bends there (`stretch_bends`), so every chord is proved. The spline
                 // is checked once, not at every point.
@@ -212,46 +173,22 @@ impl Piece {
     /// line, and of its points (`chain`, with the piece's end) for another curve.
     fn radii(&self, chain: &[Point]) -> (f64, f64) {
         let of = |points: &mut dyn Iterator<Item = Point>| {
-            points.fold((f64::INFINITY, 0.0_f64), |(lo, hi), [x, y]| {
-                (lo.min(det::hypot(x, y)), hi.max(det::hypot(x, y)))
-            })
+            points.fold((f64::INFINITY, 0.0_f64), |(lo, hi), [x, y]| (lo.min(det::hypot(x, y)), hi.max(det::hypot(x, y))))
         };
         let ends = [self.start(), self.end()].into_iter().flatten();
         match self {
-            Piece::Arc {
-                centre,
-                radius,
-                start,
-                sweep,
-                ..
-            } => {
+            Piece::Arc { centre, radius, start, sweep, .. } => {
                 let (low, high) = of(&mut ends.clone());
-                let (away, off) = (
-                    det::atan2(centre[1], centre[0]),
-                    det::hypot(centre[0], centre[1]),
-                );
+                let (away, off) = (det::atan2(centre[1], centre[0]), det::hypot(centre[0], centre[1]));
                 // The circle's farthest point from the origin lies away from it, the nearest
                 // towards it.
-                let within =
-                    |angle: f64| ((angle - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs();
-                let high = if off > 0.0 && within(away) {
-                    high.max(off + radius)
-                } else {
-                    high
-                };
-                let low = if off > 0.0 && within(away + std::f64::consts::PI) {
-                    low.min((off - radius).abs())
-                } else {
-                    low
-                };
+                let within = |angle: f64| ((angle - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs();
+                let high = if off > 0.0 && within(away) { high.max(off + radius) } else { high };
+                let low = if off > 0.0 && within(away + std::f64::consts::PI) { low.min((off - radius).abs()) } else { low };
                 (low, high)
             }
-            Piece::Line { from, to, .. } => {
-                (off_chord([0.0, 0.0], *from, *to), of(&mut ends.clone()).1)
-            }
-            Piece::Curve { .. } | Piece::Spline { .. } => {
-                of(&mut chain.iter().copied().chain(ends))
-            }
+            Piece::Line { from, to, .. } => (off_chord([0.0, 0.0], *from, *to), of(&mut ends.clone()).1),
+            Piece::Curve { .. } | Piece::Spline { .. } => of(&mut chain.iter().copied().chain(ends)),
         }
     }
 }
@@ -285,13 +222,7 @@ pub(super) fn on_circle(centre: Point, radius: f64, angle: f64) -> Point {
 /// `sagitta + E`. Refused with `NotProved` where `E` alone is not below the tolerance, and after
 /// `ARC_ROUNDS` rounds that prove nothing; a count past [`MAX_CURVE_POINTS`] is returned as
 /// `MAX_CURVE_POINTS + 1` for the caller to refuse.
-pub(super) fn arc_steps(
-    centre: Point,
-    radius: f64,
-    start: f64,
-    sweep: f64,
-    tolerance: f64,
-) -> Result<usize, TeethFailure> {
+pub(super) fn arc_steps(centre: Point, radius: f64, start: f64, sweep: f64, tolerance: f64) -> Result<usize, TeethFailure> {
     const ARC_ROUNDS: u32 = 64;
     const CAP: usize = MAX_CURVE_POINTS + 1;
     // An arc whose numbers are not numbers, or whose radius is negative, has no proof.
@@ -305,11 +236,7 @@ pub(super) fn arc_steps(
     let ratio = (tolerance / radius).clamp(1e-15, 1.0);
     // The angle of a chord that is this far from its arc in the middle: no cancellation.
     let step = 4.0 * det::asin((0.5 * ratio).sqrt());
-    let steps = if step > 0.0 {
-        (sweep.abs() / step).ceil()
-    } else {
-        f64::INFINITY
-    };
+    let steps = if step > 0.0 { (sweep.abs() / step).ceil() } else { f64::INFINITY };
     // A count in range, so the cast loses nothing.
     let mut n = if steps >= CAP as f64 {
         CAP
@@ -353,11 +280,7 @@ fn arc_point_allowance(centre: Point, radius: f64) -> f64 {
     let size = bound::exact(cx.abs()) + bound::exact(cy.abs()) + bound::exact(2.0 * radius);
     let placed = bound::exact(256.0 * UNIT) * bound::exact(radius) + bound::exact(gamma(2)) * size;
     let e = (bound::exact(2.0) * placed).hi;
-    if e.is_nan() {
-        f64::INFINITY
-    } else {
-        e
-    }
+    if e.is_nan() { f64::INFINITY } else { e }
 }
 
 /// The true point of a circle at an angle, enclosed: `centre + r (cos a, sin a)` with the sine and
@@ -371,15 +294,7 @@ fn circle_point(centre: Point, radius: f64, angle: f64) -> [Ivl; 2] {
 /// The refusal of a chord that could not be proved within `asked`: `reached` is the best bound
 /// proved (infinite where it is not a number).
 fn not_proved(asked: f64, reached: f64) -> TeethFailure {
-    TeethFailure::NotProved {
-        what: CHORD,
-        asked,
-        reached: if reached.is_nan() {
-            f64::INFINITY
-        } else {
-            reached
-        },
-    }
+    TeethFailure::NotProved { what: CHORD, asked, reached: if reached.is_nan() { f64::INFINITY } else { reached } }
 }
 
 /// The tolerance left for the chords of a piece when one of them has an end `gap` away from the
@@ -398,11 +313,7 @@ pub(super) fn less_gap(tolerance: f64, gap: f64) -> Result<f64, TeethFailure> {
         return Ok(tolerance);
     }
     let left = (bound::exact(tolerance) - bound::exact(gap)).lo;
-    if gap > 0.0 && left > 0.0 {
-        Ok(left)
-    } else {
-        Err(not_proved(tolerance, gap))
-    }
+    if gap > 0.0 && left > 0.0 { Ok(left) } else { Err(not_proved(tolerance, gap)) }
 }
 
 /// The tolerance the chords of a curve are proved to when it is to stand in an outline of
@@ -426,11 +337,7 @@ fn curve_gap_fits(tolerance: f64, gap: f64) -> Result<(), TeethFailure> {
         return Ok(());
     }
     let used = (bound::exact(curve_tolerance(tolerance)) + bound::exact(gap)).hi;
-    if gap > 0.0 && used <= tolerance {
-        Ok(())
-    } else {
-        Err(not_proved(tolerance, used))
-    }
+    if gap > 0.0 && used <= tolerance { Ok(()) } else { Err(not_proved(tolerance, used)) }
 }
 
 /// For each piece of a tooth, the gap its closing chord has to bridge ([`less_gap`]): from the
@@ -446,36 +353,16 @@ fn closing_gaps(teeth: u32, tooth: &[Piece]) -> Vec<f64> {
         .flat_map(|piece| [piece.start(), piece.end()])
         .flatten()
         .flatten()
-        .fold(0.0_f64, |most, v| {
-            if v.is_finite() {
-                most.max(v.abs())
-            } else {
-                most
-            }
-        });
+        .fold(0.0_f64, |most, v| if v.is_finite() { most.max(v.abs()) } else { most });
     let allowed = 1e-9 * (1.0 + reach);
-    let turned = tooth
-        .first()
-        .and_then(Piece::start)
-        .map(|p| rotated(p, TAU / f64::from(teeth)));
-    let onto = tooth
-        .iter()
-        .skip(1)
-        .map(Piece::start)
-        .chain(std::iter::once(turned));
+    let turned = tooth.first().and_then(Piece::start).map(|p| rotated(p, TAU / f64::from(teeth)));
+    let onto = tooth.iter().skip(1).map(Piece::start).chain(std::iter::once(turned));
     tooth
         .iter()
         .zip(onto)
         .map(|(piece, next)| {
-            let gap = piece
-                .end()
-                .zip(next)
-                .map_or(0.0, |(end, start)| bound::apart(end, start));
-            if gap <= 2.0 * allowed {
-                gap
-            } else {
-                0.0
-            }
+            let gap = piece.end().zip(next).map_or(0.0, |(end, start)| bound::apart(end, start));
+            if gap <= 2.0 * allowed { gap } else { 0.0 }
         })
         .collect()
 }
@@ -488,32 +375,17 @@ fn closing_gaps(teeth: u32, tooth: &[Piece]) -> Vec<f64> {
 /// the largest coordinate of the control points from the first span's first to the end span's
 /// last; constant over the stretch. The kernel's evaluation is sums, products and quotients
 /// alone, which IEEE 754 rounds correctly, so this is counted and needs no measuring.
-pub(super) fn break_rounding(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-    from: f64,
-    to: f64,
-) -> f64 {
+pub(super) fn break_rounding(degree: usize, knots: &[f64], control: &[Point], from: f64, to: f64) -> f64 {
     let of = |t: f64| bspline::span_rounding(degree, control, bspline::span_of(degree, knots, t));
     let (first, end) = (of(from), of(to));
-    if first.is_nan() || end.is_nan() {
-        f64::INFINITY
-    } else {
-        first.max(end)
-    }
+    if first.is_nan() || end.is_nan() { f64::INFINITY } else { first.max(end) }
 }
 
 /// What [`Piece::chain`] proves the chords of the break stretch that starts at `from` of a spline
 /// with: for a part `[lo, hi]` of the stretch, the enclosures of that part's own Bezier points
 /// ([`bspline::stretch_bend`]). The whole span's hodographs alone would bound a short part of a
 /// spline of a high degree many times too loosely, and the chain would be that much too fine.
-pub(super) fn stretch_bends<'a>(
-    degree: usize,
-    knots: &'a [f64],
-    control: &'a [Point],
-    from: f64,
-) -> impl Fn(f64, f64) -> Bend + 'a {
+pub(super) fn stretch_bends<'a>(degree: usize, knots: &'a [f64], control: &'a [Point], from: f64) -> impl Fn(f64, f64) -> Bend + 'a {
     let span = bspline::span_of(degree, knots, from);
     move |lo: f64, hi: f64| bspline::stretch_bend(degree, knots, control, span, lo, hi)
 }
@@ -582,22 +454,10 @@ fn holding(a: Node, b: Node) -> Node {
         return Node { first, end, ..b };
     }
     let radius = (d + a.radius + b.radius) / 2.0;
-    let share = if d > 0.0 {
-        (radius - a.radius) / d
-    } else {
-        0.0
-    };
-    let centre = [
-        a.centre[0] + (b.centre[0] - a.centre[0]) * share,
-        a.centre[1] + (b.centre[1] - a.centre[1]) * share,
-    ];
+    let share = if d > 0.0 { (radius - a.radius) / d } else { 0.0 };
+    let centre = [a.centre[0] + (b.centre[0] - a.centre[0]) * share, a.centre[1] + (b.centre[1] - a.centre[1]) * share];
     // A little more, so that rounding never leaves a chord's end outside.
-    Node {
-        centre,
-        radius: radius * (1.0 + 1e-12),
-        first,
-        end,
-    }
+    Node { centre, radius: radius * (1.0 + 1e-12), first, end }
 }
 
 impl Ring<'_> {
@@ -609,25 +469,14 @@ impl Ring<'_> {
     /// whole number of turns of the ring, so that a ring of one tooth closes onto exactly its own
     /// first point).
     fn turned(&self, p: Point, turns: i64) -> Point {
-        let turns = turns
-            .checked_rem_euclid(i64::from(self.teeth.max(1)))
-            .unwrap_or(0);
-        if turns == 0 {
-            p
-        } else {
-            rotated(p, self.pitch() * turns as f64)
-        }
+        let turns = turns.checked_rem_euclid(i64::from(self.teeth.max(1))).unwrap_or(0);
+        if turns == 0 { p } else { rotated(p, self.pitch() * turns as f64) }
     }
 
     /// Twice the area the ring runs around, positive when it runs counter-clockwise.
     pub(super) fn doubled_area(&self) -> f64 {
         let next = self.chain.first().map(|&p| self.turned(p, 1));
-        let tooth: f64 = self
-            .chain
-            .iter()
-            .zip(self.chain.iter().skip(1).copied().chain(next))
-            .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
-            .sum();
+        let tooth: f64 = self.chain.iter().zip(self.chain.iter().skip(1).copied().chain(next)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
         tooth * f64::from(self.teeth)
     }
 
@@ -651,26 +500,11 @@ impl Ring<'_> {
             .map(|j| {
                 let (first, end) = (j * LEAF, ((j + 1) * LEAF).min(m));
                 let ends = points.get(first + 1..=end + 1).unwrap_or(&[]);
-                let fold = |pick: fn(f64, f64) -> f64, start: f64| {
-                    ends.iter()
-                        .fold([start, start], |[x, y], p| [pick(x, p[0]), pick(y, p[1])])
-                };
-                let (low, high) = (
-                    fold(f64::min, f64::INFINITY),
-                    fold(f64::max, f64::NEG_INFINITY),
-                );
+                let fold = |pick: fn(f64, f64) -> f64, start: f64| ends.iter().fold([start, start], |[x, y], p| [pick(x, p[0]), pick(y, p[1])]);
+                let (low, high) = (fold(f64::min, f64::INFINITY), fold(f64::max, f64::NEG_INFINITY));
                 let centre = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0];
-                let radius = ends
-                    .iter()
-                    .map(|&p| distance(p, centre))
-                    .fold(0.0, f64::max)
-                    * (1.0 + 1e-12);
-                Node {
-                    centre,
-                    radius,
-                    first,
-                    end,
-                }
+                let radius = ends.iter().map(|&p| distance(p, centre)).fold(0.0, f64::max) * (1.0 + 1e-12);
+                Node { centre, radius, first, end }
             })
             .collect();
         let mut levels = Vec::new();
@@ -723,11 +557,7 @@ impl Ring<'_> {
             if turns > 0 && distance(root.centre, moved(root.centre)) > reach {
                 continue;
             }
-            let other = if turns == 0 {
-                first.clone()
-            } else {
-                self.tooth_with_neighbours(i64::from(turns))
-            };
+            let other = if turns == 0 { first.clone() } else { self.tooth_with_neighbours(i64::from(turns)) };
             let top = levels.len().saturating_sub(1);
             let mut waiting: Vec<(usize, usize, usize, usize)> = vec![(top, 0, top, 0)];
             while let Some((la, ia, lb, ib)) = waiting.pop() {
@@ -735,8 +565,7 @@ impl Ring<'_> {
                 if work > allowed {
                     return Err(INTRICATE);
                 }
-                let node =
-                    |l: usize, i: usize| levels.get(l).and_then(|level| level.get(i)).copied();
+                let node = |l: usize, i: usize| levels.get(l).and_then(|level| level.get(i)).copied();
                 let (Some(a), Some(b)) = (node(la, ia), node(lb, ib)) else {
                     continue;
                 };
@@ -748,11 +577,7 @@ impl Ring<'_> {
                     if l == 0 {
                         return Vec::new();
                     }
-                    [2 * i, 2 * i + 1]
-                        .into_iter()
-                        .filter(|&j| node(l - 1, j).is_some())
-                        .map(|j| (l - 1, j))
-                        .collect()
+                    [2 * i, 2 * i + 1].into_iter().filter(|&j| node(l - 1, j).is_some()).map(|j| (l - 1, j)).collect()
                 };
                 if itself {
                     if la == 0 {
@@ -811,10 +636,7 @@ fn chords_cross(a: &[Point], b: &[Point], i: usize, j: usize, same: bool, eps: f
     if lp > eps && lu > eps {
         let (dp, dq) = (side(u, v, p) / lu, side(u, v, q) / lu);
         let (du, dv) = (side(p, q, u) / lp, side(p, q, v) / lp);
-        if dp * dq < 0.0
-            && du * dv < 0.0
-            && dp.abs().min(dq.abs()).min(du.abs()).min(dv.abs()) > eps
-        {
+        if dp * dq < 0.0 && du * dv < 0.0 && dp.abs().min(dq.abs()).min(du.abs()).min(dv.abs()) > eps {
             return true;
         }
     }
@@ -825,15 +647,11 @@ fn chords_cross(a: &[Point], b: &[Point], i: usize, j: usize, same: bool, eps: f
             return false;
         }
         let off = side(from, to, at) / length;
-        let along = ((at[0] - from[0]) * (to[0] - from[0]) + (at[1] - from[1]) * (to[1] - from[1]))
-            / length;
+        let along = ((at[0] - from[0]) * (to[0] - from[0]) + (at[1] - from[1]) * (to[1] - from[1])) / length;
         if !(off.abs() <= eps && along > 2.0 * eps && along < length - 2.0 * eps) {
             return false;
         }
-        let (was, will) = (
-            side(from, to, before) / length,
-            side(from, to, after) / length,
-        );
+        let (was, will) = (side(from, to, before) / length, side(from, to, after) / length);
         was * will < 0.0 && was.abs() > eps && will.abs() > eps
     };
     if through(o, p, q, u, v) || through(t, u, v, p, q) {
@@ -843,10 +661,7 @@ fn chords_cross(a: &[Point], b: &[Point], i: usize, j: usize, same: bool, eps: f
     // the second pass's neighbours lies on each side of the first pass.
     if distance(p, u) <= 2.0 * eps {
         let directions = [o, q, t, v].map(|x| [x[0] - p[0], x[1] - p[1]]);
-        if directions
-            .iter()
-            .any(|d| !(det::hypot(d[0], d[1]) > 2.0 * eps))
-        {
+        if directions.iter().any(|d| !(det::hypot(d[0], d[1]) > 2.0 * eps)) {
             return false;
         }
         let [back, ahead, other_back, other_ahead] = directions;
@@ -857,12 +672,8 @@ fn chords_cross(a: &[Point], b: &[Point], i: usize, j: usize, same: bool, eps: f
             det::atan2(cross, dot).rem_euclid(TAU)
         };
         let (sector, x, y) = (turn_to(ahead), turn_to(other_back), turn_to(other_ahead));
-        let close =
-            |angle: f64, to: f64| (angle - to).abs() < 1e-9 || (angle - to).abs() > TAU - 1e-9;
-        if [x, y]
-            .iter()
-            .any(|&angle| close(angle, 0.0) || close(angle, sector))
-        {
+        let close = |angle: f64, to: f64| (angle - to).abs() < 1e-9 || (angle - to).abs() > TAU - 1e-9;
+        if [x, y].iter().any(|&angle| close(angle, 0.0) || close(angle, sector)) {
             return false;
         }
         return (x < sector) != (y < sector);
@@ -924,34 +735,20 @@ pub(super) fn sampled(
     // The last place is `to` itself, not a rounded sum that only comes close to it: the proof then
     // covers the curve to the very parameter the next stretch of a piece starts from.
     let place = |i: u32| {
-        if i >= START {
-            to
-        } else {
-            from + (to - from) * f64::from(i) / f64::from(START)
-        }
+        if i >= START { to } else { from + (to - from) * f64::from(i) / f64::from(START) }
     };
     let mut out = vec![at(from)];
     // The stretches still to settle, the next one on top.
-    let mut waiting: Vec<(Placed, Placed)> = (0..START)
-        .rev()
-        .map(|i| (placed(place(i)), placed(place(i + 1))))
-        .collect();
+    let mut waiting: Vec<(Placed, Placed)> = (0..START).rev().map(|i| (placed(place(i)), placed(place(i + 1)))).collect();
     while let Some(((t0, p0, e0), (t1, p1, e1))) = waiting.pop() {
-        let (quarter, middle, three_quarters) = (
-            0.75 * t0 + 0.25 * t1,
-            0.5 * (t0 + t1),
-            0.25 * t0 + 0.75 * t1,
-        );
+        let (quarter, middle, three_quarters) = (0.75 * t0 + 0.25 * t1, 0.5 * (t0 + t1), 0.25 * t0 + 0.75 * t1);
         let at_middle = placed(middle);
         // The largest of the three, and not a number if any of them is not (`f64::max` would drop
         // it, and the curve would pass for finite).
         let probe = [at(quarter), at_middle.1, at(three_quarters)]
             .into_iter()
             .map(|p| off_chord(p, p0, p1))
-            .fold(
-                0.0,
-                |most: f64, d| if d.is_nan() || d > most { d } else { most },
-            );
+            .fold(0.0, |most: f64, d| if d.is_nan() || d > most { d } else { most });
         // A stretch that cannot be halved any more is as fine as numbers allow.
         let halvable = middle > t0.min(t1) && middle < t0.max(t1);
         if probe.is_nan() {
@@ -963,11 +760,7 @@ pub(super) fn sampled(
             let width = next_up((t1 - t0).abs());
             let near = bend(t0.min(t1), t0.max(t1));
             // The larger of the two ends' proved errors; not a number proves nothing.
-            let e = if e0.is_nan() || e1.is_nan() {
-                f64::INFINITY
-            } else {
-                e0.max(e1)
-            };
+            let e = if e0.is_nan() || e1.is_nan() { f64::INFINITY } else { e0.max(e1) };
             let proved = bound::chord_bound(width, p0, p1, e, &near);
             if proved <= tolerance {
                 out.push(p1);
@@ -1017,29 +810,19 @@ impl Outline {
     /// `teeth` is how many times the tooth repeats around the axis; a shape that does not repeat (a
     /// keyed bore, a spline with a master tooth) is an outline of one tooth that closes onto
     /// itself.
-    pub fn new(teeth: u32, tooth: Vec<Piece>, tolerance: f64) -> crate::Result<Outline> {
-        Self::new_typed(teeth, tooth, tolerance)
-            .map_err(|e| SolidError::teeth("teeth::outline::Outline::new", e))
+    pub fn new(teeth: u32, tooth: Vec<Piece>, tolerance: f64) -> solidcore::Result<Outline> {
+        Self::new_typed(teeth, tooth, tolerance).map_err(|e| SolidError::teeth("teeth::outline::Outline::new", e))
     }
 
     /// [`Outline::new`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-    pub(crate) fn new_typed(
-        teeth: u32,
-        tooth: Vec<Piece>,
-        tolerance: f64,
-    ) -> Result<Outline, TeethFailure> {
+    pub(crate) fn new_typed(teeth: u32, tooth: Vec<Piece>, tolerance: f64) -> Result<Outline, TeethFailure> {
         const OPEN: TeethFailure = TeethFailure::Invalid(Why::PiecesDoNotJoin);
         const TOO_FINE: TeethFailure = TeethFailure::Invalid(Why::OutlineTooFine);
         const NOT_FINITE: TeethFailure = TeethFailure::Invalid(Why::OutlineNotFinite);
         let tolerance = checked_tolerance(tolerance)?;
-        if teeth == 0 || teeth > crate::teeth::MAX_TEETH {
-            let (value, up_to) = (f64::from(teeth), f64::from(crate::teeth::MAX_TEETH));
-            return Err(TeethFailure::OutOfRange {
-                what: "teeth",
-                value,
-                above: 0.0,
-                up_to,
-            });
+        if teeth == 0 || teeth > crate::MAX_TEETH {
+            let (value, up_to) = (f64::from(teeth), f64::from(crate::MAX_TEETH));
+            return Err(TeethFailure::OutOfRange { what: "teeth", value, above: 0.0, up_to });
         }
         let mut size = 0.0_f64;
         let mut chain = Vec::new();
@@ -1050,38 +833,18 @@ impl Outline {
         for (piece, gap) in tooth.iter().zip(&gaps) {
             for p in [piece.start(), piece.end()] {
                 let [x, y] = p.ok_or(OPEN)?;
-                if !(x.is_finite()
-                    && y.is_finite()
-                    && x.abs() <= MAX_LENGTH
-                    && y.abs() <= MAX_LENGTH)
-                {
+                if !(x.is_finite() && y.is_finite() && x.abs() <= MAX_LENGTH && y.abs() <= MAX_LENGTH) {
                     return Err(NOT_FINITE);
                 }
                 size = size.max(x.abs()).max(y.abs());
             }
             if let Piece::Curve { points, .. } = piece {
-                if points.len() < 2
-                    || points.len() > MAX_CURVE_POINTS
-                    || points.iter().flatten().any(|v| !v.is_finite())
-                {
+                if points.len() < 2 || points.len() > MAX_CURVE_POINTS || points.iter().flatten().any(|v| !v.is_finite()) {
                     return Err(NOT_FINITE);
                 }
             }
-            if let Piece::Arc {
-                centre,
-                radius,
-                start,
-                sweep,
-                ..
-            } = piece
-            {
-                if !(centre
-                    .iter()
-                    .chain([radius, start, sweep])
-                    .all(|v| v.is_finite())
-                    && *radius >= 0.0
-                    && sweep.abs() <= TAU)
-                {
+            if let Piece::Arc { centre, radius, start, sweep, .. } = piece {
+                if !(centre.iter().chain([radius, start, sweep]).all(|v| v.is_finite()) && *radius >= 0.0 && sweep.abs() <= TAU) {
                     return Err(NOT_FINITE);
                 }
             }
@@ -1116,23 +879,14 @@ impl Outline {
         if chain.len().saturating_mul(teeth as usize) < 3 {
             return Err(TeethFailure::Invalid(Why::TooCoarse));
         }
-        let ring = Ring {
-            chain: &chain,
-            teeth,
-        };
+        let ring = Ring { chain: &chain, teeth };
         if !(ring.doubled_area() > 0.0) {
             return Err(TeethFailure::Invalid(Why::NotCounterClockwise));
         }
         if ring.crosses_itself(1e-9 * (1.0 + size.max(radii.1)))? {
             return Err(TeethFailure::Invalid(Why::CrossesItself));
         }
-        Ok(Outline {
-            teeth,
-            tooth,
-            tolerance,
-            chain,
-            radii,
-        })
+        Ok(Outline { teeth, tooth, tolerance, chain, radii })
     }
 
     /// How many teeth the part has.
@@ -1181,34 +935,18 @@ impl Outline {
 /// about the axis by `turn` (radians). For a caller that keeps an outline it was given as data.
 /// Refused: a count of teeth no outline has, a tolerance that is not accepted, a turn or a piece
 /// that is not finite, and more points than [`MAX_OUTLINE_POINTS`].
-pub fn points_of(
-    teeth: u32,
-    tooth: &[Piece],
-    tolerance: f64,
-    turn: f64,
-) -> crate::Result<Vec<Point>> {
-    points_of_typed(teeth, tooth, tolerance, turn)
-        .map_err(|e| SolidError::teeth("teeth::outline::points_of", e))
+pub fn points_of(teeth: u32, tooth: &[Piece], tolerance: f64, turn: f64) -> solidcore::Result<Vec<Point>> {
+    points_of_typed(teeth, tooth, tolerance, turn).map_err(|e| SolidError::teeth("teeth::outline::points_of", e))
 }
 
 /// [`points_of`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn points_of_typed(
-    teeth: u32,
-    tooth: &[Piece],
-    tolerance: f64,
-    turn: f64,
-) -> Result<Vec<Point>, TeethFailure> {
+pub(crate) fn points_of_typed(teeth: u32, tooth: &[Piece], tolerance: f64, turn: f64) -> Result<Vec<Point>, TeethFailure> {
     const TOO_FINE: TeethFailure = TeethFailure::Invalid(Why::OutlineTooFine);
     const NOT_FINITE: TeethFailure = TeethFailure::Invalid(Why::OutlineNotFinite);
     let tolerance = checked_tolerance(tolerance)?;
-    if teeth == 0 || teeth > crate::teeth::MAX_TEETH {
-        let (value, up_to) = (f64::from(teeth), f64::from(crate::teeth::MAX_TEETH));
-        return Err(TeethFailure::OutOfRange {
-            what: "teeth",
-            value,
-            above: 0.0,
-            up_to,
-        });
+    if teeth == 0 || teeth > crate::MAX_TEETH {
+        let (value, up_to) = (f64::from(teeth), f64::from(crate::MAX_TEETH));
+        return Err(TeethFailure::OutOfRange { what: "teeth", value, above: 0.0, up_to });
     }
     let mut chain: Vec<Point> = Vec::new();
     // As in `Outline::new`: the gap a piece's closing chord bridges is counted in its tolerance.
@@ -1277,15 +1015,8 @@ pub struct SpaceSection {
 /// (counter-clockwise).
 fn top_arc(piece: &Piece, top: f64) -> Option<(f64, f64, f64)> {
     match piece {
-        Piece::Arc {
-            centre,
-            radius,
-            start,
-            sweep,
-            ..
-        } if det::hypot(centre[0], centre[1]) <= 1e-9 * (1.0 + top)
-            && (radius - top).abs() <= 1e-6 * (1.0 + top)
-            && *sweep > 1e-12 =>
+        Piece::Arc { centre, radius, start, sweep, .. }
+            if det::hypot(centre[0], centre[1]) <= 1e-9 * (1.0 + top) && (radius - top).abs() <= 1e-6 * (1.0 + top) && *sweep > 1e-12 =>
         {
             Some((*radius, *start, *sweep))
         }
@@ -1296,38 +1027,13 @@ fn top_arc(piece: &Piece, top: f64) -> Option<(f64, f64, f64)> {
 /// A piece run the other way: the same curve from its end to its start.
 pub(super) fn reversed_piece(piece: &Piece) -> Piece {
     match piece {
-        Piece::Arc {
-            centre,
-            radius,
-            start,
-            sweep,
-            role,
-        } => Piece::Arc {
-            centre: *centre,
-            radius: *radius,
-            start: start + sweep,
-            sweep: -sweep,
-            role: *role,
-        },
-        Piece::Line { from, to, role } => Piece::Line {
-            from: *to,
-            to: *from,
-            role: *role,
-        },
-        Piece::Curve { points, role } => Piece::Curve {
-            points: points.iter().rev().copied().collect(),
-            role: *role,
-        },
-        Piece::Spline {
-            degree,
-            knots,
-            control,
-            role,
-        } => {
-            let (first, last) = (
-                knots.first().copied().unwrap_or(0.0),
-                knots.last().copied().unwrap_or(1.0),
-            );
+        Piece::Arc { centre, radius, start, sweep, role } => {
+            Piece::Arc { centre: *centre, radius: *radius, start: start + sweep, sweep: -sweep, role: *role }
+        }
+        Piece::Line { from, to, role } => Piece::Line { from: *to, to: *from, role: *role },
+        Piece::Curve { points, role } => Piece::Curve { points: points.iter().rev().copied().collect(), role: *role },
+        Piece::Spline { degree, knots, control, role } => {
+            let (first, last) = (knots.first().copied().unwrap_or(0.0), knots.last().copied().unwrap_or(1.0));
             Piece::Spline {
                 degree: *degree,
                 knots: knots.iter().rev().map(|&k| first + last - k).collect(),
@@ -1357,24 +1063,13 @@ fn near_angle(angle: f64, near: f64) -> f64 {
 /// Refused: an angle that is not a number, a radius that is not above the outline's largest radius
 /// (and at most [`MAX_LENGTH`]), an outline with no tooth top or point near the angle, and two tops
 /// with nothing between them.
-pub fn space_section(outline: &Outline, tooth_at: f64, out_to: f64) -> crate::Result<SpaceSection> {
-    space_section_typed(outline, tooth_at, out_to)
-        .map_err(|e| SolidError::teeth("teeth::outline::space_section", e))
+pub fn space_section(outline: &Outline, tooth_at: f64, out_to: f64) -> solidcore::Result<SpaceSection> {
+    space_section_typed(outline, tooth_at, out_to).map_err(|e| SolidError::teeth("teeth::outline::space_section", e))
 }
 
 /// [`space_section`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn space_section_typed(
-    outline: &Outline,
-    tooth_at: f64,
-    out_to: f64,
-) -> Result<SpaceSection, TeethFailure> {
-    space_section_of_typed(
-        outline.teeth(),
-        outline.tooth(),
-        outline.radii().1,
-        tooth_at,
-        out_to,
-    )
+pub(crate) fn space_section_typed(outline: &Outline, tooth_at: f64, out_to: f64) -> Result<SpaceSection, TeethFailure> {
+    space_section_of_typed(outline.teeth(), outline.tooth(), outline.radii().1, tooth_at, out_to)
 }
 
 /// [`space_section`] for an outline held as its plain parts: the count of `teeth`, the pieces of
@@ -1382,39 +1077,21 @@ pub(crate) fn space_section_typed(
 /// given as data: the outline was checked when it was made, and this reads no more of it than these
 /// three. Refused as [`space_section`] refuses, and for a count of teeth or a largest radius that
 /// no outline has.
-pub fn space_section_of(
-    teeth: u32,
-    tooth: &[Piece],
-    top: f64,
-    tooth_at: f64,
-    out_to: f64,
-) -> crate::Result<SpaceSection> {
-    space_section_of_typed(teeth, tooth, top, tooth_at, out_to)
-        .map_err(|e| SolidError::teeth("teeth::outline::space_section_of", e))
+pub fn space_section_of(teeth: u32, tooth: &[Piece], top: f64, tooth_at: f64, out_to: f64) -> solidcore::Result<SpaceSection> {
+    space_section_of_typed(teeth, tooth, top, tooth_at, out_to).map_err(|e| SolidError::teeth("teeth::outline::space_section_of", e))
 }
 
 /// [`space_section_of`] with its failure as a [`TeethFailure`], for the tooth module's own
 /// callers.
-pub(crate) fn space_section_of_typed(
-    teeth: u32,
-    tooth: &[Piece],
-    top: f64,
-    tooth_at: f64,
-    out_to: f64,
-) -> Result<SpaceSection, TeethFailure> {
+pub(crate) fn space_section_of_typed(teeth: u32, tooth: &[Piece], top: f64, tooth_at: f64, out_to: f64) -> Result<SpaceSection, TeethFailure> {
     const NO_TOP: TeethFailure = TeethFailure::Invalid(Why::NoTopNearAngle);
     const NO_SPACE: TeethFailure = TeethFailure::Invalid(Why::TopsMeet);
     if !tooth_at.is_finite() {
         return Err(TeethFailure::Invalid(Why::ToothAngleNotANumber));
     }
-    if teeth == 0 || teeth > crate::teeth::MAX_TEETH {
-        let (value, up_to) = (f64::from(teeth), f64::from(crate::teeth::MAX_TEETH));
-        return Err(TeethFailure::OutOfRange {
-            what: "teeth",
-            value,
-            above: 0.0,
-            up_to,
-        });
+    if teeth == 0 || teeth > crate::MAX_TEETH {
+        let (value, up_to) = (f64::from(teeth), f64::from(crate::MAX_TEETH));
+        return Err(TeethFailure::OutOfRange { what: "teeth", value, above: 0.0, up_to });
     }
     let top = in_range("largest radius", top, 0.0, MAX_LENGTH)?;
     let out_to = in_range("radius", out_to, top, MAX_LENGTH)?;
@@ -1424,10 +1101,7 @@ pub(crate) fn space_section_of_typed(
     let piece_at = |k: usize| -> Option<Piece> {
         let piece = tooth.get(k.checked_rem(count)?)?;
         let turns = k.checked_div(count)? as f64; // a count of pieces, far below 2^52
-        Some(crate::teeth::master_spline::turned_piece(
-            piece,
-            pitch * turns,
-        ))
+        Some(crate::master_spline::turned_piece(piece, pitch * turns))
     };
     let total = count.saturating_mul(teeth as usize);
     if total == 0 {
@@ -1452,13 +1126,7 @@ pub(crate) fn space_section_of_typed(
         let (r0, s0, w0) = top_arc(&start_piece, top).ok_or(NO_TOP)?;
         let from = s0 + 0.75 * w0;
         let role = start_piece.role();
-        let mut inner = vec![Piece::Arc {
-            centre: [0.0, 0.0],
-            radius: r0,
-            start: from,
-            sweep: s0 + w0 - from,
-            role,
-        }];
+        let mut inner = vec![Piece::Arc { centre: [0.0, 0.0], radius: r0, start: from, sweep: s0 + w0 - from, role }];
         let mut j = k + 1;
         let end = loop {
             if j > k + total {
@@ -1475,25 +1143,14 @@ pub(crate) fn space_section_of_typed(
             return Err(NO_SPACE);
         }
         let (r1, s1, w1, role) = end;
-        inner.push(Piece::Arc {
-            centre: [0.0, 0.0],
-            radius: r1,
-            start: s1,
-            sweep: 0.25 * w1,
-            role,
-        });
+        inner.push(Piece::Arc { centre: [0.0, 0.0], radius: r1, start: s1, sweep: 0.25 * w1, role });
         (inner, from, s1 + 0.25 * w1, true)
     } else {
         // Teeth that come to a point: from the point nearest the angle to the next point.
         let point_start = (0..total)
             .filter_map(|k| {
                 let p = piece_at(k)?.start()?;
-                near_point(p).then(|| {
-                    (
-                        k,
-                        (near_angle(det::atan2(p[1], p[0]), tooth_at) - tooth_at).abs(),
-                    )
-                })
+                near_point(p).then(|| (k, (near_angle(det::atan2(p[1], p[0]), tooth_at) - tooth_at).abs()))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         let (k, _) = point_start.ok_or(NO_TOP)?;
@@ -1514,12 +1171,7 @@ pub(crate) fn space_section_of_typed(
             }
         }
         let p1 = inner.last().and_then(Piece::end).ok_or(NO_TOP)?;
-        (
-            inner,
-            det::atan2(p0[1], p0[0]),
-            det::atan2(p1[1], p1[0]),
-            false,
-        )
+        (inner, det::atan2(p0[1], p0[0]), det::atan2(p1[1], p1[0]), false)
     };
     // The end a little less than a whole turn on from the start.
     let to = from + (to - from).rem_euclid(TAU);
@@ -1528,50 +1180,18 @@ pub(crate) fn space_section_of_typed(
     }
     let low_start = inner.first().and_then(Piece::start).ok_or(NO_TOP)?;
     let low_end = inner.last().and_then(Piece::end).ok_or(NO_TOP)?;
-    let (high_start, high_end) = (
-        on_circle([0.0, 0.0], out_to, from),
-        on_circle([0.0, 0.0], out_to, to),
-    );
+    let (high_start, high_end) = (on_circle([0.0, 0.0], out_to, from), on_circle([0.0, 0.0], out_to, to));
     // The pieces between the tops (where the teeth have tops, the first and the last gathered are
     // pieces of them).
-    let between = if apart {
-        inner.get(1..inner.len().saturating_sub(1)).unwrap_or(&[])
-    } else {
-        inner.as_slice()
-    };
+    let between = if apart { inner.get(1..inner.len().saturating_sub(1)).unwrap_or(&[]) } else { inner.as_slice() };
     let floor: Vec<Piece> = between.iter().rev().map(reversed_piece).collect();
-    let corners = (
-        floor.first().and_then(Piece::start).ok_or(NO_SPACE)?,
-        floor.last().and_then(Piece::end).ok_or(NO_SPACE)?,
-    );
+    let corners = (floor.first().and_then(Piece::start).ok_or(NO_SPACE)?, floor.last().and_then(Piece::end).ok_or(NO_SPACE)?);
     // Clockwise as gathered: along the outline, out, back along the circle, in. Then run the other
     // way.
     let mut clockwise = inner;
-    clockwise.push(Piece::Line {
-        from: low_end,
-        to: high_end,
-        role: Role::Tip,
-    });
-    clockwise.push(Piece::Arc {
-        centre: [0.0, 0.0],
-        radius: out_to,
-        start: to,
-        sweep: from - to,
-        role: Role::Tip,
-    });
-    clockwise.push(Piece::Line {
-        from: high_start,
-        to: low_start,
-        role: Role::Tip,
-    });
+    clockwise.push(Piece::Line { from: low_end, to: high_end, role: Role::Tip });
+    clockwise.push(Piece::Arc { centre: [0.0, 0.0], radius: out_to, start: to, sweep: from - to, role: Role::Tip });
+    clockwise.push(Piece::Line { from: high_start, to: low_start, role: Role::Tip });
     let pieces = clockwise.iter().rev().map(reversed_piece).collect();
-    Ok(SpaceSection {
-        pieces,
-        floor,
-        corners,
-        middle: 0.5 * (from + to),
-        from,
-        to,
-        apart,
-    })
+    Ok(SpaceSection { pieces, floor, corners, middle: 0.5 * (from + to), from, to, apart })
 }

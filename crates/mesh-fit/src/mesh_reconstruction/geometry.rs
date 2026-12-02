@@ -2,11 +2,11 @@
 //!
 //! Deviations: no upstream counterpart. No recursion.
 
-use crate::eval::Frame;
-use crate::math::det;
-use crate::math::{Vec2, Vec3};
-use crate::prism::profile::{cross2, Loop2, Region2, Seg2};
-use crate::Result;
+use solidcore::Result;
+use solidcore::eval::Frame;
+use solidcore::math::det;
+use solidcore::math::{Vec2, Vec3};
+use solidcore::prism::profile::{Loop2, Region2, Seg2, cross2};
 
 /// The scale-independent normalization used by the reconstruction's normal and chord tests.
 const MIN_DIRECTION: f64 = 1e-9;
@@ -26,21 +26,13 @@ pub(super) struct MeshPlane {
 impl MeshPlane {
     pub(super) fn from_normal(origin: Vec3, normal: Vec3) -> Option<Self> {
         let normal = normalize(normal)?;
-        let candidate = if normal.z.abs() > 0.9 {
-            Vec3::X
-        } else {
-            Vec3::Z.cross(normal)
-        };
+        let candidate = if normal.z.abs() > 0.9 { Vec3::X } else { Vec3::Z.cross(normal) };
         let x = normalize(candidate - normal * candidate.dot(normal))?;
         let y = normal.cross(x);
         let x = normalize(x)?;
         let normal = normalize(x.cross(y))?;
         let y = normalize(normal.cross(x))?;
-        origin
-            .to_array()
-            .iter()
-            .all(|value| value.is_finite())
-            .then_some(Self { origin, x, y })
+        origin.to_array().iter().all(|value| value.is_finite()).then_some(Self { origin, x, y })
     }
 
     pub(super) fn normal(&self) -> Vec3 {
@@ -53,11 +45,7 @@ impl MeshPlane {
     }
 
     pub(super) fn frame(&self) -> Frame {
-        Frame {
-            origin: self.origin.to_array(),
-            x_axis: self.x.to_array(),
-            y_axis: self.y.to_array(),
-        }
+        Frame { origin: self.origin.to_array(), x_axis: self.x.to_array(), y_axis: self.y.to_array() }
     }
 }
 
@@ -100,13 +88,7 @@ impl PlanarVector for Vec2 {
 
 /// Predecessor, vertex and successor for every vertex, beginning at index zero.
 pub(super) fn corners(points: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2, Vec2)> + '_ {
-    points
-        .iter()
-        .cycle()
-        .skip(points.len().saturating_sub(1))
-        .zip(points)
-        .zip(points.iter().cycle().skip(1))
-        .map(|((&a, &b), &c)| (a, b, c))
+    points.iter().cycle().skip(points.len().saturating_sub(1)).zip(points).zip(points.iter().cycle().skip(1)).map(|((&a, &b), &c)| (a, b, c))
 }
 
 /// Start at the sharpest join so a cyclic seam does not interrupt a circular run.
@@ -120,51 +102,25 @@ pub(super) fn ring_at_sharpest_corner(points: &[Vec2]) -> Vec<Vec2> {
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map_or(0, |(i, _)| i);
-    points
-        .iter()
-        .cycle()
-        .skip(offset)
-        .take(points.len() + 1)
-        .copied()
-        .collect()
+    points.iter().cycle().skip(offset).take(points.len() + 1).copied().collect()
 }
 
 pub(super) fn polygon(points: &[Vec2]) -> Loop2 {
-    let segs = points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .map(|(&a, &b)| Seg2::Line { a, b })
-        .collect();
+    let segs = points.iter().zip(points.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect();
     Loop2 { segs }
 }
 
 pub(super) fn circle(center: Vec2, radius: f64) -> Loop2 {
-    Loop2 {
-        segs: vec![Seg2::Arc {
-            center,
-            radius,
-            start: 0.,
-            sweep: std::f64::consts::TAU,
-        }],
-    }
+    Loop2 { segs: vec![Seg2::Arc { center, radius, start: 0., sweep: std::f64::consts::TAU }] }
 }
 
 pub(super) fn distance_to_segment(segment: &Seg2, point: Vec2) -> f64 {
     let param = match *segment {
         Seg2::Line { a, b } => {
             let direction = b - a;
-            if a == b {
-                0.
-            } else {
-                ((point - a).dot(direction) / direction.len2()).clamp(0., 1.)
-            }
+            if a == b { 0. } else { ((point - a).dot(direction) / direction.len2()).clamp(0., 1.) }
         }
-        Seg2::Arc {
-            center,
-            start,
-            sweep,
-            ..
-        } => {
+        Seg2::Arc { center, start, sweep, .. } => {
             let offset = point - center;
             let angle = det::atan2(offset.y, offset.x);
             let along = ((angle - start) * sweep.signum()).rem_euclid(std::f64::consts::TAU);
@@ -190,11 +146,7 @@ pub(super) fn segment_length(segment: &Seg2) -> f64 {
 }
 
 pub(super) fn ccw(lp: &Loop2) -> Result<Loop2> {
-    Ok(if lp.signed_area()?.value >= 0. {
-        lp.clone()
-    } else {
-        lp.reversed()
-    })
+    Ok(if lp.signed_area()?.value >= 0. { lp.clone() } else { lp.reversed() })
 }
 
 fn contains(lp: &Loop2, probe: Vec2) -> Option<bool> {
@@ -225,10 +177,7 @@ pub(super) fn nest_regions(raw: &[Loop2], fitted: &[Loop2]) -> Result<Option<Vec
             }
         }
         if owners % 2 == 0 {
-            regions.push(Region2 {
-                outer: ccw(outline)?,
-                holes: Vec::new(),
-            });
+            regions.push(Region2 { outer: ccw(outline)?, holes: Vec::new() });
         } else {
             holes.push((probe, ccw(outline)?.reversed()));
         }

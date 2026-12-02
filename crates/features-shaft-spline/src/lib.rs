@@ -33,7 +33,7 @@
 //!   the Bezier pieces of a profile, a degree a profile does not hold lowered within a stated
 //!   tolerance. What a CAD kernel holds as one edge. The splines are the kernel's NURBS curves:
 //!   evaluated, solved for, cut into pieces and bounded by the kernel's own routines
-//!   ([`crate::nurbs`]).
+//!   ([`solidcore::nurbs`]).
 //! - [`shaft_spline`]: a spline on a shaft and in its hub planned from one set of numbers, with
 //!   every refusal naming the number to change.
 //! - [`seat`]: where a spline sits on a round face of a part (the frame at its free end, angle 0
@@ -58,12 +58,12 @@
 //! itself, so that no module hands out an outline that cannot be made. The modules refuse such
 //! numbers earlier with reasons of their own where they can.
 //!
-//! Every public function returns [`crate::Result`]; a refusal is a [`crate::SolidError::Failed`]
-//! whose reason is a [`TeethFailure`] (read it with [`crate::SolidError::teeth_failure`]) and
+//! Every public function returns [`solidcore::Result`]; a refusal is a [`solidcore::SolidError::Failed`]
+//! whose reason is a [`TeethFailure`] (read it with [`solidcore::SolidError::teeth_failure`]) and
 //! whose operation names the function.
 //!
 //! ```
-//! use solidcore::teeth::involute::{External, Fit, hub_for, spline_pair};
+//! use crate::involute::{External, Fit, hub_for, spline_pair};
 //!
 //! // A splined shaft: 20 teeth of module 1.5 with 30 degree flanks, cut by a round-tipped rack.
 //! let shaft = External {
@@ -102,6 +102,8 @@
 //! hostile: every number is checked before it is used, and work that would grow past a stated bound
 //! is refused rather than done.
 
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![forbid(unsafe_code)]
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing range tests, kept as written
 
 pub(crate) mod bound;
@@ -121,44 +123,21 @@ pub mod straight;
 #[cfg(test)]
 mod tests;
 
-pub use crate::error::teeth::{PlanRefusal, ProfileWhy, TeethFailure, Why};
 pub use mesh::Material;
 pub use outline::{Outline, Piece, Point, Role};
 pub use pair::{Gaps, Motion, Pair, Part};
+pub use solidcore::error::teeth::{PlanRefusal, ProfileWhy, TeethFailure, Why};
 
 /// `value` if it is finite, above `above` and at most `up_to`; otherwise
 /// [`TeethFailure::OutOfRange`] naming `what`.
-pub(crate) fn in_range(
-    what: &'static str,
-    value: f64,
-    above: f64,
-    up_to: f64,
-) -> Result<f64, TeethFailure> {
-    if value.is_finite() && value > above && value <= up_to {
-        Ok(value)
-    } else {
-        Err(TeethFailure::OutOfRange {
-            what,
-            value,
-            above,
-            up_to,
-        })
-    }
+pub(crate) fn in_range(what: &'static str, value: f64, above: f64, up_to: f64) -> Result<f64, TeethFailure> {
+    if value.is_finite() && value > above && value <= up_to { Ok(value) } else { Err(TeethFailure::OutOfRange { what, value, above, up_to }) }
 }
 
 /// `value` if it is finite, at least zero and at most `up_to`; otherwise
 /// [`TeethFailure::OutOfRange`] naming `what` (above 0).
 pub(crate) fn zero_up_to(what: &'static str, value: f64, up_to: f64) -> Result<f64, TeethFailure> {
-    if value.is_finite() && value >= 0.0 && value <= up_to {
-        Ok(value)
-    } else {
-        Err(TeethFailure::OutOfRange {
-            what,
-            value,
-            above: 0.0,
-            up_to,
-        })
-    }
+    if value.is_finite() && value >= 0.0 && value <= up_to { Ok(value) } else { Err(TeethFailure::OutOfRange { what, value, above: 0.0, up_to }) }
 }
 
 /// The most points one curve of an outline may have. A tolerance that would need more is refused.
@@ -173,3 +152,5 @@ pub const MAX_TEETH: u32 = 2_000;
 
 /// The largest length accepted, in millimetres.
 pub const MAX_LENGTH: f64 = 100_000.0;
+pub mod convert;
+pub mod ops;

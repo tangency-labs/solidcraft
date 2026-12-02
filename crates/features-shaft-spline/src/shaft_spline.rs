@@ -4,9 +4,9 @@
 //! command or a cut.
 //!
 //! [`plan`] takes [`SplineNumbers`] (lengths in millimetres, angles in degrees) and gives a
-//! [`SplinePlan`], or refuses with a [`crate::error::teeth::PlanRefusal`] (a
-//! [`crate::SolidError`] whose `teeth_failure()` is `Refused`) that names the number to change as
-//! a [`crate::error::teeth::SplineQuantity`] and says why. A caller that draws the teeth, one that
+//! [`SplinePlan`], or refuses with a [`solidcore::error::teeth::PlanRefusal`] (a
+//! [`solidcore::SolidError`] whose `teeth_failure()` is `Refused`) that names the number to change as
+//! a [`solidcore::error::teeth::SplineQuantity`] and says why. A caller that draws the teeth, one that
 //! cuts them and one that reports them all ask [`plan`], so they cannot disagree about a value:
 //! the plan also holds every angle a caller turns its tools by (the seams, the spaced teeth).
 //!
@@ -17,15 +17,13 @@
 //! any client could use (docs/layers.md §1). No recursion. Inputs are hostile: every number is
 //! checked before it is used.
 
-use crate::error::teeth::{
-    PlanRefusal, RequiredUnit, SplineQuantity, TeethFailure, Why, FILLET_SEPARATION,
-};
-use crate::math::det;
-use crate::teeth::involute::{self, External};
-use crate::teeth::master_spline::{self, Form};
-use crate::teeth::straight::{self, Serration, StraightSpline, TipCorner};
-use crate::teeth::{fit, Pair};
-use crate::SolidError;
+use crate::involute::{self, External};
+use crate::master_spline::{self, Form};
+use crate::straight::{self, Serration, StraightSpline, TipCorner};
+use crate::{Pair, fit};
+use solidcore::SolidError;
+use solidcore::error::teeth::{FILLET_SEPARATION, PlanRefusal, RequiredUnit, SplineQuantity, TeethFailure, Why};
+use solidcore::math::det;
 
 /// The kind of teeth of a shaft spline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -257,7 +255,7 @@ pub struct SplineMade {
 }
 
 /// The largest length or diameter taken, in mm: the tooth modules' own limit.
-const MOST_MM: f64 = crate::teeth::MAX_LENGTH;
+const MOST_MM: f64 = crate::MAX_LENGTH;
 
 /// The shortest splined length taken, in mm.
 pub const LEAST_LENGTH: f64 = 1e-3;
@@ -393,44 +391,19 @@ pub(super) const STRAIGHT_FIT: (Numbers, Reasons) = (
 /// is named in the tooth modules' words, not as a number of the spline. A refusal of the planner
 /// itself comes through as it is.
 pub(super) fn refused(tables: &[(Numbers, Reasons)], e: TeethFailure) -> TeethFailure {
-    let quantity_of = |what: &str| {
-        tables
-            .iter()
-            .flat_map(|(numbers, _)| numbers.iter())
-            .find(|(name, _)| *name == what)
-            .map(|(_, quantity)| *quantity)
-    };
+    let quantity_of =
+        |what: &str| tables.iter().flat_map(|(numbers, _)| numbers.iter()).find(|(name, _)| *name == what).map(|(_, quantity)| *quantity);
     match e {
-        TeethFailure::OutOfRange {
-            what,
-            value,
-            above,
-            up_to,
-        } => TeethFailure::Refused(PlanRefusal::Number {
-            quantity: quantity_of(what),
-            what,
-            value,
-            above,
-            up_to,
-        }),
+        TeethFailure::OutOfRange { what, value, above, up_to } => {
+            TeethFailure::Refused(PlanRefusal::Number { quantity: quantity_of(what), what, value, above, up_to })
+        }
         TeethFailure::Invalid(why) => {
-            let quantity = tables
-                .iter()
-                .flat_map(|(_, reasons)| reasons.iter())
-                .find(|(reason, _)| *reason == why)
-                .map(|(_, quantity)| *quantity);
+            let quantity = tables.iter().flat_map(|(_, reasons)| reasons.iter()).find(|(reason, _)| *reason == why).map(|(_, quantity)| *quantity);
             TeethFailure::Refused(PlanRefusal::Reason { quantity, why })
         }
-        TeethFailure::NotProved {
-            what,
-            asked,
-            reached,
-        } => TeethFailure::Refused(PlanRefusal::Unproved {
-            quantity: quantity_of(what),
-            what,
-            asked,
-            reached,
-        }),
+        TeethFailure::NotProved { what, asked, reached } => {
+            TeethFailure::Refused(PlanRefusal::Unproved { quantity: quantity_of(what), what, asked, reached })
+        }
         planner @ TeethFailure::Refused(_) => planner,
     }
 }
@@ -439,12 +412,8 @@ pub(super) fn refused(tables: &[(Numbers, Reasons)], e: TeethFailure) -> TeethFa
 /// the master spline and says what to change. Matched on the tooth modules' reasons.
 pub(super) fn master_refused(e: TeethFailure) -> TeethFailure {
     match e {
-        TeethFailure::Invalid(Why::NoCornerOnSmallest) => {
-            TeethFailure::Refused(PlanRefusal::MasterToothOut)
-        }
-        TeethFailure::Invalid(Why::NoCornerOnLargest) => {
-            TeethFailure::Refused(PlanRefusal::MasterWideTooth)
-        }
+        TeethFailure::Invalid(Why::NoCornerOnSmallest) => TeethFailure::Refused(PlanRefusal::MasterToothOut),
+        TeethFailure::Invalid(Why::NoCornerOnLargest) => TeethFailure::Refused(PlanRefusal::MasterWideTooth),
         other => refused(&[(&[("teeth", SplineQuantity::Teeth)], &[])], other),
     }
 }
@@ -459,15 +428,8 @@ fn number(value: Option<f64>, quantity: SplineQuantity) -> Result<Option<f64>, T
 }
 
 /// A number the numbers must give for this kind of teeth.
-fn required(
-    value: Option<f64>,
-    quantity: SplineQuantity,
-    unit: RequiredUnit,
-) -> Result<f64, TeethFailure> {
-    number(value, quantity)?.ok_or(TeethFailure::Refused(PlanRefusal::Required {
-        quantity,
-        unit,
-    }))
+fn required(value: Option<f64>, quantity: SplineQuantity, unit: RequiredUnit) -> Result<f64, TeethFailure> {
+    number(value, quantity)?.ok_or(TeethFailure::Refused(PlanRefusal::Required { quantity, unit }))
 }
 
 /// What the numbers make before the master spline: the pair, and the numbers so far.
@@ -478,11 +440,7 @@ struct Made {
 
 /// A report with the numbers every kind has, the rest left empty.
 fn made_of(teeth: u32) -> SplineMade {
-    SplineMade {
-        teeth,
-        positions: teeth,
-        ..SplineMade::default()
-    }
+    SplineMade { teeth, positions: teeth, ..SplineMade::default() }
 }
 
 /// An involute shaft and its hub: the pair with flanks and fillets fitted as splines, and the
@@ -500,17 +458,9 @@ fn involute_pair(n: &SplineNumbers) -> Result<Made, TeethFailure> {
         thinning: number(n.thinning, SplineQuantity::Thinning)?.unwrap_or(0.0),
     };
     let fit = involute::Fit {
-        side_clearance: required(
-            n.side_clearance,
-            SplineQuantity::SideClearance,
-            RequiredUnit::MmBothSidesOnPitch,
-        )?,
+        side_clearance: required(n.side_clearance, SplineQuantity::SideClearance, RequiredUnit::MmBothSidesOnPitch)?,
         hub_addendum: number(n.hub_addendum, SplineQuantity::HubAddendum)?.unwrap_or(0.5),
-        tip_clearance: required(
-            n.tip_clearance,
-            SplineQuantity::TipClearance,
-            RequiredUnit::Mm,
-        )?,
+        tip_clearance: required(n.tip_clearance, SplineQuantity::TipClearance, RequiredUnit::Mm)?,
         hub_fillet_radius: number(n.hub_root_round, SplineQuantity::HubRootRound)?.unwrap_or(0.0),
         form_clearance: number(n.form_clearance, SplineQuantity::FormClearance)?.unwrap_or(0.0),
     };
@@ -526,13 +476,10 @@ fn involute_pair(n: &SplineNumbers) -> Result<Made, TeethFailure> {
     // The splines stay within this of the true curves; the points they are fitted to, within a
     // fortieth of it (SOURCE_SHARE).
     let within = (module * 5e-4).clamp(1e-6, 1e-2);
-    shaft
-        .outline_typed(within * fit::SOURCE_SHARE)
-        .map_err(no)?;
+    shaft.outline_typed(within * fit::SOURCE_SHARE).map_err(no)?;
     let fit_no = |e| refused(&[INVOLUTE_FIT, INVOLUTE_SHAFT], e);
     let hub = involute::hub_for_typed(&shaft, &fit).map_err(fit_no)?;
-    let mut pair =
-        involute::spline_pair_typed(&shaft, &fit, within * fit::SOURCE_SHARE).map_err(fit_no)?;
+    let mut pair = involute::spline_pair_typed(&shaft, &fit, within * fit::SOURCE_SHARE).map_err(fit_no)?;
     pair.first.outline = fit::fitted_typed(&pair.first.outline, within).map_err(no)?;
     pair.second.outline = fit::fitted_typed(&pair.second.outline, within).map_err(fit_no)?;
     let mut made = made_of(n.teeth);
@@ -557,61 +504,25 @@ fn involute_pair(n: &SplineNumbers) -> Result<Made, TeethFailure> {
 
 /// A straight-sided or serrated shaft and its hub, all exact lines and arcs, and the numbers.
 fn straight_pair(n: &SplineNumbers) -> Result<Made, TeethFailure> {
-    let major = required(
-        n.major_diameter,
-        SplineQuantity::MajorDiameter,
-        RequiredUnit::Mm,
-    )?;
-    let minor = required(
-        n.minor_diameter,
-        SplineQuantity::MinorDiameter,
-        RequiredUnit::Mm,
-    )?;
+    let major = required(n.major_diameter, SplineQuantity::MajorDiameter, RequiredUnit::Mm)?;
+    let minor = required(n.minor_diameter, SplineQuantity::MinorDiameter, RequiredUnit::Mm)?;
     let root_round = number(n.root_round, SplineQuantity::RootRound)?.unwrap_or(0.0);
     let tip = match n.tip_corner {
         SplineCorner::Plain => TipCorner::Plain,
-        SplineCorner::Chamfered => TipCorner::Chamfer {
-            size: required(
-                n.tip_size,
-                SplineQuantity::TipSize,
-                RequiredUnit::MmDownTheFlank,
-            )?,
-        },
-        SplineCorner::Rounded => TipCorner::Round {
-            radius: required(
-                n.tip_size,
-                SplineQuantity::TipSize,
-                RequiredUnit::MmRoundRadius,
-            )?,
-        },
+        SplineCorner::Chamfered => TipCorner::Chamfer { size: required(n.tip_size, SplineQuantity::TipSize, RequiredUnit::MmDownTheFlank)? },
+        SplineCorner::Rounded => TipCorner::Round { radius: required(n.tip_size, SplineQuantity::TipSize, RequiredUnit::MmRoundRadius)? },
     };
     let fit = straight::Fit {
-        side_clearance: required(
-            n.side_clearance,
-            SplineQuantity::SideClearance,
-            RequiredUnit::MmEachSideSquareToFlanks,
-        )?,
-        major_clearance: required(
-            n.major_clearance,
-            SplineQuantity::MajorClearance,
-            RequiredUnit::Mm,
-        )?,
-        minor_clearance: required(
-            n.minor_clearance,
-            SplineQuantity::MinorClearance,
-            RequiredUnit::Mm,
-        )?,
+        side_clearance: required(n.side_clearance, SplineQuantity::SideClearance, RequiredUnit::MmEachSideSquareToFlanks)?,
+        major_clearance: required(n.major_clearance, SplineQuantity::MajorClearance, RequiredUnit::Mm)?,
+        minor_clearance: required(n.minor_clearance, SplineQuantity::MinorClearance, RequiredUnit::Mm)?,
         hub_root_round: number(n.hub_root_round, SplineQuantity::HubRootRound)?.unwrap_or(0.0),
         hub_tip_round: number(n.hub_tip_round, SplineQuantity::HubTipRound)?.unwrap_or(0.0),
     };
     // The arcs are exact; the tolerance only says how finely the outline is checked.
     let tolerance = ((major - minor).abs() * 5e-4).clamp(1e-6, 1.0);
     let straight_teeth = n.form == SplineForm::Straight;
-    let shaft_table = if straight_teeth {
-        STRAIGHT_SHAFT
-    } else {
-        SERRATION_SHAFT
-    };
+    let shaft_table = if straight_teeth { STRAIGHT_SHAFT } else { SERRATION_SHAFT };
     let fit_no = |e| refused(&[STRAIGHT_FIT, shaft_table], e);
     let mut made = made_of(n.teeth);
     let (pair, (hub_major, hub_minor), play) = if straight_teeth {
@@ -644,10 +555,7 @@ fn straight_pair(n: &SplineNumbers) -> Result<Made, TeethFailure> {
         shaft.outline_typed(tolerance).map_err(no)?;
         made.sharp_tip_diameter = shaft.sharp_tip_radius_typed().ok().map(|r| 2.0 * r);
         let hub = straight::serration_hub_for_typed(&shaft, &fit).map_err(fit_no)?;
-        let diameters = (
-            hub.major_diameter_typed().map_err(fit_no)?,
-            hub.minor_diameter_typed().map_err(fit_no)?,
-        );
+        let diameters = (hub.major_diameter_typed().map_err(fit_no)?, hub.minor_diameter_typed().map_err(fit_no)?);
         (
             straight::serration_pair_typed(&shaft, &fit, tolerance).map_err(fit_no)?,
             diameters,
@@ -670,12 +578,7 @@ fn straight_pair(n: &SplineNumbers) -> Result<Made, TeethFailure> {
 /// module is `2 radius / (teeth + 2 (addendum + profile_shift))`. None where that divisor or the
 /// module is not a positive finite number.
 #[must_use]
-pub fn module_for_major_radius(
-    teeth: f64,
-    addendum: f64,
-    profile_shift: f64,
-    radius: f64,
-) -> Option<f64> {
+pub fn module_for_major_radius(teeth: f64, addendum: f64, profile_shift: f64, radius: f64) -> Option<f64> {
     let across = teeth + 2.0 * (addendum + profile_shift);
     if across.is_finite() && across > 0.0 {
         let module = 2.0 * radius / across;
@@ -695,12 +598,7 @@ fn fit_to_shaft(n: &mut SplineNumbers, radius: f64) {
     match n.form {
         SplineForm::Involute if n.module.is_none() => {
             // The same values the plan takes where they are left out.
-            n.module = module_for_major_radius(
-                f64::from(n.teeth),
-                n.addendum.unwrap_or(0.5),
-                n.profile_shift.unwrap_or(0.0),
-                radius,
-            );
+            n.module = module_for_major_radius(f64::from(n.teeth), n.addendum.unwrap_or(0.5), n.profile_shift.unwrap_or(0.0), radius);
         }
         SplineForm::Straight | SplineForm::Serration if n.major_diameter.is_none() => {
             n.major_diameter = Some(2.0 * radius);
@@ -724,12 +622,7 @@ fn asked_major_radius(n: &SplineNumbers) -> Option<f64> {
     match n.form {
         SplineForm::Involute => {
             let module = n.module?;
-            Some(
-                module
-                    * (f64::from(n.teeth) / 2.0
-                        + n.addendum.unwrap_or(0.5)
-                        + n.profile_shift.unwrap_or(0.0)),
-            )
+            Some(module * (f64::from(n.teeth) / 2.0 + n.addendum.unwrap_or(0.5) + n.profile_shift.unwrap_or(0.0)))
         }
         SplineForm::Straight | SplineForm::Serration => n.major_diameter.map(|d| d / 2.0),
     }
@@ -767,29 +660,19 @@ pub fn tool_margin(depth: f64) -> f64 {
 /// there is none. The cutter's section (the tooth space from `root` out to `out_to`) must lie on
 /// one side of the cutter's axis with `margin` to spare, so the radius must reach past the depth it
 /// cuts.
-pub fn cutter_radius(diameter: f64, root: f64, out_to: f64, margin: f64) -> crate::Result<f64> {
-    cutter_radius_typed(diameter, root, out_to, margin)
-        .map_err(|e| SolidError::teeth("teeth::shaft_spline::cutter_radius", e))
+pub fn cutter_radius(diameter: f64, root: f64, out_to: f64, margin: f64) -> solidcore::Result<f64> {
+    cutter_radius_typed(diameter, root, out_to, margin).map_err(|e| SolidError::teeth("teeth::shaft_spline::cutter_radius", e))
 }
 
 /// [`cutter_radius`] with its failure as a [`TeethFailure`], for the tooth module's own callers:
 /// always a [`TeethFailure::Refused`] that names the cutter's diameter.
-pub(crate) fn cutter_radius_typed(
-    diameter: f64,
-    root: f64,
-    out_to: f64,
-    margin: f64,
-) -> Result<f64, TeethFailure> {
+pub(crate) fn cutter_radius_typed(diameter: f64, root: f64, out_to: f64, margin: f64) -> Result<f64, TeethFailure> {
     if !(diameter.is_finite() && diameter <= MOST_MM) {
-        return Err(TeethFailure::Refused(PlanRefusal::CutterNotANumber {
-            most: MOST_MM,
-        }));
+        return Err(TeethFailure::Refused(PlanRefusal::CutterNotANumber { most: MOST_MM }));
     }
     let least = out_to - root + margin;
     if !(diameter / 2.0 > least) {
-        return Err(TeethFailure::Refused(PlanRefusal::CutterTooSmall {
-            at_least: 2.0 * least,
-        }));
+        return Err(TeethFailure::Refused(PlanRefusal::CutterTooSmall { at_least: 2.0 * least }));
     }
     Ok(diameter / 2.0)
 }
@@ -817,35 +700,21 @@ fn chamfer_size(
     if size.is_none() {
         for (given, quantity) in [(distance2, names.distance2), (angle, names.angle)] {
             if given.is_some() {
-                return Err(TeethFailure::Refused(PlanRefusal::ChamferShapeWithout {
-                    quantity,
-                    chamfer: names.chamfer,
-                }));
+                return Err(TeethFailure::Refused(PlanRefusal::ChamferShapeWithout { quantity, chamfer: names.chamfer }));
             }
         }
     }
     if distance2.is_some() && angle.is_some() {
-        return Err(TeethFailure::Refused(PlanRefusal::ChamferBothShapes {
-            distance2: names.distance2,
-            angle: names.angle,
-            chamfer: names.chamfer,
-        }));
+        return Err(TeethFailure::Refused(PlanRefusal::ChamferBothShapes { distance2: names.distance2, angle: names.angle, chamfer: names.chamfer }));
     }
     if let Some(value) = distance2 {
         if !(value.is_finite() && value > 0.0 && value <= MOST_MM) {
-            return Err(TeethFailure::Refused(PlanRefusal::ChamferDistanceRange {
-                quantity: names.distance2,
-                most: MOST_MM,
-                value,
-            }));
+            return Err(TeethFailure::Refused(PlanRefusal::ChamferDistanceRange { quantity: names.distance2, most: MOST_MM, value }));
         }
     }
     if let Some(value) = angle {
         if !(value.is_finite() && value > 0.0 && value < 90.0) {
-            return Err(TeethFailure::Refused(PlanRefusal::ChamferAngleRange {
-                quantity: names.angle,
-                value,
-            }));
+            return Err(TeethFailure::Refused(PlanRefusal::ChamferAngleRange { quantity: names.angle, value }));
         }
     }
     let Some(size) = size.filter(|size| *size > 0.0) else {
@@ -856,10 +725,7 @@ fn chamfer_size(
         (None, Some(degrees)) => size * det::tan(degrees.to_radians()),
         (None, None) => size,
     };
-    Ok(Some(ChamferSize {
-        axial: size,
-        radial,
-    }))
+    Ok(Some(ChamferSize { axial: size, radial }))
 }
 
 /// The seams and the spaced teeth of the plan: where a tool turned once about the axis may have
@@ -872,13 +738,8 @@ fn seams_and_spaces(teeth: u32, master: Option<(u32, f64)>) -> (f64, f64, Vec<Sp
     let (turn, skip) = master.map_or((0.0, None), |(tooth, turn)| (turn, Some(tooth)));
     // The tooth left out has no space after it of its own (the gap from the tooth before runs on
     // over it), and the space after a wide tooth's first tooth is left uncut.
-    let spaced_teeth: Vec<SpacedTooth> = (0..teeth)
-        .filter(|k| Some(*k) != skip)
-        .map(|k| SpacedTooth {
-            tooth: k,
-            angle: turn + pitch * f64::from(k),
-        })
-        .collect();
+    let spaced_teeth: Vec<SpacedTooth> =
+        (0..teeth).filter(|k| Some(*k) != skip).map(|k| SpacedTooth { tooth: k, angle: turn + pitch * f64::from(k) }).collect();
     // A tooth of the shaft that stands, with a space of its own after it: the shaft's spaces lie
     // half a pitch on from its teeth, and the hub's spaces lie over the shaft's teeth.
     let k = (0..teeth).find(|k| Some(*k) != skip).unwrap_or(0);
@@ -889,7 +750,7 @@ fn seams_and_spaces(teeth: u32, master: Option<(u32, f64)>) -> (f64, f64, Vec<Sp
 
 /// What the numbers make, or why they make nothing: the checks of the values and the tooth modules'
 /// work. A number that does not apply to the chosen kind of teeth is not read.
-pub fn plan(n: &SplineNumbers) -> crate::Result<SplinePlan> {
+pub fn plan(n: &SplineNumbers) -> solidcore::Result<SplinePlan> {
     plan_typed(n).map_err(|e| SolidError::teeth("teeth::shaft_spline::plan", e))
 }
 
@@ -897,16 +758,10 @@ pub fn plan(n: &SplineNumbers) -> crate::Result<SplinePlan> {
 /// [`TeethFailure::Refused`].
 pub(crate) fn plan_typed(n: &SplineNumbers) -> Result<SplinePlan, TeethFailure> {
     if !n.length.is_finite() {
-        return Err(TeethFailure::Refused(PlanRefusal::NotANumber {
-            quantity: SplineQuantity::Length,
-        }));
+        return Err(TeethFailure::Refused(PlanRefusal::NotANumber { quantity: SplineQuantity::Length }));
     }
     if !(n.length >= LEAST_LENGTH && n.length <= MOST_MM) {
-        return Err(TeethFailure::Refused(PlanRefusal::LengthRange {
-            least: LEAST_LENGTH,
-            most: MOST_MM,
-            value: n.length,
-        }));
+        return Err(TeethFailure::Refused(PlanRefusal::LengthRange { least: LEAST_LENGTH, most: MOST_MM, value: n.length }));
     }
     let makes_hub = n.make != SplineMake::Shaft;
     if !makes_hub && n.hub_diameter.is_some() {
@@ -921,22 +776,13 @@ pub(crate) fn plan_typed(n: &SplineNumbers) -> Result<SplinePlan, TeethFailure> 
     }
     let master_angle = number(n.master_angle, SplineQuantity::MasterAngle)?.unwrap_or(0.0);
     if !(master_angle.abs() <= master_spline::MOST_ANGLE) {
-        return Err(TeethFailure::Refused(PlanRefusal::MasterAngleRange {
-            value: master_angle,
-        }));
+        return Err(TeethFailure::Refused(PlanRefusal::MasterAngleRange { value: master_angle }));
     }
     number(n.cutter_diameter, SplineQuantity::CutterDiameter)?;
-    for (chamfer, quantity) in [
-        (n.end_chamfer, SplineQuantity::EndChamfer),
-        (n.entry_chamfer, SplineQuantity::EntryChamfer),
-    ] {
+    for (chamfer, quantity) in [(n.end_chamfer, SplineQuantity::EndChamfer), (n.entry_chamfer, SplineQuantity::EntryChamfer)] {
         if let Some(size) = number(chamfer, quantity)? {
             if !(0.0..=MOST_MM).contains(&size) {
-                return Err(TeethFailure::Refused(PlanRefusal::ChamferRange {
-                    quantity,
-                    most: MOST_MM,
-                    value: size,
-                }));
+                return Err(TeethFailure::Refused(PlanRefusal::ChamferRange { quantity, most: MOST_MM, value: size }));
             }
         }
     }
@@ -974,16 +820,10 @@ pub(crate) fn plan_typed(n: &SplineNumbers) -> Result<SplinePlan, TeethFailure> 
     }
     let hub_diameter = hub_diameter.filter(|_| makes_hub);
     if let Some(od) = hub_diameter {
-        let (hub_major, shaft_minor) = (
-            made.hub_major_diameter / 2.0,
-            made.shaft_minor_diameter / 2.0,
-        );
+        let (hub_major, shaft_minor) = (made.hub_major_diameter / 2.0, made.shaft_minor_diameter / 2.0);
         let least = hub_major + LEAST_RIM * (hub_major - shaft_minor).max(0.0);
         if od > MOST_MM {
-            return Err(TeethFailure::Refused(PlanRefusal::HubDiameterTooLarge {
-                most: MOST_MM,
-                value: od,
-            }));
+            return Err(TeethFailure::Refused(PlanRefusal::HubDiameterTooLarge { most: MOST_MM, value: od }));
         }
         if !(od / 2.0 > least) {
             // Up to the next hundredth, past rounding in the last digit.
@@ -998,8 +838,7 @@ pub(crate) fn plan_typed(n: &SplineNumbers) -> Result<SplinePlan, TeethFailure> 
     };
     let mut placed = None;
     if let Some(form) = form {
-        let keyed = master_spline::master_spline_typed(&pair, form, master_angle)
-            .map_err(master_refused)?;
+        let keyed = master_spline::master_spline_typed(&pair, form, master_angle).map_err(master_refused)?;
         pair = keyed.pair.clone();
         made.positions = 1;
         made.master_tooth = Some(keyed.placement.tooth);
@@ -1018,12 +857,7 @@ pub(crate) fn plan_typed(n: &SplineNumbers) -> Result<SplinePlan, TeethFailure> 
         start: keyed.hub_arc.start + pair.second_start,
         end: keyed.hub_arc.end + pair.second_start,
     });
-    let (shaft_seam, hub_seam, spaced_teeth) = seams_and_spaces(
-        n.teeth,
-        placed
-            .as_ref()
-            .map(|keyed| (keyed.placement.tooth, keyed.placement.turn)),
-    );
+    let (shaft_seam, hub_seam, spaced_teeth) = seams_and_spaces(n.teeth, placed.as_ref().map(|keyed| (keyed.placement.tooth, keyed.placement.turn)));
     Ok(SplinePlan {
         pair,
         made,

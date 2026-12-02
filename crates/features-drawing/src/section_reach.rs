@@ -12,8 +12,8 @@
 //! ([`covered_on_both_sides`]) and so which of a jog's edges is drawn, clipped or left out
 //! ([`jog_edge`]).
 
-use crate::geom::vector3d::Vec3;
-use crate::math::det::hypot;
+use solidcore::geom::vector3d::Vec3;
+use solidcore::math::det::hypot;
 
 /// How far a box with half sizes `half` (its centre at the origin, its sides along the axes)
 /// reaches along the direction `axis`: the sum of each half size times the size of the
@@ -33,24 +33,13 @@ pub fn box_reach(half: [f64; 3], axis: [f64; 3]) -> f64 {
 /// running on to the lowest plus `spacing`). A point that is not finite has no height and is
 /// left out; with no heights the anchor is the origin.
 #[must_use]
-pub fn hatch_origin(
-    normal: [f64; 2],
-    starts: impl IntoIterator<Item = [f64; 2]>,
-    spacing: f64,
-) -> [f64; 2] {
+pub fn hatch_origin(normal: [f64; 2], starts: impl IntoIterator<Item = [f64; 2]>, spacing: f64) -> [f64; 2] {
     let [nx, ny] = normal;
-    let mut heights: Vec<f64> = starts
-        .into_iter()
-        .map(|[x, y]| ((nx * x) + (ny * y)).rem_euclid(spacing))
-        .filter(|height| height.is_finite())
-        .collect();
+    let mut heights: Vec<f64> =
+        starts.into_iter().map(|[x, y]| ((nx * x) + (ny * y)).rem_euclid(spacing)).filter(|height| height.is_finite()).collect();
     heights.sort_unstable_by(f64::total_cmp);
     let first = heights.first().copied().unwrap_or_default();
-    let next = heights
-        .iter()
-        .copied()
-        .skip(1)
-        .chain(std::iter::once(first + spacing));
+    let next = heights.iter().copied().skip(1).chain(std::iter::once(first + spacing));
     let phase = heights
         .iter()
         .copied()
@@ -108,10 +97,7 @@ impl CutPlane {
     /// The depths the box with centre `centre` and half sizes `half` spans, low then high.
     #[must_use]
     pub fn box_depths(&self, centre: Vec3, half: [f64; 3]) -> [f64; 2] {
-        let (mid, reach) = (
-            self.depth(centre),
-            box_reach(half, [self.y.x, self.y.y, self.y.z]),
-        );
+        let (mid, reach) = (self.depth(centre), box_reach(half, [self.y.x, self.y.y, self.y.z]));
         [mid - reach, mid + reach]
     }
 }
@@ -131,13 +117,7 @@ pub fn faces_out_of(cut: &CutPlane, face: &CutPlane, tol: f64) -> bool {
 /// (both ends within `tol` of it, across `face`'s `x`) are the material there, each as its
 /// span of depths, low then high. A wall can cover only part of the jog's edge.
 #[must_use]
-pub fn spans_at_jog(
-    face: &CutPlane,
-    segments: impl IntoIterator<Item = [[f64; 2]; 2]>,
-    at: Vec3,
-    first: &CutPlane,
-    tol: f64,
-) -> Vec<[f64; 2]> {
+pub fn spans_at_jog(face: &CutPlane, segments: impl IntoIterator<Item = [[f64; 2]; 2]>, at: Vec3, first: &CutPlane, tol: f64) -> Vec<[f64; 2]> {
     let x = at.distance_along(face.origin, face.x);
     let shift = first.depth(face.origin);
     segments
@@ -229,14 +209,9 @@ pub fn edge_material(ends: [f64; 2], face: Option<Vec<[f64; 2]>>, tol: f64) -> V
 /// edges, each with the side of the jog it is on, joined on each side across gaps of `tol`
 /// and then intersected.
 #[must_use]
-pub fn covered_on_both_sides(
-    edges: impl IntoIterator<Item = (bool, [f64; 2])>,
-    tol: f64,
-) -> Vec<[f64; 2]> {
+pub fn covered_on_both_sides(edges: impl IntoIterator<Item = (bool, [f64; 2])>, tol: f64) -> Vec<[f64; 2]> {
     let (after, before): (Vec<_>, Vec<_>) = edges.into_iter().partition(|(side, _)| *side);
-    let side = |spans: Vec<(bool, [f64; 2])>| {
-        covered_spans(spans.into_iter().map(|(_, s)| s).collect(), tol)
-    };
+    let side = |spans: Vec<(bool, [f64; 2])>| covered_spans(spans.into_iter().map(|(_, s)| s).collect(), tol);
     shared_spans(&side(before), &side(after))
 }
 
@@ -244,10 +219,7 @@ pub fn covered_on_both_sides(
 #[must_use]
 pub fn depths_from(first: &CutPlane, plane: &CutPlane, spans: &[[f64; 2]]) -> Vec<[f64; 2]> {
     let shift = first.depth(plane.origin);
-    spans
-        .iter()
-        .map(|&[lo, hi]| [lo - shift, hi - shift])
-        .collect()
+    spans.iter().map(|&[lo, hi]| [lo - shift, hi - shift]).collect()
 }
 
 /// How a jog's edge spanning `span` is drawn where cut material covers the depths `covered`
@@ -318,9 +290,7 @@ pub fn close_short_segments(points: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
 /// can be exact.
 #[must_use]
 pub fn inner_segment_within(points: &[[f64; 2]], tol: f64) -> Option<f64> {
-    let inner = points
-        .get(1..points.len().saturating_sub(1))
-        .unwrap_or_default();
+    let inner = points.get(1..points.len().saturating_sub(1)).unwrap_or_default();
     inner
         .windows(2)
         .filter_map(|w| match *w {
@@ -370,10 +340,7 @@ fn join_straight_runs(points: Vec<[f64; 2]>, tol: f64) -> Vec<[f64; 2]> {
     let mut out: Vec<[f64; 2]> = Vec::new();
     for p in points {
         if let [.., before, last] = out.as_slice() {
-            let (u, v) = (
-                [last[0] - before[0], last[1] - before[1]],
-                [p[0] - last[0], p[1] - last[1]],
-            );
+            let (u, v) = ([last[0] - before[0], last[1] - before[1]], [p[0] - last[0], p[1] - last[1]]);
             let along = u[0] * v[0] + u[1] * v[1];
             let across = (u[0] * v[1] - u[1] * v[0]) / hypot(u[0], u[1]).max(f64::MIN_POSITIVE);
             if along > 0.0 && across.abs() <= tol {
@@ -418,60 +385,33 @@ mod tests {
 
     #[test]
     fn hatch_lines_with_no_vertex_anchor_at_the_origin() {
-        assert_eq!(
-            hatch_origin([0.0, 1.0], [[f64::NAN, 0.0]], 10.0),
-            [0.0, 0.0]
-        );
-        assert_eq!(
-            hatch_origin([0.0, 1.0], std::iter::empty(), 10.0),
-            [0.0, 0.0]
-        );
+        assert_eq!(hatch_origin([0.0, 1.0], [[f64::NAN, 0.0]], 10.0), [0.0, 0.0]);
+        assert_eq!(hatch_origin([0.0, 1.0], std::iter::empty(), 10.0), [0.0, 0.0]);
     }
 
     /// A leg along x at the origin, its depth along y: its normal is z.
     fn leg() -> CutPlane {
-        CutPlane {
-            origin: Vec3::new(0.0, 0.0, 0.0),
-            x: Vec3::new(1.0, 0.0, 0.0),
-            y: Vec3::new(0.0, 1.0, 0.0),
-        }
+        CutPlane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) }
     }
 
     #[test]
     fn a_face_on_the_cutting_plane_facing_against_it_faces_out() {
         // The face's frame (y, x) has normal y x x = -z, against the leg's z; its origin is 1e-7 above.
-        let face = CutPlane {
-            origin: Vec3::new(5.0, 3.0, 1e-7),
-            x: Vec3::new(0.0, 1.0, 0.0),
-            y: Vec3::new(1.0, 0.0, 0.0),
-        };
+        let face = CutPlane { origin: Vec3::new(5.0, 3.0, 1e-7), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(1.0, 0.0, 0.0) };
         assert!(faces_out_of(&leg(), &face, 1e-6));
         // Twice as far above as the tolerance allows, it lies off the plane.
         assert!(!faces_out_of(&leg(), &face, 0.5e-7));
         // With the leg's own frame its normal is z, the kept side: it faces in.
-        assert!(!faces_out_of(
-            &leg(),
-            &CutPlane {
-                origin: face.origin,
-                ..leg()
-            },
-            1e-6
-        ));
+        assert!(!faces_out_of(&leg(), &CutPlane { origin: face.origin, ..leg() }, 1e-6));
     }
 
     #[test]
     fn a_box_below_a_cutting_plane_reaches_its_half_size_below_its_centre() {
         // Centre 2 above along z with half height 3: its lowest point is 2 - 3 = -1.
         let plane = leg();
-        assert_eq!(
-            plane.box_lowest(Vec3::new(9.0, 9.0, 2.0), [1.0, 1.0, 3.0]),
-            -1.0
-        );
+        assert_eq!(plane.box_lowest(Vec3::new(9.0, 9.0, 2.0), [1.0, 1.0, 3.0]), -1.0);
         // Along the depth y: centre 4 with half size 1 spans depths 3 to 5.
-        assert_eq!(
-            plane.box_depths(Vec3::new(9.0, 4.0, 2.0), [1.0, 1.0, 3.0]),
-            [3.0, 5.0]
-        );
+        assert_eq!(plane.box_depths(Vec3::new(9.0, 4.0, 2.0), [1.0, 1.0, 3.0]), [3.0, 5.0]);
     }
 
     #[test]
@@ -486,64 +426,33 @@ mod tests {
     #[test]
     fn a_faces_sides_along_the_jog_are_its_material_there() {
         // The face's origin is at depth 10 on the first plane and the jog meets it at its x = 2.
-        let face = CutPlane {
-            origin: Vec3::new(0.0, 10.0, 0.0),
-            ..leg()
-        };
+        let face = CutPlane { origin: Vec3::new(0.0, 10.0, 0.0), ..leg() };
         let at = Vec3::new(2.0, 99.0, 0.0);
         let sides = [
             [[2.0, 5.0], [2.0, 1.0]],        // along the jog: depths 10 + 1 to 10 + 5
             [[2.0, 1.0], [3.0, 1.0]],        // across it
             [[2.0 + 1e-9, 6.0], [2.0, 8.0]], // along it within the tolerance: 16 to 18
         ];
-        assert_eq!(
-            spans_at_jog(&face, sides, at, &leg(), 1e-6),
-            vec![[11.0, 15.0], [16.0, 18.0]]
-        );
+        assert_eq!(spans_at_jog(&face, sides, at, &leg(), 1e-6), vec![[11.0, 15.0], [16.0, 18.0]]);
     }
 
     #[test]
     fn an_edge_seen_end_on_has_no_depth_span() {
         let plane = leg();
         // Ends at depths 3 and 1, kept in their order.
-        assert_eq!(
-            depth_span(
-                &plane,
-                Vec3::new(0.0, 3.0, 0.0),
-                Vec3::new(5.0, 1.0, 0.0),
-                1e-6
-            ),
-            Some([3.0, 1.0])
-        );
+        assert_eq!(depth_span(&plane, Vec3::new(0.0, 3.0, 0.0), Vec3::new(5.0, 1.0, 0.0), 1e-6), Some([3.0, 1.0]));
         // Ends apart only across the depth.
-        assert_eq!(
-            depth_span(
-                &plane,
-                Vec3::new(0.0, 3.0, 0.0),
-                Vec3::new(5.0, 3.0, 7.0),
-                1e-6
-            ),
-            None
-        );
+        assert_eq!(depth_span(&plane, Vec3::new(0.0, 3.0, 0.0), Vec3::new(5.0, 3.0, 7.0), 1e-6), None);
     }
 
     #[test]
     fn spans_join_across_gaps_of_the_tolerance_and_intersect() {
         // 0..1 and 1.05..2 join across a gap of 0.05 <= 0.1; 3..4 stays apart.
-        assert_eq!(
-            covered_spans(vec![[3.0, 4.0], [1.05, 2.0], [0.0, 1.0]], 0.1),
-            vec![[0.0, 2.0], [3.0, 4.0]]
-        );
+        assert_eq!(covered_spans(vec![[3.0, 4.0], [1.05, 2.0], [0.0, 1.0]], 0.1), vec![[0.0, 2.0], [3.0, 4.0]]);
         // [0, 2] u [3, 4] with [1, 3.5]: [1, 2] and [3, 3.5].
-        assert_eq!(
-            shared_spans(&[[0.0, 2.0], [3.0, 4.0]], &[[1.0, 3.5]]),
-            vec![[1.0, 2.0], [3.0, 3.5]]
-        );
+        assert_eq!(shared_spans(&[[0.0, 2.0], [3.0, 4.0]], &[[1.0, 3.5]]), vec![[1.0, 2.0], [3.0, 3.5]]);
         // 0..10 less 2..3 and 3.05..5 (a gap of 0.05, ignored) keeps 0..2 and 5..10.
-        assert_eq!(
-            uncovered_spans([0.0, 10.0], &[[2.0, 3.0], [3.05, 5.0]], 0.1),
-            vec![[0.0, 2.0], [5.0, 10.0]]
-        );
+        assert_eq!(uncovered_spans([0.0, 10.0], &[[2.0, 3.0], [3.05, 5.0]], 0.1), vec![[0.0, 2.0], [5.0, 10.0]]);
     }
 
     #[test]
@@ -551,14 +460,7 @@ mod tests {
         // An edge from depth 4 down to 0 is all material without a trimmed face...
         assert_eq!(edge_material([4.0, 0.0], None, 0.1), vec![[0.0, 4.0]]);
         // ...and only where the face's sides, 1..2 and 2.05..3 (joined) and 5..6, meet it.
-        assert_eq!(
-            edge_material(
-                [4.0, 0.0],
-                Some(vec![[5.0, 6.0], [2.05, 3.0], [1.0, 2.0]]),
-                0.1
-            ),
-            vec![[1.0, 3.0]]
-        );
+        assert_eq!(edge_material([4.0, 0.0], Some(vec![[5.0, 6.0], [2.05, 3.0], [1.0, 2.0]]), 0.1), vec![[1.0, 3.0]]);
     }
 
     #[test]
@@ -567,19 +469,13 @@ mod tests {
         let edges = [(false, [0.0, 4.0]), (true, [1.0, 2.0]), (true, [2.05, 6.0])];
         assert_eq!(covered_on_both_sides(edges, 0.1), vec![[1.0, 4.0]]);
         // One side alone covers nothing.
-        assert_eq!(
-            covered_on_both_sides([(true, [0.0, 4.0])], 0.1),
-            Vec::<[f64; 2]>::new()
-        );
+        assert_eq!(covered_on_both_sides([(true, [0.0, 4.0])], 0.1), Vec::<[f64; 2]>::new());
     }
 
     #[test]
     fn depths_on_the_first_plane_shift_to_another_planes_origin() {
         // A plane whose origin is at depth 3 on the first: depth 5 is 2 from it.
-        let other = CutPlane {
-            origin: Vec3::new(7.0, 3.0, 1.0),
-            ..leg()
-        };
+        let other = CutPlane { origin: Vec3::new(7.0, 3.0, 1.0), ..leg() };
         assert_eq!(depths_from(&leg(), &other, &[[5.0, 6.0]]), vec![[2.0, 3.0]]);
     }
 
@@ -591,20 +487,14 @@ mod tests {
         // 1.05..3.95 lies within them up to gaps of 0.05.
         assert_eq!(jog_edge([3.95, 1.05], &covered, 0.1), JogEdge::Omitted);
         // 0..6 keeps 0..1 and 4..6.
-        assert_eq!(
-            jog_edge([0.0, 6.0], &covered, 0.1),
-            JogEdge::Clipped(vec![[0.0, 1.0], [4.0, 6.0]])
-        );
+        assert_eq!(jog_edge([0.0, 6.0], &covered, 0.1), JogEdge::Clipped(vec![[0.0, 1.0], [4.0, 6.0]]));
     }
 
     #[test]
     fn a_step_no_longer_than_the_tolerance_is_closed_and_the_legs_join() {
         // The step from (5, 0) up 0.001 closes: the last leg moves down 0.001 onto y = 0.
         let line = [[0.0, 0.0], [5.0, 0.0], [5.0, 0.001], [9.0, 0.001]];
-        assert_eq!(
-            close_short_segments(&line, 0.001),
-            vec![[0.0, 0.0], [9.0, 0.0]]
-        );
+        assert_eq!(close_short_segments(&line, 0.001), vec![[0.0, 0.0], [9.0, 0.0]]);
         // A step longer than the tolerance stays.
         assert_eq!(close_short_segments(&line, 0.0005), line.to_vec());
     }
@@ -613,18 +503,8 @@ mod tests {
     fn the_segment_after_a_closed_step_takes_up_the_difference() {
         // The step of 0.001 closes, the middle leg moves down onto y = 0 and the next step,
         // from y = 0 to 4, grows by 0.001; the last leg and its points stay.
-        let line = [
-            [0.0, 0.0],
-            [5.0, 0.0],
-            [5.0, 0.001],
-            [7.0, 0.001],
-            [7.0, 4.0],
-            [9.0, 4.0],
-        ];
-        assert_eq!(
-            close_short_segments(&line, 0.001),
-            vec![[0.0, 0.0], [7.0, 0.0], [7.0, 4.0], [9.0, 4.0]]
-        );
+        let line = [[0.0, 0.0], [5.0, 0.0], [5.0, 0.001], [7.0, 0.001], [7.0, 4.0], [9.0, 4.0]];
+        assert_eq!(close_short_segments(&line, 0.001), vec![[0.0, 0.0], [7.0, 0.0], [7.0, 4.0], [9.0, 4.0]]);
     }
 
     #[test]
@@ -643,10 +523,7 @@ mod tests {
             [5.0, 0.1 + 27e-6 + 1.0],
         ];
         let found = accumulated_step(&stair, 2e-5);
-        assert!(
-            found.is_some_and(|l| (l - 27e-6).abs() < 1e-12),
-            "{found:?}"
-        );
+        assert!(found.is_some_and(|l| (l - 27e-6).abs() < 1e-12), "{found:?}");
         // One short step, closed whole: nothing accumulates.
         let one = [[0.0, 0.0], [5.0, 0.0], [5.0, 1e-5], [9.0, 1e-5]];
         assert_eq!(accumulated_step(&one, 2e-5), None);
@@ -659,19 +536,9 @@ mod tests {
     fn the_shortest_inner_segment_within_the_tolerance_is_found() {
         // Inner segments 0.003 (the step at x = 5) and 2 (the middle leg) and 0.002 (the step at
         // x = 7); the end segments, 5 and 2 long, do not count.
-        let line = [
-            [0.0, 0.0],
-            [5.0, 0.0],
-            [5.0, 0.003],
-            [7.0, 0.003],
-            [7.0, 0.005],
-            [9.0, 0.005],
-        ];
+        let line = [[0.0, 0.0], [5.0, 0.0], [5.0, 0.003], [7.0, 0.003], [7.0, 0.005], [9.0, 0.005]];
         let found = inner_segment_within(&line, 0.0025);
-        assert!(
-            found.is_some_and(|l| (l - 0.002).abs() < 1e-15),
-            "{found:?}"
-        );
+        assert!(found.is_some_and(|l| (l - 0.002).abs() < 1e-15), "{found:?}");
         assert_eq!(inner_segment_within(&line, 0.001), None);
         // A short end segment is not inner.
         let ends = [[0.0, 0.0], [0.001, 0.0], [0.001, 3.0], [0.002, 3.0]];
@@ -683,9 +550,6 @@ mod tests {
     fn a_short_end_segment_is_never_closed() {
         // The cut carries both end segments on, however short.
         let line = [[0.0, 0.0], [0.001, 0.0], [0.001, 3.0], [0.002, 3.0]];
-        assert_eq!(
-            close_short_segments(&line, 0.01),
-            vec![[0.0, 0.0], [0.001, 0.0], [0.001, 3.0], [0.002, 3.0]]
-        );
+        assert_eq!(close_short_segments(&line, 0.01), vec![[0.0, 0.0], [0.001, 0.0], [0.001, 3.0], [0.002, 3.0]]);
     }
 }

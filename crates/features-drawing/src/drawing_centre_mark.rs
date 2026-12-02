@@ -24,7 +24,7 @@ pub fn strokes(centre_mm: Vec2, radius_mm: f64, overshoot_mm: f64) -> Result<[Se
     if !overshoot_mm.is_finite() || !(0.0..=MAX_SIDE_MM).contains(&overshoot_mm) {
         return Err(Invalid("the paper overshoot must be finite and between zero and the maximum sheet side"));
     }
-    solidcore_ops::paper_gaps::centre_cross([centre_mm.x, centre_mm.y], radius_mm, overshoot_mm)
+    crate::ops::paper_gaps::centre_cross([centre_mm.x, centre_mm.y], radius_mm, overshoot_mm)
         .map(|strokes| strokes.map(|[a, b]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) }))
         .ok_or(Invalid("the mark must have length and fit within the paper scene's coordinate limit"))
 }
@@ -39,8 +39,7 @@ pub fn centre_line(a: Vec2, b: Vec2, overshoot_mm: f64) -> Result<Seg2, Invalid>
     if !overshoot_mm.is_finite() || !(0.0..=MAX_SIDE_MM).contains(&overshoot_mm) {
         return Err(Invalid("the paper overshoot must be finite and between zero and the maximum sheet side"));
     }
-    let (start, end) =
-        solidcore_ops::paper_gaps::extend([a.x, a.y], [b.x, b.y], overshoot_mm).map_err(|_| Invalid("the endpoints must be distinct"))?;
+    let (start, end) = crate::ops::paper_gaps::extend([a.x, a.y], [b.x, b.y], overshoot_mm).map_err(|_| Invalid("the endpoints must be distinct"))?;
     let (start, end) = (Vec2::new(start[0], start[1]), Vec2::new(end[0], end[1]));
     if !start.is_finite() || !end.is_finite() || [start.x, start.y, end.x, end.y].iter().any(|v| v.abs() > MAX_COORDINATE_MM) {
         return Err(Invalid("the line must fit within the paper scene's coordinate limit"));
@@ -67,7 +66,7 @@ pub fn gaps(a: Vec2, b: Vec2, obstacles: &GapObstacles, margin: f64) -> Result<V
     }
     let lines = obstacles.lines.iter().map(|(p, q)| ([p.x, p.y], [q.x, q.y])).collect::<Vec<_>>();
     let boxes = obstacles.boxes.iter().map(|c| c.map(|p| [p.x, p.y])).collect::<Vec<_>>();
-    solidcore_ops::paper_gaps::cut([a.x, a.y], [b.x, b.y], &lines, &boxes, margin)
+    crate::ops::paper_gaps::cut([a.x, a.y], [b.x, b.y], &lines, &boxes, margin)
         .map(|pieces| {
             pieces.into_iter().map(|p| (Seg2::Line { a: Vec2::new(p.start[0], p.start[1]), b: Vec2::new(p.end[0], p.end[1]) }, p.distance)).collect()
         })

@@ -13,7 +13,7 @@ use crate::{Result, SolidError};
 mod collision;
 mod quadric;
 mod topology;
-pub(crate) mod volume;
+pub mod volume;
 
 use collision::Bounds;
 use quadric::Quadric;

@@ -33,7 +33,6 @@ pub use solidcore_record as record;
 pub mod affine;
 pub mod cell_grid;
 pub mod curves;
-pub mod develop;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
@@ -148,7 +147,7 @@ pub enum OpKind {
     /// The exchange helpers: a STEP string and a record written as STEP ([`Exchange`]).
     Exchange,
     /// Sheet development: a sheet metal part laid out flat and folded back
-    /// ([`develop::Develop`]).
+    /// (`solidcraft_develop::api::Develop`).
     Develop,
     /// Points and picks: distances, centroids, stored picks, flush contacts ([`Points`]).
     Points,

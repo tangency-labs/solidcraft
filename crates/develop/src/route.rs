@@ -1,23 +1,23 @@
-//! The router's sheet development ([`solidcraft_kernel_api::develop::Develop`]), as
+//! The router's sheet development ([`crate::api::Develop`]), as
 //! `solidcraft_kernel::develop`: a sheet laid out flat and folded back, the record's motions,
 //! bends and laps with their maths as methods ([`Rigid2Ops`], [`Rigid3Ops`], [`BendOps`],
 //! [`LapOps`]), beads and contours, and the cubic pieces a curve is carried into the flat by
 //! ([`hermite`]). A fold, a bend in space and a smooth piece hold the kernel's own form.
 
+use crate::api::Develop;
 use solidcore_record::develop::{
     Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::OpKind;
-use solidcraft_kernel_api::develop::Develop;
 
-pub use solidcraft_kernel_api::develop::{
+pub use crate::api::{
     BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, HoleRefusal, JointRefusal, PanelRefusal,
     Refusal, RuleRefusal,
 };
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use solidcraft_kernel::backend::Solidcore;
+use solidcraft_kernel::route::{Which, which};
 
 /// The kernel that runs sheet development. This build holds solidcore only; a fold, a bend and a
 /// smooth piece hold its forms.
@@ -131,7 +131,7 @@ pub fn tear_slit(from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outli
 /// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
 /// bend in space ([`Fold::bends`]), and the tabs the cuts left of the zone, each with the panel it
 /// lies flat with.
-pub type HoleBend = solidcraft_kernel_api::develop::HoleBend<Bent>;
+pub type HoleBend = crate::api::HoleBend<Bent>;
 
 /// What each perforation hole of a sheet laid out flat, `t` thick, takes out of the body: the
 /// holes are circles (centre and radius) in the flat, whose plane lies in space at `flat`.
@@ -179,8 +179,8 @@ pub fn cut_holes(
 }
 
 /// The bends' zones in the kernel's own form.
-fn kernel_bends(bends: &[HoleBend]) -> Vec<solidcraft_kernel_api::develop::HoleBend<<Solidcore as Develop>::Bent>> {
-    bends.iter().map(|b| solidcraft_kernel_api::develop::HoleBend { zone: b.zone.clone(), bent: b.bent.0, tabs: b.tabs.clone() }).collect()
+fn kernel_bends(bends: &[HoleBend]) -> Vec<crate::api::HoleBend<<Solidcore as Develop>::Bent>> {
+    bends.iter().map(|b| crate::api::HoleBend { zone: b.zone.clone(), bent: b.bent.0, tabs: b.tabs.clone() }).collect()
 }
 
 /// The middle of a bend's zone in the flat: the mean of its edges' ends.
@@ -530,12 +530,12 @@ impl LapOps for Lap {
 /// The cubic pieces a record curve is carried into the flat by, each proved within a tolerance
 /// of it.
 pub mod hermite {
+    use crate::api::Develop;
     use solidcore_record::brep::Curve;
     use solidcore_record::{Seg2, Vec2, Vec3};
-    use solidcraft_kernel_api::develop::Develop;
 
     use super::kernel;
-    use crate::backend::Solidcore;
+    use solidcraft_kernel::backend::Solidcore;
 
     /// The share of the sizes a carried curve's bounds are rounded outward by.
     pub const ROUNDING: f64 = <Solidcore as Develop>::HERMITE_ROUNDING;
@@ -607,7 +607,7 @@ pub mod hermite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_ops::develop as ops;
+    use crate::ops;
 
     #[test]
     fn routed_development_is_solidcores() {

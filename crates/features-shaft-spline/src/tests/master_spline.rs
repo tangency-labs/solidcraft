@@ -1,39 +1,23 @@
 //! Master splines: one tooth left out or one wide tooth, so that the hub goes on its shaft one way
 //! only.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::TAU;
 
-use super::common::{check_outline, operation, out_of_range, why, HOSTILE};
-use crate::error::teeth::{TeethFailure, Why};
-use crate::teeth::involute::{self, External};
-use crate::teeth::master_spline::{
-    self, master_pair, master_spline, placement, replaced_period, Circle, Form, Placement,
-};
-use crate::teeth::straight::{self, Serration, StraightSpline, TipCorner};
-use crate::teeth::{Material, Motion, Outline, Pair, Piece, Point, Role};
+use super::common::{HOSTILE, check_outline, operation, out_of_range, why};
+use crate::involute::{self, External};
+use crate::master_spline::{self, Circle, Form, Placement, master_pair, master_spline, placement, replaced_period};
+use crate::straight::{self, Serration, StraightSpline, TipCorner};
+use crate::{Material, Motion, Outline, Pair, Piece, Point, Role};
+use solidcore::error::teeth::{TeethFailure, Why};
 
 /// The three kinds of spline as the dialog's defaults make them: an involute shaft of 20 teeth, a
 /// straight-sided one of 6 and a serration of 36, each with its hub, the tolerance its outlines are
 /// made with and how far a gap is looked for.
 fn default_pairs() -> Vec<(&'static str, Pair, f64, f64)> {
-    let shaft = External {
-        module: 1.5,
-        teeth: 20,
-        pressure_angle: 30.0,
-        addendum: 0.5,
-        dedendum: 0.85,
-        shift: 0.0,
-        tool_tip_radius: 0.4,
-        thinning: 0.0,
-    };
-    let fit = involute::Fit {
-        side_clearance: 0.06,
-        hub_addendum: 0.5,
-        tip_clearance: 0.2,
-        hub_fillet_radius: 0.3,
-        form_clearance: 0.05,
-    };
+    let shaft =
+        External { module: 1.5, teeth: 20, pressure_angle: 30.0, addendum: 0.5, dedendum: 0.85, shift: 0.0, tool_tip_radius: 0.4, thinning: 0.0 };
+    let fit = involute::Fit { side_clearance: 0.06, hub_addendum: 0.5, tip_clearance: 0.2, hub_fillet_radius: 0.3, form_clearance: 0.05 };
     let spline = StraightSpline {
         teeth: 6,
         major_diameter: 28.0,
@@ -42,13 +26,7 @@ fn default_pairs() -> Vec<(&'static str, Pair, f64, f64)> {
         root_round: 0.3,
         tip: TipCorner::Chamfer { size: 0.3 },
     };
-    let spline_fit = straight::Fit {
-        side_clearance: 0.05,
-        major_clearance: 0.3,
-        minor_clearance: 0.2,
-        hub_root_round: 0.2,
-        hub_tip_round: 0.3,
-    };
+    let spline_fit = straight::Fit { side_clearance: 0.05, major_clearance: 0.3, minor_clearance: 0.2, hub_root_round: 0.2, hub_tip_round: 0.3 };
     let serration = Serration {
         teeth: 36,
         major_diameter: 20.0,
@@ -57,33 +35,13 @@ fn default_pairs() -> Vec<(&'static str, Pair, f64, f64)> {
         tip: TipCorner::Round { radius: 0.1 },
         root_round: 0.03,
     };
-    let serration_fit = straight::Fit {
-        side_clearance: 0.02,
-        major_clearance: 0.05,
-        minor_clearance: 0.05,
-        hub_root_round: 0.03,
-        hub_tip_round: 0.05,
-    };
+    let serration_fit =
+        straight::Fit { side_clearance: 0.02, major_clearance: 0.05, minor_clearance: 0.05, hub_root_round: 0.03, hub_tip_round: 0.05 };
     let (a, b, c) = (1.35 * 1.5 / 600.0, 2.5 / 600.0, 0.6 / 600.0);
     vec![
-        (
-            "involute",
-            involute::spline_pair(&shaft, &fit, a).expect("the involute pair"),
-            a,
-            2.5,
-        ),
-        (
-            "straight",
-            straight::spline_pair(&spline, &spline_fit, b).expect("the straight-sided pair"),
-            b,
-            3.0,
-        ),
-        (
-            "serration",
-            straight::serration_pair(&serration, &serration_fit, c).expect("the serrated pair"),
-            c,
-            1.0,
-        ),
+        ("involute", involute::spline_pair(&shaft, &fit, a).expect("the involute pair"), a, 2.5),
+        ("straight", straight::spline_pair(&spline, &spline_fit, b).expect("the straight-sided pair"), b, 3.0),
+        ("serration", straight::serration_pair(&serration, &serration_fit, c).expect("the serrated pair"), c, 1.0),
     ]
 }
 
@@ -97,21 +55,12 @@ fn small_pair(teeth: u32) -> Pair {
         root_round: 0.3,
         tip: TipCorner::Chamfer { size: 0.3 },
     };
-    let fit = straight::Fit {
-        side_clearance: 0.05,
-        major_clearance: 0.3,
-        minor_clearance: 0.2,
-        hub_root_round: 0.2,
-        hub_tip_round: 0.3,
-    };
+    let fit = straight::Fit { side_clearance: 0.05, major_clearance: 0.3, minor_clearance: 0.2, hub_root_round: 0.2, hub_tip_round: 0.3 };
     straight::spline_pair(&shaft, &fit, 1e-3).expect("a pair")
 }
 
 fn least(pair: &Pair, reach: f64) -> f64 {
-    pair.through_a_cycle(6, reach)
-        .ok()
-        .and_then(|g| g.least)
-        .map_or(f64::NAN, |g| g.distance)
+    pair.through_a_cycle(6, reach).ok().and_then(|g| g.least).map_or(f64::NAN, |g| g.distance)
 }
 
 /// An angle brought to -pi..pi.
@@ -124,32 +73,18 @@ fn wrapped(angle: f64) -> f64 {
 fn one_way_only(name: &str, plain: &Pair, keyed: &Pair, tolerance: f64, reach: f64) {
     check_outline(name, &keyed.first.outline);
     check_outline(name, &keyed.second.outline);
-    assert_eq!(
-        (keyed.first.outline.teeth(), keyed.second.outline.teeth()),
-        (1, 1),
-        "{name}"
-    );
-    assert_eq!(
-        (keyed.second_start, keyed.cycle),
-        (plain.second_start, TAU),
-        "{name}"
-    );
+    assert_eq!((keyed.first.outline.teeth(), keyed.second.outline.teeth()), (1, 1), "{name}");
+    assert_eq!((keyed.second_start, keyed.cycle), (plain.second_start, TAU), "{name}");
     // The clearance is not reduced: the least gap through a turn is the plain pair's, to the
     // tolerance.
     let (without, with_key) = (least(plain, reach), least(keyed, reach));
-    assert!(
-        with_key >= without - tolerance,
-        "{name}: least gap {with_key} with it, {without} without"
-    );
+    assert!(with_key >= without - tolerance, "{name}: least gap {with_key} with it, {without} without");
     // Turned on by one pitch, the hub meets the shaft: it goes on in one position only.
     let pitch = plain.first.outline.pitch_angle();
     let mut turned = keyed.clone();
     turned.second_start += pitch;
     let overlap = turned.gap_at(0.0, reach).ok().flatten().map(|g| g.distance);
-    assert!(
-        overlap.is_some_and(|d| d < 0.0),
-        "{name}: turned on by one pitch the gap is {overlap:?}"
-    );
+    assert!(overlap.is_some_and(|d| d < 0.0), "{name}: turned on by one pitch the gap is {overlap:?}");
 }
 
 #[test]
@@ -160,27 +95,15 @@ fn a_master_spline_takes_no_clearance_away_and_lets_the_hub_go_on_one_way_only()
         // Without the master spline a turn of one pitch fits.
         let mut plain_turned = pair.clone();
         plain_turned.second_start += pitch;
-        let fits = plain_turned
-            .gap_at(0.0, reach)
-            .ok()
-            .flatten()
-            .map(|g| g.distance);
+        let fits = plain_turned.gap_at(0.0, reach).ok().flatten().map(|g| g.distance);
         assert!(fits.is_some_and(|d| d > 0.0), "{name}: {fits:?}");
         for form in [Form::ToothLeftOut, Form::WideTooth] {
-            let (keyed, _, _) = master_pair(&pair, form, teeth / 2)
-                .unwrap_or_else(|e| panic!("{name} {form:?}: {e}"));
+            let (keyed, _, _) = master_pair(&pair, form, teeth / 2).unwrap_or_else(|e| panic!("{name} {form:?}: {e}"));
             one_way_only(&format!("{name} {form:?}"), &pair, &keyed, tolerance, reach);
             // The same once the whole spline is turned to put the master spline at an angle.
             for angle in [-360.0, 360.0, -135.0, 271.3] {
-                let m = master_spline(&pair, form, angle)
-                    .unwrap_or_else(|e| panic!("{name} {form:?} {angle}: {e}"));
-                one_way_only(
-                    &format!("{name} {form:?} at {angle}"),
-                    &pair,
-                    &m.pair,
-                    tolerance,
-                    reach,
-                );
+                let m = master_spline(&pair, form, angle).unwrap_or_else(|e| panic!("{name} {form:?} {angle}: {e}"));
+                one_way_only(&format!("{name} {form:?} at {angle}"), &pair, &m.pair, tolerance, reach);
             }
         }
     }
@@ -191,23 +114,13 @@ fn the_period_left_out_is_one_arc_on_the_circle_and_every_other_piece_is_kept() 
     for (name, pair, _, _) in default_pairs() {
         let shaft = &pair.first.outline;
         let (low, high) = shaft.radii();
-        for (circle, radius, role) in [
-            (Circle::Smallest, low, Role::Root),
-            (Circle::Largest, high, Role::Tip),
-        ] {
-            let replaced = replaced_period(shaft, Material::Inside, circle, 0.0)
-                .unwrap_or_else(|e| panic!("{name} {circle:?}: {e}"));
+        for (circle, radius, role) in [(Circle::Smallest, low, Role::Root), (Circle::Largest, high, Role::Tip)] {
+            let replaced = replaced_period(shaft, Material::Inside, circle, 0.0).unwrap_or_else(|e| panic!("{name} {circle:?}: {e}"));
             let pieces = replaced.outline.tooth();
             let pitch = shaft.pitch_angle();
             // The sweep of an arc about the axis on the circle with the circle's role.
             let on_circle = |p: &Piece| match p {
-                Piece::Arc {
-                    centre,
-                    radius: r,
-                    sweep,
-                    role: found,
-                    ..
-                } if centre == &[0.0, 0.0] && (r - radius).abs() < 1e-9 && *found == role => {
+                Piece::Arc { centre, radius: r, sweep, role: found, .. } if centre == &[0.0, 0.0] && (r - radius).abs() < 1e-9 && *found == role => {
                     Some(*sweep)
                 }
                 _ => None,
@@ -222,45 +135,24 @@ fn the_period_left_out_is_one_arc_on_the_circle_and_every_other_piece_is_kept() 
             // A period runs from a joint on the circle, which is an end of the outline's own arc
             // there where it has one: the new arc then has that arc beside it, and joins it.
             assert_eq!(joined == 0, own.is_empty(), "{name} {circle:?}");
-            assert_eq!(
-                now.len(),
-                own.len() * (shaft.teeth() as usize - 1) + 1 - joined,
-                "{name} {circle:?}"
-            );
+            assert_eq!(now.len(), own.len() * (shaft.teeth() as usize - 1) + 1 - joined, "{name} {circle:?}");
             // Going round, the arcs on the circle cover what the outline's own covered on every
             // other period, and a pitch more: nothing is added or lost by the joining.
             let covered: f64 = now.iter().sum();
             let before: f64 = own.iter().sum::<f64>() * f64::from(shaft.teeth() - 1);
-            assert!(
-                (covered - before - pitch).abs() < 1e-9,
-                "{name} {circle:?}: {covered} against {before} and a pitch"
-            );
+            assert!((covered - before - pitch).abs() < 1e-9, "{name} {circle:?}: {covered} against {before} and a pitch");
             // The arc of the period is the one arc at least a pitch long, and no arc on the
             // circle is left beside it: the stretch is one piece from side to side.
-            let long: Vec<usize> = pieces
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| on_circle(p).is_some_and(|s| s > pitch - 1e-12))
-                .map(|(i, _)| i)
-                .collect();
+            let long: Vec<usize> =
+                pieces.iter().enumerate().filter(|(_, p)| on_circle(p).is_some_and(|s| s > pitch - 1e-12)).map(|(i, _)| i).collect();
             assert_eq!(long.len(), 1, "{name} {circle:?}");
             let (at, n) = (long[0], pieces.len());
             let sweep = on_circle(&pieces[at]).unwrap();
-            assert_eq!(
-                joined == 0,
-                (sweep - pitch).abs() < 1e-12,
-                "{name} {circle:?}"
-            );
+            assert_eq!(joined == 0, (sweep - pitch).abs() < 1e-12, "{name} {circle:?}");
             for side in [(at + n - 1) % n, (at + 1) % n] {
-                assert!(
-                    on_circle(&pieces[side]).is_none(),
-                    "{name} {circle:?}: an arc on the circle left beside the period's arc"
-                );
+                assert!(on_circle(&pieces[side]).is_none(), "{name} {circle:?}: an arc on the circle left beside the period's arc");
             }
-            assert!(
-                (replaced.arc.radius - radius).abs() < 1e-9
-                    && (replaced.arc.end - replaced.arc.start - shaft.pitch_angle()).abs() < 1e-12
-            );
+            assert!((replaced.arc.radius - radius).abs() < 1e-9 && (replaced.arc.end - replaced.arc.start - shaft.pitch_angle()).abs() < 1e-12);
             // The angle 0 lies within the arc: the tooth on the x axis is the one left out, or the
             // space after it.
             let within = (0.0 - replaced.arc.start).rem_euclid(TAU) <= shaft.pitch_angle();
@@ -272,17 +164,9 @@ fn the_period_left_out_is_one_arc_on_the_circle_and_every_other_piece_is_kept() 
 /// The placement asked for, field by field: the tooth, the middle (exact, a whole count or a half)
 /// and the turn in degrees (to a rounding).
 fn assert_placement(teeth: u32, form: Form, angle: f64, (tooth, middle, turn): (u32, f64, f64)) {
-    let p: Placement =
-        placement(teeth, form, angle).unwrap_or_else(|e| panic!("{teeth} {form:?} {angle}: {e}"));
-    assert_eq!(
-        (p.tooth, p.middle),
-        (tooth, middle),
-        "{teeth} {form:?} at {angle}: {p:?}"
-    );
-    assert!(
-        (p.turn.to_degrees() - turn).abs() < 1e-9,
-        "{teeth} {form:?} at {angle}: {p:?}, not a turn of {turn}"
-    );
+    let p: Placement = placement(teeth, form, angle).unwrap_or_else(|e| panic!("{teeth} {form:?} {angle}: {e}"));
+    assert_eq!((p.tooth, p.middle), (tooth, middle), "{teeth} {form:?} at {angle}: {p:?}");
+    assert!((p.turn.to_degrees() - turn).abs() < 1e-9, "{teeth} {form:?} at {angle}: {p:?}, not a turn of {turn}");
 }
 
 #[test]
@@ -313,42 +197,17 @@ fn the_master_spline_sits_exactly_at_its_angle_and_the_whole_spline_turns_to_put
     // pitch back) and exactly on the middle of a space (a wide tooth needs no turn).
     for teeth in [3u32, 5, 7] {
         let (z, half) = (f64::from(teeth), 180.0 / f64::from(teeth));
-        assert_placement(
-            teeth,
-            Form::ToothLeftOut,
-            -180.0,
-            (teeth.div_ceil(2), -(z - 1.0) / 2.0, -half),
-        );
-        assert_placement(
-            teeth,
-            Form::WideTooth,
-            -180.0,
-            ((teeth - 1) / 2, -z / 2.0, 0.0),
-        );
-        assert_placement(
-            teeth,
-            Form::ToothLeftOut,
-            180.0,
-            (teeth.div_ceil(2), (z + 1.0) / 2.0, -half),
-        );
-        assert_placement(
-            teeth,
-            Form::WideTooth,
-            180.0,
-            ((teeth - 1) / 2, z / 2.0, 0.0),
-        );
+        assert_placement(teeth, Form::ToothLeftOut, -180.0, (teeth.div_ceil(2), -(z - 1.0) / 2.0, -half));
+        assert_placement(teeth, Form::WideTooth, -180.0, ((teeth - 1) / 2, -z / 2.0, 0.0));
+        assert_placement(teeth, Form::ToothLeftOut, 180.0, (teeth.div_ceil(2), (z + 1.0) / 2.0, -half));
+        assert_placement(teeth, Form::WideTooth, 180.0, ((teeth - 1) / 2, z / 2.0, 0.0));
         // Halfway between tooth n and tooth n + 1: the tooth n + 1 is left out, or the wide tooth
         // after n needs no turn.
         for n in [1i32, -2] {
             let angle = (f64::from(n) + 0.5) * 2.0 * half;
             let after = u32::try_from((n + 1).rem_euclid(teeth as i32)).expect("a tooth");
             let at = u32::try_from(n.rem_euclid(teeth as i32)).expect("a tooth");
-            assert_placement(
-                teeth,
-                Form::ToothLeftOut,
-                angle,
-                (after, f64::from(n + 1), -half),
-            );
+            assert_placement(teeth, Form::ToothLeftOut, angle, (after, f64::from(n + 1), -half));
             assert_placement(teeth, Form::WideTooth, angle, (at, f64::from(n) + 0.5, 0.0));
         }
     }
@@ -363,21 +222,12 @@ fn the_master_spline_sits_exactly_at_its_angle_and_the_whole_spline_turns_to_put
         for form in [Form::ToothLeftOut, Form::WideTooth] {
             let mut first: Option<(f64, f64)> = None;
             for angle in [0.0, 100.0, -135.0, 271.3, -360.0, 360.0] {
-                let m = master_spline(&pair, form, angle)
-                    .unwrap_or_else(|e| panic!("{name} {form:?}: {e}"));
-                assert!(
-                    wrapped(m.middle - f64::to_radians(angle)).abs() < 1e-12,
-                    "{name} {form:?} {angle}: {m:?}"
-                );
+                let m = master_spline(&pair, form, angle).unwrap_or_else(|e| panic!("{name} {form:?}: {e}"));
+                assert!(wrapped(m.middle - f64::to_radians(angle)).abs() < 1e-12, "{name} {form:?} {angle}: {m:?}");
                 let shaft_off = wrapped((m.shaft_arc.start + m.shaft_arc.end) / 2.0 - m.middle);
-                let hub_off = wrapped(
-                    (m.hub_arc.start + m.hub_arc.end) / 2.0 + m.pair.second_start - m.middle,
-                );
+                let hub_off = wrapped((m.hub_arc.start + m.hub_arc.end) / 2.0 + m.pair.second_start - m.middle);
                 for (part, off) in [("shaft", shaft_off), ("hub", hub_off)] {
-                    assert!(
-                        off.abs() < 0.25 * pitch,
-                        "{name} {form:?} {angle}: the {part}'s arc is {off} off"
-                    );
+                    assert!(off.abs() < 0.25 * pitch, "{name} {form:?} {angle}: the {part}'s arc is {off} off");
                 }
                 let (shaft_was, hub_was) = *first.get_or_insert((shaft_off, hub_off));
                 assert!(
@@ -385,9 +235,7 @@ fn the_master_spline_sits_exactly_at_its_angle_and_the_whole_spline_turns_to_put
                     "{name} {form:?} {angle}: the arcs are off by {shaft_off} and {hub_off}, at the first angle by \
                      {shaft_was} and {hub_was}"
                 );
-                assert!(
-                    (m.pair.first.outline.radii().0 - pair.first.outline.radii().0).abs() < 1e-9
-                );
+                assert!((m.pair.first.outline.radii().0 - pair.first.outline.radii().0).abs() < 1e-9);
             }
         }
     }
@@ -427,17 +275,13 @@ fn material_around(outline: &Outline, radius: f64, angle: f64, samples: u32) -> 
             // outline.
             let off = (f64::from(i) + 0.37) / f64::from(samples) * TAU;
             let a = angle + off;
-            (
-                wrapped(off),
-                inside(&points, [radius * det::cos(a), radius * det::sin(a)]),
-            )
+            (wrapped(off), inside(&points, [radius * det::cos(a), radius * det::sin(a)]))
         })
         .collect()
 }
 
 #[test]
-fn the_tooth_left_out_or_the_space_filled_is_the_one_at_the_angle_and_the_rest_is_the_spline_turned(
-) {
+fn the_tooth_left_out_or_the_space_filled_is_the_one_at_the_angle_and_the_rest_is_the_spline_turned() {
     // Around the circle halfway between the shaft's root and tip circles: within half a pitch of
     // the angle there is no material where a tooth is left out and material all across where a
     // space is filled; everywhere else the shaft is the ordinary shaft turned by the turn worked
@@ -449,26 +293,15 @@ fn the_tooth_left_out_or_the_space_filled_is_the_one_at_the_angle_and_the_rest_i
         let pitch = pair.first.outline.pitch_angle();
         let samples = 32 * teeth;
         let mean = |o: &Outline| (o.radii().0 + o.radii().1) / 2.0;
-        for angle in [
-            0.0, 60.0, 100.0, -170.0, 333.0, -360.0, 360.0, -135.0, 271.3,
-        ] {
+        for angle in [0.0, 60.0, 100.0, -170.0, 333.0, -360.0, 360.0, -135.0, 271.3] {
             for form in [Form::ToothLeftOut, Form::WideTooth] {
-                let m = master_spline(&pair, form, angle)
-                    .unwrap_or_else(|e| panic!("{name} {form:?}: {e}"));
+                let m = master_spline(&pair, form, angle).unwrap_or_else(|e| panic!("{name} {form:?}: {e}"));
                 let turn = expected_turn(teeth, form, angle);
-                assert!(
-                    (m.placement.turn - turn).abs() < 1e-12,
-                    "{name} {form:?} {angle}: {m:?}"
-                );
+                assert!((m.placement.turn - turn).abs() < 1e-12, "{name} {form:?} {angle}: {m:?}");
                 let at = f64::to_radians(angle);
                 for (part, keyed, plain, start) in [
                     ("shaft", &m.pair.first.outline, &pair.first.outline, 0.0),
-                    (
-                        "hub",
-                        &m.pair.second.outline,
-                        &pair.second.outline,
-                        pair.second_start,
-                    ),
+                    ("hub", &m.pair.second.outline, &pair.second.outline, pair.second_start),
                 ] {
                     let radius = mean(plain);
                     let ordinary = master_spline::turned(plain, turn).expect("turned");
@@ -479,17 +312,8 @@ fn the_tooth_left_out_or_the_space_filled_is_the_one_at_the_angle_and_the_rest_i
                     // the hub's tooth gone) and outside for a tooth left out.
                     let master = form == Form::WideTooth;
                     for ((off, here), (_, ordinary_here)) in found.iter().zip(&wanted) {
-                        let expected = if off.abs() < pitch / 2.0 {
-                            master
-                        } else {
-                            *ordinary_here
-                        };
-                        assert_eq!(
-                            *here,
-                            expected,
-                            "{name} {form:?} at {angle}: the {part} {} pitches on",
-                            off / pitch
-                        );
+                        let expected = if off.abs() < pitch / 2.0 { master } else { *ordinary_here };
+                        assert_eq!(*here, expected, "{name} {form:?} at {angle}: the {part} {} pitches on", off / pitch);
                     }
                 }
             }
@@ -501,67 +325,24 @@ fn the_tooth_left_out_or_the_space_filled_is_the_one_at_the_angle_and_the_rest_i
 fn refusals_and_hostile_numbers() {
     let pairs = default_pairs();
     let (_, pair, _, _) = &pairs[0];
-    assert_eq!(
-        out_of_range(&placement(1, Form::ToothLeftOut, 0.0)),
-        Some("teeth")
-    );
-    assert_eq!(
-        out_of_range(&placement(0, Form::WideTooth, 0.0)),
-        Some("teeth")
-    );
-    assert_eq!(
-        out_of_range(&placement(u32::MAX, Form::WideTooth, 0.0)),
-        Some("teeth")
-    );
-    for angle in [
-        361.0,
-        -361.0,
-        f64::NAN,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        1e300,
-    ] {
-        assert_eq!(
-            why(&placement(20, Form::ToothLeftOut, angle)),
-            Some(Why::MasterAngleRange),
-            "{angle}"
-        );
+    assert_eq!(out_of_range(&placement(1, Form::ToothLeftOut, 0.0)), Some("teeth"));
+    assert_eq!(out_of_range(&placement(0, Form::WideTooth, 0.0)), Some("teeth"));
+    assert_eq!(out_of_range(&placement(u32::MAX, Form::WideTooth, 0.0)), Some("teeth"));
+    for angle in [361.0, -361.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+        assert_eq!(why(&placement(20, Form::ToothLeftOut, angle)), Some(Why::MasterAngleRange), "{angle}");
     }
-    assert_eq!(
-        out_of_range(&master_pair(pair, Form::ToothLeftOut, 20)),
-        Some("tooth")
-    );
-    assert_eq!(
-        out_of_range(&master_pair(pair, Form::ToothLeftOut, u32::MAX)),
-        Some("tooth")
-    );
+    assert_eq!(out_of_range(&master_pair(pair, Form::ToothLeftOut, 20)), Some("tooth"));
+    assert_eq!(out_of_range(&master_pair(pair, Form::ToothLeftOut, u32::MAX)), Some("tooth"));
     // An outline of one tooth has no period to spare.
-    let once = replaced_period(&pair.first.outline, Material::Inside, Circle::Smallest, 0.0)
-        .expect("replaced")
-        .outline;
-    assert_eq!(
-        out_of_range(&replaced_period(
-            &once,
-            Material::Inside,
-            Circle::Smallest,
-            0.0
-        )),
-        Some("teeth")
-    );
+    let once = replaced_period(&pair.first.outline, Material::Inside, Circle::Smallest, 0.0).expect("replaced").outline;
+    assert_eq!(out_of_range(&replaced_period(&once, Material::Inside, Circle::Smallest, 0.0)), Some("teeth"));
     // An angle that is not a number is refused in plain words.
     for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert_eq!(
-            why(&master_spline::turned(&pair.first.outline, v)),
-            Some(Why::AngleNotANumber),
-            "{v}"
-        );
+        assert_eq!(why(&master_spline::turned(&pair.first.outline, v)), Some(Why::AngleNotANumber), "{v}");
         let replaced = replaced_period(&pair.first.outline, Material::Inside, Circle::Largest, v);
         assert_eq!(why(&replaced), Some(Why::AngleNotANumber), "{v}");
     }
-    assert_eq!(
-        TeethFailure::Invalid(Why::AngleNotANumber).to_string(),
-        "the angle is not a number"
-    );
+    assert_eq!(TeethFailure::Invalid(Why::AngleNotANumber).to_string(), "the angle is not a number");
     for v in HOSTILE {
         let _ = placement(20, Form::WideTooth, v);
         let _ = master_spline(pair, Form::ToothLeftOut, v);
@@ -571,13 +352,7 @@ fn refusals_and_hostile_numbers() {
         odd.second_start = v;
         let r = master_pair(&odd, Form::WideTooth, 3);
         if let Ok((keyed, _, _)) = r {
-            assert!(keyed
-                .first
-                .outline
-                .points()
-                .iter()
-                .flatten()
-                .all(|x| x.is_finite()));
+            assert!(keyed.first.outline.points().iter().flatten().all(|x| x.is_finite()));
         }
     }
 }
@@ -608,11 +383,7 @@ fn a_pair_that_is_not_a_shaft_and_its_hub_is_refused() {
     ] {
         for form in [Form::ToothLeftOut, Form::WideTooth] {
             assert_eq!(why(&master_pair(&odd, form, 0)), refused, "{what} {form:?}");
-            assert_eq!(
-                why(&master_spline(&odd, form, 0.0)),
-                refused,
-                "{what} {form:?}"
-            );
+            assert_eq!(why(&master_spline(&odd, form, 0.0)), refused, "{what} {form:?}");
         }
     }
     assert!(master_pair(&pair, Form::WideTooth, 0).is_ok());
@@ -629,22 +400,10 @@ fn curved(teeth: u32, middle: f64, two: bool) -> Outline {
     let up: Vec<Point> = (0..=8).map(|i| at(f64::from(i) / 16.0)).collect();
     let down: Vec<Point> = (8..=16).map(|i| at(f64::from(i) / 16.0)).collect();
     let tooth = if two {
-        vec![
-            Piece::Curve {
-                points: up,
-                role: Role::Flank,
-            },
-            Piece::Curve {
-                points: down,
-                role: Role::Flank,
-            },
-        ]
+        vec![Piece::Curve { points: up, role: Role::Flank }, Piece::Curve { points: down, role: Role::Flank }]
     } else {
         let all = (0..=16).map(|i| at(f64::from(i) / 16.0)).collect();
-        vec![Piece::Curve {
-            points: all,
-            role: Role::Flank,
-        }]
+        vec![Piece::Curve { points: all, role: Role::Flank }]
     };
     Outline::new(teeth, tooth, 1e-3).expect("a curved outline")
 }
@@ -655,24 +414,8 @@ fn a_period_needs_a_corner_on_its_circle_and_its_arc_takes_the_role_that_circle_
     // pointed spaces with corners only on the tip circle: nothing to join on the smallest.
     let tips = curved(6, 11.0, false);
     let spaces = curved(6, 9.0, false);
-    assert_eq!(
-        why(&replaced_period(
-            &tips,
-            Material::Inside,
-            Circle::Largest,
-            0.0
-        )),
-        Some(Why::NoCornerOnLargest)
-    );
-    assert_eq!(
-        why(&replaced_period(
-            &spaces,
-            Material::Inside,
-            Circle::Smallest,
-            0.0
-        )),
-        Some(Why::NoCornerOnSmallest)
-    );
+    assert_eq!(why(&replaced_period(&tips, Material::Inside, Circle::Largest, 0.0)), Some(Why::NoCornerOnLargest));
+    assert_eq!(why(&replaced_period(&spaces, Material::Inside, Circle::Smallest, 0.0)), Some(Why::NoCornerOnSmallest));
     assert!(replaced_period(&tips, Material::Inside, Circle::Smallest, 0.0).is_ok());
     assert!(replaced_period(&spaces, Material::Inside, Circle::Largest, 0.0).is_ok());
     // On a pair, the shaft's refusal comes through master_pair and master_spline as it is: the
@@ -684,15 +427,9 @@ fn a_period_needs_a_corner_on_its_circle_and_its_arc_takes_the_role_that_circle_
     assert_eq!(operation(&keyed), Some("teeth::master_spline::master_pair"));
     let turned = master_spline(&pair, Form::WideTooth, 10.0);
     assert_eq!(why(&turned), Some(Why::NoCornerOnLargest));
-    assert_eq!(
-        operation(&turned),
-        Some("teeth::master_spline::master_spline")
-    );
+    assert_eq!(operation(&turned), Some("teeth::master_spline::master_spline"));
     pair.first.outline = spaces;
-    assert_eq!(
-        why(&master_pair(&pair, Form::ToothLeftOut, 0)),
-        Some(Why::NoCornerOnSmallest)
-    );
+    assert_eq!(why(&master_pair(&pair, Form::ToothLeftOut, 0)), Some(Why::NoCornerOnSmallest));
     // With corners on both circles but no arc about the axis on either, the arc takes the circle's
     // role on the part: root and tip on a shaft, tip and root in a hub's opening.
     let zigzag = curved(6, 11.0, true);
@@ -703,12 +440,7 @@ fn a_period_needs_a_corner_on_its_circle_and_its_arc_takes_the_role_that_circle_
         (Material::Outside, Circle::Largest, Role::Root),
     ] {
         let replaced = replaced_period(&zigzag, material, circle, 0.0).expect("replaced");
-        let arc = replaced
-            .outline
-            .tooth()
-            .iter()
-            .find(|p| matches!(p, Piece::Arc { .. }))
-            .expect("the arc");
+        let arc = replaced.outline.tooth().iter().find(|p| matches!(p, Piece::Arc { .. })).expect("the arc");
         assert_eq!(arc.role(), role, "{material:?} {circle:?}");
     }
 }
@@ -725,15 +457,8 @@ fn a_tip_rounded_all_across_still_has_a_corner_on_the_major_circle_and_takes_a_w
         root_round: 0.0,
         tip: TipCorner::Round { radius: 1.0 },
     };
-    let fit = straight::Fit {
-        side_clearance: 0.05,
-        major_clearance: 0.3,
-        minor_clearance: 0.2,
-        hub_root_round: 0.0,
-        hub_tip_round: 0.0,
-    };
-    let pair =
-        straight::spline_pair(&shaft, &fit, 1e-3).expect("a pair with tips rounded all across");
+    let fit = straight::Fit { side_clearance: 0.05, major_clearance: 0.3, minor_clearance: 0.2, hub_root_round: 0.0, hub_tip_round: 0.0 };
+    let pair = straight::spline_pair(&shaft, &fit, 1e-3).expect("a pair with tips rounded all across");
     // No arc about the axis on the major circle: the rounds are centred off it.
     assert!(
         !pair
@@ -765,8 +490,7 @@ fn the_smallest_counts_of_teeth_take_a_master_spline() {
     for teeth in [2, 3, 4] {
         let pair = small_pair(teeth);
         for form in [Form::ToothLeftOut, Form::WideTooth] {
-            let m = master_spline(&pair, form, 90.0)
-                .unwrap_or_else(|e| panic!("{teeth} {form:?}: {e}"));
+            let m = master_spline(&pair, form, 90.0).unwrap_or_else(|e| panic!("{teeth} {form:?}: {e}"));
             check_outline("small", &m.pair.first.outline);
             check_outline("small", &m.pair.second.outline);
             assert!(least(&m.pair, 3.0) > 0.0, "{teeth} {form:?}");

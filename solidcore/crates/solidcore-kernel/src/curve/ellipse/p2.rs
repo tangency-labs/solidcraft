@@ -967,13 +967,13 @@ pub struct Ellipse {
     /// The `SmBSplineCurve` base object.
     pub(crate) base: BSplineCurve,
     /// `m_vPosition`: origin, X axis and Y axis.
-    pub(crate) position: Axis2Placement,
+    pub position: Axis2Placement,
     /// `m_vAnalDomain`: the angular domain in degrees.
     pub(crate) anal_domain: Extent1d,
     /// `m_dRadiusAtXAxis`.
-    pub(crate) radius_x: f64,
+    pub radius_x: f64,
     /// `m_dRadiusAtYAxis`.
-    pub(crate) radius_y: f64,
+    pub radius_y: f64,
     /// `m_vPolarConverter`.
     pub(crate) polar: PolarConversion,
     /// `m_bInsideOut`.

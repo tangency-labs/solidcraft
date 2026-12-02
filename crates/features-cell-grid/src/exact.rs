@@ -15,14 +15,14 @@
 //! are measured in closed form, from the nearer end of a segment so that large coordinates keep
 //! their clearance.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use crate::math::Vec2;
-use crate::prism::profile::{cross2, Seg2};
+use solidcore::math::Vec2;
+use solidcore::prism::profile::{Seg2, cross2};
 
 use super::gap;
-use super::region::{Bounds, Convex, Prim, EPS};
+use super::region::{Bounds, Convex, EPS, Prim};
 use super::vec::ring_next;
 
 /// The room (mm) a cell is looked at with beyond its box: a curve is found in the buckets of its
@@ -61,29 +61,9 @@ pub(crate) fn moved_seg(seg: &Seg2, turn: f64, shift: Vec2) -> Seg2 {
     let f = |p: Vec2| Vec2::new(c * p.x - s * p.y, s * p.x + c * p.y) + shift;
     match *seg {
         Seg2::Line { a, b } => Seg2::Line { a: f(a), b: f(b) },
-        Seg2::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } => Seg2::Arc {
-            center: f(center),
-            radius,
-            start: start + turn,
-            sweep,
-        },
-        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic {
-            p0: f(p0),
-            p1: f(p1),
-            p2: f(p2),
-            p3: f(p3),
-        },
-        Seg2::Conic { a, apex, b, w } => Seg2::Conic {
-            a: f(a),
-            apex: f(apex),
-            b: f(b),
-            w,
-        },
+        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: f(center), radius, start: start + turn, sweep },
+        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: f(p0), p1: f(p1), p2: f(p2), p3: f(p3) },
+        Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: f(a), apex: f(apex), b: f(b), w },
         Seg2::Bezier { n, p } => {
             let mut q = p;
             for v in &mut q {
@@ -107,11 +87,7 @@ fn sweeps(start: f64, sweep: f64, angle: f64) -> bool {
     if sweep.abs() >= TAU {
         return true;
     }
-    let (from, span) = if sweep >= 0.0 {
-        (start, sweep)
-    } else {
-        (start + sweep, -sweep)
-    };
+    let (from, span) = if sweep >= 0.0 { (start, sweep) } else { (start + sweep, -sweep) };
     (angle - from).rem_euclid(TAU) <= span
 }
 
@@ -120,11 +96,7 @@ fn sweeps(start: f64, sweep: f64, angle: f64) -> bool {
 /// the vector from `p` to the nearer end, not the difference of two large coordinates. Within
 /// `4 u (|f| + |d|)` of the true distance (`u` the unit roundoff).
 pub(super) fn to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let (o, e) = if (a - p).dot(a - p) <= (b - p).dot(b - p) {
-        (a, b)
-    } else {
-        (b, a)
-    };
+    let (o, e) = if (a - p).dot(a - p) <= (b - p).dot(b - p) { (a, b) } else { (b, a) };
     let (f, d) = (o - p, e - o);
     let len2 = d.dot(d);
     if !(len2 > 0.0) {
@@ -145,15 +117,10 @@ pub(super) fn to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
     let side = |p: Vec2, q: Vec2, r: Vec2| cross2(q - p, r - p);
     let (d1, d2, d3, d4) = (side(c, d, a), side(c, d, b), side(a, b, c), side(a, b, d));
-    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
-        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
-    {
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
         return 0.0;
     }
-    to_segment(a, c, d)
-        .min(to_segment(b, c, d))
-        .min(to_segment(c, a, b))
-        .min(to_segment(d, a, b))
+    to_segment(a, c, d).min(to_segment(b, c, d)).min(to_segment(c, a, b)).min(to_segment(d, a, b))
 }
 
 /// Whether a curve whose polyline is `chords` comes within `limit` of what `dist` measures a
@@ -163,13 +130,8 @@ fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
 /// dropping side, short of the curve's own distance by at most `2 * CHORD`. A distance that is
 /// not a number counts as within.
 fn chords_within(chords: &[Vec2], limit: f64, dist: impl Fn(Vec2, Vec2) -> f64) -> bool {
-    let nearest = chords
-        .windows(2)
-        .filter_map(|w| Some(dist(*w.first()?, *w.get(1)?)))
-        .fold(
-            f64::INFINITY,
-            |m, d| if d < m || d.is_nan() { d } else { m },
-        );
+    let nearest =
+        chords.windows(2).filter_map(|w| Some(dist(*w.first()?, *w.get(1)?))).fold(f64::INFINITY, |m, d| if d < m || d.is_nan() { d } else { m });
     !(nearest - CHORD > limit)
 }
 
@@ -178,33 +140,15 @@ impl Edge {
     pub fn of(seg: &Seg2) -> Option<Edge> {
         Some(match *seg {
             Seg2::Line { a, b } => Edge::Line(a, b),
-            Seg2::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            } => Edge::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            },
-            other => Edge::Curve {
-                seg: other,
-                chords: super::flatten(&other, CHORD)?,
-            },
+            Seg2::Arc { center, radius, start, sweep } => Edge::Arc { center, radius, start, sweep },
+            other => Edge::Curve { seg: other, chords: super::flatten(&other, CHORD)? },
         })
     }
 
     fn start(&self) -> Vec2 {
         match *self {
             Edge::Line(a, _) => a,
-            Edge::Arc {
-                center,
-                radius,
-                start,
-                ..
-            } => center + unit(start) * radius,
+            Edge::Arc { center, radius, start, .. } => center + unit(start) * radius,
             Edge::Curve { ref seg, .. } => seg.start(),
         }
     }
@@ -212,12 +156,7 @@ impl Edge {
     fn end(&self) -> Vec2 {
         match *self {
             Edge::Line(_, b) => b,
-            Edge::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            } => center + unit(start + sweep) * radius,
+            Edge::Arc { center, radius, start, sweep } => center + unit(start + sweep) * radius,
             Edge::Curve { ref seg, .. } => seg.end(),
         }
     }
@@ -226,24 +165,14 @@ impl Edge {
     /// axis that the arc passes, and a curve's chords' box a little grown (the curve lies within
     /// [`CHORD`] of them).
     fn bounds(&self) -> [f64; 4] {
-        let mut b = [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ];
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         let mut add = |p: Vec2| {
             b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
         };
         add(self.start());
         add(self.end());
         match *self {
-            Edge::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            } => {
+            Edge::Arc { center, radius, start, sweep } => {
                 for k in 0..4 {
                     let a = f64::from(k) * FRAC_PI_2;
                     if sweeps(start, sweep, a) {
@@ -255,12 +184,7 @@ impl Edge {
                 for &p in chords {
                     add(p);
                 }
-                b = [
-                    b[0] - 2.0 * CHORD,
-                    b[1] - 2.0 * CHORD,
-                    b[2] + 2.0 * CHORD,
-                    b[3] + 2.0 * CHORD,
-                ];
+                b = [b[0] - 2.0 * CHORD, b[1] - 2.0 * CHORD, b[2] + 2.0 * CHORD, b[3] + 2.0 * CHORD];
             }
             Edge::Line(..) => {}
         }
@@ -272,12 +196,7 @@ impl Edge {
     pub fn within_point(&self, p: Vec2, limit: f64) -> bool {
         match *self {
             Edge::Line(a, b) => !(to_segment(p, a, b) > limit),
-            Edge::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            } => {
+            Edge::Arc { center, radius, start, sweep } => {
                 let v = p - center;
                 let d = if sweeps(start, sweep, det::atan2(v.y, v.x)) {
                     (v.length() - radius).abs()
@@ -286,9 +205,7 @@ impl Edge {
                 };
                 !(d > limit)
             }
-            Edge::Curve { ref chords, .. } => {
-                chords_within(chords, limit, |a, b| to_segment(p, a, b))
-            }
+            Edge::Curve { ref chords, .. } => chords_within(chords, limit, |a, b| to_segment(p, a, b)),
         }
     }
 
@@ -296,9 +213,7 @@ impl Edge {
     pub fn within_segment(&self, a: Vec2, b: Vec2, limit: f64) -> bool {
         match *self {
             Edge::Line(p, q) => !(segment_distance(a, b, p, q) > limit),
-            Edge::Curve { ref chords, .. } => {
-                chords_within(chords, limit, |p, q| segment_distance(a, b, p, q))
-            }
+            Edge::Curve { ref chords, .. } => chords_within(chords, limit, |p, q| segment_distance(a, b, p, q)),
             Edge::Arc { .. } => !(self.arc_to_segment(a, b) > limit),
         }
     }
@@ -315,27 +230,13 @@ impl Edge {
     /// error is on the side of a hit by that much. The crossing points relative to the centre are
     /// `n * cross(u, f) +- u * sqrt((r - h)(r + h))`, of the size of the radius.
     fn arc_to_segment(&self, a: Vec2, b: Vec2) -> f64 {
-        let Edge::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } = *self
-        else {
+        let Edge::Arc { center, radius, start, sweep } = *self else {
             return f64::NAN;
         };
-        let (o, e) = if (a - center).dot(a - center) <= (b - center).dot(b - center) {
-            (a, b)
-        } else {
-            (b, a)
-        };
+        let (o, e) = if (a - center).dot(a - center) <= (b - center).dot(b - center) { (a, b) } else { (b, a) };
         let (f, d) = (o - center, e - o);
         let len = d.length();
-        let mut m = self
-            .end_distance(a)
-            .min(self.end_distance(b))
-            .min(to_segment(self.start(), a, b))
-            .min(to_segment(self.end(), a, b));
+        let mut m = self.end_distance(a).min(self.end_distance(b)).min(to_segment(self.start(), a, b)).min(to_segment(self.end(), a, b));
         if !(len > 0.0) {
             return m;
         }
@@ -349,11 +250,7 @@ impl Edge {
         let tol_h = 4.0 * f64::EPSILON * f.length();
         let tol_t = 16.0 * f64::EPSILON * (f.length() + len);
         if h <= radius + tol_h {
-            let half = if h < radius {
-                ((radius - h) * (radius + h)).sqrt()
-            } else {
-                0.0
-            };
+            let half = if h < radius { ((radius - h) * (radius + h)).sqrt() } else { 0.0 };
             for place in [foot_at - half, foot_at + half] {
                 if place >= -tol_t && place <= len + tol_t {
                     let q = foot + u * (place - foot_at);
@@ -364,11 +261,7 @@ impl Edge {
             }
         }
         // Nearest where the segment comes nearest the circle's centre.
-        if h > 1e-300
-            && foot_at > 0.0
-            && foot_at < len
-            && sweeps(start, sweep, det::atan2(foot.y, foot.x))
-        {
+        if h > 1e-300 && foot_at > 0.0 && foot_at < len && sweeps(start, sweep, det::atan2(foot.y, foot.x)) {
             m = m.min((h - radius).abs());
         }
         m
@@ -377,21 +270,11 @@ impl Edge {
     /// The distance from the point `p` to this arc edge as a curve (its ends where the direction
     /// is not on the arc).
     fn end_distance(&self, p: Vec2) -> f64 {
-        let Edge::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } = *self
-        else {
+        let Edge::Arc { center, radius, start, sweep } = *self else {
             return f64::NAN;
         };
         let v = p - center;
-        if sweeps(start, sweep, det::atan2(v.y, v.x)) {
-            (v.length() - radius).abs()
-        } else {
-            p.distance(self.start()).min(p.distance(self.end()))
-        }
+        if sweeps(start, sweep, det::atan2(v.y, v.x)) { (v.length() - radius).abs() } else { p.distance(self.start()).min(p.distance(self.end())) }
     }
 }
 
@@ -418,43 +301,18 @@ impl ExactField {
     /// The edges `edges`, bucketed at least `pitch` wide.
     pub fn new(edges: Vec<Edge>, pitch: f64) -> ExactField {
         let boxes: Vec<[f64; 4]> = edges.iter().map(Edge::bounds).collect();
-        let (mut lo, mut hi) = (
-            Vec2::new(f64::INFINITY, f64::INFINITY),
-            Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-        );
+        let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
         for b in &boxes {
             let [x0, y0, x1, y1] = *b;
             lo = Vec2::new(lo.x.min(x0), lo.y.min(y0));
             hi = Vec2::new(hi.x.max(x1), hi.y.max(y1));
         }
         if !(lo.x.is_finite() && lo.y.is_finite() && hi.x.is_finite() && hi.y.is_finite()) {
-            return ExactField {
-                edges: Vec::new(),
-                boxes: Vec::new(),
-                lo: Vec2::ZERO,
-                size: 1.0,
-                nx: 1,
-                ny: 1,
-                buckets: vec![Vec::new()],
-            };
+            return ExactField { edges: Vec::new(), boxes: Vec::new(), lo: Vec2::ZERO, size: 1.0, nx: 1, ny: 1, buckets: vec![Vec::new()] };
         }
-        let size = (2.0 * pitch)
-            .max((hi.x - lo.x) / MAX_BUCKETS)
-            .max((hi.y - lo.y) / MAX_BUCKETS)
-            .max(1e-6);
-        let (nx, ny) = (
-            ((hi.x - lo.x) / size) as usize + 1,
-            ((hi.y - lo.y) / size) as usize + 1,
-        );
-        let mut field = ExactField {
-            edges,
-            boxes,
-            lo,
-            size,
-            nx,
-            ny,
-            buckets: vec![Vec::new(); nx * ny],
-        };
+        let size = (2.0 * pitch).max((hi.x - lo.x) / MAX_BUCKETS).max((hi.y - lo.y) / MAX_BUCKETS).max(1e-6);
+        let (nx, ny) = (((hi.x - lo.x) / size) as usize + 1, ((hi.y - lo.y) / size) as usize + 1);
+        let mut field = ExactField { edges, boxes, lo, size, nx, ny, buckets: vec![Vec::new(); nx * ny] };
         for k in 0..field.edges.len() {
             let Some(&b) = field.boxes.get(k) else {
                 continue;
@@ -473,19 +331,13 @@ impl ExactField {
 
     fn index(&self, x: f64, y: f64) -> (usize, usize) {
         let clamp = |v: f64, n: usize| (v.floor().max(0.0) as usize).min(n.saturating_sub(1));
-        (
-            clamp((x - self.lo.x) / self.size, self.nx),
-            clamp((y - self.lo.y) / self.size, self.ny),
-        )
+        (clamp((x - self.lo.x) / self.size, self.nx), clamp((y - self.lo.y) / self.size, self.ny))
     }
 
     /// The indices of the edges in the buckets that the box `(x0, y0, x1, y1)` grown by `reach`
     /// touches, sorted and without repeats.
     fn near_edges(&self, (x0, y0, x1, y1): (f64, f64, f64, f64), reach: f64) -> Vec<usize> {
-        let ((i0, j0), (i1, j1)) = (
-            self.index(x0 - reach, y0 - reach),
-            self.index(x1 + reach, y1 + reach),
-        );
+        let ((i0, j0), (i1, j1)) = (self.index(x0 - reach, y0 - reach), self.index(x1 + reach, y1 + reach));
         let mut near: Vec<usize> = Vec::new();
         for j in j0..=j1 {
             for i in i0..=i1 {
@@ -503,21 +355,14 @@ impl ExactField {
     /// whose box is `bounds`): lines and arcs in closed form, a curve on its chords (a decision on
     /// the near side, short of the curve's own distance by at most `2 * CHORD`). With
     /// `curves_only`, only the curves count (a line or an arc may touch the cell).
-    pub fn within_prims(
-        &self,
-        prims: &[Prim],
-        bounds: &Bounds,
-        limit: f64,
-        curves_only: bool,
-    ) -> bool {
+    pub fn within_prims(&self, prims: &[Prim], bounds: &Bounds, limit: f64, curves_only: bool) -> bool {
         let reach = limit.max(0.0) + 4.0 * CHORD;
         let (b0, b1, b2, b3) = (bounds.x0, bounds.y0, bounds.x1, bounds.y1);
         for k in self.near_edges((b0, b1, b2, b3), reach) {
             let (Some(edge), Some(&bx)) = (self.edges.get(k), self.boxes.get(k)) else {
                 continue;
             };
-            if bx[0] > b2 + reach || bx[2] < b0 - reach || bx[1] > b3 + reach || bx[3] < b1 - reach
-            {
+            if bx[0] > b2 + reach || bx[2] < b0 - reach || bx[1] > b3 + reach || bx[3] < b1 - reach {
                 continue;
             }
             if curves_only && !matches!(edge, Edge::Curve { .. }) {
@@ -548,24 +393,18 @@ impl ExactField {
             let (Some(edge), Some(&bx)) = (self.edges.get(k), self.boxes.get(k)) else {
                 continue;
             };
-            if bx[0] > b2 + reach || bx[2] < b0 - reach || bx[1] > b3 + reach || bx[3] < b1 - reach
-            {
+            if bx[0] > b2 + reach || bx[2] < b0 - reach || bx[1] > b3 + reach || bx[3] < b1 - reach {
                 continue;
             }
             // A clearance that is not a number counts as a hit: the cell is dropped, not kept.
             let hit = match (outline, &inner) {
                 (CellOutline::Circle { c, r }, _) => {
                     let shrunk = (r - EPS).max(0.0);
-                    let limit = if margin > 0.0 {
-                        shrunk.max(r + margin - GRAZE)
-                    } else {
-                        shrunk
-                    };
+                    let limit = if margin > 0.0 { shrunk.max(r + margin - GRAZE) } else { shrunk };
                     edge.within_point(*c, limit)
                 }
                 (CellOutline::Polygon(p), Some(inner)) => {
-                    polygon_within(inner, edge, 0.0)
-                        || (margin > 0.0 && polygon_within(p, edge, margin - GRAZE))
+                    polygon_within(inner, edge, 0.0) || (margin > 0.0 && polygon_within(p, edge, margin - GRAZE))
                 }
                 (CellOutline::Polygon(_), None) => true,
             };
@@ -583,26 +422,12 @@ impl ExactField {
 fn edge_within_prim(edge: &Edge, p: &Prim, limit: f64) -> bool {
     match *p {
         Prim::Line { a, b, .. } => edge.within_segment(a, b, limit),
-        Prim::Arc {
-            c, r, a0, sweep, ..
-        } => {
-            let arc = Edge::Arc {
-                center: c,
-                radius: r,
-                start: a0,
-                sweep,
-            };
+        Prim::Arc { c, r, a0, sweep, .. } => {
+            let arc = Edge::Arc { center: c, radius: r, start: a0, sweep };
             match edge {
                 Edge::Line(s, e) => arc.within_segment(*s, *e, limit),
-                Edge::Arc {
-                    center,
-                    radius,
-                    start,
-                    sweep: swept,
-                } => !(gap::prim_distance(p, &Prim::arc(*center, *radius, *start, *swept)) > limit),
-                Edge::Curve { chords, .. } => {
-                    chords_within(chords, limit, |s, e| arc.arc_to_segment(s, e))
-                }
+                Edge::Arc { center, radius, start, sweep: swept } => !(gap::prim_distance(p, &Prim::arc(*center, *radius, *start, *swept)) > limit),
+                Edge::Curve { chords, .. } => chords_within(chords, limit, |s, e| arc.arc_to_segment(s, e)),
             }
         }
     }

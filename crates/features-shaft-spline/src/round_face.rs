@@ -22,11 +22,11 @@
 
 use std::fmt;
 
-use crate::eval::Frame;
-use crate::math::Transform;
-use crate::teeth::seat::SeatFrame;
-use crate::teeth::shaft_spline::same_size;
-use crate::Vec3;
+use crate::seat::SeatFrame;
+use crate::shaft_spline::same_size;
+use solidcore::Vec3;
+use solidcore::eval::Frame;
+use solidcore::math::Transform;
 
 /// The most probes one reading of [`past_end`] asks.
 pub const MOST_PROBES: usize = 7;
@@ -51,14 +51,10 @@ pub enum RoundFaceRefusal {
 impl fmt::Display for RoundFaceRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            RoundFaceRefusal::Number => {
-                "a number given is not finite, or a radius or a stretch is not above zero"
-            }
+            RoundFaceRefusal::Number => "a number given is not finite, or a radius or a stretch is not above zero",
             RoundFaceRefusal::Seat => "the seat on the round face gives no frame",
             RoundFaceRefusal::Extent => "the body's size in the seat's frame could not be read",
-            RoundFaceRefusal::Probe => {
-                "what the body has over a stretch along the round face could not be read"
-            }
+            RoundFaceRefusal::Probe => "what the body has over a stretch along the round face could not be read",
             RoundFaceRefusal::NoBand => "no face of the body lies on the round face's cylinder",
             RoundFaceRefusal::Faces => "the body's faces and edges could not be read",
         })
@@ -151,28 +147,14 @@ impl End {
     /// radius `radius`: the cuts stop at it.
     #[must_use]
     pub fn shut(radius: f64) -> End {
-        End {
-            free: false,
-            open: false,
-            out: false,
-            through: 0.0,
-            step: false,
-            neck: radius,
-            end: 0.0,
-            rim: radius,
-            cone: false,
-        }
+        End { free: false, open: false, out: false, through: 0.0, step: false, neck: radius, end: 0.0, rim: radius, cone: false }
     }
 
     /// How far past the end the cuts run to come out of the body: the farther of
     /// [`End::through`] and [`End::end`] where the cuts come out, else zero.
     #[must_use]
     pub fn run_out(&self) -> f64 {
-        if self.out {
-            self.through.max(self.end)
-        } else {
-            0.0
-        }
+        if self.out { self.through.max(self.end) } else { 0.0 }
     }
 
     /// How far a tool that takes the whole round face runs on past this end, with `margin` to
@@ -202,11 +184,7 @@ impl End {
             return 0.0;
         }
         let reach = self.end * (to - from) / (from - self.rim);
-        if reach.is_finite() {
-            reach
-        } else {
-            0.0
-        }
+        if reach.is_finite() { reach } else { 0.0 }
     }
 }
 
@@ -283,11 +261,7 @@ fn a_radius(radius: f64) -> bool {
 /// The distances along the plane's normal of the stretch from `from` to `to` measured into the
 /// face from its free end.
 fn span(seat: &SeatFrame, from: f64, to: f64) -> (f64, f64) {
-    if seat.inward > 0.0 {
-        (from, to)
-    } else {
-        (-to, -from)
-    }
+    if seat.inward > 0.0 { (from, to) } else { (-to, -from) }
 }
 
 /// The map that takes world coordinates into the seat's frame: its plane's x, y and normal, its
@@ -300,10 +274,7 @@ fn span(seat: &SeatFrame, from: f64, to: f64) -> (f64, f64) {
 pub fn into_seat(seat: &SeatFrame) -> Result<[[f64; 4]; 4], RoundFaceRefusal> {
     let plane = &seat.plane;
     let (x, y, o) = (v(plane.x_axis), v(plane.y_axis), v(plane.origin));
-    Transform::from_axes(x, y, normal(plane), o)
-        .inverse()
-        .map(|t| t.m)
-        .map_err(|_| RoundFaceRefusal::Seat)
+    Transform::from_axes(x, y, normal(plane), o).inverse().map(|t| t.m).map_err(|_| RoundFaceRefusal::Seat)
 }
 
 /// How far a body reaches in the seat's frame, from its exact box there (`min`..`max`, as the body
@@ -316,17 +287,9 @@ pub fn extent(seat: &SeatFrame, min: [f64; 3], max: [f64; 3]) -> Result<Extent, 
     let [min_x, min_y, min_z] = min;
     let [max_x, max_y, max_z] = max;
     let (a, b) = (min_z * seat.inward, max_z * seat.inward);
-    let across = min_x
-        .abs()
-        .max(max_x.abs())
-        .max(min_y.abs())
-        .max(max_y.abs());
+    let across = min_x.abs().max(max_x.abs()).max(min_y.abs()).max(max_y.abs());
     if a.is_finite() && b.is_finite() && across.is_finite() {
-        Ok(Extent {
-            low: a.min(b),
-            high: a.max(b),
-            across,
-        })
+        Ok(Extent { low: a.min(b), high: a.max(b), across })
     } else {
         Err(RoundFaceRefusal::Extent)
     }
@@ -339,11 +302,7 @@ pub fn far_end(seat: &SeatFrame) -> SeatFrame {
     let plane = &seat.plane;
     let origin = v(plane.origin) + normal(plane) * (seat.inward * seat.room);
     SeatFrame {
-        plane: Frame {
-            origin: origin.to_array(),
-            x_axis: plane.x_axis,
-            y_axis: plane.y_axis,
-        },
+        plane: Frame { origin: origin.to_array(), x_axis: plane.x_axis, y_axis: plane.y_axis },
         inward: -seat.inward,
         room: seat.room,
         at: seat.at,
@@ -365,23 +324,12 @@ impl Reader<'_, '_> {
     fn met(&mut self, inner: f64, outer: f64, from: f64, to: f64) -> Met {
         let (a, b) = span(self.seat, from, to);
         let inner = (inner > 0.0).then_some(inner);
-        let ring = outer.is_finite()
-            && outer > 0.0
-            && inner.is_none_or(|r| r.is_finite() && r < outer)
-            && a.is_finite()
-            && b.is_finite()
-            && a < b;
+        let ring = outer.is_finite() && outer > 0.0 && inner.is_none_or(|r| r.is_finite() && r < outer) && a.is_finite() && b.is_finite() && a < b;
         if !ring || self.asked >= MOST_PROBES {
             return Met::Unread;
         }
         self.asked += 1;
-        (self.probe)(&Probe {
-            plane: self.seat.plane.clone(),
-            inner,
-            outer,
-            from: a,
-            to: b,
-        })
+        (self.probe)(&Probe { plane: self.seat.plane.clone(), inner, outer, from: a, to: b })
     }
 
     /// The extent in the seat's frame of a piece a probe met; none where it is not read.
@@ -421,14 +369,7 @@ impl Reader<'_, '_> {
 /// how far the cuts must run to come out; a step from the very end on (a shaft's neck, a bore's
 /// counterbore); and a short stretch belonging to the end (a chamfer or a round), whose slope at
 /// two places along it tells a plain chamfer from a round.
-pub fn past_end(
-    seat: &SeatFrame,
-    radius: f64,
-    bore: bool,
-    reach: f64,
-    body: Option<Extent>,
-    probe: &mut dyn FnMut(&Probe) -> Met,
-) -> End {
+pub fn past_end(seat: &SeatFrame, radius: f64, bore: bool, reach: f64, body: Option<Extent>, probe: &mut dyn FnMut(&Probe) -> Met) -> End {
     let shut = End::shut(radius);
     let Some(body) = body else { return shut };
     if !a_radius(radius) {
@@ -440,26 +381,14 @@ pub fn past_end(
         return shut;
     }
     if zone <= same {
-        return End {
-            free: true,
-            open: true,
-            out: true,
-            ..shut
-        };
+        return End { free: true, open: true, out: true, ..shut };
     }
-    let mut reader = Reader {
-        seat,
-        probe,
-        asked: 0,
-    };
+    let mut reader = Reader { seat, probe, asked: 0 };
     let clear = clear_of(radius);
     let far = radius + body.across + 1.0;
     // Anything in the way: a shoulder larger than the shaft, a bore that narrows.
-    let blocked = if bore {
-        reader.met(0.0, radius - clear, -(zone + clear), -clear)
-    } else {
-        reader.met(radius + clear, far, -(zone + clear), -clear)
-    };
+    let blocked =
+        if bore { reader.met(0.0, radius - clear, -(zone + clear), -clear) } else { reader.met(radius + clear, far, -(zone + clear), -clear) };
     if blocked != Met::Nothing {
         return shut;
     }
@@ -478,12 +407,7 @@ pub fn past_end(
         Some(stands) if stands.is_finite() && stands <= radius => (true, stands.max(0.0).min(zone)),
         _ => (false, 0.0),
     };
-    let open = End {
-        open: true,
-        out,
-        through,
-        ..shut
-    };
+    let open = End { open: true, out, through, ..shut };
     // The slope of a straight chamfer is told from a round by where it is at two places along it.
     let near = |a: f64, b: f64| (a - b).abs() <= 1e-3 * zone + 10.0 * clear;
     if bore {
@@ -506,17 +430,8 @@ pub fn past_end(
         if across > 2.0 * zone + same {
             return open;
         }
-        let cone = [0.5, 0.9].iter().all(|k| {
-            reader
-                .reaches(radius + k * across, zone, clear)
-                .is_some_and(|at| near(at, k * zone))
-        });
-        return End {
-            end: zone,
-            rim: if cone { radius + across } else { radius },
-            cone,
-            ..open
-        };
+        let cone = [0.5, 0.9].iter().all(|k| reader.reaches(radius + k * across, zone, clear).is_some_and(|at| near(at, k * zone)));
+        return End { end: zone, rim: if cone { radius + across } else { radius }, cone, ..open };
     }
     let thin = (0.05 * zone).min(1e3 * clear).max(clear);
     let Some(beside) = reader.radius_in(far, -(thin + clear), -clear) else {
@@ -524,11 +439,7 @@ pub fn past_end(
     };
     if beside < radius - 10.0 * clear {
         // Smaller from the very end on: a neck.
-        return End {
-            step: true,
-            neck: beside,
-            ..open
-        };
+        return End { step: true, neck: beside, ..open };
     }
     if zone > radius {
         return open;
@@ -543,17 +454,8 @@ pub fn past_end(
         return open;
     }
     let cone = across > 10.0 * clear
-        && [0.5, 0.1].iter().all(|k| {
-            reader
-                .radius_in(far, -(k * zone + thin), -k * zone)
-                .is_some_and(|at| near(at, radius - k * across))
-        });
-    End {
-        end: zone,
-        rim: if cone { radius - across } else { last },
-        cone,
-        ..open
-    }
+        && [0.5, 0.1].iter().all(|k| reader.radius_in(far, -(k * zone + thin), -k * zone).is_some_and(|at| near(at, radius - k * across)));
+    End { end: zone, rim: if cone { radius - across } else { last }, cone, ..open }
 }
 
 /// The largest radius a body reaches in the stretch `from`..`to` (measured from the seat's free
@@ -582,16 +484,9 @@ pub fn stands_over(
     if !(to > from) || body.across <= above + clear {
         return Ok(above);
     }
-    let mut reader = Reader {
-        seat,
-        probe,
-        asked: 0,
-    };
+    let mut reader = Reader { seat, probe, asked: 0 };
     match reader.met(above + clear, body.across + 1.0, from, to) {
-        Met::Piece { min, max } => reader
-            .piece(min, max)
-            .map(|e| e.across.max(above))
-            .ok_or(RoundFaceRefusal::Probe),
+        Met::Piece { min, max } => reader.piece(min, max).map(|e| e.across.max(above)).ok_or(RoundFaceRefusal::Probe),
         Met::Nothing => Ok(above),
         Met::Unread => Err(RoundFaceRefusal::Probe),
     }
@@ -606,21 +501,12 @@ pub fn stands_over(
 ///
 /// [`RoundFaceRefusal::Number`] for a radius or `within` that is not finite and above zero;
 /// [`RoundFaceRefusal::Probe`] where what the disc meets could not be read.
-pub fn beside_clear(
-    seat: &SeatFrame,
-    radius: f64,
-    within: f64,
-    probe: &mut dyn FnMut(&Probe) -> Met,
-) -> Result<bool, RoundFaceRefusal> {
+pub fn beside_clear(seat: &SeatFrame, radius: f64, within: f64, probe: &mut dyn FnMut(&Probe) -> Met) -> Result<bool, RoundFaceRefusal> {
     if !(a_radius(radius) && a_radius(within)) {
         return Err(RoundFaceRefusal::Number);
     }
     let clear = clear_of(radius);
-    let mut reader = Reader {
-        seat,
-        probe,
-        asked: 0,
-    };
+    let mut reader = Reader { seat, probe, asked: 0 };
     match reader.met(0.0, within, -(1e3 * clear + clear), -clear) {
         Met::Nothing => Ok(true),
         Met::Piece { .. } => Ok(false),
@@ -697,30 +583,17 @@ fn bounds_the_band(edge: &BandEdge, o: Vec3, k: Vec3, r: f64, near: f64) -> bool
 /// [`RoundFaceRefusal::Number`] for a radius that is not finite and above zero;
 /// [`RoundFaceRefusal::Seat`] for a seat whose plane has no normal;
 /// [`RoundFaceRefusal::NoBand`] where no face lies on the seat's cylinder.
-pub fn whole_band(
-    seat: &SeatFrame,
-    radius: f64,
-    faces: &[BandFace],
-) -> Result<bool, RoundFaceRefusal> {
+pub fn whole_band(seat: &SeatFrame, radius: f64, faces: &[BandFace]) -> Result<bool, RoundFaceRefusal> {
     if !a_radius(radius) {
         return Err(RoundFaceRefusal::Number);
     }
-    let k = normal(&seat.plane)
-        .unitize()
-        .map_err(|_| RoundFaceRefusal::Seat)?;
+    let k = normal(&seat.plane).unitize().map_err(|_| RoundFaceRefusal::Seat)?;
     let o = v(seat.plane.origin);
     if !(o.x.is_finite() && o.y.is_finite() && o.z.is_finite()) {
         return Err(RoundFaceRefusal::Seat);
     }
     let near = clear_of(radius);
-    let on: Vec<&BandFace> = faces
-        .iter()
-        .filter(|f| {
-            f.cylinder
-                .as_ref()
-                .is_some_and(|c| round_on(c, o, k, radius, near, 1e-9))
-        })
-        .collect();
+    let on: Vec<&BandFace> = faces.iter().filter(|f| f.cylinder.as_ref().is_some_and(|c| round_on(c, o, k, radius, near, 1e-9))).collect();
     if on.is_empty() {
         return Err(RoundFaceRefusal::NoBand);
     }
@@ -741,34 +614,12 @@ fn band_edges(face: &BandFace, o: Vec3, k: Vec3, r: f64, near: f64) -> bool {
 ///
 /// [`RoundFaceRefusal::Number`] for a number that is not finite, a radius not above zero, or a
 /// stretch that comes to no length.
-pub fn grow_block(
-    seat: &SeatFrame,
-    radius: f64,
-    body: Extent,
-    by: f64,
-    before: f64,
-    after: f64,
-) -> Result<GrowBlock, RoundFaceRefusal> {
+pub fn grow_block(seat: &SeatFrame, radius: f64, body: Extent, by: f64, before: f64, after: f64) -> Result<GrowBlock, RoundFaceRefusal> {
     let slab = body.across + radius + by.abs() + 1.0;
     let (from, to) = span(seat, -before, seat.room + after);
-    let numbers = [
-        radius,
-        body.across,
-        by,
-        before,
-        after,
-        seat.room,
-        slab,
-        from,
-        to,
-    ];
+    let numbers = [radius, body.across, by, before, after, seat.room, slab, from, to];
     if !(a_radius(radius) && numbers.iter().all(|x| x.is_finite()) && slab > 0.0 && from < to) {
         return Err(RoundFaceRefusal::Number);
     }
-    Ok(GrowBlock {
-        plane: seat.plane.clone(),
-        radius: slab,
-        from,
-        to,
-    })
+    Ok(GrowBlock { plane: seat.plane.clone(), radius: slab, from, to })
 }

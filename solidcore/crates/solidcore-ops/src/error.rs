@@ -2,6 +2,7 @@
 //! [`std::fmt::Display`] here is a plain statement of the variant for logs and tests.
 
 use solidcore::error::blend::BlendFailure;
+pub use solidcore::error::dome::{DomeRefusal, DomeShape};
 use solidcore::surface::extend::ExtendRefusal;
 use solidcore::SolidError;
 use std::borrow::Cow;
@@ -105,7 +106,7 @@ pub enum Error {
     /// A dome the kernel refuses, and why (a non-planar face, holes, a non-star outline, a
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
     /// reversed dome not supported yet).
-    Dome(solidcore::topology::brep::dome::DomeRefusal),
+    Dome(solidcore::error::dome::DomeRefusal),
     /// A swept turn ([`crate::Turn::Swept`]) the kernel does not build at the corner `at`:
     /// `room` where no radius of the rounds builds it (a sharp concave side edge between them),
     /// else where the blend corner does not build one yet (unequal or variable rounds, a corner
@@ -198,7 +199,7 @@ pub enum Error {
     Profile(solidcore::prism::profile::ProfileRefusal),
     /// A frame-stock path or its section the kernel refuses, including the curve index
     /// when its exact path checks name one.
-    FrameMember(solidcore::sweep::member::Refusal),
+    FrameMember(solidcore::error::frame_member::Refusal),
     /// The geometry has no value where one is needed (the kernel's `Degenerate`): a normal
     /// at a pole or an apex, a zero-length vector, a collapsed edge.
     Degenerate,
@@ -1130,9 +1131,9 @@ pub enum FitKind {
     Scale,
     /// A chord round's width.
     Chord,
-    /// A bead's leg: from its joint to its toe ([`crate::bead`]).
+    /// A bead's leg: from its joint to its toe (`solidcraft_features_weld::ops::bead`).
     Leg,
-    /// A bead's sagitta: how far the middle of its arc stands off the chord ([`crate::bead`]).
+    /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcraft_features_weld::ops::bead`).
     Sagitta,
 }
 
@@ -1483,7 +1484,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Noted for the call running on this thread ([`crate::session::noted`]), so a refusal of it
 /// keeps the kernel's [`FailureCode`].
 #[must_use]
-pub(crate) fn status(e: SolidError) -> Error {
+pub fn status(e: SolidError) -> Error {
     let (kind, operation, class) = (e.kind(), e.operation(), e.class());
     crate::session::noted_as(kind.code(), operation, class, typed(e))
 }

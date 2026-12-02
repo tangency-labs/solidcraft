@@ -12,17 +12,14 @@
 //! Deviations: none (no upstream counterpart). No recursion: the panels are reached by a
 //! breadth-first walk over the joints, each joint followed once.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::collections::VecDeque;
 
 use super::chart::Flatten;
 use super::plane::Planar;
-use super::{
-    Anchor, Bend, Development, JointKind, JointRefusal, Mismatch, Refusal, Rigid2, Rigid3, Sheet,
-    Surface,
-};
-use crate::eval::vec::VecExt;
-use crate::math::{Vec2, Vec3};
+use super::{Anchor, Bend, Development, JointKind, JointRefusal, Mismatch, Refusal, Rigid2, Rigid3, Sheet, Surface};
+use solidcore::eval::vec::VecExt;
+use solidcore::math::{Vec2, Vec3};
 
 /// How far apart (mm) two points of a zone may lie along the joint and still be straight across
 /// the bend from each other.
@@ -77,11 +74,7 @@ impl Wrap {
         let toward = bend.toward_material;
         Wrap {
             sign: if toward { 1.0 } else { -1.0 },
-            sheet: if toward {
-                bend.radius + thickness
-            } else {
-                bend.radius
-            },
+            sheet: if toward { bend.radius + thickness } else { bend.radius },
             setback: bend.setback(thickness),
             neutral: bend.radius + k_factor * thickness,
         }
@@ -92,11 +85,7 @@ impl Wrap {
     /// on the material's side where the bend turns toward it.
     pub(crate) fn at(&self, along: f64, phi: f64, depth: f64) -> Vec3 {
         let rho = self.sheet - self.sign * depth;
-        Vec3::new(
-            along,
-            self.sign * (self.sheet - rho * det::cos(phi)),
-            rho * det::sin(phi) - self.setback,
-        )
+        Vec3::new(along, self.sign * (self.sheet - rho * det::cos(phi)), rho * det::sin(phi) - self.setback)
     }
 }
 
@@ -126,14 +115,7 @@ impl Bent {
         let (o, d) = self.flat;
         let q = p - o;
         let across = q.dot(Vec2::new(d.y, -d.x)) + self.wrap.setback;
-        (
-            q.dot(d),
-            if self.wrap.neutral > 0.0 {
-                across / self.wrap.neutral
-            } else {
-                0.0
-            },
-        )
+        (q.dot(d), if self.wrap.neutral > 0.0 { across / self.wrap.neutral } else { 0.0 })
     }
 
     /// Where a point of space lies in the bend: the point of the flat zone whose fiber runs
@@ -152,9 +134,7 @@ impl Bent {
         let phi = det::atan2(s, c);
         let (o, d) = self.flat;
         let flat = o + d * q.x + Vec2::new(d.y, -d.x) * (phi * w.neutral - w.setback);
-        let deeper = self
-            .frame
-            .vector(Vec3::new(0.0, det::cos(phi), -w.sign * det::sin(phi)));
+        let deeper = self.frame.vector(Vec3::new(0.0, det::cos(phi), -w.sign * det::sin(phi)));
         Some((flat, (w.sheet - rho) * w.sign, deeper))
     }
 
@@ -162,11 +142,7 @@ impl Bent {
     /// (right-handed) from the `a` panel to the `b` one.
     pub fn axis(&self) -> (Vec3, Vec3) {
         let w = &self.wrap;
-        (
-            self.frame
-                .point(Vec3::new(0.0, w.sign * w.sheet, -w.setback)),
-            self.frame.x * -w.sign,
-        )
+        (self.frame.point(Vec3::new(0.0, w.sign * w.sheet, -w.setback)), self.frame.x * -w.sign)
     }
 
     /// How far the bend turns, in radians.
@@ -204,31 +180,17 @@ impl Fold {
         let q = match self.surfaces.get(i)? {
             Surface::Cylinder { .. } | Surface::Cone { .. } => {
                 let middle = self.middle.get(i).copied().unwrap_or(0.0);
-                Vec2::new(
-                    q.x,
-                    q.y + ((middle - q.y) / std::f64::consts::TAU).round() * std::f64::consts::TAU,
-                )
+                Vec2::new(q.x, q.y + ((middle - q.y) / std::f64::consts::TAU).round() * std::f64::consts::TAU)
             }
             Surface::Plane => q,
         };
-        Some(
-            self.unplace
-                .get(i)
-                .copied()
-                .flatten()?
-                .inverse()
-                .point(self.maps.get(i)?.point(q)),
-        )
+        Some(self.unplace.get(i).copied().flatten()?.inverse().point(self.maps.get(i)?.point(q)))
     }
 
     /// The parameters of panel `i`'s surface at a point of its flat material.
     pub fn param(&self, i: usize, p: Vec2) -> Option<Vec2> {
         let neutral = self.unplace.get(i).copied().flatten()?.point(p);
-        Some(
-            self.maps
-                .get(i)?
-                .param(neutral, self.middle.get(i).copied().unwrap_or(0.0)),
-        )
+        Some(self.maps.get(i)?.param(neutral, self.middle.get(i).copied().unwrap_or(0.0)))
     }
 
     /// The surface panel `i` lies on.
@@ -241,12 +203,9 @@ impl Fold {
     pub fn axis(&self, i: usize) -> Option<(Vec3, Vec3)> {
         let place = self.places.get(i).copied().flatten()?;
         match *self.surfaces.get(i)? {
-            Surface::Cylinder {
-                material_inward, ..
+            Surface::Cylinder { material_inward, .. } | Surface::Cone { material_inward, .. } => {
+                Some((place.shift, place.z * turn_sign(material_inward)))
             }
-            | Surface::Cone {
-                material_inward, ..
-            } => Some((place.shift, place.z * turn_sign(material_inward))),
             Surface::Plane => None,
         }
     }
@@ -264,9 +223,7 @@ pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, 
     let mut maps = Vec::new();
     let mut middle = Vec::new();
     for (i, panel) in sheet.panels.iter().enumerate() {
-        maps.push(
-            Flatten::of(&panel.surface, sheet).map_err(|why| Refusal::Panel { panel: i, why })?,
-        );
+        maps.push(Flatten::of(&panel.surface, sheet).map_err(|why| Refusal::Panel { panel: i, why })?);
         middle.push(if panel.region.outer.segs.is_empty() {
             0.0
         } else {
@@ -286,31 +243,18 @@ pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, 
         held.push(match across {
             None => None,
             Some(across) => {
-                let frame = |a: &Anchor| {
-                    sheet
-                        .panels
-                        .get(a.panel)
-                        .and_then(|p| anchor_frame(&p.surface, a))
-                };
+                let frame = |a: &Anchor| sheet.panels.get(a.panel).and_then(|p| anchor_frame(&p.surface, a));
                 let (Some(fa), Some(fb)) = (frame(&joint.a), frame(&joint.b)) else {
-                    return Err(Refusal::Joint {
-                        joint: j,
-                        why: JointRefusal::NoFrame,
-                    });
+                    return Err(Refusal::Joint { joint: j, why: JointRefusal::NoFrame });
                 };
                 Some((fa, fb, across))
             }
         });
     }
     // Where a joint puts one panel from the other: the `b` panel from the `a` one, or back.
-    let carry =
-        |(fa, fb, across): &(Rigid3, Rigid3, Rigid3), from_a: bool, at: &Rigid3| -> Rigid3 {
-            if from_a {
-                fb.inverse().then(across).then(fa).then(at)
-            } else {
-                fa.inverse().then(&across.inverse()).then(fb).then(at)
-            }
-        };
+    let carry = |(fa, fb, across): &(Rigid3, Rigid3, Rigid3), from_a: bool, at: &Rigid3| -> Rigid3 {
+        if from_a { fb.inverse().then(across).then(fa).then(at) } else { fa.inverse().then(&across.inverse()).then(fb).then(at) }
+    };
 
     let mut touching: Vec<Vec<usize>> = vec![Vec::new(); sheet.panels.len()];
     for (j, joint) in sheet.joints.iter().enumerate() {
@@ -333,16 +277,10 @@ pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, 
                 continue;
             };
             for &j in touching.get(panel).map(Vec::as_slice).unwrap_or_default() {
-                let (Some(joint), Some(Some(h)), Some(false)) =
-                    (sheet.joints.get(j), held.get(j), followed.get(j).copied())
-                else {
+                let (Some(joint), Some(Some(h)), Some(false)) = (sheet.joints.get(j), held.get(j), followed.get(j).copied()) else {
                     continue;
                 };
-                let other = if joint.a.panel == panel {
-                    joint.b.panel
-                } else {
-                    joint.a.panel
-                };
+                let other = if joint.a.panel == panel { joint.b.panel } else { joint.a.panel };
                 if places.get(other).copied().flatten().is_some() {
                     continue;
                 }
@@ -360,34 +298,18 @@ pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, 
     let mut loops = Vec::new();
     let mut bends = Vec::new();
     for (j, joint) in sheet.joints.iter().enumerate() {
-        let (a, b) = (
-            places.get(joint.a.panel).copied().flatten(),
-            places.get(joint.b.panel).copied().flatten(),
-        );
-        if let (Some(a), Some(b), Some(Some(h)), Some(false)) =
-            (a, b, held.get(j), followed.get(j).copied())
-        {
+        let (a, b) = (places.get(joint.a.panel).copied().flatten(), places.get(joint.b.panel).copied().flatten());
+        if let (Some(a), Some(b), Some(Some(h)), Some(false)) = (a, b, held.get(j), followed.get(j).copied()) {
             let fits = carry(h, true, &a);
             let at = h.1.shift;
-            loops.push(Mismatch {
-                joint: j,
-                distance: b.point(at).dist(fits.point(at)),
-                angle: b.angle_to(&fits),
-            });
+            loops.push(Mismatch { joint: j, distance: b.point(at).dist(fits.point(at)), angle: b.angle_to(&fits) });
         }
         bends.push(match (&joint.kind, a, held.get(j)) {
             (JointKind::Bend(bend), Some(a), Some(Some((fa, ..)))) => {
                 // Bends join planar panels only, whose neutral charts are their charts.
                 let flat = dev.placements.get(joint.a.panel).copied().flatten();
-                let flat = flat.and_then(|f| {
-                    Some((f.point(joint.a.origin), f.vector(joint.a.dir).normalized()?))
-                });
-                flat.map(|flat| Bent {
-                    frame: fa.then(&a),
-                    wrap: Wrap::of(bend, t, k),
-                    angle: bend.angle,
-                    flat,
-                })
+                let flat = flat.and_then(|f| Some((f.point(joint.a.origin), f.vector(joint.a.dir).normalized()?)));
+                flat.map(|flat| Bent { frame: fa.then(&a), wrap: Wrap::of(bend, t, k), angle: bend.angle, flat })
             }
             _ => None,
         });
@@ -398,11 +320,7 @@ pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, 
         loops,
         surfaces: sheet.panels.iter().map(|p| p.surface.clone()).collect(),
         maps,
-        unplace: dev
-            .placements
-            .iter()
-            .map(|p| p.map(|p| p.inverse()))
-            .collect(),
+        unplace: dev.placements.iter().map(|p| p.map(|p| p.inverse())).collect(),
         middle,
     })
 }
@@ -415,12 +333,7 @@ fn bent_across(bend: &Bend, thickness: f64, k_factor: f64) -> Rigid3 {
     let (sin, cos) = det::sin_cos(bend.angle);
     let on = Vec3::new(0.0, w.sign * sin, cos);
     let up = Vec3::new(0.0, cos, -w.sign * sin);
-    Rigid3 {
-        x: Vec3::X,
-        y: up,
-        z: on,
-        shift: w.at(0.0, bend.angle, 0.0) - on * w.setback,
-    }
+    Rigid3 { x: Vec3::X, y: up, z: on, shift: w.at(0.0, bend.angle, 0.0) - on * w.setback }
 }
 
 /// An anchor's frame in its panel's frame: at its origin, `x` along it, `y` toward the
@@ -433,11 +346,7 @@ fn anchor_frame(surface: &Surface, a: &Anchor) -> Option<Rigid3> {
 
 /// Which way a roll's angle turns round the axis of its frame.
 fn turn_sign(material_inward: bool) -> f64 {
-    if material_inward {
-        1.0
-    } else {
-        -1.0
-    }
+    if material_inward { 1.0 } else { -1.0 }
 }
 
 /// The point of a surface at the parameters `q`, `depth` into the material, in the surface's
@@ -447,19 +356,13 @@ fn turn_sign(material_inward: bool) -> f64 {
 fn embed(surface: &Surface, q: Vec2, depth: f64) -> Option<(Vec3, Vec3)> {
     match *surface {
         Surface::Plane => Some((Vec3::new(q.x, q.y, depth), Vec3::Z)),
-        Surface::Cylinder {
-            radius,
-            material_inward,
-        } => {
+        Surface::Cylinder { radius, material_inward } => {
             let s = turn_sign(material_inward);
             let out = Vec3::new(det::cos(q.y), s * det::sin(q.y), 0.0);
             let normal = out * -s;
             Some((out * radius + Vec3::Z * q.x + normal * depth, normal))
         }
-        Surface::Cone {
-            half_angle,
-            material_inward,
-        } => {
+        Surface::Cone { half_angle, material_inward } => {
             let s = turn_sign(material_inward);
             let (sa, ca) = det::sin_cos(half_angle);
             let out = Vec3::new(det::cos(q.y), s * det::sin(q.y), 0.0);
@@ -490,22 +393,15 @@ pub(crate) fn metric(surface: &Surface, q: Vec2) -> [f64; 3] {
 fn tangent(surface: &Surface, q: Vec2, dir: Vec2) -> Option<Vec3> {
     let along = match *surface {
         Surface::Plane => Vec3::new(dir.x, dir.y, 0.0),
-        Surface::Cylinder {
-            radius,
-            material_inward,
-        } => {
+        Surface::Cylinder { radius, material_inward } => {
             let s = turn_sign(material_inward);
             Vec3::Z * dir.x + Vec3::new(-det::sin(q.y), s * det::cos(q.y), 0.0) * (radius * dir.y)
         }
-        Surface::Cone {
-            half_angle,
-            material_inward,
-        } => {
+        Surface::Cone { half_angle, material_inward } => {
             let s = turn_sign(material_inward);
             let (sa, ca) = det::sin_cos(half_angle);
             let out = Vec3::new(det::cos(q.y), s * det::sin(q.y), 0.0);
-            (out * sa + Vec3::Z * ca) * dir.x
-                + Vec3::new(-det::sin(q.y), s * det::cos(q.y), 0.0) * (q.x * sa * dir.y)
+            (out * sa + Vec3::Z * ca) * dir.x + Vec3::new(-det::sin(q.y), s * det::cos(q.y), 0.0) * (q.x * sa * dir.y)
         }
     };
     along.normalized()
@@ -516,10 +412,10 @@ mod tests {
     use std::f64::consts::{FRAC_PI_6, PI};
 
     use super::{embed, metric, tangent};
-    use crate::develop::plane::{X, Y};
-    use crate::develop::Surface;
-    use crate::eval::vec::VecExt;
-    use crate::math::Vec2;
+    use crate::flat::Surface;
+    use crate::flat::plane::{X, Y};
+    use solidcore::eval::vec::VecExt;
+    use solidcore::math::Vec2;
 
     /// A surface's first fundamental form is its closed form, and its own points bear it out: a
     /// parameter line along `u` runs √E per unit, the two ways are square (F = 0), and a line
@@ -532,14 +428,8 @@ mod tests {
     /// axis: [1, 0, 25] at (10, 1.2).
     #[test]
     fn a_surfaces_metric_is_its_closed_form() {
-        let cylinder = Surface::Cylinder {
-            radius: 40.0,
-            material_inward: true,
-        };
-        let cone = Surface::Cone {
-            half_angle: FRAC_PI_6,
-            material_inward: false,
-        };
+        let cylinder = Surface::Cylinder { radius: 40.0, material_inward: true };
+        let cone = Surface::Cone { half_angle: FRAC_PI_6, material_inward: false };
         let cases = [
             (Surface::Plane, Vec2::new(3.0, -7.0), [1.0, 0.0, 1.0]),
             (cylinder.clone(), Vec2::new(5.0, 1.2), [1.0, 0.0, 1600.0]),
@@ -548,18 +438,9 @@ mod tests {
         ];
         for (surface, q, want) in &cases {
             let got = metric(surface, *q);
-            assert!(
-                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9),
-                "{surface:?} at {q:?}: {got:?} vs {want:?}"
-            );
-            let (Some(su), Some(sv)) = (tangent(surface, *q, X), tangent(surface, *q, Y)) else {
-                panic!("{surface:?}")
-            };
-            assert!(
-                su.dot(sv).abs() < 1e-12,
-                "{surface:?} at {q:?}: {}",
-                su.dot(sv)
-            );
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{surface:?} at {q:?}: {got:?} vs {want:?}");
+            let (Some(su), Some(sv)) = (tangent(surface, *q, X), tangent(surface, *q, Y)) else { panic!("{surface:?}") };
+            assert!(su.dot(sv).abs() < 1e-12, "{surface:?} at {q:?}: {}", su.dot(sv));
         }
         let apart = |s: &Surface, a: Vec2, b: Vec2| match (embed(s, a, 0.0), embed(s, b, 0.0)) {
             (Some((p, _)), Some((q, _))) => p.dist(q),

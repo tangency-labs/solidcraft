@@ -56,7 +56,7 @@ case, replacing the code they supersede. This page is the short version;
   it; no old path is kept behind a flag, and a saved design rebuilds with today's correct result.
   Say in the PR which results change and show the evidence. Retiring the `UpstreamFixes` flags
   left from the port (turn on, delete the old path and the flag's file
-  `crates/solidcore/src/kernel/fixes/<flag>.md`) is welcome work. SolidCraft runs every flag on,
+  `crates/solidcore-kernel/src/kernel/fixes/<flag>.md`) is welcome work. SolidCraft runs every flag on,
   so a broken fix is fixed or removed in solidcore, never held off.
 - **Don't extend the old paths.** Improve the construction that replaces them.
 - **Bring your branch up to date** with the latest `main` by merging `main` in or by rebasing;

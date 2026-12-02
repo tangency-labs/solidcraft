@@ -3,41 +3,32 @@
 //!
 //! Deviations: no upstream counterpart. No recursion; all walks are source-count bounded.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::curve::curve::Curve;
-use crate::curve::line::Line;
-use crate::kernel::Kernel;
-use crate::mass::integrator::properties::no_unsure_region;
-use crate::math::Vec3;
-use crate::query::poly::{PolyBrep, PolyEdgeId};
-use crate::query::poly_properties::poly_brep_compute_volume;
-use crate::topology::brep::{
-    is_manifold_solid,
-    validation::{check_brep, CheckLevel},
-};
-use crate::{Brep, Result};
+use solidcore::curve::curve::Curve;
+use solidcore::curve::line::Line;
+use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::no_unsure_region;
+use solidcore::math::Vec3;
+use solidcore::query::poly::{PolyBrep, PolyEdgeId};
+use solidcore::query::poly_properties::poly_brep_compute_volume;
+use solidcore::topology::brep::{is_manifold_solid, validation::CheckLevel, validation::check_brep};
+use solidcore::{Brep, Result};
 
-use super::geometry::{normalize, MeshPlane};
+use super::geometry::{MeshPlane, normalize};
 use super::topology::{self, Face, Region, Side};
-use super::{invalid, native, TriMesh};
+use super::{TriMesh, invalid, native};
 
 const COPLANAR: f64 = 1e-7;
 type Owners = BTreeMap<(u32, u32), usize>;
 type SourceShells = (Vec<Vec<usize>>, Vec<f64>, Vec<Vec<usize>>);
 
 fn point(mesh: &TriMesh, i: u32) -> Result<Vec3> {
-    mesh.positions
-        .get(i as usize)
-        .copied()
-        .ok_or_else(|| invalid("missing facet vertex"))
+    mesh.positions.get(i as usize).copied().ok_or_else(|| invalid("missing facet vertex"))
 }
 fn triangle(mesh: &TriMesh, i: usize) -> Result<[u32; 3]> {
-    mesh.triangles
-        .get(i)
-        .copied()
-        .ok_or_else(|| invalid("missing facet triangle"))
+    mesh.triangles.get(i).copied().ok_or_else(|| invalid("missing facet triangle"))
 }
 fn sides([a, b, c]: [u32; 3]) -> [(u32, u32); 3] {
     [(a, b), (b, c), (c, a)]
@@ -66,9 +57,7 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
         let group = planes.len();
         let distance = n.dot(a);
         planes.push((n, distance));
-        *groups
-            .get_mut(seed)
-            .ok_or_else(|| invalid("missing facet group"))? = Some(group);
+        *groups.get_mut(seed).ok_or_else(|| invalid("missing facet group"))? = Some(group);
         let mut queue = vec![seed];
         while let Some(t) = queue.pop() {
             for (a, b) in sides(triangle(mesh, t)?) {
@@ -78,14 +67,10 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
                     }
                     let [p, q, r] = triangle(mesh, u)?;
                     let (p, q, r) = (point(mesh, p)?, point(mesh, q)?, point(mesh, r)?);
-                    let coplanar = [p, q, r]
-                        .iter()
-                        .all(|v| (n.dot(*v) - distance).abs() <= COPLANAR);
+                    let coplanar = [p, q, r].iter().all(|v| (n.dot(*v) - distance).abs() <= COPLANAR);
                     // A coplanar neighbour facing the other way is the far side of a fold.
                     if coplanar && (q - p).cross(r - p).dot(n) > 0. {
-                        *groups
-                            .get_mut(u)
-                            .ok_or_else(|| invalid("missing facet group"))? = Some(group);
+                        *groups.get_mut(u).ok_or_else(|| invalid("missing facet group"))? = Some(group);
                         queue.push(u);
                     }
                 }
@@ -94,67 +79,39 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
     }
     let mut uses = BTreeMap::<(usize, (u32, u32)), Vec<(u32, u32)>>::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
-        let g = groups
-            .get(i)
-            .copied()
-            .flatten()
-            .ok_or_else(|| invalid("missing facet group"))?;
+        let g = groups.get(i).copied().flatten().ok_or_else(|| invalid("missing facet group"))?;
         for (a, b) in sides(t) {
-            uses.entry((g, (a.min(b), a.max(b))))
-                .or_default()
-                .push((a, b));
+            uses.entry((g, (a.min(b), a.max(b)))).or_default().push((a, b));
         }
     }
     let mut rims = vec![Vec::new(); planes.len()];
     for ((g, _), directed) in uses {
         if let [side] = directed.as_slice() {
-            rims.get_mut(g)
-                .ok_or_else(|| invalid("missing facet rim"))?
-                .push(*side);
+            rims.get_mut(g).ok_or_else(|| invalid("missing facet rim"))?.push(*side);
         }
     }
     let mut faces = Vec::new();
     let mut polygons = Vec::new();
     for (g, sides) in rims.iter().enumerate() {
-        let &(normal, _) = planes
-            .get(g)
-            .ok_or_else(|| invalid("missing facet plane"))?;
+        let &(normal, _) = planes.get(g).ok_or_else(|| invalid("missing facet plane"))?;
         let loops = face_loops(mesh, sides, &owner, normal)?;
-        let first = loops
-            .first()
-            .and_then(|l| l.first())
-            .copied()
-            .ok_or_else(|| invalid("empty facet boundary"))?;
-        let frame = MeshPlane::from_normal(first, normal)
-            .ok_or_else(|| invalid("invalid facet plane"))?
-            .frame();
-        let surface =
-            native::plane_surface(&frame, &loops.iter().flatten().copied().collect::<Vec<_>>())?;
+        let first = loops.first().and_then(|l| l.first()).copied().ok_or_else(|| invalid("empty facet boundary"))?;
+        let frame = MeshPlane::from_normal(first, normal).ok_or_else(|| invalid("invalid facet plane"))?.frame();
+        let surface = native::plane_surface(&frame, &loops.iter().flatten().copied().collect::<Vec<_>>())?;
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         polygons.push(loops.clone());
         let mut wires = Vec::new();
         for lp in loops {
             let mut wire = Vec::new();
             for (&a, &b) in lp.iter().zip(lp.iter().cycle().skip(1)).take(lp.len()) {
-                wire.push(Side::new(Curve::from(Line::create_line_segment(
-                    3, a, b, None,
-                )?)));
+                wire.push(Side::new(Curve::from(Line::create_line_segment(3, a, b, None)?)));
             }
             wires.push(wire);
         }
-        faces.push(Face {
-            loops: wires,
-            surface,
-            domain,
-            forward: true,
-        });
+        faces.push(Face { loops: wires, surface, domain, forward: true });
     }
     let (shells, volumes, triangles) = shells(mesh, &touching, &groups)?;
-    let outer: Vec<_> = volumes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| (v > 0.).then_some(i))
-        .collect();
+    let outer: Vec<_> = volumes.iter().enumerate().filter_map(|(i, &v)| (v > 0.).then_some(i)).collect();
     let mut cavities = vec![Vec::new(); shells.len()];
     for (i, &v) in volumes.iter().enumerate() {
         if v >= 0. {
@@ -171,51 +128,30 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
         let mut best: Option<(f64, usize)> = None;
         for &o in &outer {
             k.check_cancelled("reconstruct mesh")?;
-            let contains = if outer.len() == 1 {
-                true
-            } else {
-                winding(mesh, triangles.get(o).map_or(&[], Vec::as_slice), q)?.abs() > 0.5
-            };
+            let contains = if outer.len() == 1 { true } else { winding(mesh, triangles.get(o).map_or(&[], Vec::as_slice), q)?.abs() > 0.5 };
             let size = volumes.get(o).copied().unwrap_or(f64::INFINITY);
             if contains && best.is_none_or(|(v, _)| size < v) {
                 best = Some((size, o));
             }
         }
         let (_, o) = best.ok_or_else(|| invalid("a cavity lies in no solid"))?;
-        cavities
-            .get_mut(o)
-            .ok_or_else(|| invalid("missing cavity shell"))?
-            .push(i);
+        cavities.get_mut(o).ok_or_else(|| invalid("missing cavity shell"))?.push(i);
     }
-    let mut regions = vec![Region {
-        void: true,
-        shells: outer.clone(),
-    }];
+    let mut regions = vec![Region { void: true, shells: outer.clone() }];
     for &o in &outer {
-        let inner = cavities
-            .get(o)
-            .ok_or_else(|| invalid("missing shell cavities"))?;
+        let inner = cavities.get(o).ok_or_else(|| invalid("missing shell cavities"))?;
         let mut list = vec![o];
         list.extend(inner);
-        regions.push(Region {
-            void: false,
-            shells: list,
-        });
+        regions.push(Region { void: false, shells: list });
         for &c in inner {
-            regions.push(Region {
-                void: true,
-                shells: vec![c],
-            });
+            regions.push(Region { void: true, shells: vec![c] });
         }
     }
     let rebuilt = polygonal_volume(k, &polygons, &shells)?;
     let mut body = topology::build(k, faces, &shells, &regions)?;
     let check = check_brep(k, &mut body, CheckLevel::Level0)?;
     if !is_manifold_solid(&body)?
-        || !matches!(
-            check.pointers,
-            crate::topology::brep::validation::PointerCheck::Passed
-        )
+        || !matches!(check.pointers, solidcore::topology::brep::validation::PointerCheck::Passed)
         || check.assert_valid != Some(true)
     {
         return Err(invalid("faceted solid did not pass validity checks"));
@@ -244,10 +180,7 @@ fn polygonal_volume(k: &Kernel, faces: &[Vec<Vec<Vec3>>], shells: &[Vec<usize>])
         let shell = poly.add_shell(region)?;
         for &fi in list {
             let face = poly.add_face(k, shell, 5e-7, None)?;
-            for lp in faces
-                .get(fi)
-                .ok_or_else(|| invalid("missing polygonal facet"))?
-            {
+            for lp in faces.get(fi).ok_or_else(|| invalid("missing polygonal facet"))? {
                 let ploop = poly.start_poly_edge_loop(face)?;
                 for (&a, &b) in lp.iter().zip(lp.iter().cycle().skip(1)).take(lp.len()) {
                     let mut at = |p: Vec3| -> Result<_> {
@@ -276,11 +209,7 @@ fn polygonal_volume(k: &Kernel, faces: &[Vec<Vec<Vec3>>], shells: &[Vec<usize>])
 }
 
 /// Source triangles, grouped through edges; planar groups cannot cross those components.
-fn shells(
-    mesh: &TriMesh,
-    touching: &BTreeMap<(u32, u32), Vec<usize>>,
-    groups: &[Option<usize>],
-) -> Result<SourceShells> {
+fn shells(mesh: &TriMesh, touching: &BTreeMap<(u32, u32), Vec<usize>>, groups: &[Option<usize>]) -> Result<SourceShells> {
     let mut seen = vec![false; mesh.triangles.len()];
     let (mut shells, mut volumes, mut triangles) = (Vec::new(), Vec::new(), Vec::new());
     for seed in 0..mesh.triangles.len() {
@@ -294,34 +223,18 @@ fn shells(
         let [start, _, _] = triangle(mesh, seed)?;
         let origin = point(mesh, start)?;
         while let Some(i) = queue.pop() {
-            let slot = seen
-                .get_mut(i)
-                .ok_or_else(|| invalid("missing shell triangle"))?;
+            let slot = seen.get_mut(i).ok_or_else(|| invalid("missing shell triangle"))?;
             if *slot {
                 continue;
             }
             *slot = true;
             let t = triangle(mesh, i)?;
             let [a, b, c] = t;
-            volume += (point(mesh, a)? - origin)
-                .dot((point(mesh, b)? - origin).cross(point(mesh, c)? - origin))
-                / 6.;
+            volume += (point(mesh, a)? - origin).dot((point(mesh, b)? - origin).cross(point(mesh, c)? - origin)) / 6.;
             ts.push(i);
-            faces.insert(
-                groups
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| invalid("missing shell face"))?,
-            );
+            faces.insert(groups.get(i).copied().flatten().ok_or_else(|| invalid("missing shell face"))?);
             for (a, b) in sides(t) {
-                queue.extend(
-                    touching
-                        .get(&(a.min(b), a.max(b)))
-                        .into_iter()
-                        .flatten()
-                        .copied(),
-                );
+                queue.extend(touching.get(&(a.min(b), a.max(b))).into_iter().flatten().copied());
             }
         }
         if !volume.is_finite() || volume == 0. {
@@ -342,16 +255,11 @@ fn winding(mesh: &TriMesh, triangles: &[usize], q: Vec3) -> Result<f64> {
         let [a, b, c] = triangle(mesh, i)?;
         corners.push([point(mesh, a)?, point(mesh, b)?, point(mesh, c)?]);
     }
-    Ok(crate::mesh_reduce::volume::winding_number(corners, q))
+    Ok(solidcore::mesh_reduce::volume::winding_number(corners, q))
 }
 
 /// Follow the strand reached by rotating through this group's incident source triangles.
-fn face_loops(
-    mesh: &TriMesh,
-    sides: &[(u32, u32)],
-    owner: &Owners,
-    normal: Vec3,
-) -> Result<Vec<Vec<Vec3>>> {
+fn face_loops(mesh: &TriMesh, sides: &[(u32, u32)], owner: &Owners, normal: Vec3) -> Result<Vec<Vec<Vec3>>> {
     let boundary: BTreeSet<_> = sides.iter().copied().collect();
     let mut used = BTreeSet::new();
     let mut loops = Vec::new();
@@ -369,13 +277,8 @@ fn face_loops(
             let mut side = (previous, current);
             let mut next = None;
             for _ in 0..=mesh.triangles.len() {
-                let &t = owner
-                    .get(&side)
-                    .ok_or_else(|| invalid("a facet side has no triangle"))?;
-                let third = triangle(mesh, t)?
-                    .into_iter()
-                    .find(|&v| v != side.0 && v != side.1)
-                    .ok_or_else(|| invalid("degenerate facet side"))?;
+                let &t = owner.get(&side).ok_or_else(|| invalid("a facet side has no triangle"))?;
+                let third = triangle(mesh, t)?.into_iter().find(|&v| v != side.0 && v != side.1).ok_or_else(|| invalid("degenerate facet side"))?;
                 if boundary.contains(&(current, third)) {
                     next = Some(third);
                     break;
@@ -395,24 +298,11 @@ fn face_loops(
         }
         loops.push(chain);
     }
-    let signed = |lp: &Vec<Vec3>| {
-        lp.iter()
-            .zip(lp.iter().cycle().skip(1))
-            .take(lp.len())
-            .fold(Vec3::ZERO, |v, (&a, &b)| v + a.cross(b))
-            .dot(normal)
-    };
-    let outer = loops
-        .iter()
-        .position(|lp| signed(lp) > 0.)
-        .ok_or_else(|| invalid("a planar group's boundary does not enclose it"))?;
+    let signed = |lp: &Vec<Vec3>| lp.iter().zip(lp.iter().cycle().skip(1)).take(lp.len()).fold(Vec3::ZERO, |v, (&a, &b)| v + a.cross(b)).dot(normal);
+    let outer = loops.iter().position(|lp| signed(lp) > 0.).ok_or_else(|| invalid("a planar group's boundary does not enclose it"))?;
     if let Some(index) = outer.checked_sub(1) {
-        let (first, remaining) = loops
-            .split_first_mut()
-            .ok_or_else(|| invalid("a planar group has no boundary loops"))?;
-        let outer_loop = remaining
-            .get_mut(index)
-            .ok_or_else(|| invalid("a planar group is missing its outer boundary loop"))?;
+        let (first, remaining) = loops.split_first_mut().ok_or_else(|| invalid("a planar group has no boundary loops"))?;
+        let outer_loop = remaining.get_mut(index).ok_or_else(|| invalid("a planar group is missing its outer boundary loop"))?;
         std::mem::swap(first, outer_loop);
     }
     Ok(loops)

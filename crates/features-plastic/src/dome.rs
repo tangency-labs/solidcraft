@@ -32,30 +32,31 @@
 //! The volume of a dome is `(2/3) A h` for any star-shaped outline, because the section at
 //! height `h sin s` is the outline scaled by `cos s` about `C`.
 
-use crate::curve::curve::p2::evaluate_continuity;
-use crate::curve::curve::{Curve, CurveKind};
-use crate::error::EntityRef;
-use crate::geom::extent1d::Extent1d;
-use crate::geom::geom_utility::p2::ContinuityType;
-use crate::geom::tol::ANG_TOL_DEG;
-use crate::geom::tol::USE_DEFAULT;
-use crate::kernel::Kernel;
-use crate::mass::integrator::properties::face_centroid;
-use crate::nurbs::b_spline_curve::BSplineCurve;
-use crate::nurbs::b_spline_curve_n_lib::TrimMode;
-use crate::nurbs::b_spline_surface::BSplineSurface;
-use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::nurbs::math::{CPoint, NOW};
-use crate::query::api_queries::{edge_curve_copy, face_normal_at_edge};
-use crate::surface::surface::Surface;
-use crate::topology::brep::p2::ArenaNotifyState;
-use crate::topology::brep::p3::new_brep;
-use crate::topology::brep::p4::stitch_faces;
-use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
-use crate::topology::face::p2 as face_p2;
-use crate::topology::loopuse;
-use crate::topology::{Brep, FaceId};
-use crate::{Result, SolidError};
+use solidcore::curve::curve::p2::evaluate_continuity;
+use solidcore::curve::curve::{Curve, CurveKind};
+use solidcore::error::EntityRef;
+pub use solidcore::error::dome::{DomeRefusal, DomeShape};
+use solidcore::geom::extent1d::Extent1d;
+use solidcore::geom::geom_utility::p2::ContinuityType;
+use solidcore::geom::tol::ANG_TOL_DEG;
+use solidcore::geom::tol::USE_DEFAULT;
+use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::face_centroid;
+use solidcore::nurbs::b_spline_curve::BSplineCurve;
+use solidcore::nurbs::b_spline_curve_n_lib::TrimMode;
+use solidcore::nurbs::b_spline_surface::BSplineSurface;
+use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use solidcore::nurbs::math::{CPoint, NOW};
+use solidcore::query::api_queries::{edge_curve_copy, face_normal_at_edge};
+use solidcore::surface::surface::Surface;
+use solidcore::topology::brep::p2::ArenaNotifyState;
+use solidcore::topology::brep::p3::new_brep;
+use solidcore::topology::brep::p4::stitch_faces;
+use solidcore::topology::brep::p7::{FaceCurvesInput, make_face_with_curves};
+use solidcore::topology::face::p2 as face_p2;
+use solidcore::topology::loopuse;
+use solidcore::topology::{Brep, FaceId};
+use solidcore::{Result, SolidError};
 
 const OP: &str = "topology::brep::dome";
 
@@ -70,45 +71,6 @@ type HPoint = ([f64; 3], f64);
 
 /// How many times a Bezier span whose sign is not yet proved is split in two, at most.
 const MAX_SUBDIVISIONS: usize = 8;
-
-/// The shape of a dome on a circular or outlined face.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DomeShape {
-    /// The quarter-ellipse meridian: on a circle, the half ellipsoid of revolution.
-    Elliptical,
-    /// The sphere through the rim and the apex, on a circle: a spherical cap.
-    Spherical,
-}
-
-/// Why a dome is refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum DomeRefusal {
-    /// The face is not planar.
-    #[error("the face is not planar")]
-    NotPlanar,
-    /// The face has holes; a dome takes one outline.
-    #[error("the face has holes, and a dome takes one outline")]
-    Holes,
-    /// The outline does not close, or an edge has no curve the kernel reads.
-    #[error("the face's outline does not close, or an edge has no curve the kernel can read")]
-    OpenOutline,
-    /// The outline is not star-shaped about its centroid, so the cap would fold (or the sign
-    /// of its turn could not be proved).
-    #[error("the face's outline is not star-shaped about its centre, so the dome would fold over")]
-    NotStar,
-    /// The height is zero or negative.
-    #[error("the height must be positive")]
-    NonPositiveHeight,
-    /// The height is not a finite number.
-    #[error("the height is not a finite number")]
-    NonFiniteHeight,
-    /// A spherical dome needs a circular face.
-    #[error("a spherical dome needs a circular face")]
-    SphericalNeedsCircle,
-    /// A dome cut into the body is not built yet.
-    #[error("a dome cut into the body is not supported yet")]
-    ReverseNotSupported,
-}
 
 /// A dome's cap: one face per smooth run of the outline, each on the full box of its surface,
 /// with the outline the face's own.
@@ -169,8 +131,7 @@ pub fn dome_cap(
         return Ok(Err(DomeRefusal::NonPositiveHeight));
     }
     let planar = {
-        let surface = face_p2::surface(b, f)?
-            .ok_or_else(|| SolidError::invalid_input(OP, "a face without its surface"))?;
+        let surface = face_p2::surface(b, f)?.ok_or_else(|| SolidError::invalid_input(OP, "a face without its surface"))?;
         surface.is_planar(k, face_p2::tolerance(b, f)?)?.is_planar
     };
     if !planar {
@@ -199,10 +160,7 @@ pub fn dome_cap(
         let surface = cap_surface(&curve, centre, normal, &meridian)?;
         let points = curve.control_points()?;
         let (Some(first), Some(last)) = (points.first(), points.last()) else {
-            return Err(SolidError::invalid_input(
-                OP,
-                "an outline run without control points",
-            ));
+            return Err(SolidError::invalid_input(OP, "an outline run without control points"));
         };
         let down = meridian_curve(first, centre, normal, &meridian)?;
         let up = meridian_curve(last, centre, normal, &meridian)?;
@@ -221,13 +179,7 @@ pub fn dome_cap(
 /// The outline of the outer loop of `f`, its edges chained in order, each trimmed to its
 /// interval and turned to run on from the one before. Refused as not star-shaped when `g` does
 /// not keep one strict sign over every edge.
-fn outline(
-    k: &mut Kernel,
-    b: &mut Brep,
-    f: FaceId,
-    centre: [f64; 3],
-    normal: [f64; 3],
-) -> Result<std::result::Result<Outline, DomeRefusal>> {
+fn outline(k: &mut Kernel, b: &mut Brep, f: FaceId, centre: [f64; 3], normal: [f64; 3]) -> Result<std::result::Result<Outline, DomeRefusal>> {
     let Some(&lp) = face_p2::loops(b, f, false, None)?.first() else {
         return Ok(Err(DomeRefusal::OpenOutline));
     };
@@ -252,10 +204,8 @@ fn outline(
             // other way round the loop
             let head = first.ends()?;
             let ends = part.ends()?;
-            let meets_start =
-                distance(head.start, ends.start) <= tol || distance(head.start, ends.end) <= tol;
-            let meets_end =
-                distance(head.end, ends.start) <= tol || distance(head.end, ends.end) <= tol;
+            let meets_start = distance(head.start, ends.start) <= tol || distance(head.start, ends.end) <= tol;
+            let meets_end = distance(head.end, ends.start) <= tol || distance(head.end, ends.end) <= tol;
             if meets_start && !meets_end {
                 let natural = first.natural_interval();
                 first.reverse_parameterization(&natural)?;
@@ -295,19 +245,11 @@ fn outline(
     if turns.iter().any(|t| *t != Some(sign)) {
         return Ok(Err(DomeRefusal::NotStar));
     }
-    Ok(Ok(Outline {
-        pieces: parts,
-        circle_radius,
-    }))
+    Ok(Ok(Outline { pieces: parts, circle_radius }))
 }
 
 /// The radius of the one edge of the outline when it is a whole circle about `centre`.
-fn circle_about(
-    edges: &[crate::topology::EdgeId],
-    k: &Kernel,
-    b: &Brep,
-    centre: [f64; 3],
-) -> Result<Option<f64>> {
+fn circle_about(edges: &[solidcore::topology::EdgeId], k: &Kernel, b: &Brep, centre: [f64; 3]) -> Result<Option<f64>> {
     let [edge] = edges else {
         return Ok(None);
     };
@@ -318,8 +260,7 @@ fn circle_about(
     let origin = point_of(ell.position.origin());
     let radius = ell.radius_x;
     let off = sub(origin, centre);
-    let round = (ell.radius_y - radius).abs() <= radius * RADIUS_SLACK
-        && dot(off, off).sqrt() <= radius * RADIUS_SLACK;
+    let round = (ell.radius_y - radius).abs() <= radius * RADIUS_SLACK && dot(off, off).sqrt() <= radius * RADIUS_SLACK;
     Ok(round.then_some(radius))
 }
 
@@ -328,13 +269,7 @@ const RADIUS_SLACK: f64 = 1e-9;
 
 /// The edge's curve trimmed to its interval, as a B-spline, and the sign of `g` along it in its
 /// own direction. `None` for an edge the kernel reads as no curve it can check.
-fn natural_turn(
-    k: &Kernel,
-    curve: &Curve,
-    interval: Extent1d,
-    centre: [f64; 3],
-    normal: [f64; 3],
-) -> Result<Option<(BSplineCurve, Option<Turn>)>> {
+fn natural_turn(k: &Kernel, curve: &Curve, interval: Extent1d, centre: [f64; 3], normal: [f64; 3]) -> Result<Option<(BSplineCurve, Option<Turn>)>> {
     let mut part = match curve.kind() {
         CurveKind::BSpline(b) => b.clone(),
         CurveKind::Line(l) => l.base_with_nurb()?.into_owned(),
@@ -350,11 +285,7 @@ fn natural_turn(
 /// The sign of `g` on a B-spline, from the Bernstein coefficients of `g` on each Bezier span.
 /// The spans are made by inserting every interior knot up to the curve's degree; `None` when a
 /// span stays undecided, or when the curve is not clamped, so it has no Bezier spans to read.
-fn bezier_turn(
-    part: &mut BSplineCurve,
-    centre: [f64; 3],
-    normal: [f64; 3],
-) -> Result<Option<Turn>> {
+fn bezier_turn(part: &mut BSplineCurve, centre: [f64; 3], normal: [f64; 3]) -> Result<Option<Turn>> {
     let degree = part.degree()?;
     if degree == 0 {
         return Err(SolidError::invalid_input(OP, "an edge curve of degree 0"));
@@ -419,8 +350,7 @@ fn piece_turn(pts: &[HPoint], centre: [f64; 3], normal: [f64; 3], depth: usize) 
                     continue;
                 }
                 let m = k - i - j;
-                let coeff =
-                    binomial(p, i) * binomial(p - 1, j) * binomial(p, m) / binomial(total, k);
+                let coeff = binomial(p, i) * binomial(p - 1, j) * binomial(p, m) / binomial(total, k);
                 let &(hi, wi) = pts.get(i)?;
                 let &(h0, w0) = pts.get(j)?;
                 let &(h1, w1) = pts.get(j + 1)?;
@@ -432,11 +362,7 @@ fn piece_turn(pts: &[HPoint], centre: [f64; 3], normal: [f64; 3], depth: usize) 
                 let [cx, cy, cz] = centre;
                 let dw = w1 - w0;
                 let rel = [hix - cx * wi, hiy - cy * wi, hiz - cz * wi];
-                let diff = [
-                    (h1x - h0x) * wm - hmx * dw,
-                    (h1y - h0y) * wm - hmy * dw,
-                    (h1z - h0z) * wm - hmz * dw,
-                ];
+                let diff = [(h1x - h0x) * wm - hmx * dw, (h1y - h0y) * wm - hmy * dw, (h1z - h0z) * wm - hmz * dw];
                 sum += coeff * dot(cross(rel, diff), normal);
             }
         }
@@ -497,11 +423,10 @@ fn binomial(n: usize, k: usize) -> f64 {
 
 /// The outward unit normal of the planar face `f`, as the body's own sense gives it.
 fn outward_normal(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<[f64; 3]> {
-    let e = *crate::topology::face::edges(b, f, None, false, None)?
+    let e = *solidcore::topology::face::edges(b, f, None, false, None)?
         .first()
         .ok_or_else(|| SolidError::invalid_input(OP, "a planar face with no edge"))?;
-    let fu = face_p2::outer_faceuse(b, f)?
-        .ok_or_else(|| SolidError::invalid_input(OP, "a face without its outer use"))?;
+    let fu = face_p2::outer_faceuse(b, f)?.ok_or_else(|| SolidError::invalid_input(OP, "a face without its outer use"))?;
     let frame = face_normal_at_edge(k, b, e, f, fu)?;
     Ok(point_of_vec(frame.normal.value))
 }
@@ -510,11 +435,7 @@ fn outward_normal(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<[f64; 3]> {
 /// control points `(x, y, w)` of the cap (`x` scales the outline about the centroid, `y` is the
 /// height along the normal).
 fn elliptical_meridian(height: f64) -> [[f64; 3]; 3] {
-    [
-        [1.0, 0.0, 1.0],
-        [1.0, height, std::f64::consts::FRAC_1_SQRT_2],
-        [0.0, height, 1.0],
-    ]
+    [[1.0, 0.0, 1.0], [1.0, height, std::f64::consts::FRAC_1_SQRT_2], [0.0, height, 1.0]]
 }
 
 /// The meridian of the spherical dome on a circle of radius `radius`: the arc of the sphere
@@ -530,26 +451,14 @@ fn spherical_meridian(radius: f64, height: f64) -> [[f64; 3]; 3] {
     let half = (0.5 * (1.0 + cos_span)).sqrt();
     let mid = [v0[0] / big + v1[0] / big, v0[1] / big + v1[1] / big];
     let mid_len = (mid[0] * mid[0] + mid[1] * mid[1]).sqrt();
-    let control = [
-        centre[0] + big * mid[0] / mid_len / half,
-        centre[1] + big * mid[1] / mid_len / half,
-    ];
-    [
-        [1.0, 0.0, 1.0],
-        [control[0] / radius, control[1], half],
-        [0.0, height, 1.0],
-    ]
+    let control = [centre[0] + big * mid[0] / mid_len / half, centre[1] + big * mid[1] / mid_len / half];
+    [[1.0, 0.0, 1.0], [control[0] / radius, control[1], half], [0.0, height, 1.0]]
 }
 
 /// The cap surface: the rational tensor product of the outline with the meridian. Row `i` of
 /// the net is the outline's control point `P_i` (weight `w_i`), placed on each meridian point
 /// `j` as `C + x_j (P_i - C) + y_j n`, with weight `w_i w_j`.
-fn cap_surface(
-    outline: &BSplineCurve,
-    centre: [f64; 3],
-    normal: [f64; 3],
-    meridian: &[[f64; 3]; 3],
-) -> Result<BSplineSurface> {
+fn cap_surface(outline: &BSplineCurve, centre: [f64; 3], normal: [f64; 3], meridian: &[[f64; 3]; 3]) -> Result<BSplineSurface> {
     let points = outline.control_points()?;
     let degree = outline.degree()?;
     let knots = full_knots(outline)?;
@@ -557,30 +466,24 @@ fn cap_surface(
         .iter()
         .map(|p| {
             let (h, w) = homogeneous(p);
-            meridian
-                .iter()
-                .map(|&m| cap_point(h, w, centre, normal, m))
-                .collect()
+            meridian.iter().map(|&m| cap_point(h, w, centre, normal, m)).collect()
         })
         .collect();
     let (Some(n), Some(r)) = (points.len().checked_sub(1), knots.len().checked_sub(1)) else {
-        return Err(SolidError::invalid_input(
-            OP,
-            "an outline without control points or knots",
-        ));
+        return Err(SolidError::invalid_input(OP, "an outline without control points or knots"));
     };
     BSplineSurface::from_data(n, 2, degree, 2, r, 5, &rows, &knots, &MERIDIAN_KNOTS)
 }
 
-fn point_of(p: crate::geom::vector3d::Point3) -> [f64; 3] {
+fn point_of(p: solidcore::geom::vector3d::Point3) -> [f64; 3] {
     [p.x, p.y, p.z]
 }
 
-fn point_of_vec(v: crate::geom::vector3d::Vec3) -> [f64; 3] {
+fn point_of_vec(v: solidcore::geom::vector3d::Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
-fn distance(a: crate::geom::vector3d::Point3, b: crate::geom::vector3d::Point3) -> f64 {
+fn distance(a: solidcore::geom::vector3d::Point3, b: solidcore::geom::vector3d::Point3) -> f64 {
     let (a, b) = (point_of(a), point_of(b));
     dot(sub(a, b), sub(a, b)).sqrt()
 }
@@ -594,32 +497,17 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 /// The cap's control point on meridian point `[x, y, mw]` for the outline's control point with
 /// homogeneous coordinates `h` and weight `w`: `mw (w C + x (h - w C) + y w n)`, weight `mw w`.
-fn cap_point(
-    h: [f64; 3],
-    w: f64,
-    centre: [f64; 3],
-    normal: [f64; 3],
-    [x, y, mw]: [f64; 3],
-) -> CPoint {
+fn cap_point(h: [f64; 3], w: f64, centre: [f64; 3], normal: [f64; 3], [x, y, mw]: [f64; 3]) -> CPoint {
     let [hx, hy, hz] = h;
     let [cx, cy, cz] = centre;
     let [nx, ny, nz] = normal;
     let lane = |h: f64, c: f64, n: f64| mw * (w * c + x * (h - w * c) + y * w * n);
-    CPoint {
-        x: lane(hx, cx, nx),
-        y: lane(hy, cy, ny),
-        z: lane(hz, cz, nz),
-        w: mw * w,
-    }
+    CPoint { x: lane(hx, cx, nx), y: lane(hy, cy, ny), z: lane(hz, cz, nz), w: mw * w }
 }
 
 /// The outline's pieces grouped into its smooth runs: a run ends where the outline turns a
@@ -632,29 +520,13 @@ fn smooth_runs(k: &Kernel, pieces: Vec<BSplineCurve>) -> Result<Vec<Vec<BSplineC
     }
     let mut corner_after = Vec::new();
     for (piece, next) in pieces.iter().zip(pieces.iter().cycle().skip(1)) {
-        let joint = evaluate_continuity(
-            k,
-            piece,
-            piece.natural_interval().max(),
-            true,
-            next,
-            next.natural_interval().min(),
-            false,
-            ANG_TOL_DEG,
-        )?;
+        let joint = evaluate_continuity(k, piece, piece.natural_interval().max(), true, next, next.natural_interval().min(), false, ANG_TOL_DEG)?;
         corner_after.push((joint.continuity as i32) < (ContinuityType::G1 as i32));
     }
     // the outline turned to start just after its last corner
-    let start = corner_after
-        .iter()
-        .rposition(|&corner| corner)
-        .map_or(0, |i| i + 1);
+    let start = corner_after.iter().rposition(|&corner| corner).map_or(0, |i| i + 1);
     let turn = if start < pieces.len() { start } else { 0 };
-    let (before, from_turn): (Vec<_>, Vec<_>) = pieces
-        .into_iter()
-        .zip(corner_after)
-        .enumerate()
-        .partition(|(i, _)| *i < turn);
+    let (before, from_turn): (Vec<_>, Vec<_>) = pieces.into_iter().zip(corner_after).enumerate().partition(|(i, _)| *i < turn);
     let mut runs = Vec::new();
     let mut run = Vec::new();
     for (piece, corner) in from_turn.into_iter().chain(before).map(|(_, pc)| pc) {
@@ -671,17 +543,9 @@ fn smooth_runs(k: &Kernel, pieces: Vec<BSplineCurve>) -> Result<Vec<Vec<BSplineC
 
 /// The cap's meridian through the outline's control point `point`: an iso curve of the cap
 /// at a run's end.
-fn meridian_curve(
-    point: &CPoint,
-    centre: [f64; 3],
-    normal: [f64; 3],
-    meridian: &[[f64; 3]; 3],
-) -> Result<BSplineCurve> {
+fn meridian_curve(point: &CPoint, centre: [f64; 3], normal: [f64; 3], meridian: &[[f64; 3]; 3]) -> Result<BSplineCurve> {
     let (h, w) = homogeneous(point);
-    let points: Vec<CPoint> = meridian
-        .iter()
-        .map(|&m| cap_point(h, w, centre, normal, m))
-        .collect();
+    let points: Vec<CPoint> = meridian.iter().map(|&m| cap_point(h, w, centre, normal, m)).collect();
     bspline(&points, 2, &MERIDIAN_KNOTS)
 }
 
@@ -707,21 +571,14 @@ fn join_pieces(mut pieces: Vec<BSplineCurve>) -> Result<(BSplineCurve, Vec<BSpli
     for (i, piece) in pieces.iter().enumerate() {
         let full = full_knots(piece)?;
         let first_knot = if i == 0 { 0 } else { degree + 1 };
-        let end_knot = if i + 1 == count {
-            full.len()
-        } else {
-            full.len().saturating_sub(1)
-        };
+        let end_knot = if i + 1 == count { full.len() } else { full.len().saturating_sub(1) };
         let Some(run) = full.get(first_knot..end_knot) else {
             return Err(SolidError::invalid_input(OP, "a piece without knots"));
         };
         knots.extend_from_slice(run);
         let first_point = usize::from(i != 0);
         let Some(tail) = piece.control_points()?.get(first_point..) else {
-            return Err(SolidError::invalid_input(
-                OP,
-                "a piece without control points",
-            ));
+            return Err(SolidError::invalid_input(OP, "a piece without control points"));
         };
         points.extend(tail.iter().map(rational));
     }
@@ -732,43 +589,17 @@ fn join_pieces(mut pieces: Vec<BSplineCurve>) -> Result<(BSplineCurve, Vec<BSpli
 /// A curve's knot vector with each knot repeated by its multiplicity.
 fn full_knots(curve: &BSplineCurve) -> Result<Vec<f64>> {
     let (unique, multiplicities) = curve.knots(None)?;
-    Ok(unique
-        .iter()
-        .zip(multiplicities)
-        .flat_map(|(&value, mult)| std::iter::repeat_n(value, mult))
-        .collect())
+    Ok(unique.iter().zip(multiplicities).flat_map(|(&value, mult)| std::iter::repeat_n(value, mult)).collect())
 }
 
 /// A control point with its weight made explicit (`1` for a non-rational point).
 fn rational(p: &CPoint) -> CPoint {
-    if p.w == NOW {
-        CPoint {
-            x: p.x,
-            y: p.y,
-            z: p.z,
-            w: 1.0,
-        }
-    } else {
-        *p
-    }
+    if p.w == NOW { CPoint { x: p.x, y: p.y, z: p.z, w: 1.0 } } else { *p }
 }
 
 /// A straight parameter-space segment from `a` to `b` over `[t0, t1]`, as a pcurve.
 fn uv_line(a: [f64; 2], b: [f64; 2], t0: f64, t1: f64) -> Result<Curve> {
-    let points = vec![
-        CPoint {
-            x: a[0],
-            y: a[1],
-            z: 0.0,
-            w: 1.0,
-        },
-        CPoint {
-            x: b[0],
-            y: b[1],
-            z: 0.0,
-            w: 1.0,
-        },
-    ];
+    let points = vec![CPoint { x: a[0], y: a[1], z: 0.0, w: 1.0 }, CPoint { x: b[0], y: b[1], z: 0.0, w: 1.0 }];
     Ok(Curve::from(bspline(&points, 1, &[t0, t0, t1, t1])?))
 }
 
@@ -777,14 +608,7 @@ fn uv_line(a: [f64; 2], b: [f64; 2], t0: f64, t1: f64) -> Result<Curve> {
 /// apex vertex, as the STEP reader's collapsed side does), and the meridian down at the run's
 /// start `u = 0`, `v` from 1 to 0. On an outline without corners the two meridians are the same
 /// curve and become one seam edge.
-fn cap_face(
-    k: &mut Kernel,
-    b: &mut Brep,
-    surface: BSplineSurface,
-    pieces: &[BSplineCurve],
-    up: &BSplineCurve,
-    down: &BSplineCurve,
-) -> Result<()> {
+fn cap_face(k: &mut Kernel, b: &mut Brep, surface: BSplineSurface, pieces: &[BSplineCurve], up: &BSplineCurve, down: &BSplineCurve) -> Result<()> {
     let surface = Surface::from(surface);
     let bx = surface.natural_uv_domain_with_nurb(k)?;
     let top = pieces.len() as f64;
@@ -806,40 +630,21 @@ fn cap_face(
     curves.push(Some(Curve::from(down.clone())));
     uvs.push(uv_line([0.0, 0.0], [0.0, 1.0], 0.0, 1.0)?);
     orientations.push(OrientType::Opposite);
-    let input = FaceCurvesInput {
-        loops: vec![pieces.len() + 3],
-        curves_3d: Some(curves),
-        uv_curves: Some(uvs),
-        orientations,
-        loop_points: Vec::new(),
-    };
+    let input =
+        FaceCurvesInput { loops: vec![pieces.len() + 3], curves_3d: Some(curves), uv_curves: Some(uvs), orientations, loop_points: Vec::new() };
     let region = b.infinite_region();
     let mut state = ArenaNotifyState::new(b);
     let mut env = state.env(None);
     let key_of = env.key_of;
     let this_face = |f: FaceId| key_of(EntityRef::Face(f));
-    make_face_with_curves(
-        k,
-        b,
-        region,
-        input,
-        surface,
-        &bx,
-        OrientType::Same,
-        None,
-        &this_face,
-        &mut env,
-    )?;
+    make_face_with_curves(k, b, region, input, surface, &bx, OrientType::Same, None, &this_face, &mut env)?;
     Ok(())
 }
 
 /// The B-spline of `points` (homogeneous, `dim` 3) of `degree` over `knots`, clamped.
 fn bspline(points: &[CPoint], degree: usize, knots: &[f64]) -> Result<BSplineCurve> {
     let (Some(n), Some(r)) = (points.len().checked_sub(1), knots.len().checked_sub(1)) else {
-        return Err(SolidError::invalid_input(
-            OP,
-            "a B-spline without control points or knots",
-        ));
+        return Err(SolidError::invalid_input(OP, "a B-spline without control points or knots"));
     };
     BSplineCurve::from_data(3, n, r, degree, points, knots)
 }

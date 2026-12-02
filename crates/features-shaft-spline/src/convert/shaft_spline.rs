@@ -1,24 +1,22 @@
-//! The shaft spline's record data and the kernel's (`solidcore::teeth`), field for field: the
+//! The shaft spline's record data and the kernel's (`crate`), field for field: the
 //! numbers go to the kernel, the plan and its outlines come back, and an outline's pieces go
 //! both ways.
 
-use solidcore::error::teeth as kt;
-use solidcore::teeth as k;
-use solidcore::teeth::master_spline::Span;
-use solidcore::teeth::outline::SpaceSection as KernelSection;
-use solidcore::teeth::seat as kseat;
-use solidcore::teeth::section as ksection;
-use solidcore::teeth::shaft_spline as ks;
+use crate as k;
+use crate::master_spline::Span;
+use crate::outline::SpaceSection as KernelSection;
+use crate::seat as kseat;
+use crate::section as ksection;
+use crate::shaft_spline as ks;
 use solidcore::SolidError;
+use solidcore::error::teeth as kt;
 use solidcore_record::shaft_spline::{
-    AxisGap, ChamferRefusal, ChamferSection, ChamferSize, ChordGap, CutterSection, EndChamfer,
-    LoopPiece, MasterArc, MasterPlaced, OutlineLoop, OutlinePiece, PlanRefusal, ProfileWhy,
-    RequiredUnit, RoundFace, SeatFrame, SeatRefusal, SpaceRegion, SpaceSection, SpacedTooth,
-    SplineCorner, SplineForm, SplineMade, SplineMake, SplineMaster, SplineNumbers, SplinePlan,
-    SplineQuantity, SplineRefusal, ToothOutline, ToothRole, ToothWhy,
+    AxisGap, ChamferRefusal, ChamferSection, ChamferSize, ChordGap, CutterSection, EndChamfer, LoopPiece, MasterArc, MasterPlaced, OutlineLoop,
+    OutlinePiece, PlanRefusal, ProfileWhy, RequiredUnit, RoundFace, SeatFrame, SeatRefusal, SpaceRegion, SpaceSection, SpacedTooth, SplineCorner,
+    SplineForm, SplineMade, SplineMake, SplineMaster, SplineNumbers, SplinePlan, SplineQuantity, SplineRefusal, ToothOutline, ToothRole, ToothWhy,
 };
 
-use crate::{record_plane, record_seg2, record_vec2, record_vec3, vec3};
+use solidcore_convert::{record_plane, record_seg2, record_vec2, record_vec3, vec3};
 
 /// A record kind of teeth as the kernel's.
 #[must_use]
@@ -134,44 +132,17 @@ pub fn record_made(m: &ks::SplineMade) -> SplineMade {
 /// another error of the kernel's, the routine that refused.
 #[must_use]
 pub fn record_refusal(e: &SolidError) -> SplineRefusal {
-    e.teeth_failure().map_or_else(
-        || SplineRefusal::Kernel {
-            operation: e.operation().to_string(),
-        },
-        record_failure,
-    )
+    e.teeth_failure().map_or_else(|| SplineRefusal::Kernel { operation: e.operation().to_string() }, record_failure)
 }
 
 /// A kernel tooth failure as the record's.
 #[must_use]
 pub fn record_failure(f: &kt::TeethFailure) -> SplineRefusal {
     match *f {
-        kt::TeethFailure::OutOfRange {
-            what,
-            value,
-            above,
-            up_to,
-        } => SplineRefusal::OutOfRange {
-            what: what.to_string(),
-            value,
-            above,
-            up_to,
-        },
-        kt::TeethFailure::Invalid(why) => SplineRefusal::Invalid {
-            why: record_why(why),
-        },
-        kt::TeethFailure::Refused(ref refusal) => SplineRefusal::Refused {
-            refusal: record_plan_refusal(refusal),
-        },
-        kt::TeethFailure::NotProved {
-            what,
-            asked,
-            reached,
-        } => SplineRefusal::NotProved {
-            what: what.to_string(),
-            asked,
-            reached,
-        },
+        kt::TeethFailure::OutOfRange { what, value, above, up_to } => SplineRefusal::OutOfRange { what: what.to_string(), value, above, up_to },
+        kt::TeethFailure::Invalid(why) => SplineRefusal::Invalid { why: record_why(why) },
+        kt::TeethFailure::Refused(ref refusal) => SplineRefusal::Refused { refusal: record_plan_refusal(refusal) },
+        kt::TeethFailure::NotProved { what, asked, reached } => SplineRefusal::NotProved { what: what.to_string(), asked, reached },
     }
 }
 
@@ -180,96 +151,34 @@ pub fn record_failure(f: &kt::TeethFailure) -> SplineRefusal {
 pub fn record_plan_refusal(r: &kt::PlanRefusal) -> PlanRefusal {
     let q = record_quantity;
     match *r {
-        kt::PlanRefusal::Number {
-            quantity,
-            what,
-            value,
-            above,
-            up_to,
-        } => PlanRefusal::Number {
-            quantity: quantity.map(q),
-            what: what.to_string(),
-            value,
-            above,
-            up_to,
-        },
-        kt::PlanRefusal::Reason { quantity, why } => PlanRefusal::Reason {
-            quantity: quantity.map(q),
-            why: record_why(why),
-        },
-        kt::PlanRefusal::Unproved {
-            quantity,
-            what,
-            asked,
-            reached,
-        } => PlanRefusal::Unproved {
-            quantity: quantity.map(q),
-            what: what.to_string(),
-            asked,
-            reached,
-        },
+        kt::PlanRefusal::Number { quantity, what, value, above, up_to } => {
+            PlanRefusal::Number { quantity: quantity.map(q), what: what.to_string(), value, above, up_to }
+        }
+        kt::PlanRefusal::Reason { quantity, why } => PlanRefusal::Reason { quantity: quantity.map(q), why: record_why(why) },
+        kt::PlanRefusal::Unproved { quantity, what, asked, reached } => {
+            PlanRefusal::Unproved { quantity: quantity.map(q), what: what.to_string(), asked, reached }
+        }
         kt::PlanRefusal::MasterToothOut => PlanRefusal::MasterToothOut,
         kt::PlanRefusal::MasterWideTooth => PlanRefusal::MasterWideTooth,
-        kt::PlanRefusal::NotANumber { quantity } => PlanRefusal::NotANumber {
-            quantity: q(quantity),
-        },
-        kt::PlanRefusal::Required { quantity, unit } => PlanRefusal::Required {
-            quantity: q(quantity),
-            unit: record_unit(unit),
-        },
-        kt::PlanRefusal::LengthRange { least, most, value } => {
-            PlanRefusal::LengthRange { least, most, value }
-        }
+        kt::PlanRefusal::NotANumber { quantity } => PlanRefusal::NotANumber { quantity: q(quantity) },
+        kt::PlanRefusal::Required { quantity, unit } => PlanRefusal::Required { quantity: q(quantity), unit: record_unit(unit) },
+        kt::PlanRefusal::LengthRange { least, most, value } => PlanRefusal::LengthRange { least, most, value },
         kt::PlanRefusal::HubDiameterWithoutHub => PlanRefusal::HubDiameterWithoutHub,
         kt::PlanRefusal::HubDiameterRequired => PlanRefusal::HubDiameterRequired,
         kt::PlanRefusal::MasterAngleWithoutMaster => PlanRefusal::MasterAngleWithoutMaster,
         kt::PlanRefusal::MasterAngleRange { value } => PlanRefusal::MasterAngleRange { value },
-        kt::PlanRefusal::ChamferRange {
-            quantity,
-            most,
-            value,
-        } => PlanRefusal::ChamferRange {
-            quantity: q(quantity),
-            most,
-            value,
-        },
+        kt::PlanRefusal::ChamferRange { quantity, most, value } => PlanRefusal::ChamferRange { quantity: q(quantity), most, value },
         kt::PlanRefusal::CutterNotANumber { most } => PlanRefusal::CutterNotANumber { most },
         kt::PlanRefusal::CutterTooSmall { at_least } => PlanRefusal::CutterTooSmall { at_least },
-        kt::PlanRefusal::HubDiameterTooLarge { most, value } => {
-            PlanRefusal::HubDiameterTooLarge { most, value }
-        }
+        kt::PlanRefusal::HubDiameterTooLarge { most, value } => PlanRefusal::HubDiameterTooLarge { most, value },
         kt::PlanRefusal::NoRim { at_least } => PlanRefusal::NoRim { at_least },
-        kt::PlanRefusal::ChamferShapeWithout { quantity, chamfer } => {
-            PlanRefusal::ChamferShapeWithout {
-                quantity: q(quantity),
-                chamfer: q(chamfer),
-            }
+        kt::PlanRefusal::ChamferShapeWithout { quantity, chamfer } => PlanRefusal::ChamferShapeWithout { quantity: q(quantity), chamfer: q(chamfer) },
+        kt::PlanRefusal::ChamferBothShapes { distance2, angle, chamfer } => {
+            PlanRefusal::ChamferBothShapes { distance2: q(distance2), angle: q(angle), chamfer: q(chamfer) }
         }
-        kt::PlanRefusal::ChamferBothShapes {
-            distance2,
-            angle,
-            chamfer,
-        } => PlanRefusal::ChamferBothShapes {
-            distance2: q(distance2),
-            angle: q(angle),
-            chamfer: q(chamfer),
-        },
-        kt::PlanRefusal::ChamferDistanceRange {
-            quantity,
-            most,
-            value,
-        } => PlanRefusal::ChamferDistanceRange {
-            quantity: q(quantity),
-            most,
-            value,
-        },
-        kt::PlanRefusal::ChamferAngleRange { quantity, value } => PlanRefusal::ChamferAngleRange {
-            quantity: q(quantity),
-            value,
-        },
-        kt::PlanRefusal::NotAProfile(why) => PlanRefusal::NotAProfile {
-            why: record_profile_why(why),
-        },
+        kt::PlanRefusal::ChamferDistanceRange { quantity, most, value } => PlanRefusal::ChamferDistanceRange { quantity: q(quantity), most, value },
+        kt::PlanRefusal::ChamferAngleRange { quantity, value } => PlanRefusal::ChamferAngleRange { quantity: q(quantity), value },
+        kt::PlanRefusal::NotAProfile(why) => PlanRefusal::NotAProfile { why: record_profile_why(why) },
     }
 }
 
@@ -438,39 +347,14 @@ pub fn record_role(r: k::Role) -> ToothRole {
 #[must_use]
 pub fn piece(p: &OutlinePiece) -> k::Piece {
     match p {
-        OutlinePiece::Arc {
-            centre,
-            radius,
-            start,
-            sweep,
-            role: r,
-        } => k::Piece::Arc {
-            centre: *centre,
-            radius: *radius,
-            start: *start,
-            sweep: *sweep,
-            role: role(*r),
-        },
-        OutlinePiece::Line { from, to, role: r } => k::Piece::Line {
-            from: *from,
-            to: *to,
-            role: role(*r),
-        },
-        OutlinePiece::Curve { points, role: r } => k::Piece::Curve {
-            points: points.clone(),
-            role: role(*r),
-        },
-        OutlinePiece::Spline {
-            degree,
-            knots,
-            control,
-            role: r,
-        } => k::Piece::Spline {
-            degree: *degree,
-            knots: knots.clone(),
-            control: control.clone(),
-            role: role(*r),
-        },
+        OutlinePiece::Arc { centre, radius, start, sweep, role: r } => {
+            k::Piece::Arc { centre: *centre, radius: *radius, start: *start, sweep: *sweep, role: role(*r) }
+        }
+        OutlinePiece::Line { from, to, role: r } => k::Piece::Line { from: *from, to: *to, role: role(*r) },
+        OutlinePiece::Curve { points, role: r } => k::Piece::Curve { points: points.clone(), role: role(*r) },
+        OutlinePiece::Spline { degree, knots, control, role: r } => {
+            k::Piece::Spline { degree: *degree, knots: knots.clone(), control: control.clone(), role: role(*r) }
+        }
     }
 }
 
@@ -478,39 +362,14 @@ pub fn piece(p: &OutlinePiece) -> k::Piece {
 #[must_use]
 pub fn record_piece(p: &k::Piece) -> OutlinePiece {
     match p {
-        k::Piece::Arc {
-            centre,
-            radius,
-            start,
-            sweep,
-            role,
-        } => OutlinePiece::Arc {
-            centre: *centre,
-            radius: *radius,
-            start: *start,
-            sweep: *sweep,
-            role: record_role(*role),
-        },
-        k::Piece::Line { from, to, role } => OutlinePiece::Line {
-            from: *from,
-            to: *to,
-            role: record_role(*role),
-        },
-        k::Piece::Curve { points, role } => OutlinePiece::Curve {
-            points: points.clone(),
-            role: record_role(*role),
-        },
-        k::Piece::Spline {
-            degree,
-            knots,
-            control,
-            role,
-        } => OutlinePiece::Spline {
-            degree: *degree,
-            knots: knots.clone(),
-            control: control.clone(),
-            role: record_role(*role),
-        },
+        k::Piece::Arc { centre, radius, start, sweep, role } => {
+            OutlinePiece::Arc { centre: *centre, radius: *radius, start: *start, sweep: *sweep, role: record_role(*role) }
+        }
+        k::Piece::Line { from, to, role } => OutlinePiece::Line { from: *from, to: *to, role: record_role(*role) },
+        k::Piece::Curve { points, role } => OutlinePiece::Curve { points: points.clone(), role: record_role(*role) },
+        k::Piece::Spline { degree, knots, control, role } => {
+            OutlinePiece::Spline { degree: *degree, knots: knots.clone(), control: control.clone(), role: record_role(*role) }
+        }
     }
 }
 
@@ -537,11 +396,7 @@ pub fn record_outline(o: &k::Outline) -> ToothOutline {
 /// A kernel arc of a master spline as the record's.
 #[must_use]
 pub fn record_arc(s: &Span) -> MasterArc {
-    MasterArc {
-        radius: s.radius,
-        start: s.start,
-        end: s.end,
-    }
+    MasterArc { radius: s.radius, start: s.start, end: s.end }
 }
 
 /// A kernel plan as the record's.
@@ -552,18 +407,14 @@ pub fn record_plan(p: &ks::SplinePlan) -> SplinePlan {
         hub: record_outline(&p.pair.second.outline),
         hub_start: p.pair.second_start,
         made: record_made(&p.made),
-        master: p
-            .master
-            .as_ref()
-            .zip(p.hub_arc_on_shaft.as_ref())
-            .map(|(m, on_shaft)| MasterPlaced {
-                tooth: m.placement.tooth,
-                turn: m.placement.turn,
-                middle: m.middle,
-                shaft_arc: record_arc(&m.shaft_arc),
-                hub_arc: record_arc(&m.hub_arc),
-                hub_arc_on_shaft: record_arc(on_shaft),
-            }),
+        master: p.master.as_ref().zip(p.hub_arc_on_shaft.as_ref()).map(|(m, on_shaft)| MasterPlaced {
+            tooth: m.placement.tooth,
+            turn: m.placement.turn,
+            middle: m.middle,
+            shaft_arc: record_arc(&m.shaft_arc),
+            hub_arc: record_arc(&m.hub_arc),
+            hub_arc_on_shaft: record_arc(on_shaft),
+        }),
         tooth_pitch: p.tooth_pitch,
         tooth_at: p.tooth_at,
         end_chamfer: p.end_chamfer.as_ref().map(record_chamfer_size),
@@ -577,42 +428,25 @@ pub fn record_plan(p: &ks::SplinePlan) -> SplinePlan {
 /// A kernel tooth with a space after it as the record's.
 #[must_use]
 pub fn record_spaced_tooth(t: &ks::SpacedTooth) -> SpacedTooth {
-    SpacedTooth {
-        tooth: t.tooth,
-        angle: t.angle,
-    }
+    SpacedTooth { tooth: t.tooth, angle: t.angle }
 }
 
 /// A kernel chamfer as made as the record's.
 #[must_use]
 pub fn record_chamfer_size(c: &ks::ChamferSize) -> ChamferSize {
-    ChamferSize {
-        axial: c.axial,
-        radial: c.radial,
-    }
+    ChamferSize { axial: c.axial, radial: c.radial }
 }
 
 /// A record round face as the kernel's.
 #[must_use]
 pub fn round_face(f: &RoundFace) -> kseat::RoundFace {
-    kseat::RoundFace {
-        axis_point: vec3(f.axis_point),
-        axis: vec3(f.axis),
-        radius: f.radius,
-        start: f.start,
-        end: f.end,
-    }
+    kseat::RoundFace { axis_point: vec3(f.axis_point), axis: vec3(f.axis), radius: f.radius, start: f.start, end: f.end }
 }
 
 /// A kernel seat as the record's.
 #[must_use]
 pub fn record_seat_frame(s: &kseat::SeatFrame) -> SeatFrame {
-    SeatFrame {
-        plane: record_plane(&s.plane),
-        inward: s.inward,
-        room: s.room,
-        at: record_vec3(s.at),
-    }
+    SeatFrame { plane: record_plane(&s.plane), inward: s.inward, room: s.room, at: record_vec3(s.at) }
 }
 
 /// A kernel refusal of a seat as the record's.
@@ -628,32 +462,19 @@ pub fn record_seat_refusal(r: kseat::SeatRefusal) -> SeatRefusal {
 /// A kernel axis gap as the record's.
 #[must_use]
 pub fn record_axis_gap(g: kseat::AxisGap) -> AxisGap {
-    AxisGap {
-        lean: g.lean,
-        off: g.off,
-    }
+    AxisGap { lean: g.lean, off: g.off }
 }
 
 /// A kernel chord gap as the record's.
 #[must_use]
 pub fn record_chord_gap(g: kseat::ChordGap) -> ChordGap {
-    ChordGap {
-        length: g.length,
-        lean: g.lean,
-    }
+    ChordGap { length: g.length, lean: g.lean }
 }
 
 /// A kernel piece of a whole outline's loop as the record's.
 #[must_use]
 pub fn record_loop_piece(p: &ksection::LoopPiece) -> LoopPiece {
-    LoopPiece {
-        top: p.top,
-        role: record_role(p.role),
-        middle: p.middle,
-        corner: p.corner,
-        first: p.first,
-        segs: p.segs,
-    }
+    LoopPiece { top: p.top, role: record_role(p.role), middle: p.middle, corner: p.corner, first: p.first, segs: p.segs }
 }
 
 /// A kernel outline's loop as the record's.
@@ -684,22 +505,13 @@ pub fn record_cutter_section(s: &ksection::CutterSection) -> CutterSection {
 /// A record chamfer at the end of a round face as the kernel's.
 #[must_use]
 pub fn end_chamfer(c: &EndChamfer) -> ksection::EndChamfer {
-    ksection::EndChamfer {
-        radius: c.radius,
-        radial: c.radial,
-        axial: c.axial,
-        past: c.past,
-        flush: c.flush,
-    }
+    ksection::EndChamfer { radius: c.radius, radial: c.radial, axial: c.axial, past: c.past, flush: c.flush }
 }
 
 /// A kernel chamfer's section as the record's.
 #[must_use]
 pub fn record_chamfer_section(s: &ksection::ChamferSection) -> ChamferSection {
-    ChamferSection {
-        points: s.points.iter().copied().map(record_vec2).collect(),
-        slope: s.slope,
-    }
+    ChamferSection { points: s.points.iter().copied().map(record_vec2).collect(), slope: s.slope }
 }
 
 /// A kernel refusal of a chamfer's section as the record's.
@@ -727,11 +539,5 @@ pub fn record_space_region(r: &ksection::SpaceRegion) -> SpaceRegion {
 /// made from (`tolerance`), which its floor's splines are held to.
 #[must_use]
 pub fn record_section(s: &KernelSection, tolerance: f64) -> SpaceSection {
-    SpaceSection {
-        floor: s.floor.iter().map(record_piece).collect(),
-        start: s.corners.0,
-        end: s.corners.1,
-        apart: s.apart,
-        tolerance,
-    }
+    SpaceSection { floor: s.floor.iter().map(record_piece).collect(), start: s.corners.0, end: s.corners.1, apart: s.apart, tolerance }
 }

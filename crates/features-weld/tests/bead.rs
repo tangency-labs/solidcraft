@@ -4,9 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use solidcore::math::det;
-use solidcore_ops::bead::{beads, Joint};
 use solidcore_ops::boolean::union_all;
-use solidcore_ops::{edge_faces_along, make_box, Body, Error, FitKind};
+use solidcore_ops::{Body, Error, FitKind, edge_faces_along, make_box};
+use solidcraft_features_weld::ops::bead::{Joint, beads};
 
 /// The legs of every case.
 const LEG: f64 = 6.0;
@@ -23,18 +23,11 @@ fn tee(dx: f64) -> Body {
 
 /// The native index of the edge of `body` through `p`.
 fn edge_at(body: &Body, p: [f64; 3]) -> usize {
-    solidcore_ops::pick::edges(body, &[p], 1e-6)
-        .unwrap()
-        .unwrap()[0]
+    solidcore_ops::pick::edges(body, &[p], 1e-6).unwrap().unwrap()[0]
 }
 
 fn joint(body: usize, edge: usize, legs: [f64; 2]) -> Joint {
-    Joint::Edge {
-        body,
-        edge,
-        legs,
-        faces: None,
-    }
+    Joint::Edge { body, edge, legs, faces: None }
 }
 
 fn close(got: f64, want: f64) -> bool {
@@ -85,19 +78,11 @@ fn beads_on_one_part_are_one_body() {
     let t = tee(0.0);
     let right = edge_at(&t, [55.0, 50.0, 10.0]);
     let left = edge_at(&t, [45.0, 50.0, 10.0]);
-    let got = beads(
-        &[&t],
-        &[joint(0, right, [LEG, LEG]), joint(0, left, [LEG, LEG])],
-        0.0,
-    )
-    .unwrap();
+    let got = beads(&[&t], &[joint(0, right, [LEG, LEG]), joint(0, left, [LEG, LEG])], 0.0).unwrap();
     assert_eq!(got.len(), 1);
     got[0].check_solid().unwrap();
     let (lo, hi) = got[0].bounds().unwrap();
-    assert!(
-        close(lo[0], 45.0 - LEG) && close(hi[0], 55.0 + LEG),
-        "{lo:?} {hi:?}"
-    );
+    assert!(close(lo[0], 45.0 - LEG) && close(hi[0], 55.0 + LEG), "{lo:?} {hi:?}");
     let v = got[0].volume(1e-12).unwrap();
     assert!(close(v, 2.0 * LEG * LEG / 2.0 * LENGTH), "{v}");
 }
@@ -106,21 +91,10 @@ fn beads_on_one_part_are_one_body() {
 fn the_first_leg_runs_along_the_first_face_named() {
     let t = tee(0.0);
     let (e, base, web) = left_corner(&t);
-    for (faces, reach) in [
-        ([base, web], [45.0 - 4.0, 10.0 + 8.0]),
-        ([web, base], [45.0 - 8.0, 10.0 + 4.0]),
-    ] {
-        let j = Joint::Edge {
-            body: 0,
-            edge: e,
-            legs: [4.0, 8.0],
-            faces: Some(faces),
-        };
+    for (faces, reach) in [([base, web], [45.0 - 4.0, 10.0 + 8.0]), ([web, base], [45.0 - 8.0, 10.0 + 4.0])] {
+        let j = Joint::Edge { body: 0, edge: e, legs: [4.0, 8.0], faces: Some(faces) };
         let (lo, hi) = beads(&[&t], &[j], 0.0).unwrap()[0].bounds().unwrap();
-        assert!(
-            close(lo[0], reach[0]) && close(hi[2], reach[1]),
-            "{lo:?} {hi:?}"
-        );
+        assert!(close(lo[0], reach[0]) && close(hi[2], reach[1]), "{lo:?} {hi:?}");
     }
 }
 
@@ -130,12 +104,7 @@ fn one_call_lays_beads_on_two_bodies_and_leaves_both() {
     let before = [a.to_smb(false).unwrap(), b.to_smb(false).unwrap()];
     let ea = edge_at(&a, [45.0, 50.0, 10.0]);
     let eb = edge_at(&b, [255.0, 50.0, 10.0]);
-    let got = beads(
-        &[&a, &b],
-        &[joint(1, eb, [LEG, LEG]), joint(0, ea, [LEG, LEG])],
-        0.0,
-    )
-    .unwrap();
+    let got = beads(&[&a, &b], &[joint(1, eb, [LEG, LEG]), joint(0, ea, [LEG, LEG])], 0.0).unwrap();
     // one body per part, in the order of the parts
     assert_eq!(got.len(), 2);
     assert!(close(got[0].bounds().unwrap().1[0], 45.0));
@@ -151,11 +120,7 @@ fn one_call_lays_beads_on_two_bodies_and_leaves_both() {
 fn left_corner(t: &Body) -> (usize, usize, usize) {
     let e = edge_at(t, [45.0, 50.0, 10.0]);
     let faces = edge_faces_along(t, e, [0.0, 0.0, 1.0]).unwrap();
-    if faces[0].1 > faces[1].1 {
-        (e, faces[0].0, faces[1].0)
-    } else {
-        (e, faces[1].0, faces[0].0)
-    }
+    if faces[0].1 > faces[1].1 { (e, faces[0].0, faces[1].0) } else { (e, faces[1].0, faces[0].0) }
 }
 
 #[test]
@@ -164,23 +129,9 @@ fn a_leg_past_its_face_is_refused_with_the_leg_that_fits_and_its_face() {
     let before = t.to_smb(false).unwrap();
     let (e, base, web) = left_corner(&t);
     // the base reaches 45 from the joint; the web's leg fits
-    let along = |legs| Joint::Edge {
-        body: 0,
-        edge: e,
-        legs,
-        faces: Some([base, web]),
-    };
+    let along = |legs| Joint::Edge { body: 0, edge: e, legs, faces: Some([base, web]) };
     let got = beads(&[&t], &[along([60.0, LEG])], 0.0);
-    let Err(Error::TooLarge {
-        size,
-        kind,
-        at,
-        face: Some(face),
-        ..
-    }) = got
-    else {
-        panic!("{got:?}")
-    };
+    let Err(Error::TooLarge { size, kind, at, face: Some(face), .. }) = got else { panic!("{got:?}") };
     assert_eq!(kind, FitKind::Leg);
     // the kernel halves the leg down until its bracket is 1e-7 (1 + hi) wide, hi its upper end
     // (just past 45, so under 4.7e-6), below the toe's limit, 45 plus the face's tolerance (a
@@ -188,10 +139,7 @@ fn a_leg_past_its_face_is_refused_with_the_leg_that_fits_and_its_face() {
     assert!((45.0 - 4.7e-6..=45.0).contains(&size), "{size}");
     assert!(at.is_some());
     // the toe at that leg, on the base's top: the leg along the base is the one to shrink
-    assert!(
-        close(face[2], 10.0) && (face[0] - (45.0 - size)).abs() < 1e-9,
-        "{face:?}"
-    );
+    assert!(close(face[2], 10.0) && (face[0] - (45.0 - size)).abs() < 1e-9, "{face:?}");
     assert_eq!(t.to_smb(false).unwrap(), before, "the tee changed");
     beads(&[&t], &[along([size, LEG])], 0.0).unwrap();
 }
@@ -204,21 +152,12 @@ fn narrow_top(w: f64) -> (Body, usize, usize, usize) {
     let part = union_all(vec![plate, block]).unwrap();
     let e = edge_at(&part, [100.0 - w, 50.0, 10.0]);
     let faces = edge_faces_along(&part, e, [0.0, 0.0, 1.0]).unwrap();
-    let (top, side) = if faces[0].1 > faces[1].1 {
-        (faces[0].0, faces[1].0)
-    } else {
-        (faces[1].0, faces[0].0)
-    };
+    let (top, side) = if faces[0].1 > faces[1].1 { (faces[0].0, faces[1].0) } else { (faces[1].0, faces[0].0) };
     (part, e, top, side)
 }
 
 fn along_top(e: usize, top: usize, side: usize, leg: f64) -> Joint {
-    Joint::Edge {
-        body: 0,
-        edge: e,
-        legs: [leg, 1.0],
-        faces: Some([top, side]),
-    }
+    Joint::Edge { body: 0, edge: e, legs: [leg, 1.0], faces: Some([top, side]) }
 }
 
 /// A leg of 1e6 along a face that runs only 0.05 past the edge: the halving's bracket shrinks
@@ -227,23 +166,11 @@ fn along_top(e: usize, top: usize, side: usize, leg: f64) -> Joint {
 fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
     let (part, e, top, side) = narrow_top(0.05);
     let got = beads(&[&part], &[along_top(e, top, side, 1e6)], 0.0);
-    let Err(Error::TooLarge {
-        size,
-        kind: FitKind::Leg,
-        ..
-    }) = got
-    else {
-        panic!("{got:?}")
-    };
+    let Err(Error::TooLarge { size, kind: FitKind::Leg, .. }) = got else { panic!("{got:?}") };
     // the bracket ends 1e-7 (1 + hi) wide, hi just past 0.05 (so under 1.1e-7), below the
     // toe's limit, 0.05 plus the face's tolerance, which is then taken off
     assert!((0.05 - 1.1e-7..=0.05).contains(&size), "{size}");
-    assert_eq!(
-        beads(&[&part], &[along_top(e, top, side, size)], 0.0)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(beads(&[&part], &[along_top(e, top, side, size)], 0.0).unwrap().len(), 1);
 }
 
 /// A face that runs only 5e-5 past the edge, under eight times the body's tolerance (1e-5):
@@ -268,9 +195,7 @@ fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_builds() {
     let half = 3.0 * 2.0_f64.sqrt();
     for (h, bound) in [(20.0, half + 6.0), (-5.0, 6.0 - half)] {
         let got = beads(&[&t], &one, h);
-        let Err(Error::TooLarge { size, kind, at, .. }) = got else {
-            panic!("{h}: {got:?}")
-        };
+        let Err(Error::TooLarge { size, kind, at, .. }) = got else { panic!("{h}: {got:?}") };
         assert_eq!(kind, FitKind::Sagitta);
         assert!(close(size, bound), "{h}: {size} {bound}");
         assert!(at.is_some(), "{h}");
@@ -287,38 +212,18 @@ fn each_joint_s_faces_order_its_own_legs_only() {
     let part = union_all(vec![plate, block]).unwrap();
     let up = |e| {
         let f = edge_faces_along(&part, e, [0.0, 0.0, 1.0]).unwrap();
-        if f[0].1 > f[1].1 {
-            (f[0].0, f[1].0)
-        } else {
-            (f[1].0, f[0].0)
-        }
+        if f[0].1 > f[1].1 { (f[0].0, f[1].0) } else { (f[1].0, f[0].0) }
     };
-    let (front, back) = (
-        edge_at(&part, [50.0, 40.0, 10.0]),
-        edge_at(&part, [50.0, 60.0, 10.0]),
-    );
+    let (front, back) = (edge_at(&part, [50.0, 40.0, 10.0]), edge_at(&part, [50.0, 60.0, 10.0]));
     let (top, front_side) = up(front);
     let (back_top, side) = up(back);
-    let j = |edge, faces| Joint::Edge {
-        body: 0,
-        edge,
-        legs: [4.0, 8.0],
-        faces: Some(faces),
-    };
-    let got = beads(
-        &[&part],
-        &[j(front, [top, front_side]), j(back, [side, back_top])],
-        0.0,
-    )
-    .unwrap();
+    let j = |edge, faces| Joint::Edge { body: 0, edge, legs: [4.0, 8.0], faces: Some(faces) };
+    let got = beads(&[&part], &[j(front, [top, front_side]), j(back, [side, back_top])], 0.0).unwrap();
     // front: 4 along the plate, 8 up the block; back: 4 up the block, 8 along the plate (one
     // body: the front reaches y 36 and z 18, the back y 68 and z 14)
     assert_eq!(got.len(), 1);
     let (lo, hi) = got[0].bounds().unwrap();
-    assert!(
-        close(lo[1], 36.0) && close(hi[1], 68.0) && close(hi[2], 18.0),
-        "{lo:?} {hi:?}"
-    );
+    assert!(close(lo[1], 36.0) && close(hi[1], 68.0) && close(hi[2], 18.0), "{lo:?} {hi:?}");
     let v = got[0].volume(1e-12).unwrap();
     assert!(close(v, 2.0 * 4.0 * 8.0 / 2.0 * 20.0), "{v}");
 }
@@ -330,47 +235,20 @@ fn the_kernel_s_refusals_of_its_input_come_through_with_its_reasons() {
     let right = edge_at(&t, [55.0, 50.0, 10.0]);
     let top = edge_at(&t, [45.0, 50.0, 60.0]);
     // faces not on the joint's edge
-    let off = Joint::Edge {
-        body: 0,
-        edge: right,
-        legs: [LEG, LEG],
-        faces: Some([web, base]),
-    };
+    let off = Joint::Edge { body: 0, edge: right, legs: [LEG, LEG], faces: Some([web, base]) };
     for (joints, want) in [
-        (
-            vec![joint(0, e, [LEG, LEG]), joint(0, e, [LEG, LEG])],
-            "each edge is listed once",
-        ),
-        (
-            vec![joint(0, top, [LEG, LEG])],
-            "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge",
-        ),
-        (
-            vec![off],
-            "a bead's two faces are two different faces of its edge",
-        ),
+        (vec![joint(0, e, [LEG, LEG]), joint(0, e, [LEG, LEG])], "each edge is listed once"),
+        (vec![joint(0, top, [LEG, LEG])], "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge"),
+        (vec![off], "a bead's two faces are two different faces of its edge"),
     ] {
         let got = beads(&[&t], &joints, 0.0);
-        assert!(
-            matches!(got, Err(Error::Refused { reason, .. }) if reason == want),
-            "{want}: {got:?}"
-        );
+        assert!(matches!(got, Err(Error::Refused { reason, .. }) if reason == want), "{want}: {got:?}");
     }
     let got = beads(&[&t], &[joint(0, e, [1e-9, LEG])], 0.0);
-    let Err(Error::BlendFailed {
-        class,
-        status,
-        phrase,
-    }) = &got
-    else {
-        panic!("{got:?}")
-    };
+    let Err(Error::BlendFailed { class, status, phrase }) = &got else { panic!("{got:?}") };
     assert_eq!(*class, solidcore::error::ErrorKind::InvalidInput);
     assert_eq!(*status, 1007);
-    assert!(
-        phrase.contains("is below eight times the body's tolerance"),
-        "{phrase}"
-    );
+    assert!(phrase.contains("is below eight times the body's tolerance"), "{phrase}");
 }
 
 /// Two joints whose sagitta bounds differ (legs 6 and 6, legs 4 and 8), on one body and on
@@ -383,11 +261,7 @@ fn a_sagitta_too_large_for_several_joints_is_refused_with_the_smallest_fit() {
     let right = edge_at(&a, [55.0, 50.0, 10.0]);
     let other = edge_at(&b, [245.0, 50.0, 10.0]);
     let fit_of = |bodies: &[&Body], joints: &[Joint]| match beads(bodies, joints, 20.0) {
-        Err(Error::TooLarge {
-            size,
-            kind: FitKind::Sagitta,
-            ..
-        }) => size,
+        Err(Error::TooLarge { size, kind: FitKind::Sagitta, .. }) => size,
         got => panic!("{got:?}"),
     };
     let wide = fit_of(&[&a], &[joint(0, left, [LEG, LEG])]);
@@ -414,19 +288,11 @@ fn beads_meeting_at_a_vertex_are_one_body_and_the_part_left() {
     let before = part.to_smb(false).unwrap();
     let a = edge_at(&part, [50.0, 40.0, 10.0]);
     let b = edge_at(&part, [40.0, 50.0, 10.0]);
-    let got = beads(
-        &[&part],
-        &[joint(0, a, [LEG, LEG]), joint(0, b, [LEG, LEG])],
-        0.0,
-    )
-    .unwrap();
+    let got = beads(&[&part], &[joint(0, a, [LEG, LEG]), joint(0, b, [LEG, LEG])], 0.0).unwrap();
     assert_eq!(got.len(), 1);
     got[0].check_solid().unwrap();
     let (lo, hi) = got[0].bounds().unwrap();
-    assert!(
-        close(lo[0], 40.0 - LEG) && close(lo[1], 40.0 - LEG) && close(hi[2], 10.0 + LEG),
-        "{lo:?} {hi:?}"
-    );
+    assert!(close(lo[0], 40.0 - LEG) && close(lo[1], 40.0 - LEG) && close(hi[2], 10.0 + LEG), "{lo:?} {hi:?}");
     assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
 }
 
@@ -443,16 +309,7 @@ fn bad_arguments_are_refused() {
         (vec![&t], vec![joint(0, e, [0.0, LEG])], 0.0),
         (vec![&t], vec![joint(0, e, [LEG, f64::INFINITY])], 0.0),
         (vec![&t], vec![joint(0, usize::MAX, [LEG, LEG])], 0.0),
-        (
-            vec![&t],
-            vec![Joint::Edge {
-                body: 0,
-                edge: e,
-                legs: [LEG, LEG],
-                faces: Some([usize::MAX, 0]),
-            }],
-            0.0,
-        ),
+        (vec![&t], vec![Joint::Edge { body: 0, edge: e, legs: [LEG, LEG], faces: Some([usize::MAX, 0]) }], 0.0),
     ] {
         let got = beads(&bodies, &joints, h);
         assert!(matches!(got, Err(Error::Argument)), "{got:?}");

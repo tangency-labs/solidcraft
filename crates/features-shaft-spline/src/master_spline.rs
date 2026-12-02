@@ -37,15 +37,15 @@
 //! tooth that goes all the way round, with a pair cycle of a whole turn. Angles are radians, except
 //! the angle a person gives [`placement`] and [`master_spline`], which is degrees.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::TAU;
 
-use crate::error::teeth::{TeethFailure, Why};
-use crate::teeth::mesh::Material;
-use crate::teeth::outline::{rotated, Outline, Piece, Point, Role};
-use crate::teeth::pair::{Motion, Pair};
-use crate::teeth::MAX_TEETH;
-use crate::SolidError;
+use crate::MAX_TEETH;
+use crate::mesh::Material;
+use crate::outline::{Outline, Piece, Point, Role, rotated};
+use crate::pair::{Motion, Pair};
+use solidcore::SolidError;
+use solidcore::error::teeth::{TeethFailure, Why};
 
 /// Which part gives up a tooth for the master spline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,39 +143,14 @@ pub const MOST_ANGLE: f64 = 360.0;
 /// A piece of an outline turned about the axis by `angle`.
 pub(super) fn turned_piece(piece: &Piece, angle: f64) -> Piece {
     match piece {
-        Piece::Arc {
-            centre,
-            radius,
-            start,
-            sweep,
-            role,
-        } => Piece::Arc {
-            centre: rotated(*centre, angle),
-            radius: *radius,
-            start: start + angle,
-            sweep: *sweep,
-            role: *role,
-        },
-        Piece::Line { from, to, role } => Piece::Line {
-            from: rotated(*from, angle),
-            to: rotated(*to, angle),
-            role: *role,
-        },
-        Piece::Curve { points, role } => Piece::Curve {
-            points: points.iter().map(|&p| rotated(p, angle)).collect(),
-            role: *role,
-        },
-        Piece::Spline {
-            degree,
-            knots,
-            control,
-            role,
-        } => Piece::Spline {
-            degree: *degree,
-            knots: knots.clone(),
-            control: control.iter().map(|&p| rotated(p, angle)).collect(),
-            role: *role,
-        },
+        Piece::Arc { centre, radius, start, sweep, role } => {
+            Piece::Arc { centre: rotated(*centre, angle), radius: *radius, start: start + angle, sweep: *sweep, role: *role }
+        }
+        Piece::Line { from, to, role } => Piece::Line { from: rotated(*from, angle), to: rotated(*to, angle), role: *role },
+        Piece::Curve { points, role } => Piece::Curve { points: points.iter().map(|&p| rotated(p, angle)).collect(), role: *role },
+        Piece::Spline { degree, knots, control, role } => {
+            Piece::Spline { degree: *degree, knots: knots.clone(), control: control.iter().map(|&p| rotated(p, angle)).collect(), role: *role }
+        }
     }
 }
 
@@ -186,7 +161,7 @@ fn angle_of(p: Point) -> f64 {
 
 /// The outline turned about its axis by `angle` (radians, counter-clockwise): the same pieces at
 /// their new places, with the same count of teeth and the same tolerance.
-pub fn turned(outline: &Outline, angle: f64) -> crate::Result<Outline> {
+pub fn turned(outline: &Outline, angle: f64) -> solidcore::Result<Outline> {
     turned_typed(outline, angle).map_err(|e| SolidError::teeth("teeth::master_spline::turned", e))
 }
 
@@ -195,11 +170,7 @@ pub(crate) fn turned_typed(outline: &Outline, angle: f64) -> Result<Outline, Tee
     if !angle.is_finite() {
         return Err(TeethFailure::Invalid(Why::AngleNotANumber));
     }
-    let tooth = outline
-        .tooth()
-        .iter()
-        .map(|p| turned_piece(p, angle))
-        .collect();
+    let tooth = outline.tooth().iter().map(|p| turned_piece(p, angle)).collect();
     Outline::new_typed(outline.teeth(), tooth, outline.tolerance())
 }
 
@@ -241,19 +212,8 @@ impl Period {
             }));
         };
         let pitch = outline.pitch_angle();
-        let pieces = tooth
-            .iter()
-            .skip(at)
-            .cloned()
-            .chain(tooth.iter().take(at).map(|p| turned_piece(p, pitch)))
-            .collect();
-        Ok(Period {
-            pieces,
-            start: angle_of(first),
-            radius,
-            pitch,
-            teeth: outline.teeth(),
-        })
+        let pieces = tooth.iter().skip(at).cloned().chain(tooth.iter().take(at).map(|p| turned_piece(p, pitch))).collect();
+        Ok(Period { pieces, start: angle_of(first), radius, pitch, teeth: outline.teeth() })
     }
 
     /// The number of the period that holds the angle `angle`, counted from this one.
@@ -267,11 +227,7 @@ impl Period {
     /// Where the arc that takes the place of period `k` starts, and where it ends.
     fn arc_of(&self, k: u32) -> Span {
         let start = self.start + self.pitch * f64::from(k);
-        Span {
-            radius: self.radius,
-            start,
-            end: start + self.pitch,
-        }
+        Span { radius: self.radius, start, end: start + self.pitch }
     }
 }
 
@@ -291,31 +247,15 @@ impl Period {
 /// Refused when the outline has fewer than two teeth (nothing would be left of it), when `at` is
 /// not a number ([`Why::AngleNotANumber`]), and when no joint of its pieces lies on the circle
 /// ([`Why::NoCornerOnSmallest`], [`Why::NoCornerOnLargest`]).
-pub fn replaced_period(
-    outline: &Outline,
-    material: Material,
-    circle: Circle,
-    at: f64,
-) -> crate::Result<Replaced> {
-    replaced_period_typed(outline, material, circle, at)
-        .map_err(|e| SolidError::teeth("teeth::master_spline::replaced_period", e))
+pub fn replaced_period(outline: &Outline, material: Material, circle: Circle, at: f64) -> solidcore::Result<Replaced> {
+    replaced_period_typed(outline, material, circle, at).map_err(|e| SolidError::teeth("teeth::master_spline::replaced_period", e))
 }
 
 /// [`replaced_period`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn replaced_period_typed(
-    outline: &Outline,
-    material: Material,
-    circle: Circle,
-    at: f64,
-) -> Result<Replaced, TeethFailure> {
+pub(crate) fn replaced_period_typed(outline: &Outline, material: Material, circle: Circle, at: f64) -> Result<Replaced, TeethFailure> {
     if outline.teeth() < 2 {
         let (value, up_to) = (f64::from(outline.teeth()), f64::from(MAX_TEETH));
-        return Err(TeethFailure::OutOfRange {
-            what: "teeth",
-            value,
-            above: 1.0,
-            up_to,
-        });
+        return Err(TeethFailure::OutOfRange { what: "teeth", value, above: 1.0, up_to });
     }
     if !at.is_finite() {
         return Err(TeethFailure::Invalid(Why::AngleNotANumber));
@@ -326,25 +266,16 @@ pub(crate) fn replaced_period_typed(
         .pieces
         .iter()
         .find_map(|p| match p {
-            Piece::Arc {
-                centre,
-                radius,
-                role,
-                ..
-            } if det::hypot(centre[0], centre[1]) < 1e-9
-                && (radius - period.radius).abs() <= 1e-6 * (1.0 + radius) =>
+            Piece::Arc { centre, radius, role, .. }
+                if det::hypot(centre[0], centre[1]) < 1e-9 && (radius - period.radius).abs() <= 1e-6 * (1.0 + radius) =>
             {
                 Some(*role)
             }
             _ => None,
         })
         .unwrap_or(match (material, circle) {
-            (Material::Inside, Circle::Smallest) | (Material::Outside, Circle::Largest) => {
-                Role::Root
-            }
-            (Material::Inside, Circle::Largest) | (Material::Outside, Circle::Smallest) => {
-                Role::Tip
-            }
+            (Material::Inside, Circle::Smallest) | (Material::Outside, Circle::Largest) => Role::Root,
+            (Material::Inside, Circle::Largest) | (Material::Outside, Circle::Smallest) => Role::Tip,
         });
     let leave_out = period.holding(at);
     let arc = period.arc_of(leave_out);
@@ -353,22 +284,13 @@ pub(crate) fn replaced_period_typed(
     for k in 0..period.teeth {
         if k == leave_out {
             placed = pieces.len();
-            pieces.push(Piece::Arc {
-                centre: [0.0, 0.0],
-                radius: period.radius,
-                start: arc.start,
-                sweep: period.pitch,
-                role,
-            });
+            pieces.push(Piece::Arc { centre: [0.0, 0.0], radius: period.radius, start: arc.start, sweep: period.pitch, role });
         } else {
             let turn = period.pitch * f64::from(k);
             pieces.extend(period.pieces.iter().map(|p| turned_piece(p, turn)));
         }
     }
-    Ok(Replaced {
-        outline: Outline::new_typed(1, run_on(pieces, placed), outline.tolerance())?,
-        arc,
-    })
+    Ok(Replaced { outline: Outline::new_typed(1, run_on(pieces, placed), outline.tolerance())?, arc })
 }
 
 /// How far apart, as a share of the radius, the radii of two arcs about the axis may be for the
@@ -386,14 +308,7 @@ const ON_ONE_CIRCLE: f64 = 16.0 * f64::EPSILON;
 /// back as they are.
 fn run_on(pieces: Vec<Piece>, at: usize) -> Vec<Piece> {
     let n = pieces.len();
-    let Some(&Piece::Arc {
-        radius,
-        start,
-        sweep,
-        role,
-        ..
-    }) = pieces.get(at)
-    else {
+    let Some(&Piece::Arc { radius, start, sweep, role, .. }) = pieces.get(at) else {
         return pieces;
     };
     if n < 3 {
@@ -401,17 +316,8 @@ fn run_on(pieces: Vec<Piece>, at: usize) -> Vec<Piece> {
     }
     // The start and the sweep of a neighbour on the arc's circle, with its own centre and radius.
     let on_circle = |i: usize| match pieces.get(i) {
-        Some(&Piece::Arc {
-            centre,
-            radius: r,
-            start: s,
-            sweep: w,
-            role: other,
-        }) if other == role
-            && centre[0] == 0.0
-            && centre[1] == 0.0
-            && (r - radius).abs() <= ON_ONE_CIRCLE * radius
-            && w > 0.0 =>
+        Some(&Piece::Arc { centre, radius: r, start: s, sweep: w, role: other })
+            if other == role && centre[0] == 0.0 && centre[1] == 0.0 && (r - radius).abs() <= ON_ONE_CIRCLE * radius && w > 0.0 =>
         {
             Some((centre, r, s, w))
         }
@@ -432,13 +338,7 @@ fn run_on(pieces: Vec<Piece>, at: usize) -> Vec<Piece> {
     if !(total < TAU) {
         return pieces;
     }
-    let joined = Piece::Arc {
-        centre,
-        radius: r,
-        start: from,
-        sweep: total,
-        role,
-    };
+    let joined = Piece::Arc { centre, radius: r, start: from, sweep: total, role };
     pieces
         .into_iter()
         .enumerate()
@@ -458,25 +358,15 @@ fn run_on(pieces: Vec<Piece>, at: usize) -> Vec<Piece> {
 /// (counter-clockwise from the x axis, from -360 to 360): the tooth nearest to that angle (for a
 /// wide tooth, the space nearest to it), and the turn of the whole spline, at most half a pitch,
 /// that puts the middle exactly there. An angle just between two takes the one further on.
-pub fn placement(teeth: u32, form: Form, angle: f64) -> crate::Result<Placement> {
-    placement_typed(teeth, form, angle)
-        .map_err(|e| SolidError::teeth("teeth::master_spline::placement", e))
+pub fn placement(teeth: u32, form: Form, angle: f64) -> solidcore::Result<Placement> {
+    placement_typed(teeth, form, angle).map_err(|e| SolidError::teeth("teeth::master_spline::placement", e))
 }
 
 /// [`placement`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn placement_typed(
-    teeth: u32,
-    form: Form,
-    angle: f64,
-) -> Result<Placement, TeethFailure> {
+pub(crate) fn placement_typed(teeth: u32, form: Form, angle: f64) -> Result<Placement, TeethFailure> {
     if !(2..=MAX_TEETH).contains(&teeth) {
         let (value, up_to) = (f64::from(teeth), f64::from(MAX_TEETH));
-        return Err(TeethFailure::OutOfRange {
-            what: "teeth",
-            value,
-            above: 1.0,
-            up_to,
-        });
+        return Err(TeethFailure::OutOfRange { what: "teeth", value, above: 1.0, up_to });
     }
     if !(angle.is_finite() && angle.abs() <= MOST_ANGLE) {
         return Err(TeethFailure::Invalid(Why::MasterAngleRange));
@@ -489,11 +379,7 @@ pub(crate) fn placement_typed(
     // Whole and below z, so the cast loses nothing
     let tooth = (near.rem_euclid(z) as u32).min(teeth - 1);
     let middle = near + half;
-    Ok(Placement {
-        tooth,
-        middle,
-        turn: (angle - middle * 360.0 / z).to_radians(),
-    })
+    Ok(Placement { tooth, middle, turn: (angle - middle * 360.0 / z).to_radians() })
 }
 
 /// The pair of a shaft and its hub with a master spline of `form` at `tooth` (counted
@@ -508,33 +394,22 @@ pub(crate) fn placement_typed(
 /// shaft's teeth, and when the pair is not a shaft and its hub ([`Why::NotAShaftAndHub`]): the
 /// same count of teeth, the first part's material inside its outline and the second's outside, one
 /// axis, and turning as one.
-pub fn master_pair(pair: &Pair, form: Form, tooth: u32) -> crate::Result<(Pair, Span, Span)> {
-    master_pair_typed(pair, form, tooth)
-        .map_err(|e| SolidError::teeth("teeth::master_spline::master_pair", e))
+pub fn master_pair(pair: &Pair, form: Form, tooth: u32) -> solidcore::Result<(Pair, Span, Span)> {
+    master_pair_typed(pair, form, tooth).map_err(|e| SolidError::teeth("teeth::master_spline::master_pair", e))
 }
 
 /// [`master_pair`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn master_pair_typed(
-    pair: &Pair,
-    form: Form,
-    tooth: u32,
-) -> Result<(Pair, Span, Span), TeethFailure> {
+pub(crate) fn master_pair_typed(pair: &Pair, form: Form, tooth: u32) -> Result<(Pair, Span, Span), TeethFailure> {
     let teeth = pair.first.outline.teeth();
     let one_axis = pair.first.axis == pair.second.axis;
     let as_one = matches!(pair.motion, Motion::Turning { ratio } if ratio == 1.0);
-    let shaft_and_hub =
-        pair.first.material == Material::Inside && pair.second.material == Material::Outside;
+    let shaft_and_hub = pair.first.material == Material::Inside && pair.second.material == Material::Outside;
     if !(pair.second.outline.teeth() == teeth && shaft_and_hub && one_axis && as_one) {
         return Err(TeethFailure::Invalid(Why::NotAShaftAndHub));
     }
     if tooth >= teeth {
         let (value, up_to) = (f64::from(tooth), f64::from(teeth.saturating_sub(1)));
-        return Err(TeethFailure::OutOfRange {
-            what: "tooth",
-            value,
-            above: -1.0,
-            up_to,
-        });
+        return Err(TeethFailure::OutOfRange { what: "tooth", value, above: -1.0, up_to });
     }
     if !pair.second_start.is_finite() {
         return Err(TeethFailure::Invalid(Why::HubStartNotANumber));
@@ -545,12 +420,7 @@ pub(crate) fn master_pair_typed(
     let half = if form == Form::WideTooth { 0.5 } else { 0.0 };
     let at = pair.first.outline.pitch_angle() * (f64::from(tooth) + half);
     let shaft = replaced_period_typed(&pair.first.outline, Material::Inside, circle, at)?;
-    let hub = replaced_period_typed(
-        &pair.second.outline,
-        Material::Outside,
-        circle,
-        at - pair.second_start,
-    )?;
+    let hub = replaced_period_typed(&pair.second.outline, Material::Outside, circle, at - pair.second_start)?;
     let mut keyed = pair.clone();
     keyed.first.outline = shaft.outline;
     keyed.second.outline = hub.outline;
@@ -564,33 +434,18 @@ pub(crate) fn master_pair_typed(
 /// to put it there.
 ///
 /// Refused as [`placement`] and [`master_pair`] refuse.
-pub fn master_spline(pair: &Pair, form: Form, angle: f64) -> crate::Result<MasterSpline> {
-    master_spline_typed(pair, form, angle)
-        .map_err(|e| SolidError::teeth("teeth::master_spline::master_spline", e))
+pub fn master_spline(pair: &Pair, form: Form, angle: f64) -> solidcore::Result<MasterSpline> {
+    master_spline_typed(pair, form, angle).map_err(|e| SolidError::teeth("teeth::master_spline::master_spline", e))
 }
 
 /// [`master_spline`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn master_spline_typed(
-    pair: &Pair,
-    form: Form,
-    angle: f64,
-) -> Result<MasterSpline, TeethFailure> {
+pub(crate) fn master_spline_typed(pair: &Pair, form: Form, angle: f64) -> Result<MasterSpline, TeethFailure> {
     let placement = placement_typed(pair.first.outline.teeth(), form, angle)?;
     let (mut keyed, shaft_arc, hub_arc) = master_pair_typed(pair, form, placement.tooth)?;
     let turn = placement.turn;
     keyed.first.outline = turned_typed(&keyed.first.outline, turn)?;
     keyed.second.outline = turned_typed(&keyed.second.outline, turn)?;
-    let moved = |s: Span| Span {
-        radius: s.radius,
-        start: s.start + turn,
-        end: s.end + turn,
-    };
+    let moved = |s: Span| Span { radius: s.radius, start: s.start + turn, end: s.end + turn };
     let middle = placement.middle * pair.first.outline.pitch_angle() + turn;
-    Ok(MasterSpline {
-        pair: keyed,
-        placement,
-        middle,
-        shaft_arc: moved(shaft_arc),
-        hub_arc: moved(hub_arc),
-    })
+    Ok(MasterSpline { pair: keyed, placement, middle, shaft_arc: moved(shaft_arc), hub_arc: moved(hub_arc) })
 }

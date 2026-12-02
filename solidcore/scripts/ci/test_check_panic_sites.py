@@ -7,8 +7,8 @@ import unittest
 
 import check_panic_sites as c
 
-LIB = "crates/solidcore/src/a.rs"
-PREFIXES = ("crates/solidcore/src/",)
+LIB = "crates/solidcore-kernel/src/a.rs"
+PREFIXES = ("crates/solidcore-kernel/src/",)
 
 
 def message(lint, text, src, needle, file=LIB, nth=0):
@@ -217,11 +217,11 @@ class Ratchet(unittest.TestCase):
         self.assertEqual(c.check([row(), row(n="2")], listed, base=[row()]), [])
 
     def test_moved_open_row_matches_base_by_code(self):
-        moved = [row(file="crates/solidcore/src/b.rs", fn="g")]
+        moved = [row(file="crates/solidcore-kernel/src/b.rs", fn="g")]
         self.assertEqual(c.check(moved, moved, base=[row()]), [])
-        self.assertEqual(len(c.check(moved + [row(file="crates/solidcore/src/b.rs", fn="g",
+        self.assertEqual(len(c.check(moved + [row(file="crates/solidcore-kernel/src/b.rs", fn="g",
                                                   n="2")],
-                                     moved + [row(file="crates/solidcore/src/b.rs", fn="g",
+                                     moved + [row(file="crates/solidcore-kernel/src/b.rs", fn="g",
                                                   n="2")], base=[row()])), 1)
 
 

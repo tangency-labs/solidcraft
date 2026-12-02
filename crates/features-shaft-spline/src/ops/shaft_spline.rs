@@ -3,8 +3,8 @@
 //! to cut it (the section of one tooth space, the outline as points, a spline as Bézier pieces,
 //! the sections a cutter and a chamfer take, and which way a turned tool lies).
 //!
-//! A recipe of kernel calls (`solidcore::teeth`, which holds the tooth geometry and the checks of
-//! its numbers): the record's numbers are converted by [`solidcore_convert::shaft_spline`], the
+//! A recipe of kernel calls (`crate`, which holds the tooth geometry and the checks of
+//! its numbers): the record's numbers are converted by [`crate::convert::shaft_spline`], the
 //! kernel plans, and the plan comes back as the record's. It computes no geometric quantity.
 //!
 //! Every function that can refuse returns its refusal as data: a [`SplineRefusal`] (the number of
@@ -12,19 +12,18 @@
 //! refusal's own numbers), a [`SeatRefusal`] or a [`ChamferRefusal`]. A client words a refusal
 //! for its users and maps the quantity to its own parameter.
 
-use solidcore::teeth as kernel;
-use solidcore::teeth::shaft_spline as planner;
-use solidcore_convert::shaft_spline as convert;
+use crate as kernel;
+use crate::convert::shaft_spline as convert;
+use crate::shaft_spline as planner;
 use solidcore_convert::{plane as to_frame, record_plane, record_vec3, vec3};
 use solidcore_record::shaft_spline::{
-    AxisGap, ChamferRefusal, ChamferSection, ChordGap, CutterSection, EndChamfer, OutlineLoop,
-    RoundFace, SeatFrame, SeatRefusal, SpaceRegion, SpaceSection, SplineNumbers, SplinePlan,
-    SplineRefusal, ToothOutline,
+    AxisGap, ChamferRefusal, ChamferSection, ChordGap, CutterSection, EndChamfer, OutlineLoop, RoundFace, SeatFrame, SeatRefusal, SpaceRegion,
+    SpaceSection, SplineNumbers, SplinePlan, SplineRefusal, ToothOutline,
 };
 use solidcore_record::{Plane, Vec3};
 
-pub use solidcore::teeth::shaft_spline::LEAST_LENGTH;
-pub use solidcore::teeth::MAX_LENGTH;
+pub use crate::MAX_LENGTH;
+pub use crate::shaft_spline::LEAST_LENGTH;
 
 /// What the numbers make: the shaft's outline and the hub's, the numbers they come to, the master
 /// spline as placed, and the angles a caller turns its tools by (the seams, the spaced teeth).
@@ -34,9 +33,7 @@ pub use solidcore::teeth::MAX_LENGTH;
 /// [`SplineRefusal::Refused`]: a number is refused (not finite, out of range, missing for this
 /// kind of teeth), or the numbers together make no teeth; the refusal names the number to change.
 pub fn plan(numbers: &SplineNumbers) -> Result<SplinePlan, SplineRefusal> {
-    planner::plan(&convert::numbers(numbers))
-        .map(|made| convert::record_plan(&made))
-        .map_err(|e| convert::record_refusal(&e))
+    planner::plan(&convert::numbers(numbers)).map(|made| convert::record_plan(&made)).map_err(|e| convert::record_refusal(&e))
 }
 
 /// The numbers of a spline cut on a shaft that is there, whose radius is `radius`: the size left
@@ -47,22 +44,13 @@ pub fn plan(numbers: &SplineNumbers) -> Result<SplinePlan, SplineRefusal> {
 #[must_use]
 pub fn fit_to_shaft_within(numbers: &SplineNumbers, radius: f64) -> SplineNumbers {
     let fitted = planner::fit_to_shaft_within(&convert::numbers(numbers), radius);
-    SplineNumbers {
-        module: fitted.module,
-        major_diameter: fitted.major_diameter,
-        ..numbers.clone()
-    }
+    SplineNumbers { module: fitted.module, major_diameter: fitted.major_diameter, ..numbers.clone() }
 }
 
 /// The module that puts the tips of involute teeth on the circle of radius `radius` (mm), with
 /// the addendum and the profile shift in modules. None where no positive finite module does.
 #[must_use]
-pub fn module_for_major_radius(
-    teeth: f64,
-    addendum: f64,
-    profile_shift: f64,
-    radius: f64,
-) -> Option<f64> {
+pub fn module_for_major_radius(teeth: f64, addendum: f64, profile_shift: f64, radius: f64) -> Option<f64> {
     planner::module_for_major_radius(teeth, addendum, profile_shift, radius)
 }
 
@@ -87,12 +75,7 @@ pub fn tool_margin(depth: f64) -> f64 {
 ///
 /// [`SplineRefusal::Refused`] naming the cutter's diameter: it is not a number the kernel takes,
 /// or the cutter does not reach past the depth it cuts.
-pub fn cutter_radius(
-    diameter: f64,
-    root: f64,
-    out_to: f64,
-    margin: f64,
-) -> Result<f64, SplineRefusal> {
+pub fn cutter_radius(diameter: f64, root: f64, out_to: f64, margin: f64) -> Result<f64, SplineRefusal> {
     planner::cutter_radius(diameter, root, out_to, margin).map_err(|e| convert::record_refusal(&e))
 }
 
@@ -104,20 +87,10 @@ pub fn cutter_radius(
 ///
 /// The kernel's refusal: the angle is not a number, the radius is not above the outline's largest,
 /// or no top of a tooth lies near the angle.
-pub fn space_section(
-    outline: &ToothOutline,
-    tooth_at: f64,
-    out_to: f64,
-) -> Result<SpaceSection, SplineRefusal> {
-    kernel::outline::space_section_of(
-        outline.teeth,
-        &convert::tooth(&outline.tooth),
-        outline.most_radius,
-        tooth_at,
-        out_to,
-    )
-    .map(|section| convert::record_section(&section, outline.tolerance))
-    .map_err(|e| convert::record_refusal(&e))
+pub fn space_section(outline: &ToothOutline, tooth_at: f64, out_to: f64) -> Result<SpaceSection, SplineRefusal> {
+    kernel::outline::space_section_of(outline.teeth, &convert::tooth(&outline.tooth), outline.most_radius, tooth_at, out_to)
+        .map(|section| convert::record_section(&section, outline.tolerance))
+        .map_err(|e| convert::record_refusal(&e))
 }
 
 /// The whole `outline` as a closed chain of points, counter-clockwise, without repeating the
@@ -129,13 +102,7 @@ pub fn space_section(
 /// The kernel's refusal: the outline or the turn is not finite, or the outline would need more
 /// points than the kernel makes.
 pub fn outline_points(outline: &ToothOutline, turn: f64) -> Result<Vec<[f64; 2]>, SplineRefusal> {
-    kernel::outline::points_of(
-        outline.teeth,
-        &convert::tooth(&outline.tooth),
-        outline.tolerance,
-        turn,
-    )
-    .map_err(|e| convert::record_refusal(&e))
+    kernel::outline::points_of(outline.teeth, &convert::tooth(&outline.tooth), outline.tolerance, turn).map_err(|e| convert::record_refusal(&e))
 }
 
 /// A B-spline as its polynomial pieces between knots, in order, each as `degree + 1` control
@@ -144,11 +111,7 @@ pub fn outline_points(outline: &ToothOutline, turn: f64) -> Result<Vec<[f64; 2]>
 /// # Errors
 ///
 /// The kernel's refusal: the knots and control points do not describe a spline.
-pub fn bezier_pieces(
-    degree: usize,
-    knots: &[f64],
-    control: &[[f64; 2]],
-) -> Result<Vec<Vec<[f64; 2]>>, SplineRefusal> {
+pub fn bezier_pieces(degree: usize, knots: &[f64], control: &[[f64; 2]]) -> Result<Vec<Vec<[f64; 2]>>, SplineRefusal> {
     kernel::fit::bezier_pieces(degree, knots, control).map_err(|e| convert::record_refusal(&e))
 }
 
@@ -174,11 +137,7 @@ pub fn nearer_start(face: &RoundFace, p: Vec3) -> bool {
 ///
 /// [`SeatRefusal`]: the axis has no direction, no plane square to it can be made, or the face has
 /// no length or no radius.
-pub fn seat_frame(
-    face: &RoundFace,
-    pick: Vec3,
-    start: Option<Vec3>,
-) -> Result<SeatFrame, SeatRefusal> {
+pub fn seat_frame(face: &RoundFace, pick: Vec3, start: Option<Vec3>) -> Result<SeatFrame, SeatRefusal> {
     kernel::seat::seat_frame(&convert::round_face(face), vec3(pick), start.map(vec3))
         .map(|seat| convert::record_seat_frame(&seat))
         .map_err(convert::record_seat_refusal)
@@ -190,8 +149,7 @@ pub fn seat_frame(
 /// angle 0.
 #[must_use]
 pub fn start_candidates(face: &RoundFace, pick: Vec3, bore: bool) -> Option<[Vec3; 4]> {
-    kernel::seat::start_candidates(&convert::round_face(face), vec3(pick), bore)
-        .map(|points| points.map(record_vec3))
+    kernel::seat::start_candidates(&convert::round_face(face), vec3(pick), bore).map(|points| points.map(record_vec3))
 }
 
 /// `at` moved `by` straight out from the axis (the line through the plane's origin along its
@@ -202,7 +160,7 @@ pub fn moved_out(plane: &Plane, at: Vec3, by: f64) -> Vec3 {
 }
 
 /// The map that takes world coordinates into the plane's frame (x, y, normal; the origin to
-/// zero), as the matrix [`crate::Body::transform`] takes. None where the kernel proves no inverse
+/// zero), as the matrix [`solidcore_ops::Body::transform`] takes. None where the kernel proves no inverse
 /// of the plane's placement.
 #[must_use]
 pub fn into_frame(plane: &Plane) -> Option<[[f64; 4]; 4]> {
@@ -213,12 +171,7 @@ pub fn into_frame(plane: &Plane) -> Option<[[f64; 4]; 4]> {
 /// (unit vectors).
 #[must_use]
 pub fn axis_gap(axis_point: Vec3, axis: Vec3, point: Vec3, dir: Vec3) -> AxisGap {
-    convert::record_axis_gap(kernel::seat::axis_gap(
-        vec3(axis_point),
-        vec3(axis),
-        vec3(point),
-        vec3(dir),
-    ))
+    convert::record_axis_gap(kernel::seat::axis_gap(vec3(axis_point), vec3(axis), vec3(point), vec3(dir)))
 }
 
 /// The chord from `a` to `b` against the direction `axis` (a unit vector).
@@ -285,16 +238,9 @@ pub fn points_apart(a: [f64; 2], b: [f64; 2]) -> f64 {
 /// The kernel's refusal: [`solidcore_record::shaft_spline::PlanRefusal::NotAProfile`] for a curve
 /// that is not fitted or not a spline.
 pub fn outline_loop(outline: &ToothOutline, turn: f64) -> Result<OutlineLoop, SplineRefusal> {
-    kernel::section::outline_loop(
-        outline.teeth,
-        outline.pitch_angle,
-        &convert::tooth(&outline.tooth),
-        outline.most_radius,
-        turn,
-        outline.tolerance,
-    )
-    .map(|made| convert::record_outline_loop(&made))
-    .map_err(|e| convert::record_refusal(&e))
+    kernel::section::outline_loop(outline.teeth, outline.pitch_angle, &convert::tooth(&outline.tooth), outline.most_radius, turn, outline.tolerance)
+        .map(|made| convert::record_outline_loop(&made))
+        .map_err(|e| convert::record_refusal(&e))
 }
 
 /// The number of the tooth whose top is nearest the angle `at` (radians), for the names of an
@@ -315,23 +261,10 @@ pub fn tooth_at(teeth: u32, zero: f64, at: f64) -> u32 {
 ///
 /// The kernel's refusal: the space's corners give no width, or its floor cannot be made into a
 /// profile.
-pub fn cutter_section(
-    space: &SpaceSection,
-    root: f64,
-    cutter_radius: f64,
-    out_to: f64,
-) -> Result<Option<CutterSection>, SplineRefusal> {
-    kernel::section::cutter_section(
-        &convert::tooth(&space.floor),
-        space.start,
-        space.end,
-        root,
-        cutter_radius,
-        out_to,
-        space.tolerance,
-    )
-    .map(|made| made.map(|section| convert::record_cutter_section(&section)))
-    .map_err(|e| convert::record_refusal(&e))
+pub fn cutter_section(space: &SpaceSection, root: f64, cutter_radius: f64, out_to: f64) -> Result<Option<CutterSection>, SplineRefusal> {
+    kernel::section::cutter_section(&convert::tooth(&space.floor), space.start, space.end, root, cutter_radius, out_to, space.tolerance)
+        .map(|made| made.map(|section| convert::record_cutter_section(&section)))
+        .map_err(|e| convert::record_refusal(&e))
 }
 
 /// The whole cross-section of the tooth space `space` out to the circle of radius `out_to` about
@@ -343,15 +276,9 @@ pub fn cutter_section(
 /// The kernel's refusal: the space's corners give no width, the circle does not lie outside both
 /// corners, or the floor cannot be made into a profile.
 pub fn space_region(space: &SpaceSection, out_to: f64) -> Result<SpaceRegion, SplineRefusal> {
-    kernel::section::space_region(
-        &convert::tooth(&space.floor),
-        space.start,
-        space.end,
-        out_to,
-        space.tolerance,
-    )
-    .map(|made| convert::record_space_region(&made))
-    .map_err(|e| convert::record_refusal(&e))
+    kernel::section::space_region(&convert::tooth(&space.floor), space.start, space.end, out_to, space.tolerance)
+        .map(|made| convert::record_space_region(&made))
+        .map_err(|e| convert::record_refusal(&e))
 }
 
 /// The section of a chamfer's tool in a plane through the axis, counter-clockwise, and which of
@@ -361,11 +288,7 @@ pub fn space_region(space: &SpaceSection, out_to: f64) -> Result<SpaceRegion, Sp
 ///
 /// [`ChamferRefusal`]: which number rules a section out (not finite, no size, no corner at a
 /// step, a section that would reach the axis).
-pub fn chamfer_section(
-    chamfer: &EndChamfer,
-    margin: f64,
-    outside: bool,
-) -> Result<ChamferSection, ChamferRefusal> {
+pub fn chamfer_section(chamfer: &EndChamfer, margin: f64, outside: bool) -> Result<ChamferSection, ChamferRefusal> {
     kernel::section::chamfer_section(&convert::end_chamfer(chamfer), margin, outside)
         .map(|section| convert::record_chamfer_section(&section))
         .map_err(convert::record_chamfer_refusal)
@@ -376,21 +299,14 @@ pub fn chamfer_section(
 /// `inward`).
 #[must_use]
 pub fn chamfer_plane(plane: &Plane, inward: f64, seam: f64) -> Plane {
-    record_plane(&kernel::section::chamfer_plane(
-        &to_frame(plane),
-        inward,
-        seam,
-    ))
+    record_plane(&kernel::section::chamfer_plane(&to_frame(plane), inward, seam))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::shaft_spline::{
-        OutlinePiece, PlanRefusal, SplineForm, SplineMake, SplineMaster, SplineQuantity, ToothRole,
-        ToothWhy,
-    };
     use solidcore_record::Seg2;
+    use solidcore_record::shaft_spline::{OutlinePiece, PlanRefusal, SplineForm, SplineMake, SplineMaster, SplineQuantity, ToothRole, ToothWhy};
 
     /// A straight-sided spline of six teeth, 28 over 23 mm, 6 mm wide: a shaft and its hub.
     fn straight() -> SplineNumbers {
@@ -418,75 +334,35 @@ mod tests {
         assert_eq!((made.shaft.teeth, made.hub.teeth), (6, 6));
         // The shaft's outline lies between its two circles, and the hub's opening clears it by
         // the clearances asked for.
-        assert_eq!(
-            (made.shaft.least_radius, made.shaft.most_radius),
-            (11.5, 14.0)
-        );
+        assert_eq!((made.shaft.least_radius, made.shaft.most_radius), (11.5, 14.0));
         assert!((made.made.hub_major_diameter - 28.6).abs() < 1e-12);
         assert!((made.made.hub_minor_diameter - 23.4).abs() < 1e-12);
         assert_eq!(made.made.positions, 6);
         assert!(made.master.is_none());
-        assert!(made
-            .shaft
-            .tooth
-            .iter()
-            .any(|piece| piece.role() == ToothRole::Flank));
+        assert!(made.shaft.tooth.iter().any(|piece| piece.role() == ToothRole::Flank));
     }
 
     #[test]
     fn a_refused_number_names_itself_as_data() {
-        let refused = plan(&SplineNumbers {
-            tooth_width: Some(f64::NAN),
-            ..straight()
-        })
-        .unwrap_err();
+        let refused = plan(&SplineNumbers { tooth_width: Some(f64::NAN), ..straight() }).unwrap_err();
         assert_eq!(refused.quantity(), Some(SplineQuantity::ToothWidth));
-        assert_eq!(
-            refused,
-            SplineRefusal::Refused {
-                refusal: PlanRefusal::NotANumber {
-                    quantity: SplineQuantity::ToothWidth
-                }
-            }
-        );
+        assert_eq!(refused, SplineRefusal::Refused { refusal: PlanRefusal::NotANumber { quantity: SplineQuantity::ToothWidth } });
     }
 
     /// The refusals of the outline functions are the kernel's failures as data, never words.
     #[test]
     fn the_kernel_refusals_come_as_data() {
         let made = plan(&straight()).unwrap();
-        assert_eq!(
-            outline_points(&made.shaft, f64::NAN).map(|_| ()),
-            Err(SplineRefusal::Invalid {
-                why: ToothWhy::OutlineNotFinite
-            })
-        );
-        assert_eq!(
-            space_section(&made.shaft, f64::NAN, 14.5).map(|_| ()),
-            Err(SplineRefusal::Invalid {
-                why: ToothWhy::ToothAngleNotANumber
-            })
-        );
+        assert_eq!(outline_points(&made.shaft, f64::NAN).map(|_| ()), Err(SplineRefusal::Invalid { why: ToothWhy::OutlineNotFinite }));
+        assert_eq!(space_section(&made.shaft, f64::NAN, 14.5).map(|_| ()), Err(SplineRefusal::Invalid { why: ToothWhy::ToothAngleNotANumber }));
         assert_eq!(
             space_section(&made.shaft, 0.0, 13.0).map(|_| ()),
-            Err(SplineRefusal::OutOfRange {
-                what: "radius".to_string(),
-                value: 13.0,
-                above: 14.0,
-                up_to: 100_000.0,
-            })
+            Err(SplineRefusal::OutOfRange { what: "radius".to_string(), value: 13.0, above: 14.0, up_to: 100_000.0 })
         );
-        assert_eq!(
-            bezier_pieces(3, &[], &[]).map(|_| ()),
-            Err(SplineRefusal::Invalid {
-                why: ToothWhy::NotASpline
-            })
-        );
+        assert_eq!(bezier_pieces(3, &[], &[]).map(|_| ()), Err(SplineRefusal::Invalid { why: ToothWhy::NotASpline }));
         assert_eq!(
             cutter_radius(f64::NAN, 11.5, 14.0, 0.1),
-            Err(SplineRefusal::Refused {
-                refusal: PlanRefusal::CutterNotANumber { most: 100_000.0 }
-            })
+            Err(SplineRefusal::Refused { refusal: PlanRefusal::CutterNotANumber { most: 100_000.0 } })
         );
         let small = cutter_radius(1.0, 11.5, 14.0, 0.1).unwrap_err();
         assert!(
@@ -509,16 +385,11 @@ mod tests {
         // Every point lies between the outline's two circles, of radius 11.5 and 14: the squares
         // of its distances from the axis lie between theirs.
         assert!(points.len() >= 24);
-        assert!(points
-            .iter()
-            .all(|p| (132.25 - 1e-6..=196.0 + 1e-6).contains(&(p[0] * p[0] + p[1] * p[1]))));
+        assert!(points.iter().all(|p| (132.25 - 1e-6..=196.0 + 1e-6).contains(&(p[0] * p[0] + p[1] * p[1]))));
         let section = space_section(&made.shaft, 0.0, 14.5).unwrap();
         assert!(section.apart);
         assert_eq!(section.tolerance.to_bits(), made.shaft.tolerance.to_bits());
-        assert!(section
-            .floor
-            .iter()
-            .any(|piece| matches!(piece, OutlinePiece::Arc { .. } | OutlinePiece::Line { .. })));
+        assert!(section.floor.iter().any(|piece| matches!(piece, OutlinePiece::Arc { .. } | OutlinePiece::Line { .. })));
         assert!(space_section(&made.shaft, f64::NAN, 14.5).is_err());
         assert!(space_section(&made.shaft, 0.0, 13.0).is_err());
     }
@@ -539,17 +410,8 @@ mod tests {
             assert_eq!(tooth.tooth, k);
             assert_eq!(tooth.angle.to_bits(), (pitch * f64::from(k)).to_bits());
         }
-        for (form, angle) in [
-            (SplineMaster::ToothOut, 0.0),
-            (SplineMaster::ToothOut, 47.0),
-            (SplineMaster::WideTooth, -100.0),
-        ] {
-            let made = plan(&SplineNumbers {
-                master: form,
-                master_angle: Some(angle),
-                ..straight()
-            })
-            .unwrap();
+        for (form, angle) in [(SplineMaster::ToothOut, 0.0), (SplineMaster::ToothOut, 47.0), (SplineMaster::WideTooth, -100.0)] {
+            let made = plan(&SplineNumbers { master: form, master_angle: Some(angle), ..straight() }).unwrap();
             // The outline is one period of the whole ring, a full turn; the teeth as counted are
             // a sixth of one.
             assert_eq!(made.shaft.pitch_angle.to_bits(), tau.to_bits());
@@ -573,10 +435,7 @@ mod tests {
             let seam = m.turn + pitch * f64::from(first);
             assert_eq!(made.hub_seam.to_bits(), seam.to_bits(), "{form:?}");
             // The hub's arc laid over the shaft: turned by the hub's start.
-            assert_eq!(
-                m.hub_arc_on_shaft.radius.to_bits(),
-                m.hub_arc.radius.to_bits()
-            );
+            assert_eq!(m.hub_arc_on_shaft.radius.to_bits(), m.hub_arc.radius.to_bits());
             let start = m.hub_arc.start + made.hub_start;
             let end = m.hub_arc.end + made.hub_start;
             assert_eq!(m.hub_arc_on_shaft.start.to_bits(), start.to_bits());
@@ -603,19 +462,10 @@ mod tests {
             (20.0, 0.5, f64::INFINITY, 15.0),
             (1e-300, 0.0, 0.0, f64::MAX),
         ] {
-            assert_eq!(
-                module_for_major_radius(teeth, addendum, shift, radius),
-                None,
-                "{teeth} {addendum} {shift} {radius}"
-            );
+            assert_eq!(module_for_major_radius(teeth, addendum, shift, radius), None, "{teeth} {addendum} {shift} {radius}");
         }
         // A spline fitted to a shaft takes the same module.
-        let numbers = SplineNumbers {
-            form: SplineForm::Involute,
-            teeth: 20,
-            module: None,
-            ..straight()
-        };
+        let numbers = SplineNumbers { form: SplineForm::Involute, teeth: 20, module: None, ..straight() };
         let fitted = fit_to_shaft_within(&numbers, 15.0);
         assert_eq!(fitted.module.map(f64::to_bits), Some(module.to_bits()));
         // The numbers given are left as they were.
@@ -624,13 +474,7 @@ mod tests {
 
     /// A round face along +Z: radius 10, from z = 0 to z = 30.
     fn face_along_z() -> RoundFace {
-        RoundFace {
-            axis_point: Vec3::new(0.0, 0.0, 0.0),
-            axis: Vec3::new(0.0, 0.0, 1.0),
-            radius: 10.0,
-            start: 0.0,
-            end: 30.0,
-        }
+        RoundFace { axis_point: Vec3::new(0.0, 0.0, 0.0), axis: Vec3::new(0.0, 0.0, 1.0), radius: 10.0, start: 0.0, end: 30.0 }
     }
 
     #[test]
@@ -645,43 +489,23 @@ mod tests {
         assert_eq!(seat.plane.x, Vec3::new(1.0, 0.0, 0.0));
         assert_eq!(seat.inward, -1.0);
         assert_eq!(seat.room, 30.0);
-        let close = |a: Vec3, b: Vec3| {
-            (a.x - b.x).abs() < 1e-12 && (a.y - b.y).abs() < 1e-12 && (a.z - b.z).abs() < 1e-12
-        };
+        let close = |a: Vec3, b: Vec3| (a.x - b.x).abs() < 1e-12 && (a.y - b.y).abs() < 1e-12 && (a.z - b.z).abs() < 1e-12;
         assert!(close(seat.at, Vec3::new(0.0, 10.0, 28.0)), "{:?}", seat.at);
         // A start given decides the free end.
         let from_start = seat_frame(&face, Vec3::new(0.0, 11.0, 28.0), Some(Vec3::ZERO)).unwrap();
         assert_eq!(from_start.inward, 1.0);
         let flat = RoundFace { end: 0.0, ..face };
-        assert_eq!(
-            seat_frame(&flat, Vec3::ZERO, None),
-            Err(SeatRefusal::NoSize)
-        );
-        let lost = RoundFace {
-            axis: Vec3::new(f64::NAN, 0.0, 1.0),
-            ..face
-        };
-        assert_eq!(
-            seat_frame(&lost, Vec3::ZERO, None),
-            Err(SeatRefusal::NoDirection)
-        );
-        let none = RoundFace {
-            axis: Vec3::ZERO,
-            ..face
-        };
-        assert_eq!(
-            seat_frame(&none, Vec3::ZERO, None),
-            Err(SeatRefusal::NoPlane)
-        );
+        assert_eq!(seat_frame(&flat, Vec3::ZERO, None), Err(SeatRefusal::NoSize));
+        let lost = RoundFace { axis: Vec3::new(f64::NAN, 0.0, 1.0), ..face };
+        assert_eq!(seat_frame(&lost, Vec3::ZERO, None), Err(SeatRefusal::NoDirection));
+        let none = RoundFace { axis: Vec3::ZERO, ..face };
+        assert_eq!(seat_frame(&none, Vec3::ZERO, None), Err(SeatRefusal::NoPlane));
         let starts = start_candidates(&face, Vec3::new(10.0, 0.0, 2.0), false).unwrap();
         assert_eq!(starts[0], Vec3::new(5.0, 0.0, 0.0));
         assert_eq!(starts[3], Vec3::ZERO);
         let bore = start_candidates(&face, Vec3::new(10.0, 0.0, 2.0), true).unwrap();
         assert_eq!(bore[0], Vec3::new(15.0, 0.0, 0.0));
-        assert!(close(
-            moved_out(&seat.plane, Vec3::new(0.0, 10.0, 28.0), 2.0),
-            Vec3::new(0.0, 12.0, 28.0)
-        ));
+        assert!(close(moved_out(&seat.plane, Vec3::new(0.0, 10.0, 28.0), 2.0), Vec3::new(0.0, 12.0, 28.0)));
         let m = into_frame(&seat.plane).unwrap();
         assert_eq!(m[3], [0.0, 0.0, -30.0, 1.0]);
     }
@@ -693,11 +517,7 @@ mod tests {
         assert_eq!((gap.lean, gap.off), (0.0, 5.0));
         let chord = chord_gap(z, Vec3::ZERO, Vec3::new(0.0, 0.0, 2.0));
         assert_eq!((chord.length, chord.lean), (2.0, 0.0));
-        let angle = centre_angle(
-            &Plane::XY,
-            Vec3::new(-1.0, 1.0, 0.0),
-            Vec3::new(1.0, 3.0, 0.0),
-        );
+        let angle = centre_angle(&Plane::XY, Vec3::new(-1.0, 1.0, 0.0), Vec3::new(1.0, 3.0, 0.0));
         assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-15);
         assert_eq!(points_apart([0.0, 0.0], [3.0, 4.0]), 5.0);
     }
@@ -736,12 +556,7 @@ mod tests {
         assert!(tops >= 6 && tops % 6 == 0, "{tops}");
         // Every tooth has a top, and a top is numbered by its own tooth: the tops' numbers are
         // the six teeth.
-        let mut numbers: Vec<u32> = whole
-            .pieces
-            .iter()
-            .filter(|p| p.top)
-            .map(|p| tooth_at(6, 0.0, p.middle))
-            .collect();
+        let mut numbers: Vec<u32> = whole.pieces.iter().filter(|p| p.top).map(|p| tooth_at(6, 0.0, p.middle)).collect();
         numbers.sort_unstable();
         numbers.dedup();
         assert_eq!(numbers, [0, 1, 2, 3, 4, 5]);
@@ -768,31 +583,13 @@ mod tests {
 
     #[test]
     fn a_chamfer_section_and_its_plane() {
-        let chamfer = EndChamfer {
-            radius: 10.0,
-            radial: 1.0,
-            axial: 1.0,
-            past: 0.0,
-            flush: None,
-        };
+        let chamfer = EndChamfer { radius: 10.0, radial: 1.0, axial: 1.0, past: 0.0, flush: None };
         let section = chamfer_section(&chamfer, 0.1, true).unwrap();
         assert_eq!((section.points.len(), section.slope), (3, 2));
-        let none = EndChamfer {
-            radial: f64::NAN,
-            ..chamfer
-        };
-        assert_eq!(
-            chamfer_section(&none, 0.1, true),
-            Err(ChamferRefusal::NotFinite)
-        );
-        let deep = EndChamfer {
-            radial: 12.0,
-            ..chamfer
-        };
-        assert_eq!(
-            chamfer_section(&deep, 0.1, true),
-            Err(ChamferRefusal::ReachesAxis)
-        );
+        let none = EndChamfer { radial: f64::NAN, ..chamfer };
+        assert_eq!(chamfer_section(&none, 0.1, true), Err(ChamferRefusal::NotFinite));
+        let deep = EndChamfer { radial: 12.0, ..chamfer };
+        assert_eq!(chamfer_section(&deep, 0.1, true), Err(ChamferRefusal::ReachesAxis));
         let through = chamfer_plane(&Plane::XY, -1.0, 0.0);
         assert_eq!(through.x, Vec3::new(1.0, 0.0, 0.0));
         assert_eq!(through.y, Vec3::new(0.0, 0.0, -1.0));
@@ -800,65 +597,34 @@ mod tests {
 
     #[test]
     fn the_plan_carries_the_chamfers_as_made() {
-        let plain = plan(&SplineNumbers {
-            end_chamfer: Some(0.5),
-            ..straight()
-        })
-        .unwrap();
+        let plain = plan(&SplineNumbers { end_chamfer: Some(0.5), ..straight() }).unwrap();
         let end = plain.end_chamfer.unwrap();
         assert_eq!((end.axial, end.radial), (0.5, 0.5));
         assert!(plain.entry_chamfer.is_none());
-        let two = plan(&SplineNumbers {
-            entry_chamfer: Some(0.5),
-            entry_chamfer_distance2: Some(0.25),
-            ..straight()
-        })
-        .unwrap();
+        let two = plan(&SplineNumbers { entry_chamfer: Some(0.5), entry_chamfer_distance2: Some(0.25), ..straight() }).unwrap();
         let entry = two.entry_chamfer.unwrap();
         assert_eq!((entry.axial, entry.radial), (0.5, 0.25));
-        let refused = plan(&SplineNumbers {
-            end_chamfer_angle: Some(30.0),
-            ..straight()
-        })
-        .unwrap_err();
+        let refused = plan(&SplineNumbers { end_chamfer_angle: Some(30.0), ..straight() }).unwrap_err();
         assert_eq!(refused.quantity(), Some(SplineQuantity::EndChamferAngle));
         assert_eq!(
             refused,
             SplineRefusal::Refused {
-                refusal: PlanRefusal::ChamferShapeWithout {
-                    quantity: SplineQuantity::EndChamferAngle,
-                    chamfer: SplineQuantity::EndChamfer,
-                }
+                refusal: PlanRefusal::ChamferShapeWithout { quantity: SplineQuantity::EndChamferAngle, chamfer: SplineQuantity::EndChamfer }
             }
         );
     }
 
     #[test]
     fn a_size_left_out_is_the_shaft_own() {
-        let numbers = SplineNumbers {
-            major_diameter: None,
-            ..straight()
-        };
-        assert_eq!(
-            fit_to_shaft_within(&numbers, 15.0).major_diameter,
-            Some(30.0)
-        );
+        let numbers = SplineNumbers { major_diameter: None, ..straight() };
+        assert_eq!(fit_to_shaft_within(&numbers, 15.0).major_diameter, Some(30.0));
         // A size given within a thousandth of the shaft's own is the shaft's own.
-        let close = SplineNumbers {
-            major_diameter: Some(30.01),
-            ..straight()
-        };
+        let close = SplineNumbers { major_diameter: Some(30.01), ..straight() };
         let fitted = fit_to_shaft_within(&close, 15.0);
         assert_eq!(fitted.major_diameter, Some(30.0));
         assert_eq!(close.major_diameter, Some(30.01));
         assert!((same_size(15.0) - 0.015).abs() < 1e-15);
         // Nothing but the size changes: which parts take the spline is the caller's own.
-        assert_eq!(
-            fitted,
-            SplineNumbers {
-                major_diameter: Some(30.0),
-                ..straight()
-            }
-        );
+        assert_eq!(fitted, SplineNumbers { major_diameter: Some(30.0), ..straight() });
     }
 }

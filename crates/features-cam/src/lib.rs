@@ -15,9 +15,12 @@
 //!
 //! Hostile input is refused with [`CamRefusal`], never a panic.
 
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![forbid(unsafe_code)]
+
 use std::f64::consts::{PI, TAU};
 
-use crate::math::det;
+use solidcore::math::det;
 
 /// Maximum number of angular stages accepted in one cam specification.
 pub const MAX_STAGES: usize = 64;
@@ -276,29 +279,13 @@ pub fn evaluate_stage(stage: &CamStage, u: f64) -> (f64, f64, f64) {
 }
 
 /// Pitch-curve point and roller-follower offset cam surface point at angle `theta` (radians).
-fn evaluate_point(
-    theta: f64,
-    base_radius: f64,
-    roller_radius: f64,
-    s: f64,
-    s_prime: f64,
-) -> ([f64; 2], [f64; 2], [f64; 2]) {
+fn evaluate_point(theta: f64, base_radius: f64, roller_radius: f64, s: f64, s_prime: f64) -> ([f64; 2], [f64; 2], [f64; 2]) {
     let r_p = base_radius + roller_radius + s;
     let (sin_t, cos_t) = det::sin_cos(theta);
     let pitch = [r_p * cos_t, r_p * sin_t];
     let speed = det::hypot(r_p, s_prime);
-    let normal = if speed > 0.0 {
-        [
-            (r_p * cos_t + s_prime * sin_t) / speed,
-            (r_p * sin_t - s_prime * cos_t) / speed,
-        ]
-    } else {
-        [cos_t, sin_t]
-    };
-    let cam = [
-        pitch[0] - roller_radius * normal[0],
-        pitch[1] - roller_radius * normal[1],
-    ];
+    let normal = if speed > 0.0 { [(r_p * cos_t + s_prime * sin_t) / speed, (r_p * sin_t - s_prime * cos_t) / speed] } else { [cos_t, sin_t] };
+    let cam = [pitch[0] - roller_radius * normal[0], pitch[1] - roller_radius * normal[1]];
     (pitch, cam, normal)
 }
 
@@ -312,10 +299,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
     if !spec.base_radius.is_finite() || spec.base_radius <= 0.0 || spec.base_radius > MAX_RADIUS {
         return Err(CamRefusal::InvalidBaseRadius(spec.base_radius));
     }
-    if !spec.roller_radius.is_finite()
-        || spec.roller_radius < 0.0
-        || spec.roller_radius > MAX_RADIUS
-    {
+    if !spec.roller_radius.is_finite() || spec.roller_radius < 0.0 || spec.roller_radius > MAX_RADIUS {
         return Err(CamRefusal::InvalidRollerRadius(spec.roller_radius));
     }
     if spec.stages.is_empty() {
@@ -335,30 +319,14 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
     let mut total_sweep_deg = 0.0_f64;
     let mut start_angles_deg = Vec::new();
     for (idx, st) in spec.stages.iter().enumerate() {
-        if !st.sweep_deg.is_finite() || st.sweep_deg <= 0.0 || st.sweep_deg > 360.0 + SWEEP_TOL_DEG
-        {
-            return Err(CamRefusal::InvalidStageSweep {
-                stage: idx,
-                sweep_deg: st.sweep_deg,
-            });
+        if !st.sweep_deg.is_finite() || st.sweep_deg <= 0.0 || st.sweep_deg > 360.0 + SWEEP_TOL_DEG {
+            return Err(CamRefusal::InvalidStageSweep { stage: idx, sweep_deg: st.sweep_deg });
         }
-        if !st.start_lift.is_finite()
-            || !st.end_lift.is_finite()
-            || st.start_lift.abs() > MAX_RADIUS
-            || st.end_lift.abs() > MAX_RADIUS
-        {
-            return Err(CamRefusal::InvalidStageLift {
-                stage: idx,
-                start_lift: st.start_lift,
-                end_lift: st.end_lift,
-            });
+        if !st.start_lift.is_finite() || !st.end_lift.is_finite() || st.start_lift.abs() > MAX_RADIUS || st.end_lift.abs() > MAX_RADIUS {
+            return Err(CamRefusal::InvalidStageLift { stage: idx, start_lift: st.start_lift, end_lift: st.end_lift });
         }
         if st.law == LiftLaw::Dwell && (st.end_lift - st.start_lift).abs() > LIFT_TOL_MM {
-            return Err(CamRefusal::DwellLiftChanged {
-                stage: idx,
-                start_lift: st.start_lift,
-                end_lift: st.end_lift,
-            });
+            return Err(CamRefusal::DwellLiftChanged { stage: idx, start_lift: st.start_lift, end_lift: st.end_lift });
         }
         start_angles_deg.push(total_sweep_deg);
         total_sweep_deg += st.sweep_deg;
@@ -369,23 +337,16 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
 
     // Check C0 lift continuity between consecutive stages and around the 360-degree seam.
     for (idx, window) in spec.stages.windows(2).enumerate() {
-        if let (Some(prev), Some(next)) = (window.first(), window.get(1)) {
-            if (next.start_lift - prev.end_lift).abs() > LIFT_TOL_MM {
-                return Err(CamRefusal::StageGap {
-                    stage: idx + 1,
-                    prev_end_lift: prev.end_lift,
-                    next_start_lift: next.start_lift,
-                });
-            }
+        if let (Some(prev), Some(next)) = (window.first(), window.get(1))
+            && (next.start_lift - prev.end_lift).abs() > LIFT_TOL_MM
+        {
+            return Err(CamRefusal::StageGap { stage: idx + 1, prev_end_lift: prev.end_lift, next_start_lift: next.start_lift });
         }
     }
-    if let (Some(first), Some(last)) = (spec.stages.first(), spec.stages.last()) {
-        if (last.end_lift - first.start_lift).abs() > LIFT_TOL_MM {
-            return Err(CamRefusal::ClosureGap {
-                first_start_lift: first.start_lift,
-                last_end_lift: last.end_lift,
-            });
-        }
+    if let (Some(first), Some(last)) = (spec.stages.first(), spec.stages.last())
+        && (last.end_lift - first.start_lift).abs() > LIFT_TOL_MM
+    {
+        return Err(CamRefusal::ClosureGap { first_start_lift: first.start_lift, last_end_lift: last.end_lift });
     }
 
     // Check boundary C1 continuity and detect convex corner undercuts for roller followers.
@@ -406,12 +367,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
             // zero-radius convex corner on the pitch curve, which causes undercutting.
             if spec.roller_radius > 0.0 && v_curr < v_prev - SLOPE_TOL_MM_PER_RAD {
                 let angle_deg = start_angles_deg.get(idx).copied().unwrap_or(0.0);
-                return Err(CamRefusal::Undercut {
-                    stage: idx,
-                    angle_deg,
-                    min_curvature_radius: 0.0,
-                    roller_radius: spec.roller_radius,
-                });
+                return Err(CamRefusal::Undercut { stage: idx, angle_deg, min_curvature_radius: 0.0, roller_radius: spec.roller_radius });
             }
         }
         c1_entries.push(entry_c1);
@@ -439,11 +395,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
             let (s, s_p, s_pp) = evaluate_stage(st, u);
             let cam_r = spec.base_radius + s;
             if !cam_r.is_finite() || cam_r <= MIN_CAM_RADIUS {
-                return Err(CamRefusal::NonPositiveRadius {
-                    stage: idx,
-                    angle_deg,
-                    cam_radius: cam_r,
-                });
+                return Err(CamRefusal::NonPositiveRadius { stage: idx, angle_deg, cam_radius: cam_r });
             }
             max_lift = max_lift.max(s);
             min_lift = min_lift.min(s);
@@ -465,12 +417,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
                 stage_min_curv = Some(stage_min_curv.map_or(rho, |cur| cur.min(rho)));
                 global_min_curvature = global_min_curvature.min(rho);
                 if spec.roller_radius > 0.0 && rho <= spec.roller_radius + UNDERCUT_MARGIN_MM {
-                    return Err(CamRefusal::Undercut {
-                        stage: idx,
-                        angle_deg,
-                        min_curvature_radius: rho,
-                        roller_radius: spec.roller_radius,
-                    });
+                    return Err(CamRefusal::Undercut { stage: idx, angle_deg, min_curvature_radius: rho, roller_radius: spec.roller_radius });
                 }
             }
         }
@@ -512,20 +459,8 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
             if let Some(prev) = spec.stages.get(prev_idx) {
                 let (s_prev, v_prev, _) = evaluate_stage(prev, 1.0);
                 let (s_curr, v_curr, _) = evaluate_stage(st, 0.0);
-                let (pitch_pt, _, n_prev) = evaluate_point(
-                    theta_start,
-                    spec.base_radius,
-                    spec.roller_radius,
-                    s_prev,
-                    v_prev,
-                );
-                let (_, _, n_curr) = evaluate_point(
-                    theta_start,
-                    spec.base_radius,
-                    spec.roller_radius,
-                    s_curr,
-                    v_curr,
-                );
+                let (pitch_pt, _, n_prev) = evaluate_point(theta_start, spec.base_radius, spec.roller_radius, s_prev, v_prev);
+                let (_, _, n_curr) = evaluate_point(theta_start, spec.base_radius, spec.roller_radius, s_curr, v_curr);
                 let a0 = det::atan2(-n_prev[1], -n_prev[0]);
                 let mut a1 = det::atan2(-n_curr[1], -n_curr[0]);
                 while a1 - a0 > PI {
@@ -539,10 +474,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
                     let frac = k as f64 / CONCAVE_FILLET_STEPS as f64;
                     let ang = a0 + frac * (a1 - a0);
                     let (sa, ca) = det::sin_cos(ang);
-                    let pt = [
-                        pitch_pt[0] + spec.roller_radius * ca,
-                        pitch_pt[1] + spec.roller_radius * sa,
-                    ];
+                    let pt = [pitch_pt[0] + spec.roller_radius * ca, pitch_pt[1] + spec.roller_radius * sa];
                     fillet.push(pt);
                     if k < CONCAVE_FILLET_STEPS {
                         profile_points.push(pt);
@@ -557,8 +489,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
             let u = k as f64 / spec.samples_per_stage as f64;
             let theta = (start_deg + u * st.sweep_deg).to_radians();
             let (s, s_p, _) = evaluate_stage(st, u);
-            let (pitch, cam, _) =
-                evaluate_point(theta, spec.base_radius, spec.roller_radius, s, s_p);
+            let (pitch, cam, _) = evaluate_point(theta, spec.base_radius, spec.roller_radius, s, s_p);
             seg_pts.push(cam);
             if k < spec.samples_per_stage {
                 pitch_points.push(pitch);
@@ -570,13 +501,10 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
 
     // Ensure exact coordinate closure between the final segment's last point and the first
     // segment's first point (eliminates trig rounding at 0 vs 2*pi).
-    if let (Some(first_pt), Some(last_seg)) = (
-        segment_curves.first().and_then(|s| s.first()).copied(),
-        segment_curves.last_mut(),
-    ) {
-        if let Some(last_pt) = last_seg.last_mut() {
-            *last_pt = first_pt;
-        }
+    if let (Some(first_pt), Some(last_seg)) = (segment_curves.first().and_then(|s| s.first()).copied(), segment_curves.last_mut())
+        && let Some(last_pt) = last_seg.last_mut()
+    {
+        *last_pt = first_pt;
     }
 
     Ok(CamPlan {
@@ -605,30 +533,10 @@ mod tests {
             base_radius: 25.0,
             roller_radius,
             stages: vec![
-                CamStage {
-                    law: LiftLaw::Dwell,
-                    sweep_deg: 90.0,
-                    start_lift: 0.0,
-                    end_lift: 0.0,
-                },
-                CamStage {
-                    law: LiftLaw::Harmonic,
-                    sweep_deg: 90.0,
-                    start_lift: 0.0,
-                    end_lift: 10.0,
-                },
-                CamStage {
-                    law: LiftLaw::Dwell,
-                    sweep_deg: 90.0,
-                    start_lift: 10.0,
-                    end_lift: 10.0,
-                },
-                CamStage {
-                    law: LiftLaw::Harmonic,
-                    sweep_deg: 90.0,
-                    start_lift: 10.0,
-                    end_lift: 0.0,
-                },
+                CamStage { law: LiftLaw::Dwell, sweep_deg: 90.0, start_lift: 0.0, end_lift: 0.0 },
+                CamStage { law: LiftLaw::Harmonic, sweep_deg: 90.0, start_lift: 0.0, end_lift: 10.0 },
+                CamStage { law: LiftLaw::Dwell, sweep_deg: 90.0, start_lift: 10.0, end_lift: 10.0 },
+                CamStage { law: LiftLaw::Harmonic, sweep_deg: 90.0, start_lift: 10.0, end_lift: 0.0 },
             ],
             samples_per_stage: 36,
         }
@@ -639,12 +547,7 @@ mod tests {
         let spec = CamSpec {
             base_radius: 20.0,
             roller_radius: 5.0,
-            stages: vec![CamStage {
-                law: LiftLaw::Dwell,
-                sweep_deg: 360.0,
-                start_lift: 0.0,
-                end_lift: 0.0,
-            }],
+            stages: vec![CamStage { law: LiftLaw::Dwell, sweep_deg: 360.0, start_lift: 0.0, end_lift: 0.0 }],
             samples_per_stage: 36,
         };
         let p = plan(&spec).expect("pure dwell cam");
@@ -668,60 +571,27 @@ mod tests {
         // Harmonic rise h = 10 mm over beta = pi/2: max |dR/dtheta| = pi*h/(2*beta) = 10 mm/rad.
         let p = plan(&standard_harmonic_cam(4.0)).expect("harmonic cam");
         assert!(p.c1_continuous);
-        assert!(
-            (p.max_lever_radius - 10.0).abs() < 1e-3,
-            "got {}",
-            p.max_lever_radius
-        );
+        assert!((p.max_lever_radius - 10.0).abs() < 1e-3, "got {}", p.max_lever_radius);
         // At midpoint u = 0.5 of rise, R_p = 25 + 4 + 5 = 34, R' = 10 -> phi >= atan(10/34).
         let phi_mid = det::atan(10.0_f64 / 34.0).to_degrees();
-        assert!(
-            p.max_pressure_angle_deg >= phi_mid - 1e-3,
-            "max pressure {} < midpoint {}",
-            p.max_pressure_angle_deg,
-            phi_mid
-        );
+        assert!(p.max_pressure_angle_deg >= phi_mid - 1e-3, "max pressure {} < midpoint {}", p.max_pressure_angle_deg, phi_mid);
 
         // Cycloidal rise h = 12 mm over beta = pi/2: max |dR/dtheta| = 2*h/beta = 48/pi mm/rad.
         let cyc = CamSpec {
             base_radius: 30.0,
             roller_radius: 5.0,
             stages: vec![
-                CamStage {
-                    law: LiftLaw::Cycloidal,
-                    sweep_deg: 90.0,
-                    start_lift: 0.0,
-                    end_lift: 12.0,
-                },
-                CamStage {
-                    law: LiftLaw::Dwell,
-                    sweep_deg: 90.0,
-                    start_lift: 12.0,
-                    end_lift: 12.0,
-                },
-                CamStage {
-                    law: LiftLaw::Cycloidal,
-                    sweep_deg: 90.0,
-                    start_lift: 12.0,
-                    end_lift: 0.0,
-                },
-                CamStage {
-                    law: LiftLaw::Dwell,
-                    sweep_deg: 90.0,
-                    start_lift: 0.0,
-                    end_lift: 0.0,
-                },
+                CamStage { law: LiftLaw::Cycloidal, sweep_deg: 90.0, start_lift: 0.0, end_lift: 12.0 },
+                CamStage { law: LiftLaw::Dwell, sweep_deg: 90.0, start_lift: 12.0, end_lift: 12.0 },
+                CamStage { law: LiftLaw::Cycloidal, sweep_deg: 90.0, start_lift: 12.0, end_lift: 0.0 },
+                CamStage { law: LiftLaw::Dwell, sweep_deg: 90.0, start_lift: 0.0, end_lift: 0.0 },
             ],
             samples_per_stage: 36,
         };
         let cp = plan(&cyc).expect("cycloidal cam");
         assert!(cp.c1_continuous);
         let want_lever = 2.0 * 12.0 / (PI / 2.0);
-        assert!(
-            (cp.max_lever_radius - want_lever).abs() < 1e-3,
-            "got {} want {want_lever}",
-            cp.max_lever_radius
-        );
+        assert!((cp.max_lever_radius - want_lever).abs() < 1e-3, "got {} want {want_lever}", cp.max_lever_radius);
     }
 
     #[test]
@@ -730,18 +600,8 @@ mod tests {
             base_radius: 20.0,
             roller_radius: 0.0,
             stages: vec![
-                CamStage {
-                    law: LiftLaw::Linear,
-                    sweep_deg: 180.0,
-                    start_lift: 0.0,
-                    end_lift: 10.0,
-                },
-                CamStage {
-                    law: LiftLaw::Linear,
-                    sweep_deg: 180.0,
-                    start_lift: 10.0,
-                    end_lift: 0.0,
-                },
+                CamStage { law: LiftLaw::Linear, sweep_deg: 180.0, start_lift: 0.0, end_lift: 10.0 },
+                CamStage { law: LiftLaw::Linear, sweep_deg: 180.0, start_lift: 10.0, end_lift: 0.0 },
             ],
             samples_per_stage: 36,
         };
@@ -762,24 +622,9 @@ mod tests {
             base_radius: 10.0,
             roller_radius: 20.0,
             stages: vec![
-                CamStage {
-                    law: LiftLaw::Harmonic,
-                    sweep_deg: 60.0,
-                    start_lift: 0.0,
-                    end_lift: 15.0,
-                },
-                CamStage {
-                    law: LiftLaw::Harmonic,
-                    sweep_deg: 60.0,
-                    start_lift: 15.0,
-                    end_lift: 0.0,
-                },
-                CamStage {
-                    law: LiftLaw::Dwell,
-                    sweep_deg: 240.0,
-                    start_lift: 0.0,
-                    end_lift: 0.0,
-                },
+                CamStage { law: LiftLaw::Harmonic, sweep_deg: 60.0, start_lift: 0.0, end_lift: 15.0 },
+                CamStage { law: LiftLaw::Harmonic, sweep_deg: 60.0, start_lift: 15.0, end_lift: 0.0 },
+                CamStage { law: LiftLaw::Dwell, sweep_deg: 240.0, start_lift: 0.0, end_lift: 0.0 },
             ],
             samples_per_stage: 36,
         };
@@ -789,68 +634,28 @@ mod tests {
 
     #[test]
     fn hostile_cam_inputs_are_refused_without_panicking() {
-        let base_stage = CamStage {
-            law: LiftLaw::Dwell,
-            sweep_deg: 360.0,
-            start_lift: 0.0,
-            end_lift: 0.0,
-        };
+        let base_stage = CamStage { law: LiftLaw::Dwell, sweep_deg: 360.0, start_lift: 0.0, end_lift: 0.0 };
         for spec in [
-            CamSpec {
-                base_radius: 0.0,
-                roller_radius: 0.0,
-                stages: vec![base_stage],
-                samples_per_stage: 36,
-            },
-            CamSpec {
-                base_radius: f64::NAN,
-                roller_radius: 0.0,
-                stages: vec![base_stage],
-                samples_per_stage: 36,
-            },
+            CamSpec { base_radius: 0.0, roller_radius: 0.0, stages: vec![base_stage], samples_per_stage: 36 },
+            CamSpec { base_radius: f64::NAN, roller_radius: 0.0, stages: vec![base_stage], samples_per_stage: 36 },
+            CamSpec { base_radius: 20.0, roller_radius: -1.0, stages: vec![base_stage], samples_per_stage: 36 },
+            CamSpec { base_radius: 20.0, roller_radius: 0.0, stages: vec![], samples_per_stage: 36 },
             CamSpec {
                 base_radius: 20.0,
-                roller_radius: -1.0,
-                stages: vec![base_stage],
+                roller_radius: 0.0,
+                stages: vec![CamStage { law: LiftLaw::Dwell, sweep_deg: 180.0, start_lift: 0.0, end_lift: 0.0 }],
                 samples_per_stage: 36,
             },
             CamSpec {
                 base_radius: 20.0,
                 roller_radius: 0.0,
-                stages: vec![],
-                samples_per_stage: 36,
-            },
-            CamSpec {
-                base_radius: 20.0,
-                roller_radius: 0.0,
-                stages: vec![CamStage {
-                    law: LiftLaw::Dwell,
-                    sweep_deg: 180.0,
-                    start_lift: 0.0,
-                    end_lift: 0.0,
-                }],
-                samples_per_stage: 36,
-            },
-            CamSpec {
-                base_radius: 20.0,
-                roller_radius: 0.0,
-                stages: vec![CamStage {
-                    law: LiftLaw::Dwell,
-                    sweep_deg: 360.0,
-                    start_lift: 0.0,
-                    end_lift: 5.0,
-                }],
+                stages: vec![CamStage { law: LiftLaw::Dwell, sweep_deg: 360.0, start_lift: 0.0, end_lift: 5.0 }],
                 samples_per_stage: 36,
             },
             CamSpec {
                 base_radius: 10.0,
                 roller_radius: 0.0,
-                stages: vec![CamStage {
-                    law: LiftLaw::Dwell,
-                    sweep_deg: 360.0,
-                    start_lift: -12.0,
-                    end_lift: -12.0,
-                }],
+                stages: vec![CamStage { law: LiftLaw::Dwell, sweep_deg: 360.0, start_lift: -12.0, end_lift: -12.0 }],
                 samples_per_stage: 36,
             },
         ] {

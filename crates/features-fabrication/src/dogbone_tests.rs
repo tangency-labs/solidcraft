@@ -1,4 +1,4 @@
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
 
 use super::*;
@@ -6,11 +6,7 @@ use super::*;
 const R: f64 = 1.5;
 
 fn opts(style: Style) -> Options {
-    Options {
-        radius: R,
-        style,
-        max_angle: PI,
-    }
+    Options { radius: R, style, max_angle: PI }
 }
 
 fn close(a: f64, b: f64, tol: f64) -> bool {
@@ -35,9 +31,7 @@ fn off_wall(c: Vec3, d: Vec3) -> f64 {
 
 fn wedge(theta: f64, style: Style) -> Wedge {
     let (a, b) = walls(theta);
-    wedge_relief(a, b, Vec3::Z, 10.0, 5.0, &opts(style))
-        .unwrap()
-        .unwrap()
+    wedge_relief(a, b, Vec3::Z, 10.0, 5.0, &opts(style)).unwrap().unwrap()
 }
 
 /// The area a relief of `options` removes beyond the walls of a corner of angle `angle`
@@ -58,11 +52,7 @@ fn removed_area(angle: f64, options: &Options) -> Option<f64> {
         return None;
     }
     let segment = |d: f64| {
-        if d >= r {
-            0.0
-        } else {
-            r * r * det::acos(d / r) - d * (r * r - d * d).sqrt()
-        }
+        if d >= r { 0.0 } else { r * r * det::acos(d / r) - d * (r * r - d * d).sqrt() }
     };
     match options.style {
         Style::Normal => Some(r * r * (PI - angle - det::sin(angle))),
@@ -99,18 +89,11 @@ fn grid_area(c: Vec3, r: f64, theta: f64) -> f64 {
 #[test]
 fn a_normal_relief_of_a_square_corner_sits_on_the_bisector_through_the_corner() {
     let w = wedge(FRAC_PI_2, Style::Normal);
-    assert!(close3(
-        w.centre,
-        Vec3::new(R * FRAC_1_SQRT_2, R * FRAC_1_SQRT_2, 0.0)
-    ));
+    assert!(close3(w.centre, Vec3::new(R * FRAC_1_SQRT_2, R * FRAC_1_SQRT_2, 0.0)));
     // The circle passes through the corner.
     assert!(close(w.centre.length(), R, 1e-12));
     // (π/2 − 1) r² beyond the walls.
-    assert!(close(
-        removed_area(FRAC_PI_2, &opts(Style::Normal)).unwrap(),
-        (FRAC_PI_2 - 1.0) * R * R,
-        1e-14
-    ));
+    assert!(close(removed_area(FRAC_PI_2, &opts(Style::Normal)).unwrap(), (FRAC_PI_2 - 1.0) * R * R, 1e-14));
 }
 
 #[test]
@@ -118,39 +101,20 @@ fn normal_reliefs_at_60_and_120_degrees_follow_the_bisector() {
     for theta in [PI / 3.0, 2.0 * PI / 3.0] {
         let w = wedge(theta, Style::Normal);
         let half = theta / 2.0;
-        assert!(
-            close3(
-                w.centre,
-                Vec3::new(R * det::cos(half), R * det::sin(half), 0.0)
-            ),
-            "{theta}: {:?}",
-            w.centre
-        );
+        assert!(close3(w.centre, Vec3::new(R * det::cos(half), R * det::sin(half), 0.0)), "{theta}: {:?}", w.centre);
         // Through the corner.
         assert!(close(w.centre.length(), R, 1e-12));
     }
     // r² (π − θ − sin θ): 60° → (2π/3 − √3/2) r², 120° → (π/3 − √3/2) r².
     let s3 = 3f64.sqrt() / 2.0;
-    assert!(close(
-        removed_area(PI / 3.0, &opts(Style::Normal)).unwrap(),
-        (2.0 * PI / 3.0 - s3) * R * R,
-        1e-13
-    ));
-    assert!(close(
-        removed_area(2.0 * PI / 3.0, &opts(Style::Normal)).unwrap(),
-        (PI / 3.0 - s3) * R * R,
-        1e-13
-    ));
+    assert!(close(removed_area(PI / 3.0, &opts(Style::Normal)).unwrap(), (2.0 * PI / 3.0 - s3) * R * R, 1e-13));
+    assert!(close(removed_area(2.0 * PI / 3.0, &opts(Style::Normal)).unwrap(), (PI / 3.0 - s3) * R * R, 1e-13));
 }
 
 #[test]
 fn the_closed_form_areas_match_a_grid_count() {
     for theta in [PI / 3.0, FRAC_PI_2, 2.0 * PI / 3.0, 0.8 * PI] {
-        for style in [
-            Style::Normal,
-            Style::Minimal { gap: 0.2 },
-            Style::TBone { side: Side::Longer },
-        ] {
+        for style in [Style::Normal, Style::Minimal { gap: 0.2 }, Style::TBone { side: Side::Longer }] {
             let Some(exact) = removed_area(theta, &opts(style)) else {
                 assert!(matches!(style, Style::TBone { .. }) && theta < FRAC_PI_2);
                 continue;
@@ -158,19 +122,13 @@ fn the_closed_form_areas_match_a_grid_count() {
             if exact == 0.0 {
                 // A minimal circle that reaches no wall at this angle: no relief.
                 let (a, b) = walls(theta);
-                assert_eq!(
-                    wedge_relief(a, b, Vec3::Z, 10.0, 5.0, &opts(style)).unwrap(),
-                    Err(Skip::Unreached)
-                );
+                assert_eq!(wedge_relief(a, b, Vec3::Z, 10.0, 5.0, &opts(style)).unwrap(), Err(Skip::Unreached));
                 continue;
             }
             let w = wedge(theta, style);
             let counted = grid_area(w.centre, R, theta);
             // The grid's error is about the disc's perimeter times a cell.
-            assert!(
-                close(counted, exact, 2.0 * PI * R * (2.0 * R / 1000.0)),
-                "{theta} {style:?}: {counted} vs {exact}"
-            );
+            assert!(close(counted, exact, 2.0 * PI * R * (2.0 * R / 1000.0)), "{theta} {style:?}: {counted} vs {exact}");
         }
     }
 }
@@ -196,10 +154,7 @@ fn a_minimal_relief_stops_its_gap_short_of_the_corner() {
     let gap = 0.15;
     let w = wedge(FRAC_PI_2, Style::Minimal { gap });
     let s = R + gap;
-    assert!(close3(
-        w.centre,
-        Vec3::new(s * FRAC_1_SQRT_2, s * FRAC_1_SQRT_2, 0.0)
-    ));
+    assert!(close3(w.centre, Vec3::new(s * FRAC_1_SQRT_2, s * FRAC_1_SQRT_2, 0.0)));
     // It still cuts into both walls: its centre is s/√2 from each wall's line, less than r.
     let (a, b) = walls(FRAC_PI_2);
     for d in [a, b] {
@@ -209,34 +164,22 @@ fn a_minimal_relief_stops_its_gap_short_of_the_corner() {
     // The nearest point of the circle to the corner is `gap` from it.
     assert!(close(w.centre.length() - R, gap, 1e-12));
     // Gap 0 is the normal relief.
-    assert_eq!(
-        wedge(FRAC_PI_2, Style::Minimal { gap: 0.0 }).centre,
-        wedge(FRAC_PI_2, Style::Normal).centre
-    );
+    assert_eq!(wedge(FRAC_PI_2, Style::Minimal { gap: 0.0 }).centre, wedge(FRAC_PI_2, Style::Normal).centre);
     // A gap so large the circle reaches no wall: no relief.
-    assert_eq!(
-        wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &opts(Style::Minimal { gap: R })).unwrap(),
-        Err(Skip::Unreached)
-    );
+    assert_eq!(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &opts(Style::Minimal { gap: R })).unwrap(), Err(Skip::Unreached));
 }
 
 #[test]
 fn a_minimal_circle_that_only_touches_its_walls_is_unreached() {
     for theta in [PI / 3.0, FRAC_PI_2, 2.0 * PI / 3.0] {
         let (a, b) = walls(theta);
-        let relief = |gap: f64| {
-            wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &opts(Style::Minimal { gap })).unwrap()
-        };
+        let relief = |gap: f64| wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &opts(Style::Minimal { gap })).unwrap();
         // The largest gap that reaches: the circle about (r + g*) on the bisector is tangent to
         // both walls, (r + g*) sin(θ/2) = r. A gap ε g* short of it goes ε g* sin(θ/2) deep.
         let largest = R * (1.0 / det::sin(theta / 2.0) - 1.0);
         // At g* and 1e-13 g* short (under 1e-13 mm deep): a touch, no cut.
         for eps in [0.0, 1e-13] {
-            assert_eq!(
-                relief(largest * (1.0 - eps)),
-                Err(Skip::Unreached),
-                "{theta} {eps}"
-            );
+            assert_eq!(relief(largest * (1.0 - eps)), Err(Skip::Unreached), "{theta} {eps}");
         }
         // 1e-9 g* short (over 1e-10 mm deep, past the numeric zero tolerance): a cut.
         assert!(relief(largest * (1.0 - 1e-9)).is_ok(), "{theta}");
@@ -244,10 +187,7 @@ fn a_minimal_circle_that_only_touches_its_walls_is_unreached() {
     // The largest gap as typed for a square corner.
     let (a, b) = walls(FRAC_PI_2);
     let gap = R * (SQRT_2 - 1.0);
-    assert_eq!(
-        wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &opts(Style::Minimal { gap })).unwrap(),
-        Err(Skip::Unreached)
-    );
+    assert_eq!(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &opts(Style::Minimal { gap })).unwrap(), Err(Skip::Unreached));
 }
 
 #[test]
@@ -260,23 +200,13 @@ fn a_t_bone_bites_the_wall_it_is_told_to() {
     assert!(close(off_wall(long.centre, a), 0.0, 1e-12));
     // Tangent to the other wall at 90°: no bite there.
     assert!(close(off_wall(long.centre, b), R, 1e-12));
-    let short = wedge(
-        FRAC_PI_2,
-        Style::TBone {
-            side: Side::Shorter,
-        },
-    );
+    let short = wedge(FRAC_PI_2, Style::TBone { side: Side::Shorter });
     assert!(close3(short.centre, Vec3::new(0.0, R, 0.0)));
     assert!(close(off_wall(short.centre, a), R, 1e-12));
     assert!(close(off_wall(short.centre, b), 0.0, 1e-12));
     // Equal walls: Longer takes the wall from which the void turns counter-clockwise about
     // up(Z) = Z (a × b = Z, so a), Shorter the other.
-    let eq = |side| {
-        wedge_relief(a, b, Vec3::Z, 3.0, 3.0, &opts(Style::TBone { side }))
-            .unwrap()
-            .unwrap()
-            .centre
-    };
+    let eq = |side| wedge_relief(a, b, Vec3::Z, 3.0, 3.0, &opts(Style::TBone { side })).unwrap().unwrap().centre;
     assert!(close3(eq(Side::Longer), Vec3::new(R, 0.0, 0.0)));
     assert!(close3(eq(Side::Shorter), Vec3::new(0.0, R, 0.0)));
     // At 60° the circle also cuts the other wall: through the corner, it crosses that wall's
@@ -284,15 +214,8 @@ fn a_t_bone_bites_the_wall_it_is_told_to() {
     let (_, b) = walls(PI / 3.0);
     let sharp = wedge(PI / 3.0, Style::TBone { side: Side::Longer });
     assert!(off_wall(sharp.centre, b) < R);
-    assert!(close(
-        2.0 * sharp.centre.dot(b),
-        2.0 * R * det::cos(PI / 3.0),
-        1e-12
-    ));
-    assert_eq!(
-        removed_area(FRAC_PI_2, &opts(Style::TBone { side: Side::Longer })),
-        Some(PI * R * R / 2.0)
-    );
+    assert!(close(2.0 * sharp.centre.dot(b), 2.0 * R * det::cos(PI / 3.0), 1e-12));
+    assert_eq!(removed_area(FRAC_PI_2, &opts(Style::TBone { side: Side::Longer })), Some(PI * R * R / 2.0));
 }
 
 #[test]
@@ -314,23 +237,11 @@ fn a_t_bone_bites_every_corner_of_a_square_pocket_the_same_way_round() {
                 let a = (next - p).unitize().unwrap();
                 let b = (prev - p).unitize().unwrap();
                 let (la, lb) = (p.distance(next), p.distance(prev));
-                let (walls, lengths) = if k % 2 == 0 {
-                    ([a, b], [la, lb])
-                } else {
-                    ([b, a], [lb, la])
-                };
+                let (walls, lengths) = if k % 2 == 0 { ([a, b], [la, lb]) } else { ([b, a], [lb, la]) };
                 let top = p + Vec3::Z * 5.0;
-                let edge = if k < 2 {
-                    Edge { start: p, end: top }
-                } else {
-                    Edge { start: top, end: p }
-                };
+                let edge = if k < 2 { Edge { start: p, end: top } } else { Edge { start: top, end: p } };
                 let o = opts(Style::TBone { side: Side::Longer });
-                relief_cylinder(&edge, walls, lengths, [0.0, 0.0], &o)
-                    .unwrap()
-                    .unwrap()
-                    .base
-                    - edge.start
+                relief_cylinder(&edge, walls, lengths, [0.0, 0.0], &o).unwrap().unwrap().base - edge.start
             })
             .collect();
         for k in 0..4 {
@@ -343,29 +254,16 @@ fn a_t_bone_bites_every_corner_of_a_square_pocket_the_same_way_round() {
 #[test]
 fn corners_more_open_than_the_largest_angle_are_skipped() {
     let (a, b) = walls(FRAC_PI_2 + 0.01);
-    let square_only = Options {
-        radius: R,
-        style: Style::Normal,
-        max_angle: FRAC_PI_2,
-    };
-    assert_eq!(
-        wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &square_only).unwrap(),
-        Err(Skip::TooOpen)
-    );
+    let square_only = Options { radius: R, style: Style::Normal, max_angle: FRAC_PI_2 };
+    assert_eq!(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &square_only).unwrap(), Err(Skip::TooOpen));
     // A square corner computed with rounding is still relieved.
     let (a, b) = walls(FRAC_PI_2 + 1e-9);
-    assert!(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &square_only)
-        .unwrap()
-        .is_ok());
+    assert!(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &square_only).unwrap().is_ok());
 }
 
 /// A face along an edge for [`edge_corner`] and [`edge_relief`], with no sides.
 fn face(outward: Vec3, left: bool) -> Wall<'static> {
-    Wall {
-        outward,
-        left,
-        sides: &[],
-    }
+    Wall { outward, left, sides: &[] }
 }
 
 /// An end of an edge with no other face.
@@ -382,70 +280,30 @@ fn hostile_options_and_points_are_refused() {
     let up = edge(Vec3::ZERO, Vec3::Z);
     let pocket = [face(Vec3::Y, true), face(Vec3::X, false)];
     for radius in [0.0, -1.0, f64::NAN, f64::INFINITY, 2e6] {
-        let o = Options {
-            radius,
-            style: Style::Normal,
-            max_angle: PI,
-        };
-        assert!(
-            wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &o).is_err(),
-            "{radius}"
-        );
+        let o = Options { radius, style: Style::Normal, max_angle: PI };
+        assert!(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &o).is_err(), "{radius}");
         assert!(edge_relief(&up, &pocket, [NO_FACES, NO_FACES], &o).is_err());
     }
     for gap in [-0.1, f64::NAN, f64::INFINITY] {
         assert!(opts(Style::Minimal { gap }).checked().is_err());
     }
     for max_angle in [0.0, -1.0, 4.0, f64::NAN] {
-        assert!(Options {
-            radius: 1.0,
-            style: Style::Normal,
-            max_angle
-        }
-        .checked()
-        .is_err());
+        assert!(Options { radius: 1.0, style: Style::Normal, max_angle }.checked().is_err());
     }
-    assert!(wedge_relief(
-        Vec3::new(f64::NAN, 0.0, 0.0),
-        b,
-        Vec3::Z,
-        1.0,
-        1.0,
-        &opts(Style::Normal)
-    )
-    .is_err());
+    assert!(wedge_relief(Vec3::new(f64::NAN, 0.0, 0.0), b, Vec3::Z, 1.0, 1.0, &opts(Style::Normal)).is_err());
     assert!(wedge_relief(a, b, Vec3::Z, f64::NAN, 1.0, &opts(Style::Normal)).is_err());
-    assert!(edge_corner(
-        &edge(Vec3::ZERO, Vec3::ZERO),
-        &[face(Vec3::X, true), face(Vec3::X, true)]
-    )
-    .is_err());
+    assert!(edge_corner(&edge(Vec3::ZERO, Vec3::ZERO), &[face(Vec3::X, true), face(Vec3::X, true)]).is_err());
     assert!(edge_corner(&up, &[face(Vec3::ZERO, true), face(Vec3::ZERO, true)]).is_err());
-    assert!(edge_corner(
-        &edge(Vec3::ZERO, Vec3::new(0.0, 0.0, f64::NAN)),
-        &[face(Vec3::X, true), face(Vec3::X, true)]
-    )
-    .is_err());
+    assert!(edge_corner(&edge(Vec3::ZERO, Vec3::new(0.0, 0.0, f64::NAN)), &[face(Vec3::X, true), face(Vec3::X, true)]).is_err());
     let w = [Vec3::X, Vec3::Y];
     assert!(relief_cylinder(&up, w, [1.0; 2], [-1.0, 0.0], &opts(Style::Normal)).is_err());
-    assert!(relief_cylinder(
-        &edge(Vec3::ZERO, Vec3::ZERO),
-        w,
-        [1.0; 2],
-        [0.0; 2],
-        &opts(Style::Normal)
-    )
-    .is_err());
+    assert!(relief_cylinder(&edge(Vec3::ZERO, Vec3::ZERO), w, [1.0; 2], [0.0; 2], &opts(Style::Normal)).is_err());
     assert!(end_slope(Vec3::ZERO, Vec3::ZERO, Vec3::Z).is_err());
     assert!(end_slope(Vec3::ZERO, Vec3::Z, Vec3::ZERO).is_err());
     assert!(up.lean(Vec3::ZERO).is_err());
     assert!(up.lean(Vec3::new(f64::NAN, 0.0, 1.0)).is_err());
     assert!(edge(Vec3::Z, Vec3::Z).lean(Vec3::Z).is_err());
-    let in_line = Surface::Plane {
-        origin: [0.0; 3],
-        u_axis: [1.0, 0.0, 0.0],
-        v_axis: [2.0, 0.0, 0.0],
-    };
+    let in_line = Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [2.0, 0.0, 0.0] };
     assert_eq!(outward(&in_line, true), None);
     let sides = [edge(Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 0.0))];
     assert!(wall_length(&sides).is_err());
@@ -464,11 +322,7 @@ fn a_pocket_wall_edge_is_concave_and_a_box_edge_convex() {
     match edge_corner(&up, &[wy, wx]).unwrap() {
         EdgeCorner::Concave { walls } => {
             assert!(close3(walls[0], Vec3::X) && close3(walls[1], Vec3::Y));
-            assert!(close(
-                walls[0].angle_between(walls[1]).unwrap(),
-                FRAC_PI_2,
-                1e-15
-            ));
+            assert!(close(walls[0].angle_between(walls[1]).unwrap(), FRAC_PI_2, 1e-15));
         }
         c => panic!("{c:?}"),
     }
@@ -480,51 +334,27 @@ fn a_pocket_wall_edge_is_concave_and_a_box_edge_convex() {
     // Two faces in one plane: smooth.
     let flat_a = face(Vec3::Y, true);
     let flat_b = face(Vec3::Y, false);
-    assert_eq!(
-        edge_corner(&up, &[flat_a, flat_b]).unwrap(),
-        EdgeCorner::Smooth
-    );
+    assert_eq!(edge_corner(&up, &[flat_a, flat_b]).unwrap(), EdgeCorner::Smooth);
 }
 
 #[test]
 fn a_relief_cylinder_runs_the_edge_and_its_extensions() {
     let walls = [Vec3::X, Vec3::Y];
-    let c = relief_cylinder(
-        &edge(Vec3::new(2.0, 3.0, 4.0), Vec3::new(2.0, 3.0, 10.0)),
-        walls,
-        [5.0, 5.0],
-        [0.0, 1.5],
-        &opts(Style::Normal),
-    )
-    .unwrap()
-    .unwrap();
+    let c = relief_cylinder(&edge(Vec3::new(2.0, 3.0, 4.0), Vec3::new(2.0, 3.0, 10.0)), walls, [5.0, 5.0], [0.0, 1.5], &opts(Style::Normal))
+        .unwrap()
+        .unwrap();
     let d = R * FRAC_1_SQRT_2;
     assert!(close3(c.base, Vec3::new(2.0 + d, 3.0 + d, 4.0)));
     assert!(close3(c.axis, Vec3::Z));
     assert_eq!((c.radius, c.height), (R, 7.5));
     // Extended below the start too, and running the other way.
-    let c = relief_cylinder(
-        &edge(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO),
-        walls,
-        [5.0, 5.0],
-        [2.0, 0.0],
-        &opts(Style::Normal),
-    )
-    .unwrap()
-    .unwrap();
+    let c = relief_cylinder(&edge(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO), walls, [5.0, 5.0], [2.0, 0.0], &opts(Style::Normal)).unwrap().unwrap();
     assert!(close3(c.base, Vec3::new(d, d, 8.0)));
     assert!(close3(c.axis, -Vec3::Z));
     assert_eq!(c.height, 8.0);
     // Skipped like a wedge.
-    let open = Options {
-        radius: R,
-        style: Style::Normal,
-        max_angle: 1.0,
-    };
-    assert_eq!(
-        relief_cylinder(&edge(Vec3::ZERO, Vec3::Z), walls, [1.0; 2], [0.0; 2], &open).unwrap(),
-        Err(Skip::TooOpen)
-    );
+    let open = Options { radius: R, style: Style::Normal, max_angle: 1.0 };
+    assert_eq!(relief_cylinder(&edge(Vec3::ZERO, Vec3::Z), walls, [1.0; 2], [0.0; 2], &open).unwrap(), Err(Skip::TooOpen));
 }
 
 #[test]
@@ -537,15 +367,7 @@ fn a_relief_clears_a_sloped_open_end() {
     let faces = [Some(n)];
     let e = extension(floor, top, &faces, R, 2.0 * R).unwrap();
     assert!(close(e, R + 2.0 * R * 2.0_f64.sqrt(), 1e-12));
-    let c = relief_cylinder(
-        &edge(floor, top),
-        [Vec3::X, Vec3::Y],
-        [1.0; 2],
-        [0.0, e],
-        &opts(Style::Normal),
-    )
-    .unwrap()
-    .unwrap();
+    let c = relief_cylinder(&edge(floor, top), [Vec3::X, Vec3::Y], [1.0; 2], [0.0, e], &opts(Style::Normal)).unwrap().unwrap();
     let cap = c.base + c.axis * c.height;
     for k in 0..64 {
         let phi = f64::from(k) * PI / 32.0;
@@ -553,16 +375,8 @@ fn a_relief_clears_a_sloped_open_end() {
         assert!((p - top).dot(n) >= 0.0, "{phi}");
     }
     // No face at the end: blind. A square top: the radius.
-    assert!(close(
-        extension(floor, top, &faces[..0], R, 2.0 * R).unwrap(),
-        0.0,
-        0.0
-    ));
-    assert!(close(
-        extension(floor, top, &[Some(Vec3::Z)], R, 2.0 * R).unwrap(),
-        R,
-        1e-12
-    ));
+    assert!(close(extension(floor, top, &faces[..0], R, 2.0 * R).unwrap(), 0.0, 0.0));
+    assert!(close(extension(floor, top, &[Some(Vec3::Z)], R, 2.0 * R).unwrap(), R, 1e-12));
 }
 
 #[test]
@@ -572,18 +386,7 @@ fn an_open_end_nearly_along_the_edge_skips_the_corner() {
     let up = edge(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 0.0, 10.0));
     let along_x = [edge(Vec3::new(0.0, 0.0, 4.0), Vec3::new(20.0, 0.0, 4.0))];
     let along_y = [edge(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 14.0, 4.0))];
-    let walls = [
-        Wall {
-            outward: Vec3::Y,
-            left: true,
-            sides: &along_x,
-        },
-        Wall {
-            outward: Vec3::X,
-            left: false,
-            sides: &along_y,
-        },
-    ];
+    let walls = [Wall { outward: Vec3::Y, left: true, sides: &along_x }, Wall { outward: Vec3::X, left: false, sides: &along_y }];
     let floor: &[Option<Vec3>] = &[Some(Vec3::Z)];
     let lean = Vec3::new(-FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0);
     let o = opts(Style::Normal);
@@ -595,10 +398,7 @@ fn an_open_end_nearly_along_the_edge_skips_the_corner() {
     assert!(close(c.height, 6.0 + R + 2.0 * R * 1e5, 1e-6), "{c:?}");
     // tan β = 10⁷: 3·10⁷ mm, past the largest size: that corner is skipped, never refused.
     let top: &[Option<Vec3>] = &[Some(lean + Vec3::Z * 1e-7)];
-    assert_eq!(
-        edge_relief(&up, &walls, [floor, top], &o).unwrap(),
-        EdgeRelief::Skipped(Skip::TooLong)
-    );
+    assert_eq!(edge_relief(&up, &walls, [floor, top], &o).unwrap(), EdgeRelief::Skipped(Skip::TooLong));
 }
 
 #[test]
@@ -606,61 +406,22 @@ fn ends_axes_and_planes() {
     // A floor facing up at the bottom of an edge running up: blind; the top face: open.
     let (top, floor) = (Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, 4.0));
     assert!(end_slope(top, floor, Vec3::Z).unwrap().is_none());
-    assert!(close(
-        end_slope(floor, top, Vec3::Z).unwrap().unwrap(),
-        0.0,
-        1e-12
-    ));
-    assert!(close(
-        end_slope(top, Vec3::Z, Vec3::new(0.0, 0.3, -1.0))
-            .unwrap()
-            .unwrap(),
-        0.3,
-        1e-12
-    ));
+    assert!(close(end_slope(floor, top, Vec3::Z).unwrap().unwrap(), 0.0, 1e-12));
+    assert!(close(end_slope(top, Vec3::Z, Vec3::new(0.0, 0.3, -1.0)).unwrap().unwrap(), 0.3, 1e-12));
     assert!(end_slope(floor, top, Vec3::X).unwrap().is_none());
     // An edge along the axis either way leans 0 from it; one off by 0.01 leans that much.
-    assert!(
-        edge(Vec3::ZERO, Vec3::new(0.0, 0.0, -2.0))
-            .lean(Vec3::new(0.0, 0.0, 5.0))
-            .unwrap()
-            <= 1e-9
-    );
-    assert!(
-        edge(Vec3::ZERO, Vec3::new(0.0, 0.01, 1.0))
-            .lean(Vec3::Z)
-            .unwrap()
-            > 1e-3
-    );
-    assert!(
-        edge(Vec3::ZERO, Vec3::new(0.0, 0.0001, 1.0))
-            .lean(Vec3::Z)
-            .unwrap()
-            <= 1e-3
-    );
-    let plane = Surface::Plane {
-        origin: [0.0; 3],
-        u_axis: [2.0, 0.0, 0.0],
-        v_axis: [0.0, 3.0, 0.0],
-    };
+    assert!(edge(Vec3::ZERO, Vec3::new(0.0, 0.0, -2.0)).lean(Vec3::new(0.0, 0.0, 5.0)).unwrap() <= 1e-9);
+    assert!(edge(Vec3::ZERO, Vec3::new(0.0, 0.01, 1.0)).lean(Vec3::Z).unwrap() > 1e-3);
+    assert!(edge(Vec3::ZERO, Vec3::new(0.0, 0.0001, 1.0)).lean(Vec3::Z).unwrap() <= 1e-3);
+    let plane = Surface::Plane { origin: [0.0; 3], u_axis: [2.0, 0.0, 0.0], v_axis: [0.0, 3.0, 0.0] };
     assert!(close3(outward(&plane, true).unwrap(), Vec3::Z));
     // Used against its natural normal by the shell: the other way.
     assert!(close3(outward(&plane, false).unwrap(), -Vec3::Z));
-    let through = Surface::PlaneThrough {
-        origin: [1.0, 1.0, 1.0],
-        u_point: [1.0, 2.0, 1.0],
-        v_point: [2.0, 1.0, 1.0],
-    };
+    let through = Surface::PlaneThrough { origin: [1.0, 1.0, 1.0], u_point: [1.0, 2.0, 1.0], v_point: [2.0, 1.0, 1.0] };
     assert!(close3(outward(&through, true).unwrap(), -Vec3::Z));
-    assert_eq!(
-        edge(Vec3::ZERO, Vec3::new(2.0, 4.0, 6.0)).middle(),
-        Vec3::new(1.0, 2.0, 3.0)
-    );
+    assert_eq!(edge(Vec3::ZERO, Vec3::new(2.0, 4.0, 6.0)).middle(), Vec3::new(1.0, 2.0, 3.0));
     // A wall is as long as its longest side.
-    let sides = [
-        edge(Vec3::ZERO, Vec3::new(3.0, 4.0, 0.0)),
-        edge(Vec3::ZERO, Vec3::new(0.0, 0.0, 2.0)),
-    ];
+    let sides = [edge(Vec3::ZERO, Vec3::new(3.0, 4.0, 0.0)), edge(Vec3::ZERO, Vec3::new(0.0, 0.0, 2.0))];
     assert_eq!(wall_length(&sides).unwrap(), 5.0);
     assert_eq!(wall_length(&[]).unwrap(), 0.0);
 }
@@ -672,28 +433,14 @@ fn an_edge_relief_reads_its_walls_and_ends() {
     let up = edge(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 0.0, 10.0));
     let along_x = [edge(Vec3::new(0.0, 0.0, 4.0), Vec3::new(20.0, 0.0, 4.0))];
     let along_y = [edge(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 14.0, 4.0))];
-    let walls = [
-        Wall {
-            outward: Vec3::Y,
-            left: true,
-            sides: &along_x,
-        },
-        Wall {
-            outward: Vec3::X,
-            left: false,
-            sides: &along_y,
-        },
-    ];
+    let walls = [Wall { outward: Vec3::Y, left: true, sides: &along_x }, Wall { outward: Vec3::X, left: false, sides: &along_y }];
     // The floor faces up, back along the edge: blind; the top faces up, on past it: open.
     let floor: &[Option<Vec3>] = &[Some(Vec3::Z)];
     let top: &[Option<Vec3>] = &[Some(Vec3::Z)];
-    let relief =
-        |style, ends: [&[Option<Vec3>]; 2]| match edge_relief(&up, &walls, ends, &opts(style))
-            .unwrap()
-        {
-            EdgeRelief::Relief(c) => c,
-            r => panic!("{r:?}"),
-        };
+    let relief = |style, ends: [&[Option<Vec3>]; 2]| match edge_relief(&up, &walls, ends, &opts(style)).unwrap() {
+        EdgeRelief::Relief(c) => c,
+        r => panic!("{r:?}"),
+    };
     let c = relief(Style::Normal, [floor, top]);
     let d = R * FRAC_1_SQRT_2;
     assert!(close3(c.base, Vec3::new(d, d, 4.0)));
@@ -705,34 +452,16 @@ fn an_edge_relief_reads_its_walls_and_ends() {
     // A T-bone bites the longer wall (along x), or the shorter one.
     let long = relief(Style::TBone { side: Side::Longer }, [floor, top]);
     assert!(close3(long.base, Vec3::new(R, 0.0, 4.0)));
-    let short = relief(
-        Style::TBone {
-            side: Side::Shorter,
-        },
-        [floor, top],
-    );
+    let short = relief(Style::TBone { side: Side::Shorter }, [floor, top]);
     assert!(close3(short.base, Vec3::new(0.0, R, 4.0)));
     // The same edge on a box's outside, and between two faces of one plane.
     let outside = [face(Vec3::Y, false), face(Vec3::X, true)];
-    assert_eq!(
-        edge_relief(&up, &outside, [floor, top], &opts(Style::Normal)).unwrap(),
-        EdgeRelief::Skipped(Skip::Convex)
-    );
+    assert_eq!(edge_relief(&up, &outside, [floor, top], &opts(Style::Normal)).unwrap(), EdgeRelief::Skipped(Skip::Convex));
     let flat = [face(Vec3::Y, true), face(Vec3::Y, false)];
-    assert_eq!(
-        edge_relief(&up, &flat, [floor, top], &opts(Style::Normal)).unwrap(),
-        EdgeRelief::Smooth
-    );
+    assert_eq!(edge_relief(&up, &flat, [floor, top], &opts(Style::Normal)).unwrap(), EdgeRelief::Smooth);
     // A corner more open than the largest angle.
-    let narrow = Options {
-        radius: R,
-        style: Style::Normal,
-        max_angle: 1.0,
-    };
-    assert_eq!(
-        edge_relief(&up, &walls, [floor, top], &narrow).unwrap(),
-        EdgeRelief::Skipped(Skip::TooOpen)
-    );
+    let narrow = Options { radius: R, style: Style::Normal, max_angle: 1.0 };
+    assert_eq!(edge_relief(&up, &walls, [floor, top], &narrow).unwrap(), EdgeRelief::Skipped(Skip::TooOpen));
 }
 
 #[test]
@@ -742,18 +471,7 @@ fn a_relief_stops_short_of_a_tilted_blind_floor() {
     let up = edge(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 0.0, 10.0));
     let along_x = [edge(Vec3::new(0.0, 0.0, 4.0), Vec3::new(20.0, 0.0, 4.0))];
     let along_y = [edge(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 14.0, 4.0))];
-    let walls = [
-        Wall {
-            outward: Vec3::Y,
-            left: true,
-            sides: &along_x,
-        },
-        Wall {
-            outward: Vec3::X,
-            left: false,
-            sides: &along_y,
-        },
-    ];
+    let walls = [Wall { outward: Vec3::Y, left: true, sides: &along_x }, Wall { outward: Vec3::X, left: false, sides: &along_y }];
     let top: &[Option<Vec3>] = &[Some(Vec3::Z)];
     let here = Vec3::new(0.0, 0.0, 4.0);
     let o = opts(Style::Normal);
@@ -768,17 +486,11 @@ fn a_relief_stops_short_of_a_tilted_blind_floor() {
         };
         let back = 2.0 * R * det::tan(beta);
         assert!((c.base.z - (4.0 + back)).abs() < 1e-9, "β = {beta}: {c:?}");
-        assert!(
-            (c.height - (6.0 + R - back)).abs() < 1e-9,
-            "β = {beta}: {c:?}"
-        );
+        assert!((c.height - (6.0 + R - back)).abs() < 1e-9, "β = {beta}: {c:?}");
         for k in 0..64 {
             let a = f64::from(k) * PI / 32.0;
             let p = c.base + Vec3::new(det::cos(a), det::sin(a), 0.0) * R;
-            assert!(
-                n.dot(p - here) >= -1e-9,
-                "β = {beta}: {p:?} under the floor"
-            );
+            assert!(n.dot(p - here) >= -1e-9, "β = {beta}: {p:?} under the floor");
         }
         // Tilted the other way the floor falls away under the relief: nothing to stop short of.
         let n = Vec3::Z * det::cos(beta) - lean * det::sin(beta);
@@ -801,10 +513,7 @@ fn a_relief_stops_short_of_a_tilted_blind_floor() {
     let lean = Vec3::new(-FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0);
     let steep_n = (Vec3::Z * 0.05 + lean).unitize().unwrap();
     let steep: &[Option<Vec3>] = &[Some(steep_n)];
-    assert_eq!(
-        edge_relief(&up, &walls, [steep, top], &o).unwrap(),
-        EdgeRelief::Skipped(Skip::Overhang)
-    );
+    assert_eq!(edge_relief(&up, &walls, [steep, top], &o).unwrap(), EdgeRelief::Skipped(Skip::Overhang));
     // A floor that leaves `left` of the relief's 6 + R: 2R·tan β = 6 + R − left. 10⁻³ mm
     // left is cut; 10⁻⁷ mm, within the zone tolerance, is a sliver: skipped as an overhang.
     let leaving = |left: f64| {

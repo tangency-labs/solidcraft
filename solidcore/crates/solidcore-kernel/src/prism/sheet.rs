@@ -454,7 +454,7 @@ pub fn sheet_regions(k: &Kernel, b: &Brep, frame: &Frame, tol: f64) -> Result<Sh
 /// # Errors
 ///
 /// Those of [`sheet_regions`], and `keep`'s.
-pub(crate) fn planar_face_regions(
+pub fn planar_face_regions(
     k: &Kernel,
     b: &Brep,
     frame: &Frame,
@@ -673,7 +673,7 @@ fn canonical_with_data<T>(regions: &mut Vec<RegionWithData<T>>, tol: f64) -> Res
 }
 
 /// [`canonical_with_data`] for regions that carry no segment data.
-pub(crate) fn canonical(regions: &mut Vec<Region2>, tol: f64) -> Result<()> {
+pub fn canonical(regions: &mut Vec<Region2>, tol: f64) -> Result<()> {
     let mut with: Vec<RegionWithData<()>> = std::mem::take(regions)
         .into_iter()
         .map(|region| RegionWithData {

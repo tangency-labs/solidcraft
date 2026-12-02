@@ -1,5 +1,5 @@
 //! Why numbers give no teeth, in solidcore's terms: the failures of the tooth module
-//! ([`crate::teeth`]).
+//! (`solidcraft_features_shaft_spline`).
 //!
 //! Upstream: none. The tooth module makes the outlines of splined shafts and hubs from plain
 //! numbers. A number that is not finite or lies outside what is accepted is refused as
@@ -24,7 +24,7 @@
 //! | [`TeethFailure::NotProved`]    | `SM_ERR`                 |
 //!
 //! Deviations: not upstream. A failure says in plain words what to change; no failure names an
-//! entity. The failure's `operation` path says which public function of `crate::teeth` refused.
+//! entity. The failure's `operation` path says which public function of `solidcraft_features_shaft_spline` refused.
 
 use super::{ErrorKind, Failure, Reason, SM_ERR};
 
@@ -56,7 +56,7 @@ pub enum TeethFailure {
     /// Each number is acceptable, but together they do not make teeth: why, as a typed reason.
     Invalid(Why),
     /// The shaft-spline planner's refusal, or one of a tooth profile: the number to change and
-    /// why (`crate::teeth::shaft_spline`, `crate::teeth::section`).
+    /// why (`solidcraft_features_shaft_spline::shaft_spline`, `solidcraft_features_shaft_spline::section`).
     Refused(PlanRefusal),
     /// A bound could not be proved within the work allowed.
     NotProved {
@@ -462,7 +462,7 @@ impl core::fmt::Display for Why {
 }
 
 /// A number of a shaft spline that a refusal is about: one variant for each number of
-/// [`crate::teeth::shaft_spline::SplineNumbers`] the planner names. An application maps each to
+/// `solidcraft_features_shaft_spline::shaft_spline::SplineNumbers` the planner names. An application maps each to
 /// its own parameter; [`SplineQuantity::words`] names it in plain English.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SplineQuantity {
@@ -1123,7 +1123,7 @@ impl crate::SolidError {
     /// `failure`.
     #[must_use]
     #[track_caller]
-    pub(crate) fn teeth(operation: &'static str, failure: TeethFailure) -> Self {
+    pub fn teeth(operation: &'static str, failure: TeethFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 

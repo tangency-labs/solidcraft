@@ -5,8 +5,8 @@
 //! axes are parallel and nearer than their radii together over a shared stretch, and are two holes
 //! otherwise. Directions are compared as unit vectors; lengths in the model's units.
 
-use crate::geom::geom_utility::p1::line_point_distance;
-use crate::geom::vector3d::Vec3;
+use solidcore::geom::geom_utility::p1::line_point_distance;
+use solidcore::geom::vector3d::Vec3;
 
 /// How far apart, relative to `1 + radius`, two axes may be and still be one.
 const COAXIAL: f64 = 1.0e-4;
@@ -67,10 +67,7 @@ pub fn across(origin: Vec3, axis: Vec3, p: Vec3) -> f64 {
 /// through bore (the whole axis).
 fn stretch(bore: &Bore, along: &Bore) -> Option<[f64; 2]> {
     let [floor, start] = bore.ends?;
-    let (p, q) = (
-        floor.distance_along(along.origin, along.axis),
-        start.distance_along(along.origin, along.axis),
-    );
+    let (p, q) = (floor.distance_along(along.origin, along.axis), start.distance_along(along.origin, along.axis));
     Some([p.min(q), p.max(q)])
 }
 
@@ -109,46 +106,24 @@ pub fn relate(a: &Bore, b: &Bore) -> Relation {
 mod tests {
     use super::*;
 
-    const Z: Vec3 = Vec3 {
-        x: 0.0,
-        y: 0.0,
-        z: 1.0,
-    };
+    const Z: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 };
 
     fn bore(x: f64, radius: f64, ends: Option<[f64; 2]>) -> Bore {
         let at = |z: f64| Vec3 { x, y: 0.0, z };
-        Bore {
-            origin: at(0.0),
-            axis: Z,
-            radius,
-            ends: ends.map(|[f, s]| [at(f), at(s)]),
-        }
+        Bore { origin: at(0.0), axis: Z, radius, ends: ends.map(|[f, s]| [at(f), at(s)]) }
     }
 
     /// Through bores on one axis are one hole; on parallel axes nearer than the radii together they
     /// run into each other; just past touching they are two.
     #[test]
     fn through_bores_are_one_hole_run_together_or_two() {
-        assert_eq!(
-            relate(&bore(0.0, 3.0, None), &bore(0.0, 3.0, None)),
-            Relation::Same
-        );
-        assert_eq!(
-            relate(&bore(0.0, 3.0, None), &bore(5.0, 3.0, None)),
-            Relation::RunTogether
-        );
+        assert_eq!(relate(&bore(0.0, 3.0, None), &bore(0.0, 3.0, None)), Relation::Same);
+        assert_eq!(relate(&bore(0.0, 3.0, None), &bore(5.0, 3.0, None)), Relation::RunTogether);
         // Touching, and within a millionth of it either way: run together. Past it: apart.
         for x in [5.99999, 6.0, 6.0000001] {
-            assert_eq!(
-                relate(&bore(0.0, 3.0, None), &bore(x, 3.0, None)),
-                Relation::RunTogether,
-                "{x}"
-            );
+            assert_eq!(relate(&bore(0.0, 3.0, None), &bore(x, 3.0, None)), Relation::RunTogether, "{x}");
         }
-        assert_eq!(
-            relate(&bore(0.0, 3.0, None), &bore(6.00002, 3.0, None)),
-            Relation::Apart
-        );
+        assert_eq!(relate(&bore(0.0, 3.0, None), &bore(6.00002, 3.0, None)), Relation::Apart);
     }
 
     /// Blind bores on parallel axes 3 apart (radii 3): over a shared stretch they run together, with
@@ -156,27 +131,12 @@ mod tests {
     #[test]
     fn blind_bores_count_only_where_they_share_a_stretch_of_the_axis() {
         let top = bore(0.0, 3.0, Some([3.0, 8.0]));
-        assert_eq!(
-            relate(&top, &bore(3.0, 3.0, Some([-8.0, -3.0]))),
-            Relation::Apart
-        );
-        assert_eq!(
-            relate(&top, &bore(3.0, 3.0, Some([5.0, 10.0]))),
-            Relation::RunTogether
-        );
-        assert_eq!(
-            relate(&top, &bore(0.0, 3.0, Some([-8.0, -3.0]))),
-            Relation::Apart
-        );
-        assert_eq!(
-            relate(&top, &bore(0.0, 3.0, Some([5.0, 10.0]))),
-            Relation::Same
-        );
+        assert_eq!(relate(&top, &bore(3.0, 3.0, Some([-8.0, -3.0]))), Relation::Apart);
+        assert_eq!(relate(&top, &bore(3.0, 3.0, Some([5.0, 10.0]))), Relation::RunTogether);
+        assert_eq!(relate(&top, &bore(0.0, 3.0, Some([-8.0, -3.0]))), Relation::Apart);
+        assert_eq!(relate(&top, &bore(0.0, 3.0, Some([5.0, 10.0]))), Relation::Same);
         // Meeting at a single level is no shared stretch.
-        assert_eq!(
-            relate(&top, &bore(0.0, 3.0, Some([-5.0, 3.0]))),
-            Relation::Apart
-        );
+        assert_eq!(relate(&top, &bore(0.0, 3.0, Some([-5.0, 3.0]))), Relation::Apart);
         // A through bore and a blind one on one axis are two holes; on parallel axes, one cut.
         assert_eq!(relate(&top, &bore(0.0, 3.0, None)), Relation::Apart);
         assert_eq!(relate(&top, &bore(4.0, 3.0, None)), Relation::RunTogether);
@@ -185,21 +145,8 @@ mod tests {
     /// Axes at an angle are no pair of parallel bores, whatever the distance between them.
     #[test]
     fn bores_at_an_angle_are_apart() {
-        let slanted = Bore {
-            origin: Vec3 {
-                x: 1.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            axis: Vec3 {
-                x: 0.3,
-                y: 0.0,
-                z: -1.0,
-            }
-            .unitize_or_z(),
-            radius: 3.0,
-            ends: None,
-        };
+        let slanted =
+            Bore { origin: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, axis: Vec3 { x: 0.3, y: 0.0, z: -1.0 }.unitize_or_z(), radius: 3.0, ends: None };
         assert_eq!(relate(&bore(0.0, 3.0, None), &slanted), Relation::Apart);
         assert!(Z.is_parallel_to(-Z, PARALLEL_DEG));
         assert!(!Z.is_parallel_to(slanted.axis, PARALLEL_DEG));

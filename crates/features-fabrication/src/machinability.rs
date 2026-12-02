@@ -1,5 +1,5 @@
 //! What a milling cutter can and cannot do to a body, read from the record's exact faces and
-//! edges (`super::query::Query`): the inside corners a round cutter leaves, the faces no setup
+//! edges (`solidcore::eval::query::Query`): the inside corners a round cutter leaves, the faces no setup
 //! reaches, and the walls too thin to hold.
 //!
 //! A *setup* is a direction the cutter comes from, along its axis. A face is *reached* from a
@@ -28,7 +28,7 @@
 //!   parallel planes are judged.
 //!
 //! Every face is read as its label says (the surface, not its NURBS form): `forward` of a
-//! `super::query::Face` is whether the shell uses the face along the natural normal of that
+//! `solidcore::eval::query::Face` is whether the shell uses the face along the natural normal of that
 //! label, and the caller turns it so when the record's NURBS form runs against its label. A
 //! round kept as a blend definition has no label here and is not seen.
 //!
@@ -36,12 +36,12 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::geometry::{Curve, Surface};
-use super::hole_stacks::{edge_points, frame_axis};
-use super::query::{Face, Loop, Query, Record};
-use super::vec::{v3, VecExt};
-use crate::error::{Result, SolidError};
-use crate::math::Vec3;
+use solidcore::error::{Result, SolidError};
+use solidcore::eval::geometry::{Curve, Surface};
+use solidcore::eval::query::{Face, Loop, Query, Record};
+use solidcore::eval::vec::{VecExt, v3};
+use solidcore::math::Vec3;
+use solidcraft_features_holes::hole_stacks::{edge_points, frame_axis};
 
 /// What [`analyse`] names in its refusals.
 const OP: &str = "machinability";
@@ -164,12 +164,7 @@ enum Skin {
     Plane(Vec3),
     /// A cylinder: a point and unit direction of its axis, its radius, and `1` where the
     /// material is inside (the normal points away from the axis), `-1` where outside.
-    Cylinder {
-        origin: Vec3,
-        axis: Vec3,
-        radius: f64,
-        sign: f64,
-    },
+    Cylinder { origin: Vec3, axis: Vec3, radius: f64, sign: f64 },
 }
 
 impl Skin {
@@ -177,9 +172,7 @@ impl Skin {
     fn normal_at(self, p: Vec3) -> Option<Vec3> {
         match self {
             Skin::Plane(n) => Some(n),
-            Skin::Cylinder {
-                origin, axis, sign, ..
-            } => {
+            Skin::Cylinder { origin, axis, sign, .. } => {
                 let rel = p - origin;
                 Some((rel - axis * rel.dot(axis)).normalized()? * sign)
             }
@@ -194,12 +187,7 @@ fn skin_of(surface: &Surface, forward: bool) -> Option<Skin> {
         if !(radius.is_finite() && *radius > 0.0) {
             return None;
         }
-        return Some(Skin::Cylinder {
-            origin,
-            axis,
-            radius: *radius,
-            sign: if forward { 1.0 } else { -1.0 },
-        });
+        return Some(Skin::Cylinder { origin, axis, radius: *radius, sign: if forward { 1.0 } else { -1.0 } });
     }
     crate::dogbone::outward(surface, forward).map(Skin::Plane)
 }
@@ -219,10 +207,7 @@ pub fn analyse(query: &Query, setups: &[Vec3], min_wall: f64) -> Result<Report> 
     }
     let mut units = Vec::new();
     for s in setups {
-        units.push(
-            s.normalized()
-                .ok_or_else(|| invalid("a setup needs a finite, non-zero direction"))?,
-        );
+        units.push(s.normalized().ok_or_else(|| invalid("a setup needs a finite, non-zero direction"))?);
     }
     if !(min_wall.is_finite() && (0.0..=MAX_WALL).contains(&min_wall)) {
         return Err(invalid("the wall limit must be from 0 to 10⁶ mm"));
@@ -233,24 +218,11 @@ pub fn analyse(query: &Query, setups: &[Vec3], min_wall: f64) -> Result<Report> 
     }
     let samples: Vec<Vec<Vec3>> = (0..record.edges.len())
         .map(|e| {
-            query
-                .edge_points(e, SAG)
-                .map(|pts| {
-                    pts.into_iter()
-                        .map(|(_, p)| p)
-                        .filter(|p| p.is_finite())
-                        .collect::<Vec<Vec3>>()
-                })
-                .unwrap_or_default()
+            query.edge_points(e, SAG).map(|pts| pts.into_iter().map(|(_, p)| p).filter(|p| p.is_finite()).collect::<Vec<Vec3>>()).unwrap_or_default()
         })
         .collect();
     let bounds: Vec<Vec<Vec3>> = record.faces.iter().map(|f| boundary(f, &samples)).collect();
-    let shadows = record
-        .faces
-        .len()
-        .saturating_mul(record.faces.len())
-        .saturating_mul(units.len())
-        <= MAX_RAY_WORK;
+    let shadows = record.faces.len().saturating_mul(record.faces.len()).saturating_mul(units.len()) <= MAX_RAY_WORK;
     let failed = std::cell::Cell::new(false);
     let reach = reachability(query, &bounds, &samples, &units, shadows, &failed);
     let (thin_walls, thin_walls_checked) = thin_walls(query, &bounds, min_wall);
@@ -267,10 +239,7 @@ pub fn analyse(query: &Query, setups: &[Vec3], min_wall: f64) -> Result<Report> 
 
 /// The refusal for a call this module cannot read.
 fn invalid(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput {
-        operation: OP,
-        reason,
-    }
+    SolidError::InvalidInput { operation: OP, reason }
 }
 
 /// The sampled points of a face's boundary: its edges' samples, and a vertex loop's point.
@@ -299,9 +268,7 @@ fn boundary(face: &Face, samples: &[Vec<Vec3>]) -> Vec<Vec3> {
 
 /// The first setup `direction` (a unit vector) runs along, either way round.
 fn along_setup(direction: Vec3, setups: &[Vec3]) -> Option<usize> {
-    setups
-        .iter()
-        .position(|d| direction.dot(*d).abs() >= PARALLEL)
+    setups.iter().position(|d| direction.dot(*d).abs() >= PARALLEL)
 }
 
 /// Whether some setup that does not run along `direction` is proven to reach every face of
@@ -311,13 +278,7 @@ fn along_setup(direction: Vec3, setups: &[Vec3]) -> Option<usize> {
 fn cleared(direction: Vec3, setups: &[Vec3], reach: &[Option<Row>], faces: &[usize]) -> bool {
     setups.iter().enumerate().any(|(i, d)| {
         direction.dot(*d).abs() < PARALLEL
-            && faces.iter().all(|f| {
-                reach
-                    .get(*f)
-                    .and_then(|r| r.as_ref())
-                    .and_then(|r| r.get(i))
-                    .is_some_and(|pair| pair.1)
-            })
+            && faces.iter().all(|f| reach.get(*f).and_then(|r| r.as_ref()).and_then(|r| r.get(i)).is_some_and(|pair| pair.1))
     })
 }
 
@@ -336,10 +297,7 @@ fn mean_of(points: &[Vec3]) -> Option<Vec3> {
 /// The point of `points` nearest their mean: a boundary point to name a face by.
 fn representative(points: &[Vec3]) -> Option<Vec3> {
     let mean = mean_of(points)?;
-    points
-        .iter()
-        .copied()
-        .min_by(|a, b| a.dist(mean).total_cmp(&b.dist(mean)))
+    points.iter().copied().min_by(|a, b| a.dist(mean).total_cmp(&b.dist(mean)))
 }
 
 /// Whether a face's loops use one edge twice: a cylinder closing round its axis.
@@ -363,8 +321,7 @@ fn interior(query: &Query, f: usize, skin: Skin, points: &[Vec3]) -> Option<(Vec
     let mean = mean_of(points)?;
     match skin {
         Skin::Plane(n) => {
-            let tries =
-                std::iter::once(mean).chain(points.iter().take(TRIES).map(|p| (mean + *p) * 0.5));
+            let tries = std::iter::once(mean).chain(points.iter().take(TRIES).map(|p| (mean + *p) * 0.5));
             for q in tries {
                 if query.face_contains(f, q, ACCEPT) {
                     return Some((q, n));
@@ -372,19 +329,12 @@ fn interior(query: &Query, f: usize, skin: Skin, points: &[Vec3]) -> Option<(Vec
             }
             None
         }
-        Skin::Cylinder {
-            origin,
-            axis,
-            radius,
-            sign,
-        } => {
+        Skin::Cylinder { origin, axis, radius, sign } => {
             let rel = mean - origin;
             let h = rel.dot(axis);
             let radial = (rel - axis * h).normalized()?;
             let q = origin + axis * h + radial * radius;
-            query
-                .face_contains(f, q, ACCEPT)
-                .then_some((q, radial * sign))
+            query.face_contains(f, q, ACCEPT).then_some((q, radial * sign))
         }
     }
 }
@@ -405,16 +355,7 @@ fn reachability(
     failed: &std::cell::Cell<bool>,
 ) -> Vec<Option<Row>> {
     // The lowest level of the body along each setup, from every edge's samples.
-    let lowest: Vec<f64> = setups
-        .iter()
-        .map(|d| {
-            samples
-                .iter()
-                .flatten()
-                .map(|p| p.dot(*d))
-                .fold(f64::INFINITY, f64::min)
-        })
-        .collect();
+    let lowest: Vec<f64> = setups.iter().map(|d| samples.iter().flatten().map(|p| p.dot(*d)).fold(f64::INFINITY, f64::min)).collect();
     query
         .record()
         .faces
@@ -422,9 +363,7 @@ fn reachability(
         .enumerate()
         .map(|(f, face)| {
             let points = bounds.get(f).map_or(&[][..], Vec::as_slice);
-            let (Some(forward), Some(surface), Some(first)) =
-                (face.forward, face.surface.as_ref(), points.first())
-            else {
+            let (Some(forward), Some(surface), Some(first)) = (face.forward, face.surface.as_ref(), points.first()) else {
                 return None;
             };
             let skin = skin_of(surface, forward)?;
@@ -441,11 +380,7 @@ fn reachability(
             if least.iter().any(|l| !l.is_finite()) {
                 return None;
             }
-            let sight = if shadows {
-                interior(query, f, skin, points)
-            } else {
-                None
-            };
+            let sight = if shadows { interior(query, f, skin, points) } else { None };
             Some(
                 least
                     .iter()
@@ -453,8 +388,7 @@ fn reachability(
                     .zip(&lowest)
                     .map(|((l, d), low)| {
                         // The underside: a plane square to the setup, at the lowest level.
-                        let base = matches!(skin, Skin::Plane(n) if n.dot(*d) <= -PARALLEL)
-                            && first.dot(*d) <= *low + LEVEL;
+                        let base = matches!(skin, Skin::Plane(n) if n.dot(*d) <= -PARALLEL) && first.dot(*d) <= *low + LEVEL;
                         if base {
                             (true, true)
                         } else if *l < -BACK {
@@ -477,12 +411,7 @@ fn reachability(
 /// Whether the ray from the inside point `sight` (and its normal) along `d` meets a face;
 /// `None` when there is no point, or a face the ray cannot be tested against exactly (which
 /// sets `failed`).
-fn shaded(
-    query: &Query,
-    sight: Option<(Vec3, Vec3)>,
-    d: Vec3,
-    failed: &std::cell::Cell<bool>,
-) -> Option<bool> {
+fn shaded(query: &Query, sight: Option<(Vec3, Vec3)>, d: Vec3, failed: &std::cell::Cell<bool>) -> Option<bool> {
     let (q, n) = sight?;
     if let Ok(hits) = query.ray(q + n * OFFSET, d, ACCEPT, f64::INFINITY) {
         Some(!hits.is_empty())
@@ -494,12 +423,7 @@ fn shaded(
 
 /// The concave cylinder faces whose axis runs along a setup, that do not close round it and
 /// that no other setup reaches.
-fn rounds(
-    record: &Record,
-    bounds: &[Vec<Vec3>],
-    setups: &[Vec3],
-    reach: &[Option<Row>],
-) -> Vec<Round> {
+fn rounds(record: &Record, bounds: &[Vec<Vec3>], setups: &[Vec3], reach: &[Option<Row>]) -> Vec<Round> {
     let mut out = Vec::new();
     for (f, face) in record.faces.iter().enumerate() {
         let Some(Surface::Cylinder { frame, radius }) = face.surface.as_ref() else {
@@ -526,23 +450,11 @@ fn rounds(
         let Some(at) = representative(points) else {
             continue;
         };
-        let (lo, hi) = points
-            .iter()
-            .map(|p| (*p - point).dot(axis))
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
-                (lo.min(h), hi.max(h))
-            });
+        let (lo, hi) = points.iter().map(|p| (*p - point).dot(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| (lo.min(h), hi.max(h)));
         if hi - lo <= LEVEL {
             continue;
         }
-        out.push(Round {
-            face: f,
-            radius: *radius,
-            axis,
-            setup,
-            depth: hi - lo,
-            at,
-        });
+        out.push(Round { face: f, radius: *radius, axis, setup, depth: hi - lo, at });
     }
     out
 }
@@ -593,21 +505,13 @@ fn corners(record: &Record, setups: &[Vec3], reach: &[Option<Row>]) -> Vec<Corne
         let Some(setup) = along_setup(direction, setups) else {
             continue;
         };
-        let (Some((out_a, into_a)), Some((out_b, into_b))) =
-            (wall(record, a, e, direction), wall(record, b, e, direction))
-        else {
+        let (Some((out_a, into_a)), Some((out_b, into_b))) = (wall(record, a, e, direction), wall(record, b, e, direction)) else {
             continue;
         };
         // Each face leans into the other's outside: an inside corner, of any angle but flat.
         let inside = into_a.dot(out_b) > CREASE && into_b.dot(out_a) > CREASE;
         if inside && !cleared(direction, setups, reach, &[a, b]) {
-            out.push(Corner {
-                edge: e,
-                faces: [a, b],
-                setup,
-                length: start.dist(end),
-                at: (start + end) * 0.5,
-            });
+            out.push(Corner { edge: e, faces: [a, b], setup, length: start.dist(end), at: (start + end) * 0.5 });
         }
     }
     out
@@ -637,10 +541,7 @@ fn across(n: Vec3) -> Option<(Vec3, Vec3)> {
 
 /// The extent of `points` along `u` and `v`: `[[u_min, u_max], [v_min, v_max]]`.
 fn extent(points: &[Vec3], u: Vec3, v: Vec3) -> [[f64; 2]; 2] {
-    let mut e = [
-        [f64::INFINITY, f64::NEG_INFINITY],
-        [f64::INFINITY, f64::NEG_INFINITY],
-    ];
+    let mut e = [[f64::INFINITY, f64::NEG_INFINITY], [f64::INFINITY, f64::NEG_INFINITY]];
     for p in points {
         for (range, axis) in e.iter_mut().zip([u, v]) {
             let h = p.dot(axis);
@@ -659,19 +560,11 @@ fn thin_walls(query: &Query, bounds: &[Vec<Vec3>], min_wall: f64) -> (Vec<ThinWa
     let record = query.record();
     let mut slabs = Vec::new();
     for (f, face) in record.faces.iter().enumerate() {
-        let (Some(forward), Some(surface), Some(point)) = (
-            face.forward,
-            face.surface.as_ref(),
-            bounds.get(f).and_then(|b| b.first()),
-        ) else {
+        let (Some(forward), Some(surface), Some(point)) = (face.forward, face.surface.as_ref(), bounds.get(f).and_then(|b| b.first())) else {
             continue;
         };
         if let Some(normal) = crate::dogbone::outward(surface, forward) {
-            slabs.push(Slab {
-                face: f,
-                normal,
-                point: *point,
-            });
+            slabs.push(Slab { face: f, normal, point: *point });
         }
     }
     let mut out = Vec::new();
@@ -690,9 +583,7 @@ fn thin_walls(query: &Query, bounds: &[Vec<Vec3>], min_wall: f64) -> (Vec<ThinWa
             if !(thickness > LEVEL && thickness < min_wall) {
                 continue;
             }
-            let (Some((u, v)), Some(pa), Some(pb)) =
-                (across(a.normal), bounds.get(a.face), bounds.get(b.face))
-            else {
+            let (Some((u, v)), Some(pa), Some(pb)) = (across(a.normal), bounds.get(a.face), bounds.get(b.face)) else {
                 continue;
             };
             let (ea, eb) = (extent(pa, u, v), extent(pb, u, v));
@@ -701,21 +592,12 @@ fn thin_walls(query: &Query, bounds: &[Vec<Vec3>], min_wall: f64) -> (Vec<ThinWa
             if !(hi[0] - lo[0] > LEVEL && hi[1] - lo[1] > LEVEL) {
                 continue;
             }
-            let grid = Grid {
-                axes: [u, v],
-                lo,
-                hi,
-                thickness,
-            };
+            let grid = Grid { axes: [u, v], lo, hi, thickness };
             let Ok(found) = overlap(query, a, b, &grid, &mut checks) else {
                 return (Vec::new(), false);
             };
             if let Some(at) = found {
-                out.push(ThinWall {
-                    faces: [a.face, b.face],
-                    thickness,
-                    at,
-                });
+                out.push(ThinWall { faces: [a.face, b.face], thickness, at });
             }
         }
     }
@@ -733,13 +615,7 @@ struct Grid {
 
 /// A point in the middle of the wall between slabs `a` and `b`, where a grid over the overlap
 /// has a point lying on both faces. `checks` counts the points tried over the whole call.
-fn overlap(
-    query: &Query,
-    a: &Slab,
-    b: &Slab,
-    grid: &Grid,
-    checks: &mut usize,
-) -> Result<Option<Vec3>, ()> {
+fn overlap(query: &Query, a: &Slab, b: &Slab, grid: &Grid, checks: &mut usize) -> Result<Option<Vec3>, ()> {
     let [u, v] = grid.axes;
     for i in 0..GRID {
         for j in 0..GRID {
@@ -751,9 +627,7 @@ fn overlap(
             let t = grid.lo[1] + (grid.hi[1] - grid.lo[1]) * ((j as f64 + 0.5) / GRID as f64);
             let on_a = a.point + u * (s - a.point.dot(u)) + v * (t - a.point.dot(v));
             let on_b = on_a - a.normal * grid.thickness;
-            if query.face_contains(a.face, on_a, ACCEPT)
-                && query.face_contains(b.face, on_b, ACCEPT)
-            {
+            if query.face_contains(a.face, on_a, ACCEPT) && query.face_contains(b.face, on_b, ACCEPT) {
                 return Ok(Some(on_a - a.normal * (grid.thickness * 0.5)));
             }
         }

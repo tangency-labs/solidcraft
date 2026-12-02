@@ -1,0 +1,8 @@
+//! # solidcore
+//!
+//! The kernel's one public crate (`docs/layers.md`): it holds no code, only the re-exports of the
+//! crates the kernel is built from, so every `solidcore::<module>::…` path names the same item
+//! wherever the module lives. The kernel's documentation is [`solidcore_kernel`]'s.
+#![forbid(unsafe_code)]
+
+pub use solidcore_kernel::*;

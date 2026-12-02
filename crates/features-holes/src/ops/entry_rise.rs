@@ -1,13 +1,13 @@
-//! Entry-face rise and run-on column re-entry queries ([`solidcore::geom::entry_rise`]):
+//! Entry-face rise and run-on column re-entry queries ([`crate::entry_rise`]):
 //! ops adapts records, bodies, and orders without performing floating-point arithmetic.
 
-use solidcore::geom::entry_rise as k;
+use crate::entry_rise as k;
 use solidcore_record::brep::Surface;
 
-use crate::body::Body;
-use crate::error::{Error, Result};
-use crate::order::{self, Order};
-use crate::session::with_body;
+use solidcore_ops::body::Body;
+use solidcore_ops::error::{Error, Result};
+use solidcore_ops::order::{self, Order};
+use solidcore_ops::session::with_body;
 
 pub use k::AnalyticSurface;
 
@@ -19,13 +19,7 @@ pub fn hole_frame(origin: [f64; 3], normal: [f64; 3], x_axis: [f64; 3]) -> [[f64
 
 /// Whether all eight corners of `[min, max]` satisfy `(corner - origin) · normal <= limit`.
 #[must_use]
-pub fn box_all_corners_below(
-    min: [f64; 3],
-    max: [f64; 3],
-    origin: [f64; 3],
-    normal: [f64; 3],
-    limit: f64,
-) -> bool {
+pub fn box_all_corners_below(min: [f64; 3], max: [f64; 3], origin: [f64; 3], normal: [f64; 3], limit: f64) -> bool {
     k::box_all_corners_below(min, max, origin, normal, limit)
 }
 
@@ -61,13 +55,7 @@ pub fn dot_greater(a: [f64; 3], b: [f64; 3], min_dot: f64) -> bool {
 
 /// Updated cylinder prism height clamped to `(position - base) · axis + low.max(0.0)`.
 #[must_use]
-pub fn prism_min_height(
-    height: f64,
-    position: [f64; 3],
-    base: [f64; 3],
-    axis: [f64; 3],
-    low: f64,
-) -> f64 {
+pub fn prism_min_height(height: f64, position: [f64; 3], base: [f64; 3], axis: [f64; 3], low: f64) -> f64 {
     k::prism_min_height(height, position, base, axis, low)
 }
 
@@ -92,23 +80,13 @@ pub fn planar_if_on_plane(
 
 /// Height offset `d0` from `position` to `foot` along `normal` and widened reach `r_reach`.
 #[must_use]
-pub fn effective_reach(
-    position: [f64; 3],
-    foot: [f64; 3],
-    normal: [f64; 3],
-    reach: f64,
-) -> (f64, f64) {
+pub fn effective_reach(position: [f64; 3], foot: [f64; 3], normal: [f64; 3], reach: f64) -> (f64, f64) {
     k::effective_reach(position, foot, normal, reach)
 }
 
 /// Upper bound on height above `foot` along `normal` from an enclosing box `bb`.
 #[must_use]
-pub fn max_box_rise(
-    bb: Option<([f64; 3], [f64; 3])>,
-    foot: [f64; 3],
-    normal: [f64; 3],
-    slack: f64,
-) -> f64 {
+pub fn max_box_rise(bb: Option<([f64; 3], [f64; 3])>, foot: [f64; 3], normal: [f64; 3], slack: f64) -> f64 {
     k::max_box_rise(bb, foot, normal, slack)
 }
 
@@ -150,13 +128,7 @@ pub fn spline_hull_contains(surface: &Surface, p: [f64; 3], tol: f64) -> bool {
 
 /// Sample points on a circle of radius `r_reach * ring` in the hole plane around `foot`.
 #[must_use]
-pub fn ray_sample_ring(
-    foot: [f64; 3],
-    n: [f64; 3],
-    r_reach: f64,
-    ring: f64,
-    count: usize,
-) -> Vec<[f64; 3]> {
+pub fn ray_sample_ring(foot: [f64; 3], n: [f64; 3], r_reach: f64, ring: f64, count: usize) -> Vec<[f64; 3]> {
     k::ray_sample_ring(foot, n, r_reach, ring, count)
 }
 
@@ -180,9 +152,7 @@ pub fn spline_face_entry_rise(
     let f = order::face(order, face)?;
     let converted = solidcore_convert::surface(surface).map_err(|_| Error::Argument)?;
     with_body("spline_face_entry_rise", body, |core_k, b| {
-        Ok(k::spline_face_entry_rise(
-            core_k, b, f, &converted, domain, foot, face_n, n, r_reach, tol,
-        ))
+        Ok(k::spline_face_entry_rise(core_k, b, f, &converted, domain, foot, face_n, n, r_reach, tol))
     })
 }
 
@@ -190,20 +160,9 @@ pub fn spline_face_entry_rise(
 ///
 /// # Errors
 /// [`Error::Argument`] for an invalid face index; kernel query errors.
-pub fn ray_face_entry_rise(
-    body: &Body,
-    order: &Order,
-    face: usize,
-    foot: [f64; 3],
-    n: [f64; 3],
-    r_reach: f64,
-) -> Result<f64> {
+pub fn ray_face_entry_rise(body: &Body, order: &Order, face: usize, foot: [f64; 3], n: [f64; 3], r_reach: f64) -> Result<f64> {
     let f = order::face(order, face)?;
-    with_body("ray_face_entry_rise", body, |core_k, b| {
-        Ok(k::ray_curved_entry_rise_in_brep(
-            core_k, b, f, foot, n, r_reach,
-        ))
-    })
+    with_body("ray_face_entry_rise", body, |core_k, b| Ok(k::ray_curved_entry_rise_in_brep(core_k, b, f, foot, n, r_reach)))
 }
 
 /// Whether `body` (an entry-column lump touching `origin`) re-enters material along `+normal`
@@ -212,15 +171,6 @@ pub fn ray_face_entry_rise(
 ///
 /// # Errors
 /// Kernel query errors from ray intersection or point classification.
-pub fn entry_lump_reentry(
-    body: &Body,
-    origin: [f64; 3],
-    normal: [f64; 3],
-    reach: f64,
-    top: f64,
-    slack: f64,
-) -> Result<Option<f64>> {
-    with_body("entry_lump_reentry", body, |core_k, b| {
-        k::entry_lump_reentry(core_k, b, origin, normal, reach, top, slack)
-    })
+pub fn entry_lump_reentry(body: &Body, origin: [f64; 3], normal: [f64; 3], reach: f64, top: f64, slack: f64) -> Result<Option<f64>> {
+    with_body("entry_lump_reentry", body, |core_k, b| k::entry_lump_reentry(core_k, b, origin, normal, reach, top, slack))
 }

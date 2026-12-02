@@ -6,20 +6,20 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
-use crate::error::Result;
-use crate::eval::spline::MAX_SPLINE_DEGREE;
-use crate::eval::vec::VecExt;
-use crate::eval::{EvalSurface, Surface, SurfaceEval};
-use crate::geom::tol::{brep_zone_tol_3d, xsect_tol_3d_from_zones, zone_tol3d, SmallTopoType};
-use crate::geom::vector3d::{Point3, Vec3};
-use crate::kernel::Kernel;
-use crate::mass::integrator::properties::region_material;
-use crate::math::det;
-use crate::query::api_queries::{face_normal_at_uv, face_parameters_at_point};
-use crate::query::brep::{face_hits, BrepClassifier, Ray};
-use crate::query::face::p1::point_on_face;
-use crate::topology::face::p2::{face_side_regions, faceuses};
-use crate::topology::{Brep, FaceId, FaceuseId, RegionId};
+use solidcore::error::Result;
+use solidcore::eval::spline::MAX_SPLINE_DEGREE;
+use solidcore::eval::vec::VecExt;
+use solidcore::eval::{EvalSurface, Surface, SurfaceEval};
+use solidcore::geom::tol::{SmallTopoType, brep_zone_tol_3d, xsect_tol_3d_from_zones, zone_tol3d};
+use solidcore::geom::vector3d::{Point3, Vec3};
+use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::region_material;
+use solidcore::math::det;
+use solidcore::query::api_queries::{face_normal_at_uv, face_parameters_at_point};
+use solidcore::query::brep::{BrepClassifier, Ray, face_hits};
+use solidcore::query::face::p1::point_on_face;
+use solidcore::topology::face::p2::{face_side_regions, faceuses};
+use solidcore::topology::{Brep, FaceId, FaceuseId, RegionId};
 
 /// An analytic face surface in plain data for entry-rise queries.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,30 +97,16 @@ fn any_perp(v: Vec3) -> Vec3 {
 pub fn hole_frame(origin: [f64; 3], normal: [f64; 3], x_axis: [f64; 3]) -> [[f64; 4]; 4] {
     let (o, n, x) = (v3(origin), v3(normal), v3(x_axis));
     let y = n.cross(x);
-    [
-        [x.x, y.x, n.x, 0.0],
-        [x.y, y.y, n.y, 0.0],
-        [x.z, y.z, n.z, 0.0],
-        [-x.dot(o), -y.dot(o), -n.dot(o), 1.0],
-    ]
+    [[x.x, y.x, n.x, 0.0], [x.y, y.y, n.y, 0.0], [x.z, y.z, n.z, 0.0], [-x.dot(o), -y.dot(o), -n.dot(o), 1.0]]
 }
 
 /// Whether all eight corners of `[min, max]` satisfy `(corner - origin) · normal <= limit`.
 #[must_use]
-pub fn box_all_corners_below(
-    min: [f64; 3],
-    max: [f64; 3],
-    origin: [f64; 3],
-    normal: [f64; 3],
-    limit: f64,
-) -> bool {
+pub fn box_all_corners_below(min: [f64; 3], max: [f64; 3], origin: [f64; 3], normal: [f64; 3], limit: f64) -> bool {
     let (o, n) = (v3(origin), v3(normal));
     (0..8).all(|i| {
-        let corner = Vec3::new(
-            if i & 1 == 0 { min[0] } else { max[0] },
-            if i & 2 == 0 { min[1] } else { max[1] },
-            if i & 4 == 0 { min[2] } else { max[2] },
-        );
+        let corner =
+            Vec3::new(if i & 1 == 0 { min[0] } else { max[0] }, if i & 2 == 0 { min[1] } else { max[1] }, if i & 4 == 0 { min[2] } else { max[2] });
         (corner - o).dot(n) <= limit
     })
 }
@@ -128,11 +114,8 @@ pub fn box_all_corners_below(
 /// Whether the finite, non-empty enclosing box `[min, max]` inflated by `tol` contains `point`.
 #[must_use]
 pub fn box_contains(min: [f64; 3], max: [f64; 3], point: [f64; 3], tol: f64) -> bool {
-    let valid = min.iter().chain(&max).chain(&point).all(|v| v.is_finite())
-        && tol.is_finite()
-        && min[0] <= max[0]
-        && min[1] <= max[1]
-        && min[2] <= max[2];
+    let valid =
+        min.iter().chain(&max).chain(&point).all(|v| v.is_finite()) && tol.is_finite() && min[0] <= max[0] && min[1] <= max[1] && min[2] <= max[2];
     if !valid {
         return true;
     }
@@ -170,13 +153,7 @@ pub fn dot_greater(a: [f64; 3], b: [f64; 3], min_dot: f64) -> bool {
 
 /// Updated cylinder prism height clamped to `(position - base) · axis + low.max(0.0)`.
 #[must_use]
-pub fn prism_min_height(
-    height: f64,
-    position: [f64; 3],
-    base: [f64; 3],
-    axis: [f64; 3],
-    low: f64,
-) -> f64 {
+pub fn prism_min_height(height: f64, position: [f64; 3], base: [f64; 3], axis: [f64; 3], low: f64) -> f64 {
     height.min((v3(position) - v3(base)).dot(v3(axis)) + low.max(0.0))
 }
 
@@ -212,30 +189,19 @@ pub fn planar_if_on_plane(
 /// Upper bound on height above `foot` along `normal` from an enclosing exact box `bb`, or
 /// `f64::INFINITY` when no enclosing box is known.
 #[must_use]
-pub fn max_box_rise(
-    bb: Option<([f64; 3], [f64; 3])>,
-    foot: [f64; 3],
-    normal: [f64; 3],
-    slack: f64,
-) -> f64 {
+pub fn max_box_rise(bb: Option<([f64; 3], [f64; 3])>, foot: [f64; 3], normal: [f64; 3], slack: f64) -> f64 {
     let Some((min, max)) = bb else {
         return f64::INFINITY;
     };
-    let valid = min.iter().chain(&max).all(|v| v.is_finite())
-        && min[0] <= max[0]
-        && min[1] <= max[1]
-        && min[2] <= max[2];
+    let valid = min.iter().chain(&max).all(|v| v.is_finite()) && min[0] <= max[0] && min[1] <= max[1] && min[2] <= max[2];
     if !valid {
         return f64::INFINITY;
     }
     let (ft, n) = (v3(foot), v3(normal));
     let mut max_h = 0.0_f64;
     for i in 0..8 {
-        let corner = Vec3::new(
-            if i & 1 == 0 { min[0] } else { max[0] },
-            if i & 2 == 0 { min[1] } else { max[1] },
-            if i & 4 == 0 { min[2] } else { max[2] },
-        );
+        let corner =
+            Vec3::new(if i & 1 == 0 { min[0] } else { max[0] }, if i & 2 == 0 { min[1] } else { max[1] }, if i & 4 == 0 { min[2] } else { max[2] });
         max_h = max_h.max((corner - ft).dot(n));
     }
     (max_h + slack).max(0.0)
@@ -244,12 +210,7 @@ pub fn max_box_rise(
 /// Height offset `d0` from `position` to `foot` along `normal` and the widened radial reach
 /// `r_reach` around `foot`.
 #[must_use]
-pub fn effective_reach(
-    position: [f64; 3],
-    foot: [f64; 3],
-    normal: [f64; 3],
-    reach: f64,
-) -> (f64, f64) {
+pub fn effective_reach(position: [f64; 3], foot: [f64; 3], normal: [f64; 3], reach: f64) -> (f64, f64) {
     let (pos, ft, n) = (v3(position), v3(foot), v3(normal));
     let d0 = (ft - pos).dot(n);
     let r_reach = if ft.dist(pos) <= 1e-9 {
@@ -272,25 +233,14 @@ pub fn analytic_surface_normal(surf: AnalyticSurface, p: [f64; 3]) -> Option<[f6
             let v = pt - orig;
             (v - ax * v.dot(ax)).normalized().map(arr)
         }
-        AnalyticSurface::Cone {
-            apex,
-            axis,
-            half_angle,
-        } => {
+        AnalyticSurface::Cone { apex, axis, half_angle } => {
             let (ap, ax) = (v3(apex), v3(axis));
             let v = pt - ap;
             let out = (v - ax * v.dot(ax)).normalized()?;
-            (out * det::cos(half_angle) - ax * det::sin(half_angle))
-                .normalized()
-                .map(arr)
+            (out * det::cos(half_angle) - ax * det::sin(half_angle)).normalized().map(arr)
         }
         AnalyticSurface::Sphere { center, .. } => (pt - v3(center)).normalized().map(arr),
-        AnalyticSurface::Torus {
-            center,
-            axis,
-            major,
-            ..
-        } => {
+        AnalyticSurface::Torus { center, axis, major, .. } => {
             let (ctr, ax) = (v3(center), v3(axis));
             let v = pt - ctr;
             let ring = ctr + (v - ax * v.dot(ax)).normalized()? * major;
@@ -305,42 +255,23 @@ pub fn analytic_nearest_dist(surf: AnalyticSurface, p: [f64; 3]) -> Option<f64> 
     let pt = v3(p);
     match surf {
         AnalyticSurface::Plane { normal, point } => Some((pt - v3(point)).dot(v3(normal)).abs()),
-        AnalyticSurface::Cylinder {
-            origin,
-            axis,
-            radius,
-        } => {
+        AnalyticSurface::Cylinder { origin, axis, radius } => {
             let (orig, ax) = (v3(origin), v3(axis));
             let v = pt - orig;
             let radial = (v - ax * v.dot(ax)).len();
             Some((radial - radius).abs())
         }
-        AnalyticSurface::Sphere { center, radius } => {
-            Some(((pt - v3(center)).len() - radius).abs())
-        }
-        AnalyticSurface::Cone {
-            apex,
-            axis,
-            half_angle,
-        } => {
+        AnalyticSurface::Sphere { center, radius } => Some(((pt - v3(center)).len() - radius).abs()),
+        AnalyticSurface::Cone { apex, axis, half_angle } => {
             let (ap, ax) = (v3(apex), v3(axis));
             let v = pt - ap;
             let z = v.dot(ax);
             let r = (v - ax * z).len();
             let (sa, ca) = det::sin_cos(half_angle);
             let along = z * ca + r * sa;
-            if along <= 0.0 {
-                Some(v.len())
-            } else {
-                Some((r * ca - z * sa).abs())
-            }
+            if along <= 0.0 { Some(v.len()) } else { Some((r * ca - z * sa).abs()) }
         }
-        AnalyticSurface::Torus {
-            center,
-            axis,
-            major,
-            minor,
-        } => {
+        AnalyticSurface::Torus { center, axis, major, minor } => {
             let (ctr, ax) = (v3(center), v3(axis));
             let v = pt - ctr;
             let z = v.dot(ax);
@@ -370,36 +301,15 @@ pub fn analytic_entry_rise(
     let (d0, r_reach) = effective_reach(position, foot, normal, reach);
     let ft = v3(foot);
     let rise_from_foot = match surf {
-        AnalyticSurface::Plane { normal: p_n, .. } => {
-            planar_entry_rise(p_n, normal, r_reach).unwrap_or(0.0)
-        }
-        AnalyticSurface::Cylinder {
-            origin,
-            axis,
-            radius,
-        } => cylinder_entry_rise(v3(origin), v3(axis), radius, ft, fn_v, n, r_reach),
-        AnalyticSurface::Sphere { center, radius } => {
-            sphere_entry_rise(v3(center), radius, ft, fn_v, n, r_reach)
-        }
-        AnalyticSurface::Cone {
-            apex,
-            axis,
-            half_angle,
-        } => cone_entry_rise(v3(apex), v3(axis), half_angle, ft, fn_v, n, r_reach, bb),
-        AnalyticSurface::Torus {
-            center,
-            axis,
-            major,
-            minor,
-        } => torus_entry_rise(v3(center), v3(axis), major, minor, ft, fn_v, n, r_reach),
+        AnalyticSurface::Plane { normal: p_n, .. } => planar_entry_rise(p_n, normal, r_reach).unwrap_or(0.0),
+        AnalyticSurface::Cylinder { origin, axis, radius } => cylinder_entry_rise(v3(origin), v3(axis), radius, ft, fn_v, n, r_reach),
+        AnalyticSurface::Sphere { center, radius } => sphere_entry_rise(v3(center), radius, ft, fn_v, n, r_reach),
+        AnalyticSurface::Cone { apex, axis, half_angle } => cone_entry_rise(v3(apex), v3(axis), half_angle, ft, fn_v, n, r_reach, bb),
+        AnalyticSurface::Torus { center, axis, major, minor } => torus_entry_rise(v3(center), v3(axis), major, minor, ft, fn_v, n, r_reach),
     };
     let capped = rise_from_foot.min(max_box_rise(bb, foot, normal, tol));
     let total = d0 + capped;
-    if total.is_finite() {
-        total.max(0.0)
-    } else {
-        0.0
-    }
+    if total.is_finite() { total.max(0.0) } else { 0.0 }
 }
 
 fn golden_section_max(mut a: f64, mut b: f64, iters: usize, mut f: impl FnMut(f64) -> f64) -> f64 {
@@ -431,15 +341,7 @@ fn golden_section_max(mut a: f64, mut b: f64, iters: usize, mut f: impl FnMut(f6
     f(0.5 * (a + b))
 }
 
-fn cylinder_entry_rise(
-    origin: Vec3,
-    axis: Vec3,
-    radius: f64,
-    foot: Vec3,
-    face_n: Vec3,
-    n: Vec3,
-    r_reach: f64,
-) -> f64 {
+fn cylinder_entry_rise(origin: Vec3, axis: Vec3, radius: f64, foot: Vec3, face_n: Vec3, n: Vec3, r_reach: f64) -> f64 {
     const SAMPLES: usize = 64;
     if !(radius > 0.0 && radius.is_finite() && r_reach > 0.0 && r_reach.is_finite()) {
         return 0.0;
@@ -470,16 +372,10 @@ fn cylinder_entry_rise(
         let root_c = (1.0 - u * u).max(0.0).sqrt();
         let rad_term = (radius / r_uv) * (sign * root_c - cos_phi);
         let du = u + sin_phi;
-        let perp_rem = (r_reach * r_reach - radius * radius * du * du)
-            .max(0.0)
-            .sqrt();
+        let perp_rem = (r_reach * r_reach - radius * radius * du * du).max(0.0).sqrt();
         let ax_term = (n_a / r_uv) * perp_rem;
         let h = rad_term + ax_term;
-        if h.is_finite() {
-            h.max(0.0)
-        } else {
-            0.0
-        }
+        if h.is_finite() { h.max(0.0) } else { 0.0 }
     };
     let mut best_i = 0usize;
     let mut best_val = -1.0_f64;
@@ -491,31 +387,13 @@ fn cylinder_entry_rise(
             best_i = i;
         }
     }
-    let a = if best_i == 0 {
-        lo_s
-    } else {
-        lo_s + (hi_s - lo_s) * ((best_i - 1) as f64) / (SAMPLES as f64)
-    };
-    let b = if best_i == SAMPLES {
-        hi_s
-    } else {
-        lo_s + (hi_s - lo_s) * ((best_i + 1) as f64) / (SAMPLES as f64)
-    };
+    let a = if best_i == 0 { lo_s } else { lo_s + (hi_s - lo_s) * ((best_i - 1) as f64) / (SAMPLES as f64) };
+    let b = if best_i == SAMPLES { hi_s } else { lo_s + (hi_s - lo_s) * ((best_i + 1) as f64) / (SAMPLES as f64) };
     let refined = golden_section_max(a, b, 40, &eval);
-    best_val
-        .max(refined)
-        .max(eval((-sin_phi).max(lo_s).min(hi_s)))
-        .max(0.0)
+    best_val.max(refined).max(eval((-sin_phi).max(lo_s).min(hi_s))).max(0.0)
 }
 
-fn sphere_entry_rise(
-    center: Vec3,
-    radius: f64,
-    foot: Vec3,
-    face_n: Vec3,
-    n: Vec3,
-    r_reach: f64,
-) -> f64 {
+fn sphere_entry_rise(center: Vec3, radius: f64, foot: Vec3, face_n: Vec3, n: Vec3, r_reach: f64) -> f64 {
     if !(radius > 0.0 && radius.is_finite() && r_reach > 0.0 && r_reach.is_finite()) {
         return 0.0;
     }
@@ -535,11 +413,7 @@ fn sphere_entry_rise(
         let cos_b = (1.0 - sin_b * sin_b).max(0.0).sqrt();
         radius * (c - cos_b)
     };
-    if rise.is_finite() {
-        rise.max(0.0)
-    } else {
-        0.0
-    }
+    if rise.is_finite() { rise.max(0.0) } else { 0.0 }
 }
 
 fn cone_entry_rise(
@@ -552,11 +426,7 @@ fn cone_entry_rise(
     r_reach: f64,
     bb: Option<([f64; 3], [f64; 3])>,
 ) -> f64 {
-    if !(half_angle > 0.0
-        && half_angle < core::f64::consts::FRAC_PI_2
-        && r_reach > 0.0
-        && r_reach.is_finite())
-    {
+    if !(half_angle > 0.0 && half_angle < core::f64::consts::FRAC_PI_2 && r_reach > 0.0 && r_reach.is_finite()) {
         return 0.0;
     }
     let v_foot = foot - apex;
@@ -573,12 +443,7 @@ fn cone_entry_rise(
     let f_perp = (g0 - n * g0_n) * t0;
     let c_quad = f_perp.len2() - r_reach * r_reach;
     let t_cap = match bb {
-        Some((min, max))
-            if min.iter().chain(&max).all(|v| v.is_finite())
-                && min[0] <= max[0]
-                && min[1] <= max[1]
-                && min[2] <= max[2] =>
-        {
+        Some((min, max)) if min.iter().chain(&max).all(|v| v.is_finite()) && min[0] <= max[0] && min[1] <= max[1] && min[2] <= max[2] => {
             let (bmin, bmax) = (v3(min), v3(max));
             (bmax - apex).len().max((bmin - apex).len()) + (bmax - bmin).len()
         }
@@ -612,26 +477,16 @@ fn cone_entry_rise(
         } else {
             return 0.0;
         };
-        if h.is_finite() {
-            h.max(0.0)
-        } else {
-            0.0
-        }
+        if h.is_finite() { h.max(0.0) } else { 0.0 }
     };
     let r_ring = (t0 * sa).max(1e-6);
     let delta_local = (2.0 * r_reach / r_ring).min(core::f64::consts::PI);
     let mut best_theta = 0.0_f64;
     let mut best_val = eval(0.0);
     let mut best_step = delta_local / 32.0;
-    for (lo, hi, steps, step_scale) in [
-        (-delta_local, delta_local, 64usize, 2.0 * delta_local / 64.0),
-        (
-            0.0,
-            core::f64::consts::TAU,
-            64usize,
-            core::f64::consts::TAU / 64.0,
-        ),
-    ] {
+    for (lo, hi, steps, step_scale) in
+        [(-delta_local, delta_local, 64usize, 2.0 * delta_local / 64.0), (0.0, core::f64::consts::TAU, 64usize, core::f64::consts::TAU / 64.0)]
+    {
         for i in 0..=steps {
             let theta = lo + (hi - lo) * (i as f64) / (steps as f64);
             let v = eval(theta);
@@ -642,33 +497,11 @@ fn cone_entry_rise(
             }
         }
     }
-    best_val
-        .max(golden_section_max(
-            best_theta - best_step,
-            best_theta + best_step,
-            32,
-            &eval,
-        ))
-        .max(0.0)
+    best_val.max(golden_section_max(best_theta - best_step, best_theta + best_step, 32, &eval)).max(0.0)
 }
 
-fn torus_entry_rise(
-    center: Vec3,
-    axis: Vec3,
-    major: f64,
-    minor: f64,
-    foot: Vec3,
-    face_n: Vec3,
-    n: Vec3,
-    r_reach: f64,
-) -> f64 {
-    if !(major > 0.0
-        && minor > 0.0
-        && major.is_finite()
-        && minor.is_finite()
-        && r_reach > 0.0
-        && r_reach.is_finite())
-    {
+fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3, face_n: Vec3, n: Vec3, r_reach: f64) -> f64 {
+    if !(major > 0.0 && minor > 0.0 && major.is_finite() && minor.is_finite() && r_reach > 0.0 && r_reach.is_finite()) {
         return 0.0;
     }
     let rel = foot - center;
@@ -726,11 +559,7 @@ fn torus_entry_rise(
             return (best_h >= 0.0).then_some((best_h, best_phi));
         }
         let phi_m = det::atan2(e2_n, e1_n);
-        let phi_peak = if sign > 0.0 {
-            phi_m
-        } else {
-            phi_m + core::f64::consts::PI
-        };
+        let phi_peak = if sign > 0.0 { phi_m } else { phi_m + core::f64::consts::PI };
         let w_m = (u_theta * e2_n - axis * e1_n) / l_mer;
         // `w_m` is already unit, so `dq · w_m = p_c · w_m - sign * minor * sin(delta)`.
         let s_c = p_c.dot(w_m) / (sign * minor);
@@ -764,11 +593,7 @@ fn torus_entry_rise(
             let targets: &[f64] = if sign > 0.0 { &[0.0] } else { &[d_lo, d_hi] };
             for &tgt in targets {
                 if tgt < v_lo || tgt > v_hi {
-                    let mut in_d = if (tgt - v_lo).abs() < (tgt - v_hi).abs() {
-                        v_lo
-                    } else {
-                        v_hi
-                    };
+                    let mut in_d = if (tgt - v_lo).abs() < (tgt - v_hi).abs() { v_lo } else { v_hi };
                     let mut out_d = tgt;
                     for _ in 0..16 {
                         let mid = 0.5 * (in_d + out_d);
@@ -794,8 +619,7 @@ fn torus_entry_rise(
     };
 
     let delta_lin = (2.0 * (r_reach + minor) / major).min(core::f64::consts::PI);
-    let delta_sqrt =
-        det::acos((1.0 - 2.0 * (r_reach + minor) / major).clamp(-1.0, 1.0)).max(delta_lin);
+    let delta_sqrt = det::acos((1.0 - 2.0 * (r_reach + minor) / major).clamp(-1.0, 1.0)).max(delta_lin);
     let mut best_val = 0.0_f64;
     let mut best_theta = 0.0_f64;
     let mut best_phi = det::atan2(sn0.dot(axis), sn0.dot(u0));
@@ -803,12 +627,7 @@ fn torus_entry_rise(
     for (lo, hi, steps, step_scale) in [
         (-delta_lin, delta_lin, 32usize, 2.0 * delta_lin / 32.0),
         (-delta_sqrt, delta_sqrt, 32usize, 2.0 * delta_sqrt / 32.0),
-        (
-            0.0,
-            core::f64::consts::TAU,
-            32usize,
-            core::f64::consts::TAU / 32.0,
-        ),
+        (0.0, core::f64::consts::TAU, 32usize, core::f64::consts::TAU / 32.0),
     ] {
         for i in 0..=steps {
             let theta = lo + (hi - lo) * (i as f64) / (steps as f64);
@@ -822,21 +641,9 @@ fn torus_entry_rise(
             }
         }
     }
-    let (mut dt, mut dp) = (
-        best_step,
-        (r_reach / minor).min(core::f64::consts::FRAC_PI_4),
-    );
+    let (mut dt, mut dp) = (best_step, (r_reach / minor).min(core::f64::consts::FRAC_PI_4));
     for _ in 0..16 {
-        for (ot, op) in [
-            (dt, 0.0),
-            (-dt, 0.0),
-            (0.0, dp),
-            (0.0, -dp),
-            (dt, dp),
-            (-dt, -dp),
-            (dt, -dp),
-            (-dt, dp),
-        ] {
+        for (ot, op) in [(dt, 0.0), (-dt, 0.0), (0.0, dp), (0.0, -dp), (dt, dp), (-dt, -dp), (dt, -dp), (-dt, dp)] {
             if let Some((h, d_sq, _)) = eval_at(best_theta + ot, best_phi + op) {
                 if d_sq <= r_reach * r_reach + 1e-9 && h > best_val {
                     best_val = h;
@@ -848,11 +655,7 @@ fn torus_entry_rise(
         dt *= 0.5;
         dp *= 0.5;
     }
-    if best_val.is_finite() {
-        best_val.max(0.0)
-    } else {
-        0.0
-    }
+    if best_val.is_finite() { best_val.max(0.0) } else { 0.0 }
 }
 
 /// Whether the control-point hull of a B-spline / NURBS surface (inflated by `tol`) contains `p`.
@@ -898,13 +701,7 @@ pub fn spline_hull_contains(surface: &Surface, p: [f64; 3], tol: f64) -> bool {
 
 /// Sample points on a circle of radius `r_reach * ring` in the hole plane around `foot`.
 #[must_use]
-pub fn ray_sample_ring(
-    foot: [f64; 3],
-    n: [f64; 3],
-    r_reach: f64,
-    ring: f64,
-    count: usize,
-) -> Vec<[f64; 3]> {
+pub fn ray_sample_ring(foot: [f64; 3], n: [f64; 3], r_reach: f64, ring: f64, count: usize) -> Vec<[f64; 3]> {
     if count == 0 || !(r_reach > 0.0 && r_reach.is_finite()) {
         return Vec::new();
     }
@@ -942,11 +739,7 @@ fn face_normal_in_brep(k: &Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Option
     let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let face_tol = zone_tol3d(k, b.face(f).ok()?.tolerance);
     let xsect = xsect_tol_3d_from_zones(k, tol, face_tol);
-    let within = if xsect.is_finite() && xsect >= tol {
-        xsect
-    } else {
-        tol
-    };
+    let within = if xsect.is_finite() && xsect >= tol { xsect } else { tol };
     let uv = face_parameters_at_point(k, b, f, p, within).ok()??;
     let fu = outer_faceuse(b, f)?;
     let n = face_normal_at_uv(k, b, f, uv, fu).ok()?;
@@ -955,14 +748,7 @@ fn face_normal_in_brep(k: &Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Option
 
 /// Ray-scanned entry rise on a single face inside `Brep`, keeping hits whose face normal has
 /// `face_normal · n >= -1e-6`.
-pub fn ray_curved_entry_rise_in_brep(
-    k: &Kernel,
-    b: &mut Brep,
-    face: FaceId,
-    foot: [f64; 3],
-    n: [f64; 3],
-    r_reach: f64,
-) -> f64 {
+pub fn ray_curved_entry_rise_in_brep(k: &Kernel, b: &mut Brep, face: FaceId, foot: [f64; 3], n: [f64; 3], r_reach: f64) -> f64 {
     let (ft, n_v) = (v3(foot), v3(n));
     let x = any_perp(n_v);
     let y = n_v.cross(x);
@@ -1017,14 +803,7 @@ pub fn ray_curved_entry_rise_in_brep(
 }
 
 /// Blossoms a single degree-`degree` B-spline span `span` over `[ta, tb]` into Bézier poles.
-fn blossom_span_1d(
-    knots: &[f64],
-    degree: usize,
-    span: usize,
-    ta: f64,
-    tb: f64,
-    poles: &[[f64; 4]],
-) -> Option<Vec<[f64; 4]>> {
+fn blossom_span_1d(knots: &[f64], degree: usize, span: usize, ta: f64, tb: f64, poles: &[[f64; 4]]) -> Option<Vec<[f64; 4]>> {
     if poles.len() != degree + 1 {
         return None;
     }
@@ -1040,11 +819,7 @@ fn blossom_span_1d(
                 if !(b - a).is_finite() {
                     return None;
                 }
-                let (alpha, beta) = if b > a {
-                    ((u - a) / (b - a), (b - u) / (b - a))
-                } else {
-                    (0.0, 1.0)
-                };
+                let (alpha, beta) = if b > a { ((u - a) / (b - a), (b - u) / (b - a)) } else { (0.0, 1.0) };
                 let prev = *d.get(j - 1)?;
                 let curr = *d.get(j)?;
                 let blended = [
@@ -1081,12 +856,7 @@ fn split_bezier_1d(pts: &[[f64; 4]]) -> Option<SplitBezier> {
         for i in 0..(n - r) {
             let a = *work.get(i)?;
             let b = *work.get(i + 1)?;
-            *work.get_mut(i)? = [
-                0.5 * (a[0] + b[0]),
-                0.5 * (a[1] + b[1]),
-                0.5 * (a[2] + b[2]),
-                0.5 * (a[3] + b[3]),
-            ];
+            *work.get_mut(i)? = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2]), 0.5 * (a[3] + b[3])];
         }
         left.push(*work.first()?);
         right.push(*work.get(n - 1 - r)?);
@@ -1123,26 +893,8 @@ impl BezierPatch {
             }
         }
         Some((
-            Self {
-                nu: self.nu,
-                nv: self.nv,
-                net: left_net,
-                ua: self.ua,
-                ub: mid,
-                vc: self.vc,
-                vd: self.vd,
-                depth: self.depth + 1,
-            },
-            Self {
-                nu: self.nu,
-                nv: self.nv,
-                net: right_net,
-                ua: mid,
-                ub: self.ub,
-                vc: self.vc,
-                vd: self.vd,
-                depth: self.depth + 1,
-            },
+            Self { nu: self.nu, nv: self.nv, net: left_net, ua: self.ua, ub: mid, vc: self.vc, vd: self.vd, depth: self.depth + 1 },
+            Self { nu: self.nu, nv: self.nv, net: right_net, ua: mid, ub: self.ub, vc: self.vc, vd: self.vd, depth: self.depth + 1 },
         ))
     }
 
@@ -1162,37 +914,13 @@ impl BezierPatch {
             }
         }
         Some((
-            Self {
-                nu: self.nu,
-                nv: self.nv,
-                net: left_net,
-                ua: self.ua,
-                ub: self.ub,
-                vc: self.vc,
-                vd: mid,
-                depth: self.depth + 1,
-            },
-            Self {
-                nu: self.nu,
-                nv: self.nv,
-                net: right_net,
-                ua: self.ua,
-                ub: self.ub,
-                vc: mid,
-                vd: self.vd,
-                depth: self.depth + 1,
-            },
+            Self { nu: self.nu, nv: self.nv, net: left_net, ua: self.ua, ub: self.ub, vc: self.vc, vd: mid, depth: self.depth + 1 },
+            Self { nu: self.nu, nv: self.nv, net: right_net, ua: self.ua, ub: self.ub, vc: mid, vd: self.vd, depth: self.depth + 1 },
         ))
     }
 }
 
-fn patch_bounds_in_hole(
-    net: &[[f64; 4]],
-    foot: Vec3,
-    x: Vec3,
-    y: Vec3,
-    n: Vec3,
-) -> Option<(f64, f64, f64, f64, f64)> {
+fn patch_bounds_in_hole(net: &[[f64; 4]], foot: Vec3, x: Vec3, y: Vec3, n: Vec3) -> Option<(f64, f64, f64, f64, f64)> {
     let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut max_h = f64::NEG_INFINITY;
@@ -1235,13 +963,7 @@ pub fn spline_face_entry_rise(
     const MAX_SUBDIV_DEPTH: usize = 10;
     const MAX_PATCHES: usize = 2048;
     let [[u_min, u_max], [v_min, v_max]] = domain;
-    if !(u_min.is_finite()
-        && u_max.is_finite()
-        && v_min.is_finite()
-        && v_max.is_finite()
-        && u_min < u_max
-        && v_min < v_max)
-    {
+    if !(u_min.is_finite() && u_max.is_finite() && v_min.is_finite() && v_max.is_finite() && u_min < u_max && v_min < v_max) {
         return None;
     }
     let eval = SurfaceEval::new(surface).ok()?;
@@ -1250,11 +972,7 @@ pub fn spline_face_entry_rise(
     let u0 = u0.max(u_min).min(u_max);
     let v0 = v0.max(v_min).min(v_max);
     let (_, qu0, qv0) = eval.derivs(u0, v0)?;
-    let orient = if qu0.cross(qv0).dot(fn_v) >= 0.0 {
-        1.0
-    } else {
-        -1.0
-    };
+    let orient = if qu0.cross(qv0).dot(fn_v) >= 0.0 { 1.0 } else { -1.0 };
     let x = any_perp(n_v);
     let y = n_v.cross(x);
     let eval_uv = |u: f64, v: f64| -> Option<(Vec3, Vec3, Vec3, f64, f64, f64)> {
@@ -1262,21 +980,14 @@ pub fn spline_face_entry_rise(
         let dq = q - ft;
         let h = dq.dot(n_v);
         let d_perp_sq = (dq.len2() - h * h).max(0.0);
-        let sn_dot_n = (qu.cross(qv) * orient)
-            .normalized()
-            .map_or(0.0, |sn| sn.dot(n_v));
+        let sn_dot_n = (qu.cross(qv) * orient).normalized().map_or(0.0, |sn| sn.dot(n_v));
         Some((q, qu, qv, h, d_perp_sq, sn_dot_n))
     };
     let mut best_h = 0.0_f64;
     let mut best_uv = [u0, v0];
     let mut best_q = ft;
     let r_sq = r_reach * r_reach * (1.0 + 1e-6);
-    let consider = |best_h: &mut f64,
-                    best_uv: &mut [f64; 2],
-                    best_q: &mut Vec3,
-                    u: f64,
-                    v: f64|
-     -> Option<f64> {
+    let consider = |best_h: &mut f64, best_uv: &mut [f64; 2], best_q: &mut Vec3, u: f64, v: f64| -> Option<f64> {
         let (q, _, _, h, d_sq, sn_n) = eval_uv(u, v)?;
         if d_sq <= r_sq && sn_n >= -1e-6 && h > *best_h {
             *best_h = h;
@@ -1328,16 +1039,7 @@ pub fn spline_face_entry_rise(
     let (mut du, mut dv) = ((u_max - u_min) * 0.05, (v_max - v_min) * 0.05);
     for _ in 0..16 {
         let [cu, cv] = best_uv;
-        for (ou, ov) in [
-            (du, 0.0),
-            (-du, 0.0),
-            (0.0, dv),
-            (0.0, -dv),
-            (du, dv),
-            (-du, -dv),
-            (du, -dv),
-            (-du, dv),
-        ] {
+        for (ou, ov) in [(du, 0.0), (-du, 0.0), (0.0, dv), (0.0, -dv), (du, dv), (-du, -dv), (du, -dv), (-du, dv)] {
             let u = (cu + ou).max(u_min).min(u_max);
             let v = (cv + ov).max(v_min).min(v_max);
             consider(&mut best_h, &mut best_uv, &mut best_q, u, v);
@@ -1353,11 +1055,7 @@ pub fn spline_face_entry_rise(
         let [nu, nv] = nurbs.count();
         let [uk, vk] = nurbs.knots();
         let ctrl = nurbs.ctrl();
-        if pu <= MAX_SPLINE_DEGREE
-            && pv <= MAX_SPLINE_DEGREE
-            && uk.len() == nu + pu + 1
-            && vk.len() == nv + pv + 1
-        {
+        if pu <= MAX_SPLINE_DEGREE && pv <= MAX_SPLINE_DEGREE && uk.len() == nu + pu + 1 && vk.len() == nv + pv + 1 {
             let mut stack = Vec::new();
             for su in pu..nu {
                 let Some(&u_a0) = uk.get(su) else {
@@ -1444,16 +1142,7 @@ pub fn spline_face_entry_rise(
                         }
                     }
                     if ok {
-                        stack.push(BezierPatch {
-                            nu: pu + 1,
-                            nv: pv + 1,
-                            net,
-                            ua,
-                            ub,
-                            vc,
-                            vd,
-                            depth: 0,
-                        });
+                        stack.push(BezierPatch { nu: pu + 1, nv: pv + 1, net, ua, ub, vc, vd, depth: 0 });
                     }
                 }
             }
@@ -1463,9 +1152,7 @@ pub fn spline_face_entry_rise(
                 if visited > MAX_PATCHES {
                     break;
                 }
-                let Some((min_x, max_x, min_y, max_y, max_h)) =
-                    patch_bounds_in_hole(&patch.net, ft, x, y, n_v)
-                else {
+                let Some((min_x, max_x, min_y, max_y, max_h)) = patch_bounds_in_hole(&patch.net, ft, x, y, n_v) else {
                     continue;
                 };
                 if max_h <= best_h + 1e-9 {
@@ -1491,13 +1178,7 @@ pub fn spline_face_entry_rise(
                 let um = 0.5 * (patch.ua + patch.ub);
                 let vm = 0.5 * (patch.vc + patch.vd);
                 let mut any_front = false;
-                for (su, sv) in [
-                    (um, vm),
-                    (patch.ua, patch.vc),
-                    (patch.ub, patch.vc),
-                    (patch.ua, patch.vd),
-                    (patch.ub, patch.vd),
-                ] {
+                for (su, sv) in [(um, vm), (patch.ua, patch.vc), (patch.ub, patch.vc), (patch.ua, patch.vd), (patch.ub, patch.vd)] {
                     if let Some(sn_n) = consider(&mut best_h, &mut best_uv, &mut best_q, su, sv) {
                         if sn_n >= -1e-6 {
                             any_front = true;
@@ -1507,16 +1188,8 @@ pub fn spline_face_entry_rise(
                 let far_x = min_x.abs().max(max_x.abs());
                 let far_y = min_y.abs().max(max_y.abs());
                 let all_inside = far_x * far_x + far_y * far_y <= r_sq;
-                if patch.depth < MAX_SUBDIV_DEPTH
-                    && max_h > best_h + tol.max(1e-4)
-                    && (any_front || !all_inside || patch.depth < 4)
-                {
-                    let split =
-                        if (patch.depth & 1 == 0 && patch.ub > patch.ua) || patch.vd <= patch.vc {
-                            patch.split_u()
-                        } else {
-                            patch.split_v()
-                        };
+                if patch.depth < MAX_SUBDIV_DEPTH && max_h > best_h + tol.max(1e-4) && (any_front || !all_inside || patch.depth < 4) {
+                    let split = if (patch.depth & 1 == 0 && patch.ub > patch.ua) || patch.vd <= patch.vc { patch.split_u() } else { patch.split_v() };
                     if let Some((a, b_p)) = split {
                         stack.push(a);
                         stack.push(b_p);
@@ -1538,10 +1211,7 @@ pub fn spline_face_entry_rise(
             let u = u0 + (best_uv[0] - u0) * mid;
             let v = v0 + (best_uv[1] - v0) * mid;
             if let Some((q, _, _, h, d_sq, sn_n)) = eval_uv(u, v) {
-                if d_sq <= r_sq
-                    && sn_n >= -1e-6
-                    && matches!(point_on_face(k, b, face, q, tol), Ok(Some(_)))
-                {
+                if d_sq <= r_sq && sn_n >= -1e-6 && matches!(point_on_face(k, b, face, q, tol), Ok(Some(_))) {
                     lo = mid;
                     trimmed_best = trimmed_best.max(h);
                 } else {
@@ -1559,15 +1229,7 @@ pub fn spline_face_entry_rise(
 /// Whether `b` (an entry-column lump touching `origin`) re-enters material along `+normal` after
 /// an air gap within `reach` of the axis (`z` in `[0, top]`), returning the lowest re-entry height
 /// found across a polar sample of the footprint.
-pub fn entry_lump_reentry(
-    k: &Kernel,
-    b: &mut Brep,
-    origin: [f64; 3],
-    normal: [f64; 3],
-    reach: f64,
-    top: f64,
-    slack: f64,
-) -> Result<Option<f64>> {
+pub fn entry_lump_reentry(k: &Kernel, b: &mut Brep, origin: [f64; 3], normal: [f64; 3], reach: f64, top: f64, slack: f64) -> Result<Option<f64>> {
     if !(reach > 0.0 && reach.is_finite() && top > 0.0 && top.is_finite()) {
         return Ok(None);
     }
@@ -1642,7 +1304,7 @@ pub fn entry_lump_reentry(
             let Ok(pc) = classifier.point_3d_classify(k, pt, zone_tol, true) else {
                 continue;
             };
-            if let Some(crate::error::EntityRef::Region(region)) = pc.object() {
+            if let Some(solidcore::error::EntityRef::Region(region)) = pc.object() {
                 if let Ok(mat) = region_material(classifier.brep(), region) {
                     if !mat {
                         saw_air = true;
@@ -1688,11 +1350,7 @@ mod tests {
             let x = -10.0 + 20.0 * (iu as f64) / ((nu - 1) as f64);
             for iv in 0..nv {
                 let y = -10.0 + 20.0 * (iv as f64) / ((nv - 1) as f64);
-                let z = if iu == 9 && (iv == 1 || iv == 2) {
-                    4.0
-                } else {
-                    0.0
-                };
+                let z = if iu == 9 && (iv == 1 || iv == 2) { 4.0 } else { 0.0 };
                 col.push([x, y, z]);
             }
             rows.push(col);
@@ -1703,11 +1361,7 @@ mod tests {
         }
         uk.extend(vec![1.0; 4]);
         let vk = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-        let surf = Surface::Spline {
-            u_knots: uk,
-            v_knots: vk,
-            points: rows,
-        };
+        let surf = Surface::Spline { u_knots: uk, v_knots: vk, points: rows };
         let eval = SurfaceEval::new(&surf).unwrap();
         let SurfaceEval::Eval(EvalSurface::Nurbs(nurbs), _) = &eval else {
             panic!("expected nurbs");

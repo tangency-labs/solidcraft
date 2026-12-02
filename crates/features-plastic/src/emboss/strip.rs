@@ -7,7 +7,7 @@ use solidcore_record::{Loop2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 
 use super::{crossings, fail};
-use crate::Result;
+use solidcraft_kernel::Result;
 
 /// Where a loop crosses a seam line: the line, the height there, and its number in the emboss
 /// (the vertex the pieces either side share).

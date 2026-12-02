@@ -3,9 +3,9 @@
 #![allow(clippy::unwrap_used)]
 
 use solidcore::math::Vec3;
-use solidcore::plate_contact::{Contact, PairSkip, Plane};
 use solidcore_ops::make_box;
 use solidcore_ops::session;
+use solidcraft_features_fabrication::ops::plate_contact::{Contact, PairSkip, Plane, PlateBody as _};
 
 fn all_fixes() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
@@ -43,8 +43,5 @@ fn bottom_under_wall_is_swapped() {
     let top = plane([0.0, 0.0, 6.0], Vec3::Z);
     let forward = bottom.plate_pair(&wall, foot, TOL).unwrap();
     assert!(forward.is_err(), "{forward:?}");
-    assert_eq!(
-        bottom.plate_pair_swapped(&wall, foot, top, TOL).unwrap(),
-        Err(PairSkip::Swapped)
-    );
+    assert_eq!(bottom.plate_pair_swapped(&wall, foot, top, TOL).unwrap(), Err(PairSkip::Swapped));
 }

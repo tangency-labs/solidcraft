@@ -1,5 +1,5 @@
 //! Dogbone reliefs: the recipe that finds the inside corners of a body a router's round bit
-//! cannot cut sharp, and the relief each gets, from the kernel's [`solidcore::dogbone`]
+//! cannot cut sharp, and the relief each gets, from the kernel's [`crate::dogbone`]
 //! primitive (which computes every point, direction and length).
 //!
 //! [`plan`] reads the body's record: each straight edge picked (or each straight edge along a
@@ -12,14 +12,14 @@
 //! [`plan`] says which edges it skipped and why. [`faces_at`] says which face a picked point
 //! means, on the exact faces.
 
-use solidcore::dogbone as k;
+use crate::dogbone as k;
 use solidcore::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, Shell};
 
-use crate::error::status;
-use crate::{Body, Error, Order, Result};
+use solidcore_ops::error::status;
+use solidcore_ops::{Body, Error, Order, Result};
 
-pub use solidcore::dogbone::{Options, Side, Skip, Style};
+pub use crate::dogbone::{Options, Side, Skip, Style};
 
 /// How far (radians) an edge may lean from the bit's axis and still run along it.
 pub const AXIS_TOLERANCE: f64 = 1.0e-6;
@@ -111,8 +111,7 @@ pub fn plan(body: &Brep, edges: &[usize], faces: &[usize], options: &BodyOptions
     if edges.len() > MAX_PICKS || faces.len() > MAX_PICKS {
         return Err(Error::Argument);
     }
-    if edges.iter().any(|e| *e >= body.edges.len()) || faces.iter().any(|f| *f >= body.faces.len())
-    {
+    if edges.iter().any(|e| *e >= body.edges.len()) || faces.iter().any(|f| *f >= body.faces.len()) {
         return Err(Error::Argument);
     }
     let along = options.along.map(vec3);
@@ -127,12 +126,7 @@ pub fn plan(body: &Brep, edges: &[usize], faces: &[usize], options: &BodyOptions
         }
         let before = out.skipped.len();
         relieve(body, *e, along, &relief, &mut out)?;
-        if out
-            .skipped
-            .iter()
-            .skip(before)
-            .any(|s| s.why == Why::NotAlong)
-        {
+        if out.skipped.iter().skip(before).any(|s| s.why == Why::NotAlong) {
             off_axis.push(*e);
         } else {
             seen.push(*e);
@@ -140,22 +134,12 @@ pub fn plan(body: &Brep, edges: &[usize], faces: &[usize], options: &BodyOptions
     }
     for f in faces {
         let Some(axis) = face_outward(body, *f)? else {
-            out.skipped.push(Skipped {
-                edge: None,
-                face: Some(*f),
-                at: face_point(body, *f),
-                why: Why::NotPlanar,
-            });
+            out.skipped.push(Skipped { edge: None, face: Some(*f), at: face_point(body, *f), why: Why::NotPlanar });
             continue;
         };
         let corners = face_corners(body, *f, axis)?;
         if corners.is_empty() {
-            out.skipped.push(Skipped {
-                edge: None,
-                face: Some(*f),
-                at: face_point(body, *f),
-                why: Why::NoCorners,
-            });
+            out.skipped.push(Skipped { edge: None, face: Some(*f), at: face_point(body, *f), why: Why::NoCorners });
         }
         for e in corners {
             if seen.contains(&e) {
@@ -165,8 +149,7 @@ pub fn plan(body: &Brep, edges: &[usize], faces: &[usize], options: &BodyOptions
             relieve(body, e, Some(axis), &relief, &mut out)?;
         }
     }
-    out.skipped
-        .retain(|s| !(s.why == Why::NotAlong && s.edge.is_some_and(|e| seen.contains(&e))));
+    out.skipped.retain(|s| !(s.why == Why::NotAlong && s.edge.is_some_and(|e| seen.contains(&e))));
     Ok(out)
 }
 
@@ -178,12 +161,7 @@ pub fn plan(body: &Brep, edges: &[usize], faces: &[usize], options: &BodyOptions
 /// # Errors
 /// [`Error::Argument`] for more than [`MAX_PICKS`] points, a point that is not finite, or a
 /// `reach` that is not finite or is negative; any other kernel error.
-pub fn faces_at(
-    body: &Body,
-    order: &Order,
-    points: &[[f64; 3]],
-    reach: f64,
-) -> Result<Vec<Option<usize>>> {
+pub fn faces_at(body: &Body, order: &Order, points: &[[f64; 3]], reach: f64) -> Result<Vec<Option<usize>>> {
     if points.len() > MAX_PICKS || !(reach.is_finite() && reach >= 0.0) {
         return Err(Error::Argument);
     }
@@ -208,24 +186,13 @@ pub fn faces_at(
 
 /// The relief of edge `e`, or why none, added to `out`: the record read here, the corner and
 /// its cylinder decided by the kernel ([`k::edge_relief`]).
-fn relieve(
-    body: &Brep,
-    e: usize,
-    along: Option<Vec3>,
-    options: &Options,
-    out: &mut Plan,
-) -> Result<()> {
+fn relieve(body: &Brep, e: usize, along: Option<Vec3>, options: &Options, out: &mut Plan) -> Result<()> {
     let Some(line) = ends(body, e) else {
         return Err(Error::Argument);
     };
     let at = record_vec3(line.middle());
     let skip = |why: Why, out: &mut Plan| {
-        out.skipped.push(Skipped {
-            edge: Some(e),
-            face: None,
-            at,
-            why,
-        });
+        out.skipped.push(Skipped { edge: Some(e), face: None, at, why });
     };
     let Some(edge) = body.edges.get(e) else {
         return Err(Error::Argument);
@@ -248,10 +215,7 @@ fn relieve(
         }
     };
     let (sides_a, sides_b) = (wall_sides(body, first, e), wall_sides(body, second, e));
-    let (Some(wa), Some(wb)) = (
-        wall(body, first, e, &sides_a)?,
-        wall(body, second, e, &sides_b)?,
-    ) else {
+    let (Some(wa), Some(wb)) = (wall(body, first, e, &sides_a)?, wall(body, second, e, &sides_b)?) else {
         skip(Why::NotPlanar, out);
         return Ok(());
     };
@@ -260,15 +224,9 @@ fn relieve(
     let at_end = end_faces(body, v1 as usize, [first, second])?;
     let at_ends = [at_start.as_slice(), at_end.as_slice()];
     match k::edge_relief(&line, &[wa, wb], at_ends, options).map_err(status)? {
-        k::EdgeRelief::Relief(c) => out.tools.push(Tool {
-            at,
-            cylinder: Cylinder {
-                base: record_vec3(c.base),
-                axis: record_vec3(c.axis),
-                radius: c.radius,
-                height: c.height,
-            },
-        }),
+        k::EdgeRelief::Relief(c) => out
+            .tools
+            .push(Tool { at, cylinder: Cylinder { base: record_vec3(c.base), axis: record_vec3(c.axis), radius: c.radius, height: c.height } }),
         k::EdgeRelief::Smooth => skip(Why::Smooth, out),
         k::EdgeRelief::Skipped(why) => skip(Why::Corner(why), out),
     }
@@ -289,10 +247,7 @@ fn record_vec3(v: Vec3) -> [f64; 3] {
 fn ends(body: &Brep, e: usize) -> Option<k::Edge> {
     let edge = body.edges.get(e)?;
     let [a, b] = edge.vertices;
-    Some(k::Edge {
-        start: vec3(body.vertices.get(a as usize)?.point),
-        end: vec3(body.vertices.get(b as usize)?.point),
-    })
+    Some(k::Edge { start: vec3(body.vertices.get(a as usize)?.point), end: vec3(body.vertices.get(b as usize)?.point) })
 }
 
 /// Face `f` as a wall of edge `e` beside its straight edges `sides` ([`k::Wall`]); `None` when
@@ -301,17 +256,12 @@ fn wall<'a>(body: &Brep, f: usize, e: usize, sides: &'a [k::Edge]) -> Result<Opt
     let Some(outward) = face_outward(body, f)? else {
         return Ok(None);
     };
-    let (Some(shell_forward), Some(loop_forward)) = (shell_sense(body, f), loop_sense(body, f, e))
-    else {
+    let (Some(shell_forward), Some(loop_forward)) = (shell_sense(body, f), loop_sense(body, f, e)) else {
         return Ok(None);
     };
     // Loops run counter-clockwise about the natural normal, the face on their left; the outward
     // normal is the natural one when the shell uses the face forward.
-    Ok(Some(k::Wall {
-        outward,
-        left: loop_forward == shell_forward,
-        sides,
-    }))
+    Ok(Some(k::Wall { outward, left: loop_forward == shell_forward, sides }))
 }
 
 /// Face `f`'s outward unit normal ([`k::outward`]), if it is planar and one shell uses it once.
@@ -409,11 +359,9 @@ fn faces_at_vertex(body: &Brep, v: usize) -> Vec<usize> {
     let mut out = Vec::new();
     for (i, face) in body.faces.iter().enumerate() {
         let touches = face.loops.iter().any(|lp| match lp {
-            Loop::Edges { edges } => edges.iter().any(|oe| {
-                body.edges
-                    .get(oe.edge as usize)
-                    .is_some_and(|ed| ed.vertices.iter().any(|x| *x as usize == v))
-            }),
+            Loop::Edges { edges } => {
+                edges.iter().any(|oe| body.edges.get(oe.edge as usize).is_some_and(|ed| ed.vertices.iter().any(|x| *x as usize == v)))
+            }
             Loop::Vertex { vertex } => *vertex as usize == v,
         });
         if touches {
@@ -446,8 +394,7 @@ fn face_corners(body: &Brep, f: usize, axis: Vec3) -> Result<Vec<usize>> {
     }
     let mut out = Vec::new();
     for (i, ed) in body.edges.iter().enumerate() {
-        if own.iter().any(|o| *o as usize == i) || !ed.vertices.iter().any(|v| vertices.contains(v))
-        {
+        if own.iter().any(|o| *o as usize == i) || !ed.vertices.iter().any(|v| vertices.contains(v)) {
             continue;
         }
         if !matches!(ed.curve, Curve::Line { .. }) || ed.nurbs.is_some() {
@@ -467,19 +414,14 @@ fn face_corners(body: &Brep, f: usize, axis: Vec3) -> Result<Vec<usize>> {
 fn face_point(body: &Brep, f: usize) -> [f64; 3] {
     let first = body.faces.get(f).and_then(|face| {
         face.loops.iter().find_map(|lp| match lp {
-            Loop::Edges { edges } => edges
-                .first()
-                .and_then(|oe| body.edges.get(oe.edge as usize))
-                .map(|ed| {
-                    let [first, _] = ed.vertices;
-                    first
-                }),
+            Loop::Edges { edges } => edges.first().and_then(|oe| body.edges.get(oe.edge as usize)).map(|ed| {
+                let [first, _] = ed.vertices;
+                first
+            }),
             Loop::Vertex { vertex } => Some(*vertex),
         })
     });
-    first
-        .and_then(|v| body.vertices.get(v as usize))
-        .map_or([0.0; 3], |v| v.point)
+    first.and_then(|v| body.vertices.get(v as usize)).map_or([0.0; 3], |v| v.point)
 }
 
 #[cfg(test)]

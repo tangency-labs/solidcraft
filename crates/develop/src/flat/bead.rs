@@ -22,17 +22,17 @@
 //!
 //! Deviations: none (no upstream counterpart).
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::fold::Fold;
 use super::layout::crossings;
-use super::plane::{from_angle, Planar, X};
+use super::plane::{Planar, X, from_angle};
 use super::rigid::Rigid3;
-use crate::eval::vec::VecExt;
-use crate::math::{Vec2, Vec3};
-use crate::prism::placement::LoopPlacement;
-use crate::prism::profile::{Loop2, Region2, Seg2};
+use solidcore::eval::vec::VecExt;
+use solidcore::math::{Vec2, Vec3};
+use solidcore::prism::placement::LoopPlacement;
+use solidcore::prism::profile::{Loop2, Region2, Seg2};
 
 /// The narrowest a bead's crown, and the shortest its crown line, may be (mm).
 const MIN_CROWN: f64 = 1e-3;
@@ -234,14 +234,8 @@ impl FormEdge {
     pub fn reversed(&self) -> FormEdge {
         match self {
             FormEdge::Line { a, b } => FormEdge::Line { a: *b, b: *a },
-            FormEdge::Arc { a, b, mid } => FormEdge::Arc {
-                a: *b,
-                b: *a,
-                mid: *mid,
-            },
-            FormEdge::Chain { ctrl } => FormEdge::Chain {
-                ctrl: ctrl.iter().rev().copied().collect(),
-            },
+            FormEdge::Arc { a, b, mid } => FormEdge::Arc { a: *b, b: *a, mid: *mid },
+            FormEdge::Chain { ctrl } => FormEdge::Chain { ctrl: ctrl.iter().rev().copied().collect() },
         }
     }
 }
@@ -349,20 +343,14 @@ impl Seg1 {
     fn angle_at(ch_r: (f64, f64), a0: f64, a1: f64, h: f64) -> f64 {
         let (ch, r) = ch_r;
         let x = ((h - ch) / r).clamp(-1.0, 1.0);
-        if det::cos((a0 + a1) / 2.0) >= 0.0 {
-            det::asin(x)
-        } else {
-            PI - det::asin(x)
-        }
+        if det::cos((a0 + a1) / 2.0) >= 0.0 { det::asin(x) } else { PI - det::asin(x) }
     }
 
     /// u at height h.
     fn u_at(&self, h: f64) -> f64 {
         match *self {
             Seg1::Line { u0, h0, u1, h1 } => u0 + (h - h0) * (u1 - u0) / (h1 - h0),
-            Seg1::Arc { cu, ch, r, a0, a1 } => {
-                cu + r * det::cos(Self::angle_at((ch, r), a0, a1, h))
-            }
+            Seg1::Arc { cu, ch, r, a0, a1 } => cu + r * det::cos(Self::angle_at((ch, r), a0, a1, h)),
         }
     }
 
@@ -396,36 +384,15 @@ impl Profile {
         let ro = rc + t;
         let half = det::tan(angle / 2.0);
         let uc = rb * half + depth / det::tan(angle) + ro * half;
-        let (r_base, r_crown, base, top) = if raised {
-            (rb, ro, 0.0, depth)
-        } else {
-            (rb + t, rc, -t, depth - t)
-        };
+        let (r_base, r_crown, base, top) = if raised { (rb, ro, 0.0, depth) } else { (rb + t, rc, -t, depth - t) };
         let (s, c) = det::sin_cos(angle);
         let (bu, bh) = (r_base * s, rb - r_base * c);
         let (cu, chh) = (uc - r_crown * s, depth - ro + r_crown * c);
         Profile {
             segs: [
-                Seg1::Arc {
-                    cu: 0.0,
-                    ch: rb,
-                    r: r_base,
-                    a0: -FRAC_PI_2,
-                    a1: -FRAC_PI_2 + angle,
-                },
-                Seg1::Line {
-                    u0: bu,
-                    h0: bh,
-                    u1: cu,
-                    h1: chh,
-                },
-                Seg1::Arc {
-                    cu: uc,
-                    ch: depth - ro,
-                    r: r_crown,
-                    a0: FRAC_PI_2 + angle,
-                    a1: FRAC_PI_2,
-                },
+                Seg1::Arc { cu: 0.0, ch: rb, r: r_base, a0: -FRAC_PI_2, a1: -FRAC_PI_2 + angle },
+                Seg1::Line { u0: bu, h0: bh, u1: cu, h1: chh },
+                Seg1::Arc { cu: uc, ch: depth - ro, r: r_crown, a0: FRAC_PI_2 + angle, a1: FRAC_PI_2 },
             ],
             base,
             top,
@@ -474,18 +441,7 @@ impl BeadGeom {
         let s = &b.section;
         let d = b.b - b.a;
         let len = d.len();
-        let finite = [
-            s.depth,
-            s.width,
-            s.angle,
-            s.base_radius,
-            s.crown_radius,
-            s.end_length,
-            len,
-            t,
-        ]
-        .iter()
-        .all(|v| v.is_finite());
+        let finite = [s.depth, s.width, s.angle, s.base_radius, s.crown_radius, s.end_length, len, t].iter().all(|v| v.is_finite());
         if !finite || t <= 0.0 {
             return Err(BeadRefusal::NotFinite);
         }
@@ -511,10 +467,7 @@ impl BeadGeom {
         // The flanks and the end ramps have length only if the bends' rises leave room.
         let rise = |a: f64| (rb + ro) * (1.0 - det::cos(a));
         if s.depth <= rise(alpha) + 1e-6 {
-            return Err(BeadRefusal::ShallowFlanks {
-                angle: alpha,
-                min_depth: rise(alpha) + 1e-6,
-            });
+            return Err(BeadRefusal::ShallowFlanks { angle: alpha, min_depth: rise(alpha) + 1e-6 });
         }
         if s.depth <= rise(beta) + 1e-6 {
             return Err(BeadRefusal::ShallowRamps { angle: beta });
@@ -522,48 +475,24 @@ impl BeadGeom {
         let half = |a: f64| det::tan(a / 2.0);
         let crown = s.width / 2.0 - s.depth / det::tan(alpha) - ro * half(alpha);
         if crown < MIN_CROWN / 2.0 {
-            return Err(BeadRefusal::NoCrown {
-                angle: alpha,
-                min_width: 2.0 * (s.depth / det::tan(alpha) + ro * half(alpha)) + MIN_CROWN,
-            });
+            return Err(BeadRefusal::NoCrown { angle: alpha, min_width: 2.0 * (s.depth / det::tan(alpha) + ro * half(alpha)) + MIN_CROWN });
         }
         let ramp = s.end_length + ro * half(beta);
         if len - 2.0 * ramp < MIN_CROWN {
-            return Err(BeadRefusal::TooShort {
-                length: len,
-                min_length: 2.0 * ramp + MIN_CROWN,
-            });
+            return Err(BeadRefusal::TooShort { length: len, min_length: 2.0 * ramp + MIN_CROWN });
         }
         let ey = d * (1.0 / len);
         let ex = Vec2::new(ey.y, -ey.x);
-        let p = [
-            Profile::new(alpha, s.depth, rb, rc, t, true),
-            Profile::new(alpha, s.depth, rb, rc, t, false),
-        ];
-        let q = [
-            Profile::new(beta, s.depth, rb, rc, t, true),
-            Profile::new(beta, s.depth, rb, rc, t, false),
-        ];
-        Ok(BeadGeom {
-            len,
-            ex,
-            ey,
-            xf: s.width / 2.0 + rb * half(alpha),
-            sq: rb * half(beta),
-            p,
-            q,
-        })
+        let p = [Profile::new(alpha, s.depth, rb, rc, t, true), Profile::new(alpha, s.depth, rb, rc, t, false)];
+        let q = [Profile::new(beta, s.depth, rb, rc, t, true), Profile::new(beta, s.depth, rb, rc, t, false)];
+        Ok(BeadGeom { len, ex, ey, xf: s.width / 2.0 + rb * half(alpha), sq: rb * half(beta), p, q })
     }
 
     /// One skin's two profiles (0: the raised skin, 1: the one under it).
     fn skin(&self, skin: usize) -> (&Profile, &Profile) {
         let [p0, p1] = &self.p;
         let [q0, q1] = &self.q;
-        if skin == 0 {
-            (p0, q0)
-        } else {
-            (p1, q1)
-        }
+        if skin == 0 { (p0, q0) } else { (p1, q1) }
     }
 
     /// The footprint's corners in the panel's chart, counter-clockwise.
@@ -584,22 +513,13 @@ impl BeadGeom {
         let at = |x: f64, y: f64| b.a + self.ex * x + self.ey * y;
         let (x, y0, y1) = (self.xf + grow, -self.sq - grow, self.len + self.sq + grow);
         let c = [at(-x, y0), at(x, y0), at(x, y1), at(-x, y1)];
-        Loop2 {
-            segs: c
-                .iter()
-                .zip(c.iter().cycle().skip(1))
-                .map(|(a, b)| Seg2::Line { a: *a, b: *b })
-                .collect(),
-        }
+        Loop2 { segs: c.iter().zip(c.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect() }
     }
 
     /// The crown's width and the length of its line between the ramps.
     fn crown(&self) -> (f64, f64) {
         let (p, q) = self.skin(0);
-        (
-            2.0 * (self.xf - p.top_u),
-            self.len + 2.0 * self.sq - 2.0 * q.top_u,
-        )
+        (2.0 * (self.xf - p.top_u), self.len + 2.0 * self.sq - 2.0 * q.top_u)
     }
 }
 
@@ -616,20 +536,9 @@ enum Param {
 
 fn crease_param(sp: &Seg1, sq: &Seg1) -> Param {
     match (sp, sq) {
-        (
-            Seg1::Arc { cu: cp, ch, r, .. },
-            Seg1::Arc {
-                cu: cq,
-                ch: chq,
-                r: rq,
-                ..
-            },
-        ) if (r - rq).abs() < 1e-12 && (ch - chq).abs() < 1e-12 => Param::Mitre {
-            r: *r,
-            ch: *ch,
-            cp: *cp,
-            cq: *cq,
-        },
+        (Seg1::Arc { cu: cp, ch, r, .. }, Seg1::Arc { cu: cq, ch: chq, r: rq, .. }) if (r - rq).abs() < 1e-12 && (ch - chq).abs() < 1e-12 => {
+            Param::Mitre { r: *r, ch: *ch, cp: *cp, cq: *cq }
+        }
         (_, Seg1::Arc { .. }) => Param::QArc,
         (Seg1::Arc { .. }, _) => Param::PArc,
         _ => Param::Height,
@@ -653,11 +562,7 @@ impl BeadGeom {
         let (xf, sqo) = (self.xf, self.sq);
         let point = move |s: f64| -> Vec3 {
             let (up, vq, h) = match (param, sp, sq) {
-                (Param::Mitre { r, ch, cp, cq }, ..) => (
-                    cp + r * det::cos(s),
-                    cq + r * det::cos(s),
-                    ch + r * det::sin(s),
-                ),
+                (Param::Mitre { r, ch, cp, cq }, ..) => (cp + r * det::cos(s), cq + r * det::cos(s), ch + r * det::sin(s)),
                 (Param::PArc, Seg1::Arc { cu, ch, r, .. }, _) => {
                     let h = ch + r * det::sin(s);
                     (cu + r * det::cos(s), sq.u_at(h), h)
@@ -671,8 +576,7 @@ impl BeadGeom {
             Vec3::new(-xf + up, -sqo + vq, h)
         };
         let s_at = |h: f64| match (param, sp, sq) {
-            (Param::Mitre { .. } | Param::PArc, Seg1::Arc { ch, r, a0, a1, .. }, _)
-            | (Param::QArc, _, Seg1::Arc { ch, r, a0, a1, .. }) => {
+            (Param::Mitre { .. } | Param::PArc, Seg1::Arc { ch, r, a0, a1, .. }, _) | (Param::QArc, _, Seg1::Arc { ch, r, a0, a1, .. }) => {
                 Seg1::angle_at((ch, r), a0, a1, h)
             }
             _ => h,
@@ -688,9 +592,7 @@ impl BeadGeom {
         let mut n = 2usize;
         loop {
             let at = |k: f64| s0 + (s1 - s0) * k / n as f64;
-            let pieces: Vec<[Vec3; 4]> = (0..n)
-                .map(|k| cubic(at(k as f64), at(k as f64 + 1.0)))
-                .collect();
+            let pieces: Vec<[Vec3; 4]> = (0..n).map(|k| cubic(at(k as f64), at(k as f64 + 1.0))).collect();
             let mut worst = 0.0f64;
             for (k, c) in pieces.iter().enumerate() {
                 for j in 1..4 {
@@ -726,11 +628,7 @@ fn edge_points(e: &FormEdge) -> Vec<Vec3> {
     match e {
         FormEdge::Line { a, .. } => vec![*a],
         FormEdge::Arc { a, mid, .. } => vec![*a, *mid],
-        FormEdge::Chain { ctrl } => ctrl
-            .iter()
-            .take(ctrl.len().saturating_sub(1))
-            .copied()
-            .collect(),
+        FormEdge::Chain { ctrl } => ctrl.iter().take(ctrl.len().saturating_sub(1)).copied().collect(),
     }
 }
 
@@ -739,11 +637,7 @@ fn newell(l: &[FormEdge]) -> Vec3 {
     let pts: Vec<Vec3> = l.iter().flat_map(edge_points).collect();
     let mut n = Vec3::ZERO;
     for (p, q) in pts.iter().zip(pts.iter().cycle().skip(1)) {
-        n += Vec3::new(
-            (p.y - q.y) * (p.z + q.z),
-            (p.z - q.z) * (p.x + q.x),
-            (p.x - q.x) * (p.y + q.y),
-        );
+        n += Vec3::new((p.y - q.y) * (p.z + q.z), (p.z - q.z) * (p.x + q.x), (p.x - q.x) * (p.y + q.y));
     }
     n * 0.5
 }
@@ -763,12 +657,7 @@ fn skin_faces(g: &BeadGeom, skin: usize, left: bool) -> Result<Vec<LocalFace>, B
     let (p, q) = g.skin(skin);
     let outward = if skin == 0 { 1.0 } else { -1.0 };
     // The heights where either profile changes piece, from the base to the top.
-    let mut hs: Vec<f64> = p
-        .breaks()
-        .iter()
-        .chain(q.breaks().iter())
-        .copied()
-        .collect();
+    let mut hs: Vec<f64> = p.breaks().iter().chain(q.breaks().iter()).copied().collect();
     hs.sort_by(f64::total_cmp);
     hs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     let (Some(&lowest), Some(&highest)) = (hs.first(), hs.last()) else {
@@ -781,31 +670,17 @@ fn skin_faces(g: &BeadGeom, skin: usize, left: bool) -> Result<Vec<LocalFace>, B
     // exactly at the footprint's and the crown's corners.
     let creases: Vec<Vec<Vec3>> = hs
         .windows(2)
-        .map(|w| {
-            g.crease(
-                skin,
-                w.first().copied().unwrap_or(lowest),
-                w.last().copied().unwrap_or(highest),
-            )
-        })
+        .map(|w| g.crease(skin, w.first().copied().unwrap_or(lowest), w.last().copied().unwrap_or(highest)))
         .collect::<Result<_, _>>()?;
     let mut verts: Vec<Vec3> = Vec::new();
     verts.push(Vec3::new(-g.xf, -g.sq, p.base));
-    verts.extend(
-        creases
-            .iter()
-            .skip(1)
-            .map(|c| c.first().copied().unwrap_or(Vec3::ZERO)),
-    );
+    verts.extend(creases.iter().skip(1).map(|c| c.first().copied().unwrap_or(Vec3::ZERO)));
     verts.push(Vec3::new(-g.xf + p.top_u, -g.sq + q.top_u, p.top));
     // Every index below is a height's place in `hs`, so `verts` and `creases` hold it.
     let vert = |c: usize, j: usize| corner(verts.get(j).copied().unwrap_or(Vec3::ZERO), c, g.len);
     // Corner c's crease piece j, from height j to j + 1, its ends exactly on the vertices.
     let crease = |c: usize, j: usize| -> FormEdge {
-        let mut ctrl: Vec<Vec3> = creases
-            .get(j)
-            .map(|ch| ch.iter().map(|p| corner(*p, c, g.len)).collect())
-            .unwrap_or_default();
+        let mut ctrl: Vec<Vec3> = creases.get(j).map(|ch| ch.iter().map(|p| corner(*p, c, g.len)).collect()).unwrap_or_default();
         if let Some(first) = ctrl.first_mut() {
             *first = vert(c, j);
         }
@@ -825,28 +700,16 @@ fn skin_faces(g: &BeadGeom, skin: usize, left: bool) -> Result<Vec<LocalFace>, B
         edges
     };
     let mut faces = Vec::new();
-    let mut push =
-        |mut edges: Vec<FormEdge>, surface: FormSurface, probe: (Vec3, Vec3), part: BeadPart| {
-            if newell(&edges).dot(probe.1) < 0.0 {
-                edges = edges.iter().rev().map(FormEdge::reversed).collect();
-            }
-            faces.push(LocalFace {
-                edges,
-                surface,
-                probe,
-                part,
-            });
-        };
+    let mut push = |mut edges: Vec<FormEdge>, surface: FormSurface, probe: (Vec3, Vec3), part: BeadPart| {
+        if newell(&edges).dot(probe.1) < 0.0 {
+            edges = edges.iter().rev().map(FormEdge::reversed).collect();
+        }
+        faces.push(LocalFace { edges, surface, probe, part });
+    };
     let (pb, qb) = (p.breaks(), q.breaks());
-    let pieces = p
-        .segs
-        .iter()
-        .zip(&q.segs)
-        .zip(pb.windows(2).zip(qb.windows(2)));
+    let pieces = p.segs.iter().zip(&q.segs).zip(pb.windows(2).zip(qb.windows(2)));
     for (k, ((&sp, &sq), (pw, qw))) in pieces.enumerate() {
-        let (Some(&pb0), Some(&pb1), Some(&qb0), Some(&qb1)) =
-            (pw.first(), pw.last(), qw.first(), qw.last())
-        else {
+        let (Some(&pb0), Some(&pb1), Some(&qb0), Some(&qb1)) = (pw.first(), pw.last(), qw.first(), qw.last()) else {
             continue;
         };
         // Across: the piece of P on each side, between creases at the start and at the end.
@@ -861,38 +724,21 @@ fn skin_faces(g: &BeadGeom, skin: usize, left: bool) -> Result<Vec<LocalFace>, B
                         let (u, h) = sp.at(s);
                         Vec3::new(x(u), -g.sq - PAD, h)
                     };
-                    FormSurface::Extruded {
-                        a: pt(0.0),
-                        b: pt(1.0),
-                        mid: pt(0.5),
-                        dir: Vec3::new(0.0, g.len + 2.0 * g.sq + 2.0 * PAD, 0.0),
-                    }
+                    FormSurface::Extruded { a: pt(0.0), b: pt(1.0), mid: pt(0.5), dir: Vec3::new(0.0, g.len + 2.0 * g.sq + 2.0 * PAD, 0.0) }
                 }
             };
             let (u, h) = sp.at(0.5);
             let (du, dh) = sp.tangent(0.5);
             let normal = Vec3::new(-dh * sign, 0.0, du) * outward;
             // Side 0 is at −ξ.
-            push(
-                band(cs, ce, j0, j1),
-                surface,
-                (Vec3::new(x(u), g.len / 2.0, h), normal),
-                BeadPart::Across {
-                    left: (side == 0) == left,
-                    piece: k,
-                },
-            );
+            push(band(cs, ce, j0, j1), surface, (Vec3::new(x(u), g.len / 2.0, h), normal), BeadPart::Across { left: (side == 0) == left, piece: k });
         }
         // Along: the piece of Q at each end, between the left and the right crease.
         let (j0, j1) = (index(qb0), index(qb1));
         for (end, (cl, cr)) in [(0usize, 1usize), (2, 3)].into_iter().enumerate() {
             let sign = if end == 0 { 1.0 } else { -1.0 };
             let y = |v: f64| {
-                if end == 0 {
-                    -g.sq + v
-                } else {
-                    g.len + g.sq - v
-                }
+                if end == 0 { -g.sq + v } else { g.len + g.sq - v }
             };
             let surface = match sq {
                 Seg1::Line { .. } => FormSurface::Plane,
@@ -901,45 +747,20 @@ fn skin_faces(g: &BeadGeom, skin: usize, left: bool) -> Result<Vec<LocalFace>, B
                         let (v, h) = sq.at(s);
                         Vec3::new(-g.xf - PAD, y(v), h)
                     };
-                    FormSurface::Extruded {
-                        a: pt(0.0),
-                        b: pt(1.0),
-                        mid: pt(0.5),
-                        dir: Vec3::new(2.0 * g.xf + 2.0 * PAD, 0.0, 0.0),
-                    }
+                    FormSurface::Extruded { a: pt(0.0), b: pt(1.0), mid: pt(0.5), dir: Vec3::new(2.0 * g.xf + 2.0 * PAD, 0.0, 0.0) }
                 }
             };
             let (v, h) = sq.at(0.5);
             let (dv, dh) = sq.tangent(0.5);
             let normal = Vec3::new(0.0, -dh * sign, dv) * outward;
-            push(
-                band(cl, cr, j0, j1),
-                surface,
-                (Vec3::new(0.0, y(v), h), normal),
-                BeadPart::Along {
-                    start: end == 0,
-                    piece: k,
-                },
-            );
+            push(band(cl, cr, j0, j1), surface, (Vec3::new(0.0, y(v), h), normal), BeadPart::Along { start: end == 0, piece: k });
         }
     }
     // The crown: a rectangle at the top.
     let top = hs.len() - 1;
-    let edges = vec![
-        line(vert(0, top), vert(1, top)),
-        line(vert(1, top), vert(3, top)),
-        line(vert(3, top), vert(2, top)),
-        line(vert(2, top), vert(0, top)),
-    ];
-    push(
-        edges,
-        FormSurface::Plane,
-        (
-            Vec3::new(0.0, g.len / 2.0, p.top),
-            Vec3::new(0.0, 0.0, outward),
-        ),
-        BeadPart::Crown,
-    );
+    let edges =
+        vec![line(vert(0, top), vert(1, top)), line(vert(1, top), vert(3, top)), line(vert(3, top), vert(2, top)), line(vert(2, top), vert(0, top))];
+    push(edges, FormSurface::Plane, (Vec3::new(0.0, g.len / 2.0, p.top), Vec3::new(0.0, 0.0, outward)), BeadPart::Crown);
     Ok(faces)
 }
 
@@ -959,40 +780,22 @@ pub fn bead_form(fold: &Fold, b: &Bead, t: f64) -> Result<BeadForm, BeadRefusal>
         let x = if b.far { p.x } else { -p.x };
         let q = b.a + g.ex * x + g.ey * p.y;
         let depth = if b.far { t + p.z } else { -p.z };
-        fold.surface_point(b.panel, q, depth)
-            .filter(|v| VecExt::is_finite(*v))
-            .ok_or(BeadRefusal::Unplaced)
+        fold.surface_point(b.panel, q, depth).filter(|v| VecExt::is_finite(*v)).ok_or(BeadRefusal::Unplaced)
     };
     // Which side of the centreline −ξ is on, seen from the sheet's surface: −ξ is the chart's
     // `ex` side unless the bead stands out of the far face (see `w`), and `ex` is the
     // centreline's left where the chart turns the other way about the surface's normal from the
     // way space does.
-    let on_face = |q: Vec2, depth: f64| {
-        fold.surface_point(b.panel, q, depth)
-            .ok_or(BeadRefusal::Unplaced)
-    };
+    let on_face = |q: Vec2, depth: f64| fold.surface_point(b.panel, q, depth).ok_or(BeadRefusal::Unplaced);
     let o = on_face(b.a, 0.0)?;
-    let (along_x, along_y, up) = (
-        on_face(b.a + g.ex, 0.0)? - o,
-        on_face(b.a + g.ey, 0.0)? - o,
-        o - on_face(b.a, t)?,
-    );
+    let (along_x, along_y, up) = (on_face(b.a + g.ex, 0.0)? - o, on_face(b.a + g.ey, 0.0)? - o, o - on_face(b.a, t)?);
     let ex_left = along_x.cross(along_y).dot(up) < 0.0;
     let left = b.far != ex_left;
     let edge = |e: &FormEdge| -> Result<FormEdge, BeadRefusal> {
         Ok(match e {
-            FormEdge::Line { a, b: e1 } => FormEdge::Line {
-                a: w(*a)?,
-                b: w(*e1)?,
-            },
-            FormEdge::Arc { a, b: e1, mid } => FormEdge::Arc {
-                a: w(*a)?,
-                b: w(*e1)?,
-                mid: w(*mid)?,
-            },
-            FormEdge::Chain { ctrl } => FormEdge::Chain {
-                ctrl: ctrl.iter().map(|p| w(*p)).collect::<Result<_, _>>()?,
-            },
+            FormEdge::Line { a, b: e1 } => FormEdge::Line { a: w(*a)?, b: w(*e1)? },
+            FormEdge::Arc { a, b: e1, mid } => FormEdge::Arc { a: w(*a)?, b: w(*e1)?, mid: w(*mid)? },
+            FormEdge::Chain { ctrl } => FormEdge::Chain { ctrl: ctrl.iter().map(|p| w(*p)).collect::<Result<_, _>>()? },
         })
     };
     let mut faces = Vec::new();
@@ -1002,42 +805,22 @@ pub fn bead_form(fold: &Fold, b: &Bead, t: f64) -> Result<BeadForm, BeadRefusal>
         for f in skin_faces(&g, skin, left)? {
             let edges: Vec<FormEdge> = f.edges.iter().map(&edge).collect::<Result<_, _>>()?;
             let surface = match f.surface {
-                FormSurface::Extruded { a, b: e1, mid, dir } => FormSurface::Extruded {
-                    a: w(a)?,
-                    b: w(e1)?,
-                    mid: w(mid)?,
-                    dir: w(a + dir)? - w(a)?,
-                },
+                FormSurface::Extruded { a, b: e1, mid, dir } => FormSurface::Extruded { a: w(a)?, b: w(e1)?, mid: w(mid)?, dir: w(a + dir)? - w(a)? },
                 FormSurface::Plane => FormSurface::Plane,
             };
             let (p, n) = f.probe;
             let point = w(p)?;
-            faces.push(FormFace {
-                edges,
-                surface,
-                point,
-                out: w(p + n)? - point,
-                face: BeadFace { part: f.part, top },
-            });
+            faces.push(FormFace { edges, surface, point, out: w(p + n)? - point, face: BeadFace { part: f.part, top } });
         }
     }
-    Ok(BeadForm {
-        open,
-        centre,
-        faces,
-    })
+    Ok(BeadForm { open, centre, faces })
 }
 
 /// Bead `b` in the flat of a sheet `t` thick, folded as `fold` says: its footprint, its
 /// centreline, its crown, and how a note along it is written. With `mirror`, in the flat mirrored
 /// across its x axis (y to −y): the flat as a flat pattern is read, from the sheet's surface (the
 /// panels' charts face the material, so the flat they lay out is that view mirrored).
-pub fn bead_outline(
-    fold: &Fold,
-    b: &Bead,
-    t: f64,
-    mirror: bool,
-) -> Result<BeadOutline, BeadRefusal> {
+pub fn bead_outline(fold: &Fold, b: &Bead, t: f64, mirror: bool) -> Result<BeadOutline, BeadRefusal> {
     let g = BeadGeom::new(b, t)?;
     let flat = |q: Vec2| {
         let p = fold.flat_point(b.panel, q).ok_or(BeadRefusal::Unplaced)?;
@@ -1045,11 +828,7 @@ pub fn bead_outline(
     };
     // Counter-clockwise either way: the mirror turns the corners' order round.
     let [f0, f1, f2, f3] = g.footprint(b);
-    let [f0, f1, f2, f3] = if mirror {
-        [f0, f3, f2, f1]
-    } else {
-        [f0, f1, f2, f3]
-    };
+    let [f0, f1, f2, f3] = if mirror { [f0, f3, f2, f1] } else { [f0, f1, f2, f3] };
     let (start, end) = (flat(b.a)?, flat(b.b)?);
     let (crown_width, crown_length) = g.crown();
     // Along the centreline, turned to read left to right or upward.
@@ -1091,8 +870,7 @@ pub fn bead_against(b: &Bead, t: f64, l: &Loop2, near: f64) -> Result<BeadAgains
     let tol = near.max(CONTACT_TOL);
     if let (Some(fp), Some(lp)) = (footprint.placement(l, tol), l.placement(&footprint, tol)) {
         return Ok(match (fp, lp) {
-            (LoopPlacement::Crossing | LoopPlacement::Coincident, _)
-            | (_, LoopPlacement::Crossing | LoopPlacement::Coincident) => BeadAgainst::Meets,
+            (LoopPlacement::Crossing | LoopPlacement::Coincident, _) | (_, LoopPlacement::Crossing | LoopPlacement::Coincident) => BeadAgainst::Meets,
             (LoopPlacement::Inside, _) => BeadAgainst::Inside,
             (_, LoopPlacement::Inside) => BeadAgainst::Around,
             _ => BeadAgainst::Clear,
@@ -1103,8 +881,7 @@ pub fn bead_against(b: &Bead, t: f64, l: &Loop2, near: f64) -> Result<BeadAgains
         return Ok(BeadAgainst::Meets);
     }
     let first = |lp: &Loop2| lp.segs.first().map(Seg2::start);
-    let held =
-        |by: &Loop2, p: Option<Vec2>| p.and_then(|p| by.holds(p)).ok_or(BeadRefusal::Undecided);
+    let held = |by: &Loop2, p: Option<Vec2>| p.and_then(|p| by.holds(p)).ok_or(BeadRefusal::Undecided);
     if held(l, first(&grown))? {
         Ok(BeadAgainst::Inside)
     } else if held(&grown, first(l))? {
@@ -1129,11 +906,7 @@ pub fn segment_in_region(region: &Region2, a: Vec2, b: Vec2) -> Option<bool> {
         return Some(false);
     }
     let line = [Seg2::Line { a, b }];
-    Some(
-        std::iter::once(&region.outer)
-            .chain(&region.holes)
-            .all(|l| crossings(&line, &l.segs).is_empty()),
-    )
+    Some(std::iter::once(&region.outer).chain(&region.holes).all(|l| crossings(&line, &l.segs).is_empty()))
 }
 
 /// The flanks' angle (radians) of a bead `depth` deep and `width` wide that leaves a crown
@@ -1152,13 +925,7 @@ pub fn bead_flank_angle(depth: f64, width: f64, crown_width: f64) -> Result<f64,
 /// `fold` says (with `mirror`, as a flat pattern is read: see [`bead_outline`]): its anchor, beside
 /// the centreline's middle, half the width and a text height off it on its left, and its angle
 /// (radians, reading left to right or upward).
-pub fn bead_note(
-    fold: &Fold,
-    b: &Bead,
-    t: f64,
-    mirror: bool,
-    height: f64,
-) -> Result<(Vec2, f64), BeadRefusal> {
+pub fn bead_note(fold: &Fold, b: &Bead, t: f64, mirror: bool, height: f64) -> Result<(Vec2, f64), BeadRefusal> {
     let o = bead_outline(fold, b, t, mirror)?;
     let at = (o.start + o.end) * 0.5 + o.note_side * (b.section.width / 2.0 + height);
     Ok((at, o.note_angle))
@@ -1169,14 +936,7 @@ pub fn bead_note(
 /// its ends in the chart, and whether the plane is the panel's far face (else its surface). None
 /// where the plane is neither of the panel's faces.
 #[must_use]
-pub fn line_in_chart(
-    place: &Rigid3,
-    t: f64,
-    origin: Vec3,
-    normal: Vec3,
-    a: Vec3,
-    b: Vec3,
-) -> Option<(Vec2, Vec2, bool)> {
+pub fn line_in_chart(place: &Rigid3, t: f64, origin: Vec3, normal: Vec3, a: Vec3, b: Vec3) -> Option<(Vec2, Vec2, bool)> {
     if place.z.cross(normal).len() > 1e-6 {
         return None;
     }

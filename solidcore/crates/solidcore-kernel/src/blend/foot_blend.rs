@@ -54,10 +54,11 @@
 //!
 //! Not upstream (solidcore's). No recursion.
 
+pub mod bead_end;
+pub use bead_end::{bead_pair, face_holds, read_edge_use, BeadEnd};
+
 use crate::blend::fillet_executive::p1::is_radius_supported;
 use crate::blend::fillet_section::interval::Ivl;
-use crate::blend::weld_bead::face_holds;
-use crate::blend::weld_bead::BeadEnd;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge};
@@ -234,7 +235,7 @@ fn leader_of(curve: &Curve) -> Result<BSplineCurve> {
 
 /// The support's unnormalised normal `S_u x S_v` at `uv`, or `None` where its derivatives are
 /// missing.
-pub(crate) fn normal_at(k: &Kernel, surface: &Surface, uv: Point2) -> Result<Option<Vec3>> {
+pub fn normal_at(k: &Kernel, surface: &Surface, uv: Point2) -> Result<Option<Vec3>> {
     let d = surface.evaluate(k, uv, 1, 1, EvaluateFlags::default())?;
     Ok(
         match (
@@ -288,7 +289,7 @@ impl FootBlend {
 
     /// Whether the joint is a straight edge between two planes, as the planar bead's frame
     /// reads it ([`FootBlend::of_edge`]): there the planar bead is built, exact
-    /// ([`crate::blend::weld_bead::bead_body`]).
+    /// (`solidcraft_features_weld::weld_bead::bead_body`).
     #[must_use]
     pub fn is_planar(&self) -> bool {
         self.planar.is_some()
@@ -303,10 +304,10 @@ impl FootBlend {
     /// The foot blend of `edge` of `target`: its curve as its B-spline form, and its two
     /// supports, the faces of `pair` in its order (support 1 first) or, where none is given,
     /// the edge's two faces, each read on its edge use toward the other face
-    /// ([`crate::blend::weld_bead::bead_pair`]: on a sheet as on a solid, the blend lies in the
+    /// (`solidcraft_features_weld::weld_bead::bead_pair`: on a sheet as on a solid, the blend lies in the
     /// angle under 180 degrees between them), with its side read from that use's direction
     /// into the face at the middle of the edge. `target` is only read
-    /// ([`crate::blend::weld_bead::read_edge_use`]: no surface cache is built on it and no copy
+    /// (`solidcraft_features_weld::weld_bead::read_edge_use`: no surface cache is built on it and no copy
     /// of it is made).
     ///
     /// # Errors
@@ -348,7 +349,7 @@ impl FootBlend {
         }
         let middle = interval.evaluate(0.5);
         let (_, tangent) = blend.root_at(k, middle)?;
-        let picked = crate::blend::weld_bead::bead_pair(k, target, edge_id, pair, middle)?;
+        let picked = bead_end::bead_pair(k, target, edge_id, pair, middle)?;
         let mut sides: Vec<FootSide> = Vec::with_capacity(2);
         for side in &picked {
             let surface = target
@@ -385,8 +386,8 @@ impl FootBlend {
         let [first, second] = picked;
         for i in 1..=9 {
             let t = interval.evaluate(f64::from(i) / 10.0);
-            let (_, n1, _) = crate::blend::weld_bead::read_edge_use(k, target, first.eu, t)?;
-            let (b2, _, _) = crate::blend::weld_bead::read_edge_use(k, target, second.eu, t)?;
+            let (_, n1, _) = bead_end::read_edge_use(k, target, first.eu, t)?;
+            let (b2, _, _) = bead_end::read_edge_use(k, target, second.eu, t)?;
             if n1.unitize()?.dot(b2) <= EFF_ZERO_RAD {
                 return Err(SolidError::invalid_input(
                     OP,
@@ -1921,7 +1922,7 @@ impl FootBlend {
     /// # Errors
     ///
     /// Those of [`Self::toes_on_faces`], the size named searched under the ends' leg laws.
-    pub(crate) fn toes_on_faces_except(
+    pub fn toes_on_faces_except(
         &self,
         k: &Kernel,
         target: &mut Brep,
@@ -4290,7 +4291,7 @@ impl FootBlend {
     ///
     /// The refusals of [`Self::station`]; those of the curve. The sagitta is not read
     /// against its bound here ([`FootBlend::section_rows`]).
-    pub(crate) fn end_section(
+    pub fn end_section(
         &self,
         k: &Kernel,
         t: f64,

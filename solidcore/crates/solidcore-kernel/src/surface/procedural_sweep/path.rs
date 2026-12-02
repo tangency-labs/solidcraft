@@ -1070,7 +1070,7 @@ pub(crate) fn rounding_floor(size: f64, reach: f64) -> f64 {
 
 /// `v` turned right-handed about the unit `axis` by `angle` (Rodrigues): the one rotation the
 /// sweeps' frames use (this module's arcs, `sweep::stations`' pieces and corners).
-pub(crate) fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
+pub fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
     v * det::cos(angle)
         + axis.cross(v) * det::sin(angle)
         + axis * (axis.dot(v) * (1.0 - det::cos(angle)))

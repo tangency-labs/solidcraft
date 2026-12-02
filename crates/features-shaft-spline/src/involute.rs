@@ -21,23 +21,18 @@
 //! Lengths are millimetres. Heights of the tooth are given in modules, as usual for involute
 //! splines.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use crate::blend::fillet_section::interval::Ivl;
-use crate::error::teeth::{TeethFailure, Why, FILLET_SEPARATION};
-use crate::geom::certified::next_up;
-use crate::teeth::bound::{
-    atan_over, exact, half_width, magnitude, neg, off, pi, rotated_ivl, sqr, taylor,
-    taylor_from_end, Bend,
-};
-use crate::teeth::mesh::Material;
-use crate::teeth::outline::{
-    checked_tolerance, curve_tolerance, on_circle, sampled, Outline, Piece, Point, Role,
-};
-use crate::teeth::pair::{Motion, Pair, Part};
-use crate::teeth::{in_range, zero_up_to, MAX_LENGTH, MAX_TEETH};
-use crate::SolidError;
+use crate::bound::{Bend, atan_over, exact, half_width, magnitude, neg, off, pi, rotated_ivl, sqr, taylor, taylor_from_end};
+use crate::mesh::Material;
+use crate::outline::{Outline, Piece, Point, Role, checked_tolerance, curve_tolerance, on_circle, sampled};
+use crate::pair::{Motion, Pair, Part};
+use crate::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
+use solidcore::SolidError;
+use solidcore::blend::fillet_section::interval::Ivl;
+use solidcore::error::teeth::{FILLET_SEPARATION, TeethFailure, Why};
+use solidcore::geom::certified::next_up;
 
 /// The involute function `tan a - a` of an angle in radians.
 pub fn inv(angle: f64) -> f64 {
@@ -64,27 +59,13 @@ struct Base {
 fn base(module: f64, teeth: u32, pressure_angle: f64) -> Result<Base, TeethFailure> {
     let m = in_range("module", module, 0.0, 1000.0)?;
     if !(3..=MAX_TEETH).contains(&teeth) {
-        return Err(TeethFailure::OutOfRange {
-            what: "teeth",
-            value: f64::from(teeth),
-            above: 2.0,
-            up_to: f64::from(MAX_TEETH),
-        });
+        return Err(TeethFailure::OutOfRange { what: "teeth", value: f64::from(teeth), above: 2.0, up_to: f64::from(MAX_TEETH) });
     }
     let alpha = in_range("pressure angle", pressure_angle, 1.0, 50.0)?.to_radians();
     let (sin, cos) = det::sin_cos(alpha);
     let z = f64::from(teeth);
     let r = m * z / 2.0;
-    Ok(Base {
-        m,
-        z,
-        sin,
-        cos,
-        r,
-        rb: r * cos,
-        pitch: PI * m,
-        inv: inv(alpha),
-    })
+    Ok(Base { m, z, sin, cos, r, rb: r * cos, pitch: PI * m, inv: inv(alpha) })
 }
 
 impl Base {
@@ -186,10 +167,7 @@ impl Flank {
         let phi = (self.s / 2.0 - v / (self.sin * self.cos)) / self.r;
         let (sn, cs) = det::sin_cos(phi);
         let along = v * self.cos / self.sin;
-        [
-            (self.r + v) * cs - along * sn,
-            (self.r + v) * sn + along * cs,
-        ]
+        [(self.r + v) * cs - along * sn, (self.r + v) * sn + along * cs]
     }
 
     /// What the flank does over the heights `[lo, hi]`, for `outline::sampled`.
@@ -210,11 +188,7 @@ impl Flank {
         let rv = r + v;
         let first = [one + k * v * cot, cot - k * rv];
         let second = [two * k * cot - sqr(k) * rv, neg(two * k) - sqr(k) * v * cot];
-        Bend {
-            first: rotated_ivl(phi, first),
-            second: rotated_ivl(phi, second),
-            second_size: magnitude(second),
-        }
+        Bend { first: rotated_ivl(phi, first), second: rotated_ivl(phi, second), second_size: magnitude(second) }
     }
 
     /// The true point of the flank at the height `v`, enclosed: `R(phi(v)) (r + v, v cos / sin)`
@@ -278,10 +252,7 @@ impl Fillet {
         let (qu, qv) = (self.uc - self.rho * du / len, self.vc - self.rho * dv / len);
         let (sn, cs) = det::sin_cos(phi);
         let along = qu - self.r * phi;
-        [
-            (self.r + qv) * cs - along * sn,
-            (self.r + qv) * sn + along * cs,
-        ]
+        [(self.r + qv) * cs - along * sn, (self.r + qv) * sn + along * cs]
     }
 
     /// The fillet's point before its turn by `phi`, and the vectors that its first and second
@@ -302,11 +273,7 @@ impl Fillet {
         let (a, b) = (r + vc * lam, neg(w * lam));
         let (q1x, q1y) = (vc * lam1, neg(r * lam + w * lam1));
         let (q2x, q2y) = (vc * lam2, neg(two * r * lam1 + w * lam2));
-        [
-            [a, b],
-            [q1x - b, q1y + a],
-            [q2x - two * q1y - a, q2y + two * q1x - b],
-        ]
+        [[a, b], [q1x - b, q1y + a], [q2x - two * q1y - a, q2y + two * q1x - b]]
     }
 
     /// The test's function of a vector `v` turned by `angle`: the height of `R(angle) v` for
@@ -337,10 +304,7 @@ impl Fillet {
     fn value_and_slope(&self, wedge: Wedge, phi: f64) -> (Ivl, Ivl) {
         let at = exact(phi);
         let [q, first, _] = self.local(at);
-        (
-            self.signed_height(wedge, at, q),
-            self.signed_height(wedge, at, first),
-        )
+        (self.signed_height(wedge, at, q), self.signed_height(wedge, at, first))
     }
 
     /// An enclosure of the test's function over every angle of rolling of `[p0, p1]`
@@ -349,14 +313,7 @@ impl Fillet {
     /// starts at the fillet's first end (`at_start`) or ends at its last (`at_end`), the same form
     /// anchored at that end is formed too, and the enclosure with the larger lower end is
     /// returned (each is sound): it settles a stretch whose end is where the margin is smallest.
-    pub(super) fn enclosure(
-        &self,
-        wedge: Wedge,
-        p0: f64,
-        p1: f64,
-        at_start: bool,
-        at_end: bool,
-    ) -> Ivl {
+    pub(super) fn enclosure(&self, wedge: Wedge, p0: f64, p1: f64, at_start: bool, at_end: bool) -> Ivl {
         let (m, r) = half_width(p0, p1);
         let (value, slope) = self.value_and_slope(wedge, m);
         let stretch = Ivl::new(p0, p1);
@@ -405,19 +362,11 @@ impl Fillet {
             Wedge::AboveMiddle => Why::CutThrough,
             Wedge::BelowSpace => Why::FilletsCross,
         });
-        let unproved = |reached: f64| TeethFailure::NotProved {
-            what: FILLET_SEPARATION,
-            asked: 0.0,
-            reached,
-        };
+        let unproved = |reached: f64| TeethFailure::NotProved { what: FILLET_SEPARATION, asked: 0.0, reached };
         if !(self.phi_root.is_finite() && self.phi_join.is_finite()) {
             return Err(unproved(f64::INFINITY));
         }
-        let (lo, hi) = if self.phi_root <= self.phi_join {
-            (self.phi_root, self.phi_join)
-        } else {
-            (self.phi_join, self.phi_root)
-        };
+        let (lo, hi) = if self.phi_root <= self.phi_join { (self.phi_root, self.phi_join) } else { (self.phi_join, self.phi_root) };
         if lo == hi {
             let at = self.value(wedge, lo);
             if at.lo > 0.0 {
@@ -444,10 +393,7 @@ impl Fillet {
                 reached = enclosed.lo;
             }
             let (m, _) = half_width(p0, p1);
-            if [p0, m, p1]
-                .into_iter()
-                .any(|t| self.value(wedge, t).hi <= 0.0)
-            {
+            if [p0, m, p1].into_iter().any(|t| self.value(wedge, t).hi <= 0.0) {
                 return Err(refused);
             }
             if m > p0 && m < p1 {
@@ -466,11 +412,7 @@ impl Fillet {
     pub(super) fn bend(&self, lo: f64, hi: f64) -> Bend {
         let stretch = Ivl::new(lo, hi);
         let [_, first, second] = self.local(stretch);
-        Bend {
-            first: rotated_ivl(stretch, first),
-            second: rotated_ivl(stretch, second),
-            second_size: magnitude(second),
-        }
+        Bend { first: rotated_ivl(stretch, first), second: rotated_ivl(stretch, second), second_size: magnitude(second) }
     }
 
     /// A proved bound of the distance of `p`, the point computed for the angle of rolling `phi`
@@ -494,38 +436,19 @@ impl Fillet {
 /// Of two enclosures of one value, the one with the larger lower end (a NaN lower end never
 /// wins).
 fn higher(a: Ivl, b: Ivl) -> Ivl {
-    if b.lo > a.lo || (a.lo.is_nan() && !b.lo.is_nan()) {
-        b
-    } else {
-        a
-    }
+    if b.lo > a.lo || (a.lo.is_nan() && !b.lo.is_nan()) { b } else { a }
 }
 
 impl Cut {
     /// The upper flank, from where it meets the fillet to the tip circle.
     fn upper_flank(&self) -> Flank {
         let b = &self.base;
-        Flank {
-            r: b.r,
-            s: self.s,
-            sin: b.sin,
-            cos: b.cos,
-            from: self.v_join,
-            to: self.v_tip,
-        }
+        Flank { r: b.r, s: self.s, sin: b.sin, cos: b.cos, from: self.v_join, to: self.v_tip }
     }
 
     /// The upper root fillet, from the root circle to where it meets the flank.
     fn upper_fillet(&self) -> Fillet {
-        Fillet {
-            r: self.base.r,
-            uc: self.uc,
-            vc: self.vc,
-            rho: self.rho,
-            z: self.base.z,
-            phi_root: self.phi_root,
-            phi_join: self.phi_join,
-        }
+        Fillet { r: self.base.r, uc: self.uc, vc: self.vc, rho: self.rho, z: self.base.z, phi_root: self.phi_root, phi_join: self.phi_join }
     }
 
     /// The point of the upper flank cut by the point of the rack's flank at height `v` above the
@@ -560,12 +483,9 @@ impl Cut {
         const STEPS: u32 = 4096;
         let outside = |phi: f64| {
             let [x, y] = self.fillet(phi);
-            self.half_angle(det::hypot(x, y))
-                .is_some_and(|half| det::atan2(y, x) >= half)
+            self.half_angle(det::hypot(x, y)).is_some_and(|half| det::atan2(y, x) >= half)
         };
-        let at = |i: u32| {
-            self.phi_root + (phi_tangent - self.phi_root) * f64::from(i) / f64::from(STEPS)
-        };
+        let at = |i: u32| self.phi_root + (phi_tangent - self.phi_root) * f64::from(i) / f64::from(STEPS);
         if outside(at(0)) {
             return Err(NO_JOIN);
         }
@@ -620,21 +540,8 @@ impl External {
         }
         let ra = b.r + (addendum + shift) * b.m;
 
-        let mut cut = Cut {
-            base: b,
-            s,
-            rho,
-            uc,
-            vc,
-            ra,
-            rf,
-            phi_root: uc / b.r,
-            phi_join: 0.0,
-            v_join: 0.0,
-            v_tip: 0.0,
-            undercut: false,
-            tip_half_angle: 0.0,
-        };
+        let mut cut =
+            Cut { base: b, s, rho, uc, vc, ra, rf, phi_root: uc / b.r, phi_join: 0.0, v_join: 0.0, v_tip: 0.0, undercut: false, tip_half_angle: 0.0 };
         // Where the rack's flank ends and its tip round begins: the lowest point of the flank that
         // cuts.
         let v_tangent = vc - rho * b.sin;
@@ -643,11 +550,7 @@ impl External {
         // ones cut it away.
         let v_base = -b.r * b.sin * b.sin;
         cut.undercut = v_tangent < v_base - 1e-12 * b.r;
-        (cut.phi_join, cut.v_join) = if cut.undercut {
-            cut.crossing(phi_tangent)?
-        } else {
-            (phi_tangent, v_tangent)
-        };
+        (cut.phi_join, cut.v_join) = if cut.undercut { cut.crossing(phi_tangent)? } else { (phi_tangent, v_tangent) };
         Ok(cut)
     }
 
@@ -684,9 +587,8 @@ impl External {
     }
 
     /// The radius of the pitch circle: half of module times teeth.
-    pub fn pitch_radius(&self) -> crate::Result<f64> {
-        self.pitch_radius_typed()
-            .map_err(|e| SolidError::teeth("teeth::involute::External::pitch_radius", e))
+    pub fn pitch_radius(&self) -> solidcore::Result<f64> {
+        self.pitch_radius_typed().map_err(|e| SolidError::teeth("teeth::involute::External::pitch_radius", e))
     }
 
     /// [`Self::pitch_radius`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -696,9 +598,8 @@ impl External {
     }
 
     /// The radius of the base circle, from which the flanks unwind.
-    pub fn base_radius(&self) -> crate::Result<f64> {
-        self.base_radius_typed()
-            .map_err(|e| SolidError::teeth("teeth::involute::External::base_radius", e))
+    pub fn base_radius(&self) -> solidcore::Result<f64> {
+        self.base_radius_typed().map_err(|e| SolidError::teeth("teeth::involute::External::base_radius", e))
     }
 
     /// [`Self::base_radius`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -708,9 +609,8 @@ impl External {
     }
 
     /// The radius of the tip circle.
-    pub fn tip_radius(&self) -> crate::Result<f64> {
-        self.tip_radius_typed()
-            .map_err(|e| SolidError::teeth("teeth::involute::External::tip_radius", e))
+    pub fn tip_radius(&self) -> solidcore::Result<f64> {
+        self.tip_radius_typed().map_err(|e| SolidError::teeth("teeth::involute::External::tip_radius", e))
     }
 
     /// [`Self::tip_radius`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -720,9 +620,8 @@ impl External {
     }
 
     /// The radius of the root circle.
-    pub fn root_radius(&self) -> crate::Result<f64> {
-        self.root_radius_typed()
-            .map_err(|e| SolidError::teeth("teeth::involute::External::root_radius", e))
+    pub fn root_radius(&self) -> solidcore::Result<f64> {
+        self.root_radius_typed().map_err(|e| SolidError::teeth("teeth::involute::External::root_radius", e))
     }
 
     /// [`Self::root_radius`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -732,9 +631,8 @@ impl External {
     }
 
     /// The thickness of the tooth as an arc on the pitch circle.
-    pub fn tooth_thickness(&self) -> crate::Result<f64> {
-        self.tooth_thickness_typed()
-            .map_err(|e| SolidError::teeth("teeth::involute::External::tooth_thickness", e))
+    pub fn tooth_thickness(&self) -> solidcore::Result<f64> {
+        self.tooth_thickness_typed().map_err(|e| SolidError::teeth("teeth::involute::External::tooth_thickness", e))
     }
 
     /// [`Self::tooth_thickness`] with its failure as a [`TeethFailure`], for the tooth module's
@@ -745,9 +643,8 @@ impl External {
 
     /// The radius at which the involute flank starts: below it the tooth is root fillet. The hub
     /// must not reach below this radius.
-    pub fn form_radius(&self) -> crate::Result<f64> {
-        self.form_radius_typed()
-            .map_err(|e| SolidError::teeth("teeth::involute::External::form_radius", e))
+    pub fn form_radius(&self) -> solidcore::Result<f64> {
+        self.form_radius_typed().map_err(|e| SolidError::teeth("teeth::involute::External::form_radius", e))
     }
 
     /// [`Self::form_radius`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -760,9 +657,8 @@ impl External {
 
     /// Whether the rack cuts into the flank near the base circle, as it does when the teeth are
     /// few.
-    pub fn is_undercut(&self) -> crate::Result<bool> {
-        self.is_undercut_typed()
-            .map_err(|e| SolidError::teeth("teeth::involute::External::is_undercut", e))
+    pub fn is_undercut(&self) -> solidcore::Result<bool> {
+        self.is_undercut_typed().map_err(|e| SolidError::teeth("teeth::involute::External::is_undercut", e))
     }
 
     /// [`Self::is_undercut`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -772,9 +668,8 @@ impl External {
     }
 
     /// Half the angle (radians) the tooth spans at `radius`, for a radius on the flank.
-    pub fn half_angle_at(&self, radius: f64) -> crate::Result<f64> {
-        self.half_angle_at_typed(radius)
-            .map_err(|e| SolidError::teeth("teeth::involute::External::half_angle_at", e))
+    pub fn half_angle_at(&self, radius: f64) -> solidcore::Result<f64> {
+        self.half_angle_at_typed(radius).map_err(|e| SolidError::teeth("teeth::involute::External::half_angle_at", e))
     }
 
     /// [`Self::half_angle_at`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -782,12 +677,7 @@ impl External {
     pub(crate) fn half_angle_at_typed(&self, radius: f64) -> Result<f64, TeethFailure> {
         let cut = self.cut()?;
         let [x, y] = cut.flank(cut.v_join);
-        let r = in_range(
-            "radius",
-            radius,
-            det::hypot(x, y) * (1.0 - 1e-12),
-            cut.ra * (1.0 + 1e-12),
-        )?;
+        let r = in_range("radius", radius, det::hypot(x, y) * (1.0 - 1e-12), cut.ra * (1.0 + 1e-12))?;
         cut.half_angle(r.max(cut.base.rb)).ok_or(NO_JOIN)
     }
 
@@ -795,9 +685,8 @@ impl External {
     /// points whose chords stay within `tolerance` (millimetres) of the true curves.
     ///
     /// One tooth is six pieces, counter-clockwise: fillet, flank, tip arc, flank, fillet, root arc.
-    pub fn outline(&self, tolerance: f64) -> crate::Result<Outline> {
-        self.outline_typed(tolerance)
-            .map_err(|e| SolidError::teeth("teeth::involute::External::outline", e))
+    pub fn outline(&self, tolerance: f64) -> solidcore::Result<Outline> {
+        self.outline_typed(tolerance).map_err(|e| SolidError::teeth("teeth::involute::External::outline", e))
     }
 
     /// [`Self::outline`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -827,44 +716,19 @@ impl External {
             upper_flank.to,
             within,
         )?;
-        let mirrored =
-            |points: &[Point]| points.iter().map(|&[x, y]| [x, -y]).collect::<Vec<Point>>();
+        let mirrored = |points: &[Point]| points.iter().map(|&[x, y]| [x, -y]).collect::<Vec<Point>>();
         let reversed = |points: &[Point]| points.iter().rev().copied().collect::<Vec<Point>>();
 
         let mut tooth = vec![
-            Piece::Curve {
-                points: mirrored(&fillet),
-                role: Role::Fillet,
-            },
-            Piece::Curve {
-                points: mirrored(&flank),
-                role: Role::Flank,
-            },
-            Piece::Arc {
-                centre: [0.0, 0.0],
-                radius: cut.ra,
-                start: -cut.tip_half_angle,
-                sweep: 2.0 * cut.tip_half_angle,
-                role: Role::Tip,
-            },
-            Piece::Curve {
-                points: reversed(&flank),
-                role: Role::Flank,
-            },
-            Piece::Curve {
-                points: reversed(&fillet),
-                role: Role::Fillet,
-            },
+            Piece::Curve { points: mirrored(&fillet), role: Role::Fillet },
+            Piece::Curve { points: mirrored(&flank), role: Role::Flank },
+            Piece::Arc { centre: [0.0, 0.0], radius: cut.ra, start: -cut.tip_half_angle, sweep: 2.0 * cut.tip_half_angle, role: Role::Tip },
+            Piece::Curve { points: reversed(&flank), role: Role::Flank },
+            Piece::Curve { points: reversed(&fillet), role: Role::Fillet },
         ];
         let root_sweep = TAU / cut.base.z - 2.0 * cut.phi_root;
         if root_sweep > 1e-14 {
-            tooth.push(Piece::Arc {
-                centre: [0.0, 0.0],
-                radius: cut.rf,
-                start: cut.phi_root,
-                sweep: root_sweep,
-                role: Role::Root,
-            });
+            tooth.push(Piece::Arc { centre: [0.0, 0.0], radius: cut.rf, start: cut.phi_root, sweep: root_sweep, role: Role::Root });
         }
         Outline::new_typed(self.teeth, tooth, tolerance)
     }
@@ -960,11 +824,7 @@ impl HubFlank {
         let psi = exact(self.half_at_base) - ratio + atan_over(ratio);
         let first = [rho1, rho * psi1];
         let second = [rho_second - rho * sqr(psi1), two * rho1 * psi1 + rho * psi2];
-        Bend {
-            first: rotated_ivl(psi, first),
-            second: rotated_ivl(psi, second),
-            second_size: magnitude(second),
-        }
+        Bend { first: rotated_ivl(psi, first), second: rotated_ivl(psi, second), second_size: magnitude(second) }
     }
 
     /// The true point of the flank at the unwound length `roll`, enclosed:
@@ -989,12 +849,7 @@ impl HubFlank {
 impl Formed {
     /// The upper flank, from the tips of the hub's teeth to the root round.
     fn upper_flank(&self) -> HubFlank {
-        HubFlank {
-            rb: self.base.rb,
-            half_at_base: self.half_at_base,
-            from: self.roll_minor,
-            to: self.roll_round,
-        }
+        HubFlank { rb: self.base.rb, half_at_base: self.half_at_base, from: self.roll_minor, to: self.roll_round }
     }
 }
 
@@ -1029,18 +884,7 @@ impl Internal {
         if !(centre_angle >= 0.0) {
             return Err(TeethFailure::Invalid(Why::RootRoundsOverlap));
         }
-        Ok(Formed {
-            base: b,
-            half_at_base,
-            minor,
-            major,
-            rho,
-            half_at_minor,
-            roll_minor,
-            roll_round: roll_centre + rho,
-            centre_radius,
-            centre_angle,
-        })
+        Ok(Formed { base: b, half_at_base, minor, major, rho, half_at_minor, roll_minor, roll_round: roll_centre + rho, centre_radius, centre_angle })
     }
 
     /// The upper flank of a space, from the tips to the root round: the hook of the tests of the
@@ -1051,9 +895,8 @@ impl Internal {
     }
 
     /// The radius of the pitch circle.
-    pub fn pitch_radius(&self) -> crate::Result<f64> {
-        self.pitch_radius_typed()
-            .map_err(|e| SolidError::teeth("teeth::involute::Internal::pitch_radius", e))
+    pub fn pitch_radius(&self) -> solidcore::Result<f64> {
+        self.pitch_radius_typed().map_err(|e| SolidError::teeth("teeth::involute::Internal::pitch_radius", e))
     }
 
     /// [`Self::pitch_radius`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -1063,9 +906,8 @@ impl Internal {
     }
 
     /// The radius of the base circle.
-    pub fn base_radius(&self) -> crate::Result<f64> {
-        self.base_radius_typed()
-            .map_err(|e| SolidError::teeth("teeth::involute::Internal::base_radius", e))
+    pub fn base_radius(&self) -> solidcore::Result<f64> {
+        self.base_radius_typed().map_err(|e| SolidError::teeth("teeth::involute::Internal::base_radius", e))
     }
 
     /// [`Self::base_radius`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -1075,9 +917,8 @@ impl Internal {
     }
 
     /// The radius at which the flank ends and the root round begins.
-    pub fn form_radius(&self) -> crate::Result<f64> {
-        self.form_radius_typed()
-            .map_err(|e| SolidError::teeth("teeth::involute::Internal::form_radius", e))
+    pub fn form_radius(&self) -> solidcore::Result<f64> {
+        self.form_radius_typed().map_err(|e| SolidError::teeth("teeth::involute::Internal::form_radius", e))
     }
 
     /// [`Self::form_radius`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -1092,9 +933,8 @@ impl Internal {
     ///
     /// One pitch is six pieces, counter-clockwise: flank, root round, root arc, root round, flank,
     /// tip arc (four when the corners are sharp).
-    pub fn outline(&self, tolerance: f64) -> crate::Result<Outline> {
-        self.outline_typed(tolerance)
-            .map_err(|e| SolidError::teeth("teeth::involute::Internal::outline", e))
+    pub fn outline(&self, tolerance: f64) -> solidcore::Result<Outline> {
+        self.outline_typed(tolerance).map_err(|e| SolidError::teeth("teeth::involute::Internal::outline", e))
     }
 
     /// [`Self::outline`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -1119,10 +959,7 @@ impl Internal {
         // centre's own involute has unwound.
         let round_sweep = FRAC_PI_2 - (det::atan((f.roll_round - f.rho) / f.base.rb));
 
-        let mut tooth = vec![Piece::Curve {
-            points: lower,
-            role: Role::Flank,
-        }];
+        let mut tooth = vec![Piece::Curve { points: lower, role: Role::Flank }];
         if f.rho > 0.0 {
             tooth.push(Piece::Arc {
                 centre: [centre[0], -centre[1]],
@@ -1133,27 +970,12 @@ impl Internal {
             });
         }
         if f.centre_angle > 1e-14 {
-            tooth.push(Piece::Arc {
-                centre: [0.0, 0.0],
-                radius: f.major,
-                start: -f.centre_angle,
-                sweep: 2.0 * f.centre_angle,
-                role: Role::Root,
-            });
+            tooth.push(Piece::Arc { centre: [0.0, 0.0], radius: f.major, start: -f.centre_angle, sweep: 2.0 * f.centre_angle, role: Role::Root });
         }
         if f.rho > 0.0 {
-            tooth.push(Piece::Arc {
-                centre,
-                radius: f.rho,
-                start: f.centre_angle,
-                sweep: round_sweep,
-                role: Role::Fillet,
-            });
+            tooth.push(Piece::Arc { centre, radius: f.rho, start: f.centre_angle, sweep: round_sweep, role: Role::Fillet });
         }
-        tooth.push(Piece::Curve {
-            points: upper.iter().rev().copied().collect(),
-            role: Role::Flank,
-        });
+        tooth.push(Piece::Curve { points: upper.iter().rev().copied().collect(), role: Role::Flank });
         tooth.push(Piece::Arc {
             centre: [0.0, 0.0],
             radius: f.minor,
@@ -1188,7 +1010,7 @@ pub struct Fit {
 /// Refused where the hub's teeth would reach into the shaft's root fillets (closer than the form
 /// clearance), and where the rounds at the hub's root corners would reach the shaft's tip corners
 /// with the hub turned on the shaft as far as the side clearance lets it.
-pub fn hub_for(shaft: &External, fit: &Fit) -> crate::Result<Internal> {
+pub fn hub_for(shaft: &External, fit: &Fit) -> solidcore::Result<Internal> {
     hub_for_typed(shaft, fit).map_err(|e| SolidError::teeth("teeth::involute::hub_for", e))
 }
 
@@ -1217,8 +1039,7 @@ pub(crate) fn hub_for_typed(shaft: &External, fit: &Fit) -> Result<Internal, Tee
     // the shaft's points nearest to them there, must stay inside the rounds.
     if cut.ra > det::hypot(f.base.rb, f.roll_round) && f.rho > 0.0 {
         let (ra, c) = (cut.ra, f.centre_radius);
-        let reach_of_round =
-            det::acos(((ra * ra + c * c - f.rho * f.rho) / (2.0 * ra * c)).clamp(-1.0, 1.0));
+        let reach_of_round = det::acos(((ra * ra + c * c - f.rho * f.rho) / (2.0 * ra * c)).clamp(-1.0, 1.0));
         // The hub is free to turn on the shaft by half the side clearance either way; turned as far
         // as it goes, the flanks touching, a tip corner stands that much nearer a round.
         let turned = side / (2.0 * cut.base.r);
@@ -1236,29 +1057,16 @@ pub(crate) fn hub_for_typed(shaft: &External, fit: &Fit) -> Result<Internal, Tee
 /// each side; centred or turned on the shaft until the flanks touch, the parts do not overlap: the
 /// hub's tips clear the shaft's fillets by the form clearance, its roots clear the shaft's tips,
 /// and its root rounds clear the shaft's tip corners.
-pub fn spline_pair(shaft: &External, fit: &Fit, tolerance: f64) -> crate::Result<Pair> {
-    spline_pair_typed(shaft, fit, tolerance)
-        .map_err(|e| SolidError::teeth("teeth::involute::spline_pair", e))
+pub fn spline_pair(shaft: &External, fit: &Fit, tolerance: f64) -> solidcore::Result<Pair> {
+    spline_pair_typed(shaft, fit, tolerance).map_err(|e| SolidError::teeth("teeth::involute::spline_pair", e))
 }
 
 /// [`spline_pair`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn spline_pair_typed(
-    shaft: &External,
-    fit: &Fit,
-    tolerance: f64,
-) -> Result<Pair, TeethFailure> {
+pub(crate) fn spline_pair_typed(shaft: &External, fit: &Fit, tolerance: f64) -> Result<Pair, TeethFailure> {
     let hub = hub_for_typed(shaft, fit)?;
     Ok(Pair {
-        first: Part {
-            outline: shaft.outline_typed(tolerance)?,
-            material: Material::Inside,
-            axis: [0.0, 0.0],
-        },
-        second: Part {
-            outline: hub.outline_typed(tolerance)?,
-            material: Material::Outside,
-            axis: [0.0, 0.0],
-        },
+        first: Part { outline: shaft.outline_typed(tolerance)?, material: Material::Inside, axis: [0.0, 0.0] },
+        second: Part { outline: hub.outline_typed(tolerance)?, material: Material::Outside, axis: [0.0, 0.0] },
         motion: Motion::Turning { ratio: 1.0 },
         second_start: 0.0,
         cycle: TAU / f64::from(shaft.teeth),

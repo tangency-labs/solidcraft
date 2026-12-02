@@ -6,14 +6,14 @@
 
 use crate::{blend::fillet_section::interval::Ivl, math::Vec3};
 
-pub(crate) struct Volume {
+pub struct Volume {
     origin: Vec3,
     six: f64,
     enclosure: Option<Ivl>,
 }
 
 impl Volume {
-    pub(crate) fn new(origin: Vec3) -> Self {
+    pub fn new(origin: Vec3) -> Self {
         Self {
             origin,
             six: 0.,
@@ -28,7 +28,7 @@ impl Volume {
         }
     }
 
-    pub(crate) fn add(&mut self, [a, b, c]: [Vec3; 3]) {
+    pub fn add(&mut self, [a, b, c]: [Vec3; 3]) {
         self.six += (a - self.origin).dot((b - self.origin).cross(c - self.origin));
         if let Some(sum) = &mut self.enclosure {
             let relative = |p: Vec3| {
@@ -48,7 +48,7 @@ impl Volume {
         }
     }
 
-    pub(crate) fn value(&self) -> f64 {
+    pub fn value(&self) -> f64 {
         self.six / 6.
     }
 
@@ -69,7 +69,7 @@ impl Volume {
 /// How many times planar triangles wind round `q`: the exact solid angle each subtends, summed
 /// and divided by a full sphere. About one inside a closed outward shell, nought outside; only
 /// shells' nesting reads it, never a body's shape.
-pub(crate) fn winding_number(triangles: impl IntoIterator<Item = [Vec3; 3]>, q: Vec3) -> f64 {
+pub fn winding_number(triangles: impl IntoIterator<Item = [Vec3; 3]>, q: Vec3) -> f64 {
     let mut angle = 0.;
     for [a, b, c] in triangles {
         let (a, b, c) = (a - q, b - q, c - q);

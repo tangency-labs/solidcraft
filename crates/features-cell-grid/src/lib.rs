@@ -48,12 +48,14 @@
 //!
 //! Not upstream: SolidCraft's cell grid planner, a kernel primitive because it computes
 //! geometry any client could use (docs/layers.md §1). The field is the kernel's own planar profile
-//! ([`crate::prism::profile::Loop2`]); a curve that is neither a line nor an arc is flattened, as
+//! ([`solidcore::prism::profile::Loop2`]); a curve that is neither a line nor an arc is flattened, as
 //! the kernel has no exact clip of a free-form loop against a cell. No recursion.
 //!
 //! Inputs are hostile: sizes and the field are checked, and a field that would reach more than
 //! [`MAX_CELLS`] lattice cells is refused rather than planned.
 
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![forbid(unsafe_code)]
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing range tests, kept as written
 
 mod exact;
@@ -69,19 +71,17 @@ pub(crate) mod voronoi;
 #[cfg(test)]
 mod tests;
 
-use crate::math::det;
-use crate::math::Vec2;
-use crate::prism::profile::{Loop2, Region2, Seg2, MAX_BEZIER_DEGREE};
+use solidcore::math::Vec2;
+use solidcore::math::det;
+use solidcore::prism::profile::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2};
 
 use free::Cell as FreeCell;
 use lattice::Lattice;
-use region::{
-    poly_area, poly_centroid, rotate, union_tiles, Convex, Loop, Prim, Region, MAX_LOOPS, MAX_PRIMS,
-};
-use vec::{ring_next, Vec2Ext};
+use region::{Convex, Loop, MAX_LOOPS, MAX_PRIMS, Prim, Region, poly_area, poly_centroid, rotate, union_tiles};
+use vec::{Vec2Ext, ring_next};
 
 pub use lattice::MAX_CELLS;
-pub use sketch::{plan_sketch, sketch_cell_center, SketchCell, MAX_CELL_REACH, MAX_CELL_SEGMENTS};
+pub use sketch::{MAX_CELL_REACH, MAX_CELL_SEGMENTS, SketchCell, plan_sketch, sketch_cell_center};
 
 /// Most sides of a polygon cell.
 pub const MAX_SIDES: u32 = 64;
@@ -198,9 +198,7 @@ impl Default for CellGridSpec {
 
 impl CellGridSpec {
     fn validate(&self) -> Result<(), CellGridError> {
-        let bad = |what: &str, v: f64| {
-            CellGridError::Parameter(format!("{what} must be a finite number, not {v}"))
-        };
+        let bad = |what: &str, v: f64| CellGridError::Parameter(format!("{what} must be a finite number, not {v}"));
         if !self.size.is_finite() {
             return Err(bad("the cell size", self.size));
         }
@@ -208,16 +206,10 @@ impl CellGridSpec {
             return Err(bad("the web", self.web));
         }
         if self.size < MIN_SIZE || self.size > MAX_COORD {
-            return Err(CellGridError::Parameter(format!(
-                "the cell size must be from {MIN_SIZE} to {MAX_COORD} mm, not {}",
-                self.size
-            )));
+            return Err(CellGridError::Parameter(format!("the cell size must be from {MIN_SIZE} to {MAX_COORD} mm, not {}", self.size)));
         }
         if self.web < MIN_SIZE || self.web > MAX_COORD {
-            return Err(CellGridError::Parameter(format!(
-                "the web must be from {MIN_SIZE} to {MAX_COORD} mm, not {}",
-                self.web
-            )));
+            return Err(CellGridError::Parameter(format!("the web must be from {MIN_SIZE} to {MAX_COORD} mm, not {}", self.web)));
         }
         self.validate_placement()
     }
@@ -232,50 +224,25 @@ impl CellGridSpec {
             )));
         }
         if self.snap_inset > 0 && self.clip != Clip::Snap {
-            return Err(CellGridError::Parameter(
-                "a snap inset needs `clip: snap`: it moves the lines the field's edges snap to"
-                    .into(),
-            ));
+            return Err(CellGridError::Parameter("a snap inset needs `clip: snap`: it moves the lines the field's edges snap to".into()));
         }
         if !(self.irregularity.is_finite() && (0.0..=1.0).contains(&self.irregularity)) {
-            return Err(CellGridError::Parameter(format!(
-                "the irregularity must be from 0 to 1, not {}",
-                self.irregularity
-            )));
+            return Err(CellGridError::Parameter(format!("the irregularity must be from 0 to 1, not {}", self.irregularity)));
         }
         if !(self.corner_radius.is_finite() && (0.0..=MAX_COORD).contains(&self.corner_radius)) {
-            return Err(CellGridError::Parameter(format!(
-                "the corner radius must be from 0 to {MAX_COORD} mm, not {}",
-                self.corner_radius
-            )));
+            return Err(CellGridError::Parameter(format!("the corner radius must be from 0 to {MAX_COORD} mm, not {}", self.corner_radius)));
         }
         if !(self.margin.is_finite() && (0.0..=MAX_COORD).contains(&self.margin)) {
-            return Err(CellGridError::Parameter(format!(
-                "the margin must be from 0 to {MAX_COORD} mm, not {}",
-                self.margin
-            )));
+            return Err(CellGridError::Parameter(format!("the margin must be from 0 to {MAX_COORD} mm, not {}", self.margin)));
         }
-        if self.margin > 0.0
-            && (self.clip != Clip::Whole || self.keepout_clip.is_some_and(|c| c != Clip::Whole))
-        {
-            return Err(CellGridError::Parameter(
-                "a margin needs `clip: whole`: snapped and trimmed cells meet the edge by design"
-                    .into(),
-            ));
+        if self.margin > 0.0 && (self.clip != Clip::Whole || self.keepout_clip.is_some_and(|c| c != Clip::Whole)) {
+            return Err(CellGridError::Parameter("a margin needs `clip: whole`: snapped and trimmed cells meet the edge by design".into()));
         }
         if !self.angle.is_finite() || self.angle.abs() > 1e6 {
-            return Err(CellGridError::Parameter(format!(
-                "the angle must be finite and within a million radians, not {}",
-                self.angle
-            )));
+            return Err(CellGridError::Parameter(format!("the angle must be finite and within a million radians, not {}", self.angle)));
         }
-        if !(self.anchor.is_finite()
-            && self.anchor.x.abs() <= MAX_COORD
-            && self.anchor.y.abs() <= MAX_COORD)
-        {
-            return Err(CellGridError::Parameter(
-                "the anchor must be a finite point within a billion mm of the origin".into(),
-            ));
+        if !(self.anchor.is_finite() && self.anchor.x.abs() <= MAX_COORD && self.anchor.y.abs() <= MAX_COORD) {
+            return Err(CellGridError::Parameter("the anchor must be a finite point within a billion mm of the origin".into()));
         }
         Ok(())
     }
@@ -372,28 +339,15 @@ impl GridCell {
         let mut regions: Vec<Region2> = Vec::new();
         let mut holes: Vec<&Loop2> = Vec::new();
         for lp in &self.loops {
-            let area = lp
-                .signed_area()
-                .map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?;
+            let area = lp.signed_area().map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?;
             match area.sign() {
-                Some(true) => regions.push(Region2 {
-                    outer: lp.clone(),
-                    holes: Vec::new(),
-                }),
+                Some(true) => regions.push(Region2 { outer: lp.clone(), holes: Vec::new() }),
                 Some(false) => holes.push(lp),
-                None => {
-                    return Err(CellGridError::Field(
-                        "a cell's loop has no decided orientation".into(),
-                    ))
-                }
+                None => return Err(CellGridError::Field("a cell's loop has no decided orientation".into())),
             }
         }
         for hole in holes {
-            let probe = hole
-                .segs
-                .first()
-                .map(|s| s.point_at(0.5))
-                .ok_or_else(|| CellGridError::Field("a cell's hole is empty".into()))?;
+            let probe = hole.segs.first().map(|s| s.point_at(0.5)).ok_or_else(|| CellGridError::Field("a cell's hole is empty".into()))?;
             // The innermost outer loop that holds it: an island inside a hole has holes of its
             // own, and they lie inside the outer loops around it as well.
             let mut owner: Option<(f64, &mut Region2)> = None;
@@ -401,17 +355,12 @@ impl GridCell {
                 if r.outer.holds(probe) != Some(true) {
                     continue;
                 }
-                let area = r
-                    .outer
-                    .signed_area()
-                    .map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?
-                    .value;
+                let area = r.outer.signed_area().map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?.value;
                 if owner.as_ref().is_none_or(|(best, _)| area < *best) {
                     owner = Some((area, r));
                 }
             }
-            let (_, owner) = owner
-                .ok_or_else(|| CellGridError::Field("a cell's hole lies in no loop".into()))?;
+            let (_, owner) = owner.ok_or_else(|| CellGridError::Field("a cell's hole lies in no loop".into()))?;
             owner.holes.push(hole.clone());
         }
         Ok(regions)
@@ -434,33 +383,20 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
     let (loops, edges, flattened) = lattice_loops(field, spec, &mut warnings)?;
     // Without lattice lines there is nothing to snap to.
     let usable = |c: Clip| {
-        if c == Clip::Snap && !lat.snappable() {
-            Clip::Whole
-        } else {
-            c
-        }
+        if c == Clip::Snap && !lat.snappable() { Clip::Whole } else { c }
     };
     let field_clip = usable(spec.clip);
     let keepout_clip = usable(spec.keepout_clip.unwrap_or(spec.clip));
     let any_snap = field_clip == Clip::Snap || keepout_clip == Clip::Snap;
     let mut region = Region::from_loops(loops, lat.p);
     if any_snap {
-        let (snapped, notes) = snap::snap_region(
-            &region,
-            &lat,
-            (field_clip == Clip::Snap, keepout_clip == Clip::Snap),
-            spec.snap_inset,
-        );
+        let (snapped, notes) = snap::snap_region(&region, &lat, (field_clip == Clip::Snap, keepout_clip == Clip::Snap), spec.snap_inset);
         region = snapped;
         warnings.extend(notes);
     }
     // Curves other than lines and arcs, round cells and a margin are decided on the exact edges.
-    let exact =
-        (flattened || lat.round || spec.margin > 0.0).then(|| exact::ExactField::new(edges, lat.p));
-    let mut out = CellGridPlan {
-        warnings,
-        ..CellGridPlan::default()
-    };
+    let exact = (flattened || lat.round || spec.margin > 0.0).then(|| exact::ExactField::new(edges, lat.p));
+    let mut out = CellGridPlan { warnings, ..CellGridPlan::default() };
     let Some(bounds) = region.bounds() else {
         return Ok(out);
     };
@@ -475,11 +411,7 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
         if let Some(exact) = &exact {
             // The boundary's own curves and the cell's own outline decide, not the chords and the
             // polygon round a circle; a sentinel index stands for an edge the chords missed.
-            let outline = if lat.round {
-                exact::CellOutline::Circle { c, r: lat.s / 2.0 }
-            } else {
-                exact::CellOutline::Polygon(&convex)
-            };
+            let outline = if lat.round { exact::CellOutline::Circle { c, r: lat.s / 2.0 } } else { exact::CellOutline::Polygon(&convex) };
             if !exact.meets(&outline, spec.margin) {
                 // The exact edges are the field as drawn. Snapping moves the straight loops off
                 // them (fields shrink, keep-outs grow), so with `Snap` the hits on the moved
@@ -492,32 +424,18 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
             }
         }
         let whole = |lat: &Lattice| -> Vec<Vec<Prim>> {
-            if lat.round {
-                vec![vec![Prim::arc(c, lat.s / 2.0, 0.0, std::f64::consts::TAU)]]
-            } else {
-                vec![points_to_prims(&convex.pts)]
-            }
+            if lat.round { vec![vec![Prim::arc(c, lat.s / 2.0, 0.0, std::f64::consts::TAU)]] } else { vec![points_to_prims(&convex.pts)] }
         };
         if hits.is_empty() {
             if region.contains(c) {
-                push(
-                    &mut out,
-                    spec,
-                    (i, j, c),
-                    CellKind::Whole,
-                    whole(&lat),
-                    lat.cell_area,
-                );
+                push(&mut out, spec, (i, j, c), CellKind::Whole, whole(&lat), lat.cell_area);
             }
             continue;
         }
         // A cell is clipped by the mode of the loops it meets; one that meets both kinds gets
         // the stricter: dropped for whole, else trimmed for free, else cut along the grid.
         let on_keepout = |h: &usize| region.keepout.get(*h).copied().unwrap_or(false);
-        let clip = match (
-            hits.iter().any(|h| !on_keepout(h)),
-            hits.iter().any(on_keepout),
-        ) {
+        let clip = match (hits.iter().any(|h| !on_keepout(h)), hits.iter().any(on_keepout)) {
             (false, true) => keepout_clip,
             (_, false) => field_clip,
             (true, true) => match (field_clip, keepout_clip) {
@@ -529,35 +447,19 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
         match clip {
             Clip::Whole => {}
             Clip::Free => {
-                let cell = if lat.round {
-                    FreeCell::Circle { c, r: lat.s / 2.0 }
-                } else {
-                    FreeCell::Polygon(&convex)
-                };
+                let cell = if lat.round { FreeCell::Circle { c, r: lat.s / 2.0 } } else { FreeCell::Polygon(&convex) };
                 match free::clip_cell(&region, &cell) {
                     Some(pieces) => {
                         let area: f64 = pieces.iter().map(|p| p.1).sum();
                         if area > 1e-9 {
-                            push(
-                                &mut out,
-                                spec,
-                                (i, j, c),
-                                CellKind::Free,
-                                pieces.into_iter().map(|p| p.0).collect(),
-                                area,
-                            );
+                            push(&mut out, spec, (i, j, c), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
                         }
                     }
-                    None => out.warnings.push(format!(
-                        "cell ({i}, {j}) could not be trimmed to the field and was left solid"
-                    )),
+                    None => out.warnings.push(format!("cell ({i}, {j}) could not be trimmed to the field and was left solid")),
                 }
             }
             Clip::Snap => {
-                if hits
-                    .iter()
-                    .all(|&h| region.prims.get(h).is_some_and(Prim::is_lattice))
-                {
+                if hits.iter().all(|&h| region.prims.get(h).is_some_and(Prim::is_lattice)) {
                     let inside: Vec<Vec<Vec2>> = lat
                         .tiles(key)
                         .iter()
@@ -569,19 +471,9 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
                     }
                     let area: f64 = inside.iter().map(|t| poly_area(t)).sum();
                     if area >= lat.cell_area * (1.0 - 1e-9) {
-                        push(
-                            &mut out,
-                            spec,
-                            (i, j, c),
-                            CellKind::Whole,
-                            whole(&lat),
-                            lat.cell_area,
-                        );
+                        push(&mut out, spec, (i, j, c), CellKind::Whole, whole(&lat), lat.cell_area);
                     } else {
-                        let loops = union_tiles(&inside)
-                            .iter()
-                            .map(|l| points_to_prims(l))
-                            .collect();
+                        let loops = union_tiles(&inside).iter().map(|l| points_to_prims(l)).collect();
                         push(&mut out, spec, (i, j, c), CellKind::Exact, loops, area);
                     }
                     continue;
@@ -590,24 +482,10 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
                     let q: Vec<Vec2> = cand.iter().map(|&p| p + c).collect();
                     if region.holds(q.clone()) {
                         if *piece == lattice::PieceKind::Whole {
-                            push(
-                                &mut out,
-                                spec,
-                                (i, j, c),
-                                CellKind::Whole,
-                                whole(&lat),
-                                lat.cell_area,
-                            );
+                            push(&mut out, spec, (i, j, c), CellKind::Whole, whole(&lat), lat.cell_area);
                         } else {
                             let area = poly_area(&q);
-                            push(
-                                &mut out,
-                                spec,
-                                (i, j, c),
-                                CellKind::Fallback,
-                                vec![points_to_prims(&q)],
-                                area,
-                            );
+                            push(&mut out, spec, (i, j, c), CellKind::Fallback, vec![points_to_prims(&q)], area);
                         }
                         break;
                     }
@@ -619,23 +497,13 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
 }
 
 /// Adds a cell to the plan, its loops carried from the lattice frame to the sketch plane.
-fn push(
-    out: &mut CellGridPlan,
-    spec: &CellGridSpec,
-    (i, j, c): (i64, i64, Vec2),
-    kind: CellKind,
-    loops: Vec<Vec<Prim>>,
-    area: f64,
-) {
+fn push(out: &mut CellGridPlan, spec: &CellGridSpec, (i, j, c): (i64, i64, Vec2), kind: CellKind, loops: Vec<Vec<Prim>>, area: f64) {
     out.cells.push(GridCell {
         i,
         j,
         kind,
         center: spec.anchor + rotate(c, spec.angle),
-        loops: loops
-            .into_iter()
-            .filter_map(|l| loop_to_sketch(&l, spec))
-            .collect(),
+        loops: loops.into_iter().filter_map(|l| loop_to_sketch(&l, spec)).collect(),
         area,
     });
     out.open_area += area;
@@ -651,9 +519,7 @@ fn push(
 
 fn points_to_prims(pts: &[Vec2]) -> Vec<Prim> {
     let n = pts.len();
-    (0..n)
-        .filter_map(|k| Some(Prim::line(*pts.get(k)?, *pts.get(ring_next(k, n))?)))
-        .collect()
+    (0..n).filter_map(|k| Some(Prim::line(*pts.get(k)?, *pts.get(ring_next(k, n))?))).collect()
 }
 
 /// A lattice-frame loop as a loop of the sketch plane.
@@ -662,14 +528,7 @@ fn loop_to_sketch(prims: &[Prim], spec: &CellGridSpec) -> Option<Loop2> {
         .iter()
         .map(|p| match p.moved(spec.angle, spec.anchor) {
             Prim::Line { a, b, .. } => Seg2::Line { a, b },
-            Prim::Arc {
-                c, r, a0, sweep, ..
-            } => Seg2::Arc {
-                center: c,
-                radius: r,
-                start: a0,
-                sweep,
-            },
+            Prim::Arc { c, r, a0, sweep, .. } => Seg2::Arc { center: c, radius: r, start: a0, sweep },
         })
         .collect();
     (!segs.is_empty()).then_some(Loop2 { segs })
@@ -677,16 +536,9 @@ fn loop_to_sketch(prims: &[Prim], spec: &CellGridSpec) -> Option<Loop2> {
 
 /// The field's loops in the lattice frame (the sketch frame moved to the anchor and turned by
 /// the angle), welded at their joints.
-fn lattice_loops(
-    field: &[Loop2],
-    spec: &CellGridSpec,
-    warnings: &mut Vec<String>,
-) -> Result<(Vec<Loop>, Vec<exact::Edge>, bool), CellGridError> {
+fn lattice_loops(field: &[Loop2], spec: &CellGridSpec, warnings: &mut Vec<String>) -> Result<(Vec<Loop>, Vec<exact::Edge>, bool), CellGridError> {
     if field.len() > MAX_LOOPS {
-        return Err(CellGridError::Field(format!(
-            "{} loops, more than the {MAX_LOOPS} allowed",
-            field.len()
-        )));
+        return Err(CellGridError::Field(format!("{} loops, more than the {MAX_LOOPS} allowed", field.len())));
     }
     let turn = -spec.angle;
     let shift = rotate(-spec.anchor, turn);
@@ -704,35 +556,22 @@ fn lattice_loops(
         for seg in &lp.segs {
             check_seg(seg, MAX_COORD).map_err(wrong)?;
             edges.push(
-                exact::Edge::of(&exact::moved_seg(seg, turn, shift)).ok_or_else(|| {
-                    wrong("has a curve too complex to measure to within 0.001 mm")
-                })?,
+                exact::Edge::of(&exact::moved_seg(seg, turn, shift)).ok_or_else(|| wrong("has a curve too complex to measure to within 0.001 mm"))?,
             );
             match *seg {
                 Seg2::Line { a, b } => prims.push(Prim::line(a, b)),
-                Seg2::Arc {
-                    center,
-                    radius,
-                    start,
-                    sweep,
-                } => {
+                Seg2::Arc { center, radius, start, sweep } => {
                     prims.push(Prim::arc(center, radius, start, sweep));
                 }
                 _ => {
                     loop_flattened = true;
                     flattened = true;
-                    let pts = flatten(seg, FLATTEN_TOL)
-                        .ok_or_else(|| wrong("has a curve too complex to follow"))?;
-                    prims.extend(
-                        pts.windows(2)
-                            .filter_map(|w| Some(Prim::line(*w.first()?, *w.get(1)?))),
-                    );
+                    let pts = flatten(seg, FLATTEN_TOL).ok_or_else(|| wrong("has a curve too complex to follow"))?;
+                    prims.extend(pts.windows(2).filter_map(|w| Some(Prim::line(*w.first()?, *w.get(1)?))));
                 }
             }
             if total + prims.len() > MAX_PRIMS {
-                return Err(CellGridError::Field(format!(
-                    "more than {MAX_PRIMS} boundary pieces"
-                )));
+                return Err(CellGridError::Field(format!("more than {MAX_PRIMS} boundary pieces")));
             }
         }
         total += prims.len();
@@ -740,10 +579,7 @@ fn lattice_loops(
             return Err(wrong("is not closed"));
         }
         let moved: Vec<Prim> = prims.iter().map(|p| p.moved(turn, shift)).collect();
-        loops.push(
-            Loop::new(moved, Some(loop_flattened))
-                .ok_or_else(|| wrong("has a coordinate that is not finite"))?,
-        );
+        loops.push(Loop::new(moved, Some(loop_flattened)).ok_or_else(|| wrong("has a coordinate that is not finite"))?);
     }
     if flattened {
         warnings.push(format!("curves other than lines and arcs: cells are kept or dropped by their exact distance to them, a trimmed piece is followed to within {FLATTEN_TOL} mm, and their loop never snaps"));
@@ -782,48 +618,24 @@ fn check_seg(seg: &Seg2, max_abs: f64) -> Result<(), &'static str> {
     };
     match *seg {
         Seg2::Line { a, b } => controls(&[a, b])?,
-        Seg2::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } => {
+        Seg2::Arc { center, radius, start, sweep } => {
             coordinates(&mut [center.x, center.y].into_iter())?;
-            require(
-                radius.is_finite() && (MIN_POSITIVE..=max_abs).contains(&radius),
-                "arc radius",
-            )?;
-            require(
-                start.is_finite() && start.abs() <= MAX_START_ANGLE,
-                "arc start angle",
-            )?;
-            require(
-                sweep.is_finite()
-                    && (MIN_POSITIVE..=std::f64::consts::TAU + 1e-12).contains(&sweep.abs()),
-                "arc sweep",
-            )?;
+            require(radius.is_finite() && (MIN_POSITIVE..=max_abs).contains(&radius), "arc radius")?;
+            require(start.is_finite() && start.abs() <= MAX_START_ANGLE, "arc start angle")?;
+            require(sweep.is_finite() && (MIN_POSITIVE..=std::f64::consts::TAU + 1e-12).contains(&sweep.abs()), "arc sweep")?;
         }
         Seg2::Cubic { p0, p1, p2, p3 } => controls(&[p0, p1, p2, p3])?,
         Seg2::Conic { a, apex, b, w } => {
             controls(&[a, apex, b])?;
-            require(
-                w.is_finite() && (MIN_POSITIVE..=MAX_WEIGHT).contains(&w),
-                "conic weight",
-            )?;
+            require(w.is_finite() && (MIN_POSITIVE..=MAX_WEIGHT).contains(&w), "conic weight")?;
         }
         Seg2::Bezier { n, ref p } => {
-            require(
-                (1..=MAX_BEZIER_DEGREE).contains(&usize::from(n)),
-                "Bezier degree",
-            )?;
+            require((1..=MAX_BEZIER_DEGREE).contains(&usize::from(n)), "Bezier degree")?;
             coordinates(&mut p.iter().flat_map(|q| [q.x, q.y]))?;
             controls(p.get(..=usize::from(n)).ok_or("Bezier degree")?)?;
         }
     }
-    require(
-        seg.start().is_finite() && seg.end().is_finite(),
-        "non-finite curve endpoint",
-    )
+    require(seg.start().is_finite() && seg.end().is_finite(), "non-finite curve endpoint")
 }
 
 /// The most pieces a curve is cut into.
@@ -842,19 +654,10 @@ fn flatten(seg: &Seg2, tol: f64) -> Option<Vec<Vec2>> {
     let tol = tol.max(1e-9);
     let pieces = |bow: f64| {
         let n = (bow / (8.0 * tol)).sqrt().ceil();
-        if n.is_finite() && n <= MAX_FLATTEN_PIECES as f64 {
-            Some((n as usize).max(2))
-        } else {
-            None
-        }
+        if n.is_finite() && n <= MAX_FLATTEN_PIECES as f64 { Some((n as usize).max(2)) } else { None }
     };
     let n = match *seg {
-        Seg2::Cubic { p0, p1, p2, p3 } => pieces(
-            (p0 - p1 * 2.0 + p2)
-                .length()
-                .max((p1 - p2 * 2.0 + p3).length())
-                * 6.0,
-        )?,
+        Seg2::Cubic { p0, p1, p2, p3 } => pieces((p0 - p1 * 2.0 + p2).length().max((p1 - p2 * 2.0 + p3).length()) * 6.0)?,
         Seg2::Conic { a, apex, b, w } => return flatten_conic(a, apex, b, w, tol),
         Seg2::Bezier { n, ref p } => {
             let c = p.get(..=usize::from(n)).unwrap_or(&[]);
@@ -929,9 +732,7 @@ fn flatten_conic(a: Vec2, apex: Vec2, b: Vec2, w: f64, tol: f64) -> Option<Vec<V
     if !(w.is_finite() && w > 0.0) {
         return None;
     }
-    let m = [a, apex, b]
-        .iter()
-        .fold(0.0_f64, |m, p| m.max(p.x.abs()).max(p.y.abs()));
+    let m = [a, apex, b].iter().fold(0.0_f64, |m, p| m.max(p.x.abs()).max(p.y.abs()));
     let slack = 288.0 * f64::EPSILON * m;
     let limit = tol - 2.0 * slack;
     if !(m.is_finite() && limit > 0.5 * tol) {
@@ -939,9 +740,7 @@ fn flatten_conic(a: Vec2, apex: Vec2, b: Vec2, w: f64, tol: f64) -> Option<Vec<V
     }
     let mix = |ws: &[f64], ps: &[Vec2]| {
         let s: f64 = ws.iter().sum();
-        ws.iter()
-            .zip(ps)
-            .fold(Vec2::ZERO, |acc, (&k, &p)| acc + p * (k / s))
+        ws.iter().zip(ps).fold(Vec2::ZERO, |acc, (&k, &p)| acc + p * (k / s))
     };
     let mut out = vec![a];
     let mut stack = vec![([a, apex, b], [1.0, w, 1.0], 0usize)];
@@ -984,3 +783,5 @@ fn flatten_conic(a: Vec2, apex: Vec2, b: Vec2, w: f64, tol: f64) -> Option<Vec<V
     }
     Some(out)
 }
+pub mod convert;
+pub mod ops;

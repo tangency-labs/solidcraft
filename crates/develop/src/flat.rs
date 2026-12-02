@@ -87,30 +87,23 @@ mod sheet;
 mod slit;
 
 pub use bead::{
-    bead_against, bead_flank_angle, bead_footprint, bead_form, bead_note, bead_outline,
-    line_in_chart, segment_in_region, Bead, BeadAgainst, BeadFace, BeadForm, BeadOutline, BeadPart,
-    BeadRefusal, BeadSection, FormEdge, FormFace, FormSurface, CREASE_TOL, MIN_BEAD_RADIUS,
-    MIN_BEND_RISE,
+    Bead, BeadAgainst, BeadFace, BeadForm, BeadOutline, BeadPart, BeadRefusal, BeadSection, CREASE_TOL, FormEdge, FormFace, FormSurface,
+    MIN_BEAD_RADIUS, MIN_BEND_RISE, bead_against, bead_flank_angle, bead_footprint, bead_form, bead_note, bead_outline, line_in_chart,
+    segment_in_region,
 };
-pub use contour::{offset_closed_contour, offset_contour, ContourRefusal};
+pub use contour::{ContourRefusal, offset_closed_contour, offset_contour};
 pub use corner_tail::{
-    retarget_corner_tail, retarget_corner_tail_with_history, set_back_past,
-    set_back_past_with_history, CornerTailParent, CornerTailWithHistory,
+    CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_with_history,
 };
 pub use flat::{Development, EdgeFrom, FlatPanel, Mismatch, Trim, Zone};
-pub use fold::{fold, Bent, Fold};
-pub use holes::{note_beside, same_circle, Circle};
+pub use fold::{Bent, Fold, fold};
+pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
 pub use meet::{overlap_across, shared_edge_ways, zone_middle, zones_cross};
-pub use perforation::{
-    cut_holes, flat_hole_masses, hole_masses, HoleBend, HoleMass, HolePanel, HoleRefusal,
-};
+pub use perforation::{HoleBend, HoleMass, HolePanel, HoleRefusal, cut_holes, flat_hole_masses, hole_masses};
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use rigid::{Rigid2, Rigid3};
-pub use sheet::{
-    Anchor, Bend, Corner, CornerRelief, Cut, Datum, Joint, JointKind, Lap, Panel, Relief, Rip,
-    Sheet, Surface, Tail, ZoneEnds,
-};
+pub use sheet::{Anchor, Bend, Corner, CornerRelief, Cut, Datum, Joint, JointKind, Lap, Panel, Relief, Rip, Sheet, Surface, Tail, ZoneEnds};
 pub use slit::tear_slit;
 
 /// The most panels one development takes: a work limit, never a truncation.

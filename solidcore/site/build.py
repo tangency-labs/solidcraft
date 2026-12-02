@@ -468,7 +468,7 @@ that could not be measured says so. Hover a failed check for its message.</p>
 
 
 def module_path(u):
-    return "crates/solidcore/src/" + u["rust_module"].replace("::", "/") + ".rs"
+    return "crates/solidcore-kernel/src/" + u["rust_module"].replace("::", "/") + ".rs"
 
 
 def header_table(path):

@@ -40,23 +40,18 @@
 //! refused: it moves field edges onto the cell's own chords, which a sketched cell does not have.
 //! The nearness of a spline edge is measured as for the built-in cells (see [`super::exact`]).
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::TAU;
 
-use crate::math::Vec2;
-use crate::prism::profile::{Loop2, Seg2};
+use solidcore::math::Vec2;
+use solidcore::prism::profile::{Loop2, Seg2};
 
 use super::exact::ExactField;
 use super::free::{self, Cell as FreeCell};
 use super::gap;
-use super::region::{
-    keepout_loops, poly_area, poly_centroid, rotate, Bounds, Loop, Prim, Region, EPS,
-};
+use super::region::{Bounds, EPS, Loop, Prim, Region, keepout_loops, poly_area, poly_centroid, rotate};
 use super::vec::Vec2Ext;
-use super::{
-    check_seg, lattice_loops, push, CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip,
-    MAX_CELLS, MAX_COORD, MIN_SIZE, OPEN_TOL,
-};
+use super::{CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip, MAX_CELLS, MAX_COORD, MIN_SIZE, OPEN_TOL, check_seg, lattice_loops, push};
 
 /// Most segments in a cell's profile.
 pub const MAX_CELL_SEGMENTS: usize = 256;
@@ -97,10 +92,7 @@ pub struct SketchCell {
 /// The lattice vectors `(a, b)` of the layout: the one place `pitch_x`, `pitch_y` and `stagger`
 /// become vectors.
 fn lattice_vectors(pitch_x: f64, pitch_y: f64, stagger: f64) -> (Vec2, Vec2) {
-    (
-        Vec2::new(pitch_x, 0.0),
-        Vec2::new(stagger * pitch_x, pitch_y),
-    )
+    (Vec2::new(pitch_x, 0.0), Vec2::new(stagger * pitch_x, pitch_y))
 }
 
 /// The layout's numbers checked, as the lattice vectors.
@@ -109,31 +101,20 @@ fn layout(cell: &SketchCell) -> Result<(Vec2, Vec2), CellGridError> {
         if v.is_finite() && (MIN_SIZE..=MAX_COORD).contains(&v) {
             Ok(())
         } else {
-            Err(CellGridError::Profile(format!(
-                "{what} must be from {MIN_SIZE} to {MAX_COORD} mm, not {v}"
-            )))
+            Err(CellGridError::Profile(format!("{what} must be from {MIN_SIZE} to {MAX_COORD} mm, not {v}")))
         }
     };
     pitch("pitch_x", cell.pitch_x)?;
     pitch("pitch_y", cell.pitch_y)?;
     if !(cell.stagger.is_finite() && (0.0..=1.0).contains(&cell.stagger)) {
-        return Err(CellGridError::Profile(format!(
-            "the stagger must be from 0 to 1, not {}",
-            cell.stagger
-        )));
+        return Err(CellGridError::Profile(format!("the stagger must be from 0 to 1, not {}", cell.stagger)));
     }
     if !(cell.cell_angle.is_finite() && cell.cell_angle.abs() <= 1e6) {
-        return Err(CellGridError::Profile(format!(
-            "the cell angle must be finite and within a million radians, not {}",
-            cell.cell_angle
-        )));
+        return Err(CellGridError::Profile(format!("the cell angle must be finite and within a million radians, not {}", cell.cell_angle)));
     }
     if let Some(o) = cell.origin {
         if !(o.is_finite() && o.x.abs() <= MAX_COORD && o.y.abs() <= MAX_COORD) {
-            return Err(CellGridError::Profile(
-                "the origin must be a finite point within a billion mm of the profile's zero"
-                    .into(),
-            ));
+            return Err(CellGridError::Profile("the origin must be a finite point within a billion mm of the profile's zero".into()));
         }
     }
     Ok(lattice_vectors(cell.pitch_x, cell.pitch_y, cell.stagger))
@@ -146,33 +127,19 @@ fn profile_prims(profile: &Loop2) -> Result<Vec<Prim>, CellGridError> {
         return Err(bad("has no segments".into()));
     }
     if profile.segs.len() > MAX_CELL_SEGMENTS {
-        return Err(bad(format!(
-            "has {} segments, more than the {MAX_CELL_SEGMENTS} allowed",
-            profile.segs.len()
-        )));
+        return Err(bad(format!("has {} segments, more than the {MAX_CELL_SEGMENTS} allowed", profile.segs.len())));
     }
     let mut prims = Vec::new();
     for (k, seg) in profile.segs.iter().enumerate() {
         check_seg(seg, MAX_COORD).map_err(|what| bad(format!("segment {k}: {what}")))?;
         match *seg {
             Seg2::Line { a, b } => prims.push(Prim::line(a, b)),
-            Seg2::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            } => prims.push(Prim::arc(center, radius, start, sweep)),
-            _ => {
-                return Err(bad(format!(
-                    "segment {k} is a spline or conic: a cell is made of lines and arcs"
-                )))
-            }
+            Seg2::Arc { center, radius, start, sweep } => prims.push(Prim::arc(center, radius, start, sweep)),
+            _ => return Err(bad(format!("segment {k} is a spline or conic: a cell is made of lines and arcs"))),
         }
     }
     if !profile.is_closed(OPEN_TOL) {
-        return Err(bad(format!(
-            "is not closed: a segment ends more than {OPEN_TOL} mm from where the next starts"
-        )));
+        return Err(bad(format!("is not closed: a segment ends more than {OPEN_TOL} mm from where the next starts")));
     }
     Ok(prims)
 }
@@ -196,15 +163,9 @@ fn self_intersection(prims: &[Prim]) -> Option<(usize, usize)> {
                 return Some((i, j));
             }
             // Neighbours meet at their joint (or two, for a loop of two pieces) and nowhere else.
-            let joints: Vec<Vec2> = [(p.end(), q.start()), (q.end(), p.start())]
-                .into_iter()
-                .filter(|(x, y)| x.distance(*y) <= TOUCH)
-                .map(|(x, _)| x)
-                .collect();
-            if hits
-                .iter()
-                .any(|h| !joints.iter().any(|jt| jt.distance(*h) <= TOUCH))
-            {
+            let joints: Vec<Vec2> =
+                [(p.end(), q.start()), (q.end(), p.start())].into_iter().filter(|(x, y)| x.distance(*y) <= TOUCH).map(|(x, _)| x).collect();
+            if hits.iter().any(|h| !joints.iter().any(|jt| jt.distance(*h) <= TOUCH)) {
                 return Some((i, j));
             }
         }
@@ -222,10 +183,7 @@ fn centroid(prims: &[Prim]) -> Vec2 {
     let mut area = poly_area(&pts);
     let mut moment = poly_centroid(&pts) * area;
     for p in prims {
-        if let Prim::Arc {
-            c, r, a0, sweep, ..
-        } = *p
-        {
+        if let Prim::Arc { c, r, a0, sweep, .. } = *p {
             let theta = sweep.abs();
             let flat = theta_minus_sin(theta);
             if !(flat > 0.0) {
@@ -238,11 +196,7 @@ fn centroid(prims: &[Prim]) -> Vec2 {
             moment += (c + Vec2::new(det::cos(mid), det::sin(mid)) * dist) * s;
         }
     }
-    if area.abs() > 1e-300 {
-        moment / area
-    } else {
-        poly_centroid(&pts)
-    }
+    if area.abs() > 1e-300 { moment / area } else { poly_centroid(&pts) }
 }
 
 /// `theta - sin theta` for `theta >= 0`: the series `theta^3/6 - theta^5/120 + theta^7/5040 -
@@ -275,14 +229,8 @@ fn reach_of(prims: &[Prim]) -> f64 {
 /// A piece mirrored in the vertical axis through the origin.
 fn mirror(p: &Prim) -> Prim {
     match *p {
-        Prim::Line { a, b, lattice } => Prim::Line {
-            a: Vec2::new(-a.x, a.y),
-            b: Vec2::new(-b.x, b.y),
-            lattice,
-        },
-        Prim::Arc {
-            c, r, a0, sweep, ..
-        } => Prim::arc(Vec2::new(-c.x, c.y), r, std::f64::consts::PI - a0, -sweep),
+        Prim::Line { a, b, lattice } => Prim::Line { a: Vec2::new(-a.x, a.y), b: Vec2::new(-b.x, b.y), lattice },
+        Prim::Arc { c, r, a0, sweep, .. } => Prim::arc(Vec2::new(-c.x, c.y), r, std::f64::consts::PI - a0, -sweep),
     }
 }
 
@@ -337,27 +285,8 @@ pub(super) fn unchanged(pieces: &[(Vec<Prim>, f64)], cell: &[Prim], area: f64) -
 /// than it by more than `EPS` of length. A line against an arc, or an arc against a line, is not.
 fn on_piece(p: &Prim, c: &Prim) -> bool {
     match (*p, *c) {
-        (Prim::Line { a, b, .. }, Prim::Line { .. }) => {
-            c.distance(a) <= EPS && c.distance(b) <= EPS
-        }
-        (
-            Prim::Arc {
-                c: pc,
-                r: pr,
-                a0: pa0,
-                sweep: ps,
-                p0,
-                p1,
-                ..
-            },
-            Prim::Arc {
-                c: cc,
-                r: cr,
-                a0: ca0,
-                sweep: cs,
-                ..
-            },
-        ) => {
+        (Prim::Line { a, b, .. }, Prim::Line { .. }) => c.distance(a) <= EPS && c.distance(b) <= EPS,
+        (Prim::Arc { c: pc, r: pr, a0: pa0, sweep: ps, p0, p1, .. }, Prim::Arc { c: cc, r: cr, a0: ca0, sweep: cs, .. }) => {
             if !(pc.distance(cc) <= EPS && (pr - cr).abs() <= EPS && (ps >= 0.0) == (cs >= 0.0)) {
                 return false;
             }
@@ -369,10 +298,7 @@ fn on_piece(p: &Prim, c: &Prim) -> bool {
                 along = 0.0;
             }
             let span = cs.abs();
-            along * cr <= span * cr + EPS
-                && (along + ps.abs()) * cr <= span * cr + EPS
-                && c.distance(p0) <= EPS
-                && c.distance(p1) <= EPS
+            along * cr <= span * cr + EPS && (along + ps.abs()) * cr <= span * cr + EPS && c.distance(p0) <= EPS && c.distance(p1) <= EPS
         }
         _ => false,
     }
@@ -390,17 +316,8 @@ enum Meet {
 fn meet(p: &Loop, q: &Loop, dist: f64, area: f64, reach: f64) -> Meet {
     if dist > TOUCH {
         // The outlines are apart, so one lies wholly inside the other or they are separate.
-        let inside = |lp: &Loop, other: &Loop| {
-            other
-                .prims
-                .first()
-                .is_some_and(|first| lp.contains(first.start()))
-        };
-        return if inside(p, q) || inside(q, p) {
-            Meet::Overlap
-        } else {
-            Meet::Apart
-        };
+        let inside = |lp: &Loop, other: &Loop| other.prims.first().is_some_and(|first| lp.contains(first.start()));
+        return if inside(p, q) || inside(q, p) { Meet::Overlap } else { Meet::Apart };
     }
     // They touch or cross: the part of the cell inside the neighbour, exactly. Where the two run
     // along each other the clip keeps a piece only when both run the same way, so cells that share
@@ -410,11 +327,7 @@ fn meet(p: &Loop, q: &Loop, dist: f64, area: f64, reach: f64) -> Meet {
         None => Meet::Unclear,
         Some(pieces) => {
             let common: f64 = pieces.iter().map(|x| x.1).sum();
-            if common > 1e-9 * area {
-                Meet::Overlap
-            } else {
-                Meet::Apart
-            }
+            if common > 1e-9 * area { Meet::Overlap } else { Meet::Apart }
         }
     }
 }
@@ -474,22 +387,13 @@ fn check_neighbours(p: &Prepared) -> Result<(), CellGridError> {
         let bb = base.bounds();
         for &(di, dj) in &offs {
             // The neighbour is mirrored against the cell when `i + j` changes parity.
-            let other_kind = if p.flip && ((di ^ dj) & 1) == 1 {
-                1 - kind
-            } else {
-                kind
-            };
+            let other_kind = if p.flip && ((di ^ dj) & 1) == 1 { 1 - kind } else { kind };
             let Some(other) = p.loops.get(other_kind) else {
                 continue;
             };
             let d = p.a * (di as f64) + p.b * (dj as f64);
             let ob = other.bounds();
-            let shifted = Bounds {
-                x0: ob.x0 + d.x,
-                y0: ob.y0 + d.y,
-                x1: ob.x1 + d.x,
-                y1: ob.y1 + d.y,
-            };
+            let shifted = Bounds { x0: ob.x0 + d.x, y0: ob.y0 + d.y, x1: ob.x1 + d.x, y1: ob.y1 + d.y };
             if !bb.overlaps(&shifted, p.web) {
                 continue;
             }
@@ -503,13 +407,13 @@ fn check_neighbours(p: &Prepared) -> Result<(), CellGridError> {
                     return Err(CellGridError::Layout(format!(
                         "a cell overlaps its neighbour at lattice offset ({di}, {dj}): increase \
                          pitch_x or pitch_y, change the stagger, or shrink or turn the cell"
-                    )))
+                    )));
                 }
                 Meet::Unclear => {
                     return Err(CellGridError::Layout(format!(
                         "a cell touches its neighbour at lattice offset ({di}, {dj}) in a way \
                          that cannot be told from an overlap: change the pitch or the web"
-                    )))
+                    )));
                 }
                 Meet::Apart => {}
             }
@@ -528,23 +432,16 @@ fn check_neighbours(p: &Prepared) -> Result<(), CellGridError> {
 
 fn prepare(cell: &SketchCell, spec: &CellGridSpec) -> Result<Prepared, CellGridError> {
     if spec.clip == Clip::Snap || spec.keepout_clip == Some(Clip::Snap) {
-        return Err(CellGridError::Parameter(
-            "snap needs the cell's own chords; use whole or free".into(),
-        ));
+        return Err(CellGridError::Parameter("snap needs the cell's own chords; use whole or free".into()));
     }
     if !(spec.web.is_finite() && (0.0..=MAX_COORD).contains(&spec.web)) {
-        return Err(CellGridError::Parameter(format!(
-            "the web must be from 0 to {MAX_COORD} mm, not {}",
-            spec.web
-        )));
+        return Err(CellGridError::Parameter(format!("the web must be from 0 to {MAX_COORD} mm, not {}", spec.web)));
     }
     spec.validate_placement()?;
     let (a, b) = layout(cell)?;
     let prims = profile_prims(&cell.profile)?;
     if let Some((i, j)) = self_intersection(&prims) {
-        return Err(CellGridError::Profile(format!(
-            "segments {i} and {j} cross or touch: a cell may not cross itself"
-        )));
+        return Err(CellGridError::Profile(format!("segments {i} and {j} cross or touch: a cell may not cross itself")));
     }
     let origin = cell.origin.unwrap_or_else(|| centroid(&prims));
     let finite = || CellGridError::Profile("has a coordinate that is not finite".into());
@@ -554,21 +451,13 @@ fn prepare(cell: &SketchCell, spec: &CellGridSpec) -> Result<Prepared, CellGridE
     let even = place(&prims, origin, false, cell.cell_angle).ok_or_else(finite)?;
     let area = even.signed_area();
     if !(area.is_finite() && area >= MIN_CELL_AREA) {
-        return Err(CellGridError::Profile(format!(
-            "has no area: it must enclose at least {MIN_CELL_AREA} mm2, not {area}"
-        )));
+        return Err(CellGridError::Profile(format!("has no area: it must enclose at least {MIN_CELL_AREA} mm2, not {area}")));
     }
     let reach = reach_of(&even.prims);
     if !(reach.is_finite() && reach <= MAX_CELL_REACH) {
-        return Err(CellGridError::Profile(format!(
-            "reaches {reach} mm from its origin, more than the {MAX_CELL_REACH} mm allowed"
-        )));
+        return Err(CellGridError::Profile(format!("reaches {reach} mm from its origin, more than the {MAX_CELL_REACH} mm allowed")));
     }
-    let odd = if cell.flip {
-        place(&prims, origin, true, cell.cell_angle).ok_or_else(finite)?
-    } else {
-        even.clone()
-    };
+    let odd = if cell.flip { place(&prims, origin, true, cell.cell_angle).ok_or_else(finite)? } else { even.clone() };
     // Cells all of one area cannot fit a lattice whose cell is smaller.
     let lattice_area = a.x * b.y;
     if area > lattice_area * (1.0 + 1e-9) {
@@ -577,15 +466,7 @@ fn prepare(cell: &SketchCell, spec: &CellGridSpec) -> Result<Prepared, CellGridE
              has (pitch_x * pitch_y): the cells would overlap; increase the pitch"
         )));
     }
-    let prepared = Prepared {
-        loops: [even, odd],
-        flip: cell.flip,
-        a,
-        b,
-        reach,
-        area,
-        web: spec.web,
-    };
+    let prepared = Prepared { loops: [even, odd], flip: cell.flip, a, b, reach, area, web: spec.web };
     check_neighbours(&prepared)?;
     Ok(prepared)
 }
@@ -596,12 +477,7 @@ fn prepare(cell: &SketchCell, spec: &CellGridSpec) -> Result<Prepared, CellGridE
 /// # Errors
 ///
 /// [`CellGridError`] when a parameter is refused.
-pub fn sketch_cell_center(
-    spec: &CellGridSpec,
-    cell: &SketchCell,
-    i: i64,
-    j: i64,
-) -> Result<Vec2, CellGridError> {
+pub fn sketch_cell_center(spec: &CellGridSpec, cell: &SketchCell, i: i64, j: i64) -> Result<Vec2, CellGridError> {
     spec.validate_placement()?;
     let (a, b) = layout(cell)?;
     Ok(spec.anchor + rotate(a * (i as f64) + b * (j as f64), spec.angle))
@@ -610,14 +486,8 @@ pub fn sketch_cell_center(
 /// The lattice cells `(i, j)` whose origin is within `reach` of `b`, or an error when there are
 /// more than [`MAX_CELLS`] (counted in floats first, so nothing overflows).
 fn cells_in(prep: &Prepared, b: &Bounds) -> Result<Vec<(i64, i64)>, CellGridError> {
-    let too_many = |n: f64| CellGridError::TooManyCells {
-        cells: if n.is_finite() && n < u64::MAX as f64 {
-            n as u64
-        } else {
-            u64::MAX
-        },
-        max: MAX_CELLS,
-    };
+    let too_many =
+        |n: f64| CellGridError::TooManyCells { cells: if n.is_finite() && n < u64::MAX as f64 { n as u64 } else { u64::MAX }, max: MAX_CELLS };
     let r = prep.reach;
     let j0 = ((b.y0 - r) / prep.b.y).ceil();
     let j1 = ((b.y1 + r) / prep.b.y).floor();
@@ -662,13 +532,7 @@ fn hit_kinds(region: &Region, cell: &[Prim], pieces: &[(Vec<Prim>, f64)]) -> (bo
             if cell.iter().any(|c| c.distance(mid) <= 1e-7) {
                 continue;
             }
-            let probe = Bounds {
-                x0: mid.x,
-                y0: mid.y,
-                x1: mid.x,
-                y1: mid.y,
-            }
-            .grown(1e-6);
+            let probe = Bounds { x0: mid.x, y0: mid.y, x1: mid.x, y1: mid.y }.grown(1e-6);
             let best = region
                 .near(&probe)
                 .into_iter()
@@ -699,11 +563,7 @@ fn hit_kinds(region: &Region, cell: &[Prim], pieces: &[(Vec<Prim>, f64)]) -> (bo
 /// [`CellGridError::Layout`] when a cell overlaps a neighbour or comes nearer than the web,
 /// [`CellGridError::Field`] for a field that is refused, [`CellGridError::TooManyCells`] when the
 /// field reaches more than [`MAX_CELLS`] lattice cells.
-pub fn plan_sketch(
-    field: &[Loop2],
-    cell: &SketchCell,
-    spec: &CellGridSpec,
-) -> Result<CellGridPlan, CellGridError> {
+pub fn plan_sketch(field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
     let prep = prepare(cell, spec)?;
     let mut warnings = Vec::new();
     let (loops, edges, flattened) = lattice_loops(field, spec, &mut warnings)?;
@@ -718,22 +578,12 @@ pub fn plan_sketch(
         let (mut field_edges, mut keepout_edges) = (Vec::new(), Vec::new());
         let mut rest = edges.into_iter();
         for (lp, is_keepout) in field.iter().zip(&keepout) {
-            let target = if *is_keepout {
-                &mut keepout_edges
-            } else {
-                &mut field_edges
-            };
+            let target = if *is_keepout { &mut keepout_edges } else { &mut field_edges };
             target.extend(rest.by_ref().take(lp.segs.len()));
         }
-        (
-            ExactField::new(field_edges, pitch),
-            ExactField::new(keepout_edges, pitch),
-        )
+        (ExactField::new(field_edges, pitch), ExactField::new(keepout_edges, pitch))
     });
-    let mut out = CellGridPlan {
-        warnings,
-        ..CellGridPlan::default()
-    };
+    let mut out = CellGridPlan { warnings, ..CellGridPlan::default() };
     let Some(bounds) = region.bounds() else {
         return Ok(out);
     };
@@ -762,9 +612,7 @@ pub fn plan_sketch(
             if let Some(p) = free::clip_cell(&region, &FreeCell::General(&cl)) {
                 pieces = p;
             } else {
-                out.warnings.push(format!(
-                    "cell ({i}, {j}) could not be trimmed to the field and was left solid"
-                ));
+                out.warnings.push(format!("cell ({i}, {j}) could not be trimmed to the field and was left solid"));
                 continue;
             }
             unchanged(&pieces, &cl.prims, prep.area)
@@ -773,23 +621,12 @@ pub fn plan_sketch(
             if let Some((field_exact, keepout_exact)) = &exact {
                 let margin = spec.margin;
                 let limit = if margin > 0.0 { margin - GRAZE } else { 0.0 };
-                let close = |ex: &ExactField| {
-                    ex.within_prims(&cl.prims, &cl.bounds(), limit, margin <= 0.0)
-                };
-                if (field_clip == Clip::Whole && close(field_exact))
-                    || (keepout_clip == Clip::Whole && close(keepout_exact))
-                {
+                let close = |ex: &ExactField| ex.within_prims(&cl.prims, &cl.bounds(), limit, margin <= 0.0);
+                if (field_clip == Clip::Whole && close(field_exact)) || (keepout_clip == Clip::Whole && close(keepout_exact)) {
                     continue;
                 }
             }
-            push(
-                &mut out,
-                spec,
-                (i, j, c),
-                CellKind::Whole,
-                vec![cl.prims.clone()],
-                prep.area,
-            );
+            push(&mut out, spec, (i, j, c), CellKind::Whole, vec![cl.prims.clone()], prep.area);
             continue;
         }
         if pieces.is_empty() {
@@ -814,14 +651,7 @@ pub fn plan_sketch(
         }
         let area: f64 = pieces.iter().map(|p| p.1).sum();
         if area > 1e-9 {
-            push(
-                &mut out,
-                spec,
-                (i, j, c),
-                CellKind::Free,
-                pieces.into_iter().map(|p| p.0).collect(),
-                area,
-            );
+            push(&mut out, spec, (i, j, c), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
         }
     }
     Ok(out)

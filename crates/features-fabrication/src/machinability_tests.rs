@@ -4,49 +4,27 @@
 
 use std::f64::consts::FRAC_PI_2;
 
-use crate::eval::geometry::{Curve, Curve2, Frame, Surface};
-use crate::eval::query::{Edge, Face, Loop, Query, Record, Use};
-use crate::math::Vec3;
+use solidcore::eval::geometry::{Curve, Curve2, Frame, Surface};
+use solidcore::eval::query::{Edge, Face, Loop, Query, Record, Use};
+use solidcore::math::Vec3;
 
-use super::{analyse, Report};
+use super::{Report, analyse};
 
 fn frame(origin: [f64; 3]) -> Frame {
-    Frame {
-        origin,
-        x_axis: [1.0, 0.0, 0.0],
-        y_axis: [0.0, 1.0, 0.0],
-    }
+    Frame { origin, x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
 }
 
 fn line(start: [f64; 3], end: [f64; 3]) -> Edge {
-    Edge {
-        curve: Some(Curve::Line { start, end }),
-        interval: [0.0, 1.0],
-        faces: Vec::new(),
-    }
+    Edge { curve: Some(Curve::Line { start, end }), interval: [0.0, 1.0], faces: Vec::new() }
 }
 
 fn arc(origin: [f64; 3], radius: f64, interval: [f64; 2]) -> Edge {
-    Edge {
-        curve: Some(Curve::Circle {
-            frame: frame(origin),
-            radius,
-        }),
-        interval,
-        faces: Vec::new(),
-    }
+    Edge { curve: Some(Curve::Circle { frame: frame(origin), radius }), interval, faces: Vec::new() }
 }
 
 /// The face's use of `edge`: the pcurve is never read here.
 fn used(edge: usize, forward: bool) -> Use {
-    Use {
-        edge,
-        forward,
-        pcurve: Curve2::Spline {
-            knots: vec![0.0, 0.0, 1.0, 1.0],
-            points: vec![[0.0, 0.0], [0.0, 1.0]],
-        },
-    }
+    Use { edge, forward, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.0, 1.0]] } }
 }
 
 fn run(record: Record, setups: &[Vec3]) -> Report {
@@ -69,10 +47,7 @@ fn quarter(forward: bool, seam: bool) -> Record {
         ],
         faces: vec![Face {
             parameters: None,
-            surface: Some(Surface::Cylinder {
-                frame: frame([0.0, 0.0, 0.0]),
-                radius: 3.0,
-            }),
+            surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 3.0 }),
             domain: [[0.0, FRAC_PI_2 * 3.0], [0.0, 2.0]],
             forward: Some(forward),
             loops: vec![Loop::Edges(uses)],
@@ -91,11 +66,7 @@ fn a_concave_wall_along_a_setup_is_a_round() {
     // The setups come back as unit directions, whatever length they were given.
     let scaled = run(quarter(false, false), &[Vec3::new(0.0, 0.0, -7.0)]);
     assert_eq!(scaled.setups, vec![Vec3::new(0.0, 0.0, -1.0)]);
-    assert_eq!(
-        scaled.rounds.len(),
-        1,
-        "an axis along a setup either way round"
-    );
+    assert_eq!(scaled.rounds.len(), 1, "an axis along a setup either way round");
 }
 
 #[test]
@@ -120,14 +91,10 @@ fn corner(inside: bool) -> Record {
 /// edge along (sin, cos) of the angle in the xy plane (+x at 90°), its normal pointing into the
 /// void.
 fn wedge(inside: bool, degrees: f64) -> Record {
-    let (s, c) = crate::math::det::sin_cos(degrees.to_radians());
+    let (s, c) = solidcore::math::det::sin_cos(degrees.to_radians());
     let wall = |u: [f64; 3], v: [f64; 3], runs_up: bool| Face {
         parameters: None,
-        surface: Some(Surface::Plane {
-            origin: [0.0, 0.0, 0.0],
-            u_axis: u,
-            v_axis: v,
-        }),
+        surface: Some(Surface::Plane { origin: [0.0, 0.0, 0.0], u_axis: u, v_axis: v }),
         domain: [[0.0, 10.0], [0.0, 5.0]],
         // The natural normals are +x and +y: the shell uses them along when inside.
         forward: Some(inside),
@@ -138,10 +105,7 @@ fn wedge(inside: bool, degrees: f64) -> Record {
     Record {
         edges: vec![edge],
         // x = 0 spans y > 0 and its loop runs down the edge; y = 0 spans x > 0 and runs up.
-        faces: vec![
-            wall([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], false),
-            wall([0.0, 0.0, 1.0], [s, c, 0.0], true),
-        ],
+        faces: vec![wall([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], false), wall([0.0, 0.0, 1.0], [s, c, 0.0], true)],
     }
 }
 
@@ -161,10 +125,7 @@ fn a_square_inside_corner_along_a_setup_is_sharp() {
     let c = r.corners[0];
     assert_eq!((c.edge, c.faces, c.setup), (0, [0, 1], 0));
     assert!((c.length - 5.0).abs() < 1e-9, "{c:?}");
-    assert!(
-        (c.at.z - 2.5).abs() < 1e-9 && c.at.x.abs() < 1e-9 && c.at.y.abs() < 1e-9,
-        "{c:?}"
-    );
+    assert!((c.at.z - 2.5).abs() < 1e-9 && c.at.x.abs() < 1e-9 && c.at.y.abs() < 1e-9, "{c:?}");
 }
 
 #[test]
@@ -186,11 +147,7 @@ fn underside(z: f64, first: usize) -> (Vec<Edge>, Face) {
     let face = Face {
         parameters: None,
         // u x v = y x x = -z: facing down when the shell uses it along.
-        surface: Some(Surface::Plane {
-            origin: [0.0, 0.0, z],
-            u_axis: [0.0, 1.0, 0.0],
-            v_axis: [1.0, 0.0, 0.0],
-        }),
+        surface: Some(Surface::Plane { origin: [0.0, 0.0, z], u_axis: [0.0, 1.0, 0.0], v_axis: [1.0, 0.0, 0.0] }),
         domain: [[0.0, 10.0], [0.0, 10.0]],
         forward: Some(true),
         loops: vec![Loop::Edges((0..4).map(|i| used(first + i, true)).collect())],
@@ -203,10 +160,7 @@ fn overhang() -> Record {
     let (mut edges, floor) = underside(0.0, 0);
     let (more, roof) = underside(5.0, 4);
     edges.extend(more);
-    Record {
-        edges,
-        faces: vec![floor, roof],
-    }
+    Record { edges, faces: vec![floor, roof] }
 }
 
 #[test]
@@ -214,11 +168,7 @@ fn an_overhang_is_an_undercut_but_the_stocks_underside_is_not() {
     let r = run(overhang(), &[Vec3::Z]);
     assert_eq!(r.undercuts.len(), 1, "{r:?}");
     assert_eq!(r.undercuts[0].face, 1);
-    assert!(
-        (r.undercuts[0].at.z - 5.0).abs() < 1e-9,
-        "{:?}",
-        r.undercuts[0]
-    );
+    assert!((r.undercuts[0].at.z - 5.0).abs() < 1e-9, "{:?}", r.undercuts[0]);
     // From above and below, each face faces one of the setups.
     assert!(run(overhang(), &[Vec3::Z, -Vec3::Z]).undercuts.is_empty());
     // A setup along a face: it neither faces toward nor away from the cutter.

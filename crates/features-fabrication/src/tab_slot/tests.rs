@@ -36,10 +36,7 @@ fn the_laser_least_space_is_the_web_between_two_slots() {
 #[test]
 fn count_lays_three_tabs_on_fixture_f() {
     // F: one stretch x ∈ [20, 140]; count 3, W 20, e 10 -> [30, 50], [70, 90], [110, 130].
-    close(
-        &tabs((20.0, 140.0), Layout::Count(3), 20.0, 10.0),
-        &[30.0, 70.0, 110.0],
-    );
+    close(&tabs((20.0, 140.0), Layout::Count(3), 20.0, 10.0), &[30.0, 70.0, 110.0]);
     // One tab is centred.
     close(&tabs((20.0, 140.0), Layout::Count(1), 20.0, 10.0), &[70.0]);
 }
@@ -47,10 +44,7 @@ fn count_lays_three_tabs_on_fixture_f() {
 #[test]
 fn auto_follows_the_thickness() {
     // W = e = 3t. L 120, t 6: N 2, g 48: [38, 56], [104, 122] on F.
-    close(
-        &tabs((20.0, 140.0), Layout::Auto, 18.0, 18.0),
-        &[38.0, 104.0],
-    );
+    close(&tabs((20.0, 140.0), Layout::Auto, 18.0, 18.0), &[38.0, 104.0]);
     // L 200, t 3: N 6, g 25.6.
     let v = tabs((0.0, 200.0), Layout::Auto, 9.0, 9.0);
     assert_eq!(v.len(), 6);
@@ -59,34 +53,19 @@ fn auto_follows_the_thickness() {
     let v = tabs((0.0, 50.0), Layout::Auto, 9.0, 9.0);
     close(&v, &[9.0, 32.0]);
     // L 152, t 6: N 2, g 80.
-    close(
-        &tabs((0.0, 152.0), Layout::Auto, 18.0, 18.0),
-        &[18.0, 116.0],
-    );
+    close(&tabs((0.0, 152.0), Layout::Auto, 18.0, 18.0), &[18.0, 116.0]);
     // L 68, 60, 54 (U = W just fits), t 6: one centred tab.
     for l in [68.0, 60.0, 54.0] {
-        close(
-            &tabs((0.0, l), Layout::Auto, 18.0, 18.0),
-            &[(l - 18.0) / 2.0],
-        );
+        close(&tabs((0.0, l), Layout::Auto, 18.0, 18.0), &[(l - 18.0) / 2.0]);
     }
     // L 53.999: too_short.
-    assert!(matches!(
-        skip((0.0, 53.999), Layout::Auto, 18.0, 18.0),
-        StretchSkip::TooShort { most: 0, .. }
-    ));
+    assert!(matches!(skip((0.0, 53.999), Layout::Auto, 18.0, 18.0), StretchSkip::TooShort { most: 0, .. }));
 }
 
 #[test]
 fn spacing_centres_the_group() {
-    close(
-        &tabs((20.0, 140.0), Layout::Spacing(40.0), 20.0, 10.0),
-        &[30.0, 70.0, 110.0],
-    );
-    close(
-        &tabs((20.0, 140.0), Layout::Spacing(35.0), 20.0, 10.0),
-        &[35.0, 70.0, 105.0],
-    );
+    close(&tabs((20.0, 140.0), Layout::Spacing(40.0), 20.0, 10.0), &[30.0, 70.0, 110.0]);
+    close(&tabs((20.0, 140.0), Layout::Spacing(35.0), 20.0, 10.0), &[35.0, 70.0, 105.0]);
 }
 
 #[test]
@@ -119,14 +98,8 @@ fn count_names_the_most_that_fit() {
 #[test]
 fn a_hole_splits_the_strip_into_two_stretches() {
     // Ø20 hole at (80, 33): stretches [20, 70] and [90, 140]; count 2, W 10, e 5.
-    close(
-        &tabs((20.0, 70.0), Layout::Count(2), 10.0, 5.0),
-        &[25.0, 55.0],
-    );
-    close(
-        &tabs((90.0, 140.0), Layout::Count(2), 10.0, 5.0),
-        &[95.0, 125.0],
-    );
+    close(&tabs((20.0, 70.0), Layout::Count(2), 10.0, 5.0), &[25.0, 55.0]);
+    close(&tabs((90.0, 140.0), Layout::Count(2), 10.0, 5.0), &[95.0, 125.0]);
 }
 
 #[test]
@@ -146,9 +119,7 @@ fn the_spacing_rule_at_its_boundary() {
 #[test]
 fn a_spacing_fitting_a_whole_number_of_times_keeps_its_last_tab() {
     // U − W = 3 q exactly up to rounding: 0.1 spacing over 0.3 + W; g_min 0 (q − W = 0.05).
-    let v = place((0.0, 0.3 + 0.05), Layout::Spacing(0.1), 0.05, 0.0, 0.0)
-        .unwrap()
-        .unwrap();
+    let v = place((0.0, 0.3 + 0.05), Layout::Spacing(0.1), 0.05, 0.0, 0.0).unwrap().unwrap();
     assert_eq!(v.len(), 4, "{v:?}");
 }
 
@@ -164,10 +135,7 @@ fn laser_outlines() {
     let (lo, hi) = slot.extent_along(Point2::new(1.0, 0.0), 1e-9).unwrap();
     assert!((lo - 29.9).abs() < 1e-12 && (hi - 50.1).abs() < 1e-12);
     // Protrusion −7 in a 6 plate: no tab.
-    assert_eq!(
-        tab_outline(30.0, 20.0, 6.0 - 7.0, 0.0).unwrap(),
-        Err(TabSkip::TooShort { length: -1.0 })
-    );
+    assert_eq!(tab_outline(30.0, 20.0, 6.0 - 7.0, 0.0).unwrap(), Err(TabSkip::TooShort { length: -1.0 }));
     // A negative clearance is refused.
     assert!(slot_outline(30.0, 20.0, (30.0, 36.0), -0.1).is_err());
 }
@@ -175,23 +143,16 @@ fn laser_outlines() {
 #[test]
 fn a_tip_chamfer_cuts_the_two_free_corners_only() {
     // Tab [30, 50], h 6, level 0, chamfer 2: 20 x 6 minus two 2 x 2 triangles = 120 - 4.
-    let t = tab_outline_chamfered(30.0, 20.0, 6.0, 0.0, 2.0)
-        .unwrap()
-        .unwrap();
+    let t = tab_outline_chamfered(30.0, 20.0, 6.0, 0.0, 2.0).unwrap().unwrap();
     assert_eq!(t.outer.segs.len(), 6);
     assert!((t.signed_area().unwrap().value - 116.0).abs() < 1e-9);
     // Chamfer 0 is the plain rectangle, as tab_outline.
-    assert_eq!(
-        tab_outline_chamfered(30.0, 20.0, 6.0, 0.0, 0.0).unwrap(),
-        tab_outline(30.0, 20.0, 6.0, 0.0).unwrap()
-    );
+    assert_eq!(tab_outline_chamfered(30.0, 20.0, 6.0, 0.0, 0.0).unwrap(), tab_outline(30.0, 20.0, 6.0, 0.0).unwrap());
     // The slot has no chamfer: its outline is the same rectangle.
     let slot = slot_outline(30.0, 20.0, (30.0, 36.0), 0.1).unwrap();
     assert_eq!(slot.outer.segs.len(), 4);
     // Via tab_outline_for: t_S 5 + protrusion 1 = 6.
-    let f = tab_outline_for(30.0, 20.0, Some(5.0), 1.0, 0.0, 2.0)
-        .unwrap()
-        .unwrap();
+    let f = tab_outline_for(30.0, 20.0, Some(5.0), 1.0, 0.0, 2.0).unwrap().unwrap();
     assert_eq!(f, t);
 }
 
@@ -231,11 +192,7 @@ fn random_finite_inputs_never_panic() {
         state ^= state >> 7;
         state ^= state << 17;
         let x = f64::from_bits(state);
-        if x.is_finite() {
-            x
-        } else {
-            1.0
-        }
+        if x.is_finite() { x } else { 1.0 }
     };
     for _ in 0..20_000 {
         let (a, b, w, e, g, q) = (next(), next(), next(), next(), next(), next());
@@ -253,21 +210,11 @@ const TOL: f64 = 1e-6;
 const MIN_LAND: f64 = 0.5;
 
 fn circle(cx: f64, cy: f64, r: f64) -> Loop2 {
-    Loop2 {
-        segs: vec![Seg2::Arc {
-            center: Point2::new(cx, cy),
-            radius: r,
-            start: 0.0,
-            sweep: -std::f64::consts::TAU,
-        }],
-    }
+    Loop2 { segs: vec![Seg2::Arc { center: Point2::new(cx, cy), radius: r, start: 0.0, sweep: -std::f64::consts::TAU }] }
 }
 
 fn bottom(holes: Vec<Loop2>) -> Region2 {
-    Region2 {
-        outer: rectangle((0.0, 0.0), (160.0, 66.0)).outer,
-        holes,
-    }
+    Region2 { outer: rectangle((0.0, 0.0), (160.0, 66.0)).outer, holes }
 }
 
 /// The slot of the tab ending `end_distance` before the hole's edge at u = 70.
@@ -282,66 +229,39 @@ fn a_slot_leaving_too_thin_a_web_beside_a_hole_is_over_hole() {
         Some(SlotSkip::OverHole { web }) => assert!((web - 0.4).abs() < 1e-9, "web {web}"),
         other => panic!("{other:?}"),
     }
-    assert_eq!(
-        check_slot(&slot_before_hole(0.7), &face, MIN_LAND, TOL).unwrap(),
-        None
-    );
+    assert_eq!(check_slot(&slot_before_hole(0.7), &face, MIN_LAND, TOL).unwrap(), None);
 }
 
 #[test]
 fn the_laser_over_hole_boundary_is_an_end_distance_of_c_plus_min_land() {
     let face = bottom(vec![circle(80.0, 33.0, 10.0)]);
-    assert_eq!(
-        check_slot(&slot_before_hole(0.6 + 1e-4), &face, MIN_LAND, TOL).unwrap(),
-        None
-    );
-    assert!(matches!(
-        check_slot(&slot_before_hole(0.6 - 1e-4), &face, MIN_LAND, TOL).unwrap(),
-        Some(SlotSkip::OverHole { .. })
-    ));
+    assert_eq!(check_slot(&slot_before_hole(0.6 + 1e-4), &face, MIN_LAND, TOL).unwrap(), None);
+    assert!(matches!(check_slot(&slot_before_hole(0.6 - 1e-4), &face, MIN_LAND, TOL).unwrap(), Some(SlotSkip::OverHole { .. })));
 }
 
 #[test]
 fn a_tangent_slot_and_a_slot_holding_a_hole_are_over_hole() {
     let tangent = bottom(vec![circle(80.0, 33.0, 10.0)]);
-    assert_eq!(
-        check_slot(&slot_before_hole(0.1), &tangent, MIN_LAND, TOL).unwrap(),
-        Some(SlotSkip::OverHole { web: 0.0 })
-    );
+    assert_eq!(check_slot(&slot_before_hole(0.1), &tangent, MIN_LAND, TOL).unwrap(), Some(SlotSkip::OverHole { web: 0.0 }));
     let inside = bottom(vec![circle(64.5, 33.0, 1.0)]);
-    assert_eq!(
-        check_slot(&slot_before_hole(0.5), &inside, MIN_LAND, TOL).unwrap(),
-        Some(SlotSkip::OverHole { web: 0.0 })
-    );
+    assert_eq!(check_slot(&slot_before_hole(0.5), &inside, MIN_LAND, TOL).unwrap(), Some(SlotSkip::OverHole { web: 0.0 }));
 }
 
 #[test]
 fn a_slot_wholly_inside_a_hole_is_over_hole() {
     let face = bottom(vec![circle(80.0, 33.0, 10.0)]);
     let inside = slot_outline(78.0, 4.0, (32.0, 34.0), 0.1).unwrap();
-    assert_eq!(
-        check_slot(&inside, &face, MIN_LAND, TOL).unwrap(),
-        Some(SlotSkip::OverHole { web: 0.0 })
-    );
+    assert_eq!(check_slot(&inside, &face, MIN_LAND, TOL).unwrap(), Some(SlotSkip::OverHole { web: 0.0 }));
 }
 
 #[test]
 fn a_slot_running_out_through_the_face_edge_is_at_edge() {
     let face = bottom(Vec::new());
     let out = slot_outline(-5.0, 10.0, (30.0, 36.0), 0.1).unwrap();
-    assert_eq!(
-        check_slot(&out, &face, MIN_LAND, TOL).unwrap(),
-        Some(SlotSkip::AtEdge)
-    );
+    assert_eq!(check_slot(&out, &face, MIN_LAND, TOL).unwrap(), Some(SlotSkip::AtEdge));
     let flush = slot_outline(5.0, 10.0, (60.0, 65.9), 0.1).unwrap();
-    assert_eq!(
-        check_slot(&flush, &face, MIN_LAND, TOL).unwrap(),
-        Some(SlotSkip::AtEdge)
-    );
-    assert_eq!(
-        check_slot(&slot_before_hole(0.5), &face, MIN_LAND, TOL).unwrap(),
-        None
-    );
+    assert_eq!(check_slot(&flush, &face, MIN_LAND, TOL).unwrap(), Some(SlotSkip::AtEdge));
+    assert_eq!(check_slot(&slot_before_hole(0.5), &face, MIN_LAND, TOL).unwrap(), None);
 }
 
 #[test]
@@ -362,57 +282,28 @@ fn apart_names_the_first_pair_that_meets() {
     let near = rectangle((10.4, 0.0), (20.0, 6.0));
     let crossing = rectangle((5.0, 3.0), (8.0, 9.0));
     let inner = rectangle((2.0, 2.0), (4.0, 4.0));
-    assert_eq!(
-        apart(&[a.clone(), far.clone()], MIN_LAND, TOL).unwrap(),
-        None
-    );
-    assert_eq!(
-        apart(&[a.clone(), near], MIN_LAND, TOL).unwrap(),
-        Some((0, 1))
-    );
-    assert_eq!(
-        apart(&[far.clone(), a.clone(), crossing], MIN_LAND, TOL).unwrap(),
-        Some((1, 2))
-    );
-    assert_eq!(
-        apart(&[inner, a.clone()], MIN_LAND, TOL).unwrap(),
-        Some((0, 1))
-    );
+    assert_eq!(apart(&[a.clone(), far.clone()], MIN_LAND, TOL).unwrap(), None);
+    assert_eq!(apart(&[a.clone(), near], MIN_LAND, TOL).unwrap(), Some((0, 1)));
+    assert_eq!(apart(&[far.clone(), a.clone(), crossing], MIN_LAND, TOL).unwrap(), Some((1, 2)));
+    assert_eq!(apart(&[inner, a.clone()], MIN_LAND, TOL).unwrap(), Some((0, 1)));
     assert!(apart(&[a, far], TOL, TOL).is_err());
 }
 
 /// Design v2 11.3's ids for the stretch, tab and slot skips.
 #[test]
 fn skips_name_their_reason_ids() {
-    let too_short = StretchSkip::TooShort {
-        length: 10.0,
-        need: 24.0,
-        most: 0,
-    };
-    let spacing = StretchSkip::SpacingTooSmall {
-        space: 0.5,
-        least: 0.7,
-    };
+    let too_short = StretchSkip::TooShort { length: 10.0, need: 24.0, most: 0 };
+    let spacing = StretchSkip::SpacingTooSmall { space: 0.5, least: 0.7 };
     assert_eq!(too_short.reason_id(), "too_short");
     assert_eq!(spacing.reason_id(), "spacing_too_small");
-    assert_eq!(
-        TabSkip::TooShort { length: -1.0 }.reason_id(),
-        "tab_too_short"
-    );
+    assert_eq!(TabSkip::TooShort { length: -1.0 }.reason_id(), "tab_too_short");
     assert_eq!(SlotSkip::AtEdge.reason_id(), "at_edge");
     assert_eq!(SlotSkip::OverHole { web: 0.0 }.reason_id(), "over_hole");
 }
 
 // Seeded width variation (h0witzer's request 3).
 
-fn varied(
-    stretch: (f64, f64),
-    layout: Layout,
-    w: f64,
-    e: f64,
-    seed: u64,
-    j: f64,
-) -> Vec<(f64, f64)> {
+fn varied(stretch: (f64, f64), layout: Layout, w: f64, e: f64, seed: u64, j: f64) -> Vec<(f64, f64)> {
     let starts = tabs(stretch, layout, w, e);
     vary(stretch, &starts, w, e, LASER, seed, j).unwrap()
 }
@@ -447,20 +338,12 @@ fn widths_stay_within_the_jitter_and_the_floor() {
 
 #[test]
 fn varied_tabs_stay_in_the_usable_length_and_keep_the_least_space() {
-    for layout in [
-        Layout::Count(1),
-        Layout::Count(5),
-        Layout::Auto,
-        Layout::Spacing(12.0),
-    ] {
+    for layout in [Layout::Count(1), Layout::Count(5), Layout::Auto, Layout::Spacing(12.0)] {
         for seed in 0..200 {
             let v = varied((10.0, 110.0), layout, 6.0, 5.0, seed, 4.0);
             let mut prev_end = 15.0;
             for &(u, w) in &v {
-                assert!(
-                    u >= prev_end - 1e-9 && (prev_end == 15.0 || u - prev_end >= LASER - 1e-9),
-                    "{v:?}"
-                );
+                assert!(u >= prev_end - 1e-9 && (prev_end == 15.0 || u - prev_end >= LASER - 1e-9), "{v:?}");
                 prev_end = u + w;
             }
             assert!(prev_end <= 105.0 + 1e-9, "{v:?}");
@@ -493,12 +376,9 @@ fn a_thickness_clearance_sizes_the_slot_across_and_the_clearance_along() {
     let (lo, hi) = slot.extent_along(Point2::new(0.0, 1.0), 1e-9).unwrap();
     assert!((hi - lo - (6.0 + 2.0 * 0.3)).abs() < 1e-12, "{lo} {hi}");
     // The same both ways is the plain outline.
-    assert_eq!(
-        slot_outline_split(30.0, 20.0, (30.0, 36.0), 0.1, 0.1).unwrap(),
-        slot_outline(30.0, 20.0, (30.0, 36.0), 0.1).unwrap()
-    );
+    assert_eq!(slot_outline_split(30.0, 20.0, (30.0, 36.0), 0.1, 0.1).unwrap(), slot_outline(30.0, 20.0, (30.0, 36.0), 0.1).unwrap());
     // Along a strip turned a quarter: the sizes swap axes.
-    let d = crate::math::Vec2::new(0.0, 1.0);
+    let d = solidcore::math::Vec2::new(0.0, 1.0);
     let turned = slot_outline_along(30.0, 20.0, (30.0, 36.0), 0.1, 0.3, d).unwrap();
     let (lo, hi) = turned.extent_along(Point2::new(0.0, 1.0), 1e-9).unwrap();
     assert!((hi - lo - 20.2).abs() < 1e-9, "{lo} {hi}");
@@ -513,9 +393,6 @@ fn a_width_filling_the_whole_room_does_not_panic() {
     for seed in 0..64 {
         let v = vary((0.1, 1.0), &[0.3], 0.5, 0.0, 0.0, seed, 10.0).unwrap();
         let (s, w) = v[0];
-        assert!(
-            s >= 0.1 - 1e-12 && s + w <= 1.0 + 1e-12,
-            "seed {seed}: {v:?}"
-        );
+        assert!(s >= 0.1 - 1e-12 && s + w <= 1.0 + 1e-12, "seed {seed}: {v:?}");
     }
 }

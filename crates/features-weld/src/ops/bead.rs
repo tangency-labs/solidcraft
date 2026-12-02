@@ -8,15 +8,15 @@
 //! A joint is an edge of one body, sized by its two legs, on a solid or a sheet; one sagitta
 //! gives every bead of a call its profile (one call, one weld).
 
-use solidcore::blend::weld_bead::{bead_body, BeadEnd};
+use crate::weld_bead::{BeadEnd, bead_body};
 use solidcore::error::{FitMeasure, TargetEdge};
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::{Brep, Kernel, SolidError};
 
-use crate::blend::{sized_on, MAX_SIZE};
-use crate::body::{finish_under, Body, Contract, Expect};
-use crate::session::measure_body;
-use crate::{Error, FitKind, Result};
+use solidcore_ops::blend::{MAX_SIZE, sized_on};
+use solidcore_ops::body::{Body, Contract, Expect, finish_under};
+use solidcore_ops::session::measure_body;
+use solidcore_ops::{Error, FitKind, Result};
 
 /// A joint a bead is laid along, on one of the bodies of a [`beads`] call.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,10 +66,7 @@ pub enum Joint {
 /// the kernel's other errors.
 pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Body>> {
     let leg_ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
-    let distinct = bodies
-        .iter()
-        .enumerate()
-        .all(|(i, a)| !bodies.iter().skip(i + 1).any(|b| std::ptr::eq(*a, *b)));
+    let distinct = bodies.iter().enumerate().all(|(i, a)| !bodies.iter().skip(i + 1).any(|b| std::ptr::eq(*a, *b)));
     if joints.is_empty() || !sagitta.is_finite() || !distinct {
         return Err(Error::Argument);
     }
@@ -83,30 +80,17 @@ pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Bod
     // retry at it builds on all of them
     let mut sagitta_refusal: Option<(f64, Error)> = None;
     for (i, body) in bodies.iter().enumerate() {
-        let on: Vec<(usize, Joint)> = joints
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, Joint::Edge { body: of, .. })| *of == i)
-            .collect();
+        let on: Vec<(usize, Joint)> = joints.iter().copied().enumerate().filter(|(_, Joint::Edge { body: of, .. })| *of == i).collect();
         if on.is_empty() {
             continue;
         }
         match measure_body("beads", body, |k, b| on_body(k, b, &on, sagitta))? {
             Ok(bead) => made.push(bead),
             Err(e) => {
-                let Error::TooLarge {
-                    size,
-                    kind: FitKind::Sagitta,
-                    ..
-                } = e
-                else {
+                let Error::TooLarge { size, kind: FitKind::Sagitta, .. } = e else {
                     return Err(e);
                 };
-                if sagitta_refusal
-                    .as_ref()
-                    .is_none_or(|(kept, _)| size < *kept)
-                {
+                if sagitta_refusal.as_ref().is_none_or(|(kept, _)| size < *kept) {
                     sagitta_refusal = Some((size, e));
                 }
             }
@@ -119,20 +103,9 @@ pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Bod
 }
 
 /// The beads along `on` (each joint with its place in the call), all on `b`, in one body.
-fn on_body(
-    k: &mut Kernel,
-    b: &mut Brep,
-    on: &[(usize, Joint)],
-    sagitta: f64,
-) -> solidcore::Result<Result<Body>> {
+fn on_body(k: &mut Kernel, b: &mut Brep, on: &[(usize, Joint)], sagitta: f64) -> solidcore::Result<Result<Body>> {
     let (mut edges, mut sizes, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
-    for &(
-        _,
-        Joint::Edge {
-            edge, legs, faces, ..
-        },
-    ) in on
-    {
+    for &(_, Joint::Edge { edge, legs, faces, .. }) in on {
         let Some(&e) = b.edge_list().get(edge) else {
             return Ok(Err(Error::Argument));
         };
@@ -151,13 +124,12 @@ fn on_body(
         Ok(bead) => bead,
         Err(e) => return refused(k, b, e).map(Err),
     };
-    Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
-        .map(|(bead, proof)| Body::held(bead, proof)))
+    Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?.map(|(bead, proof)| Body::held(bead, proof)))
 }
 
 /// The kernel's refusal `e` of the beads on `b` as ops': a leg or a sagitta too large with
 /// the size that builds, its edge's middle and the point the kernel names on the limiting
-/// face; a failure the kernel states in words with its statement ([`crate::blend::failure`]);
+/// face; a failure the kernel states in words with its statement ([`solidcore_ops::blend::failure`]);
 /// any other error as it is.
 fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
     if let Some(fit) = e.fit() {
@@ -173,27 +145,22 @@ fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
             }
             let site = e.site();
             let edge = fit.edge.or_else(|| site.and_then(|s| s.edge));
-            let too_large = Error::TooLarge {
-                size: fit.size,
-                kind,
-                at: None,
-                face: site.and_then(|s| s.face.and(s.at)).map(|p| [p.x, p.y, p.z]),
-                why: None,
-            };
+            let too_large =
+                Error::TooLarge { size: fit.size, kind, at: None, face: site.and_then(|s| s.face.and(s.at)).map(|p| [p.x, p.y, p.z]), why: None };
             return sized_on(k, b, edge.map(TargetEdge::id), too_large);
         }
     }
-    crate::blend::failure(&e).ok_or(e)
+    solidcore_ops::blend::failure(&e).ok_or(e)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore::Point3;
     use solidcore::blend::fillet_executive::NoRoomReason;
     use solidcore::error::blend::BlendFailure;
     use solidcore::error::{Failure, Fit};
     use solidcore::primitive::api_primitives::create_box;
-    use solidcore::Point3;
 
     /// A fit of 0 (the kernel's "no size builds") is no room, not a size to retry with: a
     /// face narrower than its own tolerance is not a part a test can build, so the refusal is
@@ -202,18 +169,10 @@ mod tests {
     fn a_fit_of_zero_is_no_room() {
         let mut k = Kernel::default();
         let b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
-        for (reason, measure) in [
-            (NoRoomReason::LegPastFace, FitMeasure::Leg),
-            (NoRoomReason::BeadCutsFace, FitMeasure::Sagitta),
-        ] {
+        for (reason, measure) in [(NoRoomReason::LegPastFace, FitMeasure::Leg), (NoRoomReason::BeadCutsFace, FitMeasure::Sagitta)] {
             for size in [0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-                let e = Failure::new("test", BlendFailure::NoRoom(reason))
-                    .with_fit(Fit::new(size, measure, None))
-                    .into_error();
-                assert!(
-                    matches!(refused(&k, &b, e), Ok(Error::NoRoom)),
-                    "{measure:?} {size}"
-                );
+                let e = Failure::new("test", BlendFailure::NoRoom(reason)).with_fit(Fit::new(size, measure, None)).into_error();
+                assert!(matches!(refused(&k, &b, e), Ok(Error::NoRoom)), "{measure:?} {size}");
             }
         }
     }

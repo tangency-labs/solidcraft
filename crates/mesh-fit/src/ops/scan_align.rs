@@ -1,18 +1,17 @@
 //! Thin recipe seam for 3-2-1 scan datum alignment (#14353).
 //!
 //! All least-squares plane fitting, residual computation, projection, orthonormal right-handed
-//! frame construction, and proper rigid matrix computation live in [`solidcore::geom::scan_frame`].
+//! frame construction, and proper rigid matrix computation live in [`crate::scan_frame`].
 //! This module only converts plain `[f64; 3]` / `[[f64; 4]; 4]` values across the `solidcore-ops`
 //! seam without performing floating-point arithmetic.
 
-use solidcore::geom::scan_frame::{
-    self, Frame3D as CoreFrame3D, PlaneFit as CorePlaneFit, ProjectedOrigin as CoreProjectedOrigin,
-    RigidAlignment as CoreRigidAlignment,
+use crate::scan_frame::{
+    self, Frame3D as CoreFrame3D, PlaneFit as CorePlaneFit, ProjectedOrigin as CoreProjectedOrigin, RigidAlignment as CoreRigidAlignment,
 };
 use solidcore::{Point3, Vec3};
 
-use crate::error::status;
-use crate::Result;
+use solidcore_ops::Result;
+use solidcore_ops::error::status;
 
 /// Default geometric tolerance (mm) for plane planarity and direction degeneracy checks.
 pub const DEFAULT_TOL: f64 = 1e-6;
@@ -119,7 +118,7 @@ fn from_vec(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
-fn map_err(err: solidcore::SolidError) -> crate::Error {
+fn map_err(err: solidcore::SolidError) -> solidcore_ops::Error {
     status(err)
 }
 
@@ -135,41 +134,22 @@ fn from_plane_fit(p: CorePlaneFit) -> PlaneFit {
 }
 
 fn from_projected_origin(o: CoreProjectedOrigin) -> ProjectedOrigin {
-    ProjectedOrigin {
-        raw_origin: from_vec(o.raw_origin),
-        projected_origin: from_vec(o.projected_origin),
-        off_plane_distance: o.off_plane_distance,
-    }
+    ProjectedOrigin { raw_origin: from_vec(o.raw_origin), projected_origin: from_vec(o.projected_origin), off_plane_distance: o.off_plane_distance }
 }
 
 fn from_frame(f: CoreFrame3D) -> Frame3D {
-    Frame3D {
-        origin: from_vec(f.origin),
-        x_axis: from_vec(f.x_axis),
-        y_axis: from_vec(f.y_axis),
-        z_axis: from_vec(f.z_axis),
-    }
+    Frame3D { origin: from_vec(f.origin), x_axis: from_vec(f.x_axis), y_axis: from_vec(f.y_axis), z_axis: from_vec(f.z_axis) }
 }
 
 fn to_core_frame(f: Frame3D) -> CoreFrame3D {
-    CoreFrame3D {
-        origin: to_pt(f.origin),
-        x_axis: to_vec(f.x_axis),
-        y_axis: to_vec(f.y_axis),
-        z_axis: to_vec(f.z_axis),
-    }
+    CoreFrame3D { origin: to_pt(f.origin), x_axis: to_vec(f.x_axis), y_axis: to_vec(f.y_axis), z_axis: to_vec(f.z_axis) }
 }
 
 impl Frame3D {
     /// World origin frame: `(0, 0, 0)` with axes `X`, `Y`, `Z`.
     #[must_use]
     pub const fn world() -> Self {
-        Self {
-            origin: [0.0, 0.0, 0.0],
-            x_axis: [1.0, 0.0, 0.0],
-            y_axis: [0.0, 1.0, 0.0],
-            z_axis: [0.0, 0.0, 1.0],
-        }
+        Self { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0], z_axis: [0.0, 0.0, 1.0] }
     }
 }
 
@@ -179,9 +159,7 @@ impl Frame3D {
 /// Returns [`Error::Refused`] for `< 3` points, non-finite coordinates, or coincident/collinear samples.
 pub fn fit_plane(points: &[[f64; 3]], tol: f64) -> Result<PlaneFit> {
     let pts: Vec<Point3> = points.iter().copied().map(to_pt).collect();
-    scan_frame::fit_plane(&pts, tol)
-        .map(from_plane_fit)
-        .map_err(map_err)
+    scan_frame::fit_plane(&pts, tol).map(from_plane_fit).map_err(map_err)
 }
 
 /// Validates and builds a right-handed target frame from `(origin, x_axis, z_axis)`.
@@ -199,17 +177,9 @@ pub fn build_frame(
     flip_direction: bool,
     tol: f64,
 ) -> Result<(Frame3D, ProjectedOrigin)> {
-    let plane = scan_frame::plane_from_origin_normal(to_pt(plane_origin), to_vec(plane_normal))
-        .map_err(map_err)?;
-    let (frame, origin) = CoreFrame3D::from_plane_direction_origin(
-        &plane,
-        to_vec(direction),
-        to_pt(raw_origin),
-        flip_normal,
-        flip_direction,
-        tol,
-    )
-    .map_err(map_err)?;
+    let plane = scan_frame::plane_from_origin_normal(to_pt(plane_origin), to_vec(plane_normal)).map_err(map_err)?;
+    let (frame, origin) =
+        CoreFrame3D::from_plane_direction_origin(&plane, to_vec(direction), to_pt(raw_origin), flip_normal, flip_direction, tol).map_err(map_err)?;
     Ok((from_frame(frame), from_projected_origin(origin)))
 }
 
@@ -234,40 +204,18 @@ pub fn solve_alignment(
             let owned: Vec<Point3> = pts.iter().copied().map(to_pt).collect();
             scan_frame::fit_plane(&owned, tol).map_err(map_err)?
         }
-        PlaneInput::Explicit { origin, normal } => {
-            scan_frame::plane_from_origin_normal(to_pt(origin), to_vec(normal)).map_err(map_err)?
-        }
+        PlaneInput::Explicit { origin, normal } => scan_frame::plane_from_origin_normal(to_pt(origin), to_vec(normal)).map_err(map_err)?,
     };
     let dir_vec = match direction {
-        DirectionInput::Points { from, to } => scan_frame::project_points_direction_onto_plane(
-            to_pt(from),
-            to_pt(to),
-            core_plane.normal,
-            tol,
-        )
-        .map_err(map_err)?,
-        DirectionInput::Vector(v) => {
-            scan_frame::project_direction_onto_plane(to_vec(v), core_plane.normal, tol)
-                .map_err(map_err)?
+        DirectionInput::Points { from, to } => {
+            scan_frame::project_points_direction_onto_plane(to_pt(from), to_pt(to), core_plane.normal, tol).map_err(map_err)?
         }
+        DirectionInput::Vector(v) => scan_frame::project_direction_onto_plane(to_vec(v), core_plane.normal, tol).map_err(map_err)?,
     };
-    let (core_source, core_origin) = CoreFrame3D::from_plane_direction_origin(
-        &core_plane,
-        dir_vec,
-        to_pt(raw_origin),
-        flip_normal,
-        flip_direction,
-        tol,
-    )
-    .map_err(map_err)?;
-    let CoreRigidAlignment {
-        source,
-        target,
-        column_major,
-        row_major,
-        determinant,
-        orthogonality_error,
-    } = scan_frame::rigid_alignment(core_source, to_core_frame(target)).map_err(map_err)?;
+    let (core_source, core_origin) =
+        CoreFrame3D::from_plane_direction_origin(&core_plane, dir_vec, to_pt(raw_origin), flip_normal, flip_direction, tol).map_err(map_err)?;
+    let CoreRigidAlignment { source, target, column_major, row_major, determinant, orthogonality_error } =
+        scan_frame::rigid_alignment(core_source, to_core_frame(target)).map_err(map_err)?;
 
     Ok(ScanAlignment {
         plane: from_plane_fit(core_plane),
@@ -290,15 +238,12 @@ pub fn compose_column_major(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Error;
+    use solidcore_ops::Error;
 
     #[test]
     fn large_distance_tolerance_does_not_reject_normalized_direction() {
         let sol = solve_alignment(
-            PlaneInput::Explicit {
-                origin: [0.0, 0.0, 0.0],
-                normal: [0.0, 0.0, 1.0],
-            },
+            PlaneInput::Explicit { origin: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] },
             DirectionInput::Vector([50.0, 0.0, 0.0]),
             [0.0, 0.0, 0.0],
             false,
@@ -313,18 +258,10 @@ mod tests {
 
     #[test]
     fn solve_alignment_fits_plane_projects_origin_and_keeps_det_plus_one() {
-        let pts = [
-            [10.0, 20.0, 5.0],
-            [30.0, 20.0, 5.0],
-            [30.0, 40.0, 5.0],
-            [10.0, 40.0, 5.0],
-        ];
+        let pts = [[10.0, 20.0, 5.0], [30.0, 20.0, 5.0], [30.0, 40.0, 5.0], [10.0, 40.0, 5.0]];
         let sol = solve_alignment(
             PlaneInput::Points(&pts),
-            DirectionInput::Points {
-                from: [10.0, 20.0, 8.0],
-                to: [10.0, 35.0, 3.0],
-            },
+            DirectionInput::Points { from: [10.0, 20.0, 8.0], to: [10.0, 35.0, 3.0] },
             [10.0, 20.0, 9.0],
             false,
             false,
@@ -356,10 +293,7 @@ mod tests {
         assert!(matches!(err, Error::Refused { .. }), "got {err:?}");
 
         let err2 = solve_alignment(
-            PlaneInput::Explicit {
-                origin: [0.0, 0.0, 0.0],
-                normal: [0.0, 0.0, 1.0],
-            },
+            PlaneInput::Explicit { origin: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] },
             DirectionInput::Vector([0.0, 0.0, 10.0]),
             [0.0, 0.0, 0.0],
             false,

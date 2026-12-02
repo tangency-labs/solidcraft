@@ -7,13 +7,13 @@
 //! stays when both run the same way. The kept pieces chain into loops: outer loops counter-clockwise,
 //! holes clockwise.
 
-use crate::math::det;
-use crate::math::Vec2;
+use solidcore::math::Vec2;
+use solidcore::math::det;
 
 use super::vec::ring_next;
-use crate::prism::profile::cross2;
+use solidcore::prism::profile::cross2;
 
-use super::region::{circle_segment_points, Bounds, Convex, Loop, Prim, Region, EPS};
+use super::region::{Bounds, Convex, EPS, Loop, Prim, Region, circle_segment_points};
 
 /// Distance (mm) within which two boundaries count as running along each other.
 const ON: f64 = 1e-7;
@@ -42,12 +42,7 @@ impl Cell<'_> {
     fn bounds(&self) -> Bounds {
         match self {
             Cell::Polygon(p) => p.bounds,
-            Cell::Circle { c, r } => Bounds {
-                x0: c.x - r,
-                y0: c.y - r,
-                x1: c.x + r,
-                y1: c.y + r,
-            },
+            Cell::Circle { c, r } => Bounds { x0: c.x - r, y0: c.y - r, x1: c.x + r, y1: c.y + r },
             Cell::Rounded { core, r, .. } => core.bounds.grown(*r),
             Cell::General(lp) => lp.bounds(),
         }
@@ -57,20 +52,11 @@ impl Cell<'_> {
         match self {
             Cell::Polygon(p) => {
                 let n = p.pts.len();
-                (0..n)
-                    .filter_map(|k| Some(Prim::line(*p.pts.get(k)?, *p.pts.get(ring_next(k, n))?)))
-                    .collect()
+                (0..n).filter_map(|k| Some(Prim::line(*p.pts.get(k)?, *p.pts.get(ring_next(k, n))?))).collect()
             }
             Cell::Circle { c, r } => {
                 let start = Vec2::new(c.x + r, c.y);
-                vec![Prim::Arc {
-                    c: *c,
-                    r: *r,
-                    a0: 0.0,
-                    sweep: std::f64::consts::TAU,
-                    p0: start,
-                    p1: start,
-                }]
+                vec![Prim::Arc { c: *c, r: *r, a0: 0.0, sweep: std::f64::consts::TAU, p0: start, p1: start }]
             }
             Cell::Rounded { prims, .. } => prims.clone(),
             Cell::General(lp) => lp.prims.clone(),
@@ -102,24 +88,12 @@ fn fraction(p: &Prim, x: Vec2) -> f64 {
         Prim::Line { a, b, .. } => {
             let d = b - a;
             let l2 = d.dot(d);
-            if l2 > 0.0 {
-                (x - a).dot(d) / l2
-            } else {
-                0.0
-            }
+            if l2 > 0.0 { (x - a).dot(d) / l2 } else { 0.0 }
         }
         Prim::Arc { c, a0, sweep, .. } => {
             let a = det::atan2(x.y - c.y, x.x - c.x);
-            let along = if sweep >= 0.0 {
-                (a - a0).rem_euclid(std::f64::consts::TAU)
-            } else {
-                (a0 - a).rem_euclid(std::f64::consts::TAU)
-            };
-            if sweep == 0.0 {
-                0.0
-            } else {
-                along / sweep.abs()
-            }
+            let along = if sweep >= 0.0 { (a - a0).rem_euclid(std::f64::consts::TAU) } else { (a0 - a).rem_euclid(std::f64::consts::TAU) };
+            if sweep == 0.0 { 0.0 } else { along / sweep.abs() }
         }
     }
 }
@@ -149,8 +123,7 @@ pub(super) fn intersections(a: &Prim, b: &Prim) -> Vec<Vec2> {
                 }
             }
         }
-        (Prim::Line { a: p, b: q, .. }, Prim::Arc { c, r, .. })
-        | (Prim::Arc { c, r, .. }, Prim::Line { a: p, b: q, .. }) => {
+        (Prim::Line { a: p, b: q, .. }, Prim::Arc { c, r, .. }) | (Prim::Arc { c, r, .. }, Prim::Line { a: p, b: q, .. }) => {
             let arc = if matches!(a, Prim::Arc { .. }) { a } else { b };
             let (pts, n) = circle_segment_points(c, r, p, q);
             for &x in pts.iter().take(n) {
@@ -159,30 +132,12 @@ pub(super) fn intersections(a: &Prim, b: &Prim) -> Vec<Vec2> {
                 }
             }
         }
-        (
-            Prim::Arc {
-                c: c1,
-                r: r1,
-                p0: a0,
-                p1: a1,
-                ..
-            },
-            Prim::Arc {
-                c: c2,
-                r: r2,
-                p0: b0,
-                p1: b1,
-                ..
-            },
-        ) => {
+        (Prim::Arc { c: c1, r: r1, p0: a0, p1: a1, .. }, Prim::Arc { c: c2, r: r2, p0: b0, p1: b1, .. }) => {
             let d = c1.distance(c2);
             if d < 1e-12 {
                 if (r1 - r2).abs() < 1e-9 {
                     for (pt, host) in [(b0, a), (b1, a), (a0, b), (a1, b)] {
-                        if host.contains_angle(
-                            det::atan2(pt.y - host_center(host).y, pt.x - host_center(host).x),
-                            1e-9,
-                        ) {
+                        if host.contains_angle(det::atan2(pt.y - host_center(host).y, pt.x - host_center(host).x), 1e-9) {
                             out.push(pt);
                         }
                     }
@@ -230,33 +185,18 @@ fn split(p: &Prim, mut cuts: Vec<(f64, Vec2)>) -> Vec<Prim> {
     pts.push(p.end());
     let mut out = Vec::new();
     for k in 0..pts.len().saturating_sub(1) {
-        let (Some(&s), Some(&e), Some(&f0), Some(&f1)) =
-            (pts.get(k), pts.get(k + 1), fs.get(k), fs.get(k + 1))
-        else {
+        let (Some(&s), Some(&e), Some(&f0), Some(&f1)) = (pts.get(k), pts.get(k + 1), fs.get(k), fs.get(k + 1)) else {
             continue;
         };
         match *p {
             Prim::Line { lattice, .. } => {
                 if s.distance(e) > 1e-9 {
-                    out.push(Prim::Line {
-                        a: s,
-                        b: e,
-                        lattice,
-                    });
+                    out.push(Prim::Line { a: s, b: e, lattice });
                 }
             }
-            Prim::Arc {
-                c, r, a0, sweep, ..
-            } => {
+            Prim::Arc { c, r, a0, sweep, .. } => {
                 if (f1 - f0) * sweep.abs() > 1e-9 {
-                    out.push(Prim::Arc {
-                        c,
-                        r,
-                        a0: a0 + f0 * sweep,
-                        sweep: (f1 - f0) * sweep,
-                        p0: s,
-                        p1: e,
-                    });
+                    out.push(Prim::Arc { c, r, a0: a0 + f0 * sweep, sweep: (f1 - f0) * sweep, p0: s, p1: e });
                 }
             }
         }
@@ -268,11 +208,7 @@ fn split(p: &Prim, mut cuts: Vec<(f64, Vec2)>) -> Vec<Prim> {
 /// of each. `None` when the pieces do not chain into closed loops (a degenerate field).
 pub(crate) fn clip_cell(region: &Region, cell: &Cell) -> Option<Vec<(Vec<Prim>, f64)>> {
     let cprims = cell.prims();
-    let near: Vec<Prim> = region
-        .near(&cell.bounds().grown(EPS))
-        .into_iter()
-        .filter_map(|i| region.prims.get(i).copied())
-        .collect();
+    let near: Vec<Prim> = region.near(&cell.bounds().grown(EPS)).into_iter().filter_map(|i| region.prims.get(i).copied()).collect();
     let mut csplit: Vec<Vec<(f64, Vec2)>> = vec![Vec::new(); cprims.len()];
     let mut rsplit: Vec<Vec<(f64, Vec2)>> = vec![Vec::new(); near.len()];
     for (ci, cp) in cprims.iter().enumerate() {
@@ -296,10 +232,7 @@ pub(crate) fn clip_cell(region: &Region, cell: &Cell) -> Option<Vec<(Vec<Prim>, 
         for sub in split(cp, cuts) {
             let mid = sub.mid();
             // The nearest piece of the field's boundary, if one runs along this one.
-            let along = near
-                .iter()
-                .filter(|r| r.distance(mid) <= ON)
-                .min_by(|a, b| a.distance(mid).total_cmp(&b.distance(mid)));
+            let along = near.iter().filter(|r| r.distance(mid) <= ON).min_by(|a, b| a.distance(mid).total_cmp(&b.distance(mid)));
             let keep = match along {
                 Some(r) => sub.direction_at(mid).dot(r.direction_at(mid)) > 0.0,
                 None => region.contains(mid),
@@ -342,14 +275,8 @@ fn chain(subs: &[Prim]) -> Option<Vec<(Vec<Prim>, f64)>> {
             let next = subs
                 .iter()
                 .enumerate()
-                .filter(|&(k, s)| {
-                    !used.get(k).copied().unwrap_or(true) && s.start().distance(end) <= tol
-                })
-                .min_by(|a, b| {
-                    a.1.start()
-                        .distance(end)
-                        .total_cmp(&b.1.start().distance(end))
-                })?;
+                .filter(|&(k, s)| !used.get(k).copied().unwrap_or(true) && s.start().distance(end) <= tol)
+                .min_by(|a, b| a.1.start().distance(end).total_cmp(&b.1.start().distance(end)))?;
             if let Some(u) = used.get_mut(next.0) {
                 *u = true;
             }

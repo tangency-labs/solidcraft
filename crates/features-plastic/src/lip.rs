@@ -8,12 +8,13 @@ use solidcore_record::brep::{Brep, Curve, Frame, Surface};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec3};
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
+pub use solidcraft_kernel::lip_refusal::LipRefusal;
 
-use crate::assemble::{AFace, AUse, Assembly};
-use crate::body::Body;
-use crate::history::{Change, FaceOrigin, FaceProv};
-use crate::offset::{Surf, surf_of};
-use crate::{KernelError, Result, guard};
+use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
+use solidcraft_kernel::body::Body;
+use solidcraft_kernel::history::{Change, FaceOrigin, FaceProv};
+use solidcraft_kernel::offset::{Surf, surf_of};
+use solidcraft_kernel::{KernelError, Result, guard};
 
 fn fail(m: &str) -> KernelError {
     KernelError::Failed(format!("raising a band: {m}"))
@@ -61,7 +62,7 @@ impl Piece {
 /// The planar face of `body` at `at`: its index and outward normal.
 fn face_at(body: &Body, rec: &Brep, at: Vec3) -> Result<(usize, Vec3)> {
     let size = body.size();
-    let mesh = body.mesh(&crate::MeshTolerance::chord((size * 1e-3).max(1e-3)))?;
+    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord((size * 1e-3).max(1e-3)))?;
     let near = mesh
         .triangles
         .iter()
@@ -86,11 +87,11 @@ fn face_at(body: &Body, rec: &Brep, at: Vec3) -> Result<(usize, Vec3)> {
 
 /// The face's loop moved `w` into the face (to the left of its edges, as a face's boundary has
 /// its inside on the left), as the kernel moves a closed profile in the face's plane
-/// ([`solidcore_ops::develop::offset_closed_contour`]): each line shifted and each arc's radius
+/// ([`solidcraft_develop::ops::offset_closed_contour`]): each line shifted and each arc's radius
 /// changed, the moved pieces meeting again at every corner (at a sharp one beside an arc, where
 /// the moved curves cross).
 fn offset_loop(pieces: &[Piece], n: Vec3, w: f64, tol: f64) -> Result<Vec<Piece>> {
-    use solidcore_ops::develop::{ContourRefusal, offset_closed_contour};
+    use solidcraft_develop::ops::{ContourRefusal, offset_closed_contour};
     let origin = pieces.first().map(|p| p.a).ok_or_else(|| fail("piece"))?;
     let plane = Plane::from_normal(origin, n).ok_or_else(|| fail("rim plane"))?;
     // A corner turning through an angle parts the moved ends by about `w` times it: where that
@@ -218,7 +219,7 @@ pub fn rim_band(body: &Body, at: Vec3, width: f64, free: f64, outside: bool) -> 
         return Err(KernelError::Invalid("invalid rim band width".into()));
     }
     // Solidcore's operation, on its own form of the body.
-    let rec = crate::native::shared_brep_record(body)?;
+    let rec = solidcraft_kernel::native::shared_brep_record(body)?;
     let (fi, n) = face_at(body, &rec, at)?;
     guard("rim band", || {
         let asm = Assembly::from_record(&rec)?;
@@ -232,23 +233,6 @@ pub fn rim_band(body: &Body, at: Vec3, width: f64, free: f64, outside: bool) -> 
         let (outer, inner) = if outside { (away, into) } else { (into, away) };
         Ok((plane, Region2 { outer: outer.ccw(), holes: vec![inner.ccw().reversed()] }))
     })
-}
-
-/// Why a band cannot be raised where it would leave no sound face beside it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum LipRefusal {
-    /// The band is as wide as the rim (to within the model's tolerance): no face would be left.
-    #[error("the band is as wide as the rim, so no face is left beside it")]
-    BandFillsRim,
-    /// The band's far edge crosses the rim's other edge in some places only.
-    #[error("the band's far edge crosses the rim's other edge in part, so the face left beside it has no single side")]
-    BandCrossesRim,
-    /// The band's far edge crosses itself, where the face is narrower than twice the band.
-    #[error("the band's far edge crosses itself where the face is narrower than twice the band")]
-    BandCrossesItself,
-    /// A rim edge of a curve the band cannot follow, such as the ellipse a tilted cut leaves.
-    #[error("not supported yet: a rim edge that is {0}; a lip follows only lines and arcs")]
-    RimCurve(&'static str),
 }
 
 /// A rim edge's NURBS form moved by `d`.
@@ -356,7 +340,7 @@ pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool)
         return Err(KernelError::Invalid("the band's width and height must be positive".into()));
     }
     // Solidcore's operation, on its own form of the body.
-    let rec = crate::native::shared_brep_record(body)?;
+    let rec = solidcraft_kernel::native::shared_brep_record(body)?;
     if rec.shells.len() != 1 {
         return Err(fail("a body in one piece"));
     }
@@ -469,22 +453,22 @@ pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool)
         // rises from (the band's inner wall along the edge it runs beside), and the band's top
         // an offset of the face.
         let loop_edges: Vec<Option<usize>> = along.iter().map(|u| asm.edges.get(u.edge as usize).and_then(|e| e.source)).collect();
-        let mut history: Vec<FaceProv> = crate::record::kept_except(rec.faces.len(), fi).collect();
-        history.push(crate::record::from_face(0, fi, Change::Modified));
+        let mut history: Vec<FaceProv> = solidcraft_kernel::record::kept_except(rec.faces.len(), fi).collect();
+        history.push(solidcraft_kernel::record::from_face(0, fi, Change::Modified));
         for _ in 0..2 {
             for e in &loop_edges {
                 let e = e.ok_or_else(|| fail("a loop edge the body doesn't have"))?;
-                history.push(crate::record::generated(vec![FaceOrigin::Edge { operand: 0, edge: e }]));
+                history.push(solidcraft_kernel::record::generated(vec![FaceOrigin::Edge { operand: 0, edge: e }]));
             }
         }
-        history.push(crate::record::generated(vec![FaceOrigin::Offset { operand: 0, face: fi }]));
+        history.push(solidcraft_kernel::record::generated(vec![FaceOrigin::Offset { operand: 0, face: fi }]));
         asm.face(rest);
         for w in walls {
             asm.face(w);
         }
         asm.face(top);
         let finished = asm.finish()?;
-        let b = crate::assemble::body_with_history(finished, &asm, body, history)?;
+        let b = solidcraft_kernel::assemble::body_with_history(finished, &asm, body, history)?;
         let problems = b.validity();
         if !problems.is_empty() {
             return Err(fail(&problems.join("; ")));

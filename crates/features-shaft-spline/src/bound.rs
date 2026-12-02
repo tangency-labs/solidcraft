@@ -15,20 +15,16 @@
 //! passes. A single number enters an interval only through [`exact`], and an interval is negated
 //! only through [`neg`].
 //!
-//! Not upstream: SolidCraft's tooth outlines (see [`crate::teeth`]). No recursion.
+//! Not upstream: SolidCraft's tooth outlines (see [`crate`]). No recursion.
 
-use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
-use crate::geom::certified::next_up;
-use crate::teeth::outline::Point;
+use crate::outline::Point;
+use solidcore::blend::fillet_section::interval::{Ivl, round_down, round_up};
+use solidcore::geom::certified::next_up;
 
 /// The point interval `[x, x]` (`Ivl::new(x, x)`); the whole line if `x` is not finite. The only
 /// way a number enters an interval in the tooth module. Counts nothing: no operation is done.
 pub(crate) fn exact(x: f64) -> Ivl {
-    if x.is_finite() {
-        Ivl::new(x, x)
-    } else {
-        Ivl::whole()
-    }
+    if x.is_finite() { Ivl::new(x, x) } else { Ivl::whole() }
 }
 
 /// `-x`, exactly: `[-x.hi, -x.lo]`. The only way an interval is negated (`Ivl` has no `Neg`). A
@@ -48,11 +44,7 @@ pub(crate) fn sqr(x: Ivl) -> Ivl {
         return Ivl::whole();
     }
     let (a, b) = (x.lo.abs().min(x.hi.abs()), x.lo.abs().max(x.hi.abs()));
-    let lo = if x.lo <= 0.0 && x.hi >= 0.0 {
-        0.0
-    } else {
-        round_down(a * a).max(0.0)
-    };
+    let lo = if x.lo <= 0.0 && x.hi >= 0.0 { 0.0 } else { round_down(a * a).max(0.0) };
     Ivl::new(lo, round_up(b * b))
 }
 
@@ -136,11 +128,7 @@ pub(crate) fn atan_at(x: f64) -> Ivl {
     }
     let (one, quarter_turn) = (exact(1.0), pi() * exact(0.5));
     if x.is_infinite() {
-        return if x > 0.0 {
-            quarter_turn
-        } else {
-            neg(quarter_turn)
-        };
+        return if x > 0.0 { quarter_turn } else { neg(quarter_turn) };
     }
     let turned = x.abs() > 1.0;
     let t = if turned { one / exact(x) } else { exact(x) };
@@ -195,11 +183,7 @@ pub(crate) fn half_width(lo: f64, hi: f64) -> (f64, f64) {
     let m = 0.5 * (lo + hi);
     let below = m - lo;
     let above = hi - m;
-    let r = if below.is_nan() || above.is_nan() {
-        f64::INFINITY
-    } else {
-        next_up(below.max(above))
-    };
+    let r = if below.is_nan() || above.is_nan() { f64::INFINITY } else { next_up(below.max(above)) };
     (m, r)
 }
 
@@ -242,11 +226,7 @@ pub(crate) fn atan_over(x: Ivl) -> Ivl {
         return Ivl::whole();
     }
     let (lo, hi) = (atan_at(x.lo).lo, atan_at(x.hi).hi);
-    if lo <= hi {
-        Ivl::new(lo, hi)
-    } else {
-        Ivl::whole()
-    }
+    if lo <= hi { Ivl::new(lo, hi) } else { Ivl::whole() }
 }
 
 /// `R(angle) v` enclosed for every angle of `angle`: with `(S, C) = sin_cos(angle)`,
@@ -268,11 +248,7 @@ pub(crate) fn magnitude(v: [Ivl; 2]) -> f64 {
         return f64::INFINITY;
     }
     let size = (sqr(exact(v0.mag())) + sqr(exact(v1.mag()))).sqrt().hi;
-    if size.is_finite() {
-        size
-    } else {
-        f64::INFINITY
-    }
+    if size.is_finite() { size } else { f64::INFINITY }
 }
 
 /// Whether an end of an interval is not a number. The `Ivl` operations never make one, but an
@@ -295,19 +271,9 @@ pub(crate) fn taylor(value: Ivl, slope: Ivl, curvature: Ivl, r: f64) -> Ivl {
 /// up): from the start (forward) `value + slope [0, h] + curvature [0, q]`; from the end
 /// (backward) `value + slope [-h, 0] + curvature [0, q]`; `q = (exact(h) exact(h) exact(0.5)).hi`.
 /// Counted as [`taylor`].
-pub(crate) fn taylor_from_end(
-    value: Ivl,
-    slope: Ivl,
-    curvature: Ivl,
-    h: f64,
-    forward: bool,
-) -> Ivl {
+pub(crate) fn taylor_from_end(value: Ivl, slope: Ivl, curvature: Ivl, h: f64, forward: bool) -> Ivl {
     let q = (exact(h) * exact(h) * exact(0.5)).hi;
-    let step = if forward {
-        Ivl::new(0.0, h)
-    } else {
-        Ivl::new(-h, 0.0)
-    };
+    let step = if forward { Ivl::new(0.0, h) } else { Ivl::new(-h, 0.0) };
     value + slope * step + curvature * Ivl::new(0.0, q)
 }
 
@@ -327,11 +293,7 @@ pub(crate) struct Bend {
 impl Bend {
     /// Nothing known: whole intervals, an infinite size. Proves nothing.
     pub(crate) fn unknown() -> Bend {
-        Bend {
-            first: [Ivl::whole(), Ivl::whole()],
-            second: [Ivl::whole(), Ivl::whole()],
-            second_size: f64::INFINITY,
-        }
+        Bend { first: [Ivl::whole(), Ivl::whole()], second: [Ivl::whole(), Ivl::whole()], second_size: f64::INFINITY }
     }
 }
 
@@ -381,11 +343,7 @@ pub(crate) fn chord_bound(h: f64, p0: Point, p1: Point, e: f64, bend: &Bend) -> 
     let across = across_bound(hh, e, p0, p1, bend);
     let best = if across < plain { across } else { plain };
     let result = (exact(best) + exact(e)).hi;
-    if result.is_nan() {
-        f64::INFINITY
-    } else {
-        result
-    }
+    if result.is_nan() { f64::INFINITY } else { result }
 }
 
 /// The bound across the chord of [`chord_bound`], before the rounding of the end points is added:
@@ -413,9 +371,5 @@ fn across_bound(hh: Ivl, e: f64, p0: Point, p1: Point, bend: &Bend) -> f64 {
         return f64::INFINITY;
     }
     let bound = (hh * exact(cross.mag())).hi;
-    if bound.is_nan() {
-        f64::INFINITY
-    } else {
-        bound
-    }
+    if bound.is_nan() { f64::INFINITY } else { bound }
 }

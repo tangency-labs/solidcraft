@@ -8,8 +8,8 @@
 //! worked out in closed form, and the least distance between them and the ends is the answer. No
 //! sampling, no flattening.
 
-use crate::math::det;
-use crate::math::Vec2;
+use solidcore::math::Vec2;
+use solidcore::math::det;
 
 use super::free;
 use super::region::Prim;
@@ -44,23 +44,7 @@ fn line_arc(a: Vec2, b: Vec2, arc: &Prim) -> f64 {
 /// The least distance between two arc pieces that is reached with both interior: along the line
 /// through the centres, and for concentric arcs wherever their directions overlap.
 fn arc_arc(p: &Prim, q: &Prim) -> f64 {
-    let (
-        Prim::Arc {
-            c: c1,
-            r: r1,
-            p0: a0,
-            p1: a1,
-            ..
-        },
-        Prim::Arc {
-            c: c2,
-            r: r2,
-            p0: b0,
-            p1: b1,
-            ..
-        },
-    ) = (*p, *q)
-    else {
+    let (Prim::Arc { c: c1, r: r1, p0: a0, p1: a1, .. }, Prim::Arc { c: c2, r: r2, p0: b0, p1: b1, .. }) = (*p, *q) else {
         return f64::INFINITY;
     };
     let d = c2 - c1;
@@ -70,8 +54,7 @@ fn arc_arc(p: &Prim, q: &Prim) -> f64 {
         let u = d / len;
         for s in [1.0, -1.0] {
             for t in [1.0, -1.0] {
-                if p.contains_angle(angle_of(u * s), 0.0) && q.contains_angle(angle_of(u * t), 0.0)
-                {
+                if p.contains_angle(angle_of(u * s), 0.0) && q.contains_angle(angle_of(u * t), 0.0) {
                     let (x, y) = (c1 + u * (s * r1), c2 + u * (t * r2));
                     m = m.min(x.distance(y));
                 }
@@ -80,12 +63,8 @@ fn arc_arc(p: &Prim, q: &Prim) -> f64 {
     } else {
         // Concentric: every shared direction is `|r1 - r2|` apart, and the ranges share one
         // exactly when an end of either lies in the other.
-        let shared = [a0, a1]
-            .iter()
-            .any(|x| q.contains_angle(angle_of(*x - c2), 0.0))
-            || [b0, b1]
-                .iter()
-                .any(|x| p.contains_angle(angle_of(*x - c1), 0.0));
+        let shared =
+            [a0, a1].iter().any(|x| q.contains_angle(angle_of(*x - c2), 0.0)) || [b0, b1].iter().any(|x| p.contains_angle(angle_of(*x - c1), 0.0));
         if shared {
             m = (r1 - r2).abs();
         }
@@ -98,11 +77,7 @@ pub(super) fn prim_distance(a: &Prim, b: &Prim) -> f64 {
     if !free::intersections(a, b).is_empty() {
         return 0.0;
     }
-    let mut m = a
-        .distance(b.start())
-        .min(a.distance(b.end()))
-        .min(b.distance(a.start()))
-        .min(b.distance(a.end()));
+    let mut m = a.distance(b.start()).min(a.distance(b.end())).min(b.distance(a.start())).min(b.distance(a.end()));
     match (a, b) {
         (Prim::Line { a: p, b: q, .. }, Prim::Arc { .. }) => m = m.min(line_arc(*p, *q, b)),
         (Prim::Arc { .. }, Prim::Line { a: p, b: q, .. }) => m = m.min(line_arc(*p, *q, a)),

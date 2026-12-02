@@ -6,23 +6,22 @@
 //! breadth-first walk over the joints, each joint followed once, and every subdivision
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use super::chart::{arc_as_conics, Flatten};
+use super::chart::{Flatten, arc_as_conics};
 use super::fold::Wrap;
 use super::hermite;
 use super::plane::{Box2, Planar, X, Y};
-use super::seg::{area, ccw, polygon, SegMeasure};
+use super::seg::{SegMeasure, area, ccw, polygon};
 use super::{
-    Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, FlatPanel, Joint, JointKind,
-    JointRefusal, Lap, Mismatch, Panel, PanelRefusal, Refusal, Relief, Rigid2, Rip, RuleRefusal,
-    Sheet, Surface, Tail, Trim, Zone,
+    Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, FlatPanel, Joint, JointKind, JointRefusal, Lap, Mismatch, Panel, PanelRefusal,
+    Refusal, Relief, Rigid2, Rip, RuleRefusal, Sheet, Surface, Tail, Trim, Zone,
 };
-use crate::eval::{Curve, Frame};
-use crate::math::{Vec2, Vec3};
-use crate::prism::profile::{Loop2, Region2, Seg2};
+use solidcore::eval::{Curve, Frame};
+use solidcore::math::{Vec2, Vec3};
+use solidcore::prism::profile::{Loop2, Region2, Seg2};
 
 /// How far from a unit vector an anchor's direction may be.
 const UNIT_TOL: f64 = 1e-9;
@@ -54,31 +53,18 @@ struct JointFrame {
 impl JointFrame {
     fn from_a(joint: &Joint, a: &Rigid2) -> Option<JointFrame> {
         let along = a.vector(joint.a.dir).normalized()?;
-        Some(JointFrame {
-            origin: a.point(joint.a.origin),
-            along,
-            toward_b: right_of(along),
-        })
+        Some(JointFrame { origin: a.point(joint.a.origin), along, toward_b: right_of(along) })
     }
 
     /// The frame seen from the `b` panel, whose anchor lies `offset` from the `a` one.
     fn from_b(joint: &Joint, b: &Rigid2, offset: f64) -> Option<JointFrame> {
         let along = b.vector(joint.b.dir).normalized()?;
         let toward_b = right_of(along);
-        Some(JointFrame {
-            origin: b.point(joint.b.origin) - toward_b * offset,
-            along,
-            toward_b,
-        })
+        Some(JointFrame { origin: b.point(joint.b.origin) - toward_b * offset, along, toward_b })
     }
 
     fn place_b(&self, joint: &Joint, offset: f64) -> Option<Rigid2> {
-        Rigid2::onto(
-            joint.b.origin,
-            joint.b.dir,
-            self.origin + self.toward_b * offset,
-            self.along,
-        )
+        Rigid2::onto(joint.b.origin, joint.b.dir, self.origin + self.toward_b * offset, self.along)
     }
 
     fn place_a(&self, joint: &Joint) -> Option<Rigid2> {
@@ -101,9 +87,7 @@ fn right_of(v: Vec2) -> Vec2 {
 /// line to its anchor; for a seam, nothing. A rip is not followed.
 fn anchor_offset(kind: &JointKind, sheet: &Sheet) -> Option<f64> {
     match kind {
-        JointKind::Bend(bend) => Some(
-            bend.allowance(sheet.thickness, sheet.k_factor) - 2.0 * bend.setback(sheet.thickness),
-        ),
+        JointKind::Bend(bend) => Some(bend.allowance(sheet.thickness, sheet.k_factor) - 2.0 * bend.setback(sheet.thickness)),
         JointKind::Seam => Some(0.0),
         JointKind::Rip(_) => None,
     }
@@ -139,9 +123,7 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
         .panels
         .iter()
         .enumerate()
-        .map(|(i, p)| {
-            Flatten::of(&p.surface, sheet).map_err(|why| Refusal::Panel { panel: i, why })
-        })
+        .map(|(i, p)| Flatten::of(&p.surface, sheet).map_err(|why| Refusal::Panel { panel: i, why }))
         .collect::<Result<_, _>>()?;
     let mut neutral = Sheet {
         thickness: sheet.thickness,
@@ -153,19 +135,9 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
     };
     let mut origins = Vec::new();
     for (i, (panel, map)) in sheet.panels.iter().zip(&maps).enumerate() {
-        let (region, from) = map
-            .region(&panel.region)
-            .map_err(|why| Refusal::Panel { panel: i, why })?;
-        neutral.panels.push(Panel {
-            name: panel.name.clone(),
-            surface: Surface::Plane,
-            region,
-        });
-        origins.push(
-            from.into_iter()
-                .map(|l| l.into_iter().map(EdgeFrom::Own).collect::<Vec<_>>())
-                .collect::<Vec<_>>(),
-        );
+        let (region, from) = map.region(&panel.region).map_err(|why| Refusal::Panel { panel: i, why })?;
+        neutral.panels.push(Panel { name: panel.name.clone(), surface: Surface::Plane, region });
+        origins.push(from.into_iter().map(|l| l.into_iter().map(EdgeFrom::Own).collect::<Vec<_>>()).collect::<Vec<_>>());
     }
     // What each rip takes off its panels, worked out on their own surfaces and carried into their
     // neutral charts.
@@ -179,21 +151,10 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
     for (j, joint) in sheet.joints.iter().enumerate() {
         let moved = |a: &Anchor| -> Result<Anchor, Refusal> {
             let map = maps.get(a.panel).ok_or(Refusal::NoPanel(a.panel))?;
-            let dir = map.dir(a.origin, a.dir).ok_or(Refusal::Joint {
-                joint: j,
-                why: JointRefusal::NoDirection,
-            })?;
-            Ok(Anchor {
-                panel: a.panel,
-                origin: map.point(a.origin),
-                dir,
-            })
+            let dir = map.dir(a.origin, a.dir).ok_or(Refusal::Joint { joint: j, why: JointRefusal::NoDirection })?;
+            Ok(Anchor { panel: a.panel, origin: map.point(a.origin), dir })
         };
-        neutral.joints.push(Joint {
-            a: moved(&joint.a)?,
-            b: moved(&joint.b)?,
-            kind: joint.kind.clone(),
-        });
+        neutral.joints.push(Joint { a: moved(&joint.a)?, b: moved(&joint.b)?, kind: joint.kind.clone() });
     }
     let sheet = &neutral;
 
@@ -209,60 +170,26 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
     let mut followed = vec![false; sheet.joints.len()];
     let mut pieces = Vec::new();
     // The anchored pieces, each from its anchored panel with the most material.
-    let anchored = |placements: &[Option<Rigid2>]| {
-        most_material(
-            sheet,
-            anchors
-                .iter()
-                .map(|a| a.0)
-                .filter(|i| unplaced(placements, *i)),
-        )
-    };
+    let anchored = |placements: &[Option<Rigid2>]| most_material(sheet, anchors.iter().map(|a| a.0).filter(|i| unplaced(placements, *i)));
     while let Some(start) = anchored(&placements) {
-        if let (Some(p), Some(&(_, at))) = (
-            placements.get_mut(start),
-            anchors.iter().find(|a| a.0 == start),
-        ) {
+        if let (Some(p), Some(&(_, at))) = (placements.get_mut(start), anchors.iter().find(|a| a.0 == start)) {
             *p = Some(at);
         }
-        pieces.push(lay_out(
-            sheet,
-            start,
-            &touching,
-            &mut placements,
-            &mut followed,
-        )?);
+        pieces.push(lay_out(sheet, start, &touching, &mut placements, &mut followed)?);
     }
     let held = pieces.len().max(1);
     // Then the rest, each from its panel with the most material.
-    while let Some(start) = most_material(
-        sheet,
-        (0..sheet.panels.len()).filter(|i| unplaced(&placements, *i)),
-    ) {
+    while let Some(start) = most_material(sheet, (0..sheet.panels.len()).filter(|i| unplaced(&placements, *i))) {
         if let Some(p) = placements.get_mut(start) {
             *p = Some(Rigid2::IDENTITY);
         }
-        pieces.push(lay_out(
-            sheet,
-            start,
-            &touching,
-            &mut placements,
-            &mut followed,
-        )?);
+        pieces.push(lay_out(sheet, start, &touching, &mut placements, &mut followed)?);
     }
     // The pieces no anchor holds beside those it does, left to right, with their lowest edges
     // level.
     let gap = (10.0 * sheet.thickness).max(5.0);
-    let bounds: Vec<Option<Box2>> = pieces
-        .iter()
-        .map(|piece| piece_bounds(sheet, piece, &placements))
-        .collect();
-    let fixed = bounds
-        .iter()
-        .take(held)
-        .flatten()
-        .copied()
-        .reduce(|a, b| a.union(&b));
+    let bounds: Vec<Option<Box2>> = pieces.iter().map(|piece| piece_bounds(sheet, piece, &placements)).collect();
+    let fixed = bounds.iter().take(held).flatten().copied().reduce(|a, b| a.union(&b));
     if let Some(first) = fixed {
         let mut x = first.max.x + gap;
         for (piece, b) in pieces.iter().zip(&bounds).skip(held) {
@@ -277,46 +204,29 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
         }
     }
 
-    let mut out = Development {
-        pieces,
-        ..Development::default()
-    };
+    let mut out = Development { pieces, ..Development::default() };
     out.panels = sheet
         .panels
         .iter()
         .zip(&placements)
         .zip(origins)
         .map(|((panel, place), origins)| match place {
-            Some(place) if !panel.region.outer.segs.is_empty() => Some(FlatPanel {
-                region: place.region(&panel.region),
-                origins,
-            }),
+            Some(place) if !panel.region.outer.segs.is_empty() => Some(FlatPanel { region: place.region(&panel.region), origins }),
             _ => None,
         })
         .collect();
     out.placements = placements;
     let mut sides: Vec<Vec<RipSide>> = (0..sheet.panels.len()).map(|_| Vec::new()).collect();
     for (j, joint) in sheet.joints.iter().enumerate() {
-        let (Some(a), Some(b)) = (
-            out.placements.get(joint.a.panel).copied().flatten(),
-            out.placements.get(joint.b.panel).copied().flatten(),
-        ) else {
+        let (Some(a), Some(b)) = (out.placements.get(joint.a.panel).copied().flatten(), out.placements.get(joint.b.panel).copied().flatten()) else {
             continue;
         };
-        let frame = JointFrame::from_a(joint, &a).ok_or(Refusal::Joint {
-            joint: j,
-            why: JointRefusal::NoDirection,
-        })?;
-        let closes = anchor_offset(&joint.kind, sheet)
-            .filter(|_| !followed.get(j).copied().unwrap_or(false))
-            .and_then(|offset| frame.place_b(joint, offset));
+        let frame = JointFrame::from_a(joint, &a).ok_or(Refusal::Joint { joint: j, why: JointRefusal::NoDirection })?;
+        let closes =
+            anchor_offset(&joint.kind, sheet).filter(|_| !followed.get(j).copied().unwrap_or(false)).and_then(|offset| frame.place_b(joint, offset));
         if let Some(fits) = closes {
             let distance = b.point(joint.b.origin).dist(fits.point(joint.b.origin));
-            out.loops.push(Mismatch {
-                joint: j,
-                distance,
-                angle: fits.inverse().then(&b).angle().abs(),
-            });
+            out.loops.push(Mismatch { joint: j, distance, angle: fits.inverse().then(&b).angle().abs() });
         }
         match &joint.kind {
             JointKind::Bend(bend) => add_zone(&mut out, sheet, j, joint, bend, &frame, (&a, &b))?,
@@ -325,21 +235,12 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
                 let Some(bands) = bands.get(j) else { continue };
                 // Each panel's loops run with its material on the left: the `a` panel's along
                 // the rip, the `b` panel's against it.
-                for ((band, place), (panel, along)) in bands
-                    .iter()
-                    .zip([&a, &b])
-                    .zip([(joint.a.panel, true), (joint.b.panel, false)])
-                {
+                for ((band, place), (panel, along)) in bands.iter().zip([&a, &b]).zip([(joint.a.panel, true), (joint.b.panel, false)]) {
                     let Some(band) = band else { continue };
                     let cut: Vec<Seg2> = band.inner.iter().map(|s| place.seg(s)).collect();
                     let ends = band.ends.map(|p| place.point(p));
                     let side = if along {
-                        RipSide {
-                            joint: j,
-                            ends,
-                            middle: place.point(band.middle),
-                            cut,
-                        }
+                        RipSide { joint: j, ends, middle: place.point(band.middle), cut }
                     } else {
                         RipSide {
                             joint: j,
@@ -348,10 +249,7 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
                             cut: cut.iter().rev().map(Seg2::reversed).collect(),
                         }
                     };
-                    sides
-                        .get_mut(panel)
-                        .ok_or(Refusal::NoPanel(panel))?
-                        .push(side);
+                    sides.get_mut(panel).ok_or(Refusal::NoPanel(panel))?.push(side);
                 }
             }
         }
@@ -363,21 +261,9 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
             }
         }
     }
-    out.cuts = sheet
-        .corners
-        .iter()
-        .filter_map(|c| corner_cut(&out, c))
-        .collect();
+    out.cuts = sheet.corners.iter().filter_map(|c| corner_cut(&out, c)).collect();
     for cut in &sheet.cuts {
-        let place = out
-            .placements
-            .get(cut.panel)
-            .copied()
-            .flatten()
-            .ok_or(Refusal::Panel {
-                panel: cut.panel,
-                why: PanelRefusal::CutUnplaced,
-            })?;
+        let place = out.placements.get(cut.panel).copied().flatten().ok_or(Refusal::Panel { panel: cut.panel, why: PanelRefusal::CutUnplaced })?;
         out.cuts.push(place.region(&cut.region));
     }
     Ok(out)
@@ -394,11 +280,7 @@ fn unplaced(placements: &[Option<Rigid2>], i: usize) -> bool {
 fn most_material(sheet: &Sheet, among: impl Iterator<Item = usize>) -> Option<usize> {
     among
         .filter_map(|i| Some((i, sheet.panels.get(i)?)))
-        .min_by(|(_, a), (_, b)| {
-            area(&b.region)
-                .total_cmp(&area(&a.region))
-                .then_with(|| a.name.cmp(&b.name))
-        })
+        .min_by(|(_, a), (_, b)| area(&b.region).total_cmp(&area(&a.region)).then_with(|| a.name.cmp(&b.name)))
         .map(|(i, _)| i)
 }
 
@@ -426,23 +308,14 @@ fn lay_out(
                 continue;
             };
             let (other, placed) = if joint.a.panel == panel {
-                (
-                    joint.b.panel,
-                    JointFrame::from_a(joint, &at).and_then(|f| f.place_b(joint, offset)),
-                )
+                (joint.b.panel, JointFrame::from_a(joint, &at).and_then(|f| f.place_b(joint, offset)))
             } else {
-                (
-                    joint.a.panel,
-                    JointFrame::from_b(joint, &at, offset).and_then(|f| f.place_a(joint)),
-                )
+                (joint.a.panel, JointFrame::from_b(joint, &at, offset).and_then(|f| f.place_a(joint)))
             };
             if placements.get(other).copied().flatten().is_some() {
                 continue;
             }
-            let placed = placed.ok_or(Refusal::Joint {
-                joint: j,
-                why: JointRefusal::NoDirection,
-            })?;
+            let placed = placed.ok_or(Refusal::Joint { joint: j, why: JointRefusal::NoDirection })?;
             if let Some(slot) = placements.get_mut(other) {
                 *slot = Some(placed);
             }
@@ -481,25 +354,11 @@ fn piece_bounds(sheet: &Sheet, piece: &[usize], placements: &[Option<Rigid2>]) -
 pub(crate) fn extremes(s: &Seg2, ways: &[Vec2]) -> Vec<Vec2> {
     match *s {
         Seg2::Line { a, b } => vec![a, b],
-        Seg2::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } => {
+        Seg2::Arc { center, radius, start, sweep } => {
             let mut pts = vec![s.start(), s.end()];
             // Any way of some length, however small: along one of none, the ends answer.
-            for w in ways
-                .iter()
-                .filter(|w| w.len() > 0.0)
-                .map(|w| w.over(w.len()))
-            {
-                pts.extend(
-                    [w, -w]
-                        .into_iter()
-                        .filter(|d| on_arc(*d, start, sweep))
-                        .map(|d| center + d * radius),
-                );
+            for w in ways.iter().filter(|w| w.len() > 0.0).map(|w| w.over(w.len())) {
+                pts.extend([w, -w].into_iter().filter(|d| on_arc(*d, start, sweep)).map(|d| center + d * radius));
             }
             pts
         }
@@ -513,8 +372,7 @@ pub(crate) fn extremes(s: &Seg2, ways: &[Vec2]) -> Vec<Vec2> {
 /// (counter-clockwise where above 0): at most the sweep round from the start, the way the arc
 /// turns.
 fn on_arc(d: Vec2, start: f64, sweep: f64) -> bool {
-    sweep.abs() >= TAU
-        || ((det::atan2(d.y, d.x) - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs()
+    sweep.abs() >= TAU || ((det::atan2(d.y, d.x) - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs()
 }
 
 /// The parameters of curve `s` where its way runs square to `way`: where it reaches furthest
@@ -526,12 +384,7 @@ fn on_arc(d: Vec2, start: f64, sweep: f64) -> bool {
 fn square_to(s: &Seg2, way: Vec2) -> Vec<f64> {
     // The size of the terms the coefficients are worked from, for their rounding.
     let size = |pts: &[Vec2]| 2.0 * way.len() * pts.iter().map(|p| p.len()).fold(0.0, f64::max);
-    let steps = |pts: &[Vec2]| -> Vec<f64> {
-        pts.iter()
-            .zip(pts.iter().skip(1))
-            .map(|(p, q)| (*q - *p).dot(way))
-            .collect()
-    };
+    let steps = |pts: &[Vec2]| -> Vec<f64> { pts.iter().zip(pts.iter().skip(1)).map(|(p, q)| (*q - *p).dot(way)).collect() };
     match *s {
         Seg2::Line { .. } | Seg2::Arc { .. } => Vec::new(),
         Seg2::Cubic { p0, p1, p2, p3 } => {
@@ -551,10 +404,7 @@ fn square_to(s: &Seg2, way: Vec2) -> Vec<f64> {
             let (e1, e2) = (2.0 * (w - 1.0), 2.0 * (1.0 - w));
             // N′D − ND′ = n₁ + 2 n₂ t + (n₂ e₁ − n₁ e₂) t², on the Bernstein basis.
             let (c0, c1, c2) = (n1, 2.0 * n2, n2 * e1 - n1 * e2);
-            roots(
-                &[c0, c0 + 0.5 * c1, c0 + c1 + c2],
-                16.0 * det::powi(1.0 + w.abs(), 2) * size([a, apex, b].as_slice()),
-            )
+            roots(&[c0, c0 + 0.5 * c1, c0 + c1 + c2], 16.0 * det::powi(1.0 + w.abs(), 2) * size([a, apex, b].as_slice()))
         }
     }
 }
@@ -588,132 +438,62 @@ fn check_joint(sheet: &Sheet, j: usize, joint: &Joint) -> Result<(), Refusal> {
             return Err(Refusal::NoPanel(anchor.panel));
         }
         if !anchor.origin.is_finite() || !((anchor.dir.len() - 1.0).abs() <= UNIT_TOL) {
-            return Err(Refusal::Joint {
-                joint: j,
-                why: JointRefusal::NotUnit,
-            });
+            return Err(Refusal::Joint { joint: j, why: JointRefusal::NotUnit });
         }
     }
     // A rip may part a panel from itself: a tube cut open along its own seam.
     if joint.a.panel == joint.b.panel && !matches!(joint.kind, JointKind::Rip(_)) {
-        return Err(Refusal::Joint {
-            joint: j,
-            why: JointRefusal::OnePanel,
-        });
+        return Err(Refusal::Joint { joint: j, why: JointRefusal::OnePanel });
     }
     match &joint.kind {
         JointKind::Bend(bend) => {
-            if !(bend.angle > 0.0
-                && bend.angle <= PI
-                && bend.radius >= 0.0
-                && bend.radius.is_finite())
-            {
-                return Err(Refusal::Joint {
-                    joint: j,
-                    why: JointRefusal::BendRange,
-                });
+            if !(bend.angle > 0.0 && bend.angle <= PI && bend.radius >= 0.0 && bend.radius.is_finite()) {
+                return Err(Refusal::Joint { joint: j, why: JointRefusal::BendRange });
             }
-            if bend.datum == Datum::Sharp
-                && !(bend.setback(sheet.thickness).is_finite() && bend.angle < PI)
-            {
-                return Err(Refusal::Joint {
-                    joint: j,
-                    why: JointRefusal::HalfTurnSharp,
-                });
+            if bend.datum == Datum::Sharp && !(bend.setback(sheet.thickness).is_finite() && bend.angle < PI) {
+                return Err(Refusal::Joint { joint: j, why: JointRefusal::HalfTurnSharp });
             }
             let (near, far) = (bend.ends.near, bend.ends.far);
             if ![near.0, near.1, far.0, far.1].iter().all(|v| v.is_finite()) {
-                return Err(Refusal::Joint {
-                    joint: j,
-                    why: JointRefusal::ZoneEnds,
-                });
+                return Err(Refusal::Joint { joint: j, why: JointRefusal::ZoneEnds });
             }
-            let flat = |a: &Anchor| {
-                sheet
-                    .panels
-                    .get(a.panel)
-                    .is_some_and(|p| p.surface == Surface::Plane)
-            };
+            let flat = |a: &Anchor| sheet.panels.get(a.panel).is_some_and(|p| p.surface == Surface::Plane);
             if !(flat(&joint.a) && flat(&joint.b)) {
-                return Err(Refusal::Joint {
-                    joint: j,
-                    why: JointRefusal::BendOnRoll,
-                });
+                return Err(Refusal::Joint { joint: j, why: JointRefusal::BendOnRoll });
             }
         }
         JointKind::Seam => {}
         JointKind::Rip(rip) => {
             let n = rip.turns.len();
             if n < 2 || rip.edges.0.len() != n || rip.edges.1.len() != n {
-                return Err(Refusal::Joint {
-                    joint: j,
-                    why: JointRefusal::RipPoints,
-                });
+                return Err(Refusal::Joint { joint: j, why: JointRefusal::RipPoints });
             }
             // Every number of each curve: its ends, an arc's radius and angles, a Bezier's or
             // conic's inner control points and weight.
             let finite = |s: &Seg2| match *s {
                 Seg2::Line { a, b } => a.is_finite() && b.is_finite(),
-                Seg2::Arc {
-                    center,
-                    radius,
-                    start,
-                    sweep,
-                } => {
-                    center.is_finite()
-                        && radius.is_finite()
-                        && start.is_finite()
-                        && sweep.is_finite()
-                }
-                Seg2::Cubic { p0, p1, p2, p3 } => {
-                    p0.is_finite() && p1.is_finite() && p2.is_finite() && p3.is_finite()
-                }
-                Seg2::Conic { a, apex, b, w } => {
-                    a.is_finite() && apex.is_finite() && b.is_finite() && w.is_finite()
-                }
+                Seg2::Arc { center, radius, start, sweep } => center.is_finite() && radius.is_finite() && start.is_finite() && sweep.is_finite(),
+                Seg2::Cubic { p0, p1, p2, p3 } => p0.is_finite() && p1.is_finite() && p2.is_finite() && p3.is_finite(),
+                Seg2::Conic { a, apex, b, w } => a.is_finite() && apex.is_finite() && b.is_finite() && w.is_finite(),
                 Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).all(|q| q.is_finite()),
             };
-            if !rip
-                .edges
-                .0
-                .iter()
-                .chain(&rip.edges.1)
-                .all(|p| p.is_finite())
+            if !rip.edges.0.iter().chain(&rip.edges.1).all(|p| p.is_finite())
                 || !rip.turns.iter().all(|t| t.is_finite())
                 || !rip.curves.0.iter().chain(&rip.curves.1).all(finite)
             {
-                return Err(Refusal::Joint {
-                    joint: j,
-                    why: JointRefusal::RipNotFinite,
-                });
+                return Err(Refusal::Joint { joint: j, why: JointRefusal::RipNotFinite });
             }
             let fine = match rip.lap {
                 Lap::Miter { gap } => gap >= 0.0 && gap.is_finite(),
                 Lap::Overlap { amount, gap, .. } => {
                     let overlap = amount.unwrap_or(sheet.thickness);
-                    if !(gap > 0.0
-                        && gap.is_finite()
-                        && overlap > 0.0
-                        && overlap <= sheet.thickness
-                        && overlap.is_finite())
-                    {
-                        return Err(Refusal::Joint {
-                            joint: j,
-                            why: JointRefusal::OverlapRange,
-                        });
+                    if !(gap > 0.0 && gap.is_finite() && overlap > 0.0 && overlap <= sheet.thickness && overlap.is_finite()) {
+                        return Err(Refusal::Joint { joint: j, why: JointRefusal::OverlapRange });
                     }
-                    if !rip
-                        .turns
-                        .iter()
-                        .all(|turn| turn.abs() > UNIT_TOL && turn.abs() < PI - UNIT_TOL)
-                        || rip.turns.windows(2).any(|pair| {
-                            matches!(pair, [first, second] if first.is_sign_positive() != second.is_sign_positive())
-                        })
+                    if !rip.turns.iter().all(|turn| turn.abs() > UNIT_TOL && turn.abs() < PI - UNIT_TOL)
+                        || rip.turns.windows(2).any(|pair| matches!(pair, [first, second] if first.is_sign_positive() != second.is_sign_positive()))
                     {
-                        return Err(Refusal::Joint {
-                            joint: j,
-                            why: JointRefusal::OverlapTurn,
-                        });
+                        return Err(Refusal::Joint { joint: j, why: JointRefusal::OverlapTurn });
                     }
                     // A cut below 0 runs its panel on past the edge, so only its being a
                     // number is asked here.
@@ -725,10 +505,7 @@ fn check_joint(sheet: &Sheet, j: usize, joint: &Joint) -> Result<(), Refusal> {
                 Lap::Cut(a, b) => a >= 0.0 && b >= 0.0 && a.is_finite() && b.is_finite(),
             };
             if !fine {
-                return Err(Refusal::Joint {
-                    joint: j,
-                    why: JointRefusal::RipLap,
-                });
+                return Err(Refusal::Joint { joint: j, why: JointRefusal::RipLap });
             }
         }
     }
@@ -750,59 +527,28 @@ struct RipBand {
 /// square to the edge is found with the panel's surface metric, so every kind of surface, and
 /// every course the edge takes on it, is one computation. Where the cut is the same all along
 /// and the edge is known exactly as lines and arcs in a plane, it is moved exactly.
-fn rip_bands(
-    sheet: &Sheet,
-    maps: &[Flatten],
-    j: usize,
-    joint: &Joint,
-    rip: &Rip,
-) -> Result<[Option<RipBand>; 2], Refusal> {
-    let cuts: Vec<(f64, f64)> = rip
-        .turns
-        .iter()
-        .map(|turn| rip.lap.cuts(*turn, sheet.thickness))
-        .collect();
-    let off = || Refusal::Joint {
-        joint: j,
-        why: JointRefusal::RipOffSurface,
-    };
+fn rip_bands(sheet: &Sheet, maps: &[Flatten], j: usize, joint: &Joint, rip: &Rip) -> Result<[Option<RipBand>; 2], Refusal> {
+    let cuts: Vec<(f64, f64)> = rip.turns.iter().map(|turn| rip.lap.cuts(*turn, sheet.thickness)).collect();
+    let off = || Refusal::Joint { joint: j, why: JointRefusal::RipOffSurface };
     let mut out = [None, None];
     // The `a` panel's material lies on the left of the edge's way, the `b` panel's on the right.
-    for (slot, (panel, edge, side)) in out.iter_mut().zip([
-        (joint.a.panel, &rip.edges.0, 1.0),
-        (joint.b.panel, &rip.edges.1, -1.0),
-    ]) {
-        let depth: Vec<f64> = cuts
-            .iter()
-            .map(|c| if side > 0.0 { c.0 } else { c.1 })
-            .collect();
+    for (slot, (panel, edge, side)) in out.iter_mut().zip([(joint.a.panel, &rip.edges.0, 1.0), (joint.b.panel, &rip.edges.1, -1.0)]) {
+        let depth: Vec<f64> = cuts.iter().map(|c| if side > 0.0 { c.0 } else { c.1 }).collect();
         // An overlap's cut below 0 moves the edge too: out, past where it was.
         if depth.iter().all(|d| *d == 0.0) {
             continue;
         }
-        let (Some(surface), Some(map)) =
-            (sheet.panels.get(panel).map(|p| &p.surface), maps.get(panel))
-        else {
+        let (Some(surface), Some(map)) = (sheet.panels.get(panel).map(|p| &p.surface), maps.get(panel)) else {
             return Err(Refusal::NoPanel(panel));
         };
         let (Some(first), Some(last)) = (edge.first(), edge.last()) else {
             return Err(off());
         };
-        let middle = if edge.len() == 2 {
-            first.lerp(*last, 0.5)
-        } else {
-            edge.get(edge.len() / 2).copied().unwrap_or(*first)
-        };
+        let middle = if edge.len() == 2 { first.lerp(*last, 0.5) } else { edge.get(edge.len() / 2).copied().unwrap_or(*first) };
         let (ends, middle) = ([map.point(*first), map.point(*last)], map.point(middle));
         // A plane's chart is its neutral chart.
-        let curve = if side > 0.0 {
-            &rip.curves.0
-        } else {
-            &rip.curves.1
-        };
-        let even = depth
-            .first()
-            .filter(|d0| depth.iter().all(|d| (*d - **d0).abs() <= RIP_TOL));
+        let curve = if side > 0.0 { &rip.curves.0 } else { &rip.curves.1 };
+        let even = depth.first().filter(|d0| depth.iter().all(|d| (*d - **d0).abs() <= RIP_TOL));
         let exact = match (surface, even) {
             (Surface::Plane, Some(d)) => {
                 let offset = side * d;
@@ -811,10 +557,7 @@ fn rip_bands(
                         if let Seg2::Arc { radius, sweep, .. } = *span {
                             let shifted = radius - offset * sweep.signum();
                             if shifted <= 0.0 {
-                                return Err(Refusal::Joint {
-                                    joint: j,
-                                    why: JointRefusal::OverlapArcRadius,
-                                });
+                                return Err(Refusal::Joint { joint: j, why: JointRefusal::OverlapArcRadius });
                             }
                         }
                     }
@@ -824,19 +567,14 @@ fn rip_bands(
             _ => None,
         };
         if let Some(inner) = exact {
-            *slot = Some(RipBand {
-                inner,
-                ends,
-                middle,
-            });
+            *slot = Some(RipBand { inner, ends, middle });
             continue;
         }
         let mut inner = Vec::new();
         for (k, (q, d)) in edge.iter().zip(&depth).enumerate() {
             let way = edge_way(edge, k).ok_or_else(off)?;
             let [e, f, g] = super::fold::metric(surface, *q);
-            let dot =
-                |x: Vec2, y: Vec2| x.x * y.x * e + (x.x * y.y + x.y * y.x) * f + x.y * y.y * g;
+            let dot = |x: Vec2, y: Vec2| x.x * y.x * e + (x.x * y.y + x.y * y.x) * f + x.y * y.y * g;
             // Square to the edge on the surface, toward the panel's material, a unit long there.
             let across = Vec2::new(-way.y, way.x) * side;
             let square = across - way * (dot(across, way) / dot(way, way));
@@ -846,11 +584,7 @@ fn rip_bands(
             }
             inner.push(map.point(*q + square * (*d / length)));
         }
-        *slot = Some(RipBand {
-            inner: curve_through(&inner),
-            ends,
-            middle,
-        });
+        *slot = Some(RipBand { inner: curve_through(&inner), ends, middle });
     }
     Ok(out)
 }
@@ -865,32 +599,17 @@ fn moved(curve: &[Seg2], d: f64) -> Option<Vec<Seg2>> {
             Seg2::Line { a, b } => {
                 let u = (b - a).normalized()?;
                 let left = Vec2::new(-u.y, u.x) * d;
-                Some(Seg2::Line {
-                    a: a + left,
-                    b: b + left,
-                })
+                Some(Seg2::Line { a: a + left, b: b + left })
             }
             // Turning counter-clockwise, the left is toward the center.
-            Seg2::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            } => {
+            Seg2::Arc { center, radius, start, sweep } => {
                 let radius = radius - d * sweep.signum();
-                (radius > 0.0).then_some(Seg2::Arc {
-                    center,
-                    radius,
-                    start,
-                    sweep,
-                })
+                (radius > 0.0).then_some(Seg2::Arc { center, radius, start, sweep })
             }
             _ => None,
         })
         .collect::<Option<_>>()?;
-    let whole = out
-        .windows(2)
-        .all(|w| matches!(w, [p, q] if p.end().dist(q.start()) <= RIP_TOL));
+    let whole = out.windows(2).all(|w| matches!(w, [p, q] if p.end().dist(q.start()) <= RIP_TOL));
     (whole && !out.is_empty()).then_some(out)
 }
 
@@ -939,12 +658,7 @@ impl Straight {
         if (side.middle - start).cross(way).abs() > ON_OUTLINE {
             return None;
         }
-        Some(Straight {
-            start,
-            way,
-            length: start.dist(end),
-            cut: [*a, *b],
-        })
+        Some(Straight { start, way, length: start.dist(end), cut: [*a, *b] })
     }
 
     /// Whether `p` lies on the edge's line, within [`ON_OUTLINE`].
@@ -983,18 +697,7 @@ fn stretches_along(l: &Loop2, line: &Straight) -> Vec<(f64, f64, Seg2)> {
         }
     }
     let at = |s: f64| line.cut[0] + (line.cut[1] - line.cut[0]) * (s / line.length);
-    runs.into_iter()
-        .map(|(from, to, lo, hi)| {
-            (
-                from,
-                to,
-                Seg2::Line {
-                    a: at(lo),
-                    b: at(hi),
-                },
-            )
-        })
-        .collect()
+    runs.into_iter().map(|(from, to, lo, hi)| (from, to, Seg2::Line { a: at(lo), b: at(hi) })).collect()
 }
 
 /// A stretch of a loop's new outline, each edge with what it is.
@@ -1038,23 +741,15 @@ const CROSSING_LIMIT: f64 = 50.0;
 /// part of a straight rip's edge out to the rip's line (its lap is never material), the outline
 /// runs along the edge in stretches, and each is cut back on its own (see [`stretches_along`]).
 fn cut_by_rips(flat: &FlatPanel, sides: &[RipSide]) -> Result<FlatPanel, Refusal> {
-    let loops: Vec<&Loop2> = std::iter::once(&flat.region.outer)
-        .chain(&flat.region.holes)
-        .collect();
+    let loops: Vec<&Loop2> = std::iter::once(&flat.region.outer).chain(&flat.region.holes).collect();
     let far = flat.region.outer.segs.iter().map(Seg2::length).sum::<f64>() + 1.0;
     // Each loop's stretches to cut back: from and to (as places on the loop), the rip's joint and
     // its new edge there.
     let mut on: Vec<Vec<CutBack>> = vec![Vec::new(); loops.len()];
     for side in sides {
-        let lost = || Refusal::Joint {
-            joint: side.joint,
-            why: JointRefusal::RipOffOutline,
-        };
+        let lost = || Refusal::Joint { joint: side.joint, why: JointRefusal::RipOffOutline };
         let found = loops.iter().enumerate().find_map(|(li, l)| {
-            let (s, e) = (
-                place_on(&l.segs, side.ends[0], ON_OUTLINE)?,
-                place_on(&l.segs, side.ends[1], ON_OUTLINE)?,
-            );
+            let (s, e) = (place_on(&l.segs, side.ends[0], ON_OUTLINE)?, place_on(&l.segs, side.ends[1], ON_OUTLINE)?);
             Some((li, s, e, place_on(&l.segs, side.middle, MIDDLE_TOL)?))
         });
         let straight = Straight::of(side);
@@ -1062,24 +757,17 @@ fn cut_by_rips(flat: &FlatPanel, sides: &[RipSide]) -> Result<FlatPanel, Refusal
             // The stretch from its start to its end the way the loop runs holds its middle.
             let n = loops.get(li).map_or(1.0, |l| l.segs.len() as f64);
             if (m - s).rem_euclid(n) > (e - s).rem_euclid(n) && (e - s).rem_euclid(n) > 0.0 {
-                return Err(Refusal::Joint {
-                    joint: side.joint,
-                    why: JointRefusal::RipAgainstOutline,
-                });
+                return Err(Refusal::Joint { joint: side.joint, why: JointRefusal::RipAgainstOutline });
             }
             // The whole edge, and nothing else, as it was drawn; a straight edge a cut took part
             // of is read by its stretches (below).
-            let along = |g: &Seg2, line: &Straight| {
-                matches!(g, Seg2::Line { .. }) && line.on(g.start()) && line.on(g.end())
-            };
+            let along = |g: &Seg2, line: &Straight| matches!(g, Seg2::Line { .. }) && line.on(g.start()) && line.on(g.end());
             let whole = match (&straight, loops.get(li)) {
                 (Some(line), Some(l)) => portion(&l.segs, s, e).iter().all(|(g, _)| along(g, line)),
                 _ => true,
             };
             if whole {
-                on.get_mut(li)
-                    .ok_or_else(lost)?
-                    .push((s, e, side.joint, side.cut.clone()));
+                on.get_mut(li).ok_or_else(lost)?.push((s, e, side.joint, side.cut.clone()));
                 continue;
             }
         }
@@ -1090,10 +778,7 @@ fn cut_by_rips(flat: &FlatPanel, sides: &[RipSide]) -> Result<FlatPanel, Refusal
         for (li, l) in loops.iter().enumerate() {
             let runs = stretches_along(l, &line);
             any |= !runs.is_empty();
-            on.get_mut(li).ok_or_else(lost)?.extend(
-                runs.into_iter()
-                    .map(|(s, e, cut)| (s, e, side.joint, vec![cut])),
-            );
+            on.get_mut(li).ok_or_else(lost)?.extend(runs.into_iter().map(|(s, e, cut)| (s, e, side.joint, vec![cut])));
         }
         if !any {
             return Err(lost());
@@ -1111,15 +796,9 @@ fn cut_by_rips(flat: &FlatPanel, sides: &[RipSide]) -> Result<FlatPanel, Refusal
         let mut stretches: Vec<Stretch> = Vec::new();
         for (i, (_, e, joint, cut)) in rips.iter().enumerate() {
             stretches.push(cut.iter().map(|c| (*c, EdgeFrom::Rip(*joint))).collect());
-            let next = rips
-                .get((i + 1).checked_rem(rips.len()).unwrap_or(0))
-                .map_or(*e, |r| r.0);
+            let next = rips.get((i + 1).checked_rem(rips.len()).unwrap_or(0)).map_or(*e, |r| r.0);
             let rest = portion(&lp.segs, *e, next);
-            stretches.push(
-                rest.into_iter()
-                    .map(|(seg, k)| (seg, from.get(k).copied().unwrap_or(EdgeFrom::Own(k))))
-                    .collect(),
-            );
+            stretches.push(rest.into_iter().map(|(seg, k)| (seg, from.get(k).copied().unwrap_or(EdgeFrom::Own(k)))).collect());
         }
         stretches.retain(|s| !s.is_empty());
         let count = stretches.len();
@@ -1128,10 +807,7 @@ fn cut_by_rips(flat: &FlatPanel, sides: &[RipSide]) -> Result<FlatPanel, Refusal
             if next == i {
                 continue;
             }
-            let mut b = stretches
-                .get_mut(next)
-                .map(std::mem::take)
-                .unwrap_or_default();
+            let mut b = stretches.get_mut(next).map(std::mem::take).unwrap_or_default();
             if let Some(a) = stretches.get_mut(i) {
                 join(a, &mut b, far, count == 2);
             }
@@ -1142,28 +818,20 @@ fn cut_by_rips(flat: &FlatPanel, sides: &[RipSide]) -> Result<FlatPanel, Refusal
         // An edge the joins trimmed to a hair (a rip's new edge meeting a step its own cut was
         // drawn for) goes, the lines beside it closed up on each other.
         let hair = RIP_TOL * 10.0;
-        let mut edges: Stretch = stretches
-            .into_iter()
-            .flatten()
-            .filter(|(s, _)| s.length() > hair)
-            .collect();
+        let mut edges: Stretch = stretches.into_iter().flatten().filter(|(s, _)| s.length() > hair).collect();
         let count = edges.len();
         for i in 0..count {
             let Some(end) = edges.get(i).map(|e| e.0.end()) else {
                 continue;
             };
-            if let Some((Seg2::Line { a, .. }, _)) =
-                edges.get_mut((i + 1).checked_rem(count).unwrap_or(0))
-            {
+            if let Some((Seg2::Line { a, .. }, _)) = edges.get_mut((i + 1).checked_rem(count).unwrap_or(0)) {
                 if a.dist(end) <= hair {
                     *a = end;
                 }
             }
         }
         edges.retain(|(s, _)| s.length() > hair);
-        let new = Loop2 {
-            segs: edges.iter().map(|e| e.0).collect(),
-        };
+        let new = Loop2 { segs: edges.iter().map(|e| e.0).collect() };
         if li == 0 {
             out.region.outer = new;
         } else if let Some(h) = out.region.holes.get_mut(li - 1) {
@@ -1196,11 +864,7 @@ fn portion(segs: &[Seg2], from: f64, to: f64) -> Vec<(Seg2, usize)> {
     let n = segs.len();
     let total = n as f64;
     let snap = |x: f64| {
-        if (x - x.round()).abs() < 1e-9 {
-            x.round()
-        } else {
-            x
-        }
+        if (x - x.round()).abs() < 1e-9 { x.round() } else { x }
     };
     let (from, mut to) = (snap(from).rem_euclid(total), snap(to).rem_euclid(total));
     if (to - from).abs() < 1e-9 {
@@ -1229,22 +893,11 @@ fn portion(segs: &[Seg2], from: f64, to: f64) -> Vec<(Seg2, usize)> {
 /// The part of `s` from parameter `t0` to `t1`.
 fn part(s: &Seg2, t0: f64, t1: f64) -> Seg2 {
     if let Seg2::Line { .. } = s {
-        return Seg2::Line {
-            a: s.point_at(t0),
-            b: s.point_at(t1),
-        };
+        return Seg2::Line { a: s.point_at(t0), b: s.point_at(t1) };
     }
     let right = if t0 > 0.0 { s.split_at(t0).1 } else { *s };
-    let t = if t0 < 1.0 {
-        (t1 - t0) / (1.0 - t0)
-    } else {
-        1.0
-    };
-    if t >= 1.0 {
-        right
-    } else {
-        right.split_at(t.max(0.0)).0
-    }
+    let t = if t0 < 1.0 { (t1 - t0) / (1.0 - t0) } else { 1.0 };
+    if t >= 1.0 { right } else { right.split_at(t.max(0.0)).0 }
 }
 
 /// Joins the stretch `a` to the stretch `b` after it (see [`cut_by_rips`]). An edge the join adds
@@ -1262,10 +915,7 @@ fn join(a: &mut Stretch, b: &mut Stretch, far: f64, twice: bool) {
     let gap = pa.dist(pb);
     // The crossing nearest the corner within `limit` gaps of it, and not where either stretch
     // meets the stretch on its far side.
-    let (a_far, b_far) = (
-        a.first().map_or(pa, |e| e.0.start()),
-        b.last().map_or(pb, |e| e.0.end()),
-    );
+    let (a_far, b_far) = (a.first().map_or(pa, |e| e.0.start()), b.last().map_or(pb, |e| e.0.end()));
     let nearest = |found: Vec<(usize, f64, usize, f64, Vec2)>, limit: f64| {
         found
             .into_iter()
@@ -1279,53 +929,24 @@ fn join(a: &mut Stretch, b: &mut Stretch, far: f64, twice: bool) {
     // rip's new edge that starts outside its panel (where the panel's edge crosses the rip's lap
     // short of the rip's end, as the top of a wall that reaches a little past a slanted rip does)
     // crosses the stretch after it near its start.
-    let here = |c: &(usize, f64, usize, f64, Vec2)| {
-        !twice || c.4.dist(pa) + c.4.dist(pb) <= c.4.dist(a_far) + c.4.dist(b_far)
-    };
-    if let Some((ia, u, ib, v, _)) = nearest(
-        crossings(&segs(a), &segs(b))
-            .into_iter()
-            .filter(here)
-            .collect(),
-        CROSSING_LIMIT,
-    ) {
+    let here = |c: &(usize, f64, usize, f64, Vec2)| !twice || c.4.dist(pa) + c.4.dist(pb) <= c.4.dist(a_far) + c.4.dist(b_far);
+    if let Some((ia, u, ib, v, _)) = nearest(crossings(&segs(a), &segs(b)).into_iter().filter(here).collect(), CROSSING_LIMIT) {
         trim_end(a, ia, u);
         trim_start(b, ib, v);
         return;
     }
-    let (Some(ta), Some(tb)) = (
-        last.end_tangent().normalized(),
-        first.start_tangent().normalized(),
-    ) else {
+    let (Some(ta), Some(tb)) = (last.end_tangent().normalized(), first.start_tangent().normalized()) else {
         a.push((Seg2::Line { a: pa, b: pb }, made(from_a, from_b)));
         return;
     };
     // `a` carried on to `b`'s first edge.
-    if let Some((_, _, _, v, x)) = nearest(
-        crossings(
-            &[Seg2::Line {
-                a: pa,
-                b: pa + ta * far,
-            }],
-            &[first],
-        ),
-        MITER_LIMIT,
-    ) {
+    if let Some((_, _, _, v, x)) = nearest(crossings(&[Seg2::Line { a: pa, b: pa + ta * far }], &[first]), MITER_LIMIT) {
         a.push((Seg2::Line { a: pa, b: x }, made(from_a, from_b)));
         trim_start(b, 0, v);
         return;
     }
     // `b` carried back to `a`'s last edge.
-    if let Some((_, u, _, _, x)) = nearest(
-        crossings(
-            &[last],
-            &[Seg2::Line {
-                a: pb - tb * far,
-                b: pb,
-            }],
-        ),
-        MITER_LIMIT,
-    ) {
+    if let Some((_, u, _, _, x)) = nearest(crossings(&[last], &[Seg2::Line { a: pb - tb * far, b: pb }]), MITER_LIMIT) {
         trim_end(a, a.len() - 1, u);
         push_front(b, (Seg2::Line { a: x, b: pb }, made(from_b, from_a)));
         return;
@@ -1425,24 +1046,12 @@ fn meetings(sa: &Seg2, sb: &Seg2) -> Vec<(f64, f64)> {
             let (s, r) = ((q0 - p0).cross(d2) / den, (q0 - p0).cross(d1) / den);
             on(s).zip(on(r)).into_iter().collect()
         }
-        (Seg2::Line { a, b }, _) => line_meetings(a, b, sb)
-            .into_iter()
-            .filter_map(|(r, v)| Some((on(r)?, v)))
-            .collect(),
-        (_, Seg2::Line { a, b }) => line_meetings(a, b, sa)
-            .into_iter()
-            .filter_map(|(r, u)| Some((u, on(r)?)))
-            .collect(),
+        (Seg2::Line { a, b }, _) => line_meetings(a, b, sb).into_iter().filter_map(|(r, v)| Some((on(r)?, v))).collect(),
+        (_, Seg2::Line { a, b }) => line_meetings(a, b, sa).into_iter().filter_map(|(r, u)| Some((u, on(r)?))).collect(),
         _ => {
             let (ka, kb) = (spans(sa), spans(sb));
             let size = |h: &[f64; 3]| (h[0] / h[2]).abs().max((h[1] / h[2]).abs());
-            let scale = ka
-                .iter()
-                .chain(&kb)
-                .flatten()
-                .filter(|h| h[2] > 0.0)
-                .map(size)
-                .fold(1.0, f64::max);
+            let scale = ka.iter().chain(&kb).flatten().filter(|h| h[2] > 0.0).map(size).fold(1.0, f64::max);
             let mut out = Vec::new();
             for (i, ca) in ka.iter().enumerate() {
                 for (k, cb) in kb.iter().enumerate() {
@@ -1469,14 +1078,8 @@ fn line_meetings(a: Vec2, b: Vec2, s: &Seg2) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
     for (k, c) in spans(s).iter().enumerate() {
         // Each control point's distance from the line times its weight and the line's length.
-        let g: Vec<f64> = c
-            .iter()
-            .map(|h| d.cross(Vec2::new(h[0] - a.x * h[2], h[1] - a.y * h[2])))
-            .collect();
-        let size = d.len()
-            * c.iter()
-                .map(|h| h[0].abs() + h[1].abs() + (a.x.abs() + a.y.abs()) * h[2].abs())
-                .fold(0.0, f64::max);
+        let g: Vec<f64> = c.iter().map(|h| d.cross(Vec2::new(h[0] - a.x * h[2], h[1] - a.y * h[2]))).collect();
+        let size = d.len() * c.iter().map(|h| h[0].abs() + h[1].abs() + (a.x.abs() + a.y.abs()) * h[2].abs()).fold(0.0, f64::max);
         for x in roots(&g, size) {
             if let Some(p) = span_point(c, x) {
                 out.push(((p - a).dot(d) / len2, seg_param(s, k, x, p)));
@@ -1493,24 +1096,12 @@ fn spans(s: &Seg2) -> Vec<Vec<[f64; 3]>> {
     let h = |p: Vec2, w: f64| [p.x * w, p.y * w, w];
     match *s {
         Seg2::Line { a, b } => vec![vec![h(a, 1.0), h(b, 1.0)]],
-        Seg2::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } => arc_as_conics(center, radius, start, sweep)
-            .iter()
-            .flat_map(spans)
-            .collect(),
+        Seg2::Arc { center, radius, start, sweep } => arc_as_conics(center, radius, start, sweep).iter().flat_map(spans).collect(),
         Seg2::Cubic { p0, p1, p2, p3 } => {
             vec![vec![h(p0, 1.0), h(p1, 1.0), h(p2, 1.0), h(p3, 1.0)]]
         }
         Seg2::Conic { a, apex, b, w } => vec![vec![h(a, 1.0), h(apex, w), h(b, 1.0)]],
-        Seg2::Bezier { n, p } => vec![p
-            .iter()
-            .take(usize::from(n) + 1)
-            .map(|q| h(*q, 1.0))
-            .collect()],
+        Seg2::Bezier { n, p } => vec![p.iter().take(usize::from(n) + 1).map(|q| h(*q, 1.0)).collect()],
     }
 }
 
@@ -1519,12 +1110,7 @@ fn spans(s: &Seg2) -> Vec<Vec<[f64; 3]>> {
 /// piece of at most a quarter turn.
 fn seg_param(s: &Seg2, k: usize, x: f64, at: Vec2) -> f64 {
     match *s {
-        Seg2::Arc {
-            center,
-            start,
-            sweep,
-            ..
-        } => {
+        Seg2::Arc { center, start, sweep, .. } => {
             let n = (sweep.abs() / FRAC_PI_2).ceil().clamp(1.0, 8.0);
             let step = sweep / n;
             let turn = (at - center).angle() - (start + step * k as f64);
@@ -1543,11 +1129,7 @@ fn span_point(c: &[[f64; 3]], x: f64) -> Option<Vec2> {
 
 /// The homogeneous point `x` of the way from `p` to `q`.
 fn toward(p: [f64; 3], q: [f64; 3], x: f64) -> [f64; 3] {
-    [
-        p[0] + (q[0] - p[0]) * x,
-        p[1] + (q[1] - p[1]) * x,
-        p[2] + (q[2] - p[2]) * x,
-    ]
+    [p[0] + (q[0] - p[0]) * x, p[1] + (q[1] - p[1]) * x, p[2] + (q[2] - p[2]) * x]
 }
 
 /// A Bézier's control points (or a Bernstein polynomial's coefficients) split by de Casteljau,
@@ -1560,11 +1142,7 @@ fn split<T: Copy>(c: &[T], lerp: impl Fn(T, T) -> T) -> (Vec<T>, Vec<T>) {
     while let (Some(&first), Some(&last)) = (q.first(), q.last()) {
         before.push(first);
         after.push(last);
-        q = q
-            .iter()
-            .zip(q.iter().skip(1))
-            .map(|(p, r)| lerp(*p, *r))
-            .collect();
+        q = q.iter().zip(q.iter().skip(1)).map(|(p, r)| lerp(*p, *r)).collect();
     }
     after.reverse();
     (before, after)
@@ -1662,11 +1240,7 @@ fn bisect(c: &[f64]) -> f64 {
 fn span_crossings(a: &[[f64; 3]], b: &[[f64; 3]], scale: f64) -> Vec<(f64, f64)> {
     let fine = CROSSING_FINE * scale;
     let margin = ROUNDING * scale;
-    let points = |c: &[[f64; 3]]| {
-        c.iter()
-            .map(|h| (h[2] > 0.0).then(|| Vec2::new(h[0] / h[2], h[1] / h[2])))
-            .collect::<Option<Vec<Vec2>>>()
-    };
+    let points = |c: &[[f64; 3]]| c.iter().map(|h| (h[2] > 0.0).then(|| Vec2::new(h[0] / h[2], h[1] / h[2]))).collect::<Option<Vec<Vec2>>>();
     let mid = |r: [f64; 2]| 0.5 * (r[0] + r[1]);
     let half = |p: [f64; 3], q: [f64; 3]| toward(p, q, 0.5);
     let mut out = Vec::new();
@@ -1679,10 +1253,7 @@ fn span_crossings(a: &[[f64; 3]], b: &[[f64; 3]], scale: f64) -> Vec<(f64, f64)>
         if apart(&qa, &qb, margin) || apart(&qb, &qa, margin) {
             continue;
         }
-        let (sa, sb) = (
-            qa.iter().copied().collect::<Box2>().diagonal(),
-            qb.iter().copied().collect::<Box2>().diagonal(),
-        );
+        let (sa, sb) = (qa.iter().copied().collect::<Box2>().diagonal(), qb.iter().copied().collect::<Box2>().diagonal());
         looked += 1;
         if (sa <= fine && sb <= fine) || looked > CROSSING_PAIRS {
             out.push((mid(ra), mid(rb)));
@@ -1709,23 +1280,14 @@ fn apart(qa: &[Vec2], qb: &[Vec2], margin: f64) -> bool {
     let (Some(&s), Some(&e)) = (qa.first(), qa.last()) else {
         return true;
     };
-    if !qa
-        .iter()
-        .copied()
-        .collect::<Box2>()
-        .inflated(margin)
-        .meets(&qb.iter().copied().collect::<Box2>())
-    {
+    if !qa.iter().copied().collect::<Box2>().inflated(margin).meets(&qb.iter().copied().collect::<Box2>()) {
         return true;
     }
     let Some(across) = (e - s).normalized().map(Planar::perp) else {
         return false;
     };
     let side = |p: &Vec2| (*p - s).dot(across);
-    let (lo, hi) = qa
-        .iter()
-        .map(side)
-        .fold((0.0f64, 0.0f64), |(lo, hi), x| (lo.min(x), hi.max(x)));
+    let (lo, hi) = qa.iter().map(side).fold((0.0f64, 0.0f64), |(lo, hi), x| (lo.min(x), hi.max(x)));
     qb.iter().all(|p| side(p) > hi + margin) || qb.iter().all(|p| side(p) < lo - margin)
 }
 
@@ -1746,10 +1308,7 @@ pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
     // Two points have no third from either end.
     let back = |k: usize| n.checked_sub(k).and_then(|i| points.get(i));
     let (start, end) = match (points.get(1), points.get(2), back(2), back(3)) {
-        (Some(p1), Some(p2), Some(q1), Some(q2)) if n > 2 => (
-            (*p1 * 4.0 - a * 3.0 - *p2) * 0.5,
-            (b * 3.0 - *q1 * 4.0 + *q2) * 0.5,
-        ),
+        (Some(p1), Some(p2), Some(q1), Some(q2)) if n > 2 => ((*p1 * 4.0 - a * 3.0 - *p2) * 0.5, (b * 3.0 - *q1 * 4.0 + *q2) * 0.5),
         _ => (b - a, b - a),
     };
     let rates = clamped_rates(points, 1.0, start, end);
@@ -1757,12 +1316,7 @@ pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
         .windows(2)
         .zip(rates.windows(2))
         .filter_map(|(p, m)| match (p, m) {
-            ([p0, p1], [m0, m1]) => Some(Seg2::Cubic {
-                p0: *p0,
-                p1: *p0 + *m0 * (1.0 / 3.0),
-                p2: *p1 - *m1 * (1.0 / 3.0),
-                p3: *p1,
-            }),
+            ([p0, p1], [m0, m1]) => Some(Seg2::Cubic { p0: *p0, p1: *p0 + *m0 * (1.0 / 3.0), p2: *p1 - *m1 * (1.0 / 3.0), p3: *p1 }),
             _ => None,
         })
         .collect()
@@ -1785,46 +1339,24 @@ fn add_zone(
     let (near_line, far_line) = (-setback, width - setback);
     let (near, far) = (bend.ends.near, bend.ends.far);
     if width > 0.0 && (near.1 > near.0 || far.1 > far.0) {
-        let (n0, n1, f0, f1) = (
-            frame.at(near.0, near_line),
-            frame.at(near.1, near_line),
-            frame.at(far.0, far_line),
-            frame.at(far.1, far_line),
-        );
+        let (n0, n1, f0, f1) = (frame.at(near.0, near_line), frame.at(near.1, near_line), frame.at(far.0, far_line), frame.at(far.1, far_line));
         // Each end straight across, or torn along the curve it follows; the loop runs along the
         // `a` side, up the end, back along the `b` side and down the start. A torn end that no
         // spline of the most spans keeps within its tolerance of its curve is refused, never laid
         // out off the curve.
-        let stray = || Refusal::Joint {
-            joint: j,
-            why: JointRefusal::TornEnd,
-        };
+        let stray = || Refusal::Joint { joint: j, why: JointRefusal::TornEnd };
         let end = |relief: &Relief, (from, to): (f64, f64)| match *relief {
-            Relief::Tear { normal, offset } => {
-                torn(sheet, bend, frame, (normal, offset), (from, to)).ok_or_else(stray)
-            }
-            Relief::Outline => outline_end(sheet, joint, bend, frame, placed, (from, to))
-                .map_err(|why| Refusal::Joint { joint: j, why }),
-            _ => Ok(vec![Seg2::Line {
-                a: frame.at(from, near_line),
-                b: frame.at(to, far_line),
-            }]),
+            Relief::Tear { normal, offset } => torn(sheet, bend, frame, (normal, offset), (from, to)).ok_or_else(stray),
+            Relief::Outline => outline_end(sheet, joint, bend, frame, placed, (from, to)).map_err(|why| Refusal::Joint { joint: j, why }),
+            _ => Ok(vec![Seg2::Line { a: frame.at(from, near_line), b: frame.at(to, far_line) }]),
         };
         let mut segs = vec![Seg2::Line { a: n0, b: n1 }];
         segs.extend(end(&bend.relief.1, (near.1, far.1))?);
         segs.push(Seg2::Line { a: f1, b: f0 });
-        segs.extend(
-            end(&bend.relief.0, (near.0, far.0))?
-                .iter()
-                .rev()
-                .map(Seg2::reversed),
-        );
+        segs.extend(end(&bend.relief.0, (near.0, far.0))?.iter().rev().map(Seg2::reversed));
         out.zones.push(Zone {
             joint: j,
-            region: Region2 {
-                outer: ccw(Loop2 { segs }),
-                holes: Vec::new(),
-            },
+            region: Region2 { outer: ccw(Loop2 { segs }), holes: Vec::new() },
             near: [n0, n1],
             far: [f0, f1],
             panels: [joint.a.panel, joint.b.panel],
@@ -1833,39 +1365,19 @@ fn add_zone(
     // A panel's band runs from its tangent line across its anchor, and a thickness past it so
     // that an edge lying on the anchor leaves no sliver.
     let depth = setback + sheet.thickness.max(REACH_TOL);
-    let bands = [
-        (
-            joint.a.panel,
-            placed.0,
-            near,
-            near_line,
-            depth,
-            bend.tails.0,
-        ),
-        (joint.b.panel, placed.1, far, far_line, -depth, bend.tails.1),
-    ];
+    let bands = [(joint.a.panel, placed.0, near, near_line, depth, bend.tails.0), (joint.b.panel, placed.1, far, far_line, -depth, bend.tails.1)];
     // Where each end of the zone lies across the joint: on the line from its end on the `a`
     // panel's tangent line to its end on the `b` panel's, carried on across both bands (an end
     // that follows a slanted outline is slanted).
     let end_at = |e: usize, across: f64| {
-        let (n, f) = if e == 0 {
-            (near.0, far.0)
-        } else {
-            (near.1, far.1)
-        };
-        if far_line - near_line > 1e-12 {
-            n + (f - n) * (across - near_line) / (far_line - near_line)
-        } else {
-            n
-        }
+        let (n, f) = if e == 0 { (near.0, far.0) } else { (near.1, far.1) };
+        if far_line - near_line > 1e-12 { n + (f - n) * (across - near_line) / (far_line - near_line) } else { n }
     };
     let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Tear { .. });
     // A panel that runs on past an end by less than the bend relief's width keeps none of it in
     // its band: left, it would lie against the zone's end, face on face.
     let narrow = |r: &Relief, run_on: f64| match *r {
-        Relief::Slot { width, .. } | Relief::Obround { width, .. } => {
-            width > 0.0 && run_on < width + EDGE_TOL
-        }
+        Relief::Slot { width, .. } | Relief::Obround { width, .. } => width > 0.0 && run_on < width + EDGE_TOL,
         _ => false,
     };
     for (panel, place, (u0, u1), line, depth, tail) in bands {
@@ -1875,11 +1387,7 @@ fn add_zone(
         // on the panel's own edge would be a rounding away from it, for the planar booleans to
         // trip on.
         let reach = panel_reach(sheet, panel)?;
-        let extent = if tail == Tail::Keep {
-            band_extent(sheet, panel, place, frame, line, depth)?
-        } else {
-            None
-        };
+        let extent = if tail == Tail::Keep { band_extent(sheet, panel, place, frame, line, depth)? } else { None };
         // At an end that follows the panels' outlines, the panel's side there bounds what the
         // zone takes: the band runs just past that side, square across, and no further, so that
         // whatever of the panel lies on beyond a gap (a notch in the edge) keeps its band.
@@ -1890,10 +1398,7 @@ fn add_zone(
             }
             _ => None,
         };
-        let sides = (
-            side(&bend.relief.0, u0, -1.0),
-            side(&bend.relief.1, u1, 1.0),
-        );
+        let sides = (side(&bend.relief.0, u0, -1.0), side(&bend.relief.1, u1, 1.0));
         let (s0, s1) = match (tail, extent) {
             (Tail::Trim, _) => (u0.min(u1) - reach, u0.max(u1) + reach),
             (Tail::Keep, None) => continue,
@@ -1944,16 +1449,8 @@ fn add_zone(
                 frame.at(at_end(1, true), line + depth),
                 frame.at(at_end(0, true), line + depth),
             ];
-            let region = Region2 {
-                outer: ccw(polygon(&corners)),
-                holes: Vec::new(),
-            };
-            out.trims.push(Trim {
-                panel,
-                joint: j,
-                region,
-                line: [corners[0], corners[1]],
-            });
+            let region = Region2 { outer: ccw(polygon(&corners)), holes: Vec::new() };
+            out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]] });
         }
         // A bend relief where the panel runs on past an end: a slot past the end, from inside
         // the panel's tangent line out through the band, and on beside the zone and the other
@@ -1965,20 +1462,9 @@ fn add_zone(
         }
         // Only what runs on inside the band takes a relief: an edge lying along the panel's
         // tangent line runs on beside the zone, not into it.
-        let inner = band_extent(
-            sheet,
-            panel,
-            place,
-            frame,
-            line + depth.signum() * 2.0 * EDGE_TOL,
-            depth - depth.signum() * 2.0 * EDGE_TOL,
-        )?;
+        let inner = band_extent(sheet, panel, place, frame, line + depth.signum() * 2.0 * EDGE_TOL, depth - depth.signum() * 2.0 * EDGE_TOL)?;
         let Some((lo, hi)) = inner else { continue };
-        let (other, beyond) = if depth > 0.0 {
-            (joint.b.panel, far_line)
-        } else {
-            (joint.a.panel, near_line)
-        };
+        let (other, beyond) = if depth > 0.0 { (joint.b.panel, far_line) } else { (joint.a.panel, near_line) };
         let across = panel_across(sheet, other, if depth > 0.0 { &joint.b } else { &joint.a })?;
         for (relief, u, out_dir) in [(bend.relief.0, u0, -1.0), (bend.relief.1, u1, 1.0)] {
             let (w, d, round) = match relief {
@@ -1986,11 +1472,7 @@ fn add_zone(
                 Relief::Obround { width, depth } => (width, depth, true),
                 _ => continue,
             };
-            let runs_on = if out_dir < 0.0 {
-                lo < u - w - EDGE_TOL
-            } else {
-                hi > u + w + EDGE_TOL
-            };
+            let runs_on = if out_dir < 0.0 { lo < u - w - EDGE_TOL } else { hi > u + w + EDGE_TOL };
             if !runs_on {
                 continue;
             }
@@ -1998,40 +1480,15 @@ fn add_zone(
                 out.unrelieved.push((j, panel, u));
                 continue;
             }
-            let (s0, s1) = if out_dir < 0.0 {
-                (u - w, u)
-            } else {
-                (u, u + w)
-            };
+            let (s0, s1) = if out_dir < 0.0 { (u - w, u) } else { (u, u + w) };
             // The other panel's anchor lies its setback back across the zone from its tangent line.
             let past = beyond + depth.signum() * (across - setback + w);
-            let l1 = if depth > 0.0 {
-                (line + depth).max(past)
-            } else {
-                (line + depth).min(past)
-            };
+            let l1 = if depth > 0.0 { (line + depth).max(past) } else { (line + depth).min(past) };
             let (l0, l1) = (line - depth.signum() * d.max(0.0), l1);
-            let corners = [
-                frame.at(s0, l0),
-                frame.at(s1, l0),
-                frame.at(s1, l1),
-                frame.at(s0, l1),
-            ];
-            let outer = if round {
-                obround(frame, (s0, s1), (l0, l1), depth.signum())
-            } else {
-                polygon(&corners)
-            };
-            let region = Region2 {
-                outer: ccw(outer),
-                holes: Vec::new(),
-            };
-            out.trims.push(Trim {
-                panel,
-                joint: j,
-                region,
-                line: [corners[0], corners[1]],
-            });
+            let corners = [frame.at(s0, l0), frame.at(s1, l0), frame.at(s1, l1), frame.at(s0, l1)];
+            let outer = if round { obround(frame, (s0, s1), (l0, l1), depth.signum()) } else { polygon(&corners) };
+            let region = Region2 { outer: ccw(outer), holes: Vec::new() };
+            out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]] });
         }
     }
     Ok(())
@@ -2045,43 +1502,17 @@ fn obround(frame: &JointFrame, (s0, s1): (f64, f64), (l0, l1): (f64, f64), sign:
     let r = (s1 - s0).abs() / 2.0;
     let mid = l0 + sign * r;
     if !(r > 0.0 && (l1 - mid) * sign > EDGE_TOL) {
-        return polygon(&[
-            frame.at(s0, l0),
-            frame.at(s1, l0),
-            frame.at(s1, l1),
-            frame.at(s0, l1),
-        ]);
+        return polygon(&[frame.at(s0, l0), frame.at(s1, l0), frame.at(s1, l1), frame.at(s0, l1)]);
     }
     let along = (s0 + s1) / 2.0;
-    let (c, a, b, deep) = (
-        frame.at(along, mid),
-        frame.at(s0, mid),
-        frame.at(s1, mid),
-        frame.at(along, l0),
-    );
+    let (c, a, b, deep) = (frame.at(along, mid), frame.at(s0, mid), frame.at(s1, mid), frame.at(along, l0));
     let start = det::atan2(b.y - c.y, b.x - c.x);
     // The half turn from `b` to `a` through the slot's deepest point.
-    let halfway = |sweep: f64| {
-        c + Vec2::new(det::cos(start + sweep / 2.0), det::sin(start + sweep / 2.0)) * r
-    };
-    let sweep = if halfway(PI).dist(deep) <= halfway(-PI).dist(deep) {
-        PI
-    } else {
-        -PI
-    };
+    let halfway = |sweep: f64| c + Vec2::new(det::cos(start + sweep / 2.0), det::sin(start + sweep / 2.0)) * r;
+    let sweep = if halfway(PI).dist(deep) <= halfway(-PI).dist(deep) { PI } else { -PI };
     let (a1, b1) = (frame.at(s0, l1), frame.at(s1, l1));
     Loop2 {
-        segs: vec![
-            Seg2::Arc {
-                center: c,
-                radius: r,
-                start,
-                sweep,
-            },
-            Seg2::Line { a, b: a1 },
-            Seg2::Line { a: a1, b: b1 },
-            Seg2::Line { a: b1, b },
-        ],
+        segs: vec![Seg2::Arc { center: c, radius: r, start, sweep }, Seg2::Line { a, b: a1 }, Seg2::Line { a: a1, b: b1 }, Seg2::Line { a: b1, b }],
     }
 }
 
@@ -2090,20 +1521,11 @@ fn obround(frame: &JointFrame, (s0, s1): (f64, f64), (l0, l1): (f64, f64), sign:
 /// at each turn round the bend, the length along the joint where the bend's metal, through its
 /// whole thickness, keeps off the tear's plane by as much as the ends give in proportion. `None`
 /// where no spline of at most [`MAX_TEAR_SPANS`] spans keeps within [`TEAR_TOL`] of it.
-fn torn(
-    sheet: &Sheet,
-    bend: &Bend,
-    frame: &JointFrame,
-    (normal, offset): (Vec3, f64),
-    (from, to): (f64, f64),
-) -> Option<Vec<Seg2>> {
+fn torn(sheet: &Sheet, bend: &Bend, frame: &JointFrame, (normal, offset): (Vec3, f64), (from, to): (f64, f64)) -> Option<Vec<Seg2>> {
     let (t, theta) = (sheet.thickness, bend.angle);
     let wrap = Wrap::of(bend, t, sheet.k_factor);
     let neutral = bend.radius + sheet.k_factor * t;
-    let straight = vec![Seg2::Line {
-        a: frame.at(from, -bend.setback(t)),
-        b: frame.at(to, theta * neutral - bend.setback(t)),
-    }];
+    let straight = vec![Seg2::Line { a: frame.at(from, -bend.setback(t)), b: frame.at(to, theta * neutral - bend.setback(t)) }];
     // Along the joint, the distance off the plane changes alike at every depth.
     if !(normal.x.abs() > 1e-9 && neutral > 0.0 && theta > 0.0) {
         return Some(straight);
@@ -2119,19 +1541,11 @@ fn torn(
     };
     let deep = |phi: f64| {
         let [sheet, deep] = need(phi);
-        if normal.x > 0.0 {
-            deep > sheet
-        } else {
-            deep < sheet
-        }
+        if normal.x > 0.0 { deep > sheet } else { deep < sheet }
     };
     let at = |phi: f64| -> Vec2 {
         let [sheet, deep] = need(phi);
-        let along = if normal.x > 0.0 {
-            sheet.max(deep)
-        } else {
-            sheet.min(deep)
-        };
+        let along = if normal.x > 0.0 { sheet.max(deep) } else { sheet.min(deep) };
         frame.at(along, phi * neutral - bend.setback(t))
     };
     // The curve is smooth but where the face that keeps the metal off changes: there it turns a
@@ -2188,11 +1602,7 @@ impl BendMap {
     /// tangent lines (round the inside of a radius of 0).
     fn of(sheet: &Sheet, bend: &Bend) -> Option<BendMap> {
         let t = sheet.thickness;
-        let surface_radius = if bend.toward_material {
-            bend.radius + t
-        } else {
-            bend.radius
-        };
+        let surface_radius = if bend.toward_material { bend.radius + t } else { bend.radius };
         let setback = bend.setback(t);
         (bend.datum == Datum::Sharp && setback > 0.0 && surface_radius > 0.0).then(|| BendMap {
             setback,
@@ -2217,13 +1627,7 @@ impl BendMap {
         let (k, r) = (self.neutral / self.surface_radius, self.surface_radius);
         let x2 = 1.0 - 2.0 / 5f64.sqrt();
         let fourth = 24.0 * x2.sqrt() * (1.0 - x2) / det::powi(1.0 + x2, 4);
-        [
-            k.max(1.0),
-            k / r * 3.0 * 3f64.sqrt() / 8.0,
-            k / (r * r) * 2.0,
-            k / (r * r * r) * fourth,
-        ]
-        .map(|g| g * (1.0 + hermite::ROUNDING))
+        [k.max(1.0), k / r * 3.0 * 3f64.sqrt() / 8.0, k / (r * r) * 2.0, k / (r * r * r) * fourth].map(|g| g * (1.0 + hermite::ROUNDING))
     }
 
     /// Where the point `q` of a panel laid flat under the bend lands in the zone: the `b` panel's
@@ -2244,20 +1648,13 @@ impl BendMap {
         let (tangent, way) = self.side(on_b);
         let x = ((q - frame.origin).dot(frame.toward_b) - tangent) * way / self.surface_radius;
         let stretch = self.neutral / self.surface_radius / (1.0 + x * x);
-        (
-            self.carry(frame, on_b, q),
-            frame.along * d.dot(frame.along) + frame.toward_b * (d.dot(frame.toward_b) * stretch),
-        )
+        (self.carry(frame, on_b, q), frame.along * d.dot(frame.along) + frame.toward_b * (d.dot(frame.toward_b) * stretch))
     }
 
     /// A panel's tangent line across the joint, and the way from it toward the sharp: the `a`
     /// panel's, or the `b` panel's when `b`.
     fn side(&self, b: bool) -> (f64, f64) {
-        if b {
-            (self.width - self.setback, -1.0)
-        } else {
-            (-self.setback, 1.0)
-        }
+        if b { (self.width - self.setback, -1.0) } else { (-self.setback, 1.0) }
     }
 }
 
@@ -2280,10 +1677,7 @@ fn outline_end(
 ) -> Result<Vec<Seg2>, JointRefusal> {
     let t = sheet.thickness;
     let width = bend.allowance(t, sheet.k_factor);
-    let (start, end) = (
-        frame.at(from, -bend.setback(t)),
-        frame.at(to, width - bend.setback(t)),
-    );
+    let (start, end) = (frame.at(from, -bend.setback(t)), frame.at(to, width - bend.setback(t)));
     let straight = vec![Seg2::Line { a: start, b: end }];
     let Some(map) = BendMap::of(sheet, bend) else {
         return Ok(straight);
@@ -2291,31 +1685,23 @@ fn outline_end(
     // A sheet some change has left before its ends are settled again (a given end off its
     // outline) runs straight across between its given ends, as at a notch, whatever the other
     // side does.
-    let (mut out, back) = match (
-        carried(sheet, joint.a.panel, placed.0, frame, &map, false, from),
-        carried(sheet, joint.b.panel, placed.1, frame, &map, true, to),
-    ) {
-        (Carried::Along(a), Carried::Along(b)) => (a, b),
-        (Carried::Off, _) | (_, Carried::Off) => return Ok(straight),
-        (Carried::Unfit, _) | (_, Carried::Unfit) => return Err(JointRefusal::OutlineFit),
-        _ => return Err(JointRefusal::OutlineEnd),
-    };
+    let (mut out, back) =
+        match (carried(sheet, joint.a.panel, placed.0, frame, &map, false, from), carried(sheet, joint.b.panel, placed.1, frame, &map, true, to)) {
+            (Carried::Along(a), Carried::Along(b)) => (a, b),
+            (Carried::Off, _) | (_, Carried::Off) => return Ok(straight),
+            (Carried::Unfit, _) | (_, Carried::Unfit) => return Err(JointRefusal::OutlineFit),
+            _ => return Err(JointRefusal::OutlineEnd),
+        };
     let mut back: Vec<Seg2> = back.iter().rev().map(Seg2::reversed).collect();
     // Moving a cubic's end by `d` moves none of its points further than `d`: the ends are moved
     // onto the zone's corners, and the two sides onto one point at the sharp, only within the
     // quarter of the tolerance `follow` leaves for it.
     let moved = |a: Option<Vec2>, b: Vec2| a.map_or(0.0, |a| a.dist(b));
-    let snaps = [
-        moved(out.first().map(Seg2::start), start),
-        moved(back.last().map(Seg2::end), end),
-    ];
+    let snaps = [moved(out.first().map(Seg2::start), start), moved(back.last().map(Seg2::end), end)];
     if snaps.iter().any(|d| !(*d <= TEAR_TOL / 4.0)) {
         return Err(JointRefusal::OutlineFit);
     }
-    let mid = (
-        out.last().map_or(start, Seg2::end),
-        back.first().map_or(end, Seg2::start),
-    );
+    let mid = (out.last().map_or(start, Seg2::end), back.first().map_or(end, Seg2::start));
     if mid.0.dist(mid.1) > EDGE_TOL {
         out.push(Seg2::Line { a: mid.0, b: mid.1 });
     } else if let Some(first) = back.first_mut() {
@@ -2333,13 +1719,9 @@ fn outline_end(
     // Lines that run on in one line are one: a square end is the one line across a notch's is.
     let mut joined: Vec<Seg2> = Vec::new();
     for s in out {
-        if let (Some(Seg2::Line { a, b: m }), Seg2::Line { a: m2, b }) = (joined.last().copied(), s)
-        {
+        if let (Some(Seg2::Line { a, b: m }), Seg2::Line { a: m2, b }) = (joined.last().copied(), s) {
             let (u, v) = (m - a, b - m2);
-            if m.dist(m2) <= EDGE_TOL
-                && u.dot(v) > 0.0
-                && u.cross(v).abs() <= EDGE_TOL * u.len().max(v.len())
-            {
+            if m.dist(m2) <= EDGE_TOL && u.dot(v) > 0.0 && u.cross(v).abs() <= EDGE_TOL * u.len().max(v.len()) {
                 if let Some(last) = joined.last_mut() {
                     *last = Seg2::Line { a, b };
                 }
@@ -2355,16 +1737,8 @@ fn outline_end(
 /// cubic its end points (its inner control points stay); any other kind is kept as it is.
 fn with_ends(s: &Seg2, a: Option<Vec2>, b: Option<Vec2>) -> Seg2 {
     match *s {
-        Seg2::Line { a: p, b: q } => Seg2::Line {
-            a: a.unwrap_or(p),
-            b: b.unwrap_or(q),
-        },
-        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic {
-            p0: a.unwrap_or(p0),
-            p1,
-            p2,
-            p3: b.unwrap_or(p3),
-        },
+        Seg2::Line { a: p, b: q } => Seg2::Line { a: a.unwrap_or(p), b: b.unwrap_or(q) },
+        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: a.unwrap_or(p0), p1, p2, p3: b.unwrap_or(p3) },
         other => other,
     }
 }
@@ -2382,15 +1756,7 @@ fn with_ends(s: &Seg2, a: Option<Vec2>, b: Option<Vec2>) -> Seg2 {
 /// [`Carried::Astray`] where the outline runs along the tangent line there, meets it again before
 /// it reaches the sharp, or never reaches it; [`Carried::Unfit`] where no cubic pieces are proved
 /// to follow its image.
-fn carried(
-    sheet: &Sheet,
-    panel: usize,
-    place: &Rigid2,
-    frame: &JointFrame,
-    map: &BendMap,
-    on_b: bool,
-    at: f64,
-) -> Carried {
+fn carried(sheet: &Sheet, panel: usize, place: &Rigid2, frame: &JointFrame, map: &BendMap, on_b: bool, at: f64) -> Carried {
     let Some(p) = sheet.panels.get(panel) else {
         return Carried::Astray;
     };
@@ -2425,10 +1791,7 @@ fn carried(
     for s in pieces {
         match s {
             Seg2::Line { a, b } if (along(a) - along(b)).abs() <= EDGE_TOL => {
-                out.push(Seg2::Line {
-                    a: map.carry(frame, on_b, a),
-                    b: map.carry(frame, on_b, b),
-                });
+                out.push(Seg2::Line { a: map.carry(frame, on_b, a), b: map.carry(frame, on_b, b) });
             }
             _ => match follow(&s, frame, map, on_b) {
                 Some(followed) => out.extend(followed),
@@ -2479,16 +1842,9 @@ fn walk_from(segs: &[Seg2], from: Vec2, into: impl Fn(Vec2) -> f64) -> Walk {
         return Walk::Along;
     }
     Walk::Round(if ahead > behind {
-        portion(segs, start, start + total - probe * 1e-3)
-            .into_iter()
-            .map(|(s, _)| s)
-            .collect()
+        portion(segs, start, start + total - probe * 1e-3).into_iter().map(|(s, _)| s).collect()
     } else {
-        portion(segs, start + probe * 1e-3, start + total)
-            .into_iter()
-            .rev()
-            .map(|(s, _)| s.reversed())
-            .collect()
+        portion(segs, start + probe * 1e-3, start + total).into_iter().rev().map(|(s, _)| s.reversed()).collect()
     })
 }
 
@@ -2513,10 +1869,7 @@ fn first_meeting(s: &Seg2, frame: &JointFrame, levels: &[f64]) -> Option<(f64, u
     let mut first: Option<(f64, usize)> = None;
     for (k, level) in levels.iter().enumerate() {
         let o = frame.origin + frame.toward_b * *level;
-        let line = [Seg2::Line {
-            a: o - frame.along * far,
-            b: o + frame.along * far,
-        }];
+        let line = [Seg2::Line { a: o - frame.along * far, b: o + frame.along * far }];
         for c in crossings(&line, std::slice::from_ref(s)) {
             // Where the segment starts on the line it is not met again.
             let t = c.3;
@@ -2542,22 +1895,13 @@ fn follow(s: &Seg2, frame: &JointFrame, map: &BendMap, on_b: bool) -> Option<Vec
     let g = map.bounds();
     // How large the numbers the pieces are made of can be: the furthest of the segment's points
     // and control points from the origin, and the frame's origin.
-    let size_of = |s: &Seg2| {
-        extremes(s, &[X, Y])
-            .iter()
-            .map(|p| p.len())
-            .fold(0.0, f64::max)
-    };
+    let size_of = |s: &Seg2| extremes(s, &[X, Y]).iter().map(|p| p.len()).fold(0.0, f64::max);
     let inputs = size_of(s) + frame.origin.len();
     let mut out = Vec::new();
     for piece in hermite::smooth_pieces(&curve, span)? {
         let fourth = hermite::fourth(piece.rates(), g);
         let slack = piece.slack() * g[0];
-        let nodes = hermite::nodes(
-            |t0, t1| Some(hermite::remainder(t1 - t0, fourth) + slack),
-            piece.span(),
-            TEAR_TOL / 2.0,
-        )?;
+        let nodes = hermite::nodes(|t0, t1| Some(hermite::remainder(t1 - t0, fourth) + slack), piece.span(), TEAR_TOL / 2.0)?;
         let carried_at = |t: f64| {
             let (p, d) = piece.at(t)?;
             Some(map.carry_rate(frame, on_b, Vec2::new(p.x, p.y), Vec2::new(d.x, d.y)))
@@ -2583,45 +1927,16 @@ fn follow(s: &Seg2, frame: &JointFrame, map: &BendMap, on_b: bool) -> Option<Vec
 fn record_curve(s: &Seg2) -> Option<(Curve, [f64; 2])> {
     let at = |p: Vec2| [p.x, p.y, 0.0];
     Some(match *s {
-        Seg2::Line { a, b } => (
-            Curve::Line {
-                start: at(a),
-                end: at(b),
-            },
-            [0.0, 1.0],
-        ),
-        Seg2::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } => {
+        Seg2::Line { a, b } => (Curve::Line { start: at(a), end: at(b) }, [0.0, 1.0]),
+        Seg2::Arc { center, radius, start, sweep } => {
             // A clockwise arc runs forward round a frame whose y axis is turned over.
-            let y = if sweep >= 0.0 {
-                [0.0, 1.0, 0.0]
-            } else {
-                [0.0, -1.0, 0.0]
-            };
+            let y = if sweep >= 0.0 { [0.0, 1.0, 0.0] } else { [0.0, -1.0, 0.0] };
             let from = if sweep >= 0.0 { start } else { -start };
-            (
-                Curve::Circle {
-                    frame: Frame {
-                        origin: at(center),
-                        x_axis: [1.0, 0.0, 0.0],
-                        y_axis: y,
-                    },
-                    radius,
-                },
-                [from, from + sweep.abs()],
-            )
+            (Curve::Circle { frame: Frame { origin: at(center), x_axis: [1.0, 0.0, 0.0], y_axis: y }, radius }, [from, from + sweep.abs()])
         }
-        Seg2::Cubic { p0, p1, p2, p3 } => (
-            Curve::Spline {
-                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-                points: vec![at(p0), at(p1), at(p2), at(p3)],
-            },
-            [0.0, 1.0],
-        ),
+        Seg2::Cubic { p0, p1, p2, p3 } => {
+            (Curve::Spline { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points: vec![at(p0), at(p1), at(p2), at(p3)] }, [0.0, 1.0])
+        }
         Seg2::Bezier { n, p } => {
             let n = usize::from(n);
             let points: Vec<[f64; 3]> = p.iter().take(n + 1).map(|q| at(*q)).collect();
@@ -2634,11 +1949,7 @@ fn record_curve(s: &Seg2) -> Option<(Curve, [f64; 2])> {
         Seg2::Conic { a, apex, b, w } => (
             Curve::RationalSpline {
                 knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-                homogeneous: vec![
-                    [a.x, a.y, 0.0, 1.0],
-                    [apex.x * w, apex.y * w, 0.0, w],
-                    [b.x, b.y, 0.0, 1.0],
-                ],
+                homogeneous: vec![[a.x, a.y, 0.0, 1.0], [apex.x * w, apex.y * w, 0.0, w], [b.x, b.y, 0.0, 1.0]],
             },
             [0.0, 1.0],
         ),
@@ -2750,8 +2061,7 @@ enum Carried {
 /// where no number of spans up to [`MAX_TEAR_SPANS`] does, or the curve is not numbers: a point
 /// whose distance from the curve is not a number keeps within nothing.
 fn spline(at: &dyn Fn(f64) -> Vec2, a: f64, b: f64) -> Option<Vec<Seg2>> {
-    let rate =
-        |x: f64, h: f64| (at(x) * -3.0 + at(x + h) * 4.0 - at(x + 2.0 * h)) * (1.0 / (2.0 * h));
+    let rate = |x: f64, h: f64| (at(x) * -3.0 + at(x + h) * 4.0 - at(x + 2.0 * h)) * (1.0 / (2.0 * h));
     let step = (b - a) * 1e-5;
     let (start, end) = (rate(a, step), rate(b, -step));
     for spans in 1..=MAX_TEAR_SPANS {
@@ -2762,20 +2072,14 @@ fn spline(at: &dyn Fn(f64) -> Vec2, a: f64, b: f64) -> Option<Vec<Seg2>> {
             .windows(2)
             .zip(rates.windows(2))
             .filter_map(|(p, m)| match (p, m) {
-                ([p0, p1], [m0, m1]) => Some(Seg2::Cubic {
-                    p0: *p0,
-                    p1: *p0 + *m0 * (h / 3.0),
-                    p2: *p1 - *m1 * (h / 3.0),
-                    p3: *p1,
-                }),
+                ([p0, p1], [m0, m1]) => Some(Seg2::Cubic { p0: *p0, p1: *p0 + *m0 * (h / 3.0), p2: *p1 - *m1 * (h / 3.0), p3: *p1 }),
                 _ => None,
             })
             .collect();
         let strays = (0..=TEAR_SAMPLES).any(|k| {
             let x = k as f64 / TEAR_SAMPLES as f64 * spans as f64;
             let i = (x.floor() as usize).min(spans - 1);
-            segs.get(i)
-                .is_some_and(|seg| !(seg.point_at(x - i as f64).dist(at(a + h * x)) <= TEAR_TOL))
+            segs.get(i).is_some_and(|seg| !(seg.point_at(x - i as f64).dist(at(a + h * x)) <= TEAR_TOL))
         });
         if !strays {
             return Some(segs);
@@ -2865,29 +2169,14 @@ fn corner_cut(dev: &Development, corner: &Corner) -> Option<Region2> {
             let in_by = (hi - lo) / 4.0;
             [lo + in_by, hi - in_by]
         });
-        let arc = |start: f64, sweep: f64| Seg2::Arc {
-            center: c,
-            radius: r,
-            start,
-            sweep,
-        };
-        Loop2 {
-            segs: vec![arc(s1, s2 - s1), arc(s2, TAU - (s2 - s1))],
-        }
+        let arc = |start: f64, sweep: f64| Seg2::Arc { center: c, radius: r, start, sweep };
+        Loop2 { segs: vec![arc(s1, s2 - s1), arc(s2, TAU - (s2 - s1))] }
     } else {
         // Its sides run along the two bends, each `r` from the center.
         let k = r / cross.abs();
-        polygon(&[
-            c + (u + w) * k,
-            c + (w - u) * k,
-            c - (u + w) * k,
-            c + (u - w) * k,
-        ])
+        polygon(&[c + (u + w) * k, c + (w - u) * k, c - (u + w) * k, c + (u - w) * k])
     };
-    Some(Region2 {
-        outer: ccw(outer),
-        holes: Vec::new(),
-    })
+    Some(Region2 { outer: ccw(outer), holes: Vec::new() })
 }
 
 /// The angles round `c` at which the circle of radius `r` lies in the gap past the corner of
@@ -2903,11 +2192,7 @@ fn gap_span(a: &Zone, b: &Zone, c: Vec2, r: f64) -> Option<[f64; 2]> {
     let past = |z: &Zone| -> Option<(f64, f64)> {
         let ([n0, n1], [f0, f1]) = (z.near, z.far);
         let (near, far) = ((n0 + n1) * 0.5, (f0 + f1) * 0.5);
-        let way = if z.panels.first() == Some(shared) {
-            far - near
-        } else {
-            near - far
-        };
+        let way = if z.panels.first() == Some(shared) { far - near } else { near - far };
         let out = way.normalized()?;
         let d = (far - c).dot(out);
         (d < r).then(|| (out.angle(), det::acos((d / r).max(-1.0))))
@@ -2927,23 +2212,9 @@ fn gap_span(a: &Zone, b: &Zone, c: Vec2, r: f64) -> Option<[f64; 2]> {
 /// band: an arc's within its sweep (see [`extremes`]), any other curve's where its way runs
 /// square to the bend (see [`square_to`]). A line's and an arc's crossings are found in closed
 /// form, any other curve's by [`crossings`].
-fn band_extent(
-    sheet: &Sheet,
-    panel: usize,
-    place: &Rigid2,
-    frame: &JointFrame,
-    line: f64,
-    depth: f64,
-) -> Result<Option<(f64, f64)>, Refusal> {
-    let region = &sheet
-        .panels
-        .get(panel)
-        .ok_or(Refusal::NoPanel(panel))?
-        .region;
-    let (lo, hi) = (
-        line.min(line + depth) - EDGE_TOL,
-        line.max(line + depth) + EDGE_TOL,
-    );
+fn band_extent(sheet: &Sheet, panel: usize, place: &Rigid2, frame: &JointFrame, line: f64, depth: f64) -> Result<Option<(f64, f64)>, Refusal> {
+    let region = &sheet.panels.get(panel).ok_or(Refusal::NoPanel(panel))?.region;
+    let (lo, hi) = (line.min(line + depth) - EDGE_TOL, line.max(line + depth) + EDGE_TOL);
     // A point of the flat's length along the bend and its place across it.
     let uv = |q: Vec2| {
         let p = q - frame.origin;
@@ -2957,14 +2228,7 @@ fn band_extent(
         // the bend (its control points lie off it).
         let points = match s {
             Seg2::Line { .. } | Seg2::Arc { .. } => extremes(&s, &[frame.along]),
-            _ => std::iter::once(s.start())
-                .chain(
-                    square_to(&s, frame.along)
-                        .into_iter()
-                        .map(|t| s.point_at(t)),
-                )
-                .chain([s.end()])
-                .collect(),
+            _ => std::iter::once(s.start()).chain(square_to(&s, frame.along).into_iter().map(|t| s.point_at(t))).chain([s.end()]).collect(),
         };
         for (u, v) in points.into_iter().map(uv) {
             if (lo..=hi).contains(&v) {
@@ -2977,11 +2241,7 @@ fn band_extent(
                 // The line clipped to the band.
                 let ((u_a, v_a), (u_b, v_b)) = (uv(a), uv(b));
                 let at = |v: f64| {
-                    if (v_b - v_a).abs() > 1e-15 {
-                        u_a + (u_b - u_a) * (v - v_a) / (v_b - v_a)
-                    } else {
-                        u_a
-                    }
+                    if (v_b - v_a).abs() > 1e-15 { u_a + (u_b - u_a) * (v - v_a) / (v_b - v_a) } else { u_a }
                 };
                 let (t0, t1) = (v_a.min(v_b).max(lo), v_a.max(v_b).min(hi));
                 if t0 <= t1 {
@@ -2989,12 +2249,7 @@ fn band_extent(
                     take(at(t1));
                 }
             }
-            Seg2::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            } => {
+            Seg2::Arc { center, radius, start, sweep } => {
                 // The circle meets the line `level` across the bend `half` either way along it
                 // from the center's foot there.
                 let (u_c, v_c) = uv(center);
@@ -3005,11 +2260,7 @@ fn band_extent(
                     }
                     let half = (radius * radius - off * off).sqrt();
                     for k in [-1.0, 1.0] {
-                        if on_arc(
-                            frame.toward_b * off + frame.along * (half * k),
-                            start,
-                            sweep,
-                        ) {
+                        if on_arc(frame.toward_b * off + frame.along * (half * k), start, sweep) {
                             take(u_c + half * k);
                         }
                     }
@@ -3022,10 +2273,7 @@ fn band_extent(
                 let far = (b.min - frame.origin).len() + b.size().len() + 1.0;
                 for level in [lo, hi] {
                     let o = frame.origin + frame.toward_b * level;
-                    let across = [Seg2::Line {
-                        a: o - frame.along * far,
-                        b: o + frame.along * far,
-                    }];
+                    let across = [Seg2::Line { a: o - frame.along * far, b: o + frame.along * far }];
                     for c in crossings(&across, std::slice::from_ref(&s)) {
                         take(uv(c.4).0);
                     }
@@ -3045,25 +2293,14 @@ fn panel_across(sheet: &Sheet, panel: usize, at: &Anchor) -> Result<f64, Refusal
     }
     // Across the joint is square to the anchor: the outline's points furthest that way and
     // against it (see [`extremes`]).
-    let pts = p
-        .region
-        .outer
-        .segs
-        .iter()
-        .flat_map(|s| extremes(s, &[at.dir.perp()]));
-    Ok(pts
-        .map(|q| (q - at.origin).cross(at.dir).abs())
-        .fold(0.0, f64::max))
+    let pts = p.region.outer.segs.iter().flat_map(|s| extremes(s, &[at.dir.perp()]));
+    Ok(pts.map(|q| (q - at.origin).cross(at.dir).abs()).fold(0.0, f64::max))
 }
 
 /// How far a panel's material reaches: the diagonal of its region's bounding box, which bounds
 /// how far along a joint a trimmed tail must go.
 fn panel_reach(sheet: &Sheet, panel: usize) -> Result<f64, Refusal> {
-    let region = &sheet
-        .panels
-        .get(panel)
-        .ok_or(Refusal::NoPanel(panel))?
-        .region;
+    let region = &sheet.panels.get(panel).ok_or(Refusal::NoPanel(panel))?.region;
     if region.outer.segs.is_empty() {
         return Ok(0.0);
     }
@@ -3072,14 +2309,14 @@ fn panel_reach(sheet: &Sheet, panel: usize) -> Result<f64, Refusal> {
 
 #[cfg(test)]
 mod tests {
-    use crate::math::det;
+    use solidcore::math::det;
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-    use super::{band_extent, crossings, JointFrame};
-    use crate::develop::plane::{Planar, X};
-    use crate::develop::{Panel, Rigid2, Sheet};
-    use crate::math::Vec2;
-    use crate::prism::profile::{Loop2, Region2, Seg2};
+    use super::{JointFrame, band_extent, crossings};
+    use crate::flat::plane::{Planar, X};
+    use crate::flat::{Panel, Rigid2, Sheet};
+    use solidcore::math::Vec2;
+    use solidcore::prism::profile::{Loop2, Region2, Seg2};
 
     /// Where a panel's outline lies inside a band across a bend is read off its own curves. The
     /// bend runs along x from the origin, the other panel toward −y, so a band from `line` to
@@ -3093,53 +2330,18 @@ mod tests {
     #[test]
     fn a_bands_extent_is_read_off_the_outlines_curves() {
         let segs = vec![
-            Seg2::Line {
-                a: Vec2::ZERO,
-                b: Vec2::new(93.0, 0.0),
-            },
-            Seg2::Arc {
-                center: Vec2::new(93.0, 3.0),
-                radius: 3.0,
-                start: -FRAC_PI_2,
-                sweep: PI,
-            },
-            Seg2::Line {
-                a: Vec2::new(93.0, 6.0),
-                b: Vec2::new(93.0, 60.0),
-            },
-            Seg2::Line {
-                a: Vec2::new(93.0, 60.0),
-                b: Vec2::new(0.0, 60.0),
-            },
-            Seg2::Line {
-                a: Vec2::new(0.0, 60.0),
-                b: Vec2::ZERO,
-            },
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(93.0, 0.0) },
+            Seg2::Arc { center: Vec2::new(93.0, 3.0), radius: 3.0, start: -FRAC_PI_2, sweep: PI },
+            Seg2::Line { a: Vec2::new(93.0, 6.0), b: Vec2::new(93.0, 60.0) },
+            Seg2::Line { a: Vec2::new(93.0, 60.0), b: Vec2::new(0.0, 60.0) },
+            Seg2::Line { a: Vec2::new(0.0, 60.0), b: Vec2::ZERO },
         ];
-        let region = Region2 {
-            outer: Loop2 { segs },
-            holes: Vec::new(),
-        };
-        let sheet = Sheet {
-            panels: vec![Panel {
-                region,
-                ..Panel::default()
-            }],
-            ..Sheet::default()
-        };
-        let frame = JointFrame {
-            origin: Vec2::ZERO,
-            along: X,
-            toward_b: Vec2::new(0.0, -1.0),
-        };
-        let near = |a: &Option<(f64, f64)>, b: (f64, f64)| {
-            a.is_some_and(|a| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12)
-        };
+        let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        let sheet = Sheet { panels: vec![Panel { region, ..Panel::default() }], ..Sheet::default() };
+        let frame = JointFrame { origin: Vec2::ZERO, along: X, toward_b: Vec2::new(0.0, -1.0) };
+        let near = |a: &Option<(f64, f64)>, b: (f64, f64)| a.is_some_and(|a| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12);
         let whole = band_extent(&sheet, 0, &Rigid2::IDENTITY, &frame, -4.0, 6.0);
-        assert!(
-            whole.as_ref().is_ok_and(|e| near(e, (0.0, 96.0))),
-            "{whole:?}"
-        );
+        assert!(whole.as_ref().is_ok_and(|e| near(e, (0.0, 96.0))), "{whole:?}");
         let top = band_extent(&sheet, 0, &Rigid2::IDENTITY, &frame, -6.0, 1.0);
         let reach = 93.0 + (9.0 - det::powi(2.0 - 1e-6f64, 2)).sqrt();
         assert!(top.as_ref().is_ok_and(|e| near(e, (0.0, reach))), "{top:?}");
@@ -3156,59 +2358,21 @@ mod tests {
     #[test]
     fn a_bands_extent_holds_a_curves_furthest_point_between_its_ends() {
         let segs = vec![
-            Seg2::Line {
-                a: Vec2::ZERO,
-                b: Vec2::new(93.0, 0.0),
-            },
-            Seg2::Cubic {
-                p0: Vec2::new(93.0, 0.0),
-                p1: Vec2::new(97.0, 2.0),
-                p2: Vec2::new(97.0, 4.0),
-                p3: Vec2::new(93.0, 6.0),
-            },
-            Seg2::Line {
-                a: Vec2::new(93.0, 6.0),
-                b: Vec2::new(93.0, 60.0),
-            },
-            Seg2::Line {
-                a: Vec2::new(93.0, 60.0),
-                b: Vec2::new(0.0, 60.0),
-            },
-            Seg2::Line {
-                a: Vec2::new(0.0, 60.0),
-                b: Vec2::ZERO,
-            },
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(93.0, 0.0) },
+            Seg2::Cubic { p0: Vec2::new(93.0, 0.0), p1: Vec2::new(97.0, 2.0), p2: Vec2::new(97.0, 4.0), p3: Vec2::new(93.0, 6.0) },
+            Seg2::Line { a: Vec2::new(93.0, 6.0), b: Vec2::new(93.0, 60.0) },
+            Seg2::Line { a: Vec2::new(93.0, 60.0), b: Vec2::new(0.0, 60.0) },
+            Seg2::Line { a: Vec2::new(0.0, 60.0), b: Vec2::ZERO },
         ];
-        let region = Region2 {
-            outer: Loop2 { segs },
-            holes: Vec::new(),
-        };
-        let sheet = Sheet {
-            panels: vec![Panel {
-                region,
-                ..Panel::default()
-            }],
-            ..Sheet::default()
-        };
-        let frame = JointFrame {
-            origin: Vec2::ZERO,
-            along: X,
-            toward_b: Vec2::new(0.0, -1.0),
-        };
-        let near = |a: &Option<(f64, f64)>, b: (f64, f64), tol: f64| {
-            a.is_some_and(|a| (a.0 - b.0).abs() < tol && (a.1 - b.1).abs() < tol)
-        };
+        let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        let sheet = Sheet { panels: vec![Panel { region, ..Panel::default() }], ..Sheet::default() };
+        let frame = JointFrame { origin: Vec2::ZERO, along: X, toward_b: Vec2::new(0.0, -1.0) };
+        let near = |a: &Option<(f64, f64)>, b: (f64, f64), tol: f64| a.is_some_and(|a| (a.0 - b.0).abs() < tol && (a.1 - b.1).abs() < tol);
         let whole = band_extent(&sheet, 0, &Rigid2::IDENTITY, &frame, -4.0, 6.0);
-        assert!(
-            whole.as_ref().is_ok_and(|e| near(e, (0.0, 96.0), 1e-12)),
-            "{whole:?}"
-        );
+        assert!(whole.as_ref().is_ok_and(|e| near(e, (0.0, 96.0), 1e-12)), "{whole:?}");
         let top = band_extent(&sheet, 0, &Rigid2::IDENTITY, &frame, -6.0, 1.0);
         let reach = 93.0 + (5.0 + 4e-6 - 1e-12) / 3.0;
-        assert!(
-            top.as_ref().is_ok_and(|e| near(e, (0.0, reach), 1e-9)),
-            "{top:?}"
-        );
+        assert!(top.as_ref().is_ok_and(|e| near(e, (0.0, reach), 1e-9)), "{top:?}");
     }
 
     /// Two crossings inside one sixteenth of a curve are both found. The parabola from
@@ -3220,32 +2384,16 @@ mod tests {
     /// evenly along it, so the same parameter) is a curve, and meets it at both too.
     #[test]
     fn two_crossings_in_one_sixteenth_of_a_curve_are_both_found() {
-        let dip = Seg2::Conic {
-            a: Vec2::new(0.0, 0.0008),
-            apex: Vec2::new(0.5, -0.0292),
-            b: Vec2::new(1.0, 0.9408),
-            w: 1.0,
-        };
-        let line = Seg2::Line {
-            a: Vec2::new(-1.0, 0.0),
-            b: Vec2::new(2.0, 0.0),
-        };
-        let straight = Seg2::Cubic {
-            p0: Vec2::new(-1.0, 0.0),
-            p1: Vec2::ZERO,
-            p2: Vec2::new(1.0, 0.0),
-            p3: Vec2::new(2.0, 0.0),
-        };
+        let dip = Seg2::Conic { a: Vec2::new(0.0, 0.0008), apex: Vec2::new(0.5, -0.0292), b: Vec2::new(1.0, 0.9408), w: 1.0 };
+        let line = Seg2::Line { a: Vec2::new(-1.0, 0.0), b: Vec2::new(2.0, 0.0) };
+        let straight = Seg2::Cubic { p0: Vec2::new(-1.0, 0.0), p1: Vec2::ZERO, p2: Vec2::new(1.0, 0.0), p3: Vec2::new(2.0, 0.0) };
         for across in [line, straight] {
             let mut found = crossings(&[across], &[dip]);
             found.sort_by(|p, q| p.4.x.total_cmp(&q.4.x));
             assert_eq!(found.len(), 2, "{across:?}: {found:?}");
             for (c, x) in found.iter().zip([0.02, 0.04]) {
                 assert!(c.4.dist(Vec2::new(x, 0.0)) < 1e-12, "{across:?}: {found:?}");
-                assert!(
-                    (c.1 - (x + 1.0) / 3.0).abs() < 1e-12 && (c.3 - x).abs() < 1e-12,
-                    "{across:?}: {found:?}"
-                );
+                assert!((c.1 - (x + 1.0) / 3.0).abs() < 1e-12 && (c.3 - x).abs() < 1e-12, "{across:?}: {found:?}");
             }
         }
     }
@@ -3255,30 +2403,14 @@ mod tests {
     /// and 240° round the second, a third and two thirds of the way.
     #[test]
     fn two_circles_cross_where_they_should_on_each() {
-        let a = Seg2::Arc {
-            center: Vec2::ZERO,
-            radius: 1.0,
-            start: 0.0,
-            sweep: TAU,
-        };
-        let b = Seg2::Arc {
-            center: Vec2::new(1.0, 0.0),
-            radius: 1.0,
-            start: 0.0,
-            sweep: TAU,
-        };
+        let a = Seg2::Arc { center: Vec2::ZERO, radius: 1.0, start: 0.0, sweep: TAU };
+        let b = Seg2::Arc { center: Vec2::new(1.0, 0.0), radius: 1.0, start: 0.0, sweep: TAU };
         let mut found = crossings(&[a], &[b]);
         found.sort_by(|p, q| q.4.y.total_cmp(&p.4.y));
         let h = 3f64.sqrt() / 2.0;
         assert_eq!(found.len(), 2, "{found:?}");
-        for (c, (u, v, x)) in found.iter().zip([
-            (1.0 / 6.0, 1.0 / 3.0, Vec2::new(0.5, h)),
-            (5.0 / 6.0, 2.0 / 3.0, Vec2::new(0.5, -h)),
-        ]) {
-            assert!(
-                (c.1 - u).abs() < 1e-12 && (c.3 - v).abs() < 1e-12 && c.4.dist(x) < 1e-12,
-                "{found:?}"
-            );
+        for (c, (u, v, x)) in found.iter().zip([(1.0 / 6.0, 1.0 / 3.0, Vec2::new(0.5, h)), (5.0 / 6.0, 2.0 / 3.0, Vec2::new(0.5, -h))]) {
+            assert!((c.1 - u).abs() < 1e-12 && (c.3 - v).abs() < 1e-12 && c.4.dist(x) < 1e-12, "{found:?}");
         }
     }
 }

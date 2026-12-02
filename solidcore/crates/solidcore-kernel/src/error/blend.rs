@@ -1387,7 +1387,7 @@ pub enum BlendFailure {
     /// caller's arguments ([`ErrorKind::InvalidInput`]); status `SM_ERR_NULL_POINTER`
     /// (upstream dereferences the list).
     VariableRadiusLawsNotGiven,
-    /// A weld bead the kernel does not build yet (#15129, [`crate::blend::weld_bead`]), for
+    /// A weld bead the kernel does not build yet (#15129, `solidcraft_features_weld::weld_bead`), for
     /// the gap named: not a fact of the geometry and not a defect, so no size is named. Its
     /// class is [`ErrorKind::Unsupported`]. Not upstream.
     /// Status `SM_ERR`.
@@ -2805,7 +2805,7 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a blend routine that fails with `failure`.
     #[must_use]
     #[track_caller]
-    pub(crate) fn blend(operation: &'static str, failure: BlendFailure) -> Self {
+    pub fn blend(operation: &'static str, failure: BlendFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 

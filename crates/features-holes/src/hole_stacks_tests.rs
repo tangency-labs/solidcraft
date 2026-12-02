@@ -1,51 +1,29 @@
 //! Tests for [`super`]: bores read from a record's faces, and the stacks among bodies' bores.
 //! Every expected value is derived by hand from the fixture's geometry.
 
-use crate::eval::geometry::{Curve, Curve2, Frame, Surface};
-use crate::eval::query::{Edge, Face, Loop, Record, Use};
-use crate::math::Vec3;
+use solidcore::eval::geometry::{Curve, Curve2, Frame, Surface};
+use solidcore::eval::query::{Edge, Face, Loop, Record, Use};
+use solidcore::math::Vec3;
 
-use super::{bores, stacks, Bore, Options, Slot};
+use super::{Bore, Options, Slot, bores, stacks};
 
 /// A frame at `origin` with x and y the world's, so z is the world's +z.
 fn frame(origin: [f64; 3]) -> Frame {
-    Frame {
-        origin,
-        x_axis: [1.0, 0.0, 0.0],
-        y_axis: [0.0, 1.0, 0.0],
-    }
+    Frame { origin, x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
 }
 
 /// The face's use of `edge`, with a pcurve spanning `v0` to `v1` (a rim's, `v0 == v1`).
 fn use_of(edge: usize, v0: f64, v1: f64) -> Use {
-    Use {
-        edge,
-        forward: true,
-        pcurve: Curve2::Spline {
-            knots: vec![0.0, 0.0, 1.0, 1.0],
-            points: vec![[0.0, v0], [0.0, v1]],
-        },
-    }
+    Use { edge, forward: true, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, v0], [0.0, v1]] } }
 }
 
 fn line_edge(start: [f64; 3], end: [f64; 3]) -> Edge {
-    Edge {
-        curve: Some(Curve::Line { start, end }),
-        interval: [0.0, 1.0],
-        faces: vec![0],
-    }
+    Edge { curve: Some(Curve::Line { start, end }), interval: [0.0, 1.0], faces: vec![0] }
 }
 
 /// A circle of `radius` about `origin`'s z, from `interval`'s min to its max.
 fn arc_edge(origin: [f64; 3], radius: f64, interval: [f64; 2]) -> Edge {
-    Edge {
-        curve: Some(Curve::Circle {
-            frame: frame(origin),
-            radius,
-        }),
-        interval,
-        faces: vec![0],
-    }
+    Edge { curve: Some(Curve::Circle { frame: frame(origin), radius }), interval, faces: vec![0] }
 }
 
 /// A record of one round hole: a 2 mm plate with a Ø5 hole through it, the wall one cylinder
@@ -56,23 +34,12 @@ fn round_hole() -> Record {
     let top = arc_edge([0.0, 0.0, 2.0], 2.5, [0.0, std::f64::consts::TAU]);
     let face = Face {
         parameters: None,
-        surface: Some(Surface::Cylinder {
-            frame: frame([0.0, 0.0, 0.0]),
-            radius: 2.5,
-        }),
+        surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 }),
         domain: [[0.0, std::f64::consts::TAU * 2.5], [0.0, 2.0]],
         forward: Some(false),
-        loops: vec![Loop::Edges(vec![
-            use_of(1, 0.0, 0.0),
-            use_of(0, 0.0, 2.0),
-            use_of(2, 2.0, 2.0),
-            use_of(0, 0.0, 2.0),
-        ])],
+        loops: vec![Loop::Edges(vec![use_of(1, 0.0, 0.0), use_of(0, 0.0, 2.0), use_of(2, 2.0, 2.0), use_of(0, 0.0, 2.0)])],
     };
-    Record {
-        edges: vec![seam, bottom, top],
-        faces: vec![face],
-    }
+    Record { edges: vec![seam, bottom, top], faces: vec![face] }
 }
 
 /// A record of one obround slot: two half-cylinder ends, Ø6 and 3 mm thick, their centres 6 mm
@@ -81,44 +48,25 @@ fn round_hole() -> Record {
 fn slot() -> Record {
     let face = |origin: [f64; 3], uses: [usize; 4]| Face {
         parameters: None,
-        surface: Some(Surface::Cylinder {
-            frame: frame(origin),
-            radius: 3.0,
-        }),
+        surface: Some(Surface::Cylinder { frame: frame(origin), radius: 3.0 }),
         domain: [[0.0, std::f64::consts::PI * 3.0], [0.0, 3.0]],
         forward: Some(false),
-        loops: vec![Loop::Edges(vec![
-            use_of(uses[0], 0.0, 3.0),
-            use_of(uses[1], 0.0, 3.0),
-            use_of(uses[2], 0.0, 0.0),
-            use_of(uses[3], 3.0, 3.0),
-        ])],
+        loops: vec![Loop::Edges(vec![use_of(uses[0], 0.0, 3.0), use_of(uses[1], 0.0, 3.0), use_of(uses[2], 0.0, 0.0), use_of(uses[3], 3.0, 3.0)])],
     };
     Record {
         edges: vec![
             // The end at the origin, bulging −y: sides at angles 0 and π, arcs from π to 2π.
             line_edge([3.0, 0.0, 0.0], [3.0, 0.0, 3.0]),
             line_edge([-3.0, 0.0, 0.0], [-3.0, 0.0, 3.0]),
-            arc_edge(
-                [0.0, 0.0, 0.0],
-                3.0,
-                [std::f64::consts::PI, std::f64::consts::TAU],
-            ),
-            arc_edge(
-                [0.0, 0.0, 3.0],
-                3.0,
-                [std::f64::consts::PI, std::f64::consts::TAU],
-            ),
+            arc_edge([0.0, 0.0, 0.0], 3.0, [std::f64::consts::PI, std::f64::consts::TAU]),
+            arc_edge([0.0, 0.0, 3.0], 3.0, [std::f64::consts::PI, std::f64::consts::TAU]),
             // The end at (0, 6, 0), bulging +y: arcs from 0 to π.
             line_edge([3.0, 6.0, 0.0], [3.0, 6.0, 3.0]),
             line_edge([-3.0, 6.0, 0.0], [-3.0, 6.0, 3.0]),
             arc_edge([0.0, 6.0, 0.0], 3.0, [0.0, std::f64::consts::PI]),
             arc_edge([0.0, 6.0, 3.0], 3.0, [0.0, std::f64::consts::PI]),
         ],
-        faces: vec![
-            face([0.0, 0.0, 0.0], [0, 1, 2, 3]),
-            face([0.0, 6.0, 0.0], [4, 5, 6, 7]),
-        ],
+        faces: vec![face([0.0, 0.0, 0.0], [0, 1, 2, 3]), face([0.0, 6.0, 0.0], [4, 5, 6, 7])],
     }
 }
 
@@ -130,29 +78,17 @@ fn countersink() -> Record {
     let mid = arc_edge([0.0, 0.0, 0.5], 2.5, [0.0, std::f64::consts::TAU]);
     let wall = Face {
         parameters: None,
-        surface: Some(Surface::Cylinder {
-            frame: frame([0.0, 0.0, 0.0]),
-            radius: 2.5,
-        }),
+        surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 }),
         domain: [[0.0, std::f64::consts::TAU * 2.5], [0.0, 0.5]],
         forward: Some(false),
-        loops: vec![Loop::Edges(vec![
-            use_of(1, 0.0, 0.0),
-            use_of(0, 0.0, 0.5),
-            use_of(2, 0.5, 0.5),
-            use_of(0, 0.0, 0.5),
-        ])],
+        loops: vec![Loop::Edges(vec![use_of(1, 0.0, 0.0), use_of(0, 0.0, 0.5), use_of(2, 0.5, 0.5), use_of(0, 0.0, 0.5)])],
     };
     // The cone: its frame at the top face with z the world's −z, radius 4 there, closing by 45°
     // a half turn to the wall's 2.5 at z = 0.5 (1.5 along its axis).
     let cone = Face {
         parameters: None,
         surface: Some(Surface::Cone {
-            frame: Frame {
-                origin: [0.0, 0.0, 2.0],
-                x_axis: [1.0, 0.0, 0.0],
-                y_axis: [0.0, -1.0, 0.0],
-            },
+            frame: Frame { origin: [0.0, 0.0, 2.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] },
             radius_at_origin: 4.0,
             half_angle: -std::f64::consts::FRAC_PI_4,
         }),
@@ -160,10 +96,7 @@ fn countersink() -> Record {
         forward: Some(false),
         loops: vec![],
     };
-    Record {
-        edges: vec![seam, bottom, mid],
-        faces: vec![wall, cone],
-    }
+    Record { edges: vec![seam, bottom, mid], faces: vec![wall, cone] }
 }
 
 /// A record whose one cylinder face has two sides that are not on one diameter (a hole another
@@ -177,40 +110,20 @@ fn bitten() -> Record {
     ];
     let face = Face {
         parameters: None,
-        surface: Some(Surface::Cylinder {
-            frame: frame([0.0, 0.0, 0.0]),
-            radius: 3.0,
-        }),
+        surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 3.0 }),
         domain: [[0.0, std::f64::consts::FRAC_PI_2 * 3.0], [0.0, 2.0]],
         forward: Some(false),
-        loops: vec![Loop::Edges(vec![
-            use_of(0, 0.0, 2.0),
-            use_of(1, 0.0, 2.0),
-            use_of(2, 0.0, 0.0),
-            use_of(3, 2.0, 2.0),
-        ])],
+        loops: vec![Loop::Edges(vec![use_of(0, 0.0, 2.0), use_of(1, 0.0, 2.0), use_of(2, 0.0, 0.0), use_of(3, 2.0, 2.0)])],
     };
-    Record {
-        edges,
-        faces: vec![face],
-    }
+    Record { edges, faces: vec![face] }
 }
 
 fn hole(point: [f64; 3], t: [f64; 2], d: f64) -> Bore {
-    Bore {
-        point: Vec3::from_array(point),
-        axis: Vec3::new(0.0, 0.0, 1.0),
-        d,
-        t,
-        slot: None,
-    }
+    Bore { point: Vec3::from_array(point), axis: Vec3::new(0.0, 0.0, 1.0), d, t, slot: None }
 }
 
 fn opts() -> Options {
-    Options {
-        touching: 0.05,
-        axis_tolerance: 0.1,
-    }
+    Options { touching: 0.05, axis_tolerance: 0.1 }
 }
 
 /// A record of one hole whose wall comes as two half faces on one cylinder, the way the sheet
@@ -219,10 +132,7 @@ fn split_hole() -> Record {
     let half = |base: usize| -> Face {
         Face {
             parameters: None,
-            surface: Some(Surface::Cylinder {
-                frame: frame([0.0, 0.0, 0.0]),
-                radius: 2.5,
-            }),
+            surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 }),
             domain: [[0.0, std::f64::consts::PI * 2.5], [0.0, 2.5]],
             forward: Some(false),
             loops: vec![Loop::Edges(vec![
@@ -241,16 +151,8 @@ fn split_hole() -> Record {
             arc_edge([0.0, 0.0, 2.5], 2.5, [0.0, std::f64::consts::PI]),
             line_edge([2.5, 0.0, 0.0], [2.5, 0.0, 2.5]),
             line_edge([-2.5, 0.0, 0.0], [-2.5, 0.0, 2.5]),
-            arc_edge(
-                [0.0, 0.0, 0.0],
-                2.5,
-                [std::f64::consts::PI, std::f64::consts::TAU],
-            ),
-            arc_edge(
-                [0.0, 0.0, 2.5],
-                2.5,
-                [std::f64::consts::PI, std::f64::consts::TAU],
-            ),
+            arc_edge([0.0, 0.0, 0.0], 2.5, [std::f64::consts::PI, std::f64::consts::TAU]),
+            arc_edge([0.0, 0.0, 2.5], 2.5, [std::f64::consts::PI, std::f64::consts::TAU]),
         ],
         faces: vec![half(0), half(4)],
     }
@@ -290,12 +192,7 @@ fn two_facing_half_walls_are_one_slot() {
     let b = bores(&slot()).unwrap_or_default();
     assert_eq!(b.len(), 1, "{b:?}");
     let s = b[0].slot.expect("one slot");
-    assert!(
-        (b[0].point.x - 0.0).abs() < 1e-9
-            && (b[0].point.y - 3.0).abs() < 1e-9
-            && (b[0].point.z - 0.0).abs() < 1e-9,
-        "{b:?}"
-    );
+    assert!((b[0].point.x - 0.0).abs() < 1e-9 && (b[0].point.y - 3.0).abs() < 1e-9 && (b[0].point.z - 0.0).abs() < 1e-9, "{b:?}");
     assert_eq!(b[0].d, 6.0);
     assert_eq!(b[0].t, [0.0, 3.0]);
     assert!((s.length - 12.0).abs() < 1e-9, "{s:?}");
@@ -315,15 +212,8 @@ fn a_drill_point_does_not_extend_the_wall() {
     // A cone below the wall whose rim matches but which narrows away from it is the bore's
     // own closed tip, not an opening: the wall keeps its own extent.
     let mut r = countersink();
-    if let Some(f) = r
-        .faces
-        .iter_mut()
-        .find(|f| matches!(f.surface, Some(Surface::Cone { .. })))
-    {
-        if let Some(Surface::Cone {
-            radius_at_origin, ..
-        }) = f.surface.as_mut()
-        {
+    if let Some(f) = r.faces.iter_mut().find(|f| matches!(f.surface, Some(Surface::Cone { .. }))) {
+        if let Some(Surface::Cone { radius_at_origin, .. }) = f.surface.as_mut() {
             // Rim 2.5 at the wall's bottom (z=0, 2.0 along the cone's axis from its origin
             // at z=2), narrowing to 2.0 at z=-0.5 (2.5 along).
             *radius_at_origin = 4.5;
@@ -332,10 +222,7 @@ fn a_drill_point_does_not_extend_the_wall() {
     }
     let b = bores(&r).unwrap_or_default();
     assert_eq!(b.len(), 1, "{b:?}");
-    assert!(
-        (b[0].t[0] - 0.0).abs() < 1e-9 && (b[0].t[1] - 0.5).abs() < 1e-9,
-        "{b:?}"
-    );
+    assert!((b[0].t[0] - 0.0).abs() < 1e-9 && (b[0].t[1] - 0.5).abs() < 1e-9, "{b:?}");
 }
 
 #[test]
@@ -360,27 +247,15 @@ fn a_body_of_too_many_faces_is_refused() {
 
 #[test]
 fn three_coaxial_holes_are_one_stack() {
-    let (a, b, c) = (
-        hole([20.0, 15.0, 0.0], [0.0, 2.0], 5.2),
-        hole([20.0, 15.0, 2.0], [0.0, 3.0], 5.2),
-        hole([20.0, 15.0, 5.0], [0.0, 2.0], 5.2),
-    );
+    let (a, b, c) = (hole([20.0, 15.0, 0.0], [0.0, 2.0], 5.2), hole([20.0, 15.0, 2.0], [0.0, 3.0], 5.2), hole([20.0, 15.0, 5.0], [0.0, 2.0], 5.2));
     let s = stacks(&[&[a], &[b], &[c]], &opts()).unwrap();
     assert_eq!(s.stacks.len(), 1, "{s:?}");
     let st = &s.stacks[0];
     // From the top down: −z, starting on the top plate's top face.
     assert_eq!(st.axis, Vec3::new(0.0, 0.0, -1.0));
-    assert!(
-        (st.start.x - 20.0).abs() < 1e-9
-            && (st.start.y - 15.0).abs() < 1e-9
-            && (st.start.z - 7.0).abs() < 1e-9,
-        "{st:?}"
-    );
+    assert!((st.start.x - 20.0).abs() < 1e-9 && (st.start.y - 15.0).abs() < 1e-9 && (st.start.z - 7.0).abs() < 1e-9, "{st:?}");
     assert!((st.grip - 7.0).abs() < 1e-9, "{st:?}");
-    assert_eq!(
-        st.layers.iter().map(|l| l.body).collect::<Vec<_>>(),
-        vec![2, 1, 0]
-    );
+    assert_eq!(st.layers.iter().map(|l| l.body).collect::<Vec<_>>(), vec![2, 1, 0]);
     assert_eq!(st.layers[0].t, [0.0, 2.0]);
     assert_eq!(st.layers[1].t, [2.0, 5.0]);
     assert_eq!(st.layers[2].t, [5.0, 7.0]);
@@ -389,24 +264,11 @@ fn three_coaxial_holes_are_one_stack() {
 
 #[test]
 fn a_hole_two_tenths_off_is_no_stack() {
-    let (a, b) = (
-        hole([0.0, 0.0, 0.0], [0.0, 2.0], 5.0),
-        hole([0.2, 0.0, 2.0], [0.0, 2.0], 5.0),
-    );
-    let s = stacks(
-        &[std::slice::from_ref(&a), std::slice::from_ref(&b)],
-        &opts(),
-    )
-    .unwrap();
+    let (a, b) = (hole([0.0, 0.0, 0.0], [0.0, 2.0], 5.0), hole([0.2, 0.0, 2.0], [0.0, 2.0], 5.0));
+    let s = stacks(&[std::slice::from_ref(&a), std::slice::from_ref(&b)], &opts()).unwrap();
     assert!(s.stacks.is_empty(), "{s:?}");
-    assert_eq!(
-        s.lone.iter().map(|h| (h.body, h.d)).collect::<Vec<_>>(),
-        vec![(0, 5.0), (1, 5.0)]
-    );
-    let loose = Options {
-        touching: 0.05,
-        axis_tolerance: 0.3,
-    };
+    assert_eq!(s.lone.iter().map(|h| (h.body, h.d)).collect::<Vec<_>>(), vec![(0, 5.0), (1, 5.0)]);
+    let loose = Options { touching: 0.05, axis_tolerance: 0.3 };
     let s = stacks(&[&[a], &[b]], &loose).unwrap();
     assert_eq!(s.stacks.len(), 1, "{s:?}");
 }
@@ -430,21 +292,11 @@ fn a_counterbore_and_its_hole_are_one_layer_of_their_narrowest_opening() {
 
 #[test]
 fn plates_a_millimetre_apart_are_no_stack() {
-    let (a, b) = (
-        hole([0.0, 0.0, 0.0], [0.0, 2.0], 5.0),
-        hole([0.0, 0.0, 3.0], [0.0, 2.0], 5.0),
-    );
-    let s = stacks(
-        &[std::slice::from_ref(&a), std::slice::from_ref(&b)],
-        &opts(),
-    )
-    .unwrap();
+    let (a, b) = (hole([0.0, 0.0, 0.0], [0.0, 2.0], 5.0), hole([0.0, 0.0, 3.0], [0.0, 2.0], 5.0));
+    let s = stacks(&[std::slice::from_ref(&a), std::slice::from_ref(&b)], &opts()).unwrap();
     assert!(s.stacks.is_empty(), "{s:?}");
     assert_eq!(s.lone.len(), 2);
-    let wide = Options {
-        touching: 1.0,
-        axis_tolerance: 0.1,
-    };
+    let wide = Options { touching: 1.0, axis_tolerance: 0.1 };
     let s = stacks(&[&[a], &[b]], &wide).unwrap();
     assert_eq!(s.stacks.len(), 1, "{s:?}");
 }
@@ -459,10 +311,7 @@ fn two_stacks_on_one_axis() {
     );
     let s = stacks(&[&[a, c], &[b, d]], &opts()).unwrap();
     assert_eq!(s.stacks.len(), 2, "{s:?}");
-    assert!(
-        s.stacks.iter().all(|st| (st.grip - 4.0).abs() < 1e-9),
-        "{s:?}"
-    );
+    assert!(s.stacks.iter().all(|st| (st.grip - 4.0).abs() < 1e-9), "{s:?}");
 }
 
 #[test]
@@ -472,10 +321,7 @@ fn a_round_hole_over_a_slot_is_a_stack() {
         axis: Vec3::new(0.0, 0.0, 1.0),
         d: 6.0,
         t: [0.0, 3.0],
-        slot: Some(Slot {
-            length: 12.0,
-            along: Vec3::new(0.0, 1.0, 0.0),
-        }),
+        slot: Some(Slot { length: 12.0, along: Vec3::new(0.0, 1.0, 0.0) }),
     };
     // The round hole sits 2 mm off the slot's centre, over its length.
     let round = hole([20.0, 17.0, 3.0], [0.0, 2.0], 6.0);
@@ -495,10 +341,7 @@ fn slots_on_one_centre_line_stack_through_their_shared_middle() {
         axis: Vec3::new(0.0, 0.0, 1.0),
         d: 6.0,
         t: [0.0, 3.0],
-        slot: Some(Slot {
-            length: 12.0,
-            along: Vec3::new(1.0, 0.0, 0.0),
-        }),
+        slot: Some(Slot { length: 12.0, along: Vec3::new(1.0, 0.0, 0.0) }),
     };
     let s = stacks(&[&[sl(10.0)], &[sl(11.0)]], &opts()).unwrap();
     assert_eq!(s.stacks.len(), 1, "{s:?}");
@@ -507,12 +350,7 @@ fn slots_on_one_centre_line_stack_through_their_shared_middle() {
     // Through the middle of the length they share ([8, 13] in x): the first slot's own
     // centre (x=10) would be the wrong answer.
     let st = &s.stacks[0];
-    assert!(
-        (st.start.x - 10.5).abs() < 1e-9
-            && (st.start.y - 10.0).abs() < 1e-9
-            && (st.start.z - 3.0).abs() < 1e-9,
-        "{st:?}"
-    );
+    assert!((st.start.x - 10.5).abs() < 1e-9 && (st.start.y - 10.0).abs() < 1e-9 && (st.start.z - 3.0).abs() < 1e-9, "{st:?}");
     assert!(st.axis.z < -0.999, "{st:?}");
 }
 
@@ -527,10 +365,7 @@ fn a_chain_of_slots_past_its_own_start_stacks_in_runs() {
         axis: Vec3::new(0.0, 0.0, 1.0),
         d: 6.0,
         t: [0.0, 3.0],
-        slot: Some(Slot {
-            length: 12.0,
-            along: Vec3::new(1.0, 0.0, 0.0),
-        }),
+        slot: Some(Slot { length: 12.0, along: Vec3::new(1.0, 0.0, 0.0) }),
     };
     let a = [sl(0.0), sl(5.0), sl(10.0), sl(15.0)];
     let b = a.clone();
@@ -539,11 +374,7 @@ fn a_chain_of_slots_past_its_own_start_stacks_in_runs() {
     assert_eq!(s.lone.len(), 0, "{s:?}");
     // The runs' axes: through the middle of what each shares (x = 2.5 and 12.5).
     let starts: Vec<f64> = s.stacks.iter().map(|st| st.start.x).collect();
-    assert!(
-        starts.iter().any(|x| (x - 2.5).abs() < 1e-9)
-            && starts.iter().any(|x| (x - 12.5).abs() < 1e-9),
-        "{s:?}"
-    );
+    assert!(starts.iter().any(|x| (x - 2.5).abs() < 1e-9) && starts.iter().any(|x| (x - 12.5).abs() < 1e-9), "{s:?}");
 }
 
 #[test]
@@ -556,10 +387,7 @@ fn a_bore_far_along_the_axis_holds_no_slot() {
         axis: Vec3::new(0.0, 0.0, 1.0),
         d: 6.0,
         t: [0.0, 2.0],
-        slot: Some(Slot {
-            length: 12.0,
-            along: Vec3::new(1.0, 0.0, 0.0),
-        }),
+        slot: Some(Slot { length: 12.0, along: Vec3::new(1.0, 0.0, 0.0) }),
     };
     // Across the slots' length (their centre segments swallow any offset along it): the
     // bore 0.06 from the lower slot and 0.15 from the upper, the slots 0.09 apart.
@@ -573,11 +401,7 @@ fn a_bore_far_along_the_axis_holds_no_slot() {
 
 #[test]
 fn too_many_nearly_coaxial_holes_refuse() {
-    let far: Vec<Bore> = (0..2000)
-        .map(|i| hole([0.0, 0.0, f64::from(i)], [0.0, 0.1], 5.0))
-        .collect();
-    let near: Vec<Bore> = (0..2000)
-        .map(|i| hole([0.1, 0.0, f64::from(i)], [0.0, 0.1], 5.0))
-        .collect();
+    let far: Vec<Bore> = (0..2000).map(|i| hole([0.0, 0.0, f64::from(i)], [0.0, 0.1], 5.0)).collect();
+    let near: Vec<Bore> = (0..2000).map(|i| hole([0.1, 0.0, f64::from(i)], [0.0, 0.1], 5.0)).collect();
     assert!(stacks(&[&far, &near], &opts()).is_err());
 }

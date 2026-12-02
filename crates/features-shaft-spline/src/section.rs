@@ -15,17 +15,17 @@
 //! outline has, a curve that is not a spline, numbers that are not finite give a refusal or a
 //! plain answer, never a panic.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::{PI, TAU};
 
-use crate::error::teeth::{PlanRefusal, ProfileWhy, TeethFailure, Why};
-use crate::eval::Frame;
-use crate::math::Vec2;
-use crate::prism::profile::{Seg2, MAX_BEZIER_CTRL};
-use crate::teeth::outline::{Piece, Point, Role};
-use crate::teeth::seat::normal;
-use crate::teeth::{fit, MAX_LENGTH, MAX_TEETH};
-use crate::{SolidError, Vec3};
+use crate::outline::{Piece, Point, Role};
+use crate::seat::normal;
+use crate::{MAX_LENGTH, MAX_TEETH, fit};
+use solidcore::error::teeth::{PlanRefusal, ProfileWhy, TeethFailure, Why};
+use solidcore::eval::Frame;
+use solidcore::math::Vec2;
+use solidcore::prism::profile::{MAX_BEZIER_CTRL, Seg2};
+use solidcore::{SolidError, Vec3};
 
 /// The widest tooth space (radians, 170 degrees) one cutter's section reaches round: the
 /// section's walls stand on the space's two corners along its middle line, which a space near
@@ -175,29 +175,15 @@ fn v2(p: Point) -> Vec2 {
 /// profile segment.
 fn bezier_seg(points: &[Point]) -> Result<Seg2, TeethFailure> {
     Ok(match points {
-        [a, b] => Seg2::Line {
-            a: v2(*a),
-            b: v2(*b),
-        },
-        [a, apex, b] => Seg2::Conic {
-            a: v2(*a),
-            apex: v2(*apex),
-            b: v2(*b),
-            w: 1.0,
-        },
-        [p0, p1, p2, p3] => Seg2::Cubic {
-            p0: v2(*p0),
-            p1: v2(*p1),
-            p2: v2(*p2),
-            p3: v2(*p3),
-        },
+        [a, b] => Seg2::Line { a: v2(*a), b: v2(*b) },
+        [a, apex, b] => Seg2::Conic { a: v2(*a), apex: v2(*apex), b: v2(*b), w: 1.0 },
+        [p0, p1, p2, p3] => Seg2::Cubic { p0: v2(*p0), p1: v2(*p1), p2: v2(*p2), p3: v2(*p3) },
         _ if (5..=MAX_BEZIER_CTRL).contains(&points.len()) => {
             let mut p = [Vec2::ZERO; MAX_BEZIER_CTRL];
             for (slot, q) in p.iter_mut().zip(points) {
                 *slot = v2(*q);
             }
-            let n = u8::try_from(points.len() - 1)
-                .map_err(|_| not_a_profile(ProfileWhy::Spline(Why::NotASpline)))?;
+            let n = u8::try_from(points.len() - 1).map_err(|_| not_a_profile(ProfileWhy::Spline(Why::NotASpline)))?;
             Seg2::Bezier { n, p }
         }
         // The pieces come from the kernel's degree reduction, at most a profile segment's size:
@@ -209,53 +195,25 @@ fn bezier_seg(points: &[Point]) -> Result<Seg2, TeethFailure> {
 /// The profile segments of a piece of an outline added to `out`, with the points where two
 /// segments of one curve meet added to `joints`. A piece too short to draw gives none. A spline
 /// becomes Bezier pieces within `tolerance` of it.
-fn piece_segs(
-    piece: &Piece,
-    tolerance: f64,
-    out: &mut Vec<Seg2>,
-    joints: &mut Vec<Point>,
-) -> Result<(), TeethFailure> {
+fn piece_segs(piece: &Piece, tolerance: f64, out: &mut Vec<Seg2>, joints: &mut Vec<Point>) -> Result<(), TeethFailure> {
     match piece {
         Piece::Line { from, to, .. } => {
-            if det::hypot(from[0] - to[0], from[1] - to[1])
-                > 1e-12 * (1.0 + from[0].abs() + from[1].abs())
-            {
-                out.push(Seg2::Line {
-                    a: v2(*from),
-                    b: v2(*to),
-                });
+            if det::hypot(from[0] - to[0], from[1] - to[1]) > 1e-12 * (1.0 + from[0].abs() + from[1].abs()) {
+                out.push(Seg2::Line { a: v2(*from), b: v2(*to) });
             }
         }
-        Piece::Arc {
-            centre,
-            radius,
-            start,
-            sweep,
-            ..
-        } => {
+        Piece::Arc { centre, radius, start, sweep, .. } => {
             if *radius > 1e-9 && sweep.abs() > 1e-12 {
-                out.push(Seg2::Arc {
-                    center: v2(*centre),
-                    radius: *radius,
-                    start: *start,
-                    sweep: *sweep,
-                });
+                out.push(Seg2::Arc { center: v2(*centre), radius: *radius, start: *start, sweep: *sweep });
             }
         }
-        Piece::Spline {
-            degree,
-            knots,
-            control,
-            ..
-        } => {
+        Piece::Spline { degree, knots, control, .. } => {
             // A reason of the tooth modules is the spline's; a tolerance refused comes through as
             // it is.
-            let pieces = fit::profile_pieces_typed(*degree, knots, control, tolerance).map_err(
-                |e| match e.why() {
-                    Some(why) => not_a_profile(ProfileWhy::Spline(why)),
-                    None => e,
-                },
-            )?;
+            let pieces = fit::profile_pieces_typed(*degree, knots, control, tolerance).map_err(|e| match e.why() {
+                Some(why) => not_a_profile(ProfileWhy::Spline(why)),
+                None => e,
+            })?;
             for (k, points) in pieces.iter().enumerate() {
                 if k > 0 {
                     if let Some(&joint) = points.first() {
@@ -275,29 +233,9 @@ fn turned_seg(seg: &Seg2, s: f64, c: f64) -> Seg2 {
     let t = |p: Vec2| Vec2::new(p.x * c - p.y * s, p.x * s + p.y * c);
     match *seg {
         Seg2::Line { a, b } => Seg2::Line { a: t(a), b: t(b) },
-        Seg2::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } => Seg2::Arc {
-            center: t(center),
-            radius,
-            start: start + det::atan2(s, c),
-            sweep,
-        },
-        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic {
-            p0: t(p0),
-            p1: t(p1),
-            p2: t(p2),
-            p3: t(p3),
-        },
-        Seg2::Conic { a, apex, b, w } => Seg2::Conic {
-            a: t(a),
-            apex: t(apex),
-            b: t(b),
-            w,
-        },
+        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: t(center), radius, start: start + det::atan2(s, c), sweep },
+        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: t(p0), p1: t(p1), p2: t(p2), p3: t(p3) },
+        Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: t(a), apex: t(apex), b: t(b), w },
         Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(t) },
     }
 }
@@ -321,34 +259,14 @@ fn seg_start(s: &Seg2) -> Option<Vec2> {
 /// Refused: a count of teeth no outline has (none, or more than [`MAX_TEETH`]), a curve held
 /// only as points, a spline that is not a B-spline, and a tolerance its Bezier pieces cannot be
 /// brought within.
-pub fn outline_loop(
-    teeth: u32,
-    pitch: f64,
-    tooth: &[Piece],
-    top: f64,
-    turn: f64,
-    tolerance: f64,
-) -> crate::Result<OutlineLoop> {
-    outline_loop_typed(teeth, pitch, tooth, top, turn, tolerance)
-        .map_err(|e| SolidError::teeth("teeth::section::outline_loop", e))
+pub fn outline_loop(teeth: u32, pitch: f64, tooth: &[Piece], top: f64, turn: f64, tolerance: f64) -> solidcore::Result<OutlineLoop> {
+    outline_loop_typed(teeth, pitch, tooth, top, turn, tolerance).map_err(|e| SolidError::teeth("teeth::section::outline_loop", e))
 }
 
 /// [`outline_loop`] with its failure as a [`TeethFailure`].
-fn outline_loop_typed(
-    teeth: u32,
-    pitch: f64,
-    tooth: &[Piece],
-    top: f64,
-    turn: f64,
-    tolerance: f64,
-) -> Result<OutlineLoop, TeethFailure> {
+fn outline_loop_typed(teeth: u32, pitch: f64, tooth: &[Piece], top: f64, turn: f64, tolerance: f64) -> Result<OutlineLoop, TeethFailure> {
     if teeth == 0 || teeth > MAX_TEETH {
-        return Err(TeethFailure::OutOfRange {
-            what: "teeth",
-            value: f64::from(teeth),
-            above: 0.0,
-            up_to: f64::from(MAX_TEETH),
-        });
+        return Err(TeethFailure::OutOfRange { what: "teeth", value: f64::from(teeth), above: 0.0, up_to: f64::from(MAX_TEETH) });
     }
     let mut template = Vec::new();
     let mut points = Vec::new();
@@ -358,15 +276,8 @@ fn outline_loop_typed(
     for piece in tooth {
         let first = template.len();
         let arc_on_top = match piece {
-            Piece::Arc {
-                centre,
-                radius,
-                start,
-                sweep,
-                ..
-            } if det::hypot(centre[0], centre[1]) <= 1e-9 * (1.0 + top)
-                && (radius - top).abs() <= 1e-6 * (1.0 + top)
-                && sweep.abs() > 1e-12 =>
+            Piece::Arc { centre, radius, start, sweep, .. }
+                if det::hypot(centre[0], centre[1]) <= 1e-9 * (1.0 + top) && (radius - top).abs() <= 1e-6 * (1.0 + top) && sweep.abs() > 1e-12 =>
             {
                 Some((*start, *sweep))
             }
@@ -409,11 +320,7 @@ fn outline_loop_typed(
             joints.push(Vec2::new(q.x * c - q.y * s, q.x * s + q.y * c));
         }
     }
-    Ok(OutlineLoop {
-        segs,
-        joints,
-        pieces,
-    })
+    Ok(OutlineLoop { segs, joints, pieces })
 }
 
 /// The floor of a tooth space as profile segments: each piece's segments in the floor's order,
@@ -473,7 +380,7 @@ pub fn cutter_section(
     cutter_radius: f64,
     out_to: f64,
     tolerance: f64,
-) -> crate::Result<Option<CutterSection>> {
+) -> solidcore::Result<Option<CutterSection>> {
     cutter_section_typed(floor, after, before, root, cutter_radius, out_to, tolerance)
         .map_err(|e| SolidError::teeth("teeth::section::cutter_section", e))
 }
@@ -501,18 +408,9 @@ fn cutter_section_typed(
         Vec2::new(p[0] + rise * c, p[1] + rise * s)
     };
     let (high_before, high_after) = (up(before), up(after));
-    segs.push(Seg2::Line {
-        a: v2(before),
-        b: high_before,
-    });
-    segs.push(Seg2::Line {
-        a: high_before,
-        b: high_after,
-    });
-    segs.push(Seg2::Line {
-        a: high_after,
-        b: v2(after),
-    });
+    segs.push(Seg2::Line { a: v2(before), b: high_before });
+    segs.push(Seg2::Line { a: high_before, b: high_after });
+    segs.push(Seg2::Line { a: high_after, b: v2(after) });
     // The corners as they lie with the middle line on angle 0: equal spaces are equal there.
     let local = |p: Point| [p[0] * c + p[1] * s, p[1] * c - p[0] * s];
     Ok(Some(CutterSection {
@@ -538,62 +436,26 @@ fn cutter_section_typed(
 /// Refused: corners whose angles are not numbers, a space of no width, a circle that does not lie
 /// outside both corners (or is larger than the largest length taken), and a floor that cannot be
 /// made into a profile.
-pub fn space_region(
-    floor: &[Piece],
-    after: Point,
-    before: Point,
-    out_to: f64,
-    tolerance: f64,
-) -> crate::Result<SpaceRegion> {
-    space_region_typed(floor, after, before, out_to, tolerance)
-        .map_err(|e| SolidError::teeth("teeth::section::space_region", e))
+pub fn space_region(floor: &[Piece], after: Point, before: Point, out_to: f64, tolerance: f64) -> solidcore::Result<SpaceRegion> {
+    space_region_typed(floor, after, before, out_to, tolerance).map_err(|e| SolidError::teeth("teeth::section::space_region", e))
 }
 
 /// [`space_region`] with its failure as a [`TeethFailure`].
-fn space_region_typed(
-    floor: &[Piece],
-    after: Point,
-    before: Point,
-    out_to: f64,
-    tolerance: f64,
-) -> Result<SpaceRegion, TeethFailure> {
+fn space_region_typed(floor: &[Piece], after: Point, before: Point, out_to: f64, tolerance: f64) -> Result<SpaceRegion, TeethFailure> {
     let (from, wide) = space_width(after, before)?;
     let corner = v2(before).length().max(v2(after).length());
     if !(out_to > corner && out_to <= MAX_LENGTH) {
-        return Err(TeethFailure::OutOfRange {
-            what: "radius",
-            value: out_to,
-            above: corner,
-            up_to: MAX_LENGTH,
-        });
+        return Err(TeethFailure::OutOfRange { what: "radius", value: out_to, above: corner, up_to: MAX_LENGTH });
     }
     let (mut segs, spans, joints) = floor_segs(floor, tolerance)?;
     // The circle's points straight out from each corner: the arc starts and ends there.
     let (s0, c0) = det::sin_cos(from);
     let (s1, c1) = det::sin_cos(from + wide);
-    let (out_before, out_after) = (
-        Vec2::new(out_to * c0, out_to * s0),
-        Vec2::new(out_to * c1, out_to * s1),
-    );
-    segs.push(Seg2::Line {
-        a: v2(before),
-        b: out_before,
-    });
-    segs.push(Seg2::Arc {
-        center: Vec2::ZERO,
-        radius: out_to,
-        start: from,
-        sweep: wide,
-    });
-    segs.push(Seg2::Line {
-        a: out_after,
-        b: v2(after),
-    });
-    Ok(SpaceRegion {
-        segs,
-        spans,
-        joints,
-    })
+    let (out_before, out_after) = (Vec2::new(out_to * c0, out_to * s0), Vec2::new(out_to * c1, out_to * s1));
+    segs.push(Seg2::Line { a: v2(before), b: out_before });
+    segs.push(Seg2::Arc { center: Vec2::ZERO, radius: out_to, start: from, sweep: wide });
+    segs.push(Seg2::Line { a: out_after, b: v2(after) });
+    Ok(SpaceRegion { segs, spans, joints })
 }
 
 /// The section of a chamfer's tool in a plane through the axis (x across from the axis, y along
@@ -604,17 +466,8 @@ fn space_region_typed(
 ///
 /// Refused ([`ChamferRefusal`]): a number that is not finite, a chamfer or face of no size, a step
 /// that leaves no corner, and a section that would reach the axis.
-pub fn chamfer_section(
-    c: &EndChamfer,
-    margin: f64,
-    outside: bool,
-) -> Result<ChamferSection, ChamferRefusal> {
-    if !(c.radial.is_finite()
-        && c.axial.is_finite()
-        && c.past.is_finite()
-        && c.radius.is_finite()
-        && margin.is_finite())
-    {
+pub fn chamfer_section(c: &EndChamfer, margin: f64, outside: bool) -> Result<ChamferSection, ChamferRefusal> {
+    if !(c.radial.is_finite() && c.axial.is_finite() && c.past.is_finite() && c.radius.is_finite() && margin.is_finite()) {
         return Err(ChamferRefusal::NotFinite);
     }
     if !(c.radial > 0.0 && c.axial > 0.0 && c.radius > 0.0) {
@@ -627,21 +480,11 @@ pub fn chamfer_section(
     let on_face = Vec2::new(c.radius, -c.past + c.axial);
     let along = on_face - on_end;
     let top = on_face + along * more;
-    let low = if c.flush.is_some() {
-        on_end
-    } else {
-        on_end - along * more
-    };
+    let low = if c.flush.is_some() { on_end } else { on_end - along * more };
     let corner = Vec2::new(top.x, low.y);
     // Where the body runs on past the end nearer than the slope comes to, the tool stops at its
     // surface.
-    let stop = c.flush.filter(|neck| {
-        if outside {
-            *neck > low.x
-        } else {
-            *neck < low.x
-        }
-    });
+    let stop = c.flush.filter(|neck| if outside { *neck > low.x } else { *neck < low.x });
     let (points, slope) = match (stop, outside) {
         (None, true) => (vec![low, corner, top], 2),
         (None, false) => (vec![corner, low, top], 1),
@@ -649,29 +492,13 @@ pub fn chamfer_section(
             if neck >= c.radius {
                 return Err(ChamferRefusal::NoCorner);
             }
-            (
-                vec![
-                    Vec2::new(neck, low.y),
-                    corner,
-                    top,
-                    Vec2::new(neck, low.y + c.axial * (neck - low.x) / c.radial),
-                ],
-                2,
-            )
+            (vec![Vec2::new(neck, low.y), corner, top, Vec2::new(neck, low.y + c.axial * (neck - low.x) / c.radial)], 2)
         }
         (Some(neck), false) => {
             if neck <= c.radius {
                 return Err(ChamferRefusal::NoCorner);
             }
-            (
-                vec![
-                    corner,
-                    Vec2::new(neck, low.y),
-                    Vec2::new(neck, low.y + c.axial * (low.x - neck) / c.radial),
-                    top,
-                ],
-                2,
-            )
+            (vec![corner, Vec2::new(neck, low.y), Vec2::new(neck, low.y + c.axial * (low.x - neck) / c.radial), top], 2)
         }
     };
     if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
@@ -689,13 +516,6 @@ pub fn chamfer_section(
 #[must_use]
 pub fn chamfer_plane(plane: &Frame, inward: f64, seam: f64) -> Frame {
     let (s, c) = det::sin_cos(seam);
-    let (x, y) = (
-        Vec3::from_array(plane.x_axis),
-        Vec3::from_array(plane.y_axis),
-    );
-    Frame {
-        origin: plane.origin,
-        x_axis: (x * c + y * s).to_array(),
-        y_axis: (normal(plane) * inward).to_array(),
-    }
+    let (x, y) = (Vec3::from_array(plane.x_axis), Vec3::from_array(plane.y_axis));
+    Frame { origin: plane.origin, x_axis: (x * c + y * s).to_array(), y_axis: (normal(plane) * inward).to_array() }
 }

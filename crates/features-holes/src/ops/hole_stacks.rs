@@ -1,15 +1,15 @@
 //! The hole stacks of bodies' records ([`hole_stacks`]): the places a rivet, bolt or pin can
 //! pass through two or more touching bodies. The kernel does the work on the records' exact
-//! faces ([`solidcore::eval::hole_stacks`]); the records reach it through
+//! faces ([`crate::hole_stacks`]); the records reach it through
 //! `solidcore-convert` once, the diameter and slot filters here only compare the numbers the
 //! kernel returned, and nothing here computes.
 
-use solidcore::eval::hole_stacks as k;
+use crate::hole_stacks as k;
 use solidcore_convert::record_vec3;
 use solidcore_record::brep::Brep;
 
-use super::query::kernel_record;
-use crate::error::Error;
+use solidcore_ops::error::Error;
+use solidcore_ops::query::kernel_record;
 
 /// Most holes one call answers for; past them the caller narrows with fewer bodies or
 /// diameter ranges.
@@ -27,7 +27,7 @@ pub use solidcore_record::hole_stacks::{Layer, Lone, Options, Slot, Stack, Stack
 /// [`Error::Argument`] when the records hold more than [`MAX_HOLES`] holes between them, and
 /// the kernel's refusal when it meets too many nearly-coaxial holes to compare: narrow the
 /// call with fewer bodies or diameter ranges.
-pub fn hole_stacks(records: &[&Brep], o: &Options) -> crate::Result<Stacks> {
+pub fn hole_stacks(records: &[&Brep], o: &Options) -> solidcore_ops::Result<Stacks> {
     let mut bodies: Vec<Vec<k::Bore>> = Vec::new();
     let mut count = 0usize;
     for r in records {
@@ -37,56 +37,34 @@ pub fn hole_stacks(records: &[&Brep], o: &Options) -> crate::Result<Stacks> {
         // whose form does not evaluate has no known side and gives no bore.
         let mut record = kernel_record(r);
         for (face, source) in record.faces.iter_mut().zip(&r.faces) {
-            face.forward = match (face.forward, crate::label::form_turns(source)) {
+            face.forward = match (face.forward, solidcore_ops::label::form_turns(source)) {
                 (Some(forward), Some(turns)) => Some(forward != turns),
                 _ => None,
             };
         }
-        for b in k::bores(&record).map_err(crate::error::status)? {
+        for b in k::bores(&record).map_err(solidcore_ops::error::status)? {
             if !o.slots && b.slot.is_some() {
                 continue;
             }
-            if !o.diameters.is_empty()
-                && !o.diameters.iter().any(|&(lo, hi)| b.d >= lo && b.d <= hi)
-            {
+            if !o.diameters.is_empty() && !o.diameters.iter().any(|&(lo, hi)| b.d >= lo && b.d <= hi) {
                 continue;
             }
             bores.push(b);
         }
         count += bores.len();
         if count > MAX_HOLES {
-            return Err(Error::Refused {
-                operation: "hole_stacks",
-                reason: "more than 100000 holes: pass fewer bodies or diameter ranges",
-            });
+            return Err(Error::Refused { operation: "hole_stacks", reason: "more than 100000 holes: pass fewer bodies or diameter ranges" });
         }
         bodies.push(bores);
     }
     let slices: Vec<&[k::Bore]> = bodies.iter().map(Vec::as_slice).collect();
-    let out = k::stacks(
-        &slices,
-        &k::Options {
-            touching: o.touching,
-            axis_tolerance: o.axis_tolerance,
-        },
-    )
-    .map_err(crate::error::status)?;
+    let out = k::stacks(&slices, &k::Options { touching: o.touching, axis_tolerance: o.axis_tolerance }).map_err(solidcore_ops::error::status)?;
     let lone = out
         .lone
         .iter()
-        .map(|h| Lone {
-            body: h.body,
-            at: record_vec3(h.at),
-            axis: record_vec3(h.axis),
-            d: h.d,
-            depth: h.depth,
-            slot: h.slot.map(slot),
-        })
+        .map(|h| Lone { body: h.body, at: record_vec3(h.at), axis: record_vec3(h.axis), d: h.d, depth: h.depth, slot: h.slot.map(slot) })
         .collect();
-    Ok(Stacks {
-        stacks: out.stacks.iter().map(|s| one_stack(s, &bodies)).collect(),
-        lone,
-    })
+    Ok(Stacks { stacks: out.stacks.iter().map(|s| one_stack(s, &bodies)).collect(), lone })
 }
 
 /// One kernel stack as this module's, with its layers' slot shapes mapped.
@@ -99,24 +77,12 @@ fn one_stack(s: &k::Stack, bodies: &[Vec<k::Bore>]) -> Stack {
         layers: s
             .layers
             .iter()
-            .map(|l| Layer {
-                body: l.body,
-                d: l.d,
-                t: l.t,
-                slot: bodies
-                    .get(l.body)
-                    .and_then(|bs| bs.get(l.bore))
-                    .and_then(|b| b.slot)
-                    .map(slot),
-            })
+            .map(|l| Layer { body: l.body, d: l.d, t: l.t, slot: bodies.get(l.body).and_then(|bs| bs.get(l.bore)).and_then(|b| b.slot).map(slot) })
             .collect(),
     }
 }
 
 /// A kernel slot's shape as this module's.
 fn slot(s: k::Slot) -> Slot {
-    Slot {
-        length: s.length,
-        along: record_vec3(s.along),
-    }
+    Slot { length: s.length, along: record_vec3(s.along) }
 }

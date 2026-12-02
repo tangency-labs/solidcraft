@@ -23,6 +23,16 @@ craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
 solidcraft-profile = { path = "crates/profile" }
 solidcraft-develop = { path = "crates/develop" }
+solidcraft-features-drawing = { path = "crates/features-drawing" }
+solidcraft-features-holes = { path = "crates/features-holes" }
+solidcraft-features-frames = { path = "crates/features-frames" }
+solidcraft-features-cell-grid = { path = "crates/features-cell-grid" }
+solidcraft-mesh-fit = { path = "crates/mesh-fit" }
+solidcraft-features-fabrication = { path = "crates/features-fabrication" }
+solidcraft-features-shaft-spline = { path = "crates/features-shaft-spline" }
+solidcraft-features-weld = { path = "crates/features-weld" }
+solidcraft-features-plastic = { path = "crates/features-plastic" }
+solidcraft-features-cam = { path = "crates/features-cam" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
@@ -74,6 +84,8 @@ solidcraft-3dx-client = { path = "crates/threedx-client" }
 # `git subtree` at solidcore: that tree is the source of truth, and
 # .github/workflows/solidcore-mirror.yml pushes changes in it back to its own repository (#13153).
 solidcore = { path = "solidcore/crates/solidcore" }
+# The kernel crates behind the facade (solidcore/layers.toml); only solidcore names them.
+solidcore-kernel = { path = "solidcore/crates/solidcore-kernel" }
 # Plain CAD values no kernel owns (points, planes, profiles): kernel-neutral, kept in the solidcore
 # subtree so its mirror builds on its own (docs/design/kernel-layer.md §3, "The neutral crate").
 cad-values = { path = "solidcore/crates/cad-values" }
@@ -83,6 +95,8 @@ solidcore-record = { path = "solidcore/crates/solidcore-record" }
 # The modelling layer (solidcore's layers §1, "Ops"): the record-level calls SolidCraft makes into the
 # kernel, converting through solidcore-convert.
 solidcore-ops = { path = "solidcore/crates/solidcore-ops" }
+# Records to kernel bodies and back (solidcore's layers §1, "Convert"): stage A, the feature crates' converters name it.
+solidcore-convert = { path = "solidcore/crates/solidcore-convert" }
 # STEP import and export (vendored with solidcore): the Part 21 parser is solidcore-record's.
 solidcore-step = { path = "solidcore/crates/solidcore-step" }
 # CADIR (cadmpeg's neutral CAD model) read into B-rep records, as the STEP reader assembles them.

@@ -3,11 +3,11 @@
 //! wall coordinates (arc length round the wall from the sketch's radial, height along the axis)
 //! the plane past a seam at `x` is the strip from `x` on, laid flat: a point (s, z) on it is
 //! `foot + dir · side · (s - x) + axis · z`, a rigid placement, so profile curves stay exact there.
-use crate::offset::Surf;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop};
 use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::offset::Surf;
 
 use super::angle;
 
@@ -175,11 +175,11 @@ pub(super) fn tangent_flats(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::offset::surf_of;
+    use solidcraft_kernel::offset::surf_of;
 
     #[test]
     fn the_planes_tangent_to_a_wall_carry_its_wrap_on() {
-        let body = super::super::tests::round_ended(15.);
+        let body = crate::emboss::tests::round_ended(15.);
         let rec = body.record();
         let surfaces: Vec<Option<Surf>> = (0..rec.faces.len()).map(|f| surf_of(rec, f)).collect();
         let wall = surfaces.iter().position(|s| matches!(s, Some(Surf::Cylinder { .. }))).unwrap();
@@ -197,10 +197,10 @@ mod tests {
             assert!(matches!(surfaces[f.face], Some(Surf::Plane { .. })));
         }
         // The far end's plane is not tangent, and a wall without its planes has none.
-        let tube = crate::boolean(
-            &crate::cylinder(Vec3::ZERO, Vec3::Z, 10., 20.).unwrap(),
-            &crate::box_solid(Vec3::new(0., -20., -1.), Vec3::new(20., 20., 21.)).unwrap(),
-            crate::BoolOp::Cut,
+        let tube = solidcraft_kernel::boolean(
+            &solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10., 20.).unwrap(),
+            &solidcraft_kernel::box_solid(Vec3::new(0., -20., -1.), Vec3::new(20., 20., 21.)).unwrap(),
+            solidcraft_kernel::BoolOp::Cut,
         )
         .unwrap()
         .unwrap();

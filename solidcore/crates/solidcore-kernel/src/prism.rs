@@ -21,12 +21,11 @@
 pub mod arc_conversion;
 pub mod bounds;
 pub mod bridge;
+pub mod circles;
 pub mod extrude;
 pub mod fill;
 pub mod fit;
-pub mod gusset;
 pub mod measure;
-pub mod member;
 pub mod placement;
 pub mod profile;
 pub mod read;

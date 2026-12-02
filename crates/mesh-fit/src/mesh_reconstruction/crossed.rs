@@ -20,15 +20,15 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use crate::kernel::Kernel;
-use crate::math::{det, Vec2, Vec3};
-use crate::prism::profile::{Loop2, Region2, Seg2};
-use crate::{Brep, Result, SolidError};
+use solidcore::kernel::Kernel;
+use solidcore::math::{Vec2, Vec3, det};
+use solidcore::prism::profile::{Loop2, Region2, Seg2};
+use solidcore::{Brep, Result, SolidError};
 
 use super::curves::certified;
-use super::geometry::{distance_to_segment, MeshPlane, PlanarVector};
+use super::geometry::{MeshPlane, PlanarVector, distance_to_segment};
 use super::parts::{self, MAX_FACES};
-use super::{invalid, native, prism, Prism, Sides, TriMesh, MAX_WALL_WORK};
+use super::{MAX_WALL_WORK, Prism, Sides, TriMesh, invalid, native, prism};
 
 /// Why [`reconstruct`] keeps the source's facets.
 #[derive(Debug)]
@@ -44,25 +44,19 @@ pub(super) enum Refused {
 
 /// Intersect the extrusions of every axis with matching caps, at least two, when the source is
 /// the boundary of that intersection and has its volume. Cancellation is the only error.
-pub(super) fn reconstruct(
-    k: &mut Kernel,
-    mesh: &TriMesh,
-    tolerance: f64,
-) -> Result<std::result::Result<Brep, Refused>> {
+pub(super) fn reconstruct(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<std::result::Result<Brep, Refused>> {
     refusal(candidate(k, mesh, tolerance))
 }
 
 /// The answer of [`reconstruct`] from the candidate's. An error that may stand for a kernel
 /// failure status is [`Refused::Failed`]; one that no status stands for (a stop the caller asked
-/// for, an unported call, a port invariant), which [`crate::error::native_failure`] passes on,
+/// for, an unported call, a port invariant), which [`solidcore::error::native_failure`] passes on,
 /// stays an error.
-pub(super) fn refusal(
-    candidate: Result<Option<Brep>>,
-) -> Result<std::result::Result<Brep, Refused>> {
+pub(super) fn refusal(candidate: Result<Option<Brep>>) -> Result<std::result::Result<Brep, Refused>> {
     match candidate {
         Ok(Some(body)) => Ok(Ok(body)),
         Ok(None) => Ok(Err(Refused::NotAnIntersection)),
-        Err(error) => match crate::error::native_failure::<()>(Err(error.clone())) {
+        Err(error) => match solidcore::error::native_failure::<()>(Err(error.clone())) {
             Ok(_) => Ok(Err(Refused::Failed(error))),
             Err(_) => Err(error),
         },
@@ -76,10 +70,7 @@ fn candidate(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Br
     for (axis, _) in parts::axes(mesh) {
         k.check_cancelled("reconstruct mesh")?;
         // A normal within the source's rounding of an axis already taken is that axis.
-        if prisms
-            .iter()
-            .any(|p| size * p.axis.cross(axis).length() <= p.epsilon * 3.)
-        {
+        if prisms.iter().any(|p| size * p.axis.cross(axis).length() <= p.epsilon * 3.) {
             continue;
         }
         if let Some(found) = prism(k, mesh, axis, tolerance, Sides::Any)? {
@@ -89,11 +80,7 @@ fn candidate(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Br
     let Some(epsilon) = prisms.get(1).map(|p| p.epsilon) else {
         return Ok(None);
     };
-    let segments: usize = prisms
-        .iter()
-        .flat_map(|p| &p.loops)
-        .map(|lp| lp.segs.len())
-        .sum();
+    let segments: usize = prisms.iter().flat_map(|p| &p.loops).map(|lp| lp.segs.len()).sum();
     let samples = mesh.positions.len() + mesh.triangles.len();
     if samples.saturating_mul(segments) > MAX_WALL_WORK {
         return Ok(None);
@@ -102,13 +89,8 @@ fn candidate(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Br
     // first outline holds every triangle whose corners it holds, and a circle's inside less the
     // tolerance is a disk a triangle can be measured against.
     let straight = epsilon / size.max(1.);
-    let sections_fit = prisms.first().is_some_and(
-        |first| matches!(first.regions.as_slice(), [region] if convex(&region.outer, straight)),
-    ) && prisms
-        .iter()
-        .flat_map(|p| &p.regions)
-        .flat_map(|region| &region.holes)
-        .all(|hole| circle(hole).is_some());
+    let sections_fit = prisms.first().is_some_and(|first| matches!(first.regions.as_slice(), [region] if convex(&region.outer, straight)))
+        && prisms.iter().flat_map(|p| &p.regions).flat_map(|region| &region.holes).all(|hole| circle(hole).is_some());
     if !sections_fit {
         return Ok(None);
     }
@@ -124,35 +106,21 @@ fn candidate(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Br
     let mut area = 0.;
     for &[a, b, c] in &mesh.triangles {
         k.check_cancelled("reconstruct mesh")?;
-        let (Some(&a), Some(&b), Some(&c)) = (
-            mesh.positions.get(a as usize),
-            mesh.positions.get(b as usize),
-            mesh.positions.get(c as usize),
-        ) else {
+        let (Some(&a), Some(&b), Some(&c)) = (mesh.positions.get(a as usize), mesh.positions.get(b as usize), mesh.positions.get(c as usize)) else {
             return Err(invalid("missing triangle vertex"));
         };
         area += (b - a).cross(c - a).length() * 0.5;
         // A face of the solid built below lies on the first extrusion or on a later one's
         // hole: a triangle on a later extrusion's outline or cap would be material it keeps.
         let corners = [a, b, c];
-        let on_first = prisms
-            .first()
-            .is_some_and(|first| bounds(first, corners, tolerance, Bound::Whole));
-        if !on_first
-            && !prisms
-                .iter()
-                .skip(1)
-                .any(|prism| bounds(prism, corners, tolerance, Bound::Holes))
-        {
+        let on_first = prisms.first().is_some_and(|first| bounds(first, corners, tolerance, Bound::Whole));
+        if !on_first && !prisms.iter().skip(1).any(|prism| bounds(prism, corners, tolerance, Bound::Holes)) {
             return Ok(None);
         }
         // A wall triangle runs along its own axis and can cross another extrusion's hole with
         // its corners outside it, as the wall of a bore over a web the next bore does not cut:
         // the solid built below has no material there.
-        if !prisms
-            .iter()
-            .all(|prism| clear_of_holes(prism, corners, tolerance))
-        {
+        if !prisms.iter().all(|prism| clear_of_holes(prism, corners, tolerance)) {
             return Ok(None);
         }
     }
@@ -188,10 +156,7 @@ fn candidate(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Br
                     }
                 }
             }
-            let tool = Region2 {
-                outer,
-                holes: Vec::new(),
-            };
+            let tool = Region2 { outer, holes: Vec::new() };
             let length = prism.hi - prism.lo + 2. * size;
             let Some(tool) = native::extrude(k, &start.frame(), &[tool], length)? else {
                 return Ok(None);
@@ -214,10 +179,7 @@ fn candidate(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Br
     let Some(volume) = native::volume(k, &mut body)? else {
         return Ok(None);
     };
-    if !original.is_finite()
-        || original <= 0.
-        || (volume - original).abs() > area * tolerance + epsilon * det::powi(size, 2)
-    {
+    if !original.is_finite() || original <= 0. || (volume - original).abs() > area * tolerance + epsilon * det::powi(size, 2) {
         return Ok(None);
     }
     Ok(Some(body))
@@ -232,11 +194,7 @@ fn inside(prism: &Prism, p: Vec3, tolerance: f64) -> bool {
     let q = prism.plane.to_local(p);
     let mut held = false;
     for lp in &prism.loops {
-        if lp
-            .segs
-            .iter()
-            .any(|s| distance_to_segment(s, q) <= tolerance)
-        {
+        if lp.segs.iter().any(|s| distance_to_segment(s, q) <= tolerance) {
             return true;
         }
         match lp.holds(q) {
@@ -250,12 +208,7 @@ fn inside(prism: &Prism, p: Vec3, tolerance: f64) -> bool {
 /// The centre and radius of a hole that is one full circle, as [`super::prism`] fits a bore.
 pub(super) fn circle(hole: &Loop2) -> Option<(Vec2, f64)> {
     match hole.segs.as_slice() {
-        [Seg2::Arc {
-            center,
-            radius,
-            sweep,
-            ..
-        }] if sweep.abs() >= TAU => Some((*center, *radius)),
+        [Seg2::Arc { center, radius, sweep, .. }] if sweep.abs() >= TAU => Some((*center, *radius)),
         _ => None,
     }
 }
@@ -265,8 +218,7 @@ pub(super) fn circle(hole: &Loop2) -> Option<(Vec2, f64)> {
 /// it holds. A turn back on itself (half a turn at a corner) or a second time round is not.
 pub(super) fn convex(outline: &Loop2, straight: f64) -> bool {
     // A segment's direction where it starts and ends, and which way it turns between.
-    let tangent =
-        |angle: f64, sweep: f64| Vec2::new(-det::sin(angle), det::cos(angle)) * sweep.signum();
+    let tangent = |angle: f64, sweep: f64| Vec2::new(-det::sin(angle), det::cos(angle)) * sweep.signum();
     let mut ends = Vec::new();
     for seg in &outline.segs {
         match *seg {
@@ -306,11 +258,7 @@ fn clear_of_holes(prism: &Prism, corners: [Vec3; 3], tolerance: f64) -> bool {
         .regions
         .iter()
         .flat_map(|region| &region.holes)
-        .all(|hole| {
-            circle(hole).is_some_and(|(center, radius)| {
-                distance_to_triangle(&projected, center) >= radius - tolerance
-            })
-        })
+        .all(|hole| circle(hole).is_some_and(|(center, radius)| distance_to_triangle(&projected, center) >= radius - tolerance))
 }
 
 /// The distance from `point` to the triangle `corners`, zero on or inside it.
@@ -321,10 +269,7 @@ fn distance_to_triangle(corners: &[Vec2; 3], point: Vec2) -> f64 {
     if turns.iter().all(|&t| t >= 0.) || turns.iter().all(|&t| t <= 0.) {
         return 0.;
     }
-    sides
-        .iter()
-        .map(|&(a, b)| distance_to_segment(&Seg2::Line { a, b }, point))
-        .fold(f64::INFINITY, f64::min)
+    sides.iter().map(|&(a, b)| distance_to_segment(&Seg2::Line { a, b }, point)).fold(f64::INFINITY, f64::min)
 }
 
 /// Which part of an extrusion's boundary a triangle may lie on.
@@ -341,27 +286,16 @@ enum Bound {
 /// the part of the boundary `bound` allows.
 fn bounds(prism: &Prism, corners: [Vec3; 3], tolerance: f64, bound: Bound) -> bool {
     let heights = corners.map(|p| p.dot(prism.axis));
-    if bound == Bound::Whole
-        && [prism.lo, prism.hi]
-            .iter()
-            .any(|level| heights.iter().all(|h| (h - level).abs() <= prism.epsilon))
-    {
+    if bound == Bound::Whole && [prism.lo, prism.hi].iter().any(|level| heights.iter().all(|h| (h - level).abs() <= prism.epsilon)) {
         return true;
     }
-    if !heights
-        .iter()
-        .all(|h| (prism.lo - tolerance..=prism.hi + tolerance).contains(h))
-    {
+    if !heights.iter().all(|h| (prism.lo - tolerance..=prism.hi + tolerance).contains(h)) {
         return false;
     }
     let projected = corners.map(|p| prism.plane.to_local(p));
     let walls = |lp: &Loop2| certified(&projected, &lp.segs, tolerance);
     match bound {
         Bound::Whole => prism.loops.iter().any(walls),
-        Bound::Holes => prism
-            .regions
-            .iter()
-            .flat_map(|region| &region.holes)
-            .any(walls),
+        Bound::Holes => prism.regions.iter().flat_map(|region| &region.holes).any(walls),
     }
 }

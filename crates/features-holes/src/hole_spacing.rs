@@ -12,12 +12,12 @@
 //! compared to the kernel's zone tolerance for a model of the pattern's size
 //! ([`size_estimate_to_zone_tol_3d`]).
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::TAU;
 
-use crate::error::{Result, SolidError};
-use crate::geom::tol::size_estimate_to_zone_tol_3d;
-use crate::geom::vector3d::Vec3;
+use solidcore::error::{Result, SolidError};
+use solidcore::geom::tol::size_estimate_to_zone_tol_3d;
+use solidcore::geom::vector3d::Vec3;
 
 /// The most items one call takes.
 pub const MAX_ITEMS: usize = 64;
@@ -76,10 +76,7 @@ pub struct Spacing {
 }
 
 fn refused(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput {
-        operation: "geom::hole_spacing::spacing",
-        reason,
-    }
+    SolidError::InvalidInput { operation: "geom::hole_spacing::spacing", reason }
 }
 
 fn valid(p: [f64; 3]) -> bool {
@@ -102,11 +99,7 @@ fn farthest(points: &[Vec3]) -> Option<(usize, usize, f64)> {
 
 /// The pitch of `gaps` and the gaps that differ from it, see [`Spacing::pitch`].
 fn pitch_of(gaps: &[f64], tol: f64) -> (bool, Option<f64>, Vec<usize>) {
-    let (lo, hi) = gaps
-        .iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), g| {
-            (lo.min(*g), hi.max(*g))
-        });
+    let (lo, hi) = gaps.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), g| (lo.min(*g), hi.max(*g)));
     if hi - lo <= tol {
         let mean = gaps.iter().sum::<f64>() / gaps.len().max(1) as f64;
         return (true, Some(mean), Vec::new());
@@ -125,12 +118,7 @@ fn pitch_of(gaps: &[f64], tol: f64) -> (bool, Option<f64>, Vec<usize>) {
     }
     match best {
         Some((like, pitch)) if like >= 2 => {
-            let odd = gaps
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| (*g - pitch).abs() > tol)
-                .map(|(i, _)| i)
-                .collect();
+            let odd = gaps.iter().enumerate().filter(|(_, g)| (*g - pitch).abs() > tol).map(|(i, _)| i).collect();
             (false, Some(pitch), odd)
         }
         _ => (false, None, Vec::new()),
@@ -139,10 +127,7 @@ fn pitch_of(gaps: &[f64], tol: f64) -> (bool, Option<f64>, Vec<usize>) {
 
 /// The gaps of `points` taken in `order`, with the closing gap of a circle when `closed`.
 fn gaps_of(points: &[Vec3], order: &[usize], closed: bool) -> (Vec<f64>, Vec<[[f64; 3]; 2]>) {
-    let ordered: Vec<Vec3> = order
-        .iter()
-        .filter_map(|i| points.get(*i).copied())
-        .collect();
+    let ordered: Vec<Vec3> = order.iter().filter_map(|i| points.get(*i).copied()).collect();
     let mut pairs: Vec<(Vec3, Vec3)> = ordered
         .windows(2)
         .filter_map(|w| match w {
@@ -153,13 +138,7 @@ fn gaps_of(points: &[Vec3], order: &[usize], closed: bool) -> (Vec<f64>, Vec<[[f
     if let (true, Some(first), Some(last)) = (closed, ordered.first(), ordered.last()) {
         pairs.push((*last, *first));
     }
-    (
-        pairs.iter().map(|(a, b)| a.distance(*b)).collect(),
-        pairs
-            .iter()
-            .map(|(a, b)| [a.to_array(), b.to_array()])
-            .collect(),
-    )
+    (pairs.iter().map(|(a, b)| a.distance(*b)).collect(), pairs.iter().map(|(a, b)| [a.to_array(), b.to_array()]).collect())
 }
 
 /// The spacing of round items, each its centre and its axis direction (any length but zero).
@@ -174,31 +153,22 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
         return Err(refused("the spacing takes 2 to 64 round items"));
     }
     if items.iter().any(|(c, a)| !valid(*c) || !valid(*a)) {
-        return Err(refused(
-            "a centre or an axis is not finite or is out of range",
-        ));
+        return Err(refused("a centre or an axis is not finite or is out of range"));
     }
     let mut axes = Vec::new();
     for (_, a) in items {
         // Any length but zero has a direction, however short.
-        let (_, unit) = Vec3::from_array(*a)
-            .length_and_unit()
-            .ok_or_else(|| refused("an axis has no direction"))?;
+        let (_, unit) = Vec3::from_array(*a).length_and_unit().ok_or_else(|| refused("an axis has no direction"))?;
         axes.push(unit);
     }
     let (Some(normal), Some((origin, _))) = (axes.first().copied(), items.first()) else {
         return Err(refused("the spacing takes 2 to 64 round items"));
     };
     if axes.iter().any(|a| a.cross(normal).length() > PARALLEL) {
-        return Err(refused(
-            "the round items must share one axis direction to measure their spacing",
-        ));
+        return Err(refused("the round items must share one axis direction to measure their spacing"));
     }
     let origin = Vec3::from_array(*origin);
-    let points: Vec<Vec3> = items
-        .iter()
-        .map(|(c, _)| Vec3::from_array(*c).project_point_to_plane(origin, normal))
-        .collect();
+    let points: Vec<Vec3> = items.iter().map(|(c, _)| Vec3::from_array(*c).project_point_to_plane(origin, normal)).collect();
     let Some((i, j, size)) = farthest(&points) else {
         return Err(refused("the spacing takes 2 to 64 round items"));
     };
@@ -207,10 +177,7 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
     // size, not with the size). Centres that close share one centre, and a centre that far from
     // a line or a circle is off it.
     let tol = size_estimate_to_zone_tol_3d(size);
-    let shared = points
-        .iter()
-        .enumerate()
-        .any(|(k, a)| points.iter().skip(k + 1).any(|b| a.distance(*b) <= tol));
+    let shared = points.iter().enumerate().any(|(k, a)| points.iter().skip(k + 1).any(|b| a.distance(*b) <= tol));
     if shared {
         return Err(refused("two of the round items share one centre"));
     }
@@ -220,20 +187,8 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
     // The plane's frame: `u` along the farthest pair, from the one given first; `v` square to it.
     let u = (b - a) / size;
     let v = normal.cross(u);
-    let planar: Vec<(f64, f64)> = points
-        .iter()
-        .map(|p| ((*p - a).dot(u), (*p - a).dot(v)))
-        .collect();
-    let off_line = planar
-        .iter()
-        .enumerate()
-        .fold((0usize, 0.0f64), |(at, far), (k, (_, y))| {
-            if y.abs() > far.abs() {
-                (k, *y)
-            } else {
-                (at, far)
-            }
-        });
+    let planar: Vec<(f64, f64)> = points.iter().map(|p| ((*p - a).dot(u), (*p - a).dot(v))).collect();
+    let off_line = planar.iter().enumerate().fold((0usize, 0.0f64), |(at, far), (k, (_, y))| if y.abs() > far.abs() { (k, *y) } else { (at, far) });
 
     let mut order: Vec<usize> = (0..points.len()).collect();
     let mut pattern = Pattern::None;
@@ -250,18 +205,11 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
         let y0 = (cx * cx + cy * cy - size * cx) / (2.0 * cy);
         let radius = det::hypot(x0, y0);
         // The circle of centres within the limit can be larger than the limit.
-        let on_circle = radius.is_finite()
-            && planar
-                .iter()
-                .all(|(x, y)| (det::hypot(x - x0, y - y0) - radius).abs() <= tol);
+        let on_circle = radius.is_finite() && planar.iter().all(|(x, y)| (det::hypot(x - x0, y - y0) - radius).abs() <= tol);
         if on_circle {
             pattern = Pattern::Circle;
             // Round the axis from the item given first.
-            let angle = |k: &usize| {
-                planar
-                    .get(*k)
-                    .map_or(0.0, |(x, y)| det::atan2(y - y0, x - x0))
-            };
+            let angle = |k: &usize| planar.get(*k).map_or(0.0, |(x, y)| det::atan2(y - y0, x - x0));
             let start = angle(&0);
             let turn = |k: &usize| (angle(k) - start).rem_euclid(TAU);
             order.sort_by(|p, q| turn(p).total_cmp(&turn(q)));
@@ -276,20 +224,12 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
             if let Some(last) = angles.last() {
                 angles_deg.push((TAU - last).to_degrees());
             }
-            centre = Some(PitchCircle {
-                diameter: 2.0 * radius,
-                centre: (a + u * x0 + v * y0).to_array(),
-                angles_deg,
-                angle_pitch_deg: None,
-            });
+            centre = Some(PitchCircle { diameter: 2.0 * radius, centre: (a + u * x0 + v * y0).to_array(), angles_deg, angle_pitch_deg: None });
         }
     }
 
     let (gaps, gap_points) = gaps_of(&points, &order, pattern == Pattern::Circle);
-    let span = match (
-        order.first().and_then(|k| points.get(*k)),
-        order.last().and_then(|k| points.get(*k)),
-    ) {
+    let span = match (order.first().and_then(|k| points.get(*k)), order.last().and_then(|k| points.get(*k))) {
         (Some(first), Some(last)) => first.distance(*last),
         _ => 0.0,
     };
@@ -297,17 +237,7 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
     if let (true, Some(circle)) = (even, centre.as_mut()) {
         circle.angle_pitch_deg = Some(360.0 / circle.angles_deg.len().max(1) as f64);
     }
-    Ok(Spacing {
-        pattern,
-        order,
-        gaps,
-        gap_points,
-        span,
-        even,
-        pitch,
-        odd_gaps,
-        circle: centre,
-    })
+    Ok(Spacing { pattern, order, gaps, gap_points, span, even, pitch, odd_gaps, circle: centre })
 }
 
 #[cfg(test)]
@@ -323,9 +253,7 @@ mod tests {
     #[test]
     fn a_row_of_five_holes_is_even() {
         // Five M3 holes at 88.75 along a panel edge, the cylinders' middles at varying depths.
-        let items: Vec<_> = (0..5)
-            .map(|k| ([22.5 + 88.75 * f64::from(k), 20.0, f64::from(k % 2)], Z))
-            .collect();
+        let items: Vec<_> = (0..5).map(|k| ([22.5 + 88.75 * f64::from(k), 20.0, f64::from(k % 2)], Z)).collect();
         let s = spacing(&items).unwrap();
         assert_eq!(s.pattern, Pattern::Line);
         assert_eq!(s.order, vec![0, 1, 2, 3, 4]);
@@ -341,10 +269,7 @@ mod tests {
 
     #[test]
     fn a_hole_left_out_of_a_row_is_the_odd_gap() {
-        let items: Vec<_> = [0.0, 88.75, 266.25, 355.0]
-            .iter()
-            .map(|x| ([*x, 0.0, 0.0], Z))
-            .collect();
+        let items: Vec<_> = [0.0, 88.75, 266.25, 355.0].iter().map(|x| ([*x, 0.0, 0.0], Z)).collect();
         let s = spacing(&items).unwrap();
         assert_eq!(s.pattern, Pattern::Line);
         assert!(!s.even);
@@ -367,10 +292,7 @@ mod tests {
 
     #[test]
     fn gaps_with_no_two_alike_have_no_pitch() {
-        let items: Vec<_> = [0.0, 10.0, 25.0, 45.0]
-            .iter()
-            .map(|x| ([*x, 0.0, 0.0], Z))
-            .collect();
+        let items: Vec<_> = [0.0, 10.0, 25.0, 45.0].iter().map(|x| ([*x, 0.0, 0.0], Z)).collect();
         let s = spacing(&items).unwrap();
         assert!(!s.even && s.pitch.is_none() && s.odd_gaps.is_empty());
     }
@@ -380,10 +302,7 @@ mod tests {
         // Six holes on a 80 mm pitch circle about (10, -5), given out of order.
         let hole = |k: u32| {
             let t = (f64::from(k) * 60.0 + 15.0).to_radians();
-            (
-                [10.0 + 40.0 * det::cos(t), -5.0 + 40.0 * det::sin(t), 3.0],
-                Z,
-            )
+            ([10.0 + 40.0 * det::cos(t), -5.0 + 40.0 * det::sin(t), 3.0], Z)
         };
         let s = spacing(&[hole(0), hole(3), hole(1), hole(5), hole(2), hole(4)]).unwrap();
         assert_eq!(s.pattern, Pattern::Circle);
@@ -393,11 +312,7 @@ mod tests {
         assert!(close(c.diameter, 80.0));
         assert!(close(c.centre[0], 10.0) && close(c.centre[1], -5.0) && close(c.centre[2], 3.0));
         assert_eq!(c.angles_deg.len(), 6);
-        assert!(
-            c.angles_deg.iter().all(|a| close(*a, 60.0)),
-            "{:?}",
-            c.angles_deg
-        );
+        assert!(c.angles_deg.iter().all(|a| close(*a, 60.0)), "{:?}", c.angles_deg);
         // The chord of 60° on radius 40 is 40.
         assert_eq!(s.gaps.len(), 6);
         assert!(s.gaps.iter().all(|g| close(*g, 40.0)));
@@ -424,10 +339,7 @@ mod tests {
     fn near_holes_on_a_long_row_are_not_one_centre() {
         // Holes 1 apart on a row 2 000 000 long: a tolerance that grew with the row's length
         // would take the first two for one hole.
-        let items: Vec<_> = [0.0, 1.0, 2.0e6]
-            .iter()
-            .map(|x| ([*x, 0.0, 0.0], Z))
-            .collect();
+        let items: Vec<_> = [0.0, 1.0, 2.0e6].iter().map(|x| ([*x, 0.0, 0.0], Z)).collect();
         let s = spacing(&items).unwrap();
         assert_eq!(s.pattern, Pattern::Line);
         assert!(close(s.gaps[0], 1.0) && close(s.gaps[1], 1_999_999.0) && close(s.span, 2.0e6));
@@ -437,14 +349,7 @@ mod tests {
 
     #[test]
     fn a_short_axis_has_a_direction_and_a_circle_may_pass_the_coordinate_limit() {
-        let row = |axis: [f64; 3]| {
-            spacing(&[
-                ([0.0; 3], axis),
-                ([5.0, 0.0, 0.0], Z),
-                ([10.0, 0.0, 0.0], Z),
-            ])
-            .unwrap()
-        };
+        let row = |axis: [f64; 3]| spacing(&[([0.0; 3], axis), ([5.0, 0.0, 0.0], Z), ([10.0, 0.0, 0.0], Z)]).unwrap();
         assert_eq!(row([0.0, 0.0, 5.0e-13]), row(Z));
         // Four centres at the limit: their circle's radius is sqrt(2) times it.
         let far = 1.0e9;
@@ -459,12 +364,7 @@ mod tests {
 
     #[test]
     fn centres_on_no_line_or_circle_keep_their_order() {
-        let items = [
-            ([0.0, 0.0, 0.0], Z),
-            ([10.0, 0.0, 0.0], Z),
-            ([10.0, 10.0, 0.0], Z),
-            ([3.0, 4.0, 0.0], Z),
-        ];
+        let items = [([0.0, 0.0, 0.0], Z), ([10.0, 0.0, 0.0], Z), ([10.0, 10.0, 0.0], Z), ([3.0, 4.0, 0.0], Z)];
         let s = spacing(&items).unwrap();
         assert_eq!(s.pattern, Pattern::None);
         assert_eq!(s.order, vec![0, 1, 2, 3]);
@@ -481,15 +381,8 @@ mod tests {
         // Two picks on one hole's axis, at different depths.
         let shared = [([0.0; 3], Z), ([5.0, 0.0, 0.0], Z), ([5.0, 0.0, 9.0], Z)];
         assert_eq!(reason(&shared), "two of the round items share one centre");
-        let skew = [
-            ([0.0; 3], Z),
-            ([5.0, 0.0, 0.0], Z),
-            ([9.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
-        ];
-        assert_eq!(
-            reason(&skew),
-            "the round items must share one axis direction to measure their spacing"
-        );
+        let skew = [([0.0; 3], Z), ([5.0, 0.0, 0.0], Z), ([9.0, 0.0, 0.0], [1.0, 0.0, 0.0])];
+        assert_eq!(reason(&skew), "the round items must share one axis direction to measure their spacing");
         // Opposite axes are parallel.
         assert!(spacing(&[([0.0; 3], Z), ([5.0, 0.0, 0.0], [0.0, 0.0, -1.0])]).is_ok());
         assert!(spacing(&[([0.0; 3], Z)]).is_err());

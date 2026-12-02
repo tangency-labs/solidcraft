@@ -3,19 +3,19 @@
 //! values ([`ops::Fold`], [`ops::Bent`], [`ops::hermite::Smooth`]); the refusals are converted
 //! variant for variant.
 
-use solidcore_ops::develop as ops;
-use solidcore_ops::develop::{BendOps as _, LapOps as _, Rigid2Ops as _, Rigid3Ops as _};
+use crate::api::{
+    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, Develop, Folded, HoleBend, HoleRefusal,
+    JointRefusal, PanelRefusal, Refusal, RuleRefusal,
+};
+use crate::ops;
+use crate::ops::{BendOps as _, LapOps as _, Rigid2Ops as _, Rigid3Ops as _};
 use solidcore_record::brep::Curve;
 use solidcore_record::develop::{
     Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::develop::{
-    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, Develop, Folded, HoleBend, HoleRefusal,
-    JointRefusal, PanelRefusal, Refusal, RuleRefusal,
-};
 
-use super::Solidcore;
+use solidcraft_kernel::backend::Solidcore;
 
 /// The kernel's refusal of a layout or fold, as the interface's.
 fn refusal(r: ops::Refusal) -> Refusal {

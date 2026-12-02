@@ -10,13 +10,13 @@
 //! fine as the outlines are: with chords of a few thousandths of a millimetre it is good to a
 //! millionth.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::cell::Cell;
 
-use crate::error::teeth::{TeethFailure, Why};
-use crate::teeth::outline::{rotated, Outline, Point, Ring};
-use crate::teeth::MAX_LENGTH;
-use crate::SolidError;
+use crate::MAX_LENGTH;
+use crate::outline::{Outline, Point, Ring, rotated};
+use solidcore::SolidError;
+use solidcore::error::teeth::{TeethFailure, Why};
 
 /// On which side of its outline a part's material is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,61 +39,40 @@ pub const MAX_POINTS: usize = 8_000_000;
 
 impl Body {
     /// A part from its outline, a closed chain of at least three points that runs counter-clockwise
-    /// (as [`crate::teeth::Outline::points`] gives it), without repeating the first point, and does
+    /// (as [`crate::Outline::points`] gives it), without repeating the first point, and does
     /// not cross itself. Points that meet, chords that share an end and stretches that only touch
     /// do not cross.
-    pub fn new(points: Vec<Point>, material: Material) -> crate::Result<Body> {
-        Body::new_typed(points, material)
-            .map_err(|e| SolidError::teeth("teeth::mesh::Body::new", e))
+    pub fn new(points: Vec<Point>, material: Material) -> solidcore::Result<Body> {
+        Body::new_typed(points, material).map_err(|e| SolidError::teeth("teeth::mesh::Body::new", e))
     }
 
     /// [`Body::new`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
     pub(crate) fn new_typed(points: Vec<Point>, material: Material) -> Result<Body, TeethFailure> {
         if points.len() < 3 || points.len() > MAX_POINTS {
             let (value, up_to) = (points.len() as f64, MAX_POINTS as f64);
-            return Err(TeethFailure::OutOfRange {
-                what: "points of the outline",
-                value,
-                above: 2.0,
-                up_to,
-            });
+            return Err(TeethFailure::OutOfRange { what: "points of the outline", value, above: 2.0, up_to });
         }
-        if points
-            .iter()
-            .flatten()
-            .any(|v| !(v.is_finite() && v.abs() <= MAX_LENGTH))
-        {
+        if points.iter().flatten().any(|v| !(v.is_finite() && v.abs() <= MAX_LENGTH)) {
             return Err(TeethFailure::Invalid(Why::BodyNotFinite));
         }
-        let ring = Ring {
-            chain: &points,
-            teeth: 1,
-        };
+        let ring = Ring { chain: &points, teeth: 1 };
         if !(ring.doubled_area() > 0.0) {
             return Err(TeethFailure::Invalid(Why::NotCounterClockwise));
         }
-        let size = points
-            .iter()
-            .flatten()
-            .fold(0.0_f64, |most, v| most.max(v.abs()));
+        let size = points.iter().flatten().fold(0.0_f64, |most, v| most.max(v.abs()));
         if ring.crosses_itself(1e-9 * (1.0 + size))? {
             return Err(TeethFailure::Invalid(Why::BodyCrossesItself));
         }
         Ok(Body { points, material })
     }
 
-    /// A part from an outline, which [`crate::teeth::Outline::new`] has already checked as
+    /// A part from an outline, which [`crate::Outline::new`] has already checked as
     /// [`Body::new`] would.
     pub(super) fn of_outline(outline: &Outline, material: Material) -> Result<Body, TeethFailure> {
         let points = outline.points();
         if points.len() < 3 || points.len() > MAX_POINTS {
             let (value, up_to) = (points.len() as f64, MAX_POINTS as f64);
-            return Err(TeethFailure::OutOfRange {
-                what: "points of the outline",
-                value,
-                above: 2.0,
-                up_to,
-            });
+            return Err(TeethFailure::OutOfRange { what: "points of the outline", value, above: 2.0, up_to });
         }
         Ok(Body { points, material })
     }
@@ -102,16 +81,8 @@ impl Body {
     /// its axis is at `axis`.
     #[must_use]
     pub fn placed(&self, angle: f64, axis: Point) -> Body {
-        let points = self
-            .points
-            .iter()
-            .map(|&p| rotated(p, angle))
-            .map(|[x, y]| [x + axis[0], y + axis[1]])
-            .collect();
-        Body {
-            points,
-            material: self.material,
-        }
+        let points = self.points.iter().map(|&p| rotated(p, angle)).map(|[x, y]| [x + axis[0], y + axis[1]]).collect();
+        Body { points, material: self.material }
     }
 
     /// The points of the outline.
@@ -127,10 +98,7 @@ impl Body {
 
 /// The chords of a closed chain: each point with the next, the last with the first.
 fn edges(points: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
-    points
-        .iter()
-        .copied()
-        .zip(points.iter().copied().cycle().skip(1))
+    points.iter().copied().zip(points.iter().copied().cycle().skip(1))
 }
 
 /// The smallest distance found between two parts.
@@ -166,13 +134,13 @@ pub struct Gap {
 /// measurement would need more than [`MOST_WORK`] comparisons are refused rather than measured
 /// slowly. Parts with points that are not numbers (a body placed at a turn or a place that is not a
 /// number) are refused.
-pub fn gap(a: &Body, b: &Body, reach: f64) -> crate::Result<Option<Gap>> {
+pub fn gap(a: &Body, b: &Body, reach: f64) -> solidcore::Result<Option<Gap>> {
     gap_typed(a, b, reach).map_err(|e| SolidError::teeth("teeth::mesh::gap", e))
 }
 
 /// [`gap`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
 pub(crate) fn gap_typed(a: &Body, b: &Body, reach: f64) -> Result<Option<Gap>, TeethFailure> {
-    let reach = crate::teeth::in_range("reach", reach, 0.0, MAX_LENGTH)?;
+    let reach = crate::in_range("reach", reach, 0.0, MAX_LENGTH)?;
     let mut size = 0.0_f64;
     for v in a.points.iter().chain(&b.points).flatten() {
         if !v.is_finite() {
@@ -182,25 +150,13 @@ pub(crate) fn gap_typed(a: &Body, b: &Body, reach: f64) -> Result<Option<Gap>, T
     }
     let finest = 1e-9 * (1.0 + size);
     if !(reach > finest) {
-        return Err(TeethFailure::OutOfRange {
-            what: "reach",
-            value: reach,
-            above: finest,
-            up_to: MAX_LENGTH,
-        });
+        return Err(TeethFailure::OutOfRange { what: "reach", value: reach, above: finest, up_to: MAX_LENGTH });
     }
     // No two points of the parts are farther apart than the corners of the box about both: a reach
     // beyond that finds nothing more.
-    let corners = |pick: fn(f64, f64) -> f64, start: f64| {
-        a.points
-            .iter()
-            .chain(&b.points)
-            .fold([start, start], |[x, y], p| [pick(x, p[0]), pick(y, p[1])])
-    };
-    let (low, high) = (
-        corners(f64::min, f64::INFINITY),
-        corners(f64::max, f64::NEG_INFINITY),
-    );
+    let corners =
+        |pick: fn(f64, f64) -> f64, start: f64| a.points.iter().chain(&b.points).fold([start, start], |[x, y], p| [pick(x, p[0]), pick(y, p[1])]);
+    let (low, high) = (corners(f64::min, f64::INFINITY), corners(f64::max, f64::NEG_INFINITY));
     let reach = reach.min(2.0 * det::hypot(high[0] - low[0], high[1] - low[1]) + finest);
     let (grid_a, grid_b) = (Grid::new(a, reach), Grid::new(b, reach));
     let too_much = || grid_a.work.get().saturating_add(grid_b.work.get()) > MOST_WORK;
@@ -236,15 +192,10 @@ pub(crate) fn gap_typed(a: &Body, b: &Body, reach: f64) -> Result<Option<Gap>, T
                     // though the point looked from is not in the other's (a corner of the other
                     // part over a long side of this one). The other part's own points find that,
                     // unless the distance is close to the reach.
-                    if distance >= 0.0
-                        && distance * distance + stride * stride / 4.0 > reach * reach
-                    {
+                    if distance >= 0.0 && distance * distance + stride * stride / 4.0 > reach * reach {
                         if let Some(back) = own.signed(nearest, reach) {
                             if back < 0.0 && least.is_none_or(|least| back < least.distance) {
-                                least = Some(Gap {
-                                    distance: back,
-                                    at: nearest,
-                                });
+                                least = Some(Gap { distance: back, at: nearest });
                             }
                         }
                     }
@@ -284,10 +235,7 @@ const TOO_INTRICATE: TeethFailure = TeethFailure::Invalid(Why::MeasureTooIntrica
 /// parts together would otherwise need more than four points along their chords for each of their
 /// own points, and a million more.
 fn stride(a: &Body, b: &Body, reach: f64) -> f64 {
-    let total: f64 = edges(&a.points)
-        .chain(edges(&b.points))
-        .map(|(p, q)| det::hypot(p[0] - q[0], p[1] - q[1]))
-        .sum();
+    let total: f64 = edges(&a.points).chain(edges(&b.points)).map(|(p, q)| det::hypot(p[0] - q[0], p[1] - q[1])).sum();
     let most = 4.0 * (a.points.len() + b.points.len()) as f64 + 1_000_000.0;
     reach.max(total / most)
 }
@@ -297,14 +245,7 @@ fn stride(a: &Body, b: &Body, reach: f64) -> f64 {
 /// chords alone, so it is the same wherever the parts are placed and however they are turned.
 pub(super) fn looked_from(a: &Body, b: &Body, reach: f64) -> f64 {
     let stride = stride(a, b, reach);
-    edges(&a.points)
-        .chain(edges(&b.points))
-        .map(|(p, q)| {
-            (det::hypot(p[0] - q[0], p[1] - q[1]) / stride)
-                .ceil()
-                .max(1.0)
-        })
-        .sum()
+    edges(&a.points).chain(edges(&b.points)).map(|(p, q)| (det::hypot(p[0] - q[0], p[1] - q[1]) / stride).ceil().max(1.0)).sum()
 }
 
 /// The points a chord is looked at from: its start, and points along it no farther apart than
@@ -322,9 +263,7 @@ fn along(p: Point, q: Point, stride: f64) -> impl Iterator<Item = Point> {
 /// Where the chord from `p` to `q` crosses the chord from `u` to `v`, each passing from one side of
 /// the other to the other side (chords that only touch do not cross).
 fn crossing_point(p: Point, q: Point, u: Point, v: Point) -> Option<Point> {
-    let side = |from: Point, to: Point, of: Point| {
-        (to[0] - from[0]) * (of[1] - from[1]) - (to[1] - from[1]) * (of[0] - from[0])
-    };
+    let side = |from: Point, to: Point, of: Point| (to[0] - from[0]) * (of[1] - from[1]) - (to[1] - from[1]) * (of[0] - from[0]);
     let (p_side, q_side) = (side(u, v, p), side(u, v, q));
     let (u_side, v_side) = (side(p, q, u), side(p, q, v));
     if p_side * q_side < 0.0 && u_side * v_side < 0.0 {
@@ -339,13 +278,7 @@ fn crossing_point(p: Point, q: Point, u: Point, v: Point) -> Option<Point> {
 /// the first part to try. Beside a crossing, each outline runs into the other part's material on
 /// one side; points on both chords at `step` from the crossing (no more than the reach) and then
 /// ever closer are tried until one lies in the other part.
-fn crossing(
-    grid_a: &Grid,
-    grid_b: &Grid,
-    near: &[u32],
-    step: f64,
-    reach: f64,
-) -> Result<Option<Gap>, TeethFailure> {
+fn crossing(grid_a: &Grid, grid_b: &Grid, near: &[u32], step: f64, reach: f64) -> Result<Option<Gap>, TeethFailure> {
     const CROSSINGS: u32 = 4096; // the most crossings looked at closely
     let mut looked = 0;
     for &index in near {
@@ -366,14 +299,9 @@ fn crossing(
                         if !(length > 0.0 && place >= 0.0 && place <= length) {
                             continue;
                         }
-                        let at = [
-                            from[0] + (to[0] - from[0]) * place / length,
-                            from[1] + (to[1] - from[1]) * place / length,
-                        ];
+                        let at = [from[0] + (to[0] - from[0]) * place / length, from[1] + (to[1] - from[1]) * place / length];
                         if let Some(distance) = onto.signed(at, reach) {
-                            if distance < 0.0
-                                && deepest.is_none_or(|found| distance < found.distance)
-                            {
+                            if distance < 0.0 && deepest.is_none_or(|found| distance < found.distance) {
                                 deepest = Some(Gap { distance, at });
                             }
                         }
@@ -417,15 +345,8 @@ const GRID: f64 = 384.0;
 
 impl<'a> Grid<'a> {
     fn new(body: &'a Body, reach: f64) -> Grid<'a> {
-        let fold = |pick: fn(f64, f64) -> f64, start: f64| {
-            body.points
-                .iter()
-                .fold([start, start], |[x, y], p| [pick(x, p[0]), pick(y, p[1])])
-        };
-        let (low, high) = (
-            fold(f64::min, f64::INFINITY),
-            fold(f64::max, f64::NEG_INFINITY),
-        );
+        let fold = |pick: fn(f64, f64) -> f64, start: f64| body.points.iter().fold([start, start], |[x, y], p| [pick(x, p[0]), pick(y, p[1])]);
+        let (low, high) = (fold(f64::min, f64::INFINITY), fold(f64::max, f64::NEG_INFINITY));
         let extent = (high[0] - low[0]).max(high[1] - low[1]);
         let lengths = || edges(&body.points).map(|(p, q)| det::hypot(p[0] - q[0], p[1] - q[1]));
         // A chord is entered in every cell it passes through, so a long straight piece (a long
@@ -438,28 +359,15 @@ impl<'a> Grid<'a> {
         let side = GRID.max((2.0 * count).sqrt());
         let mut cell = reach.max(extent / side).max(f64::MIN_POSITIVE);
         for _ in 0..2100 {
-            let places: f64 = lengths()
-                .map(|length| 2.0 * (length / cell).ceil() + 2.0)
-                .sum();
+            let places: f64 = lengths().map(|length| 2.0 * (length / cell).ceil() + 2.0).sum();
             if !(places > allowed) {
                 break;
             }
             cell *= 2.0;
         }
-        let along =
-            |from: f64, to: f64| (((to - from) / cell).floor().max(0.0).min(side) as usize) + 1;
+        let along = |from: f64, to: f64| (((to - from) / cell).floor().max(0.0).min(side) as usize) + 1;
         let (columns, rows) = (along(low[0], high[0]), along(low[1], high[1]));
-        let mut grid = Grid {
-            body,
-            low,
-            high,
-            cell,
-            columns,
-            rows,
-            starts: Vec::new(),
-            entries: Vec::new(),
-            work: Cell::new(0),
-        };
+        let mut grid = Grid { body, low, high, cell, columns, rows, starts: Vec::new(), entries: Vec::new(), work: Cell::new(0) };
         // Each chord with the cells it passes through, walked in steps no longer than a cell (each
         // step lies in at most four cells), then gathered cell by cell.
         let mut placed: Vec<(u32, u32)> = Vec::new();
@@ -515,11 +423,7 @@ impl<'a> Grid<'a> {
     fn distance_to_cell(&self, p: Point, column: usize, row: usize) -> f64 {
         let off = |v: f64, low: f64, index: usize, count: usize| {
             let from = low + index as f64 * self.cell;
-            let to = if index + 1 >= count {
-                f64::INFINITY
-            } else {
-                from + self.cell
-            };
+            let to = if index + 1 >= count { f64::INFINITY } else { from + self.cell };
             if v < from {
                 from - v
             } else if v > to {
@@ -528,10 +432,7 @@ impl<'a> Grid<'a> {
                 0.0
             }
         };
-        let (dx, dy) = (
-            off(p[0], self.low[0], column, self.columns),
-            off(p[1], self.low[1], row, self.rows),
-        );
+        let (dx, dy) = (off(p[0], self.low[0], column, self.columns), off(p[1], self.low[1], row, self.rows));
         dx * dx + dy * dy
     }
 
@@ -546,14 +447,9 @@ impl<'a> Grid<'a> {
 
     /// The cell of a point of the part.
     fn cell_of(&self, p: Point) -> (usize, usize) {
-        let along = |v: f64, low: f64, count: usize| {
-            (((v - low) / self.cell).floor().max(0.0).min(count as f64) as usize)
-                .min(count.saturating_sub(1))
-        };
-        (
-            along(p[0], self.low[0], self.columns),
-            along(p[1], self.low[1], self.rows),
-        )
+        let along =
+            |v: f64, low: f64, count: usize| (((v - low) / self.cell).floor().max(0.0).min(count as f64) as usize).min(count.saturating_sub(1));
+        (along(p[0], self.low[0], self.columns), along(p[1], self.low[1], self.rows))
     }
 
     /// The chords entered in the cells around the chord from `p` to `q`, each once.
@@ -561,10 +457,7 @@ impl<'a> Grid<'a> {
         let mut found: Vec<usize> = Vec::new();
         // Only the stretch of the chord within a cell of the part's box can meet its cells.
         let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
-        for (a, b, lo, hi) in [
-            (p[0], q[0], self.low[0], self.high[0]),
-            (p[1], q[1], self.low[1], self.high[1]),
-        ] {
+        for (a, b, lo, hi) in [(p[0], q[0], self.low[0], self.high[0]), (p[1], q[1], self.low[1], self.high[1])] {
             let (lo, hi, d) = (lo - self.cell, hi + self.cell, b - a);
             if d == 0.0 {
                 if a < lo || a > hi {
@@ -587,22 +480,14 @@ impl<'a> Grid<'a> {
         let steps = (length / self.cell).ceil().max(1.0).min(limit) as usize;
         for step in 0..=steps {
             let part = step as f64 / steps as f64;
-            let (column, row) = self.cell_of([
-                from[0] + (to[0] - from[0]) * part,
-                from[1] + (to[1] - from[1]) * part,
-            ]);
+            let (column, row) = self.cell_of([from[0] + (to[0] - from[0]) * part, from[1] + (to[1] - from[1]) * part]);
             for r in row.saturating_sub(1)..=(row + 1).min(self.rows.saturating_sub(1)) {
-                for c in column.saturating_sub(1)..=(column + 1).min(self.columns.saturating_sub(1))
-                {
+                for c in column.saturating_sub(1)..=(column + 1).min(self.columns.saturating_sub(1)) {
                     found.extend(self.in_cell(c, r).iter().map(|&index| index as usize));
                 }
             }
         }
-        self.work.set(
-            self.work
-                .get()
-                .saturating_add(found.len() as u64 + steps as u64),
-        );
+        self.work.set(self.work.get().saturating_add(found.len() as u64 + steps as u64));
         found.sort_unstable();
         found.dedup();
         found
@@ -611,11 +496,7 @@ impl<'a> Grid<'a> {
     /// The point of the outline with this index (the indices go around).
     fn point(&self, i: usize) -> Point {
         let n = self.body.points.len();
-        self.body
-            .points
-            .get(i % n.max(1))
-            .copied()
-            .unwrap_or([0.0, 0.0])
+        self.body.points.get(i % n.max(1)).copied().unwrap_or([0.0, 0.0])
     }
 
     /// The distance from `p` to the part's surface if it is within `reach`, negative inside the
@@ -626,11 +507,7 @@ impl<'a> Grid<'a> {
 
     /// As [`Grid::signed`], with the point of the surface nearest to `p`.
     fn signed_at(&self, p: Point, reach: f64) -> Option<(f64, Point)> {
-        if p[0] < self.low[0] - reach
-            || p[0] > self.high[0] + reach
-            || p[1] < self.low[1] - reach
-            || p[1] > self.high[1] + reach
-        {
+        if p[0] < self.low[0] - reach || p[0] > self.high[0] + reach || p[1] < self.low[1] - reach || p[1] > self.high[1] + reach {
             return None;
         }
         let (column, row) = self.cell_of(p);
@@ -640,14 +517,9 @@ impl<'a> Grid<'a> {
         // The point's own cell first, then the eight around it; a cell all farther away than the
         // nearest chord found so far is passed by (a chord in it that comes nearer passes through a
         // nearer cell as well).
-        let around =
-            (row.saturating_sub(1)..=(row + 1).min(self.rows.saturating_sub(1))).flat_map(|r| {
-                (column.saturating_sub(1)..=(column + 1).min(self.columns.saturating_sub(1)))
-                    .map(move |c| (c, r))
-            });
-        for (c, r) in
-            std::iter::once((column, row)).chain(around.filter(|&cell| cell != (column, row)))
-        {
+        let around = (row.saturating_sub(1)..=(row + 1).min(self.rows.saturating_sub(1)))
+            .flat_map(|r| (column.saturating_sub(1)..=(column + 1).min(self.columns.saturating_sub(1))).map(move |c| (c, r)));
+        for (c, r) in std::iter::once((column, row)).chain(around.filter(|&cell| cell != (column, row))) {
             if let Some((least, _, _)) = best {
                 if self.distance_to_cell(p, c, r) > least {
                     continue;
@@ -694,11 +566,7 @@ impl<'a> Grid<'a> {
             let (a, b) = (self.point(k), self.point(k + 1));
             let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
             let length = det::hypot(ex, ey);
-            if length > 0.0 {
-                [ey / length, -ex / length]
-            } else {
-                [0.0, 0.0]
-            }
+            if length > 0.0 { [ey / length, -ex / length] } else { [0.0, 0.0] }
         };
         // The normal of chord `k` or, where repeated points make it a chord of no length, of the
         // first chord with a length met going on from it by `step` (1 forwards, n - 1 backwards).

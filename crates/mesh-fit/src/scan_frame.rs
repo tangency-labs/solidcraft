@@ -17,10 +17,10 @@
 //!   rotation only (no scale, shear, or reflection) and composes with existing column-major
 //!   placements via [`compose_column_major`].
 
-use crate::error::{Result, SolidError};
-use crate::geom::geom_utility::p1::PointSetType;
-use crate::geom::geom_utility::p2::best_fit_plane_to_points;
-use crate::geom::vector3d::{Point3, Vec3};
+use solidcore::error::{Result, SolidError};
+use solidcore::geom::geom_utility::p1::PointSetType;
+use solidcore::geom::geom_utility::p2::best_fit_plane_to_points;
+use solidcore::geom::vector3d::{Point3, Vec3};
 
 const OP_FIT_PLANE: &str = "geom::scan_frame::fit_plane";
 const OP_EXPLICIT_PLANE: &str = "geom::scan_frame::plane_from_origin_normal";
@@ -109,16 +109,10 @@ fn invalid(op: &'static str, msg: &'static str) -> SolidError {
 /// collinear sample sets.
 pub fn fit_plane(points: &[Point3], tol: f64) -> Result<PlaneFit> {
     if !(tol.is_finite() && tol > 0.0) {
-        return Err(invalid(
-            OP_FIT_PLANE,
-            "tolerance must be finite and positive",
-        ));
+        return Err(invalid(OP_FIT_PLANE, "tolerance must be finite and positive"));
     }
     if points.len() < 3 {
-        return Err(invalid(
-            OP_FIT_PLANE,
-            "plane fit requires at least 3 points",
-        ));
+        return Err(invalid(OP_FIT_PLANE, "plane fit requires at least 3 points"));
     }
     if points.iter().any(|&p| !is_finite_vec(p)) {
         return Err(invalid(OP_FIT_PLANE, "plane fit points must be finite"));
@@ -128,17 +122,11 @@ pub fn fit_plane(points: &[Point3], tol: f64) -> Result<PlaneFit> {
     match raw.set_type {
         PointSetType::Planar | PointSetType::Scattered => {}
         _ => {
-            return Err(invalid(
-                OP_FIT_PLANE,
-                "plane fit points are coincident or collinear",
-            ));
+            return Err(invalid(OP_FIT_PLANE, "plane fit points are coincident or collinear"));
         }
     }
 
-    let normal = raw
-        .normal
-        .unitize()
-        .map_err(|_| invalid(OP_FIT_PLANE, "plane normal is degenerate"))?;
+    let normal = raw.normal.unitize().map_err(|_| invalid(OP_FIT_PLANE, "plane normal is degenerate"))?;
     if !is_finite_vec(normal) || !is_finite_vec(raw.point) {
         return Err(invalid(OP_FIT_PLANE, "fitted plane is not finite"));
     }
@@ -156,35 +144,16 @@ pub fn fit_plane(points: &[Point3], tol: f64) -> Result<PlaneFit> {
     }
     let rms = (sum_sq / (points.len() as f64)).sqrt();
 
-    Ok(PlaneFit {
-        origin: raw.point,
-        normal,
-        sample_count: points.len(),
-        rms_residual: rms,
-        max_abs_residual: max_abs,
-        is_planar: max_abs <= tol,
-    })
+    Ok(PlaneFit { origin: raw.point, normal, sample_count: points.len(), rms_residual: rms, max_abs_residual: max_abs, is_planar: max_abs <= tol })
 }
 
 /// Validates and normalizes an existing explicit plane `(origin, normal)`.
 pub fn plane_from_origin_normal(origin: Point3, normal: Vec3) -> Result<PlaneFit> {
     if !is_finite_vec(origin) || !is_finite_vec(normal) {
-        return Err(invalid(
-            OP_EXPLICIT_PLANE,
-            "plane origin and normal must be finite",
-        ));
+        return Err(invalid(OP_EXPLICIT_PLANE, "plane origin and normal must be finite"));
     }
-    let n = normal
-        .unitize()
-        .map_err(|_| invalid(OP_EXPLICIT_PLANE, "plane normal must be non-zero"))?;
-    Ok(PlaneFit {
-        origin,
-        normal: n,
-        sample_count: 0,
-        rms_residual: 0.0,
-        max_abs_residual: 0.0,
-        is_planar: true,
-    })
+    let n = normal.unitize().map_err(|_| invalid(OP_EXPLICIT_PLANE, "plane normal must be non-zero"))?;
+    Ok(PlaneFit { origin, normal: n, sample_count: 0, rms_residual: 0.0, max_abs_residual: 0.0, is_planar: true })
 }
 
 /// Projects an explicit direction vector into the plane defined by unit `plane_normal`.
@@ -194,20 +163,12 @@ pub fn plane_from_origin_normal(origin: Point3, normal: Vec3) -> Result<PlaneFit
 /// so an already-normalized direction remains valid even when `tol >= 1.0`.
 pub fn project_direction_onto_plane(direction: Vec3, plane_normal: Vec3, tol: f64) -> Result<Vec3> {
     if !(tol.is_finite() && tol > 0.0) {
-        return Err(invalid(
-            OP_PROJECT_DIR,
-            "tolerance must be finite and positive",
-        ));
+        return Err(invalid(OP_PROJECT_DIR, "tolerance must be finite and positive"));
     }
     if !is_finite_vec(direction) || !is_finite_vec(plane_normal) {
-        return Err(invalid(
-            OP_PROJECT_DIR,
-            "direction and plane normal must be finite",
-        ));
+        return Err(invalid(OP_PROJECT_DIR, "direction and plane normal must be finite"));
     }
-    let n = plane_normal
-        .unitize()
-        .map_err(|_| invalid(OP_PROJECT_DIR, "plane normal must be non-zero"))?;
+    let n = plane_normal.unitize().map_err(|_| invalid(OP_PROJECT_DIR, "plane normal must be non-zero"))?;
     let raw_len = direction.length();
     if !(raw_len.is_finite() && raw_len > MIN_DIR_LEN) {
         return Err(invalid(OP_PROJECT_DIR, "direction vector must be non-zero"));
@@ -215,10 +176,7 @@ pub fn project_direction_onto_plane(direction: Vec3, plane_normal: Vec3, tol: f6
     let proj = direction - n * direction.dot(n);
     let proj_len = proj.length();
     if !(proj_len.is_finite() && proj_len > MIN_DIR_LEN && proj_len / raw_len > MIN_IN_PLANE_SIN) {
-        return Err(invalid(
-            OP_PROJECT_DIR,
-            "direction is normal or nearly normal to the primary plane",
-        ));
+        return Err(invalid(OP_PROJECT_DIR, "direction is normal or nearly normal to the primary plane"));
     }
     Ok(proj / proj_len)
 }
@@ -226,42 +184,23 @@ pub fn project_direction_onto_plane(direction: Vec3, plane_normal: Vec3, tol: f6
 /// Projects the vector from `from` to `to` into the plane defined by `plane_normal`.
 ///
 /// Rejects coincident points (distance `<= tol`) and directions normal to the plane.
-pub fn project_points_direction_onto_plane(
-    from: Point3,
-    to: Point3,
-    plane_normal: Vec3,
-    tol: f64,
-) -> Result<Vec3> {
+pub fn project_points_direction_onto_plane(from: Point3, to: Point3, plane_normal: Vec3, tol: f64) -> Result<Vec3> {
     if !(tol.is_finite() && tol > 0.0) {
-        return Err(invalid(
-            OP_PROJECT_DIR,
-            "tolerance must be finite and positive",
-        ));
+        return Err(invalid(OP_PROJECT_DIR, "tolerance must be finite and positive"));
     }
     if !is_finite_vec(from) || !is_finite_vec(to) || !is_finite_vec(plane_normal) {
-        return Err(invalid(
-            OP_PROJECT_DIR,
-            "direction points and plane normal must be finite",
-        ));
+        return Err(invalid(OP_PROJECT_DIR, "direction points and plane normal must be finite"));
     }
     let delta = to - from;
     let raw_len = delta.length();
     if !(raw_len.is_finite() && raw_len > tol) {
-        return Err(invalid(
-            OP_PROJECT_DIR,
-            "direction points are coincident or closer than tolerance",
-        ));
+        return Err(invalid(OP_PROJECT_DIR, "direction points are coincident or closer than tolerance"));
     }
-    let n = plane_normal
-        .unitize()
-        .map_err(|_| invalid(OP_PROJECT_DIR, "plane normal must be non-zero"))?;
+    let n = plane_normal.unitize().map_err(|_| invalid(OP_PROJECT_DIR, "plane normal must be non-zero"))?;
     let proj = delta - n * delta.dot(n);
     let proj_len = proj.length();
     if !(proj_len.is_finite() && proj_len > tol && proj_len / raw_len > MIN_IN_PLANE_SIN) {
-        return Err(invalid(
-            OP_PROJECT_DIR,
-            "direction is normal or nearly normal to the primary plane",
-        ));
+        return Err(invalid(OP_PROJECT_DIR, "direction is normal or nearly normal to the primary plane"));
     }
     Ok(proj / proj_len)
 }
@@ -270,22 +209,12 @@ pub fn project_points_direction_onto_plane(
 /// and the unsigned off-plane distance.
 pub fn project_origin_onto_plane(raw_origin: Point3, plane: &PlaneFit) -> Result<ProjectedOrigin> {
     if !is_finite_vec(raw_origin) || !is_finite_vec(plane.origin) || !is_finite_vec(plane.normal) {
-        return Err(invalid(
-            OP_PROJECT_ORIGIN,
-            "origin and plane must be finite",
-        ));
+        return Err(invalid(OP_PROJECT_ORIGIN, "origin and plane must be finite"));
     }
-    let n = plane
-        .normal
-        .unitize()
-        .map_err(|_| invalid(OP_PROJECT_ORIGIN, "plane normal must be non-zero"))?;
+    let n = plane.normal.unitize().map_err(|_| invalid(OP_PROJECT_ORIGIN, "plane normal must be non-zero"))?;
     let signed = (raw_origin - plane.origin).dot(n);
     let projected = raw_origin - n * signed;
-    Ok(ProjectedOrigin {
-        raw_origin,
-        projected_origin: projected,
-        off_plane_distance: signed.abs(),
-    })
+    Ok(ProjectedOrigin { raw_origin, projected_origin: projected, off_plane_distance: signed.abs() })
 }
 
 impl Frame3D {
@@ -312,32 +241,16 @@ impl Frame3D {
         tol: f64,
     ) -> Result<(Self, ProjectedOrigin)> {
         let proj_origin = project_origin_onto_plane(raw_origin, plane)?;
-        let z_base = plane
-            .normal
-            .unitize()
-            .map_err(|_| invalid(OP_BUILD_FRAME, "plane normal must be non-zero"))?;
+        let z_base = plane.normal.unitize().map_err(|_| invalid(OP_BUILD_FRAME, "plane normal must be non-zero"))?;
         let x_base = project_direction_onto_plane(direction, z_base, tol)?;
 
         let z_axis = if flip_normal { -z_base } else { z_base };
         let x_raw = if flip_direction { -x_base } else { x_base };
         // Re-orthogonalize X against Z for numerical tightness.
-        let x_axis = (x_raw - z_axis * x_raw.dot(z_axis))
-            .unitize()
-            .map_err(|_| invalid(OP_BUILD_FRAME, "frame axes are degenerate"))?;
-        let y_axis = z_axis
-            .cross(x_axis)
-            .unitize()
-            .map_err(|_| invalid(OP_BUILD_FRAME, "frame cross product is degenerate"))?;
+        let x_axis = (x_raw - z_axis * x_raw.dot(z_axis)).unitize().map_err(|_| invalid(OP_BUILD_FRAME, "frame axes are degenerate"))?;
+        let y_axis = z_axis.cross(x_axis).unitize().map_err(|_| invalid(OP_BUILD_FRAME, "frame cross product is degenerate"))?;
 
-        Ok((
-            Self {
-                origin: proj_origin.projected_origin,
-                x_axis,
-                y_axis,
-                z_axis,
-            },
-            proj_origin,
-        ))
+        Ok((Self { origin: proj_origin.projected_origin, x_axis, y_axis, z_axis }, proj_origin))
     }
 
     /// Determinant of the basis `[x_axis, y_axis, z_axis]`.
@@ -356,25 +269,13 @@ impl Frame3D {
 /// Computes the unique proper rigid transform (`det(R) = +1`, translation + rotation only)
 /// mapping `source` onto `target`.
 pub fn rigid_alignment(source: Frame3D, target: Frame3D) -> Result<RigidAlignment> {
-    for v in [
-        source.origin,
-        source.x_axis,
-        source.y_axis,
-        source.z_axis,
-        target.origin,
-        target.x_axis,
-        target.y_axis,
-        target.z_axis,
-    ] {
+    for v in [source.origin, source.x_axis, source.y_axis, source.z_axis, target.origin, target.x_axis, target.y_axis, target.z_axis] {
         if !is_finite_vec(v) {
             return Err(invalid(OP_ALIGN, "source and target frames must be finite"));
         }
     }
     if (source.determinant() - 1.0).abs() > 1e-6 || (target.determinant() - 1.0).abs() > 1e-6 {
-        return Err(invalid(
-            OP_ALIGN,
-            "source and target frames must be right-handed orthonormal (det = +1)",
-        ));
+        return Err(invalid(OP_ALIGN, "source and target frames must be right-handed orthonormal (det = +1)"));
     }
 
     // R = R_target * R_source^T
@@ -399,14 +300,9 @@ pub fn rigid_alignment(source: Frame3D, target: Frame3D) -> Result<RigidAlignmen
     );
     let t = target.origin - r_so;
 
-    let det = r00 * (r11 * r22 - r12 * r21) - r01 * (r10 * r22 - r12 * r20)
-        + r02 * (r10 * r21 - r11 * r20);
+    let det = r00 * (r11 * r22 - r12 * r21) - r01 * (r10 * r22 - r12 * r20) + r02 * (r10 * r21 - r11 * r20);
 
-    let cols = [
-        Vec3::new(r00, r10, r20),
-        Vec3::new(r01, r11, r21),
-        Vec3::new(r02, r12, r22),
-    ];
+    let cols = [Vec3::new(r00, r10, r20), Vec3::new(r01, r11, r21), Vec3::new(r02, r12, r22)];
     let mut max_ortho_err = 0.0_f64;
     for (i, ci) in cols.iter().enumerate() {
         for (j, cj) in cols.iter().enumerate() {
@@ -418,55 +314,27 @@ pub fn rigid_alignment(source: Frame3D, target: Frame3D) -> Result<RigidAlignmen
     }
 
     if !det.is_finite() || (det - 1.0).abs() > 1e-6 || max_ortho_err > 1e-6 {
-        return Err(invalid(
-            OP_ALIGN,
-            "computed alignment matrix is not a proper rigid rotation",
-        ));
+        return Err(invalid(OP_ALIGN, "computed alignment matrix is not a proper rigid rotation"));
     }
 
-    let row_major = [
-        [r00, r01, r02, t.x],
-        [r10, r11, r12, t.y],
-        [r20, r21, r22, t.z],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-    let column_major = [
-        [r00, r10, r20, 0.0],
-        [r01, r11, r21, 0.0],
-        [r02, r12, r22, 0.0],
-        [t.x, t.y, t.z, 1.0],
-    ];
+    let row_major = [[r00, r01, r02, t.x], [r10, r11, r12, t.y], [r20, r21, r22, t.z], [0.0, 0.0, 0.0, 1.0]];
+    let column_major = [[r00, r10, r20, 0.0], [r01, r11, r21, 0.0], [r02, r12, r22, 0.0], [t.x, t.y, t.z, 1.0]];
 
-    Ok(RigidAlignment {
-        source,
-        target,
-        column_major,
-        row_major,
-        determinant: det,
-        orthogonality_error: max_ortho_err,
-    })
+    Ok(RigidAlignment { source, target, column_major, row_major, determinant: det, orthogonality_error: max_ortho_err })
 }
 
 /// Applies a column-major 4×4 rigid transform (`m[col][row]`) to a 3D point.
 #[must_use]
 pub fn apply_column_major_point(m: &[[f64; 4]; 4], p: Point3) -> Point3 {
     let [[c00, c01, c02, _], [c10, c11, c12, _], [c20, c21, c22, _], [c30, c31, c32, _]] = *m;
-    Point3::new(
-        c00 * p.x + c10 * p.y + c20 * p.z + c30,
-        c01 * p.x + c11 * p.y + c21 * p.z + c31,
-        c02 * p.x + c12 * p.y + c22 * p.z + c32,
-    )
+    Point3::new(c00 * p.x + c10 * p.y + c20 * p.z + c30, c01 * p.x + c11 * p.y + c21 * p.z + c31, c02 * p.x + c12 * p.y + c22 * p.z + c32)
 }
 
 /// Applies the 3×3 rotational part of a column-major 4×4 matrix to a direction vector.
 #[must_use]
 pub fn apply_column_major_vec(m: &[[f64; 4]; 4], v: Vec3) -> Vec3 {
     let [[c00, c01, c02, _], [c10, c11, c12, _], [c20, c21, c22, _], _] = *m;
-    Vec3::new(
-        c00 * v.x + c10 * v.y + c20 * v.z,
-        c01 * v.x + c11 * v.y + c21 * v.z,
-        c02 * v.x + c12 * v.y + c22 * v.z,
-    )
+    Vec3::new(c00 * v.x + c10 * v.y + c20 * v.z, c01 * v.x + c11 * v.y + c21 * v.z, c02 * v.x + c12 * v.y + c22 * v.z)
 }
 
 /// Composes two column-major 4×4 transforms `a * b` (apply `b` first, then `a`).
@@ -503,12 +371,7 @@ mod tests {
         let x = project_direction_onto_plane(Vec3::new(0.0, 1.0, -0.5), z, 1e-6).unwrap();
         let y = z.cross(x).unitize().unwrap();
         let o = pt(125.5, -42.25, 88.0);
-        let true_frame = Frame3D {
-            origin: o,
-            x_axis: x,
-            y_axis: y,
-            z_axis: z,
-        };
+        let true_frame = Frame3D { origin: o, x_axis: x, y_axis: y, z_axis: z };
 
         // Four coplanar samples on a smaller functional face (not necessarily centered at o).
         let samples = [
@@ -528,11 +391,8 @@ mod tests {
 
         // Pick flip_normal if PCA normal happened to point opposite to +z.
         let flip_n = plane.normal.dot(z) < 0.0;
-        let dir =
-            project_points_direction_onto_plane(dir_from, dir_to, plane.normal, 1e-6).unwrap();
-        let (src, proj_origin) =
-            Frame3D::from_plane_direction_origin(&plane, dir, raw_origin, flip_n, false, 1e-6)
-                .unwrap();
+        let dir = project_points_direction_onto_plane(dir_from, dir_to, plane.normal, 1e-6).unwrap();
+        let (src, proj_origin) = Frame3D::from_plane_direction_origin(&plane, dir, raw_origin, flip_n, false, 1e-6).unwrap();
         assert!((proj_origin.off_plane_distance - 4.25).abs() < 1e-12);
         assert!(proj_origin.projected_origin.distance(o) < 1e-12);
 
@@ -548,24 +408,15 @@ mod tests {
         let aligned_x = apply_column_major_vec(&align.column_major, src.x_axis);
         assert!(aligned_x.distance(Vec3::new(1.0, 0.0, 0.0)) < 1e-12);
 
-        let moved: Vec<Point3> = samples
-            .iter()
-            .map(|&p| apply_column_major_point(&align.column_major, p))
-            .collect();
+        let moved: Vec<Point3> = samples.iter().map(|&p| apply_column_major_point(&align.column_major, p)).collect();
         for &p in &moved {
-            assert!(
-                p.z.abs() < 1e-11,
-                "aligned sample should lie on Z=0, got {p:?}"
-            );
+            assert!(p.z.abs() < 1e-11, "aligned sample should lie on Z=0, got {p:?}");
         }
         for i in 0..samples.len() {
             for j in (i + 1)..samples.len() {
                 let d0 = samples[i].distance(samples[j]);
                 let d1 = moved[i].distance(moved[j]);
-                assert!(
-                    (d0 - d1).abs() < 1e-11,
-                    "pairwise distance changed: {d0} vs {d1}"
-                );
+                assert!((d0 - d1).abs() < 1e-11, "pairwise distance changed: {d0} vs {d1}");
             }
         }
     }
@@ -597,10 +448,7 @@ mod tests {
         let expected_rms = (expected_sum_sq / (samples.len() as f64)).sqrt();
         assert!((fit.max_abs_residual - expected_max).abs() < 1e-12);
         assert!((fit.rms_residual - expected_rms).abs() < 1e-12);
-        assert!(
-            fit.max_abs_residual > 0.4,
-            "negative outlier must be counted in max_abs_residual"
-        );
+        assert!(fit.max_abs_residual > 0.4, "negative outlier must be counted in max_abs_residual");
     }
 
     #[test]
@@ -608,15 +456,8 @@ mod tests {
         let plane = plane_from_origin_normal(pt(1.0, 2.0, 3.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
         for flip_n in [false, true] {
             for flip_d in [false, true] {
-                let (src, _) = Frame3D::from_plane_direction_origin(
-                    &plane,
-                    Vec3::new(1.0, 0.0, 0.0),
-                    pt(1.0, 2.0, 3.0),
-                    flip_n,
-                    flip_d,
-                    1e-6,
-                )
-                .unwrap();
+                let (src, _) =
+                    Frame3D::from_plane_direction_origin(&plane, Vec3::new(1.0, 0.0, 0.0), pt(1.0, 2.0, 3.0), flip_n, flip_d, 1e-6).unwrap();
                 assert!((src.determinant() - 1.0).abs() < 1e-12);
                 let align = rigid_alignment(src, Frame3D::world()).unwrap();
                 assert!((align.determinant - 1.0).abs() < 1e-12);
@@ -632,64 +473,29 @@ mod tests {
         // Coincident points
         assert!(fit_plane(&[pt(1.0, 1.0, 1.0); 4], 1e-6).is_err());
         // Collinear points
-        assert!(fit_plane(
-            &[pt(0.0, 0.0, 0.0), pt(5.0, 0.0, 0.0), pt(10.0, 0.0, 0.0)],
-            1e-6
-        )
-        .is_err());
+        assert!(fit_plane(&[pt(0.0, 0.0, 0.0), pt(5.0, 0.0, 0.0), pt(10.0, 0.0, 0.0)], 1e-6).is_err());
         // NaN coordinate
-        assert!(fit_plane(
-            &[pt(0.0, 0.0, 0.0), pt(1.0, 0.0, 0.0), pt(0.0, f64::NAN, 0.0)],
-            1e-6
-        )
-        .is_err());
+        assert!(fit_plane(&[pt(0.0, 0.0, 0.0), pt(1.0, 0.0, 0.0), pt(0.0, f64::NAN, 0.0)], 1e-6).is_err());
         // Coincident direction points
-        assert!(project_points_direction_onto_plane(
-            pt(1.0, 2.0, 3.0),
-            pt(1.0, 2.0, 3.0),
-            Vec3::new(0.0, 0.0, 1.0),
-            1e-6
-        )
-        .is_err());
+        assert!(project_points_direction_onto_plane(pt(1.0, 2.0, 3.0), pt(1.0, 2.0, 3.0), Vec3::new(0.0, 0.0, 1.0), 1e-6).is_err());
         // Direction normal to plane
-        assert!(project_direction_onto_plane(
-            Vec3::new(0.0, 0.0, 5.0),
-            Vec3::new(0.0, 0.0, 1.0),
-            1e-6
-        )
-        .is_err());
+        assert!(project_direction_onto_plane(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 1.0), 1e-6).is_err());
     }
 
     #[test]
     fn composes_existing_cloud_placement_correctly() {
         // Existing cloud transform: translate by (10, 20, 30) and rotate 90° around Z.
-        let existing = [
-            [0.0, 1.0, 0.0, 0.0],
-            [-1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [10.0, 20.0, 30.0, 1.0],
-        ];
+        let existing = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [10.0, 20.0, 30.0, 1.0]];
         // A point in cloud-local coordinates, mapped to world by `existing`.
         let local_o = pt(5.0, 0.0, 0.0);
         let world_o = apply_column_major_point(&existing, local_o); // (10, 25, 30)
         let plane = plane_from_origin_normal(world_o, Vec3::new(0.0, 0.0, 1.0)).unwrap();
-        let (src, _) = Frame3D::from_plane_direction_origin(
-            &plane,
-            Vec3::new(0.0, 1.0, 0.0),
-            world_o,
-            false,
-            false,
-            1e-6,
-        )
-        .unwrap();
+        let (src, _) = Frame3D::from_plane_direction_origin(&plane, Vec3::new(0.0, 1.0, 0.0), world_o, false, false, 1e-6).unwrap();
         let align = rigid_alignment(src, Frame3D::world()).unwrap();
         let composed = compose_column_major(&align.column_major, &existing);
 
         // Applying `composed` directly to `local_o` must land at world origin (0, 0, 0).
         let final_o = apply_column_major_point(&composed, local_o);
-        assert!(
-            final_o.distance(Point3::new(0.0, 0.0, 0.0)) < 1e-12,
-            "got {final_o:?}"
-        );
+        assert!(final_o.distance(Point3::new(0.0, 0.0, 0.0)) < 1e-12, "got {final_o:?}");
     }
 }

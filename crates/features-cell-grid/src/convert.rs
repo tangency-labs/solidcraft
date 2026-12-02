@@ -1,12 +1,10 @@
 //! The cell grid's record data and the kernel's, both ways, field for field: the spec goes to
-//! the kernel, the plan comes back (`solidcore::cell_grid`).
+//! the kernel, the plan comes back (`crate`).
 
-use solidcore::cell_grid as k;
-use solidcore_record::cell_grid::{
-    CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GridCell, SketchCell,
-};
+use crate as k;
+use solidcore_record::cell_grid::{CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GridCell, SketchCell};
 
-use crate::{loop2, record_loop2, record_vec2, vec2};
+use solidcore_convert::{loop2, record_loop2, record_vec2, vec2};
 
 /// A record cell shape as the kernel's.
 #[must_use]
@@ -97,14 +95,7 @@ pub fn kind(c: CellKind) -> k::CellKind {
 /// A record cell as the kernel's.
 #[must_use]
 pub fn cell(c: &GridCell) -> k::GridCell {
-    k::GridCell {
-        i: c.i,
-        j: c.j,
-        kind: kind(c.kind),
-        center: vec2(c.center),
-        loops: field(&c.loops),
-        area: c.area,
-    }
+    k::GridCell { i: c.i, j: c.j, kind: kind(c.kind), center: vec2(c.center), loops: field(&c.loops), area: c.area }
 }
 
 /// A record cell grid spec as the kernel's.

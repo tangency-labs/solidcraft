@@ -7,11 +7,11 @@
 
 use std::f64::consts::TAU;
 
-use crate::error::teeth::{TeethFailure, Why};
-use crate::teeth::mesh::{gap_typed, looked_from, Body, Gap, Material};
-use crate::teeth::outline::{Outline, Point};
-use crate::teeth::{in_range, MAX_LENGTH};
-use crate::SolidError;
+use crate::mesh::{Body, Gap, Material, gap_typed, looked_from};
+use crate::outline::{Outline, Point};
+use crate::{MAX_LENGTH, in_range};
+use solidcore::SolidError;
+use solidcore::error::teeth::{TeethFailure, Why};
 
 /// One part of a pair.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,9 +70,9 @@ pub const MAX_STEPS: u32 = 100_000;
 
 /// The most work one call of [`Pair::through`] may do: the steps times the points each measurement
 /// looks from (every point of both outlines, and the points along their chords that are longer than
-/// the reach; see [`crate::teeth::mesh::gap`]). It counts the points looked from, not the time:
+/// the reach; see [`crate::mesh::gap`]). It counts the points looked from, not the time:
 /// each of them is compared with the chords near it, and each step keeps its own bound
-/// ([`crate::teeth::mesh::MOST_WORK`]). A call that would need more is refused before its first
+/// ([`crate::mesh::MOST_WORK`]). A call that would need more is refused before its first
 /// step rather than run slowly: fewer steps, a coarser tolerance or a larger reach make it smaller.
 pub const MOST_TURNING_WORK: u64 = 50_000_000;
 
@@ -87,24 +87,19 @@ impl Pair {
     }
 
     /// The two parts as bodies about their own axes, not yet placed.
-    pub fn bodies(&self) -> crate::Result<(Body, Body)> {
-        self.bodies_typed()
-            .map_err(|e| SolidError::teeth("teeth::pair::Pair::bodies", e))
+    pub fn bodies(&self) -> solidcore::Result<(Body, Body)> {
+        self.bodies_typed().map_err(|e| SolidError::teeth("teeth::pair::Pair::bodies", e))
     }
 
     /// [`Self::bodies`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
     pub(crate) fn bodies_typed(&self) -> Result<(Body, Body), TeethFailure> {
-        Ok((
-            Body::of_outline(&self.first.outline, self.first.material)?,
-            Body::of_outline(&self.second.outline, self.second.material)?,
-        ))
+        Ok((Body::of_outline(&self.first.outline, self.first.material)?, Body::of_outline(&self.second.outline, self.second.material)?))
     }
 
     /// The smallest gap between the two parts when the first is turned by `turn`, looking no
     /// farther than `reach`.
-    pub fn gap_at(&self, turn: f64, reach: f64) -> crate::Result<Option<Gap>> {
-        self.gap_at_typed(turn, reach)
-            .map_err(|e| SolidError::teeth("teeth::pair::Pair::gap_at", e))
+    pub fn gap_at(&self, turn: f64, reach: f64) -> solidcore::Result<Option<Gap>> {
+        self.gap_at_typed(turn, reach).map_err(|e| SolidError::teeth("teeth::pair::Pair::gap_at", e))
     }
 
     /// [`Self::gap_at`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -113,31 +108,16 @@ impl Pair {
         self.gap_of(&first, &second, turn, reach)
     }
 
-    fn gap_of(
-        &self,
-        first: &Body,
-        second: &Body,
-        turn: f64,
-        reach: f64,
-    ) -> Result<Option<Gap>, TeethFailure> {
+    fn gap_of(&self, first: &Body, second: &Body, turn: f64, reach: f64) -> Result<Option<Gap>, TeethFailure> {
         let turn = in_range("turn", turn, -1e6, 1e6)?;
-        if !self
-            .first
-            .axis
-            .iter()
-            .all(|v| v.is_finite() && v.abs() <= MAX_LENGTH)
-        {
+        if !self.first.axis.iter().all(|v| v.is_finite() && v.abs() <= MAX_LENGTH) {
             return Err(TeethFailure::Invalid(Why::FirstAxisNotFinite));
         }
         let (angle, axis) = self.second_at(turn);
         if !(angle.is_finite() && axis.iter().all(|v| v.is_finite() && v.abs() <= MAX_LENGTH)) {
             return Err(TeethFailure::Invalid(Why::SecondNotFinite));
         }
-        gap_typed(
-            &first.placed(turn, self.first.axis),
-            &second.placed(angle, axis),
-            reach,
-        )
+        gap_typed(&first.placed(turn, self.first.axis), &second.placed(angle, axis), reach)
     }
 
     /// The gaps while the first part is turned from `from` to `to` in `steps` equal steps (the end
@@ -145,27 +125,15 @@ impl Pair {
     ///
     /// Refused before the first step when the steps times the points each measurement looks from
     /// would be more than [`MOST_TURNING_WORK`].
-    pub fn through(&self, from: f64, to: f64, steps: u32, reach: f64) -> crate::Result<Gaps> {
-        self.through_typed(from, to, steps, reach)
-            .map_err(|e| SolidError::teeth("teeth::pair::Pair::through", e))
+    pub fn through(&self, from: f64, to: f64, steps: u32, reach: f64) -> solidcore::Result<Gaps> {
+        self.through_typed(from, to, steps, reach).map_err(|e| SolidError::teeth("teeth::pair::Pair::through", e))
     }
 
     /// [`Self::through`] with its failure as a [`TeethFailure`], for the tooth module's own
     /// callers.
-    pub(crate) fn through_typed(
-        &self,
-        from: f64,
-        to: f64,
-        steps: u32,
-        reach: f64,
-    ) -> Result<Gaps, TeethFailure> {
+    pub(crate) fn through_typed(&self, from: f64, to: f64, steps: u32, reach: f64) -> Result<Gaps, TeethFailure> {
         if !(1..=MAX_STEPS).contains(&steps) {
-            return Err(TeethFailure::OutOfRange {
-                what: "steps",
-                value: f64::from(steps),
-                above: 0.0,
-                up_to: f64::from(MAX_STEPS),
-            });
+            return Err(TeethFailure::OutOfRange { what: "steps", value: f64::from(steps), above: 0.0, up_to: f64::from(MAX_STEPS) });
         }
         let reach = in_range("reach", reach, 0.0, MAX_LENGTH)?;
         let (first, second) = self.bodies_typed()?;
@@ -175,19 +143,12 @@ impl Pair {
         if !(work <= MOST_TURNING_WORK as f64) {
             return Err(TOO_MUCH_TURNING);
         }
-        let mut gaps = Gaps {
-            least: None,
-            most: Some(f64::NEG_INFINITY),
-            least_at: from,
-        };
+        let mut gaps = Gaps { least: None, most: Some(f64::NEG_INFINITY), least_at: from };
         for i in 0..steps {
             let turn = from + (to - from) * f64::from(i) / f64::from(steps);
             match self.gap_of(&first, &second, turn, reach)? {
                 Some(found) => {
-                    if gaps
-                        .least
-                        .is_none_or(|least| found.distance < least.distance)
-                    {
+                    if gaps.least.is_none_or(|least| found.distance < least.distance) {
                         (gaps.least, gaps.least_at) = (Some(found), turn);
                     }
                     gaps.most = gaps.most.map(|most| most.max(found.distance));
@@ -199,23 +160,14 @@ impl Pair {
     }
 
     /// The gaps through one cycle of the pair, in `steps` equal steps.
-    pub fn through_a_cycle(&self, steps: u32, reach: f64) -> crate::Result<Gaps> {
-        self.through_a_cycle_typed(steps, reach)
-            .map_err(|e| SolidError::teeth("teeth::pair::Pair::through_a_cycle", e))
+    pub fn through_a_cycle(&self, steps: u32, reach: f64) -> solidcore::Result<Gaps> {
+        self.through_a_cycle_typed(steps, reach).map_err(|e| SolidError::teeth("teeth::pair::Pair::through_a_cycle", e))
     }
 
     /// [`Self::through_a_cycle`] with its failure as a [`TeethFailure`], for the tooth module's own
     /// callers.
-    pub(crate) fn through_a_cycle_typed(
-        &self,
-        steps: u32,
-        reach: f64,
-    ) -> Result<Gaps, TeethFailure> {
-        let cycle = if self.cycle.is_finite() && self.cycle != 0.0 {
-            self.cycle
-        } else {
-            TAU
-        };
+    pub(crate) fn through_a_cycle_typed(&self, steps: u32, reach: f64) -> Result<Gaps, TeethFailure> {
+        let cycle = if self.cycle.is_finite() && self.cycle != 0.0 { self.cycle } else { TAU };
         self.through_typed(0.0, cycle, steps, reach)
     }
 }

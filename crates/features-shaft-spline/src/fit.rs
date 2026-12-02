@@ -45,7 +45,7 @@
 //! segment holds, a piece of a higher degree lowered within a stated tolerance.
 //!
 //! What is the kernel's and what is the tooth module's own. The spline is the kernel's NURBS curve
-//! ([`crate::nurbs::crv_basic::Curve`]): its points and slopes, its basis functions, the solve of
+//! ([`solidcore::nurbs::crv_basic::Curve`]): its points and slopes, its basis functions, the solve of
 //! the least-squares equations ([`RealMatrix::lu_decompose`]), knot insertion, the Bezier pieces
 //! ([`NurbCurve::decompose_bez`]), the lowering of a degree and the split of a piece are the
 //! kernel's routines, and the distance of a spline from its source is the kernel's certified
@@ -54,24 +54,24 @@
 //! corners and smooth joins are, which source points pair with which parameters, and whether the
 //! bound is within the tolerance. The least-squares equations are its own because the end
 //! condition is: the kernel's fitters through the ends fix an end derivative, length and all
-//! ([`crate::nurbs::crv_fit::p2::weighted_lst_sq_knots`], and
-//! [`crate::nurbs::crv_fit::end_directions::interp_end_directions`] takes the data polygon's
+//! ([`solidcore::nurbs::crv_fit::p2::weighted_lst_sq_knots`], and
+//! [`solidcore::nurbs::crv_fit::end_directions::interp_end_directions`] takes the data polygon's
 //! length), where a smooth join here fixes only the direction and leaves its length to the fit.
 
-use crate::error::teeth::{TeethFailure, Why, FIT_DISTANCE};
-use crate::geom::certified::{gamma, next_up};
-use crate::math::det;
-use crate::nurbs::crv_basic::Curve as NurbCurve;
-use crate::nurbs::crv_deviation::certified_distance;
-use crate::nurbs::knots::{KnotVector, Side as KnotSide, MAX_DEGREE as KERNEL_MAX_DEGREE};
-use crate::nurbs::math::{CPoint, MatrixType, RealMatrix, LU_TOL};
-use crate::nurbs::nurbs_crv::crv_derivs_into;
-use crate::prism::profile::MAX_BEZIER_CTRL;
-use crate::teeth::bound::{self, exact};
-use crate::teeth::bspline::{self, MAX_DEGREE};
-use crate::teeth::outline::{distance, less_gap, rotated, Outline, Piece, Point};
-use crate::teeth::{in_range, MAX_CURVE_POINTS, MAX_LENGTH};
-use crate::SolidError;
+use crate::bound::{self, exact};
+use crate::bspline::{self, MAX_DEGREE};
+use crate::outline::{Outline, Piece, Point, distance, less_gap, rotated};
+use crate::{MAX_CURVE_POINTS, MAX_LENGTH, in_range};
+use solidcore::SolidError;
+use solidcore::error::teeth::{FIT_DISTANCE, TeethFailure, Why};
+use solidcore::geom::certified::{gamma, next_up};
+use solidcore::math::det;
+use solidcore::nurbs::crv_basic::Curve as NurbCurve;
+use solidcore::nurbs::crv_deviation::certified_distance;
+use solidcore::nurbs::knots::{KnotVector, MAX_DEGREE as KERNEL_MAX_DEGREE, Side as KnotSide};
+use solidcore::nurbs::math::{CPoint, LU_TOL, MatrixType, RealMatrix};
+use solidcore::nurbs::nurbs_crv::crv_derivs_into;
+use solidcore::prism::profile::MAX_BEZIER_CTRL;
 
 /// The degree [`fitted`] uses: cubic, as CAD kernels most often hold their curves.
 pub const DEFAULT_DEGREE: usize = 3;
@@ -127,7 +127,7 @@ pub struct Fitted {
 
 /// The outline with every point curve replaced by one cubic spline within `tolerance` (millimetres)
 /// of the true curve. See [`fit`].
-pub fn fitted(outline: &Outline, tolerance: f64) -> crate::Result<Outline> {
+pub fn fitted(outline: &Outline, tolerance: f64) -> solidcore::Result<Outline> {
     fitted_typed(outline, tolerance).map_err(|e| SolidError::teeth("teeth::fit::fitted", e))
 }
 
@@ -143,30 +143,19 @@ pub(crate) fn fitted_typed(outline: &Outline, tolerance: f64) -> Result<Outline,
 /// than a fortieth of `tolerance` ([`SOURCE_SHARE`]), a tolerance too fine for the size of the
 /// outline to be held in numbers, a curve that would need more than [`MAX_CONTROL_POINTS`], and a
 /// curve whose distance from its spline cannot be proved within the work allowed.
-pub fn fit(outline: &Outline, tolerance: f64, degree: usize) -> crate::Result<Fitted> {
+pub fn fit(outline: &Outline, tolerance: f64, degree: usize) -> solidcore::Result<Fitted> {
     fit_typed(outline, tolerance, degree).map_err(|e| SolidError::teeth("teeth::fit::fit", e))
 }
 
 /// [`fit`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn fit_typed(
-    outline: &Outline,
-    tolerance: f64,
-    degree: usize,
-) -> Result<Fitted, TeethFailure> {
+pub(crate) fn fit_typed(outline: &Outline, tolerance: f64, degree: usize) -> Result<Fitted, TeethFailure> {
     let tolerance = in_range("tolerance", tolerance, 0.0, MAX_LENGTH)?;
     if !(2..=MAX_DEGREE).contains(&degree) {
-        return Err(TeethFailure::OutOfRange {
-            what: "degree",
-            value: degree as f64,
-            above: 1.0,
-            up_to: MAX_DEGREE as f64,
-        });
+        return Err(TeethFailure::OutOfRange { what: "degree", value: degree as f64, above: 1.0, up_to: MAX_DEGREE as f64 });
     }
     let tooth = outline.tooth();
     let source = outline.tolerance();
-    let has_curves = tooth
-        .iter()
-        .any(|piece| matches!(piece, Piece::Curve { .. }));
+    let has_curves = tooth.iter().any(|piece| matches!(piece, Piece::Curve { .. }));
     if has_curves && !(source <= tolerance * SOURCE_SHARE) {
         return Err(TeethFailure::Invalid(Why::SourceTooCoarse));
     }
@@ -175,13 +164,7 @@ pub(crate) fn fit_typed(
         .flat_map(|piece| [piece.start(), piece.end()])
         .flatten()
         .flatten()
-        .fold(0.0, |s, v| {
-            if v.is_finite() {
-                f64::max(s, v.abs())
-            } else {
-                f64::INFINITY
-            }
-        });
+        .fold(0.0, |s, v| if v.is_finite() { f64::max(s, v.abs()) } else { f64::INFINITY });
     if !(size.is_finite() && tolerance >= 1e-10 * (1.0 + size)) {
         return Err(TeethFailure::Invalid(Why::ToleranceTooFineForSize));
     }
@@ -191,15 +174,7 @@ pub(crate) fn fit_typed(
     let allowance = (exact(tolerance) - exact(source)).lo;
     let joins = join_directions(outline);
     let starting = |i: usize| -> Option<Point> {
-        if i == 0 {
-            joins
-                .last()
-                .copied()
-                .flatten()
-                .map(|d| rotated(d, -outline.pitch_angle()))
-        } else {
-            joins.get(i - 1).copied().flatten()
-        }
+        if i == 0 { joins.last().copied().flatten().map(|d| rotated(d, -outline.pitch_angle())) } else { joins.get(i - 1).copied().flatten() }
     };
     let same = 1e-12 * (1.0 + size);
     let mut pieces: Vec<Piece> = Vec::new();
@@ -225,41 +200,24 @@ pub(crate) fn fit_typed(
         let original = original.filter(|&k| {
             let (start, end) = ends_of(k);
             let reflected = |d: Option<Point>| d.map(|d| mirror([-d[0], -d[1]]));
-            same_direction(ends_of(i).0, reflected(end))
-                && same_direction(ends_of(i).1, reflected(start))
+            same_direction(ends_of(i).0, reflected(end)) && same_direction(ends_of(i).1, reflected(start))
         });
         let mirrored = original.and_then(|k| match pieces.get(k) {
-            Some(Piece::Spline {
-                degree,
-                knots,
-                control,
-                ..
-            }) => Some(mirrored_spline(*degree, knots, control)),
+            Some(Piece::Spline { degree, knots, control, .. }) => Some(mirrored_spline(*degree, knots, control)),
             _ => None,
         });
         let own = cleaned(points);
         // The knots, control points and feet of the spline, and its proved distance from the
         // source when the fit proved it.
-        let (knots, control, starts, proved) = match (
-            mirrored,
-            original.and_then(|k| feet.get(k).cloned().flatten()),
-        ) {
-            (Some((knots, control)), Some(theirs)) if theirs.len() == own.len() => (
-                knots,
-                control,
-                theirs.iter().rev().map(|u| 1.0 - u).collect(),
-                None,
-            ),
+        let (knots, control, starts, proved) = match (mirrored, original.and_then(|k| feet.get(k).cloned().flatten())) {
+            (Some((knots, control)), Some(theirs)) if theirs.len() == own.len() => {
+                (knots, control, theirs.iter().rev().map(|u| 1.0 - u).collect(), None)
+            }
             _ => {
                 let symmetric = is_own_mirror(points, 2.0 * source + 1e-9 * (1.0 + size));
                 let ends = (starting(i), joins.get(i).copied().flatten());
                 let spline = fit_curve(points, allowance, degree, ends, symmetric)?;
-                (
-                    spline.knots,
-                    spline.control,
-                    spline.starts,
-                    Some(spline.bound),
-                )
+                (spline.knots, spline.control, spline.starts, Some(spline.bound))
             }
         };
         let curve = Spline::new(degree, knots, control)?;
@@ -274,18 +232,9 @@ pub(crate) fn fit_typed(
         // The bound plus the source's tolerance, rounded up; within the tolerance, since the bound
         // is within the allowance.
         within.push(Some((exact(bound) + exact(source)).hi.min(tolerance)));
-        pieces.push(Piece::Spline {
-            degree,
-            knots: curve.knots,
-            control: curve.control,
-            role: *role,
-        });
+        pieces.push(Piece::Spline { degree, knots: curve.knots, control: curve.control, role: *role });
     }
-    Ok(Fitted {
-        outline: Outline::new_typed(outline.teeth(), pieces, tolerance)?,
-        within,
-        source_tolerance: outline.tolerance(),
-    })
+    Ok(Fitted { outline: Outline::new_typed(outline.teeth(), pieces, tolerance)?, within, source_tolerance: outline.tolerance() })
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -310,11 +259,7 @@ pub(super) fn same_direction(a: Option<Point>, b: Option<Point>) -> bool {
 /// A direction of length one, if it has a finite length above nothing.
 pub(super) fn unit([x, y]: Point) -> Option<Point> {
     let length = det::hypot(x, y);
-    if length > 0.0 && length.is_finite() {
-        Some([x / length, y / length])
-    } else {
-        None
-    }
+    if length > 0.0 && length.is_finite() { Some([x / length, y / length]) } else { None }
 }
 
 /// `a - b`.
@@ -344,12 +289,7 @@ pub(super) struct Side {
 impl Side {
     /// The side turned about the axis by `angle`.
     pub(super) fn turned(self, angle: f64) -> Side {
-        Side {
-            direction: rotated(self.direction, angle),
-            exact: self.exact,
-            at: rotated(self.at, angle),
-            next: self.next.map(|p| rotated(p, angle)),
-        }
+        Side { direction: rotated(self.direction, angle), exact: self.exact, at: rotated(self.at, angle), next: self.next.map(|p| rotated(p, angle)) }
     }
 }
 
@@ -364,53 +304,24 @@ pub(super) fn leaving(p0: Point, p1: Point, p2: Option<Point>) -> Option<Point> 
     if !(h1 > 0.0 && h2 > 0.0) {
         return unit(difference(p1, p0));
     }
-    let (a, b, c) = (
-        -(2.0 * h1 + h2) / (h1 * (h1 + h2)),
-        (h1 + h2) / (h1 * h2),
-        -h1 / (h2 * (h1 + h2)),
-    );
-    unit([
-        a * p0[0] + b * p1[0] + c * p2[0],
-        a * p0[1] + b * p1[1] + c * p2[1],
-    ])
+    let (a, b, c) = (-(2.0 * h1 + h2) / (h1 * (h1 + h2)), (h1 + h2) / (h1 * h2), -h1 / (h2 * (h1 + h2)));
+    unit([a * p0[0] + b * p1[0] + c * p2[0], a * p0[1] + b * p1[1] + c * p2[1]])
 }
 
 /// The side of `piece` at its start or its end, the direction always the direction of travel.
 pub(super) fn side(piece: &Piece, at_end: bool) -> Option<Side> {
-    let exact = |direction: Point, at: Point| {
-        Some(Side {
-            direction,
-            exact: true,
-            at,
-            next: None,
-        })
-    };
+    let exact = |direction: Point, at: Point| Some(Side { direction, exact: true, at, next: None });
     match piece {
-        Piece::Arc {
-            radius,
-            start,
-            sweep,
-            ..
-        } => {
+        Piece::Arc { radius, start, sweep, .. } => {
             let angle = if at_end { start + sweep } else { *start };
             let s = sweep.signum();
             let at = if at_end { piece.end()? } else { piece.start()? };
-            if *radius > 0.0 && *sweep != 0.0 {
-                exact([-det::sin(angle) * s, det::cos(angle) * s], at)
-            } else {
-                None
-            }
+            if *radius > 0.0 && *sweep != 0.0 { exact([-det::sin(angle) * s, det::cos(angle) * s], at) } else { None }
         }
-        Piece::Line { from, to, .. } => exact(
-            unit(difference(*to, *from))?,
-            if at_end { *to } else { *from },
-        ),
+        Piece::Line { from, to, .. } => exact(unit(difference(*to, *from))?, if at_end { *to } else { *from }),
         Piece::Spline { control, .. } => {
             let (first, rest): (Point, Vec<Point>) = if at_end {
-                (
-                    *control.last()?,
-                    control.iter().rev().skip(1).copied().collect(),
-                )
+                (*control.last()?, control.iter().rev().skip(1).copied().collect())
             } else {
                 (*control.first()?, control.iter().skip(1).copied().collect())
             };
@@ -419,20 +330,11 @@ pub(super) fn side(piece: &Piece, at_end: bool) -> Option<Side> {
             exact(if at_end { [-away[0], -away[1]] } else { away }, first)
         }
         Piece::Curve { points, .. } => {
-            let run: Vec<Point> = if at_end {
-                points.iter().rev().take(3).copied().collect()
-            } else {
-                points.iter().take(3).copied().collect()
-            };
+            let run: Vec<Point> = if at_end { points.iter().rev().take(3).copied().collect() } else { points.iter().take(3).copied().collect() };
             let (p0, p1) = (*run.first()?, *run.get(1)?);
             let away = leaving(p0, p1, run.get(2).copied())?;
             let direction = if at_end { [-away[0], -away[1]] } else { away };
-            Some(Side {
-                direction,
-                exact: false,
-                at: p0,
-                next: Some(p1),
-            })
+            Some(Side { direction, exact: false, at: p0, next: Some(p1) })
         }
     }
 }
@@ -445,11 +347,7 @@ pub(super) fn join_directions(outline: &Outline) -> Vec<Option<Point>> {
     (0..count)
         .map(|i| {
             let before = side(tooth.get(i)?, true)?;
-            let after = if i + 1 < count {
-                side(tooth.get(i + 1)?, false)?
-            } else {
-                side(tooth.first()?, false)?.turned(outline.pitch_angle())
-            };
+            let after = if i + 1 < count { side(tooth.get(i + 1)?, false)? } else { side(tooth.first()?, false)?.turned(outline.pitch_angle()) };
             if !(angle_between(before.direction, after.direction) < SMOOTH_JOIN) {
                 return None;
             }
@@ -481,11 +379,7 @@ pub(super) fn join_directions(outline: &Outline) -> Vec<Option<Point>> {
 /// Whether `points` are `theirs` mirrored across the x axis and run the other way, point for point
 /// within `same`.
 pub(super) fn is_mirror_of(points: &[Point], theirs: &[Point], same: f64) -> bool {
-    points.len() == theirs.len()
-        && points
-            .iter()
-            .zip(theirs.iter().rev())
-            .all(|(&p, &q)| distance(p, mirror(q)) <= same)
+    points.len() == theirs.len() && points.iter().zip(theirs.iter().rev()).all(|(&p, &q)| distance(p, mirror(q)) <= same)
 }
 
 /// Whether a run of points is its own mirror image across the x axis: its mirrored points, taken
@@ -519,11 +413,7 @@ pub(super) fn is_own_mirror(points: &[Point], within: f64) -> bool {
 }
 
 /// A spline mirrored across the x axis and run the other way.
-pub(super) fn mirrored_spline(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-) -> (Vec<f64>, Vec<Point>) {
+pub(super) fn mirrored_spline(degree: usize, knots: &[f64], control: &[Point]) -> (Vec<f64>, Vec<Point>) {
     let (from, to) = bspline::range_typed(degree, knots, control).unwrap_or((0.0, 1.0));
     let knots = knots.iter().rev().map(|&k| from + to - k).collect();
     let control = control.iter().rev().map(|&p| mirror(p)).collect();
@@ -564,9 +454,7 @@ pub(super) fn cell(values: &[f64], i: usize) -> f64 {
 /// knots are too few for the degree. `count` is the number of control points the knots are for.
 pub(super) fn span_of(degree: usize, knots: &[f64], count: usize, u: f64) -> usize {
     let last = count.saturating_sub(1).max(degree);
-    KnotVector::from_slice(knots)
-        .and_then(|k| k.find_span(degree, u, KnotSide::Left))
-        .map_or(degree, |span| span.min(last))
+    KnotVector::from_slice(knots).and_then(|k| k.find_span(degree, u, KnotSide::Left)).map_or(degree, |span| span.min(last))
 }
 
 /// The stretch between knots that holds `u` and the values there of the `degree + 1` basis
@@ -576,9 +464,7 @@ pub(super) fn span_of(degree: usize, knots: &[f64], count: usize, u: f64) -> usi
 pub(super) fn basis_at(degree: usize, knots: &[f64], u: f64) -> Option<(usize, [f64; ORDER])> {
     let vector = KnotVector::from_slice(knots).ok()?;
     let mut values = [0.0; ORDER + 1];
-    let span = vector
-        .basis_eval_into(degree, u, KnotSide::Left, &mut values)
-        .ok()?;
+    let span = vector.basis_eval_into(degree, u, KnotSide::Left, &mut values).ok()?;
     let mut out = [0.0; ORDER];
     for (o, v) in out.iter_mut().zip(values) {
         *o = v;
@@ -602,26 +488,17 @@ const NOT_FINITE: TeethFailure = TeethFailure::Invalid(Why::FittedNotFinite);
 
 impl Spline {
     /// The spline, if `degree`, `knots` and `control` describe one.
-    pub(super) fn new(
-        degree: usize,
-        knots: Vec<f64>,
-        control: Vec<Point>,
-    ) -> Result<Spline, TeethFailure> {
+    pub(super) fn new(degree: usize, knots: Vec<f64>, control: Vec<Point>) -> Result<Spline, TeethFailure> {
         bspline::range_typed(degree, &knots, &control)?;
         let curve = bspline::kernel_curve(degree, &knots, &control)?;
-        Ok(Spline {
-            degree,
-            knots,
-            control,
-            curve,
-        })
+        Ok(Spline { degree, knots, control, curve })
     }
 
     /// The point at `u` and the derivative there: the kernel's, into a buffer of its caller's
     /// ([`crv_derivs_into`]: nothing is allocated for a point); NaN where the kernel refuses.
     fn point_and_slope(&self, u: f64) -> (Point, Point) {
         const NOTHING: Point = [f64::NAN, f64::NAN];
-        let mut d = [crate::Vec3::ZERO; 2];
+        let mut d = [solidcore::Vec3::ZERO; 2];
         match crv_derivs_into(&self.curve, u, KnotSide::Left, &mut d) {
             Ok(()) => {
                 let [p, s] = d;
@@ -633,9 +510,7 @@ impl Spline {
 
     /// The point at `u`: the kernel's ([`NurbCurve::eval`]); NaN where the kernel refuses.
     pub(super) fn at(&self, u: f64) -> Point {
-        self.curve
-            .eval(u, KnotSide::Left)
-            .map_or([f64::NAN, f64::NAN], |p| [p.x, p.y])
+        self.curve.eval(u, KnotSide::Left).map_or([f64::NAN, f64::NAN], |p| [p.x, p.y])
     }
 
     /// The distance from `q` to the spline, looking from the parameter `u`: the closest of the
@@ -646,10 +521,7 @@ impl Spline {
         let (mut p, mut d) = self.point_and_slope(u);
         let (mut best, mut best_u) = (distance(p, q), u);
         for _ in 0..6 {
-            let (along, length2) = (
-                (p[0] - q[0]) * d[0] + (p[1] - q[1]) * d[1],
-                d[0] * d[0] + d[1] * d[1],
-            );
+            let (along, length2) = ((p[0] - q[0]) * d[0] + (p[1] - q[1]) * d[1], d[0] * d[0] + d[1] * d[1]);
             if !(length2 > 0.0) {
                 break;
             }
@@ -675,11 +547,7 @@ impl Spline {
     /// guides the placing of knots and nominates a spline for the proof; a spline is never accepted
     /// or claimed by it (see `certificate`).
     pub(super) fn measure(&self, points: &[Point], u: &[f64], note: &mut dyn FnMut(f64, f64)) {
-        let feet: Vec<(f64, f64)> = points
-            .iter()
-            .zip(u)
-            .map(|(&q, &u)| self.foot(q, u))
-            .collect();
+        let feet: Vec<(f64, f64)> = points.iter().zip(u).map(|(&q, &u)| self.foot(q, u)).collect();
         for &(d, at) in &feet {
             note(d, at);
         }
@@ -704,17 +572,9 @@ impl Spline {
             };
             note(to_chords(between), between);
             let (low, high) = (fa.min(*fb), fa.max(*fb));
-            let inside = self.knots.partition_point(|&v| v <= low)
-                ..self.knots.partition_point(|&v| v < high);
+            let inside = self.knots.partition_point(|&v| v <= low)..self.knots.partition_point(|&v| v < high);
             let mut previous = low;
-            for v in self
-                .knots
-                .get(inside)
-                .unwrap_or(&[])
-                .iter()
-                .copied()
-                .chain([high])
-            {
+            for v in self.knots.get(inside).unwrap_or(&[]).iter().copied().chain([high]) {
                 if v > previous {
                     let t = 0.5 * (previous + v);
                     note(to_chords(t), t);
@@ -754,15 +614,7 @@ impl Bends {
                     return None;
                 }
                 let second = bound::magnitude(bspline::span_bend(degree, knots, control, s).second);
-                Some((
-                    lo,
-                    hi,
-                    if second.is_finite() {
-                        second
-                    } else {
-                        f64::INFINITY
-                    },
-                ))
+                Some((lo, hi, if second.is_finite() { second } else { f64::INFINITY }))
             })
             .collect();
         Bends { spans, next: 0 }
@@ -772,9 +624,7 @@ impl Bends {
     /// or `b` is not a number). `a` is never below the `a` of an earlier call, so the spans before
     /// it are passed over once.
     fn most(&mut self, a: f64, b: f64) -> f64 {
-        while self.next + 1 < self.spans.len()
-            && self.spans.get(self.next).is_some_and(|&(_, hi, _)| hi < a)
-        {
+        while self.next + 1 < self.spans.len() && self.spans.get(self.next).is_some_and(|&(_, hi, _)| hi < a) {
             self.next += 1;
         }
         let (mut most, mut met) = (0.0_f64, false);
@@ -789,22 +639,14 @@ impl Bends {
                 }
             }
         }
-        if met {
-            most
-        } else {
-            f64::INFINITY
-        }
+        if met { most } else { f64::INFINITY }
     }
 }
 
 /// An upper bound of the exact `b - a` for two numbers `a <= b`: the computed difference moved up
 /// one place (the exact difference is within half a place of it); 0 where `b` is not above `a`.
 fn gap(a: f64, b: f64) -> f64 {
-    if b > a {
-        next_up(b - a)
-    } else {
-        0.0
-    }
+    if b > a { next_up(b - a) } else { 0.0 }
 }
 
 /// `h^2 / 8 * m` rounded up (`Ivl`), the sag bound of a stretch of parameter width at most `h` on
@@ -819,11 +661,7 @@ fn sag(h: f64, m: f64) -> f64 {
 
 /// `x`, or infinite where it is not a number (an upper bound proves nothing then).
 fn up(x: f64) -> f64 {
-    if x.is_nan() {
-        f64::INFINITY
-    } else {
-        x
-    }
+    if x.is_nan() { f64::INFINITY } else { x }
 }
 
 /// How much looser than the sag bound `h^2/8 max |S''|` the kernel's bound can be on a stretch of a
@@ -869,17 +707,8 @@ const HULL: f64 = 2.0;
 /// Refused (`NotProved` naming [`FIT_DISTANCE`]): a spline the kernel's bound does not take (one
 /// not on the parameters 0 to 1 with clamped knots), parameters that floating point cannot spread
 /// apart, and more than `CERTIFICATE_WORK` pieces.
-pub(super) fn certificate(
-    spline: &Spline,
-    points: &[Point],
-    starts: &[f64],
-    allowance: f64,
-) -> Result<(f64, Vec<f64>), TeethFailure> {
-    let not_proved = TeethFailure::NotProved {
-        what: FIT_DISTANCE,
-        asked: allowance,
-        reached: f64::INFINITY,
-    };
+pub(super) fn certificate(spline: &Spline, points: &[Point], starts: &[f64], allowance: f64) -> Result<(f64, Vec<f64>), TeethFailure> {
+    let not_proved = TeethFailure::NotProved { what: FIT_DISTANCE, asked: allowance, reached: f64::INFINITY };
     let count = spline.control.len();
     let degree = spline.degree;
     let last = points.len().saturating_sub(1);
@@ -928,11 +757,7 @@ pub(super) fn certificate(
             1
         } else {
             let wanted = (du * (HULL * most / (2.0 * allowance)).sqrt()).ceil();
-            if wanted.is_finite() && wanted >= 1.0 {
-                wanted.min(MAX_CHORD_SPLIT as f64) as usize
-            } else {
-                1
-            }
+            if wanted.is_finite() && wanted >= 1.0 { wanted.min(MAX_CHORD_SPLIT as f64) as usize } else { 1 }
         };
         let m = a[0].abs().max(a[1].abs()).max(b[0].abs()).max(b[1].abs());
         let e_point = up((exact(6.0) * exact(gamma(4)) * exact(m)).hi);
@@ -1024,10 +849,7 @@ fn polyline(vertices: &[Point], params: &[f64]) -> Option<NurbCurve> {
     if vertices.len() != params.len() {
         return None;
     }
-    let knots: Vec<f64> = std::iter::once(first)
-        .chain(params.iter().copied())
-        .chain(std::iter::once(last))
-        .collect();
+    let knots: Vec<f64> = std::iter::once(first).chain(params.iter().copied()).chain(std::iter::once(last)).collect();
     bspline::kernel_curve(1, &knots, vertices).ok()
 }
 
@@ -1123,18 +945,10 @@ pub(super) fn solve(
             Slot::Fixed(ends.1)
         } else if let (1, Some(d)) = (i, directions.0) {
             unknowns += 1;
-            Slot::Along {
-                from: ends.0,
-                along: d,
-                unknown: unknowns - 1,
-            }
+            Slot::Along { from: ends.0, along: d, unknown: unknowns - 1 }
         } else if let (true, Some(d)) = (i + 2 == count, directions.1) {
             unknowns += 1;
-            Slot::Along {
-                from: ends.1,
-                along: [-d[0], -d[1]],
-                unknown: unknowns - 1,
-            }
+            Slot::Along { from: ends.1, along: [-d[0], -d[1]], unknown: unknowns - 1 }
         } else {
             unknowns += 2;
             Slot::Free(unknowns - 2, unknowns - 1)
@@ -1153,11 +967,7 @@ pub(super) fn solve(
             for (r, &weight) in n.iter().take(degree + 1).enumerate() {
                 match slots.get((span + r).wrapping_sub(degree)) {
                     Some(Slot::Fixed(p)) => known += weight * cell(p, axis),
-                    Some(Slot::Along {
-                        from,
-                        along,
-                        unknown,
-                    }) => {
+                    Some(Slot::Along { from, along, unknown }) => {
                         known += weight * cell(from, axis);
                         row.push((*unknown, weight * cell(along, axis)));
                     }
@@ -1186,11 +996,7 @@ pub(super) fn solve(
         .enumerate()
         .map(|(i, slot)| match *slot {
             Slot::Fixed(p) => p,
-            Slot::Along {
-                from,
-                along,
-                unknown,
-            } => {
+            Slot::Along { from, along, unknown } => {
                 let t = value(unknown);
                 if i == 1 {
                     first_along = t;
@@ -1224,11 +1030,7 @@ const LEAST_PIVOT: f64 = 1e-14;
 /// Refused when the matrix is not `size` by `size` (`SystemNotSquare`), holds numbers that are not
 /// finite, or is not positive definite to within the rounding of its numbers (`FitNotSolvable`):
 /// the points do not fix the unknowns.
-pub(super) fn solve_normal(
-    size: usize,
-    matrix: &[f64],
-    right: &[f64],
-) -> Result<Vec<f64>, TeethFailure> {
+pub(super) fn solve_normal(size: usize, matrix: &[f64], right: &[f64]) -> Result<Vec<f64>, TeethFailure> {
     if size.checked_mul(size) != Some(matrix.len()) || right.len() != size {
         return Err(TeethFailure::Invalid(Why::SystemNotSquare));
     }
@@ -1397,15 +1199,8 @@ pub(super) fn thinned(all: &[Datum], most: usize) -> Vec<Datum> {
     if step == 1 {
         return all.to_vec();
     }
-    let mut out: Vec<Datum> = all
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| i % step.max(1) == 0)
-        .map(|(_, d)| Datum {
-            weight: d.weight * step as f64,
-            ..*d
-        })
-        .collect();
+    let mut out: Vec<Datum> =
+        all.iter().enumerate().filter(|(i, _)| i % step.max(1) == 0).map(|(_, d)| Datum { weight: d.weight * step as f64, ..*d }).collect();
     if let (Some(last), Some(kept)) = (all.last(), out.last()) {
         if kept.u != last.u {
             out.push(*last);
@@ -1423,17 +1218,8 @@ pub(super) fn carried(u: &[f64], from: &[f64], to: &[f64]) -> Vec<f64> {
             while j + 2 < from.len() && cell(from, j + 1) <= v {
                 j += 1;
             }
-            let (f0, f1, t0, t1) = (
-                cell(from, j),
-                cell(from, j + 1),
-                cell(to, j),
-                cell(to, j + 1),
-            );
-            if f1 > f0 {
-                (t0 + (v - f0) / (f1 - f0) * (t1 - t0)).clamp(0.0, 1.0)
-            } else {
-                v
-            }
+            let (f0, f1, t0, t1) = (cell(from, j), cell(from, j + 1), cell(to, j), cell(to, j + 1));
+            if f1 > f0 { (t0 + (v - f0) / (f1 - f0) * (t1 - t0)).clamp(0.0, 1.0) } else { v }
         })
         .collect()
 }
@@ -1462,14 +1248,7 @@ fn fit_curve(
     symmetric: bool,
 ) -> Result<Fit, TeethFailure> {
     // With the points moved to the spline's own pace as it is fitted, as the data decide.
-    fit_curve_moving(
-        points,
-        allowance,
-        degree,
-        directions,
-        symmetric,
-        CORRECTIONS,
-    )
+    fit_curve_moving(points, allowance, degree, directions, symmetric, CORRECTIONS)
 }
 
 /// `fit_curve` with `corrections` rounds of moving the points to the spline's own pace.
@@ -1497,41 +1276,14 @@ fn fit_curve_moving(
     };
     let shares: Vec<f64> = (0..points.len())
         .map(|k| {
-            let before = if k > 0 {
-                cell(&u, k) - cell(&u, k - 1)
-            } else {
-                0.0
-            };
-            let after = if k + 1 < u.len() {
-                cell(&u, k + 1) - cell(&u, k)
-            } else {
-                0.0
-            };
+            let before = if k > 0 { cell(&u, k) - cell(&u, k - 1) } else { 0.0 };
+            let after = if k + 1 < u.len() { cell(&u, k + 1) - cell(&u, k) } else { 0.0 };
             0.5 * (before + after)
         })
         .collect();
-    let mut data: Vec<Datum> = points
-        .iter()
-        .zip(&u)
-        .zip(&shares)
-        .map(|((&q, &u), &weight)| Datum {
-            u,
-            q,
-            weight,
-            chord: u,
-        })
-        .collect();
+    let mut data: Vec<Datum> = points.iter().zip(&u).zip(&shares).map(|((&q, &u), &weight)| Datum { u, q, weight, chord: u }).collect();
     if symmetric {
-        let mirrored: Vec<Datum> = data
-            .iter()
-            .rev()
-            .map(|d| Datum {
-                u: 1.0 - d.u,
-                q: mirror(d.q),
-                chord: 1.0 - d.chord,
-                ..*d
-            })
-            .collect();
+        let mirrored: Vec<Datum> = data.iter().rev().map(|d| Datum { u: 1.0 - d.u, q: mirror(d.q), chord: 1.0 - d.chord, ..*d }).collect();
         data.extend(mirrored);
         data.sort_by(|a, b| a.u.total_cmp(&b.u));
     }
@@ -1540,30 +1292,16 @@ fn fit_curve_moving(
     // Each stretch between knots holds at least this many points to fit, so that halving a stretch
     // never waits on how many points the source happens to have there.
     let need = degree + 2;
-    let own: Vec<Datum> = points
-        .iter()
-        .zip(&u)
-        .map(|(&q, &u)| Datum {
-            u,
-            q,
-            weight: 1.0,
-            chord: u,
-        })
-        .collect();
+    let own: Vec<Datum> = points.iter().zip(&u).map(|(&q, &u)| Datum { u, q, weight: 1.0, chord: u }).collect();
     let checking = thinned(&own, WORKING_POINTS);
-    let (check_points, check_chords): (Vec<Point>, Vec<f64>) =
-        checking.iter().map(|d| (d.q, d.u)).unzip();
+    let (check_points, check_chords): (Vec<Point>, Vec<f64>) = checking.iter().map(|d| (d.q, d.u)).unzip();
     // Where the checked points' feet are on the latest spline: the start for finding them on the
     // next.
     let mut check_u = check_chords.clone();
 
     // Begin with as few control points as the degree and the two directions allow.
     let both = directions.0.is_some() && directions.1.is_some();
-    let start_count = if both {
-        (degree + 1).max(4)
-    } else {
-        degree + 1
-    };
+    let start_count = if both { (degree + 1).max(4) } else { degree + 1 };
     let inner = start_count - (degree + 1);
     let mut knots: Vec<f64> = std::iter::repeat_n(0.0, degree + 1)
         .chain((1..=inner).map(|i| i as f64 / (inner + 1) as f64))
@@ -1587,16 +1325,7 @@ fn fit_curve_moving(
             }
         }
         let solved = solve(degree, &knots, &working, (first, last), directions)?;
-        let solved = corrected(
-            degree,
-            &knots,
-            &chords,
-            &mut working,
-            solved,
-            (first, last),
-            directions,
-            corrections,
-        )?;
+        let solved = corrected(degree, &knots, &chords, &mut working, solved, (first, last), directions, corrections)?;
         let (mut control, mut first_along, mut last_along) = solved;
         if symmetric {
             // Exactly its own mirror image: each control point with the mirror of its partner, ends
@@ -1650,12 +1379,7 @@ fn fit_curve_moving(
                 let starts = carried(&u, &check_chords, &check_u);
                 let (bound, by) = certificate(&spline, &points, &starts, allowance)?;
                 if bound <= allowance {
-                    return Ok(Fit {
-                        knots,
-                        control: spline.control,
-                        starts,
-                        bound,
-                    });
+                    return Ok(Fit { knots, control: spline.control, starts, bound });
                 }
                 for (e, &b) in by_span.iter_mut().zip(&by) {
                     if !(b <= *e) {
@@ -1672,8 +1396,7 @@ fn fit_curve_moving(
         let span = (degree..count)
             .filter(|&s| cell(&by_span, s) > allowance && knot(&knots, s + 1) > knot(&knots, s))
             .max_by(|&a, &b| {
-                let score =
-                    |s: usize| cell(&by_span, s) * (knot(&knots, s + 1) - knot(&knots, s)).sqrt();
+                let score = |s: usize| cell(&by_span, s) * (knot(&knots, s + 1) - knot(&knots, s)).sqrt();
                 score(a).total_cmp(&score(b))
             })
             .ok_or(TOO_MANY)?;
@@ -1701,13 +1424,8 @@ pub(super) fn between_paces(working: &[Datum], u: f64, back: bool) -> f64 {
     let from = |d: &Datum| if back { d.chord } else { d.u };
     let to = |d: &Datum| if back { d.u } else { d.chord };
     let k = working.partition_point(|d| from(d) < u);
-    match (
-        k.checked_sub(1).and_then(|j| working.get(j)),
-        working.get(k),
-    ) {
-        (Some(a), Some(b)) if from(b) > from(a) => {
-            to(a) + (u - from(a)) / (from(b) - from(a)) * (to(b) - to(a))
-        }
+    match (k.checked_sub(1).and_then(|j| working.get(j)), working.get(k)) {
+        (Some(a), Some(b)) if from(b) > from(a) => to(a) + (u - from(a)) / (from(b) - from(a)) * (to(b) - to(a)),
         (_, Some(b)) => to(b),
         (Some(a), None) => to(a),
         (None, None) => u,
@@ -1720,10 +1438,7 @@ pub(super) fn on_chords(source: &[Datum], c: f64) -> Point {
     match (k.checked_sub(1).and_then(|j| source.get(j)), source.get(k)) {
         (Some(a), Some(b)) if b.chord > a.chord => {
             let t = (c - a.chord) / (b.chord - a.chord);
-            [
-                a.q[0] + t * (b.q[0] - a.q[0]),
-                a.q[1] + t * (b.q[1] - a.q[1]),
-            ]
+            [a.q[0] + t * (b.q[0] - a.q[0]), a.q[1] + t * (b.q[1] - a.q[1])]
         }
         (_, Some(b)) => b.q,
         (Some(a), None) => a.q,
@@ -1735,13 +1450,7 @@ pub(super) fn on_chords(source: &[Datum], c: f64) -> Point {
 /// than `need`, evenly along the chords there, and the shares of all points worked out again from
 /// their places along the chords. The added points are within the source's tolerance of the true
 /// curve, as its chords are; they help fix the spline and are never what it is measured against.
-pub(super) fn filled(
-    working: &mut Vec<Datum>,
-    source: &[Datum],
-    degree: usize,
-    knots: &[f64],
-    need: usize,
-) {
+pub(super) fn filled(working: &mut Vec<Datum>, source: &[Datum], degree: usize, knots: &[f64], need: usize) {
     let count = knots.len().saturating_sub(degree + 1);
     let mut held: Vec<usize> = (0..count).map(|_| 0).collect();
     for d in working.iter() {
@@ -1755,20 +1464,12 @@ pub(super) fn filled(
         if !(b > a) || cell_count(&held, s) >= need {
             continue;
         }
-        let (ca, cb) = (
-            between_paces(working, a, false),
-            between_paces(working, b, false),
-        );
+        let (ca, cb) = (between_paces(working, a, false), between_paces(working, b, false));
         for j in 1..=need {
             let c = ca + (cb - ca) * j as f64 / (need + 1) as f64;
             let u = between_paces(working, c, true);
             if u > a && u < b {
-                added.push(Datum {
-                    u,
-                    q: on_chords(source, c),
-                    weight: 0.0,
-                    chord: c,
-                });
+                added.push(Datum { u, q: on_chords(source, c), weight: 0.0, chord: c });
             }
         }
     }
@@ -1779,11 +1480,7 @@ pub(super) fn filled(
     working.sort_by(|x, y| x.u.total_cmp(&y.u).then(x.chord.total_cmp(&y.chord)));
     let places: Vec<f64> = working.iter().map(|d| d.chord).collect();
     for (k, d) in working.iter_mut().enumerate() {
-        let before = k
-            .checked_sub(1)
-            .and_then(|j| places.get(j))
-            .copied()
-            .unwrap_or(d.chord);
+        let before = k.checked_sub(1).and_then(|j| places.get(j)).copied().unwrap_or(d.chord);
         let after = places.get(k + 1).copied().unwrap_or(d.chord);
         d.weight = 0.5 * (after - before).max(0.0);
     }
@@ -1806,36 +1503,23 @@ const NOT_A_SPLINE: TeethFailure = TeethFailure::Invalid(Why::NotASpline);
 pub(super) fn with_value_at(values: &[f64], at: usize, value: f64) -> Vec<f64> {
     let before = values.iter().take(at);
     let after = values.iter().skip(at);
-    before
-        .chain(std::iter::once(&value))
-        .chain(after)
-        .copied()
-        .collect()
+    before.chain(std::iter::once(&value)).chain(after).copied().collect()
 }
 
 /// The spline as its polynomial pieces between knots, in order, each as `degree + 1` control points
 /// of a Bezier segment: the first and last are the ends of the piece. A piece starts at the very
 /// point the piece before it ends at, bit for bit, so a program that joins pieces by their shared
 /// ends finds them joined.
-pub fn bezier_pieces(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-) -> crate::Result<Vec<Vec<Point>>> {
-    bezier_pieces_typed(degree, knots, control)
-        .map_err(|e| SolidError::teeth("teeth::fit::bezier_pieces", e))
+pub fn bezier_pieces(degree: usize, knots: &[f64], control: &[Point]) -> solidcore::Result<Vec<Vec<Point>>> {
+    bezier_pieces_typed(degree, knots, control).map_err(|e| SolidError::teeth("teeth::fit::bezier_pieces", e))
 }
 
 /// [`bezier_pieces`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
 ///
 /// The pieces are the kernel's: the spline clamped to its range (`clamped`) and cut at every knot
 /// inside it ([`NurbCurve::decompose_bez`], the routine behind
-/// `crate::blend::blend_corner::on_face::bezier_pieces`), then joined (`joined`).
-pub(crate) fn bezier_pieces_typed(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-) -> Result<Vec<Vec<Point>>, TeethFailure> {
+/// `solidcore::blend::blend_corner::on_face::bezier_pieces`), then joined (`joined`).
+pub(crate) fn bezier_pieces_typed(degree: usize, knots: &[f64], control: &[Point]) -> Result<Vec<Vec<Point>>, TeethFailure> {
     bspline::range_typed(degree, knots, control)?;
     joined(&kernel_pieces(degree, knots, control)?)
 }
@@ -1843,24 +1527,18 @@ pub(crate) fn bezier_pieces_typed(
 /// The kernel's Bezier pieces of a spline that [`bspline::range_up_to`] accepted, in order: the
 /// spline clamped to its range (`clamped`), then cut at every knot inside it
 /// ([`NurbCurve::decompose_bez`]).
-fn kernel_pieces(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-) -> Result<Vec<NurbCurve>, TeethFailure> {
-    clamped(degree, knots, control)?
-        .decompose_bez()
-        .map_err(|_| NOT_A_SPLINE)
+fn kernel_pieces(degree: usize, knots: &[f64], control: &[Point]) -> Result<Vec<NurbCurve>, TeethFailure> {
+    clamped(degree, knots, control)?.decompose_bez().map_err(|_| NOT_A_SPLINE)
 }
 
 /// The kernel's curve of a spline that [`bspline::range_up_to`] accepted, over its range only, with
 /// each end of the range held `degree + 1` times by its knots: the kernel's own clamp of a curve
-/// to its bounds ([`crate::nurbs::iges::clamp_curve`]), which leaves a curve that is clamped as it
+/// to its bounds ([`solidcore::nurbs::iges::clamp_curve`]), which leaves a curve that is clamped as it
 /// is and takes the knots and control points that only shape a curve outside its range away.
 fn clamped(degree: usize, knots: &[f64], control: &[Point]) -> Result<NurbCurve, TeethFailure> {
     let (from, to) = (knot(knots, degree), knot(knots, control.len()));
     let mut curve = bspline::kernel_curve(degree, knots, control)?;
-    crate::nurbs::iges::clamp_curve(&mut curve, [from, to]).map_err(|_| NOT_A_SPLINE)?;
+    solidcore::nurbs::iges::clamp_curve(&mut curve, [from, to]).map_err(|_| NOT_A_SPLINE)?;
     Ok(curve)
 }
 
@@ -1875,10 +1553,7 @@ fn joined(pieces: &[NurbCurve]) -> Result<Vec<Vec<Point>>, TeethFailure> {
         if segment.iter().flatten().any(|v| !v.is_finite()) {
             return Err(NOT_A_SPLINE);
         }
-        if let (Some(start), Some(&end)) = (
-            segment.first_mut(),
-            out.last().and_then(|before: &Vec<Point>| before.last()),
-        ) {
+        if let (Some(start), Some(&end)) = (segment.first_mut(), out.last().and_then(|before: &Vec<Point>| before.last())) {
             if within_rounding(*start, end) {
                 *start = end;
             }
@@ -1909,28 +1584,17 @@ pub const MAX_PROFILE_PIECES: usize = 4_096;
 /// The pieces follow each other, each starting at the very point the piece before it ends at.
 ///
 /// Refused: a tolerance that is not a positive length; what is not a spline (as
-/// [`crate::teeth::bspline::range`] says, with degrees up to the kernel's highest,
-/// [`crate::nurbs::knots::MAX_DEGREE`]); a tolerance too fine for the size of the spline to be held
+/// [`crate::bspline::range`] says, with degrees up to the kernel's highest,
+/// [`solidcore::nurbs::knots::MAX_DEGREE`]); a tolerance too fine for the size of the spline to be held
 /// in numbers, where a degree must be lowered; and a spline whose pieces are not all within
 /// `tolerance` after [`MAX_PROFILE_PIECES`] pieces (`NotProved` naming [`FIT_DISTANCE`], with the
 /// last bound reached).
-pub fn profile_pieces(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-    tolerance: f64,
-) -> crate::Result<Vec<Vec<Point>>> {
-    profile_pieces_typed(degree, knots, control, tolerance)
-        .map_err(|e| SolidError::teeth("teeth::fit::profile_pieces", e))
+pub fn profile_pieces(degree: usize, knots: &[f64], control: &[Point], tolerance: f64) -> solidcore::Result<Vec<Vec<Point>>> {
+    profile_pieces_typed(degree, knots, control, tolerance).map_err(|e| SolidError::teeth("teeth::fit::profile_pieces", e))
 }
 
 /// [`profile_pieces`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn profile_pieces_typed(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-    tolerance: f64,
-) -> Result<Vec<Vec<Point>>, TeethFailure> {
+pub(crate) fn profile_pieces_typed(degree: usize, knots: &[f64], control: &[Point], tolerance: f64) -> Result<Vec<Vec<Point>>, TeethFailure> {
     let tolerance = in_range("tolerance", tolerance, 0.0, MAX_LENGTH)?;
     bspline::range_up_to(degree, knots, control, KERNEL_MAX_DEGREE)?;
     let most = MAX_BEZIER_CTRL.saturating_sub(1);
@@ -1938,10 +1602,7 @@ pub(crate) fn profile_pieces_typed(
     if degree <= most {
         return joined(&pieces);
     }
-    let size = control
-        .iter()
-        .flatten()
-        .fold(0.0_f64, |s, v| s.max(v.abs()));
+    let size = control.iter().flatten().fold(0.0_f64, |s, v| s.max(v.abs()));
     if !(tolerance >= 1e-12 * (1.0 + size)) {
         return Err(TeethFailure::Invalid(Why::ToleranceTooFineForSize));
     }
@@ -1953,11 +1614,7 @@ pub(crate) fn profile_pieces_typed(
     while let Some(piece) = waiting.pop() {
         looked_at += 1;
         if looked_at > MAX_PROFILE_PIECES {
-            return Err(TeethFailure::NotProved {
-                what: FIT_DISTANCE,
-                asked: tolerance,
-                reached,
-            });
+            return Err(TeethFailure::NotProved { what: FIT_DISTANCE, asked: tolerance, reached });
         }
         let start = out.last().and_then(|before| before.last()).copied();
         match lowered(&piece, most, tolerance, start)? {
@@ -1968,11 +1625,7 @@ pub(crate) fn profile_pieces_typed(
                     return Err(NOT_A_SPLINE);
                 };
                 let middle = a + 0.5 * (b - a);
-                let (before, after) = piece.split(middle).map_err(|_| TeethFailure::NotProved {
-                    what: FIT_DISTANCE,
-                    asked: tolerance,
-                    reached,
-                })?;
+                let (before, after) = piece.split(middle).map_err(|_| TeethFailure::NotProved { what: FIT_DISTANCE, asked: tolerance, reached })?;
                 waiting.push(after);
                 waiting.push(before);
             }
@@ -1987,12 +1640,7 @@ pub(crate) fn profile_pieces_typed(
 /// where the two are within rounding of each other), and the kernel's certified bound of its
 /// distance from the piece ([`certified_distance`]): its control points when the bound is within
 /// `tolerance`, else the bound (infinite where the kernel gives none).
-fn lowered(
-    piece: &NurbCurve,
-    most: usize,
-    tolerance: f64,
-    start: Option<Point>,
-) -> Result<Result<Vec<Point>, f64>, TeethFailure> {
+fn lowered(piece: &NurbCurve, most: usize, tolerance: f64, start: Option<Point>) -> Result<Result<Vec<Point>, f64>, TeethFailure> {
     let mut low = piece.clone();
     while low.degree() > most {
         match low.reduce_degree_once(f64::MAX) {
@@ -2051,7 +1699,7 @@ pub const ONE_PIECE_LEAST_DEGREE: usize = 3;
 /// (each must start within a thousand-millionth of the run's size of where the one before ends), a
 /// run too long to be held in points, a run no Bezier piece up to [`MAX_DEGREE`] keeps within
 /// `tolerance` of, and a run whose distance from a piece cannot be proved within the work allowed.
-pub fn one_piece(run: &[Piece], tolerance: f64) -> crate::Result<(Piece, f64)> {
+pub fn one_piece(run: &[Piece], tolerance: f64) -> solidcore::Result<(Piece, f64)> {
     one_piece_typed(run, tolerance).map_err(|e| SolidError::teeth("teeth::fit::one_piece", e))
 }
 
@@ -2084,13 +1732,7 @@ pub(crate) fn one_piece_typed(run: &[Piece], tolerance: f64) -> Result<(Piece, f
         .flat_map(|piece| [piece.start(), piece.end()])
         .flatten()
         .flatten()
-        .fold(0.0, |s, v| {
-            if v.is_finite() {
-                f64::max(s, v.abs())
-            } else {
-                f64::INFINITY
-            }
-        });
+        .fold(0.0, |s, v| if v.is_finite() { f64::max(s, v.abs()) } else { f64::INFINITY });
     if !size.is_finite() {
         return Err(NOT_FINITE_RUN);
     }
@@ -2100,15 +1742,10 @@ pub(crate) fn one_piece_typed(run: &[Piece], tolerance: f64) -> Result<(Piece, f
         let start = piece.start().ok_or(NOT_JOINED)?;
         // A piece after the first is run from the end of the one before it, not from its own
         // start: that distance, within the join allowance, is counted in the piece's tolerance.
-        if points
-            .last()
-            .is_some_and(|&previous| distance(previous, start) > join)
-        {
+        if points.last().is_some_and(|&previous| distance(previous, start) > join) {
             return Err(NOT_JOINED);
         }
-        let joint = points
-            .last()
-            .map_or(0.0, |&previous| bound::apart(previous, start));
+        let joint = points.last().map_or(0.0, |&previous| bound::apart(previous, start));
         let room = less_gap(source, joint)?;
         let own = match piece {
             Piece::Curve { points, .. } => points.clone(),
@@ -2144,56 +1781,24 @@ pub(crate) fn one_piece_typed(run: &[Piece], tolerance: f64) -> Result<(Piece, f
     let u = parameters(&points)?;
     let shares: Vec<f64> = (0..points.len())
         .map(|k| {
-            let before = if k > 0 {
-                cell(&u, k) - cell(&u, k - 1)
-            } else {
-                0.0
-            };
-            let after = if k + 1 < u.len() {
-                cell(&u, k + 1) - cell(&u, k)
-            } else {
-                0.0
-            };
+            let before = if k > 0 { cell(&u, k) - cell(&u, k - 1) } else { 0.0 };
+            let after = if k + 1 < u.len() { cell(&u, k + 1) - cell(&u, k) } else { 0.0 };
             0.5 * (before + after)
         })
         .collect();
-    let data: Vec<Datum> = points
-        .iter()
-        .zip(&u)
-        .zip(&shares)
-        .map(|((&q, &u), &weight)| Datum {
-            u,
-            q,
-            weight,
-            chord: u,
-        })
-        .collect();
+    let data: Vec<Datum> = points.iter().zip(&u).zip(&shares).map(|((&q, &u), &weight)| Datum { u, q, weight, chord: u }).collect();
     // The directions in which the run leaves its two ends (the second as the direction of travel).
-    let directions = (
-        side(first, false).map(|s| s.direction),
-        side(last, true).map(|s| s.direction),
-    );
+    let directions = (side(first, false).map(|s| s.direction), side(last, true).map(|s| s.direction));
     let role = first.role();
     for degree in ONE_PIECE_LEAST_DEGREE..=MAX_DEGREE {
-        let knots: Vec<f64> = std::iter::repeat_n(0.0, degree + 1)
-            .chain(std::iter::repeat_n(1.0, degree + 1))
-            .collect();
+        let knots: Vec<f64> = std::iter::repeat_n(0.0, degree + 1).chain(std::iter::repeat_n(1.0, degree + 1)).collect();
         let mut working = data.clone();
         // The degree's unknowns are not fixed by the data: decided before solving.
         if !interlaced(degree, &knots, &working) {
             continue;
         }
         let solved = solve(degree, &knots, &working, (p0, p1), directions)?;
-        let solved = corrected(
-            degree,
-            &knots,
-            &data,
-            &mut working,
-            solved,
-            (p0, p1),
-            directions,
-            CORRECTIONS,
-        )?;
+        let solved = corrected(degree, &knots, &data, &mut working, solved, (p0, p1), directions, CORRECTIONS)?;
         let (control, first_along, last_along) = solved;
         // A piece that would leave an end backwards has a loop there.
         if !(first_along > 0.0 && last_along > 0.0) {
@@ -2206,12 +1811,7 @@ pub(crate) fn one_piece_typed(run: &[Piece], tolerance: f64) -> Result<(Piece, f
             // The bound plus the source's tolerance, rounded up; within the tolerance, since the
             // bound is within the allowance.
             let within = (exact(bound) + exact(source)).hi.min(tolerance);
-            let piece = Piece::Spline {
-                degree,
-                knots: spline.knots,
-                control: spline.control,
-                role,
-            };
+            let piece = Piece::Spline { degree, knots: spline.knots, control: spline.control, role };
             return Ok((piece, within));
         }
     }
@@ -2219,16 +1819,12 @@ pub(crate) fn one_piece_typed(run: &[Piece], tolerance: f64) -> Result<(Piece, f
 }
 
 /// A cubic spline as cubic Bezier segments, each its four control points: start, two handles, end.
-pub fn cubic_beziers(knots: &[f64], control: &[Point]) -> crate::Result<Vec<[Point; 4]>> {
-    cubic_beziers_typed(knots, control)
-        .map_err(|e| SolidError::teeth("teeth::fit::cubic_beziers", e))
+pub fn cubic_beziers(knots: &[f64], control: &[Point]) -> solidcore::Result<Vec<[Point; 4]>> {
+    cubic_beziers_typed(knots, control).map_err(|e| SolidError::teeth("teeth::fit::cubic_beziers", e))
 }
 
 /// [`cubic_beziers`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn cubic_beziers_typed(
-    knots: &[f64],
-    control: &[Point],
-) -> Result<Vec<[Point; 4]>, TeethFailure> {
+pub(crate) fn cubic_beziers_typed(knots: &[f64], control: &[Point]) -> Result<Vec<[Point; 4]>, TeethFailure> {
     bezier_pieces_typed(3, knots, control)?
         .into_iter()
         .map(|segment| match segment.as_slice() {

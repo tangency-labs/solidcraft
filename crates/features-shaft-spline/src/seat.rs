@@ -17,14 +17,14 @@
 //! no length, a face of no size, numbers that are not finite give a refusal or a plain answer,
 //! never a panic.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::FRAC_PI_2;
 
-use crate::eval::Frame;
-use crate::geom::extent3d::Extent3d;
-use crate::geom::geom_utility::p1::line_point_distance;
-use crate::math::Vec2;
-use crate::{Transform, Vec3};
+use solidcore::eval::Frame;
+use solidcore::geom::extent3d::Extent3d;
+use solidcore::geom::geom_utility::p1::line_point_distance;
+use solidcore::math::Vec2;
+use solidcore::{Transform, Vec3};
 
 /// The least length a direction has to be made a unit vector of.
 const LEAST_LENGTH: f64 = 1e-9;
@@ -122,11 +122,7 @@ fn frame_at(origin: Vec3, x: Vec3, y: Vec3) -> Option<Frame> {
         return None;
     }
     let [x, y] = Transform::orthonormal_frame(x, y).ok()?;
-    (finite(x) && finite(y)).then(|| Frame {
-        origin: origin.to_array(),
-        x_axis: x.to_array(),
-        y_axis: y.to_array(),
-    })
+    (finite(x) && finite(y)).then(|| Frame { origin: origin.to_array(), x_axis: x.to_array(), y_axis: y.to_array() })
 }
 
 /// Angle 0 about an axis and the axis as the world axes orient it: the world axis the axis is
@@ -143,11 +139,7 @@ pub fn angle_zero(axis: Vec3) -> Option<(Vec3, Vec3)> {
     } else {
         (Vec3::Y, Vec3::Z)
     };
-    let axis = if axis.dot(world) < 0.0 {
-        axis * -1.0
-    } else {
-        axis
-    };
+    let axis = if axis.dot(world) < 0.0 { axis * -1.0 } else { axis };
     let x = normalized(reference - axis * reference.dot(axis))?;
     Some((x, axis))
 }
@@ -174,11 +166,7 @@ pub fn nearer_start(face: &RoundFace, p: Vec3) -> bool {
 /// from the free end into the part; the plane at the free end is square to the axis with angle 0
 /// from the world axes ([`angle_zero`]); the pick is brought onto the face's cylinder along its
 /// radius (a pick on the axis stays where it is).
-pub fn seat_frame(
-    face: &RoundFace,
-    pick: Vec3,
-    start: Option<Vec3>,
-) -> Result<SeatFrame, SeatRefusal> {
+pub fn seat_frame(face: &RoundFace, pick: Vec3, start: Option<Vec3>) -> Result<SeatFrame, SeatRefusal> {
     let k = face.axis;
     // The teeth start at the end the start face lies at; the round face runs on from it.
     let at_start = nearer_start(face, start.unwrap_or(pick));
@@ -187,28 +175,15 @@ pub fn seat_frame(
     let into = if at_start { k } else { k * -1.0 };
     let (x, normal_axis) = angle_zero(k).ok_or(SeatRefusal::NoDirection)?;
     let plane = frame_at(end, x, normal_axis.cross(x)).ok_or(SeatRefusal::NoPlane)?;
-    let inward = if into.dot(normal(&plane)) > 0.0 {
-        1.0
-    } else {
-        -1.0
-    };
+    let inward = if into.dot(normal(&plane)) > 0.0 { 1.0 } else { -1.0 };
     let room = face.end - face.start;
     if !(room.is_finite() && room > 0.0 && face.radius.is_finite() && face.radius > 0.0) {
         return Err(SeatRefusal::NoSize);
     }
     let off = pick - face.axis_point;
     let across = off - k * off.dot(k);
-    let at = if across.length() > 0.0 {
-        pick + across * (face.radius / across.length() - 1.0)
-    } else {
-        pick
-    };
-    Ok(SeatFrame {
-        plane,
-        inward,
-        room,
-        at,
-    })
+    let at = if across.length() > 0.0 { pick + across * (face.radius / across.length() - 1.0) } else { pick };
+    Ok(SeatFrame { plane, inward, room, at })
 }
 
 /// The points a spline's start is looked for at on `face`: in the plane of the end of the face
@@ -218,15 +193,9 @@ pub fn seat_frame(
 #[must_use]
 pub fn start_candidates(face: &RoundFace, pick: Vec3, bore: bool) -> Option<[Vec3; 4]> {
     let k = face.axis;
-    let end = face.axis_point
-        + k * if nearer_start(face, pick) {
-            face.start
-        } else {
-            face.end
-        };
+    let end = face.axis_point + k * if nearer_start(face, pick) { face.start } else { face.end };
     let (x, _) = angle_zero(k)?;
-    let beside =
-        |share: f64| end + x * (face.radius * if bore { 1.0 + share } else { 1.0 - share });
+    let beside = |share: f64| end + x * (face.radius * if bore { 1.0 + share } else { 1.0 - share });
     Some([beside(0.5), beside(0.25), beside(0.1), end])
 }
 
@@ -237,11 +206,7 @@ pub fn moved_out(plane: &Frame, at: Vec3, by: f64) -> Vec3 {
     let off = at - v(plane.origin);
     let k = normal(plane);
     let across = off - k * off.dot(k);
-    if across.length() > 0.0 {
-        at + across * (by / across.length())
-    } else {
-        at
-    }
+    if across.length() > 0.0 { at + across * (by / across.length()) } else { at }
 }
 
 /// The map that takes world coordinates into the plane's frame (x, y, normal; the origin to
@@ -250,12 +215,7 @@ pub fn moved_out(plane: &Frame, at: Vec3, by: f64) -> Vec3 {
 /// (a number not finite, axes that do not span space).
 #[must_use]
 pub fn into_frame(plane: &Frame) -> Option<[[f64; 4]; 4]> {
-    let placed = Transform::from_axes(
-        v(plane.x_axis),
-        v(plane.y_axis),
-        normal(plane),
-        v(plane.origin),
-    );
+    let placed = Transform::from_axes(v(plane.x_axis), v(plane.y_axis), normal(plane), v(plane.origin));
     placed.inverse().ok().map(|map| map.m)
 }
 
@@ -264,20 +224,14 @@ pub fn into_frame(plane: &Frame) -> Option<[[f64; 4]; 4]> {
 /// axis line ([`line_point_distance`]).
 #[must_use]
 pub fn axis_gap(axis_point: Vec3, axis: Vec3, point: Vec3, dir: Vec3) -> AxisGap {
-    AxisGap {
-        lean: dir.cross(axis).length(),
-        off: line_point_distance(axis_point, axis, point).0,
-    }
+    AxisGap { lean: dir.cross(axis).length(), off: line_point_distance(axis_point, axis, point).0 }
 }
 
 /// The chord from `a` to `b` against the direction `axis` (a unit vector).
 #[must_use]
 pub fn chord_gap(axis: Vec3, a: Vec3, b: Vec3) -> ChordGap {
     let d = b - a;
-    ChordGap {
-        length: d.length(),
-        lean: d.cross(axis).length(),
-    }
+    ChordGap { length: d.length(), lean: d.cross(axis).length() }
 }
 
 /// The angle about the plane's normal, from its x towards its y, of the middle of the box
@@ -294,11 +248,7 @@ pub fn centre_angle(plane: &Frame, min: Vec3, max: Vec3) -> f64 {
 #[must_use]
 pub fn copy_turn(from: f64, to: f64, back: bool) -> f64 {
     let by = to - from;
-    if back {
-        -by
-    } else {
-        by
-    }
+    if back { -by } else { by }
 }
 
 /// Whether a copy turned from the middle line at `from` to the one at `to` tells the two senses of
@@ -328,11 +278,7 @@ pub fn lies_turned_back(plane: &Frame, min: Vec3, max: Vec3, from: f64, to: f64)
 #[must_use]
 pub fn quarter_turn_in(inward: f64, back: bool) -> f64 {
     let turn = FRAC_PI_2 * inward;
-    if back {
-        -turn
-    } else {
-        turn
-    }
+    if back { -turn } else { turn }
 }
 
 /// Whether the box `min`..`max` of a turned tool lies past the plane into the shaft, along its

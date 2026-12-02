@@ -10,17 +10,17 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use crate::dome::{DomeRefusal, DomeShape};
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::face_bounding_box;
-use solidcore::topology::brep::dome::{DomeRefusal, DomeShape};
 
-use crate::boolean::boolean;
-use crate::dome::dome;
-use crate::session;
-use crate::sweep::{extrude, Curve, DraftCorner};
-use crate::{make_box, make_cylinder, Body, BooleanOp, Error, Order};
+use crate::ops::dome::dome;
 use solidcore::math::det;
+use solidcore_ops::boolean::boolean;
+use solidcore_ops::session;
+use solidcore_ops::sweep::{Curve, DraftCorner, extrude};
+use solidcore_ops::{Body, BooleanOp, Error, Order, make_box, make_cylinder};
 
 fn all_fixes() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
@@ -35,18 +35,12 @@ fn order(b: &Body) -> Order {
 fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
     let k = Kernel::default();
     let brep = b.lock();
-    order
-        .faces
-        .iter()
-        .position(|&f| pick(&face_bounding_box(&k, &brep, f, true).unwrap()))
-        .unwrap()
+    order.faces.iter().position(|&f| pick(&face_bounding_box(&k, &brep, f, true).unwrap())).unwrap()
 }
 
 /// The flat face at height `z` (both box ends equal to `z`), by its record index.
 fn flat_at(b: &Body, order: &Order, z: f64) -> usize {
-    face(b, order, |bx| {
-        (bx.min().z - z).abs() < 1e-9 && (bx.max().z - z).abs() < 1e-9
-    })
+    face(b, order, |bx| (bx.min().z - z).abs() < 1e-9 && (bx.max().z - z).abs() < 1e-9)
 }
 
 fn volume(b: &Body) -> f64 {
@@ -60,30 +54,18 @@ fn top_z(b: &Body) -> f64 {
 
 /// The straight edge from `a` to `b` at height `z`.
 fn line(a: [f64; 2], b: [f64; 2], z: f64) -> Curve {
-    Curve::Line {
-        start: [a[0], a[1], z],
-        end: [b[0], b[1], z],
-    }
+    Curve::Line { start: [a[0], a[1], z], end: [b[0], b[1], z] }
 }
 
 /// The closed polygon through `points` at height `z`, one line per side.
 fn polygon(points: &[[f64; 2]], z: f64) -> Vec<Curve> {
-    (0..points.len())
-        .map(|i| line(points[i], points[(i + 1) % points.len()], z))
-        .collect()
+    (0..points.len()).map(|i| line(points[i], points[(i + 1) % points.len()], z)).collect()
 }
 
 /// The circular arc of radius `r` about `centre` from angle `from` counter-clockwise by a right
 /// angle, at height `z`.
 fn quarter_arc(centre: [f64; 2], r: f64, from: f64, z: f64) -> Curve {
-    Curve::Arc {
-        center: [centre[0], centre[1], z],
-        axis: [0.0, 0.0, 1.0],
-        reference: [1.0, 0.0, 0.0],
-        radius: r,
-        start: from,
-        end: from + FRAC_PI_2,
-    }
+    Curve::Arc { center: [centre[0], centre[1], z], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: r, start: from, end: from + FRAC_PI_2 }
 }
 
 /// The slot of two straight sides and two semicircular ends (each end two quarter arcs):
@@ -114,32 +96,12 @@ fn pentagon(radius: f64, z: f64) -> Vec<Curve> {
 /// The U-shaped outline of area 52 (a base 10 by 2 and two arms 2 wide), whose area centroid
 /// lies in the notch between the arms, outside the material.
 fn u_shape(z: f64) -> Vec<Curve> {
-    polygon(
-        &[
-            [0.0, 0.0],
-            [10.0, 0.0],
-            [10.0, 10.0],
-            [8.0, 10.0],
-            [8.0, 2.0],
-            [2.0, 2.0],
-            [2.0, 10.0],
-            [0.0, 10.0],
-        ],
-        z,
-    )
+    polygon(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [8.0, 10.0], [8.0, 2.0], [2.0, 2.0], [2.0, 10.0], [0.0, 10.0]], z)
 }
 
 /// The extruded prism of `profile` from height 0 to `height`.
 fn prism(profile: &[Curve], height: f64) -> Body {
-    extrude(
-        profile,
-        [0.0, 0.0, 1.0],
-        height,
-        0.0,
-        DraftCorner::default(),
-        true,
-    )
-    .unwrap()
+    extrude(profile, [0.0, 0.0, 1.0], height, 0.0, DraftCorner::default(), true).unwrap()
 }
 
 #[test]
@@ -151,17 +113,9 @@ fn a_box_top_domed_ten_millimetres_is_exact_and_valid() {
     let domed = dome(&b, &o, top, 10.0, DomeShape::Elliptical, false).unwrap();
     // the block 6000 plus (2/3) * (30 * 20) * 10
     let exact = 6000.0 + 4000.0;
-    assert!(
-        (volume(&domed) - exact).abs() <= exact * 1e-9,
-        "volume {:.12} vs {exact}",
-        volume(&domed)
-    );
+    assert!((volume(&domed) - exact).abs() <= exact * 1e-9, "volume {:.12} vs {exact}", volume(&domed));
     // the apex is exactly 10 above the top
-    assert!(
-        (top_z(&domed) - 20.0).abs() <= 1e-9,
-        "top {}",
-        top_z(&domed)
-    );
+    assert!((top_z(&domed) - 20.0).abs() <= 1e-9, "top {}", top_z(&domed));
     assert!(domed.is_manifold_solid().unwrap());
     domed.check_solid().unwrap();
 }
@@ -176,11 +130,7 @@ fn a_pentagon_top_domed_matches_two_thirds_a_h() {
     // a regular pentagon of circumradius R has area (5/2) R^2 sin 72 degrees
     let area = 2.5 * 100.0 * det::sin(2.0 * PI / 5.0);
     let exact = area * 10.0 + (2.0 / 3.0) * area * 10.0;
-    assert!(
-        (volume(&domed) - exact).abs() <= exact * 1e-9,
-        "volume {:.12} vs {exact}",
-        volume(&domed)
-    );
+    assert!((volume(&domed) - exact).abs() <= exact * 1e-9, "volume {:.12} vs {exact}", volume(&domed));
     assert!((top_z(&domed) - 20.0).abs() <= 1e-9);
     assert!(domed.is_manifold_solid().unwrap());
     domed.check_solid().unwrap();
@@ -195,11 +145,7 @@ fn a_slot_top_domed_matches_two_thirds_a_h() {
     let domed = dome(&b, &o, top, 4.0, DomeShape::Elliptical, false).unwrap();
     let area = 200.0 + 25.0 * PI;
     let exact = area * 10.0 + (2.0 / 3.0) * area * 4.0;
-    assert!(
-        (volume(&domed) - exact).abs() <= exact * 1e-9,
-        "volume {:.12} vs {exact}",
-        volume(&domed)
-    );
+    assert!((volume(&domed) - exact).abs() <= exact * 1e-9, "volume {:.12} vs {exact}", volume(&domed));
     assert!((top_z(&domed) - 14.0).abs() <= 1e-9);
     assert!(domed.is_manifold_solid().unwrap());
     domed.check_solid().unwrap();
@@ -214,11 +160,7 @@ fn a_circular_top_elliptical_is_the_half_ellipsoid() {
     let domed = dome(&b, &o, top, 6.0, DomeShape::Elliptical, false).unwrap();
     // the cylinder 25 pi 10 plus the half ellipsoid (2/3) pi r^2 h
     let exact = 250.0 * PI + (2.0 / 3.0) * PI * 25.0 * 6.0;
-    assert!(
-        (volume(&domed) - exact).abs() <= exact * 1e-9,
-        "volume {:.12} vs {exact}",
-        volume(&domed)
-    );
+    assert!((volume(&domed) - exact).abs() <= exact * 1e-9, "volume {:.12} vs {exact}", volume(&domed));
     assert!((top_z(&domed) - 16.0).abs() <= 1e-9);
     assert!(domed.is_manifold_solid().unwrap());
     domed.check_solid().unwrap();
@@ -236,11 +178,7 @@ fn a_circular_top_spherical_is_the_spherical_cap() {
     let big_r = (25.0 + h * h) / (2.0 * h);
     let cap = PI * h * h * (3.0 * big_r - h) / 3.0;
     let exact = 250.0 * PI + cap;
-    assert!(
-        (volume(&domed) - exact).abs() <= exact * 1e-9,
-        "volume {:.12} vs {exact}",
-        volume(&domed)
-    );
+    assert!((volume(&domed) - exact).abs() <= exact * 1e-9, "volume {:.12} vs {exact}", volume(&domed));
     assert!((top_z(&domed) - 13.0).abs() <= 1e-9);
     assert!(domed.is_manifold_solid().unwrap());
     domed.check_solid().unwrap();
@@ -283,14 +221,9 @@ fn a_dome_on_a_non_planar_face_is_refused() {
     all_fixes();
     let b = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
     let o = order(&b);
-    let side = face(&b, &o, |bx| {
-        (bx.max().z - bx.min().z - 10.0).abs() < 1e-9 && (bx.max().x - bx.min().x) > 9.0
-    });
+    let side = face(&b, &o, |bx| (bx.max().z - bx.min().z - 10.0).abs() < 1e-9 && (bx.max().x - bx.min().x) > 9.0);
     let err = dome(&b, &o, side, 2.0, DomeShape::Elliptical, false).err();
-    assert!(
-        matches!(err, Some(Error::Dome(DomeRefusal::NotPlanar))),
-        "{err:?}"
-    );
+    assert!(matches!(err, Some(Error::Dome(DomeRefusal::NotPlanar))), "{err:?}");
 }
 
 #[test]
@@ -302,10 +235,7 @@ fn a_dome_on_a_face_with_a_hole_is_refused() {
     let o = order(&holed);
     let top = flat_at(&holed, &o, 10.0);
     let err = dome(&holed, &o, top, 4.0, DomeShape::Elliptical, false).err();
-    assert!(
-        matches!(err, Some(Error::Dome(DomeRefusal::Holes))),
-        "{err:?}"
-    );
+    assert!(matches!(err, Some(Error::Dome(DomeRefusal::Holes))), "{err:?}");
 }
 
 #[test]
@@ -319,14 +249,7 @@ fn a_teardrop_top_domed_matches_two_thirds_a_h() {
     let end = [r * det::cos(to), r * det::sin(to)];
     let profile = vec![
         line([0.0, -10.0], start, 0.0),
-        Curve::Arc {
-            center: [0.0, 0.0, 0.0],
-            axis: [0.0, 0.0, 1.0],
-            reference: [1.0, 0.0, 0.0],
-            radius: r,
-            start: from,
-            end: to,
-        },
+        Curve::Arc { center: [0.0, 0.0, 0.0], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: r, start: from, end: to },
         line(end, [0.0, -10.0], 0.0),
     ];
     let b = prism(&profile, 10.0);
@@ -336,11 +259,7 @@ fn a_teardrop_top_domed_matches_two_thirds_a_h() {
     // the kite of the two tangents and two radii, r sqrt(75), plus the 240 degree sector
     let area = r * 75.0_f64.sqrt() + (2.0 / 3.0) * PI * r * r;
     let exact = area * 10.0 + (2.0 / 3.0) * area * 4.0;
-    assert!(
-        (volume(&domed) - exact).abs() <= exact * 1e-9,
-        "volume {:.12} vs {exact}",
-        volume(&domed)
-    );
+    assert!((volume(&domed) - exact).abs() <= exact * 1e-9, "volume {:.12} vs {exact}", volume(&domed));
     assert!((top_z(&domed) - 14.0).abs() <= 1e-9);
     assert!(domed.is_manifold_solid().unwrap());
     domed.check_solid().unwrap();
@@ -353,10 +272,7 @@ fn a_dome_on_an_outline_the_centroid_does_not_see_round_is_refused() {
     let o = order(&b);
     let top = flat_at(&b, &o, 10.0);
     let err = dome(&b, &o, top, 4.0, DomeShape::Elliptical, false).err();
-    assert!(
-        matches!(err, Some(Error::Dome(DomeRefusal::NotStar))),
-        "{err:?}"
-    );
+    assert!(matches!(err, Some(Error::Dome(DomeRefusal::NotStar))), "{err:?}");
 }
 
 #[test]
@@ -367,17 +283,11 @@ fn a_dome_height_that_is_not_positive_or_finite_is_refused() {
     let top = flat_at(&b, &o, 10.0);
     for h in [0.0, -1.0] {
         let err = dome(&b, &o, top, h, DomeShape::Elliptical, false).err();
-        assert!(
-            matches!(err, Some(Error::Dome(DomeRefusal::NonPositiveHeight))),
-            "h {h}: {err:?}"
-        );
+        assert!(matches!(err, Some(Error::Dome(DomeRefusal::NonPositiveHeight))), "h {h}: {err:?}");
     }
     for h in [f64::NAN, f64::INFINITY] {
         let err = dome(&b, &o, top, h, DomeShape::Elliptical, false).err();
-        assert!(
-            matches!(err, Some(Error::Dome(DomeRefusal::NonFiniteHeight))),
-            "h {h}: {err:?}"
-        );
+        assert!(matches!(err, Some(Error::Dome(DomeRefusal::NonFiniteHeight))), "h {h}: {err:?}");
     }
 }
 
@@ -388,10 +298,7 @@ fn a_spherical_dome_needs_a_circular_face() {
     let o = order(&b);
     let top = flat_at(&b, &o, 10.0);
     let err = dome(&b, &o, top, 4.0, DomeShape::Spherical, false).err();
-    assert!(
-        matches!(err, Some(Error::Dome(DomeRefusal::SphericalNeedsCircle))),
-        "{err:?}"
-    );
+    assert!(matches!(err, Some(Error::Dome(DomeRefusal::SphericalNeedsCircle))), "{err:?}");
 }
 
 #[test]
@@ -401,8 +308,5 @@ fn a_reversed_dome_is_not_supported_yet() {
     let o = order(&b);
     let top = flat_at(&b, &o, 10.0);
     let err = dome(&b, &o, top, 4.0, DomeShape::Elliptical, true).err();
-    assert!(
-        matches!(err, Some(Error::Dome(DomeRefusal::ReverseNotSupported))),
-        "{err:?}"
-    );
+    assert!(matches!(err, Some(Error::Dome(DomeRefusal::ReverseNotSupported))), "{err:?}");
 }

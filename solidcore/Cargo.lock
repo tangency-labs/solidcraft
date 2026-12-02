@@ -451,8 +451,7 @@ version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
- "spade",
- "thiserror",
+ "solidcore-kernel",
 ]
 
 [[package]]
@@ -476,6 +475,16 @@ dependencies = [
  "serde_json",
  "solidcore",
  "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-kernel"
+version = "1.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "spade",
+ "thiserror",
 ]
 
 [[package]]

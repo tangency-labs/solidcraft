@@ -8,12 +8,12 @@
 //!
 //! Hostile input is refused with [`SolidError::InvalidInput`], never a panic.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::FRAC_PI_3;
 
-use crate::error::{Result, SolidError};
-use crate::math::{Point2, Vec2};
-use crate::prism::profile::Seg2;
+use solidcore::error::{Result, SolidError};
+use solidcore::math::{Point2, Vec2};
+use solidcore::prism::profile::Seg2;
 
 /// How far a direction may stray from unit length, or two directions from a right angle.
 const DIRECTION_TOLERANCE: f64 = 1e-9;
@@ -40,26 +40,14 @@ pub enum WeldContour {
 /// # Errors
 /// [`SolidError::InvalidInput`] when `face` or a direction is not finite, a direction is not
 /// zero, the two are not perpendicular, or `size` is not finite and positive.
-pub fn weld_contour_mark(
-    face: Point2,
-    tangent: Vec2,
-    outward: Vec2,
-    size: f64,
-    contour: WeldContour,
-) -> Result<Seg2> {
+pub fn weld_contour_mark(face: Point2, tangent: Vec2, outward: Vec2, size: f64, contour: WeldContour) -> Result<Seg2> {
     const OP: &str = "weld_symbol::weld_contour_mark";
     let finite = |v: Vec2| v.x.is_finite() && v.y.is_finite();
     if !finite(face) || !finite(tangent) || !finite(outward) {
-        return Err(SolidError::invalid_input(
-            OP,
-            "a point or direction is not finite",
-        ));
+        return Err(SolidError::invalid_input(OP, "a point or direction is not finite"));
     }
     if !size.is_finite() || size <= 0.0 {
-        return Err(SolidError::invalid_input(
-            OP,
-            "the symbol size must be finite and positive",
-        ));
+        return Err(SolidError::invalid_input(OP, "the symbol size must be finite and positive"));
     }
     // Each direction as its unit vector: each component over the length, so a fillet face's
     // diagonal (1, -1) gives exactly 1 / sqrt(2).
@@ -71,10 +59,7 @@ pub fn weld_contour_mark(
         return Err(SolidError::invalid_input(OP, "a direction is zero"));
     };
     if tangent.dot(outward).abs() > DIRECTION_TOLERANCE {
-        return Err(SolidError::invalid_input(
-            OP,
-            "the directions are not perpendicular",
-        ));
+        return Err(SolidError::invalid_input(OP, "the directions are not perpendicular"));
     }
     // Which way the outward normal turns from the tangent: +1 counter-clockwise, -1 clockwise.
     let sign = (tangent.x * outward.y - tangent.y * outward.x).signum();
@@ -86,21 +71,12 @@ pub fn weld_contour_mark(
     Ok(match contour {
         WeldContour::Flush => Seg2::Line { a: p0, b: p3 },
         WeldContour::Convex | WeldContour::Concave => {
-            let bulge = if contour == WeldContour::Convex {
-                1.0
-            } else {
-                -1.0
-            };
+            let bulge = if contour == WeldContour::Convex { 1.0 } else { -1.0 };
             let center = middle - outward * (bulge * offset);
             // The arc starts 120 degrees from the face tangent, on the side the outward normal
             // turns to; the tangent's own angle carries any tilt of the face.
             let start = sign * (bulge * 2.0 * FRAC_PI_3) + det::atan2(tangent.y, tangent.x);
-            Seg2::Arc {
-                center,
-                radius,
-                start,
-                sweep: -sign * bulge * FRAC_PI_3,
-            }
+            Seg2::Arc { center, radius, start, sweep: -sign * bulge * FRAC_PI_3 }
         }
     })
 }
@@ -111,10 +87,7 @@ pub fn weld_contour_mark(
 /// [`SolidError::InvalidInput`] when `width` is not finite and positive.
 pub fn v_groove_height(width: f64) -> Result<f64> {
     if !width.is_finite() || width <= 0.0 {
-        return Err(SolidError::invalid_input(
-            "weld_symbol::v_groove_height",
-            "the groove width must be finite and positive",
-        ));
+        return Err(SolidError::invalid_input("weld_symbol::v_groove_height", "the groove width must be finite and positive"));
     }
     Ok(width * 3.0_f64.sqrt() / 2.0)
 }

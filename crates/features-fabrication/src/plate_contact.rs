@@ -24,9 +24,9 @@
 //! | [`with_swap`]          | none     |
 //! | [`pair_at`]            | none     |
 
-use crate::error::{Result, SolidError};
-use crate::math::det;
-use crate::math::{Point3, Vec3};
+use solidcore::error::{Result, SolidError};
+use solidcore::math::det;
+use solidcore::math::{Point3, Vec3};
 
 /// Two plane normals within this angle (radians) of each other are parallel; a normal within it
 /// of square to another is square. Picked well under any angle a person draws on purpose and well
@@ -56,10 +56,7 @@ impl Plane {
             return Err(invalid("a plane's point is not finite"));
         }
         let normal = finite_unit(normal)?;
-        Ok(Self {
-            normal,
-            offset: normal.dot(point),
-        })
+        Ok(Self { normal, offset: normal.dot(point) })
     }
 
     /// The plane through `origin` spanned by the in-plane axes `x` and `y`, its normal `x × y`
@@ -92,8 +89,7 @@ pub enum Bearing {
 pub fn distinct_planes(planes: impl IntoIterator<Item = Plane>, tol: f64) -> Vec<Plane> {
     let mut out: Vec<Plane> = Vec::new();
     for p in planes {
-        let same =
-            |q: &Plane| q.normal.dot(p.normal) > 1.0 - 1e-9 && (q.offset - p.offset).abs() <= tol;
+        let same = |q: &Plane| q.normal.dot(p.normal) > 1.0 - 1e-9 && (q.offset - p.offset).abs() <= tol;
         if !out.iter().any(same) {
             out.push(p);
         }
@@ -240,11 +236,7 @@ pub fn plate_faces(
             if thickness > w_hi - w_lo + tol {
                 continue;
             }
-            let pair = PlateFaces {
-                a: lo_face,
-                b: hi_face,
-                thickness,
-            };
+            let pair = PlateFaces { a: lo_face, b: hi_face, thickness };
             match best {
                 Some(cur) if (cur.thickness - thickness).abs() <= tol => tied = true,
                 Some(cur) if cur.thickness < thickness => {}
@@ -272,29 +264,20 @@ pub fn plate_faces(
 ///
 /// `m` not finite and unit, not in the frame's plane (its in-plane part's length further than
 /// [`SQUARE_SLACK`] from 1), or a region whose extent cannot be found within `eps`.
-pub fn strip_extent(
-    sigma: &crate::prism::profile::Region2,
-    frame: &crate::eval::Frame,
-    m: Vec3,
-    eps: f64,
-) -> Result<(f64, f64)> {
+pub fn strip_extent(sigma: &solidcore::prism::profile::Region2, frame: &solidcore::eval::Frame, m: Vec3, eps: f64) -> Result<(f64, f64)> {
     check_unit(m)?;
     let [ox, oy, oz] = frame.origin;
     let [xx, xy, xz] = frame.x_axis;
     let [yx, yy, yz] = frame.y_axis;
     let du = m.dot(Vec3::new(xx, xy, xz));
     let dv = m.dot(Vec3::new(yx, yy, yz));
-    let d = crate::math::Vec2::new(du, dv);
+    let d = solidcore::math::Vec2::new(du, dv);
     let off = (d.length() - 1.0).abs();
     if off.is_nan() || off > SQUARE_SLACK {
         return Err(invalid("the direction does not lie in the strip's plane"));
     }
-    let d = d
-        .unitize()
-        .map_err(|_| invalid("the direction does not lie in the strip's plane"))?;
-    let (lo, hi) = sigma
-        .extent_along(d, eps)
-        .ok_or_else(|| invalid("the strip's extent could not be found"))?;
+    let d = d.unitize().map_err(|_| invalid("the direction does not lie in the strip's plane"))?;
+    let (lo, hi) = sigma.extent_along(d, eps).ok_or_else(|| invalid("the strip's extent could not be found"))?;
     let base = m.dot(Vec3::new(ox, oy, oz));
     Ok((base + lo, base + hi))
 }
@@ -329,13 +312,7 @@ pub enum Contact {
 ///
 /// [`SolidError::InvalidInput`] for a non-finite or negative `tol` or distance, or a touch level
 /// outside `±tol`; and whatever `distance` returns.
-pub fn contact(
-    on_has_area: bool,
-    touch: Option<f64>,
-    across_has_area: bool,
-    tol: f64,
-    distance: impl FnOnce() -> Result<f64>,
-) -> Result<Contact> {
+pub fn contact(on_has_area: bool, touch: Option<f64>, across_has_area: bool, tol: f64, distance: impl FnOnce() -> Result<f64>) -> Result<Contact> {
     check_tol(tol)?;
     if let Some(delta) = touch {
         if delta.is_nan() || delta.abs() > tol {
@@ -350,15 +327,9 @@ pub fn contact(
     }
     let distance = distance()?;
     if !(distance.is_finite() && distance >= 0.0) {
-        return Err(invalid(
-            "the bodies' distance is not finite and non-negative",
-        ));
+        return Err(invalid("the bodies' distance is not finite and non-negative"));
     }
-    Ok(if distance <= tol {
-        Contact::EndNotFlat
-    } else {
-        Contact::NoContact { distance }
-    })
+    Ok(if distance <= tol { Contact::EndNotFlat } else { Contact::NoContact { distance } })
 }
 
 /// One defect of `Band − Σ` (design 5.5): its extent along the strip (`u`) and its width across
@@ -415,7 +386,7 @@ pub fn stretches(band: (f64, f64), defects: &[Defect], tol: f64) -> Result<Vec<(
 /// per hole of Σ and per run of Σ's outer loop off the band's boundary (a notch, a chamfered
 /// end), each with its extent along `u` and across (along `d` turned a quarter left). A segment
 /// lies on the boundary when its whole extent across that side (its extent along `u` or across,
-/// read as [`Region2::extent_along`](crate::prism::profile::Region2::extent_along) reads it) is
+/// read as [`Region2::extent_along`](solidcore::prism::profile::Region2::extent_along) reads it) is
 /// within `tol` of the side, so a curve that only touches the side at its ends and middle is a
 /// defect; a run's extent is its segments' extents (exact for lines and arcs, within `tol` for
 /// curves).
@@ -424,54 +395,35 @@ pub fn stretches(band: (f64, f64), defects: &[Defect], tol: f64) -> Result<Vec<(
 ///
 /// [`SolidError::InvalidInput`] for a `tol` not positive and finite, a `d` not unit, or a Σ
 /// whose extent cannot be found.
-pub fn strip_defects(
-    sigma: &crate::prism::profile::Region2,
-    d: crate::math::Vec2,
-    tol: f64,
-) -> Result<((f64, f64), Vec<Defect>)> {
-    use crate::math::Vec2;
-    use crate::prism::profile::{Region2, Seg2};
+pub fn strip_defects(sigma: &solidcore::prism::profile::Region2, d: solidcore::math::Vec2, tol: f64) -> Result<((f64, f64), Vec<Defect>)> {
+    use solidcore::math::Vec2;
+    use solidcore::prism::profile::{Region2, Seg2};
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
-    if !(d.x.is_finite() && d.y.is_finite() && ((d.x * d.x + d.y * d.y).sqrt() - 1.0).abs() <= 1e-9)
-    {
+    if !(d.x.is_finite() && d.y.is_finite() && ((d.x * d.x + d.y * d.y).sqrt() - 1.0).abs() <= 1e-9) {
         return Err(invalid("the strip's direction is not unit"));
     }
     let w = Vec2::new(-d.y, d.x);
-    let extent = |r: &Region2, v: Vec2| {
-        r.extent_along(v, tol)
-            .ok_or_else(|| invalid("the strip's extent could not be found"))
-    };
+    let extent = |r: &Region2, v: Vec2| r.extent_along(v, tol).ok_or_else(|| invalid("the strip's extent could not be found"));
     let band = extent(sigma, d)?;
     let across = extent(sigma, w)?;
     let mut out = Vec::new();
     for h in &sigma.holes {
-        let r = Region2 {
-            outer: h.clone(),
-            holes: Vec::new(),
-        };
+        let r = Region2 { outer: h.clone(), holes: Vec::new() };
         let (a, b) = extent(&r, w)?;
-        out.push(Defect {
-            along: extent(&r, d)?,
-            across: b - a,
-        });
+        out.push(Defect { along: extent(&r, d)?, across: b - a });
     }
     // Each segment's whole extent along `u` and across (not samples of it): a curve whose ends
     // and middle lie on a side but which reaches into the strip between them is off the side.
     let reach = |s: &Seg2| {
-        let r = Region2 {
-            outer: crate::prism::profile::Loop2 { segs: vec![*s] },
-            holes: Vec::new(),
-        };
+        let r = Region2 { outer: solidcore::prism::profile::Loop2 { segs: vec![*s] }, holes: Vec::new() };
         Ok::<_, SolidError>((extent(&r, d)?, extent(&r, w)?))
     };
     let segs = &sigma.outer.segs;
     let reaches = segs.iter().map(reach).collect::<Result<Vec<_>>>()?;
     let near = |(lo, hi): (f64, f64), to: f64| (lo - to).abs() <= tol && (hi - to).abs() <= tol;
-    let on_side = |&(u, v): &((f64, f64), (f64, f64))| {
-        near(u, band.0) || near(u, band.1) || near(v, across.0) || near(v, across.1)
-    };
+    let on_side = |&(u, v): &((f64, f64), (f64, f64))| near(u, band.0) || near(u, band.1) || near(v, across.0) || near(v, across.1);
     let off: Vec<bool> = reaches.iter().map(|r| !on_side(r)).collect();
     let n = segs.len();
     // Start the walk just after a segment on the boundary, so no run wraps around.
@@ -482,10 +434,7 @@ pub fn strip_defects(
                 let ((ul, uh), (vl, vh)) = run.unwrap_or((u, v));
                 run = Some(((ul.min(u.0), uh.max(u.1)), (vl.min(v.0), vh.max(v.1))));
             } else if let Some((along, (vl, vh))) = run.take() {
-                out.push(Defect {
-                    along,
-                    across: vh - vl,
-                });
+                out.push(Defect { along, across: vh - vl });
             }
         }
     }
@@ -495,7 +444,7 @@ pub fn strip_defects(
 /// The `on` half of T's footprint on P (design v2 5.3): the regions, in `frame` (P's plane, its
 /// normal `n` = x × y), of T's planar faces that lie in P and face `−n`. A face lies in P when
 /// every vertex of it is within `tol` of P (its edges then lie in its plane, which is parallel
-/// to P: [`prism::sheet`](crate::prism::sheet) reads them exactly and refuses one off the
+/// to P: [`prism::sheet`](solidcore::prism::sheet) reads them exactly and refuses one off the
 /// plane); it faces `−n` when its outward normal is within [`SQUARE_SLACK`] of `−n`. Faces on
 /// other surfaces, facing elsewhere or at another level are left out; T itself is not changed.
 ///
@@ -505,41 +454,31 @@ pub fn strip_defects(
 /// `Unsupported` for a kept face whose outward side is not decided or whose edges are not read
 /// exactly in P; those of the topology walk.
 pub fn footprint_on(
-    k: &crate::kernel::Kernel,
-    t: &crate::topology::Brep,
-    frame: &crate::eval::Frame,
+    k: &solidcore::kernel::Kernel,
+    t: &solidcore::topology::Brep,
+    frame: &solidcore::eval::Frame,
     tol: f64,
-) -> Result<Vec<crate::prism::profile::Region2>> {
+) -> Result<Vec<solidcore::prism::profile::Region2>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
-    let (_, _, _, n) = crate::prism::profile::axes(frame);
+    let (_, _, _, n) = solidcore::prism::profile::axes(frame);
     let facing_down = -det::cos(SQUARE_SLACK);
-    let read = crate::prism::sheet::planar_face_regions(k, t, frame, tol, |face, normal| {
+    let read = solidcore::prism::sheet::planar_face_regions(k, t, frame, tol, |face, normal| {
         let Some(normal) = normal else {
             return Ok(false);
         };
-        let natural =
-            crate::prism::measure::outward_is_natural(t, face).ok_or(SolidError::Unsupported {
-                operation: OP,
-                reason: "a face whose outward side is not decided",
-            })?;
-        let outward_up = if natural {
-            normal.dot(n)
-        } else {
-            -normal.dot(n)
-        };
+        let natural = solidcore::prism::measure::outward_is_natural(t, face)
+            .ok_or(SolidError::Unsupported { operation: OP, reason: "a face whose outward side is not decided" })?;
+        let outward_up = if natural { normal.dot(n) } else { -normal.dot(n) };
         if outward_up > facing_down {
             return Ok(false);
         }
-        let loops = crate::query::api_queries::face_get_boundary_loops(t, face)?;
+        let loops = solidcore::query::api_queries::face_get_boundary_loops(t, face)?;
         for &e in &loops.edges {
-            let ends = [
-                crate::topology::edge::start_vertex(t, e)?,
-                crate::topology::edge::end_vertex(t, e)?,
-            ];
+            let ends = [solidcore::topology::edge::start_vertex(t, e)?, solidcore::topology::edge::end_vertex(t, e)?];
             for v in ends.into_iter().flatten() {
-                let level = crate::prism::profile::height(frame, t.vertex(v)?.point);
+                let level = solidcore::prism::profile::height(frame, t.vertex(v)?.point);
                 if level.is_nan() || level.abs() > tol {
                     return Ok(false);
                 }
@@ -557,8 +496,8 @@ pub fn footprint_on(
 /// ([`planar_pieces`]), the curves are joined end to end (within `tol`) into closed loops, and a
 /// loop inside an odd number of others is a hole of the smallest loop holding it.
 ///
-/// [`intersect_brep_with_plane`]: crate::intersect::api_intersectors::intersect_brep_with_plane
-/// [`planar_pieces`]: crate::prism::read::planar_pieces
+/// [`intersect_brep_with_plane`]: solidcore::intersect::api_intersectors::intersect_brep_with_plane
+/// [`planar_pieces`]: solidcore::prism::read::planar_pieces
 ///
 /// # Errors
 ///
@@ -566,45 +505,32 @@ pub fn footprint_on(
 /// curve not read exactly in the frame, a section that does not close, or a loop whose turning or
 /// place is not decided; those of the section.
 pub fn footprint_across(
-    k: &crate::kernel::Kernel,
-    t: &crate::topology::Brep,
-    frame: &crate::eval::Frame,
+    k: &solidcore::kernel::Kernel,
+    t: &solidcore::topology::Brep,
+    frame: &solidcore::eval::Frame,
     tol: f64,
-) -> Result<Vec<crate::prism::profile::Region2>> {
-    use crate::prism::profile::{Loop2, Region2, Seg2};
+) -> Result<Vec<solidcore::prism::profile::Region2>> {
+    use solidcore::prism::profile::{Loop2, Region2, Seg2};
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
-    let refused = |reason: &'static str| SolidError::Unsupported {
-        operation: OP,
-        reason,
-    };
-    let (origin, _, _, n) = crate::prism::profile::axes(frame);
+    let refused = |reason: &'static str| SolidError::Unsupported { operation: OP, reason };
+    let (origin, _, _, n) = solidcore::prism::profile::axes(frame);
     let mut scratch = t.clone_standing_for_self()?;
-    let curves =
-        crate::intersect::api_intersectors::intersect_brep_with_plane(k, &mut scratch, origin, n)?;
-    let mut work = crate::prism::sheet::READ_WORK;
+    let curves = solidcore::intersect::api_intersectors::intersect_brep_with_plane(k, &mut scratch, origin, n)?;
+    let mut work = solidcore::prism::sheet::READ_WORK;
     let mut runs: Vec<Vec<Seg2>> = Vec::new();
     for curve in &curves {
         let iv = curve.natural_interval();
-        let ends = [
-            curve.evaluate_point(k, iv.min())?,
-            curve.evaluate_point(k, iv.max())?,
-        ];
-        let run = crate::prism::read::Run {
-            curve,
-            interval: iv,
-            forward: true,
-            ends,
-        };
-        let pieces = crate::prism::read::planar_pieces(k, &run, frame, tol, &mut work, true)
+        let ends = [curve.evaluate_point(k, iv.min())?, curve.evaluate_point(k, iv.max())?];
+        let run = solidcore::prism::read::Run { curve, interval: iv, forward: true, ends };
+        let pieces = solidcore::prism::read::planar_pieces(k, &run, frame, tol, &mut work, true)
             .ok_or_else(|| refused("a section curve not read exactly in the plane"))?;
         if !pieces.is_empty() {
             runs.push(pieces);
         }
     }
-    let near =
-        |a: crate::math::Point2, b: crate::math::Point2| det::hypot(a.x - b.x, a.y - b.y) <= tol;
+    let near = |a: solidcore::math::Point2, b: solidcore::math::Point2| det::hypot(a.x - b.x, a.y - b.y) <= tol;
     let start = |r: &[Seg2]| r.first().map(|s| s.point_at(0.0));
     let end = |r: &[Seg2]| r.last().map(|s| s.point_at(1.0));
     // join the curves end to end into closed loops
@@ -617,10 +543,7 @@ pub fn footprint_across(
             if segs.len() > 1 && near(at, begin) {
                 break;
             }
-            let next = runs.iter().position(|r| {
-                start(r.as_slice()).is_some_and(|p| near(p, at))
-                    || end(r.as_slice()).is_some_and(|p| near(p, at))
-            });
+            let next = runs.iter().position(|r| start(r.as_slice()).is_some_and(|p| near(p, at)) || end(r.as_slice()).is_some_and(|p| near(p, at)));
             let Some(i) = next else {
                 if near(at, begin) {
                     break;
@@ -649,22 +572,13 @@ pub fn footprint_across(
             None => return Err(refused("a section loop whose turning is not decided")),
         });
     }
-    let mid = |lp: &Loop2| {
-        lp.segs
-            .first()
-            .map(|s| s.point_at(0.5))
-            .ok_or_else(|| refused("an empty loop"))
-    };
+    let mid = |lp: &Loop2| lp.segs.first().map(|s| s.point_at(0.5)).ok_or_else(|| refused("an empty loop"));
     let mut holders: Vec<Vec<usize>> = Vec::new();
     for (i, lp) in loops.iter().enumerate() {
         let p = mid(lp)?;
         let mut held_by = Vec::new();
         for (j, other) in loops.iter().enumerate() {
-            if i != j
-                && other
-                    .holds(p)
-                    .ok_or_else(|| refused("a section loop whose place is not decided"))?
-            {
+            if i != j && other.holds(p).ok_or_else(|| refused("a section loop whose place is not decided"))? {
                 held_by.push(j);
             }
         }
@@ -672,10 +586,7 @@ pub fn footprint_across(
     }
     let mut regions: Vec<Option<Region2>> = Vec::new();
     for (lp, held_by) in loops.iter().zip(&holders) {
-        regions.push((held_by.len() % 2 == 0).then(|| Region2 {
-            outer: lp.clone(),
-            holes: Vec::new(),
-        }));
+        regions.push((held_by.len() % 2 == 0).then(|| Region2 { outer: lp.clone(), holes: Vec::new() }));
     }
     for (lp, held_by) in loops.iter().zip(&holders) {
         if held_by.len() % 2 == 0 {
@@ -690,14 +601,12 @@ pub fn footprint_across(
                 }
             }
         }
-        let hole = best
-            .and_then(|(_, j)| regions.get_mut(j))
-            .and_then(Option::as_mut)
-            .ok_or_else(|| refused("a hole outside the section's material"))?;
+        let hole =
+            best.and_then(|(_, j)| regions.get_mut(j)).and_then(Option::as_mut).ok_or_else(|| refused("a hole outside the section's material"))?;
         hole.holes.push(lp.reversed());
     }
     let mut out: Vec<Region2> = regions.into_iter().flatten().collect();
-    crate::prism::sheet::canonical(&mut out, tol)?;
+    solidcore::prism::sheet::canonical(&mut out, tol)?;
     Ok(out)
 }
 
@@ -705,8 +614,8 @@ pub fn footprint_across(
 /// planar face facing `−n` below P (the frame's plane, normal `n`), shares area with T's section
 /// just past that face's plane (by `tol`, so a T flush with the face is accepted;
 /// [`footprint_across`]). Pure 2D: the face is read as regions of the
-/// frame moved down to its level ([`prism::sheet`](crate::prism::sheet)) and compared with
-/// [`regions_overlap`](crate::prism::profile::regions_overlap) (`eps = tol`); no boolean runs and
+/// frame moved down to its level ([`prism::sheet`](solidcore::prism::sheet)) and compared with
+/// [`regions_overlap`](solidcore::prism::profile::regions_overlap) (`eps = tol`); no boolean runs and
 /// neither plate is changed. A face only touching the section along an edge or at a corner is
 /// not passed through.
 ///
@@ -716,40 +625,33 @@ pub fn footprint_across(
 /// whose outward side is not decided, or a section and face whose overlap is not decided; those
 /// of the reads and the section.
 pub fn passes_through(
-    k: &crate::kernel::Kernel,
-    s: &crate::topology::Brep,
-    t: &crate::topology::Brep,
-    frame: &crate::eval::Frame,
+    k: &solidcore::kernel::Kernel,
+    s: &solidcore::topology::Brep,
+    t: &solidcore::topology::Brep,
+    frame: &solidcore::eval::Frame,
     tol: f64,
 ) -> Result<bool> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
-    let (_, _, _, n) = crate::prism::profile::axes(frame);
+    let (_, _, _, n) = solidcore::prism::profile::axes(frame);
     let facing_down = -det::cos(SQUARE_SLACK);
     let far = std::cell::RefCell::new(Vec::new());
-    crate::prism::sheet::planar_face_regions(k, s, frame, tol, |face, normal| {
+    solidcore::prism::sheet::planar_face_regions(k, s, frame, tol, |face, normal| {
         let Some(normal) = normal else {
             return Ok(false);
         };
-        let natural =
-            crate::prism::measure::outward_is_natural(s, face).ok_or(SolidError::Unsupported {
-                operation: OP,
-                reason: "a face whose outward side is not decided",
-            })?;
-        let outward_up = if natural {
-            normal.dot(n)
-        } else {
-            -normal.dot(n)
-        };
+        let natural = solidcore::prism::measure::outward_is_natural(s, face)
+            .ok_or(SolidError::Unsupported { operation: OP, reason: "a face whose outward side is not decided" })?;
+        let outward_up = if natural { normal.dot(n) } else { -normal.dot(n) };
         if outward_up > facing_down {
             return Ok(false);
         }
-        let loops = crate::query::api_queries::face_get_boundary_loops(s, face)?;
+        let loops = solidcore::query::api_queries::face_get_boundary_loops(s, face)?;
         let mut level = f64::INFINITY;
         for &e in &loops.edges {
-            if let Some(v) = crate::topology::edge::start_vertex(s, e)? {
-                level = level.min(crate::prism::profile::height(frame, s.vertex(v)?.point));
+            if let Some(v) = solidcore::topology::edge::start_vertex(s, e)? {
+                level = level.min(solidcore::prism::profile::height(frame, s.vertex(v)?.point));
             }
         }
         if level.is_finite() && level < -tol {
@@ -759,19 +661,12 @@ pub fn passes_through(
     })?;
     for (face, level) in far.into_inner() {
         let [ox, oy, oz] = frame.origin;
-        let at = crate::eval::Frame {
-            origin: [ox + level * n.x, oy + level * n.y, oz + level * n.z],
-            x_axis: frame.x_axis,
-            y_axis: frame.y_axis,
-        };
+        let at =
+            solidcore::eval::Frame { origin: [ox + level * n.x, oy + level * n.y, oz + level * n.z], x_axis: frame.x_axis, y_axis: frame.y_axis };
         // T's section just past the far face (by `tol`): a T flush with the face (its end in
         // the face's plane) has none there and is accepted (design v2 5.3).
-        let past = crate::eval::Frame {
-            origin: [
-                ox + (level - tol) * n.x,
-                oy + (level - tol) * n.y,
-                oz + (level - tol) * n.z,
-            ],
+        let past = solidcore::eval::Frame {
+            origin: [ox + (level - tol) * n.x, oy + (level - tol) * n.y, oz + (level - tol) * n.z],
             x_axis: frame.x_axis,
             y_axis: frame.y_axis,
         };
@@ -779,17 +674,17 @@ pub fn passes_through(
         if section.is_empty() {
             continue;
         }
-        let read = crate::prism::sheet::planar_face_regions(k, s, &at, tol, |f, _| Ok(f == face))?;
+        let read = solidcore::prism::sheet::planar_face_regions(k, s, &at, tol, |f, _| Ok(f == face))?;
         for a in &section {
             for b in &read.regions {
-                match crate::prism::profile::regions_overlap(a, b, tol) {
+                match solidcore::prism::profile::regions_overlap(a, b, tol) {
                     Some(true) => return Ok(true),
                     Some(false) => {}
                     None => {
                         return Err(SolidError::Unsupported {
                             operation: OP,
                             reason: "whether the tab plate runs through a far face is not decided",
-                        })
+                        });
                     }
                 }
             }
@@ -826,9 +721,7 @@ impl PairSkip {
         match self {
             Self::Contact(Contact::NoContact { .. }) => "no_contact",
             Self::Contact(Contact::EndNotFlat) => "end_not_flat",
-            Self::Contact(Contact::Touch { .. } | Contact::Overlap) | Self::NoPlateFaces(_) => {
-                "not_a_plate"
-            }
+            Self::Contact(Contact::Touch { .. } | Contact::Overlap) | Self::NoPlateFaces(_) => "not_a_plate",
             Self::NotSquare(_) => "not_square",
             Self::Swapped => "swapped",
             Self::PassesThrough => "passes_through",
@@ -901,12 +794,10 @@ pub fn with_swap<J>(
     reverse: impl FnOnce() -> Result<core::result::Result<J, PairSkip>>,
 ) -> Result<core::result::Result<J, PairSkip>> {
     match forward()? {
-        Err(skip @ (PairSkip::NoPlateFaces(_) | PairSkip::NotSquare(None))) => {
-            Ok(Err(match reverse()? {
-                Ok(_) => PairSkip::Swapped,
-                Err(_) => skip,
-            }))
-        }
+        Err(skip @ (PairSkip::NoPlateFaces(_) | PairSkip::NotSquare(None))) => Ok(Err(match reverse()? {
+            Ok(_) => PairSkip::Swapped,
+            Err(_) => skip,
+        })),
         other => Ok(other),
     }
 }
@@ -915,31 +806,23 @@ pub fn with_swap<J>(
 /// and its vertices' least and greatest heights.
 #[derive(Clone, Copy, Debug)]
 struct FaceRead {
-    face: crate::topology::FaceId,
+    face: solidcore::topology::FaceId,
     plane: Option<Plane>,
     low: f64,
     high: f64,
 }
 
 /// Every face of `b` read over `frame` ([`FaceRead`]); nothing is changed and no region is built.
-fn read_faces(
-    k: &crate::kernel::Kernel,
-    b: &crate::topology::Brep,
-    frame: &crate::eval::Frame,
-    tol: f64,
-) -> Result<Vec<FaceRead>> {
+fn read_faces(k: &solidcore::kernel::Kernel, b: &solidcore::topology::Brep, frame: &solidcore::eval::Frame, tol: f64) -> Result<Vec<FaceRead>> {
     let read = std::cell::RefCell::new(Vec::new());
-    crate::prism::sheet::planar_face_regions(k, b, frame, tol, |face, normal| {
-        let loops = crate::query::api_queries::face_get_boundary_loops(b, face)?;
+    solidcore::prism::sheet::planar_face_regions(k, b, frame, tol, |face, normal| {
+        let loops = solidcore::query::api_queries::face_get_boundary_loops(b, face)?;
         let (mut low, mut high, mut at) = (f64::INFINITY, f64::NEG_INFINITY, None);
         for &e in &loops.edges {
-            let ends = [
-                crate::topology::edge::start_vertex(b, e)?,
-                crate::topology::edge::end_vertex(b, e)?,
-            ];
+            let ends = [solidcore::topology::edge::start_vertex(b, e)?, solidcore::topology::edge::end_vertex(b, e)?];
             for v in ends.into_iter().flatten() {
                 let q = b.vertex(v)?.point;
-                let h = crate::prism::profile::height(frame, q);
+                let h = solidcore::prism::profile::height(frame, q);
                 low = low.min(h);
                 high = high.max(h);
                 at.get_or_insert(q);
@@ -947,22 +830,13 @@ fn read_faces(
         }
         let plane = match (normal, at) {
             (Some(normal), Some(at)) => {
-                let natural = crate::prism::measure::outward_is_natural(b, face).ok_or(
-                    SolidError::Unsupported {
-                        operation: OP,
-                        reason: "a face whose outward side is not decided",
-                    },
-                )?;
+                let natural = solidcore::prism::measure::outward_is_natural(b, face)
+                    .ok_or(SolidError::Unsupported { operation: OP, reason: "a face whose outward side is not decided" })?;
                 Some(Plane::through(at, if natural { normal } else { -normal })?)
             }
             _ => None,
         };
-        read.borrow_mut().push(FaceRead {
-            face,
-            plane,
-            low,
-            high,
-        });
+        read.borrow_mut().push(FaceRead { face, plane, low, high });
         Ok(false)
     })?;
     Ok(read.into_inner())
@@ -970,7 +844,7 @@ fn read_faces(
 
 /// The frame of `p`: its origin the foot of the perpendicular from the world origin, its x axis
 /// the world axis least along `n` made square to `n`, its y axis `n × x` (so `x × y = n`).
-fn frame_of(p: Plane) -> Result<crate::eval::Frame> {
+fn frame_of(p: Plane) -> Result<solidcore::eval::Frame> {
     let n = p.normal;
     let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
     let e = if ax <= ay && ax <= az {
@@ -983,11 +857,7 @@ fn frame_of(p: Plane) -> Result<crate::eval::Frame> {
     let x = finite_unit(e - n * e.dot(n))?;
     let y = n.cross(x);
     let o = n * p.offset;
-    Ok(crate::eval::Frame {
-        origin: [o.x, o.y, o.z],
-        x_axis: [x.x, x.y, x.z],
-        y_axis: [y.x, y.y, y.z],
-    })
+    Ok(solidcore::eval::Frame { origin: [o.x, o.y, o.z], x_axis: [x.x, x.y, x.z], y_axis: [y.x, y.y, y.z] })
 }
 
 /// S's faces in `p` (design 7.4's face region): the regions, in the frame of `p` ([`pair_at`]'s
@@ -1000,11 +870,11 @@ fn frame_of(p: Plane) -> Result<crate::eval::Frame> {
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite or a bad plane; those of the
 /// face reads.
 pub fn slot_face(
-    k: &mut crate::kernel::Kernel,
-    s: &crate::topology::Brep,
+    k: &mut solidcore::kernel::Kernel,
+    s: &solidcore::topology::Brep,
     p: Plane,
     tol: f64,
-) -> Result<Vec<crate::prism::profile::Region2>> {
+) -> Result<Vec<solidcore::prism::profile::Region2>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -1015,25 +885,20 @@ pub fn slot_face(
 
 /// [`slot_face`] in `frame` (`p`'s, already checked).
 fn face_regions_in(
-    k: &mut crate::kernel::Kernel,
-    s: &crate::topology::Brep,
+    k: &mut solidcore::kernel::Kernel,
+    s: &solidcore::topology::Brep,
     p: Plane,
-    frame: &crate::eval::Frame,
+    frame: &solidcore::eval::Frame,
     tol: f64,
-) -> Result<Vec<crate::prism::profile::Region2>> {
+) -> Result<Vec<solidcore::prism::profile::Region2>> {
     let n = p.normal;
     let up = det::cos(SQUARE_SLACK);
     let s_on: Vec<_> = read_faces(k, s, frame, tol)?
         .into_iter()
-        .filter(|f| {
-            f.plane.is_some_and(|q| q.normal.dot(n) >= up) && f.low >= -tol && f.high <= tol
-        })
+        .filter(|f| f.plane.is_some_and(|q| q.normal.dot(n) >= up) && f.low >= -tol && f.high <= tol)
         .map(|f| f.face)
         .collect();
-    Ok(
-        crate::prism::sheet::planar_face_regions(k, s, frame, tol, |f, _| Ok(s_on.contains(&f)))?
-            .regions,
-    )
+    Ok(solidcore::prism::sheet::planar_face_regions(k, s, frame, tol, |f, _| Ok(s_on.contains(&f)))?.regions)
 }
 
 /// The strip Σ of the pair (T, S) at `p` (design 5.5's input), as [`pair_at`] chooses it: the
@@ -1047,12 +912,12 @@ fn face_regions_in(
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite or a bad plane;
 /// `Unsupported` for an overlap not decided; those of the reads and the section.
 pub fn strip(
-    k: &mut crate::kernel::Kernel,
-    t: &crate::topology::Brep,
-    s: &crate::topology::Brep,
+    k: &mut solidcore::kernel::Kernel,
+    t: &solidcore::topology::Brep,
+    s: &solidcore::topology::Brep,
     p: Plane,
     tol: f64,
-) -> Result<Option<crate::prism::profile::Region2>> {
+) -> Result<Option<solidcore::prism::profile::Region2>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -1072,7 +937,7 @@ pub fn strip(
 ///
 /// [`SolidError::InvalidInput`] for a bad `p`, or an `a` whose normal has no part in `p`'s
 /// plane (a face parallel to `p` is no plate face of a joint at `p`).
-pub fn strip_direction(p: Plane, a: Plane) -> Result<crate::math::Vec2> {
+pub fn strip_direction(p: Plane, a: Plane) -> Result<solidcore::math::Vec2> {
     check_plane(p)?;
     let frame = frame_of(p)?;
     let [xx, xy, xz] = frame.x_axis;
@@ -1083,7 +948,7 @@ pub fn strip_direction(p: Plane, a: Plane) -> Result<crate::math::Vec2> {
     if !(len.is_finite() && len > det::sin(SQUARE_SLACK)) {
         return Err(invalid("the plate face's normal has no part in p's plane"));
     }
-    Ok(crate::math::Vec2::new(-mw / len, mu / len))
+    Ok(solidcore::math::Vec2::new(-mw / len, mu / len))
 }
 
 /// The strip's width: `Σ`'s extent across its run `d`, along `w`, a quarter turn left of `d` (as
@@ -1094,18 +959,12 @@ pub fn strip_direction(p: Plane, a: Plane) -> Result<crate::math::Vec2> {
 ///
 /// [`SolidError::InvalidInput`] for a `tol` not positive and finite, a `d` that is not a finite
 /// unit vector, or a strip whose extent cannot be found.
-pub fn strip_across(
-    sigma: &crate::prism::profile::Region2,
-    d: crate::math::Vec2,
-    tol: f64,
-) -> Result<(f64, f64)> {
+pub fn strip_across(sigma: &solidcore::prism::profile::Region2, d: solidcore::math::Vec2, tol: f64) -> Result<(f64, f64)> {
     check_tol(tol)?;
     if !(d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9) {
         return Err(invalid("the strip's direction is not unit"));
     }
-    sigma
-        .extent_along(crate::math::Vec2::new(-d.y, d.x), tol)
-        .ok_or_else(|| invalid("the strip's extent could not be found"))
+    sigma.extent_along(solidcore::math::Vec2::new(-d.y, d.x), tol).ok_or_else(|| invalid("the strip's extent could not be found"))
 }
 
 /// S's thickness under `p` (design 6.1's `t_S`): how far below `p` the nearest of S's planar
@@ -1116,12 +975,7 @@ pub fn strip_across(
 ///
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite or a bad plane; those of the
 /// face reads.
-pub fn slot_thickness(
-    k: &mut crate::kernel::Kernel,
-    s: &crate::topology::Brep,
-    p: Plane,
-    tol: f64,
-) -> Result<Option<f64>> {
+pub fn slot_thickness(k: &mut solidcore::kernel::Kernel, s: &solidcore::topology::Brep, p: Plane, tol: f64) -> Result<Option<f64>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -1158,40 +1012,33 @@ pub enum FarSide {
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite, a bad plane or loops the
 /// placement cannot decide; those of the face reads.
 pub fn slot_thickness_under(
-    k: &mut crate::kernel::Kernel,
-    s: &crate::topology::Brep,
+    k: &mut solidcore::kernel::Kernel,
+    s: &solidcore::topology::Brep,
     p: Plane,
-    outline: &crate::prism::profile::Loop2,
+    outline: &solidcore::prism::profile::Loop2,
     tol: f64,
 ) -> Result<FarSide> {
-    use crate::prism::placement::LoopPlacement;
+    use solidcore::prism::placement::LoopPlacement;
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
     check_plane(p)?;
     let frame = frame_of(p)?;
     let down = -det::cos(SQUARE_SLACK);
-    let mut far: Vec<_> = read_faces(k, s, &frame, tol)?
-        .into_iter()
-        .filter(|f| f.plane.is_some_and(|q| q.normal.dot(p.normal) <= down) && f.high < -tol)
-        .collect();
+    let mut far: Vec<_> =
+        read_faces(k, s, &frame, tol)?.into_iter().filter(|f| f.plane.is_some_and(|q| q.normal.dot(p.normal) <= down) && f.high < -tol).collect();
     far.sort_by(|a, b| b.high.total_cmp(&a.high));
     let undecided = || invalid("the slot's place over S's far face cannot be decided");
     for f in far {
         let id = f.face;
-        let regions =
-            crate::prism::sheet::planar_face_regions(k, s, &frame, tol, |g, _| Ok(g == id))?
-                .regions;
+        let regions = solidcore::prism::sheet::planar_face_regions(k, s, &frame, tol, |g, _| Ok(g == id))?.regions;
         'region: for region in &regions {
             // A face proven away from the slot is passed before the placement, which a trim
             // it cannot decide (a cubic) would refuse.
             if boxes_apart(outline, &region.outer, tol) {
                 continue;
             }
-            match outline
-                .placement(&region.outer, tol)
-                .ok_or_else(undecided)?
-            {
+            match outline.placement(&region.outer, tol).ok_or_else(undecided)? {
                 LoopPlacement::Outside => continue,
                 LoopPlacement::Inside => {}
                 _ => return Ok(FarSide::Uneven),
@@ -1218,24 +1065,15 @@ pub fn slot_thickness_under(
 
 /// Whether the bounding boxes of loops `a` and `b` are more than `tol` apart along x or y, which
 /// proves the loops disjoint whatever their curves. `false` when an extent cannot be read.
-fn boxes_apart(
-    a: &crate::prism::profile::Loop2,
-    b: &crate::prism::profile::Loop2,
-    tol: f64,
-) -> bool {
-    use crate::math::Vec2;
-    use crate::prism::profile::Region2;
-    let region = |l: &crate::prism::profile::Loop2| Region2 {
-        outer: l.clone(),
-        holes: Vec::new(),
-    };
+fn boxes_apart(a: &solidcore::prism::profile::Loop2, b: &solidcore::prism::profile::Loop2, tol: f64) -> bool {
+    use solidcore::math::Vec2;
+    use solidcore::prism::profile::Region2;
+    let region = |l: &solidcore::prism::profile::Loop2| Region2 { outer: l.clone(), holes: Vec::new() };
     let (a, b) = (region(a), region(b));
-    [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]
-        .into_iter()
-        .any(|d| match (a.extent_along(d, tol), b.extent_along(d, tol)) {
-            (Some((alo, ahi)), Some((blo, bhi))) => ahi + tol < blo || bhi + tol < alo,
-            _ => false,
-        })
+    [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)].into_iter().any(|d| match (a.extent_along(d, tol), b.extent_along(d, tol)) {
+        (Some((alo, ahi)), Some((blo, bhi))) => ahi + tol < blo || bhi + tol < alo,
+        _ => false,
+    })
 }
 
 /// Slot `k`'s prism (design 7.2): its outline in `p`'s frame ([`slot_face`]'s `(u, w)` plane)
@@ -1246,20 +1084,18 @@ fn boxes_apart(
 /// [`SolidError::InvalidInput`] for a bad plane, a `t_s` not finite and positive or an `over`
 /// not finite and non-negative; those of the extrusion.
 pub fn slot_prism(
-    k: &mut crate::kernel::Kernel,
+    k: &mut solidcore::kernel::Kernel,
     p: Plane,
-    outline: &crate::prism::profile::Region2,
+    outline: &solidcore::prism::profile::Region2,
     t_s: f64,
     over: f64,
-) -> Result<crate::topology::Brep> {
+) -> Result<solidcore::topology::Brep> {
     check_plane(p)?;
     if !(t_s.is_finite() && t_s > 0.0 && over.is_finite() && over >= 0.0) {
-        return Err(invalid(
-            "the slot plate's thickness must be positive and the overshoot non-negative",
-        ));
+        return Err(invalid("the slot plate's thickness must be positive and the overshoot non-negative"));
     }
     let frame = frame_of(p)?;
-    crate::prism::extrude::extrude_region(k, &frame, outline, -t_s - over, over)
+    solidcore::prism::extrude::extrude_region(k, &frame, outline, -t_s - over, over)
 }
 
 /// Tab `k`'s prism (design 7.1): its outline in T's `(u, z)` plane (`u` along the strip's run
@@ -1271,12 +1107,12 @@ pub fn slot_prism(
 /// [`SolidError::InvalidInput`] for a bad plane, a `d` that is not a finite unit vector, or
 /// faces that are not finite and ordered; those of the extrusion.
 pub fn tab_prism(
-    k: &mut crate::kernel::Kernel,
+    k: &mut solidcore::kernel::Kernel,
     p: Plane,
-    d: crate::math::Vec2,
-    outline: &crate::prism::profile::Region2,
+    d: solidcore::math::Vec2,
+    outline: &solidcore::prism::profile::Region2,
     faces: (f64, f64),
-) -> Result<crate::topology::Brep> {
+) -> Result<solidcore::topology::Brep> {
     check_plane(p)?;
     if !(d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9) {
         return Err(invalid("the strip's direction is not unit"));
@@ -1291,12 +1127,8 @@ pub fn tab_prism(
     let u = Vec3::new(xx, xy, xz) * d.x + Vec3::new(yx, yy, yz) * d.y;
     let n = p.normal;
     // The frame (u, n) has normal u × n = −w, so w ∈ [w_A, w_B] is the level span [−w_B, −w_A].
-    let frame = crate::eval::Frame {
-        origin: pf.origin,
-        x_axis: [u.x, u.y, u.z],
-        y_axis: [n.x, n.y, n.z],
-    };
-    crate::prism::extrude::extrude_region(k, &frame, outline, -wb, -wa)
+    let frame = solidcore::eval::Frame { origin: pf.origin, x_axis: [u.x, u.y, u.z], y_axis: [n.x, n.y, n.z] };
+    solidcore::prism::extrude::extrude_region(k, &frame, outline, -wb, -wa)
 }
 
 /// The touch level of T's first planar face within `tol` of `p` ([`touch_offset`]).
@@ -1312,15 +1144,15 @@ fn first_touch(t_faces: &[FaceRead], p: Plane, tol: f64) -> Result<Option<f64>> 
 /// Σ as [`pair_at`] chooses it, with whether it came from T's faces on `p` (`on_has_area`) or
 /// from T's section by `p` (`across_has_area`); `frame` is `p`'s, already checked.
 fn sigma_of(
-    k: &mut crate::kernel::Kernel,
-    t: &crate::topology::Brep,
-    s: &crate::topology::Brep,
+    k: &mut solidcore::kernel::Kernel,
+    t: &solidcore::topology::Brep,
+    s: &solidcore::topology::Brep,
     p: Plane,
-    frame: &crate::eval::Frame,
+    frame: &solidcore::eval::Frame,
     touch: Option<f64>,
     tol: f64,
-) -> Result<(Option<crate::prism::profile::Region2>, bool, bool)> {
-    use crate::prism::profile::{regions_overlap, Region2};
+) -> Result<(Option<solidcore::prism::profile::Region2>, bool, bool)> {
+    use solidcore::prism::profile::{Region2, regions_overlap};
     let s_regions = face_regions_in(k, s, p, frame, tol)?;
     let on_s = |a: &Region2| -> Result<bool> {
         for b in &s_regions {
@@ -1331,7 +1163,7 @@ fn sigma_of(
                     return Err(SolidError::Unsupported {
                         operation: OP,
                         reason: "whether the tab plate meets the slot plate's face is not decided",
-                    })
+                    });
                 }
             }
         }
@@ -1369,7 +1201,7 @@ fn sigma_of(
 /// through a far face of S ([`passes_through`]) is skipped `passes_through` before the plate
 /// faces are read. Neither body is changed.
 ///
-/// [`boundary_distance`]: crate::query::contact::boundary_distance
+/// [`boundary_distance`]: solidcore::query::contact::boundary_distance
 ///
 /// # Errors
 ///
@@ -1377,9 +1209,9 @@ fn sigma_of(
 /// `Unsupported` for an overlap or a distance not decided, a face whose outward side is not
 /// decided; those of the reads, the section and [`pair`].
 pub fn pair_at(
-    k: &mut crate::kernel::Kernel,
-    t: &crate::topology::Brep,
-    s: &crate::topology::Brep,
+    k: &mut solidcore::kernel::Kernel,
+    t: &solidcore::topology::Brep,
+    s: &solidcore::topology::Brep,
     p: Plane,
     tol: f64,
 ) -> Result<core::result::Result<PairJoint, PairSkip>> {
@@ -1393,25 +1225,19 @@ pub fn pair_at(
     let touch = first_touch(&t_faces, p, tol)?;
     let (sigma, on_has_area, across_has_area) = sigma_of(k, t, s, p, &frame, touch, tol)?;
     let how = contact(on_has_area, touch, across_has_area, tol, || {
-        let mut a = crate::topology::brep::p3::brep_copy(k, t)?;
-        let mut b = crate::topology::brep::p3::brep_copy(k, s)?;
-        let c = crate::query::contact::boundary_distance(k, &mut a, &mut b, tol)?;
+        let mut a = solidcore::topology::brep::p3::brep_copy(k, t)?;
+        let mut b = solidcore::topology::brep::p3::brep_copy(k, s)?;
+        let c = solidcore::query::contact::boundary_distance(k, &mut a, &mut b, tol)?;
         match c.verdict {
-            crate::geom::certified::Verdict::Yes => Ok(c.upper),
-            _ => Err(SolidError::Unsupported {
-                operation: OP,
-                reason: "the plates' distance is not decided",
-            }),
+            solidcore::geom::certified::Verdict::Yes => Ok(c.upper),
+            _ => Err(SolidError::Unsupported { operation: OP, reason: "the plates' distance is not decided" }),
         }
     })?;
     if how == Contact::Overlap && passes_through(k, s, t, &frame, tol)? {
         return Ok(Err(PairSkip::PassesThrough));
     }
     let candidates: Vec<Plane> = t_faces.iter().filter_map(|f| f.plane).collect();
-    let rise = t_faces
-        .iter()
-        .map(|f| f.high)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let rise = t_faces.iter().map(|f| f.high).fold(f64::NEG_INFINITY, f64::max);
     pair(how, &candidates, n, rise, tol, |m| match &sigma {
         Some(r) => strip_extent(r, &frame, m, tol),
         None => Err(invalid("there is no strip")),
@@ -1423,12 +1249,7 @@ pub fn pair_at(
 /// plate reading. `None` when the boxes are within `tol` of each other.
 #[must_use]
 pub fn boxes_gap(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3]), tol: f64) -> Option<f64> {
-    let gap =
-        a.0.iter()
-            .zip(&a.1)
-            .zip(b.0.iter().zip(&b.1))
-            .map(|((al, ah), (bl, bh))| (bl - ah).max(al - bh).max(0.0))
-            .fold(0.0_f64, det::hypot);
+    let gap = a.0.iter().zip(&a.1).zip(b.0.iter().zip(&b.1)).map(|((al, ah), (bl, bh))| (bl - ah).max(al - bh).max(0.0)).fold(0.0_f64, det::hypot);
     (gap > tol).then_some(gap)
 }
 
@@ -1442,15 +1263,8 @@ pub fn choose_contact(distances: &[f64], tol: f64) -> Option<usize> {
         [] => None,
         [_] => Some(0),
         _ => {
-            let (i, best) = distances
-                .iter()
-                .copied()
-                .enumerate()
-                .min_by(|a, b| a.1.total_cmp(&b.1))?;
-            let clear = distances
-                .iter()
-                .enumerate()
-                .all(|(j, &d)| j == i || d - best > tol);
+            let (i, best) = distances.iter().copied().enumerate().min_by(|a, b| a.1.total_cmp(&b.1))?;
+            let clear = distances.iter().enumerate().all(|(j, &d)| j == i || d - best > tol);
             clear.then_some(i)
         }
     }
@@ -1458,43 +1272,21 @@ pub fn choose_contact(distances: &[f64], tol: f64) -> Option<usize> {
 
 /// The distance from `q` to segment `seg` of a region's loop: exact for lines and arcs; other
 /// segments are measured at their ends.
-fn seg_distance(seg: &crate::prism::profile::Seg2, q: crate::math::Point2) -> f64 {
-    use crate::prism::profile::Seg2;
-    let d = |a: crate::math::Point2| det::hypot(a.x - q.x, a.y - q.y);
+fn seg_distance(seg: &solidcore::prism::profile::Seg2, q: solidcore::math::Point2) -> f64 {
+    use solidcore::prism::profile::Seg2;
+    let d = |a: solidcore::math::Point2| det::hypot(a.x - q.x, a.y - q.y);
     match *seg {
         Seg2::Line { a, b } => {
             let (ex, ey) = (b.x - a.x, b.y - a.y);
             let l2 = ex * ex + ey * ey;
-            let s = if l2 > 0.0 {
-                (((q.x - a.x) * ex + (q.y - a.y) * ey) / l2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            let s = if l2 > 0.0 { (((q.x - a.x) * ex + (q.y - a.y) * ey) / l2).clamp(0.0, 1.0) } else { 0.0 };
             det::hypot(a.x + s * ex - q.x, a.y + s * ey - q.y)
         }
-        Seg2::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } => {
-            let at = |t: f64| {
-                crate::math::Point2::new(
-                    center.x + radius * det::cos(t),
-                    center.y + radius * det::sin(t),
-                )
-            };
+        Seg2::Arc { center, radius, start, sweep } => {
+            let at = |t: f64| solidcore::math::Point2::new(center.x + radius * det::cos(t), center.y + radius * det::sin(t));
             let ang = det::atan2(q.y - center.y, q.x - center.x);
-            let rel = if sweep >= 0.0 {
-                (ang - start).rem_euclid(core::f64::consts::TAU)
-            } else {
-                (start - ang).rem_euclid(core::f64::consts::TAU)
-            };
-            if rel <= sweep.abs() {
-                (d(center) - radius).abs()
-            } else {
-                d(at(start)).min(d(at(start + sweep)))
-            }
+            let rel = if sweep >= 0.0 { (ang - start).rem_euclid(core::f64::consts::TAU) } else { (start - ang).rem_euclid(core::f64::consts::TAU) };
+            if rel <= sweep.abs() { (d(center) - radius).abs() } else { d(at(start)).min(d(at(start + sweep))) }
         }
         Seg2::Cubic { p0, p3, .. } => d(p0).min(d(p3)),
         Seg2::Conic { a, b, .. } => d(a).min(d(b)),
@@ -1518,9 +1310,9 @@ fn seg_distance(seg: &crate::prism::profile::Seg2, q: crate::math::Point2) -> f6
 ///
 /// Those of [`strip`]; [`SolidError::InvalidInput`] for a `near` that is not finite.
 pub fn contact_distance(
-    k: &mut crate::kernel::Kernel,
-    t: &crate::topology::Brep,
-    s: &crate::topology::Brep,
+    k: &mut solidcore::kernel::Kernel,
+    t: &solidcore::topology::Brep,
+    s: &solidcore::topology::Brep,
     p: Plane,
     near: Point3,
     tol: f64,
@@ -1532,26 +1324,19 @@ pub fn contact_distance(
         return Ok(None);
     };
     let f = frame_of(p)?;
-    let v = Vec3::new(
-        near.x - f.origin[0],
-        near.y - f.origin[1],
-        near.z - f.origin[2],
-    );
-    let q = crate::math::Point2::new(
+    let v = Vec3::new(near.x - f.origin[0], near.y - f.origin[1], near.z - f.origin[2]);
+    let q = solidcore::math::Point2::new(
         v.dot(Vec3::new(f.x_axis[0], f.x_axis[1], f.x_axis[2])),
         v.dot(Vec3::new(f.y_axis[0], f.y_axis[1], f.y_axis[2])),
     );
     let height = v.dot(p.normal);
     let faces = face_regions_in(k, s, p, &f, tol)?;
-    let within = faces
-        .iter()
-        .map(|r| clipped_distance(&sigma, r, q))
-        .fold(f64::INFINITY, f64::min);
+    let within = faces.iter().map(|r| clipped_distance(&sigma, r, q)).fold(f64::INFINITY, f64::min);
     Ok(within.is_finite().then(|| det::hypot(height, within)))
 }
 
 /// Whether `q` lies in the closed region `r` (its boundary counts as in).
-fn closed_holds(r: &crate::prism::profile::Region2, q: crate::math::Point2) -> bool {
+fn closed_holds(r: &solidcore::prism::profile::Region2, q: solidcore::math::Point2) -> bool {
     r.outer.holds(q) != Some(false) && r.holes.iter().all(|h| h.holds(q) != Some(true))
 }
 
@@ -1560,15 +1345,11 @@ fn closed_holds(r: &crate::prism::profile::Region2, q: crate::math::Point2) -> b
 /// carrying the other's lines and arcs, and only the pieces whose middle lies in the other are
 /// measured; other segments are kept whole when an end lies in the other. Infinite when they
 /// share nothing.
-fn clipped_distance(
-    a: &crate::prism::profile::Region2,
-    b: &crate::prism::profile::Region2,
-    q: crate::math::Point2,
-) -> f64 {
+fn clipped_distance(a: &solidcore::prism::profile::Region2, b: &solidcore::prism::profile::Region2, q: solidcore::math::Point2) -> f64 {
     if closed_holds(a, q) && closed_holds(b, q) {
         return 0.0;
     }
-    let pieces = |x: &crate::prism::profile::Region2, y: &crate::prism::profile::Region2| {
+    let pieces = |x: &solidcore::prism::profile::Region2, y: &solidcore::prism::profile::Region2| {
         let mut best = f64::INFINITY;
         for g in x.loops().flat_map(|l| l.segs.iter()) {
             if !g.is_line_or_arc() {
@@ -1581,10 +1362,7 @@ fn clipped_distance(
             let mut ts = vec![0.0, 1.0];
             for h in y.loops().flat_map(|l| l.segs.iter()) {
                 ts.extend(
-                    crate::prism::placement::crossings(g, h)
-                        .into_iter()
-                        .filter_map(|c| param_on(g, c))
-                        .filter(|t| (0.0..=1.0).contains(t)),
+                    solidcore::prism::placement::crossings(g, h).into_iter().filter_map(|c| param_on(g, c)).filter(|t| (0.0..=1.0).contains(t)),
                 );
             }
             ts.sort_by(f64::total_cmp);
@@ -1603,27 +1381,18 @@ fn clipped_distance(
 /// on a line, its angle from the start over the sweep on an arc. `None` for a degenerate line or
 /// arc, or another segment.
 ///
-/// [`Seg2::point_at`]: crate::prism::profile::Seg2::point_at
-fn param_on(g: &crate::prism::profile::Seg2, c: crate::math::Point2) -> Option<f64> {
-    use crate::prism::profile::Seg2;
+/// [`Seg2::point_at`]: solidcore::prism::profile::Seg2::point_at
+fn param_on(g: &solidcore::prism::profile::Seg2, c: solidcore::math::Point2) -> Option<f64> {
+    use solidcore::prism::profile::Seg2;
     match *g {
         Seg2::Line { a, b } => {
             let (ex, ey) = (b.x - a.x, b.y - a.y);
             let l2 = ex * ex + ey * ey;
             (l2 > 0.0).then(|| ((c.x - a.x) * ex + (c.y - a.y) * ey) / l2)
         }
-        Seg2::Arc {
-            center,
-            start,
-            sweep,
-            ..
-        } => {
+        Seg2::Arc { center, start, sweep, .. } => {
             let ang = det::atan2(c.y - center.y, c.x - center.x);
-            let rel = if sweep >= 0.0 {
-                (ang - start).rem_euclid(core::f64::consts::TAU)
-            } else {
-                (start - ang).rem_euclid(core::f64::consts::TAU)
-            };
+            let rel = if sweep >= 0.0 { (ang - start).rem_euclid(core::f64::consts::TAU) } else { (start - ang).rem_euclid(core::f64::consts::TAU) };
             (sweep != 0.0).then(|| rel / sweep.abs())
         }
         _ => None,
@@ -1631,24 +1400,11 @@ fn param_on(g: &crate::prism::profile::Seg2, c: crate::math::Point2) -> Option<f
 }
 
 /// The piece of the line or arc `g` from parameter `t0` to `t1` (`g` itself for another segment).
-fn sub_seg(g: &crate::prism::profile::Seg2, t0: f64, t1: f64) -> crate::prism::profile::Seg2 {
-    use crate::prism::profile::Seg2;
+fn sub_seg(g: &solidcore::prism::profile::Seg2, t0: f64, t1: f64) -> solidcore::prism::profile::Seg2 {
+    use solidcore::prism::profile::Seg2;
     match *g {
-        Seg2::Line { .. } => Seg2::Line {
-            a: g.point_at(t0),
-            b: g.point_at(t1),
-        },
-        Seg2::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } => Seg2::Arc {
-            center,
-            radius,
-            start: start + sweep * t0,
-            sweep: sweep * (t1 - t0),
-        },
+        Seg2::Line { .. } => Seg2::Line { a: g.point_at(t0), b: g.point_at(t1) },
+        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center, radius, start: start + sweep * t0, sweep: sweep * (t1 - t0) },
         _ => *g,
     }
 }
@@ -1709,17 +1465,11 @@ pub fn eased_edge(bounds: &[StripBound], n: Vec3, along: Vec3, t: f64, tol: f64)
 /// larger in size than [`SQUARE_SLACK`] is positive. A unit vector has a component of at least
 /// `1/√3`, so one always qualifies.
 fn leads(v: Vec3) -> bool {
-    [v.x, v.y, v.z]
-        .into_iter()
-        .find(|c| c.abs() > SQUARE_SLACK)
-        .is_some_and(|c| c > 0.0)
+    [v.x, v.y, v.z].into_iter().find(|c| c.abs() > SQUARE_SLACK).is_some_and(|c| c > 0.0)
 }
 
 fn invalid(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput {
-        operation: OP,
-        reason,
-    }
+    SolidError::InvalidInput { operation: OP, reason }
 }
 
 /// How far a unit vector's squared length may stray from 1 (a few ulps of the sum of three
@@ -1740,8 +1490,7 @@ fn finite_unit(v: Vec3) -> Result<Vec3> {
     if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
         return Err(invalid("a normal is not finite"));
     }
-    v.unitize()
-        .map_err(|_| invalid("a normal has no direction"))
+    v.unitize().map_err(|_| invalid("a normal has no direction"))
 }
 
 fn check_plane(p: Plane) -> Result<()> {

@@ -7,8 +7,8 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::Rigid2;
-use crate::math::Vec2;
-use crate::prism::profile::Region2;
+use solidcore::math::Vec2;
+use solidcore::prism::profile::Region2;
 
 /// A sheet laid out flat.
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -3,23 +3,23 @@
 //!
 //! A spline of degree `p` with `n` control points has `n + p + 1` knots, none smaller than the one
 //! before it, and runs over the parameters from knot `p` to knot `n`.
-//! [`crate::teeth::Piece::Spline`] is a piece of an outline given this way. This module checks such
-//! a spline and evaluates it as the kernel's NURBS curve ([`crate::nurbs::crv_basic::Curve`]). What
+//! [`crate::Piece::Spline`] is a piece of an outline given this way. This module checks such
+//! a spline and evaluates it as the kernel's NURBS curve ([`solidcore::nurbs::crv_basic::Curve`]). What
 //! is the tooth module's own is the enclosure of a spline's derivatives and of the rounding of its
 //! points that the chords of an outline are proved with ([`span_bend`], [`stretch_bend`],
 //! [`span_rounding`]).
 
-use crate::blend::fillet_section::interval::Ivl;
-use crate::error::teeth::{TeethFailure, Why};
-use crate::geom::certified::gamma;
-use crate::nurbs::crv_basic::Curve as NurbCurve;
-use crate::nurbs::knots::{KnotVector, Side};
-use crate::nurbs::math::{CPoint, NOW};
-use crate::nurbs::nurbs_crv::crv_derivs_into;
-use crate::teeth::bound::{self, Bend};
-use crate::teeth::outline::Point;
-use crate::teeth::MAX_CURVE_POINTS;
-use crate::SolidError;
+use crate::MAX_CURVE_POINTS;
+use crate::bound::{self, Bend};
+use crate::outline::Point;
+use solidcore::SolidError;
+use solidcore::blend::fillet_section::interval::Ivl;
+use solidcore::error::teeth::{TeethFailure, Why};
+use solidcore::geom::certified::gamma;
+use solidcore::nurbs::crv_basic::Curve as NurbCurve;
+use solidcore::nurbs::knots::{KnotVector, Side};
+use solidcore::nurbs::math::{CPoint, NOW};
+use solidcore::nurbs::nurbs_crv::crv_derivs_into;
 
 /// The highest degree accepted.
 pub const MAX_DEGREE: usize = 9;
@@ -31,43 +31,25 @@ const NOT_A_SPLINE: TeethFailure = TeethFailure::Invalid(Why::NotASpline);
 /// control points plus the degree plus one, all numbers finite, the knots in order, the range not
 /// empty, and no knot inside the range repeated more often than the degree (the curve would break
 /// there).
-pub fn range(degree: usize, knots: &[f64], control: &[Point]) -> crate::Result<(f64, f64)> {
+pub fn range(degree: usize, knots: &[f64], control: &[Point]) -> solidcore::Result<(f64, f64)> {
     range_typed(degree, knots, control).map_err(|e| SolidError::teeth("teeth::bspline::range", e))
 }
 
 /// [`range`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn range_typed(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-) -> Result<(f64, f64), TeethFailure> {
+pub(crate) fn range_typed(degree: usize, knots: &[f64], control: &[Point]) -> Result<(f64, f64), TeethFailure> {
     range_up_to(degree, knots, control, MAX_DEGREE)
 }
 
 /// [`range_typed`] with degrees up to `most` accepted: the kernel's curves go past
-/// [`MAX_DEGREE`] ([`crate::nurbs::knots::MAX_DEGREE`]), and a section's Bezier pieces take any
+/// [`MAX_DEGREE`] ([`solidcore::nurbs::knots::MAX_DEGREE`]), and a section's Bezier pieces take any
 /// spline the kernel can hold.
-pub(crate) fn range_up_to(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-    most: usize,
-) -> Result<(f64, f64), TeethFailure> {
+pub(crate) fn range_up_to(degree: usize, knots: &[f64], control: &[Point], most: usize) -> Result<(f64, f64), TeethFailure> {
     visited(knots.len().saturating_add(control.len()));
     let n = control.len();
-    if !(1..=most).contains(&degree)
-        || n <= degree
-        || n > MAX_CURVE_POINTS
-        || knots.len() != n + degree + 1
-    {
+    if !(1..=most).contains(&degree) || n <= degree || n > MAX_CURVE_POINTS || knots.len() != n + degree + 1 {
         return Err(NOT_A_SPLINE);
     }
-    if knots
-        .iter()
-        .chain(control.iter().flatten())
-        .any(|v| !v.is_finite())
-        || knots.windows(2).any(|w| matches!(w, [a, b] if b < a))
-    {
+    if knots.iter().chain(control.iter().flatten()).any(|v| !v.is_finite()) || knots.windows(2).any(|w| matches!(w, [a, b] if b < a)) {
         return Err(NOT_A_SPLINE);
     }
     let (Some(&from), Some(&to)) = (knots.get(degree), knots.get(n)) else {
@@ -77,10 +59,7 @@ pub(crate) fn range_up_to(
         return Err(NOT_A_SPLINE);
     }
     // A knot inside the range that stands again `degree` places on is repeated too often.
-    let breaks = knots
-        .iter()
-        .zip(knots.iter().skip(degree))
-        .any(|(&a, &b)| a == b && a > from && a < to);
+    let breaks = knots.iter().zip(knots.iter().skip(degree)).any(|(&a, &b)| a == b && a > from && a < to);
     if breaks {
         return Err(NOT_A_SPLINE);
     }
@@ -90,33 +69,20 @@ pub(crate) fn range_up_to(
 /// The point of a spline at the parameter `t`, which is taken into the spline's range: the
 /// kernel's evaluation of the curve (The NURBS Book's A2.3 at order 0), and an end control point
 /// itself at an end of the range where the knots are clamped.
-pub fn point(degree: usize, knots: &[f64], control: &[Point], t: f64) -> crate::Result<Point> {
-    point_typed(degree, knots, control, t)
-        .map_err(|e| SolidError::teeth("teeth::bspline::point", e))
+pub fn point(degree: usize, knots: &[f64], control: &[Point], t: f64) -> solidcore::Result<Point> {
+    point_typed(degree, knots, control, t).map_err(|e| SolidError::teeth("teeth::bspline::point", e))
 }
 
 /// [`point`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn point_typed(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-    t: f64,
-) -> Result<Point, TeethFailure> {
+pub(crate) fn point_typed(degree: usize, knots: &[f64], control: &[Point], t: f64) -> Result<Point, TeethFailure> {
     Checked::new(degree, knots, control)?.point(t)
 }
 
 /// The kernel's curve of a spline: its control points in the plane `z = 0` of the kernel's space,
 /// without weights, its degree and knots as they are. Nothing is checked here: the callers pass a
 /// spline [`range`] accepted.
-pub(crate) fn kernel_curve(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-) -> Result<NurbCurve, TeethFailure> {
-    let pw = control
-        .iter()
-        .map(|&[x, y]| CPoint::new(x, y, 0.0, NOW))
-        .collect();
+pub(crate) fn kernel_curve(degree: usize, knots: &[f64], control: &[Point]) -> Result<NurbCurve, TeethFailure> {
+    let pw = control.iter().map(|&[x, y]| CPoint::new(x, y, 0.0, NOW)).collect();
     NurbCurve::new(pw, degree, knots.to_vec()).map_err(|_| NOT_A_SPLINE)
 }
 
@@ -141,20 +107,10 @@ pub(super) struct Checked {
 
 impl Checked {
     /// The spline, if `degree`, `knots` and `control` describe one (see [`range`]).
-    pub(super) fn new(
-        degree: usize,
-        knots: &[f64],
-        control: &[Point],
-    ) -> Result<Checked, TeethFailure> {
+    pub(super) fn new(degree: usize, knots: &[f64], control: &[Point]) -> Result<Checked, TeethFailure> {
         let (from, to) = range_typed(degree, knots, control)?;
-        let clamped_start =
-            knots.first() == Some(&from) && knots.get(degree + 1).is_some_and(|&k| k > from);
-        let clamped_end = knots.last() == Some(&to)
-            && control
-                .len()
-                .checked_sub(1)
-                .and_then(|i| knots.get(i))
-                .is_some_and(|&k| k < to);
+        let clamped_start = knots.first() == Some(&from) && knots.get(degree + 1).is_some_and(|&k| k > from);
+        let clamped_end = knots.last() == Some(&to) && control.len().checked_sub(1).and_then(|i| knots.get(i)).is_some_and(|&k| k < to);
         Ok(Checked {
             curve: kernel_curve(degree, knots, control)?,
             degree,
@@ -186,7 +142,7 @@ impl Checked {
         if let Some(p) = clamped {
             return Ok(p);
         }
-        let mut point = [crate::Vec3::ZERO];
+        let mut point = [solidcore::Vec3::ZERO];
         crv_derivs_into(&self.curve, t, Side::Left, &mut point).map_err(|_| NOT_A_SPLINE)?;
         let [p] = point;
         Ok([p.x, p.y])
@@ -197,9 +153,7 @@ impl Checked {
 /// own search ([`KnotVector::find_span`], the span that starts at or before `t`, the end spans
 /// taken for a parameter at or past an end). `degree` where the knots are too few for the degree.
 pub(super) fn span_of(degree: usize, knots: &[f64], t: f64) -> usize {
-    KnotVector::from_slice(knots)
-        .and_then(|k| k.find_span(degree, t, Side::Left))
-        .unwrap_or(degree)
+    KnotVector::from_slice(knots).and_then(|k| k.find_span(degree, t, Side::Left)).unwrap_or(degree)
 }
 
 /// Counts the knots and control points looked at, for the tests that bound the work of sampling a
@@ -222,16 +176,12 @@ thread_local! {
 
 /// The knots inside a spline's range where one polynomial piece ends and the next begins, with the
 /// two ends of the range: each value once, in order.
-pub fn breaks(degree: usize, knots: &[f64], control: &[Point]) -> crate::Result<Vec<f64>> {
+pub fn breaks(degree: usize, knots: &[f64], control: &[Point]) -> solidcore::Result<Vec<f64>> {
     breaks_typed(degree, knots, control).map_err(|e| SolidError::teeth("teeth::bspline::breaks", e))
 }
 
 /// [`breaks`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
-pub(crate) fn breaks_typed(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-) -> Result<Vec<f64>, TeethFailure> {
+pub(crate) fn breaks_typed(degree: usize, knots: &[f64], control: &[Point]) -> Result<Vec<f64>, TeethFailure> {
     let (from, to) = range_typed(degree, knots, control)?;
     let mut out = vec![from];
     for &k in knots {
@@ -289,10 +239,7 @@ pub(crate) fn span_bend(degree: usize, knots: &[f64], control: &[Point], span: u
             continue;
         }
         let gap = bound::exact(high) - bound::exact(low);
-        q.push(Some([
-            p * (bound::exact(b0) - bound::exact(a0)) / gap,
-            p * (bound::exact(b1) - bound::exact(a1)) / gap,
-        ]));
+        q.push(Some([p * (bound::exact(b0) - bound::exact(a0)) / gap, p * (bound::exact(b1) - bound::exact(a1)) / gap]));
     }
     let first = hull(q.iter().flatten().copied());
     let second = if degree == 1 {
@@ -317,21 +264,13 @@ pub(crate) fn span_bend(degree: usize, knots: &[f64], control: &[Point], span: u
         }
         hull(r.into_iter())
     };
-    Bend {
-        first,
-        second,
-        second_size: if degree == 1 {
-            0.0
-        } else {
-            bound::magnitude(second)
-        },
-    }
+    Bend { first, second, second_size: if degree == 1 { 0.0 } else { bound::magnitude(second) } }
 }
 
 /// The counted rounding of a point `Checked::point` computes in the knot span `span` of a spline
 /// of degree `p`: `2 gamma(12 p + 4)` times the largest coordinate of the span's active control
 /// points `P[s-p] ..= P[s]`, rounded up in `Ivl`. It is the kernel's count for its evaluation of a
-/// curve's point (`crate::nurbs::crv_deviation::interpolation_bound`: the basis functions of The
+/// curve's point (`solidcore::nurbs::crv_deviation::interpolation_bound`: the basis functions of The
 /// NURBS Book's A2.3 at order 0 and their sum with the control points, sums, products and
 /// quotients alone, all rounded correctly under IEEE 754); the factor 2 covers both coordinates
 /// of the distance. A clamped end is the control point itself, with no rounding. It covers points
@@ -342,30 +281,15 @@ pub(crate) fn span_rounding(degree: usize, control: &[Point], span: usize) -> f6
     if !(1..=MAX_DEGREE).contains(&degree) {
         return f64::INFINITY;
     }
-    let active = span
-        .checked_sub(degree)
-        .and_then(|first| control.get(first..=span));
+    let active = span.checked_sub(degree).and_then(|first| control.get(first..=span));
     let Some(active) = active else {
         return f64::INFINITY;
     };
-    let largest = active
-        .iter()
-        .flatten()
-        .try_fold(0.0_f64, |most, v| {
-            if v.is_finite() {
-                Some(most.max(v.abs()))
-            } else {
-                None
-            }
-        })
-        .unwrap_or(f64::INFINITY);
+    let largest =
+        active.iter().flatten().try_fold(0.0_f64, |most, v| if v.is_finite() { Some(most.max(v.abs())) } else { None }).unwrap_or(f64::INFINITY);
     let count = degree.saturating_mul(12).saturating_add(4);
     let rounding = (bound::exact(2.0) * bound::exact(gamma(count)) * bound::exact(largest)).hi;
-    if rounding.is_nan() {
-        f64::INFINITY
-    } else {
-        rounding
-    }
+    if rounding.is_nan() { f64::INFINITY } else { rounding }
 }
 
 /// The hull, coordinate by coordinate, of some boxes; the whole plane if there are none.
@@ -397,14 +321,7 @@ fn hull(boxes: impl Iterator<Item = [Ivl; 2]>) -> [Ivl; 2] {
 /// enclosure is also cut to the whole span's, which holds the part too: a part too short for its
 /// own differences proves no less than its span does.
 /// A part that is not inside its span, or has no width, gives `Bend::unknown()`.
-pub(crate) fn stretch_bend(
-    degree: usize,
-    knots: &[f64],
-    control: &[Point],
-    span: usize,
-    lo: f64,
-    hi: f64,
-) -> Bend {
+pub(crate) fn stretch_bend(degree: usize, knots: &[f64], control: &[Point], span: usize, lo: f64, hi: f64) -> Bend {
     if !(1..=MAX_DEGREE).contains(&degree) {
         return Bend::unknown();
     }
@@ -421,10 +338,7 @@ pub(crate) fn stretch_bend(
     let Some(active) = control.get(first_index..=span) else {
         return whole;
     };
-    let start: Vec<[Ivl; 2]> = active
-        .iter()
-        .map(|&[x, y]| [bound::exact(x), bound::exact(y)])
-        .collect();
+    let start: Vec<[Ivl; 2]> = active.iter().map(|&[x, y]| [bound::exact(x), bound::exact(y)]).collect();
     let mut bezier: Vec<[Ivl; 2]> = Vec::new();
     for i in 0..=degree {
         let Some(point) = blossom(degree, knots, first_index, &start, lo, hi, i) else {
@@ -437,9 +351,7 @@ pub(crate) fn stretch_bend(
         points
             .windows(2)
             .filter_map(|pair| match pair {
-                [[a0, a1], [b0, b1]] => {
-                    Some([factor * (*b0 - *a0) / width, factor * (*b1 - *a1) / width])
-                }
+                [[a0, a1], [b0, b1]] => Some([factor * (*b0 - *a0) / width, factor * (*b1 - *a1) / width]),
                 _ => None,
             })
             .collect()
@@ -450,19 +362,8 @@ pub(crate) fn stretch_bend(
         return Bend { first, ..whole };
     }
     let r = differences(&q, bound::exact((degree - 1) as f64));
-    let size = r
-        .iter()
-        .map(|&v| bound::magnitude(v))
-        .fold(0.0_f64, f64::max);
-    Bend {
-        first,
-        second: cut(hull(r.into_iter()), whole.second),
-        second_size: if size < whole.second_size {
-            size
-        } else {
-            whole.second_size
-        },
-    }
+    let size = r.iter().map(|&v| bound::magnitude(v)).fold(0.0_f64, f64::max);
+    Bend { first, second: cut(hull(r.into_iter()), whole.second), second_size: if size < whole.second_size { size } else { whole.second_size } }
 }
 
 /// The blossom of the polynomial of a spline's knot span at `lo` taken `degree - i` times and `hi`
@@ -470,15 +371,7 @@ pub(crate) fn stretch_bend(
 /// them is the control point `first_index`), each level with its own argument, in `Ivl`. The
 /// blossom is the same whatever the order of its arguments. `None` where a knot or a point is
 /// missing.
-fn blossom(
-    degree: usize,
-    knots: &[f64],
-    first_index: usize,
-    start: &[[Ivl; 2]],
-    lo: f64,
-    hi: f64,
-    i: usize,
-) -> Option<[Ivl; 2]> {
+fn blossom(degree: usize, knots: &[f64], first_index: usize, start: &[[Ivl; 2]], lo: f64, hi: f64, i: usize) -> Option<[Ivl; 2]> {
     let mut d: Vec<[Ivl; 2]> = start.to_vec();
     for level in 1..=degree {
         let u = bound::exact(if level + i <= degree { lo } else { hi });
@@ -499,11 +392,7 @@ fn blossom(
 fn cut(one: [Ivl; 2], other: [Ivl; 2]) -> [Ivl; 2] {
     let both = |a: Ivl, b: Ivl| {
         let (lo, hi) = (a.lo.max(b.lo), a.hi.min(b.hi));
-        if lo <= hi {
-            Ivl::new(lo, hi)
-        } else {
-            b
-        }
+        if lo <= hi { Ivl::new(lo, hi) } else { b }
     };
     let ([a0, a1], [b0, b1]) = (one, other);
     [both(a0, b0), both(a1, b1)]

@@ -6,14 +6,14 @@
 //! and an arc keeps the end points it was given. (A circle's seam computed as sin 0 on one side
 //! and sin 2π on the other would otherwise lose a row of cells.)
 
-use crate::math::det;
+use solidcore::math::det;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use crate::math::Vec2;
+use solidcore::math::Vec2;
 
-use super::vec::{ring_next, ring_prev, Vec2Ext};
-use crate::prism::profile::cross2;
+use super::vec::{Vec2Ext, ring_next, ring_prev};
+use solidcore::prism::profile::cross2;
 
 /// Boundary tolerance (mm): geometry closer than this to a boundary counts as on it.
 pub(crate) const EPS: f64 = 1e-6;
@@ -37,12 +37,7 @@ impl Bounds {
     pub fn of_points(points: impl IntoIterator<Item = Vec2>) -> Option<Bounds> {
         let mut it = points.into_iter();
         let first = it.next()?;
-        let mut b = Bounds {
-            x0: first.x,
-            y0: first.y,
-            x1: first.x,
-            y1: first.y,
-        };
+        let mut b = Bounds { x0: first.x, y0: first.y, x1: first.x, y1: first.y };
         for p in it {
             b.x0 = b.x0.min(p.x);
             b.y0 = b.y0.min(p.y);
@@ -53,28 +48,15 @@ impl Bounds {
     }
 
     pub fn union(self, o: Bounds) -> Bounds {
-        Bounds {
-            x0: self.x0.min(o.x0),
-            y0: self.y0.min(o.y0),
-            x1: self.x1.max(o.x1),
-            y1: self.y1.max(o.y1),
-        }
+        Bounds { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
     }
 
     pub fn overlaps(&self, o: &Bounds, tol: f64) -> bool {
-        self.x0 <= o.x1 + tol
-            && o.x0 <= self.x1 + tol
-            && self.y0 <= o.y1 + tol
-            && o.y0 <= self.y1 + tol
+        self.x0 <= o.x1 + tol && o.x0 <= self.x1 + tol && self.y0 <= o.y1 + tol && o.y0 <= self.y1 + tol
     }
 
     pub fn grown(self, by: f64) -> Bounds {
-        Bounds {
-            x0: self.x0 - by,
-            y0: self.y0 - by,
-            x1: self.x1 + by,
-            y1: self.y1 + by,
-        }
+        Bounds { x0: self.x0 - by, y0: self.y0 - by, x1: self.x1 + by, y1: self.y1 + by }
     }
 }
 
@@ -151,10 +133,7 @@ pub(crate) fn poly_centroid(poly: &[Vec2]) -> Vec2 {
     }
     if a.abs() < 1e-300 {
         let m = n.max(1) as f64;
-        return Vec2::new(
-            poly.iter().map(|p| p.x).sum::<f64>() / m,
-            poly.iter().map(|p| p.y).sum::<f64>() / m,
-        );
+        return Vec2::new(poly.iter().map(|p| p.x).sum::<f64>() / m, poly.iter().map(|p| p.y).sum::<f64>() / m);
     }
     o + Vec2::new(cx / (3.0 * a), cy / (3.0 * a))
 }
@@ -165,10 +144,7 @@ pub(crate) fn line_intersection(n1: Vec2, c1: f64, n2: Vec2, c2: f64) -> Option<
     if det.abs() < 1e-12 {
         return None;
     }
-    Some(Vec2::new(
-        (c1 * n2.y - c2 * n1.y) / det,
-        (n1.x * c2 - n2.x * c1) / det,
-    ))
+    Some(Vec2::new((c1 * n2.y - c2 * n1.y) / det, (n1.x * c2 - n2.x * c1) / det))
 }
 
 /// A convex polygon (counter-clockwise) with its inward half-planes `n . x >= c`.
@@ -206,8 +182,7 @@ impl Convex {
         let n = self.hp.len();
         let mut pts = Vec::new();
         for k in 0..n {
-            let (Some(&(n1, c1)), Some(&(n2, c2))) = (self.hp.get(ring_prev(k, n)), self.hp.get(k))
-            else {
+            let (Some(&(n1, c1)), Some(&(n2, c2))) = (self.hp.get(ring_prev(k, n)), self.hp.get(k)) else {
                 return self.clone();
             };
             match line_intersection(n1, c1 + eps, n2, c2 + eps) {
@@ -288,7 +263,11 @@ pub(crate) fn circle_segment_points(c: Vec2, r: f64, a: Vec2, b: Vec2) -> ([Vec2
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Prim {
     /// `lattice` marks a segment that lies on a lattice line.
-    Line { a: Vec2, b: Vec2, lattice: bool },
+    Line {
+        a: Vec2,
+        b: Vec2,
+        lattice: bool,
+    },
     Arc {
         c: Vec2,
         r: f64,
@@ -328,23 +307,12 @@ fn quarter_angles(lo: f64, hi: f64, base: f64) -> ([f64; 8], usize) {
 
 impl Prim {
     pub fn line(a: Vec2, b: Vec2) -> Prim {
-        Prim::Line {
-            a,
-            b,
-            lattice: false,
-        }
+        Prim::Line { a, b, lattice: false }
     }
 
     /// An arc with its end points worked out from the angles.
     pub fn arc(c: Vec2, r: f64, a0: f64, sweep: f64) -> Prim {
-        Prim::Arc {
-            c,
-            r,
-            a0,
-            sweep,
-            p0: arc_point(c, r, a0),
-            p1: arc_point(c, r, a0 + sweep),
-        }
+        Prim::Arc { c, r, a0, sweep, p0: arc_point(c, r, a0), p1: arc_point(c, r, a0 + sweep) }
     }
 
     pub fn start(&self) -> Vec2 {
@@ -368,46 +336,14 @@ impl Prim {
     pub fn with_start(&self, p: Vec2) -> Prim {
         match *self {
             Prim::Line { b, lattice, .. } => Prim::Line { a: p, b, lattice },
-            Prim::Arc {
-                c,
-                r,
-                a0,
-                sweep,
-                p1,
-                ..
-            } => Prim::Arc {
-                c,
-                r,
-                a0,
-                sweep,
-                p0: p,
-                p1,
-            },
+            Prim::Arc { c, r, a0, sweep, p1, .. } => Prim::Arc { c, r, a0, sweep, p0: p, p1 },
         }
     }
 
     pub fn reversed(&self) -> Prim {
         match *self {
-            Prim::Line { a, b, lattice } => Prim::Line {
-                a: b,
-                b: a,
-                lattice,
-            },
-            Prim::Arc {
-                c,
-                r,
-                a0,
-                sweep,
-                p0,
-                p1,
-            } => Prim::Arc {
-                c,
-                r,
-                a0: a0 + sweep,
-                sweep: -sweep,
-                p0: p1,
-                p1: p0,
-            },
+            Prim::Line { a, b, lattice } => Prim::Line { a: b, b: a, lattice },
+            Prim::Arc { c, r, a0, sweep, p0, p1 } => Prim::Arc { c, r, a0: a0 + sweep, sweep: -sweep, p0: p1, p1: p0 },
         }
     }
 
@@ -416,26 +352,8 @@ impl Prim {
         let (s, c) = det::sin_cos(angle);
         let f = |p: Vec2| Vec2::new(c * p.x - s * p.y, s * p.x + c * p.y) + shift;
         match *self {
-            Prim::Line { a, b, lattice } => Prim::Line {
-                a: f(a),
-                b: f(b),
-                lattice,
-            },
-            Prim::Arc {
-                c: ctr,
-                r,
-                a0,
-                sweep,
-                p0,
-                p1,
-            } => Prim::Arc {
-                c: f(ctr),
-                r,
-                a0: a0 + angle,
-                sweep,
-                p0: f(p0),
-                p1: f(p1),
-            },
+            Prim::Line { a, b, lattice } => Prim::Line { a: f(a), b: f(b), lattice },
+            Prim::Arc { c: ctr, r, a0, sweep, p0, p1 } => Prim::Arc { c: f(ctr), r, a0: a0 + angle, sweep, p0: f(p0), p1: f(p1) },
         }
     }
 
@@ -448,31 +366,10 @@ impl Prim {
 
     pub fn bounds(&self) -> Bounds {
         match *self {
-            Prim::Line { a, b, .. } => Bounds {
-                x0: a.x.min(b.x),
-                y0: a.y.min(b.y),
-                x1: a.x.max(b.x),
-                y1: a.y.max(b.y),
-            },
-            Prim::Arc {
-                c,
-                r,
-                a0,
-                sweep,
-                p0,
-                p1,
-            } => {
-                let mut b = Bounds {
-                    x0: p0.x.min(p1.x),
-                    y0: p0.y.min(p1.y),
-                    x1: p0.x.max(p1.x),
-                    y1: p0.y.max(p1.y),
-                };
-                let (lo, hi) = if sweep >= 0.0 {
-                    (a0, a0 + sweep)
-                } else {
-                    (a0 + sweep, a0)
-                };
+            Prim::Line { a, b, .. } => Bounds { x0: a.x.min(b.x), y0: a.y.min(b.y), x1: a.x.max(b.x), y1: a.y.max(b.y) },
+            Prim::Arc { c, r, a0, sweep, p0, p1 } => {
+                let mut b = Bounds { x0: p0.x.min(p1.x), y0: p0.y.min(p1.y), x1: p0.x.max(p1.x), y1: p0.y.max(p1.y) };
+                let (lo, hi) = if sweep >= 0.0 { (a0, a0 + sweep) } else { (a0 + sweep, a0) };
                 let (angles, n) = quarter_angles(lo, hi, 0.0);
                 for &a in angles.iter().take(n) {
                     let q = arc_point(c, r, a);
@@ -491,9 +388,7 @@ impl Prim {
     pub fn area_term(&self, o: Vec2) -> f64 {
         match *self {
             Prim::Line { a, b, .. } => 0.5 * cross2(a - o, b - o),
-            Prim::Arc {
-                r, sweep, p0, p1, ..
-            } => 0.5 * cross2(p0 - o, p1 - o) + 0.5 * r * r * (sweep - det::sin(sweep)),
+            Prim::Arc { r, sweep, p0, p1, .. } => 0.5 * cross2(p0 - o, p1 - o) + 0.5 * r * r * (sweep - det::sin(sweep)),
         }
     }
 
@@ -518,22 +413,10 @@ impl Prim {
     /// points, so they agree exactly with the neighbouring pieces.
     fn monotone_pieces(&self) -> ([(f64, f64, f64, f64); 5], usize) {
         let mut out = [(0.0, 0.0, 0.0, 0.0); 5];
-        let Prim::Arc {
-            c,
-            r,
-            a0,
-            sweep,
-            p0,
-            p1,
-        } = *self
-        else {
+        let Prim::Arc { c, r, a0, sweep, p0, p1 } = *self else {
             return (out, 0);
         };
-        let (lo, hi) = if sweep >= 0.0 {
-            (a0, a0 + sweep)
-        } else {
-            (a0 + sweep, a0)
-        };
+        let (lo, hi) = if sweep >= 0.0 { (a0, a0 + sweep) } else { (a0 + sweep, a0) };
         let (quarters, nq) = quarter_angles(lo, hi, FRAC_PI_2);
         let mut cuts = [0.0f64; 8];
         let mut nc = 0;
@@ -571,13 +454,9 @@ impl Prim {
         }
         let mut m = 0;
         for k in 0..n.saturating_sub(1) {
-            if let (Some(&a), Some(&b), Some(&ya), Some(&yb), Some(slot)) = (
-                angles.get(k),
-                angles.get(k + 1),
-                ys.get(k),
-                ys.get(k + 1),
-                out.get_mut(m),
-            ) {
+            if let (Some(&a), Some(&b), Some(&ya), Some(&yb), Some(slot)) =
+                (angles.get(k), angles.get(k + 1), ys.get(k), ys.get(k + 1), out.get_mut(m))
+            {
                 *slot = (a, b, ya, yb);
                 m += 1;
             }
@@ -604,12 +483,7 @@ impl Prim {
                     if (ya > p.y) != (yb > p.y) {
                         let dy = p.y - c.y;
                         let dx = (r * r - dy * dy).max(0.0).sqrt();
-                        let x = c.x
-                            + if det::cos(0.5 * (a + b)) > 0.0 {
-                                dx
-                            } else {
-                                -dx
-                            };
+                        let x = c.x + if det::cos(0.5 * (a + b)) > 0.0 { dx } else { -dx };
                         if x > p.x {
                             count += 1;
                         }
@@ -630,8 +504,7 @@ impl Prim {
                 }
                 let n = poly.pts.len();
                 for k in 0..n {
-                    let (Some(&a), Some(&b)) = (poly.pts.get(k), poly.pts.get(ring_next(k, n)))
-                    else {
+                    let (Some(&a), Some(&b)) = (poly.pts.get(k), poly.pts.get(ring_next(k, n))) else {
                         continue;
                     };
                     let (pts, m) = circle_segment_points(c, r, a, b);
@@ -650,9 +523,7 @@ impl Prim {
     pub fn mid(&self) -> Vec2 {
         match *self {
             Prim::Line { a, b, .. } => (a + b) * 0.5,
-            Prim::Arc {
-                c, r, a0, sweep, ..
-            } => arc_point(c, r, a0 + sweep * 0.5),
+            Prim::Arc { c, r, a0, sweep, .. } => arc_point(c, r, a0 + sweep * 0.5),
         }
     }
 
@@ -663,9 +534,7 @@ impl Prim {
             Prim::Arc { c, sweep, .. } => {
                 let s = if sweep >= 0.0 { 1.0 } else { -1.0 };
                 let v = p - c;
-                Vec2::new(-v.y * s, v.x * s)
-                    .normalized()
-                    .unwrap_or(Vec2::ZERO)
+                Vec2::new(-v.y * s, v.x * s).normalized().unwrap_or(Vec2::ZERO)
             }
         }
     }
@@ -676,11 +545,7 @@ impl Prim {
             Prim::Line { a, b, .. } => {
                 let d = b - a;
                 let l = d.dot(d);
-                let t = if l > 0.0 {
-                    ((p - a).dot(d) / l).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let t = if l > 0.0 { ((p - a).dot(d) / l).clamp(0.0, 1.0) } else { 0.0 };
                 p.distance(a + d * t)
             }
             Prim::Arc { c, r, p0, p1, .. } => {
@@ -728,17 +593,10 @@ impl Loop {
         for p in prims.iter().skip(1) {
             bounds = bounds.union(p.bounds());
         }
-        if ![bounds.x0, bounds.y0, bounds.x1, bounds.y1]
-            .iter()
-            .all(|v| v.is_finite())
-        {
+        if ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite()) {
             return None;
         }
-        Some(Loop {
-            prims,
-            flattened,
-            bounds,
-        })
+        Some(Loop { prims, flattened, bounds })
     }
 
     pub fn signed_area(&self) -> f64 {
@@ -748,19 +606,11 @@ impl Loop {
 
     pub fn reversed(&self) -> Loop {
         let prims = self.prims.iter().rev().map(Prim::reversed).collect();
-        Loop {
-            prims,
-            flattened: self.flattened,
-            bounds: self.bounds,
-        }
+        Loop { prims, flattened: self.flattened, bounds: self.bounds }
     }
 
     pub fn oriented(self, ccw: bool) -> Loop {
-        if (self.signed_area() > 0.0) == ccw {
-            self
-        } else {
-            self.reversed()
-        }
+        if (self.signed_area() > 0.0) == ccw { self } else { self.reversed() }
     }
 
     pub fn bounds(&self) -> Bounds {
@@ -777,25 +627,16 @@ impl Loop {
 
     /// A point just inside the loop, to test its nesting against other loops.
     fn interior_probe(&self) -> Vec2 {
-        let ccw = if self.signed_area() > 0.0 {
-            self.clone()
-        } else {
-            self.reversed()
-        };
+        let ccw = if self.signed_area() > 0.0 { self.clone() } else { self.reversed() };
         let Some(p) = ccw.prims.first() else {
             return Vec2::ZERO;
         };
         let (m, d) = match *p {
             Prim::Line { a, b, .. } => ((a + b) * 0.5, b - a),
-            Prim::Arc {
-                c, r, a0, sweep, ..
-            } => {
+            Prim::Arc { c, r, a0, sweep, .. } => {
                 let a = a0 + sweep * 0.5;
                 let s = if sweep > 0.0 { 1.0 } else { -1.0 };
-                (
-                    arc_point(c, r, a),
-                    Vec2::new(-det::sin(a) * s, det::cos(a) * s),
-                )
+                (arc_point(c, r, a), Vec2::new(-det::sin(a) * s, det::cos(a) * s))
             }
         };
         let ln = d.length();
@@ -835,9 +676,7 @@ fn container_lists(loops: &[Loop], areas: &[f64]) -> Vec<Vec<usize>> {
             loops
                 .iter()
                 .enumerate()
-                .filter(|&(j, other)| {
-                    j != i && areas.get(j).copied().unwrap_or(0.0) > ai && other.contains(q)
-                })
+                .filter(|&(j, other)| j != i && areas.get(j).copied().unwrap_or(0.0) > ai && other.contains(q))
                 .map(|(j, _)| j)
                 .collect(),
         );
@@ -849,18 +688,12 @@ fn container_lists(loops: &[Loop], areas: &[f64]) -> Vec<Vec<usize>> {
 /// [`Region::from_loops`] gives them.
 pub(crate) fn keepout_loops(loops: &[Loop]) -> Vec<bool> {
     let areas: Vec<f64> = loops.iter().map(|l| l.signed_area().abs()).collect();
-    container_lists(loops, &areas)
-        .iter()
-        .map(|c| c.len() % 2 == 1)
-        .collect()
+    container_lists(loops, &areas).iter().map(|c| c.len() % 2 == 1).collect()
 }
 
 impl Region {
     pub fn from_loops(loops: Vec<Loop>, bucket: f64) -> Region {
-        let loops: Vec<Loop> = loops
-            .into_iter()
-            .filter(|l| l.signed_area().abs() > EPS * EPS)
-            .collect();
+        let loops: Vec<Loop> = loops.into_iter().filter(|l| l.signed_area().abs() > EPS * EPS).collect();
         let areas: Vec<f64> = loops.iter().map(|l| l.signed_area().abs()).collect();
         let containers = container_lists(&loops, &areas);
         let mut parts: BTreeMap<usize, (Loop, Vec<Loop>)> = BTreeMap::new();
@@ -877,13 +710,7 @@ impl Region {
                 // The smallest field containing it (overlapping keep-outs are not a valid sketch,
                 // but they must not crash).
                 let fields = cs.iter().copied().filter(|j| parts.contains_key(j));
-                let smallest = fields.min_by(|&x, &y| {
-                    areas
-                        .get(x)
-                        .copied()
-                        .unwrap_or(0.0)
-                        .total_cmp(&areas.get(y).copied().unwrap_or(0.0))
-                });
+                let smallest = fields.min_by(|&x, &y| areas.get(x).copied().unwrap_or(0.0).total_cmp(&areas.get(y).copied().unwrap_or(0.0)));
                 if let Some(part) = smallest.and_then(|j| parts.get_mut(&j)) {
                     part.1.push(lp.clone().oriented(false));
                 }
@@ -893,22 +720,10 @@ impl Region {
     }
 
     pub fn new(parts: Vec<(Loop, Vec<Loop>)>, bucket: f64) -> Region {
-        let prims: Vec<Prim> = parts
-            .iter()
-            .flat_map(|(o, hs)| {
-                std::iter::once(o)
-                    .chain(hs)
-                    .flat_map(|l| l.prims.iter().copied())
-            })
-            .collect();
+        let prims: Vec<Prim> = parts.iter().flat_map(|(o, hs)| std::iter::once(o).chain(hs).flat_map(|l| l.prims.iter().copied())).collect();
         let keepout: Vec<bool> = parts
             .iter()
-            .flat_map(|(o, hs)| {
-                std::iter::repeat_n(false, o.prims.len()).chain(
-                    hs.iter()
-                        .flat_map(|h| std::iter::repeat_n(true, h.prims.len())),
-                )
-            })
+            .flat_map(|(o, hs)| std::iter::repeat_n(false, o.prims.len()).chain(hs.iter().flat_map(|h| std::iter::repeat_n(true, h.prims.len()))))
             .collect();
         let boxes: Vec<Bounds> = prims.iter().map(Prim::bounds).collect();
         let all = boxes.iter().copied().reduce(Bounds::union);
@@ -930,37 +745,21 @@ impl Region {
                 }
             }
         }
-        Region {
-            parts,
-            prims,
-            keepout,
-            boxes,
-            rows,
-            row_y0,
-            row_h,
-        }
+        Region { parts, prims, keepout, boxes, rows, row_y0, row_h }
     }
 
     pub fn contains(&self, p: Vec2) -> bool {
-        self.parts
-            .iter()
-            .any(|(o, hs)| o.contains(p) && !hs.iter().any(|h| h.contains(p)))
+        self.parts.iter().any(|(o, hs)| o.contains(p) && !hs.iter().any(|h| h.contains(p)))
     }
 
     pub fn bounds(&self) -> Option<Bounds> {
-        self.parts
-            .iter()
-            .map(|(o, _)| o.bounds())
-            .reduce(Bounds::union)
+        self.parts.iter().map(|(o, _)| o.bounds()).reduce(Bounds::union)
     }
 
     /// Indices of the pieces whose box meets `b` (a superset of those that touch it).
     pub fn near(&self, b: &Bounds) -> Vec<usize> {
         let n = self.rows.len();
-        let (r0, r1) = (
-            band(b.y0, self.row_y0, self.row_h, n),
-            band(b.y1, self.row_y0, self.row_h, n),
-        );
+        let (r0, r1) = (band(b.y0, self.row_y0, self.row_h, n), band(b.y1, self.row_y0, self.row_h, n));
         let mut out: Vec<usize> = Vec::new();
         for r in r0..=r1 {
             if let Some(row) = self.rows.get(r) {
@@ -992,11 +791,7 @@ impl Region {
 
 fn band(y: f64, y0: f64, h: f64, n: usize) -> usize {
     let r = ((y - y0) / h).floor();
-    if r > 0.0 {
-        (r as usize).min(n.saturating_sub(1))
-    } else {
-        0
-    }
+    if r > 0.0 { (r as usize).min(n.saturating_sub(1)) } else { 0 }
 }
 
 // --- unions of tiles ---
@@ -1088,9 +883,7 @@ fn drop_collinear(lp: &[Vec2]) -> Vec<Vec2> {
     let n = lp.len();
     let mut out = Vec::new();
     for k in 0..n {
-        let (Some(&a), Some(&b), Some(&c)) =
-            (lp.get(ring_prev(k, n)), lp.get(k), lp.get(ring_next(k, n)))
-        else {
+        let (Some(&a), Some(&b), Some(&c)) = (lp.get(ring_prev(k, n)), lp.get(k), lp.get(ring_next(k, n))) else {
             continue;
         };
         if cross2(b - a, c - b).abs() > 1e-12 * det::powi(a.distance(b) + b.distance(c), 2) {

@@ -14,12 +14,12 @@
 //! The dot lattices (circles and regular polygons on a hexagonal or square grid of centres)
 //! don't tile, have no lattice lines and never snap.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, FRAC_PI_6, PI, SQRT_2};
 
-use crate::math::Vec2;
+use solidcore::math::Vec2;
 
-use super::region::{clip_halfplane, poly_area, Bounds};
+use super::region::{Bounds, clip_halfplane, poly_area};
 use super::{CellGridError, CellShape, DotGrid, MAX_SIDES};
 
 const SQRT3: f64 = 1.732_050_807_568_877_2;
@@ -67,16 +67,9 @@ fn polygon_pitch(poly: &[Vec2], grid: DotGrid, web: f64) -> f64 {
         // 2, 1/2)` and `p (sqrt 3 / 2, -1/2)`), all `p` away.
         DotGrid::Hexagonal => &[(FRAC_PI_2, 1.0), (FRAC_PI_6, 1.0), (-FRAC_PI_6, 1.0)],
         // Neighbours along both axes `p` away, and along both diagonals `p sqrt 2` away.
-        DotGrid::Square => &[
-            (0.0, 1.0),
-            (FRAC_PI_2, 1.0),
-            (FRAC_PI_4, SQRT_2),
-            (-FRAC_PI_4, SQRT_2),
-        ],
+        DotGrid::Square => &[(0.0, 1.0), (FRAC_PI_2, 1.0), (FRAC_PI_4, SQRT_2), (-FRAC_PI_4, SQRT_2)],
     };
-    dirs.iter()
-        .map(|&(a, reach)| (width(a) + web) / reach)
-        .fold(0.0, f64::max)
+    dirs.iter().map(|&(a, reach)| (width(a) + web) / reach).fold(0.0, f64::max)
 }
 
 /// How a piece of a cell is named by what it is, for the counts and for tests.
@@ -99,19 +92,11 @@ pub(crate) struct Family {
 
 impl Family {
     fn one(period: f64, a: f64) -> Family {
-        Family {
-            period,
-            phases: [a, 0.0],
-            n: 1,
-        }
+        Family { period, phases: [a, 0.0], n: 1 }
     }
 
     fn two(period: f64, a: f64, b: f64) -> Family {
-        Family {
-            period,
-            phases: [a, b],
-            n: 2,
-        }
+        Family { period, phases: [a, b], n: 2 }
     }
 
     pub fn phases(&self) -> &[f64] {
@@ -157,90 +142,33 @@ pub(crate) struct Lattice {
 }
 
 impl Lattice {
-    pub fn new(
-        shape: CellShape,
-        size: f64,
-        web: f64,
-        grid: DotGrid,
-        sides: u32,
-    ) -> Result<Lattice, CellGridError> {
+    pub fn new(shape: CellShape, size: f64, web: f64, grid: DotGrid, sides: u32) -> Result<Lattice, CellGridError> {
         let (s, w) = (size, web);
         let mut p = s + w;
         let r_in = s / 2.0;
-        let (kind, step, ndir, cell_area, round, outlines): (
-            Kind,
-            f64,
-            usize,
-            f64,
-            bool,
-            Vec<Vec<Vec2>>,
-        ) = match shape {
+        let (kind, step, ndir, cell_area, round, outlines): (Kind, f64, usize, f64, bool, Vec<Vec<Vec2>>) = match shape {
             // A voronoi grid's centres are the hexagonal grid's.
             CellShape::Hexagon | CellShape::Voronoi => {
                 let r = s / SQRT3;
-                let hex = (0..6)
-                    .map(|k| {
-                        Vec2::new(
-                            r * det::cos(f64::from(k) * FRAC_PI_3),
-                            r * det::sin(f64::from(k) * FRAC_PI_3),
-                        )
-                    })
-                    .collect();
-                (
-                    Kind::Hex {
-                        h: p * SQRT3 / 2.0,
-                        r,
-                    },
-                    FRAC_PI_6,
-                    6,
-                    SQRT3 / 2.0 * s * s,
-                    false,
-                    vec![hex],
-                )
+                let hex = (0..6).map(|k| Vec2::new(r * det::cos(f64::from(k) * FRAC_PI_3), r * det::sin(f64::from(k) * FRAC_PI_3))).collect();
+                (Kind::Hex { h: p * SQRT3 / 2.0, r }, FRAC_PI_6, 6, SQRT3 / 2.0 * s * s, false, vec![hex])
             }
             CellShape::Square => {
-                let sq = vec![
-                    Vec2::new(-r_in, -r_in),
-                    Vec2::new(r_in, -r_in),
-                    Vec2::new(r_in, r_in),
-                    Vec2::new(-r_in, r_in),
-                ];
+                let sq = vec![Vec2::new(-r_in, -r_in), Vec2::new(r_in, -r_in), Vec2::new(r_in, r_in), Vec2::new(-r_in, r_in)];
                 (Kind::Square, FRAC_PI_4, 4, s * s, false, vec![sq])
             }
             CellShape::Triangle => {
                 let rt = r_in + w / 2.0;
-                let up = vec![
-                    Vec2::new(-SQRT3 * r_in, -r_in),
-                    Vec2::new(SQRT3 * r_in, -r_in),
-                    Vec2::new(0.0, 2.0 * r_in),
-                ];
-                let down = vec![
-                    Vec2::new(SQRT3 * r_in, r_in),
-                    Vec2::new(-SQRT3 * r_in, r_in),
-                    Vec2::new(0.0, -2.0 * r_in),
-                ];
-                (
-                    Kind::Triangle {
-                        r: r_in,
-                        rt,
-                        l: 2.0 * SQRT3 * rt,
-                        ht: 3.0 * rt,
-                    },
-                    FRAC_PI_3,
-                    3,
-                    3.0 * SQRT3 * r_in * r_in,
-                    false,
-                    vec![up, down],
-                )
+                let up = vec![Vec2::new(-SQRT3 * r_in, -r_in), Vec2::new(SQRT3 * r_in, -r_in), Vec2::new(0.0, 2.0 * r_in)];
+                let down = vec![Vec2::new(SQRT3 * r_in, r_in), Vec2::new(-SQRT3 * r_in, r_in), Vec2::new(0.0, -2.0 * r_in)];
+                (Kind::Triangle { r: r_in, rt, l: 2.0 * SQRT3 * rt, ht: 3.0 * rt }, FRAC_PI_3, 3, 3.0 * SQRT3 * r_in * r_in, false, vec![up, down])
             }
             CellShape::Circle | CellShape::Polygon => {
                 let (poly, area, round) = if shape == CellShape::Circle {
                     (regular_polygon(r_in, CIRCLE_SIDES), PI * r_in * r_in, true)
                 } else {
                     if !(3..=MAX_SIDES).contains(&sides) {
-                        return Err(CellGridError::Parameter(format!(
-                            "a polygon cell has 3 to {MAX_SIDES} sides, not {sides}"
-                        )));
+                        return Err(CellGridError::Parameter(format!("a polygon cell has 3 to {MAX_SIDES} sides, not {sides}")));
                     }
                     let poly = regular_polygon(r_in, sides as usize);
                     let area = poly_area(&poly);
@@ -250,37 +178,16 @@ impl Lattice {
                 if !round {
                     p = polygon_pitch(&poly, grid, w);
                 }
-                (
-                    Kind::Dot { grid, rc },
-                    FRAC_PI_6,
-                    6,
-                    area,
-                    round,
-                    vec![poly],
-                )
+                (Kind::Dot { grid, rc }, FRAC_PI_6, 6, area, round, vec![poly])
             }
         };
-        let mut lat = Lattice {
-            kind,
-            s,
-            w,
-            p,
-            cell_area,
-            round,
-            step,
-            ndir,
-            keys: Vec::new(),
-        };
+        let mut lat = Lattice { kind, s, w, p, cell_area, round, step, ndir, keys: Vec::new() };
         let mut keys = Vec::new();
         for outline in outlines {
             let chords = lat.chord_lines();
             let tiles = tiles_of(&outline, &chords);
             let candidates = candidates_of(&outline, &chords);
-            keys.push(KeyData {
-                outline,
-                tiles,
-                candidates,
-            });
+            keys.push(KeyData { outline, tiles, candidates });
         }
         lat.keys = keys;
         Ok(lat)
@@ -304,19 +211,9 @@ impl Lattice {
         let (fi, fj) = (i as f64, j as f64);
         match self.kind {
             Kind::Hex { h, .. } => Vec2::new(fi * h, fi * self.p / 2.0 + fj * self.p),
-            Kind::Triangle { rt, l, ht, .. } => Vec2::new(
-                fi * l / 2.0,
-                fj * ht + if ((i ^ j) & 1) == 1 { rt } else { 0.0 },
-            ),
-            Kind::Square
-            | Kind::Dot {
-                grid: DotGrid::Square,
-                ..
-            } => Vec2::new(fi * self.p, fj * self.p),
-            Kind::Dot {
-                grid: DotGrid::Hexagonal,
-                ..
-            } => Vec2::new(fi * self.p * SQRT3 / 2.0, fi * self.p / 2.0 + fj * self.p),
+            Kind::Triangle { rt, l, ht, .. } => Vec2::new(fi * l / 2.0, fj * ht + if ((i ^ j) & 1) == 1 { rt } else { 0.0 }),
+            Kind::Square | Kind::Dot { grid: DotGrid::Square, .. } => Vec2::new(fi * self.p, fj * self.p),
+            Kind::Dot { grid: DotGrid::Hexagonal, .. } => Vec2::new(fi * self.p * SQRT3 / 2.0, fi * self.p / 2.0 + fj * self.p),
         }
     }
 
@@ -341,10 +238,7 @@ impl Lattice {
     #[cfg(test)]
     pub fn cell(&self, i: i64, j: i64) -> Vec<Vec2> {
         let c = self.center(i, j);
-        self.outline(self.key(i, j))
-            .iter()
-            .map(|&q| q + c)
-            .collect()
+        self.outline(self.key(i, j)).iter().map(|&q| q + c).collect()
     }
 
     /// The faces the chords cut a cell into.
@@ -386,14 +280,8 @@ impl Lattice {
     /// The `(i, j)` of every lattice cell whose bounding circle meets `b` (a superset is fine),
     /// or an error when there are more than [`MAX_CELLS`].
     pub fn cells_in(&self, b: &Bounds) -> Result<Vec<(i64, i64)>, CellGridError> {
-        let too_many = |n: f64| CellGridError::TooManyCells {
-            cells: if n.is_finite() && n < u64::MAX as f64 {
-                n as u64
-            } else {
-                u64::MAX
-            },
-            max: MAX_CELLS,
-        };
+        let too_many =
+            |n: f64| CellGridError::TooManyCells { cells: if n.is_finite() && n < u64::MAX as f64 { n as u64 } else { u64::MAX }, max: MAX_CELLS };
         // Index ranges as floats first, so a huge field is refused before any integer overflows.
         let range = |lo: f64, hi: f64| (lo.ceil(), hi.floor());
         let mut out: Vec<(i64, i64)> = Vec::new();
@@ -409,10 +297,7 @@ impl Lattice {
                 let mut i = i0;
                 while i <= i1 {
                     let base = i * self.p / 2.0;
-                    let (j0, j1) = range(
-                        (y0 - self.s / 2.0 - base) / self.p,
-                        (y1 + self.s / 2.0 - base) / self.p,
-                    );
+                    let (j0, j1) = range((y0 - self.s / 2.0 - base) / self.p, (y1 + self.s / 2.0 - base) / self.p);
                     let mut j = j0;
                     while j <= j1 {
                         out.push((i as i64, j as i64));
@@ -424,11 +309,7 @@ impl Lattice {
                     i += 1.0;
                 }
             }
-            Kind::Square
-            | Kind::Dot {
-                grid: DotGrid::Square,
-                ..
-            } => {
+            Kind::Square | Kind::Dot { grid: DotGrid::Square, .. } => {
                 let a = match self.kind {
                     Kind::Dot { rc, .. } => rc,
                     _ => self.s / 2.0,
@@ -449,10 +330,7 @@ impl Lattice {
                     i += 1.0;
                 }
             }
-            Kind::Dot {
-                grid: DotGrid::Hexagonal,
-                rc,
-            } => {
+            Kind::Dot { grid: DotGrid::Hexagonal, rc } => {
                 let dx = self.p * SQRT3 / 2.0;
                 let (i0, i1) = range((x0 - rc) / dx, (x1 + rc) / dx);
                 let columns = i1 - i0 + 1.0;
@@ -552,27 +430,18 @@ impl Lattice {
         let k = k.checked_rem(2 * self.ndir).unwrap_or(0);
         let fam = self.base_family(k.checked_rem(self.ndir).unwrap_or(0));
         // The opposite direction has the negated normal.
-        if k >= self.ndir {
-            fam.negated()
-        } else {
-            fam
-        }
+        if k >= self.ndir { fam.negated() } else { fam }
     }
 
     /// The smallest lattice-line offset at least `c - tol` for direction `k`.
     pub fn snap_up(&self, k: usize, c: f64, tol: f64) -> f64 {
         let fam = self.family(k);
-        fam.phases()
-            .iter()
-            .map(|&ph| ph + fam.period * ((c - ph - tol) / fam.period).ceil())
-            .fold(f64::INFINITY, f64::min)
+        fam.phases().iter().map(|&ph| ph + fam.period * ((c - ph - tol) / fam.period).ceil()).fold(f64::INFINITY, f64::min)
     }
 
     pub fn on_line(&self, k: usize, c: f64, tol: f64) -> bool {
         let fam = self.family(k);
-        fam.phases()
-            .iter()
-            .any(|&ph| (ph + ((c - ph) / fam.period).round() * fam.period - c).abs() <= tol)
+        fam.phases().iter().any(|&ph| (ph + ((c - ph) / fam.period).round() * fam.period - c).abs() <= tol)
     }
 }
 
@@ -598,10 +467,7 @@ fn candidates_of(outline: &[Vec2], chords: &[(Vec2, f64)]) -> Vec<(PieceKind, Ve
     let area = poly_area(outline);
     let mut pieces = Vec::new();
     for &(nrm, c) in chords {
-        for part in [
-            clip_halfplane(outline, nrm, c),
-            clip_halfplane(outline, -nrm, -c),
-        ] {
+        for part in [clip_halfplane(outline, nrm, c), clip_halfplane(outline, -nrm, -c)] {
             if part.len() >= 3 {
                 pieces.push(part);
             }
@@ -612,14 +478,10 @@ fn candidates_of(outline: &[Vec2], chords: &[(Vec2, f64)]) -> Vec<(PieceKind, Ve
     let mut out = vec![(PieceKind::Whole, outline.to_vec())];
     for q in pieces {
         let frac = poly_area(&q) / area;
-        let kind = [
-            (PieceKind::Pentagon, 5.0 / 6.0),
-            (PieceKind::Half, 0.5),
-            (PieceKind::Triangle, 1.0 / 6.0),
-        ]
-        .into_iter()
-        .find(|&(_, f)| (frac - f).abs() < 1e-9)
-        .map_or(PieceKind::Part, |(k, _)| k);
+        let kind = [(PieceKind::Pentagon, 5.0 / 6.0), (PieceKind::Half, 0.5), (PieceKind::Triangle, 1.0 / 6.0)]
+            .into_iter()
+            .find(|&(_, f)| (frac - f).abs() < 1e-9)
+            .map_or(PieceKind::Part, |(k, _)| k);
         out.push((kind, q));
     }
     out

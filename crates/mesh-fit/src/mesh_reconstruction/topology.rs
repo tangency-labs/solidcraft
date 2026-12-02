@@ -5,22 +5,19 @@
 
 use std::collections::BTreeMap;
 
-use crate::curve::curve::{Curve, CurveKind};
-use crate::geom::attribute::{AttributeStore, ObjectKey};
-use crate::geom::extent2d::Extent2d;
-use crate::kernel::Kernel;
-use crate::math::Vec3;
-use crate::surface::surface::Surface;
-use crate::topology::brep::{
-    make_topology_from_data, MakeTopologyOptions, TopologyEnv, HEALER_VERSION,
+use solidcore::curve::curve::{Curve, CurveKind};
+use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::geom::extent2d::Extent2d;
+use solidcore::kernel::Kernel;
+use solidcore::math::Vec3;
+use solidcore::surface::surface::Surface;
+use solidcore::topology::brep::{HEALER_VERSION, MakeTopologyOptions, TopologyEnv, make_topology_from_data};
+use solidcore::topology::brep_data::{
+    BrepData, DataSourceType, EdgeData, EuData, FaceData, FaceuseData, Keyed, LoopData, NO_OBJECT, RegionData, ShellData, VertexData,
 };
-use crate::topology::brep_data::{
-    BrepData, DataSourceType, EdgeData, EuData, FaceData, FaceuseData, Keyed, LoopData, RegionData,
-    ShellData, VertexData, NO_OBJECT,
-};
-use crate::topology::loopuse::notify_ref;
-use crate::topology::topology::NotifyRecords;
-use crate::{Brep, Result};
+use solidcore::topology::loopuse::notify_ref;
+use solidcore::topology::topology::NotifyRecords;
+use solidcore::{Brep, Result};
 
 use super::invalid;
 
@@ -32,16 +29,10 @@ pub(super) struct Side {
 
 impl Side {
     pub fn new(curve: Curve) -> Self {
-        Self {
-            curve,
-            forward: true,
-        }
+        Self { curve, forward: true }
     }
     pub fn reversed(&self, k: &Kernel) -> Result<Self> {
-        Ok(Self {
-            curve: self.curve.copy(k)?,
-            forward: !self.forward,
-        })
+        Ok(Self { curve: self.curve.copy(k)?, forward: !self.forward })
     }
 }
 
@@ -72,11 +63,7 @@ struct Grid {
 impl Grid {
     fn key(&self, p: Vec3) -> PointKey {
         let p = p - self.origin;
-        (
-            (p.x / self.cell).round() as i64,
-            (p.y / self.cell).round() as i64,
-            (p.z / self.cell).round() as i64,
-        )
+        ((p.x / self.cell).round() as i64, (p.y / self.cell).round() as i64, (p.z / self.cell).round() as i64)
     }
 }
 
@@ -84,26 +71,13 @@ fn index(n: usize) -> Result<u64> {
     u64::try_from(n).map_err(|_| invalid("reconstructed topology index overflow"))
 }
 
-fn vertex(
-    data: &mut BrepData,
-    grid: &mut BTreeMap<PointKey, Vec<usize>>,
-    point: Vec3,
-    coordinates: &Grid,
-) -> usize {
+fn vertex(data: &mut BrepData, grid: &mut BTreeMap<PointKey, Vec<usize>>, point: Vec3, coordinates: &Grid) -> usize {
     let cell = coordinates.key(point);
     for dx in -1..=1 {
         for dy in -1..=1 {
             for dz in -1..=1 {
-                for &i in grid
-                    .get(&(cell.0 + dx, cell.1 + dy, cell.2 + dz))
-                    .into_iter()
-                    .flatten()
-                {
-                    if data
-                        .vertices
-                        .get(i)
-                        .is_some_and(|v| v.point.distance(point) <= COINCIDENT)
-                    {
+                for &i in grid.get(&(cell.0 + dx, cell.1 + dy, cell.2 + dz)).into_iter().flatten() {
+                    if data.vertices.get(i).is_some_and(|v| v.point.distance(point) <= COINCIDENT) {
                         return i;
                     }
                 }
@@ -111,44 +85,26 @@ fn vertex(
         }
     }
     let i = data.vertices.len();
-    data.vertices.push(VertexData {
-        point,
-        zone_tol_3d: ZONE,
-        ..VertexData::zeroed()
-    });
+    data.vertices.push(VertexData { point, zone_tol_3d: ZONE, ..VertexData::zeroed() });
     grid.entry(cell).or_default().push(i);
     i
 }
 
 /// Assemble the supplied shells with one shared edge for each supplied curve and endpoints.
 /// The caller already knows the material side and nesting from the source construction.
-pub(super) fn build(
-    k: &mut Kernel,
-    faces: Vec<Face>,
-    shells: &[Vec<usize>],
-    regions: &[Region],
-) -> Result<Brep> {
-    let first = faces
-        .first()
-        .and_then(|f| f.loops.first())
-        .and_then(|lp| lp.first())
-        .ok_or_else(|| invalid("empty reconstructed faces"))?;
+pub(super) fn build(k: &mut Kernel, faces: Vec<Face>, shells: &[Vec<usize>], regions: &[Region]) -> Result<Brep> {
+    let first = faces.first().and_then(|f| f.loops.first()).and_then(|lp| lp.first()).ok_or_else(|| invalid("empty reconstructed faces"))?;
     let origin = first.curve.ends(k)?.start;
     let mut reach = 0f64;
     for side in faces.iter().flat_map(|f| f.loops.iter().flatten()) {
         let ends = side.curve.ends(k)?;
-        let mid = side
-            .curve
-            .evaluate_point(k, side.curve.natural_interval().evaluate(0.5))?;
+        let mid = side.curve.evaluate_point(k, side.curve.natural_interval().evaluate(0.5))?;
         for p in [ends.start, ends.end, mid] {
             let d = p - origin;
             reach = reach.max(d.x.abs()).max(d.y.abs()).max(d.z.abs());
         }
     }
-    let coordinates = Grid {
-        origin,
-        cell: COINCIDENT.max(reach * 1e-15),
-    };
+    let coordinates = Grid { origin, cell: COINCIDENT.max(reach * 1e-15) };
     let mut data = BrepData::new(1, DataSourceType::Stl);
     data.healer_version = HEALER_VERSION;
     data.zone_tol_3d = ZONE;
@@ -168,9 +124,7 @@ pub(super) fn build(
             ..RegionData::zeroed()
         });
         for &si in &region.shells {
-            let list = shells
-                .get(si)
-                .ok_or_else(|| invalid("missing reconstructed shell"))?;
+            let list = shells.get(si).ok_or_else(|| invalid("missing reconstructed shell"))?;
             data.shells.push(ShellData {
                 shell_type: 0,
                 faceuse_start: index(data.faceuses.len())?,
@@ -178,9 +132,7 @@ pub(super) fn build(
                 ..ShellData::zeroed()
             });
             for &fi in list {
-                let face = faces
-                    .get(fi)
-                    .ok_or_else(|| invalid("missing reconstructed face"))?;
+                let face = faces.get(fi).ok_or_else(|| invalid("missing reconstructed face"))?;
                 data.faceuses.push(FaceuseData {
                     face: index(fi)?,
                     orientation: i32::from(face.forward == (ri == 0 || region.void)),
@@ -202,10 +154,7 @@ pub(super) fn build(
             rectangular_trim: 0,
             ..FaceData::zeroed()
         });
-        data.surfaces.push(Keyed {
-            key: next_key(),
-            object: face.surface,
-        });
+        data.surfaces.push(Keyed { key: next_key(), object: face.surface });
         for mut lp in face.loops {
             if !face.forward {
                 lp.reverse();
@@ -213,12 +162,7 @@ pub(super) fn build(
                     side.forward = !side.forward;
                 }
             }
-            data.loops.push(LoopData {
-                loop_type: 0,
-                start_eu: index(data.edgeuses.len())?,
-                num_eu: index(lp.len())?,
-                ..LoopData::zeroed()
-            });
+            data.loops.push(LoopData { loop_type: 0, start_eu: index(data.edgeuses.len())?, num_eu: index(lp.len())?, ..LoopData::zeroed() });
             let loop_id = data.loops.len() - 1;
             for side in lp {
                 let interval = side.curve.natural_interval();
@@ -235,12 +179,8 @@ pub(super) fn build(
                 for dx in -1..=1 {
                     for dy in -1..=1 {
                         for dz in -1..=1 {
-                            let edge_key =
-                                (a.min(b), a.max(b), (cell.0 + dx, cell.1 + dy, cell.2 + dz));
-                            if let Some(&entry) = edges
-                                .get(&edge_key)
-                                .filter(|entry| entry.3.distance(mid) <= COINCIDENT)
-                            {
+                            let edge_key = (a.min(b), a.max(b), (cell.0 + dx, cell.1 + dy, cell.2 + dz));
+                            if let Some(&entry) = edges.get(&edge_key).filter(|entry| entry.3.distance(mid) <= COINCIDENT) {
                                 known = Some(entry);
                             }
                         }
@@ -257,14 +197,10 @@ pub(super) fn build(
                         curve: index(data.curves_3d.len())?,
                         start_vertex: index(a)?,
                         end_vertex: index(b)?,
-                        prim_eu: i64::try_from(data.edgeuses.len())
-                            .map_err(|_| invalid("edge use index overflow"))?,
+                        prim_eu: i64::try_from(data.edgeuses.len()).map_err(|_| invalid("edge use index overflow"))?,
                         ..EdgeData::zeroed()
                     });
-                    data.curves_3d.push(Keyed {
-                        key: next_key(),
-                        object: side.curve,
-                    });
+                    data.curves_3d.push(Keyed { key: next_key(), object: side.curve });
                     edges.insert(edge_key, (edge, a, b, mid));
                     (edge, a, b, mid)
                 };
@@ -282,26 +218,16 @@ pub(super) fn build(
     let mut body = Brep::new_with_infinite_region()?;
     let mut attributes = AttributeStore::default();
     let mut records = NotifyRecords::new();
-    let mut env = TopologyEnv {
-        all_attributes: &[],
-        attributes: &mut attributes,
-        key_of: &notify_ref,
-        records: &mut records,
-        next_key: geometry_key + 1,
-    };
+    let mut env =
+        TopologyEnv { all_attributes: &[], attributes: &mut attributes, key_of: &notify_ref, records: &mut records, next_key: geometry_key + 1 };
     make_topology_from_data(
         k,
         &mut body,
         &mut data,
         &mut env,
-        MakeTopologyOptions {
-            force_same_tol: true,
-            healer_enabled: false,
-            add_analytics: false,
-            ..MakeTopologyOptions::default()
-        },
+        MakeTopologyOptions { force_same_tol: true, healer_enabled: false, add_analytics: false, ..MakeTopologyOptions::default() },
     )?;
     body.refresh_cached_topology();
-    crate::topology::brep::create_missing_uv_trim_curves(k, &mut body)?;
+    solidcore::topology::brep::create_missing_uv_trim_curves(k, &mut body)?;
     Ok(body)
 }

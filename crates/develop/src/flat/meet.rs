@@ -10,13 +10,13 @@
 //! Deviations: none (no upstream counterpart). No recursion. [`shared_edge_ways`] reads each pair
 //! of its regions' lines once; [`overlap_across`] reads each segment of its regions' outer loops
 //! once, halving a curve's span until its reach is known to [`REACH`]
-//! ([`Region2::extent_along`], at most [`crate::prism::profile::MAX_EXTENT_PIECES`] pieces).
+//! ([`Region2::extent_along`], at most [`solidcore::prism::profile::MAX_EXTENT_PIECES`] pieces).
 
+use super::Zone;
 use super::layout::loop_box;
 use super::plane::Planar;
-use super::Zone;
-use crate::math::Vec2;
-use crate::prism::profile::{Region2, Seg2};
+use solidcore::math::Vec2;
+use solidcore::prism::profile::{Region2, Seg2};
 
 /// How far (mm) a point may lie off a line and still lie on it, and how long a stretch two
 /// edges share must be to count: the planar booleans' rounding of the edges they cut.
@@ -69,20 +69,14 @@ pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f
     let m = zone_middle(zone);
     let reach = loop_box(&a.outer);
     let centre = (reach.min + reach.max) * 0.5;
-    let side = if (centre - m).dot(e.perp()) < 0.0 {
-        -1.0
-    } else {
-        1.0
-    };
+    let side = if (centre - m).dot(e.perp()) < 0.0 { -1.0 } else { 1.0 };
     let n = e.perp() * side;
     // Along `n`: where `a` ends, and where `common` begins and ends (holes lie inside an outline).
     let (_, far) = a.extent_along(n, REACH)?;
-    let (lo, hi) = common
-        .iter()
-        .try_fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
-            let (l, h) = r.extent_along(n, REACH)?;
-            Some((lo.min(l), hi.max(h)))
-        })?;
+    let (lo, hi) = common.iter().try_fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
+        let (l, h) = r.extent_along(n, REACH)?;
+        Some((lo.min(l), hi.max(h)))
+    })?;
     Some(((far - lo).max(0.0), (hi - lo).max(0.0)))
 }
 

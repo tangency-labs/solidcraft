@@ -2,7 +2,7 @@
 //! [`solidcore_record::develop::Sheet`]) laid out into its flat pattern ([`develop`]) and folded
 //! back onto the part ([`fold`]), and the rigid motions and bend measures an application places
 //! panels with. Each call converts through `solidcore-convert`'s `develop` and runs the kernel's
-//! ([`solidcore::develop`]); nothing here computes.
+//! ([`crate::flat`]); nothing here computes.
 //!
 //! The record's motions and bends take their maths here as methods of extension traits
 //! ([`Rigid2Ops`], [`Rigid3Ops`], [`BendOps`], [`LapOps`]): bring them into scope to call
@@ -14,26 +14,23 @@
 //! words it.
 //!
 //! [`hermite`] follows a record curve carried into the flat by cubic pieces, each proved within a
-//! tolerance of it (the kernel's [`solidcore::develop::hermite`]).
+//! tolerance of it (the kernel's [`crate::flat::hermite`]).
 
-use solidcore::develop as k;
-use solidcore_convert::develop as cv;
-use solidcore_convert::{
-    record_region2, record_seg2, record_vec2, record_vec3, region2, seg2, vec2, vec3,
-};
+use crate::convert as cv;
+use crate::flat as k;
+use solidcore_convert::{record_region2, record_seg2, record_vec2, record_vec3, region2, seg2, vec2, vec3};
 use solidcore_record::develop::{
-    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch,
-    Rigid2, Rigid3, Sheet, Surface, Zone,
+    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 
-pub use solidcore::develop::{
-    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailRefusal, HoleRefusal, JointRefusal,
-    PanelRefusal, Refusal, RuleRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS,
+pub use crate::flat::{
+    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailRefusal, HoleRefusal, JointRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS, PanelRefusal,
+    Refusal, RuleRefusal,
 };
 
 /// Original contour construction indices returned by the kernel.
-pub use solidcore::develop::CornerTailParent;
+pub use crate::flat::CornerTailParent;
 
 /// A record contour and its ephemeral original-input parent sets.
 #[derive(Clone, Debug)]
@@ -47,25 +44,8 @@ pub struct CornerTailWithHistory {
 /// Sets back a record region's flange side using the kernel's contour edit.
 ///
 /// See [`k::set_back_past`] for parameter geometry and when it returns `None`.
-pub fn set_back_past(
-    region: &Region2,
-    from: Vec2,
-    direction: Vec2,
-    rise: f64,
-    height: f64,
-    into: Vec2,
-    by: f64,
-) -> Option<Region2> {
-    k::set_back_past(
-        &region2(region),
-        vec2(from),
-        vec2(direction),
-        rise,
-        height,
-        vec2(into),
-        by,
-    )
-    .map(|region| record_region2(&region))
+pub fn set_back_past(region: &Region2, from: Vec2, direction: Vec2, rise: f64, height: f64, into: Vec2, by: f64) -> Option<Region2> {
+    k::set_back_past(&region2(region), vec2(from), vec2(direction), rise, height, vec2(into), by).map(|region| record_region2(&region))
 }
 
 /// The same edit with exact original-input construction parents.
@@ -80,19 +60,8 @@ pub fn set_back_past_with_history(
     into: Vec2,
     by: f64,
 ) -> Option<CornerTailWithHistory> {
-    k::set_back_past_with_history(
-        &region2(region),
-        vec2(from),
-        vec2(direction),
-        rise,
-        height,
-        vec2(into),
-        by,
-    )
-    .map(|out| CornerTailWithHistory {
-        region: record_region2(&out.region),
-        outer: out.outer,
-    })
+    k::set_back_past_with_history(&region2(region), vec2(from), vec2(direction), rise, height, vec2(into), by)
+        .map(|out| CornerTailWithHistory { region: record_region2(&out.region), outer: out.outer })
 }
 
 /// Replaces a previous corner setback on a record region.
@@ -110,16 +79,8 @@ pub fn retarget_corner_tail(
     old_cut: f64,
     new_cut: f64,
 ) -> Result<Region2, CornerTailRefusal> {
-    k::retarget_corner_tail(
-        &region2(region),
-        edge.map(vec2),
-        vec2(anchor_origin),
-        vec2(anchor_direction),
-        bend_length,
-        old_cut,
-        new_cut,
-    )
-    .map(|region| record_region2(&region))
+    k::retarget_corner_tail(&region2(region), edge.map(vec2), vec2(anchor_origin), vec2(anchor_direction), bend_length, old_cut, new_cut)
+        .map(|region| record_region2(&region))
 }
 
 /// The same edit with exact original-input construction parents.
@@ -136,33 +97,21 @@ pub fn retarget_corner_tail_with_history(
     old_cut: f64,
     new_cut: f64,
 ) -> Result<CornerTailWithHistory, CornerTailRefusal> {
-    k::retarget_corner_tail_with_history(
-        &region2(region),
-        edge.map(vec2),
-        vec2(anchor_origin),
-        vec2(anchor_direction),
-        bend_length,
-        old_cut,
-        new_cut,
-    )
-    .map(|out| CornerTailWithHistory {
-        region: record_region2(&out.region),
-        outer: out.outer,
-    })
+    k::retarget_corner_tail_with_history(&region2(region), edge.map(vec2), vec2(anchor_origin), vec2(anchor_direction), bend_length, old_cut, new_cut)
+        .map(|out| CornerTailWithHistory { region: record_region2(&out.region), outer: out.outer })
 }
 
-/// Lays the sheet out flat ([`solidcore::develop::develop`]): `anchors` says where some panels'
+/// Lays the sheet out flat ([`crate::flat::develop`]): `anchors` says where some panels'
 /// neutral charts lie in the flat frame.
 ///
 /// # Errors
 /// The kernel's [`Refusal`]: the panel or joint it cannot lay out, and why.
 pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development, Refusal> {
-    let anchors: Vec<(usize, k::Rigid2)> =
-        anchors.iter().map(|(i, m)| (*i, cv::rigid2(m))).collect();
+    let anchors: Vec<(usize, k::Rigid2)> = anchors.iter().map(|(i, m)| (*i, cv::rigid2(m))).collect();
     k::develop(&cv::sheet(sheet), &anchors).map(|d| cv::record_development(&d))
 }
 
-/// Folds a developed sheet ([`solidcore::develop::fold`]): `roots` says where the first panel of
+/// Folds a developed sheet ([`crate::flat::fold`]): `roots` says where the first panel of
 /// each of the development's pieces lies in space.
 ///
 /// # Errors
@@ -172,62 +121,42 @@ pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, 
     let roots: Vec<k::Rigid3> = roots.iter().map(cv::rigid3).collect();
     let inner = k::fold(&cv::sheet(sheet), &cv::development(dev), &roots)?;
     Ok(Fold {
-        places: inner
-            .places
-            .iter()
-            .map(|p| p.as_ref().map(cv::record_rigid3))
-            .collect(),
+        places: inner.places.iter().map(|p| p.as_ref().map(cv::record_rigid3)).collect(),
         bends: inner.bends.iter().map(|b| b.map(Bent)).collect(),
         loops: inner.loops.iter().map(cv::record_mismatch).collect(),
         inner,
     })
 }
 
-/// Where the edges of `a` cross those of `b` ([`solidcore::develop::crossings`]): each
+/// Where the edges of `a` cross those of `b` ([`crate::flat::crossings`]): each
 /// crossing's edge and parameter on either, and its point.
 #[must_use]
 pub fn crossings(a: &[Seg2], b: &[Seg2]) -> Vec<(usize, f64, usize, f64, Vec2)> {
-    k::crossings(&cv::segs(a), &cv::segs(b))
-        .into_iter()
-        .map(|(ia, u, ib, v, p)| (ia, u, ib, v, record_vec2(p)))
-        .collect()
+    k::crossings(&cv::segs(a), &cv::segs(b)).into_iter().map(|(ia, u, ib, v, p)| (ia, u, ib, v, record_vec2(p))).collect()
 }
 
 /// The surfaces of a contour flange's profile `segs`, `depth` into the material from them
-/// ([`solidcore::develop::offset_contour`]): each line shifted and each arc's radius changed,
+/// ([`crate::flat::offset_contour`]): each line shifted and each arc's radius changed,
 /// meeting again at every corner; the material lies right of the travel, or left when `flip`.
 /// Corners turning less than `smooth` radians meet on the common normal.
 ///
 /// # Errors
 /// The kernel's [`ContourRefusal`]: why the shifted profile does not hold together.
-pub fn offset_contour(
-    segs: &[Seg2],
-    depth: f64,
-    thickness: f64,
-    flip: bool,
-    smooth: f64,
-) -> Result<Vec<Seg2>, ContourRefusal> {
+pub fn offset_contour(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smooth: f64) -> Result<Vec<Seg2>, ContourRefusal> {
     k::offset_contour(&cv::segs(segs), depth, thickness, flip, smooth).map(|s| cv::record_segs(&s))
 }
 
-/// A closed profile `segs` moved `depth` across its plane ([`solidcore::develop::offset_closed_contour`]),
+/// A closed profile `segs` moved `depth` across its plane ([`crate::flat::offset_closed_contour`]),
 /// as [`offset_contour`] moves an open one, the last piece meeting the first at a corner like any
 /// other: a lip's band edge.
 ///
 /// # Errors
 /// The kernel's [`ContourRefusal`]: why the shifted profile does not hold together.
-pub fn offset_closed_contour(
-    segs: &[Seg2],
-    depth: f64,
-    thickness: f64,
-    flip: bool,
-    smooth: f64,
-) -> Result<Vec<Seg2>, ContourRefusal> {
-    k::offset_closed_contour(&cv::segs(segs), depth, thickness, flip, smooth)
-        .map(|s| cv::record_segs(&s))
+pub fn offset_closed_contour(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smooth: f64) -> Result<Vec<Seg2>, ContourRefusal> {
+    k::offset_closed_contour(&cv::segs(segs), depth, thickness, flip, smooth).map(|s| cv::record_segs(&s))
 }
 
-/// A curve through `points` in order ([`solidcore::develop::curve_through`]): a line where they
+/// A curve through `points` in order ([`crate::flat::curve_through`]): a line where they
 /// lie on one, else a clamped cubic spline through every one of them.
 #[must_use]
 pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
@@ -236,31 +165,15 @@ pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
 }
 
 /// Where the flat is cut at one end of a bend's zone that a tear bend relief parts
-/// ([`solidcore::develop::tear_slit`]): along the zone's end from `from` (on the tangent line of
+/// ([`crate::flat::tear_slit`]): along the zone's end from `from` (on the tangent line of
 /// the panel that runs on past it) toward `to` (on the tangent line of the panel that ends there),
 /// from `depth` back inside the panel that runs on out to the farthest corner of the ending
 /// panel's `outline` on the line square to its anchor `ends` at `at`, that panel laid in the flat
 /// by `place`. `None` when the zone's end has no way or no corner reaches past `from`.
 #[must_use]
-pub fn tear_slit(
-    from: Vec2,
-    to: Vec2,
-    depth: f64,
-    ends: &Anchor,
-    at: f64,
-    outline: &Loop2,
-    place: &Rigid2,
-) -> Option<[Vec2; 2]> {
-    k::tear_slit(
-        vec2(from),
-        vec2(to),
-        depth,
-        &cv::anchor(ends),
-        at,
-        &solidcore_convert::loop2(outline),
-        &cv::rigid2(place),
-    )
-    .map(|s| s.map(record_vec2))
+pub fn tear_slit(from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]> {
+    k::tear_slit(vec2(from), vec2(to), depth, &cv::anchor(ends), at, &solidcore_convert::loop2(outline), &cv::rigid2(place))
+        .map(|s| s.map(record_vec2))
 }
 
 /// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
@@ -276,24 +189,20 @@ pub struct HoleBend {
 }
 
 /// What each perforation hole of a sheet laid out flat takes out of the body
-/// ([`solidcore::develop::flat_hole_masses`]): the holes are circles (centre and radius) in the
+/// ([`crate::flat::flat_hole_masses`]): the holes are circles (centre and radius) in the
 /// flat, whose plane lies in space at `flat`, and the sheet is `t` thick.
 ///
 /// # Errors
 /// The kernel's [`HoleRefusal`]: a thickness that is not a positive number, and a hole whose
 /// centre or radius is not a number or whose radius is not positive.
-pub fn flat_hole_masses(
-    flat: &Rigid3,
-    holes: &[(Vec2, f64)],
-    t: f64,
-) -> Result<Vec<HoleMass>, HoleRefusal> {
+pub fn flat_hole_masses(flat: &Rigid3, holes: &[(Vec2, f64)], t: f64) -> Result<Vec<HoleMass>, HoleRefusal> {
     let holes: Vec<k::Circle> = holes.iter().map(|&(c, r)| (vec2(c), r)).collect();
     let masses = k::flat_hole_masses(&cv::rigid3(flat), &holes, t)?;
     Ok(masses.iter().map(cv::record_hole_mass).collect())
 }
 
 /// What each perforation hole of a folded sheet `t` thick takes out of the body
-/// ([`solidcore::develop::hole_masses`]): the holes are circles (centre and radius) in the
+/// ([`crate::flat::hole_masses`]): the holes are circles (centre and radius) in the
 /// developed flat; `panels` are the sheet's panels by index, `material` each panel's material in
 /// the flat, and `bends` the bends' zones.
 ///
@@ -316,7 +225,7 @@ pub fn hole_masses(
 
 /// The holes of a sheet's perforation fields that go into its solid (`cut: model`), each as the
 /// panel it goes through and its outline in the flat (a cut-out's loop), else `None`
-/// ([`solidcore::develop::cut_holes`]): the holes are circles
+/// ([`crate::flat::cut_holes`]): the holes are circles
 /// (centre and radius) in the developed flat, each with its field and whether that field is cut
 /// into the solid; `panels`, `material` and `bends` as for [`hole_masses`]; `keep_out` regions no
 /// hole in the solid may meet (a bead's footprint).
@@ -332,16 +241,10 @@ pub fn cut_holes(
     keep_out: &[Region2],
 ) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal> {
     let (panels, material, bends) = hole_sheet(panels, material, bends);
-    let holes: Vec<(k::Circle, u64, bool)> = holes
-        .iter()
-        .map(|&((c, r), field, cut)| ((vec2(c), r), field, cut))
-        .collect();
+    let holes: Vec<(k::Circle, u64, bool)> = holes.iter().map(|&((c, r), field, cut)| ((vec2(c), r), field, cut)).collect();
     let keep_out: Vec<_> = keep_out.iter().map(region2).collect();
     let cut = k::cut_holes(&panels, &material, &bends, &holes, &keep_out)?;
-    Ok(cut
-        .into_iter()
-        .map(|h| h.map(|(i, outline)| (i, solidcore_convert::record_loop2(&outline))))
-        .collect())
+    Ok(cut.into_iter().map(|h| h.map(|(i, outline)| (i, solidcore_convert::record_loop2(&outline)))).collect())
 }
 
 /// A sheet's panels, their material and its bends' zones in the kernel's own types, for its
@@ -350,25 +253,17 @@ fn hole_sheet(
     panels: &[HolePanel],
     material: &[(usize, Region2)],
     bends: &[HoleBend],
-) -> (
-    Vec<k::HolePanel>,
-    Vec<(usize, solidcore::prism::profile::Region2)>,
-    Vec<k::HoleBend>,
-) {
+) -> (Vec<k::HolePanel>, Vec<(usize, solidcore::prism::profile::Region2)>, Vec<k::HoleBend>) {
     let panels = panels.iter().map(cv::hole_panel).collect();
     let material = material.iter().map(|(i, g)| (*i, region2(g))).collect();
     let bends = bends
         .iter()
-        .map(|b| k::HoleBend {
-            zone: cv::zone(&b.zone),
-            bent: b.bent.0,
-            tabs: b.tabs.iter().map(|(g, i)| (region2(g), *i)).collect(),
-        })
+        .map(|b| k::HoleBend { zone: cv::zone(&b.zone), bent: b.bent.0, tabs: b.tabs.iter().map(|(g, i)| (region2(g), *i)).collect() })
         .collect();
     (panels, material, bends)
 }
 
-/// The middle of a bend's zone in the flat ([`solidcore::develop::zone_middle`]).
+/// The middle of a bend's zone in the flat ([`crate::flat::zone_middle`]).
 #[must_use]
 pub fn zone_middle(zone: &Zone) -> Vec2 {
     record_vec2(k::zone_middle(&cv::zone(zone)))
@@ -381,7 +276,7 @@ pub fn region_extent_along(region: &Region2, direction: Vec2, eps: f64) -> Optio
     region2(region).extent_along(vec2(direction), eps)
 }
 
-/// Whether the lines of two bends in the flat cross ([`solidcore::develop::zones_cross`]).
+/// Whether the lines of two bends in the flat cross ([`crate::flat::zones_cross`]).
 #[must_use]
 pub fn zones_cross(a: &Zone, b: &Zone) -> bool {
     k::zones_cross(&cv::zone(a), &cv::zone(b))
@@ -389,7 +284,7 @@ pub fn zones_cross(a: &Zone, b: &Zone) -> bool {
 
 /// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs across it into the
 /// part `common` it shares with another piece: its overrun and their overlap
-/// ([`solidcore::develop::overlap_across`]).
+/// ([`crate::flat::overlap_across`]).
 #[must_use]
 pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
     let common: Vec<_> = common.iter().map(region2).collect();
@@ -397,7 +292,7 @@ pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f
 }
 
 /// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone
-/// is `zone`, and across it ([`solidcore::develop::shared_edge_ways`]).
+/// is `zone`, and across it ([`crate::flat::shared_edge_ways`]).
 #[must_use]
 pub fn shared_edge_ways(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
     k::shared_edge_ways(&region2(a), &region2(b), &cv::zone(zone))
@@ -456,9 +351,7 @@ impl Fold {
     /// A roll's axis: a point of it and its direction. `None` for a plane.
     #[must_use]
     pub fn axis(&self, i: usize) -> Option<(Vec3, Vec3)> {
-        self.inner
-            .axis(i)
-            .map(|(p, d)| (record_vec3(p), record_vec3(d)))
+        self.inner.axis(i).map(|(p, d)| (record_vec3(p), record_vec3(d)))
     }
 }
 
@@ -498,9 +391,7 @@ impl Bent {
     /// through it, how deep it lies, and the way deeper. `None` on the bend's axis.
     #[must_use]
     pub fn unwrapped(&self, p: Vec3) -> Option<(Vec2, f64, Vec3)> {
-        self.0
-            .unwrapped(vec3(p))
-            .map(|(flat, depth, deeper)| (record_vec2(flat), depth, record_vec3(deeper)))
+        self.0.unwrapped(vec3(p)).map(|(flat, depth, deeper)| (record_vec2(flat), depth, record_vec3(deeper)))
     }
 
     /// A point of the bend's axis and its direction.
@@ -524,7 +415,7 @@ impl Bent {
 }
 
 /// The kernel's rigid motions of the plane on the record's [`Rigid2`]
-/// ([`solidcore::develop::Rigid2`]).
+/// ([`crate::flat::Rigid2`]).
 pub trait Rigid2Ops: Sized {
     /// The turn by `angle` radians about the origin.
     fn turn(angle: f64) -> Self;
@@ -556,8 +447,7 @@ impl Rigid2Ops for Rigid2 {
         cv::record_rigid2(&k::Rigid2::turn(angle))
     }
     fn onto(from: Vec2, from_dir: Vec2, to: Vec2, to_dir: Vec2) -> Option<Rigid2> {
-        k::Rigid2::onto(vec2(from), vec2(from_dir), vec2(to), vec2(to_dir))
-            .map(|m| cv::record_rigid2(&m))
+        k::Rigid2::onto(vec2(from), vec2(from_dir), vec2(to), vec2(to_dir)).map(|m| cv::record_rigid2(&m))
     }
     fn angle(&self) -> f64 {
         cv::rigid2(self).angle()
@@ -586,7 +476,7 @@ impl Rigid2Ops for Rigid2 {
 }
 
 /// The kernel's rigid motions of space on the record's [`Rigid3`]
-/// ([`solidcore::develop::Rigid3`]).
+/// ([`crate::flat::Rigid3`]).
 pub trait Rigid3Ops: Sized {
     /// The frame at `origin` whose axes are `x`, `y` and `x × y`; `None` unless `x` and `y` are
     /// unit vectors square to each other.
@@ -657,17 +547,17 @@ impl LapOps for Lap {
 }
 
 /// Following a record curve carried into the flat by cubic pieces, each proved within a tolerance
-/// of it ([`solidcore::develop::hermite`]): the pieces of its parameter over which it is smooth,
+/// of it ([`crate::flat::hermite`]): the pieces of its parameter over which it is smooth,
 /// with bounds on its derivatives, the bound on a piece's distance from the curve, the nodes
 /// between which pieces stand within the tolerance, and each piece. Each call converts through
 /// `solidcore-convert` and runs the kernel's; nothing here computes.
 pub mod hermite {
-    use solidcore::develop::hermite as k;
+    use crate::flat::hermite as k;
     use solidcore_convert::{record_pair, record_seg2, vec2};
     use solidcore_record::brep::Curve;
     use solidcore_record::{Seg2, Vec2, Vec3};
 
-    pub use solidcore::develop::hermite::ROUNDING;
+    pub use crate::flat::hermite::ROUNDING;
 
     /// A piece of a curve's parameter over which the curve is smooth ([`smooth_pieces`]), kept in
     /// the kernel's form.
@@ -704,7 +594,7 @@ pub mod hermite {
     }
 
     /// The pieces of `curve` from parameter `a` to `b` over which it is smooth, in order, each
-    /// with bounds on its first four derivatives ([`solidcore::develop::hermite::smooth_pieces`]).
+    /// with bounds on its first four derivatives ([`crate::flat::hermite::smooth_pieces`]).
     /// `None` for a traced intersection, a spline whose pieces can't be had, a parameter range
     /// the curve doesn't cover, and a curve the conversion refuses (geometry too deep).
     #[must_use]
@@ -714,7 +604,7 @@ pub mod hermite {
     }
 
     /// A bound on the length of the fourth derivative of a map of a curve, from bounds on the
-    /// curve's first four derivatives and the map's ([`solidcore::develop::hermite::fourth`]).
+    /// curve's first four derivatives and the map's ([`crate::flat::hermite::fourth`]).
     #[must_use]
     pub fn fourth(c: [f64; 4], g: [f64; 4]) -> f64 {
         k::fourth(c, g)
@@ -722,7 +612,7 @@ pub mod hermite {
 
     /// How far a cubic piece over a step `h` lies at most from the carried curve it follows,
     /// where the curve's fourth derivative is at most `fourth` long over the step
-    /// ([`solidcore::develop::hermite::remainder`]).
+    /// ([`crate::flat::hermite::remainder`]).
     #[must_use]
     pub fn remainder(h: f64, fourth: f64) -> f64 {
         k::remainder(h, fourth)
@@ -730,17 +620,13 @@ pub mod hermite {
 
     /// The parameters from `a` to `b`, in order, between which cubic pieces stand proved within
     /// `tol` of the curve they follow, `off(t₀, t₁)` bounding how far the piece from `t₀` to `t₁`
-    /// lies from it ([`solidcore::develop::hermite::nodes`]).
-    pub fn nodes(
-        off: impl Fn(f64, f64) -> Option<f64>,
-        span: [f64; 2],
-        tol: f64,
-    ) -> Option<Vec<f64>> {
+    /// lies from it ([`crate::flat::hermite::nodes`]).
+    pub fn nodes(off: impl Fn(f64, f64) -> Option<f64>, span: [f64; 2], tol: f64) -> Option<Vec<f64>> {
         k::nodes(off, span, tol)
     }
 
     /// The cubic from `p0`, leaving it at the rate `d0`, to `p3`, reaching it at the rate `d3`,
-    /// over a step `h` of the parameter ([`solidcore::develop::hermite::cubic`]).
+    /// over a step `h` of the parameter ([`crate::flat::hermite::cubic`]).
     #[must_use]
     pub fn cubic(p0: Vec2, d0: Vec2, p3: Vec2, d3: Vec2, h: f64) -> Seg2 {
         record_seg2(&k::cubic(vec2(p0), vec2(d0), vec2(p3), vec2(d3), h))
@@ -749,7 +635,7 @@ pub mod hermite {
 
 impl Fold {
     /// What bead `b` does to the folded solid of a sheet `t` thick
-    /// ([`solidcore::develop::bead_form`]): the footprint its panel's faces leave open, in the
+    /// ([`crate::flat::bead_form`]): the footprint its panel's faces leave open, in the
     /// flat, and its faces in space, each with what it is.
     ///
     /// # Errors
@@ -758,7 +644,7 @@ impl Fold {
         k::bead_form(&self.inner, &cv::bead(b), t).map(|f| cv::record_bead_form(&f))
     }
 
-    /// Bead `b` in the flat of a sheet `t` thick ([`solidcore::develop::bead_outline`]): its
+    /// Bead `b` in the flat of a sheet `t` thick ([`crate::flat::bead_outline`]): its
     /// footprint, its centreline, its crown, and how a note along it is written; with `mirror`,
     /// in the flat as a flat pattern is read (mirrored across its x axis).
     ///
@@ -769,43 +655,28 @@ impl Fold {
     }
 
     /// Where a note `height` high along bead `b` stands in the flat of a sheet `t` thick
-    /// ([`solidcore::develop::bead_note`]): its anchor and its angle (radians); with `mirror`,
+    /// ([`crate::flat::bead_note`]): its anchor and its angle (radians); with `mirror`,
     /// as a flat pattern is read.
     ///
     /// # Errors
     /// The kernel's [`BeadRefusal`]: a section that does not fit, or a panel with no place.
-    pub fn bead_note(
-        &self,
-        b: &Bead,
-        t: f64,
-        mirror: bool,
-        height: f64,
-    ) -> Result<(Vec2, f64), BeadRefusal> {
+    pub fn bead_note(&self, b: &Bead, t: f64, mirror: bool, height: f64) -> Result<(Vec2, f64), BeadRefusal> {
         k::bead_note(&self.inner, &cv::bead(b), t, mirror, height).map(|(p, a)| (record_vec2(p), a))
     }
 
     /// Where a straight line from `a` to `b`, drawn on the plane through `origin` with unit
     /// normal `normal`, lies in planar panel `i`'s chart, in a sheet `t` thick
-    /// ([`solidcore::develop::line_in_chart`]): its ends, and whether the plane is the panel's
+    /// ([`crate::flat::line_in_chart`]): its ends, and whether the plane is the panel's
     /// far face. None where the plane is neither of its faces, or the panel has no place.
     #[must_use]
-    pub fn line_in_chart(
-        &self,
-        i: usize,
-        t: f64,
-        origin: Vec3,
-        normal: Vec3,
-        a: Vec3,
-        b: Vec3,
-    ) -> Option<(Vec2, Vec2, bool)> {
+    pub fn line_in_chart(&self, i: usize, t: f64, origin: Vec3, normal: Vec3, a: Vec3, b: Vec3) -> Option<(Vec2, Vec2, bool)> {
         let place = self.inner.places.get(i).copied().flatten()?;
-        k::line_in_chart(&place, t, vec3(origin), vec3(normal), vec3(a), vec3(b))
-            .map(|(p, q, far)| (record_vec2(p), record_vec2(q), far))
+        k::line_in_chart(&place, t, vec3(origin), vec3(normal), vec3(a), vec3(b)).map(|(p, q, far)| (record_vec2(p), record_vec2(q), far))
     }
 }
 
 /// Bead `b`'s footprint in its panel's chart, counter-clockwise, on a sheet `t` thick
-/// ([`solidcore::develop::bead_footprint`]).
+/// ([`crate::flat::bead_footprint`]).
 ///
 /// # Errors
 /// The kernel's [`BeadRefusal`]: a section that does not fit.
@@ -815,26 +686,24 @@ pub fn bead_footprint(b: &Bead, t: f64) -> Result<[Vec2; 4], BeadRefusal> {
 
 /// Where bead `b`'s footprint, on a sheet `t` thick, lies against the outline `l` in its panel's
 /// chart, coming within `near` of it counting as meeting it
-/// ([`solidcore::develop::bead_against`]).
+/// ([`crate::flat::bead_against`]).
 ///
 /// # Errors
 /// The kernel's [`BeadRefusal`]: a section that does not fit, or an outline it cannot place.
 pub fn bead_against(b: &Bead, t: f64, l: &Loop2, near: f64) -> Result<BeadAgainst, BeadRefusal> {
-    let l = solidcore::prism::profile::Loop2 {
-        segs: l.segs.iter().map(seg2).collect(),
-    };
+    let l = solidcore::prism::profile::Loop2 { segs: l.segs.iter().map(seg2).collect() };
     k::bead_against(&cv::bead(b), t, &l, near)
 }
 
 /// Whether the segment from `a` to `b` lies wholly in `region`
-/// ([`solidcore::develop::segment_in_region`]). None where it cannot be decided.
+/// ([`crate::flat::segment_in_region`]). None where it cannot be decided.
 #[must_use]
 pub fn segment_in_region(region: &Region2, a: Vec2, b: Vec2) -> Option<bool> {
     k::segment_in_region(&region2(region), vec2(a), vec2(b))
 }
 
 /// The flanks' angle (radians) of a bead `depth` deep and `width` wide that leaves a crown
-/// `crown_width` wide ([`solidcore::develop::bead_flank_angle`]).
+/// `crown_width` wide ([`crate::flat::bead_flank_angle`]).
 ///
 /// # Errors
 /// The kernel's [`BeadRefusal`]: a crown width not at least 0 and less than the width.
@@ -851,31 +720,12 @@ mod tests {
         // A flange 30 along its anchor and 20 out, laid in the flat 5 up from the base's tangent
         // line; the zone's end at the anchor's length, from the base's tangent line to the
         // flange's, cut 2 deep into the base.
-        let ends = Anchor {
-            panel: 1,
-            origin: Vec2::new(0.0, 0.0),
-            dir: Vec2::new(1.0, 0.0),
-        };
-        let outline = Loop2::polygon(&[
-            Vec2::new(0.0, 0.0),
-            Vec2::new(30.0, 0.0),
-            Vec2::new(30.0, 20.0),
-            Vec2::new(0.0, 20.0),
-        ]);
-        let place = Rigid2 {
-            cos: 1.0,
-            sin: 0.0,
-            shift: Vec2::new(0.0, 5.0),
-        };
+        let ends = Anchor { panel: 1, origin: Vec2::new(0.0, 0.0), dir: Vec2::new(1.0, 0.0) };
+        let outline = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
+        let place = Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, 5.0) };
         let (from, to) = (Vec2::new(30.0, 0.0), Vec2::new(30.0, 5.0));
-        assert_eq!(
-            tear_slit(from, to, 2.0, &ends, 30.0, &outline, &place),
-            Some([Vec2::new(30.0, -2.0), Vec2::new(30.0, 25.0)])
-        );
-        assert_eq!(
-            tear_slit(from, from, 2.0, &ends, 30.0, &outline, &place),
-            None
-        );
+        assert_eq!(tear_slit(from, to, 2.0, &ends, 30.0, &outline, &place), Some([Vec2::new(30.0, -2.0), Vec2::new(30.0, 25.0)]));
+        assert_eq!(tear_slit(from, from, 2.0, &ends, 30.0, &outline, &place), None);
     }
 
     /// A contour's surfaces come back as record segments: an L of two lines shifted 1 with the
@@ -883,44 +733,11 @@ mod tests {
     #[test]
     fn a_contour_offset_comes_back_as_record_segments() {
         let at = |x: f64, y: f64| Vec2 { x, y };
-        let ell = [
-            Seg2::Line {
-                a: Vec2::ZERO,
-                b: at(10.0, 0.0),
-            },
-            Seg2::Line {
-                a: at(10.0, 0.0),
-                b: at(10.0, 10.0),
-            },
-        ];
+        let ell = [Seg2::Line { a: Vec2::ZERO, b: at(10.0, 0.0) }, Seg2::Line { a: at(10.0, 0.0), b: at(10.0, 10.0) }];
         let out = offset_contour(&ell, 1.0, 2.0, false, 1e-6);
-        assert_eq!(
-            out,
-            Ok(vec![
-                Seg2::Line {
-                    a: at(0.0, 1.0),
-                    b: at(9.0, 1.0)
-                },
-                Seg2::Line {
-                    a: at(9.0, 1.0),
-                    b: at(9.0, 10.0)
-                },
-            ])
-        );
-        let back = [
-            Seg2::Line {
-                a: Vec2::ZERO,
-                b: at(10.0, 0.0),
-            },
-            Seg2::Line {
-                a: at(10.0, 0.0),
-                b: Vec2::ZERO,
-            },
-        ];
-        assert_eq!(
-            offset_contour(&back, 1.0, 2.0, false, 1e-6),
-            Err(ContourRefusal::TurnsBack)
-        );
+        assert_eq!(out, Ok(vec![Seg2::Line { a: at(0.0, 1.0), b: at(9.0, 1.0) }, Seg2::Line { a: at(9.0, 1.0), b: at(9.0, 10.0) },]));
+        let back = [Seg2::Line { a: Vec2::ZERO, b: at(10.0, 0.0) }, Seg2::Line { a: at(10.0, 0.0), b: Vec2::ZERO }];
+        assert_eq!(offset_contour(&back, 1.0, 2.0, false, 1e-6), Err(ContourRefusal::TurnsBack));
     }
 
     /// A closed profile comes back as record segments: the square from (0, 0) to (10, 10) run
@@ -932,13 +749,8 @@ mod tests {
         let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
         let corners = [at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)];
         let moved = [at(1.0, 1.0), at(9.0, 1.0), at(9.0, 9.0), at(1.0, 9.0)];
-        let square: Vec<Seg2> = (0..4)
-            .map(|i| line(corners[i], corners[(i + 1) % 4]))
-            .collect();
+        let square: Vec<Seg2> = (0..4).map(|i| line(corners[i], corners[(i + 1) % 4])).collect();
         let inside: Vec<Seg2> = (0..4).map(|i| line(moved[i], moved[(i + 1) % 4])).collect();
-        assert_eq!(
-            offset_closed_contour(&square, 1.0, 0.0, false, 1e-6),
-            Ok(inside)
-        );
+        assert_eq!(offset_closed_contour(&square, 1.0, 0.0, false, 1e-6), Ok(inside));
     }
 }

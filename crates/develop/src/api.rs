@@ -11,7 +11,7 @@ use solidcore_record::develop::{
     Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
 
-use crate::Backend;
+use solidcraft_kernel_api::Backend;
 
 /// Why a sheet is not laid out ([`Develop::develop`]) or folded ([`Develop::fold`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,7 +326,7 @@ pub struct CornerTailWithHistory {
     pub outer: Vec<Option<[Option<CornerTailParent>; 3]>>,
 }
 
-/// The sheet development of one kernel ([`crate::OpKind::Develop`]).
+/// The sheet development of one kernel ([`solidcraft_kernel_api::OpKind::Develop`]).
 pub trait Develop: Backend {
     /// The kernel's own fold.
     type Fold: Clone + std::fmt::Debug + PartialEq + Send + Sync;

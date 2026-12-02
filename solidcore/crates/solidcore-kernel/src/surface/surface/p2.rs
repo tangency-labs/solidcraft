@@ -1420,7 +1420,7 @@ impl Surface {
 
     /// Keeps `round` as the definition of this surface, its exact net (#2485); `None`
     /// drops any definition kept.
-    pub(crate) fn set_exact_round(&mut self, round: Option<ExactRound>) {
+    pub fn set_exact_round(&mut self, round: Option<ExactRound>) {
         self.definition = round.map(|r| Box::new(KeptDefinition::Round(r)));
     }
 

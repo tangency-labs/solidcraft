@@ -50,20 +50,16 @@
 
 use std::f64::consts::{PI, TAU};
 
-use crate::math::det;
-use crate::math::Vec2;
-use crate::prism::profile::{cross2, Loop2};
+use solidcore::math::Vec2;
+use solidcore::math::det;
+use solidcore::prism::profile::{Loop2, cross2};
 
 use super::exact;
-use super::free::{self, intersections, Cell as FreeCell};
+use super::free::{self, Cell as FreeCell, intersections};
 use super::lattice::Lattice;
-use super::region::{
-    clip_halfplane, keepout_loops, poly_area, poly_centroid, Convex, Loop, Prim, Region,
-};
-use super::vec::{ring_next, ring_prev, Vec2Ext};
-use super::{
-    lattice_loops, points_to_prims, push, CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip,
-};
+use super::region::{Convex, Loop, Prim, Region, clip_halfplane, keepout_loops, poly_area, poly_centroid};
+use super::vec::{Vec2Ext, ring_next, ring_prev};
+use super::{CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip, lattice_loops, points_to_prims, push};
 
 /// Rings of lattice neighbours a cell is cut against: enough at irregularity 1, the largest (see
 /// the module docs).
@@ -116,31 +112,15 @@ fn site(lat: &Lattice, spec: &CellGridSpec, i: i64, j: i64) -> Vec2 {
 
 /// Cell `(i, j)` in the lattice frame, counter-clockwise, with its site; `None` when the web
 /// leaves nothing of it.
-pub(crate) fn cell_polygon(
-    lat: &Lattice,
-    spec: &CellGridSpec,
-    i: i64,
-    j: i64,
-) -> Option<(Vec2, Vec<Vec2>)> {
+pub(crate) fn cell_polygon(lat: &Lattice, spec: &CellGridSpec, i: i64, j: i64) -> Option<(Vec2, Vec<Vec2>)> {
     cell_polygon_within(lat, spec, i, j, RINGS)
 }
 
 /// [`cell_polygon`] cut against the sites of the first `rings` rings of neighbours.
-pub(crate) fn cell_polygon_within(
-    lat: &Lattice,
-    spec: &CellGridSpec,
-    i: i64,
-    j: i64,
-    rings: i64,
-) -> Option<(Vec2, Vec<Vec2>)> {
+pub(crate) fn cell_polygon_within(lat: &Lattice, spec: &CellGridSpec, i: i64, j: i64, rings: i64) -> Option<(Vec2, Vec<Vec2>)> {
     let s = site(lat, spec, i, j);
     let reach = START_REACH * lat.p;
-    let mut poly = vec![
-        s + Vec2::new(-reach, -reach),
-        s + Vec2::new(reach, -reach),
-        s + Vec2::new(reach, reach),
-        s + Vec2::new(-reach, reach),
-    ];
+    let mut poly = vec![s + Vec2::new(-reach, -reach), s + Vec2::new(reach, -reach), s + Vec2::new(reach, reach), s + Vec2::new(-reach, reach)];
     for di in -rings..=rings {
         for dj in -rings..=rings {
             // The hexagonal distance of the neighbour: its ring.
@@ -184,19 +164,13 @@ fn without_slivers(poly: &[Vec2]) -> Vec<Vec2> {
             pts.push(p);
         }
     }
-    while pts.len() > 1
-        && matches!((pts.first(), pts.last()), (Some(a), Some(b)) if a.distance(*b) <= ROUND_TOL)
-    {
+    while pts.len() > 1 && matches!((pts.first(), pts.last()), (Some(a), Some(b)) if a.distance(*b) <= ROUND_TOL) {
         pts.pop();
     }
     let n = pts.len();
     (0..n)
         .filter_map(|k| {
-            let (prev, at, next) = (
-                *pts.get(ring_prev(k, n))?,
-                *pts.get(k)?,
-                *pts.get(ring_next(k, n))?,
-            );
+            let (prev, at, next) = (*pts.get(ring_prev(k, n))?, *pts.get(k)?, *pts.get(ring_next(k, n))?);
             let (u, v) = ((at - prev).normalized()?, (next - at).normalized()?);
             (det::atan2(cross2(u, v), u.dot(v)).abs() > ROUND_TOL).then_some(at)
         })
@@ -249,9 +223,7 @@ fn moved_left(p: &Prim, w: f64) -> Option<Prim> {
             let n = Vec2::new(-d.y, d.x) * w;
             Some(Prim::line(a + n, b + n))
         }
-        Prim::Arc {
-            c, r, a0, sweep, ..
-        } => {
+        Prim::Arc { c, r, a0, sweep, .. } => {
             // A counter-clockwise arc has its centre on the left.
             let r = if sweep >= 0.0 { r - w } else { r + w };
             (r > ROUND_TOL).then(|| Prim::arc(c, r, a0, sweep))
@@ -267,27 +239,17 @@ fn between(p: &Prim, from: Vec2, to: Vec2) -> Option<Prim> {
             let d = (b - a).normalized()?;
             ((to - from).dot(d) > ROUND_TOL).then(|| Prim::line(from, to))
         }
-        Prim::Arc {
-            c, r, a0, sweep, ..
-        } => {
+        Prim::Arc { c, r, a0, sweep, .. } => {
             let turn = sweep.signum();
             // How far round the arc a point is, from just before its start to just past its end.
             let along = |x: Vec2| {
                 let t = ((det::atan2(x.y - c.y, x.x - c.x) - a0) * turn).rem_euclid(TAU);
-                if t > (sweep.abs() + TAU) / 2.0 {
-                    t - TAU
-                } else {
-                    t
-                }
+                if t > (sweep.abs() + TAU) / 2.0 { t - TAU } else { t }
             };
             // A whole circle starts and ends at one point.
-            let (t0, t1) = if from.distance(to) <= ROUND_TOL && sweep.abs() >= TAU - ROUND_TOL {
-                (0.0, sweep.abs())
-            } else {
-                (along(from), along(to))
-            };
-            ((t1 - t0) * r > ROUND_TOL)
-                .then(|| Prim::arc(c, r, a0 + t0 * turn, (t1 - t0) * turn).with_start(from))
+            let (t0, t1) =
+                if from.distance(to) <= ROUND_TOL && sweep.abs() >= TAU - ROUND_TOL { (0.0, sweep.abs()) } else { (along(from), along(to)) };
+            ((t1 - t0) * r > ROUND_TOL).then(|| Prim::arc(c, r, a0 + t0 * turn, (t1 - t0) * turn).with_start(from))
         }
     }
 }
@@ -297,19 +259,12 @@ fn between(p: &Prim, from: Vec2, to: Vec2) -> Option<Prim> {
 fn inset_loop(lp: &Loop, w: f64) -> Option<Loop> {
     // A rounded corner of the field no wider than the move leaves a sharp corner: its
     // neighbours meet.
-    let kept: Vec<&Prim> = lp
-        .prims
-        .iter()
-        .filter(|p| !matches!(**p, Prim::Arc { r, sweep, .. } if sweep > 0.0 && r <= w + ROUND_TOL))
-        .collect();
+    let kept: Vec<&Prim> = lp.prims.iter().filter(|p| !matches!(**p, Prim::Arc { r, sweep, .. } if sweep > 0.0 && r <= w + ROUND_TOL)).collect();
     let n = kept.len();
     if n < 2 && n < lp.prims.len() {
         return None;
     }
-    let moved: Vec<Prim> = kept
-        .iter()
-        .map(|p| moved_left(p, w))
-        .collect::<Option<_>>()?;
+    let moved: Vec<Prim> = kept.iter().map(|p| moved_left(p, w)).collect::<Option<_>>()?;
     // For the corner after each piece: where the piece now ends, a joining arc if there is one,
     // and where the next piece now starts.
     let mut joints: Vec<(Vec2, Option<Prim>, Vec2)> = Vec::new();
@@ -334,17 +289,11 @@ fn inset_loop(lp: &Loop, w: f64) -> Option<Loop> {
             let x = corner + (nu + nv) * (w / (1.0 + nu.dot(nv)));
             (x, None, x)
         } else if turn > 0.0 || !joined {
-            let x = intersections(mp, mq)
-                .into_iter()
-                .min_by(|a, b| a.distance(corner).total_cmp(&b.distance(corner)))?;
+            let x = intersections(mp, mq).into_iter().min_by(|a, b| a.distance(corner).total_cmp(&b.distance(corner)))?;
             (x, None, x)
         } else {
             let from = e - corner;
-            (
-                e,
-                Some(Prim::arc(corner, w, det::atan2(from.y, from.x), turn).with_start(e)),
-                s,
-            )
+            (e, Some(Prim::arc(corner, w, det::atan2(from.y, from.x), turn).with_start(e)), s)
         };
         joints.push(joint);
     }
@@ -362,11 +311,7 @@ fn inset_loop(lp: &Loop, w: f64) -> Option<Loop> {
 /// whose moved loop would cross another or nest differently, is left as drawn and returned again
 /// in the second list (see the module docs). `None` when an outline cannot be moved, or the loops
 /// still cross with every keep-out left as drawn.
-fn inset_loops(
-    loops: &[Loop],
-    (fields, keepouts): (bool, bool),
-    w: f64,
-) -> Option<(Vec<Loop>, Vec<Loop>)> {
+fn inset_loops(loops: &[Loop], (fields, keepouts): (bool, bool), w: f64) -> Option<(Vec<Loop>, Vec<Loop>)> {
     let roles = keepout_loops(loops);
     let mut moved: Vec<Option<Loop>> = Vec::new();
     for (lp, &keepout) in loops.iter().zip(&roles) {
@@ -385,11 +330,7 @@ fn inset_loops(
         }
     }
     // Keep-outs left as drawn although asked to move.
-    let mut stuck: Vec<bool> = roles
-        .iter()
-        .zip(&moved)
-        .map(|(&k, m)| k && keepouts && m.is_none())
-        .collect();
+    let mut stuck: Vec<bool> = roles.iter().zip(&moved).map(|(&k, m)| k && keepouts && m.is_none()).collect();
     loop {
         let now: Vec<Loop> = loops
             .iter()
@@ -401,9 +342,7 @@ fn inset_loops(
             })
             .collect();
         let role = |k: usize| roles.get(k).copied().unwrap_or(false);
-        let is_moved = |k: usize| {
-            moved.get(k).is_some_and(Option::is_some) && !stuck.get(k).copied().unwrap_or(true)
-        };
+        let is_moved = |k: usize| moved.get(k).is_some_and(Option::is_some) && !stuck.get(k).copied().unwrap_or(true);
         // A moved keep-out that crosses another loop, or nests differently, would turn a
         // keep-out into field: it is left as drawn.
         let mut blame: Vec<usize> = Vec::new();
@@ -422,16 +361,11 @@ fn inset_loops(
         if blame.is_empty() {
             let nested = keepout_loops(&now);
             if nested == roles {
-                let left = (0..loops.len())
-                    .filter(|&i| stuck.get(i).copied().unwrap_or(false))
-                    .filter_map(|i| loops.get(i).cloned())
-                    .collect();
+                let left = (0..loops.len()).filter(|&i| stuck.get(i).copied().unwrap_or(false)).filter_map(|i| loops.get(i).cloned()).collect();
                 return Some((now, left));
             }
             let changed = |k: &usize| nested.get(*k) != roles.get(*k);
-            blame = (0..loops.len())
-                .filter(|&k| role(k) && is_moved(k))
-                .collect();
+            blame = (0..loops.len()).filter(|&k| role(k) && is_moved(k)).collect();
             if blame.iter().any(changed) {
                 blame.retain(changed);
             }
@@ -450,11 +384,7 @@ fn inset_loops(
 /// Whether two loops cross or touch.
 fn loops_cross(a: &Loop, b: &Loop) -> bool {
     a.bounds().overlaps(&b.bounds(), 0.0)
-        && a.prims.iter().any(|p| {
-            b.prims
-                .iter()
-                .any(|q| p.bounds().overlaps(&q.bounds(), 0.0) && !intersections(p, q).is_empty())
-        })
+        && a.prims.iter().any(|p| b.prims.iter().any(|q| p.bounds().overlaps(&q.bounds(), 0.0) && !intersections(p, q).is_empty()))
 }
 
 /// A trimmed cell's piece as a convex polygon, when it is one of straight sides.
@@ -483,17 +413,13 @@ fn facing_points(p: &Prim, q: &Prim) -> [Option<Vec2>; 4] {
             let d = b - a;
             let l = d.dot(d);
             let t = (c - a).dot(d) / l;
-            [
-                (l > 0.0 && (0.0..=1.0).contains(&t)).then(|| a + d * t),
-                None,
-            ]
+            [(l > 0.0 && (0.0..=1.0).contains(&t)).then(|| a + d * t), None]
         }
         (Prim::Arc { c: pc, r, .. }, Prim::Arc { c, .. }) if pc.distance(c) > 0.0 => {
             let toward = det::atan2(c.y - pc.y, c.x - pc.x);
             [toward, toward + PI].map(|ang| {
                 let (s, co) = det::sin_cos(ang);
-                p.contains_angle(ang, 0.0)
-                    .then(|| pc + Vec2::new(co, s) * r)
+                p.contains_angle(ang, 0.0).then(|| pc + Vec2::new(co, s) * r)
             })
         }
         _ => [None, None],
@@ -506,25 +432,14 @@ fn facing_points(p: &Prim, q: &Prim) -> [Option<Vec2>; 4] {
 /// one, and a segment or an arc comes closest to an arc at an end or on the arc's line of centres
 /// (`facing_points`).
 fn closest_approach(p: &Prim, q: &Prim) -> f64 {
-    let one_way = |p: &Prim, q: &Prim| {
-        facing_points(p, q)
-            .into_iter()
-            .flatten()
-            .map(|x| q.distance(x))
-            .fold(f64::INFINITY, f64::min)
-    };
+    let one_way = |p: &Prim, q: &Prim| facing_points(p, q).into_iter().flatten().map(|x| q.distance(x)).fold(f64::INFINITY, f64::min);
     one_way(p, q).min(one_way(q, p))
 }
 
 /// Whether every piece keeps `w` clear of the outline as drawn (by the closest approach of each
 /// of its pieces to each outline piece, and never crossing it), for the fields' outlines
 /// (`fields`) and the keep-outs' (`keepouts`) as asked.
-pub(crate) fn keeps_rim(
-    outline: &Region,
-    (fields, keepouts): (bool, bool),
-    pieces: &[(Vec<Prim>, f64)],
-    w: f64,
-) -> bool {
+pub(crate) fn keeps_rim(outline: &Region, (fields, keepouts): (bool, bool), pieces: &[(Vec<Prim>, f64)], w: f64) -> bool {
     pieces.iter().flat_map(|p| p.0.iter()).all(|p| {
         let near = outline.near(&p.bounds().grown(w));
         near.iter()
@@ -579,10 +494,7 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
                 stuck = Some(Region::from_loops(left, lat.p));
             }
             if spec.margin > 0.0 {
-                warnings.push(
-                    "the margin is not used where the field is filled up to a rim of one web"
-                        .into(),
-                );
+                warnings.push("the margin is not used where the field is filled up to a rim of one web".into());
             }
         } else {
             warnings.push(
@@ -602,21 +514,14 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
     let exact = match drawn {
         Some(roles) => {
             // `lattice_loops` gives one edge per segment, loop by loop.
-            let mut on_field = field
-                .iter()
-                .zip(&roles)
-                .flat_map(|(lp, &k)| std::iter::repeat_n(!k, lp.segs.len()));
+            let mut on_field = field.iter().zip(&roles).flat_map(|(lp, &k)| std::iter::repeat_n(!k, lp.segs.len()));
             let mut edges = edges;
             edges.retain(|_| on_field.next().unwrap_or(false));
             Some((exact::ExactField::new(edges, lat.p), 0.0))
         }
-        None => ((flattened || spec.margin > 0.0) && rim.is_none())
-            .then(|| (exact::ExactField::new(edges, lat.p), spec.margin)),
+        None => ((flattened || spec.margin > 0.0) && rim.is_none()).then(|| (exact::ExactField::new(edges, lat.p), spec.margin)),
     };
-    let mut out = CellGridPlan {
-        warnings,
-        ..CellGridPlan::default()
-    };
+    let mut out = CellGridPlan { warnings, ..CellGridPlan::default() };
     let Some(bounds) = region.bounds() else {
         return Ok(out);
     };
@@ -628,18 +533,13 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
         let Some(convex) = Convex::new(poly) else {
             continue;
         };
-        let round = if spec.corner_radius > 0.0 {
-            rounded(&convex.pts, spec.corner_radius)
-        } else {
-            None
-        };
+        let round = if spec.corner_radius > 0.0 { rounded(&convex.pts, spec.corner_radius) } else { None };
         // The straight polygon holds the rounded one: what misses it misses the rounded cell.
         let mut hits = region.hits(&convex);
         if let Some((exact, margin)) = &exact {
             // The hits the exact edges decide: all of them, or the field's when they hold only
             // the field's edges (a moved keep-out's hits stand).
-            let decided =
-                |h: &usize| !field_only || !region.keepout.get(*h).copied().unwrap_or(false);
+            let decided = |h: &usize| !field_only || !region.keepout.get(*h).copied().unwrap_or(false);
             if !exact.meets(&exact::CellOutline::Polygon(&convex), *margin) {
                 hits.retain(|h| !decided(h));
             } else if !hits.iter().any(decided) {
@@ -651,14 +551,9 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
         // area).
         if let (Some((core, r, prims, area)), None) = (&round, &exact) {
             if !hits.is_empty() {
-                let cell = FreeCell::Rounded {
-                    core,
-                    r: *r,
-                    prims: prims.clone(),
-                };
-                let fits = free::clip_cell(&region, &cell).is_some_and(|p| {
-                    matches!(p.as_slice(), [(_, a)] if (a - area).abs() <= 1e-9 * area.max(1.0))
-                });
+                let cell = FreeCell::Rounded { core, r: *r, prims: prims.clone() };
+                let fits =
+                    free::clip_cell(&region, &cell).is_some_and(|p| matches!(p.as_slice(), [(_, a)] if (a - area).abs() <= 1e-9 * area.max(1.0)));
                 if fits {
                     hits.clear();
                 }
@@ -669,28 +564,18 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
             None => (vec![points_to_prims(&convex.pts)], poly_area(&convex.pts)),
         };
         // Keeps a web clear of every keep-out left as drawn, or is dropped.
-        let clear = |pieces: &[(Vec<Prim>, f64)]| {
-            stuck
-                .as_ref()
-                .is_none_or(|s| keeps_rim(s, (true, true), pieces, lat.w))
-        };
+        let clear = |pieces: &[(Vec<Prim>, f64)]| stuck.as_ref().is_none_or(|s| keeps_rim(s, (true, true), pieces, lat.w));
         if hits.is_empty() {
             if region.contains(poly_centroid(&convex.pts)) {
                 let (loops, area) = whole();
-                let pieces: Vec<(Vec<Prim>, f64)> =
-                    loops.iter().map(|l| (l.clone(), 0.0)).collect();
+                let pieces: Vec<(Vec<Prim>, f64)> = loops.iter().map(|l| (l.clone(), 0.0)).collect();
                 if !clear(&pieces) {
                     continue;
                 }
                 // Inside the moved outline is a web clear of the outline as drawn only where the
                 // moved outline does not cross itself (a field narrower than two webs).
-                if rim
-                    .as_ref()
-                    .is_some_and(|o| !keeps_rim(o, fills, &pieces, lat.w))
-                {
-                    out.warnings.push(format!(
-                        "cell ({i}, {j}) would leave a rim thinner than the web and was left solid"
-                    ));
+                if rim.as_ref().is_some_and(|o| !keeps_rim(o, fills, &pieces, lat.w)) {
+                    out.warnings.push(format!("cell ({i}, {j}) would leave a rim thinner than the web and was left solid"));
                     continue;
                 }
                 push(&mut out, spec, (i, j, c), CellKind::Whole, loops, area);
@@ -700,19 +585,12 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
         // A cell is clipped by the mode of the loops it meets; one that meets both kinds gets
         // the stricter.
         let on_keepout = |h: &usize| region.keepout.get(*h).copied().unwrap_or(false);
-        let clip = match (
-            hits.iter().any(|h| !on_keepout(h)),
-            hits.iter().any(on_keepout),
-        ) {
+        let clip = match (hits.iter().any(|h| !on_keepout(h)), hits.iter().any(on_keepout)) {
             (false, true) => keepout_clip,
             (_, false) => field_clip,
             (true, true) if field_clip != Clip::Whole && keepout_clip != Clip::Whole => {
                 // Trimmed by both; the rim is checked when either has one.
-                if field_clip == Clip::Snap {
-                    field_clip
-                } else {
-                    keepout_clip
-                }
+                if field_clip == Clip::Snap { field_clip } else { keepout_clip }
             }
             (true, true) => Clip::Whole,
         };
@@ -720,11 +598,7 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
             continue;
         }
         let cell = match &round {
-            Some((core, r, prims, _)) => FreeCell::Rounded {
-                core,
-                r: *r,
-                prims: prims.clone(),
-            },
+            Some((core, r, prims, _)) => FreeCell::Rounded { core, r: *r, prims: prims.clone() },
             None => FreeCell::Polygon(&convex),
         };
         let mut pieces = free::clip_cell(&region, &cell);
@@ -736,9 +610,7 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
             if round.is_some() {
                 let straight = free::clip_cell(&region, &FreeCell::Polygon(&convex));
                 if let Some([(prims, _)]) = straight.as_deref() {
-                    if let Some((_, _, prims, area)) =
-                        convex_piece(prims).and_then(|pts| rounded(&pts, spec.corner_radius))
-                    {
+                    if let Some((_, _, prims, area)) = convex_piece(prims).and_then(|pts| rounded(&pts, spec.corner_radius)) {
                         pieces = Some(vec![(prims, area)]);
                     }
                 }
@@ -746,13 +618,8 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
             if pieces.as_ref().is_some_and(|p| !clear(p)) {
                 continue;
             }
-            if pieces
-                .as_ref()
-                .is_some_and(|p| !keeps_rim(outline, fills, p, lat.w))
-            {
-                out.warnings.push(format!(
-                    "cell ({i}, {j}) would leave a rim thinner than the web and was left solid"
-                ));
+            if pieces.as_ref().is_some_and(|p| !keeps_rim(outline, fills, p, lat.w)) {
+                out.warnings.push(format!("cell ({i}, {j}) would leave a rim thinner than the web and was left solid"));
                 continue;
             }
         }
@@ -760,19 +627,10 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
             Some(pieces) => {
                 let area: f64 = pieces.iter().map(|p| p.1).sum();
                 if area > MIN_AREA {
-                    push(
-                        &mut out,
-                        spec,
-                        (i, j, c),
-                        CellKind::Free,
-                        pieces.into_iter().map(|p| p.0).collect(),
-                        area,
-                    );
+                    push(&mut out, spec, (i, j, c), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
                 }
             }
-            None => out.warnings.push(format!(
-                "cell ({i}, {j}) could not be trimmed to the field and was left solid"
-            )),
+            None => out.warnings.push(format!("cell ({i}, {j}) could not be trimmed to the field and was left solid")),
         }
     }
     Ok(out)

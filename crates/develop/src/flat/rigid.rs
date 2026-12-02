@@ -5,10 +5,10 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::plane::Planar;
-use crate::eval::vec::VecExt;
-use crate::math::det;
-use crate::math::{Vec2, Vec3};
-use crate::prism::profile::{Loop2, Region2, Seg2};
+use solidcore::eval::vec::VecExt;
+use solidcore::math::det;
+use solidcore::math::{Vec2, Vec3};
+use solidcore::prism::profile::{Loop2, Region2, Seg2};
 
 /// How far from a unit vector, or from square to another, a frame's axis may be.
 const FRAME_TOL: f64 = 1e-9;
@@ -27,20 +27,12 @@ pub struct Rigid2 {
 
 impl Rigid2 {
     /// The motion that moves nothing.
-    pub const IDENTITY: Rigid2 = Rigid2 {
-        cos: 1.0,
-        sin: 0.0,
-        shift: Vec2::ZERO,
-    };
+    pub const IDENTITY: Rigid2 = Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::ZERO };
 
     /// The turn by `angle` radians about the origin.
     #[must_use]
     pub fn turn(angle: f64) -> Rigid2 {
-        Rigid2 {
-            cos: det::cos(angle),
-            sin: det::sin(angle),
-            shift: Vec2::ZERO,
-        }
+        Rigid2 { cos: det::cos(angle), sin: det::sin(angle), shift: Vec2::ZERO }
     }
 
     /// The motion that puts the point `from` on `to` and turns the direction `from_dir` to
@@ -49,15 +41,8 @@ impl Rigid2 {
     pub fn onto(from: Vec2, from_dir: Vec2, to: Vec2, to_dir: Vec2) -> Option<Rigid2> {
         let (f, t) = (from_dir.normalized()?, to_dir.normalized()?);
         let (cos, sin) = (f.dot(t), f.cross(t));
-        let turned = Rigid2 {
-            cos,
-            sin,
-            shift: Vec2::ZERO,
-        };
-        Some(Rigid2 {
-            shift: to - turned.vector(from),
-            ..turned
-        })
+        let turned = Rigid2 { cos, sin, shift: Vec2::ZERO };
+        Some(Rigid2 { shift: to - turned.vector(from), ..turned })
     }
 
     /// The turn this motion makes, in radians.
@@ -69,10 +54,7 @@ impl Rigid2 {
     /// A vector turned.
     #[must_use]
     pub fn vector(&self, v: Vec2) -> Vec2 {
-        Vec2::new(
-            self.cos * v.x - self.sin * v.y,
-            self.sin * v.x + self.cos * v.y,
-        )
+        Vec2::new(self.cos * v.x - self.sin * v.y, self.sin * v.x + self.cos * v.y)
     }
 
     /// A point moved.
@@ -84,10 +66,7 @@ impl Rigid2 {
     /// This motion, then `next`.
     #[must_use]
     pub fn then(&self, next: &Rigid2) -> Rigid2 {
-        let turn = Rigid2 {
-            shift: Vec2::ZERO,
-            ..*next
-        };
+        let turn = Rigid2 { shift: Vec2::ZERO, ..*next };
         Rigid2 {
             cos: next.cos * self.cos - next.sin * self.sin,
             sin: next.sin * self.cos + next.cos * self.sin,
@@ -98,15 +77,8 @@ impl Rigid2 {
     /// The motion undone.
     #[must_use]
     pub fn inverse(&self) -> Rigid2 {
-        let back = Rigid2 {
-            cos: self.cos,
-            sin: -self.sin,
-            shift: Vec2::ZERO,
-        };
-        Rigid2 {
-            shift: -back.vector(self.shift),
-            ..back
-        }
+        let back = Rigid2 { cos: self.cos, sin: -self.sin, shift: Vec2::ZERO };
+        Rigid2 { shift: -back.vector(self.shift), ..back }
     }
 
     /// A segment moved: control points move, and an arc keeps its radius and sweep and turns
@@ -115,33 +87,10 @@ impl Rigid2 {
     #[must_use]
     pub fn seg(&self, s: &Seg2) -> Seg2 {
         match *s {
-            Seg2::Line { a, b } => Seg2::Line {
-                a: self.point(a),
-                b: self.point(b),
-            },
-            Seg2::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            } => Seg2::Arc {
-                center: self.point(center),
-                radius,
-                start: start + self.angle(),
-                sweep,
-            },
-            Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic {
-                p0: self.point(p0),
-                p1: self.point(p1),
-                p2: self.point(p2),
-                p3: self.point(p3),
-            },
-            Seg2::Conic { a, apex, b, w } => Seg2::Conic {
-                a: self.point(a),
-                apex: self.point(apex),
-                b: self.point(b),
-                w,
-            },
+            Seg2::Line { a, b } => Seg2::Line { a: self.point(a), b: self.point(b) },
+            Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: self.point(center), radius, start: start + self.angle(), sweep },
+            Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: self.point(p0), p1: self.point(p1), p2: self.point(p2), p3: self.point(p3) },
+            Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: self.point(a), apex: self.point(apex), b: self.point(b), w },
             Seg2::Bezier { n, mut p } => {
                 // Only the first n + 1 points are the curve's; the unused tail stays zero.
                 for q in p.iter_mut().take(usize::from(n) + 1) {
@@ -155,18 +104,13 @@ impl Rigid2 {
     /// A loop moved, segment by segment.
     #[must_use]
     pub fn loop2(&self, l: &Loop2) -> Loop2 {
-        Loop2 {
-            segs: l.segs.iter().map(|s| self.seg(s)).collect(),
-        }
+        Loop2 { segs: l.segs.iter().map(|s| self.seg(s)).collect() }
     }
 
     /// A region moved, loop by loop.
     #[must_use]
     pub fn region(&self, r: &Region2) -> Region2 {
-        Region2 {
-            outer: self.loop2(&r.outer),
-            holes: r.holes.iter().map(|h| self.loop2(h)).collect(),
-        }
+        Region2 { outer: self.loop2(&r.outer), holes: r.holes.iter().map(|h| self.loop2(h)).collect() }
     }
 }
 
@@ -186,24 +130,14 @@ pub struct Rigid3 {
 
 impl Rigid3 {
     /// The motion that moves nothing.
-    pub const IDENTITY: Rigid3 = Rigid3 {
-        x: Vec3::X,
-        y: Vec3::Y,
-        z: Vec3::Z,
-        shift: Vec3::ZERO,
-    };
+    pub const IDENTITY: Rigid3 = Rigid3 { x: Vec3::X, y: Vec3::Y, z: Vec3::Z, shift: Vec3::ZERO };
 
     /// The frame at `origin` whose axes are `x`, `y` and `x × y`. `None` unless `x` and `y` are
     /// unit vectors square to each other, within [`FRAME_TOL`].
     #[must_use]
     pub fn frame(origin: Vec3, x: Vec3, y: Vec3) -> Option<Rigid3> {
         let unit = |v: Vec3| (v.len() - 1.0).abs() <= FRAME_TOL;
-        (origin.is_finite() && unit(x) && unit(y) && x.dot(y).abs() <= FRAME_TOL).then(|| Rigid3 {
-            x,
-            y,
-            z: x.cross(y),
-            shift: origin,
-        })
+        (origin.is_finite() && unit(x) && unit(y) && x.dot(y).abs() <= FRAME_TOL).then(|| Rigid3 { x, y, z: x.cross(y), shift: origin })
     }
 
     /// A vector turned.
@@ -221,12 +155,7 @@ impl Rigid3 {
     /// This motion, then `next`.
     #[must_use]
     pub fn then(&self, next: &Rigid3) -> Rigid3 {
-        Rigid3 {
-            x: next.vector(self.x),
-            y: next.vector(self.y),
-            z: next.vector(self.z),
-            shift: next.point(self.shift),
-        }
+        Rigid3 { x: next.vector(self.x), y: next.vector(self.y), z: next.vector(self.z), shift: next.point(self.shift) }
     }
 
     /// The motion undone.
@@ -234,16 +163,8 @@ impl Rigid3 {
     pub fn inverse(&self) -> Rigid3 {
         // The turn's transpose.
         let (x, y, z) = (self.x, self.y, self.z);
-        let back = Rigid3 {
-            x: Vec3::new(x.x, y.x, z.x),
-            y: Vec3::new(x.y, y.y, z.y),
-            z: Vec3::new(x.z, y.z, z.z),
-            shift: Vec3::ZERO,
-        };
-        Rigid3 {
-            shift: -back.vector(self.shift),
-            ..back
-        }
+        let back = Rigid3 { x: Vec3::new(x.x, y.x, z.x), y: Vec3::new(x.y, y.y, z.y), z: Vec3::new(x.z, y.z, z.z), shift: Vec3::ZERO };
+        Rigid3 { shift: -back.vector(self.shift), ..back }
     }
 
     /// The angle of the turn from this motion's to `other`'s, in radians.

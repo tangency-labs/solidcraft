@@ -480,7 +480,7 @@ pub fn round_too_small(
 /// That refusal (class `InvalidInput`, status `SM_ERR_INVALID_INPUT`), naming the setback
 /// and the tolerance.
 #[track_caller]
-pub(crate) fn setback_below_resolution(
+pub fn setback_below_resolution(
     op: &'static str,
     id: EdgeId,
     setbacks: [f64; 2],

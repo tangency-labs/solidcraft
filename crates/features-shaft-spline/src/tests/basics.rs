@@ -6,56 +6,36 @@
 //! sampling of curves, arcs and splines, and the old sampling kept as the oracle that the proved
 //! one is never coarser.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
-use super::common::{check_outline, lift, not_proved, out_of_range, typed_why, why, Dice};
-use crate::blend::fillet_section::interval::Ivl;
-use crate::error::teeth::{TeethFailure, Why, CHORD};
-use crate::geom::certified::next_up;
-use crate::nurbs::math::UNIT;
-use crate::teeth::bound::{self, Bend};
-use crate::teeth::fit::fitted;
-use crate::teeth::involute::{hub_for, spline_pair, External, Fit};
-use crate::teeth::mesh::{gap, Body};
-use crate::teeth::outline::{
-    arc_steps, break_rounding, curve_tolerance, distance, less_gap, on_circle, points_of, sampled,
-    stretch_bends,
-};
-use crate::teeth::pair::{MAX_STEPS, MOST_TURNING_WORK};
-use crate::teeth::{
-    bspline, Material, Motion, Outline, Pair, Part, Piece, Point, Role, MAX_CURVE_POINTS,
-};
+use super::common::{Dice, check_outline, lift, not_proved, out_of_range, typed_why, why};
+use crate::bound::{self, Bend};
+use crate::fit::fitted;
+use crate::involute::{External, Fit, hub_for, spline_pair};
+use crate::mesh::{Body, gap};
+use crate::outline::{arc_steps, break_rounding, curve_tolerance, distance, less_gap, on_circle, points_of, sampled, stretch_bends};
+use crate::pair::{MAX_STEPS, MOST_TURNING_WORK};
+use crate::{MAX_CURVE_POINTS, Material, Motion, Outline, Pair, Part, Piece, Point, Role, bspline};
+use solidcore::blend::fillet_section::interval::Ivl;
+use solidcore::error::teeth::{CHORD, TeethFailure, Why};
+use solidcore::geom::certified::next_up;
+use solidcore::nurbs::math::UNIT;
 
 /// Today's `outline::sampled`, kept as the oracle of steps 4 and 5: three probes per stretch,
 /// `START = 8`, a stretch that cannot be halved accepted. Copied letter for letter from
 /// outline.rs, its errors as `TeethFailure` (`OutlineNotFinite`, `CurveTooFine`).
-pub(super) fn old_sampled(
-    at: &dyn Fn(f64) -> Point,
-    from: f64,
-    to: f64,
-    tolerance: f64,
-) -> Result<Vec<Point>, TeethFailure> {
+pub(super) fn old_sampled(at: &dyn Fn(f64) -> Point, from: f64, to: f64, tolerance: f64) -> Result<Vec<Point>, TeethFailure> {
     const TOO_FINE: TeethFailure = TeethFailure::Invalid(Why::CurveTooFine);
     const START: u32 = 8; // pieces to begin with, so that no bend is overlooked
     let place = |i: u32| from + (to - from) * f64::from(i) / f64::from(START);
     let mut out = vec![at(from)];
     // The stretches still to settle, the next one on top.
-    let mut waiting: Vec<(f64, Point, f64, Point)> = (0..START)
-        .rev()
-        .map(|i| (place(i), at(place(i)), place(i + 1), at(place(i + 1))))
-        .collect();
+    let mut waiting: Vec<(f64, Point, f64, Point)> = (0..START).rev().map(|i| (place(i), at(place(i)), place(i + 1), at(place(i + 1)))).collect();
     while let Some((t0, p0, t1, p1)) = waiting.pop() {
-        let (quarter, middle, three_quarters) = (
-            0.75 * t0 + 0.25 * t1,
-            0.5 * (t0 + t1),
-            0.25 * t0 + 0.75 * t1,
-        );
+        let (quarter, middle, three_quarters) = (0.75 * t0 + 0.25 * t1, 0.5 * (t0 + t1), 0.25 * t0 + 0.75 * t1);
         let at_middle = at(middle);
-        let off = [at(quarter), at_middle, at(three_quarters)]
-            .into_iter()
-            .map(|p| off_chord(p, p0, p1))
-            .fold(0.0, f64::max);
+        let off = [at(quarter), at_middle, at(three_quarters)].into_iter().map(|p| off_chord(p, p0, p1)).fold(0.0, f64::max);
         // A stretch that cannot be halved any more is as fine as numbers allow.
         let halvable = middle > t0.min(t1) && middle < t0.max(t1);
         if off.is_nan() {
@@ -94,11 +74,7 @@ fn old_arc_steps(radius: f64, sweep: f64, tolerance: f64) -> usize {
     let ratio = (tolerance / radius).clamp(1e-15, 1.0);
     // The angle of a chord that is this far from its arc in the middle
     let step = 2.0 * det::acos(1.0 - ratio);
-    let steps = if step > 0.0 {
-        (sweep.abs() / step).ceil()
-    } else {
-        f64::INFINITY
-    };
+    let steps = if step > 0.0 { (sweep.abs() / step).ceil() } else { f64::INFINITY };
     // A count in range, so the cast loses nothing.
     if steps >= (MAX_CURVE_POINTS + 1) as f64 {
         MAX_CURVE_POINTS + 1
@@ -119,11 +95,7 @@ fn circle_bend(radius: f64) -> impl Fn(f64, f64) -> Bend {
     move |lo: f64, hi: f64| {
         let (s, c) = bound::sin_cos(Ivl::new(lo, hi));
         let r = bound::exact(radius);
-        Bend {
-            first: [bound::neg(s) * r, c * r],
-            second: [bound::neg(c) * r, bound::neg(s) * r],
-            second_size: radius,
-        }
+        Bend { first: [bound::neg(s) * r, c * r], second: [bound::neg(c) * r, bound::neg(s) * r], second_size: radius }
     }
 }
 
@@ -143,10 +115,7 @@ fn farthest(chain: &[Point], at: &dyn Fn(f64) -> Point, from: f64, to: f64, coun
     (0..count)
         .map(|k| {
             let p = at(from + (to - from) * k as f64 / (count - 1) as f64);
-            chain
-                .windows(2)
-                .map(|w| off_chord(p, w[0], w[1]))
-                .fold(f64::INFINITY, f64::min)
+            chain.windows(2).map(|w| off_chord(p, w[0], w[1])).fold(f64::INFINITY, f64::min)
         })
         .fold(0.0, f64::max)
 }
@@ -155,9 +124,7 @@ fn farthest(chain: &[Point], at: &dyn Fn(f64) -> Point, from: f64, to: f64, coun
 /// at the chords whose x comes within `reach` of that of `p`: exact whenever the distance is at
 /// most `reach`, and more than `reach` otherwise (infinite where no chord comes that near).
 fn near_graph(chain: &[Point], p: Point, reach: f64) -> f64 {
-    let first = chain
-        .partition_point(|q| q[0] < p[0] - reach)
-        .saturating_sub(1);
+    let first = chain.partition_point(|q| q[0] < p[0] - reach).saturating_sub(1);
     chain
         .iter()
         .skip(first)
@@ -169,13 +136,7 @@ fn near_graph(chain: &[Point], p: Point, reach: f64) -> f64 {
 
 /// A spline of `degree` with `spans` spans from the dice: knots one to three apart (the ends
 /// repeated where `clamped`), control points in the square of half side `size` about the origin.
-fn random_spline(
-    dice: &mut Dice,
-    degree: usize,
-    spans: usize,
-    clamped: bool,
-    size: f64,
-) -> (Vec<f64>, Vec<Point>) {
+fn random_spline(dice: &mut Dice, degree: usize, spans: usize, clamped: bool, size: f64) -> (Vec<f64>, Vec<Point>) {
     let n = degree + spans;
     let mut knots = Vec::new();
     let mut k = 0.0;
@@ -194,39 +155,16 @@ fn random_spline(
 }
 
 fn shaft() -> External {
-    External {
-        module: 1.5,
-        teeth: 20,
-        pressure_angle: 30.0,
-        addendum: 0.5,
-        dedendum: 0.85,
-        shift: 0.0,
-        tool_tip_radius: 0.4,
-        thinning: 0.0,
-    }
+    External { module: 1.5, teeth: 20, pressure_angle: 30.0, addendum: 0.5, dedendum: 0.85, shift: 0.0, tool_tip_radius: 0.4, thinning: 0.0 }
 }
 
 fn fit() -> Fit {
-    Fit {
-        side_clearance: 0.06,
-        hub_addendum: 0.5,
-        tip_clearance: 0.2,
-        hub_fillet_radius: 0.3,
-        form_clearance: 0.05,
-    }
+    Fit { side_clearance: 0.06, hub_addendum: 0.5, tip_clearance: 0.2, hub_fillet_radius: 0.3, form_clearance: 0.05 }
 }
 
 /// A square of side 2 about the origin as four exact lines, a quarter of it as the tooth.
-fn square(half: f64, tolerance: f64) -> crate::Result<Outline> {
-    Outline::new(
-        4,
-        vec![Piece::Line {
-            from: [half, -half],
-            to: [half, half],
-            role: Role::Flank,
-        }],
-        tolerance,
-    )
+fn square(half: f64, tolerance: f64) -> solidcore::Result<Outline> {
+    Outline::new(4, vec![Piece::Line { from: [half, -half], to: [half, half], role: Role::Flank }], tolerance)
 }
 
 fn circle(centre: f64, radius: f64, sides: usize) -> Vec<Point> {
@@ -238,19 +176,14 @@ fn circle(centre: f64, radius: f64, sides: usize) -> Vec<Point> {
         .collect()
 }
 
-fn bar(x0: f64, y0: f64, x1: f64, y1: f64) -> crate::Result<Body> {
-    Body::new(
-        vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
-        Material::Inside,
-    )
+fn bar(x0: f64, y0: f64, x1: f64, y1: f64) -> solidcore::Result<Body> {
+    Body::new(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]], Material::Inside)
 }
 
 /// The slow way: whether two chords cross, each passing from one side of the other to the other
 /// side.
 fn cross(p: Point, q: Point, u: Point, v: Point) -> bool {
-    let s = |f: Point, t: Point, o: Point| {
-        (t[0] - f[0]) * (o[1] - f[1]) - (t[1] - f[1]) * (o[0] - f[0])
-    };
+    let s = |f: Point, t: Point, o: Point| (t[0] - f[0]) * (o[1] - f[1]) - (t[1] - f[1]) * (o[0] - f[0]);
     s(u, v, p) * s(u, v, q) < 0.0 && s(p, q, u) * s(p, q, v) < 0.0
 }
 
@@ -263,12 +196,7 @@ fn self_crossings(points: &[Point]) -> usize {
             if i == 0 && j == n - 1 {
                 continue;
             }
-            if cross(
-                points[i],
-                points[(i + 1) % n],
-                points[j],
-                points[(j + 1) % n],
-            ) {
+            if cross(points[i], points[(i + 1) % n], points[j], points[(j + 1) % n]) {
                 count += 1;
             }
         }
@@ -276,85 +204,34 @@ fn self_crossings(points: &[Point]) -> usize {
     count
 }
 
-fn crossing_refusal(outline: &crate::Result<Outline>) -> bool {
+fn crossing_refusal(outline: &solidcore::Result<Outline>) -> bool {
     why(outline) == Some(Why::CrossesItself)
 }
 
 #[test]
-fn outlines_of_lines_arcs_and_splines() -> crate::Result<()> {
+fn outlines_of_lines_arcs_and_splines() -> solidcore::Result<()> {
     check_outline("square", &square(1.0, 1e-3)?);
     let corners = square(1.0, 1e-3)?.points();
     let expected = [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0]];
-    assert!(
-        corners.len() == 4
-            && corners
-                .iter()
-                .zip(expected)
-                .all(|(&p, q)| super::common::dist(p, q) < 1e-12),
-        "{corners:?}"
-    );
+    assert!(corners.len() == 4 && corners.iter().zip(expected).all(|(&p, q)| super::common::dist(p, q) < 1e-12), "{corners:?}");
     // A quarter of a rounded square: a line and a corner arc.
     let rounded = Outline::new(
         4,
         vec![
-            Piece::Line {
-                from: [1.0, -0.6],
-                to: [1.0, 0.6],
-                role: Role::Flank,
-            },
-            Piece::Arc {
-                centre: [0.6, 0.6],
-                radius: 0.4,
-                start: 0.0,
-                sweep: FRAC_PI_2,
-                role: Role::Fillet,
-            },
+            Piece::Line { from: [1.0, -0.6], to: [1.0, 0.6], role: Role::Flank },
+            Piece::Arc { centre: [0.6, 0.6], radius: 0.4, start: 0.0, sweep: FRAC_PI_2, role: Role::Fillet },
         ],
         1e-6,
     )?;
     check_outline("rounded square", &rounded);
     let (low, high) = rounded.radii();
-    assert!(
-        (low - 1.0).abs() < 1e-3 && (high - (0.6 * 2f64.sqrt() + 0.4)).abs() < 1e-5,
-        "{low} {high}"
-    );
+    assert!((low - 1.0).abs() < 1e-3 && (high - (0.6 * 2f64.sqrt() + 0.4)).abs() < 1e-5, "{low} {high}");
     // Pieces that do not join, a tooth that does not close, and no teeth at all are refused.
-    let open = vec![Piece::Line {
-        from: [1.0, -1.0],
-        to: [1.0, 0.9],
-        role: Role::Flank,
-    }];
+    let open = vec![Piece::Line { from: [1.0, -1.0], to: [1.0, 0.9], role: Role::Flank }];
     assert!(Outline::new(4, open, 1e-3).is_err());
-    assert!(Outline::new(
-        0,
-        vec![Piece::Line {
-            from: [1.0, -1.0],
-            to: [1.0, 1.0],
-            role: Role::Flank
-        }],
-        1e-3
-    )
-    .is_err());
-    assert!(Outline::new(
-        3,
-        vec![Piece::Line {
-            from: [1.0, -1.0],
-            to: [1.0, 1.0],
-            role: Role::Flank
-        }],
-        1e-3
-    )
-    .is_err());
-    assert!(Outline::new(
-        4,
-        vec![Piece::Line {
-            from: [1.0, f64::NAN],
-            to: [1.0, 1.0],
-            role: Role::Flank
-        }],
-        1e-3
-    )
-    .is_err());
+    assert!(Outline::new(0, vec![Piece::Line { from: [1.0, -1.0], to: [1.0, 1.0], role: Role::Flank }], 1e-3).is_err());
+    assert!(Outline::new(3, vec![Piece::Line { from: [1.0, -1.0], to: [1.0, 1.0], role: Role::Flank }], 1e-3).is_err());
+    assert!(Outline::new(4, vec![Piece::Line { from: [1.0, f64::NAN], to: [1.0, 1.0], role: Role::Flank }], 1e-3).is_err());
     assert!(Outline::new(4, Vec::new(), 1e-3).is_err());
     Ok(())
 }
@@ -365,39 +242,21 @@ fn arc_like() -> (usize, Vec<f64>, Vec<Point>) {
     let k = 0.2652; // places the inner control points so that the curve stays near the unit circle
     let quarter = FRAC_PI_2 / 2.0;
     let (c, s) = (det::cos(quarter), det::sin(quarter));
-    let control = vec![
-        [1.0, 0.0],
-        [1.0, k],
-        [c + k * s, s - k * c],
-        [c - k * s, s + k * c],
-        [k, 1.0],
-        [0.0, 1.0],
-    ];
-    (
-        3,
-        vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0],
-        control,
-    )
+    let control = vec![[1.0, 0.0], [1.0, k], [c + k * s, s - k * c], [c - k * s, s + k * c], [k, 1.0], [0.0, 1.0]];
+    (3, vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], control)
 }
 
 #[test]
-fn a_spline_is_evaluated_and_cut_into_chords_within_the_tolerance() -> crate::Result<()> {
+fn a_spline_is_evaluated_and_cut_into_chords_within_the_tolerance() -> solidcore::Result<()> {
     let (degree, knots, control) = arc_like();
     assert_eq!(bspline::range(degree, &knots, &control)?, (0.0, 1.0));
-    assert_eq!(
-        bspline::breaks(degree, &knots, &control)?,
-        vec![0.0, 0.5, 1.0]
-    );
+    assert_eq!(bspline::breaks(degree, &knots, &control)?, vec![0.0, 0.5, 1.0]);
     assert_eq!(bspline::point(degree, &knots, &control, 0.0)?, [1.0, 0.0]);
     assert_eq!(bspline::point(degree, &knots, &control, 1.0)?, [0.0, 1.0]);
     assert_eq!(bspline::point(degree, &knots, &control, 7.0)?, [0.0, 1.0]); // taken into the range
     for i in 0..=100 {
         let [x, y] = bspline::point(degree, &knots, &control, f64::from(i) / 100.0)?;
-        assert!(
-            (det::hypot(x, y) - 1.0).abs() < 2e-4,
-            "at {i}: {}",
-            det::hypot(x, y)
-        );
+        assert!((det::hypot(x, y) - 1.0).abs() < 2e-4, "at {i}: {}", det::hypot(x, y));
     }
     // A straight spline of degree 1 is its control polygon.
     let line = bspline::point(1, &[0.0, 0.0, 1.0, 1.0], &[[0.0, 0.0], [2.0, 4.0]], 0.25)?;
@@ -405,12 +264,7 @@ fn a_spline_is_evaluated_and_cut_into_chords_within_the_tolerance() -> crate::Re
 
     // As a piece of an outline: four of them around the axis, cut into chords within the tolerance.
     for tolerance in [1e-2, 1e-4, 1e-6] {
-        let piece = Piece::Spline {
-            degree,
-            knots: knots.clone(),
-            control: control.clone(),
-            role: Role::Tip,
-        };
+        let piece = Piece::Spline { degree, knots: knots.clone(), control: control.clone(), role: Role::Tip };
         let outline = Outline::new(4, vec![piece], tolerance)?;
         check_outline("spline circle", &outline);
         let points = outline.points();
@@ -418,10 +272,7 @@ fn a_spline_is_evaluated_and_cut_into_chords_within_the_tolerance() -> crate::Re
             let middle = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
             // The chord's middle is inside the curve by at most the tolerance (the curve itself is
             // within 2e-4 of the circle).
-            assert!(
-                1.0 - det::hypot(middle[0], middle[1]) < tolerance + 2e-4,
-                "{tolerance}"
-            );
+            assert!(1.0 - det::hypot(middle[0], middle[1]) < tolerance + 2e-4, "{tolerance}");
         }
         assert!(points.len() >= 8, "{}", points.len());
     }
@@ -435,17 +286,7 @@ fn what_is_not_a_spline_is_refused() {
         bspline::range(degree, knots, control).is_err()
             && bspline::point(degree, knots, control, 0.5).is_err()
             && bspline::breaks(degree, knots, control).is_err()
-            && Outline::new(
-                4,
-                vec![Piece::Spline {
-                    degree,
-                    knots: knots.to_vec(),
-                    control: control.to_vec(),
-                    role: Role::Tip,
-                }],
-                1e-3,
-            )
-            .is_err()
+            && Outline::new(4, vec![Piece::Spline { degree, knots: knots.to_vec(), control: control.to_vec(), role: Role::Tip }], 1e-3).is_err()
     };
     assert!(refused(0, &knots, &control));
     assert!(refused(10, &knots, &control));
@@ -459,16 +300,12 @@ fn what_is_not_a_spline_is_refused() {
     not_finite[2][1] = f64::INFINITY;
     assert!(refused(degree, &knots, &not_finite));
     assert!(refused(degree, &[0.0; 10], &control)); // no range
-    assert!(refused(
-        1,
-        &[0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
-        &[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
-    )); // breaks at 0.5
+    assert!(refused(1, &[0.0, 0.0, 0.5, 0.5, 1.0, 1.0], &[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])); // breaks at 0.5
     assert!(bspline::point(degree, &knots, &control, f64::NAN).is_err());
 }
 
 #[test]
-fn a_checked_spline_gives_exactly_the_points_bspline_point_gives() -> crate::Result<()> {
+fn a_checked_spline_gives_exactly_the_points_bspline_point_gives() -> solidcore::Result<()> {
     let mut dice = Dice(0x5B1);
     let mut compared = 0;
     for round in 0..600 {
@@ -490,20 +327,10 @@ fn a_checked_spline_gives_exactly_the_points_bspline_point_gives() -> crate::Res
             knots[..degree].fill(from);
             knots[n + 1..].fill(to);
         }
-        let control: Vec<Point> = (0..n)
-            .map(|_| {
-                [
-                    (dice.roll() % 10_000) as f64 / 100.0 - 50.0,
-                    (dice.roll() % 10_000) as f64 / 100.0 - 50.0,
-                ]
-            })
-            .collect();
+        let control: Vec<Point> =
+            (0..n).map(|_| [(dice.roll() % 10_000) as f64 / 100.0 - 50.0, (dice.roll() % 10_000) as f64 / 100.0 - 50.0]).collect();
         let checked = bspline::Checked::new(degree, &knots, &control);
-        assert_eq!(
-            checked.is_ok(),
-            bspline::range(degree, &knots, &control).is_ok(),
-            "round {round}"
-        );
+        assert_eq!(checked.is_ok(), bspline::range(degree, &knots, &control).is_ok(), "round {round}");
         let Ok(spline) = checked else { continue };
         let (from, to) = bspline::range(degree, &knots, &control)?;
         // Every knot, the middles between them, beyond either end, and places in between.
@@ -515,8 +342,7 @@ fn a_checked_spline_gives_exactly_the_points_bspline_point_gives() -> crate::Res
             let expected = bspline::point(degree, &knots, &control, t)?;
             let found = lift(spline.point(t))?;
             assert!(
-                expected[0].to_bits() == found[0].to_bits()
-                    && expected[1].to_bits() == found[1].to_bits(),
+                expected[0].to_bits() == found[0].to_bits() && expected[1].to_bits() == found[1].to_bits(),
                 "round {round}, degree {degree}, at {t}: {found:?} for {expected:?}"
             );
             compared += 1;
@@ -528,7 +354,7 @@ fn a_checked_spline_gives_exactly_the_points_bspline_point_gives() -> crate::Res
 }
 
 #[test]
-fn a_long_spline_is_cut_into_chords_without_checking_it_at_every_point() -> crate::Result<()> {
+fn a_long_spline_is_cut_into_chords_without_checking_it_at_every_point() -> solidcore::Result<()> {
     // A spline of degree 1 with 2,000 spans along a quarter circle: one tooth of four.
     let spans = 2_000_usize;
     let control: Vec<Point> = (0..=spans)
@@ -537,15 +363,8 @@ fn a_long_spline_is_cut_into_chords_without_checking_it_at_every_point() -> crat
             [det::cos(a), det::sin(a)]
         })
         .collect();
-    let knots: Vec<f64> = (0..spans + 3)
-        .map(|j| j.saturating_sub(1).min(spans) as f64)
-        .collect();
-    let piece = Piece::Spline {
-        degree: 1,
-        knots,
-        control,
-        role: Role::Tip,
-    };
+    let knots: Vec<f64> = (0..spans + 3).map(|j| j.saturating_sub(1).min(spans) as f64).collect();
+    let piece = Piece::Spline { degree: 1, knots, control, role: Role::Tip };
     bspline::VISITED.with(|v| v.set(0));
     let outline = Outline::new(4, vec![piece], 1e-3)?;
     let visited = bspline::VISITED.with(std::cell::Cell::get);
@@ -559,26 +378,17 @@ fn a_long_spline_is_cut_into_chords_without_checking_it_at_every_point() -> crat
 }
 
 #[test]
-fn turning_is_checked() -> crate::Result<()> {
+fn turning_is_checked() -> solidcore::Result<()> {
     let pair = spline_pair(&shaft(), &fit(), 1e-3)?;
     assert!(pair.through(0.0, 1.0, 0, 0.5).is_err());
     assert!(pair.through(0.0, 1.0, 1_000_000, 0.5).is_err());
     assert!(pair.through(0.0, f64::NAN, 3, 0.5).is_err());
     assert!(pair.gap_at(f64::INFINITY, 0.5).is_err());
     assert!(pair.gap_at(0.0, -1.0).is_err());
-    let lost = Pair {
-        second_start: f64::NAN,
-        ..pair.clone()
-    };
+    let lost = Pair { second_start: f64::NAN, ..pair.clone() };
     assert!(lost.gap_at(0.0, 0.5).is_err());
     // Parts too far apart to be within reach: nothing is found, which is not an error.
-    let apart = Pair {
-        second: Part {
-            axis: [500.0, 0.0],
-            ..pair.second.clone()
-        },
-        ..pair
-    };
+    let apart = Pair { second: Part { axis: [500.0, 0.0], ..pair.second.clone() }, ..pair };
     let gaps = apart.through_a_cycle(3, 0.5)?;
     assert!(gaps.least.is_none() && gaps.most.is_none());
     Ok(())
@@ -588,15 +398,12 @@ fn turning_is_checked() -> crate::Result<()> {
 /// `MOST_TURNING_WORK` is refused before its first step, saying so, though each step on its own
 /// could be measured; fewer steps of the same pair are measured.
 #[test]
-fn a_turn_of_too_many_steps_for_its_outlines_is_refused_before_it_starts() -> crate::Result<()> {
+fn a_turn_of_too_many_steps_for_its_outlines_is_refused_before_it_starts() -> solidcore::Result<()> {
     let pair = spline_pair(&shaft(), &fit(), 1e-3)?;
     let points = pair.first.outline.points().len() + pair.second.outline.points().len();
     // Every point of both outlines is looked from at every step, so the most steps are too many for
     // these.
-    assert!(
-        points as f64 * f64::from(MAX_STEPS) > MOST_TURNING_WORK as f64,
-        "{points} points"
-    );
+    assert!(points as f64 * f64::from(MAX_STEPS) > MOST_TURNING_WORK as f64, "{points} points");
     let refused = pair.through(0.0, 1.0, MAX_STEPS, 0.5);
     assert!(why(&refused) == Some(Why::TooMuchTurning), "{refused:?}");
     assert!(pair.gap_at(0.0, 0.5).is_ok());
@@ -605,32 +412,11 @@ fn a_turn_of_too_many_steps_for_its_outlines_is_refused_before_it_starts() -> cr
 }
 
 #[test]
-fn a_tiny_reach_is_measured_whatever_it_is() -> crate::Result<()> {
+fn a_tiny_reach_is_measured_whatever_it_is() -> solidcore::Result<()> {
     // Two 40-sided circles 0.5 apart; a reach of 1e-300 must not take seconds per call.
-    let (a, b) = (
-        Body::new(circle(0.0, 5.0, 40), Material::Inside)?,
-        Body::new(circle(10.5, 5.0, 40), Material::Inside)?,
-    );
-    let (big_a, big_b) = (
-        Body::new(circle(0.0, 5.0, 20_000), Material::Inside)?,
-        Body::new(circle(10.5, 5.0, 20_000), Material::Inside)?,
-    );
-    for reach in [
-        1e-300,
-        f64::MIN_POSITIVE,
-        1e-200,
-        1e-30,
-        1e-12,
-        1e-9,
-        2e-8,
-        1e-7,
-        1e-5,
-        1e-3,
-        0.4,
-        0.6,
-        5.0,
-        1e5,
-    ] {
+    let (a, b) = (Body::new(circle(0.0, 5.0, 40), Material::Inside)?, Body::new(circle(10.5, 5.0, 40), Material::Inside)?);
+    let (big_a, big_b) = (Body::new(circle(0.0, 5.0, 20_000), Material::Inside)?, Body::new(circle(10.5, 5.0, 20_000), Material::Inside)?);
+    for reach in [1e-300, f64::MIN_POSITIVE, 1e-200, 1e-30, 1e-12, 1e-9, 2e-8, 1e-7, 1e-5, 1e-3, 0.4, 0.6, 5.0, 1e5] {
         for (x, y) in [(&a, &b), (&big_a, &big_b)] {
             let found = gap(x, y, reach);
             match (out_of_range(&found), why(&found), &found) {
@@ -640,18 +426,11 @@ fn a_tiny_reach_is_measured_whatever_it_is() -> crate::Result<()> {
                 }
                 // Fine outlines looked at from far: more comparisons than one measurement may make.
                 (_, Some(Why::MeasureTooIntricate), _) => {
-                    assert!(
-                        x.points().len() > 1000 && reach >= 5.0,
-                        "reach {reach:e}: {}",
-                        Why::MeasureTooIntricate
-                    );
+                    assert!(x.points().len() > 1000 && reach >= 5.0, "reach {reach:e}: {}", Why::MeasureTooIntricate);
                 }
                 (_, _, Err(e)) => panic!("reach {reach:e}: {e}"),
                 (_, _, Ok(None)) => assert!(reach < 0.5 - 1e-3, "reach {reach:e}: nothing found"),
-                (_, _, Ok(Some(g))) => assert!(
-                    reach >= 0.49 && (g.distance - 0.5).abs() < 0.002,
-                    "reach {reach:e}: {g:?}"
-                ),
+                (_, _, Ok(Some(g))) => assert!(reach >= 0.49 && (g.distance - 0.5).abs() < 0.002, "reach {reach:e}: {g:?}"),
             }
         }
     }
@@ -659,17 +438,14 @@ fn a_tiny_reach_is_measured_whatever_it_is() -> crate::Result<()> {
 }
 
 #[test]
-fn a_tiny_reach_still_finds_overlaps_and_contact() -> crate::Result<()> {
+fn a_tiny_reach_still_finds_overlaps_and_contact() -> solidcore::Result<()> {
     // With a reach far below the spacing of the points looked from along a chord, crossings are
     // still found.
     let across = bar(-50.0, -1.0, 50.0, 1.0)?;
     let upright = bar(-1.0, -50.0, 1.0, 50.0)?;
     for reach in [1e-7, 1e-6, 1e-4] {
         let found = gap(&across, &upright, reach)?.map_or(f64::NAN, |g| g.distance);
-        assert!(
-            found < 0.0 && found >= -reach - 1e-12,
-            "reach {reach}: {found}"
-        );
+        assert!(found < 0.0 && found >= -reach - 1e-12, "reach {reach}: {found}");
         // Touching side on side: nothing between them, found from the corners.
         let beside = bar(50.0, -1.0, 60.0, 1.0)?;
         let touching = gap(&across, &beside, reach)?.map_or(f64::NAN, |g| g.distance);
@@ -683,11 +459,8 @@ fn a_tiny_reach_still_finds_overlaps_and_contact() -> crate::Result<()> {
 }
 
 #[test]
-fn parts_that_are_not_at_a_finite_place_are_refused_by_the_measurement() -> crate::Result<()> {
-    let square = Body::new(
-        vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
-        Material::Inside,
-    )?;
+fn parts_that_are_not_at_a_finite_place_are_refused_by_the_measurement() -> solidcore::Result<()> {
+    let square = Body::new(vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]], Material::Inside)?;
     for (angle, axis) in [
         (f64::NAN, [0.0, 0.0]),
         (f64::INFINITY, [0.0, 0.0]),
@@ -699,77 +472,31 @@ fn parts_that_are_not_at_a_finite_place_are_refused_by_the_measurement() -> crat
         let lost = square.placed(angle, axis);
         for reach in [0.5, 1e5] {
             assert!(gap(&square, &lost, reach).is_err(), "{angle} {axis:?}");
-            assert!(
-                gap(&lost, &square, reach).is_err(),
-                "{angle} {axis:?} the other way round"
-            );
+            assert!(gap(&lost, &square, reach).is_err(), "{angle} {axis:?} the other way round");
         }
     }
     // Through a pair: a first part's axis that is not at a finite place is refused too.
-    let round = Outline::new(
-        1,
-        vec![Piece::Arc {
-            centre: [0.0, 0.0],
-            radius: 5.0,
-            start: 0.0,
-            sweep: TAU,
-            role: Role::Tip,
-        }],
-        1e-4,
-    )?;
+    let round = Outline::new(1, vec![Piece::Arc { centre: [0.0, 0.0], radius: 5.0, start: 0.0, sweep: TAU, role: Role::Tip }], 1e-4)?;
     let pair = Pair {
-        first: Part {
-            outline: round.clone(),
-            material: Material::Inside,
-            axis: [0.0, 0.0],
-        },
-        second: Part {
-            outline: round,
-            material: Material::Inside,
-            axis: [10.5, 0.0],
-        },
+        first: Part { outline: round.clone(), material: Material::Inside, axis: [0.0, 0.0] },
+        second: Part { outline: round, material: Material::Inside, axis: [10.5, 0.0] },
         motion: Motion::Turning { ratio: -1.0 },
         second_start: 0.0,
         cycle: 1.0,
     };
-    assert!(pair
-        .gap_at(0.0, 1.0)?
-        .is_some_and(|g| (g.distance - 0.5).abs() < 1e-3));
+    assert!(pair.gap_at(0.0, 1.0)?.is_some_and(|g| (g.distance - 0.5).abs() < 1e-3));
     for v in [f64::NAN, f64::INFINITY, 1e300] {
-        let lost = Pair {
-            first: Part {
-                axis: [v, 0.0],
-                ..pair.first.clone()
-            },
-            ..pair.clone()
-        };
-        assert!(
-            lost.gap_at(0.0, 1.0).is_err() && lost.through_a_cycle(2, 1.0).is_err(),
-            "{v}"
-        );
+        let lost = Pair { first: Part { axis: [v, 0.0], ..pair.first.clone() }, ..pair.clone() };
+        assert!(lost.gap_at(0.0, 1.0).is_err() && lost.through_a_cycle(2, 1.0).is_err(), "{v}");
     }
     Ok(())
 }
 
 #[test]
 fn a_pentagram_a_bow_tie_and_a_clockwise_square_are_refused() {
-    let star: Vec<Point> = (0..5)
-        .map(|k| {
-            [
-                10.0 * det::cos(TAU * f64::from(2 * k) / 5.0),
-                10.0 * det::sin(TAU * f64::from(2 * k) / 5.0),
-            ]
-        })
-        .collect();
-    let lines = |p: &[Point]| -> Vec<Piece> {
-        (0..p.len())
-            .map(|k| Piece::Line {
-                from: p[k],
-                to: p[(k + 1) % p.len()],
-                role: Role::Flank,
-            })
-            .collect()
-    };
+    let star: Vec<Point> = (0..5).map(|k| [10.0 * det::cos(TAU * f64::from(2 * k) / 5.0), 10.0 * det::sin(TAU * f64::from(2 * k) / 5.0)]).collect();
+    let lines =
+        |p: &[Point]| -> Vec<Piece> { (0..p.len()).map(|k| Piece::Line { from: p[k], to: p[(k + 1) % p.len()], role: Role::Flank }).collect() };
     assert!(crossing_refusal(&Outline::new(1, lines(&star), 0.01)));
     assert!(Body::new(star, Material::Inside).is_err());
     let bow = [[1.0, 1.0], [-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0]];
@@ -805,11 +532,7 @@ fn involute_outlines_are_accepted_exactly_when_they_do_not_cross_themselves() {
         let outline = g.outline(tolerance);
         if let Ok(o) = &outline {
             accepted += 1;
-            assert_eq!(
-                self_crossings(&o.points()),
-                0,
-                "accepted but crossing itself: {g:?}"
-            );
+            assert_eq!(self_crossings(&o.points()), 0, "accepted but crossing itself: {g:?}");
         }
         if crossing_refusal(&outline) {
             crossing += 1;
@@ -821,36 +544,16 @@ fn involute_outlines_are_accepted_exactly_when_they_do_not_cross_themselves() {
             for shift in [-0.6, -0.4, -0.2, 0.0] {
                 for tool_tip_radius in [0.0, 0.3] {
                     for thinning in [0.0, 0.1] {
-                        let g = External {
-                            module: 2.0,
-                            teeth,
-                            pressure_angle,
-                            addendum: 1.0,
-                            dedendum: 1.25,
-                            shift,
-                            tool_tip_radius,
-                            thinning,
-                        };
+                        let g = External { module: 2.0, teeth, pressure_angle, addendum: 1.0, dedendum: 1.25, shift, tool_tip_radius, thinning };
                         check(g, 0.002);
                     }
                 }
             }
         }
     }
-    let x12 = External {
-        module: 2.0,
-        teeth: 6,
-        pressure_angle: 14.5,
-        addendum: 1.0,
-        dedendum: 1.25,
-        shift: -0.6,
-        tool_tip_radius: 0.0,
-        thinning: 0.0,
-    };
-    assert!(
-        x12.outline(0.002).is_err(),
-        "a shaft whose outline would cross itself in twelve places"
-    );
+    let x12 =
+        External { module: 2.0, teeth: 6, pressure_angle: 14.5, addendum: 1.0, dedendum: 1.25, shift: -0.6, tool_tip_radius: 0.0, thinning: 0.0 };
+    assert!(x12.outline(0.002).is_err(), "a shaft whose outline would cross itself in twelve places");
     // Random sweeps over plausible ranges.
     let f = |d: &mut Dice, lo: f64, hi: f64| lo + (hi - lo) * (d.roll() % 10000) as f64 / 10000.0;
     for round in 0..3000 {
@@ -858,29 +561,13 @@ fn involute_outlines_are_accepted_exactly_when_they_do_not_cross_themselves() {
         let module = f(&mut dice, 0.5, 4.0);
         let g = External {
             module,
-            teeth: if wide {
-                3 + (dice.roll() % 40) as u32
-            } else {
-                8 + (dice.roll() % 40) as u32
-            },
-            pressure_angle: if wide {
-                f(&mut dice, 8.0, 40.0)
-            } else {
-                f(&mut dice, 14.0, 25.0)
-            },
+            teeth: if wide { 3 + (dice.roll() % 40) as u32 } else { 8 + (dice.roll() % 40) as u32 },
+            pressure_angle: if wide { f(&mut dice, 8.0, 40.0) } else { f(&mut dice, 14.0, 25.0) },
             addendum: f(&mut dice, 0.3, 1.8),
             dedendum: f(&mut dice, 0.5, 2.0),
-            shift: if wide {
-                f(&mut dice, -1.5, 2.0)
-            } else {
-                f(&mut dice, -0.5, 1.0)
-            },
+            shift: if wide { f(&mut dice, -1.5, 2.0) } else { f(&mut dice, -0.5, 1.0) },
             tool_tip_radius: f(&mut dice, 0.0, 0.8),
-            thinning: if wide {
-                f(&mut dice, 0.0, 0.4)
-            } else {
-                f(&mut dice, 0.0, 0.15)
-            },
+            thinning: if wide { f(&mut dice, 0.0, 0.4) } else { f(&mut dice, 0.0, 0.15) },
         };
         check(g, 0.01 * module);
     }
@@ -909,7 +596,7 @@ fn holds(range: Ivl, x: f64) -> bool {
 /// quadratic and the chord bound of a circle's arc; and a curve sampled against the direction of
 /// its chords keeps the bound across them.
 #[test]
-fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
+fn bound_enclosures_hold_dense_values() -> solidcore::Result<()> {
     let mut dice = Dice(0xB0D);
     let mut unit = || (dice.roll() % 1_000_001) as f64 / 1_000_000.0;
     let mut looked = 0_usize;
@@ -923,47 +610,24 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
             // The enclosure is proved; the platform's value is only good in practice, so it is
             // looked for within a few units in the last place of the enclosure.
             let (sine, cosine) = det::sin_cos(t);
-            assert!(
-                beside(s, sine) && beside(c, cosine),
-                "at {t} in [{lo}, {hi}]: sin {sine} in {s:?}, cos {cosine} in {c:?}"
-            );
+            assert!(beside(s, sine) && beside(c, cosine), "at {t} in [{lo}, {hi}]: sin {sine} in {s:?}, cos {cosine} in {c:?}");
             looked += 1;
         }
     }
     assert_eq!(looked, 200_000);
     // The sine, cosine and arc tangent of one number, from their series: the platform's values lie
     // beside them, they are close, and what has no enclosure is the whole range.
-    for x in [
-        0.0,
-        -0.0,
-        1e-300,
-        f64::MIN_POSITIVE,
-        -3.7e-5,
-        0.5,
-        -1.0,
-        PI,
-        1e300,
-    ] {
+    for x in [0.0, -0.0, 1e-300, f64::MIN_POSITIVE, -3.7e-5, 0.5, -1.0, PI, 1e300] {
         let (s, c) = bound::sin_cos_at(x);
         if x.abs() <= 1e6 {
             let (sine, cosine) = det::sin_cos(x);
-            assert!(
-                beside(s, sine) && beside(c, cosine),
-                "{x:e}: sin {sine:e} in {s:?}, cos {cosine:e} in {c:?}"
-            );
-            assert!(
-                s.hi - s.lo < 1e-9 && c.hi - c.lo < 1e-9,
-                "{x:e}: {s:?} {c:?}"
-            );
+            assert!(beside(s, sine) && beside(c, cosine), "{x:e}: sin {sine:e} in {s:?}, cos {cosine:e} in {c:?}");
+            assert!(s.hi - s.lo < 1e-9 && c.hi - c.lo < 1e-9, "{x:e}: {s:?} {c:?}");
         } else {
             assert_eq!((s.lo, s.hi, c.lo, c.hi), (-1.0, 1.0, -1.0, 1.0), "{x:e}");
         }
         let a = bound::atan_at(x);
-        assert!(
-            beside(a, det::atan(x)),
-            "atan {x:e}: {} in {a:?}",
-            det::atan(x)
-        );
+        assert!(beside(a, det::atan(x)), "atan {x:e}: {} in {a:?}", det::atan(x));
         assert!(a.hi - a.lo < 1e-14, "atan {x:e}: {a:?}");
     }
     // Exact cases: the sine and cosine of 0, the arc tangent of 1 (a quarter of pi) and of what
@@ -971,10 +635,7 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
     let (s, c) = bound::sin_cos_at(0.0);
     assert!(holds(s, 0.0) && holds(c, 1.0), "{s:?} {c:?}");
     let quarter = bound::atan_at(1.0);
-    assert!(
-        quarter.lo <= next_up(PI) / 4.0 && quarter.hi >= PI / 4.0,
-        "{quarter:?}"
-    );
+    assert!(quarter.lo <= next_up(PI) / 4.0 && quarter.hi >= PI / 4.0, "{quarter:?}");
     let far = bound::atan_at(f64::INFINITY);
     assert!(far.lo <= FRAC_PI_2 && far.hi > FRAC_PI_2, "{far:?}");
     assert_eq!(bound::atan_at(f64::NAN).lo, f64::NEG_INFINITY);
@@ -984,23 +645,14 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
     // bound of it.
     let held = [Ivl::new(1.0, 2.0), Ivl::new(-1.0, 1.0)];
     let farthest_corner = bound::off([0.0, 0.0], held);
-    assert!(
-        farthest_corner >= 5f64.sqrt() && farthest_corner < 5f64.sqrt() * (1.0 + 1e-14),
-        "{farthest_corner}"
-    );
+    assert!(farthest_corner >= 5f64.sqrt() && farthest_corner < 5f64.sqrt() * (1.0 + 1e-14), "{farthest_corner}");
     assert_eq!(bound::off([f64::NAN, 0.0], held), f64::INFINITY);
     let length = bound::apart([3.0, 0.0], [0.0, 4.0]);
     assert!((5.0..5.0 * (1.0 + 1e-14)).contains(&length), "{length}");
     let pi = bound::pi();
     assert!(pi.lo == PI && pi.hi > PI, "{pi:?}");
     // Squares: never negative, and exactly 0 below where the interval holds 0.
-    for (lo, hi) in [
-        (-1.0, 2.0),
-        (0.0, 0.0),
-        (-3.0, 0.0),
-        (0.0, 1e-200),
-        (-1e-170, 1e-170),
-    ] {
+    for (lo, hi) in [(-1.0, 2.0), (0.0, 0.0), (-3.0, 0.0), (0.0, 1e-200), (-1e-170, 1e-170)] {
         let square = bound::sqr(Ivl::new(lo, hi));
         assert!(square.lo == 0.0, "[{lo}, {hi}]: {square:?}");
         for k in 0..=10 {
@@ -1024,12 +676,7 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
     assert!(ray.lo < -FRAC_PI_2 && ray.hi > 0.0, "{ray:?}");
     assert_eq!(bound::atan_over(Ivl::new(f64::NAN, 0.0)).hi, f64::INFINITY);
     // The Taylor forms of a quadratic hold its values; every number here is exact in doubles.
-    for (a, b, c) in [
-        (0.75, 1.25, 2.0),
-        (-4.0, -2.5, -3.0),
-        (0.75, 0.0, 0.5),
-        (-4.0, 1.25, -1.0),
-    ] {
+    for (a, b, c) in [(0.75, 1.25, 2.0), (-4.0, -2.5, -3.0), (0.75, 0.0, 0.5), (-4.0, 1.25, -1.0)] {
         let f = |x: f64| a + b * x + c * x * x;
         let value = |x: f64| {
             let x = bound::exact(x);
@@ -1041,10 +688,8 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
             for r in [0.125, 0.5, 1.0] {
                 let centred = bound::taylor(value(m), slope(m), curvature, r);
                 let (start, end) = (m - r, m + r);
-                let forward =
-                    bound::taylor_from_end(value(start), slope(start), curvature, 2.0 * r, true);
-                let backward =
-                    bound::taylor_from_end(value(end), slope(end), curvature, 2.0 * r, false);
+                let forward = bound::taylor_from_end(value(start), slope(start), curvature, 2.0 * r, true);
+                let backward = bound::taylor_from_end(value(end), slope(end), curvature, 2.0 * r, false);
                 for k in -32..=32 {
                     let x = m + r * f64::from(k) / 32.0;
                     let y = f(x);
@@ -1071,14 +716,8 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
             let proved = bound::chord_bound(width, p0, p1, e, &bend);
             let swapped = bound::chord_bound(width, p1, p0, e, &bend);
             let label = format!("radius {radius}, from {t0} by {h}");
-            assert!(
-                proved >= sagitta && proved <= by_size * (1.0 + 1e-12),
-                "{label}: by size {by_size:e}, proved {proved:e}, sagitta {sagitta:e}"
-            );
-            assert!(
-                proved <= 2.0 * (sagitta + e),
-                "{label}: proved {proved:e}, sagitta {sagitta:e}"
-            );
+            assert!(proved >= sagitta && proved <= by_size * (1.0 + 1e-12), "{label}: by size {by_size:e}, proved {proved:e}, sagitta {sagitta:e}");
+            assert!(proved <= 2.0 * (sagitta + e), "{label}: proved {proved:e}, sagitta {sagitta:e}");
             assert_eq!(swapped.to_bits(), proved.to_bits(), "{label}");
         }
     }
@@ -1092,11 +731,7 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
     assert_eq!(forward.len(), backward.len());
     for chain in [&forward, &backward] {
         let far = farthest(chain, &at, 0.3, 1.7, 10_000);
-        assert!(
-            far <= tolerance + 1e-12,
-            "{far} with {} points",
-            chain.len()
-        );
+        assert!(far <= tolerance + 1e-12, "{far} with {} points", chain.len());
     }
     // A parabola run along a straight line: its second derivative lies along every chord, so the
     // part of it across a chord is nothing and the first eight chords are proved either way, where
@@ -1104,11 +739,7 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
     let line = |t: f64| [t * t, 0.5 * (t * t)];
     let line_bend = |lo: f64, hi: f64| {
         let t = Ivl::new(lo, hi);
-        Bend {
-            first: [bound::exact(2.0) * t, t],
-            second: [bound::exact(2.0), bound::exact(1.0)],
-            second_size: 5f64.sqrt() * (1.0 + 1e-15),
-        }
+        Bend { first: [bound::exact(2.0) * t, t], second: [bound::exact(2.0), bound::exact(1.0)], second_size: 5f64.sqrt() * (1.0 + 1e-15) }
     };
     // A product and a halving: correctly rounded, so the point's error is counted.
     let line_off = |t: f64, _: Point| 8.0 * UNIT * t * t;
@@ -1124,7 +755,7 @@ fn bound_enclosures_hold_dense_values() -> crate::Result<()> {
 /// hold the first and second derivatives, measured by central differences (Richardson's, so that
 /// the differences' own error stays below the slack), and the rounding is positive.
 #[test]
-fn span_bends_hold_the_spline() -> crate::Result<()> {
+fn span_bends_hold_the_spline() -> solidcore::Result<()> {
     let mut dice = Dice(0x5BE);
     let mut looked = 0_usize;
     for round in 0..180 {
@@ -1132,14 +763,7 @@ fn span_bends_hold_the_spline() -> crate::Result<()> {
         let spans = 1 + dice.roll() % 4;
         let (knots, control) = random_spline(&mut dice, degree, spans, round % 2 == 0, 1.0);
         let point = |t: f64| bspline::point(degree, &knots, &control, t);
-        let (h1, h2) = (
-            det::powi(2f64, -12),
-            if degree <= 5 {
-                det::powi(2f64, -7)
-            } else {
-                det::powi(2f64, -9)
-            },
-        );
+        let (h1, h2) = (det::powi(2f64, -12), if degree <= 5 { det::powi(2f64, -7) } else { det::powi(2f64, -9) });
         for span in degree..control.len() {
             let (a, b) = (knots[span], knots[span + 1]);
             if !(a < b) {
@@ -1147,30 +771,21 @@ fn span_bends_hold_the_spline() -> crate::Result<()> {
             }
             let bend = bspline::span_bend(degree, &knots, &control, span);
             let rounding = bspline::span_rounding(degree, &control, span);
-            assert!(
-                rounding > 0.0 && rounding.is_finite(),
-                "degree {degree}, span {span}: {rounding}"
-            );
+            assert!(rounding > 0.0 && rounding.is_finite(), "degree {degree}, span {span}: {rounding}");
             // The first and second derivative at `t`, by Richardson's central differences.
-            let derivatives = |t: f64| -> crate::Result<(Point, Point)> {
+            let derivatives = |t: f64| -> solidcore::Result<(Point, Point)> {
                 let p = point(t)?;
-                let first_at = |h: f64| -> crate::Result<Point> {
+                let first_at = |h: f64| -> solidcore::Result<Point> {
                     let (u, v) = (point(t + h)?, point(t - h)?);
                     Ok([(u[0] - v[0]) / (2.0 * h), (u[1] - v[1]) / (2.0 * h)])
                 };
-                let second_at = |h: f64| -> crate::Result<Point> {
+                let second_at = |h: f64| -> solidcore::Result<Point> {
                     let (u, v) = (point(t + h)?, point(t - h)?);
-                    Ok([
-                        (u[0] - 2.0 * p[0] + v[0]) / (h * h),
-                        (u[1] - 2.0 * p[1] + v[1]) / (h * h),
-                    ])
+                    Ok([(u[0] - 2.0 * p[0] + v[0]) / (h * h), (u[1] - 2.0 * p[1] + v[1]) / (h * h)])
                 };
                 let (d1, d2) = (first_at(h1)?, first_at(h1 / 2.0)?);
                 let (s1, s2) = (second_at(h2)?, second_at(h2 / 2.0)?);
-                Ok((
-                    [0, 1].map(|i| (4.0 * d2[i] - d1[i]) / 3.0),
-                    [0, 1].map(|i| (4.0 * s2[i] - s1[i]) / 3.0),
-                ))
+                Ok(([0, 1].map(|i| (4.0 * d2[i] - d1[i]) / 3.0), [0, 1].map(|i| (4.0 * s2[i] - s1[i]) / 3.0)))
             };
             // The whole span, then parts of it (`stretch_bend`): the whole again from its own
             // Bezier points, a quarter of it, and a thousandth about its middle. A part's boxes
@@ -1178,51 +793,18 @@ fn span_bends_hold_the_spline() -> crate::Result<()> {
             let width = b - a;
             let parts = [
                 (a, b, bend),
-                (
-                    a,
-                    b,
-                    bspline::stretch_bend(degree, &knots, &control, span, a, b),
-                ),
-                (
-                    a + 0.1 * width,
-                    a + 0.35 * width,
-                    bspline::stretch_bend(
-                        degree,
-                        &knots,
-                        &control,
-                        span,
-                        a + 0.1 * width,
-                        a + 0.35 * width,
-                    ),
-                ),
+                (a, b, bspline::stretch_bend(degree, &knots, &control, span, a, b)),
+                (a + 0.1 * width, a + 0.35 * width, bspline::stretch_bend(degree, &knots, &control, span, a + 0.1 * width, a + 0.35 * width)),
                 (
                     a + 0.4995 * width,
                     a + 0.5005 * width,
-                    bspline::stretch_bend(
-                        degree,
-                        &knots,
-                        &control,
-                        span,
-                        a + 0.4995 * width,
-                        a + 0.5005 * width,
-                    ),
+                    bspline::stretch_bend(degree, &knots, &control, span, a + 0.4995 * width, a + 0.5005 * width),
                 ),
             ];
             for (lo, hi, part) in parts {
-                assert!(
-                    part.second_size <= bend.second_size,
-                    "degree {degree}, span {span}, [{lo}, {hi}]: {part:?} against {bend:?}"
-                );
-                for (inner, outer) in part
-                    .first
-                    .into_iter()
-                    .chain(part.second)
-                    .zip(bend.first.into_iter().chain(bend.second))
-                {
-                    assert!(
-                        inner.lo >= outer.lo && inner.hi <= outer.hi,
-                        "degree {degree}, span {span}, [{lo}, {hi}]: {inner:?} in {outer:?}"
-                    );
+                assert!(part.second_size <= bend.second_size, "degree {degree}, span {span}, [{lo}, {hi}]: {part:?} against {bend:?}");
+                for (inner, outer) in part.first.into_iter().chain(part.second).zip(bend.first.into_iter().chain(bend.second)) {
+                    assert!(inner.lo >= outer.lo && inner.hi <= outer.hi, "degree {degree}, span {span}, [{lo}, {hi}]: {inner:?} in {outer:?}");
                 }
                 for k in 0..50 {
                     let t = lo + (hi - lo) * (f64::from(k) + 0.5) / 50.0;
@@ -1231,10 +813,7 @@ fn span_bends_hold_the_spline() -> crate::Result<()> {
                         continue;
                     }
                     let (first, second) = derivatives(t)?;
-                    for (values, boxes, name) in [
-                        (first, part.first, "first"),
-                        (second, part.second, "second"),
-                    ] {
+                    for (values, boxes, name) in [(first, part.first, "first"), (second, part.second, "second")] {
                         for (v, iv) in values.into_iter().zip(boxes) {
                             let slack = 1e-7 * iv.mag() + 1e-9;
                             assert!(
@@ -1259,14 +838,7 @@ fn span_bends_hold_the_spline() -> crate::Result<()> {
     // What is not a part of its span proves nothing.
     let (degree, knots, control) = arc_like();
     let (a, b) = (knots[degree], knots[degree + 1]);
-    for (lo, hi) in [
-        (a, a),
-        (b, a),
-        (a - 1e-9, b),
-        (a, b + 1e-9),
-        (f64::NAN, b),
-        (a, f64::INFINITY),
-    ] {
+    for (lo, hi) in [(a, a), (b, a), (a - 1e-9, b), (a, b + 1e-9), (f64::NAN, b), (a, f64::INFINITY)] {
         let none = bspline::stretch_bend(degree, &knots, &control, degree, lo, hi);
         assert_eq!(none.second_size, f64::INFINITY, "[{lo}, {hi}]: {none:?}");
     }
@@ -1280,32 +852,19 @@ fn span_bends_hold_the_spline() -> crate::Result<()> {
 /// which grows like `t^5` past its first eighth, would need more than `MAX_CURVE_POINTS` chords
 /// for a bump of a hundred.)
 #[test]
-fn a_bump_between_probes_is_caught() -> crate::Result<()> {
+fn a_bump_between_probes_is_caught() -> solidcore::Result<()> {
     const BUMP: f64 = 10.0;
     let tolerance = 1e-4;
     let a = 1.0 / 32.0;
     let g = |t: f64| t * (t - a) * (t - 2.0 * a) * (t - 3.0 * a) * (t - 4.0 * a);
-    let peak = (0..=80_000)
-        .map(|i| g(f64::from(i) / 640_000.0).abs())
-        .fold(0.0, f64::max);
+    let peak = (0..=80_000).map(|i| g(f64::from(i) / 640_000.0).abs()).fold(0.0, f64::max);
     let c = BUMP * tolerance / peak;
     // g in powers of t, from t^0 to t^5, then in Bernstein form on [0, 1]; x(t) = t.
-    let power = [
-        0.0,
-        24.0 * det::powi(a, 4),
-        -50.0 * det::powi(a, 3),
-        35.0 * a * a,
-        -10.0 * a,
-        1.0,
-    ];
-    let choose = |n: usize, k: usize| {
-        (0..k).fold(1.0, |product, i| product * (n - i) as f64 / (i + 1) as f64)
-    };
+    let power = [0.0, 24.0 * det::powi(a, 4), -50.0 * det::powi(a, 3), 35.0 * a * a, -10.0 * a, 1.0];
+    let choose = |n: usize, k: usize| (0..k).fold(1.0, |product, i| product * (n - i) as f64 / (i + 1) as f64);
     let control: Vec<Point> = (0..=5)
         .map(|j| {
-            let y: f64 = (0..=j)
-                .map(|k| choose(j, k) / choose(5, k) * power[k])
-                .sum();
+            let y: f64 = (0..=j).map(|k| choose(j, k) / choose(5, k) * power[k]).sum();
             [j as f64 / 5.0, c * y]
         })
         .collect();
@@ -1315,39 +874,16 @@ fn a_bump_between_probes_is_caught() -> crate::Result<()> {
     for i in 0..=64 {
         let t = f64::from(i) / 64.0;
         let [x, y] = at(t);
-        assert!(
-            (x - t).abs() < 1e-12 && (y - c * g(t)).abs() <= 1e-9 * (1.0 + y.abs()),
-            "at {t}: {x}, {y} for {}",
-            c * g(t)
-        );
+        assert!((x - t).abs() < 1e-12 && (y - c * g(t)).abs() <= 1e-9 * (1.0 + y.abs()), "at {t}: {x}, {y} for {}", c * g(t));
     }
     let old = lift(old_sampled(&at, 0.0, 1.0, tolerance))?;
-    let missed = (0..20_000)
-        .map(|k| at(0.125 * f64::from(k) / 19_999.0))
-        .map(|p| near_graph(&old, p, 2.0 * tolerance))
-        .fold(0.0, f64::max);
-    assert!(
-        missed > tolerance,
-        "the old sampling came within {missed:e}"
-    );
-    let piece = Piece::Spline {
-        degree: 5,
-        knots: knots.clone(),
-        control: control.clone(),
-        role: Role::Flank,
-    };
+    let missed = (0..20_000).map(|k| at(0.125 * f64::from(k) / 19_999.0)).map(|p| near_graph(&old, p, 2.0 * tolerance)).fold(0.0, f64::max);
+    assert!(missed > tolerance, "the old sampling came within {missed:e}");
+    let piece = Piece::Spline { degree: 5, knots: knots.clone(), control: control.clone(), role: Role::Flank };
     let mut new = lift(piece.chain(tolerance))?;
     new.extend(piece.end());
-    let worst = (0..20_000)
-        .map(|k| at(f64::from(k) / 19_999.0))
-        .map(|p| near_graph(&new, p, 2.0 * tolerance))
-        .fold(0.0, f64::max);
-    assert!(
-        worst <= tolerance + 1e-9,
-        "{worst:e} with {} points, against {} the old way",
-        new.len(),
-        old.len()
-    );
+    let worst = (0..20_000).map(|k| at(f64::from(k) / 19_999.0)).map(|p| near_graph(&new, p, 2.0 * tolerance)).fold(0.0, f64::max);
+    assert!(worst <= tolerance + 1e-9, "{worst:e} with {} points, against {} the old way", new.len(), old.len());
     Ok(())
 }
 
@@ -1372,14 +908,7 @@ struct Growth {
 
 impl Growth {
     /// Every span of a spline at a tolerance: the old sampling and the proved chain.
-    fn spans_of(
-        &mut self,
-        name: &str,
-        degree: usize,
-        knots: &[f64],
-        control: &[Point],
-        tolerance: f64,
-    ) -> crate::Result<()> {
+    fn spans_of(&mut self, name: &str, degree: usize, knots: &[f64], control: &[Point], tolerance: f64) -> solidcore::Result<()> {
         let spline = lift(bspline::Checked::new(degree, knots, control))?;
         let at = |t: f64| spline.point(t).unwrap_or([f64::NAN, f64::NAN]);
         for stretch in bspline::breaks(degree, knots, control)?.windows(2) {
@@ -1422,7 +951,7 @@ impl Growth {
 /// sampling (the probes still nominate, so every old split is made), at most four times as fine
 /// and sixteen, and never refused.
 #[test]
-fn spline_chains_are_never_coarser() -> crate::Result<()> {
+fn spline_chains_are_never_coarser() -> solidcore::Result<()> {
     const TOLERANCES: [f64; 3] = [1e-2, 1e-4, 1e-6];
     let mut growth = Growth::default();
     let (degree, knots, control) = arc_like();
@@ -1448,22 +977,12 @@ fn spline_chains_are_never_coarser() -> crate::Result<()> {
         tool_tip_radius: 0.3,
         thinning: 0.0,
     };
-    let sources = [
-        shaft_of(2.0, 20).outline(1e-5)?,
-        shaft_of(3.0, 7).outline(1e-5)?,
-        hub_for(&shaft(), &fit())?.outline(1e-5)?,
-    ];
+    let sources = [shaft_of(2.0, 20).outline(1e-5)?, shaft_of(3.0, 7).outline(1e-5)?, hub_for(&shaft(), &fit())?.outline(1e-5)?];
     let mut pieces = 0;
     for source in &sources {
         let splines = fitted(source, 1e-3)?;
         for piece in splines.tooth() {
-            if let Piece::Spline {
-                degree,
-                knots,
-                control,
-                ..
-            } = piece
-            {
+            if let Piece::Spline { degree, knots, control, .. } = piece {
                 pieces += 1;
                 for tolerance in TOLERANCES {
                     growth.spans_of("fitted", *degree, knots, control, tolerance)?;
@@ -1471,11 +990,7 @@ fn spline_chains_are_never_coarser() -> crate::Result<()> {
             }
         }
     }
-    assert!(
-        pieces > 0 && growth.spans > 1000,
-        "{pieces} {}",
-        growth.spans
-    );
+    assert!(pieces > 0 && growth.spans > 1000, "{pieces} {}", growth.spans);
     assert!(
         growth.refused.is_empty() && growth.coarser.is_empty() && growth.too_many.is_empty(),
         "refused: {:?}; coarser: {:?}; more than 4 old + 16: {:?}; largest growth {:.2} at degree \
@@ -1510,10 +1025,7 @@ fn arc_counts_against_the_old_rule() {
                 let n = match arc_steps([0.0, 0.0], radius, 0.0, sweep, tolerance) {
                     Ok(n) => n,
                     Err(e) => {
-                        assert!(
-                            matches!(e, TeethFailure::NotProved { what, .. } if what == CHORD),
-                            "{label}: {e:?}"
-                        );
+                        assert!(matches!(e, TeethFailure::NotProved { what, .. } if what == CHORD), "{label}: {e:?}");
                         if old <= MAX_CURVE_POINTS && tolerance >= 1e-13 * radius {
                             refused.push(label);
                         }
@@ -1532,18 +1044,14 @@ fn arc_counts_against_the_old_rule() {
                     continue;
                 }
                 // The chain as `Piece::chain` makes it, with the arc's end.
-                let mut chain: Vec<Point> = (0..n)
-                    .map(|i| on_circle([0.0, 0.0], radius, sweep * (i as f64) / (n as f64)))
-                    .collect();
+                let mut chain: Vec<Point> = (0..n).map(|i| on_circle([0.0, 0.0], radius, sweep * (i as f64) / (n as f64))).collect();
                 chain.push(on_circle([0.0, 0.0], radius, sweep));
                 let worst = (0..10_000)
                     .map(|k| {
                         let share = f64::from(k) / 9_999.0;
                         let p = on_circle([0.0, 0.0], radius, sweep * share);
                         let i = ((share * n as f64) as usize).min(n - 1);
-                        (i.saturating_sub(1)..(i + 2).min(n))
-                            .map(|j| off_chord(p, chain[j], chain[j + 1]))
-                            .fold(f64::INFINITY, f64::min)
+                        (i.saturating_sub(1)..(i + 2).min(n)).map(|j| off_chord(p, chain[j], chain[j + 1])).fold(f64::INFINITY, f64::min)
                     })
                     .fold(0.0, f64::max);
                 if !(worst <= tolerance + 16.0 * UNIT * radius) {
@@ -1585,24 +1093,14 @@ fn hostile_bends_refuse() {
     assert!(chord_unproved(&refused), "{refused:?}");
     let lost = |t: f64| if t > 0.5 { [f64::NAN, 0.0] } else { unit(t) };
     let refused = sampled(&lost, &off, &bend, 0.0, 1.0, 1e-3);
-    assert_eq!(
-        typed_why(&refused),
-        Some(Why::OutlineNotFinite),
-        "{refused:?}"
-    );
+    assert_eq!(typed_why(&refused), Some(Why::OutlineNotFinite), "{refused:?}");
     let refused = sampled(&unit, &off, &bend, 0.0, 1.0, 1e-300);
     assert!(
         matches!(refused, Err(TeethFailure::NotProved { what, reached, .. })
             if what == CHORD && reached > 1e-300),
         "{refused:?}"
     );
-    for (from, to, tolerance) in [
-        (f64::NAN, 1.0, 1e-3),
-        (0.0, f64::INFINITY, 1e-3),
-        (0.0, 1.0, f64::NAN),
-        (0.0, 1.0, -1.0),
-        (0.0, 1.0, 0.0),
-    ] {
+    for (from, to, tolerance) in [(f64::NAN, 1.0, 1e-3), (0.0, f64::INFINITY, 1e-3), (0.0, 1.0, f64::NAN), (0.0, 1.0, -1.0), (0.0, 1.0, 0.0)] {
         let refused = sampled(&unit, &off, &bend, from, to, tolerance);
         assert!(refused.is_err(), "{from} {to} {tolerance}: {refused:?}");
     }
@@ -1623,20 +1121,10 @@ fn hostile_bends_refuse() {
         );
     }
     let (degree, knots, control) = arc_like();
-    for (degree, span) in [
-        (degree, 0),
-        (degree, 2),
-        (degree, control.len()),
-        (degree, usize::MAX),
-        (0, 3),
-        (bspline::MAX_DEGREE + 1, 3),
-    ] {
+    for (degree, span) in [(degree, 0), (degree, 2), (degree, control.len()), (degree, usize::MAX), (0, 3), (bspline::MAX_DEGREE + 1, 3)] {
         let unknown = bspline::span_bend(degree, &knots, &control, span);
         let rounding = bspline::span_rounding(degree, &control, span);
-        assert!(
-            rounding == f64::INFINITY && unknown.second_size == f64::INFINITY,
-            "degree {degree}, span {span}: {rounding} {unknown:?}"
-        );
+        assert!(rounding == f64::INFINITY && unknown.second_size == f64::INFINITY, "degree {degree}, span {span}: {rounding} {unknown:?}");
     }
 }
 
@@ -1646,13 +1134,10 @@ fn hostile_bends_refuse() {
 /// gap that a piece's closing chord bridges to the next piece's start is taken off the piece's
 /// tolerance, so a tolerance that the gap alone uses up is refused, not claimed.
 #[test]
-fn ends_gaps_and_what_is_not_a_number_are_counted() -> crate::Result<()> {
+fn ends_gaps_and_what_is_not_a_number_are_counted() -> solidcore::Result<()> {
     let (unit, bend, off) = (circle_at(1.0), circle_bend(1.0), circle_off(1.0));
     let known = bend(0.0, 0.1);
-    for (p0, p1) in [
-        ([f64::NAN, 0.0], [1.0, 0.0]),
-        ([1.0, 0.0], [0.0, f64::INFINITY]),
-    ] {
+    for (p0, p1) in [([f64::NAN, 0.0], [1.0, 0.0]), ([1.0, 0.0], [0.0, f64::INFINITY])] {
         let proved = bound::chord_bound(0.1, p0, p1, 1e-15, &known);
         assert_eq!(proved, f64::INFINITY, "{p0:?} {p1:?}");
     }
@@ -1670,33 +1155,15 @@ fn ends_gaps_and_what_is_not_a_number_are_counted() -> crate::Result<()> {
     // No gap leaves the tolerance as it is; a gap takes itself off, rounded down.
     assert_eq!(less_gap(1e-3, 0.0), Ok(1e-3));
     let left = less_gap(1e-3, 1e-4);
-    assert!(
-        matches!(left, Ok(x) if x <= 9e-4 && x > 9e-4 * (1.0 - 1e-12)),
-        "{left:?}"
-    );
-    for (tolerance, gap) in [
-        (1e-9, 1e-9),
-        (1e-9, 2e-9),
-        (1e-3, f64::NAN),
-        (1e-3, f64::INFINITY),
-        (1e-3, -1e-4),
-    ] {
+    assert!(matches!(left, Ok(x) if x <= 9e-4 && x > 9e-4 * (1.0 - 1e-12)), "{left:?}");
+    for (tolerance, gap) in [(1e-9, 1e-9), (1e-9, 2e-9), (1e-3, f64::NAN), (1e-3, f64::INFINITY), (1e-3, -1e-4)] {
         let refused = less_gap(tolerance, gap);
-        assert!(
-            matches!(refused, Err(TeethFailure::NotProved { what, .. }) if what == CHORD),
-            "{tolerance} {gap}: {refused:?}"
-        );
+        assert!(matches!(refused, Err(TeethFailure::NotProved { what, .. }) if what == CHORD), "{tolerance} {gap}: {refused:?}");
     }
     // A square of four sides, each ending 4e-10 short of the next (within the join allowance of
     // 2e-9): accepted at a tolerance above that gap and refused at one below it, by the outline
     // and by its points alike.
-    let side = || {
-        vec![Piece::Line {
-            from: [1.0, -1.0],
-            to: [1.0, 1.0 - 4e-10],
-            role: Role::Tip,
-        }]
-    };
+    let side = || vec![Piece::Line { from: [1.0, -1.0], to: [1.0, 1.0 - 4e-10], role: Role::Tip }];
     assert!(Outline::new(4, side(), 1e-6).is_ok());
     assert!(points_of(4, &side(), 1e-6, 0.0).is_ok());
     let refused = Outline::new(4, side(), 1e-10);
@@ -1714,26 +1181,16 @@ fn ends_gaps_and_what_is_not_a_number_are_counted() -> crate::Result<()> {
 /// The same for the outline's points; and the accepted outline's closing chord is measured against
 /// the arc.
 #[test]
-fn a_curve_keeps_room_for_the_gap_its_closing_chord_bridges() -> crate::Result<()> {
+fn a_curve_keeps_room_for_the_gap_its_closing_chord_bridges() -> solidcore::Result<()> {
     let (radius, teeth, tolerance) = (0.1_f64, 64_u32, 4e-9_f64);
     let pitch = TAU / f64::from(teeth);
     let (at, off, bend) = (circle_at(radius), circle_off(radius), circle_bend(radius));
     // One tooth: the arc of a pitch, stopping `gap` short of the next tooth's first point, its
     // chords proved to the share of the tolerance a curve given as points has.
-    let tooth = |gap: f64| -> crate::Result<(Vec<Piece>, f64)> {
+    let tooth = |gap: f64| -> solidcore::Result<(Vec<Piece>, f64)> {
         let to = pitch - gap / radius;
-        let points = lift(sampled(
-            &at,
-            &off,
-            &bend,
-            0.0,
-            to,
-            curve_tolerance(tolerance),
-        ))?;
-        let piece = Piece::Curve {
-            points,
-            role: Role::Tip,
-        };
+        let points = lift(sampled(&at, &off, &bend, 0.0, to, curve_tolerance(tolerance)))?;
+        let piece = Piece::Curve { points, role: Role::Tip };
         Ok((vec![piece], to))
     };
     // Both gaps are of pieces that join (the join allowance here is 1e-9 (1 + 0.1)), and both are

@@ -1927,7 +1927,7 @@ const OP_FOOT_FROM: &str = "surface::procedural_blend::convert::foot_blend_from_
 /// surface nor a plane, or a plane whose NURBS form does not read back as a plane;
 /// `Unsupported` for a support with no NURBS form; those of the forms.
 pub fn foot_blend_to_record(k: &Kernel, surface: &Surface) -> Result<FootBlendRecord> {
-    use crate::blend::weld_bead::BeadEnd;
+    use crate::blend::foot_blend::BeadEnd;
     let Some(BlendRef::FootBlend { blend, net }) = surface.procedural_blend() else {
         return Err(SolidError::invalid_input(
             OP_FOOT_TO,
@@ -2024,8 +2024,8 @@ fn face_surface_of(k: &Kernel, s: &SupportRecord) -> Result<Surface> {
 /// a support form, or the net's, not of its label's kind; those of making the supports, the
 /// leader and the net.
 pub fn foot_blend_from_record(k: &Kernel, rec: &FootBlendRecord) -> Result<Surface> {
+    use crate::blend::foot_blend::BeadEnd;
     use crate::blend::foot_blend::{FootBlendDefinition, FootBlendParts, FootRamp};
-    use crate::blend::weld_bead::BeadEnd;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::sweep::section_blend::Motion;
     rec.validate()

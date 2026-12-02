@@ -21,11 +21,11 @@
 //! | [`apart`]                    | none     |
 //! | [`vary`], [`stretch_seed`]    | none     |
 
-use crate::error::{Result, SolidError};
-use crate::math::det;
-use crate::math::Point2;
-use crate::prism::placement::LoopPlacement;
-use crate::prism::profile::{Loop2, Region2, Seg2};
+use solidcore::error::{Result, SolidError};
+use solidcore::math::Point2;
+use solidcore::math::det;
+use solidcore::prism::placement::LoopPlacement;
+use solidcore::prism::profile::{Loop2, Region2, Seg2};
 
 /// The relative slack with which a spacing fits a whole number of times (design 5.1, 6.2): `n`
 /// spacings fit in `U − W` when `n q ≤ U − W + LENGTH_SLACK · max(U − W, n q)`. Picked well over
@@ -93,9 +93,7 @@ impl StretchSkip {
 /// [`SolidError::InvalidInput`] for a clearance or land that is not finite and non-negative.
 pub fn laser_g_min(clearance: f64, min_land: f64) -> Result<f64> {
     if !(non_negative(clearance) && non_negative(min_land)) {
-        return Err(invalid(
-            "clearance and land must be finite and non-negative",
-        ));
+        return Err(invalid("clearance and land must be finite and non-negative"));
     }
     Ok(2.0 * clearance + min_land)
 }
@@ -108,13 +106,7 @@ pub fn laser_g_min(clearance: f64, min_land: f64) -> Result<f64> {
 /// [`SolidError::InvalidInput`] for a stretch whose ends are not finite and ordered, a tab width
 /// or spacing that is not finite and positive, an end distance or `g_min` that is not finite and
 /// non-negative, or a count of 0.
-pub fn place(
-    stretch: (f64, f64),
-    layout: Layout,
-    width: f64,
-    end_distance: f64,
-    g_min: f64,
-) -> Result<std::result::Result<Vec<f64>, StretchSkip>> {
+pub fn place(stretch: (f64, f64), layout: Layout, width: f64, end_distance: f64, g_min: f64) -> Result<std::result::Result<Vec<f64>, StretchSkip>> {
     let (a, b) = stretch;
     if !(a.is_finite() && b.is_finite() && a <= b) {
         return Err(invalid("a stretch's ends must be finite and ordered"));
@@ -123,9 +115,7 @@ pub fn place(
         return Err(invalid("the tab width must be finite and positive"));
     }
     if !(non_negative(end_distance) && non_negative(g_min)) {
-        return Err(invalid(
-            "the end distance and least space must be finite and non-negative",
-        ));
+        return Err(invalid("the end distance and least space must be finite and non-negative"));
     }
     let length = b - a;
     if !length.is_finite() {
@@ -133,11 +123,7 @@ pub fn place(
     }
     let usable = length - 2.0 * end_distance;
     // The most tabs with spaces of at least g_min: (N − 1) g_min + N W ≤ U.
-    let most = if usable < width {
-        0
-    } else {
-        whole((usable + g_min) / (width + g_min)).max(1)
-    };
+    let most = if usable < width { 0 } else { whole((usable + g_min) / (width + g_min)).max(1) };
     let too_short = |need: f64| Ok(Err(StretchSkip::TooShort { length, need, most }));
     match layout {
         Layout::Count(0) => Err(invalid("the count must be at least 1")),
@@ -175,10 +161,7 @@ pub fn place(
                 return Err(invalid("the spacing must be finite and positive"));
             }
             if q - width < g_min {
-                return Ok(Err(StretchSkip::SpacingTooSmall {
-                    space: q - width,
-                    least: g_min,
-                }));
+                return Ok(Err(StretchSkip::SpacingTooSmall { space: q - width, least: g_min }));
             }
             if usable < width {
                 return too_short(width + 2.0 * end_distance);
@@ -207,10 +190,7 @@ pub fn place(
 }
 
 /// `n` starts from `at(k)`, or a refusal past [`MAX_TABS`].
-fn starts(
-    n: usize,
-    at: impl Fn(usize) -> f64,
-) -> Result<std::result::Result<Vec<f64>, StretchSkip>> {
+fn starts(n: usize, at: impl Fn(usize) -> f64) -> Result<std::result::Result<Vec<f64>, StretchSkip>> {
     if n > MAX_TABS {
         return Err(invalid("more tabs on one stretch than MAX_TABS"));
     }
@@ -250,28 +230,16 @@ fn splitmix(x: u64) -> u64 {
 ///
 /// [`SolidError::InvalidInput`] for a `jitter` that is not finite and non-negative, a `seed`
 /// aside (any is fine), or a stretch, width, end distance or `g_min` as [`place`] refuses.
-pub fn vary(
-    stretch: (f64, f64),
-    starts: &[f64],
-    width: f64,
-    end_distance: f64,
-    g_min: f64,
-    seed: u64,
-    jitter: f64,
-) -> Result<Vec<(f64, f64)>> {
+pub fn vary(stretch: (f64, f64), starts: &[f64], width: f64, end_distance: f64, g_min: f64, seed: u64, jitter: f64) -> Result<Vec<(f64, f64)>> {
     if !non_negative(jitter) {
         return Err(invalid("the width jitter must be finite and non-negative"));
     }
     let (a, b) = stretch;
     if !(a.is_finite() && b.is_finite() && a <= b && width.is_finite() && width > 0.0) {
-        return Err(invalid(
-            "a stretch and the tab width must be finite, ordered and positive",
-        ));
+        return Err(invalid("a stretch and the tab width must be finite, ordered and positive"));
     }
     if !(non_negative(end_distance) && non_negative(g_min)) {
-        return Err(invalid(
-            "the end distance and least space must be finite and non-negative",
-        ));
+        return Err(invalid("the end distance and least space must be finite and non-negative"));
     }
     if jitter == 0.0 {
         return Ok(starts.iter().map(|&u| (u, width)).collect());
@@ -331,12 +299,7 @@ impl TabSkip {
 ///
 /// [`SolidError::InvalidInput`] for a non-finite start, length or level, or a width that is not
 /// finite and positive.
-pub fn tab_outline(
-    start: f64,
-    width: f64,
-    length: f64,
-    level: f64,
-) -> Result<std::result::Result<Region2, TabSkip>> {
+pub fn tab_outline(start: f64, width: f64, length: f64, level: f64) -> Result<std::result::Result<Region2, TabSkip>> {
     tab_outline_chamfered(start, width, length, level, 0.0)
 }
 
@@ -348,13 +311,7 @@ pub fn tab_outline(
 ///
 /// Those of [`tab_outline`], and [`SolidError::InvalidInput`] for a chamfer that is negative or
 /// not finite, or that is not less than half the width or not less than the tab's length.
-pub fn tab_outline_chamfered(
-    start: f64,
-    width: f64,
-    length: f64,
-    level: f64,
-    chamfer: f64,
-) -> Result<std::result::Result<Region2, TabSkip>> {
+pub fn tab_outline_chamfered(start: f64, width: f64, length: f64, level: f64, chamfer: f64) -> Result<std::result::Result<Region2, TabSkip>> {
     if !(start.is_finite() && length.is_finite() && level.is_finite()) {
         return Err(invalid("a tab's start, length and level must be finite"));
     }
@@ -371,9 +328,7 @@ pub fn tab_outline_chamfered(
         return Ok(Ok(rectangle((start, -length), (start + width, level))));
     }
     if chamfer >= width / 2.0 || chamfer >= length {
-        return Err(invalid(
-            "the tip chamfer must be less than half the tab width and less than the tab's length",
-        ));
+        return Err(invalid("the tip chamfer must be less than half the tab width and less than the tab's length"));
     }
     let (x0, x1, z) = (start, start + width, -length);
     let p = [
@@ -384,16 +339,7 @@ pub fn tab_outline_chamfered(
         Point2::new(x0, level),
         Point2::new(x0, z + chamfer),
     ];
-    Ok(Ok(Region2 {
-        outer: Loop2 {
-            segs: p
-                .iter()
-                .zip(p.iter().cycle().skip(1))
-                .map(|(&a, &b)| Seg2::Line { a, b })
-                .collect(),
-        },
-        holes: Vec::new(),
-    }))
+    Ok(Ok(Region2 { outer: Loop2 { segs: p.iter().zip(p.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect() }, holes: Vec::new() }))
 }
 
 /// [`tab_outline`] with the tab's length `h = t_S + protrusion` (design 6.1), `t_S` S's
@@ -439,34 +385,21 @@ pub fn slot_outline(start: f64, width: f64, faces: (f64, f64), clearance: f64) -
 ///
 /// Those of [`slot_outline`], and [`SolidError::InvalidInput`] for a thickness clearance that is
 /// not finite and non-negative.
-pub fn slot_outline_split(
-    start: f64,
-    width: f64,
-    faces: (f64, f64),
-    clearance: f64,
-    thickness_clearance: f64,
-) -> Result<Region2> {
+pub fn slot_outline_split(start: f64, width: f64, faces: (f64, f64), clearance: f64, thickness_clearance: f64) -> Result<Region2> {
     if !non_negative(thickness_clearance) {
-        return Err(invalid(
-            "the thickness clearance must be finite and non-negative",
-        ));
+        return Err(invalid("the thickness clearance must be finite and non-negative"));
     }
     if !non_negative(clearance) {
         return Err(invalid("the clearance must be finite and non-negative"));
     }
     if !(start.is_finite() && width.is_finite() && width > 0.0) {
-        return Err(invalid(
-            "a slot's start must be finite and its width positive",
-        ));
+        return Err(invalid("a slot's start must be finite and its width positive"));
     }
     let (wa, wb) = faces;
     if !(wa.is_finite() && wb.is_finite() && wa < wb) {
         return Err(invalid("the tab plate's faces must be finite and ordered"));
     }
-    Ok(rectangle(
-        (start - clearance, wa - thickness_clearance),
-        (start + width + clearance, wb + thickness_clearance),
-    ))
+    Ok(rectangle((start - clearance, wa - thickness_clearance), (start + width + clearance, wb + thickness_clearance)))
 }
 
 /// [`slot_outline_split`] for a strip running along `d` in P's frame `(x, y)`: the outline is laid out
@@ -484,7 +417,7 @@ pub fn slot_outline_along(
     faces: (f64, f64),
     clearance: f64,
     thickness_clearance: f64,
-    d: crate::math::Vec2,
+    d: solidcore::math::Vec2,
 ) -> Result<Region2> {
     if !(d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9) {
         return Err(invalid("the strip's direction is not unit"));
@@ -496,17 +429,11 @@ pub fn slot_outline_along(
         .segs
         .iter()
         .map(|s| match *s {
-            Seg2::Line { a, b } => Ok(Seg2::Line {
-                a: turn(a),
-                b: turn(b),
-            }),
+            Seg2::Line { a, b } => Ok(Seg2::Line { a: turn(a), b: turn(b) }),
             _ => Err(invalid("a slot outline has only lines")),
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Region2 {
-        outer: Loop2 { segs },
-        holes: Vec::new(),
-    })
+    Ok(Region2 { outer: Loop2 { segs }, holes: Vec::new() })
 }
 
 /// Why one slot is not cut (design 7.4, the checks before cutting).
@@ -552,19 +479,12 @@ impl SlotSkip {
 ///
 /// [`SolidError::InvalidInput`] for a `tol` that is not finite and positive, a `min_land` not
 /// finite and greater than `tol`, or loops the placement cannot decide.
-pub fn check_slot(
-    slot: &Region2,
-    face: &Region2,
-    min_land: f64,
-    tol: f64,
-) -> Result<Option<SlotSkip>> {
+pub fn check_slot(slot: &Region2, face: &Region2, min_land: f64, tol: f64) -> Result<Option<SlotSkip>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("the tolerance must be finite and positive"));
     }
     if !(min_land.is_finite() && min_land > tol) {
-        return Err(invalid(
-            "the least land must be finite and more than the tolerance",
-        ));
+        return Err(invalid("the least land must be finite and more than the tolerance"));
     }
     let undecided = || invalid("the slot's place on S's face cannot be decided");
     let outline = &slot.outer;
@@ -580,9 +500,7 @@ pub fn check_slot(
         let start = outline.segs.first().ok_or_else(undecided)?.start();
         let held = web > tol && hole.holds(start).ok_or_else(undecided)?;
         if web < min_land - tol || holds || held {
-            return Ok(Some(SlotSkip::OverHole {
-                web: if holds || held { 0.0 } else { web },
-            }));
+            return Ok(Some(SlotSkip::OverHole { web: if holds || held { 0.0 } else { web } }));
         }
     }
     Ok(None)
@@ -601,9 +519,7 @@ pub fn apart(outlines: &[Region2], min_land: f64, tol: f64) -> Result<Option<(us
         return Err(invalid("the tolerance must be finite and positive"));
     }
     if !(min_land.is_finite() && min_land > tol) {
-        return Err(invalid(
-            "the least land must be finite and more than the tolerance",
-        ));
+        return Err(invalid("the least land must be finite and more than the tolerance"));
     }
     let undecided = || invalid("the cut outlines' places cannot be decided");
     for (j, b) in outlines.iter().enumerate() {
@@ -621,22 +537,8 @@ pub fn apart(outlines: &[Region2], min_land: f64, tol: f64) -> Result<Option<(us
 
 /// The counter-clockwise rectangle with corners `lo` and `hi` (`lo < hi` both ways).
 fn rectangle(lo: (f64, f64), hi: (f64, f64)) -> Region2 {
-    let p = [
-        Point2::new(lo.0, lo.1),
-        Point2::new(hi.0, lo.1),
-        Point2::new(hi.0, hi.1),
-        Point2::new(lo.0, hi.1),
-    ];
-    Region2 {
-        outer: Loop2 {
-            segs: p
-                .iter()
-                .zip(p.iter().cycle().skip(1))
-                .map(|(&a, &b)| Seg2::Line { a, b })
-                .collect(),
-        },
-        holes: Vec::new(),
-    }
+    let p = [Point2::new(lo.0, lo.1), Point2::new(hi.0, lo.1), Point2::new(hi.0, hi.1), Point2::new(lo.0, hi.1)];
+    Region2 { outer: Loop2 { segs: p.iter().zip(p.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect() }, holes: Vec::new() }
 }
 
 /// The whole part of a non-negative finite `x`, saturating (a count no plate reaches).
@@ -654,10 +556,7 @@ fn non_negative(x: f64) -> bool {
 }
 
 fn invalid(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput {
-        operation: OP,
-        reason,
-    }
+    SolidError::InvalidInput { operation: OP, reason }
 }
 
 #[cfg(test)]

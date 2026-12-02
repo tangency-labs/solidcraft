@@ -240,7 +240,7 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
 - **Retire the existing flags.** The `UpstreamFixes` fields that exist are left from the port.
   Turning one on by default, deleting its off path and the solidcore-only `WR-` patches made to
   it, is welcome work: a few flags per PR, each with the cases whose results change. Each flag
-  is its own file, `crates/solidcore/src/kernel/fixes/<flag>.md` (its doc): retiring it deletes
+  is its own file, `crates/solidcore-kernel/src/kernel/fixes/<flag>.md` (its doc): retiring it deletes
   that file, so flag PRs share no line. SolidCraft runs every flag on: a broken fix is fixed or
   removed here, never held off in SolidCraft.
 - **Record upstream defects, don't hide them.** When solidcore is more correct than the C++ for
@@ -290,7 +290,7 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
 ## 4c. Concurrency and parallelism
 
 - **The concurrency unit is the `Kernel`.** A `Kernel` is `Send` and holds no global state
-  (`crates/solidcore/src/kernel.rs`), so independent kernels run on separate threads or workers
+  (`crates/solidcore-kernel/src/kernel.rs`), so independent kernels run on separate threads or workers
   without interfering: one `Kernel` per thread. Upstream SMLib's unit is the process, because
   its default `SmContext` holds unlocked mutable state (the fork's
   `.agents/operations/concurrency.md`); keeping all state in `Kernel` is what removes that limit,
@@ -307,7 +307,7 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
 
 ## 5. Where things go
 
-- **Which layer a job belongs to:** [docs/layers.md](docs/layers.md). Each job lives in one layer: kernel, record, ops, tess, or the applications. The kernel computes; ops decides and sequences, and never computes a geometric quantity itself. Two implementations of one job are a bug. Only kernel operations belong here: a job one application's feature needs and no other CAD app would (a cam profile, a flat pattern, shaft spline teeth) stays in that application (layers.md, "Kernel operations, not features").
+- **Which layer a job belongs to:** [docs/layers.md](docs/layers.md). Each job lives in one layer: kernel, record, ops, tess, or the applications. The kernel computes on bodies, their curves and surfaces; ops decides and sequences, and never computes a geometric quantity of a body itself; an application's feature maths lives in its feature crates. Two implementations of one job are a bug. Only kernel operations belong here: a job one application's feature needs and no other CAD app would (a cam profile, a flat pattern, shaft spline teeth) stays in that application (layers.md, "Kernel operations, not features").
 - `crates/solidcore/tests/kernel_cases/<area>/<case>.json`: a kernel-operation case (an entry, its operand records and exact expected values), one file per case; new ones come here, not to SolidCraft's rig (its README, "Adding a case").
 - `plan/units/<id>.toml`: one unit's plan entry (status, claims, notes). Edit only
   your unit's file. Every tool reads them through `harness/plan/units.py` (Rust:

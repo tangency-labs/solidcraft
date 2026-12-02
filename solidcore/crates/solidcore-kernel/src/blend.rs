@@ -40,4 +40,3 @@ pub mod round_room;
 pub mod run_out;
 pub mod seam_pieces;
 pub mod straight_wedge;
-pub mod weld_bead;

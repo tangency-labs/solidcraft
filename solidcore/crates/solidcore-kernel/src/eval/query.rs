@@ -709,7 +709,7 @@ fn bezier_pieces(knots: &[f64], ctrl: &[Hom], ab: [f64; 2]) -> Option<Pieces> {
 /// `ctrl`, each with the span of the parameter it covers: the curve's segment over the part of
 /// `[a, b]` within its domain, by knot insertion, decomposed into its Bézier pieces, one per span
 /// of some length, in order. `None` for a curve that is not a valid B-spline ([`spline_shape`]).
-pub(crate) fn bezier_spans(knots: &[f64], ctrl: &[[f64; 4]], [a, b]: [f64; 2]) -> Option<Spans> {
+pub fn bezier_spans(knots: &[f64], ctrl: &[[f64; 4]], [a, b]: [f64; 2]) -> Option<Spans> {
     let (p, lo, hi) = spline_shape(knots, ctrl)?;
     let (from, to) = (a.max(lo), b.min(hi));
     if !(from < to) {

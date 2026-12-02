@@ -23,10 +23,10 @@
 //!
 //! Deviations: no upstream counterpart.
 
-use crate::error::{Result, SolidError};
-use crate::geom::vector3d::sqrt;
-use crate::math::det;
-use crate::math::Vec3;
+use solidcore::error::{Result, SolidError};
+use solidcore::geom::vector3d::sqrt;
+use solidcore::math::Vec3;
+use solidcore::math::det;
 
 const OP: &str = "query::tube_cope";
 
@@ -99,10 +99,7 @@ impl Box3 {
 
 fn padded(min: Vec3, max: Vec3, pad: f64) -> Box3 {
     let p = Vec3::new(pad, pad, pad);
-    Box3 {
-        min: min - p,
-        max: max + p,
-    }
+    Box3 { min: min - p, max: max + p }
 }
 
 fn lower(a: Vec3, b: Vec3) -> Vec3 {
@@ -135,12 +132,7 @@ fn unit(v: Vec3) -> bool {
 /// unit length, but the cut's formulas assume unit axes, and near [`MIN_SINE`] the sine taken from
 /// `1 - cosine^2` magnifies that error.
 fn unit_axes(t: &Terminal) -> Result<Terminal> {
-    Ok(Terminal {
-        axis: t.axis.unitize()?,
-        x: t.x.unitize()?,
-        y: t.y.unitize()?,
-        ..*t
-    })
+    Ok(Terminal { axis: t.axis.unitize()?, x: t.x.unitize()?, y: t.y.unitize()?, ..*t })
 }
 
 trait Finite {
@@ -192,30 +184,8 @@ pub fn mate_ok(m: &Mate) -> bool {
 /// out of range.
 pub fn terminal_at(origin: Vec3, x: Vec3, y: Vec3, length: f64, at_end: bool) -> Result<Terminal> {
     let normal = x.cross(y);
-    let t = if at_end {
-        Terminal {
-            origin,
-            axis: -normal,
-            x,
-            y: -y,
-            length,
-        }
-    } else {
-        Terminal {
-            origin,
-            axis: normal,
-            x,
-            y,
-            length,
-        }
-    };
-    if terminal_ok(&t) {
-        Ok(t)
-    } else {
-        Err(invalid(
-            "the section plane at a tube's end is not orthonormal or its length is out of range",
-        ))
-    }
+    let t = if at_end { Terminal { origin, axis: -normal, x, y: -y, length } } else { Terminal { origin, axis: normal, x, y, length } };
+    if terminal_ok(&t) { Ok(t) } else { Err(invalid("the section plane at a tube's end is not orthonormal or its length is out of range")) }
 }
 
 /// Why a mate cannot cut a tube's end.
@@ -270,17 +240,9 @@ pub struct Fit {
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for an end, mate or radius out of range.
-pub fn fit(
-    t: &Terminal,
-    radius: f64,
-    m: &Mate,
-    others: &[Box3],
-) -> Result<core::result::Result<Fit, Refusal>> {
-    if !terminal_ok(t) || !mate_ok(m) || !radius.is_finite() || !(0.005..=5000.0).contains(&radius)
-    {
-        return Err(invalid(
-            "a tube end, mate cylinder or tube radius is out of range",
-        ));
+pub fn fit(t: &Terminal, radius: f64, m: &Mate, others: &[Box3]) -> Result<core::result::Result<Fit, Refusal>> {
+    if !terminal_ok(t) || !mate_ok(m) || !radius.is_finite() || !(0.005..=5000.0).contains(&radius) {
+        return Err(invalid("a tube end, mate cylinder or tube radius is out of range"));
     }
     let t = &unit_axes(t)?;
     let axis = m.axis.unitize()?;
@@ -293,10 +255,7 @@ pub fn fit(
         return Ok(Err(Refusal::OffAxis { distance }));
     }
     if m.radius < radius {
-        return Ok(Err(Refusal::Smaller {
-            mate_diameter: m.radius * 2.0,
-            tube_diameter: radius * 2.0,
-        }));
+        return Ok(Err(Refusal::Smaller { mate_diameter: m.radius * 2.0, tube_diameter: radius * 2.0 }));
     }
     if sine < MIN_SINE {
         return Ok(Err(Refusal::Parallel { sine }));
@@ -379,12 +338,7 @@ pub fn template(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<core::result::Result<Template, TemplateRefusal>> {
     use core::f64::consts::TAU;
-    let Cope {
-        end: t,
-        radius,
-        mates,
-        depth,
-    } = *cope;
+    let Cope { end: t, radius, mates, depth } = *cope;
     if !terminal_ok(t)
         || !radius.is_finite()
         || !(0.005..=5000.0).contains(&radius)
@@ -396,24 +350,18 @@ pub fn template(
         || !depth.is_finite()
         || depth <= 0.0
     {
-        return Err(invalid(
-            "a cope template's end, radius, mates, seam, tolerance or depth is out of range",
-        ));
+        return Err(invalid("a cope template's end, radius, mates, seam, tolerance or depth is out of range"));
     }
     let t = &unit_axes(t)?;
     let mut lipschitz = 0.0_f64;
     for &(axis, r) in mates {
         if !unit(axis) {
-            return Err(invalid(
-                "a cope template's mate is not a unit axis at least the tube's size, off parallel",
-            ));
+            return Err(invalid("a cope template's mate is not a unit axis at least the tube's size, off parallel"));
         }
         let cosine = t.axis.dot(axis.unitize()?).clamp(-1.0, 1.0);
         let sine = sqrt(1.0 - cosine * cosine);
         if !r.is_finite() || sine < MIN_SINE || r < radius {
-            return Err(invalid(
-                "a cope template's mate is not a unit axis at least the tube's size, off parallel",
-            ));
+            return Err(invalid("a cope template's mate is not a unit axis at least the tube's size, off parallel"));
         }
         lipschitz = lipschitz.max(radius * (1.0 + cosine.abs()) / sine);
     }
@@ -476,14 +424,7 @@ mod tests {
 
     /// A mate along +Y through the origin, 300 long, from y = -150.
     fn mate(radius: f64) -> Mate {
-        Mate {
-            origin: Vec3::new(0.0, -150.0, 0.0),
-            axis: Y,
-            radius,
-            length: 300.0,
-            coped_start: 0.0,
-            coped_end: 0.0,
-        }
+        Mate { origin: Vec3::new(0.0, -150.0, 0.0), axis: Y, radius, length: 300.0, coped_start: 0.0, coped_end: 0.0 }
     }
 
     #[test]
@@ -497,19 +438,10 @@ mod tests {
     fn a_square_mate_reaches_its_radius_in_and_spans_the_tube_along_itself() {
         // c = 0, sine = 1: depth = R; along = 150, so the joint spans 150 -/+ r on the mate.
         let fit = fit(&start(), 20.0, &mate(30.0), &[]).unwrap().unwrap();
-        assert_eq!(
-            fit,
-            Fit {
-                origin: Vec3::new(0.0, -150.0, 0.0),
-                depth: 30.0
-            }
-        );
+        assert_eq!(fit, Fit { origin: Vec3::new(0.0, -150.0, 0.0), depth: 30.0 });
         let mut coped = mate(30.0);
         coped.coped_start = 130.0;
-        assert_eq!(
-            super::fit(&start(), 20.0, &coped, &[]).unwrap(),
-            Err(Refusal::MateCope)
-        );
+        assert_eq!(super::fit(&start(), 20.0, &coped, &[]).unwrap(), Err(Refusal::MateCope));
         coped.coped_start = 129.0;
         assert!(super::fit(&start(), 20.0, &coped, &[]).unwrap().is_ok());
     }
@@ -518,33 +450,14 @@ mod tests {
     fn refusals_carry_what_failed() {
         let mut off = mate(30.0);
         off.origin = Vec3::new(20.0, -150.0, 0.0);
-        assert_eq!(
-            fit(&start(), 20.0, &off, &[]).unwrap(),
-            Err(Refusal::OffAxis { distance: 20.0 })
-        );
-        assert_eq!(
-            fit(&start(), 20.0, &mate(15.0), &[]).unwrap(),
-            Err(Refusal::Smaller {
-                mate_diameter: 30.0,
-                tube_diameter: 40.0
-            })
-        );
+        assert_eq!(fit(&start(), 20.0, &off, &[]).unwrap(), Err(Refusal::OffAxis { distance: 20.0 }));
+        assert_eq!(fit(&start(), 20.0, &mate(15.0), &[]).unwrap(), Err(Refusal::Smaller { mate_diameter: 30.0, tube_diameter: 40.0 }));
         let mut along = mate(30.0);
         along.axis = X;
         along.origin = Vec3::new(-150.0, 0.0, 0.0);
-        assert!(matches!(
-            fit(&start(), 20.0, &along, &[]).unwrap(),
-            Err(Refusal::Parallel { .. })
-        ));
-        let others = [line_box(
-            Vec3::new(0.0, 100.0, 0.0),
-            Vec3::new(10.0, 100.0, 0.0),
-            20.0,
-        )];
-        assert_eq!(
-            fit(&start(), 20.0, &mate(30.0), &others).unwrap(),
-            Err(Refusal::MeetsOther)
-        );
+        assert!(matches!(fit(&start(), 20.0, &along, &[]).unwrap(), Err(Refusal::Parallel { .. })));
+        let others = [line_box(Vec3::new(0.0, 100.0, 0.0), Vec3::new(10.0, 100.0, 0.0), 20.0)];
+        assert_eq!(fit(&start(), 20.0, &mate(30.0), &others).unwrap(), Err(Refusal::MeetsOther));
     }
 
     fn equal_square(depth: f64) -> (Terminal, [(Vec3, f64); 1], f64) {
@@ -556,22 +469,12 @@ mod tests {
         // R = r, c = 0: the exit station is |w| = r*|cos(theta)|. L = r, so with tolerance 0.05
         // the step is 0.05/20 and n = ceil(2*pi/0.0025) = 2514.
         let (end, mates, depth) = equal_square(20.0);
-        let cope = Cope {
-            end: &end,
-            radius: 20.0,
-            mates: &mates,
-            depth,
-        };
-        let t = template(&cope, 0.0, 0.05, 65_536, &|| false)
-            .unwrap()
-            .unwrap();
+        let cope = Cope { end: &end, radius: 20.0, mates: &mates, depth };
+        let t = template(&cope, 0.0, 0.05, 65_536, &|| false).unwrap().unwrap();
         assert_eq!(t.points.len(), 2515);
         for (i, p) in t.points.iter().enumerate() {
             let theta = core::f64::consts::TAU * (i % 2514) as f64 / 2514.0;
-            assert!(
-                (p[1] - 20.0 * det::cos(theta).abs()).abs() < 1e-9,
-                "{i}: {p:?}"
-            );
+            assert!((p[1] - 20.0 * det::cos(theta).abs()).abs() < 1e-9, "{i}: {p:?}");
         }
         assert!((t.circumference - 40.0 * core::f64::consts::PI).abs() < 1e-12);
         assert_eq!(t.seam_direction, Y);
@@ -580,28 +483,11 @@ mod tests {
     #[test]
     fn a_tight_tolerance_or_a_cancel_refuses_the_template() {
         let (end, mates, depth) = equal_square(20.0);
-        let cope = Cope {
-            end: &end,
-            radius: 20.0,
-            mates: &mates,
-            depth,
-        };
-        assert_eq!(
-            template(&cope, 0.0, 1e-6, 65_536, &|| false).unwrap(),
-            Err(TemplateRefusal::TooManySegments)
-        );
-        assert_eq!(
-            template(&cope, 0.0, 0.05, 65_536, &|| true).unwrap(),
-            Err(TemplateRefusal::Cancelled)
-        );
-        let shallow = Cope {
-            depth: 10.0,
-            ..cope
-        };
-        assert_eq!(
-            template(&shallow, 0.0, 0.05, 65_536, &|| false).unwrap(),
-            Err(TemplateRefusal::OutsideDepth)
-        );
+        let cope = Cope { end: &end, radius: 20.0, mates: &mates, depth };
+        assert_eq!(template(&cope, 0.0, 1e-6, 65_536, &|| false).unwrap(), Err(TemplateRefusal::TooManySegments));
+        assert_eq!(template(&cope, 0.0, 0.05, 65_536, &|| true).unwrap(), Err(TemplateRefusal::Cancelled));
+        let shallow = Cope { depth: 10.0, ..cope };
+        assert_eq!(template(&shallow, 0.0, 0.05, 65_536, &|| false).unwrap(), Err(TemplateRefusal::OutsideDepth));
     }
 
     /// A mate axis 1e-8 short of unit length, nearly along the tube (sine 0.0014), from `-axis`
@@ -610,14 +496,7 @@ mod tests {
     /// `(R + c*r)/sine = 7.1428536` for equal radii 0.005.
     fn near_unit_mate() -> Mate {
         let axis = Vec3::new(0.999_999_01, 0.0014, 0.0);
-        Mate {
-            origin: -axis,
-            axis,
-            radius: 0.005,
-            length: 20.0,
-            coped_start: 0.0,
-            coped_end: 0.0,
-        }
+        Mate { origin: -axis, axis, radius: 0.005, length: 20.0, coped_start: 0.0, coped_end: 0.0 }
     }
 
     #[test]
@@ -637,20 +516,9 @@ mod tests {
         assert!((f.depth - exact).abs() < 1e-9, "{}", f.depth);
         // The template's first point is the seam at radial +Y (the end's x): the same station.
         let mates = [(m.axis, 0.005)];
-        let cope = Cope {
-            end: &t,
-            radius: 0.005,
-            mates: &mates,
-            depth: f.depth,
-        };
-        let tpl = template(&cope, 0.0, 0.01, 65_536, &|| false)
-            .unwrap()
-            .unwrap();
-        assert!(
-            (tpl.points[0][1] - exact).abs() < 1e-9,
-            "{}",
-            tpl.points[0][1]
-        );
+        let cope = Cope { end: &t, radius: 0.005, mates: &mates, depth: f.depth };
+        let tpl = template(&cope, 0.0, 0.01, 65_536, &|| false).unwrap().unwrap();
+        assert!((tpl.points[0][1] - exact).abs() < 1e-9, "{}", tpl.points[0][1]);
         assert!((tpl.outer_diameter - 0.01).abs() < 1e-15);
     }
 

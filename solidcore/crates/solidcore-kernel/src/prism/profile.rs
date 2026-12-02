@@ -414,7 +414,7 @@ pub type H2 = [f64; 3];
 /// `gamma_k = k u / (1 - k u)` (Higham §3.1): the kernel's one copy.
 pub(crate) use crate::nurbs::math::gamma;
 
-pub(crate) fn cross2(a: Vec2, b: Vec2) -> f64 {
+pub fn cross2(a: Vec2, b: Vec2) -> f64 {
     a.x * b.y - a.y * b.x
 }
 
@@ -858,7 +858,7 @@ fn theta_less_sine(theta: f64) -> (f64, bool) {
 /// `B(k + 3, k + 1)`; the tail is bounded by a geometric series. Elsewhere in closed form: with
 /// `w = cos φ` (an ellipse), `w (φ - w s) / s^3`, `s = sin φ`; with `w = cosh ψ` (a hyperbola),
 /// `w (w s - ψ) / s^3`, `s = sinh ψ`.
-pub(super) fn conic_factor(w: f64) -> Option<(f64, f64)> {
+pub fn conic_factor(w: f64) -> Option<(f64, f64)> {
     if !(w.is_finite() && w > 1e-9 && w < 1e9) {
         return None;
     }
@@ -1734,7 +1734,7 @@ fn v3(a: [f64; 3]) -> Vec3 {
 }
 
 /// A frame's origin, x and y axes and normal (`x × y`).
-pub(crate) fn axes(frame: &Frame) -> (Point3, Vec3, Vec3, Vec3) {
+pub fn axes(frame: &Frame) -> (Point3, Vec3, Vec3, Vec3) {
     let (x, y) = (v3(frame.x_axis), v3(frame.y_axis));
     (v3(frame.origin), x, y, x.cross(y))
 }

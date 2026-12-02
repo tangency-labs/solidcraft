@@ -35,8 +35,8 @@ use super::layout::loop_box;
 use super::plane::{Box2, Planar};
 use super::seg::SegMeasure;
 use super::{Rigid2, Rigid3, Zone};
-use crate::math::{det, Vec2, Vec3};
-use crate::prism::profile::{Loop2, Region2, Seg2};
+use solidcore::math::{Vec2, Vec3, det};
+use solidcore::prism::profile::{Loop2, Region2, Seg2};
 
 /// A 3 × 3 tensor, row by row.
 type Tensor3 = [[f64; 3]; 3];
@@ -115,11 +115,7 @@ pub enum HoleRefusal {
 }
 
 /// Three-point Gauss–Legendre nodes and weights on [−1, 1]: exact up to degree five.
-const GAUSS_3: [(f64, f64); 3] = [
-    (-0.774_596_669_241_483_4, 5.0 / 9.0),
-    (0.0, 8.0 / 9.0),
-    (0.774_596_669_241_483_4, 5.0 / 9.0),
-];
+const GAUSS_3: [(f64, f64); 3] = [(-0.774_596_669_241_483_4, 5.0 / 9.0), (0.0, 8.0 / 9.0), (0.774_596_669_241_483_4, 5.0 / 9.0)];
 
 /// Eight-point Gauss–Legendre nodes and weights on [−1, 1].
 const GAUSS_8: [(f64, f64); 8] = [
@@ -143,21 +139,14 @@ const PANELS: usize = 8;
 /// [`HoleRefusal::Thickness`] when `t` is not a positive number, and
 /// [`HoleRefusal::Hole`] when a hole's centre or radius is not a number or its radius is not
 /// positive.
-pub fn flat_hole_masses(
-    flat: &Rigid3,
-    holes: &[Circle],
-    t: f64,
-) -> Result<Vec<HoleMass>, HoleRefusal> {
+pub fn flat_hole_masses(flat: &Rigid3, holes: &[Circle], t: f64) -> Result<Vec<HoleMass>, HoleRefusal> {
     if !(t.is_finite() && t > 0.0) {
         return Err(HoleRefusal::Thickness);
     }
     if !holes.iter().all(readable) {
         return Err(HoleRefusal::Hole);
     }
-    Ok(holes
-        .iter()
-        .map(|&(c, r)| cylinder(flat, c, r, t))
-        .collect())
+    Ok(holes.iter().map(|&(c, r)| cylinder(flat, c, r, t)).collect())
 }
 
 /// The holes of a folded sheet, `t` thick, as circles in the developed flat: what each takes out
@@ -253,19 +242,12 @@ pub fn cut_holes(
     // compared with those of its own size and each wider one (radii within a factor of two) in its
     // own and the neighbouring cells of that size's grid. A size's cells are as wide as its widest
     // hole and the contact distance, so two holes that touch lie at most a cell apart.
-    let cut: Vec<(Vec2, f64, u64)> = holes
-        .iter()
-        .zip(&out)
-        .filter(|(_, on)| on.is_some())
-        .map(|(&((c, r), field, _), _)| (c, r, field))
-        .collect();
+    let cut: Vec<(Vec2, f64, u64)> = holes.iter().zip(&out).filter(|(_, on)| on.is_some()).map(|(&((c, r), field, _), _)| (c, r, field)).collect();
     let size = |r: f64| det::log2(r).floor() as i32;
     let key = |p: Vec2, cell: f64| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
     let mut grids: BTreeMap<i32, SizeGrid> = BTreeMap::new();
     for h in &cut {
-        let (cell, _) = grids
-            .entry(size(h.1))
-            .or_insert_with(|| (TOUCH, HashMap::new()));
+        let (cell, _) = grids.entry(size(h.1)).or_insert_with(|| (TOUCH, HashMap::new()));
         *cell = cell.max(2.0 * h.1 + TOUCH);
     }
     for (k, h) in cut.iter().enumerate() {
@@ -293,24 +275,13 @@ pub fn cut_holes(
             }
         }
     }
-    Ok(out
-        .into_iter()
-        .zip(holes)
-        .map(|(on, &((c, r), _, _))| on.map(|i| (i, cut_out(c, r))))
-        .collect())
+    Ok(out.into_iter().zip(holes).map(|(on, &((c, r), _, _))| on.map(|i| (i, cut_out(c, r)))).collect())
 }
 
 /// The hole of radius `r` round `c` as a cut-out's loop: two half circles, clockwise.
 fn cut_out(c: Vec2, r: f64) -> Loop2 {
-    let half = |start: f64| Seg2::Arc {
-        center: c,
-        radius: r,
-        start,
-        sweep: -PI,
-    };
-    Loop2 {
-        segs: vec![half(2.0 * PI), half(PI)],
-    }
+    let half = |start: f64| Seg2::Arc { center: c, radius: r, start, sweep: -PI };
+    Loop2 { segs: vec![half(2.0 * PI), half(PI)] }
 }
 
 /// How near a hole in the solid may come to another hole or a keep-out region and still be clear
@@ -338,22 +309,11 @@ enum Place<'z, 'a> {
 ///
 /// # Errors
 /// [`HoleRefusal::NoPanel`] when no zone reaches it and no panel's material holds its centre.
-fn place<'z, 'a>(
-    zones: &'z [BendZone<'a>],
-    material: &[(usize, Region2)],
-    c: Vec2,
-    r: f64,
-) -> Result<Place<'z, 'a>, HoleRefusal> {
-    let reached: Vec<(&BendZone, Reach)> = zones
-        .iter()
-        .filter_map(|z| Some((z, z.reach(c, r)?)))
-        .collect();
+fn place<'z, 'a>(zones: &'z [BendZone<'a>], material: &[(usize, Region2)], c: Vec2, r: f64) -> Result<Place<'z, 'a>, HoleRefusal> {
+    let reached: Vec<(&BendZone, Reach)> = zones.iter().filter_map(|z| Some((z, z.reach(c, r)?))).collect();
     Ok(match reached.as_slice() {
         [] => {
-            let (i, _) = material
-                .iter()
-                .find(|(_, g)| region_holds(g, c))
-                .ok_or(HoleRefusal::NoPanel)?;
+            let (i, _) = material.iter().find(|(_, g)| region_holds(g, c)).ok_or(HoleRefusal::NoPanel)?;
             Place::Panel(*i)
         }
         [(_, Reach::Tab(i))] => Place::Tab(*i),
@@ -373,11 +333,7 @@ fn cylinder(frame: &Rigid3, at: Vec2, r: f64, t: f64) -> HoleMass {
     let disk = PI * r * r;
     let volume = disk * t;
     let transverse = volume * (3.0 * r * r + t * t) / 12.0;
-    let own = [
-        [transverse, 0.0, 0.0],
-        [0.0, transverse, 0.0],
-        [0.0, 0.0, volume * r * r / 2.0],
-    ];
+    let own = [[transverse, 0.0, 0.0], [0.0, transverse, 0.0], [0.0, 0.0, volume * r * r / 2.0]];
     HoleMass {
         volume,
         area: 2.0 * PI * r * t - 2.0 * disk,
@@ -402,11 +358,7 @@ fn mul(a: &Tensor3, b: &Tensor3) -> Tensor3 {
     let mut out = [[0.0f64; 3]; 3];
     for (row_out, row) in out.iter_mut().zip(a) {
         for (j, cell) in row_out.iter_mut().enumerate() {
-            *cell = row
-                .iter()
-                .zip(b)
-                .map(|(x, b_row)| b_row.get(j).map_or(0.0, |y| x * y))
-                .sum();
+            *cell = row.iter().zip(b).map(|(x, b_row)| b_row.get(j).map_or(0.0, |y| x * y)).sum();
         }
     }
     out
@@ -452,11 +404,7 @@ impl<'a> BendZone<'a> {
         let start = n0;
         let along = (n1 - n0).normalized()?;
         let left = Vec2::new(-along.y, along.x);
-        let across = if (f0 - start).dot(left) < 0.0 {
-            -left
-        } else {
-            left
-        };
+        let across = if (f0 - start).dot(left) < 0.0 { -left } else { left };
         let width = (f0 - start).dot(across);
         let neutral = width / b.bent.angle().abs();
         if !(width > 0.0 && neutral.is_finite() && neutral > 0.0) {
@@ -483,10 +431,7 @@ impl<'a> BendZone<'a> {
     /// A point of the flat as its distance along the zone's `a` edge and across toward its `b`
     /// edge.
     fn coords(&self, p: Vec2) -> (f64, f64) {
-        (
-            (p - self.start).dot(self.along),
-            (p - self.start).dot(self.across),
-        )
+        ((p - self.start).dot(self.along), (p - self.start).dot(self.across))
     }
 
     /// What the zone is to the hole of radius `r` round `c`: nothing when the hole keeps clear of
@@ -498,12 +443,7 @@ impl<'a> BendZone<'a> {
         if clear_of_box(&self.region_box, c, r) || !overlaps(self.region, c, r) {
             return None;
         }
-        Some(
-            self.tabs
-                .iter()
-                .find(|(tab, _)| overlaps(tab, c, r))
-                .map_or(Reach::Bends, |(_, panel)| Reach::Tab(*panel)),
-        )
+        Some(self.tabs.iter().find(|(tab, _)| overlaps(tab, c, r)).map_or(Reach::Bends, |(_, panel)| Reach::Tab(*panel)))
     }
 
     /// Whether the hole lies between the zone's ends, along the joint.
@@ -515,14 +455,7 @@ impl<'a> BendZone<'a> {
     /// The hole of radius `r` round `c` that the bend runs through, `t` deep: its part in the zone
     /// as the bend maps it, and its parts on the `a` and `b` panels (each panel's frame in space
     /// and where the flat lays its chart).
-    fn bent_hole(
-        &self,
-        c: Vec2,
-        r: f64,
-        t: f64,
-        a: (Rigid3, Rigid2),
-        b: (Rigid3, Rigid2),
-    ) -> Result<HoleMass, HoleRefusal> {
+    fn bent_hole(&self, c: Vec2, r: f64, t: f64, a: (Rigid3, Rigid2), b: (Rigid3, Rigid2)) -> Result<HoleMass, HoleRefusal> {
         let (ca, cw) = self.coords(c);
         let (axis_point, axis) = self.bent.axis();
         let flat = |(frame, at): (Rigid3, Rigid2)| {
@@ -539,11 +472,7 @@ impl<'a> BendZone<'a> {
             Some((x, rho / self.neutral))
         };
         let (on_a, on_b) = (flat(a), flat(b));
-        let parts: [(f64, f64, &PartMap); 3] = [
-            (cw - r, 0.0, &on_a),
-            (0.0, self.width, &bend),
-            (self.width, cw + r, &on_b),
-        ];
+        let parts: [(f64, f64, &PartMap); 3] = [(cw - r, 0.0, &on_a), (0.0, self.width, &bend), (self.width, cw + r, &on_b)];
         // About the hole's middle, mid-depth, so that its moments keep their digits.
         let middle = parts
             .iter()
@@ -558,8 +487,7 @@ impl<'a> BendZone<'a> {
             if w1 - w0 <= r * 1e-12 {
                 continue;
             }
-            sum.part(map, &at, (ca, cw), r, t, (w0, w1), middle)
-                .ok_or(HoleRefusal::Unreadable)?;
+            sum.part(map, &at, (ca, cw), r, t, (w0, w1), middle).ok_or(HoleRefusal::Unreadable)?;
         }
         sum.hole(middle)
     }
@@ -624,10 +552,7 @@ impl Sum {
         // Its walls: round the hole's edge, where it lies across from w0 to w1, through the
         // thickness. A wall's way round the edge is stretched across by the volume's stretch, and
         // its way through the thickness is not.
-        let (s0, s1) = (
-            det::asin(((w0 - cw) / r).clamp(-1.0, 1.0)),
-            det::asin(((w1 - cw) / r).clamp(-1.0, 1.0)),
-        );
+        let (s0, s1) = (det::asin(((w0 - cw) / r).clamp(-1.0, 1.0)), det::asin(((w1 - cw) / r).clamp(-1.0, 1.0)));
         for (b0, b1) in [(s0, s1), (PI - s1, PI - s0)] {
             for (beta, weight) in panels(b0, b1) {
                 let (sin, cos) = det::sin_cos(beta);
@@ -635,9 +560,7 @@ impl Sum {
                 for (xd, wd) in GAUSS_8 {
                     let depth = t / 2.0 * (1.0 + xd);
                     let (_, stretch) = map(p, depth)?;
-                    self.walls +=
-                        weight * r * (sin * sin + det::powi(stretch * cos, 2)).sqrt() * wd * t
-                            / 2.0;
+                    self.walls += weight * r * (sin * sin + det::powi(stretch * cos, 2)).sqrt() * wd * t / 2.0;
                 }
             }
         }
@@ -667,12 +590,7 @@ impl Sum {
                 *cell = if i == j { trace } else { 0.0 } - sij;
             }
         }
-        Ok(HoleMass {
-            volume: v,
-            area: self.walls - self.faces,
-            centroid: middle + shift,
-            inertia,
-        })
+        Ok(HoleMass { volume: v, area: self.walls - self.faces, centroid: middle + shift, inertia })
     }
 }
 
@@ -688,11 +606,7 @@ fn clear_of_box(b: &Box2, c: Vec2, r: f64) -> bool {
 /// than `r`, found on its curves, runs through the disk. Otherwise the disk lies on one side of
 /// every loop, the side `c` is on, decided exactly. (Touching is not overlapping.)
 fn overlaps(region: &Region2, c: Vec2, r: f64) -> bool {
-    if region
-        .loops()
-        .flat_map(|l| &l.segs)
-        .any(|s| s.point_at(s.closest_param(c)).dist(c) < r)
-    {
+    if region.loops().flat_map(|l| &l.segs).any(|s| s.point_at(s.closest_param(c)).dist(c) < r) {
         return true;
     }
     region_holds(region, c)
@@ -711,9 +625,7 @@ fn panels(a: f64, b: f64) -> impl Iterator<Item = (f64, f64)> {
     let step = (b - a) / PANELS as f64;
     (0..PANELS).flat_map(move |k| {
         let mid = a + step * (k as f64 + 0.5);
-        GAUSS_8
-            .into_iter()
-            .map(move |(x, w)| (mid + step / 2.0 * x, w * step / 2.0))
+        GAUSS_8.into_iter().map(move |(x, w)| (mid + step / 2.0 * x, w * step / 2.0))
     })
 }
 
@@ -722,7 +634,7 @@ mod tests {
     use std::f64::consts::{FRAC_PI_2, PI};
 
     use super::*;
-    use crate::prism::profile::Seg2;
+    use solidcore::prism::profile::Seg2;
 
     /// A zone's box answers sooner only for a hole that keeps clear of the zone's region: on a
     /// stadium, whose arcs reach past their ends, no disk the box clears overlaps the region, and a
@@ -732,26 +644,10 @@ mod tests {
         let stadium = Region2 {
             outer: Loop2 {
                 segs: vec![
-                    Seg2::Line {
-                        a: Vec2::new(0.0, -3.0),
-                        b: Vec2::new(10.0, -3.0),
-                    },
-                    Seg2::Arc {
-                        center: Vec2::new(10.0, 0.0),
-                        radius: 3.0,
-                        start: -FRAC_PI_2,
-                        sweep: PI,
-                    },
-                    Seg2::Line {
-                        a: Vec2::new(10.0, 3.0),
-                        b: Vec2::new(0.0, 3.0),
-                    },
-                    Seg2::Arc {
-                        center: Vec2::new(0.0, 0.0),
-                        radius: 3.0,
-                        start: FRAC_PI_2,
-                        sweep: PI,
-                    },
+                    Seg2::Line { a: Vec2::new(0.0, -3.0), b: Vec2::new(10.0, -3.0) },
+                    Seg2::Arc { center: Vec2::new(10.0, 0.0), radius: 3.0, start: -FRAC_PI_2, sweep: PI },
+                    Seg2::Line { a: Vec2::new(10.0, 3.0), b: Vec2::new(0.0, 3.0) },
+                    Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 3.0, start: FRAC_PI_2, sweep: PI },
                 ],
             },
             holes: Vec::new(),
