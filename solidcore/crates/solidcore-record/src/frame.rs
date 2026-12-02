@@ -3,8 +3,8 @@
 //! a gusset's supports and plate ([`SupportFrames`], [`SupportData`], [`Dimensions`],
 //! [`Placement`], [`Prepared`]).
 //!
-//! These are the plain values of the kernel's frame geometry (`solidcraft_features_frames::sweep_member`,
-//! `solidcraft_features_frames::prism_member` and `solidcraft_features_frames::gusset`), so an application can keep and pass
+//! These are the plain values of the kernel's frame geometry (`solidcraft_feature_frames::sweep_member`,
+//! `solidcraft_feature_frames::prism_member` and `solidcraft_feature_frames::gusset`), so an application can keep and pass
 //! them without holding the kernel's types. Plain data: making, checking and evaluating them are
 //! the kernel's, and `solidcore-ops` turns each back into the kernel's value with its checks
 //! (`frame_member::Piece::from_data`, `frame_trim::Member::from_data`,

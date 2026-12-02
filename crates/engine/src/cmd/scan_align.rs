@@ -4,7 +4,7 @@
 //! chosen target frame.
 //!
 //! All fitting, residual, projection, orthonormal frame, and rigid matrix math lives in
-//! `solidcraft_mesh_fit::scan_frame` and is invoked through `solidcraft_kernel::services::scan_align`.
+//! `solidcraft_feature_mesh_fit::scan_frame` and is invoked through `solidcraft_kernel::services::scan_align`.
 
 use serde_json::Value;
 use solidcore_record::Vec3;

@@ -775,7 +775,7 @@ fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points
     extended_levels(&carried, arr(plane.origin), arr(plane.x), arr(plane.y), &points).unwrap_or_default()
 }
 
-pub use solidcraft_features_holes::ops::bore_copies;
+pub use solidcraft_feature_holes::ops::bore_copies;
 
 #[cfg(test)]
 mod tests {

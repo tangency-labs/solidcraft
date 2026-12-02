@@ -7,7 +7,7 @@ use solidcore_record::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{CircularEdge, MAX_GROUP_EDGES, MarkCandidate, circular_edges, group_candidates, resolve_exclusions};
 use solidcraft_doc::drawing::view::ResolvedView;
-use solidcraft_features_drawing::drawing_centre_mark;
+use solidcraft_feature_drawing::drawing_centre_mark;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;

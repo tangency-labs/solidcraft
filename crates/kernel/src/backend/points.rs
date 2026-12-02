@@ -4,7 +4,7 @@
 use solidcore_ops::{measure, pick};
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Vec3};
-use solidcraft_features_holes::ops::hole_spacing;
+use solidcraft_feature_holes::ops::hole_spacing;
 use solidcraft_kernel_api::points::{Distance, EdgeEnd, HoleSpacing, PitchCircle, PointSetSummary, Points, PointsRefused, SpacingPattern};
 
 use super::Solidcore;
