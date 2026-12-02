@@ -24,7 +24,7 @@ use gerber_parser::gerber_types::{
     ImagePolarity, ImageRotation, InterpolationMode, MCode, Operation, Polarity, QuadrantMode, StepAndRepeat, Unit,
 };
 use gerber_parser::{ContentError, GerberParserErrorWithContext};
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::gerber_area::{self, Aperture, Item, Seg, Shape};
 use crate::sketch2d::{MAX_DRAWING_BYTES, MAX_ENTITIES};

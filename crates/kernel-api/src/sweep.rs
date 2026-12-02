@@ -1,7 +1,7 @@
 //! The inputs of sweeps and lofts ([`crate::Modelling::sweep`], [`crate::Modelling::loft`]):
 //! paths as plain data, how the profile turns along them, how guide rails reshape it.
 
-use solidcore_record::{Plane, Seg2, Vec3};
+use cad_values::{Plane, Seg2, Vec3};
 
 /// How the profile turns as it follows a sweep path.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
