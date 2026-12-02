@@ -9009,14 +9009,24 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
         let hover_col = [base.r().saturating_add(k), base.g().saturating_add(k), base.b().saturating_add(k), 255];
         let selected_body = selected_whole.contains(b.name.as_str());
         if !selected_body && !use_outlines {
-            // A whole body the model draws from a plan is lit by redrawing the plan's own
-            // evaluated triangles, not by building every triangle again (see `highlight_plan`).
-            let lit = WholeBody { selected: false, colour: hover_col, alone: hovered_whole.len() == 1 };
-            if whole && gpu_lit(b) && light_whole_body(app, b, &active_bodies, lit, &body_slots, &mut feedback, &mut hover_instances) {
+            let selected_faces = selected_faces.get(b.name.as_str());
+            // History lists a feature's own faces in index order. When those are all the
+            // body's faces, the existing whole-body fill covers exactly the same geometry.
+            let all_feature_faces = !whole
+                && app.viewport.hover_feature.is_some()
+                && selected_faces.is_none()
+                && faces.len() == b.body.face_count()
+                && faces.iter().copied().eq(0..faces.len())
+                && highlight_opaque(app, b, &active_bodies)
+                && s.doc.face_colors(b).is_empty();
+            let lit = WholeBody { selected: false, colour: hover_col, alone: whole && hovered_whole.len() == 1 };
+            if (whole || all_feature_faces)
+                && gpu_lit(b)
+                && light_whole_body(app, b, &active_bodies, lit, &body_slots, &mut feedback, &mut hover_instances)
+            {
                 // Drawn again from what the model already has on the GPU.
             } else {
                 let lit = shown(b);
-                let selected_faces = selected_faces.get(b.name.as_str());
                 let hovered_faces: std::collections::HashSet<usize> = faces.iter().copied().collect();
                 let keeps = |f: u32| {
                     let f = f as usize;
@@ -15862,6 +15872,34 @@ mod tests {
         assert!(whole.iter().zip(&sliced).filter(|(a, b)| a != b).count() > 100, "the picture ignored the active Sketch Slice");
         h.app.run("sketch.options", json!({"slice":false})).unwrap();
         assert_eq!(whole, pixels(&mut h, cam), "disabling Slice restores the whole-body pixels");
+    }
+
+    #[test]
+    fn hovering_a_step_import_in_history_reuses_its_whole_body_fill() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.set_origin_shown(false);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/cylinder.step");
+        let imported = h.app.run("file.insert_step", json!({"path": path})).unwrap();
+        let id = imported["feature"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        h.frames(4);
+        build_scene(&h.app);
+        let handle = format!("timeline:{}", imported["name"].as_str().unwrap());
+        let p = crate::scenario::handle_at(&handle).unwrap();
+        h.step(&json!({"move":[p.x,p.y]})).unwrap();
+        assert_eq!(h.app.viewport.hover_feature, Some(id));
+
+        let parts = feature_geometry(&h.app, id);
+        assert!(parts.len() > 1 && parts.iter().all(|part| matches!(part, Sel::Face { .. })), "the import owns every face: {parts:?}");
+        let highlight = build_highlight(&h.app);
+        assert_eq!(highlight.hover_planned.len() + highlight.hover_blocks.len() + highlight.hover_instanced.len(), 1);
+        assert!(highlight.merged().tris.is_empty(), "the imported faces must not copy model triangles");
+
+        h.app.session.selection = vec![parts[0].clone()];
+        let with_selection = build_highlight(&h.app);
+        assert!(with_selection.hover_planned.is_empty());
+        assert!(with_selection.hover_blocks.is_empty());
+        assert!(with_selection.hover_instanced.is_empty(), "whole-body hover must leave the selected face's fill alone");
     }
 
     #[test]
