@@ -50,7 +50,9 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{BlendRefusal, NotBlendable, SetbackTooShortWhy};
-use solidcore::blend::chain_seams::{seam_turns_off_chain, seams_back, turn_seams, TurnedSeam};
+use solidcore::blend::chain_seams::{
+    seam_turns_for_open_round, seam_turns_off_chain, seams_back, turn_seams, TurnedSeam,
+};
 use solidcore::blend::chamfer_side::{faces_along, sides_kept_along_chains, wedge_at_middle};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
@@ -917,12 +919,7 @@ fn chamfer_sized(
 
 /// `e` ([`Error::TooLarge`]) with the point at the middle of `edge`, the edge its size was
 /// found for. An edge or point that cannot be read leaves the size without a point.
-pub(crate) fn sized_on(
-    k: &Kernel,
-    b: &Brep,
-    edge: Option<EdgeId>,
-    e: Error,
-) -> solidcore::Result<Error> {
+pub fn sized_on(k: &Kernel, b: &Brep, edge: Option<EdgeId>, e: Error) -> solidcore::Result<Error> {
     let Error::TooLarge {
         size,
         kind,
@@ -1114,7 +1111,10 @@ struct Made {
 /// patch has no face is [`Error::Unsupported`]. With `overflow`, a stop for overflowing blends
 /// fills `stopped`.
 ///
-/// A pass beside a cylinder whose seam may lie in the band the blend covers (solidcore#3459)
+/// A single open round first places any cylinder seam whose boundary meets the selection at
+/// an end ([`seam_turns_for_open_round`], #24782). The round is built in that chart once.
+///
+/// Otherwise, a pass beside a cylinder whose seam may lie in the band the blend covers (solidcore#3459)
 /// runs first on `b` as it is, exactly as one with no such cylinder. Only when that pass fails
 /// as a rail across the seam fails ([`seam_crossing`]: status 1006, or the closed round's
 /// "Corner Edge Computation Failure") are the seams of the cylinders beside the chain none of
@@ -1136,6 +1136,19 @@ fn pass(
     p: Pass<'_>,
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    if let [selected] = p.edges {
+        if matches!(p.section, Section::Round(_))
+            && p.overflow.is_none()
+            && p.roll_over == RollOverStep::No
+            && p.setbacks.is_empty()
+            && !edge::is_closed(b, *selected)?
+        {
+            let turns = seam_turns_for_open_round(k, b, p.edges)?;
+            if !turns.is_empty() {
+                return pass_turning_seams(k, b, p, stopped, turns);
+            }
+        }
+    }
     let turns = seam_turns_off_chain(k, b, p.edges)?;
     if turns.is_empty() {
         return pass_on(k, b, p, stopped, &[], None);
@@ -1150,6 +1163,16 @@ fn pass(
     }
     *stopped = given;
     crate::session::note_back(note);
+    pass_turning_seams(k, b, p, stopped, turns)
+}
+
+fn pass_turning_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+    turns: Vec<(FaceId, TurnedSeam)>,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
     // a refusal names its entities by their places in the body as it was given, the one the
     // caller has back, not in the turned one
     let edges = b.edge_list().to_vec();

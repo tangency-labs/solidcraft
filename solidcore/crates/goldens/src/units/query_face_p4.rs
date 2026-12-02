@@ -30,7 +30,7 @@
 //! only (the loop bisector then flipped a loop classification in three cylinder cases,
 //! now the named regressions `cyl_*` in `cases.json`). The gap caches are the Rust
 //! B-rep's own: those the build's `init_gaps` walk fills, and those the props build and
-//! `ClassifyLoops` compute (plan/findings/query.face_p4--gen0360-macos-exact-records.md).
+//! `ClassifyLoops` compute (finding `query.face_p4--gen0360-macos-exact-records`).
 //!
 //! **Rejected** (both sides report `rejected`): the inputs the FFI wrapper documents,
 //! where `ClassifyLoops` would read outside its arrays.

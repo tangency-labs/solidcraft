@@ -7,7 +7,7 @@
 //! Deviations: private `GetSeconds` arrays are parsed for snapshot-layout validation
 //! only: neither their membership nor pointer-hashed order is compared. The public
 //! Rust executive does not expose relation enumeration; exact-one lookups ARE
-//! compared. Following the `SmRelation` convention in `plan/findings.md`, only
+//! compared. Following the port's `SmRelation` convention, only
 //! contiguous groups of exactly equal measured minimum parameters in the four
 //! synchronization lists are canonicalized by traversal ID on both engines.
 //! Distinct-minimum order, membership, null padding and all geometry stay unchanged.
