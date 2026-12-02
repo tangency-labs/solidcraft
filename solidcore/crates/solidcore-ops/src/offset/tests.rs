@@ -7646,6 +7646,7 @@ fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
 
 /// #24852: the inset circle no longer reaches the opening. The cavity boundary is
 /// the radius-t circle about the original edge followed by the circle of radius r-t.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
 fn a_round_ended_plate_shells_past_its_opening_mitre() {
     use crate::sweep::{extrude, Curve, DraftCorner};
