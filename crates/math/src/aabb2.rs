@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::prelude::*;
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 /// Axis-aligned box in the plane; [`Aabb2::EMPTY`] (low +∞, high −∞) holds nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

@@ -4,7 +4,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use crate::planar::Planar;
+use crate::{Loop2Geom, Seg2Geom, Vec2Geom};
 use crate::Vec3Geom;
 use cad_values::{Vec2, Vec3};
 use cad_values::{Loop2, Region2, Seg2};
