@@ -11,7 +11,7 @@
 //! points the entry names itself. All are worked out from the exact section.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Region2, Seg2, Vec2};
+use solidcraft_kernel::api::{Region2, Seg2, Vec2};
 
 use crate::frame::{self, Anchor, Profile, ProfileSpec};
 use crate::{DocError, Expr, Result};

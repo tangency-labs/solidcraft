@@ -98,7 +98,7 @@ fn value(s: &Session, e: &str, kind: Kind) -> std::result::Result<f64, String> {
     doc.eval(&doc.with_design_unit(&solidcraft_doc::Expr::new(e), kind), kind).map_err(|err| err.to_string())
 }
 
-fn point_out(points: &[(String, solidcore_record::Vec2)]) -> Vec<PointOut> {
+fn point_out(points: &[(String, solidcraft_kernel::api::Vec2)]) -> Vec<PointOut> {
     points.iter().map(|(name, at)| PointOut { name: name.clone(), at: [at.x, at.y] }).collect()
 }
 
