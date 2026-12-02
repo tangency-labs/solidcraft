@@ -293,6 +293,8 @@ debug = false
 
 [profile.web-release.package.solidcore]
 opt-level = 3
+[profile.web-release.package.solidcore-kernel]
+opt-level = 3
 [profile.web-release.package.solidcore-cadir]
 opt-level = 3
 [profile.web-release.package.solidcore-convert]
@@ -306,6 +308,29 @@ opt-level = 3
 [profile.web-release.package.solidcore-tess]
 opt-level = 3
 [profile.web-release.package.solidcraft-kernel]
+opt-level = 3
+# The feature crates that hold geometry maths.
+[profile.web-release.package.solidcraft-develop]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-cam]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-cell-grid]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-drawing]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-fabrication]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-frames]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-holes]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-plastic]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-shaft-spline]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-weld]
+opt-level = 3
+[profile.web-release.package.solidcraft-mesh-fit]
 opt-level = 3
 [profile.web-release.package.solidcraft-geom]
 opt-level = 3
