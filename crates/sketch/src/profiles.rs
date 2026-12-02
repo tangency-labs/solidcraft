@@ -651,18 +651,25 @@ fn ends_on_each_other(p: Vec2, pc: Carrier, q: Vec2, qc: Carrier) -> bool {
     distinct && qc.distance(p) <= ON_CARRIER_TOL && pc.distance(q) <= ON_CARRIER_TOL
 }
 
-/// Whether end `p` of curve `pci` and end `q` of curve `qci` are close enough that profile finding
-/// joins them, by [`merge_nearby_endpoints`]'s rule: within [`ENDPOINT_JOIN_TOL`], or within
-/// [`TANGENT_JOIN_TOL`] where each lies on the other's line or circle ([`ends_on_each_other`]).
-/// Loose ends read this so that they agree with profiles.
-pub(crate) fn ends_join(sk: &Sketch, p: usize, pci: usize, q: usize, qci: usize) -> bool {
-    let (Some(pv), Some(qv)) = (sk.point(p).filter(|v| v.is_finite()), sk.point(q).filter(|v| v.is_finite())) else { return false };
-    let distance = pv.dist(qv);
-    let touching = || match (Carrier::of(sk, pci), Carrier::of(sk, qci)) {
-        (Some(pc), Some(qc)) => ends_on_each_other(pv, pc, qv, qc),
-        _ => false,
-    };
-    pci != qci && (distance <= ENDPOINT_JOIN_TOL || (distance <= TANGENT_JOIN_TOL && touching()))
+/// The corners profile finding makes of line and arc ends a little apart, as
+/// [`merge_nearby_endpoints`] decides them for [`island_loops`]: for each point, the root of its
+/// corner, shared by ends profile finding joins. Loose ends read this so that they agree with
+/// profiles. When there are too many ends close together to look at (profile finding then joins
+/// none), each point is its own corner.
+pub(crate) fn joined_end_corners(sk: &Sketch) -> Vec<usize> {
+    let mut groups: Vec<usize> = (0..sk.points.len()).collect();
+    let endpoints: Vec<(usize, usize)> = sk
+        .curves
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.construction && !c.centerline && !c.infinite && matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
+        .filter_map(|(ci, c)| c.kind.ends().map(|(a, b)| [(a, ci), (b, ci)]))
+        .flatten()
+        .collect();
+    if !merge_nearby_endpoints(sk, &endpoints, &mut groups, MAX_EDGES) {
+        return (0..sk.points.len()).collect();
+    }
+    (0..groups.len()).map(|p| find(&mut groups, p)).collect()
 }
 
 /// Joins line and arc ends that lie close together: within [`ENDPOINT_JOIN_TOL`], or within

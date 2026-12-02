@@ -183,6 +183,31 @@ fn collinear_ends_held_just_past_each_other_where_the_profile_closes_are_tied() 
     assert!(loose_ends(&sk).is_empty(), "{:?}", loose_ends(&sk));
 }
 
+/// The same two lines with a third line's end as near to one of them as the other is: profile
+/// finding joins an end only to its unique nearest end, so it joins none of the three and the
+/// square stays open. The two held ends are open too, as profile finding leaves them.
+#[test]
+fn ends_held_just_past_each_other_with_a_third_end_as_near_are_open() {
+    let mut sk = Sketch::new();
+    let h = 0.0000175;
+    let p: Vec<usize> = [v(0.0, 0.0), v(5.0 - h, 0.0), v(5.0 + h, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]
+        .iter()
+        .map(|q| sk.add_point(*q, None).unwrap())
+        .collect();
+    let first = sk.add_line_pts(p[0], p[1], None).unwrap();
+    let second = sk.add_line_pts(p[2], p[3], None).unwrap();
+    for (a, b) in [(3, 4), (4, 5), (5, 0)] {
+        sk.add_line_pts(p[a], p[b], None).unwrap();
+    }
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: p[1], c: second }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: p[2], c: first }, None).unwrap();
+    // A third end straight above the first line's end, as far from it as the second line's end.
+    sk.add_line(v(5.0 - h, 2.0 * h), v(5.0 - h, 3.0), None, None, None).unwrap();
+    assert!(find_profiles(&sk).is_empty(), "no end at the gap is joined");
+    let report = loose_ends(&sk);
+    assert!(report.open.contains(&p[1]) && report.open.contains(&p[2]), "{report:?}");
+}
+
 /// A point held on a curve where that curve is drawn stays tied, at its middle and at an end.
 #[test]
 fn an_end_held_on_the_drawn_curve_stays_tied() {
