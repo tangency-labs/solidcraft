@@ -385,6 +385,9 @@ pub struct TreeState {
     /// The feature of the face or edge last picked in the view, so a new pick scrolls the
     /// history to it once.
     pub view_pick: Option<u64>,
+    /// The sketch open when its curves, points or constraints now picked were picked, with those
+    /// picks: they name no sketch, so the History lights that sketch only while it is the open one.
+    pub(crate) open_sketch_pick: Option<(u64, Vec<solidcraft_engine::Sel>)>,
     /// The Edit Canvas / Calibrate panel.
     pub canvas_panel: Option<CanvasPanel>,
     /// The Edit Point Cloud panel.
@@ -438,6 +441,7 @@ pub(crate) fn discard_reveals(app: &mut SolveApp) {
     app.tree.reveal_construction = None;
     app.tree.timeline_reveal = None;
     app.tree.view_pick = None;
+    app.tree.open_sketch_pick = None;
     app.tree.reveal_session = Some(app.session.uid);
 }
 
