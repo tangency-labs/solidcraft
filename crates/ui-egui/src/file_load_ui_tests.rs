@@ -2286,7 +2286,7 @@ fn external_mcp_update_links_and_assistant_requests_serialize_in_fifo_order() {
 
 #[test]
 fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
-    let mut w = Win::new();
+    let w = Win::new();
     let (inspect_exec, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "document.inspect", "params": {}}));
     let (inspect_direct, _) = crate::control::ControlRequest::new("document.inspect", json!({}));
     let (bodies_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "body.list", "params": {}}));

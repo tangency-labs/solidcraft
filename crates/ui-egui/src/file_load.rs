@@ -4320,10 +4320,12 @@ M30
         crate::documents::switch(&mut app, 1);
         assert_ne!(app.docs.current_tab(), origin_tab);
         app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        let make_running_base = app.session.doc.clone();
+        let make_running_rev = app.session.revision;
 
         let make_running = |request: Request| Running {
-            base: app.session.doc.clone(),
-            base_revision: app.session.revision,
+            base: make_running_base.clone(),
+            base_revision: make_running_rev,
             before: Vec::new(),
             rx: std::sync::mpsc::channel().1,
             phase: Arc::new(AtomicU8::new(0)),
