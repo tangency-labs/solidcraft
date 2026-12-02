@@ -781,6 +781,7 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
         return Err(off());
     };
     let last = cpts.len().saturating_sub(1);
+    let closed = section.is_closed();
     let mut out = Vec::new();
     for (j, (l, cp)) in field.iter().zip(cpts).enumerate() {
         let window = knots.get(j + 1..=j + p).ok_or_else(off)?;
@@ -1581,7 +1582,7 @@ mod tests {
     fn default_leaves_give_todays_skin() {
         use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
         let all = [(0.0, 2.0), (3.0, 2.5), (5.0, 1.5), (9.0, 3.0), (10.0, 2.0)];
-        let k = crate::kernel::Kernel::default();
+        let k = Kernel::default();
         for count in [2, 3, 5] {
             let cs: Vec<BSplineCurve> = all[..count]
                 .iter()

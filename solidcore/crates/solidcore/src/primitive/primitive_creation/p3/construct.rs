@@ -743,7 +743,7 @@ impl PrimitiveCreation {
             if (first || last) && layer_count > 1 {
                 return Err(SolidError::sweep(
                     OP,
-                    crate::error::sweep::SweepFailure::LoftEndAngleWithHoles { first, last },
+                    SweepFailure::LoftEndAngleWithHoles { first, last },
                 ));
             }
         }
@@ -846,7 +846,7 @@ impl PrimitiveCreation {
             if degree.min(across) != across.min(3) {
                 return Err(SolidError::sweep(
                     OP,
-                    crate::error::sweep::SweepFailure::LoftEndDegree { degree, sections },
+                    SweepFailure::LoftEndDegree { degree, sections },
                 ));
             }
             for ((surface, maps), curves) in surfaces.iter_mut().zip(&layer_curves) {
