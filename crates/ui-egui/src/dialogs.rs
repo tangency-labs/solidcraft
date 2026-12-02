@@ -742,6 +742,8 @@ pub struct HoleOpts {
     pub thread_class: Option<String>,
     /// Counterbore: the thickness of each 3D-printing bridge layer below its floor; empty for none.
     pub bridge: String,
+    /// Countersink: cylindrical access pocket depth above the cone; empty for none.
+    pub head_clearance: String,
     /// The seat on the far side, where the hole comes out (#17908): an index into
     /// [`FAR_SEAT_LABELS`] (none, counterbore, countersink). Sent with Through All or To Object.
     pub far: usize,
@@ -783,6 +785,7 @@ impl Default for HoleOpts {
             drill: None,
             thread_class: None,
             bridge: String::new(),
+            head_clearance: String::new(),
             far: 0,
             far_diameter: "10 mm".into(),
             far_depth: "3 mm".into(),
@@ -9421,6 +9424,13 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                             params["cs_diameter"] = json!(cs_diameter);
                             params["cs_angle"] = json!(cs_angle);
                         }
+                        let head_clearance = opts.head_clearance.trim();
+                        if !head_clearance.is_empty() {
+                            if !app.session.doc.eval(head_clearance, ValueKind::Length).is_ok_and(|t| t.is_finite() && t >= 0.0) {
+                                return Err("the countersink head clearance must be a non-negative length, such as 1 mm, or empty for none".into());
+                            }
+                            params["head_clearance"] = json!(head_clearance);
+                        }
                     }
                     _ => {}
                 }
@@ -11171,10 +11181,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                             opts.tip_angle = angle.to_string();
                         }
                     }
-                    HoleKind::Countersink { cs_diameter: a, cs_angle: b, tip_angle } => {
+                    HoleKind::Countersink { cs_diameter: a, cs_angle: b, tip_angle, head_clearance } => {
                         *kind = 2;
                         *cs_diameter = a.to_string();
                         *cs_angle = b.to_string();
+                        opts.head_clearance = head_clearance.as_ref().map(ToString::to_string).unwrap_or_default();
                         if let Some(angle) = tip_angle {
                             opts.angled = true;
                             opts.tip_angle = angle.to_string();
@@ -13133,6 +13144,65 @@ mod refused_ok_tests {
         h.frames(2);
         assert!(crate::scenario::rect_of("dialog:widget:Bridge").is_none(), "a countersink has no bridge layers");
         assert!(commands(&h).unwrap()[0].1.get("bridge").is_none());
+    }
+
+    #[test]
+    fn head_clearance_shows_for_countersinks_only_and_sends_a_valid_length() {
+        let mut h = hole_dialog();
+        let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+        let set_hc = |h: &mut Harness, text: &str| {
+            if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+                opts.head_clearance = text.into();
+            }
+            h.frames(2);
+        };
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:widget:Head clearance").is_none(), "a simple hole has no head clearance");
+        if let Kind::Hole { kind, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *kind = 2;
+        }
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:widget:Head clearance").is_some());
+        assert!(commands(&h).unwrap()[0].1.get("head_clearance").is_none(), "empty by default: no head clearance");
+        set_hc(&mut h, "1.5 mm");
+        assert_eq!(commands(&h).unwrap()[0].1["head_clearance"], "1.5 mm");
+        set_hc(&mut h, "0 mm");
+        assert_eq!(commands(&h).unwrap()[0].1["head_clearance"], "0 mm");
+        for bad in ["-1 mm", "abc", "30 deg"] {
+            set_hc(&mut h, bad);
+            assert!(commands(&h).is_err(), "head_clearance {bad:?} is refused");
+        }
+        set_hc(&mut h, "1.5 mm");
+        if let Kind::Hole { kind, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *kind = 1;
+        }
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:widget:Head clearance").is_none(), "a counterbore has no head clearance");
+        assert!(commands(&h).unwrap()[0].1.get("head_clearance").is_none());
+
+        // Editing an existing countersink populates head_clearance.
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20})).unwrap();
+        h.app
+            .run(
+                "solid.hole",
+                json!({
+                    "position": [20, 20, 20],
+                    "diameter": 6,
+                    "depth": 10,
+                    "type": "countersink",
+                    "cs_diameter": 12,
+                    "head_clearance": "2 mm",
+                    "name": "CS"
+                }),
+            )
+            .unwrap();
+        let feature = h.app.session.doc.find_feature("CS").unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(1);
+        let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
+        assert_eq!(opts.head_clearance, "2 mm");
+        assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["head_clearance"], "2 mm");
     }
 
     /// What the dialog shows in red once the live preview has finished: its own error, else the
