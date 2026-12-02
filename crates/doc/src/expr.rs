@@ -489,7 +489,9 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
     if s.len() > MAX_LEN {
         return Err(DocError::Expr("expression too long".into()));
     }
-    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    // Each character as the grammar reads it ([`ascii_form`]), at its byte offset in `s`: the
+    // spans still point into the text as typed.
+    let cs: Vec<(usize, char)> = s.char_indices().map(|(b, c)| (b, ascii_form(c))).collect();
     let at = |i: usize| cs.get(i).map(|x| x.0).unwrap_or(s.len());
     let mut i = 0;
     let mut out = Vec::new();
@@ -551,7 +553,7 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
                     }
                 }
             }
-            let t = s.get(at(st)..at(i)).unwrap_or_default();
+            let t: String = cs.get(st..i).map(|ds| ds.iter().map(|(_, c)| *c).collect()).unwrap_or_default();
             let v: f64 = t.replace(',', ".").parse().map_err(|_| DocError::Expr(format!("bad number `{t}`")))?;
             // A mixed number, as imperial sizes are written (`2 1/8"` is 2.125 in, #1802): a whole
             // number, then a proper fraction of whole numbers, is one value, not `2 × 1/8`.
@@ -618,6 +620,19 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
         }
     }
     Ok(out)
+}
+
+/// The ASCII character a full-width form stands for, as Japanese, Chinese and Korean input
+/// methods type them (#25525): the digits, `.` and `,`, the operators `+ - * / ^ %`, the
+/// parentheses, and the ideographic space. Any other character, letters included, stays as it
+/// is, so names and units keep their rules (`５ ｍｍ` is no unit).
+fn ascii_form(c: char) -> char {
+    match c {
+        // The full-width block mirrors ASCII 0xFEE0 higher.
+        '\u{FF05}' | '\u{FF08}'..='\u{FF19}' | '\u{FF3E}' => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c),
+        '\u{3000}' => ' ',
+        _ => c,
+    }
 }
 
 /// Whether the innermost open parenthesis is a function call's.
@@ -1381,6 +1396,17 @@ pub fn eval_with(s: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> R
     eval_with_defaults(s, lookup, Defaults::default())
 }
 
+/// Evaluate an expression with extra local bindings (such as `step` or `t`) resolved before
+/// falling back to `lookup`.
+pub fn eval_with_vars(s: &str, vars: &[(&str, Value)], lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Result<Value, DocError> {
+    eval_with(s, &|name| {
+        if let Some((_, val)) = vars.iter().find(|(k, _)| *k == name) {
+            return Ok(*val);
+        }
+        lookup(name)
+    })
+}
+
 /// Evaluate an expression whose names with dots read a point's coordinate (`p1.x`):
 /// `members` resolves the point's name and the coordinate (`x` or `y`) to its value.
 pub fn eval_with_members(
@@ -1704,6 +1730,27 @@ mod tests {
         // Function arguments are still separated by commas.
         assert_eq!(ev("max(1,5)", Kind::Unitless).unwrap(), 5.0);
         assert_eq!(ev("max(,5; 2)", Kind::Unitless).ok(), None, "inside parentheses a comma is a separator");
+    }
+
+    #[test]
+    fn full_width_digits_and_operators_read_as_ascii() {
+        // #25525: Japanese, Chinese and Korean input methods type full-width digits and symbols.
+        assert_eq!(ev("５", Kind::Unitless).unwrap(), 5.0);
+        assert_eq!(ev("１２．５ mm", Kind::Length).unwrap(), 12.5);
+        assert_eq!(ev("１２，５ mm", Kind::Length).unwrap(), 12.5);
+        assert_eq!(ev("（１＋２）＊３", Kind::Unitless).unwrap(), 9.0);
+        assert_eq!(ev("width／２－１", Kind::Length).unwrap(), 19.0);
+        assert_eq!(ev("２＾３ ％ ５", Kind::Unitless).unwrap(), 3.0);
+        assert_eq!(ev("max（１，２）", Kind::Unitless).unwrap(), 2.0);
+        assert_eq!(ev("２　１／８ in", Kind::Length).unwrap(), 2.125 * 25.4);
+        assert!((ev("１e３ mm", Kind::Length).unwrap() - 1000.0).abs() < 1e-9);
+        assert!(is_bare_number("－１２．５"));
+        assert!(is_literal("１２．５ mm"));
+        // Names and units keep their rules: full-width letters are no unit, and a full-width
+        // digit in a name stays the name's, kept as typed when the expression is renamed.
+        assert!(ev("５ ｍｍ", Kind::Length).is_err());
+        assert_eq!(references("w１＋１"), vec!["w１".to_string()]);
+        assert_eq!(rename_reference("width＋１．５", "width", "w"), "w＋１．５");
     }
 
     #[test]

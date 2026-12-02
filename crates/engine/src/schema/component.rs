@@ -253,7 +253,7 @@ impl JsonSchema for AlignPlaneParam {
         "AlignPlane".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         let expr_point = generator.subschema_for::<PointExpr3>();
         json_schema!({
             "description": "XY, XZ, YZ, a construction plane name or feature id, or an explicit plane {origin?, normal} / {origin?, x_dir, y_dir}.",
@@ -262,12 +262,12 @@ impl JsonSchema for AlignPlaneParam {
                 {"type": "integer", "minimum": 0, "maximum": u64::MAX},
                 json!({
                     "type": "object",
-                    "properties": {"origin": expr_point.clone(), "normal": point.clone()},
+                    "properties": {"origin": expr_point.clone(), "normal": direction.clone()},
                     "required": ["normal"]
                 }),
                 json!({
                     "type": "object",
-                    "properties": {"origin": expr_point, "x_dir": point.clone(), "y_dir": point},
+                    "properties": {"origin": expr_point, "x_dir": direction.clone(), "y_dir": direction},
                     "required": ["x_dir", "y_dir"]
                 })
             ]

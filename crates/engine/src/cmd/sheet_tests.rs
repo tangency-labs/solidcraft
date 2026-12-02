@@ -1,7 +1,8 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::DxfShape;
 
 use crate::Session;
@@ -3345,6 +3346,59 @@ fn a_tongue_follows_its_hole_and_takes_the_straight_edge_between_rounded_corners
         assert!(no_errors_or_warnings(&t) && one_valid_shell(&t), "{position}: {:?}", t.model.results);
         assert_eq!(span(&mut t), (87.0, 113.0), "{position}");
     }
+}
+
+/// A tongue on a hole's edge between two slits run out from the hole's corners, the collar's flat
+/// as #11903's reporter draws it: each slit parts the bend's end from the plate already, so the
+/// tongue gives up no relief width there, and its bend's ends and its sides follow the slits'
+/// inner sides. A 200 x 100 plate (2 mm, K 0.5, R 1) with a 40 x 60 hole (x 80 … 120, y 30 … 90)
+/// and a slit √2 wide from each lower corner, 45° down and out: the bottom edge, x 81 … 119, bent
+/// 90° up, 20 high, inside. The plate gives up what lies between the slits' inner sides from its
+/// tangent line (y 27) to the hole's edge, ∫ (98 − 2y) dy = 123; the zone, from the slits' inner
+/// sides on that line (x 78 … 122) to the flange's tangent line (x 80 … 120), is 42π; the
+/// flange's leg, 17 from 40 wide narrowing by 2 a mm to 6, is 391. K 0.5 keeps the volume as it
+/// folds. Its bend runs between the slits' sides on its anchor (y 28): 42. The plate past each
+/// slit keeps its band, the bend's band ending along the slit, where a square end would cross
+/// it. Set outside, 15 high, the plate gives up nothing: its bend runs on its anchor (y 31) for
+/// 36, the zone from 38 wide at the hole's edge to 34 is 36π, and the leg, 12 from 34 wide to
+/// 10, is 264. The slits' sides meet 20 high: an outside flange that high is refused. Before,
+/// the sew refused it ("ambiguous edge contact": a square relief left a sliver of the zone
+/// beside each slit).
+#[test]
+fn a_tongue_between_slits_at_its_holes_corners_follows_them() {
+    let hole = [
+        [80.0, 90.0],
+        [80.0, 31.0],
+        [70.0, 21.0],
+        [71.0, 20.0],
+        [81.0, 30.0],
+        [119.0, 30.0],
+        [129.0, 20.0],
+        [130.0, 21.0],
+        [120.0, 31.0],
+        [120.0, 90.0],
+    ];
+    for (position, height, bend, area) in [("inside", 20, 42.0, 268.0 + 42.0 * PI), ("outside", 15, 36.0, 264.0 + 36.0 * PI)] {
+        let mut s = Session::default();
+        plate_with_a_hole(&mut s, &hole);
+        let plate = volume(&mut s);
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": height, "angle": 90, "position": position}));
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{position}: {:?}", s.model.results);
+        let folded = volume(&mut s);
+        assert!((folded - plate - 2.0 * area).abs() < 1e-6, "{position}: grown {} vs {}", folded - plate, 2.0 * area);
+        let f = flat(&mut s);
+        assert_eq!(f["bends"].as_array().map(Vec::len), Some(1), "{position}: {f}");
+        let length = f["bends"][0]["length"].as_f64().unwrap_or(f64::NAN);
+        assert!((length - bend).abs() < 1e-9, "{position}: {length}");
+        run(&mut s, "sheet.unfold", json!({}));
+        assert!(no_errors_or_warnings(&s), "{position}: unfolded {:?}", s.model.results);
+        assert!(one_valid_shell(&s), "{position}: unfolded in one piece");
+        assert!(rel(volume(&mut s), folded) < 1e-9, "{position}: K 0.5 keeps the volume, {} vs {folded}", volume(&mut s));
+    }
+    let mut s = Session::default();
+    plate_with_a_hole(&mut s, &hole);
+    let e = s.execute("sheet.flange", &json!({"edges": [[100, 30, 2]], "height": 20, "angle": 90, "position": "outside"})).unwrap_err().to_string();
+    assert!(e.contains("the edges beside it close the flange before it reaches its height"), "{e}");
 }
 
 #[test]
@@ -12608,4 +12662,159 @@ fn flange_set_backs_follow_parameters_and_bad_ones_are_refused() {
         assert!(error.contains(why), "{p}: {error}");
         assert_eq!(s.doc.features.len(), features, "{p}");
     }
+}
+
+/// `sheet.flat_pattern` reports the blank's own length × width (`blank_size_mm`), the
+/// counter-clockwise turn (`blank_angle_deg`, kept to 0.01°) that brings its length horizontal,
+/// and how its axes were chosen (`blank_axes`: `"bends"` or `"min_area"`), while keeping
+/// `flat_size_mm` as the axis-aligned bounding box (#25204).
+#[test]
+fn flat_pattern_reports_blank_size_angle_and_axes() {
+    // 1. The 120 × 20 mm blank tilted at 30° from #23254 / #25204.
+    let rad = 30.0_f64.to_radians();
+    let (c, sn) = (rad.cos(), rad.sin());
+    let p0 = [0.0, 0.0];
+    let p1 = [120.0 * c, 120.0 * sn];
+    let p2 = [120.0 * c - 20.0 * sn, 120.0 * sn + 20.0 * c];
+    let p3 = [-20.0 * sn, 20.0 * c];
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Strip"}));
+    run(&mut s, "sketch.line", json!({"points": [p0, p1, p2, p3, p0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Strip"}));
+
+    let f = flat(&mut s);
+    let t = f["thickness"].as_f64().unwrap();
+    let want_box_x = 120.0 * c + 20.0 * sn; // 113.923048...
+    let want_box_y = 120.0 * sn + 20.0 * c; // 77.320508...
+    assert!((f["flat_size_mm"][0].as_f64().unwrap() - want_box_x).abs() < 1e-6, "{f}");
+    assert!((f["flat_size_mm"][1].as_f64().unwrap() - want_box_y).abs() < 1e-6, "{f}");
+    assert!((f["flat_size_mm"][2].as_f64().unwrap() - t).abs() < 1e-9, "{f}");
+    assert!((f["blank_size_mm"][0].as_f64().unwrap() - 120.0).abs() < 1e-6, "{f}");
+    assert!((f["blank_size_mm"][1].as_f64().unwrap() - 20.0).abs() < 1e-6, "{f}");
+    assert_eq!(f["blank_angle_deg"].as_f64().unwrap(), 330.0, "{f}");
+    assert_eq!(f["blank_axes"], "min_area", "{f}");
+
+    // Summary mode reports the exact same blank fields.
+    let summary = run(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+    for key in ["flat_size_mm", "blank_size_mm", "blank_angle_deg", "blank_axes"] {
+        assert_eq!(summary[key], f[key], "{key}");
+    }
+
+    // 2. Add a 90° flange on the short end of that 30° strip: blank_axes switches to "bends",
+    // keeping blank_angle_deg == 330° and blank width == 20 mm.
+    let mid_end = [0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]), t];
+    run(&mut s, "sheet.flange", json!({"edges": [mid_end], "height": "30 mm", "angle": "90 deg"}));
+    let bent = flat(&mut s);
+    let allowance = bent["bends"][0]["allowance"].as_f64().unwrap();
+    assert_eq!(bent["blank_axes"], "bends", "{bent}");
+    assert_eq!(bent["blank_angle_deg"].as_f64().unwrap(), 330.0, "{bent}");
+    assert!((bent["blank_size_mm"][1].as_f64().unwrap() - 20.0).abs() < 1e-6, "{bent}");
+    // With inside/outside flange length, the developed blank length is strictly larger than 120 mm
+    // and strictly smaller than the inflated axis-aligned box area.
+    let blank_len = bent["blank_size_mm"][0].as_f64().unwrap();
+    let box_area = bent["flat_size_mm"][0].as_f64().unwrap() * bent["flat_size_mm"][1].as_f64().unwrap();
+    assert!(blank_len > 120.0 + allowance * 0.5, "{bent}");
+    assert!(blank_len * 20.0 < box_area * 0.5, "oriented blank area should be far smaller than tilted bbox: {bent}");
+
+    // 3. Axis-aligned vertical strip (40 × 100): length = 100, width = 40, turn = 90°.
+    let mut vert = Session::default();
+    run(&mut vert, "sketch.create", json!({"plane": "XY", "name": "Vert"}));
+    run(&mut vert, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 100]}));
+    run(&mut vert, "sketch.finish", json!({}));
+    run(&mut vert, "sheet.flange", json!({"type": "base", "sketch": "Vert"}));
+    let fv = flat(&mut vert);
+    assert!((fv["blank_size_mm"][0].as_f64().unwrap() - 100.0).abs() < 1e-6, "{fv}");
+    assert!((fv["blank_size_mm"][1].as_f64().unwrap() - 40.0).abs() < 1e-6, "{fv}");
+    assert_eq!(fv["blank_angle_deg"].as_f64().unwrap(), 90.0, "{fv}");
+    assert_eq!(fv["blank_axes"], "min_area", "{fv}");
+
+    // 4. Circular blank (radius 25 mm): exact diameter 50 × 50 at 0°.
+    let mut disc = Session::default();
+    run(&mut disc, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
+    run(&mut disc, "sketch.circle.center", json!({"center": [0, 0], "radius": 25}));
+    run(&mut disc, "sketch.finish", json!({}));
+    run(&mut disc, "sheet.flange", json!({"type": "base", "sketch": "Disc"}));
+    let fd = flat(&mut disc);
+    assert!((fd["blank_size_mm"][0].as_f64().unwrap() - 50.0).abs() < 1e-6, "{fd}");
+    assert!((fd["blank_size_mm"][1].as_f64().unwrap() - 50.0).abs() < 1e-6, "{fd}");
+    assert_eq!(fd["blank_angle_deg"].as_f64().unwrap(), 0.0, "{fd}");
+    assert_eq!(fd["blank_axes"], "min_area", "{fd}");
+}
+
+/// #25467: when an active sheet metal component has geometry projected from an inactive (and
+/// hidden) component so both sheets share an edge coordinate, `sheet.flange` and `sheet.hem`
+/// must act on the active component's sheet — never the inactive component's — and must refuse
+/// edges or explicit bodies that belong only to an inactive component.
+#[test]
+fn edge_flange_targets_active_component_and_ignores_hidden_or_inactive_coincident_sheet() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Parent", "activate": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ParentSk"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "ParentSk", "body_name": "ParentSheet"}));
+
+    run(&mut s, "component.create", json!({"name": "Child", "parent": "root", "activate": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ChildSk"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "ParentSheet", "face": [50, 30, 0]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "ChildSk", "body_name": "ChildSheet"}));
+    s.visibility.hidden_bodies.push("ParentSheet".into());
+    s.doc_mut().visibility.hidden_bodies.push("ParentSheet".into());
+
+    // Without explicit `body`, an edge flange at the shared edge must land on ChildSheet.
+    let flange_id = run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100, 30, 0]], "height": 20}))["feature"].as_u64().unwrap();
+    let st = s.model.state();
+    let parent_sheet = st.surface_sheets.iter().find(|sh| sh.body == "ParentSheet").unwrap();
+    let child_sheet = st.surface_sheets.iter().find(|sh| sh.body == "ChildSheet").unwrap();
+    assert_eq!(parent_sheet.sheet.panels.len(), 1, "hidden inactive ParentSheet must stay untouched");
+    assert_eq!(child_sheet.sheet.panels.len(), 2, "active ChildSheet must receive the flange");
+    let flange_feat = s.doc.feature(flange_id).unwrap();
+    let child_base_id = s.model.state().body("ChildSheet").unwrap().feature;
+    assert!(
+        flange_feat.edge_names.first().is_some_and(|n| n.starts_with(&format!("F{child_base_id}:"))),
+        "edge name should belong to ChildSheet (F{child_base_id}), got {:?}",
+        flange_feat.edge_names
+    );
+
+    // Same for sheet.hem on another shared edge of ChildSheet.
+    run(&mut s, "sheet.hem", json!({"edges": [[0, 30, 0]], "length": 8}));
+    let st = s.model.state();
+    assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "ParentSheet").unwrap().sheet.panels.len(), 1);
+    assert!(st.surface_sheets.iter().find(|sh| sh.body == "ChildSheet").unwrap().sheet.panels.len() > 2);
+
+    // When a third component with no sheets is active, neither implicit edge picks nor an explicit
+    // body name may modify an inactive component's sheet.
+    run(&mut s, "component.create", json!({"name": "Empty", "parent": "root", "activate": true}));
+    let implicit_err = s.execute("sheet.flange", &json!({"type": "edge", "edges": [[50, 0, 0]], "height": 15})).unwrap_err().to_string();
+    assert!(!implicit_err.is_empty());
+    let explicit_err =
+        s.execute("sheet.flange", &json!({"type": "edge", "body": "ParentSheet", "edges": [[50, 0, 0]], "height": 15})).unwrap_err().to_string();
+    assert!(explicit_err.contains("activate"), "{explicit_err}");
+    assert_eq!(s.model.state().surface_sheets.iter().find(|sh| sh.body == "ParentSheet").unwrap().sheet.panels.len(), 1);
+
+    // A feature owned by an assembly component targeting a descendant sheet by saved edge name
+    // must keep resolving that descendant sheet even if a coincident sheet is added in the assembly
+    // component itself.
+    let mut asm = Session::default();
+    run(&mut asm, "component.create", json!({"name": "Sub", "activate": true}));
+    run(&mut asm, "sketch.create", json!({"plane": "XY", "name": "SubSk"}));
+    run(&mut asm, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 40]}));
+    run(&mut asm, "sketch.finish", json!({}));
+    run(&mut asm, "sheet.flange", json!({"type": "base", "sketch": "SubSk", "body_name": "SubSheet"}));
+    run(&mut asm, "component.activate", json!({"component": "root"}));
+    let sub_flange_id = run(&mut asm, "sheet.flange", json!({"type": "edge", "edges": [[80, 20, 0]], "height": 12}))["feature"].as_u64().unwrap();
+    // Insert a coincident sheet owned directly by root *before* the flange in the timeline.
+    run(&mut asm, "timeline.rollback", json!({"to": sub_flange_id - 1}));
+    run(&mut asm, "sketch.create", json!({"plane": "XY", "name": "RootSk"}));
+    run(&mut asm, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 40]}));
+    run(&mut asm, "sketch.finish", json!({}));
+    run(&mut asm, "sheet.flange", json!({"type": "base", "sketch": "RootSk", "body_name": "RootSheet"}));
+    run(&mut asm, "timeline.roll_to_end", json!({}));
+    assert!(no_errors_or_warnings(&asm), "saved descendant edge name must still resolve: {:?}", asm.model.results);
+    let st = asm.model.state();
+    assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "RootSheet").unwrap().sheet.panels.len(), 1);
+    assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "SubSheet").unwrap().sheet.panels.len(), 2);
 }

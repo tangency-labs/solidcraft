@@ -251,7 +251,12 @@ Moore's test [9, 10]: if K(X) ⊆ X, X holds a root; if K(X) lies in the interio
 `blend::fillet_section::certificate::gn_enclose_over` runs this on the four foot parameters for
 every s in the span at once: the box starts from the hull of the guesses at the span's ends, the
 Jacobian is enclosed over the box, Y is the inverse of its midpoint (`inverse4`), and q is the row
-norm of I − Y F′(X) rounded up. When K(X) is strictly inside X and q < 1 the box is proved and
+norm of I − Y F′(X) rounded up; where that is not below 1, q is the same norm with each unknown
+weighed by its own scale (the reciprocal of its column's largest entry in the midpoint Jacobian,
+`geom::krawczyk::contraction_in`), where that is smaller. The unknowns can be on scales thousands
+apart (a torus's parameter a whole turn per unit beside a plane's in millimetres), and the plain
+row sums then add unlike units and stay over 1 however short the span. The theorem holds in any
+norm [9, 10], and the feet's coefficients are bounded in the norm q was taken in. When K(X) is strictly inside X and q < 1 the box is proved and
 intersected with K(X). When q < 1 but K(X) is not inside, the next box is sized from the
 contraction (radii (I − |C|)⁻¹ d, padded by half). When q ≥ 1 the span is too long for one
 preconditioner and nothing is proved. At most 8 Krawczyk steps run; there is no recursion.
@@ -329,7 +334,11 @@ before its faces are operands. A kernel remembers each re-certification it finis
 (`Kernel::recertify_memo`, on with `memoize_curve_caches`), keyed on every bit of the blend's
 record and on the kernel's tolerances and fixes: a record read again on that kernel, its blend
 unchanged, gets the answer the proof gave, which is the answer running it again gives. Only a
-finished proof is kept, never a refusal or a cancel.
+finished proof is kept, never a refusal or a cancel. Writing a body to its record keeps its faces'
+certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
+its record rebuilds bit for bit (inv. 9), so a record a kernel wrote is read back without proving
+its blends again. An exact round and an offset sheet's net are kept the same way, the offset's bound
+proved once for its writer and its reader.
 
 ### 4.6 Worked example: a patch on a sphere
 
@@ -362,6 +371,37 @@ and radius R, on its control points alone.
 `CornerDefinition::recertify` checks the net and every loop curve with them. The tests are in
 `eval/sphere.rs` (`a_great_circle_arc_is_on_its_sphere_near_and_far`,
 `hostile_numbers_are_refused`) and `tests/wr697_ball_patch.rs`.
+
+### 4.7 Certify geometry off
+
+`Kernel::certify_geometry` (on by default) is a caller's choice per call. Off
+(`Kernel::uncertified`), the constructions that refine an approximation until a proof holds decide
+it by sampling the definition instead, and nothing they build is refused for want of a proof:
+
+- **A blend's net** (`section.rs`, private `certify`): the stations are placed as before (knot
+  lines, the solver's stations), and each span is halved while its sampled error is over the
+  target (a tenth of the tolerance). The error is the largest distance, at a quarter, half and
+  three quarters of the span, between the span's Hermite rows and the section solved there,
+  compared as rational sections at nine points across, and between the feet's uv Hermite curves
+  and the feet, on the forms the station solve evaluates; times two (`SAMPLED_SAFETY`). It is
+  stored as the bound and the blend is marked (`ProceduralBlend::is_uncertified`). The mark is
+  the kernel's own, in memory: a record carries no mark, and a caller that kept which faces it
+  built so says so when it reads the record again (`adopt_unchecked_definitions`,
+  `solidcore_convert::brep::to_kernel_unchecked`), and the blend is marked again. Over the benchmark designs and the fillet rig the net's largest distance from
+  its definition on a 33 × 33 grid was at most half the bound so stored.
+- **A Coons corner patch** (`face_sided_patch`): the seam check's readings at its stations stand
+  for the proved lower bounds, and a candidate the readings take is not proved too.
+- **An offset sheet** keeps the bound its construction proved (`certified_offset`), not proved
+  again on the sheet (`sheet_bound`).
+- **Reading a record:** a stated bound is taken as it is (`ProceduralBlend::recertify`,
+  `ExactRound::recertify`, an offset sheet's), and no proof is remembered
+  (`Kernel::recertify_memo` holds only proofs).
+
+A marked blend is never refused, whatever the reader's setting: its bound is taken as stated until
+something asks for the proof (`ProceduralBlend::prove`): within its stated bound, else within
+`UNCERTIFIED_CEILING` times it (the bound then the one proved, as `rebound` bounds an edited net),
+else not proved, and the caller decides what that means (an export warns). `prove_in_place` keeps
+what it proved and clears the mark. A certified blend reads as before.
 
 ## 5. Exactness classes
 
