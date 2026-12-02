@@ -1,0 +1,58 @@
+{
+  "en": {
+    "cmd.object.metadata.find": "Find Objects by Metadata",
+    "cmd.object.metadata.get": "Get Object Metadata",
+    "cmd.object.metadata.list": "List Object Metadata",
+    "cmd.object.metadata.remove": "Remove Object Metadata",
+    "cmd.object.metadata.set": "Set Object Metadata"
+  },
+  "ar": {
+    "cmd.object.metadata.find": "البحث عن الكائنات بالبيانات الوصفية",
+    "cmd.object.metadata.get": "الحصول على البيانات الوصفية للكائن",
+    "cmd.object.metadata.list": "سرد البيانات الوصفية للكائن",
+    "cmd.object.metadata.remove": "إزالة البيانات الوصفية للكائن",
+    "cmd.object.metadata.set": "تعيين البيانات الوصفية للكائن"
+  },
+  "de": {
+    "cmd.object.metadata.find": "Objekte nach Metadaten suchen",
+    "cmd.object.metadata.get": "Objektmetadaten abrufen",
+    "cmd.object.metadata.list": "Objektmetadaten auflisten",
+    "cmd.object.metadata.remove": "Objektmetadaten entfernen",
+    "cmd.object.metadata.set": "Objektmetadaten setzen"
+  },
+  "he": {
+    "cmd.object.metadata.find": "חיפוש אובייקטים לפי מטא-נתונים",
+    "cmd.object.metadata.get": "קבלת מטא-נתונים של אובייקט",
+    "cmd.object.metadata.list": "רשימת מטא-נתונים של אובייקט",
+    "cmd.object.metadata.remove": "הסרת מטא-נתונים מאובייקט",
+    "cmd.object.metadata.set": "הגדרת מטא-נתונים של אובייקט"
+  },
+  "ja": {
+    "cmd.object.metadata.find": "メタデータでオブジェクトを検索",
+    "cmd.object.metadata.get": "オブジェクトメタデータを取得",
+    "cmd.object.metadata.list": "オブジェクトメタデータを一覧表示",
+    "cmd.object.metadata.remove": "オブジェクトメタデータを削除",
+    "cmd.object.metadata.set": "オブジェクトメタデータを設定"
+  },
+  "ko": {
+    "cmd.object.metadata.find": "메타데이터로 객체 찾기",
+    "cmd.object.metadata.get": "객체 메타데이터 가져오기",
+    "cmd.object.metadata.list": "객체 메타데이터 목록",
+    "cmd.object.metadata.remove": "객체 메타데이터 제거",
+    "cmd.object.metadata.set": "객체 메타데이터 설정"
+  },
+  "vi": {
+    "cmd.object.metadata.find": "Tìm đối tượng theo siêu dữ liệu",
+    "cmd.object.metadata.get": "Lấy siêu dữ liệu đối tượng",
+    "cmd.object.metadata.list": "Liệt kê siêu dữ liệu đối tượng",
+    "cmd.object.metadata.remove": "Xóa siêu dữ liệu đối tượng",
+    "cmd.object.metadata.set": "Đặt siêu dữ liệu đối tượng"
+  },
+  "zh": {
+    "cmd.object.metadata.find": "按元数据查找对象",
+    "cmd.object.metadata.get": "获取对象元数据",
+    "cmd.object.metadata.list": "列出对象元数据",
+    "cmd.object.metadata.remove": "移除对象元数据",
+    "cmd.object.metadata.set": "设置对象元数据"
+  }
+}

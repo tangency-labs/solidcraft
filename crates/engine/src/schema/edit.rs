@@ -897,6 +897,9 @@ pub struct FeatureInfo {
     pub error_code: Option<super::inspect::ErrorCodeReply>,
     /// A warning the feature built with; null when there is none.
     pub warning: Option<String>,
+    /// Typed object metadata attached to this feature, keyed by metadata key.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub metadata: serde_json::Map<String, Value>,
 }
 
 fn definition_schema(_: &mut SchemaGenerator) -> Schema {
