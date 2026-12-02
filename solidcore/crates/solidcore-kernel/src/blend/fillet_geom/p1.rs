@@ -102,7 +102,8 @@
 //! - **Destructors.** The topology arenas are append-only, so `~SmFilletVertex` and
 //!   `~SmFilletEdge` ([`FilletBrep::delete_fillet_vertex`],
 //!   [`FilletBrep::delete_fillet_edge`]) unlink the deleted uses from their owners'
-//!   lists (`SmTopology::~SmTopology`), drop the fillet side-table entries, and for an
+//!   lists (`SmTopology::~SmTopology`) and from every fillet geometry's referenced and
+//!   side edge uses (not upstream, #16936), drop the fillet side-table entries, and for an
 //!   edge drop its curve and remove it from [`FilletBrep::edge_list`]; the unlinked
 //!   topology records stay in the arenas, unreferenced. As upstream, a deleted vertex's
 //!   edge uses keep their (dangling) vertex use id.
@@ -2274,6 +2275,19 @@ impl FilletBrep {
 
     // ---- SmFilletEdge ---------------------------------------------------------------
 
+    /// Drops edge use `eu`'s fillet record and takes it off every geometry's referenced and
+    /// side edge uses: a use re-pointed to another geometry stays listed by the first
+    /// ([`FilletBrep::set_edgeuse_fillet_geom`] only adds), so every list is searched.
+    /// Not upstream: `~SmFilletEdgeuse` leaves the deleted use in `m_vRefEUs` and
+    /// `m_vSideEUs`, which `SmFilletGeom::TopologySplit` then reads (#16936).
+    fn drop_fillet_edgeuse(&mut self, eu: EdgeuseId) {
+        self.edgeuses.remove(&eu);
+        for geom in &mut self.geoms {
+            geom.ref_eus.retain(|&x| x != eu);
+            geom.side_eus.retain(|&x| x != eu);
+        }
+    }
+
     /// `SmFilletEdge::~SmFilletEdge`: deletes the curve classification, every edge use
     /// of the edge and its vertex use (unlinked from the vertex, `SmVertex::Remove`),
     /// then (`~SmEdge`, `~SmTopology`) the edge's curve and its place in the edge
@@ -2304,7 +2318,7 @@ impl FilletBrep {
             self.brep.vertex_mut(v)?.vertexuses.retain(|&x| x != vu);
             // delete pEU (~SmTopology: unlinked from the edge's list)
             self.brep.edge_mut(e)?.edgeuses.retain(|&x| x != eu);
-            self.edgeuses.remove(&eu);
+            self.drop_fillet_edgeuse(eu);
             // delete pVU
             self.vertexuses.remove(&vu);
         }
@@ -2345,7 +2359,7 @@ impl FilletBrep {
         self.brep.set_editing_enabled(inner_editing);
         deleted?;
         for eu in uses {
-            self.edgeuses.remove(&eu);
+            self.drop_fillet_edgeuse(eu);
         }
         for vu in vus {
             if self.brep.vertexuse(vu).is_err() {
