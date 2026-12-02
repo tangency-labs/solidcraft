@@ -282,7 +282,7 @@ These calls never open a dialog, and neither review nor installation runs plugin
 
 A zip holds one plugin, with `plugin.json` and its component at the top or inside one top-level folder.
 The existing `solidcraft_io::safe_zip` reader refuses absolute paths, `..`, symlinks and device entries.
-The installer limits the archive to 256 entries, each file to 16 MiB (an importer component may be up to 64 MiB), and input and unpacked content to
+The installer limits the archive to 1024 entries, each file to 16 MiB (an importer component may be up to 64 MiB), and input and unpacked content to
 64 MiB. The manifest has a separate 64 KiB cap. Panel layout files have their own limits:
 256 KiB per file and 1 MiB across distinct layout files in one plugin. Before publication, the host checks
 `min_host_version`, then parses and validates the manifest. It refuses unknown or incompatible
@@ -1177,10 +1177,19 @@ with bigger limits: at most **512 KiB** and **1024 × 1024** decoded pixels. The
 picture at most 512 pixels on a side, decodes each distinct file once when it loads the package,
 and caches its texture. The choice list shows the picture as a thumbnail beside the option, and a
 larger one of the highlighted option (the chosen one when none is highlighted). While a search is typed in the grid the larger picture steps aside, so the matching tiles show right under the search box, and the search box says just "Search" (for swatches alone it reads "Search finishes"). A grid tile shows up to two lines of the option's title; a longer title keeps its start and its end ("Vanne à bille FIP VEEIV … d32"). If an option names
-both, the picture is used, and if that picture is missing or refused, the swatch. A package may name at most 256 distinct swatches and pictures together.
+both, the picture is used, and if that picture is missing or refused, the swatch. A package may name at most 256 distinct swatches. Pictures have no separate count limit; the package file limit and decoded-byte budget still apply.
 Decoded swatches and pictures share a budget of 128 MiB per package. When the total would exceed it, the host omits that entry, every later swatch and picture, and records a warning.
 A missing, corrupt, wrongly typed or oversized picture is omitted with a warning in `plugin check`
 and the install review; the plugin still works, and the value sent is still the option's `const`.
+
+A choice field may load its options from a package file: `"oneOf": {"file": "choices/pumps.json"}`.
+The JSON file contains the same array of options as an inline `oneOf`, including titles,
+pictures and conditions. Paths follow the package path rules; missing or invalid files refuse
+the manifest and name the file. Choice files are resolved on load, so dialogs, `describe`,
+`plugin check` and install review see the expanded choices. Each file is at most 256 KiB;
+all uses together (including repeated uses of a file) are at most 1 MiB, independent of the
+64 KiB manifest and panel layout budgets. Shared `$defs` fields may also name choice files.
+Inline choice arrays keep working.
 
 A partially illustrated choice shows tiles beside the option titles in its dropdown. When every
 available option has a usable swatch, the dialog offers a grid with a search box; search matches a
