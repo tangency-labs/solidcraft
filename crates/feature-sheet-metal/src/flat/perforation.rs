@@ -446,7 +446,7 @@ impl<'a> BendZone<'a> {
             let x = self.bent.point(p, depth);
             // The volume of the zone grows with the distance from the axis, against the neutral
             // radius its width wraps onto.
-            let rho = (x - axis_point).cross(axis).length();
+            let rho = (x - axis_point).cross(axis).len();
             Some((x, rho / self.neutral))
         };
         let (on_a, on_b) = (flat(a), flat(b));
@@ -594,7 +594,7 @@ fn overlaps(region: &Region2, c: Vec2, r: f64) -> bool {
 /// decided exactly. A point a loop cannot be decided for (on it, within rounding) is held by
 /// none.
 fn region_holds(region: &Region2, p: Vec2) -> bool {
-    let holds = |l: &Loop2| l.holds(p) == Some(true);
+    let holds = |l: &Loop2| solidcraft_kernel::affine::loop_holds(l, p) == Some(true);
     holds(&region.outer) && !region.holes.iter().any(holds)
 }
 

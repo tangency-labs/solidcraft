@@ -54,7 +54,7 @@ pub mod tessellate;
 pub mod threads;
 pub mod topology;
 
-pub use affine::{Affine, AffineRefused, AxisRefusal, Matrix, OffsetQuad, SquareFaceLevel};
+pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SquareFaceLevel};
 pub use curves::{CurveRefused, CurveSample, Curves};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};

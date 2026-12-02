@@ -4,7 +4,7 @@
 //! and the planar angle and curve helpers placement reads. Every value is plain numbers or the
 //! record's (`solidcore_record`), so the application holds no kernel type.
 
-use cad_values::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::Backend;
 
@@ -15,6 +15,19 @@ pub type Matrix = [[f64; 4]; 4];
 /// A quad offset from its own plane on both sides: its unit normal, its corners moved along the
 /// normal and its corners moved against it ([`Affine::offset_quad`]).
 pub type OffsetQuad = ([f64; 3], [[f64; 3]; 4], [[f64; 3]; 4]);
+
+/// Where a closed loop lies against another ([`Affine::loop_placement`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopPlacement {
+    /// Farther than the distance from the other loop everywhere, and held by it.
+    Inside,
+    /// Farther than the distance from the other loop everywhere, and not held by it.
+    Outside,
+    /// Along the other loop everywhere, within the distance.
+    Coincident,
+    /// Within the distance of the other loop in places, but not along it everywhere.
+    Crossing,
+}
 
 /// Numbers a placement call refuses, in the kernel's words: a number not finite, an axis of no
 /// length, a map that is not regular.
@@ -173,6 +186,15 @@ pub trait Affine: Backend {
     /// Whether `lp` holds `p` by the even-odd rule, decided exactly: `None` when `p` is on the
     /// loop or within rounding of it.
     fn loop_holds(&self, lp: &Loop2, p: Vec2) -> Option<bool>;
+    /// Where the closed loop `a` lies against `b` (both in one frame), two loops within `tol`
+    /// of each other counting as meeting. `None` for a loop with a segment other than a line
+    /// or an arc, an empty loop, a `tol` that is not positive and finite, or a placement the
+    /// kernel cannot decide.
+    fn loop_placement(&self, a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement>;
+    /// How far `region` reaches along the unit `d`: its least and greatest coordinates along
+    /// it, each within `eps`. `None` for a `d` that is not of unit length, an `eps` that is
+    /// not positive and finite, or a malformed region.
+    fn region_extent_along(&self, region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)>;
     /// How far `p` is from `seg`, exactly, for a line or a circular arc: the foot clamped to a
     /// line's ends; on an arc the radial distance where `p` is within its angles, else the
     /// distance to the nearer end. `None` for a free-form segment or a point that is no number.
