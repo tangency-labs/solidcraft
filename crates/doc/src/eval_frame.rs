@@ -2774,7 +2774,29 @@ pub(super) fn members_at(doc: &Document, st: &ModelState, f: &Feature, bodies: &
             Some(b) => group_member_names(b, &ids, &bases, names),
             None => group_names_with(&|n| st.body(n).is_some_and(|b| b.feature != f.id), st.bodies.len(), &ids, &bases, names),
         };
-        return Ok(bodies.iter().map(|b| named.iter().position(|n| n == b).and_then(|k| ids.get(k)).cloned()).collect());
+        // A later piece of a crossing the joined build cut, with no pin of its own, is named
+        // `<L's name> · <X's name>`, numbered or not: its member is `L>X`, as an ungrouped frame names it.
+        let unnumbered = |x: &str| -> String {
+            match x.rsplit_once(" (") {
+                Some((head, n)) if n.strip_suffix(')').is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) => head.to_string(),
+                _ => x.to_string(),
+            }
+        };
+        let piece = |body: &str| {
+            let mut best: Option<(usize, String)> = None;
+            for (l, n) in named.iter().enumerate() {
+                let Some(rest) = body.strip_prefix(n.as_str()).and_then(|r| r.strip_prefix(" · ")) else { continue };
+                if best.as_ref().is_some_and(|(len, _)| *len >= n.len()) {
+                    continue;
+                }
+                let x = [rest.to_string(), unnumbered(rest)].into_iter().find_map(|x| named.iter().enumerate().find(|(k, m)| *k != l && **m == x).map(|(k, _)| k));
+                if let (Some(id), Some(xid)) = (ids.get(l), x.and_then(|k| ids.get(k))) {
+                    best = Some((n.len(), format!("{id}>{xid}")));
+                }
+            }
+            best.map(|b| b.1)
+        };
+        return Ok(bodies.iter().map(|b| named.iter().position(|n| n == b).and_then(|k| ids.get(k)).cloned().or_else(|| piece(b))).collect());
     }
     // The names evaluation gives (`built`): against the bodies of everything but this feature.
     let base = match body_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {

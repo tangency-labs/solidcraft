@@ -1286,11 +1286,19 @@ pub(crate) fn refused_corner(s: &Session, m: &Member, inputs: &[SelInput], pick:
 }
 
 /// The path's lines of sketch `sketch`, among which a corner is looked for: none (every line) under All Lines.
+/// With groups, every group's lines, as OK reads the corners over all of them.
 fn path_lines(m: &Member, inputs: &[SelInput], sketch: u64) -> Vec<String> {
     if m.all {
         return Vec::new();
     }
-    crate::selection::items(inputs, 0)
+    let every: Vec<Sel>;
+    let picked: &[Sel] = if m.groups.len() > 1 {
+        every = m.all_groups(inputs).into_iter().flat_map(|g| g.lines).collect();
+        &every
+    } else {
+        crate::selection::items(inputs, 0)
+    };
+    picked
         .iter()
         .filter_map(|x| match x {
             Sel::ExternalSketchCurve { sketch: k, id } | Sel::SketchCurve { id, sketch: Some(k) } => (*k == sketch).then(|| id.clone()),

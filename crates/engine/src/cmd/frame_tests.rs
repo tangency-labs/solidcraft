@@ -7398,6 +7398,66 @@ fn groups_with_a_corner_type_finish_their_corners_together() {
     }
 }
 
+/// Under Auto, round tubes in two groups, the second turned a half turn, build as the same frame
+/// unturned: a round tube's section is the same at any turn, so only its seam could differ.
+#[test]
+fn auto_corners_of_round_tubes_in_a_half_turned_group_build() {
+    let round = json!({"kind": "round_tube", "diameter": 40, "wall": 3});
+    let build = |posts_angle: &str| {
+        let mut s = Session::default();
+        rectangle_frame(&mut s);
+        let (rails, posts) = rails_and_posts(&s);
+        run(
+            &mut s,
+            "frame.member",
+            json!({"sketch": "Frame", "profile": round, "corner": "auto", "groups": [
+                {"lines": rails, "body_name": "Rail"},
+                {"lines": posts, "angle": posts_angle, "body_name": "Post"},
+            ]}),
+        );
+        let mut got: Vec<(f64, [f64; 3], [f64; 3])> = bodies(&mut s).iter().map(|x| (x.1, x.2, x.3)).collect();
+        got.sort_by(|a, c| (a.1[0] + a.2[0], a.1[1] + a.2[1]).partial_cmp(&(c.1[0] + c.2[0], c.1[1] + c.2[1])).unwrap());
+        got
+    };
+    let plain = build("0 deg");
+    let turned = build("180 deg");
+    assert_eq!(turned.len(), plain.len(), "{turned:?}");
+    for (k, (t, p)) in turned.iter().zip(&plain).enumerate() {
+        assert!(rel(t.0, p.0) < 1e-6 && near3(t.1, p.1) && near3(t.2, p.2), "member {k}: {t:?} vs unturned {p:?}");
+    }
+}
+
+/// Two lines crossing, one in each group, under Auto: the crossing cuts one into two pieces, and
+/// every body made still knows the member it is.
+#[test]
+fn pieces_of_a_grouped_crossing_know_their_member() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cross"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[300, -300], [300, 300]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (along, across) = (line_at_y(&s, "Cross", 0.0), line_at_x(&s, "Cross", 300.0));
+    run(
+        &mut s,
+        "frame.member",
+        json!({"sketch": "Cross", "profile": tube(), "corner": "auto", "groups": [
+            {"lines": [along], "body_name": "Rail"},
+            {"lines": [across], "angle": "90 deg", "body_name": "Post"},
+        ]}),
+    );
+    let saved = s.model.saved(&s.doc).unwrap();
+    let made: Vec<(String, Option<String>)> = saved.records["model_bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (b["name"].as_str().unwrap().to_string(), b["frame_member_line"].as_str().map(str::to_string)))
+        .collect();
+    assert_eq!(made.len(), 3, "the crossing cuts one member in two: {made:?}");
+    assert!(made.iter().all(|(_, line)| line.is_some()), "every body knows its member: {made:?}");
+    let piece = format!("{across}>{along}");
+    assert!(made.iter().any(|(_, line)| line.as_deref() == Some(piece.as_str())), "the later piece is `{piece}`, as ungrouped: {made:?}");
+}
+
 #[test]
 fn copied_grouped_members_keep_global_names_and_the_surviving_groups_names() {
     let mut s = Session::default();
