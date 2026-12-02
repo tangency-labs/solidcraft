@@ -33,8 +33,8 @@ use solidcore_ops::sweep::{
     SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
-    loft_with_ends, screw_sweep_faces_with, screw_sweep_with, LoftEnd, ScrewSweepOptions,
-    ScrewWalls,
+    loft_end_frames, loft_with_ends, screw_sweep_faces_with, screw_sweep_with, LoftEnd,
+    LoftEndAt, ScrewSweepOptions, ScrewWalls,
 };
 use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
@@ -3707,4 +3707,48 @@ fn ends_back_to_back_share_area_only_where_the_section_overlaps_itself() {
         ends_back_to_back(&tri[..2], &at(0.0), &at(-0.22)).unwrap(),
         None
     );
+}
+
+/// The frames the angle and strength of a loft act on, for the 100 x 100 square on z = 0 lofted
+/// to the circle of radius 30 at height 80 (four arcs from -45 degrees, each over one side):
+/// at the middle of the side x = 50 the ruled wall leaves towards the circle's point (30, 0,
+/// 80) at the speed of that chord, square to the plane's normal +Z and the side's outward
+/// normal +X; at that circle point it leaves back down the same chord, the normal -Z.
+#[test]
+fn loft_end_frames_read_the_free_skin_at_its_ends() {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let square = polygon(&[
+        [50.0, -50.0, 0.0],
+        [50.0, 50.0, 0.0],
+        [-50.0, 50.0, 0.0],
+        [-50.0, -50.0, 0.0],
+    ]);
+    let circle: Vec<Curve> = (0..4)
+        .map(|q| Curve::Arc {
+            center: [0.0, 0.0, 80.0],
+            axis: Z,
+            reference: [s, -s, 0.0],
+            radius: 30.0,
+            start: f64::from(q) * FRAC_PI_2,
+            end: f64::from(q + 1) * FRAC_PI_2,
+        })
+        .collect();
+    let middle = LoftEndAt {
+        curve: 0,
+        fraction: 0.5,
+    };
+    let [bottom, top] = loft_end_frames(&[square, circle], 1, true, [middle; 2]).unwrap();
+    let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-9);
+    let chord = (20.0f64 * 20.0 + 80.0 * 80.0).sqrt();
+    let up = [-20.0 / chord, 0.0, 80.0 / chord];
+    assert!(near(bottom.foot, [50.0, 0.0, 0.0]), "{bottom:?}");
+    assert!(near(bottom.leaving, up), "{bottom:?}");
+    assert!((bottom.speed - chord).abs() < 1e-9, "{bottom:?}");
+    assert!((bottom.tangent[1].abs() - 1.0).abs() < 1e-9, "{bottom:?}");
+    assert_eq!(bottom.normal.map(|n| near(n, Z)), Some(true), "{bottom:?}");
+    assert_eq!(bottom.outward.map(|n| near(n, [1.0, 0.0, 0.0])), Some(true), "{bottom:?}");
+    assert!(near(top.foot, [30.0, 0.0, 80.0]), "{top:?}");
+    assert!(near(top.leaving, [-up[0], 0.0, -up[2]]), "{top:?}");
+    assert_eq!(top.normal.map(|n| near(n, [0.0, 0.0, -1.0])), Some(true), "{top:?}");
+    assert_eq!(top.outward.map(|n| near(n, [1.0, 0.0, 0.0])), Some(true), "{top:?}");
 }

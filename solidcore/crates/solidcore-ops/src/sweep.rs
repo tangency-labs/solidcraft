@@ -2327,6 +2327,137 @@ pub fn loft_sheet_leaving(
     Ok((body, Some(faces)))
 }
 
+/// A point of a loft's end section as its curves are given to the loft: the curve (an index
+/// among that section's curves) and the fraction of that curve's own parameter range, in
+/// [0, 1].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftEndAt {
+    /// The curve, an index among the end section's curves.
+    pub curve: usize,
+    /// The fraction of the curve's parameter range.
+    pub fraction: f64,
+}
+
+/// What a loft with no end condition does at a point of an end section: what
+/// [`loft_leaving`]'s angle and strength act on there (the kernel's
+/// `sweep::skin_ends::EndFrame`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftEndFrame {
+    /// The point, on the loft.
+    pub foot: [f64; 3],
+    /// The unit direction the loft leaves the section in, into the loft (today's derivative
+    /// across the section, negated at the last section).
+    pub leaving: [f64; 3],
+    /// That derivative's length when the parameter across the sections runs from 0 to 1.
+    pub speed: f64,
+    /// The section's unit tangent there.
+    pub tangent: [f64; 3],
+    /// The section plane's unit normal towards the loft; `None` where the section does not lie
+    /// in a plane (or the loft leaves along it): an angle is refused there.
+    pub normal: Option<[f64; 3]>,
+    /// The section's outward unit normal in its plane there (the side a positive angle turns
+    /// to); `None` with `normal`.
+    pub outward: Option<[f64; 3]>,
+}
+
+impl LoftEndFrame {
+    fn of(f: solidcore::sweep::skin_ends::EndFrame) -> Self {
+        let a = |v: Vec3| [v.x, v.y, v.z];
+        Self {
+            foot: a(f.foot),
+            leaving: a(f.leaving),
+            speed: f.speed,
+            tangent: a(f.tangent),
+            normal: f.normal.map(a),
+            outward: f.outward.map(a),
+        }
+    }
+}
+
+/// The frames at `at` (`at[0]` on the first section, `at[1]` on the last) of the loft
+/// [`loft_leaving`] measures its leaves against: the skin through `sections` with no end
+/// condition, `degree` across them, as [`loft_leaving`] builds it before conditioning it.
+///
+/// # Errors
+/// [`Error::Argument`] for a section or number refused, a point not on its section (its curve
+/// not one of the section's, its fraction outside [0, 1], or the loft not passing through it),
+/// and a loft with no derivative there; the kernel's status.
+pub fn loft_end_frames(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    cap: bool,
+    at: [LoftEndAt; 2],
+) -> Result<[LoftEndFrame; 2]> {
+    if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
+        return Err(Error::Argument);
+    }
+    let all: Vec<Curve> = sections.iter().flatten().cloned().collect();
+    end_frames("loft_end_frames", sections, &all, degree, cap, at, false)
+}
+
+/// [`loft_end_frames`] for the sheet [`loft_sheet_leaving`] measures its leaves against: its
+/// curves as [`loft_sheet`] takes them (a line as a NURBS line, a B-spline on [0, 1]),
+/// uncapped.
+///
+/// # Errors
+/// As [`loft_end_frames`].
+pub fn loft_sheet_end_frames(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    at: [LoftEndAt; 2],
+) -> Result<[LoftEndFrame; 2]> {
+    let n = sections.first().map_or(0, Vec::len);
+    if sections.len() < 2
+        || !(1..=3).contains(&degree)
+        || n == 0
+        || sections.iter().any(|s| s.len() != n)
+    {
+        return Err(Error::Argument);
+    }
+    let all: Vec<Curve> = sections.iter().flatten().map(nurbs_line).collect();
+    end_frames("loft_sheet_end_frames", sections, &all, degree, false, at, true)
+}
+
+/// The kernel's end frames of the skin through `all` (the curves of `sections`, as the loft
+/// takes them; with `unit`, each B-spline on [0, 1] as [`loft_sheet`] puts it).
+fn end_frames(
+    name: &'static str,
+    sections: &[Vec<Curve>],
+    all: &[Curve],
+    degree: u32,
+    cap: bool,
+    at: [LoftEndAt; 2],
+    unit: bool,
+) -> Result<[LoftEndFrame; 2]> {
+    use solidcore::sweep::skin_ends::{loft_end_frames as frames, EndAt};
+    run(name, |k| -> solidcore::Result<Out<[LoftEndFrame; 2]>> {
+        let mut made = parsed!(parse(k, all));
+        if unit {
+            let range = Extent1d::from_min_max(0.0, 1.0);
+            for c in &mut made.curves {
+                if matches!(c.kind(), CurveKind::BSpline(_)) {
+                    c.edit_parameterization(k, &range)?;
+                }
+            }
+        }
+        if sections
+            .iter()
+            .any(|s| s.is_empty() || s.len() > MAX_CURVES)
+        {
+            return Ok(Err(Error::Argument));
+        }
+        let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
+        let at = at.map(|a| EndAt {
+            curve: a.curve,
+            fraction: a.fraction,
+        });
+        match frames(k, &counts, &made.refs(), degree as usize, cap, at) {
+            Ok(f) => Ok(Ok(f.map(LoftEndFrame::of))),
+            Err(e) => Ok(Err(argument_or_status(e))),
+        }
+    })?
+}
+
 /// An exported sheet through two closed planar sections, tangent at one end along their centre connector.
 /// `tangent_at` selects the section (0 or 1); `crown` scales the derivative at that end only.
 /// With `faced`, orient the walls out of the sectioned region. The source lists are in the
