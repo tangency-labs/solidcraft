@@ -51,20 +51,47 @@ const MAX_CONTROLS: usize = 131_072;
 /// rose. Their cost is charged per edge, as it always was; a bigger net is charged to the
 /// body's net budget ([`NET_WORK`]) instead.
 const SMALL_NET: usize = 4_096;
+/// Units one visit of a control charges, when a whole edge is merged after it is read, for each
+/// distinct interior knot of the edge.
+///
+/// `merge_planar_joints` (run on the spline a whole edge is read as, in `classify_pieces`)
+/// offers every distinct interior knot to `remove_joint_copies`, and each offer works through
+/// the whole spline: it scans the knots, scans the controls for the tolerance (interval
+/// arithmetic), runs the removal on a copy of the net, builds the stored candidate from it,
+/// re-inserts the knot in interval arithmetic (a lower and an upper net of four coordinates) and
+/// compares the nets control by control. A spline of `n` controls with `k` distinct interior
+/// knots therefore costs `k n` control visits, each of those several copies or enclosures of
+/// four numbers. That was measured at 68 to 87 ns for a visit at degrees 3 and 9 (19 ns at
+/// degree 2; a degree 1 spline is not merged), and a unit is 5 to 7 ns (as [`segment`] charges),
+/// so a visit is charged this many units.
+pub const JOINT_MERGE_UNITS: usize = 16;
+/// Most `k n` control visits (see [`JOINT_MERGE_UNITS`]) the whole edges of one body may make
+/// together: a spline of 2500 controls with 2500 distinct interior knots.
+pub const JOINT_MERGE_VISITS: usize = 2_500 * 2_500;
 /// Work, in the units [`segment`] charges, that all the big nets (more than 4096 controls) read
 /// for one body may cost together.
 ///
 /// A net of `n` controls and degree `p` costs `n (p + 1) 2` units to cut: knot insertion runs
 /// `p` times at each end of the interval, each pass copying the net. That is measured within
 /// 25% of linear in the units (about 5 to 7 ns each, degree 2 and 16, `n` = 131072 on a
-/// sub-interval: 4 ms for 786432 units, 29 ms for 4456448), so the budget is a time bound on a
-/// body, however many edges share one curve.
+/// sub-interval: 4 ms for 786432 units, 29 ms for 4456448), so the reading of a net is a time
+/// bound on a body, however many edges share one curve.
 ///
-/// The least it may be is what keeps a legal edge readable: the largest net the reader takes is
-/// `MAX_CONTROLS` controls of `MAX_DEGREE`, 8650752 units. The drawing path reads an edge twice
-/// (is it parallel to the view, then project it) from the one budget, so it is twice that:
-/// 17301504 units, 110 ms at the rates above, for any number of edges.
-pub const NET_WORK: usize = 2 * MAX_CONTROLS * (MAX_DEGREE + 1) * 2;
+/// The least that part may be is what keeps a legal edge readable: the largest net the reader
+/// takes is `MAX_CONTROLS` controls of `MAX_DEGREE`, 8650752 units. The drawing path reads an
+/// edge twice (is it parallel to the view, then project it) from the one budget, so it is twice
+/// that: 17301504 units.
+///
+/// A whole edge is also merged once read, which costs `k n` visits of
+/// [`JOINT_MERGE_UNITS`] each (`n` controls of the edge's part, `k` its distinct interior
+/// knots), the same budget charged before the read. That part is [`JOINT_MERGE_VISITS`] visits
+/// at most, `16 * 6250000` = 100000000 units. The whole is 117301504 units: a second or so of
+/// work for a body, at the rates above, however its edges spend it.
+pub const NET_WORK: usize =
+    2 * MAX_CONTROLS * (MAX_DEGREE + 1) * 2 + JOINT_MERGE_UNITS * JOINT_MERGE_VISITS;
+/// Most controls a whole edge's net may carry for a sketch workflow to read it: more cost
+/// memory and time to scan before the budget can refuse them.
+pub const WHOLE_EDGE_CONTROLS: usize = 9_500;
 /// How far an arc read off a curve may end from the curve's end (mm): half the gap a profile
 /// loop may have between its segments and still close.
 const ARC_END_TOL: f64 = 5e-7;

@@ -6155,7 +6155,7 @@ fn edges_sharing_one_big_spline_spend_one_budget() {
     let k = Kernel::default();
     let n = 131_072;
     let edges = 300;
-    for (p, reads) in [(3usize, 16usize), (16, 3)] {
+    for (p, reads) in [(3usize, 111usize), (16, 26)] {
         let unit = n * (p + 1) * 2;
         assert_eq!(NET_WORK / unit, reads, "degree {p}");
         let (c, knots) = big_circle_net(&k, n, p);
