@@ -1170,7 +1170,7 @@ pub(super) fn replay_sheet_fold(
                 }
             };
             let markers = sk.fold_markers(a0, b0, ang, rr0, *flip, resolved_stays)?;
-            crate::eval::FoldRun { body: sk.body.clone(), a: a0, b: b0, markers }
+            crate::eval::FoldRun { body: sk.body.clone(), a: a0, b: b0, radius: rr0, markers }
         }
     };
     let src_comp = st.body(&run.body).map(|b| doc.model_body_component(b)).unwrap_or(src.component);
@@ -1206,22 +1206,14 @@ pub(super) fn replay_sheet_fold(
         let Some((i, mc, a1, b1)) = picked else {
             return Err(DocError::Invalid("the fold line must lie on a flat face of the sheet".into()));
         };
-        let (unfolded, rule_name, thickness) = match st.surface_sheets.get(i) {
-            Some(sk) => (sk.unfolded, sk.rule.clone(), sk.thickness),
-            None => return Err(DocError::Invalid("sheet".into())),
-        };
-        if unfolded {
+        if st.surface_sheets.get(i).is_none_or(|sk| sk.unfolded) {
             return Err(DocError::Invalid("refold the sheet before folding it".into()));
         }
-        let rr = match radius {
-            Some(e) => val(vals, e, Kind::Length)?,
-            None => doc.rule_values_at(vals, &doc.sheet_rule(Some(&rule_name)), Some(thickness))?.bend_radius,
-        };
         let markers1 = [apply_point(&mc, run.markers[0]), apply_point(&mc, run.markers[1]), apply_point(&mc, run.markers[2])];
         if let Some(sk) = st.surface_sheets.get_mut(i) {
             let before = sk.clone();
             let n0 = sk.sheet.panels.len();
-            sk.add_copied_fold(a1, b1, ang, rr, position, markers1)?;
+            sk.add_copied_fold(a1, b1, ang, run.radius, position, markers1)?;
             tag_panels(sk, Some(&before), n0, f.id, PanelsBy::Fold([a1, b1]));
         }
         if !touched.contains(&i) {
@@ -1831,7 +1823,7 @@ pub(super) fn sheet_eval(
                 sk.add_fold(a, b, ang, rr, position, *flip, stays)?;
                 tag_panels(sk, Some(&before), n0, f.id, PanelsBy::Fold([a, b]));
             }
-            st.fold_runs.insert(f.id, crate::eval::FoldRun { body: sheet_body, a, b, markers });
+            st.fold_runs.insert(f.id, crate::eval::FoldRun { body: sheet_body, a, b, radius: rr, markers });
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetFold { sketch, curve, body, .. } => {

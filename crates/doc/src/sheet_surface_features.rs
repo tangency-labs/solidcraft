@@ -3400,7 +3400,11 @@ impl SurfaceSheet {
             let (a2, b2) = (Vec2::new(qa.x, qa.y), Vec2::new(qb.x, qb.y));
             on_face(qa.z)
                 && on_face(qb.z)
-                && (b2 - a2).normalized().is_some_and(|d| crate::sheet_surface_convert::extent_across(&panel.region, (a2, d)).is_some())
+                && (qa.z - qb.z).abs() < 1e-4
+                && (b2 - a2).normalized().is_some_and(|d| {
+                    crate::sheet_surface_convert::extent_across(&panel.region, (a2, d))
+                        .is_some_and(|(lo, hi)| hi >= -1e-9 && lo <= a2.dist(b2) + 1e-9)
+                })
         })
     }
 

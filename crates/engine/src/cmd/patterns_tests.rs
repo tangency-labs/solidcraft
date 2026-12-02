@@ -6890,4 +6890,23 @@ fn rectangular_pattern_sheet_fold_applies_copies_in_order() {
     // fails cleanly on geometry, not "cannot be patterned or mirrored yet".
     let err = s.execute("solid.mirror", &json!({"features": ["Fold1"], "plane": "YZ"})).unwrap_err().to_string();
     assert!(err.contains("flat face of the sheet"), "expected geometric refusal, got: {err}");
+
+    // Translating a fold line along its own direction onto a second coplanar sheet lands on the
+    // second sheet rather than falsely matching the source sheet via the infinite line.
+    let mut s2 = Session::default();
+    run(&mut s2, "sketch.create", json!({"plane": "XY", "name": "Blank1"}));
+    run(&mut s2, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s2, "sketch.finish", json!({}));
+    run(&mut s2, "sheet.flange", json!({"sketch": "Blank1"}));
+    run(&mut s2, "sketch.create", json!({"plane": "XY", "name": "Blank2"}));
+    run(&mut s2, "sketch.rectangle.two_point", json!({"p0": [0, 100], "p1": [100, 160]}));
+    run(&mut s2, "sketch.finish", json!({}));
+    run(&mut s2, "sheet.flange", json!({"sketch": "Blank2"}));
+    run(&mut s2, "sheet.fold", json!({"points": [[35, 0, 0], [35, 60, 0]], "angle": "90 deg", "fixed": [70, 30, 0], "name": "Fold1"}));
+    let pat2 = run(&mut s2, "solid.pattern.rectangular", json!({"features": ["Fold1"], "dir1": [0, 1, 0], "count1": 2, "spacing1": "100 mm"}));
+    assert!(pat2["warning"].is_null(), "{pat2}");
+    let st2 = s2.model.state();
+    assert_eq!(st2.surface_sheets.len(), 2);
+    assert_eq!(st2.surface_sheets[0].sheet.panels.len(), 2, "source sheet keeps its single fold");
+    assert_eq!(st2.surface_sheets[1].sheet.panels.len(), 2, "second sheet receives the translated fold");
 }

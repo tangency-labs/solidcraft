@@ -1498,6 +1498,7 @@ pub(crate) struct FoldRun {
     pub(crate) body: String,
     pub(crate) a: Vec3,
     pub(crate) b: Vec3,
+    pub(crate) radius: f64,
     pub(crate) markers: [Vec3; 3],
 }
 
