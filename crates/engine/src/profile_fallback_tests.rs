@@ -306,7 +306,7 @@ fn indices_at(s: &Session, points: &[[f64; 2]]) -> Vec<usize> {
     let id = s.doc.find_feature("s").unwrap().id;
     let st = s.model.state();
     let profiles = &st.sketch(id).unwrap().profiles;
-    points.iter().map(|p| solidcraft_sketch::profile_at_point(profiles, solidcore_record::Vec2::new(p[0], p[1])).unwrap()).collect()
+    points.iter().map(|p| solidcraft_sketch::profile_at_point(profiles, solidcraft_kernel::api::record::Vec2::new(p[0], p[1])).unwrap()).collect()
 }
 
 /// The same twins picked by their indices, as Maverick's translator picks them: after the change
