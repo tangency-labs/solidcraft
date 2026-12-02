@@ -45,10 +45,10 @@ pub use dimensioned::dimension_roles;
 use dimensioned::draw as draw_dimensioned;
 use drag::drag_entity;
 
-/// The `connect` parameter every drawing command takes (see `connect_points`).
+/// The `connect` parameter every drawing command takes (see `connect_points_except`).
 macro_rules! connect_doc {
     () => {
-        "; connect?: bool (default true: a new point landing exactly on an existing point, the origin too, is made coincident with it)"
+        "; connect?: bool (default true: a new point landing exactly on an existing point, the origin too, is joined to it: merged into it when neither point is special (the origin, linked, fixed, placed by or named in expressions, owned by a pattern or offset), otherwise made coincident with it; a point placed by expressions is not joined; `sketch.point` with an `id` keeps its point and makes it coincident)"
     };
 }
 
@@ -973,12 +973,8 @@ fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize>
     Some(if remove < survive { survive - 1 } else { survive })
 }
 
-/// New points (index `first` on) that land on an existing point get merged into it when both
-/// are plain points, or get a coincident constraint when either is special (origin, linked,
-/// expression-driven, fixed, pattern/offset-owned); `connect: false` leaves them free.
-/// A point placed by parameter expressions is never tied: it follows its expressions, and a
-/// Coincident to where the expressions happened to come to at draw time conflicts with the
-/// next parameter change (#10703).
+/// [`connect_points_except`] for a command that joined none of its new points itself and keeps
+/// no point indices.
 fn connect_points(sk: &mut Sketch, first: usize, p: &Value) -> Result<Vec<String>> {
     connect_points_except(sk, first, p, &[], &mut [])
 }
@@ -987,11 +983,25 @@ fn connect_points_remapping(sk: &mut Sketch, first: usize, p: &Value, remap: &mu
     connect_points_except(sk, first, p, &[], remap)
 }
 
-/// [`connect_points`], leaving out the new points `joined`: those the command has itself joined
-/// to an existing point (a rectangle corner snapped to a model vertex, see [`join_snapped`]),
+/// New points (index `first` on) that land on an existing point get merged into it when both
+/// are plain points, or get a coincident constraint when either is special (origin, linked,
+/// expression-driven, fixed, pattern/offset-owned); `connect: false` leaves them free.
+/// A point placed by parameter expressions is never tied: it follows its expressions, and a
+/// Coincident to where the expressions happened to come to at draw time conflicts with the
+/// next parameter change (#10703).
+///
+/// The new points `joined` are left out: those the command has itself joined to an existing
+/// point (a rectangle corner snapped to a model vertex, see [`join_snapped`]),
 /// which are not joined again, to that point or to another at the same place. Any caller-owned
 /// point indices in `remap` are updated whenever a merged point is removed.
 fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usize], remap: &mut [usize]) -> Result<Vec<String>> {
+    connect_points_keeping(sk, first, p, joined, &[], remap)
+}
+
+/// [`connect_points_except`], where the new points `keep` are never merged away: each gets a
+/// coincident constraint instead, so a point made with an id the caller asked for keeps that
+/// id (#24863).
+fn connect_points_keeping(sk: &mut Sketch, first: usize, p: &Value, joined: &[usize], keep: &[usize], remap: &mut [usize]) -> Result<Vec<String>> {
     if !bool_(p, "connect").unwrap_or(true) {
         return Ok(Vec::new());
     }
@@ -1015,7 +1025,7 @@ fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usi
     ties.sort_by_key(|a| std::cmp::Reverse(a.1));
     let mut cons = Vec::new();
     for (o, q) in ties {
-        if let Some(survive_after) = merge_points(sk, o, q) {
+        if let Some(survive_after) = if keep.contains(&q) { None } else { merge_points(sk, o, q) } {
             for idx in remap.iter_mut() {
                 if *idx == q {
                     *idx = survive_after;
@@ -1030,8 +1040,60 @@ fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usi
     Ok(cons)
 }
 
+/// The corners of an offset of lines and arcs belong to that offset alone: its curves keep them
+/// fixed and nothing else may run through them. A new curve (index `first_curve` on) that was drawn
+/// from such a corner gets a point of its own there, coincident with the corner. Returns the new
+/// points and the constraints.
+pub(super) fn untie_offset_corners(sk: &mut Sketch, first_curve: usize) -> Result<(Vec<usize>, Vec<String>)> {
+    let corners: std::collections::BTreeSet<usize> = sk
+        .offsets
+        .iter()
+        .filter_map(|o| o.topology.as_ref())
+        .flat_map(|t| t.roles.iter().flat_map(|r| [&r.start, &r.end]))
+        .filter_map(|id| sk.point_index(id))
+        .collect();
+    let mut own = std::collections::BTreeMap::new();
+    for i in first_curve..sk.curves.len() {
+        let used: Vec<usize> = corners.iter().copied().filter(|n| sk.curves.get(i).is_some_and(|c| c.kind.uses(*n))).collect();
+        for n in used {
+            let q = match own.get(&n) {
+                Some(&q) => q,
+                None => {
+                    let q = sk.add_point(sk.point(n).unwrap_or_default(), None)?;
+                    own.insert(n, q);
+                    q
+                }
+            };
+            if let Some(c) = sk.curves.get_mut(i) {
+                c.kind.map_points(&|x| if x == n { q } else { x });
+            }
+        }
+    }
+    let mut cons = Vec::new();
+    for (&n, &q) in &own {
+        cons.push(add_c(sk, ConstraintKind::Coincident { p: n, q })?);
+    }
+    Ok((own.into_values().collect(), cons))
+}
+
+/// [`edit`] for a drawing command that does not connect the points it adds, with a step returning
+/// (curve ids, constraint ids): see [`untie_offset_corners`].
+pub(super) fn edit_untied(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(Vec<String>, Vec<String>)>,
+) -> Result<((Vec<String>, Vec<String>), Value)> {
+    edit(s, p, cmd, false, |sk, doc| {
+        let first_curve = sk.curves.len();
+        let (curves, mut cons) = f(sk, doc)?;
+        cons.extend(untie_offset_corners(sk, first_curve)?.1);
+        Ok((curves, cons))
+    })
+}
+
 /// `edit` for drawing commands whose step returns (curve ids, constraint ids): the points it
-/// adds are connected to the existing points they land on (see [`connect_points`]).
+/// adds are connected to the existing points they land on (see [`connect_points_except`]).
 pub(super) fn draw(
     s: &mut Session,
     p: &Value,
@@ -1039,9 +1101,11 @@ pub(super) fn draw(
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(Vec<String>, Vec<String>)>,
 ) -> Result<((Vec<String>, Vec<String>), Value)> {
     edit(s, p, cmd, false, |sk, doc| {
-        let first = sk.points.len();
+        let (first, first_curve) = (sk.points.len(), sk.curves.len());
         let (curves, mut cons) = f(sk, doc)?;
-        cons.extend(connect_points(sk, first, p)?);
+        let (own, tied) = untie_offset_corners(sk, first_curve)?;
+        cons.extend(connect_points_except(sk, first, p, &own, &mut [])?);
+        cons.extend(tied);
         drop_implied_axes(sk, &mut cons);
         Ok((curves, cons))
     })
@@ -3168,7 +3232,9 @@ fn draw_point(s: &mut Session, p: &Value) -> Result<Value> {
             None => sk.add_point(req_vec2(cmd, p, "point")?, id.as_deref())?,
         };
         let mut tracked = [i];
-        let cons = connect_points_remapping(sk, i, p, &mut tracked)?;
+        // A point given an id keeps it: merged into the point it lands on, the id would be gone.
+        let keep: &[usize] = if id.is_some() { &[i] } else { &[] };
+        let cons = connect_points_keeping(sk, i, p, &[], keep, &mut tracked)?;
         Ok((sk.points.get(tracked[0]).map(|q| q.id.clone()).unwrap_or_default(), cons))
     })?;
     point_reply(pid, cons, info)

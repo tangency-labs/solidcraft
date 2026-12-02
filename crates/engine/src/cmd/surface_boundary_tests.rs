@@ -2,7 +2,8 @@
 //! (#763): analytic areas and shapes, G1 and G2 measured across the edge a surface shares with a
 //! body (`inspect.continuity`), and refusals of hostile networks that never panic.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -475,6 +476,31 @@ fn a_g3_blend_at_a_curved_sheet_corner_keeps_both_seams() {
     for edge in edges {
         assert!(matches!(edge["order"].as_str(), Some("g3" | "g4")), "{}", edge["curvature_change_jump_per_mm2"]);
     }
+}
+
+/// A blend between two flat sheets leaves each square to its edge, so a sheet's side edge and the
+/// blend's end edge run on as one smooth curve, and a boundary surface along them builds. The
+/// upper sheet stands 2.4 higher and 0.25 along x: a blend leaving along the chord between the
+/// edges' middles turned its ends 4.2° off the sides, and the boundary was refused ("U1 (off by
+/// 4.89e-4 at the best fit) can't be fitted closely enough").
+#[test]
+fn a_boundary_runs_along_a_sheets_side_and_on_along_a_blends_end() {
+    let mut s = Session::default();
+    for (name, z, p0, p1) in [("Low", 0.0, [0.0, 0.0], [37.0, 17.0]), ("High", 2.4, [-0.25, 20.43], [36.75, 37.43])] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": name, "body_name": name}));
+    }
+    run(
+        &mut s,
+        "surface.blend",
+        json!({"from": {"body": "High", "edges": [[18.25, 20.43, 2.4]]}, "to": {"body": "Low", "edges": [[18.5, 17, 0]]}, "continuity": ["g1", "g1"], "bulge": [1.5, 3], "stitch": true, "body_name": "Strip"}),
+    );
+    let side = |x: f64, end: f64| json!({"body": "Strip", "edges": [[x, 8.5, 0], [end, 18.7, 1.2]]});
+    let made = run(&mut s, "surface.boundary", json!({"u": [side(37.0, 36.875), side(0.0, -0.125)]}));
+    let faces = run(&mut s, "model.faces", json!({"body": first(&made["created_bodies"])}));
+    assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
 }
 
 /// #17197: a boundary curve made of two sketch lines that meet at a sharp corner can't be fitted

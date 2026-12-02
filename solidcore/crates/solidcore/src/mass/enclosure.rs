@@ -2584,9 +2584,21 @@ fn intersect(a: Ivl, b: Ivl) -> Result<Ivl> {
     }
 }
 
+/// The evenly spaced points [`crossings`] samples a curve's coordinates at over `(a, z)`.
+const CROSSING_SAMPLES: usize = 16;
+
 /// Appends all crossings of curve `cn` (on span `s` over `(a, z)`) with the strictly
 /// ascending surface knot lines `lines_u` and `lines_v`, binary-searching to visit only
 /// knots strictly inside the curve span's control-point hull.
+///
+/// The curve is evaluated at its [`CROSSING_SAMPLES`] `+ 1` sample points once, for every
+/// line (#22808): the samples depend on `(a, z)` alone, not on the line, and a strip's cut
+/// `(a, z)` is a part of its span, whose hull can hold every knot line of the surface (a
+/// rail's straight pcurve along a round's whole length crosses all of them, one in each
+/// cut). A line no two samples lie strictly on either side of has no sign change between
+/// them, which is all [`crossings`] looks for, so only the lines strictly between the
+/// samples' least and greatest coordinate are visited; the crossings are those of every
+/// line in the hull.
 fn add_knot_crossings(
     cn: &NurbsCurve,
     s: usize,
@@ -2597,23 +2609,69 @@ fn add_knot_crossings(
     out: &mut Vec<f64>,
 ) -> Result<()> {
     let (hu, hv) = piece_hull(cn, s);
+    let mut samples: Option<Vec<(f64, [f64; 2])>> = None;
     for (c, lines, h) in [(0usize, lines_u, hu), (1, lines_v, hv)] {
         if h.lo.partial_cmp(&h.hi) != Some(core::cmp::Ordering::Less) {
             continue;
         }
         let lo_idx = lines.partition_point(|&x| x <= h.lo);
         let hi_idx = lines.partition_point(|&x| x < h.hi);
-        if let Some(slice) = lines.get(lo_idx..hi_idx) {
-            for &line in slice {
-                crossings(cn, s, a, z, c, line, out)?;
-            }
+        let Some(slice) = lines.get(lo_idx..hi_idx) else {
+            continue;
+        };
+        if slice.is_empty() {
+            continue;
         }
+        let taken = match samples.take() {
+            Some(x) => x,
+            None => crossing_samples(cn, s, a, z)?,
+        };
+        for &line in lines_between(slice, &taken, c) {
+            crossings(cn, s, a, z, c, line, &taken, out)?;
+        }
+        samples = Some(taken);
     }
     Ok(())
 }
 
+/// The lines of the ascending `lines` strictly between the least and the greatest of the
+/// samples' coordinate `c` (every line where a sample's is not finite: no line is then known
+/// to lie on one side of them all). A line at or past every sample's coordinate has no
+/// strict sign change between two samples, all [`crossings`] looks for.
+fn lines_between<'l>(lines: &'l [f64], samples: &[(f64, [f64; 2])], c: usize) -> &'l [f64] {
+    let at = |x: &(f64, [f64; 2])| x.1.get(c).copied().unwrap_or(f64::NAN);
+    if !samples.iter().all(|x| at(x).is_finite()) {
+        return lines;
+    }
+    let least = samples.iter().map(at).fold(f64::INFINITY, f64::min);
+    let most = samples.iter().map(at).fold(f64::NEG_INFINITY, f64::max);
+    let lo = lines.partition_point(|&x| x <= least);
+    let hi = lines.partition_point(|&x| x < most);
+    lines.get(lo..hi).unwrap_or(&[])
+}
+
+/// The curve's sample parameters over `(a, z)` for [`crossings`], each with the middles
+/// of its point's enclosed coordinates `(u, v)`.
+fn crossing_samples(cn: &NurbsCurve, s: usize, a: f64, z: f64) -> Result<Vec<(f64, [f64; 2])>> {
+    let mut out = Vec::new();
+    for i in 0..=CROSSING_SAMPLES {
+        let t = if i == 0 {
+            a
+        } else if i == CROSSING_SAMPLES {
+            z
+        } else {
+            a + (z - a) * (i as f64) / (CROSSING_SAMPLES as f64)
+        };
+        let d = curve_derivs_over(cn, Ivl::from(t), 0, Some(s))?;
+        let p = d.first().copied().ok_or_else(|| defect(NO_DERIVATIVE))?;
+        out.push((t, [p.x.mid(), p.y.mid()]));
+    }
+    Ok(out)
+}
+
 /// The parameters in `(a, z)` where the curve's coordinate `c` (0: u, 1: v) on span `s`
-/// crosses `line`, located by sign changes between 16 evenly spaced points and bisection.
+/// crosses `line`, located by sign changes between the evenly spaced `samples`
+/// ([`crossing_samples`]) and bisection.
 /// Each crossing is bracketed by two cuts `(tl, tr)` whose certified point enclosures lie
 /// on opposite sides of `line`, leaving only a machine-epsilon cell straddling the knot
 /// line while both adjacent cells stay inside one surface piece and take Taylor models at
@@ -2625,9 +2683,9 @@ fn crossings(
     z: f64,
     c: usize,
     line: f64,
+    samples: &[(f64, [f64; 2])],
     out: &mut Vec<f64>,
 ) -> Result<()> {
-    const SAMPLES: usize = 16;
     let (hu, hv) = piece_hull(cn, s);
     let h = if c == 0 { hu } else { hv };
     if !(h.lo < line && line < h.hi) {
@@ -2639,15 +2697,12 @@ fn crossings(
         Ok(if c == 0 { p.x } else { p.y })
     };
     let at = |t: f64| -> Result<f64> { Ok(eval(t)?.mid() - line) };
-    let mut t0 = a;
-    let mut f0 = at(t0)?;
-    for i in 1..=SAMPLES {
-        let t1 = if i == SAMPLES {
-            z
-        } else {
-            a + (z - a) * (i as f64) / (SAMPLES as f64)
-        };
-        let f1 = at(t1)?;
+    let sampled = |x: &(f64, [f64; 2])| (x.0, x.1.get(c).copied().unwrap_or(f64::NAN) - line);
+    let mut points = samples.iter().map(sampled);
+    let Some((mut t0, mut f0)) = points.next() else {
+        return Ok(());
+    };
+    for (t1, f1) in points {
         if f0 * f1 < 0.0 {
             let (mut lo, mut hi, mut flo) = (t0, t1, f0);
             for _ in 0..64 {
@@ -3591,5 +3646,42 @@ mod tests {
             }
             other => panic!("expected Positive, got {other:?}"),
         }
+    }
+
+    /// #22808: a strip's cut is a small part of a pcurve's span, and a rail's straight
+    /// pcurve along a round runs across all the round's knot lines in one span, so every
+    /// line lies in the span's hull. The cut `(0.301, 0.309)` of the pcurve `u = t`,
+    /// `v = 1/4` crosses the four lines `0.302 ... 0.308` of the 499 lines `i / 500`: only
+    /// those four are visited, and the cuts are those of every line visited one by one,
+    /// two about each crossing, at `t = u`.
+    #[test]
+    fn a_cut_of_a_straight_pcurve_visits_only_the_knot_lines_it_crosses() -> Result<()> {
+        let cn = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![0.0, 0.25, 0.0, 1.0, 1.0, 0.25, 0.0, 1.0],
+        };
+        let lines_u: Vec<f64> = (1..500).map(|i| f64::from(i) / 500.0).collect();
+        let (a, z) = (0.301, 0.309);
+        let samples = crossing_samples(&cn, 1, a, z)?;
+        let visited = lines_between(&lines_u, &samples, 0);
+        assert_eq!(visited, &[0.302, 0.304, 0.306, 0.308]);
+
+        let mut cuts = Vec::new();
+        add_knot_crossings(&cn, 1, a, z, &lines_u, &[], &mut cuts)?;
+        let mut every = Vec::new();
+        for &line in &lines_u {
+            crossings(&cn, 1, a, z, 0, line, &samples, &mut every)?;
+        }
+        assert_eq!(cuts, every);
+        assert_eq!(cuts.len(), 8, "{cuts:?}");
+        for (pair, line) in cuts.chunks(2).zip(visited) {
+            assert!(
+                pair.iter().all(|&t| (t - line).abs() < 1e-12),
+                "{pair:?} about {line}"
+            );
+        }
+        Ok(())
     }
 }

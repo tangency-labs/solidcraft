@@ -839,9 +839,13 @@ fn dist_to_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
 /// A curve measured by arc length: `point(s)` with `s` in `[0, 1]` (reversed when `flipped`).
 ///
 /// The arc length is measured along a table of samples: evenly spaced in the curve's parameter,
-/// with the curve's joints added. Between the samples the curve's parameter follows a cubic
-/// spline through them, one per piece between joints ([`Piece`]), so the curve is as smooth along
-/// `s` as it is along its own parameter.
+/// with the curve's joints added. An inner even sample within half a cell of a joint is left out,
+/// so no cell is longer than one and a half even cells and none between a joint and an even sample
+/// is shorter than half of one: a cell much smaller than its neighbour would amplify the rounding
+/// in its chord and in a piece's end slope read inside it, or make its piece's spline singular.
+/// Between the samples the curve's parameter follows a cubic spline through them, one per piece
+/// between joints ([`Piece`]), so the curve is as smooth along `s` as it is along its own
+/// parameter.
 struct Track<'a> {
     id: CurveId,
     curve: Box<dyn NetCurve + 'a>,
@@ -857,7 +861,7 @@ struct Track<'a> {
     /// A side collapsed to a point ([`PointCurve`]).
     point: bool,
     /// The finite-difference step of [`Track::ders`]: a quarter of the smallest cell between
-    /// the evenly spaced samples.
+    /// the evenly spaced samples the table keeps.
     step: f64,
     /// The curve's sharpest joint ([`NetCurve::sharpest_joint`]).
     joint: Option<(Vec3, f64)>,
@@ -940,11 +944,18 @@ impl<'a> Track<'a> {
         joints.retain(|j| j.is_finite() && *j > 0.0 && *j < 1.0);
         joints.sort_by(f64::total_cmp);
         joints.dedup();
-        // The evenly spaced samples, less any within 1e-9 of a joint, and the joints.
+        // The evenly spaced samples and the joints. An inner sample within half a cell of a joint
+        // is left out, so no cell between a joint and an even sample is shorter than half an even
+        // cell, and none is longer than one and a half. An end sample is left out only for a
+        // joint within 1e-9 of it.
+        let half = 0.5 / TABLE as f64;
         let mut t: Vec<(f64, bool)> = (0..=TABLE)
-            .map(|k| k as f64 / TABLE as f64)
-            .filter(|tk| !joints.iter().any(|j| (j - tk).abs() < 1e-9))
-            .map(|tk| (tk, false))
+            .filter(|&k| {
+                let tk = k as f64 / TABLE as f64;
+                let near = if k == 0 || k == TABLE { 1e-9 } else { half };
+                !joints.iter().any(|j| (j - tk).abs() <= near)
+            })
+            .map(|k| (k as f64 / TABLE as f64, false))
             .chain(joints.iter().map(|j| (*j, true)))
             .collect();
         t.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -8300,6 +8311,90 @@ mod tests {
             assert!(
                 off[0] <= fit && off[1] <= fit * 16.0 / 9.0,
                 "line {l} + R{r}: curves off by {off:?}"
+            );
+        }
+    }
+
+    /// A fillet ([`Fillet`], R5) whose first joint falls 2e-9 or 2e-8 of the parameter past
+    /// even sample 104 of the arc-length table (lines of `l = (π r / 2) x / (1 − 2x)` put the
+    /// joint at `x`, about 17 mm). Kept beside the joint, that sample left a table cell about
+    /// 1e-6 of its neighbour: the piece's spline through it was singular at 2e-9 (the curve
+    /// failed to measure), and at 2e-8 it amplified the rounding in that cell's chord and end
+    /// slope (the placed curve's speed 1 % off beside the joint). An inner sample within half a
+    /// cell of a joint is left out, so each cell here is 0.5 to 1.5 even cells. The placed curve
+    /// then runs at steady speed: `|P(s + η) − P(s − η)| / (2η · length)` is within 1e-3 of 1 for
+    /// two cells each side of the joint. On the lines a chord is the arc, the map from length to
+    /// parameter is linear and the cubic reproduces it: 1 to rounding. On the arc a chord of a
+    /// cell turning θ is short by θ²/24 relative, with θ ≤ 1.5 L / (256 r) = 0.049 rad for the
+    /// length L = 41.9 mm: at most 1.0e-4. The bound leaves ten times that for the spline's swing
+    /// between its end slopes (the curve's own speed) and the chords. The fillet then lofts as
+    /// the 17 + R5 + 17 fillet does ([`fillets_between_lines_are_lofted`]).
+    #[test]
+    fn a_joint_just_past_a_table_sample_is_placed_at_steady_speed() {
+        let (r, fit) = (5.0, 1e-4);
+        let cell = 1.0 / TABLE as f64;
+        for past in [2e-9, 2e-8] {
+            let x = 104.0 * cell + past;
+            let l = r * std::f64::consts::FRAC_PI_2 * x / (1.0 - 2.0 * x);
+            let (a, b) = (Fillet { l, r, z: 0.0 }, Fillet { l, r, z: 10.0 });
+            let mut t = match Track::new(
+                v_id(0),
+                NetworkCurve {
+                    curve: Box::new(a),
+                    condition: None,
+                },
+            ) {
+                Ok(t) => t,
+                Err(e) => panic!("{past:e} past: not measured, {e:?}"),
+            };
+            let joint = t.joints[0];
+            let eta = 1e-7;
+            let mut worst = 0.0f64;
+            for i in -200..=200 {
+                let s = joint + cell * f64::from(i) / 100.0;
+                let speed = t
+                    .point(s + eta)
+                    .unwrap()
+                    .distance(t.point(s - eta).unwrap())
+                    / (2.0 * eta * t.length);
+                worst = worst.max((speed - 1.0).abs());
+            }
+            let made = network_surface(
+                &Kernel::default(),
+                vec![
+                    NetworkCurve {
+                        curve: Box::new(a),
+                        condition: None,
+                    },
+                    NetworkCurve {
+                        curve: Box::new(b),
+                        condition: None,
+                    },
+                ],
+                vec![],
+                Tolerances { cross: 1e-3, fit },
+            )
+            .unwrap();
+            let s = match made {
+                Ok(s) => s.nurb.as_ref().unwrap().clone(),
+                Err(e) => panic!("{past:e} past: refused {e:?}"),
+            };
+            let (_, dv) = domain(&s);
+            let ku = s.u_knots();
+            let off = worst_of(&[
+                iso_off_exact(ku, |u| eval(&s, u, dv[0]), &|t| a.at(t)),
+                iso_off_exact(ku, |u| eval(&s, u, dv[1]), &|t| b.at(t)),
+            ]);
+            eprintln!(
+                "joint {past:e} past a sample: speed off by {worst:.3e} beside it; {} spans, curves off by {:.3e} at the samples, {:.3e} between",
+                spans(ku),
+                off[0],
+                off[1]
+            );
+            assert!(worst < 1e-3, "{past:e} past: speed off by {worst:e}");
+            assert!(
+                off[0] <= fit && off[1] <= fit * 16.0 / 9.0,
+                "{past:e} past: curves off by {off:?}"
             );
         }
     }

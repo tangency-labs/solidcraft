@@ -751,6 +751,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "cad-values"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "cadmpeg-codec-freecad"
 version = "0.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6115,6 +6122,7 @@ dependencies = [
 name = "solidcore-record"
 version = "0.1.0"
 dependencies = [
+ "cad-values",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -6199,6 +6207,21 @@ name = "solidcraft-3dx-client"
 version = "0.53.0"
 
 [[package]]
+name = "solidcraft-cadmpeg"
+version = "0.53.0"
+dependencies = [
+ "cadmpeg-core",
+ "cadmpeg-ir",
+ "cadmpeg-registry",
+ "serde_json",
+ "solidcraft-color",
+ "solidcraft-doc",
+ "solidcraft-kernel",
+ "solidcraft-profile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-cli"
 version = "0.53.0"
 dependencies = [
@@ -6207,11 +6230,11 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
- "solidcore-record",
  "solidcraft-engine",
  "solidcraft-exchange",
  "solidcraft-gpu",
  "solidcraft-kernel",
+ "solidcraft-kernel-probe",
  "solidcraft-mcp",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
@@ -6263,7 +6286,6 @@ dependencies = [
 name = "solidcraft-develop"
 version = "0.53.0"
 dependencies = [
- "solidcore-record",
  "solidcraft-kernel",
  "thiserror 2.0.21",
 ]
@@ -6331,6 +6353,7 @@ dependencies = [
  "solidcore-record",
  "solidcraft-color",
  "solidcraft-control",
+ "solidcraft-derive",
  "solidcraft-develop",
  "solidcraft-doc",
  "solidcraft-dynamics",
@@ -6361,7 +6384,6 @@ version = "0.53.0"
 dependencies = [
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcraft-doc",
  "solidcraft-geom",
  "solidcraft-io",
@@ -6456,7 +6478,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
- "solidcore-record",
+ "solidcraft-cadmpeg",
  "solidcraft-color",
  "solidcraft-doc",
  "solidcraft-format",
@@ -6493,6 +6515,7 @@ dependencies = [
  "solidcore-tess",
  "solidcraft-geom",
  "solidcraft-kernel-api",
+ "solidcraft-kernel-probe",
  "solidcraft-kernel-services",
  "solidcraft-profile",
  "solidcraft-smlib",
@@ -6506,11 +6529,18 @@ dependencies = [
 name = "solidcraft-kernel-api"
 version = "0.53.0"
 dependencies = [
- "cadmpeg-ir",
+ "cad-values",
  "serde",
  "serde_json",
  "solidcore-record",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-kernel-probe"
+version = "0.53.0"
+dependencies = [
+ "solidcraft-kernel-api",
 ]
 
 [[package]]
@@ -6604,9 +6634,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "solidcore-record",
  "solidcraft-color",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "solidcraft-viewport",
  "sysinfo",
  "web-time",
@@ -6621,7 +6651,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "solidcore-record",
  "solidcraft-geom",
  "solidcraft-kernel",
  "thiserror 2.0.21",
@@ -6779,10 +6808,10 @@ dependencies = [
 name = "solidcraft-viewport"
 version = "0.53.0"
 dependencies = [
+ "cad-values",
  "image",
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcore-tess",
  "solidcraft-color",
 ]
@@ -6802,12 +6831,12 @@ dependencies = [
 name = "solidcraft-viewport-gpu"
 version = "0.53.0"
 dependencies = [
+ "cad-values",
  "log",
  "naga",
  "pollster 0.4.0",
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcore-tess",
  "solidcraft-color",
  "solidcraft-viewport",

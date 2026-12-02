@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use serde_json::json;
+use solidcraft_derive::json;
 
 use crate::Session;
 

@@ -4,7 +4,7 @@
 //! whether a path runs through a profile's inside, and a sketch plane's normal and points as a sketch solver holds them. Plain numbers and the
 //! record's values in, plain numbers out.
 
-use solidcore_record::{Loop2, Plane, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Vec2, Vec3};
 
 use crate::Backend;
 

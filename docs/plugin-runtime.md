@@ -43,9 +43,12 @@ supplies an owned scratch session and adopts its edits only after a successful c
    `doc` command sees only the granted folders; see below).
    Explicit paths and implicit reads during feature evaluation cannot inherit the caller's broader
    file access. Results are bounded JSON. Refused calls poison the transaction, even if guest code
-   catches the error and returns success.
-6. The result must be valid JSON, every newly changed feature must evaluate, and the call must
-   remain within its budget. Only then are the native results accepted as one undo step.
+   catches the error and returns success. A feature that fails to compute is not a refusal: the
+   command's reply carries the feature and its `error`, as it does from a script, and the run goes
+   on. The plugin can delete the feature or change it until it computes.
+6. The result must be valid JSON, every feature the run added or changed must evaluate (unless it
+   is suppressed), no feature may fail that did not fail the same way before the run, and the call
+   must remain within its budget. Only then are the native results accepted as one undo step.
 7. The desktop control channel performs the whole computation on a worker, warms the resulting
    display and adopts the existing computed-commands transaction exactly once. A changed design,
    authoring context, selection, disabled-plugin policy, or Stop prevents adoption. It does not

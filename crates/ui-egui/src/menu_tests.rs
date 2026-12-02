@@ -167,6 +167,27 @@ fn a_sketch_curve_in_the_viewport_offers_the_sketch_menu() {
     assert!(!editing.iter().any(|i| i.label == "Edit Sketch"), "{:?}", labels(&editing));
 }
 
+/// A right-click on a line of the open sketch that is not selected picks it, and its menu offers
+/// the line types of the sketch panel's Line Type buttons, Centerline among them (#24827).
+#[test]
+fn right_click_on_an_unselected_sketch_line_offers_its_line_types() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    let sketch = app.session.active_sketch.expect("the sketch is open");
+    app.run("sketch.line", json!({"points": [[0, 0], [40, 0]]})).unwrap();
+    app.run("select.clear", json!({})).unwrap();
+    app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::new(20.0, 0.0, 0.0), ink_frame: None });
+    context_menu::open(&mut app, pos2(400.0, 300.0), Default::default());
+    assert!(app.session.selection.iter().any(|s| matches!(s, solidcraft_engine::Sel::SketchCurve { id, .. } if id == "l1")));
+    let items = context_menu::items(&app, &Target::Viewport);
+    for label in ["Normal / Construction", "Centerline", "Infinite Line"] {
+        assert!(find(&items, label).enabled, "{label}");
+    }
+    context_menu::run_item(&mut app, &find(&items, "Centerline"), pos2(0.0, 0.0));
+    let sk = app.session.doc.sketch(sketch).expect("the sketch");
+    assert!(sk.curves.iter().any(|c| c.id == "l1" && c.centerline), "the menu's Centerline makes the line a centerline");
+}
+
 /// A right-click inside a finished sketch's closed shape (a profile) keeps Extrude and Revolve for
 /// that profile, and also offers the sketch's own entries, Edit Sketch and Redefine Sketch Plane
 /// among them (#22106).

@@ -425,6 +425,7 @@ mod tests {
             height: "4 mm".into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         };
         doc.add_feature(block, Some("Block")).unwrap();
         let mut model = crate::Model::default();
