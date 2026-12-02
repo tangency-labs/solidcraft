@@ -15,7 +15,7 @@
 //! upstream ends the record with `-2`: the port reports those as
 //! [`SolidError::InvalidInput`], which the interpreter turns into the `-2`. The two
 //! conservative guards of the reference shim (a duplicated entry in the list a resolve deletes from, zero-length intervals
-//! where a reparameterisation can follow, plan/upstream-issues.md HANG-12) are mirrored
+//! where a reparameterisation can follow, HANG-12) are mirrored
 //! here explicitly, as is its `Imprint` guard for a merge into a bare region, face or
 //! edge stand-in, whose `GetBrep` is `NULL` ([`imprint_reaches_missing_brep`]).
 //!

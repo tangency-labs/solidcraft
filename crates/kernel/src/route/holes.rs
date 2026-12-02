@@ -31,7 +31,7 @@ mod tests {
         let records = [a.record(), b.record()];
         let o = Options { touching: 0.1, axis_tolerance: 0.01, slots: true, diameters: Vec::new() };
         let routed = hole_stacks(&records, &o).unwrap();
-        assert_eq!(routed, solidcore_ops::hole_stacks::hole_stacks(&records, &o).unwrap());
+        assert_eq!(routed, solidcraft_features_holes::ops::hole_stacks::hole_stacks(&records, &o).unwrap());
         assert!(routed.stacks.is_empty() && routed.lone.is_empty(), "two plain blocks have no holes: {routed:?}");
     }
 }
