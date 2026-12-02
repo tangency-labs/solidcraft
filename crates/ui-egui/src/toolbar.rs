@@ -88,10 +88,52 @@ fn running_command(app: &SolveApp) -> Option<String> {
     }
 }
 
-/// Whether the toolbar shows command `id` pressed: its tool or dialog is open, or it turned on
-/// the view analysis on now (one at a time, `Session::active_analysis`), its tool running or not.
+/// A window or panel with a place of its own, open beside the tool and the command dialog (one
+/// each): Parameters beside Extrude. While it is open the buttons of `commands`, which open it,
+/// show pressed, and one of them clicked again closes it as its close button does.
+struct OpenWindow {
+    commands: &'static [&'static str],
+    open: fn(&SolveApp) -> bool,
+    close: fn(&mut SolveApp),
+}
+
+/// The windows and panels a command opens in a place of its own. A panel that moves into the
+/// panel runtime keeps its row here, with the panel's visibility as `open`.
+const OPEN_WINDOWS: &[OpenWindow] = &[
+    OpenWindow { commands: &["parameters.change"], open: crate::params_dialog::is_open, close: crate::params_dialog::close },
+    OpenWindow {
+        commands: &["document.metadata", "document.metadata.set"],
+        open: |app| app.design_properties.is_some(),
+        close: |app| app.design_properties = None,
+    },
+    OpenWindow { commands: &["sketch.inspect"], open: |app| app.sketch_report.is_some(), close: |app| app.sketch_report = None },
+    OpenWindow { commands: &["document.inspect"], open: |app| app.design_report.is_some(), close: |app| app.design_report = None },
+    OpenWindow { commands: &["view.parts_library"], open: |app| app.preferences.library_open, close: |app| app.preferences.library_open = false },
+    OpenWindow {
+        commands: &["view.shots_strip"],
+        open: |app| app.preferences.render_shots_strip,
+        close: |app| {
+            let _ = app.run("view.shots_strip", json!({"visible": false}));
+        },
+    },
+];
+
+/// The window of [`OPEN_WINDOWS`] that command `id` opened and that is open now.
+fn open_window(app: &SolveApp, id: &str) -> Option<&'static OpenWindow> {
+    OPEN_WINDOWS.iter().find(|w| w.commands.contains(&id) && (w.open)(app))
+}
+
+/// Whether command `id`'s tool, dialog or window is open now. Several can be: the tool or
+/// command dialog, and each window of [`OPEN_WINDOWS`] beside it.
+fn command_open(app: &SolveApp, id: &str) -> bool {
+    running_command(app).as_deref() == Some(id) || open_window(app, id).is_some()
+}
+
+/// Whether the toolbar shows command `id` pressed: its tool, dialog or window is open, or it
+/// turned on the view analysis on now (one at a time, `Session::active_analysis`), its tool
+/// running or not.
 pub(crate) fn shows_pressed(app: &SolveApp, id: &str) -> bool {
-    running_command(app).as_deref() == Some(id) || app.session.active_analysis() == Some(id)
+    command_open(app, id) || app.session.active_analysis() == Some(id)
 }
 
 /// [`shows_pressed`] for a ribbon button: a command with a persistent effect is pressed only while
@@ -1719,9 +1761,7 @@ impl RibbonPanels {
                         icon: if selected.id == "sketch.finish" { "finish" } else { info.icon },
                         size,
                         enabled: can_start(app, selected),
-                        pressed: (ribbon_shows_pressed(app, selected.id) && !(persistent && app.preferences.persistent_ribbon_pressed))
-                            || (selected.id == "view.shots_strip" && app.preferences.render_shots_strip)
-                            || (selected.id == "view.parts_library" && app.preferences.library_open),
+                        pressed: ribbon_shows_pressed(app, selected.id) && !(persistent && app.preferences.persistent_ribbon_pressed),
                         // The buttons that leave the sketch or the edit never show pressed; a
                         // tool pinned into their group does.
                         exit: finish
@@ -1752,7 +1792,7 @@ impl RibbonPanels {
                         icon: info.icon,
                         size: ButtonSize { width: 0.0, min_width: 0.0 },
                         enabled: can_start(app, c),
-                        pressed: ribbon_shows_pressed(app, c.id) || (c.id == "view.parts_library" && app.preferences.library_open),
+                        pressed: ribbon_shows_pressed(app, c.id),
                         exit: false,
                         persistent: false,
                         disabled: info.disabled_reason,
@@ -2902,8 +2942,9 @@ pub(crate) fn selection_filter(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Ends the active sketch tool or dialog when `id` is its command, as `Esc` does.
-/// Returns whether anything was closed.
+/// Ends the active sketch tool or dialog when `id` is its command, as `Esc` does, else closes the
+/// window `id` opened ([`OPEN_WINDOWS`]) as its close button does. Returns whether anything was
+/// closed.
 pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
     if persistent_available(app, id) {
         return false;
@@ -2917,13 +2958,18 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
         crate::dialogs::cancel(app);
         return true;
     }
+    if let Some(window) = open_window(app, id) {
+        (window.close)(app);
+        return true;
+    }
     false
 }
 
-/// A click on the lit button of the tool or dialog that is running ends it, as a toggle does,
-/// so clicks in the view select again (#10151). With Preferences › Sketch "Clicking the running
-/// tool's button ends it" off, the click starts the tool again, as it did before. Returns whether
-/// it was ended. A persistent analysis button already turns its analysis off its own way.
+/// A click on the lit button of the tool, dialog or window that is open ends it, as a toggle
+/// does, so clicks in the view select again (#10151). With Preferences › Sketch "Clicking the
+/// running tool's button ends it" off, the click starts the command again, as it did before.
+/// Returns whether it was ended. A persistent analysis button already turns its analysis off its
+/// own way.
 fn end_running_tool(app: &mut SolveApp, id: &str) -> bool {
     app.preferences.ribbon_click_ends_tool && end_running_command(app, id)
 }
@@ -5627,6 +5673,68 @@ mod dropdown_toggle_tests {
         h.frames(30);
         h.step(&json!({"click": {"handle": "button:solid.extrude"}})).unwrap();
         assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"));
+    }
+
+    /// Every window open lights the button of the command that opened it, not only the tool or
+    /// command dialog: Parameters open beside Extrude lights both. A second click on a lit
+    /// window's button closes it as its close button does; with the preference off, it opens
+    /// the command again.
+    #[test]
+    fn every_open_window_shows_its_button_pressed_and_a_second_click_closes_it() {
+        use super::{end_running_tool, shows_pressed};
+        use crate::SolveApp;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name":"w","expression":"10 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":"w","width":10,"height":10})).unwrap();
+        h.app.ui.tab = "SOLID".into();
+        h.settle();
+        let lit = |h: &Harness| ["parameters.change", "solid.extrude"].map(|id| shows_pressed(&h.app, id));
+        assert_eq!(lit(&h), [false, false]);
+        h.step(&json!({"click": {"handle": "button:parameters.change"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.params.is_some(), "the first click opens Parameters");
+        assert_eq!(lit(&h), [true, false], "Parameters' button lights while its window is open");
+        h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
+        h.step(&json!({"click": {"handle": "button:solid.extrude"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"));
+        assert_eq!(lit(&h), [true, true], "Parameters beside Extrude: both buttons lit");
+        h.step(&json!({"click": {"handle": "button:parameters.change"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.params.is_none(), "the second click closes Parameters");
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"), "and leaves Extrude open");
+        assert_eq!(lit(&h), [false, true]);
+        h.step(&json!({"click": {"handle": "button:solid.extrude"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none());
+        // The old way, behind the preference: the click opens the window afresh.
+        h.app.preferences.ribbon_click_ends_tool = false;
+        for _ in 0..2 {
+            h.step(&json!({"click": {"handle": "button:parameters.change"}})).unwrap();
+            h.frames(3);
+            assert!(h.app.params.is_some(), "with the preference off, a click on the lit button keeps Parameters open");
+        }
+        h.app.preferences.ribbon_click_ends_tool = true;
+        // The other windows with a place of their own light and close the same way.
+        let open: [(&str, fn(&SolveApp) -> bool); 4] = [
+            ("document.metadata", |app| app.design_properties.is_some()),
+            ("document.inspect", |app| app.design_report.is_some()),
+            ("view.parts_library", |app| app.preferences.library_open),
+            ("sketch.inspect", |app| app.sketch_report.is_some()),
+        ];
+        for (id, is_open) in open {
+            if id == "sketch.inspect" {
+                h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+                h.settle();
+            }
+            h.app.start(id);
+            h.frames(3);
+            assert!(is_open(&h.app) && shows_pressed(&h.app, id), "{id}: open and lit");
+            assert!(end_running_tool(&mut h.app, id), "{id}: the second click closes it");
+            h.frames(3);
+            assert!(!is_open(&h.app) && !shows_pressed(&h.app, id), "{id}: closed and no longer lit");
+        }
     }
 
     /// A tool pinned into the Finish Sketch group, the one at the ribbon's right edge, shows
