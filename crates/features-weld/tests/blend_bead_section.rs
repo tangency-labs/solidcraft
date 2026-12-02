@@ -1013,6 +1013,35 @@ fn a_bead_round_a_rod_on_a_plate_is_sound() {
     }
 }
 
+/// The build is chosen per bead: in one call a straight joint between two planes (a block's
+/// foot on the plate) is the planar bead's while a curved one (the rod's foot) is the foot
+/// blend's, as each is built alone. The body is both beads, flat, legs 6: the block's foot
+/// faces as many as the rod's bead alone has (the planar bead's face is no foot blend's), the
+/// volume the block's triangle along its 20 plus the rod's ring. The part does not change.
+#[test]
+fn a_planar_and_a_curved_bead_in_one_call_are_each_built_as_alone() {
+    use solidcore::primitive::api_primitives::create_box;
+    let mut k = kernel();
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
+    let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
+    let block = create_box(&mut k, Point3::new(10.0, 10.0, 10.0), 20.0, 20.0, 20.0).unwrap();
+    let part = boolean_union(&mut k, plate, rod).unwrap();
+    let mut part = boolean_union(&mut k, part, block).unwrap();
+    let round = pick(&k, &part, [65.0, 50.0, 10.0]);
+    let straight = pick(&k, &part, [20.0, 10.0, 10.0]);
+    let before = smb(&k, &part);
+    let l = 6.0;
+    let size = ChamferSize::Distances([l; 2]);
+    let alone = weld_bead_body(&mut k, &mut part, &[round], &[size], 0.0, &[], &[], SQUARE).unwrap();
+    let mut both = weld_bead_body(&mut k, &mut part, &[straight, round], &[size; 2], 0.0, &[], &[], SQUARE).unwrap();
+    assert_eq!(foot_faces(&both).len(), foot_faces(&alone).len(), "the straight joint's bead is the planar bead's");
+    assert_sound(&mut k, &mut both, "the two beads");
+    let want = l * l / 2.0 * 20.0 + l * l / 2.0 * 2.0 * PI * (15.0 + l / 3.0);
+    let got = volume_to(&k, &mut both, 1e-5);
+    assert!((got - want).abs() < 1e-3 * want, "{got} {want}");
+    assert!(smb(&k, &part) == before, "the part changed");
+}
+
 /// On a joint that is not straight between two planes a convex bead's sagitta is bounded by
 /// the overhang bound, below which the arc does not lean back over a face past its toe. Round
 /// the rod on its plate with legs 4 both toes stand at 45 degrees and the bound is `(c / 2)
