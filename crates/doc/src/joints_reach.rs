@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_sketch::linalg;
 
 use super::{

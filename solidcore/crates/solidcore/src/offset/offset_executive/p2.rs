@@ -1845,6 +1845,9 @@ impl OffsetExecutive {
                 self.offset_face_prefix(kernel, original, id, true, notifications)?;
             }
         }
+        // Not upstream (solidcraft#13704): the tangent edges of open faces whose wall's
+        // offset, run straight on, crosses the open face are mated, not bridged
+        self.record_open_face_crossings(kernel, original)?;
 
         let extinct = self.remove_extinct_branches(kernel, original, notifications)?;
         if let Some((meeting, wall)) = &meeting {
@@ -1930,12 +1933,23 @@ impl OffsetExecutive {
             // after non-shell-tangent mapped edges run so adjacent wall mitres settle
             // the shared offset vertices first (`marked.insert(edgeuse)` in the main
             // loop stays unchanged for every edge use).
+            // Not upstream (solidcraft#13704): where the kept face's offset, run straight
+            // on, crosses the open face (`record_open_face_crossings`), there is no step:
+            // the edge is mated with the others.
             let shell_faces_list = self.shell_faces().to_vec();
             let tan_tol = self.tangency_tol_degrees();
             let is_inset = self.inset();
+            let crossing: BTreeSet<EdgeuseId> = mapped
+                .iter()
+                .copied()
+                .filter(|&u| self.crosses_at_edgeuse(u))
+                .collect();
             let is_shell_tangent =
                 |k: &Kernel, orig: &mut Brep, eu: EdgeuseId, rad: EdgeuseId| -> Result<bool> {
                     if !is_inset || shell_faces_list.is_empty() {
+                        return Ok(false);
+                    }
+                    if crossing.contains(&eu) || crossing.contains(&rad) {
                         return Ok(false);
                     }
                     let f1 = eu::face(orig, eu)?;
@@ -2108,7 +2122,22 @@ impl OffsetExecutive {
             };
             for vertex in capped {
                 kernel.check_cancelled(OP_EXTENDED)?;
-                if crate::topology::vertex::edges(original, vertex, None)?.len() != 1 {
+                let edges = crate::topology::vertex::edges(original, vertex, None)?;
+                let [only] = edges.as_slice() else {
+                    continue;
+                };
+                // Not upstream (solidcraft#13704): a point where an open face closes on
+                // itself (an open dome's pole) is not offset: the face stays where it is
+                // and ends on no circle about the point. Its copy's edges are not the
+                // boundary of a cap (a wall mated to the dome near its pole leaves a small
+                // circle there, which is the wall's end).
+                let uses = crate::topology::edge::edgeuses(original, *only, None, None)?;
+                let mut open = !uses.is_empty();
+                for edgeuse in uses {
+                    open &= eu::face(original, edgeuse)?
+                        .is_some_and(|f| self.shell_faces().contains(&f));
+                }
+                if open {
                     continue;
                 }
                 let cap = self.build_offset_of_vertex(kernel, original, Some(vertex))?;
@@ -3370,10 +3399,9 @@ pub struct SimpleShell {
 /// features that break their faces' rims (a notch cut into a cylinder's rim), and with the
 /// faces a seam splits apart joined first (#18285): a seam whose end the notch's offset
 /// moves off the rim, or a sliver beside a seam whose offset is empty, refuses the offset.
-/// A seam turn moves no point of the body, so either shell is the same solid; the shell
-/// that builds first is kept, and where neither builds, the first refusal stands (a
-/// cancellation of the second is passed on). The second is not tried where it would turn
-/// no seam the first did not.
+/// Where that still fails, ring-torus bands can also turn their meridians clear of a
+/// notched rim (#25115). Each retry must turn a new seam. The first shell that builds
+/// is kept, and if none builds the first refusal stands, unless a retry was cancelled.
 ///
 /// # Errors
 ///
@@ -3386,27 +3414,49 @@ pub fn shell_brep_simple_reporting(
 ) -> Result<SimpleShell> {
     use crate::offset::shell_seams::Clearance;
     kernel.work_counters.add_shell();
-    let (source, cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
-    match shell_of_cleared(kernel, source, cleared, options, faces) {
-        Err(refused) if !refused.is_unported_or_cancelled() => {
-            // the second shell only stands in for the first: a cancellation is passed on,
-            // every other failure of it leaves the first refusal
-            let (source, cleared) =
-                match cleared_source(kernel, original, faces, Clearance::Features) {
-                    Ok(cleared) => cleared,
-                    Err(again) if again.is_cancelled() => return Err(again),
-                    Err(_) => return Err(refused),
-                };
-            if cleared.features == 0 {
-                return Err(refused);
-            }
-            match shell_of_cleared(kernel, source, cleared, options, faces) {
-                Err(again) if !again.is_cancelled() => Err(refused),
-                r => r,
-            }
+    let refused = {
+        let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
+        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {
+            Err(e) if !e.is_unported_or_cancelled() => e,
+            r => return r,
         }
-        r => r,
+    };
+    match shell_with_rim_clearance(kernel, original, options, faces) {
+        Ok(Some(shell)) => Ok(shell),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Err(refused),
     }
+}
+
+/// Try the cone and cylinder rim clearance first so a shell it can already build keeps
+/// its parameterisation. Apply the toroidal clearance to the same working copy only
+/// after that attempt. `None` means neither clearance provides a further shell to try.
+fn shell_with_rim_clearance(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<Option<SimpleShell>> {
+    use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
+    let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Features)?;
+    if cleared.features > 0 {
+        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {
+            Err(e) if !e.is_unported_or_cancelled() => {}
+            r => return r.map(Some),
+        }
+    }
+    let tori = seams_clear_of_loops(
+        kernel,
+        &mut source,
+        faces,
+        Clearance::TorusRims(options.offset.distance),
+    )?;
+    if tori.features == 0 {
+        return Ok(None);
+    }
+    cleared.turned.extend(tori.turned);
+    cleared.not_cleared.extend(tori.not_cleared);
+    shell_of_cleared(kernel, &mut source, &mut cleared, options, faces).map(Some)
 }
 
 /// [`shell_brep_simple_reporting`]'s working copy of `original`, with the seams of its cones
@@ -3440,14 +3490,14 @@ fn cleared_source(
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
 fn shell_of_cleared(
     kernel: &mut Kernel,
-    mut source: Brep,
-    cleared: crate::offset::shell_seams::SeamsCleared,
+    source: &mut Brep,
+    cleared: &mut crate::offset::shell_seams::SeamsCleared,
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
     let source_id = BrepId::from_index(0);
     source.set_key(attributes::original_key(EntityRef::Brep(source_id)).key);
-    let mut records = attributes::simple_records(&source);
+    let mut records = attributes::simple_records(source);
     let mut store = AttributeStore::default();
     let mut notifications = OffsetNotifications {
         records: &mut records,
@@ -3464,7 +3514,7 @@ fn shell_of_cleared(
     let mut shell = api_shell_brep_full(
         kernel,
         Some(BrepRef {
-            brep: &source,
+            brep: source,
             handle: source_id,
         }),
         options,
@@ -3480,7 +3530,7 @@ fn shell_of_cleared(
     Ok(SimpleShell {
         shell,
         seams: SeamReport {
-            not_cleared: cleared.not_cleared,
+            not_cleared: core::mem::take(&mut cleared.not_cleared),
             not_restored,
         },
     })

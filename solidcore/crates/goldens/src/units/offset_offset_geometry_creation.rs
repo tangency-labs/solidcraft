@@ -4869,6 +4869,27 @@ mod tests {
                     MarkType::Mark,
                 )
                 .expect_err(&format!("{name} op {at}: the off-domain curve was lifted"));
+            // gen0039 and gen0155 hold the half circle of a half disc: its extended curve (-10 to
+            // 11 times its length, about ten turns) is cut at the corners (5, ymin) and
+            // (-5, ymin), where it meets the extended domain's lower side at x = +-5 inside
+            // x = +-5.001, so the kept piece, from -0.000222 to 3.141815 (the arc's own 0 to pi),
+            // lies in the domain at both ends and at its midpoint (0, 3.2465 of 3.2475). Their
+            // old piece began at -3.118788, half a turn back, 9e-16 outside the domain at its
+            // start: the cut at (5, ymin) was lost where the curve's analytic form was only the
+            // arc of its last partial turn. With the cut, nothing of the piece is off the
+            // domain and the op goes on, to refuse at the lamina edge's other side.
+            if matches!(name, "gen0039" | "gen0155") {
+                assert!(
+                    matches!(
+                        e.failure().map(|f| &f.reason),
+                        Some(Reason::Offset(OffsetFailure::LaminaEdgeOtherSide))
+                    ),
+                    "{name} op {at}: not the lamina edge's other side: {e}"
+                );
+                // the refusal comes after the op has moved the edges (as gen0163's does), so
+                // the unchanged-edges checks below are for the early refusals only
+                continue;
+            }
             let Some(Reason::Offset(OffsetFailure::ExtendedCurveOffDomain { outside, .. })) =
                 e.failure().map(|f| &f.reason)
             else {

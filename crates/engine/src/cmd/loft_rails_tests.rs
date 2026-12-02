@@ -489,3 +489,15 @@ fn a_rail_of_pieces_that_do_not_meet_is_refused() {
     }
     assert_eq!(s.doc.features.len(), before);
 }
+
+/// The reporter's 10 m hull half (#17014): three sections, one spline each (the bow a control
+/// point spline, the middle and the stern fit point splines), along two rails, as the design was
+/// saved. The app tells the kernel which spans come from one sketch curve, and the surface loft
+/// is one face; it was three, meeting at 10.5° and 16.7°.
+#[test]
+fn a_hull_through_one_spline_a_section_is_one_face() {
+    let script: Value = serde_json::from_str(include_str!("../../../../tests/loft/hull-loft.json")).unwrap();
+    let mut s = Session::default();
+    s.run_script(&script).unwrap();
+    assert_eq!(s.world_state().unwrap().body("Body1").unwrap().body.face_count(), 1);
+}

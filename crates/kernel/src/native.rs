@@ -119,7 +119,10 @@ fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) -> Result<B
     if kernel == crate::loopback::NAME {
         return crate::loopback::restore(stored);
     }
-    let _ = stored;
+    // A kernel the composition root registered reads back what it stored.
+    if let Some(held) = crate::route::held_kernel::run("restore a stored body", |k| if k.backend().0 == kernel { k.restore(stored) } else { None }) {
+        return Ok(Body::held(held));
+    }
     Err(invalid(format!("a body of the kernel `{kernel}`, which this build does not have")))
 }
 
@@ -211,7 +214,10 @@ pub fn body_from_smlib(brep: &solidcraft_smlib::Brep) -> Result<Body> {
 pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "body_from_smlib_ordered");
     let (record, order) = brep.to_native_ordered().map_err(|e| KernelError::Failed(e.to_string()))?;
-    Ok((Body::from_smlib_record(record)?, Some(order)))
+    // The faces built fast, or carried from an operand built fast, as the kernel reports them.
+    let fast =
+        if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| KernelError::smlib("SMLib", e))? } else { Vec::new() };
+    Ok((Body::from_smlib_record_unchecked(record, fast)?, Some(order)))
 }
 
 /// With healing off, a complete trusted import (or its copy) keeps the record's

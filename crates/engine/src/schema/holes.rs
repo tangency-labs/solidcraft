@@ -1,0 +1,169 @@
+//! Contract and reply types for `inspect.holes` in `cmd/holes.rs` (#23889).
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use crate::params;
+
+/// The angle, in degrees, a hole's axis may deviate from its face's normal and still count as
+/// square to it (`angle_tolerance_deg` default).
+pub const DEFAULT_ANGLE_TOLERANCE_DEG: f64 = 0.001;
+/// Largest `angle_tolerance_deg`, in degrees.
+pub const MAX_ANGLE_TOLERANCE_DEG: f64 = 90.0;
+
+/// `angle_tolerance_deg`: a number of degrees from 0 to [`MAX_ANGLE_TOLERANCE_DEG`], read as the
+/// handler reads it; `null` is the default.
+fn tolerance<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        v => v
+            .as_f64()
+            .and_then(params::finite)
+            .filter(|x| (0.0..=MAX_ANGLE_TOLERANCE_DEG).contains(x))
+            .map(Some)
+            .ok_or_else(|| D::Error::custom(format!("`angle_tolerance_deg` must be a number of degrees from 0 to {MAX_ANGLE_TOLERANCE_DEG}"))),
+    }
+}
+
+fn tolerance_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"], "minimum": 0, "maximum": MAX_ANGLE_TOLERANCE_DEG})
+}
+
+/// `inspect.holes`: the holes of the final bodies.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HolesParams {
+    /// The body to inspect (default: every solid body).
+    #[serde(default)]
+    pub body: Option<String>,
+    /// How far a hole's axis may lean from its face's normal and still be square to it, in
+    /// degrees from 0 to 90 (default 0.001).
+    #[serde(default, deserialize_with = "tolerance")]
+    #[schemars(schema_with = "tolerance_schema")]
+    pub angle_tolerance_deg: Option<f64>,
+}
+
+/// `inspect.holes`'s reply: the holes, and the holes grouped by specification.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Holes {
+    /// The holes, body by body, each body's in coordinate order.
+    pub holes: Vec<Hole>,
+    /// The holes grouped by identical specification, ready for a hole table.
+    pub groups: Vec<HoleGroup>,
+    /// The tolerance `off_normal` was judged with, in degrees.
+    pub angle_tolerance_deg: f64,
+    /// Bodies that could not be inspected, with why (a mesh body, a body the kernel refuses).
+    pub unchecked: Vec<Unchecked>,
+}
+
+/// One hole, read from the exact faces of the final body.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Hole {
+    /// The body the hole is in.
+    pub body: String,
+    /// The entry point: the centre of the hole where it starts, in world coordinates.
+    pub center: [f64; 3],
+    /// The unit axis, from the entry point into the material.
+    pub axis: [f64; 3],
+    /// The hole's diameter, in mm (its narrowest part: a counterbore's or countersink's is its own).
+    pub diameter: f64,
+    /// The depth from the entry point, in mm: the full run of the walls, a counterbore or
+    /// countersink included, a drill point's cone not.
+    pub depth: f64,
+    /// Whether the hole runs through (open at both ends).
+    pub through: bool,
+    /// The thread, when the feature that made the hole tapped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<HoleThread>,
+    /// The counterbore at the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterbore: Option<Counterbore>,
+    /// The countersink (or chamfer) at the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub countersink: Option<Countersink>,
+    /// The feature that made the hole's wall, when its face name traces to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_feature: Option<SourceFeature>,
+    /// The angle between the hole's axis and the inward normal of the planar face it starts on,
+    /// in degrees; absent when it starts on no planar face.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_deviation_deg: Option<f64>,
+    /// Whether the axis leans more than `angle_tolerance_deg` from the face's normal.
+    pub off_normal: bool,
+}
+
+/// A tapped hole's thread, as its feature records it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HoleThread {
+    /// The designation as written (`M6`, `1/4-20 UNC`).
+    pub designation: String,
+    /// `right`, `left` or `both`.
+    pub hand: String,
+    /// The tolerance class, when one was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// Whether the thread is cut into the wall (otherwise it is listed only).
+    pub modeled: bool,
+}
+
+/// A counterbore.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct Counterbore {
+    /// Its diameter, in mm.
+    pub diameter: f64,
+    /// Its depth from the entry, in mm.
+    pub depth: f64,
+}
+
+/// A countersink or chamfer.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct Countersink {
+    /// Its diameter at the entry, in mm.
+    pub diameter: f64,
+    /// Its included angle, in degrees.
+    pub angle_deg: f64,
+}
+
+/// The feature a hole traces to.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SourceFeature {
+    /// Its id.
+    pub id: u64,
+    /// Its name.
+    pub name: String,
+}
+
+/// Holes of one specification.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HoleGroup {
+    /// The diameter, in mm.
+    pub diameter: f64,
+    /// The depth, in mm.
+    pub depth: f64,
+    /// Whether the holes run through.
+    pub through: bool,
+    /// The thread designation, when tapped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    /// The counterbore, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterbore: Option<Counterbore>,
+    /// The countersink, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub countersink: Option<Countersink>,
+    /// How many holes have this specification.
+    pub quantity: usize,
+    /// The members, as indices into `holes`.
+    pub holes: Vec<usize>,
+}
+
+/// A body that could not be inspected.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Unchecked {
+    /// The body's name.
+    pub body: String,
+    /// Why not.
+    pub reason: String,
+}
