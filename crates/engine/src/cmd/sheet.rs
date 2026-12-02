@@ -251,7 +251,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FLAT_PATTERN_CONTRACT)
         .output(output_schema_for::<FlatPatternResult>)
         .params(
-            "body?, summary?: bool (default false; replace outline and cutout point lists with compact shapes) → flat size, outline loops and cut-outs (flat coordinates, as point lists), cutout_shapes (the same cut-outs exactly, in the same order: {circle: {center, radius}} for a round hole, else {segments: [{line: [a, b]} | {arc: {center, radius, start_deg, sweep_deg}} | {polyline: [...]}]}), pockets (with their own cutout_shapes), bend lines and the bend table",
+            "body?, summary?: bool (default false; replace outline and cutout point lists with compact shapes) → flat size (flat_size_mm), blank's own length × width (blank_size_mm), counter-clockwise turn in degrees to bring the blank's length horizontal (blank_angle_deg, kept to 0.01°), how its axes were chosen (blank_axes: bends|min_area), outline loops and cut-outs (flat coordinates, as point lists), cutout_shapes (the same cut-outs exactly, in the same order: {circle: {center, radius}} for a round hole, else {segments: [{line: [a, b]} | {arc: {center, radius, start_deg, sweep_deg}} | {polyline: [...]}]}), pockets (with their own cutout_shapes), bend lines and the bend table",
         ),
     CommandSpec::new("sheet.export_dxf", "Export Flat Pattern as DXF", crate::checked!("sheet.export_dxf", export_dxf)).icon("dxf")
         .noundo()
@@ -513,6 +513,23 @@ const EDGE_RELIEF: [&str; 3] = ["corner_relief", "corner_relief_shape", "bend_re
 /// The edge flange's inputs that set where its ends stand on its edge.
 const SET_BACKS: [&str; 4] = ["start_setback", "end_setback", "start_extension", "end_extension"];
 
+/// Resolves an explicit `body` parameter for a sheet edge feature (`sheet.flange`, `sheet.hem`,
+/// `sheet.path_flange`) to its definition body name and refuses bodies outside `s.active_component`
+/// (#25467). Hidden or inactive sibling/parent components never take part.
+fn sheet_body_in_active_component(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
+    let Some(given) = str_(p, "body") else { return Ok(None) };
+    let st = s.model.state();
+    let name = if st.body(given).is_some() { given.to_string() } else { s.own_body_name(given).unwrap_or_else(|| given.to_string()) };
+    if let Some(mb) = st.body(&name) {
+        let owner = s.doc.model_body_component(mb);
+        if !s.doc.component_within(owner, s.active_component) {
+            let comp = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
+            return Err(bad(cmd, format!("`{name}` belongs to inactive component '{comp}': activate '{comp}' first")));
+        }
+    }
+    Ok(Some(name))
+}
+
 fn flange(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.flange";
     let nested = p.get("base").filter(|b| b.is_object());
@@ -630,7 +647,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             if s.model.state().surface_sheets.is_empty() {
                 return Err(no_sheet_body(cmd));
             }
-            let body = str_(p, "body").map(str::to_string);
+            let body = sheet_body_in_active_component(s, p, cmd)?;
             // The corner relief these flanges make, in place of the rule's; null is not given.
             let corner_relief_shape = match p.get("corner_relief_shape").filter(|v| !v.is_null()) {
                 Some(v) => Some(
@@ -890,11 +907,13 @@ const HOLE_SHAPE_KEYS: &[&str] = &[
     "cb_depth",
     "cs_diameter",
     "cs_angle",
+    "head_clearance",
     "far",
     "tip_angle",
     "bridge",
     "thread_depth",
     "thread_class",
+    "series",
     "hand",
     "modeled",
     "ease_out",
@@ -1009,6 +1028,7 @@ fn hem(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(g) = &gap {
         check_expr(s, g, Kind::Length, cmd, "gap")?;
     }
+    let body = sheet_body_in_active_component(s, p, cmd)?;
     add_feature(
         s,
         p,
@@ -1017,7 +1037,7 @@ fn hem(s: &mut Session, p: &Value) -> Result<Value> {
             length,
             gap,
             flip: bool_(p, "flip").unwrap_or(false),
-            body: str_(p, "body").map(BodyName::from),
+            body: body.map(BodyName),
         },
     )
 }
@@ -1183,11 +1203,8 @@ fn path_flange(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(r) = &radius {
         check_expr(s, r, Kind::Length, cmd, "radius")?;
     }
-    add_feature(
-        s,
-        p,
-        FeatureKind::SheetPath { edge: Position(edge), sketch: SketchId(sketch), curves, radius, body: str_(p, "body").map(BodyName::from) },
-    )
+    let body = sheet_body_in_active_component(s, p, cmd)?;
+    add_feature(s, p, FeatureKind::SheetPath { edge: Position(edge), sketch: SketchId(sketch), curves, radius, body: body.map(BodyName) })
 }
 
 fn tab(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1669,8 +1686,20 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
     let size = loops.iter().fold(Aabb2::EMPTY, |b, l| b.union(&l.bounds())).size();
     let pt = |v: &Vec2| json!([v.x, v.y]);
     let hole_shapes: Vec<FlatShape> = sk.regions.iter().flat_map(|r| &r.holes).map(loop_shape).collect();
-    let bends: Vec<Value> = sk
-        .bend_infos()
+    let bend_infos = sk.bend_infos();
+    let bend_lines: Vec<[Vec2; 2]> = bend_infos.iter().map(|b| [b.start, b.end]).collect();
+    let (blank_size_mm, blank_angle_deg, blank_axes) = match solidcraft_doc::develop::blank_bounds(&sk.regions, &bend_lines) {
+        Some(b) => (
+            [b.length, b.width],
+            b.angle_deg,
+            match b.axes {
+                solidcraft_doc::develop::BlankAxes::Bends => "bends",
+                solidcraft_doc::develop::BlankAxes::MinArea => "min_area",
+            },
+        ),
+        None => ([size.x.max(size.y), size.x.min(size.y)], 0.0, "min_area"),
+    };
+    let bends: Vec<Value> = bend_infos
         .iter()
         .map(|b| {
             json!({"bend": b.index, "angle_deg": b.angle_deg, "included_angle_deg": b.included_angle_deg(), "radius": b.radius, "direction": if b.up { "up" } else { "down" },
@@ -1709,7 +1738,8 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
         .iter()
         .map(|r| json!({"roll": r.index, "panel": r.panel, "radius": r.radius, "angle_deg": r.angle_deg, "length": r.length, "width": r.width}))
         .collect();
-    let mut out = json!({"body": sk.body, "rule": sk.rule, "thickness": sk.thickness, "k_factor": sk.k_factor, "flat_size_mm": [size.x, size.y, sk.thickness],
+    let mut out = json!({"body": sk.body, "rule": sk.rule, "thickness": sk.thickness, "k_factor": sk.k_factor,
+        "flat_size_mm": [size.x, size.y, sk.thickness], "blank_size_mm": blank_size_mm, "blank_angle_deg": blank_angle_deg, "blank_axes": blank_axes,
         "cutout_shapes": hole_shapes, "pockets": pockets, "bends": bends, "roll_lines": roll_lines, "roll_table": roll_table, "unfolded": sk.unfolded,
         "perforations": perforations, "bend_zones": bend_zones, "rolls": sk.rolls});
     if summary {

@@ -352,6 +352,23 @@ fn a_corner_written_as_two_vertices_at_one_point_is_one_vertex() {
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
 }
 
+#[test]
+fn cancelling_step_import_interrupts_the_shell_volume_check() {
+    use solidcore_ops::cancel::{CancelToken, within};
+
+    let ex = cube(BoxStyle::default());
+    let solid = one_solid(&ex);
+    // Allow the initial check. The volume calculation must also poll the token.
+    let token = CancelToken::after_polls(2);
+    let sign = within(&token, || crate::kernel::shell_volume_positive(&solid.brep, 0));
+    let error = sign.expect_err("the shell check must stop the read");
+    assert!(error.contains("cancelled"), "{error}");
+
+    let read = within(&token, || read_solid(&ex, solid.item, units::Context::default()));
+    assert_eq!(read.unwrap_err(), "STEP import cancelled");
+    assert_eq!(counts(&one_solid(&ex).brep), [2, 1, 6, 12, 8]);
+}
+
 /// Two vertices that really are apart (1 mm, against tolerances of 1e-7 mm) are never one: the
 /// loop stays open and the solid is refused naming it, as before vertices could join.
 #[test]
@@ -1206,6 +1223,69 @@ fn a_cylinder_face_that_winds_150_turns_is_read() {
     assert!(s.sheet);
     assert_eq!(s.brep.faces.len(), 1);
     assert!(!s.notes.iter().any(|n| n.contains("pcurves failed")), "{:?}", s.notes);
+}
+
+/// #17080: a cylinder strip that winds two and a half turns between two helices is read onto the
+/// form that runs on a quarter a span and laps over itself. Written as that spline, it did not
+/// read back: on a surface that passes through each point two or three times, the reader put
+/// both ends of a helix within one turn ("an edge lies 5.999999572564785 mm off the face's
+/// surface", the diameter of SolidCraft's thread_crest_band fixture). The writer now proves the
+/// form its cylinder a turn at a time and writes CYLINDRICAL_SURFACE, the surface the strip was
+/// read from, with no pcurves, from whichever quarter the strip starts in. The strip's own
+/// radius comes back to a rounding: read off control points that hold it to an ulp or two (the
+/// bound here is 16 ulps of it).
+#[test]
+fn a_cylinder_face_that_winds_is_written_as_its_cylinder() {
+    for from in [0.0, std::f64::consts::FRAC_PI_2, PI, 3.0 * std::f64::consts::FRAC_PI_2] {
+        let mut w = W::default();
+        let (radius, rise, pieces) = (3.0, 0.25, 10);
+        let (low_curve, [low_start, low_end]) = rising_quarters(&mut w, radius, from, 0.0, rise, pieces);
+        let (high_curve, [high_start, high_end]) = rising_quarters(&mut w, radius, from, 0.5, rise, pieces);
+        let (ls, le, hs, he) = (w.vertex(low_start), w.vertex(low_end), w.vertex(high_start), w.vertex(high_end));
+        let low = w.add(format!("EDGE_CURVE('',#{ls},#{le},#{low_curve},.T.)"));
+        let high = w.add(format!("EDGE_CURVE('',#{hs},#{he},#{high_curve},.T.)"));
+        let start = w.line_edge((ls, low_start), (hs, high_start), true, 1.0);
+        let end = w.line_edge((le, low_end), (he, high_end), true, 1.0);
+        let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(radius)));
+        let uses = [(low, true), (end, true), (high, false), (start, false)].map(|(e, forward)| w.oe(e, forward));
+        let bound = w.bound(&uses, true, true);
+        let face = w.face(&[bound], cylinder, true);
+        let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('wound strip',(#{shell}))"));
+        let s = one_solid(&w.file(&[model]));
+        // The record holds the face on the form that winds: a rational spline, ten quarters long.
+        let [face] = s.brep.faces.as_slice() else { panic!("{} faces", s.brep.faces.len()) };
+        assert!(matches!(face.surface, BSurface::RationalSpline { .. }) && face.nurbs.is_none(), "from {from}");
+        assert_eq!(face.domain[0][1] - face.domain[0][0], 10.0, "from {from}");
+
+        let mut out = Writer::new();
+        crate::write::topology::brep(&mut GeomWriter::new(&mut out), &s.brep, "wound strip").unwrap();
+        let data = out.data();
+        assert!(!data.contains("B_SPLINE_SURFACE"), "from {from}: the face is still written as a spline surface");
+        assert!(!data.contains("PCURVE("), "from {from}");
+        let written: Vec<&str> = data.lines().filter(|l| l.contains("CYLINDRICAL_SURFACE(")).collect();
+        let [line] = written.as_slice() else { panic!("from {from}: {} cylinders", written.len()) };
+        let r: f64 = line.rsplit(',').next().unwrap().trim_end_matches([')', ';']).parse().unwrap();
+        assert!((r - radius).abs() <= 16.0 * f64::EPSILON * radius, "from {from}: radius {r}");
+
+        // The whole file reads back as the strip: one face on the form that winds as far, with as
+        // many edges and vertices (`one_solid` checks the record, each edge on its face too).
+        let body =
+            crate::write::product::ExportBody { name: "wound strip".into(), record: &s.brep, color: None, faces: Vec::new(), layer: String::new() };
+        let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
+        let again = one_solid(&p21::parse(&text).unwrap());
+        assert_eq!(counts(&again.brep), counts(&s.brep), "from {from}");
+        let [back] = again.brep.faces.as_slice() else { panic!("from {from}: {} faces read back", again.brep.faces.len()) };
+        assert!(matches!(back.surface, BSurface::RationalSpline { .. }), "from {from}");
+        assert_eq!(back.domain[0][1] - back.domain[0][0], 10.0, "from {from}");
+        // Its area is the strip's: 0.5 high all along 2.5 turns of the cylinder, so
+        // 0.5 * radius * 5 pi (the helices' pieces are symmetric, see `rising_quarters`).
+        let area = 0.5 * radius * 5.0 * PI;
+        let (body, _) = solidcore_ops::body::Body::from_record(&again.brep, false).unwrap();
+        let mass = body.mass_properties(1e-6).unwrap();
+        assert!((mass.area - area).abs() < 1e-3 * area, "from {from}: area {} for {area}", mass.area);
+    }
 }
 
 /// A thread's crest in a bore: one cylinder face (radius 5) from a circle at z = 0 up to a rim at
@@ -2640,6 +2720,23 @@ fn closed_spline_seam_mapping_preserves_sense_and_geometry() {
     }
 }
 
+/// An edge with one vertex runs round its curve the way its `same_sense` says, wherever on a
+/// closed curve the vertex is (#25088: it was always read as along the curve, so a rim written
+/// against its spline lost its solid).
+#[test]
+fn a_closed_edge_on_a_spline_keeps_its_sense() {
+    let points = vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 0.]];
+    let curve = BCurve::Spline { knots: vec![0., 0., 1., 2., 3., 4., 4.], points };
+    // At the curve's seam, and half way round it.
+    for vertex in [[0., 0., 0.], [1., 1., 0.]] {
+        for sense in [true, false] {
+            let mapped = open_or_closed(curve.clone(), vertex, vertex, sense, true, 1e-7).unwrap();
+            assert_eq!(mapped.with_step, sense, "vertex {vertex:?}");
+            assert!(!mapped.sense_mismatch);
+        }
+    }
+}
+
 #[test]
 fn vertex_parameters_on_lines_conics_and_splines() {
     let tol = 1e-7;
@@ -3331,10 +3428,6 @@ fn swept_and_offset_surfaces_are_the_files_own() {
         ("#11=TOROIDAL_SURFACE('',#4,10.,2.);#10=OFFSET_SURFACE('',#11,9.,.F.);", "meets its axis"),
         ("#11=CYLINDRICAL_SURFACE('',#4,5.);#12=OFFSET_SURFACE('',#11,-6.,.F.);#10=OFFSET_SURFACE('',#12,6.,.F.);", "collapses"),
         ("#7=ELLIPSE('',#4,9.,4.);#8=VECTOR('',#3,1.);#10=SURFACE_OF_LINEAR_EXTRUSION('',#7,#8);", "profile's plane"),
-        (
-            "#7=ELLIPSE('',#4,9.,4.);#8=VECTOR('',#2,1.);#11=SURFACE_OF_LINEAR_EXTRUSION('',#7,#8);#10=OFFSET_SURFACE('',#11,1.,.F.);",
-            "not supported yet",
-        ),
     ] {
         let exch = parse(&format!(
             "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
@@ -3342,6 +3435,68 @@ fn swept_and_offset_surfaces_are_the_files_own() {
         let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
         let e = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap_err();
         assert!(e.contains(why), "{data}: {e}");
+    }
+}
+
+/// An OFFSET_SURFACE of a B-spline (a lofted sheet thickened in MitCad, written by OpenCascade:
+/// #15527, whose two offset faces were left out and the part came in open) is read as the
+/// kernel's certified offset over the spline's own (u, v): at each of the file's parameters
+/// within its uncertainty of the exact offset, with STEP's normal, either way along it. The
+/// offset of a sweep read as a rational spline (an ellipse extruded) is read the same way.
+#[test]
+fn offset_of_a_spline_is_its_certified_offset() {
+    const TOL: f64 = 1e-6;
+    // A bicubic sheet over [0, 30]² with a bump in the middle, as a loft between curves is
+    // (sampled inside its parameters: STEP's offset normal is a central difference).
+    let mut points = String::new();
+    let mut rows = Vec::new();
+    for i in 0..4 {
+        let mut row = Vec::new();
+        for j in 0..4 {
+            let id = 20 + 4 * i + j;
+            let z = [0.0, 4.0, 3.0, 1.0][i] + [0.0, 2.0, 2.5, 0.5][j];
+            write!(points, "#{id}=CARTESIAN_POINT('',({},{},{}));", real(10.0 * i as f64), real(10.0 * j as f64), real(z)).unwrap();
+            row.push(format!("#{id}"));
+        }
+        rows.push(format!("({})", row.join(",")));
+    }
+    let sheet = format!(
+        "{points}#11=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+        rows.join(",")
+    );
+    let ellipse = "#7=ELLIPSE('',#4,9.,4.);#8=VECTOR('',#2,1.);#11=SURFACE_OF_LINEAR_EXTRUSION('',#7,#8);";
+    for (basis, us, vs, same_parameters) in [(sheet.as_str(), (0.01, 0.99), (0.01, 0.99), true), (ellipse, (-1.0, 2.0), (0.0, 4.0), false)] {
+        for d in [2.5, -2.5] {
+            let data = format!(
+                "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\
+{basis}#10=OFFSET_SURFACE('',#11,{},.F.);\n",
+                real(d)
+            );
+            let exch = parse(&data);
+            let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+            let n = 8;
+            let grid: Vec<(f64, f64)> = (0..=n)
+                .flat_map(|i| (0..=n).map(move |j| (us.0 + (us.1 - us.0) * i as f64 / n as f64, vs.0 + (vs.1 - vs.0) * j as f64 / n as f64)))
+                .collect();
+            let ext = swept::Extent { points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(), seam: Vec::new(), walks: Vec::new() };
+            let (record, reversed) = swept::map_surface(&s, &ext, TOL).unwrap_or_else(|e| panic!("offset {d}: {e}"));
+            assert!(matches!(record, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "offset {d}: {record:?}");
+            let eval = SurfaceEval::new(&record).unwrap();
+            for &(u, v) in &grid {
+                let p = v3(s.point(u, v).unwrap());
+                let (at, su, sv) = if same_parameters {
+                    eval.derivs(u, v).unwrap()
+                } else {
+                    let q = eval.project(p, None, f64::INFINITY).unwrap_or_else(|| panic!("offset {d}: no parameters at ({u}, {v})"));
+                    eval.derivs(q[0], q[1]).unwrap()
+                };
+                assert!(at.dist(p) <= TOL, "offset {d}: ({u}, {v}) is {} off", at.dist(p));
+                let mine = su.cross(sv).normalized().unwrap();
+                let theirs = v3(s.normal(u, v).unwrap());
+                let agree = mine.dot(theirs) * if reversed { -1.0 } else { 1.0 };
+                assert!(agree > 0.999, "offset {d}: ({u}, {v}) normal {mine:?} vs {theirs:?}");
+            }
+        }
     }
 }
 

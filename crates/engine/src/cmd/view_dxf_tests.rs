@@ -1,7 +1,7 @@
 use super::*;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 use solidcraft_viewport::StandardView;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -588,7 +588,7 @@ fn view_dxf_open_sketch_arc_far_from_origin_does_not_close_its_gap() {
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     run(&mut s, "sketch.arc.center_point", json!({"center":[1_000_000,1_000_000],"start":[1_000_008,1_000_000],"sweep":359.995}));
     let segments = s.doc.sketch(s.active_sketch.unwrap()).unwrap().segs(0);
-    let [solidcore_record::Seg2::Arc { sweep, .. }] = segments.as_slice() else { panic!("{segments:?}") };
+    let [solidcraft_kernel::api::record::Seg2::Arc { sweep, .. }] = segments.as_slice() else { panic!("{segments:?}") };
     assert!((sweep.to_degrees() - 359.995).abs() < 1e-6, "the actual command must retain the open arc: {segments:?}");
     let mut top = camera(StandardView::Top);
     top.target = Vec3::ZERO;

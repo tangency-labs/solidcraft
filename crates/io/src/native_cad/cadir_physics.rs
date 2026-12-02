@@ -395,7 +395,8 @@ const EQUAL_MOMENTS: f64 = 1e-9;
 /// [`solidcraft_geom::inertia::principal`] finds them. `None` for a tensor with non-finite entries.
 pub(super) fn principal(t: [[f64; 3]; 3]) -> Option<([f64; 3], Option<Transform>)> {
     let (moments, [a, b, c]) = solidcraft_geom::inertia::principal(&t, EQUAL_MOMENTS)?;
-    let own = [a, b, c] == [solidcore_record::Vec3::X, solidcore_record::Vec3::Y, solidcore_record::Vec3::Z];
+    let own =
+        [a, b, c] == [solidcraft_kernel::api::record::Vec3::X, solidcraft_kernel::api::record::Vec3::Y, solidcraft_kernel::api::record::Vec3::Z];
     let axes = if own { None } else { Transform::affine([[a.x, b.x, c.x, 0.0], [a.y, b.y, c.y, 0.0], [a.z, b.z, c.z, 0.0]]) };
     Some((moments, axes))
 }

@@ -1,7 +1,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use solidcraft_kernel::api::record::{Plane, Seg2, Vec2, Vec3};
 
 use crate::*;
 
@@ -954,6 +954,71 @@ fn profiles_split_at_crossings_and_touch_points() {
     assert!(total > PI * 500.0, "{total}");
 }
 
+/// Two lines cutting the same circle close three regions even when their crossings are close.
+#[test]
+fn close_parallel_chords_split_a_circle_into_three_profiles() {
+    let radius: f64 = 10.0;
+    let half_width: f64 = 0.0001;
+    let strip = 2.0 * (radius * radius * (half_width / radius).asin() + half_width * (radius * radius - half_width * half_width).sqrt());
+    let cap = (PI * radius * radius - strip) / 2.0;
+
+    for angle in [0.0, PI / 4.0, PI / 2.0] {
+        let along = v(angle.cos(), angle.sin());
+        let across = along.perp();
+        let on_circle = (radius * radius - half_width * half_width).sqrt();
+        for ends in [[13.0, 13.0], [on_circle, 13.0], [on_circle, on_circle]] {
+            for duplicate in [false, true] {
+                let mut sk = Sketch::new();
+                sk.add_circle(v(0.0, 0.0), radius, None, None).unwrap();
+                for side in [-half_width, half_width].into_iter().chain(duplicate.then_some(-half_width)) {
+                    let midpoint = across * side;
+                    sk.add_line(midpoint - along * ends[0], midpoint + along * ends[1], None, None, None).unwrap();
+                }
+                let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|profile| profile.area).collect();
+                areas.sort_by(f64::total_cmp);
+                assert_eq!(areas.len(), 3, "angle {angle}, ends {ends:?}, duplicate {duplicate}: {areas:?}");
+                for (actual, expected) in areas.into_iter().zip([strip, cap, cap]) {
+                    assert!((actual - expected).abs() < 1e-8, "angle {angle}, ends {ends:?}, duplicate {duplicate}: {actual} vs {expected}");
+                }
+            }
+        }
+    }
+}
+
+/// Two chords that cross just outside the circle still bound three closed regions inside it.
+#[test]
+fn chords_crossing_just_outside_a_circle_keep_its_three_regions() {
+    let mut sk = Sketch::new();
+    let radius: f64 = 10.0;
+    let gap = 0.0001; // Ten times the profile graph's node merge tolerance.
+    let x = radius + gap;
+    sk.add_circle(v(0.0, 0.0), radius, None, None).unwrap();
+    // Draw the two lines in opposite directions so the crossing outside the circle comes
+    // before the crossing on the circle on one line and after it on the other.
+    sk.add_line(v(x - 20.0, -20.0), v(x + 2.0, 2.0), None, None, None).unwrap();
+    sk.add_line(v(x + 2.0, -2.0), v(x - 20.0, 20.0), None, None, None).unwrap();
+
+    let profiles = find_profiles(&sk);
+    let (inside, outside): (Vec<_>, Vec<_>) = profiles.iter().partition(|profile| profile.centroid.x < radius);
+    assert_eq!(inside.len(), 3, "{:?}", inside.iter().map(|profile| profile.area).collect::<Vec<_>>());
+    // The two lines and the short circular arc also enclose a small region outside the disc.
+    // Its area is bounded by the triangle with height less than sqrt(2) times the gap.
+    assert_eq!(outside.len(), 1);
+    assert!(outside[0].area > 0.0 && outside[0].area < 2.0 * gap * gap, "{}", outside[0].area);
+    let disc = PI * radius * radius;
+    let d = x / 2.0_f64.sqrt();
+    let cap = radius * radius * (d / radius).acos() - d * (radius * radius - d * d).sqrt();
+    let mut areas: Vec<_> = inside.iter().map(|profile| profile.area).collect();
+    assert!((areas.iter().sum::<f64>() - disc).abs() < 1e-8, "{areas:?}");
+    areas.sort_by(f64::total_cmp);
+    for (actual, expected) in areas.into_iter().zip([cap, cap, disc - 2.0 * cap]) {
+        assert!((actual - expected).abs() < 1e-8, "{actual} vs {expected}");
+    }
+    for profile in &profiles {
+        assert!(profile.region.outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-8), "open profile: {:?}", profile.region.outer);
+    }
+}
+
 /// Curves made tangent by the solver touch within rounding noise, either side of exact (#588):
 /// the touch still splits them. Lines running past their tangent points close the band between
 /// two circles, and a square's side tangent to a circle closes the square off from the disc.
@@ -1263,15 +1328,18 @@ fn curves_lying_on_one_another_do_not_chain_past_the_tolerance() {
 
 #[test]
 fn merging_adjacent_regions() {
-    let a = solidcore_record::Region2 {
-        outer: solidcore_record::Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]),
+    let a = solidcraft_kernel::api::record::Region2 {
+        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]),
         holes: vec![],
     };
-    let b = solidcore_record::Region2 {
-        outer: solidcore_record::Loop2::polygon(&[v(10.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(10.0, 10.0)]),
+    let b = solidcraft_kernel::api::record::Region2 {
+        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(10.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(10.0, 10.0)]),
         holes: vec![],
     };
-    let c = solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&[v(50.0, 0.0), v(60.0, 0.0), v(60.0, 10.0)]), holes: vec![] };
+    let c = solidcraft_kernel::api::record::Region2 {
+        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(50.0, 0.0), v(60.0, 0.0), v(60.0, 10.0)]),
+        holes: vec![],
+    };
     let m = merge_regions(&[a, b, c]);
     assert_eq!(m.len(), 2);
     let mut areas: Vec<f64> = m.iter().map(|r| r.area()).collect();
@@ -1292,8 +1360,8 @@ fn merging_adjacent_regions() {
 fn regions_sharing_an_arc_whose_tangent_end_is_split_merge_without_a_slit() {
     let delta: f64 = 5e-6; // radians on r 10: 5e-5 mm
     let q = v(10.0 * delta.cos(), 10.0 * delta.sin());
-    let quarter = solidcore_record::Region2 {
-        outer: solidcore_record::Loop2 {
+    let quarter = solidcraft_kernel::api::record::Region2 {
+        outer: solidcraft_kernel::api::record::Loop2 {
             segs: vec![
                 Seg2::Line { a: v(0.0, 0.0), b: v(10.0, 0.0) },
                 Seg2::Arc { center: v(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 },
@@ -1302,8 +1370,8 @@ fn regions_sharing_an_arc_whose_tangent_end_is_split_merge_without_a_slit() {
         },
         holes: vec![],
     };
-    let rest = solidcore_record::Region2 {
-        outer: solidcore_record::Loop2 {
+    let rest = solidcraft_kernel::api::record::Region2 {
+        outer: solidcraft_kernel::api::record::Loop2 {
             segs: vec![
                 Seg2::Line { a: q, b: v(20.0, 0.0) },
                 Seg2::Line { a: v(20.0, 0.0), b: v(20.0, 20.0) },
@@ -1478,7 +1546,7 @@ fn links_update_in_place_rebuild_and_break() {
 /// end in "face of " with nothing after the "of" (#4929).
 #[test]
 fn a_source_without_a_body_name_names_its_kind_alone() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let at = Vec3::ZERO;
     for (source, expected) in [
         (LinkSource::Edge { body: String::new(), at }, "edge"),
@@ -1543,7 +1611,7 @@ fn a_boundary_segment_becomes_the_same_link_curve() {
         LinkGeom::from_seg(&Seg2::Cubic { p0: pts[0], p1: pts[1], p2: pts[2], p3: pts[3] }),
         Some(LinkGeom::Spline { pts: pts.to_vec(), control: true, degree: 3, periodic: false, nurbs: None })
     );
-    let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+    let mut p = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
     for (i, q) in p.iter_mut().enumerate() {
         *q = v(i as f64, (i % 2) as f64);
     }
@@ -1551,7 +1619,7 @@ fn a_boundary_segment_becomes_the_same_link_curve() {
         LinkGeom::from_seg(&Seg2::Bezier { n: 4, p }),
         Some(LinkGeom::Spline { pts: p[..=4].to_vec(), control: true, degree: 4, periodic: false, nurbs: None })
     );
-    assert_eq!(LinkGeom::from_seg(&Seg2::Bezier { n: solidcore_record::MAX_BEZIER_CTRL as u8, p }), None);
+    assert_eq!(LinkGeom::from_seg(&Seg2::Bezier { n: solidcraft_kernel::api::record::MAX_BEZIER_CTRL as u8, p }), None);
 }
 
 /// Many independent constrained rectangles solve quickly (per-component work).
@@ -1654,7 +1722,7 @@ fn long_connected_chain_solves() {
 /// cut in two by a line through it (each side gets an exact sub-curve ending on the line).
 #[test]
 fn exact_profiles_for_high_degree_and_cut_free_form_curves() {
-    use solidcore_record::Seg2;
+    use solidcraft_kernel::api::record::Seg2;
     let exact_loop = |p: &Profile| p.region.outer.segs.iter().all(|s| !matches!(s, Seg2::Line { .. }) || s.length() > 1.0);
     let closed = |p: &Profile| p.region.outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-9);
     // Degree 5 over six points, closed by a line.
