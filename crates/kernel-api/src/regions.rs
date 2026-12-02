@@ -15,6 +15,23 @@ pub enum RegionPlace {
     Boundary,
 }
 
+/// A direction in a region's plane ([`Regions::region_reach_lower`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlaneDirection {
+    /// A direction given in the plane's coordinates, taken exactly.
+    Plane(Vec2),
+    /// The 3D direction `onto` as seen in the plane whose axes are `x` and `y`:
+    /// `(x·onto, y·onto)`, each dot product enclosed with outward rounding.
+    Projected {
+        /// The plane's first axis.
+        x: [f64; 3],
+        /// The plane's second axis.
+        y: [f64; 3],
+        /// The 3D direction.
+        onto: [f64; 3],
+    },
+}
+
 /// A kernel's planar region operations.
 pub trait Regions: Backend {
     /// `a` combined with `b` by `op`, exactly: every boundary of the result is a piece of a
@@ -32,4 +49,12 @@ pub trait Regions: Backend {
     /// loop or within rounding of it. An error for a point that is not finite or a malformed
     /// segment.
     fn region_place(&self, region: &Region2, p: Vec2) -> Result<RegionPlace, Self::Error>;
+
+    /// A certified lower bound of how far `region`'s outer loop reaches from `from` along
+    /// `along` (its support along a direction): the least `(p - from)·d` over the loop, enclosed
+    /// with outward rounding. A line counts its ends, an arc its supporting circle (`c·d - r|d|`,
+    /// which holds for every angle of the arc), a cubic, conic or Bézier its control points.
+    /// `None` for a coordinate, radius or angle that is not finite, a conic whose weight is not
+    /// finite and positive, an enclosure that is not finite, or an empty loop.
+    fn region_reach_lower(&self, region: &Region2, from: Vec2, along: PlaneDirection) -> Option<f64>;
 }

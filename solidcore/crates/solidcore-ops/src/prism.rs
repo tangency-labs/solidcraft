@@ -17,6 +17,7 @@
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::boolean::api_brep::{boolean_2d, boolean_2d_with_edge_history, Boolean2dOutcome};
 use solidcore::boolean::edge_history::{BoundaryHistory, EdgeSources};
 use solidcore::error::Reason;
@@ -796,6 +797,77 @@ pub fn fitted_loop(points: &[Vec2], tolerance: f64, epsilon: f64) -> Result<Loop
 #[must_use]
 pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
     convert::loop2(lp).holds(convert::vec2(p))
+}
+
+/// The certified lower bound of how far `region`'s outer loop reaches from `from` along the
+/// plane direction `(dx, dy)`: the least `(p - from)·d` over the loop, enclosed with outward
+/// rounding. A line counts its ends, an arc its supporting circle (`c·d - r|d|`, which holds for
+/// every angle of the arc and does not grow as the direction turns), a cubic, conic or Bézier its
+/// control points (its hull). `None` for a coordinate, radius or angle that is not finite, a conic
+/// whose weight is not finite and positive, an enclosure that is not finite, or an empty loop.
+fn reach_lower(region: &Region2, from: Vec2, dx: Ivl, dy: Ivl) -> Option<f64> {
+    let region = convert::region2(region);
+    let at = convert::vec2(from);
+    let mut lo = f64::INFINITY;
+    let project = |p: solidcore::math::Point2| (Ivl::from(p.x) - Ivl::from(at.x)) * dx + (Ivl::from(p.y) - Ivl::from(at.y)) * dy;
+    let extend = |p: solidcore::math::Point2| {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return None;
+        }
+        let bound = project(p);
+        bound.is_finite().then_some(bound.lo)
+    };
+    for seg in &region.outer.segs {
+        match *seg {
+            kp::Seg2::Line { a, b } => {
+                lo = lo.min(extend(a)?).min(extend(b)?);
+            }
+            kp::Seg2::Arc { center, radius, start, sweep } => {
+                if !radius.is_finite() || !start.is_finite() || !sweep.is_finite() {
+                    return None;
+                }
+                extend(center)?;
+                let bound = project(center) - Ivl::from(radius.abs()) * (dx * dx + dy * dy).sqrt();
+                if !bound.is_finite() {
+                    return None;
+                }
+                lo = lo.min(bound.lo);
+            }
+            kp::Seg2::Cubic { p0, p1, p2, p3 } => {
+                for p in [p0, p1, p2, p3] {
+                    lo = lo.min(extend(p)?);
+                }
+            }
+            kp::Seg2::Conic { a, apex, b, w } if w.is_finite() && w > 0.0 => {
+                for p in [a, apex, b] {
+                    lo = lo.min(extend(p)?);
+                }
+            }
+            kp::Seg2::Bezier { n, ref p } => {
+                for &p in p.get(..=usize::from(n))? {
+                    lo = lo.min(extend(p)?);
+                }
+            }
+            kp::Seg2::Conic { .. } => return None,
+        }
+    }
+    lo.is_finite().then_some(lo)
+}
+
+/// The certified lower bound of how far `region`'s outer loop reaches from `from` along the plane
+/// direction `d` ([`reach_lower`]; `d` taken exactly).
+#[must_use]
+pub fn region_reach_lower(region: &Region2, from: Vec2, d: Vec2) -> Option<f64> {
+    reach_lower(region, from, Ivl::from(d.x), Ivl::from(d.y))
+}
+
+/// [`region_reach_lower`] along the 3D direction `onto` as seen in the region's plane, whose axes
+/// are `x` and `y`: the direction `(x·onto, y·onto)`, each dot product enclosed with outward
+/// rounding.
+#[must_use]
+pub fn region_reach_lower_projected(region: &Region2, from: Vec2, x: [f64; 3], y: [f64; 3], onto: [f64; 3]) -> Option<f64> {
+    let dot = |v: [f64; 3]| Ivl::from(v[0]) * Ivl::from(onto[0]) + Ivl::from(v[1]) * Ivl::from(onto[1]) + Ivl::from(v[2]) * Ivl::from(onto[2]);
+    reach_lower(region, from, dot(x), dot(y))
 }
 
 /// Where a point lies against a planar region ([`region_place`]).
