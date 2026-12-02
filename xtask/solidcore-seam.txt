@@ -3,22 +3,5 @@
 # that removes it>`. `cargo xtask layers` (xtask/src/layers.rs, seam_check) fails on a use this
 # list does not name, and on a listed use that is gone: remove its line in the same pull request.
 # Never add a line: call solidcore-ops or solidcore-tess (solidcore docs/layers.md).
-crates/smlib -> solidcore  the kernel wrapper calls the kernel crate directly until the switch commit of the solidcore ops stage 3b plan
-crates/feature-drawing -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-holes -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-holes -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-frames -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-frames -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-cell-grid -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-cell-grid -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-mesh-fit -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-mesh-fit -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/feature-fabrication -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/feature-fabrication -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-shaft-spline -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-shaft-spline -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-weld -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-weld -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-plastic -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-sheet-metal -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-sheet-metal -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
