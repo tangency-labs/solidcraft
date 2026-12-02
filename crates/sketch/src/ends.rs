@@ -65,32 +65,11 @@ fn profile_curve(sk: &Sketch, ci: usize) -> bool {
 fn on_drawn_curve(sk: &Sketch, p: usize, ci: usize) -> bool {
     let Some(at) = sk.point(p).filter(|v| v.x.is_finite() && v.y.is_finite()) else { return false };
     let near = |seg: &Seg2| seg.point_at(seg.closest_param(at)).dist(at) <= END_TOL;
-    // Lines, arcs and circles without building their segments: this runs for every point held
-    // on a curve each time the sketch changes.
-    match sk.curves.get(ci).map(|c| &c.kind) {
-        // A line: the nearest point of the segment, by its parameter clamped to it, compared
-        // squared.
-        Some(&CurveKind::Line { a, b }) => sk.point(a).zip(sk.point(b)).is_some_and(|(a, b)| {
-            let (d, w) = (b - a, at - a);
-            let len2 = d.x * d.x + d.y * d.y;
-            let t = if len2 > 0.0 { ((w.x * d.x + w.y * d.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
-            let (ex, ey) = (w.x - d.x * t, w.y - d.y * t);
-            ex * ex + ey * ey <= END_TOL * END_TOL
-        }),
-        // A circle is drawn all the way round.
-        Some(&CurveKind::Circle { c, r }) => sk.point(c).is_some_and(|c| (c.dist(at) - r.abs()).abs() <= END_TOL),
-        Some(&CurveKind::Arc { c, a, b }) => match (sk.point(c), sk.point(a), sk.point(b)) {
-            (Some(c), Some(pa), Some(pb)) => {
-                let start = (pa - c).angle();
-                let mut sweep = (pb - c).angle() - start;
-                while sweep <= 1e-12 {
-                    sweep += std::f64::consts::TAU;
-                }
-                near(&Seg2::Arc { center: c, radius: c.dist(pa), start, sweep })
-            }
-            _ => false,
-        },
-        _ => sk.segs(ci).iter().any(near),
+    // A line or an arc without building a list of segments: this runs for every point held on
+    // a curve each time the sketch changes.
+    match sk.line_or_arc_seg(ci) {
+        Some(seg) => near(&seg),
+        None => sk.segs(ci).iter().any(near),
     }
 }
 

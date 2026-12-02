@@ -209,8 +209,8 @@ fn ends_held_just_past_each_other_with_a_third_end_as_near_are_open() {
 }
 
 /// `n` squares in a row, each with its bottom side two lines whose ends are held on each other
-/// just past their ends (the case that reads profile finding's corners), and `n` lines meeting
-/// at one shared point; returns the best time of three `loose_ends` reports.
+/// just past their ends (the case that reads profile finding's corners); returns the best time of
+/// three `loose_ends` reports.
 fn time_loose_ends(n: usize) -> std::time::Duration {
     let mut sk = Sketch::new();
     let h = 0.0000175;
@@ -228,27 +228,20 @@ fn time_loose_ends(n: usize) -> std::time::Duration {
         sk.add_constraint(ConstraintKind::PointOnCurve { p: p[1], c: second }, None).unwrap();
         sk.add_constraint(ConstraintKind::PointOnCurve { p: p[2], c: first }, None).unwrap();
     }
-    let hub = sk.add_point(v(0.0, -100.0), None).unwrap();
-    for i in 0..n {
-        let a = i as f64 / n as f64 * std::f64::consts::TAU;
-        let rim = sk.add_point(v(50.0 * a.cos(), -100.0 + 50.0 * a.sin()), None).unwrap();
-        sk.add_line_pts(hub, rim, None).unwrap();
-    }
     (0..3)
         .map(|_| {
             let t = std::time::Instant::now();
             let report = loose_ends(&sk);
             let took = t.elapsed();
-            assert_eq!(report.open.len(), n, "only the spokes' rim ends are open");
+            assert!(report.is_empty(), "{report:?}");
             took
         })
         .min()
         .unwrap_or_default()
 }
 
-/// Loose ends cost about the same per curve at any size, also where ends are held past each other
-/// and where many curves meet at one point: eight times the curves take well under 32 times as
-/// long.
+/// Loose ends cost about the same per curve at any size, also where ends are held past each other:
+/// eight times the curves take well under 32 times as long.
 #[test]
 fn loose_ends_take_linear_time() {
     let small = time_loose_ends(250).max(std::time::Duration::from_millis(1));
@@ -257,7 +250,7 @@ fn loose_ends_take_linear_time() {
     assert!(large < small * 32, "250 in {small:?}, 2000 in {large:?}");
 }
 
-/// A fan of `n` lines from one shared point, closed round its rim by `n` chords, and one square
+/// A fan of `n` lines from one shared point to a row of points joined by lines, and one square
 /// with two ends held just past each other, so that the report reads profile finding's corners.
 /// No end is free, so the time is the held check's; returns the best time of three reports.
 fn time_shared_point(n: usize) -> std::time::Duration {
@@ -275,15 +268,12 @@ fn time_shared_point(n: usize) -> std::time::Duration {
     sk.add_constraint(ConstraintKind::PointOnCurve { p: p[1], c: second }, None).unwrap();
     sk.add_constraint(ConstraintKind::PointOnCurve { p: p[2], c: first }, None).unwrap();
     let hub = sk.add_point(v(100.0, 100.0), None).unwrap();
-    let rim: Vec<usize> = (0..n)
-        .map(|i| {
-            let a = i as f64 / n as f64 * std::f64::consts::TAU;
-            sk.add_point(v(100.0 + 50.0 * a.cos(), 100.0 + 50.0 * a.sin()), None).unwrap()
-        })
-        .collect();
+    let rim: Vec<usize> = (0..n).map(|i| sk.add_point(v(50.0 + 100.0 * i as f64 / n as f64, 150.0), None).unwrap()).collect();
     for i in 0..n {
         sk.add_line_pts(hub, rim[i], None).unwrap();
-        sk.add_line_pts(rim[i], rim[(i + 1) % n], None).unwrap();
+        if i + 1 < n {
+            sk.add_line_pts(rim[i], rim[i + 1], None).unwrap();
+        }
     }
     (0..3)
         .map(|_| {
