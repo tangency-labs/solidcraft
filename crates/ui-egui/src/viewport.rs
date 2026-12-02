@@ -20208,9 +20208,13 @@ mod tests {
             crate::scenario::handle_at("analysis:legend").is_some()
         };
         assert!(!legend(&mut h));
-        for (cmd, shown) in
-            [("inspect.draft", true), ("inspect.accessibility", true), ("inspect.curvature_map", true), ("inspect.thickness", true), ("inspect.zebra", false)]
-        {
+        for (cmd, shown) in [
+            ("inspect.draft", true),
+            ("inspect.accessibility", true),
+            ("inspect.curvature_map", true),
+            ("inspect.thickness", true),
+            ("inspect.zebra", false),
+        ] {
             h.app.session.analysis = None;
             h.app.run(cmd, json!({})).unwrap();
             assert!(h.app.session.analysis.is_some(), "{cmd}");

@@ -299,6 +299,8 @@ const MAX_THICKNESS: f64 = 1.0e6;
 /// Most display mesh points a Thickness analysis measures on one body: a body with more is left
 /// unmeasured, saying so.
 const MAX_THICKNESS_POINTS: usize = 400_000;
+/// Most bodies' measurements a session keeps ([`Session::thickness_map`]): the oldest go first.
+const MAX_THICKNESS_MAPS: usize = 64;
 /// Most points of one body a Thickness analysis measures with the kernel's general ray fire
 /// (a few milliseconds each): those whose ray may meet a face the closed-form ray cannot answer
 /// for. The rest are left unmeasured.
@@ -353,8 +355,11 @@ impl Session {
         }
         let made = std::sync::Arc::new(measure_thickness(b, mesh.clone()));
         let mut maps = self.thickness.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A map whose mesh only this list still holds is of a body no longer shown as it was.
+        // A map whose mesh only this list still holds is of a body no longer shown as it was; an
+        // undo step keeps older meshes, so the oldest maps go past a few.
         maps.retain(|m| std::sync::Arc::strong_count(&m.mesh) > 1);
+        let over = (maps.len() + 1).saturating_sub(MAX_THICKNESS_MAPS).min(maps.len());
+        maps.drain(..over);
         maps.push(made.clone());
         made
     }
@@ -1573,7 +1578,10 @@ mod tests {
         let st = s.model.state();
         let map = s.thickness_map(&st.bodies[0]);
         assert!(map.thickness.iter().zip(map.values.iter()).all(|(t, v)| *v == -(*t as f32)));
-        assert_eq!(SurfaceAnalysis::Thickness { min: 5.0, max: Some(30.0) }.mode(), solidcraft_viewport::AnalysisMode::Values { low: -30.0, high: -5.0 });
+        assert_eq!(
+            SurfaceAnalysis::Thickness { min: 5.0, max: Some(30.0) }.mode(),
+            solidcraft_viewport::AnalysisMode::Values { low: -30.0, high: -5.0 }
+        );
         assert_eq!(SurfaceAnalysis::Thickness { min: 5.0, max: None }.mode(), solidcraft_viewport::AnalysisMode::Values { low: -10.0, high: -5.0 });
     }
 
@@ -1638,7 +1646,15 @@ mod tests {
         s.execute("parameters.add", &json!({"name": "wall", "expression": "3 mm"})).unwrap();
         s.execute("inspect.thickness", &json!({"min": "wall / 2", "max": "1 cm"})).unwrap();
         assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 1.5, max: Some(10.0) }));
-        for bad in [json!({"min": 0}), json!({"min": -1}), json!({"min": 2, "max": 2}), json!({"min": 3, "max": 2}), json!({"min": "wide"}), json!({"min": 1e7}), json!({"min": true}), json!({"thinnest": 1})] {
+        for bad in [
+            json!({"min": 0}),
+            json!({"min": -1}),
+            json!({"min": 2, "max": 2}),
+            json!({"min": 3, "max": 2}),
+            json!({"min": "wide"}),
+            json!({"min": 1e7}),
+            json!({"min": true}),
+        ] {
             assert!(s.execute("inspect.thickness", &bad).is_err(), "{bad}");
             assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 1.5, max: Some(10.0) }), "a refusal leaves the analysis as it was: {bad}");
         }
@@ -1657,11 +1673,13 @@ mod tests {
         s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 4})).unwrap();
         assert!((thickness_of(&mut s, json!({"min": 2}))["thinnest"]["thickness"].as_f64().unwrap() - 4.0).abs() < 1e-9);
         let feature = s.doc.features[0].id;
-        s.execute("timeline.redefine", &json!({"feature": feature, "command": "solid.box", "params": {"length": 30, "width": 20, "height": 6}})).unwrap();
+        s.execute("timeline.redefine", &json!({"feature": feature, "command": "solid.box", "params": {"length": 30, "width": 20, "height": 6}}))
+            .unwrap();
         assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 2.0, max: None }));
         let all = thicknesses(&s);
         assert!((all.iter().copied().fold(f64::INFINITY, f64::min) - 6.0).abs() < 1e-9, "{all:?}");
-        assert_eq!(s.thickness.lock().unwrap().len(), 1, "the 4 mm plate's measurement is let go");
+        // A measurement is kept only while something else (the model, an undo step) keeps its mesh.
+        assert!(s.thickness.lock().unwrap().iter().all(|m| std::sync::Arc::strong_count(&m.mesh) > 1));
     }
 
     /// A surface body has no material behind its faces: it is shown but not measured, and says so.

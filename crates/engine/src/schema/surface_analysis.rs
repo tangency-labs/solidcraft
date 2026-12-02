@@ -132,13 +132,25 @@ pub struct ContinuityParams {
 #[derive(Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Analysis {
-    Zebra { stripes: f64 },
-    Draft { pull: [f64; 3], angle: f64 },
-    Curvature { radius: f64 },
+    Zebra {
+        stripes: f64,
+    },
+    Draft {
+        pull: [f64; 3],
+        angle: f64,
+    },
+    Curvature {
+        radius: f64,
+    },
     Environment,
-    Access { dir: [f64; 3] },
+    Access {
+        dir: [f64; 3],
+    },
     /// The thinnest and thickest wall wanted (mm), as given.
-    Thickness { min: f64, max: Option<f64> },
+    Thickness {
+        min: f64,
+        max: Option<f64>,
+    },
 }
 #[derive(Serialize, JsonSchema)]
 pub struct AnalysisResult {
