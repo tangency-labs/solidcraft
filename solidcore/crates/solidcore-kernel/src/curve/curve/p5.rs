@@ -1775,7 +1775,7 @@ impl Curve {
     /// Arc length with the owning edge's resolved zone tolerance, independent of
     /// the desired integration accuracy. Retains the virtual line override and the
     /// circle's closed form ([`Curve::length`]).
-    pub(crate) fn length_with_zone_tol(
+    pub fn length_with_zone_tol(
         &self,
         k: &Kernel,
         interval: &Extent1d,
@@ -3539,7 +3539,7 @@ mod tests {
     #[test]
     fn optional_finite_proof_preserves_empty_and_populated_source_memos() {
         use crate::geom::context::ProofWork;
-        type Snapshot = Option<(usize, Option<(CurveMemoKey, usize, usize, String)>)>;
+        pub type Snapshot = Option<(usize, Option<(CurveMemoKey, usize, usize, String)>)>;
         fn snapshot(curve: &Curve) -> Snapshot {
             let slot = curve.memo().0.get()?;
             let state = slot.lock().unwrap();

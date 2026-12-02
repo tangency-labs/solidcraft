@@ -5097,3 +5097,91 @@ fn edit_joint_keep_in_place_defaults_off_and_emits_keep_in_place_when_enabled() 
     let (dt, da) = solidcraft_engine::doc::joints::transform_mismatch(&before_world, &after_world);
     assert!(dt < 1e-6 && da < 1e-8, "Block moved by ({dt}, {da})");
 }
+
+/// Hovering a filled single-pick field in Edit Joint (such as Component 1 whose body/face label is
+/// truncated in the narrow control column) shows the full picked label in the hover tooltip and
+/// highlights that face in the viewport without triggering transient alignment preview (#25363).
+#[test]
+fn joint_dialog_hover_shows_full_face_label_and_highlights_face() {
+    let mut h = crate::scenario::Harness::new();
+    let c1 = h.app.run("component.create", json!({"name": "OuterHousing"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": c1})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "OuterHousingBody"})).unwrap();
+    let c2 = h.app.run("component.create", json!({"name": "MotorBracket"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": c2})).unwrap();
+    h.app.run("solid.box", json!({"corner": [60, 0, 0], "length": 30, "width": 25, "height": 15, "body_name": "MotorBracketBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let face1 = face_sel(&h.app.session, Vec3::new(20.0, 15.0, 20.0)).expect("OuterHousingBody top face");
+    let face2 = face_sel(&h.app.session, Vec3::new(75.0, 12.5, 15.0)).expect("MotorBracketBody top face");
+    h.app.start("joint.create");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.pick(&h.app.session, face1.clone());
+    d.pick(&h.app.session, face2);
+    for (id, p) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&id, p).unwrap();
+    }
+    let joint_id = h.app.session.doc.assembly.joints[0].id;
+    h.app.dialog = edit_joint(&h.app, joint_id);
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    h.frames(3);
+
+    let full_label = {
+        let d = h.app.dialog.as_ref().unwrap();
+        let item = d.inputs[0].items.first().expect("Component 1 face pick");
+        crate::dialogs::selection_label(&h.app.session, h.app.preferences.origin_plane_names, d, &d.inputs[0], item)
+    };
+    assert!(full_label.starts_with("OuterHousingBody"), "expected long face label, got {full_label}");
+
+    // The narrow chip clips the long body/face label.
+    let mut elided_in_chip = false;
+    for shape in &h.shapes {
+        crate::test_support::each_shape(&shape.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                elided_in_chip |= text.galley.text() == full_label && text.galley.elided;
+            }
+        });
+    }
+    assert!(elided_in_chip, "Component 1 label should be elided in the narrow dialog field: {full_label}");
+
+    // Hover over the text portion of Component 1 (left of the Clear button).
+    let rect = crate::scenario::rect_of("dialog:field:Component 1").expect("Component 1 field rect");
+    let hover_at = egui::pos2(rect.left() + 16.0, rect.center().y);
+    h.frame_with(vec![egui::Event::PointerMoved(hover_at)]);
+    h.frames(4);
+
+    let mut full_in_tooltip = false;
+    let mut painted = Vec::new();
+    for shape in &h.shapes {
+        crate::test_support::each_shape(&shape.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                let shown = text.galley.text();
+                if shown.contains("OuterHousing") || shown.contains("click") {
+                    painted.push((shown.to_string(), text.galley.elided));
+                }
+                full_in_tooltip |= shown.starts_with(&full_label) && shown.contains('\n') && !text.galley.elided;
+            }
+        });
+    }
+    assert!(
+        full_in_tooltip,
+        "hovering Component 1 must paint the full untruncated label `{full_label}` in its tooltip; rect={rect:?}, hover_at={hover_at:?}, list_hover={:?}, painted={painted:?}",
+        h.app.dialog.as_ref().unwrap().list_hover
+    );
+
+    let expected_pick = h.app.dialog.as_ref().unwrap().inputs[0].items[0].clone();
+    assert_eq!(h.app.dialog.as_ref().unwrap().list_hover, Some((0, expected_pick)), "hovering Component 1 must light up its face in the viewport");
+
+    // While hovering a dialog selection field, alignment hover preview must stay off.
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.active = 2;
+        if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+            f.preview_alignment_on_hover = true;
+        }
+    }
+    assert!(alignment_hover_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_none());
+
+    // Moving the pointer off the chip clears the viewport highlight.
+    h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(20.0, 20.0))]);
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().list_hover, None);
+}

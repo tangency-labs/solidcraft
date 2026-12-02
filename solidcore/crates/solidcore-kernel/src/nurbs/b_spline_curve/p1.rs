@@ -295,9 +295,9 @@ pub struct CanonicalData<'a> {
 #[derive(Debug)]
 pub struct BSplineCurve {
     /// Image-space dimension (`SmCurve::m_lDim`).
-    pub(crate) dim: u64,
+    pub dim: u64,
     /// The NURB (`m_pNurb`); `None` is `NULL`.
-    pub(crate) nurb: Option<Curve>,
+    pub nurb: Option<Curve>,
     /// `m_bNurbIsBorrowed`.
     pub(crate) nurb_is_borrowed: bool,
     /// `m_bOutOfBoundsEnabled`: evaluate beyond the natural interval.
@@ -305,7 +305,7 @@ pub struct BSplineCurve {
     /// `m_eKnotType`.
     pub(crate) knot_type: KnotType,
     /// `m_eBSplineCurveForm`.
-    pub(crate) form: BSplineCurveForm,
+    pub form: BSplineCurveForm,
 }
 
 impl Clone for BSplineCurve {
@@ -861,7 +861,7 @@ impl BSplineCurve {
 
     /// The NURB for read-only callers (`GetOrCreateGwNurbPointer` through a const
     /// cast), or `SM_ERR` without one (upstream dereferences `NULL`).
-    pub(crate) fn nurb_ref(&self) -> Result<&Curve> {
+    pub fn nurb_ref(&self) -> Result<&Curve> {
         self.nurb.as_ref().ok_or_else(no_nurb)
     }
 
