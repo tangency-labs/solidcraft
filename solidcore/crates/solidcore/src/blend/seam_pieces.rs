@@ -131,9 +131,8 @@ pub fn chain_off_short_seam_pieces(
         }
         let split = match seam_split(k, b, found.edge, &[]) {
             Ok(Some(split)) => split,
-            Ok(None) => continue,
             Err(c) if c.is_cancelled() => return Err(c),
-            Err(_) => continue,
+            Ok(None) | Err(_) => continue,
         };
         let mut trial = b.clone_standing_for_self_keeping_definitions()?;
         let into = match join_across_seam(
@@ -388,9 +387,8 @@ fn across_seam_split(
         }
         let split = match seam_split(k, b, x, &[]) {
             Ok(Some(split)) => split,
-            Ok(None) => continue,
             Err(c) if c.is_cancelled() => return Err(c),
-            Err(_) => continue,
+            Ok(None) | Err(_) => continue,
         };
         if edge::is_closed(b, n)? {
             continue;
