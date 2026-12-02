@@ -1,10 +1,10 @@
 //! Untrim and extend: the C API's `smlib_untrim_face` and `smlib_extend_sheet`.
 //!
-//! Untrim is solidcore-ops' ([`solidcore_ops::untrim::untrim_face`]): the face and the holes are
+//! Untrim is solidcore-ops' ([`crate::untrim::untrim_face`]): the face and the holes are
 //! picked here as the capi's `smlib_untrim.cpp` picked them (the face nearest the point, the
 //! inner loop nearest each hole point), and ops restores the face towards its surface.
 //!
-//! Extend is solidcore-ops' too ([`solidcore_ops::extend::extend_sheet`]): the edge is picked
+//! Extend is solidcore-ops' too ([`crate::extend::extend_sheet`]): the edge is picked
 //! here as `smlib_extend.cpp` picked it (the nearest to the point by the kernel's closest point,
 //! within the tolerance), and ops continues the sheet past the side that edge runs along: its
 //! surface extended exactly by the distance (a plane face that is its plane's whole box grows its
@@ -14,8 +14,8 @@
 use super::Body;
 use super::blend::refused;
 use super::call::{ops_as, ops_on};
-use crate::trim::Continuation;
-use crate::{Error, Result};
+use crate::isolated::trim::Continuation;
+use crate::isolated::{Error, Result};
 
 /// `MAX_HOLE_POINTS`.
 const MAX_HOLE_POINTS: usize = 10_000;
@@ -38,12 +38,12 @@ pub(super) fn nearest_within(distances: impl IntoIterator<Item = Option<f64>>, t
 /// `smlib_untrim_face`: the face of `body` nearest `point` (within `tol`) restored towards its
 /// surface: the holes nearest `holes` (all of them for `None`) taken away and, with `outer`, its
 /// outer boundary back on the surface's parameter box. The face alone, or with `in_place` the
-/// whole body with it replaced ([`solidcore_ops::untrim::untrim_face`]).
+/// whole body with it replaced ([`crate::untrim::untrim_face`]).
 ///
 /// The picks are the capi's: the face nearest `point` as it is trimmed
-/// ([`solidcore_ops::Body::face_distances_within`]), and per hole point the inner loop of that
-/// face whose nearest edge is nearest it ([`solidcore_ops::Body::face_loops`],
-/// [`solidcore_ops::Body::edge_closest_point`]), each within `tol`, the first of equal ones.
+/// ([`crate::Body::face_distances_within`]), and per hole point the inner loop of that
+/// face whose nearest edge is nearest it ([`crate::Body::face_loops`],
+/// [`crate::Body::edge_closest_point`]), each within `tol`, the first of equal ones.
 pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<&[[f64; 3]]>, outer: bool, in_place: bool) -> Result<Body> {
     let n_holes = holes.map(<[_]>::len);
     if !point.iter().all(|x| x.is_finite())
@@ -94,13 +94,13 @@ pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<
             }
         }
     }
-    let which = if holes.is_some() { solidcore_ops::untrim::Holes::Along(&along) } else { solidcore_ops::untrim::Holes::All };
-    ops_as(CALL, &[("brep", body)], refused, || solidcore_ops::untrim::untrim_face(body, &order, face, which, outer, in_place))
+    let which = if holes.is_some() { crate::untrim::Holes::Along(&along) } else { crate::untrim::Holes::All };
+    ops_as(CALL, &[("brep", body)], refused, || crate::untrim::untrim_face(body, &order, face, which, outer, in_place))
 }
 
 /// `smlib_extend_sheet`: the sheet `sheet` continued `distance` past the side of its surface's
 /// box that its edge nearest `point` (within `tol`) runs along, as `how` says: solidcore-ops'
-/// Extend ([`solidcore_ops::extend::extend_sheet`]), the face and each side carrying the
+/// Extend ([`crate::extend::extend_sheet`]), the face and each side carrying the
 /// attributes of those they continue. The edge is picked as the capi picked it: the nearest by
 /// the kernel's closest point, the first of equal ones in the face's loop order (a sheet of one
 /// face; another sheet's edges in the body's order), within `tol`. A sheet ops cannot extend is
@@ -130,18 +130,18 @@ pub(crate) fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f6
     let picked = nearest_within(distances, tol).ok_or(Error::NoMatch { point: 0 })?;
     let edge = *candidates.get(picked).ok_or(Error::NoMatch { point: 0 })?;
     let how = match how {
-        Continuation::Natural => solidcore_ops::extend::Continuation::Natural,
-        Continuation::Tangent => solidcore_ops::extend::Continuation::Tangent,
-        Continuation::Curvature => solidcore_ops::extend::Continuation::Curvature,
+        Continuation::Natural => crate::extend::Continuation::Natural,
+        Continuation::Tangent => crate::extend::Continuation::Tangent,
+        Continuation::Curvature => crate::extend::Continuation::Curvature,
     };
-    ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_sheet(sheet, &order, edge, distance, how))
+    ops_as(CALL, &[("sheet", sheet)], extend_error, || crate::extend::extend_sheet(sheet, &order, edge, distance, how))
 }
 
 /// solidcore-ops' refusal of an Extend as the capi words it: a sheet it cannot extend is
 /// [`Error::Unsupported`]; a distance it cannot meet exactly, or one too short for the side to
 /// carry, is [`Error::NotExact`]; the rest as solidcore-ops' calls are worded ([`refused`]).
-fn extend_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
-    use solidcore_ops::Error as Ops;
+fn extend_error(call: &'static str, e: crate::Error, detail: Option<String>) -> Error {
+    use crate::Error as Ops;
     match e {
         Ops::Argument => Error::Argument,
         Ops::Unsupported(_) => Error::Unsupported,
@@ -158,5 +158,5 @@ pub(crate) fn face_points(body: &Body) -> Result<Vec<[f64; 3]>> {
     }
     let order = body.own_order();
     // A query on a body itself is not stopped by a cancelled token (as before with `with_body`).
-    crate::stop::unstoppable(|| ops_on("smlib_brep_face_points", &[("brep", body)], || body.face_internal_points(&order)))
+    crate::isolated::stop::unstoppable(|| ops_on("smlib_brep_face_points", &[("brep", body)], || body.face_internal_points(&order)))
 }

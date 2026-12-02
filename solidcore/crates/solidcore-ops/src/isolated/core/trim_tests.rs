@@ -10,9 +10,9 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use super::trim::{extend_sheet, untrim_face};
 use super::{Body, area, counts, make_box, make_cylinder, to_arrays};
-use crate::export::native;
-use crate::trim::Continuation;
-use crate::{BooleanOp, Error};
+use crate::isolated::export::native;
+use crate::isolated::trim::Continuation;
+use crate::isolated::{BooleanOp, Error};
 
 const TOL: f64 = 0.01;
 /// A point on the top face, away from the hole.
@@ -22,7 +22,7 @@ const RIM: [f64; 3] = [13.0, 10.0, 5.0];
 
 /// The plate's top as a sheet of its own: a 20 mm square at z = 0 with a 3 mm hole at (10, 10).
 fn holed_sheet() -> Body {
-    use crate::sweeps::Curve;
+    use crate::isolated::sweeps::Curve;
     let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
     let (a, b, c, d) = ([0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]);
     let hole = Curve::Arc { center: [10.0, 10.0, 0.0], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: 3.0, start: 0.0, end: 2.0 * PI };
@@ -126,7 +126,7 @@ fn solidcore_case(name: &str) -> Got {
     let (c, _) = case(name);
     let got = untrim_face(&c.input.core(), c.point, TOL, c.holes, c.outer, c.in_place).map(|b| {
         let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
-        solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
+        crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
         Measured { area: area(&b, 1e-8).unwrap(), counts: counts(&b).unwrap() }
     });
     judge(name, "solidcore", got)
@@ -266,7 +266,7 @@ fn extend_solidcore(name: &str) -> Got {
     let (sheet, point, distance, how, _) = extend_case(name);
     let got = extend_sheet(&sheet.core(), point, TOL, distance, how).map(|b| {
         let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
-        solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
+        crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
         Measured { area: area(&b, 1e-8).unwrap(), counts: counts(&b).unwrap() }
     });
     extend_judge(name, "solidcore", got)
@@ -346,7 +346,7 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
     let mut sides = std::collections::BTreeSet::new();
     for &p in &pts {
         assert!(p.iter().all(|x| x.is_finite()), "{p:?}");
-        assert_eq!(super::classify_point(&b, p).unwrap(), crate::measure::PointClass::OnBoundary, "{p:?}");
+        assert_eq!(super::classify_point(&b, p).unwrap(), crate::isolated::measure::PointClass::OnBoundary, "{p:?}");
         let mut on = None;
         for axis in 0..3 {
             assert!(p[axis] >= lo[axis] - 1e-9 && p[axis] <= hi[axis] + 1e-9, "{p:?}");
@@ -362,7 +362,7 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
     }
     assert_eq!(sides.len(), 6);
 
-    let stop = crate::stop::Stop::new();
+    let stop = crate::isolated::stop::Stop::new();
     stop.stop();
     assert_eq!(stop.within(|| super::trim::face_points(&b)).unwrap(), pts);
 
@@ -373,7 +373,7 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
     let mut plate_faces = std::collections::BTreeSet::new();
     for &pt in &plate_pts {
         assert!(pt.iter().all(|x| x.is_finite()), "{pt:?}");
-        assert_eq!(super::classify_point(&p, pt).unwrap(), crate::measure::PointClass::OnBoundary, "{pt:?}");
+        assert_eq!(super::classify_point(&p, pt).unwrap(), crate::isolated::measure::PointClass::OnBoundary, "{pt:?}");
         let [x, y, z] = pt;
         let r = (x - 10.0).hypot(y - 10.0);
         let in_x = x > 1e-6 && x < 20.0 - 1e-6;

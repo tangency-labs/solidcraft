@@ -29,7 +29,7 @@
 //!   on the surface's internal rational B-spline, whose angular parameter is not the angle
 //!   (SmCylinder.h: "the map from one to the other is not linear"), and a circle's or ellipse's
 //!   on its NURBS parameter, not its angle; those pcurves are computed from the edge record on
-//!   the face's surface record (`solidcore_ops::pcurve`). Every loop is moved by whole
+//!   the face's surface record (`crate::pcurve`). Every loop is moved by whole
 //!   periods into the face's domain.
 //! - **Tolerances:** each edge's and vertex's own as SMLib reports it (`EDGE_TOLERANCE`,
 //!   `VERTEX_TOLERANCE`), never below a floor of 10⁻⁶ of the body's size (at least 10⁻⁵ mm),
@@ -43,31 +43,31 @@ use std::collections::{HashMap, HashSet};
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
 
-use crate::flat::{self, *};
-use crate::history::{Order, Piece};
-use crate::import::Arrays;
-use crate::{Brep, Result};
+use crate::isolated::flat::{self, *};
+use crate::isolated::history::{Order, Piece};
+use crate::isolated::import::Arrays;
+use crate::isolated::{Brep, Result};
 
 impl Brep {
     /// A cylinder about +Z: base centre, radius and height (mm, > 0).
     pub fn make_cylinder(origin: [f64; 3], radius: f64, height: f64) -> Result<Brep> {
-        let r = crate::core::make_cylinder(origin, radius, height).map(Brep::made_core);
-        crate::trace::made("make_cylinder", &[], &r, || serde_json::json!({"origin": origin, "radius": radius, "height": height}));
+        let r = crate::isolated::core::make_cylinder(origin, radius, height).map(Brep::made_core);
+        crate::isolated::trace::made("make_cylinder", &[], &r, || serde_json::json!({"origin": origin, "radius": radius, "height": height}));
         r
     }
 
     /// A sphere: centre and radius (mm, > 0).
     pub fn make_sphere(center: [f64; 3], radius: f64) -> Result<Brep> {
-        let r = crate::core::make_sphere(center, radius).map(Brep::made_core);
-        crate::trace::made("make_sphere", &[], &r, || serde_json::json!({"center": center, "radius": radius}));
+        let r = crate::isolated::core::make_sphere(center, radius).map(Brep::made_core);
+        crate::isolated::trace::made("make_sphere", &[], &r, || serde_json::json!({"center": center, "radius": radius}));
         r
     }
 
     /// A cone or frustum about +Z: base centre, base radius (> 0), top radius (≥ 0, not the base
     /// radius) and height (> 0), in mm.
     pub fn make_cone(origin: [f64; 3], base_radius: f64, top_radius: f64, height: f64) -> Result<Brep> {
-        let r = crate::core::make_cone(origin, base_radius, top_radius, height).map(Brep::made_core);
-        crate::trace::made(
+        let r = crate::isolated::core::make_cone(origin, base_radius, top_radius, height).map(Brep::made_core);
+        crate::isolated::trace::made(
             "make_cone",
             &[],
             &r,
@@ -78,8 +78,8 @@ impl Brep {
 
     /// A ring torus about +Z: centre, major radius > minor radius > 0 (mm).
     pub fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Brep> {
-        let r = crate::core::make_torus(center, major_radius, minor_radius).map(Brep::made_core);
-        crate::trace::made(
+        let r = crate::isolated::core::make_torus(center, major_radius, minor_radius).map(Brep::made_core);
+        crate::isolated::trace::made(
             "make_torus",
             &[],
             &r,
@@ -90,7 +90,7 @@ impl Brep {
 
     /// The flat arrays of this body that the mapping reads.
     pub fn arrays(&self) -> Result<Arrays> {
-        crate::core::to_arrays(self.core())
+        crate::isolated::core::to_arrays(self.core())
     }
 
     /// This body as a schema 4 B-rep, validated.
@@ -106,13 +106,13 @@ impl Brep {
             Ok((brep, report))
         });
         if let Ok((record, _)) = &r {
-            crate::trace::exported(self, record);
+            crate::isolated::trace::exported(self, record);
         }
         r
     }
 
     /// [`Brep::to_native`], with where each of SMLib's faces and edges went in the record's
-    /// canonical order: what [`crate::history::Raw::history`] renumbers this body's history with.
+    /// canonical order: what [`crate::isolated::history::Raw::history`] renumbers this body's history with.
     /// SMLib's export lists faces and edges in the body's own order (`SmBrep::GetFaces`,
     /// `GetEdges`), the order its history uses.
     pub fn to_native_ordered(&self) -> std::result::Result<(b::Brep, Order), ExportError> {
@@ -127,17 +127,17 @@ impl Brep {
             Ok((brep, order, report))
         });
         if let Ok((record, _, _)) = &r {
-            crate::trace::exported(self, record);
+            crate::isolated::trace::exported(self, record);
         }
         r
     }
 
     /// [`Brep::to_native_ordered`] of a sheet made only to read a file's trims from
-    /// ([`crate::pcurves`]): the trims SMLib builds for it raise their edges by upstream's
-    /// sampled distance, not a proved one (see [`crate::core::to_arrays_sampled_trims`] and
+    /// ([`crate::isolated::pcurves`]): the trims SMLib builds for it raise their edges by upstream's
+    /// sampled distance, not a proved one (see [`crate::isolated::core::to_arrays_sampled_trims`] and
     /// [`solidcore::Kernel::with_sampled_trim_raise`]).
     pub(crate) fn to_native_ordered_sampled_trims(&self) -> std::result::Result<(b::Brep, Order), ExportError> {
-        let arrays = crate::core::to_arrays_sampled_trims(self.core()).map_err(ExportError::Smlib)?;
+        let arrays = crate::isolated::core::to_arrays_sampled_trims(self.core()).map_err(ExportError::Smlib)?;
         native_ordered(&arrays).and_then(|(mut brep, _, order)| {
             self.with_definitions(&mut brep, &order)?;
             Ok((brep, order))
@@ -162,7 +162,7 @@ impl Brep {
     /// analytic label) is written as that definition, with its net, the face's NURBS, as its form.
     /// The arrays carry the net alone; `order` places this body's faces in the record.
     fn with_definitions(&self, record: &mut b::Brep, order: &Order) -> Res<()> {
-        let definitions = crate::core::definition::definitions(self.core()).map_err(ExportError::Smlib)?;
+        let definitions = crate::isolated::core::definition::definitions(self.core()).map_err(ExportError::Smlib)?;
         for (i, definition) in definitions.into_iter().enumerate() {
             let Some(definition) = definition else { continue };
             let at = if order.faces.is_empty() { i } else { *order.faces.get(i).ok_or_else(|| invalid("a face the order does not place"))? };
@@ -176,7 +176,7 @@ impl Brep {
             face.nurbs = Some(net);
         }
         // A screw-swept wall: its definition as its label, its net as its form.
-        let sweeps = crate::core::definition::sweeps(self.core()).map_err(ExportError::Smlib)?;
+        let sweeps = crate::isolated::core::definition::sweeps(self.core()).map_err(ExportError::Smlib)?;
         for (i, definition) in sweeps.into_iter().enumerate() {
             let Some(definition) = definition else { continue };
             let at = if order.faces.is_empty() { i } else { *order.faces.get(i).ok_or_else(|| invalid("a face the order does not place"))? };
@@ -235,7 +235,7 @@ fn unsupported(what: impl std::fmt::Display) -> ExportError {
     ExportError::Unsupported(what.to_string())
 }
 
-// ---- The arrays (ids and kinds from `crate::flat`, as in capi/include/smlib.h) ------------
+// ---- The arrays (ids and kinds from `crate::isolated::flat`, as in capi/include/smlib.h) ------------
 
 // The kind values as the arrays hold them (int64); a local item shadows the glob import.
 const SURFACE_NURBS: i64 = flat::SURFACE_NURBS as i64;
@@ -813,14 +813,14 @@ fn mapped(
 /// parameters, evenly spaced, the face's `surface` at the trim's point is the edge `curve`'s point
 /// at the same parameter, within `reach` (the edge's tolerance). False where any of them cannot be
 /// evaluated.
-fn along_edge(trim: &b::Curve2, surface: &b::Surface, curve: Option<&solidcore_ops::pcurve::EdgePointEval>, [t0, t1]: [f64; 2], reach: f64) -> bool {
+fn along_edge(trim: &b::Curve2, surface: &b::Surface, curve: Option<&crate::pcurve::EdgePointEval>, [t0, t1]: [f64; 2], reach: f64) -> bool {
     let Some(curve) = curve else { return false };
     const STEPS: u8 = 5;
     let ts: Vec<f64> = (0..=STEPS).map(|i| if i == STEPS { t1 } else { t0 + (t1 - t0) * f64::from(i) / f64::from(STEPS) }).collect();
-    let Some(uvs) = ts.iter().map(|t| solidcore_ops::pcurve::eval(trim, *t)).collect::<Option<Vec<_>>>() else {
+    let Some(uvs) = ts.iter().map(|t| crate::pcurve::eval(trim, *t)).collect::<Option<Vec<_>>>() else {
         return false;
     };
-    let Some(on_face) = solidcore_ops::pcurve::surface_points(surface, &uvs) else {
+    let Some(on_face) = crate::pcurve::surface_points(surface, &uvs) else {
         return false;
     };
     ts.iter().zip(&on_face).all(|(t, p)| match curve.point(*t) {
@@ -990,7 +990,7 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
         let r = range.get(4 * f..4 * f + 4).ok_or_else(|| invalid("face range"))?;
         // A face with a NURBS form is parameterised on it: its range and trims are that NURBS's.
         let params = nurbs.as_ref().unwrap_or(&surface);
-        let natural = solidcore_ops::label::surface_natural(params);
+        let natural = crate::label::surface_natural(params);
         let domain = [onto([r[0], r[2]], natural[0]), onto([r[1], r[3]], natural[1])];
         // SMLib's own trims are taken where the arrays carry them: B-spline faces, NURBS forms, and
         // planes (mapped onto the plane's own (u, v) by the export).
@@ -1021,7 +1021,7 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                         // The edge's points at two of its parameters lie within its tolerance.
                         let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
                         let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance);
-                        let evaluator = solidcore_ops::pcurve::EdgePointEval::new(curve);
+                        let evaluator = crate::pcurve::EdgePointEval::new(curve);
                         let on_edge = |s: f64, t: f64| match evaluator.as_ref().and_then(|c| Some((c.point(s)?, c.point(t)?))) {
                             Some((p, q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= reach,
                             _ => false,
@@ -1577,7 +1577,7 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
         })
         .collect::<Res<Vec<_>>>()?;
     let brep = b::Brep { version: b::VERSION, tolerance, regions, shells, faces: face_records, edges: edge_records, vertices };
-    solidcore_ops::record_check::validate_built(&brep).map_err(|e| invalid(format!("the mapped B-rep does not validate: {e}")))?;
+    crate::record_check::validate_built(&brep).map_err(|e| invalid(format!("the mapped B-rep does not validate: {e}")))?;
     let placed_faces = |new: &[Option<u32>]| -> Res<Vec<usize>> {
         new.iter()
             .enumerate()
@@ -1895,7 +1895,7 @@ fn pcurves<'a>(
         let mut loop_uses = Vec::with_capacity(l.len());
         for (&(e, forward), given) in l.iter().zip(g) {
             let geometry = edge(e).ok_or_else(|| invalid("edge"))?;
-            loop_uses.push(solidcore_ops::pcurve::EdgeUse {
+            loop_uses.push(crate::pcurve::EdgeUse {
                 edge: e,
                 curve: geometry.curve,
                 interval: geometry.interval,
@@ -1906,7 +1906,7 @@ fn pcurves<'a>(
         }
         uses.push(loop_uses);
     }
-    let mut curves = solidcore_ops::pcurve::pcurves_within(surface, &uses, tolerance, Some(domain)).map_err(|e| invalid(format!("pcurve: {e}")))?;
+    let mut curves = crate::pcurve::pcurves_within(surface, &uses, tolerance, Some(domain)).map_err(|e| invalid(format!("pcurve: {e}")))?;
     into_domain(surface, domain, &mut curves);
     Ok(curves)
 }
@@ -1929,7 +1929,7 @@ fn outer_is_clockwise(face: &Face, edges: &[Edge], tolerance: f64) -> Res<bool> 
     let Some(Loop::Edges(outer)) = face.loops.first() else { return Ok(false) };
     let curves = outer_pcurves(face, outer, edges, tolerance)?;
     let uses: Vec<_> = curves.iter().zip(outer).map(|(curve, &(_, forward))| (curve, forward)).collect();
-    Ok(solidcore_ops::pcurve::loop_is_clockwise(&uses).map_err(|e| invalid(format!("pcurve orientation: {e}")))? == Some(true))
+    Ok(crate::pcurve::loop_is_clockwise(&uses).map_err(|e| invalid(format!("pcurve orientation: {e}")))? == Some(true))
 }
 
 /// The sampled area used by the edge-lookup parity test.
@@ -1948,7 +1948,7 @@ fn outer_area(face: &Face, edges: &[Edge], tolerance: f64) -> Res<f64> {
         let Some(degree) = knots.len().checked_sub(count + 1) else { continue };
         let (Some(&lo), Some(&hi)) = (knots.get(degree), knots.get(count)) else { continue };
         let mut run: Vec<[f64; 2]> = (0..=32)
-            .filter_map(|i| solidcore_ops::pcurve::eval(pc, (if i == 32 { z } else { a + (z - a) * f64::from(i) / 32.0 }).clamp(lo, hi)))
+            .filter_map(|i| crate::pcurve::eval(pc, (if i == 32 { z } else { a + (z - a) * f64::from(i) / 32.0 }).clamp(lo, hi)))
             .collect();
         if !forward {
             run.reverse();
@@ -1961,7 +1961,7 @@ fn outer_area(face: &Face, edges: &[Edge], tolerance: f64) -> Res<f64> {
 
 /// Moves each loop's pcurves by whole periods so the loop's middle is nearest the domain's.
 fn into_domain(surface: &b::Surface, domain: [[f64; 2]; 2], curves: &mut [Vec<b::Curve2>]) {
-    for (d, natural) in solidcore_ops::label::surface_natural(surface).into_iter().enumerate() {
+    for (d, natural) in crate::label::surface_natural(surface).into_iter().enumerate() {
         if natural != b::Natural::Periodic {
             continue;
         }

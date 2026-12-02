@@ -1,4 +1,4 @@
-//! solidcore's B-rep to and from the C API's flat arrays ([`crate::flat`]): ports of
+//! solidcore's B-rep to and from the C API's flat arrays ([`crate::isolated::flat`]): ports of
 //! `capi/src/smlib_flat.cpp`, so a body converts exactly as it does through the C++ kernel.
 //! - [`to_arrays`]: `FlatFromBrep` (SmBrep, through `SmBrepData::FromBrep`, to arrays): the same
 //!   ids, the same face, edge and vertex order (`GetFaces`, `GetEdges`), analytic kinds with
@@ -61,9 +61,9 @@ use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId, ShellId, VertexId, ed
 use solidcore::{EntityRef, Kernel, Point2, Point3, SolidError, Vec3};
 use solidcore_record::brep::approximation_tolerance;
 
-use crate::flat::*;
-use crate::import::Arrays;
-use crate::{Error, Result};
+use crate::isolated::flat::*;
+use crate::isolated::import::Arrays;
+use crate::isolated::{Error, Result};
 
 use super::{Body, answer, run, with_body, with_own_body};
 
@@ -288,7 +288,7 @@ pub(crate) fn to_arrays(body: &Body) -> Result<Arrays> {
 /// edges by upstream's sampled distance, not a proved one, through
 /// [`solidcore::Kernel::with_sampled_trim_raise`], which restores the proved raise after the
 /// call: proving every trim of every face a file translates cost many times the translation.
-/// The body is a sheet made only for this call ([`crate::pcurves`]), so the token over this
+/// The body is a sheet made only for this call ([`crate::isolated::pcurves`]), so the token over this
 /// thread's work stops it ([`with_own_body`]): a work limit there stops a trim whose edge never
 /// drops onto its surface within the tolerance (#20575).
 pub(crate) fn to_arrays_sampled_trims(body: &Body) -> Result<Arrays> {
@@ -748,7 +748,7 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 
 /// The B-spline written for a face surface with no B-spline form, within `tol` of it (#21926).
 /// An implicit offset surface gets the kernel's certified net of it, proved within `tol` at
-/// every parameter ([`solidcore_ops::offset::certified_offset_net`], the net a shell or a thicken
+/// every parameter ([`crate::offset::certified_offset_net`], the net a shell or a thicken
 /// puts in an offset face's place). Where no certificate is made (an offset of an offset, a base
 /// with no B-spline form, a pole) and for every other kind, `SmSurface::ApproximateSurface`
 /// fits it to `tol`, splitting its spans up to 5 times and checking it at sampled points only;
@@ -765,7 +765,7 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// sheet: an emboss's slab) then meets a knot it cannot prove tangent continuous and refuses the
 /// face as creased, though the face is smooth.
 fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64) -> Result<Surface> {
-    match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
+    match crate::offset::certified_offset_net(k, surface, tol) {
         Ok(Some((net, bound))) if bound <= tol && !has_interior_c0_knot(k, &net)? => return Ok(net),
         Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
         Ok(_) | Err(_) => {}
@@ -2074,7 +2074,7 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
 /// cone far from the origin came back with other numbers every time (a frustum at x = 3600: 35 to
 /// 50 of its net's numbers changed on each of six round trips), so the kernel met a cone it had
 /// never seen after every feature, and proved its trims again on every move a boolean far from the
-/// origin makes. Built on the written form (`solidcore_ops::face_surface::analytic_on_written_form`:
+/// origin makes. Built on the written form (`crate::face_surface::analytic_on_written_form`:
 /// the kernel's `AnalyticSupport::build`, which proves that the form lies on the cone and evaluates
 /// as it at its own parameters, and takes the form as its NURB),
 /// the cone keeps the found placement, radius and semi-angle and the written net to the last bit,
@@ -2084,7 +2084,7 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
 /// whose found heights ran from 0 came back from -1e-32, which a round on its edge then refused
 /// ("the fillet is larger than the faces beside its edges allow", #20931's ring at four ribs).
 fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Result<Surface> {
-    match solidcore_ops::face_surface::analytic_on_written_form(k, nurbs.copy(), &found) {
+    match crate::face_surface::analytic_on_written_form(k, nurbs.copy(), &found) {
         Ok(Some(on_form)) if same_cone(&found, &on_form) => Ok(on_form),
         Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
         Ok(Some(_) | None) | Err(_) => Ok(found),
@@ -2695,7 +2695,7 @@ pub(crate) fn from_arrays(a: &Arrays) -> Result<Body> {
 /// Reuse an enclosing shell order only for trusted arrays exported from a checked body.
 pub(crate) fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> Result<(Body, bool)> {
     let f = In(a);
-    let s = validate(&f).ok_or(Error::Record(crate::import::Unsupported::Invalid("flat arrays")))?;
+    let s = validate(&f).ok_or(Error::Record(crate::isolated::import::Unsupported::Invalid("flat arrays")))?;
     let (b, proven) = run("BrepFromFlat", |k| Ok(brep_from_flat(k, &f, &s, shell_order_proven)))??;
     Ok((Body::from_kernel(b), proven))
 }

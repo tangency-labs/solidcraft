@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use solidcore_record::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, Failed, History, Side};
 
-use crate::{Brep, Result, core};
+use crate::isolated::{Brep, Result, core};
 
 /// A result face as SMLib reports it: how it relates to its origins, and the (operand, face)
 /// pairs it came from, sorted.
@@ -69,7 +69,7 @@ impl Brep {
     /// result's [`Brep::history`].
     pub fn tagged(&self, operand: usize) -> Result<Brep> {
         let r = core::history::tag(self.core(), operand).map(Brep::made_core);
-        crate::trace::made("tagged", &[self], &r, || serde_json::json!({"operand": operand}));
+        crate::isolated::trace::made("tagged", &[self], &r, || serde_json::json!({"operand": operand}));
         r
     }
 

@@ -1,11 +1,11 @@
 //! The Measure and Check families on solidcore's primitives: mass properties, area and bounds
-//! against their closed forms ([`crate::measure::closed`]), one solid each, edges on their faces.
+//! against their closed forms ([`crate::isolated::measure::closed`]), one solid each, edges on their faces.
 
 use super::{Body, area, bounds, check, edge_face_distance, is_manifold_solid, make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use super::{counts, mass_properties, solid_count};
-use crate::check::CheckLevel;
-use crate::measure::MEASURE_ACCURACY;
-use crate::measure::closed::{self, Closed};
+use crate::isolated::check::CheckLevel;
+use crate::isolated::measure::MEASURE_ACCURACY;
+use crate::isolated::measure::closed::{self, Closed};
 
 /// The tolerance every quantity meets, relative.
 const TOL: f64 = 1e-9;
@@ -164,7 +164,7 @@ fn a_valid_box_passes_level_2() {
 /// A box with one corner moved 1 mm off its edges, through the arrays: the check finds it broken.
 #[test]
 fn a_vertex_off_its_edges_fails_the_check() {
-    use crate::flat::VERTEX_POSITION;
+    use crate::isolated::flat::VERTEX_POSITION;
     let (b, _) = case("box");
     let mut a = super::to_arrays(&b).unwrap();
     a.reals.get_mut(&VERTEX_POSITION).unwrap()[0] += 1.0;
@@ -177,9 +177,9 @@ fn a_vertex_off_its_edges_fails_the_check() {
 #[test]
 fn hostile_numbers_are_refused() {
     let (b, _) = case("box");
-    assert_eq!(mass_properties(&b, f64::NAN).unwrap_err(), crate::Error::Argument);
-    assert_eq!(area(&b, f64::INFINITY).unwrap_err(), crate::Error::Argument);
-    assert_eq!(edge_face_distance(&b, usize::MAX, 0).unwrap_err(), crate::Error::Argument);
+    assert_eq!(mass_properties(&b, f64::NAN).unwrap_err(), crate::isolated::Error::Argument);
+    assert_eq!(area(&b, f64::INFINITY).unwrap_err(), crate::isolated::Error::Argument);
+    assert_eq!(edge_face_distance(&b, usize::MAX, 0).unwrap_err(), crate::isolated::Error::Argument);
     // Out of range is clamped, not refused.
     assert!(rel(mass_properties(&b, 1e-30).unwrap().volume, 6000.0) < TOL);
     assert!(rel(mass_properties(&b, 10.0).unwrap().volume, 6000.0) < TOL);
@@ -188,8 +188,8 @@ fn hostile_numbers_are_refused() {
 /// A 20 mm box minus a centred 10 mm box (a sealed void), as solidcore's boolean makes it and as
 /// it comes back from arrays listing its solid region's shells inner first.
 fn sealed_voids() -> [(&'static str, Body); 2] {
-    use crate::BooleanOp;
-    use crate::flat::{FACEUSE_FACE, FACEUSE_ORIENTATION, REGION_SHELL_COUNT, SHELL_FACEUSE_COUNT};
+    use crate::isolated::BooleanOp;
+    use crate::isolated::flat::{FACEUSE_FACE, FACEUSE_ORIENTATION, REGION_SHELL_COUNT, SHELL_FACEUSE_COUNT};
     let body = super::boolean::boolean(&make_box([-10.0; 3], [20.0; 3]).unwrap(), &make_box([-5.0; 3], [10.0; 3]).unwrap(), BooleanOp::Subtract)
         .unwrap()
         .unwrap();
@@ -239,7 +239,7 @@ fn faces_apart_with_a_shell_each_check_valid() {
 
     use super::boolean::boolean2d;
     use super::run;
-    use crate::BooleanOp;
+    use crate::isolated::BooleanOp;
 
     let square = |x: f64| {
         let frame = Axis2Placement::new(Vec3::new(x, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
@@ -260,7 +260,7 @@ fn faces_apart_with_a_shell_each_check_valid() {
 #[test]
 fn points_classify_as_the_capi() {
     use super::classify_point;
-    use crate::measure::PointClass::{Inside, OnBoundary, Outside};
+    use crate::isolated::measure::PointClass::{Inside, OnBoundary, Outside};
 
     let (bx, _) = case("box");
     let (cyl, _) = case("cylinder");
@@ -285,8 +285,8 @@ fn points_classify_as_the_capi() {
         let body = if name == "box" { &bx } else { &cyl };
         assert_eq!(classify_point(body, p).unwrap(), want, "{name} {p:?}");
     }
-    assert_eq!(classify_point(&bx, [f64::NAN, 0.0, 0.0]).unwrap_err(), crate::Error::Argument);
-    assert_eq!(classify_point(&bx, [0.0, f64::INFINITY, 0.0]).unwrap_err(), crate::Error::Argument);
+    assert_eq!(classify_point(&bx, [f64::NAN, 0.0, 0.0]).unwrap_err(), crate::isolated::Error::Argument);
+    assert_eq!(classify_point(&bx, [0.0, f64::INFINITY, 0.0]).unwrap_err(), crate::isolated::Error::Argument);
 }
 
 /// A sheet hung on a solid (fork 9767916's capi test): a 10 mm cube and a 10 x 10 sheet on from its
@@ -344,17 +344,17 @@ fn curve_face_gap_bound_bounds_splines_and_conics_and_handles_missing_face() {
     assert_eq!(super::curve_face_gap_bound(&b, &on_top, [0.0, 1.0], 6, 1e-9).unwrap(), None);
     assert_eq!(super::curve_face_gap_bound(&b, &on_top, [0.0, 1.0], usize::MAX, 1e-9).unwrap(), None);
     let line = Curve::Line { start: [2.0, 0.0, 33.0], end: [10.0, 16.0, 33.0] };
-    assert_eq!(super::curve_face_gap_bound(&b, &line, [0.0, 1.0], top, 1e-9).unwrap_err(), crate::Error::Argument);
+    assert_eq!(super::curve_face_gap_bound(&b, &line, [0.0, 1.0], top, 1e-9).unwrap_err(), crate::isolated::Error::Argument);
     for curve in [&on_top, &arc] {
         for bad_ivl in [[1.0, 0.0], [1.0, 1.0], [f64::NAN, 1.0], [f64::NEG_INFINITY, 1.0]] {
-            assert_eq!(super::curve_face_gap_bound(&b, curve, bad_ivl, top, 1e-9).unwrap_err(), crate::Error::Argument);
+            assert_eq!(super::curve_face_gap_bound(&b, curve, bad_ivl, top, 1e-9).unwrap_err(), crate::isolated::Error::Argument);
         }
         for bad_floor in [-1.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(super::curve_face_gap_bound(&b, curve, [0.0, 1.0], top, bad_floor).unwrap_err(), crate::Error::Argument);
+            assert_eq!(super::curve_face_gap_bound(&b, curve, [0.0, 1.0], top, bad_floor).unwrap_err(), crate::isolated::Error::Argument);
         }
     }
 
-    let stop = crate::stop::Stop::new();
+    let stop = crate::isolated::stop::Stop::new();
     stop.stop();
     let stopped_gap = stop.within(|| super::curve_face_gap_bound(&b, &lifted, [0.0, 1.0], top, 1e-9)).unwrap().unwrap();
     assert_eq!(stopped_gap, gap);

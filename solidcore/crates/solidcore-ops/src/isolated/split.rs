@@ -1,12 +1,12 @@
 //! Split Face and Split Body (`capi/include/smlib.h`, "Split"): faces cut where tool surfaces
-//! meet them, and a solid cut in two by a surface. Tools are [`crate::ssi::Surface`]s, each
+//! meet them, and a solid cut in two by a surface. Tools are [`crate::isolated::ssi::Surface`]s, each
 //! taken over its whole domain.
 
-use crate::ssi::Surface;
+use crate::isolated::ssi::Surface;
 use serde_json::json;
 
-use crate::trace;
-use crate::{Brep, Error, Result, core};
+use crate::isolated::trace;
+use crate::isolated::{Brep, Error, Result, core};
 
 impl Brep {
     /// `self` with faces `faces` (indices in SMLib's face order, distinct) cut where each of
@@ -18,7 +18,7 @@ impl Brep {
         if faces.is_empty() || faces.len() > core::split::MAX_FACES || tools.is_empty() || tools.len() > core::split::MAX_TOOLS {
             return Err(Error::Argument);
         }
-        let specs: Vec<&crate::ssi::Spec> = tools.iter().map(|t| t.spec()).collect();
+        let specs: Vec<&crate::isolated::ssi::Spec> = tools.iter().map(|t| t.spec()).collect();
         let r = core::split::split_faces(self.core(), faces, &specs).map(|r| r.map(|(b, made)| (Brep::made_core(b), made)));
         trace::call(
             "split_faces",

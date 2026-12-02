@@ -2,7 +2,7 @@
 //! writes every result there as a native `.smb`, to render.
 
 use super::*;
-use crate::CheckLevel;
+use crate::isolated::CheckLevel;
 
 /// Relative accuracy of SMLib's volume integration in these tests.
 const ACC: f64 = 1e-7;
@@ -184,8 +184,8 @@ fn offset_face_beside_a_round_all_round_a_spline_outline_moves_the_round() {
     knots.extend((1..7).map(|i| f64::from(i) / 7.0));
     knots.extend([1.0; 4]);
     // a closed clamped cubic, smooth where it closes (its end tangents both along +y)
-    let outline = crate::sweeps::Curve::Nurbs { degree: 3, points: pts.iter().map(|&[x, y]| [x, y, 0.0, 1.0]).collect(), knots };
-    let plain = Brep::extrude(&[outline], [0.0, 0.0, 1.0], 25.0, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+    let outline = crate::isolated::sweeps::Curve::Nurbs { degree: 3, points: pts.iter().map(|&[x, y]| [x, y, 0.0, 1.0]).collect(), knots };
+    let plain = Brep::extrude(&[outline], [0.0, 0.0, 1.0], 25.0, 0.0, crate::isolated::sweeps::DraftCorner::default(), true).unwrap();
     let section = volume(&plain) / 25.0;
     // through the record, as the app hands SMLib a body
     let rounded = Brep::from_record(&plain.fillet(&[[-28.0, 0.0, 25.0]], 3.0, 1.6).unwrap().to_native().unwrap(), true).unwrap();
@@ -294,8 +294,8 @@ fn a_shell_of_a_face_whose_outline_touches_itself_builds_its_hollow() {
         let cone = Brep::make_cone([0.0; 3], 3.0, 0.5, 10.0).unwrap();
         let (x, h) = (0.5 - inset, 0.12 / 2f64.sqrt());
         let diamond = [[x, 0.0, 10.0], [x - h, h, 10.0], [x - 2.0 * h, 0.0, 10.0], [x - h, -h, 10.0]];
-        let sides: Vec<crate::sweeps::Curve> = (0..4).map(|i| crate::sweeps::Curve::Line { start: diamond[i], end: diamond[(i + 1) % 4] }).collect();
-        let pad = Brep::extrude(&sides, [0.0, 0.0, 1.0], 0.12, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+        let sides: Vec<crate::isolated::sweeps::Curve> = (0..4).map(|i| crate::isolated::sweeps::Curve::Line { start: diamond[i], end: diamond[(i + 1) % 4] }).collect();
+        let pad = Brep::extrude(&sides, [0.0, 0.0, 1.0], 0.12, 0.0, crate::isolated::sweeps::DraftCorner::default(), true).unwrap();
         cone.boolean(&pad, BooleanOp::Union).unwrap().unwrap()
     };
     let top = [[0.15, -0.25, 10.0]];
@@ -385,7 +385,7 @@ fn a_variable_round_along_a_chain_of_one_edge_is_the_edge_round() {
         // retains it: (R - 0.5) sqrt(2) exceeds R only for R > 1.707.
         // Sample well away from the ends; the law still clearly separates them.
         for x in [2.0, 18.0] {
-            let expected = if (x - start[0]).abs() < 10.0 { crate::PointClass::Outside } else { crate::PointClass::Inside };
+            let expected = if (x - start[0]).abs() < 10.0 { crate::isolated::PointClass::Outside } else { crate::isolated::PointClass::Inside };
             let point = [x, 19.5, 19.5];
             assert_eq!(one.classify_point(point).unwrap(), expected);
             assert_eq!(chain.classify_point(point).unwrap(), expected);
@@ -481,7 +481,7 @@ fn chamfer_of_a_hollow_whose_notch_touches_the_void_keeps_the_void() {
     let touching = before.chamfer_sides(&rim, 0.01, 0.3, ChamferSecond::Distance(0.15), [0.0, 0.0, 1.0]).unwrap();
     shot(&touching, "chamfer_hollow_notch_touching_void");
     let record = touching.to_native().unwrap();
-    solidcore_ops::record_check::validate(&record).unwrap();
+    crate::record_check::validate(&record).unwrap();
     let record_before = before.to_native().unwrap();
     assert_eq!((record.regions.len(), record.shells.len()), (record_before.regions.len(), record_before.shells.len()));
     // The notched body: the hollow less the notch's lens (Ø0.36 about a point on the Ø3 rim)
@@ -527,7 +527,7 @@ fn draft_tilts_a_side_about_its_line_on_the_neutral_plane() {
     let out = c.draft(&side, 0.1, [0.0; 3], up, up, -5.0 * deg).unwrap();
     assert!((out.volume(ACC).unwrap() - (8000.0 + wedge)).abs() < 1e-6);
     // The top isn't parallel to the pull.
-    let across = Error::Refused(solidcore_ops::Error::Unsupported("a drafted plane is not parallel to the pull"));
+    let across = Error::Refused(crate::Error::Unsupported("a drafted plane is not parallel to the pull"));
     assert_eq!(c.draft(&[[10.0, 10.0, 20.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), across);
     assert_eq!(c.draft(&side, 0.1, [0.0; 3], up, up, 0.0).unwrap_err(), Error::Argument);
     assert_eq!(c.draft(&[], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), Error::Argument);
@@ -551,7 +551,7 @@ fn a_setback_corner_left_open_returns_its_hole() {
     let [hole] = holes.as_slice() else { panic!("one corner: {holes:?}") };
     assert_eq!(hole.edges.len(), 9);
     let arrays = open.arrays().unwrap();
-    let ends = &arrays.ints[&crate::flat::EDGE_VERTICES];
+    let ends = &arrays.ints[&crate::isolated::flat::EDGE_VERTICES];
     let end = |h: &HoleEdge, last: bool| ends[2 * h.edge + usize::from(h.forward == last)];
     for (k, h) in hole.edges.iter().enumerate() {
         let next = &hole.edges[(k + 1) % 9];

@@ -18,8 +18,8 @@ use solidcore::sweep::api_brep::create_linear_sweep;
 
 use super::offset::{draft, offset_faces, offset_sheet, offset_solid, refused, shell, thicken};
 use super::{Body, area, bounds, counts, make_box, make_cylinder, make_sphere, run, to_arrays, volume};
-use crate::export::native;
-use crate::{BooleanOp, Error};
+use crate::isolated::export::native;
+use crate::isolated::{BooleanOp, Error};
 
 /// A case longer than this is a hang.
 const TIMEOUT: Duration = Duration::from_secs(300);
@@ -27,7 +27,7 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 #[test]
 fn transform_face_maps_a_reordered_pick_and_preserves_its_original_tag() {
     let body = super::history::tag(&make_box([0.; 3], [10.; 3]).unwrap(), 0).unwrap();
-    let pick = |b: &Body, point| solidcore_ops::pick::faces(b, &[point], 1e-6).unwrap().unwrap()[0];
+    let pick = |b: &Body, point| crate::pick::faces(b, &[point], 1e-6).unwrap().unwrap()[0];
     let top = [5., 5., 10.];
     let floor = [5., 5., 0.];
     let (top_tag, floor_tag) = (pick(&body, top), pick(&body, floor));
@@ -63,11 +63,11 @@ fn shell_of_a_drilled_frustum_builds_with_or_without_its_web() {
     };
 
     let body = shelled(8.79998).expect("the positive-width web survives shelling");
-    let check = super::check(&body, crate::check::CheckLevel::All).unwrap();
+    let check = super::check(&body, crate::isolated::check::CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{check}");
     assert_eq!(super::solid_count(&body).unwrap(), 1);
     let (record, _) = native(&to_arrays(&body).unwrap()).unwrap();
-    solidcore_ops::record_check::validate(&record).unwrap();
+    crate::record_check::validate(&record).unwrap();
     let top: Vec<_> = record
         .faces
         .iter()
@@ -93,7 +93,7 @@ fn shell_of_a_drilled_frustum_builds_with_or_without_its_web() {
     // top's outline touches itself there (#22791). It shells to the same sections with the
     // hole's centre at 8.8: 9243.77979518797.
     let body = shelled(8.8).expect("the hole touching the top's outline shells");
-    let check = super::check(&body, crate::check::CheckLevel::All).unwrap();
+    let check = super::check(&body, crate::isolated::check::CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{check}");
     assert_eq!(super::solid_count(&body).unwrap(), 1);
     let want = 9243.77979518797;
@@ -103,7 +103,7 @@ fn shell_of_a_drilled_frustum_builds_with_or_without_its_web() {
 
 #[test]
 fn typed_offset_refusals_keep_their_nested_kernel_cause() {
-    use solidcore_ops::{Error as Ops, OffsetRefusal};
+    use crate::{Error as Ops, OffsetRefusal};
 
     let refusal = Ops::OffsetRefused { face: None, why: OffsetRefusal::ExactCurveUncut };
     let diagnostic = "offset::trim: exact_curve_uncut; caused by intersect::clip: the exact trim does not cross the face boundary".to_owned();
@@ -116,7 +116,7 @@ fn typed_offset_refusals_keep_their_nested_kernel_cause() {
 
 #[test]
 fn offset_folds_keep_the_largest_wall() {
-    let refusal = solidcore_ops::Error::WallFolds { largest: Some(1.0) };
+    let refusal = crate::Error::WallFolds { largest: Some(1.0) };
     assert_eq!(refused(refusal, "offset::face: a folded wall".into()), Error::WallFolds { largest: Some(1.0) });
 }
 
@@ -126,7 +126,7 @@ fn offset_folds_keep_the_largest_wall() {
 #[test]
 fn unsupported_offset_refusals_keep_their_reason() {
     let why = "periodic rim needs exactly two boundary ends";
-    let refusal = solidcore_ops::Error::Unsupported(why);
+    let refusal = crate::Error::Unsupported(why);
     let error = refused(refusal.clone(), format!("offset::offset_executive::periodic_boundary: {why}"));
     assert_eq!(error, Error::Refused(refusal));
     assert!(error.to_string().contains(why), "{error}");
@@ -389,21 +389,21 @@ fn case(name: &str) -> Case {
         // its top radius would be 10 + 20 tan(atan(-0.1) - 0.5) = -3.68, so it closes on the way up.
         "draft_a_cone_until_it_closes" => c(
             Op::Draft(Shape::Frustum([0.0; 3], 10.0, 8.0, 20.0), vec![[0.0, 9.0, 10.0]], [0.0; 3], Z, Z, 0.5),
-            Expect::Fails(Error::Refused(solidcore_ops::Error::OffsetRefused { face: None, why: solidcore_ops::OffsetRefusal::DraftConeCloses })),
+            Expect::Fails(Error::Refused(crate::Error::OffsetRefused { face: None, why: crate::OffsetRefusal::DraftConeCloses })),
         ),
         // #22807: Ø20 x 100 cylinder drafted 6° about its base closes at z = 10 / tan(6°) ~ 95.14 < 100.
         "draft_a_cylinder_until_it_closes" => c(
             Op::Draft(Shape::Cylinder([0.0; 3], 10.0, 100.0), vec![[10.0, 0.0, 50.0]], [0.0; 3], Z, Z, 6f64.to_radians()),
-            Expect::Fails(Error::Refused(solidcore_ops::Error::OffsetRefused { face: None, why: solidcore_ops::OffsetRefusal::DraftConeCloses })),
+            Expect::Fails(Error::Refused(crate::Error::OffsetRefused { face: None, why: crate::OffsetRefusal::DraftConeCloses })),
         ),
         // The same cone about the plane z = 150, past its apex at z = 100: its radius there,
         // 10 - 0.1 * 150 = -5, is not positive. The face itself does not close: the refusal names
         // the neutral plane.
         "draft_a_cone_about_a_plane_past_its_apex" => c(
             Op::Draft(Shape::Frustum([0.0; 3], 10.0, 8.0, 20.0), vec![[0.0, 9.0, 10.0]], [0.0, 0.0, 150.0], Z, Z, 0.1),
-            Expect::Fails(Error::Refused(solidcore_ops::Error::OffsetRefused {
+            Expect::Fails(Error::Refused(crate::Error::OffsetRefused {
                 face: None,
-                why: solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex,
+                why: crate::OffsetRefusal::DraftNeutralPlanePastApex,
             })),
         ),
         _ => panic!("{name}"),
@@ -441,7 +441,7 @@ fn is_sheet(e: &Expect) -> bool {
     matches!(e, Expect::Sheet(..))
 }
 
-fn on_core(name: &str, c: &Case) -> crate::Result<Body> {
+fn on_core(name: &str, c: &Case) -> crate::isolated::Result<Body> {
     let tol = tolerance(name);
     match &c.op {
         Op::Shell(s, points, t) => shell(&s.core(), points, tol, *t),
@@ -507,7 +507,7 @@ fn solidcore_case(name: &'static str) -> Got {
             let size = if sheet { area(&body, 1e-8) } else { volume(&body, 1e-8) }.unwrap_or_else(|e| panic!("{name}: size: {e}"));
             let n = counts(&body).unwrap();
             let (rec, _) = native(&to_arrays(&body).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
-            solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
+            crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
             let bx = bounds(&body).unwrap();
             Measured { size, bounds: bx, counts: n, kinds: kinds(&rec) }
         });
@@ -570,7 +570,7 @@ cases!(
 
 /// A draft the kernel refuses for what the face is, in solidcore-ops' words for the same refusal.
 fn draft_refused(why: &'static str) -> Error {
-    Error::Refused(solidcore_ops::Error::Unsupported(why))
+    Error::Refused(crate::Error::Unsupported(why))
 }
 
 /// The capi's argument checks, before any kernel call.
@@ -650,7 +650,7 @@ fn faces_are_picked_on_the_box_and_on_its_working_copy() {
     // the pick every operation here makes (solidcore-ops' `pick::faces`), on a body and its copy
     let body = make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
     let copy = body.copy().unwrap();
-    let faces: Vec<_> = [&body, &copy].map(|x| solidcore_ops::pick::faces(x, &on_top, TOL).unwrap().ok()).into();
+    let faces: Vec<_> = [&body, &copy].map(|x| crate::pick::faces(x, &on_top, TOL).unwrap().ok()).into();
     assert!(faces[0].as_ref().is_some_and(|f| f.len() == 1), "the body: {faces:?}");
     assert_eq!(faces[0], faces[1], "the body and its copy pick the same face");
     run("pick", |k| {
@@ -699,7 +699,7 @@ fn offset_faces_close_a_step_wall() {
 #[test]
 fn mitred_rounds_follow_a_moved_top() {
     use super::blend::{Corners, blend};
-    use crate::Blend;
+    use crate::isolated::Blend;
     let edges = [[20.0, 0.0, 10.0], [20.0, 30.0, 10.0], [0.0, 15.0, 10.0], [40.0, 15.0, 10.0]];
     let top = [20.0, 15.0, 10.0];
     let rounded = blend(&make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap(), Blend::Round, &edges, &[3.0; 4], TOL, &[], &[], Corners::Filled).unwrap();
@@ -738,7 +738,7 @@ fn mitred_rounds_follow_a_moved_top() {
 /// corners where the rounds come off lie past them.
 #[test]
 fn a_side_between_profile_rounds_moves() {
-    use crate::sweeps::{Curve, DraftCorner};
+    use crate::isolated::sweeps::{Curve, DraftCorner};
     let (w, h, r) = (100.0, 60.0, 2.0);
     let arc = |c: [f64; 2], start: f64| Curve::Arc {
         center: [c[0], c[1], 0.0],
@@ -773,7 +773,7 @@ fn a_side_between_profile_rounds_moves() {
 /// it leaves the two faces apart: every draft here builds, none is "no effect".
 #[test]
 fn a_draft_moves_a_face() {
-    use crate::sweeps::{Curve, DraftCorner};
+    use crate::isolated::sweeps::{Curve, DraftCorner};
     let z = [0.0, 0.0, 1.0];
     let plate = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
     let rod = make_cylinder([20.0, 20.0, -5.0], 5.0, 30.0).unwrap();
@@ -806,12 +806,12 @@ fn a_draft_moves_a_face() {
 /// refused with that reason (#13989), not as not supported.
 #[test]
 fn a_draft_past_the_neighbours_meeting_is_refused_as_an_edge_that_vanishes() {
-    use crate::sweeps::{Curve, DraftCorner};
+    use crate::isolated::sweeps::{Curve, DraftCorner};
     let p = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [11.0, 18.0, 0.0], [9.0, 18.0, 0.0]];
     let profile: Vec<Curve> = (0..4).map(|i| Curve::Line { start: p[i], end: p[(i + 1) % 4] }).collect();
     let prism = super::sweep::extrude(&profile, [0.0, 0.0, 1.0], 10.0, 0.0, DraftCorner::default(), true).unwrap();
     let (tip, z, origin, angle) = ([[10.0, 18.0, 5.0]], [0.0, 0.0, 1.0], [0.0, 0.0, -100.0], (-2f64).to_radians());
-    let vanishes = solidcore_ops::Error::OffsetRefused { face: None, why: solidcore_ops::OffsetRefusal::EdgeVanishes };
+    let vanishes = crate::Error::OffsetRefused { face: None, why: crate::OffsetRefusal::EdgeVanishes };
     assert!(matches!(
         draft(&prism, &tip, TOL, origin, z, z, angle).err(),
         Some(Error::RefusedWithDiagnostic { refusal, .. }) if refusal == vanishes
@@ -840,7 +840,7 @@ fn a_draft_into_a_shelled_cones_cavity_is_refused_naming_the_largest_angle() {
         let drafted = draft(&shelled, &[[0.0, -1.5, 1.5]], TOL, [0.0; 3], z, z, THREE);
         if wall == 0.12 {
             let Some(Error::RefusedWithDiagnostic { refusal, diagnostic }) = drafted.as_ref().err() else { panic!("{drafted:?}") };
-            let solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::DraftClosesWall { largest }, .. } = refusal else {
+            let crate::Error::OffsetRefused { why: crate::OffsetRefusal::DraftClosesWall { largest }, .. } = refusal else {
                 panic!("{refusal}")
             };
             assert!((largest - LARGEST).abs() < 1e-12, "{largest}: {diagnostic}");
@@ -913,7 +913,7 @@ fn a_draft_about_an_oblique_neutral_plane_hinges_on_its_trace() {
 /// A flat L of two faces thickened by 2 with mitred walls: 2 x 10 x (20 + 22).
 #[test]
 fn an_l_sheet_thickens() {
-    use crate::sweeps::{Curve, DraftCorner};
+    use crate::isolated::sweeps::{Curve, DraftCorner};
     let l = [Curve::Line { start: [0.0; 3], end: [20.0, 0.0, 0.0] }, Curve::Line { start: [20.0, 0.0, 0.0], end: [20.0, 20.0, 0.0] }];
     let sheet = super::sweep::extrude(&l, [0.0, 0.0, 1.0], 10.0, 0.0, DraftCorner::default(), false).unwrap();
     let core = thicken(&sheet, 2.0, false).unwrap();
@@ -926,7 +926,7 @@ fn an_l_sheet_thickens() {
 /// naming 10, the largest wall that works; 2 builds.
 #[test]
 fn a_wall_thicker_than_its_face_curves_is_refused_naming_the_largest() {
-    use crate::sweeps::Curve;
+    use crate::isolated::sweeps::Curve;
     let parabola = |z: f64| Curve::Nurbs {
         degree: 2,
         points: vec![[-10.0, 0.0, z, 1.0], [0.0, 10.0, z, 1.0], [10.0, 0.0, z, 1.0]],
@@ -965,8 +965,8 @@ fn a_wall_thicker_than_its_face_curves_is_refused_naming_the_largest() {
 #[test]
 fn a_thread_flank_moves_beside_its_root_and_crest() {
     use super::sweep::screw_sweep;
-    use crate::check::CheckLevel;
-    use crate::sweeps::Curve as Profile;
+    use crate::isolated::check::CheckLevel;
+    use crate::isolated::sweeps::Curve as Profile;
     use std::f64::consts::TAU;
     let (pitch, crest, height) = (1.75, 6.0, 1.75);
     // H = √3 / 2 P; the root at 6 − 5H/8 and the profile out past the crest at 6 + P/20, the

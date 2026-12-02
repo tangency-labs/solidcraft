@@ -3,7 +3,7 @@
 //! SMLib keeps solids that touch each other along an edge or at a vertex as one non-manifold
 //! boundary: the edge or vertex is one entity that faces of both solids use, and the empty space
 //! round them is one runtime shell. The record keeps one copy of such an edge and vertex per
-//! solid, so that each record shell is a closed manifold boundary of its own (`crate::export`,
+//! solid, so that each record shell is a closed manifold boundary of its own (`crate::isolated::export`,
 //! `split_shared`). Sent back as they are, the copies are distinct coincident entities in one
 //! body. SMLib's boolean then cannot relate a third body's one edge or vertex there to both of
 //! them (its topology intersector's mates are one to one: "another entity is already related to

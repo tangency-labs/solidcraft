@@ -1,18 +1,18 @@
 //! What a pick by points chose, as indices into the body's own lists: for the operations a trace
-//! records ([`crate::trace`]), so the corpus names its edges, faces and corners by topology
+//! records ([`crate::isolated::trace`]), so the corpus names its edges, faces and corners by topology
 //! index as well as by the points the operation was given. Each point is picked alone, by the
-//! picker the operation runs (solidcore-ops' [`solidcore_ops::pick`], and the nearest edge or
+//! picker the operation runs (solidcore-ops' [`crate::pick`], and the nearest edge or
 //! face as the extend and untrim picks take them), on a copy of the body as the operation
 //! received it: a pick builds query caches on the body it reads, and the body traced stays as an
 //! untraced run leaves it.
 
-use solidcore_ops::measure::Adjacency;
-use solidcore_ops::pick::{Miss, Picked};
+use crate::measure::Adjacency;
+use crate::pick::{Miss, Picked};
 
 use super::Body;
 use super::call::ops_on;
-use crate::Result;
-use crate::trace::{Pick, PickKind};
+use crate::isolated::Result;
+use crate::isolated::trace::{Pick, PickKind};
 
 const CALL: &str = "trace pick";
 
@@ -27,7 +27,7 @@ pub(crate) fn picks(body: &Body, kind: PickKind, points: &[[f64; 3]], tolerance:
     for p in points {
         let one = std::slice::from_ref(p);
         let pick = match kind {
-            PickKind::Edge => picked(ops_on(CALL, &[], || solidcore_ops::pick::edges(&b, one, tolerance))?, |e| ends(&adjacency, e)),
+            PickKind::Edge => picked(ops_on(CALL, &[], || crate::pick::edges(&b, one, tolerance))?, |e| ends(&adjacency, e)),
             PickKind::NearestEdge => {
                 let mut distances = Vec::with_capacity(order.edges.len());
                 for e in 0..order.edges.len() {
@@ -46,8 +46,8 @@ pub(crate) fn picks(body: &Body, kind: PickKind, points: &[[f64; 3]], tolerance:
                     None => Pick::missed("none"),
                 }
             }
-            PickKind::Face => picked(ops_on(CALL, &[], || solidcore_ops::pick::faces(&b, one, tolerance))?, |_| Vec::new()),
-            PickKind::Vertex => picked(ops_on(CALL, &[], || solidcore_ops::pick::vertices(&b, one, tolerance))?, |v| {
+            PickKind::Face => picked(ops_on(CALL, &[], || crate::pick::faces(&b, one, tolerance))?, |_| Vec::new()),
+            PickKind::Vertex => picked(ops_on(CALL, &[], || crate::pick::vertices(&b, one, tolerance))?, |v| {
                 adjacency.vertex_points.get(v).map(|q| vec![*q]).unwrap_or_default()
             }),
         };

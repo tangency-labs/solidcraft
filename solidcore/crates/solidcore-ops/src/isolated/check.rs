@@ -1,7 +1,7 @@
 //! SMLib's own validity check: `SmBrep::ValidatePointers`, then `AssertValid` over the whole
 //! topology graph. Tests run it on every SMLib result and every import.
 
-use crate::{Brep, Result, core};
+use crate::isolated::{Brep, Result, core};
 
 /// How many of SMLib's tests to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +61,7 @@ impl Brep {
     /// that covers it is proven to reach no topology it does not bound. Every other test is
     /// [`Brep::check`]'s.
     pub fn check_stitched(&self, level: CheckLevel) -> Result<CheckReport> {
-        core::check_scoped(self.core(), level, false, solidcore_ops::check::ValidityScope::Stitched)
+        core::check_scoped(self.core(), level, false, crate::check::ValidityScope::Stitched)
     }
 
     /// [`Brep::check`]'s tests of faces `faces` with their loops and of edges `edges` with the
@@ -70,7 +70,7 @@ impl Brep {
     /// shells. For an edit of a body that passed [`Brep::check`], with `faces` the faces it changed
     /// (and those beside an edge it changed) and `edges` the edges it changed, it is the whole
     /// check's verdict on what the edit made, in the time those entities take; it proves nothing of
-    /// the rest. An index past the faces or edges is [`crate::Error::Argument`].
+    /// the rest. An index past the faces or edges is [`crate::isolated::Error::Argument`].
     pub fn check_local(&self, faces: &[usize], edges: &[usize], level: CheckLevel) -> Result<CheckReport> {
         core::check_local(self.core(), faces, edges, level)
     }
@@ -78,13 +78,13 @@ impl Brep {
     /// The corners of face `face`'s surface (an index in the body's face order) where its u and
     /// v directions are parallel, as points: what the check's first surface test refuses
     /// (`SmSurface::Test #1 Bad Surf FlatCorner`). Empty when it has none; a corner where a side
-    /// collapses to a point is none. An index past the faces is [`crate::Error::Argument`].
+    /// collapses to a point is none. An index past the faces is [`crate::isolated::Error::Argument`].
     pub fn face_flat_corners(&self, face: usize) -> Result<Vec<[f64; 3]>> {
         core::face_flat_corners(self.core(), face)
     }
 
     /// [`Brep::check`] of a body nobody else reads, which it takes: the token over this thread's
-    /// work ([`crate::stop`]) stops it ([`crate::Error::Cancelled`]). A check left part way may
+    /// work ([`crate::isolated::stop`]) stops it ([`crate::isolated::Error::Cancelled`]). A check left part way may
     /// leave the body's caches half-built, so it runs only on a body it consumes.
     pub fn check_owned(self, level: CheckLevel) -> Result<CheckReport> {
         core::check_with(self.core(), level, true)
@@ -101,12 +101,12 @@ mod tests {
     fn a_stopped_token_stops_an_owned_check_and_never_a_shared_one() {
         let b = Brep::make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
         let mine = b.try_clone().unwrap();
-        let stop = crate::stop::Stop::new();
+        let stop = crate::isolated::stop::Stop::new();
         stop.stop();
         let shared = stop.within(|| b.check(CheckLevel::All));
         assert!(shared.is_ok_and(|r| r.is_valid()));
         let owned = stop.within(|| mine.check_owned(CheckLevel::All));
-        assert!(matches!(owned, Err(crate::Error::Cancelled("check"))), "{owned:?}");
+        assert!(matches!(owned, Err(crate::isolated::Error::Cancelled("check"))), "{owned:?}");
         let mine = b.try_clone().unwrap();
         assert!(mine.check_owned(CheckLevel::All).is_ok_and(|r| r.is_valid()), "no token, no stop");
     }
@@ -122,13 +122,13 @@ mod tests {
                 assert!(r.is_valid(), "{faces:?} {edges:?}, {level:?}: {r}");
             }
         }
-        assert!(matches!(b.check_local(&[6], &[], CheckLevel::All), Err(crate::Error::Argument)));
-        assert!(matches!(b.check_local(&[], &[12], CheckLevel::All), Err(crate::Error::Argument)));
+        assert!(matches!(b.check_local(&[6], &[], CheckLevel::All), Err(crate::isolated::Error::Argument)));
+        assert!(matches!(b.check_local(&[], &[12], CheckLevel::All), Err(crate::isolated::Error::Argument)));
         // a box's faces have square corners; a face past them is an argument error
         for f in 0..6 {
             assert!(b.face_flat_corners(f).unwrap().is_empty(), "face {f}");
         }
-        assert!(matches!(b.face_flat_corners(6), Err(crate::Error::Argument)));
+        assert!(matches!(b.face_flat_corners(6), Err(crate::isolated::Error::Argument)));
     }
 
     #[test]

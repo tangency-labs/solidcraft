@@ -7,10 +7,10 @@
 //! and `smlib_screw_sweep` and `smlib_screw_sweep_radial`).
 //!
 //! Planar faces, extrusions, revolutions, lofts, lofts to a point, station sweeps, screw sweeps,
-//! projected curves and face sections are solidcore-ops' ([`solidcore_ops::sweep`]), the faces picked by point
-//! through [`solidcore_ops::pick::faces`]; a
+//! projected curves and face sections are solidcore-ops' ([`crate::sweep`]), the faces picked by point
+//! through [`crate::pick::faces`]; a
 //! straight extrusion's runs of arcs on one circle (`one_wall_per_circle` there) are joined by
-//! [`solidcore_ops::sweep::join_circle_runs`] first.
+//! [`crate::sweep::join_circle_runs`] first.
 //!
 //! As there, each call builds its own curves from the curve list, checks its numbers before the
 //! kernel sees them, runs SM_API's sweep and hands the result over only when it is what was asked
@@ -18,7 +18,7 @@
 //! body without faces ([`Error::Empty`]).
 //!
 //! The screw sweeps are the kernel's (`sweep::screw`, through
-//! [`solidcore_ops::sweep::screw_sweep_with`]): its walls built from the screw motion itself,
+//! [`crate::sweep::screw_sweep_with`]): its walls built from the screw motion itself,
 //! span by span, lines parallel to the axis as exact cylinder pieces, the B-spline walls joined
 //! across the cylinders' half turns when asked (a thread's continuous flanks).
 
@@ -51,9 +51,9 @@ use solidcore::{EntityRef, SolidError};
 
 use super::blend::status;
 use super::{Body, run};
-use crate::sweeps::{Affine, Curve as Profile, DraftCorner, Ends, MAX_CURVES, MAX_STATION_CURVES, MAX_STATIONS, SweepFrame};
-use crate::sweeps::{CURVE_MAX_DEGREE, CURVE_MAX_POINTS};
-use crate::{Error, Result};
+use crate::isolated::sweeps::{Affine, Curve as Profile, DraftCorner, Ends, MAX_CURVES, MAX_STATION_CURVES, MAX_STATIONS, SweepFrame};
+use crate::isolated::sweeps::{CURVE_MAX_DEGREE, CURVE_MAX_POINTS};
+use crate::isolated::{Error, Result};
 
 /// The capi's statuses as SolidCraft errors: an operation's own result.
 type Out<T> = std::result::Result<T, Error>;
@@ -65,7 +65,7 @@ const MAX_COORD: f64 = 1e9;
 const FLAT_MAX_LEN: usize = 1 << 27;
 
 /// `SMLIB_SCREW_MAX_TURNS`: solidcore-ops' bound, as many turns as the kernel's spans hold.
-const SCREW_MAX_TURNS: f64 = solidcore_ops::sweep::SCREW_MAX_TURNS;
+const SCREW_MAX_TURNS: f64 = crate::sweep::SCREW_MAX_TURNS;
 
 /// `SMLIB_SCREW_MAX_LAW`.
 const SCREW_MAX_LAW: usize = 1024;
@@ -247,16 +247,16 @@ fn making(call: &'static str, f: impl FnOnce(&mut Kernel) -> solidcore::Result<O
 }
 
 /// `smlib_planar_faces`: a sheet of planar faces bounded by the closed `loops`
-/// (`SmApiCreatePlanarFaces`, [`solidcore_ops::sweep::planar_faces`]).
+/// (`SmApiCreatePlanarFaces`, [`crate::sweep::planar_faces`]).
 pub(crate) fn planar_faces(loops: &[Profile]) -> Result<Body> {
     let loops = ops_curves(loops);
-    super::call::ops_as("smlib_planar_faces", &[], sweep_error, || solidcore_ops::sweep::planar_faces(&loops))
+    super::call::ops_as("smlib_planar_faces", &[], sweep_error, || crate::sweep::planar_faces(&loops))
 }
 
 /// `smlib_extrude`: the planar `profile` extruded `distance` along `direction`, straight or
-/// drafted ([`solidcore_ops::sweep::extrude`]). A straight extrusion's runs of arcs on one
+/// drafted ([`crate::sweep::extrude`]). A straight extrusion's runs of arcs on one
 /// circle are one arc first, as the fork's capi joins them (7dee48f), so that a circle drawn in
-/// pieces sweeps one wall ([`solidcore_ops::sweep::join_circle_runs`], at the model's zone
+/// pieces sweeps one wall ([`crate::sweep::join_circle_runs`], at the model's zone
 /// tolerance).
 pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, corner: DraftCorner, cap: bool) -> Result<Body> {
     if !distance.is_finite() || !(distance > 1e-9 && distance < MAX_COORD) || !draft.is_finite() || draft.abs() >= PI / 2.0 - 1e-6 {
@@ -270,10 +270,10 @@ pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, d
     }
     const CALL: &str = "smlib_extrude";
     let curves = ops_curves(profile);
-    let tol = super::call::ops_as(CALL, &[], sweep_error, solidcore_ops::sweep::zone_tolerance)?;
-    let curves = super::call::ops_as(CALL, &[], sweep_error, || solidcore_ops::sweep::join_circle_runs(&curves, tol))?;
+    let tol = super::call::ops_as(CALL, &[], sweep_error, crate::sweep::zone_tolerance)?;
+    let curves = super::call::ops_as(CALL, &[], sweep_error, || crate::sweep::join_circle_runs(&curves, tol))?;
     super::call::ops_as(CALL, &[], sweep_error, || {
-        solidcore_ops::sweep::extrude(&curves, direction, distance, 0.0, solidcore_ops::sweep::DraftCorner::default(), cap)
+        crate::sweep::extrude(&curves, direction, distance, 0.0, crate::sweep::DraftCorner::default(), cap)
     })
 }
 
@@ -330,12 +330,12 @@ fn refused(r: CornerRefusal) -> Error {
 
 /// A refused draft corner, `why` at `at`, as the capi reports it: [`Error::Corner`] where the
 /// point is finite, else the reason's own error.
-fn corner_refused(why: solidcore_ops::sweep::CornerRefusal, at: Option<[f64; 3]>) -> Error {
-    use solidcore_ops::sweep::CornerRefusal as TaperCornerRefusal;
+fn corner_refused(why: crate::sweep::CornerRefusal, at: Option<[f64; 3]>) -> Error {
+    use crate::sweep::CornerRefusal as TaperCornerRefusal;
     let (why, otherwise) = match why {
-        TaperCornerRefusal::Apart => (crate::sweeps::CornerRefusal::Apart, Error::Status(ERR_CORNER_APART)),
-        TaperCornerRefusal::WallCloses => (crate::sweeps::CornerRefusal::WallCloses, Error::Status(ERR_WALL_CLOSES)),
-        TaperCornerRefusal::NotExact => (crate::sweeps::CornerRefusal::NotExact, Error::NotExact),
+        TaperCornerRefusal::Apart => (crate::isolated::sweeps::CornerRefusal::Apart, Error::Status(ERR_CORNER_APART)),
+        TaperCornerRefusal::WallCloses => (crate::isolated::sweeps::CornerRefusal::WallCloses, Error::Status(ERR_WALL_CLOSES)),
+        TaperCornerRefusal::NotExact => (crate::isolated::sweeps::CornerRefusal::NotExact, Error::NotExact),
     };
     match at {
         Some(at) if at.iter().all(|x| x.is_finite()) => Error::Corner { why, at },
@@ -346,21 +346,21 @@ fn corner_refused(why: solidcore_ops::sweep::CornerRefusal, at: Option<[f64; 3]>
 /// solidcore-ops' refusal of a sweep as the capi's: a draft corner as [`corner_refused`] words
 /// it, a result that is not a solid as [`Error::NotSolid`], the rest as solidcore-ops' blends
 /// and stitches are worded ([`super::blend::refused`]).
-fn sweep_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
+fn sweep_error(call: &'static str, e: crate::Error, detail: Option<String>) -> Error {
     if e.not_solid_test().is_some() {
         return Error::NotSolid;
     }
     match e {
-        solidcore_ops::Error::DraftCornerRefused { why, at } => corner_refused(why, at),
-        solidcore_ops::Error::Empty => Error::Empty,
-        solidcore_ops::Error::NotSolid => Error::NotSolid,
+        crate::Error::DraftCornerRefused { why, at } => corner_refused(why, at),
+        crate::Error::Empty => Error::Empty,
+        crate::Error::NotSolid => Error::NotSolid,
         e => super::blend::refused(call, e, detail),
     }
 }
 
 /// A curve list as solidcore-ops takes it: the same curves.
-pub(super) fn ops_curves(curves: &[Profile]) -> Vec<solidcore_ops::sweep::Curve> {
-    use solidcore_ops::sweep::Curve as Ops;
+pub(super) fn ops_curves(curves: &[Profile]) -> Vec<crate::sweep::Curve> {
+    use crate::sweep::Curve as Ops;
     curves
         .iter()
         .map(|c| match c {
@@ -374,13 +374,13 @@ pub(super) fn ops_curves(curves: &[Profile]) -> Vec<solidcore_ops::sweep::Curve>
 }
 
 /// `smlib_revolve`: the planar `profile` turned `angle` radians about the axis through `origin`
-/// along `axis` (`SmApiCreateRotationalSweep`, [`solidcore_ops::sweep::revolve`]).
+/// along `axis` (`SmApiCreateRotationalSweep`, [`crate::sweep::revolve`]).
 pub(crate) fn revolve(profile: &[Profile], origin: [f64; 3], axis: [f64; 3], angle: f64, cap: bool) -> Result<Body> {
     if !coord_ok(&origin) || !angle.is_finite() || !(angle > 1e-9 && angle <= TAU * (1.0 + 1e-12)) || !axis.iter().all(|x| x.is_finite()) {
         return Err(Error::Argument);
     }
     let curves = ops_curves(profile);
-    super::call::ops_as("smlib_revolve", &[], sweep_error, || solidcore_ops::sweep::revolve(&curves, origin, axis, angle, cap))
+    super::call::ops_as("smlib_revolve", &[], sweep_error, || crate::sweep::revolve(&curves, origin, axis, angle, cap))
 }
 
 /// `straight`: whether the path is lines end to end along one direction; then that unit
@@ -643,7 +643,7 @@ fn piecewise(k: &mut Kernel, profile: &[Curve], segs: &[Segment], cap: bool) -> 
 /// the start, half way and the end. Along a straight path the sweep is SM_API's linear sweep, and
 /// turning with arcs about one axis its rotational sweep: both build the walls exactly, as the
 /// sweep piece by piece does along lines and arcs that turn with the path ([`piecewise`]). Any
-/// other path is solidcore-ops' curve sweep ([`solidcore_ops::sweep::curve_sweep`]), which round
+/// other path is solidcore-ops' curve sweep ([`crate::sweep::curve_sweep`]), which round
 /// a closed path sweeps each loop of a capped profile on its own and takes the holes' tubes from
 /// the first loop's.
 pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFrame, cap: bool) -> Result<(Body, [Affine; 3])> {
@@ -707,13 +707,13 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
     }
     let follows = frame == SweepFrame::Follow;
     let frame = match frame {
-        SweepFrame::Follow => solidcore_ops::sweep::SweepFrame::Follow,
-        SweepFrame::Translate => solidcore_ops::sweep::SweepFrame::Translate,
+        SweepFrame::Follow => crate::sweep::SweepFrame::Follow,
+        SweepFrame::Translate => crate::sweep::SweepFrame::Translate,
     };
     let (curves, along) = (ops_curves(profile), ops_curves(path));
     // the capi's contract: a closed manifold solid when capped, faces otherwise
     let swept = super::call::ops_as("smlib_sweep", &[], sweep_error, || {
-        solidcore_ops::sweep::curve_sweep(&curves, &along, frame, cap, solidcore_ops::Contract::Closed)
+        crate::sweep::curve_sweep(&curves, &along, frame, cap, crate::Contract::Closed)
     });
     let (body, motions) = match swept {
         // Round a closed loop of lines and arcs that turns with the path, the curve sweep cannot
@@ -721,7 +721,7 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
         // solidcore-ops' exact sweep piece by piece builds it, the wall closing to that edge.
         // Where the curve sweep builds, its result (and the names given to its faces) stays.
         Err(e) if follows && path.iter().all(|c| matches!(c, Profile::Line { .. } | Profile::Arc { .. })) => {
-            match super::call::ops_as("smlib_sweep", &[], sweep_error, || solidcore_ops::sweep::sweep_round_closed_path(&curves, &along, cap)) {
+            match super::call::ops_as("smlib_sweep", &[], sweep_error, || crate::sweep::sweep_round_closed_path(&curves, &along, cap)) {
                 Ok(Some(built)) => built,
                 // not a closed loop of lines and arcs: the curve sweep's refusal stands
                 Ok(None) => return Err(e),
@@ -870,25 +870,25 @@ pub(super) fn build_faces<T>(b: &mut Brep, f: impl FnOnce(&mut Brep, &mut FaceBu
 
 /// `smlib_loft_to_point`: the planar closed `section` lofted to `apex` (off its plane): the base,
 /// a triangle on each line and a ruled wall on each arc or spline
-/// ([`solidcore_ops::sweep::loft_to_point`]).
+/// ([`crate::sweep::loft_to_point`]).
 pub(crate) fn loft_to_point(section: &[Profile], apex: [f64; 3]) -> Result<Body> {
     let curves = ops_curves(section);
-    super::call::ops_as("smlib_loft_to_point", &[], sweep_error, || solidcore_ops::sweep::loft_to_point(&curves, apex))
+    super::call::ops_as("smlib_loft_to_point", &[], sweep_error, || crate::sweep::loft_to_point(&curves, apex))
 }
 
 /// The planar closed `section` lofted to `apex` (off its plane) with a tangent tip, a dome: the
-/// base and one curved wall on each curve ([`solidcore_ops::sweep::loft_to_point_tangent`]).
+/// base and one curved wall on each curve ([`crate::sweep::loft_to_point_tangent`]).
 pub(crate) fn loft_to_point_tangent(section: &[Profile], apex: [f64; 3]) -> Result<Body> {
     let curves = ops_curves(section);
-    super::call::ops_as("smlib_loft_to_point_tangent", &[], sweep_error, || solidcore_ops::sweep::loft_to_point_tangent(&curves, apex))
+    super::call::ops_as("smlib_loft_to_point_tangent", &[], sweep_error, || crate::sweep::loft_to_point_tangent(&curves, apex))
 }
 
 /// The planar first section of `sections` lofted through the rest (stations) to `apex`: a loft
 /// to a point that follows guide rails (#20985). solidcore-ops builds it
-/// ([`solidcore_ops::sweep::loft_to_point_through`]).
+/// ([`crate::sweep::loft_to_point_through`]).
 pub(crate) fn loft_to_point_through(sections: &[Vec<Profile>], apex: [f64; 3], params: &[f64]) -> Result<Body> {
-    let ops: Vec<Vec<solidcore_ops::sweep::Curve>> = sections.iter().map(|s| ops_curves(s)).collect();
-    super::call::ops("smlib_loft_to_point_through", || solidcore_ops::sweep::loft_to_point_through(&ops, apex, params))
+    let ops: Vec<Vec<crate::sweep::Curve>> = sections.iter().map(|s| ops_curves(s)).collect();
+    super::call::ops("smlib_loft_to_point_through", || crate::sweep::loft_to_point_through(&ops, apex, params))
 }
 
 /// `maps_ok`: each station map finite, of bounded size and far from singular, its translation
@@ -1006,9 +1006,9 @@ fn screw_ok(origin: [f64; 3], pitch: f64, turns: f64, tolerance: f64) -> bool {
 }
 
 /// `smlib_screw_sweep` and `smlib_screw_sweep_radial` (`law`: the radial offset law, as
-/// (turn, offset) pairs): solidcore-ops' screw sweep ([`solidcore_ops::sweep::screw_sweep_with`]),
+/// (turn, offset) pairs): solidcore-ops' screw sweep ([`crate::sweep::screw_sweep_with`]),
 /// its B-spline walls one face across the half turns with `join_spline_walls`
-/// ([`solidcore_ops::sweep::ScrewWalls::Joined`]), else a face per piece. The capi's checks run
+/// ([`crate::sweep::ScrewWalls::Joined`]), else a face per piece. The capi's checks run
 /// first, as before.
 pub(crate) fn screw_sweep(
     profile: &[Profile],
@@ -1024,7 +1024,7 @@ pub(crate) fn screw_sweep(
 }
 
 /// [`screw_sweep`] with the profile curve each face of the body comes from (see
-/// [`solidcore_ops::sweep::screw_sweep_faces_with`]).
+/// [`crate::sweep::screw_sweep_faces_with`]).
 pub(crate) fn screw_sweep_faces(
     profile: &[Profile],
     origin: [f64; 3],
@@ -1054,16 +1054,16 @@ pub(crate) fn screw_sweep_faces(
     }
     let call = if law.is_some() { "smlib_screw_sweep_radial" } else { "smlib_screw_sweep" };
     let curves = ops_curves(profile);
-    let walls = if join_spline_walls { solidcore_ops::sweep::ScrewWalls::Joined } else { solidcore_ops::sweep::ScrewWalls::Pieces };
-    let options = solidcore_ops::sweep::ScrewSweepOptions { law, tolerance, walls };
-    super::call::ops_as(call, &[], sweep_error, || solidcore_ops::sweep::screw_sweep_faces_with(&curves, origin, axis, pitch, turns, &options))
+    let walls = if join_spline_walls { crate::sweep::ScrewWalls::Joined } else { crate::sweep::ScrewWalls::Pieces };
+    let options = crate::sweep::ScrewSweepOptions { law, tolerance, walls };
+    super::call::ops_as(call, &[], sweep_error, || crate::sweep::screw_sweep_faces_with(&curves, origin, axis, pitch, turns, &options))
 }
 
 /// Whether `profile` lies in one half-plane through the axis: the screw sweep's own section test
-/// ([`solidcore_ops::sweep::screw_section_holds_axis`]).
+/// ([`crate::sweep::screw_section_holds_axis`]).
 pub(crate) fn screw_section_holds_axis(profile: &[Profile], origin: [f64; 3], axis: [f64; 3]) -> Result<bool> {
     let curves = ops_curves(profile);
-    super::call::ops_as("screw_section_holds_axis", &[], sweep_error, || solidcore_ops::sweep::screw_section_holds_axis(&curves, origin, axis))
+    super::call::ops_as("screw_section_holds_axis", &[], sweep_error, || crate::sweep::screw_section_holds_axis(&curves, origin, axis))
 }
 
 /// The pick tolerance and the curve tolerance of `smlib_project_curves` and `smlib_face_section`.
@@ -1072,26 +1072,26 @@ fn tolerances_ok(pick: f64, tolerance: f64) -> bool {
 }
 
 /// Whether `v` is longer than 1e-12, as the capi's `unit` takes a direction (the kernel's
-/// distance from the origin, [`solidcore_ops::point_distance`]).
+/// distance from the origin, [`crate::point_distance`]).
 fn longer_than_1e_12(v: [f64; 3]) -> bool {
-    solidcore_ops::point_distance([0.0; 3], v).is_ok_and(|d| d.value > 1e-12)
+    crate::point_distance([0.0; 3], v).is_ok_and(|d| d.value > 1e-12)
 }
 
 /// The face of `body` nearest `point` within `tolerance` (`smlib_pick::pick_faces` of one
-/// point, [`solidcore_ops::pick::faces`]), as an index of its own order, with that order.
-fn picked_face(call: &'static str, body: &Body, point: [f64; 3], tolerance: f64) -> Result<(solidcore_ops::Order, usize)> {
+/// point, [`crate::pick::faces`]), as an index of its own order, with that order.
+fn picked_face(call: &'static str, body: &Body, point: [f64; 3], tolerance: f64) -> Result<(crate::Order, usize)> {
     let order = body.own_order();
-    let picked = super::call::ops_as(call, &[("brep", body)], sweep_error, || solidcore_ops::pick::faces(body, &[point], tolerance))?;
+    let picked = super::call::ops_as(call, &[("brep", body)], sweep_error, || crate::pick::faces(body, &[point], tolerance))?;
     match picked {
         Ok(f) => f.first().copied().map(|f| (order, f)).ok_or(Error::NoMatch { point: 0 }),
-        Err(solidcore_ops::pick::Miss::None(point)) => Err(Error::NoMatch { point }),
-        Err(solidcore_ops::pick::Miss::Ambiguous(point)) => Err(Error::Ambiguous { point }),
+        Err(crate::pick::Miss::None(point)) => Err(Error::NoMatch { point }),
+        Err(crate::pick::Miss::Ambiguous(point)) => Err(Error::Ambiguous { point }),
     }
 }
 
 /// Curves solidcore-ops gave back, with their intervals, as this crate's.
-fn from_ops(curves: Vec<(solidcore_ops::sweep::Curve, [f64; 2])>) -> Vec<(Profile, [f64; 2])> {
-    use solidcore_ops::sweep::Curve as Ops;
+fn from_ops(curves: Vec<(crate::sweep::Curve, [f64; 2])>) -> Vec<(Profile, [f64; 2])> {
+    use crate::sweep::Curve as Ops;
     curves
         .into_iter()
         .map(|(c, interval)| {
@@ -1107,7 +1107,7 @@ fn from_ops(curves: Vec<(solidcore_ops::sweep::Curve, [f64; 2])>) -> Vec<(Profil
 
 /// `smlib_project_curves`: `curves` projected along `direction` onto the face nearest
 /// `face_point` (`SmBrep::CreateParallelProjectionCurves` on that face,
-/// [`solidcore_ops::sweep::project_curves`]), as NURBS with their intervals; none is
+/// [`crate::sweep::project_curves`]), as NURBS with their intervals; none is
 /// [`Error::Empty`].
 pub(crate) fn project_curves(
     body: &Body,
@@ -1129,13 +1129,13 @@ pub(crate) fn project_curves(
     let given = ops_curves(curves);
     let (order, face) = picked_face(CALL, body, face_point, pick_tolerance)?;
     let made = super::call::ops_as(CALL, &[("brep", body)], sweep_error, || {
-        solidcore_ops::sweep::project_curves(body, &order, face, &given, direction, tolerance)
+        crate::sweep::project_curves(body, &order, face, &given, direction, tolerance)
     })?;
     Ok(from_ops(made))
 }
 
 /// `smlib_face_section`: the section of the face nearest `face_point` by the plane through
-/// `plane_point` square to `plane_normal` ([`solidcore_ops::sweep::face_section`]), as NURBS
+/// `plane_point` square to `plane_normal` ([`crate::sweep::face_section`]), as NURBS
 /// with their intervals; none is [`Error::Empty`].
 pub(crate) fn face_section(
     body: &Body,
@@ -1156,7 +1156,7 @@ pub(crate) fn face_section(
     const CALL: &str = "smlib_face_section";
     let (order, face) = picked_face(CALL, body, face_point, pick_tolerance)?;
     let made = super::call::ops_as(CALL, &[("brep", body)], sweep_error, || {
-        solidcore_ops::sweep::face_section(body, &order, face, plane_point, plane_normal, tolerance)
+        crate::sweep::face_section(body, &order, face, plane_point, plane_normal, tolerance)
     })?;
     Ok(from_ops(made))
 }
