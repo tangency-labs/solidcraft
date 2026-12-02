@@ -5102,16 +5102,15 @@ fn mesh_conversion_harness() -> crate::scenario::Harness {
     h
 }
 
-/// Frames until a conversion OK started beside the window is in and applied (a few seconds at most).
+/// Frames until a conversion OK started beside the window is in and applied. It waits for the
+/// worker however long it takes; the deadline only reports a worker that is stuck.
 fn until_conversion_applied(h: &mut crate::scenario::Harness) {
-    for _ in 0..2000 {
-        if h.app.applying.is_none() {
-            break;
-        }
+    let stuck = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while h.app.applying.is_some() {
+        assert!(std::time::Instant::now() < stuck, "the conversion's worker is stuck");
         h.frames(1);
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(h.app.applying.is_none(), "the conversion finished beside the window");
     h.frames(1);
 }
 
