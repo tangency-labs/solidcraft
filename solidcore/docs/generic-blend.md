@@ -647,7 +647,14 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   session, the face's seam is moved into the middle of the widest gap the chain leaves on it
   (`blend/seam_pieces.rs`; a spline surface split and joined the other way round at that
   isoline, `surface/spline_seam.rs`; a cone or a torus turned about its axis,
-  `surface/step_seam.rs`), the pieces are one edge again, and the seam is not put back. The
+  `surface/step_seam.rs`), the pieces are one edge again, and the seam is not put back. Where
+  the face crosses its seam and is split there into two faces on one cone or cylinder (a
+  boss whose seam lies just short of a pocket's side wall, leaving a short piece of the
+  pocket floor's edge along it), the two faces are given their surface turned into the
+  widest gap they leave round the axis and joined across the split, as the shell joins them
+  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). Pieces asked at different sizes,
+  or chamfered along different sides, stay apart: joined, they are one edge, which takes one
+  size and runs along one face. The
   unequal chamfer (`chamfer_sides`) and the rounds (`blend`, on a copy: a turn that fails
   leaves the body as it was) take it
   (`fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`,

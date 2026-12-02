@@ -3478,7 +3478,7 @@ fn off_short_seam_pieces(
                 .unwrap_or(a)
         })
         .collect();
-    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes) {
+    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes, &[]) {
         Ok(Some(kept)) => Ok(Some(OffSeamPieces {
             body: c,
             kept,
@@ -4765,14 +4765,47 @@ fn chamfer_sides_impl(
         // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
         // the seam moved off the chain first, the pieces joined (#19691)
         let reach = size.right_wedge_reach();
-        let off = chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach));
+        // each edge's face across from the one the chamfer runs along, for a face a seam
+        // split's join takes out (#23833); a face not of its edge is refused by the pass, on
+        // the body as it is
+        let mut across = Vec::new();
+        for (&e, &f) in picked.iter().zip(&faces) {
+            let on = edge::faces(b, e, None)?;
+            across.push(on.contains(&f).then(|| on.into_iter().find(|&x| x != f)));
+        }
+        // pieces chamfered along different sides stay apart: joined, one edge runs along one
+        // face
+        let off = if across.iter().all(Option::is_some) {
+            chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach), &faces)
+        } else {
+            Ok(None)
+        };
         let (picked, faces) = match off? {
-            Some(kept) => (
-                kept.iter().map(|&(_, e)| e).collect(),
-                kept.iter()
-                    .filter_map(|&(i, _)| faces.get(i).copied())
-                    .collect(),
-            ),
+            Some(kept) => {
+                let mut along = Vec::new();
+                for &(i, e) in &kept {
+                    let Some(&f) = faces.get(i) else {
+                        continue;
+                    };
+                    if b.face(f).is_ok() {
+                        along.push(f);
+                        continue;
+                    }
+                    // the face joined across the seam took its place on the edge
+                    let other = across.get(i).copied().flatten().flatten();
+                    let Some(joined) = edge::faces(b, e, None)?
+                        .into_iter()
+                        .find(|&x| Some(x) != other)
+                    else {
+                        return Err(SolidError::Unsupported {
+                            operation: "chamfer_sides",
+                            reason: "no face took the place of one a seam's join took out",
+                        });
+                    };
+                    along.push(joined);
+                }
+                (kept.iter().map(|&(_, e)| e).collect(), along)
+            }
             None => (picked, faces),
         };
         let p = Pass {
