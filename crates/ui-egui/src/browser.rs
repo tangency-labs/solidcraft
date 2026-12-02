@@ -2789,14 +2789,16 @@ pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
     ]
 }
 
-/// The Analysis folder: a row per plane of the Section Analysis while it has any (shown or
-/// hidden), each with an eye to hide and show it, a double-click to edit it and a menu to delete
-/// it (#822).
+/// The Analysis folder: a row per saved section of the design, each with an eye to show it beside
+/// the others or hide it, a double-click to edit it, a slow second click to rename it and a menu
+/// to delete it; then a row per plane of the section that is no saved section (a temporary one,
+/// or made from a face's Section View), with its eye, double-click and menu (#822).
 fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let mut planes: Vec<(u64, bool)> =
-        app.session.section.iter().map(|c| (c.id, true)).chain(app.session.section_hidden.iter().map(|c| (c.id, false))).collect();
-    planes.sort_unstable();
-    if planes.is_empty() {
+    let mut planes: Vec<(solidcraft_engine::SectionPlane, bool)> =
+        app.session.section.iter().map(|c| (*c, true)).chain(app.session.section_hidden.iter().map(|c| (*c, false))).collect();
+    planes.sort_unstable_by_key(|(c, _)| c.id);
+    let saved: Vec<String> = app.session.doc.saved_sections.iter().map(|s| s.name.clone()).collect();
+    if planes.is_empty() && saved.is_empty() {
         return;
     }
     let folder_shown = app.session.section_folder.is_none();
@@ -2806,7 +2808,15 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     let r = node_row(
         rows,
         Spec { key, ..Default::default() },
-        Row { depth, fold: Some(open), eye: Some(folder_shown), icon: "folder", label: "Analysis", dim: !folder_shown, ..Default::default() },
+        Row {
+            depth,
+            fold: Some(open),
+            eye: (!planes.is_empty()).then_some(folder_shown),
+            icon: "folder",
+            label: "Analysis",
+            dim: !folder_shown,
+            ..Default::default()
+        },
     );
     if r.fold || r.clicked {
         toggle(app, key, start_open);
@@ -2820,7 +2830,38 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     if !open {
         return;
     }
-    for (id, cutting) in planes {
+    for name in saved {
+        let shown = saved_section_shown(app, &name);
+        let key = format!("saved_section:{name}");
+        let r = node_row(
+            rows,
+            Spec { key: &key, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                eye: Some(shown),
+                icon: "section",
+                label: &name,
+                name: true,
+                rename: true,
+                dim: !shown || !folder_shown,
+                ..Default::default()
+            },
+        );
+        if r.eye {
+            set_saved_section_shown(app, &name, !shown);
+        } else if r.slow_rename {
+            start_inline_rename(app, crate::context_menu::RenameWhat::SavedSection(name.clone()), r.name_at());
+        } else if r.double {
+            crate::dialogs::edit_saved_section(app, &name);
+        }
+        inline_rename(app, rows.ui(), r.name_at(), &name);
+        if let Some(p) = r.secondary {
+            acts.menu = Some((p, Target::SavedSection { name }));
+        }
+    }
+    let unsaved: Vec<_> = planes.into_iter().filter(|(c, _)| crate::dialogs::saved_section_of(app, c).is_none()).collect();
+    for (c, cutting) in unsaved {
+        let id = c.id;
         let shown = section_plane_shown(app, id, cutting);
         let label = section_row_label(id);
         let plane_key = format!("section_plane:{id}");
@@ -2839,6 +2880,60 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
             acts.menu = Some((p, Target::Section { plane: id }));
         }
     }
+}
+
+/// Whether a saved section is on show: the section has its planes, and they cut (or come back
+/// with the hidden Analysis folder).
+pub fn saved_section_shown(app: &SolveApp, name: &str) -> bool {
+    let planes = crate::dialogs::saved_section_planes(app, name);
+    !planes.is_empty() && planes.iter().all(|c| section_plane_shown(app, c.id, app.session.section.iter().any(|o| o.id == c.id)))
+}
+
+/// Show a saved section beside the planes on show, or take its planes out of the section.
+pub fn set_saved_section_shown(app: &mut SolveApp, name: &str, shown: bool) {
+    if shown {
+        if let Err(why) = app.run("inspect.section.show", json!({ "section": name, "add": true })) {
+            app.set_status(why, true);
+        }
+        return;
+    }
+    for c in crate::dialogs::saved_section_planes(app, name) {
+        drop(app.run("inspect.section", json!({ "remove": c.id })));
+    }
+}
+
+/// Delete a saved section, and take its planes out of the section.
+pub fn delete_saved_section(app: &mut SolveApp, name: &str) {
+    set_saved_section_shown(app, name, false);
+    if let Err(why) = app.run("inspect.section.delete", json!({ "section": name })) {
+        app.set_status(why, true);
+    }
+}
+
+/// Keep one plane of the section as a saved section, named "Section N" (the first number free),
+/// and give back the name to rename it.
+pub fn save_section_plane(app: &mut SolveApp, plane: u64) -> Option<String> {
+    let name = crate::dialogs::next_section_name(&app.session);
+    if let Err(why) = app.run("inspect.section.save", json!({ "name": name, "plane": plane })) {
+        app.set_status(why, true);
+        return None;
+    }
+    app.tree.collapsed.remove("analysis");
+    app.tree.expanded.insert("analysis".into());
+    Some(name)
+}
+
+/// The menu of a saved section's row.
+pub fn saved_section_items(app: &SolveApp, name: &str) -> Vec<Item> {
+    let shown = saved_section_shown(app, name);
+    vec![
+        Item::action("ui.editSavedSection", "Edit Section Analysis", "section").with(json!({ "section": name })),
+        Item::sep(),
+        Item::action("ui.rename", "Rename", "rename").with(json!({ "section": name })),
+        Item::action("ui.deleteSavedSection", "Delete", "delete").with(json!({ "section": name })),
+        Item::sep(),
+        Item::action("ui.savedSectionVisible", "Show/Hide", "eye").key("V").with(json!({ "section": name, "visible": !shown })),
+    ]
 }
 
 /// A section plane's row in the Analysis folder (`row:Section 2`; shown translated).
@@ -2879,6 +2974,7 @@ pub fn section_items(app: &SolveApp, plane: u64) -> Vec<Item> {
     let visible = section_plane_shown(app, plane, cutting);
     vec![
         Item::action("ui.editSection", "Edit Section Analysis", "section").with(json!({ "plane": plane })),
+        Item::action("ui.saveSection", "Save", "section").with(json!({ "plane": plane })),
         Item::sep(),
         Item::action("ui.removeSectionPlane", "Delete", "delete").with(json!({ "plane": plane })),
         Item::sep(),

@@ -155,6 +155,8 @@ pub fn extrude_taper_shown(direction: usize, thin: bool, symmetric_offset: bool)
 /// Thin Extrude wall locations, as `solid.extrude` names them, and their labels.
 const WALL_SIDES: [&str; 4] = ["center", "inside", "outside", "two_sides"];
 const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
+/// What a section plane keeps: the side against its normal, the other side, or a slice about it.
+const SECTION_KEEP: [&str; 3] = ["This side", "Other side", "Slice"];
 /// Split Body's choices of what a face tool cuts with, as message ids, in the order of
 /// `Kind::Split`'s `sheet` and the command's `tool_sheet` (#9305).
 pub(crate) const SPLIT_SHEETS: [&str; 3] = ["ui.split_body.cut_with.extended", "ui.split_body.cut_with.faces", "ui.split_body.cut_with.body"];
@@ -480,6 +482,12 @@ crate::dialog_descriptor::dialog_descriptors! {
                 add: bool,
                 /// Move this plane of the section, keeping the others (Edit on several planes).
                 edit: Option<u64>,
+                /// Turn of the plane about its own x, then its turned y axis ([`section_cut`]).
+                rx: String,
+                ry: String,
+                /// Keep only a slab about the plane, `thickness` thick (both sides hidden).
+                slice: bool,
+                thickness: String,
             },
             /// Measure one or two picked items (vertices, edges, faces), or the spacing of several
             /// round ones: the result of the last measurement and the items it was for.
@@ -1432,7 +1440,17 @@ impl Dialog {
                 Dialog::new(Kind::Material { index: usize::MAX, editor: Default::default() }, vec![SelInput::new("Bodies", BODIES, true)])
             }
             "inspect.section" => Dialog::new(
-                Kind::Section { offset: length_default(s, "0"), flip: false, hatch: true, add: false, edit: None },
+                Kind::Section {
+                    offset: length_default(s, "0"),
+                    flip: false,
+                    hatch: true,
+                    add: true,
+                    edit: None,
+                    rx: "0 deg".into(),
+                    ry: "0 deg".into(),
+                    slice: false,
+                    thickness: length_default(s, "0"),
+                },
                 vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)],
             ),
             "inspect.measure" => Dialog::new(
@@ -3992,6 +4010,8 @@ fn repeatable(d: &Dialog) -> bool {
         Kind::SketchModify(k) => crate::sketch_modify_ui::repeatable(k),
         Kind::Extrude { .. } => !press_pull_extrude(d),
         Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } => true,
+        // A new section: Apply keeps it and leaves the dialog open, its plane cleared, for the next one.
+        Kind::Section { add, .. } => *add,
         _ => false,
     }
 }
@@ -5773,6 +5793,10 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         Kind::UrdfExport(_) => ("Export URDF…", "Cancel"),
         Kind::Package(_) => ("package.button", "Cancel"),
         Kind::ViewDxf { .. } | Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { .. }) => ("Export DXF…", "Cancel"),
+        // A new section is kept by Save or thrown away by Done; a section opened again is
+        // changed by Save or left as it was by Cancel.
+        Kind::Section { add: true, .. } => ("Save", "Done"),
+        Kind::Section { .. } => ("Save", "Cancel"),
         _ => ("OK", "Cancel"),
     }
 }
@@ -6313,6 +6337,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.error = None;
         d.refused = None;
         d.repeat_after_apply = false;
+        // The next section starts square to its plane, turning about the view's centre.
+        if let Kind::Section { rx, ry, .. } = &mut d.kind {
+            (*rx, *ry) = ("0 deg".into(), "0 deg".into());
+            for key in ["turn0", "pivot", "pivot_grab"] {
+                d.extra.remove(key);
+            }
+        }
         let _ = app.session.execute("select.clear", &json!({}));
     }
     if applied && d.editing.is_none() {
@@ -7382,12 +7413,6 @@ fn edges_by_body(s: &Session, picks: &[Sel]) -> Vec<(String, Vec<Vec3>)> {
     groups
 }
 
-/// Section Analysis with a section on and no plane picked: OK turns the section off (unless the
-/// plane is to be added to it or moves one of it: `keeps`).
-fn section_turns_off(s: &Session, keeps: bool, inputs: &[selection::SelInput]) -> bool {
-    !s.section.is_empty() && !keeps && selection::items(inputs, 0).is_empty()
-}
-
 /// Run the dialog's commands on the window thread, taking the Join its operation check already
 /// evaluated for them (#6901).
 fn run_primed(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
@@ -7466,9 +7491,13 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     }
     let made = crate::hole_place::holes_made(&replies);
     crate::hole_place::group_made(app, d, made);
-    if let Kind::Section { offset, flip, hatch, edit, .. } = &d.kind {
-        let made = match edit {
-            Some(id) => app.session.section.iter().find(|c| c.id == *id),
+    if let Kind::Section { offset, flip, hatch, edit, rx, ry, .. } = &d.kind {
+        // The plane made: the one edited, else the one the command says it made (an added plane
+        // takes the lowest free id, so it need not be the last).
+        let replied =
+            replies.iter().rev().find(|(cmd, _)| cmd == "inspect.section").and_then(|(_, r)| r.pointer("/section/id")).and_then(Value::as_u64);
+        let made = match edit.or(replied) {
+            Some(id) => app.session.section.iter().find(|c| c.id == id),
             None => app.session.section.last(),
         }
         .copied();
@@ -7481,6 +7510,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
                 offset: offset.clone(),
                 flip: *flip,
                 hatch: *hatch,
+                rx: rx.clone(),
+                ry: ry.clone(),
                 plane: sels(d, 0).to_vec(),
                 cut: (c.origin, c.normal),
             });
@@ -7549,13 +7580,22 @@ pub fn edit_section(app: &mut SolveApp) {
 
 /// Edit one plane of the section (`plane`, else its last): the dialog where the dialog that made
 /// that plane left it. A plane made some other way opens with the viewport's Section status from
-/// its actual geometry; without it, a section of one plane opens afresh, as the toolbar always
-/// does (a new section, in place of the old). A plane of several moves in place, keeping the
-/// others; a hidden one is shown by OK.
+/// its actual geometry. Save moves it in place, keeping the others, and keeps it as a saved
+/// section (the one it is, else a new one); a hidden one is shown.
 pub fn edit_section_plane(app: &mut SolveApp, plane: Option<u64>) {
+    app.start_section_edit();
+    let Some(mut d) = app.dialog.take() else { return };
+    if matches!(d.kind, Kind::Section { .. }) {
+        load_section_plane(app, &mut d, plane);
+    }
+    app.dialog = Some(d);
+}
+
+/// Load one plane of the section (`plane`, else its last) into an open Section Analysis dialog,
+/// as Edit opens it.
+pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u64>) {
     let mut planes: Vec<solidcraft_engine::SectionPlane> = app.session.section.iter().chain(&app.session.section_hidden).copied().collect();
     planes.sort_by_key(|c| c.id);
-    app.start_section_edit();
     let Some(plane) = (match plane {
         Some(id) => planes.iter().find(|c| c.id == id),
         None => planes.last(),
@@ -7563,24 +7603,229 @@ pub fn edit_section_plane(app: &mut SolveApp, plane: Option<u64>) {
     .copied() else {
         return;
     };
-    let edit = (planes.len() > 1).then_some(plane.id);
-    let last = app.tree.section_dialog.iter().rev().find(|last| last.id == plane.id && same_cut((plane.origin, plane.normal), last.cut)).cloned();
+    let edit = Some(plane.id);
+    if let Some(name) = saved_section_of(app, &plane) {
+        d.extra.insert("saved".into(), json!(name));
+    }
+    let last = section_draft(app, plane).cloned();
     let section_hatch = app.session.section_hatch;
     let geometry = app.preferences.viewport_section_status;
-    let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::Section { .. })) else { return };
     match last {
         Some(last) => {
             let hatch = if edit.is_some() { section_hatch } else { last.hatch };
-            d.kind = Kind::Section { offset: last.offset, flip: last.flip, hatch, add: false, edit };
+            d.kind = Kind::Section {
+                offset: last.offset,
+                flip: last.flip,
+                hatch,
+                add: false,
+                edit,
+                rx: last.rx,
+                ry: last.ry,
+                slice: false,
+                thickness: length_default(&app.session, "0"),
+            };
             if let Some(input) = d.inputs.first_mut() {
                 input.items = last.plane;
             }
         }
         None if geometry => section_from_geometry(d, plane, section_hatch, edit),
         None if edit.is_some() => {
-            d.kind = Kind::Section { offset: length_default(&app.session, "0"), flip: false, hatch: section_hatch, add: false, edit }
+            d.kind = Kind::Section {
+                offset: length_default(&app.session, "0"),
+                flip: false,
+                hatch: section_hatch,
+                add: false,
+                edit,
+                rx: "0 deg".into(),
+                ry: "0 deg".into(),
+                slice: false,
+                thickness: length_default(&app.session, "0"),
+            }
         }
         None => {}
+    }
+    // A slice opens as one, with its thickness.
+    if let Some(&t) = app.session.section_slices.get(&plane.id) {
+        set_section_slice(d, t);
+    }
+}
+
+/// Show a Section Analysis dialog's plane as a slice `t` thick (mm).
+fn set_section_slice(d: &mut Dialog, t: f64) {
+    if let Kind::Section { slice, thickness, flip, .. } = &mut d.kind {
+        let s = format!("{t:.4}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        (*slice, *flip, *thickness) = (true, false, format!("{} mm", if s.is_empty() { "0" } else { s }));
+    }
+}
+
+/// What the dialog that made this plane left (none: the plane was made some other way, or moved).
+pub(crate) fn section_draft(app: &SolveApp, plane: solidcraft_engine::SectionPlane) -> Option<&SectionDraft> {
+    app.tree.section_dialog.iter().rev().find(|last| last.id == plane.id && same_cut((plane.origin, plane.normal), last.cut))
+}
+
+/// The plane the Section Analysis dialog cuts on, turned by its X and Y Angle, and whether it is
+/// turned. Unturned it is the plane picked, with its own axes: an origin or construction plane's
+/// sketch x and y, a face's or a reloaded plane's as `Plane::from_normal` picks them. X Angle
+/// turns it about that x, then Y Angle about its y as X Angle left it (right-handed); the
+/// offset then runs along the turned normal.
+pub(crate) fn section_cut(s: &Session, d: &Dialog) -> Result<(solidcraft_kernel::api::Plane, bool), String> {
+    let base = section_base(s, d)?;
+    let [a, b] = section_angles(s, d)?;
+    let m = crate::gizmo::mul(&crate::gizmo::rotation(base.x, a), &crate::gizmo::rotation(base.y, b));
+    let x = crate::gizmo::apply(&m, base.x);
+    let y = crate::gizmo::apply(&m, base.y);
+    Ok((solidcraft_kernel::api::Plane { x, y, ..base }, a != 0.0 || b != 0.0))
+}
+
+/// The dialog's X and Y Angle, in radians.
+fn section_angles(s: &Session, d: &Dialog) -> Result<[f64; 2], String> {
+    let Kind::Section { rx, ry, .. } = &d.kind else { return Err("not a section".into()) };
+    let ang = |v: &str| match crate::length_input::eval(&s.doc, v, ValueKind::Angle) {
+        Ok(a) if a.is_finite() => Ok(a),
+        Ok(_) => Err("the angle is not a number".to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    Ok([ang(rx)?, ang(ry)?])
+}
+
+/// The plane picked (or reloaded) for the section, before its angles.
+fn section_base(s: &Session, d: &Dialog) -> Result<solidcraft_kernel::api::Plane, String> {
+    let on = |o: Vec3, n: Vec3| solidcraft_kernel::api::Plane::from_normal(o, n).ok_or_else(|| "the plane needs a normal".to_string());
+    match sels(d, 0).first() {
+        None => {
+            let p = d.extra.get("plane").ok_or("select a plane first")?;
+            let v = |k: &str| p.get(k).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|[x, y, z]| Vec3::new(x, y, z));
+            on(v("origin").unwrap_or(Vec3::ZERO), v("normal").ok_or("select a plane first")?)
+        }
+        Some(Sel::Plane { name }) if matches!(name.as_str(), "XY" | "XZ" | "YZ") => {
+            solidcraft_kernel::api::Plane::named(name).ok_or_else(|| "unknown plane".into())
+        }
+        Some(Sel::Face { body, index, point }) => {
+            let (_, n) = planar_face(s, body, *index).ok_or("the face must be planar")?;
+            on(*point, n)
+        }
+        // A construction plane keeps the reach it always had here: a feature answers to its own
+        // name before the world planes do (an older design can hold a plane named `Top`), then a
+        // datum key, then the origin aliases (#7313 review).
+        Some(Sel::Plane { name }) => solidcraft_engine::view::construction_planes(s)
+            .into_iter()
+            .find(|(_, n, _)| n == name)
+            .map(|(_, _, pl)| pl)
+            .or_else(|| plane_by_name(s, name))
+            .ok_or_else(|| "unknown plane".into()),
+        _ => Err("pick a plane or a planar face".into()),
+    }
+}
+
+/// Orbit rings on the section's plane: about its x (X Angle) and about its y as X Angle turned
+/// it (Y Angle), where the plane cuts nearest the view's centre (its ghost's centre).
+pub(crate) fn section_triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::Triad> {
+    let base = section_base(&app.session, d).ok()?;
+    // While a ring is dragged the rings keep the turn they had when the drag began: a ring drawn
+    // on a frame that turns with its own angle follows the pointer only half way.
+    let a = match d.extra.get("turn0").and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok()) {
+        Some([a0, _]) => a0,
+        None => section_angles(&app.session, d).ok()?[0],
+    };
+    // The plane's frame turned by X Angle about its x.
+    let turn = crate::gizmo::rotation(base.x, a);
+    let (x, y, n) = (base.x, crate::gizmo::apply(&turn, base.y), crate::gizmo::apply(&turn, base.normal()));
+    Some(crate::gizmo::Triad {
+        center: section_shown(app, d).map_or(base.origin, |(centre, _)| centre),
+        translate: false,
+        rotate: true,
+        frame: [x, y, n],
+        axes: [false; 3],
+        rings: [true, true, false],
+    })
+}
+
+/// Where the open Section Analysis dialog's plane cuts now, as its ghost shows it: the point of
+/// that plane nearest the point it turns about (the view's centre until the rings' centre is
+/// dragged or a ring turned), and its normal (none until a plane is picked).
+pub(crate) fn section_shown(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
+    let Kind::Section { edit, .. } = &d.kind else { return None };
+    let preview = crate::viewport::section_preview(app, d);
+    let before = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
+    let c = match edit {
+        Some(id) => preview.iter().find(|c| c.id == *id),
+        None => preview.iter().find(|c| !before(c.id)),
+    }?;
+    let p = section_pivot(d).unwrap_or(app.cam.target);
+    Some((p - c.normal * solidcraft_kernel::affine::distance_along(c.origin.into(), c.normal.into(), p.into()), c.normal))
+}
+
+/// The point the section's plane turns about, once set.
+fn section_pivot(d: &Dialog) -> Option<Vec3> {
+    let [x, y, z] = d.extra.get("pivot").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok())?;
+    Some(Vec3::new(x, y, z))
+}
+
+/// A drag on the rings' centre moves the point the plane turns about over the plane, under the
+/// pointer (`ray`, from the eye).
+pub(crate) fn section_pivot_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo::Drag, ray: (Vec3, Vec3)) {
+    if g.handle != crate::gizmo::Handle::Ball {
+        return;
+    }
+    let Some((c, n)) = section_shown(app, d) else { return };
+    let (eye, dir) = ray;
+    // Where the pointer's ray meets the plane (the kernel's distances along its normal).
+    let along = |from: Vec3, to: Vec3| solidcraft_kernel::affine::distance_along(from.into(), n.into(), to.into());
+    let towards = along(Vec3::ZERO, dir);
+    if towards.abs() < 1e-9 {
+        return;
+    }
+    let hit = eye + dir * (along(eye, c) / towards);
+    // Held where it was grabbed, not jumping to the pointer.
+    if g.started || !d.extra.contains_key("pivot_grab") {
+        d.extra.insert("pivot_grab".into(), json!([c.x - hit.x, c.y - hit.y, c.z - hit.z]));
+    }
+    let [gx, gy, gz] = d.extra.get("pivot_grab").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).unwrap_or_default();
+    d.extra.insert("pivot".into(), json!([hit.x + gx, hit.y + gy, hit.z + gz]));
+    if g.done {
+        d.extra.remove("pivot_grab");
+    }
+}
+
+/// A drag on a section ring: its angle is what it was when the drag began plus the turn.
+pub(crate) fn section_ring_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo::Drag) {
+    let crate::gizmo::Change::Rotate { axis, angle } = g.change else { return };
+    if (g.started || !d.extra.contains_key("turn0"))
+        && let Ok(a) = section_angles(&app.session, d)
+    {
+        d.extra.insert("turn0".into(), json!(a));
+        // The plane turns about the rings' centre: that point stays on it.
+        if let Some((c, _)) = section_shown(app, d) {
+            d.extra.insert("pivot".into(), json!([c.x, c.y, c.z]));
+        }
+    }
+    let a0: [f64; 2] = d.extra.get("turn0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    if let Kind::Section { rx, ry, .. } = &mut d.kind
+        && let (Some(field), Some(from)) = ([rx, ry].into_iter().nth(axis), a0.get(axis))
+    {
+        // Any angle, held at a multiple of 5° within a degree of it (free with the modifier).
+        let to = if crate::tool_modifiers::manipulator_free() { from + angle } else { crate::gizmo::sticky_angle(from + angle) };
+        let s = format!("{:.4}", to.to_degrees());
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        *field = format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s });
+    }
+    // The distance that keeps the rings' centre on the turned plane (a positive one moves the cut
+    // against the normal), written only when it changes.
+    if let Some(p) = section_pivot(d)
+        && let Ok((cut, _)) = section_cut(&app.session, d)
+    {
+        let to = solidcraft_kernel::affine::distance_along(p.into(), cut.normal().into(), cut.origin.into());
+        if let Kind::Section { offset, .. } = &mut d.kind
+            && crate::length_input::eval(&app.session.doc, offset, ValueKind::Length).map_or(true, |v| (v - to).abs() > 1e-6)
+        {
+            let s = format!("{to:.4}");
+            let s = s.trim_end_matches('0').trim_end_matches('.');
+            *offset = format!("{} mm", if s == "-0" || s.is_empty() { "0" } else { s });
+        }
+    }
+    if g.done {
+        d.extra.remove("turn0");
     }
 }
 
@@ -7592,7 +7837,17 @@ fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane,
     let Some((_, distance, canonical)) = crate::viewport_status::section_coordinates(o, n) else { return };
     let flip = n.iter().zip(canonical).map(|(a, b)| a * b).sum::<f64>() < 0.0;
     // A positive distance moves the cut against the normal.
-    d.kind = Kind::Section { offset: format!("{} mm", 0.0 - distance), flip, hatch, add: false, edit };
+    d.kind = Kind::Section {
+        offset: format!("{} mm", 0.0 - distance),
+        flip,
+        hatch,
+        add: false,
+        edit,
+        rx: "0 deg".into(),
+        ry: "0 deg".into(),
+        slice: false,
+        thickness: "0 mm".into(),
+    };
     if let Some(input) = d.inputs.first_mut() {
         input.items.clear();
     }
@@ -7600,14 +7855,69 @@ fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane,
     d.extra.insert("plane".into(), json!({"origin": base, "normal": canonical}));
 }
 
-/// Load the section on show into the open Section Analysis dialog (its last plane, as Edit does),
-/// so the dialog's preview and OK stand for it rather than for the plane it opened with.
-pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog) {
-    let mut planes: Vec<solidcraft_engine::SectionPlane> = app.session.section.iter().chain(&app.session.section_hidden).copied().collect();
-    planes.sort_by_key(|c| c.id);
-    let Some(plane) = planes.last().copied() else { return };
-    let edit = (planes.len() > 1).then_some(plane.id);
-    section_from_geometry(d, plane, app.session.section_hatch, edit);
+/// The first "Section N" no saved section of the design is called.
+pub(crate) fn next_section_name(s: &Session) -> String {
+    (1..)
+        .map(|n| tr!("section.plane_row", n = &n.to_string()).to_string())
+        .find(|name| !s.doc.saved_sections.iter().any(|x| &x.name == name))
+        .unwrap_or_default()
+}
+
+/// Whether a plane of the section is a saved one: the same cut, and the same slice if any.
+fn same_plane(app: &SolveApp, c: &solidcraft_engine::SectionPlane, p: &solidcraft_engine::doc::SavedSectionPlane) -> bool {
+    same_cut((c.origin, c.normal), (p.origin, p.normal)) && app.session.section_slices.get(&c.id).copied() == p.slice
+}
+
+/// The saved section a plane of the section is (one of its planes is that cut), if any.
+pub(crate) fn saved_section_of(app: &SolveApp, c: &solidcraft_engine::SectionPlane) -> Option<String> {
+    app.session.doc.saved_sections.iter().find(|x| x.planes.iter().any(|p| !p.hidden && same_plane(app, c, p))).map(|x| x.name.clone())
+}
+
+/// The planes of the section a saved section is, on show or hidden.
+pub(crate) fn saved_section_planes(app: &SolveApp, name: &str) -> Vec<solidcraft_engine::SectionPlane> {
+    let Some(saved) = app.session.doc.saved_sections.iter().find(|x| x.name == name) else { return Vec::new() };
+    app.session
+        .section
+        .iter()
+        .chain(&app.session.section_hidden)
+        .filter(|c| saved.planes.iter().any(|p| !p.hidden && same_plane(app, c, p)))
+        .copied()
+        .collect()
+}
+
+/// Open the Section Analysis dialog on a saved section: on its plane where the section has it,
+/// else on the plane it keeps (Save then shows it again).
+pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
+    if let Some(c) = saved_section_planes(app, name).first().copied() {
+        edit_section_plane(app, Some(c.id));
+        // A saved section always opens on its plane, if not as a dialog left it, as it stands.
+        let hatch = app.session.section_hatch;
+        if let Some(d) = app.dialog.as_mut()
+            && matches!(d.kind, Kind::Section { .. })
+        {
+            if !d.extra.contains_key("plane") && !d.inputs.first().is_some_and(|i| !i.items.is_empty()) {
+                section_from_geometry(d, c, hatch, Some(c.id));
+                if let Some(&t) = app.session.section_slices.get(&c.id) {
+                    set_section_slice(d, t);
+                }
+            }
+            // Save keeps the section opened, even where another one has the same cut.
+            d.extra.insert("saved".into(), json!(name));
+        }
+        return;
+    }
+    let Some(saved) = app.session.doc.saved_sections.iter().find(|x| x.name == name).cloned() else { return };
+    let Some(p) = saved.planes.iter().find(|p| !p.hidden).or(saved.planes.first()) else { return };
+    app.start_section_edit();
+    let Some(mut d) = app.dialog.take() else { return };
+    if matches!(d.kind, Kind::Section { .. }) {
+        section_from_geometry(&mut d, solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal }, saved.hatch, None);
+        if let Some(t) = p.slice {
+            set_section_slice(&mut d, t);
+        }
+        d.extra.insert("saved".into(), json!(name));
+    }
+    app.dialog = Some(d);
 }
 
 /// What the Section Analysis dialog's OK made for one plane (its id): its distance, flip and
@@ -7619,6 +7929,8 @@ pub struct SectionDraft {
     pub offset: String,
     pub flip: bool,
     pub hatch: bool,
+    pub rx: String,
+    pub ry: String,
     pub plane: Vec<Sel>,
     pub cut: (Vec3, Vec3),
 }
@@ -8897,39 +9209,27 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             let name = s.doc.material_names().get(*index).cloned().ok_or_else(|| tr!("material.selection.choose").to_string())?;
             ("material.assign", json!({"bodies": sels(d, 0).body_names(), "material": name}))
         }
-        Kind::Section { offset, flip, hatch, add, edit } => {
-            if section_turns_off(s, *add || edit.is_some() || d.extra.contains_key("plane"), &d.inputs) {
-                return Ok(vec![("inspect.section".into(), json!({"clear": true}))]);
-            }
+        Kind::Section { offset, flip, hatch, edit, slice, thickness, .. } => {
             if !d.extra.contains_key("plane") {
                 need(0, "a plane or planar face")?;
             }
+            let (cut, turned) = section_cut(s, d)?;
+            // An origin plane goes by name while it is not turned: the reply then gives its axis.
             let plane = match sels(d, 0).first() {
-                None if d.extra.contains_key("plane") => d.extra.get("plane").cloned().ok_or("select a plane first")?,
-                Some(Sel::Plane { name }) if matches!(name.as_str(), "XY" | "XZ" | "YZ") => json!(name),
-                Some(Sel::Face { body, index, point }) => {
-                    let (_, n) = planar_face(s, body, *index).ok_or("the face must be planar")?;
-                    json!({"origin": pt(*point), "normal": pt(n)})
-                }
-                Some(Sel::Plane { name }) => {
-                    // A construction plane keeps the reach it always had here: a feature answers
-                    // to its own name before the world planes do (an older design can hold a
-                    // plane named `Top`), then a datum key, then the origin aliases (#7313 review).
-                    let pl = solidcraft_engine::view::construction_planes(s)
-                        .into_iter()
-                        .find(|(_, n, _)| n == name)
-                        .map(|(_, _, pl)| pl)
-                        .or_else(|| plane_by_name(s, name))
-                        .ok_or("unknown plane")?;
-                    json!({"origin": pt(pl.origin), "normal": pt(pl.normal())})
-                }
-                _ => return Err("pick a plane or a planar face".into()),
+                Some(Sel::Plane { name }) if !turned && matches!(name.as_str(), "XY" | "XZ" | "YZ") => json!(name),
+                _ => json!({"origin": pt(cut.origin), "normal": pt(cut.normal())}),
             };
-            let mut p = json!({"plane": plane, "offset": offset, "flip": flip, "hatch": hatch});
-            if let Some(id) = edit {
-                p["replace"] = json!(id);
-            } else if *add {
-                p["add"] = json!(true);
+            // Save keeps it as a saved section of the design: the one opened, else the next
+            // "Section N". It joins the planes on show, or moves the one opened.
+            let name = d.extra.get("saved").and_then(Value::as_str).map_or_else(|| next_section_name(s), str::to_string);
+            let mut p = json!({"plane": plane, "offset": offset, "flip": flip, "hatch": hatch, "save": name});
+            if *slice {
+                p["slice"] = json!(thickness);
+                p["flip"] = json!(false);
+            }
+            match edit {
+                Some(id) => p["replace"] = json!(id),
+                None => p["add"] = json!(true),
             }
             ("inspect.section", p)
         }
