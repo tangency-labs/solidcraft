@@ -157,13 +157,14 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     let touches: Vec<_> = raw
         .events
         .iter()
-        .filter_map(|e| match e {
-            Event::Touch { device_id, id, phase, pos, .. } => Some((*device_id, *id, *phase, *pos)),
+        .enumerate()
+        .filter_map(|(index, e)| match e {
+            Event::Touch { device_id, id, phase, pos, .. } => Some((index, *device_id, *id, *phase, *pos)),
             _ => None,
         })
         .collect();
     let mut pen_touches = Vec::new();
-    for (device, id, phase, pos) in touches {
+    for (index, device, id, phase, pos) in touches {
         let fingers = &mut app.viewport.fingers;
         let pen = taps.stylus.contains(&id) || (phase != TouchPhase::Start && fingers.pens.contains(&id));
         if phase == TouchPhase::Start {
@@ -178,7 +179,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                 TouchPhase::End | TouchPhase::Cancel => fingers.pens.retain(|p| *p != id),
                 _ => {}
             }
-            pen_touches.push(id);
+            pen_touches.push(index);
             continue;
         }
         if !pencil {
@@ -347,11 +348,12 @@ fn palm(
 /// primary press just before the touch, for `touchend` a primary release and the pointer gone.
 /// The pen's own pointer events already press and release, so each pen tap is then one click,
 /// not the two (a double-click) that egui would otherwise count, and the hover stays.
-fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[egui::TouchId]) {
+fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[usize]) {
     let mut kept: Vec<Event> = Vec::with_capacity(raw.events.len());
-    for e in raw.events.drain(..) {
+    for (index, e) in raw.events.drain(..).enumerate() {
         match &e {
-            Event::Touch { id, phase, .. } if pen_touches.contains(id) => {
+            // An ended pen and a new finger can share an id in this frame.
+            Event::Touch { phase, .. } if pen_touches.contains(&index) => {
                 // eframe pushes what it makes of a touch right before the touch itself: one of
                 // each, so the pen's own press or release before them stays.
                 let pressed = |k: &Event| matches!(k, Event::PointerButton { button: PointerButton::Primary, pressed: true, .. });
