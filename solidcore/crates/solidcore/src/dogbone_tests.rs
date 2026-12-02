@@ -909,6 +909,9 @@ fn a_far_circle_keeps_its_chord_and_a_tangent_one_touches() {
     );
     let touch = wall_chord(Vec3::new(4.0, 1.0 + f64::EPSILON, 0.0), Vec3::X, 1.0);
     assert_eq!(touch, Some((4.0, 4.0)));
-    assert_eq!(wall_chord(Vec3::new(4.0, 1.0 + 1e-9, 0.0), Vec3::X, 1.0), None);
+    assert_eq!(
+        wall_chord(Vec3::new(4.0, 1.0 + 1e-9, 0.0), Vec3::X, 1.0),
+        None
+    );
     assert_eq!(wall_chord(Vec3::X * -far, Vec3::X, 1.0), None);
 }

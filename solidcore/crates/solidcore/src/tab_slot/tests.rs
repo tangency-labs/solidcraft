@@ -1104,6 +1104,10 @@ fn root_reliefs_that_meet_across_a_tab_skip_it() {
     assert_eq!(wide(1.0), None);
     // The K8 tab (10 wide, r = 1.5) keeps its roots in every style.
     for style in [dogbone::Style::Normal, TBONE_LONGER, TBONE_SHORTER] {
-        assert_eq!(roots_skip(20.0, 10.0, &roots(style, (20.0, 20.0))), None, "{style:?}");
+        assert_eq!(
+            roots_skip(20.0, 10.0, &roots(style, (20.0, 20.0))),
+            None,
+            "{style:?}"
+        );
     }
 }
