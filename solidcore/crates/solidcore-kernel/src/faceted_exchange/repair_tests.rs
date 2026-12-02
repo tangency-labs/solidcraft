@@ -1,0 +1,454 @@
+use super::*;
+use crate::faceted_exchange::mend::shown_closed;
+
+const NEVER: &dyn Fn() -> bool = &|| false;
+
+/// A closed box from `low` to `high`, facing out.
+fn cuboid(low: V3, high: V3) -> (Vec<V3>, Vec<Tri>) {
+    let [x0, y0, z0] = low;
+    let [x1, y1, z1] = high;
+    let points = vec![
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x1, y1, z0],
+        [x0, y1, z0],
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y1, z1],
+        [x0, y1, z1],
+    ];
+    let triangles = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+    ];
+    (points, triangles)
+}
+
+/// A closed prism of `sides` round a circle of `radius` (mm) from z = 0 to `height`, facing out;
+/// each cap is a fan about its centre. The bottom cap's triangles come first.
+fn cylinder(sides: u32, radius: f64, height: f64) -> (Vec<V3>, Vec<Tri>) {
+    let mut points = vec![[0.0, 0.0, 0.0], [0.0, 0.0, height]];
+    for i in 0..sides {
+        let a = std::f64::consts::TAU * f64::from(i) / f64::from(sides);
+        points.push([radius * a.cos(), radius * a.sin(), 0.0]);
+        points.push([radius * a.cos(), radius * a.sin(), height]);
+    }
+    let low = |i: u32| 2 + 2 * (i % sides);
+    let high = |i: u32| 3 + 2 * (i % sides);
+    let mut triangles = Vec::new();
+    for i in 0..sides {
+        triangles.push([0, low(i + 1), low(i)]);
+    }
+    for i in 0..sides {
+        triangles.push([1, high(i), high(i + 1)]);
+        triangles.push([low(i), low(i + 1), high(i + 1)]);
+        triangles.push([low(i), high(i + 1), high(i)]);
+    }
+    (points, triangles)
+}
+
+/// A closed sphere of `radius` (mm) about the origin in `rings` bands of `segments` facets,
+/// facing out. The first `segments` triangles are the fan round the south pole.
+fn sphere(rings: u32, segments: u32, radius: f64) -> (Vec<V3>, Vec<Tri>) {
+    let mut points = vec![[0.0, 0.0, -radius], [0.0, 0.0, radius]];
+    for r in 1..rings {
+        let polar = std::f64::consts::PI * f64::from(r) / f64::from(rings);
+        for s in 0..segments {
+            let a = std::f64::consts::TAU * f64::from(s) / f64::from(segments);
+            points.push([
+                radius * polar.sin() * a.cos(),
+                radius * polar.sin() * a.sin(),
+                -radius * polar.cos(),
+            ]);
+        }
+    }
+    let at = |r: u32, s: u32| 2 + (r - 1) * segments + s % segments;
+    let mut triangles = Vec::new();
+    for s in 0..segments {
+        triangles.push([0, at(1, s + 1), at(1, s)]);
+    }
+    for r in 1..rings - 1 {
+        for s in 0..segments {
+            triangles.push([at(r, s), at(r, s + 1), at(r + 1, s + 1)]);
+            triangles.push([at(r, s), at(r + 1, s + 1), at(r + 1, s)]);
+        }
+    }
+    for s in 0..segments {
+        triangles.push([1, at(rings - 1, s), at(rings - 1, s + 1)]);
+    }
+    (points, triangles)
+}
+
+fn volume(points: &[V3], triangles: &[Tri]) -> f64 {
+    Mesh::new(points.to_vec(), triangles.to_vec()).volume_mm3()
+}
+
+fn repaired(points: &[V3], triangles: &[Tri]) -> Repaired {
+    repair(points, triangles, NEVER).unwrap()
+}
+
+/// The repaired mesh is closed, faces out and holds `expected` mm³.
+fn assert_solid(r: &Repaired, expected: f64, within: f64) {
+    assert!(r.report.closed(), "{:?}", r.report);
+    assert!(shown_closed(&r.mesh), "{:?}", r.report);
+    let v = r.mesh.volume_mm3();
+    assert!(
+        (v - expected).abs() <= within,
+        "volume {v}, expected {expected} ± {within}"
+    );
+}
+
+#[test]
+fn a_closed_mesh_comes_back_as_it_was() {
+    let (points, triangles) = cuboid([0.0; 3], [10.0, 20.0, 30.0]);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 6000.0, 1e-9);
+    assert_eq!(
+        r.report,
+        RepairReport {
+            triangles_before: 12,
+            triangles_after: 12,
+            ..RepairReport::default()
+        }
+    );
+}
+
+#[test]
+fn a_missing_face_is_filled_flat_with_two_triangles() {
+    let (points, mut triangles) = cuboid([0.0; 3], [10.0, 10.0, 10.0]);
+    triangles.drain(2..4);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+    assert_eq!(
+        (
+            r.report.holes_filled,
+            r.report.triangles_added,
+            r.report.triangles_after
+        ),
+        (1, 2, 12)
+    );
+}
+
+#[test]
+fn a_missing_cap_is_filled_in_its_plane_and_the_rest_keeps_its_place() {
+    for sides in [5, 24, 96] {
+        let (points, triangles) = cylinder(sides, 8.0, 15.0);
+        let whole = volume(&points, &triangles);
+        let open = triangles[sides as usize..].to_vec();
+        let r = repaired(&points, &open);
+        assert_solid(&r, whole, whole * 1e-12);
+        assert_eq!(r.report.holes_filled, 1);
+        assert_eq!(
+            r.report.triangles_added,
+            sides as usize - 2,
+            "the cap's own corners, no new ones"
+        );
+        // Every facet of the fill lies in the cap's plane.
+        for t in &r.mesh.triangles {
+            let z = t.map(|i| r.mesh.positions[i as usize][2]);
+            assert!(
+                z.iter().all(|z| z.abs() < 1e-12) || z.iter().any(|z| *z > 1e-12),
+                "{z:?}"
+            );
+        }
+        // No corner moved.
+        for p in &r.mesh.positions {
+            assert!(
+                points.iter().any(|q| q == p),
+                "{p:?} is not a corner of the mesh given"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hole_too_large_for_the_optimal_fill_is_filled_ear_by_ear() {
+    let sides = MOST_OPTIMAL as u32 + 100;
+    let (points, triangles) = cylinder(sides, 40.0, 5.0);
+    let whole = volume(&points, &triangles);
+    let r = repaired(&points, &triangles[sides as usize..]);
+    assert_solid(&r, whole, whole * 1e-12);
+    assert_eq!(r.report.triangles_added, sides as usize - 2);
+}
+
+#[test]
+fn a_hole_in_a_curved_surface_is_filled_close_to_it() {
+    let (points, triangles) = sphere(24, 32, 10.0);
+    let whole = volume(&points, &triangles);
+    // The south pole's fan and the band above it gone: a hole of 32 edges on a curved rim.
+    let open = triangles[32 + 64..].to_vec();
+    let r = repaired(&points, &open);
+    // The fill spans the hole: it leaves out at most the spherical cap it stands for.
+    let h = 10.0 * (1.0 - (std::f64::consts::TAU / 24.0).cos());
+    let cap = std::f64::consts::PI * h * h * (30.0 - h) / 3.0;
+    assert_solid(&r, whole, cap);
+    assert_eq!(r.report.holes_filled, 1);
+}
+
+#[test]
+fn turned_doubled_and_split_corners_are_put_right() {
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0, 10.0, 10.0]);
+    // Two facets turned inside out, one facet given twice.
+    for t in [1, 7] {
+        triangles[t].swap(1, 2);
+    }
+    triangles.push(triangles[4]);
+    // The top's corners written again, a fraction of a micrometre off, for its two facets.
+    let base = points.len() as u32;
+    for i in 4..8 {
+        let p = points[i];
+        points.push([p[0] + 3e-4, p[1] - 2e-4, p[2] + 1e-4]);
+    }
+    triangles[2] = [base, base + 1, base + 2];
+    triangles[3] = [base, base + 2, base + 3];
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-2);
+    assert_eq!(r.report.triangles_after, 12);
+}
+
+#[test]
+fn a_fin_of_two_facets_that_face_each_other_goes() {
+    // round_maze_simple_master.stl (#22922): a closed mesh with one sliver given twice, the two
+    // copies facing each other, so two edges have four triangles.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0, 10.0, 10.0]);
+    points.push([5.0, 5.0, 10.0]);
+    triangles.push([4, 5, 8]);
+    triangles.push([4, 8, 5]);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+}
+
+#[test]
+fn loose_open_debris_goes_and_a_small_closed_part_stays() {
+    let (mut points, mut triangles) = cuboid([0.0; 3], [100.0, 100.0, 100.0]);
+    let (small, small_triangles) = cuboid([200.0, 0.0, 0.0], [201.0, 1.0, 1.0]);
+    let base = points.len() as u32;
+    points.extend(small);
+    triangles.extend(small_triangles.iter().map(|t| t.map(|i| i + base)));
+    // A stray facet and a stray strip of two, apart from both.
+    let base = points.len() as u32;
+    points.extend([
+        [300.0, 0.0, 0.0],
+        [301.0, 0.0, 0.0],
+        [300.0, 1.0, 0.0],
+        [310.0, 0.0, 0.0],
+        [311.0, 0.0, 0.0],
+        [311.0, 0.0, 1.0],
+        [310.0, 0.0, 1.0],
+    ]);
+    triangles.push([base, base + 1, base + 2]);
+    triangles.push([base + 3, base + 4, base + 5]);
+    triangles.push([base + 3, base + 5, base + 6]);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1e6 + 1.0, 1e-6);
+    assert_eq!(r.report.triangles_after, 24);
+}
+
+#[test]
+fn a_cavity_stays_a_cavity_when_its_hole_is_filled() {
+    let (mut points, mut triangles) = cuboid([0.0; 3], [30.0, 30.0, 30.0]);
+    let (inner, inner_triangles) = cuboid([10.0; 3], [20.0; 3]);
+    let base = points.len() as u32;
+    points.extend(inner);
+    // The cavity's skin looks into it, and one of its faces is missing.
+    triangles.extend(
+        inner_triangles
+            .iter()
+            .skip(2)
+            .map(|&[a, b, c]| [a + base, c + base, b + base]),
+    );
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 27000.0 - 1000.0, 1e-9);
+    assert_eq!(r.report.holes_filled, 1);
+}
+
+#[test]
+fn two_holes_that_touch_at_a_corner_are_filled_as_two() {
+    // The top of a box in four squares round its centre: two opposite squares are gone, so two
+    // holes of four edges meet at the centre and nowhere else.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0, 10.0, 10.0]);
+    triangles.drain(2..4);
+    points.extend([
+        [5.0, 5.0, 10.0],
+        [5.0, 0.0, 10.0],
+        [10.0, 5.0, 10.0],
+        [5.0, 10.0, 10.0],
+        [0.0, 5.0, 10.0],
+    ]);
+    let (centre, front, right, back, left) = (8, 9, 10, 11, 12);
+    // The square from x 5 to 10, y 0 to 5, and the one from x 0 to 5, y 5 to 10.
+    triangles.extend([
+        [front, 5, right],
+        [front, right, centre],
+        [left, centre, back],
+        [left, back, 7],
+    ]);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+    assert_eq!(r.report.holes_filled, 2);
+}
+
+#[test]
+fn a_lone_sheet_is_not_closed_onto_its_own_back() {
+    // Two facets alone bound no material: filling their rim would give them a back of the
+    // same shape and a "solid" of no volume. The sheet stays open, and is counted.
+    let points = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [5.0, 0.0, 0.0],
+    ];
+    let r = repaired(&points, &[[0, 1, 2], [1, 3, 2]]);
+    assert!(!r.report.closed());
+    assert_eq!(
+        (
+            r.report.open_edges,
+            r.report.holes_filled,
+            r.report.triangles_after
+        ),
+        (4, 0, 2)
+    );
+}
+
+#[test]
+fn malformed_input_and_cancelling_are_refused() {
+    let (points, triangles) = cuboid([0.0; 3], [1.0; 3]);
+    assert_eq!(
+        repair(&points, &[], NEVER).unwrap_err(),
+        RepairError::Invalid
+    );
+    assert_eq!(
+        repair(&points, &[[0, 1, 99]], NEVER).unwrap_err(),
+        RepairError::Invalid
+    );
+    let mut bad = points.clone();
+    bad[3][1] = f64::NAN;
+    assert_eq!(
+        repair(&bad, &triangles, NEVER).unwrap_err(),
+        RepairError::Invalid
+    );
+    assert_eq!(
+        repair(&points, &triangles, &|| true).unwrap_err(),
+        RepairError::Cancelled
+    );
+    assert_eq!(
+        repair(&points, &vec![[0, 1, 2]; MOST_TRIANGLES + 1], NEVER).unwrap_err(),
+        RepairError::Limit
+    );
+}
+
+#[test]
+fn loops_part_where_a_corner_has_two_ways_on() {
+    // A figure of eight through corner 0: 0→1→2→0 and 0→3→4→0.
+    let onward = BTreeMap::from([
+        (0, vec![1, 3]),
+        (1, vec![2]),
+        (2, vec![0]),
+        (3, vec![4]),
+        (4, vec![0]),
+    ]);
+    let (mut found, dead) = loops(onward);
+    assert!(dead.is_empty());
+    for l in &mut found {
+        let least = l
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, c)| **c)
+            .map_or(0, |(i, _)| i);
+        l.rotate_left(least);
+    }
+    found.sort();
+    assert_eq!(found, vec![vec![0, 1, 2], vec![0, 3, 4]]);
+}
+
+/// Local check on real files (not committed): REPAIR_STL=path cargo test --release ... -- --ignored
+#[test]
+#[ignore]
+fn zz_real_file() {
+    let path = std::env::var("REPAIR_STL").unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mut soup: Vec<V3> = Vec::new();
+    let ascii = bytes.starts_with(b"solid")
+        && std::str::from_utf8(&bytes[..bytes.len().min(2000)])
+            .map_or(false, |t| t.contains("facet"));
+    if ascii {
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines() {
+            let l = line.trim();
+            if let Some(rest) = l.strip_prefix("vertex") {
+                let v: Vec<f64> = rest
+                    .split_whitespace()
+                    .map(|x| x.parse().unwrap())
+                    .collect();
+                soup.push([v[0], v[1], v[2]]);
+            }
+        }
+    } else {
+        let n = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+        for i in 0..n {
+            let at = 84 + i * 50 + 12;
+            for k in 0..3 {
+                let f = |o: usize| {
+                    f64::from(f32::from_le_bytes(
+                        bytes[at + k * 12 + o..at + k * 12 + o + 4]
+                            .try_into()
+                            .unwrap(),
+                    ))
+                };
+                soup.push([f(0), f(4), f(8)]);
+            }
+        }
+    }
+    // Exact weld, as Insert Mesh does.
+    let mut ids: HashMap<[u64; 3], u32> = HashMap::new();
+    let mut points = Vec::new();
+    let mut tris = Vec::new();
+    for t in soup.chunks(3) {
+        let c: Vec<u32> = t
+            .iter()
+            .map(|p| {
+                *ids.entry(p.map(f64::to_bits)).or_insert_with(|| {
+                    points.push(*p);
+                    points.len() as u32 - 1
+                })
+            })
+            .collect();
+        if c[0] != c[1] && c[1] != c[2] && c[0] != c[2] {
+            tris.push([c[0], c[1], c[2]]);
+        }
+    }
+    let uses = edge_uses(&tris);
+    let before_open = uses.values().filter(|n| **n == 1).count();
+    let before_crowded = uses.values().filter(|n| **n > 2).count();
+    let mut dir: HashMap<(u32, u32), i32> = HashMap::new();
+    for t in &tris {
+        for (a, b) in sides(*t) {
+            *dir.entry(key(a, b)).or_insert(0) += if a < b { 1 } else { -1 };
+        }
+    }
+    let misoriented = uses.iter().filter(|(k, n)| **n == 2 && dir[k] != 0).count();
+    let start = std::time::Instant::now();
+    let r = repair(&points, &tris, NEVER);
+    let took = start.elapsed();
+    eprintln!("FILE {path}\n  in: {} tris, {} corners, open {before_open}, crowded {before_crowded}, misoriented {misoriented}, volume {:.3}", tris.len(), points.len(), volume(&points, &tris));
+    match r {
+        Ok(r) => eprintln!(
+            "  out: {:?}\n  shown_closed {} volume {:.3} took {:.2?}",
+            r.report,
+            shown_closed(&r.mesh),
+            r.mesh.volume_mm3(),
+            took
+        ),
+        Err(e) => eprintln!("  error {e:?} took {took:.2?}"),
+    }
+}
