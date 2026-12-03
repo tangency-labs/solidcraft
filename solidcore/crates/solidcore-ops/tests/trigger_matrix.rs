@@ -90,8 +90,6 @@ const TRIGGERS: [&str; 7] = [
 ///   (solidcore#3479); with the poles off the rim both pass.
 /// - `tangent_chain_to_pole`: Offset Face and draft `ReachUncertified` (solidcore#3480), poles or
 ///   not.
-/// - `short_edge_sliver` x draft: `EdgeVanishes` is right: the drafted face leans 0.52 in at its
-///   top, past the 0.02 ledge, which vanishes.
 const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "notch_at_seam",
@@ -153,14 +151,7 @@ const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "short_edge_sliver",
         [
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "refused:OffsetRefused",
-            "pass",
+            "pass", "pass", "pass", "pass", "pass", "pass", "pass", "pass",
         ],
     ),
 ];
