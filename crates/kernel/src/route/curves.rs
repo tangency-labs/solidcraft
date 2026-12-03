@@ -2,7 +2,7 @@
 //! `solidcraft_kernel::curves`: free curves queried, fit and control splines checked and fitted,
 //! pcurves evaluated, point lists matched.
 
-use solidcore_record::brep::{Curve, Curve2};
+use solidcore_record::brep::{Curve, Curve2, Frame};
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
 use solidcraft_kernel_api::{Curves, OpKind};
@@ -103,6 +103,13 @@ pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, Curv
     match which(OpKind::Curves) {
         Which::Solidcore => Solidcore.arc_length(curve, interval),
     }
+}
+
+/// Exact length of the whole ellipse about `center` with unit axes `x_axis` and `y_axis` and
+/// `radii` along them, so a caller measures one without naming the kernel's curve types.
+pub fn ellipse_length(center: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3], radii: [f64; 2]) -> Result<f64, CurveRefused> {
+    let ellipse = Curve::Ellipse { frame: Frame { origin: center, x_axis, y_axis }, radii };
+    arc_length(&ellipse, Some([0.0, std::f64::consts::TAU]))
 }
 
 /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length from
@@ -360,6 +367,16 @@ mod tests {
         // a refusal carries solidcore's words whole
         let words = curve::arc_through([[0.0; 3], [0.0; 3], [0.0; 3]]).unwrap_err().to_string();
         assert_eq!(arc_through([[0.0; 3], [0.0; 3], [0.0; 3]]), Err(CurveRefused(words)));
+    }
+
+    #[test]
+    fn an_ellipse_length_is_its_routed_arc_length() {
+        let (center, x, y) = ([1.0, 2.0, 3.0], [0.0, 0.6, 0.8], [1.0, 0.0, 0.0]);
+        let ellipse = Curve::Ellipse { frame: Frame { origin: center, x_axis: x, y_axis: y }, radii: [7.0, 3.0] };
+        let len = ellipse_length(center, x, y, [7.0, 3.0]).unwrap();
+        assert_eq!(len, curve::arc_length(&ellipse, Some([0.0, std::f64::consts::TAU])).unwrap());
+        // equal radii make a circle, 2πr round
+        assert!((ellipse_length(center, x, y, [5.0, 5.0]).unwrap() - 10.0 * std::f64::consts::PI).abs() < 1e-9);
     }
 
     #[test]
