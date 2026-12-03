@@ -201,6 +201,17 @@ fn a_label_whose_face_starts_past_its_frames_x_axis_keeps_its_numbers() {
             radius_at_origin: 10.0,
             half_angle: 0.25,
         },
+        // a drill point's cone: its apex at the frame's origin, so the form's first row of
+        // control points lies on the axis
+        Record::Cone {
+            frame: Frame {
+                origin: [30.0, -73.991_393_809_724_5, -25.0],
+                x_axis: [0.877_582_561_890_372_2, 0.0, -0.479_425_538_604_204_1],
+                y_axis: [0.479_425_538_604_204_1, 0.0, 0.877_582_561_890_372_2],
+            },
+            radius_at_origin: 0.0,
+            half_angle: 1.029_744_258_676_658,
+        },
     ];
     for label in &labels {
         for angles in [
