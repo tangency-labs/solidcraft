@@ -14,7 +14,8 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
-    AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternDistance, PatternKind, PlaneRef, ProfileSel, ThinSide,
+    AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternAddress, PatternDistance, PatternKind, PatternMember,
+    PlaneRef, ProfileSel, ThinSide,
 };
 use solidcraft_engine::geom::Aabb3;
 
@@ -864,6 +865,14 @@ pub struct Dialog {
     /// The placements a pattern's body objects make up whole, for its offer to pattern those
     /// components instead ([`crate::pattern_components`]).
     pub(crate) whole_components: Option<crate::pattern_components::WholeCache>,
+    /// Whole pattern placements left out, stored independently of their displayed numbers.
+    skipped_pattern_slots: Vec<PatternAddress>,
+    /// Individual members left out of their pattern copies.
+    skipped_pattern_members: Vec<PatternMember>,
+    /// The pattern's temporary viewport selection mode.
+    pattern_skip_selecting: bool,
+    /// Keeps marker jobs attached to this editor, including while its dialog is cloned.
+    pub(crate) pattern_marker_owner: std::sync::Arc<()>,
     /// The multi-pick input whose picked items are listed under it, each removable (#3683).
     pub(crate) listed: Option<usize>,
     /// The listed item (and its input) whose row is under the pointer: the view lights it as a
@@ -1099,7 +1108,12 @@ fn start_applying(
     let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
     let watching = progress.clone();
     let (tx, rx) = std::sync::mpsc::channel();
-    let worker = std::thread::Builder::new().name("apply".into()).spawn(move || {
+    let worker = std::thread::Builder::new().name("apply".into());
+    // Editor replay and display warm-up share this worker. A rectangular pattern with cut
+    // copies can exhaust the default Windows stack during OK.
+    #[cfg(target_os = "windows")]
+    let worker = worker.stack_size(8 * 1024 * 1024);
+    let worker = worker.spawn(move || {
         let result = solidcraft_engine::doc::progress::watch(watching.clone(), || {
             let prepared = compute()?;
             if watching.is_cancelled() {
@@ -1232,6 +1246,10 @@ impl Dialog {
             chain_applied,
             other_objects: Default::default(),
             whole_components: None,
+            skipped_pattern_slots: Vec::new(),
+            skipped_pattern_members: Vec::new(),
+            pattern_skip_selecting: false,
+            pattern_marker_owner: std::sync::Arc::new(()),
             listed: None,
             list_hover: None,
             shell_chain: Default::default(),
@@ -2077,6 +2095,7 @@ impl Dialog {
     pub fn primary(&mut self) -> Option<(&'static str, ValueKind, &mut String)> {
         let move_field = crate::dialogs_move::value_field(self);
         let through_point = offset_through_point(self).is_some();
+        let pattern_reference = self.pattern_reference_input(0).is_some();
         // Quantity and Extent works out the spacing, so the canvas value is the extent (#8523).
         let pattern_extent = pattern_distance(&self.extra, 0) == PatternDistance::CountExtent;
         // A spacing list is no single length to drag or type on the canvas.
@@ -2128,6 +2147,7 @@ impl Dialog {
                 },
             },
             Kind::PatternRect { .. } if pattern_list => return None,
+            Kind::PatternRect { .. } if pattern_reference => return None,
             Kind::PatternRect { extent, .. } if pattern_extent => ("ui.pattern_extent", ValueKind::Length, extent),
             Kind::PatternRect { spacing, .. } => ("Spacing", ValueKind::Length, spacing),
             Kind::PatternCirc { angle, .. } => ("Angle", ValueKind::Angle, angle),
@@ -2162,6 +2182,49 @@ impl Dialog {
         self.inputs.get(self.active)
     }
 
+    fn pattern_skip_command(&self) -> Option<&'static str> {
+        match self.kind {
+            Kind::PatternRect { .. } | Kind::PatternCirc { .. } | Kind::PathPattern { .. } if !self.pattern_uses_components() => {
+                dense::command(&self.kind)
+            }
+            _ => None,
+        }
+    }
+
+    fn pattern_uses_components(&self) -> bool {
+        is_pattern(&self.kind) && self.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES)
+    }
+
+    pub(crate) fn pattern_reference_input(&self, direction: usize) -> Option<usize> {
+        if self.pattern_uses_components() {
+            return None;
+        }
+        let label = *PATTERN_REFERENCE_LABELS.get(direction)?;
+        self.inputs.iter().position(|input| input.label == label)
+    }
+
+    pub(crate) fn pattern_skip_active(&self) -> bool {
+        self.pattern_skip_command().is_some() && self.pattern_skip_selecting && !self.collapsed && !self.awaiting_pick
+    }
+
+    pub(crate) fn pattern_skipped(&self) -> (&[PatternAddress], &[PatternMember]) {
+        (&self.skipped_pattern_slots, &self.skipped_pattern_members)
+    }
+
+    pub(crate) fn has_pattern_skips(&self) -> bool {
+        !self.skipped_pattern_slots.is_empty() || !self.skipped_pattern_members.is_empty()
+    }
+
+    pub(crate) fn set_pattern_skipped(&mut self, mut slots: Vec<PatternAddress>, mut members: Vec<PatternMember>) {
+        slots.retain(|address| matches!(address, PatternAddress::Steps(steps) if !steps.is_empty()));
+        slots.sort_unstable();
+        slots.dedup();
+        members.sort_unstable();
+        members.dedup();
+        self.skipped_pattern_slots = slots;
+        self.skipped_pattern_members = members;
+    }
+
     /// The chat's picker takes a step or a body clicked in the History or the Browser into the
     /// list that takes it, whichever list is active (#11318): make that list the active one.
     /// Other dialogs keep their active input.
@@ -2187,7 +2250,7 @@ impl Dialog {
         self.active == 0
             && (matches!(self.kind, Kind::Align { components: true, .. })
                 || matches!(&self.kind, Kind::ScanAlign(f) if f.target_cloud.is_none())
-                || (is_pattern(&self.kind) && self.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES)))
+                || self.pattern_uses_components())
     }
 
     /// Everything the inputs hold (for highlighting).
@@ -4208,7 +4271,8 @@ fn is_pattern(k: &Kind) -> bool {
 /// The Object Type row of a pattern: bodies (picked in the view), features (picked in the
 /// timeline, e.g. a hole), or, for a pattern (not a mirror), components (placed again).
 fn object_type_row(d: &mut Dialog, ui: &mut egui::Ui, s: &Session) {
-    let components = !matches!(d.kind, Kind::Mirror);
+    // Components creates placements directly, while Edit Feature must redefine a timeline feature.
+    let components = !matches!(d.kind, Kind::Mirror) && d.editing.is_none();
     let Some(inp) = d.inputs.first_mut() else { return };
     let cur = match inp.accept {
         selection::FEATURES => 1,
@@ -4345,6 +4409,8 @@ fn placement_row(d: &mut Dialog, ui: &mut egui::Ui, app: &SolveApp) {
             d.kind = kind;
             d.inputs = inputs;
             d.extra.clear();
+            d.set_pattern_skipped(Vec::new(), Vec::new());
+            d.pattern_skip_selecting = false;
             d.advance();
         }
         object_type_row(d, ui, session);
@@ -4609,12 +4675,17 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     if matches!(d.kind, Kind::Section { .. }) && index == 0 {
         return Some("plane");
     }
+    if matches!(d.kind, Kind::PatternRect { .. }) {
+        return match index {
+            1 => Some("dir1"),
+            2 => Some("dir2"),
+            _ => (0..2).find(|&direction| d.pattern_reference_input(direction) == Some(index)).map(|direction| PATTERN_REFERENCES[direction]),
+        };
+    }
     if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
         return None;
     }
     match (&d.kind, index) {
-        (Kind::PatternRect { .. }, 1) => Some("dir1"),
-        (Kind::PatternRect { .. }, 2) => Some("dir2"),
         (Kind::PatternCirc { .. }, 1) => Some("axis"),
         _ => None,
     }
@@ -4712,7 +4783,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         }
         form_row(ui, inp.label, |ui| {
             ui.horizontal(|ui| {
-                let active = i == d.active && !keyboard_focus;
+                let active = i == d.active && !keyboard_focus && !d.pattern_skip_active();
                 // A chip: "↖ Select" (outlined) while empty, "N selected" (filled) once picked.
                 let custom_axis = i == 1 && inp.items.is_empty() && stored_revolve_axis(&d.kind).is_some();
                 // Frame's Path counts its rows: a lone first point of a pair is none yet.
@@ -4743,6 +4814,11 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                             tr!("ui.viewport_status_section_plane").into()
                         } else if stored_reference.is_some() && matches!(d.kind, Kind::OffsetPlane { .. }) {
                             tr!("sketch_panel.plane_fixed").into()
+                        } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
+                            inp.items
+                                .first()
+                                .map(|item| selection_label(s, names, d, inp, item))
+                                .unwrap_or_else(|| tr!("ui.pattern_saved_reference").into())
                         } else if custom_axis || stored_reference.is_some() {
                             tr!("dialog.custom_axis").into()
                         } else if !inp.multi {
@@ -4886,6 +4962,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     }
     if let Some(i) = activate {
         d.active = i;
+        d.pattern_skip_selecting = false;
         // A click into the Profiles box is a choice to add profiles by pick (Extrude's automatic To Object).
         if let Kind::Extrude { smart, .. } = &mut d.kind {
             smart.profiles_chosen = i == 0;
@@ -4898,6 +4975,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     }
     if let Some(i) = clear {
         clear_input(d, i);
+        d.pattern_skip_selecting = false;
     }
     d.sync_thread(s);
 }
@@ -6881,6 +6959,30 @@ pub(crate) fn set_object_accepting(inputs: &mut Vec<SelInput>, active: &mut usiz
     }
 }
 
+const PATTERN_REFERENCE_LABELS: [&str; 2] = ["ui.pattern_reference_1", "ui.pattern_reference_2"];
+const PATTERN_REFERENCES: [&str; 2] = ["reference1", "reference2"];
+const PATTERN_OFFSETS: [&str; 2] = ["offset1", "offset2"];
+const PATTERN_REFERENCE_TIP: &str = "ui.pattern_reference_tip";
+
+fn set_pattern_reference(d: &mut Dialog, direction: usize, on: bool) {
+    let previous = d.pattern_reference_input(direction);
+    set_object_accepting(&mut d.inputs, &mut d.active, PATTERN_REFERENCE_LABELS[direction], EDGES | PLANAR_FACES | PLANES, on);
+    if on {
+        if let Some(input) = d.pattern_reference_input(direction).and_then(|index| d.inputs.get_mut(index)) {
+            input.tip = Some(PATTERN_REFERENCE_TIP);
+        }
+        d.pattern_skip_selecting = false;
+        d.awaiting_pick = true;
+    } else {
+        d.extra.remove(PATTERN_REFERENCES[direction]);
+        d.extra.remove(PATTERN_OFFSETS[direction]);
+        if previous.is_some() {
+            d.awaiting_pick = false;
+        }
+    }
+    d.pick_refused = None;
+}
+
 /// Whether `text` is a plain zero, with or without a unit (`0`, `0 mm`, `0.0in`): no parameter
 /// or expression a later change could make non-zero.
 pub(crate) fn literal_zero(text: &str) -> bool {
@@ -8208,6 +8310,48 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
     Ok(cmds)
 }
 
+/// The unwrapped pattern command, with every member enabled for viewport picking.
+pub(crate) fn pattern_skip_params(app: &SolveApp, d: &Dialog) -> Option<(&'static str, Value)> {
+    let pattern = d.pattern_skip_command()?;
+    let (cmd, mut params) = apply_commands(app, d).ok()?.into_iter().next()?;
+    if cmd == "timeline.redefine" && params.get("command")?.as_str() == Some(pattern) {
+        params = params.get_mut("params")?.take();
+    } else if cmd != pattern {
+        return None;
+    }
+    clear_pattern_exclusions(&mut params);
+    Some((pattern, params))
+}
+
+fn clear_pattern_exclusions(params: &mut Value) {
+    if let Some(fields) = params.as_object_mut() {
+        for key in ["skip", "skip_members"] {
+            fields.remove(key);
+        }
+    }
+}
+
+/// Preview all the editable copies, keeping the original command for OK and for a fallback
+/// when a skipped copy would make the full pattern fail.
+pub(crate) fn pattern_edit_all_copies(commands: &[(String, Value)]) -> Option<[(String, Value); 1]> {
+    let [(command, params)] = commands else { return None };
+    if command != "timeline.redefine"
+        || !matches!(
+            params.get("command").and_then(Value::as_str),
+            Some("solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path")
+        )
+    {
+        return None;
+    }
+    let fields = params.get("params")?.as_object()?;
+    if !["skip", "skip_members"].iter().any(|key| fields.get(*key).and_then(Value::as_array).is_some_and(|items| !items.is_empty())) {
+        return None;
+    }
+    let mut all = params.clone();
+    clear_pattern_exclusions(all.get_mut("params")?);
+    Some([(command.clone(), all)])
+}
+
 /// A wrapped Emboss edit keeps its profile guide in the saved author occurrence.
 /// An invalid saved context must not draw the guide at a different occurrence.
 pub(crate) fn emboss_profile_plane(app: &SolveApp, sketch: u64) -> Result<Option<solidcore_record::Plane>, String> {
@@ -8643,7 +8787,9 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             // Each direction sends the values its distance type uses (#8523); the command keeps
             // a count or spacing it works out, so switching back shows what the copies had.
             let (distance1, distance2) = (pattern_distance(&d.extra, 0), pattern_distance(&d.extra, 1));
-            pattern_values(&s.doc, &mut p, "1", distance1, (count, spacing, extent, list));
+            if !pattern_reference_params(app, d, &mut p, 0, count)? {
+                pattern_values(&s.doc, &mut p, "1", distance1, (count, spacing, extent, list));
+            }
             pattern_objects(s, sels(d, 0), &mut p);
             let kept2 = d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let d2 = match sels(d, 2).first() {
@@ -8652,7 +8798,11 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             };
             if let Some(d2) = d2 {
                 p["dir2"] = pt(d2);
-                pattern_values(&s.doc, &mut p, "2", distance2, (count2, spacing2, extent2, list2));
+                if !pattern_reference_params(app, d, &mut p, 1, count2)? {
+                    pattern_values(&s.doc, &mut p, "2", distance2, (count2, spacing2, extent2, list2));
+                }
+            } else if d.pattern_reference_input(1).is_some() {
+                return Err(tr!("ui.pattern_reference_direction_2").into());
             }
             ("solid.pattern.rectangular", p)
         }
@@ -9752,10 +9902,19 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
     let mut params = params;
     d.kind.fill_simple_params(&mut params);
     if let Value::Object(m) = &mut params {
+        if d.pattern_skip_command().is_some() && !d.skipped_pattern_slots.is_empty() {
+            m.insert("skip".into(), json!(d.skipped_pattern_slots));
+        }
+        if d.pattern_skip_command().is_some() && !d.skipped_pattern_members.is_empty() {
+            m.insert("skip_members".into(), json!(d.skipped_pattern_members));
+        }
         // A fillet option that doesn't apply with the others is never sent.
         let fillet = matches!(d.kind, Kind::Fillet { chamfer: false, .. });
         let coil_profile = cmd == "solid.coil" && m.contains_key("sketch");
         for (k, v) in &d.extra {
+            if cmd == "solid.pattern.rectangular" && !pattern_extra_applies(d, k) {
+                continue;
+            }
             // The coil's size choice and height are put in the parameters by the command's own rows.
             if k == "size_by" || k == "coil_height" || k == "height_measure" {
                 continue;
@@ -9870,6 +10029,31 @@ fn pattern_objects(s: &Session, objects: &[Sel], p: &mut Value) {
         p["components"] = json!(names);
     } else {
         p["bodies"] = json!(objects.body_names());
+    }
+}
+
+fn pattern_reference_params(app: &SolveApp, d: &Dialog, p: &mut Value, direction: usize, count: &str) -> Result<bool, String> {
+    let Some(index) = d.pattern_reference_input(direction) else { return Ok(false) };
+    let key = PATTERN_REFERENCES[direction];
+    p[key] = match (d.extra.get(key), sels(d, index).first()) {
+        (Some(saved), _) => saved.clone(),
+        (None, Some(pick)) => construct_ref(app, pick)?,
+        (None, None) => return Err(tr(PATTERN_REFERENCE_TIP).into()),
+    };
+    let key = PATTERN_OFFSETS[direction];
+    p[key] = d.extra.get(key).cloned().unwrap_or_else(|| json!("0 mm"));
+    p[if direction == 0 { "count1" } else { "count2" }] = json!(count);
+    Ok(true)
+}
+
+fn pattern_extra_applies(d: &Dialog, key: &str) -> bool {
+    if PATTERN_REFERENCES.contains(&key) || PATTERN_OFFSETS.contains(&key) {
+        return false; // These are resolved by pattern_reference_params.
+    }
+    match key {
+        "distance1" | "copy_at_end1" | "alignment" | "reversed" => d.pattern_reference_input(0).is_none(),
+        "distance2" | "copy_at_end2" | "alignment2" | "reversed2" => d.pattern_reference_input(1).is_none(),
+        _ => true,
     }
 }
 
@@ -10917,7 +11101,11 @@ pub(crate) fn pt_expr(p: &solidcraft_engine::doc::PointExpr) -> Value {
 pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     let _refill = Refill::start();
     let s = &app.session;
-    let f = s.doc.feature(id)?.clone();
+    let mut f = s.doc.feature(id)?.clone();
+    if f.component != 0 && matches!(f.kind, FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, .. }) {
+        // The dialog and command receive world geometry, while the saved pattern is local.
+        f.kind.transform_geometry(&feature_frame(s, f.component));
+    }
     let st = crate::open_meshing::session_world(s);
     let start = |cmd: &str| Dialog::for_command(app, cmd);
     let mut d = match &f.kind {
@@ -11717,7 +11905,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Pattern { features, pattern, bodies: copied, placements, components, join, .. } => {
+        FeatureKind::Pattern { features, pattern, bodies: copied, placements, components, join, body_name_template, body_name_start, .. } => {
             let ids: Vec<u64> = features.iter().map(|f| f.0).collect();
             let bodies: Vec<Sel> = if copied.is_empty() {
                 st.bodies.iter().filter(|b| ids.contains(&b.feature)).map(|b| Sel::Body { name: b.name.clone() }).collect()
@@ -11741,6 +11929,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     dir2,
                     count2,
                     spacing2,
+                    reference1,
+                    reference2,
                     alignment,
                     alignment2,
                     reversed,
@@ -11751,6 +11941,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     extent2,
                     copy_at_end1,
                     copy_at_end2,
+                    skip,
+                    skip_members,
                     spacing_list1,
                     spacing_list2,
                 } => {
@@ -11765,9 +11957,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     }
                     d.extra.insert("copy_at_end1".into(), json!(copy_at_end1));
                     d.extra.insert("copy_at_end2".into(), json!(copy_at_end2));
+                    d.set_pattern_skipped(skip.clone(), skip_members.clone());
                     d.kind = Kind::PatternRect {
                         count: count1.to_string(),
-                        spacing: spacing1.to_string(),
+                        spacing: if reference1.is_some() { length_default(s, "20") } else { spacing1.to_string() },
                         count2: count2.as_deref().map(str::to_string).unwrap_or_else(|| "1".into()),
                         spacing2: spacing2.as_deref().map(str::to_string).unwrap_or_else(|| length_default(s, "20")),
                         extent: extent1.as_deref().map(str::to_string).unwrap_or_else(|| length_default(s, "100")),
@@ -11789,12 +11982,23 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                             }
                         }
                     }
+                    for (direction, reference) in [reference1, reference2].into_iter().enumerate() {
+                        let Some(reference) = reference else { continue };
+                        set_pattern_reference(&mut d, direction, true);
+                        d.extra.insert(PATTERN_REFERENCES[direction].into(), serde_json::to_value(&reference.target).ok()?);
+                        d.extra.insert(PATTERN_OFFSETS[direction].into(), json!(reference.offset.to_string()));
+                        if let Some(input) = d.pattern_reference_input(direction).and_then(|index| d.inputs.get_mut(index)) {
+                            input.items = saved_pick(s, &reference.target).into_iter().collect();
+                        }
+                    }
+                    d.awaiting_pick = false;
                     d
                 }
-                PatternKind::Circular { origin, axis, count, angle, alignment, reversed, axis_ref, axis_feature } => {
+                PatternKind::Circular { origin, axis, count, angle, alignment, reversed, axis_ref, axis_feature, skip, skip_members } => {
                     let mut d = start("solid.pattern.circular")?;
                     d.extra.insert("alignment".into(), json!(alignment));
                     d.extra.insert("reversed".into(), json!(reversed));
+                    d.set_pattern_skipped(skip.clone(), skip_members.clone());
                     d.kind = Kind::PatternCirc { count: count.to_string(), angle: angle.to_string() };
                     // The edge or face it turns about, else its construction axis, else an origin
                     // axis or its line. The line's origin goes back as stored: numbers, or the
@@ -11835,9 +12039,12 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     orient,
                     start: at,
                     start_fraction,
+                    skip,
+                    skip_members,
                     ..
                 } => {
                     let mut d = start("solid.pattern.path")?;
+                    d.set_pattern_skipped(skip.clone(), skip_members.clone());
                     let (at, fraction) = match (start_fraction, at) {
                         (Some(f), _) => (f.to_string(), true),
                         (None, at) => (at.as_deref().map(str::to_string).unwrap_or_default(), false),
@@ -11858,6 +12065,13 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             if matches!(pattern, PatternKind::Rectangular { .. } | PatternKind::Circular { .. }) {
                 d.extra.insert("join".into(), json!(join));
             }
+            if let Some(template) = body_name_template {
+                d.extra.insert("body_name_template".into(), json!(template));
+            }
+            if let Some(start) = body_name_start {
+                d.extra.insert("body_name_start".into(), json!(start));
+            }
+            d.pattern_skip_selecting = d.has_pattern_skips();
             // Replay references stay features, including features that created a body.
             let as_features = !features.is_empty();
             if let Some(inp) = d.inputs.first_mut() {

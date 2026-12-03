@@ -2214,6 +2214,8 @@ mod tests {
                 start_fraction: None,
                 follow_frame: true,
                 from_seed: true,
+                skip: Vec::new(),
+                skip_members: Vec::new(),
             },
         };
         assert_eq!(super::icon_of(&feature), solidcraft_engine::find_command("solid.pattern.path").unwrap().icon);

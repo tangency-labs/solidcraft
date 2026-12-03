@@ -427,6 +427,27 @@ fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
     })
 }
 
+/// The endpoints of a straight pattern reference edge, resolved on the exact body.
+pub(crate) fn pattern_reference_edge(st: &ModelState, at: Vec3, name: Option<&str>) -> Result<(Vec3, Vec3)> {
+    let (body, edge) = if let Some(name) = name {
+        bodies(st)
+            .filter_map(|b| crate::naming::locate_edge(b, name, at).ok().map(|hit| (b, hit)))
+            .min_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)))
+            .map(|(body, hit)| (body, hit.edge))
+            .ok_or_else(|| DocError::reselect(name))?
+    } else {
+        bodies(st)
+            .filter_map(|b| b.body.nearest_edge(at, (b.body.size() * 1e-6).max(1e-6)).ok().flatten().map(|(i, d)| (b, i, d)))
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(body, edge, _)| (body, edge))
+            .ok_or_else(|| bad("no edge at the pattern reference"))?
+    };
+    match kernel::edge_path(&body.body, edge)?.as_slice() {
+        [kernel::PathSeg::Line { a, b }] => Ok((*a, *b)),
+        _ => Err(bad("the pattern reference must be a straight edge")),
+    }
+}
+
 /// The edge picked: its body, its index there (as `Body::edges` lists it) and its polyline. An
 /// edge picked with a name is the edge the name finds, or the reference fails, asking for it to
 /// be picked again.
