@@ -382,7 +382,65 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
+    // Half each way, both skins lie `step` from the sheet and come out as offsets of the same
+    // face, so neither has a name of its own (#16784): the one behind keeps the face's.
+    let h = if symmetric { h.map(|h| behind_keeps_source(&r, b, h, step)) } else { h };
     Ok(r.with_checked_history(h, &record::counts(&[b])))
+}
+
+/// `h`, a symmetric thicken's history (both skins offsets of their source face), with the skin
+/// behind each source face (against its normal) recorded as that face, moved (Modified, or Split
+/// where it is in pieces), as a one-sided thicken keeps its near skin and an offset solid its
+/// moved faces; the skin in front stays its offset. `h` as it was when a skin's side can't be
+/// told or a source face lacks a skin on either side.
+fn behind_keeps_source(result: &Body, input: &Body, h: History, distance: f64) -> History {
+    // Exact geometry only, all from the kernel: a point of the skin face (its closest point to
+    // the result's box centre), the source face's closest point to that and its normal there,
+    // and which of the two rays from there along the normal reaches the skin, `distance` away.
+    let Ok(bounds) = result.exact_bounds() else { return h };
+    let centre = (bounds.min + bounds.max) * 0.5;
+    let side = |i: usize, face: usize| -> Option<bool> {
+        let s = result.closest_to_point(&[i], &[], [centre.x, centre.y, centre.z]).ok()??.to;
+        let q = input.closest_to_point(&[face], &[], s).ok()??.to;
+        let n = input.face_normal_at(face, Vec3::from(q)).ok()??;
+        let reaches = |d: Vec3| -> Option<bool> {
+            let hits = result.face_hits_by_ray(q, [d.x, d.y, d.z]).ok()?;
+            Some(hits.iter().any(|hit| hit.face == i && hit.distance >= distance / 2.0))
+        };
+        match (reaches(n)?, reaches(-n)?) {
+            (false, true) => Some(true),
+            (true, false) => Some(false),
+            _ => None,
+        }
+    };
+    let mut behind: Vec<Option<usize>> = vec![None; h.faces.len()];
+    let mut sides: BTreeMap<usize, [usize; 2]> = BTreeMap::new();
+    for (i, f) in h.faces.iter().enumerate() {
+        let [FaceOrigin::Offset { operand: 0, face }] = f.origins[..] else { continue };
+        let Some(back) = side(i, face) else { return h };
+        sides.entry(face).or_default()[usize::from(back)] += 1;
+        if back {
+            behind[i] = Some(face);
+        }
+    }
+    if sides.is_empty() || sides.values().any(|[front, back]| *front == 0 || *back == 0) {
+        return h;
+    }
+    let mut h = h;
+    for (f, back) in h.faces.iter_mut().zip(&behind) {
+        if let Some(face) = *back {
+            let pieces = sides.get(&face).map_or(1, |[_, n]| *n);
+            f.origins = vec![FaceOrigin::Face { operand: 0, face }];
+            f.change = if pieces > 1 { Change::Split } else { Change::Modified };
+        }
+    }
+    let faces = h.faces.clone();
+    for e in &mut h.edges {
+        if e.faces.iter().any(|f| behind.get(*f).is_some_and(Option::is_some)) {
+            e.origins = record::meeting(&e.faces, &faces);
+        }
+    }
+    h
 }
 
 /// [`crate::offset_solid`] through SMLib: the closed solid `b` grown by `distance` along its

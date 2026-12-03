@@ -653,6 +653,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             PartSize(crate::dialogs_part_size::Resize),
             /// Insert Pulley: a timing-belt pulley (`dialogs_pulley`).
             Pulley(crate::dialogs_pulley::Pulley),
+            /// Insert from an ordering code: a data-only generator package (`dialogs_generator`).
+            Generator(crate::dialogs_generator::Gen),
             /// Edit Text: a sketch text's content and placement (`sketch_text`).
             Text(Box<crate::sketch_text::Tx>),
             TextMove(crate::sketch_text_move::TextMove),
@@ -678,11 +680,24 @@ crate::dialog_descriptor::dialog_descriptors! {
 /// Holes go on any face (flat or curved; the engine drills against the face's normal there).
 pub(crate) const HOLE_FACES: Accept = PLANAR_FACES | FACES | selection::POINTS;
 
-/// The Single hole placement's inputs: the face, then up to two reference edges (#37).
+/// The Hole dialog's optional Target Bodies input (#25466): lets the user choose which bodies the
+/// hole cuts instead of leaving the choice to the command's automatic scope.
+fn hole_targets_input() -> SelInput {
+    SelInput::new(EXTRUDE_TARGETS, BODIES, true).tip("ui.hole_targets_tip")
+}
+
+/// The Single hole placement's inputs: the face, up to two reference edges (#37), and the optional
+/// bodies to cut (#25466).
 fn single_hole_inputs() -> Vec<SelInput> {
     let mut v = vec![SelInput::new("Face", HOLE_FACES, true)];
     v.extend(crate::hole_refs::inputs());
+    v.push(hole_targets_input());
     v
+}
+
+/// The Multiple hole placement's inputs: sketch points and the optional bodies to cut (#25466).
+fn multiple_hole_inputs() -> Vec<SelInput> {
+    vec![SelInput::new("Points", selection::POINTS, true), hole_targets_input()]
 }
 
 /// The rest of the Hole dialog: placement, extents, tap type and drill point.
@@ -879,6 +894,9 @@ pub struct Dialog {
     pub(crate) new_sketch: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
+    /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
+    /// (#16528). UI state only, never saved or sent with a command.
+    pub(crate) loft_shape: crate::loft_handles::LoftShape,
     /// Which opening of a dialog this is, new each time one opens: where it and its value box
     /// were dragged belongs to this opening only, so the next opens docked even on the very
     /// next frame (#22388).
@@ -1225,6 +1243,7 @@ impl Dialog {
             auto: None,
             new_sketch: false,
             drag_undo: Default::default(),
+            loft_shape: Default::default(),
             opened: next_opened(),
         }
     }
@@ -1253,7 +1272,7 @@ impl Dialog {
                 }
             }
         }
-        let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && (i.multi || i.items.is_empty())) else {
+        let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && i.label != EXTRUDE_TARGETS && (i.multi || i.items.is_empty())) else {
             return;
         };
         for name in names {
@@ -1533,7 +1552,7 @@ impl Dialog {
                     at: None,
                     refs: Default::default(),
                 },
-                crate::hole_refs::cylinder_inputs(),
+                crate::hole_refs::cylinder_inputs("solid.cylinder"),
             ),
             "solid.sphere" => Dialog::new(
                 Kind::Primitive {
@@ -1567,7 +1586,7 @@ impl Dialog {
                     at: None,
                     refs: Default::default(),
                 },
-                vec![],
+                crate::hole_refs::cylinder_inputs("solid.cone"),
             ),
             "solid.coil" => Dialog::new(
                 Kind::Primitive {
@@ -1621,6 +1640,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_parts::start(app, id))
                     .or_else(|| crate::dialogs_part_size::start(app, id))
                     .or_else(|| crate::dialogs_pulley::start(app, id))
+                    .or_else(|| crate::dialogs_generator::start(app, id))
                     .or_else(|| crate::sketch_text::start(app, id))
                     .or_else(|| crate::sketch_text_move::start(app, id))
                     .or_else(|| crate::sketch_modify_ui::start(app, id))?;
@@ -1726,7 +1746,7 @@ impl Dialog {
                 _ => None,
             };
             if let Some(b) = as_body
-                && let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && (i.multi || i.items.is_empty()))
+                && let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && i.label != EXTRUDE_TARGETS && (i.multi || i.items.is_empty()))
             {
                 if !inp.items.contains(&b) {
                     inp.items.push(b);
@@ -1736,7 +1756,7 @@ impl Dialog {
             // A selected component is its bodies when the command takes bodies. One selected
             // placement still starts component Move before this dialog is built.
             if let Sel::Occurrence { path } = sel
-                && let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && (i.multi || i.items.is_empty()))
+                && let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && i.label != EXTRUDE_TARGETS && (i.multi || i.items.is_empty()))
             {
                 if let Ok(names) = s.occurrence_bodies(path, true) {
                     let whole = names.clone();
@@ -1968,9 +1988,17 @@ impl Dialog {
     }
 
     /// Make the first single input still empty (after the filled ones) active. Coil's Axis is
-    /// optional and stays unvisited, so another profile click replaces the profile.
+    /// optional and stays unvisited, so another profile click replaces the profile. A Hole's or
+    /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
+    /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
+    /// either, so the Face pick stays active.
     fn advance(&mut self) {
-        let optional = |index: usize| index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
+        let circled = (0..self.inputs.len()).any(|index| crate::hole_refs::hidden_input(self, index));
+        let optional = |index: usize| {
+            (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
+                || crate::hole_refs::hidden_input(self, index)
+                || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == EXTRUDE_TARGETS)
+        };
         if let Some(i) = self.inputs.iter().enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
             self.active = i;
         } else {
@@ -2312,9 +2340,13 @@ impl Dialog {
             let sel = Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() };
             return crate::dialogs_assembly::alignment_accepts(s, self, &sel).then_some(sel);
         }
-        // Only construction tools resolve wire-node references. In particular, Hole must
-        // not silently freeze a wire node into a face position or accept an unresolved ID.
-        if matches!(h, Hit::SketchPoint3d { .. }) && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. } | Kind::Frame(_)) {
+        // Only construction tools and Move/Copy's point inputs resolve wire-node references. In
+        // particular, Hole must not silently freeze a wire node into a face position or accept an
+        // unresolved ID.
+        if matches!(h, Hit::SketchPoint3d { .. })
+            && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. } | Kind::Frame(_))
+            && inp.accept != crate::dialogs_move::PLACEMENT_POINTS
+        {
             return None;
         }
         // Features are also picked on the canvas: a face stands for the feature that made it.
@@ -2624,10 +2656,11 @@ impl Dialog {
         let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         // A body picked into Target Bodies is a choice by hand: Extrude stops choosing its
         // operation now, before a check (at once on the web) can turn Join and the pick away.
-        if self.inputs.get(self.active).is_some_and(|i| i.label == EXTRUDE_TARGETS)
-            && let Kind::Extrude { auto_op, .. } = &mut self.kind
-        {
-            *auto_op = false;
+        if self.inputs.get(self.active).is_some_and(|i| i.label == EXTRUDE_TARGETS) {
+            if let Kind::Extrude { auto_op, .. } = &mut self.kind {
+                *auto_op = false;
+            }
+            clear_hole_saved_targets(self, self.active);
         }
         let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if is_fillet {
@@ -2774,6 +2807,9 @@ impl Dialog {
                 // same: unticking Tangent Chain keeps it.
                 inp.chain_seeds.push((x, None));
             }
+        }
+        if accepted || !add {
+            clear_hole_saved_targets(self, self.active);
         }
         // A marquee that took something is the pick a waiting pick field waited for (#10428).
         if accepted {
@@ -2956,6 +2992,7 @@ impl Dialog {
             gone.extend(seeds);
         }
         crate::dialogs_cell_grid::input_touched(&self.kind, &mut self.extra, i);
+        clear_hole_saved_targets(self, i);
         let Some(inp) = self.inputs.get_mut(i) else { return };
         match (shell_chain, item, state.as_ref()) {
             (true, Sel::Face { body, index, .. }, Some(st)) => {
@@ -3996,6 +4033,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Part(_) => "INSERT PART",
         Kind::PartSize(_) => "Change Part Size",
         Kind::Pulley(_) => "ui.pulley.title",
+        Kind::Generator(_) => "ui.generator.title",
         Kind::Text(_) => "EDIT TEXT",
         Kind::TextMove(_) => "MOVE/COPY TEXT",
         Kind::ScaleInk { .. } => "cmd.sketch.scale_ink",
@@ -4325,11 +4363,18 @@ fn placement_row(d: &mut Dialog, ui: &mut egui::Ui, app: &SolveApp) {
 }
 
 /// Switch a Hole dialog between Single (a face place) and Multiple (sketch points) placement:
-/// the placement inputs start over empty, and the direction taken from a face is dropped.
+/// the placement inputs start over empty, and the direction taken from a face is dropped. Any
+/// Target Bodies already chosen stay picked across the switch.
 fn set_hole_placement(d: &mut Dialog, multiple: bool) {
     let Kind::Hole { opts, .. } = &mut d.kind else { return };
     opts.multiple = multiple;
-    d.inputs = if multiple { vec![SelInput::new("Points", selection::POINTS, true)] } else { single_hole_inputs() };
+    let kept_targets = d.inputs.iter().find(|i| i.label == EXTRUDE_TARGETS).map(|i| i.items.clone()).unwrap_or_default();
+    d.inputs = if multiple { multiple_hole_inputs() } else { single_hole_inputs() };
+    if !kept_targets.is_empty()
+        && let Some(targets) = d.inputs.iter_mut().find(|i| i.label == EXTRUDE_TARGETS)
+    {
+        targets.items = kept_targets;
+    }
     if !multiple
         && d.editing.is_some()
         && let Some(face) = d.inputs.first_mut()
@@ -4857,6 +4902,14 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     d.sync_thread(s);
 }
 
+/// Changing a Hole's Target Bodies drops any saved wildcard (`participants: ["*"]`) preserved from
+/// Edit Feature so a subsequent clear returns to automatic scoping (#25466).
+fn clear_hole_saved_targets(d: &mut Dialog, index: usize) {
+    if matches!(d.kind, Kind::Hole { .. }) && d.inputs.get(index).is_some_and(|i| i.label == EXTRUDE_TARGETS) {
+        d.extra.remove("participants");
+    }
+}
+
 /// The clear button of input `i`: its picks go and it becomes the active, waiting input.
 pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     crate::dialogs_assembly::clear_alignment(&mut d.kind, i);
@@ -4864,6 +4917,7 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
         d.extra.remove(key);
     }
     crate::dialogs_cell_grid::input_touched(&d.kind, &mut d.extra, i);
+    clear_hole_saved_targets(d, i);
     if d.listed == Some(i) {
         d.listed = None;
         d.list_hover = None;
@@ -5819,6 +5873,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let opacity_card = crate::opacity_menu::asking(app);
     let escape_routed_here =
         !opacity_card && (!crate::viewport_status::enabled(app) || app.escape_owner.is_none_or(|owner| owner == crate::EscapeOwner::Dialog));
+    // Editors can consume Escape while dropping focus. Keep the press for the command's
+    // late cancellation handler; escape_routed_here still gives overlays first refusal.
+    let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) && !crate::ui_kit::Menu::any_open(ctx);
     // A click in the view's corner is for the dialog open this frame, or for none.
     let corner = app.viewport.corner.take();
     app.viewport.corner_ok = false;
@@ -6157,7 +6214,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     // Keyboard: Enter applies (from a value field, or with nothing focused), Esc cancels.
-    let (enter_free, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+    let enter_free = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    let esc = escape_pressed;
     let nothing_focused = ctx.memory(|m| m.focused().is_none());
     let canvas_enter = enter_free
         && ctx
@@ -6611,7 +6669,7 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
     if mode_inputs_key(&dialog.kind) != fresh_mode {
         let rebuilt = match &dialog.kind {
             Kind::Move { mode, .. } => Some(crate::dialogs_move::inputs(*mode)),
-            Kind::Hole { opts, .. } if opts.multiple => Some(vec![SelInput::new("Points", selection::POINTS, true)]),
+            Kind::Hole { opts, .. } if opts.multiple => Some(multiple_hole_inputs()),
             Kind::Hole { .. } => Some(single_hole_inputs()),
             _ => None,
         };
@@ -8656,12 +8714,15 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             if profile_sketches.len() + apexes + faces < 2 {
                 return Err("pick profiles in two or more sketches or flat faces of bodies, or a profile and a sketch point".into());
             }
+            let count = sections.len();
             let mut p = json!({"sections": sections, "operation": OPS.get(*operation).copied().unwrap_or("new")});
             let rails: Vec<&[Sel]> = (1..d.inputs.len()).map(|i| sels(d, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
             if crate::dialogs_sweep::is_centerline(*rail_type) {
                 crate::dialogs_sweep::rails_as_centerline(&mut p)?;
             }
+            // Connectors and end leaves set with the canvas handles (#16528).
+            crate::loft_handles::shape_params(&d.extra, count, &mut p);
             ("solid.loft", p)
         }
         Kind::Sweep { operation, opts } => {
@@ -9434,6 +9495,17 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     }
                     _ => {}
                 }
+                if let Some(targets_input) = d.inputs.iter().find(|i| i.label == EXTRUDE_TARGETS) {
+                    if !targets_input.items.is_empty() {
+                        params["targets"] = json!(targets_input.items.body_names());
+                    } else if d.editing.is_some() {
+                        if let Some(wildcard) = d.extra.get("participants") {
+                            params["participants"] = wildcard.clone();
+                        } else {
+                            params["targets"] = json!([]);
+                        }
+                    }
+                }
                 out.push(("solid.hole".to_string(), params));
             }
             return Ok(out);
@@ -9515,7 +9587,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 crate::primitive_placement::params(s, cmd, &d.extra, &mut p);
                 // A cylinder edited away from its face (an axis of expressions that isn't square
                 // to it now, #18822) keeps its reference edges, never none.
-                if *cmd == "solid.cylinder"
+                if crate::hole_refs::stands(cmd)
                     && let Some((id, _)) = d.editing
                     && let Some(references) = cylinder_references_now(s, id)
                 {
@@ -9665,6 +9737,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
         Kind::Part(k) => return crate::dialogs_parts::commands(app, k, &d.inputs),
         Kind::PartSize(k) => return crate::dialogs_part_size::commands(app, k),
         Kind::Pulley(k) => return crate::dialogs_pulley::commands(app, k),
+        Kind::Generator(k) => return crate::dialogs_generator::commands(app, k),
         Kind::Text(k) => return crate::sketch_text::commands(app, k),
         Kind::TextMove(k) => return crate::sketch_text_move::commands(app, k),
     };
@@ -10257,11 +10330,18 @@ pub(crate) fn edge_sel(s: &Session, p0: Vec3) -> Option<Sel> {
 }
 
 /// [`edge_sel`], searching only the body called `only` when given (a pick saved on that body).
+/// Matches the exact world name when present, else any placed occurrence whose definition name is
+/// `only` (for bodies under a nested or repeated occurrence such as `Sheet (Assembly/Leaf)`).
 pub(crate) fn edge_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<Sel> {
     let st = crate::open_meshing::session_world(s);
     let frames = stored_frames(s);
+    let exact_world = only.is_some_and(|n| st.bodies.iter().any(|b| b.name == n));
     let mut best: Option<(f64, Sel)> = None;
-    for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
+    for b in st.bodies.iter().filter(|b| match only {
+        None => true,
+        Some(n) if exact_world => b.name == n,
+        Some(n) => b.definition_name() == n,
+    }) {
         let p = stored_on(&frames, &b.name, p0);
         let m = b.mesh();
         for (i, e) in m.edges.iter().enumerate() {
@@ -10738,12 +10818,41 @@ fn pt3(v: Vec3) -> Value {
     json!([v.x, v.y, v.z])
 }
 
-/// The reference edges of cylinder `id`, as OK sends them when the window didn't place it on its
+/// A cylinder (or cone, #24230) being edited that stands on a flat face (a base of numbers there,
+/// square to it): placed there, so it can take reference edges of that face (#6380), with its own
+/// picked again. Not the picks a selection made when the window opened.
+fn stand_on_face(
+    app: &SolveApp,
+    d: &mut Dialog,
+    f: &solidcraft_engine::doc::Feature,
+    base: &solidcraft_engine::doc::PointExpr,
+    axis: &solidcraft_engine::doc::DirExpr,
+    references: &[solidcraft_engine::doc::HoleReference],
+) {
+    let s = &app.session;
+    let [x, y, z] = base.clone().map(|c| c.parse::<f64>().ok());
+    if let (Some(x), Some(y), Some(z)) = (x, y, z)
+        && let Some(face @ Sel::Face { .. }) = face_sel(s, Vec3::new(x, y, z))
+        && let Sel::Face { body, index, .. } = &face
+        && let Some(now) = axis_now(s, &pt_expr(axis))
+        && planar_face(s, body, *index)
+            .is_some_and(|(_, n)| solidcraft_kernel::affine::distance_along([0.0; 3], [n.x, n.y, n.z], [now.x, now.y, now.z]) > 1.0 - 1e-9)
+        && let Kind::Primitive { at, .. } = &mut d.kind
+    {
+        *at = Some((Vec3::new(x, y, z), Some(now)));
+        if let Some(inp) = d.inputs.first_mut() {
+            inp.items = vec![face];
+        }
+        crate::hole_refs::restore(s, d, references, &f.edge_names, app.preferences.length_decimals);
+    }
+}
+
+/// The reference edges of cylinder (or cone) `id`, as OK sends them when the window didn't place it on its
 /// face: each edge found by its name where it is now, as `hole_refs::restore` finds them (else
 /// at its saved point), with its saved distance. `None` when it has none.
 fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
     let f = s.doc.feature(id)?;
-    let FeatureKind::Cylinder { base, axis, references, .. } = &f.kind else { return None };
+    let (FeatureKind::Cylinder { base, axis, references, .. } | FeatureKind::Cone { base, axis, references, .. }) = &f.kind else { return None };
     if references.is_empty() {
         return None;
     }
@@ -11214,7 +11323,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     d.extra.insert("single_point".into(), json!({"point": pt3(at), "sketch": sp.sketch.0, "id": id}));
                 }
                 Some(sp) => {
-                    d.inputs = vec![SelInput::new("Points", selection::POINTS, true)];
+                    d.inputs = multiple_hole_inputs();
                     // Points gone from the sketch are left out (#8087), so OK drops them.
                     let st = crate::open_meshing::session_world(s);
                     let kept = |id: &&String| st.sketch(sp.sketch.0).is_none_or(|ss| ss.sketch.point_by_ref(id).is_some());
@@ -11261,6 +11370,16 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             if points.as_ref().is_some_and(|sp| sp.ids.is_empty()) {
                 d.extra.insert("all_points".into(), json!(true));
             }
+            // Restore participating bodies into Target Bodies (#25466). A wildcard `["*"]`
+            // (every body) is kept in `extra` so an unchanged edit preserves it while picking
+            // explicit bodies overrides it.
+            if f.participants.iter().any(|b| b == "*") {
+                d.extra.insert("participants".into(), json!(f.participants));
+            } else if !f.participants.is_empty()
+                && let Some(input) = d.inputs.iter_mut().find(|i| i.label == EXTRUDE_TARGETS)
+            {
+                input.items = f.participants.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+            }
             d
         }
         FeatureKind::Box { corner, length, width, height, operation, centred, .. } => {
@@ -11287,24 +11406,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             };
             d.extra.insert("base".into(), pt_expr(base));
             d.extra.insert("axis".into(), pt_expr(axis));
-            // Standing on a flat face (a base of numbers there, square to it): placed there, so it
-            // can take reference edges of that face (#6380), with its own picked again. Not the
-            // picks a selection made when the window opened.
-            d.inputs = crate::hole_refs::cylinder_inputs();
-            let [x, y, z] = base.clone().map(|c| c.parse::<f64>().ok());
-            if let (Some(x), Some(y), Some(z)) = (x, y, z)
-                && let Some(face @ Sel::Face { .. }) = face_sel(s, Vec3::new(x, y, z))
-                && let Sel::Face { body, index, .. } = &face
-                && let Some(now) = axis_now(s, &pt_expr(axis))
-                && planar_face(s, body, *index).is_some_and(|(_, n)| n.dot(now) > 1.0 - 1e-9)
-                && let Kind::Primitive { at, .. } = &mut d.kind
-            {
-                *at = Some((Vec3::new(x, y, z), Some(now)));
-                if let Some(inp) = d.inputs.first_mut() {
-                    inp.items = vec![face];
-                }
-                crate::hole_refs::restore(s, &mut d, references, &f.edge_names, app.preferences.length_decimals);
-            }
+            d.inputs = crate::hole_refs::cylinder_inputs("solid.cylinder");
+            stand_on_face(app, &mut d, &f, base, axis, references);
             d
         }
         FeatureKind::Sphere { center, radius, operation } => {
@@ -11452,7 +11555,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Cone { base, axis, radius, top_radius, height, operation } => {
+        FeatureKind::Cone { base, axis, radius, top_radius, height, operation, references } => {
             let mut d = start("solid.cone")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.cone",
@@ -11467,6 +11570,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             };
             d.extra.insert("base".into(), pt_expr(base));
             d.extra.insert("axis".into(), pt_expr(axis));
+            // Standing on a flat face, as a cylinder does (#24230).
+            d.inputs = crate::hole_refs::cylinder_inputs("solid.cone");
+            stand_on_face(app, &mut d, &f, base, axis, references);
             d
         }
         FeatureKind::BoundaryFill { tools, planes, cells, operation, remove_tools } => {
@@ -11734,7 +11840,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline, connectors, leave } => {
             let mut d = start("solid.loft")?;
             let tangent = sections.iter().any(|sec| sec.point.is_some() && sec.tip == solidcraft_engine::doc::LoftTip::Tangent);
             d.kind = Kind::Loft {
@@ -11762,6 +11868,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             if !targets.is_empty() {
                 d.extra.insert("targets".into(), json!(targets));
             }
+            crate::loft_handles::restore(&mut d.extra, connectors, leave);
             d
         }
         FeatureKind::Sweep {
@@ -13111,6 +13218,132 @@ mod refused_ok_tests {
         h.frames(2);
         assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_some(), "a fixed-depth hole with a far seat shows it");
         assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["far"], far);
+    }
+
+    /// #25466: the Hole dialog exposes Target Bodies in both Single and Multiple placement,
+    /// letting a sketch-point hole drill through a wall into a part behind it, and restoring
+    /// API-set `participants` when editing the feature.
+    #[test]
+    fn hole_dialog_target_bodies_picks_multiple_bodies_and_round_trips_on_edit() {
+        let setup = || {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "Wall"})).unwrap();
+            h.app
+                .run("solid.box", json!({"corner": [0, 0, -12], "length": 40, "width": 40, "height": 10, "operation": "new", "body_name": "Back"}))
+                .unwrap();
+            h.app
+                .run("solid.box", json!({"corner": [0, 0, -24], "length": 40, "width": 40, "height": 10, "operation": "new", "body_name": "Third"}))
+                .unwrap();
+            let sk = h.app.run("sketch.create", json!({"plane": {"face": [20, 20, 10]}, "name": "HoleSk"})).unwrap()["sketch"].as_u64().unwrap();
+            h.app.run("sketch.point", json!({"point": [20, 20], "id": "h1"})).unwrap();
+            let pt = "h1".to_string();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.frames(2);
+            (h, sk, pt)
+        };
+        let has_bore = |h: &Harness, body: &str| {
+            let st = h.app.session.model.state();
+            let b = &st.body(body).unwrap().body;
+            (0..b.face_count())
+                .any(|f| matches!(solidcraft_engine::kernel::face_surface(b, f), Some(solidcraft_engine::kernel::FaceSurface::Cylinder { .. })))
+        };
+        let target_names =
+            |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.inputs.iter().find(|i| i.label == EXTRUDE_TARGETS)).map(|i| i.items.body_names());
+
+        // 1. Multiple (sketch-point) hole through Wall into Back, leaving Third intact;
+        //    switching Single <-> Multiple keeps Target Bodies picked.
+        let (mut h, sk, pt) = setup();
+        h.app.start("solid.hole");
+        h.frames(2);
+        assert_eq!(target_names(&h), Some(vec![]), "Single Hole shows Target Bodies");
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            set_hole_placement(d, true);
+            d.inputs[0].items.push(Sel::SketchPoint { id: format!("{sk}:{pt}") });
+            let t = d.inputs.iter_mut().find(|i| i.label == EXTRUDE_TARGETS).unwrap();
+            t.items.push(Sel::Body { name: "Wall".into() });
+            t.items.push(Sel::Body { name: "Back".into() });
+            // Toggling Multiple -> Single -> Multiple retains the picked Target Bodies.
+            set_hole_placement(d, false);
+            assert_eq!(d.inputs.iter().find(|i| i.label == EXTRUDE_TARGETS).unwrap().items.body_names(), vec!["Wall", "Back"]);
+            set_hole_placement(d, true);
+            d.inputs[0].items.push(Sel::SketchPoint { id: format!("{sk}:{pt}") });
+            if let Kind::Hole { opts, .. } = &mut d.kind {
+                opts.all = true;
+            }
+        }
+        h.frames(2);
+        assert_eq!(target_names(&h), Some(vec!["Wall".into(), "Back".into()]));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        assert!(has_bore(&h, "Wall"), "Wall must be drilled");
+        assert!(has_bore(&h, "Back"), "Back must be drilled");
+        assert!(!has_bore(&h, "Third"), "unpicked Third must remain uncut");
+        assert_eq!(h.app.session.doc.features.last().unwrap().participants, vec!["Wall", "Back"]);
+
+        // 2. API-created hole with explicit participants shows them on Edit Feature, updates them
+        //    when edited, and returns to automatic scoping when cleared.
+        let (mut h, sk, pt) = setup();
+        h.app.run("solid.hole", json!({"sketch": sk, "points": [pt], "diameter": 6, "participants": ["Wall", "Back"], "name": "ApiHole"})).unwrap();
+        assert!(has_bore(&h, "Wall") && has_bore(&h, "Back") && !has_bore(&h, "Third"));
+        let id = h.app.session.doc.find_feature("ApiHole").unwrap().id;
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert_eq!(target_names(&h), Some(vec!["Wall".into(), "Back".into()]), "Edit Feature restores API participants");
+        // Restrict to Wall only.
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            let t = d.inputs.iter_mut().find(|i| i.label == EXTRUDE_TARGETS).unwrap();
+            t.items = vec![Sel::Body { name: "Wall".into() }];
+        }
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["Wall"]);
+        assert!(has_bore(&h, "Wall") && !has_bore(&h, "Back"));
+        // Undo restores Wall + Back.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(has_bore(&h, "Wall") && has_bore(&h, "Back"));
+        // Clearing Target Bodies returns to automatic scoping (sketch's host Wall).
+        h.app.edit_feature(id);
+        h.frames(2);
+        h.app.dialog.as_mut().unwrap().inputs.iter_mut().find(|i| i.label == EXTRUDE_TARGETS).unwrap().items.clear();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["Wall"]);
+        assert!(has_bore(&h, "Wall") && !has_bore(&h, "Back"));
+
+        // 3. A wildcard `["*"]` hole keeps `["*"]` when edited without picking Target Bodies.
+        let (mut h, sk, pt) = setup();
+        h.app.run("solid.hole", json!({"sketch": sk, "points": [pt], "diameter": 6, "participants": ["*"], "name": "AllHole"})).unwrap();
+        assert!(has_bore(&h, "Wall") && has_bore(&h, "Back") && has_bore(&h, "Third"));
+        let id = h.app.session.doc.find_feature("AllHole").unwrap().id;
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert_eq!(target_names(&h), Some(vec![]), "wildcard is not shown as a body chip");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["*"]);
+        assert!(has_bore(&h, "Wall") && has_bore(&h, "Back") && has_bore(&h, "Third"));
+
+        // Picking a body and then clearing Target Bodies on that wildcard Hole discards `["*"]`
+        // and returns it to automatic scoping (only the sketch's host Wall).
+        h.app.edit_feature(id);
+        h.frames(2);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            let ti = d.inputs.iter().position(|i| i.label == EXTRUDE_TARGETS).unwrap();
+            d.active = ti;
+            d.pick(&h.app.session, Sel::Body { name: "Wall".into() });
+            clear_input(d, ti);
+        }
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["Wall"]);
+        assert!(has_bore(&h, "Wall") && !has_bore(&h, "Back") && !has_bore(&h, "Third"));
     }
 
     #[test]

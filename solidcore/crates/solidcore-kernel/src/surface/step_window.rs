@@ -28,7 +28,8 @@
 //! [`MAX_ISOLATION_BRACKETS`] brackets long.
 
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::{Result, SolidError, SM_ERR_NOT_WITHIN_TOLERANCE};
+use crate::error::surface::SurfaceFailure;
+use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -1676,11 +1677,15 @@ fn turn(
         + turn(k, map, e, (tm, xm), (tb, xb), d, depth + 1)?)
 }
 
-/// Whether the inversion answered that the point is off its surface
-/// (`SM_ERR_NOT_WITHIN_TOLERANCE`): by its status, so also a typed failure that replaced the
-/// `Upstream` (#13790).
+/// Whether the inversion answered that the point is off its surface: its cause,
+/// [`SurfaceFailure::PointOffSurface`] (or the phrase form [`SurfaceFailure::OffSurface`]).
+/// A point off a surface the B-spline inversion solves is no such answer: that miss
+/// passes on as the error it is.
 fn is_off_surface(error: &SolidError) -> bool {
-    error.upstream_status() == Some(SM_ERR_NOT_WITHIN_TOLERANCE)
+    matches!(
+        error.surface_failure(),
+        Some(SurfaceFailure::PointOffSurface | SurfaceFailure::OffSurface(_))
+    )
 }
 
 #[cfg(test)]
@@ -2519,25 +2524,17 @@ mod tests {
         assert!(refused(&twice, none, TOL));
     }
 
-    /// #13790: a typed `SM_ERR_NOT_WITHIN_TOLERANCE` that replaced the inversion's
-    /// `Upstream` is the same off-surface answer.
+    /// The inversion's off-surface answer is its cause, a point off the surface; a miss of
+    /// the B-spline inversion (no foot within the tolerance) is not that answer.
     #[test]
-    fn off_surface_reads_the_status_of_a_typed_failure() {
-        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
-        let upstream = SolidError::Upstream {
-            operation: "surface::x",
-            code: SM_ERR_NOT_WITHIN_TOLERANCE,
-            entity: None,
-        };
-        assert!(is_off_surface(&upstream));
-        for typed in replaced_upstream("surface::x", SM_ERR_NOT_WITHIN_TOLERANCE, None) {
-            assert!(is_off_surface(&typed), "{typed:?}");
-        }
-        for other in replaced_upstream("surface::x", crate::error::SM_ERR, None)
-            .into_iter()
-            .chain(native_failures("surface::x", SM_ERR_NOT_WITHIN_TOLERANCE))
-        {
-            assert!(!is_off_surface(&other), "{other:?}");
-        }
+    fn off_surface_is_the_inversions_answer() {
+        use crate::error::nurbs::BSplineFailure;
+        let off = SolidError::surface("surface::x", SurfaceFailure::PointOffSurface);
+        assert!(is_off_surface(&off));
+        let miss = SolidError::b_spline(
+            "surface::x",
+            BSplineFailure::NoFootWithinTolerance { tolerance: 1e-6 },
+        );
+        assert!(!is_off_surface(&miss));
     }
 }
