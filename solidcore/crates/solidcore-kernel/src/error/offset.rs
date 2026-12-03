@@ -50,7 +50,7 @@
 //! | [`OffsetFailure::OffsetBaseKindUnsupported`], [`OffsetFailure::GapCornerBlendNotMade`] | `SM_ERR` (`offset_executive::p1`) |
 //! | [`OffsetFailure::EdgeOffsetsUnpaired`], [`OffsetFailure::GapEndWithoutEdge`], [`OffsetFailure::FaceuseNotGiven`], [`OffsetFailure::SelfIntersectionWithoutUvCurve`], [`OffsetFailure::FaceuseHasNoFace`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`) |
 //! | [`OffsetFailure::BrepNotGiven`] | `SM_ERR_NULL_POINTER`, or the site's through `with_status` (`offset_executive::p2`) |
-//! | [`OffsetFailure::ShellLeavesNoCavity`], [`OffsetFailure::ShellWallUnresolved`], [`OffsetFailure::ShellFaceNotOfBody`] | `SM_ERR_INVALID_INPUT` (`offset_executive::p2`) |
+//! | [`OffsetFailure::ShellLeavesNoCavity`], [`OffsetFailure::ShellWallUnresolved`], [`OffsetFailure::ShellFaceNotOfBody`], [`OffsetFailure::ShellFeatureOverhangsRound`] | `SM_ERR_INVALID_INPUT` (`offset_executive::p2`) |
 //! | [`OffsetFailure::ExtendedFaceCollapses`], [`OffsetFailure::TrimPastExtension`] | `SM_ERR` (`offset_executive::p2`) |
 //! | [`OffsetFailure::FaceHasNoFaceuse`], [`OffsetFailure::FaceuseHasNoShell`], [`OffsetFailure::ShellHasNoRegion`], [`OffsetFailure::FaceuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoEdge`], [`OffsetFailure::EdgeuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoRadial`], [`OffsetFailure::EdgeuseHasNoFaceuse`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`, `offset_executive::p2`) |
 //!
@@ -568,6 +568,17 @@ pub enum OffsetFailure {
         /// The offset distance asked for (signed, as the shell takes it).
         distance: f64,
     },
+    /// An inset shell opens a face that a feature stands on, and the feature overhangs a face
+    /// tangent to the open face (a boss on a top whose edge is rounded, crossing the round's
+    /// tangent edge onto the round): the feature's underside lies on the open face's plane,
+    /// facing away from it, and meets the tangent face at a cusp. The shell's construction takes
+    /// the cavity up to the open face's plane under the feature, which would then touch the walls
+    /// only along the curve where its underside meets the tangent face: that is not built
+    /// (#25732). Another construction, carrying the wall on under the feature, could build it.
+    ShellFeatureOverhangsRound {
+        /// Where the feature's underside, the open face and the tangent face meet.
+        at: [f64; 3],
+    },
     /// Across a shell's tangent gap, the curve between an offset edge's settled vertices is
     /// not certified from the edge's curve within the endpoint bound (its tolerance and the
     /// vertices'): the vertices are off the curve by more, a drop onto it found no foot,
@@ -944,6 +955,7 @@ impl OffsetFailure {
             | Self::Defect { .. }
             | Self::BrepNotGiven
             | Self::ShellLeavesNoCavity { .. }
+            | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellWallUnresolved { .. }
             | Self::ShellFaceNotOfBody { .. }
             | Self::TrimPastExtension => None,
@@ -982,6 +994,7 @@ impl OffsetFailure {
                 | Self::FaceuseHasNoFace { .. }
                 | Self::BrepNotGiven
                 | Self::ShellLeavesNoCavity { .. }
+                | Self::ShellFeatureOverhangsRound { .. }
                 | Self::ShellWallUnresolved { .. }
                 | Self::ShellFaceNotOfBody { .. }
                 | Self::ExtendedFaceCollapses { .. }
@@ -1102,6 +1115,7 @@ impl OffsetFailure {
             | Self::SeamOpened { .. }
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
+            | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellTangentCurveUncertified
@@ -1201,6 +1215,7 @@ impl OffsetFailure {
             | Self::SeamOpened { .. }
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
+            | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellTangentCurveUncertified
@@ -1316,6 +1331,7 @@ impl OffsetFailure {
             | Self::FaceMoveSurfacesUnmatched { .. }
             | Self::InvalidValue(_)
             | Self::ShellFaceNotOfBody { .. }
+            | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellWallUnresolved { .. } => SM_ERR_INVALID_INPUT,
             Self::Inconsistent(_) => SM_ERR_ASSERT_FAILURE,
@@ -1363,6 +1379,7 @@ impl OffsetFailure {
             | Self::Unsound { .. }
             | Self::VertexArcInPlane
             | Self::VertexArcMissesPlane { .. }
+            | Self::ShellFeatureOverhangsRound { .. }
             | Self::VertexCurveNotArc => ErrorKind::Unsupported,
             Self::Collapses { .. }
             | Self::ExtendedFaceCollapses { .. }
@@ -1939,6 +1956,13 @@ impl core::fmt::Display for OffsetFailure {
                 f,
                 "an inward shell by {distance} leaves no offset of the solid: the wall is as \
                  thick as the solid or thicker, so there is no cavity"
+            ),
+            Self::ShellFeatureOverhangsRound { at: [x, y, z] } => write!(
+                f,
+                "a feature standing on the open face overhangs a face tangent to it, at ({x}, {y}, \
+                 {z}): this shell takes the cavity up to the open face under the feature, which \
+                 would then touch the walls only along the curve where its underside meets that \
+                 face, so it is not built"
             ),
             Self::ShellWallUnresolved { wall, smallest } => write!(
                 f,
@@ -2724,6 +2748,15 @@ mod tests {
                 true,
             ),
             (
+                O::ShellFeatureOverhangsRound {
+                    at: [1.0, 2.0, 3.0],
+                },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                true,
+            ),
+            (
                 O::ShellHasNoRegion {
                     shell: ShellId::from_index(1),
                 },
@@ -2992,6 +3025,7 @@ mod tests {
                 O::SeamOpened { .. } => "SeamOpened",
                 O::SelfIntersectionWithoutUvCurve { .. } => "SelfIntersectionWithoutUvCurve",
                 O::ShellFaceNotOfBody { .. } => "ShellFaceNotOfBody",
+                O::ShellFeatureOverhangsRound { .. } => "ShellFeatureOverhangsRound",
                 O::ShellHasNoRegion { .. } => "ShellHasNoRegion",
                 O::ShellLeavesNoCavity { .. } => "ShellLeavesNoCavity",
                 O::ShellTangentCurveUncertified => "ShellTangentCurveUncertified",
@@ -3178,6 +3212,13 @@ mod tests {
                 OffsetFailure::ShellWallUnresolved {
                     wall: 0.1,
                     smallest: 0.25,
+                },
+                SM_ERR_INVALID_INPUT,
+                None,
+            ),
+            (
+                OffsetFailure::ShellFeatureOverhangsRound {
+                    at: [1.0, 2.0, 3.0],
                 },
                 SM_ERR_INVALID_INPUT,
                 None,
