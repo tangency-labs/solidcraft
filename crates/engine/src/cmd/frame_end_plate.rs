@@ -1,0 +1,333 @@
+//! Endplate Connectors: one end plate type fitted to many frame member ends.
+use super::CommandSpec;
+use crate::params::bad;
+use crate::schema::end_cap::Direction;
+use crate::schema::end_plate::{
+    ChamfersParams, EndPlateParams, EndPlateResult, InspectCheck, InspectEnd, InspectParams, InspectResult, LeftOut, PlateSide,
+};
+use crate::schema::{Contract, TypedContract, output_schema_for};
+use crate::{Result, Session};
+use serde_json::{Value, json};
+use solidcore_record::Vec3;
+use solidcraft_doc::end_plate::{self, Chamfers, CheckLevel, End, FacePlate, Hole, Plate, PlateNums, TiltAxis};
+use solidcraft_doc::expr::Kind;
+use solidcraft_doc::{Expr, FeatureKind, PlaneRef, end_cap, frame};
+use solidcraft_geom::prelude::*;
+
+const CONTRACT: TypedContract<EndPlateParams> = TypedContract::new();
+const INSPECT_CONTRACT: TypedContract<InspectParams> = TypedContract::new();
+
+pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("frame.end_plate", "Endplate Connector", crate::checked!("frame.end_plate", end_plate_cmd)).begins_edit()
+        .contract(&CONTRACT)
+        .output(output_schema_for::<EndPlateResult>)
+        .at("WELDMENTS", "CREATE")
+        .icon("end_plate")
+        .params("faces: [{face:[x,y,z],body,index,path?,number?}] planar end faces of frame members, picked in world mm (1–256): any flat end, square or cut about one profile axis; the first that fits sets the type's profile and cut, and ends of another profile or cut, picked twice, or already on another Endplate Connector are left out (listed in the reply's left_out with the reason; none fitting is refused); number: the end's number in the plate names (default: one past the highest); mark?: the type's mark (default the next free EP-n); plate?: {x0,x1,y0,y1 (the outline from the profile's centre along its x and y), thickness, hole? (default bolt + 2), chamfer?: {corner?,top?,bottom?,hole_top?,hole_bottom?}} (default: the section's bounding box and 20 mm all round, 10 thick, no chamfers); holes?: [{x,y,vertical?}] (at most 64, shared by both plates; vertical: the slot runs along y); bolt? (default 16); slot?: the end plate's slot length centre to centre (default 0: round holes); face_plate?: {plate's fields, slot?} (default none; hole defaults to the end plate's); direction?: outward|inward (default inward: the member is cut back by the plates' thickness; outward: the plates stand past the end). One end plate body per end, named `<mark>.<number>`, and `<mark>.<number> FP` for its face plate. Common name/body_names fields supported. → left_out: [{index, reason}]"),
+    CommandSpec::new("frame.end_plate.inspect", "Inspect Endplate Connector", crate::checked!("frame.end_plate.inspect", inspect))
+        .icon("inspect")
+        .noundo()
+        .read_only()
+        .contract(&INSPECT_CONTRACT)
+        .output(output_schema_for::<InspectResult>)
+        .params("feature: id|name of an Endplate Connector; plate?: end|face (the plate the editor shows; face needs a face plate) → mark, variant (the profile and cut it fits), section: the profile's section on the end face in plate mm (outline first, then holes; from the first end that resolves), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text}]"),
+];
+
+/// The picked face's outward normal, as stored.
+fn picked_normal(plane: &PlaneRef) -> Option<Vec3> {
+    match plane {
+        PlaneRef::Face { plane, .. } => Some(plane.normal()),
+        _ => None,
+    }
+}
+
+/// `x` mm as an expression.
+fn mm(x: f64) -> Expr {
+    Expr::new(format!("{} mm", (x * 1e4).round() / 1e4 + 0.0))
+}
+
+fn chamfers(c: Option<ChamfersParams>) -> Chamfers {
+    let c = c.unwrap_or_default();
+    let len = |v: Option<crate::schema::LengthExpr>| v.map_or_else(|| Expr::from("0 mm"), |v| v.0);
+    Chamfers { corner: len(c.corner), top: len(c.top), bottom: len(c.bottom), hole_top: len(c.hole_top), hole_bottom: len(c.hole_bottom) }
+}
+
+fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "frame.end_plate";
+    let args: EndPlateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let allowed = CONTRACT.allowed_keys();
+    if let Some(key) = p.as_object().and_then(|object| object.keys().find(|key| !allowed.contains(key.as_str()))) {
+        return Err(bad(cmd, format!("unknown parameter `{key}`")));
+    }
+    if args.faces.is_empty() || args.faces.len() > end_plate::MAX_ENDS {
+        return Err(bad(cmd, format!("pick 1 to {} member ends", end_plate::MAX_ENDS)));
+    }
+    if args.holes.len() > end_plate::MAX_HOLES {
+        return Err(bad(cmd, format!("a plate has at most {} holes", end_plate::MAX_HOLES)));
+    }
+    let marks: Vec<String> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::FrameEndPlate { mark, .. } => Some(mark.clone()),
+            _ => None,
+        })
+        .collect();
+    let mark = match args.mark.as_deref().map(str::trim) {
+        Some("") => return Err(bad(cmd, "the mark can't be empty")),
+        Some(mark) if marks.iter().any(|m| m == mark) => return Err(bad(cmd, format!("another Endplate Connector is already {mark}"))),
+        Some(mark) => mark.to_string(),
+        None => (1..).map(|n| format!("EP-{n}")).find(|m| !marks.contains(m)).unwrap_or_default(),
+    };
+    // The ends other Endplate Connectors have: an end is known by its member and which way its
+    // face looks along it.
+    let taken: Vec<(String, end_cap::Member, Vec3)> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::FrameEndPlate { mark, ends, .. } => {
+                Some(ends.iter().filter_map(|e| Some((mark.clone(), e.member.clone(), picked_normal(&e.plane)?))))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let vals = s.doc.evaluation_values();
+    let mut variant = None;
+    let mut section = Vec::new();
+    // Each end fitted: its pick's index, the end, the number asked for, its side of the member.
+    let mut fitted: Vec<(usize, End, Option<u32>, Vec3)> = Vec::new();
+    let mut left_out = Vec::new();
+    for (index, pick) in args.faces.into_iter().enumerate() {
+        let mut value = json!({"face": pick.face.0, "body": pick.body, "index": pick.index});
+        if let Some(path) = pick.path {
+            value["path"] = json!(path);
+        }
+        let plane = super::sketch::face::capture(s, &value, cmd)?;
+        // A face an Endplate Connector made: its plate, or a member end it cut back.
+        if let Some(anchor) = super::sketch::face::anchor(&plane)
+            && let Some(FeatureKind::FrameEndPlate { mark, .. }) = s.doc.feature(anchor.target.origin_feature).map(|f| &f.kind)
+        {
+            left_out.push(LeftOut { index, reason: format!("this end already has {mark}") });
+            continue;
+        }
+        // Pin each member's name to its line, so the plate finds its member after renames and
+        // when other lines come and go.
+        if let Some(anchor) = super::sketch::face::anchor(&plane)
+            && let Some(pins) = super::browser::member_pins(s, anchor.target.origin_feature)
+        {
+            let source = s.doc_mut().feature_mut(anchor.target.origin_feature).ok_or_else(|| bad(cmd, "the member's feature disappeared"))?;
+            if let FeatureKind::FrameMember { names, .. } = &mut source.kind {
+                if names.len().saturating_add(pins.keys().filter(|id| !names.contains_key(*id)).count()) > frame::MAX_MEMBERS {
+                    return Err(bad(cmd, "too many member names to pin"));
+                }
+                names.extend(pins);
+                source.body_names.clear();
+            }
+        }
+        let st = s.model.state();
+        let member = match end_cap::member(&s.doc, &st, &plane) {
+            Ok(member) => member,
+            Err(e) => {
+                left_out.push(LeftOut { index, reason: e.to_string() });
+                continue;
+            }
+        };
+        let end = End { plane, member, number: 0 };
+        let fr = match end_plate::end_frame(&s.doc, &vals, s.active_component, &st, &end) {
+            Ok(fr) => fr,
+            Err(e) => {
+                left_out.push(LeftOut { index, reason: e.to_string() });
+                continue;
+            }
+        };
+        let axis = fr.plane.normal();
+        let side = |n: Vec3| n.dot(axis) > 0.0;
+        let Some(normal) = picked_normal(&end.plane) else {
+            left_out.push(LeftOut { index, reason: "the picked face is not an end of the member".into() });
+            continue;
+        };
+        let reason = if let Some((other, ..)) = taken.iter().find(|(_, m, n)| *m == end.member && side(*n) == side(normal)) {
+            Some(format!("this end already has {other}"))
+        } else if fitted.iter().any(|(_, e, _, n)| e.member == end.member && side(*n) == side(normal)) {
+            Some("this end is picked twice".into())
+        } else {
+            match &variant {
+                None if matches!(fr.variant.profile, frame::MemberProfile::Sketch { .. }) => Some("not supported yet: sketch profiles".into()),
+                None => None,
+                Some(want) => end_plate::misfit(want, &fr.variant),
+            }
+        };
+        if let Some(reason) = reason {
+            left_out.push(LeftOut { index, reason });
+            continue;
+        }
+        if variant.is_none() {
+            variant = Some(fr.variant);
+            section = fr.section;
+        }
+        super::sketch::face::capture_positions(s, &end.plane)?;
+        fitted.push((index, end, pick.number, normal));
+    }
+    let Some(variant) = variant else {
+        let first = left_out.into_iter().next().map_or_else(|| "no end takes a plate".into(), |l| l.reason);
+        return Err(bad(cmd, first));
+    };
+    // Numbers asked for are kept; the rest count on from the highest.
+    let mut next = fitted.iter().filter_map(|(_, _, n, _)| *n).max().unwrap_or(0);
+    let mut ends = Vec::with_capacity(fitted.len());
+    for (_, mut end, number, _) in fitted {
+        end.number = match number {
+            Some(n) if ends.iter().any(|e: &End| e.number == n) => return Err(bad(cmd, format!("two ends are numbered {n}"))),
+            Some(n) => n,
+            None => {
+                next = next.saturating_add(1);
+                next
+            }
+        };
+        ends.push(end);
+    }
+    let len = |v: Option<crate::schema::LengthExpr>, default: &str| v.map_or_else(|| Expr::from(default), |v| v.0);
+    let plate = match args.plate {
+        Some(pl) => Plate {
+            x0: pl.x0.0,
+            x1: pl.x1.0,
+            y0: pl.y0.0,
+            y1: pl.y1.0,
+            thickness: pl.thickness.0,
+            hole: pl.hole.map(|v| v.0),
+            chamfer: chamfers(pl.chamfer),
+        },
+        // The section's bounding box and 20 mm all round.
+        None => {
+            let outline = section.first().map(Vec::as_slice).unwrap_or_default();
+            let (lo, hi) = outline.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| {
+                ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])])
+            });
+            if !lo.iter().chain(&hi).all(|v| v.is_finite()) {
+                return Err(bad(cmd, "the member's section can't be worked out"));
+            }
+            Plate {
+                x0: mm(lo[0] - 20.0),
+                x1: mm(hi[0] + 20.0),
+                y0: mm(lo[1] - 20.0),
+                y1: mm(hi[1] + 20.0),
+                thickness: "10 mm".into(),
+                hole: None,
+                chamfer: chamfers(None),
+            }
+        }
+    };
+    let face = args.face_plate.map(|fp| FacePlate {
+        plate: Plate {
+            x0: fp.x0.0,
+            x1: fp.x1.0,
+            y0: fp.y0.0,
+            y1: fp.y1.0,
+            thickness: fp.thickness.0,
+            hole: fp.hole.map(|v| v.0),
+            chamfer: chamfers(fp.chamfer),
+        },
+        slot: len(fp.slot, "0 mm"),
+    });
+    let kind = FeatureKind::FrameEndPlate {
+        mark,
+        variant,
+        ends,
+        plate,
+        holes: args.holes.into_iter().map(|h| Hole { x: h.x.0, y: h.y.0, vertical: h.vertical }).collect(),
+        bolt: len(args.bolt, "16 mm"),
+        slot: len(args.slot, "0 mm"),
+        face,
+        direction: match args.direction {
+            Some(Direction::Outward) => end_cap::Direction::Outward,
+            Some(Direction::Inward) | None => end_cap::Direction::Inward,
+        },
+    };
+    for (label, expr, kind) in kind.inputs() {
+        super::features::check_expr(s, &expr, kind, cmd, label)?;
+    }
+    let mut out = super::features::add_feature_in(s, p, kind, false)?;
+    if let Some(o) = out.as_object_mut() {
+        o.insert("left_out".into(), serde_json::to_value(&left_out).map_err(|e| bad(cmd, e.to_string()))?);
+    }
+    Ok(out)
+}
+
+fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "frame.end_plate.inspect";
+    let args: InspectParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
+    let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "no such feature"))?;
+    let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, .. } = &f.kind else {
+        return Err(bad(cmd, format!("{} is not an Endplate Connector", f.name)));
+    };
+    if matches!(args.plate, PlateSide::Face) && face.is_none() {
+        return Err(bad(cmd, format!("{mark} has no face plate")));
+    }
+    let doc_err = |e: solidcraft_doc::DocError| bad(cmd, e.to_string());
+    let vals = s.doc.evaluation_values();
+    let ep = end_plate::nums(&vals, plate, bolt, slot).map_err(doc_err)?;
+    let fp = match face {
+        Some(fc) => {
+            let mut n = end_plate::nums(&vals, &fc.plate, bolt, &fc.slot).map_err(doc_err)?;
+            if fc.plate.hole.is_none() {
+                n.hole = ep.hole;
+            }
+            Some(n)
+        }
+        None => None,
+    };
+    let at = end_plate::holes_at(&vals, holes).map_err(doc_err)?;
+    let d = s.doc.eval(bolt, Kind::Length).map_err(doc_err)?;
+    // The checks get finite numbers only.
+    let finite = |p: &PlateNums| [p.x0, p.x1, p.y0, p.y1, p.t, p.hole, p.slot].iter().chain(&p.ch).all(|v| v.is_finite());
+    if !(d.is_finite() && finite(&ep) && fp.as_ref().is_none_or(finite) && at.iter().all(|h| h.x.is_finite() && h.y.is_finite())) {
+        return Err(bad(cmd, "the plate's sizes and hole positions must be finite numbers"));
+    }
+    let before = s.model.state_before(id);
+    let section =
+        ends.iter().find_map(|e| end_plate::end_frame(&s.doc, &vals, f.component, &before, e).ok()).map(|fr| fr.section).unwrap_or_default();
+    // The bodies built, by their slots: 2·i is end i's plate.
+    let built: std::collections::BTreeMap<usize, String> = s
+        .model
+        .result(id)
+        .filter(|r| r.error.is_none() && !r.skipped)
+        .map(|r| {
+            let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
+            f.body_name_slots_left_out(made.len(), r.state.pattern_left_out(id)).into_iter().zip(made).collect()
+        })
+        .unwrap_or_default();
+    let profile = match &variant.profile {
+        frame::MemberProfile::Library { profile } => profile.resolve(|_, e, kind| s.doc.eval(e, kind)).map_err(doc_err)?.description(),
+        frame::MemberProfile::Sketch { .. } => "Sketch profile".into(),
+    };
+    let variant = if variant.tilt < 0.05f64.to_radians() {
+        format!("{profile}, square cut")
+    } else {
+        format!("{profile}, {:.1}° about {}", variant.tilt.to_degrees(), if variant.axis == TiltAxis::X { "x" } else { "y" })
+    };
+    let checks = end_plate::checks(&ep, fp.as_ref(), &at, d, &section)
+        .into_iter()
+        .map(|c| InspectCheck {
+            level: match c.level {
+                CheckLevel::Ok => "ok",
+                CheckLevel::Info => "info",
+                CheckLevel::Warn => "warn",
+                CheckLevel::Err => "err",
+            }
+            .into(),
+            text: c.text,
+        })
+        .collect();
+    let out = InspectResult {
+        mark: mark.clone(),
+        variant,
+        section,
+        ends: ends.iter().enumerate().map(|(i, e)| InspectEnd { number: e.number, body: built.get(&(2 * i)).cloned() }).collect(),
+        checks,
+    };
+    serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
+}

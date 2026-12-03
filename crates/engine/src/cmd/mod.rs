@@ -223,6 +223,7 @@ mod file_locks;
 mod forms_prototype;
 pub mod frame;
 mod frame_end_cap;
+mod frame_end_plate;
 mod frame_gusset;
 mod frame_rotate_member;
 mod free_occurrences;
@@ -757,6 +758,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame::COMMANDS.iter());
     v.extend(forms_prototype::COMMANDS.iter());
     v.extend(frame_end_cap::COMMANDS.iter());
+    v.extend(frame_end_plate::COMMANDS.iter());
     v.extend(frame_gusset::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());

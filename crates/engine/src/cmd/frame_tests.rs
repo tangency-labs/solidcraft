@@ -11101,3 +11101,238 @@ fn a_member_trimmed_past_its_middle_is_fitted_to_only_where_it_remains() {
     assert_eq!(crossing(100.0), 1, "nothing is left of the bar at x = 100 to split it: {bs:?}");
     assert_eq!(crossing(300.0), 2, "the bar at x = 300 splits it: {bs:?}");
 }
+
+/// `Post` (a 40 tube, from `capped_post`) and `Post2` of `profile`, 300 mm up Z at x = 200.
+fn two_posts(profile: Value) -> Session {
+    let mut s = capped_post(tube());
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Post2 path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[200, 0, 0], [200, 0, 300]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Post2 path", "name": "Post2 member", "body_name": "Post2", "profile": profile}));
+    s
+}
+
+/// The 80 x 80 plate a 40 tube gets by default, `t` thick.
+fn end_plate_80(t: f64) -> Value {
+    json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": t})
+}
+
+/// The names of the bodies that aren't the posts, in the order the model has them.
+fn plate_names(s: &mut Session) -> Vec<String> {
+    bodies(s).into_iter().map(|b| b.0).filter(|n| !n.starts_with("Post")).collect()
+}
+
+#[test]
+fn end_plate_on_both_tube_ends_defaults_to_section_plus_twenty() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top, bottom]}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1", "EP-1.2"]), "{r}");
+    assert_eq!(r["left_out"], json!([]), "{r}");
+    for name in ["EP-1.1", "EP-1.2"] {
+        let plate = measured(&mut s, name);
+        assert!(rel(plate.1, 80.0 * 80.0 * 10.0) < 1e-9, "{plate:?}");
+        assert!((plate.3[0] - plate.2[0] - 80.0).abs() < 1e-6 && (plate.3[1] - plate.2[1] - 80.0).abs() < 1e-6, "{plate:?}");
+    }
+    // Inward by default: the post is cut back 10 at each end, and the plates stand where its ends were.
+    let post = measured(&mut s, "Post");
+    assert!((post.2[2] - 10.0).abs() < 1e-6 && (post.3[2] - 290.0).abs() < 1e-6, "{post:?}");
+    let top = measured(&mut s, "EP-1.1");
+    assert!((top.2[2] - 290.0).abs() < 1e-6 && (top.3[2] - 300.0).abs() < 1e-6, "{top:?}");
+    let solidcraft_doc::FeatureKind::FrameEndPlate { mark, ends, bolt, direction, .. } = &s.doc.features.last().unwrap().kind else { panic!() };
+    assert_eq!(mark, "EP-1");
+    assert_eq!(ends.iter().map(|e| e.number).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(&**bolt, "16 mm");
+    assert_eq!(*direction, solidcraft_doc::end_cap::Direction::Inward);
+}
+
+#[test]
+fn ends_of_another_profile_are_left_out_with_the_reason() {
+    let mut s = two_posts(json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7}));
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let beam = measured(&mut s, "Post2");
+    let mid = [(beam.2[0] + beam.3[0]) / 2.0, (beam.2[1] + beam.3[1]) / 2.0, 300.0];
+    let beam_top = face_pick(&s, "Post2", mid, [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top.clone(), beam_top.clone()]}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1"]), "{r}");
+    assert_eq!(r["left_out"][0]["index"], json!(1), "{r}");
+    let reason = r["left_out"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("I-Beam") && reason.contains("Rect Tube"), "{reason}");
+    // The first end sets the type: picked first, the beam makes it a beam's and the tube is left out.
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [beam_top, top]}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1"]), "{r}");
+    assert_eq!(r["left_out"][0]["index"], json!(1), "{r}");
+    // None fitting is refused with the first reason.
+    run(&mut s, "edit.undo", json!({}));
+    let side = face_pick(&s, "Post", [20.0, 0.0, 150.0], [1.0, 0.0, 0.0]);
+    let before = s.doc.to_json();
+    let e = s.execute("frame.end_plate", &json!({"faces": [side]})).unwrap_err().to_string();
+    assert!(e.contains("not an end of the member"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn an_end_another_type_has_is_refused() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top.clone()]}));
+    // The post's end is cut back to 290 now: that end is EP-1's.
+    let cut = face_pick(&s, "Post", [18.5, 0.0, 290.0], [0.0, 0.0, 1.0]);
+    let before = s.doc.to_json();
+    let e = s.execute("frame.end_plate", &json!({"faces": [cut]})).unwrap_err().to_string();
+    assert!(e.contains("already has EP-1"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    // An outward plate leaves the end where it was: picked again, it is still EP-1's.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "frame.end_plate", json!({"faces": [top.clone()], "direction": "outward"}));
+    let e = s.execute("frame.end_plate", &json!({"faces": [top.clone()]})).unwrap_err().to_string();
+    assert!(e.contains("already has EP-1"), "{e}");
+    // One end picked twice is one plate.
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top.clone(), top]}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1"]), "{r}");
+    assert!(r["left_out"][0]["reason"].as_str().unwrap().contains("picked twice"), "{r}");
+}
+
+#[test]
+fn redefine_updates_every_plate_and_keeps_names() {
+    let mut s = two_posts(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let top2 = face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top.clone(), bottom.clone(), top2.clone()], "name": "Plates"}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1", "EP-1.2", "EP-1.3"]), "{r}");
+    let params = json!({"faces": [top, top2.clone()], "plate": end_plate_80(12.0)});
+    run(&mut s, "timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": params}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.3"]);
+    for name in ["EP-1.1", "EP-1.3"] {
+        let plate = measured(&mut s, name);
+        assert!(rel(plate.1, 80.0 * 80.0 * 12.0) < 1e-9 && (plate.3[2] - 300.0).abs() < 1e-6, "{plate:?}");
+    }
+    let ends = |s: &Session| match &s.doc.features.iter().find(|f| f.name == "Plates").unwrap().kind {
+        solidcraft_doc::FeatureKind::FrameEndPlate { mark, ends, .. } => (mark.clone(), ends.iter().map(|e| e.number).collect::<Vec<_>>()),
+        _ => panic!(),
+    };
+    assert_eq!(ends(&s), ("EP-1".to_string(), vec![1, 3]));
+    // A renamed plate keeps its name when another end goes, and a new end is numbered past every
+    // number the type has had.
+    run(&mut s, "body.rename", json!({"body": "EP-1.3", "name": "Brace plate"}));
+    let params = json!({"faces": [bottom, top2], "plate": end_plate_80(12.0)});
+    run(&mut s, "timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": params}));
+    assert_eq!(plate_names(&mut s), ["EP-1.4", "Brace plate"]);
+    assert_eq!(ends(&s), ("EP-1".to_string(), vec![4, 3]));
+    let brace = measured(&mut s, "Brace plate");
+    assert!((brace.2[0] - 160.0).abs() < 1e-6 && (brace.3[2] - 300.0).abs() < 1e-6, "{brace:?}");
+}
+
+#[test]
+fn end_plate_rename_sticks_through_an_edit_and_undo() {
+    // Three ends and no face plate: the plates' names are in slots 0, 2 and 4.
+    let mut s = two_posts(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let top2 = face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top, bottom, top2], "name": "Plates"}));
+    run(&mut s, "body.rename", json!({"body": "EP-1.3", "name": "Brace plate"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Plates", "set": {"plate.thickness": "12 mm"}}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2", "Brace plate"]);
+    assert!(rel(measured(&mut s, "Brace plate").1, 80.0 * 80.0 * 12.0) < 1e-9);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2", "Brace plate"]);
+    // Undoing the rename: the designs alone say which body it renamed, the plate in slot 4.
+    let renamed = s.doc.clone();
+    let made: std::collections::BTreeMap<u64, (Vec<String>, Vec<usize>)> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| s.model.result(f.id).map(|r| (f.id, r)))
+        .map(|(id, r)| {
+            (id, (r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect(), r.state.pattern_left_out(id).to_vec()))
+        })
+        .collect();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2", "EP-1.3"]);
+    let inferred = s.doc.body_rename_from(&renamed, |id| made.get(&id).cloned().unwrap_or_default());
+    assert_eq!(inferred, Some(("Brace plate".to_string(), "EP-1.3".to_string())));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2", "Brace plate"]);
+}
+
+#[test]
+fn inspect_lists_section_and_checks() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let holes = json!([{"x": -30, "y": -30}, {"x": 30, "y": -30}, {"x": -30, "y": 30}, {"x": 30, "y": 30}]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top, bottom], "holes": holes}))["feature"].clone();
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    assert_eq!(r["mark"], "EP-1");
+    assert_eq!(r["variant"], "Rect Tube 40x40x3, square cut");
+    assert_eq!(r["ends"], json!([{"number": 1, "body": "EP-1.1"}, {"number": 2, "body": "EP-1.2"}]));
+    // The tube's outline and its hole, 40 across about the centre.
+    let section = r["section"].as_array().unwrap();
+    assert_eq!(section.len(), 2, "{r}");
+    let xs: Vec<f64> = section[0].as_array().unwrap().iter().map(|q| f(&q[0])).collect();
+    let (lo, hi) = (xs.iter().cloned().fold(f64::INFINITY, f64::min), xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+    assert!((lo + 20.0).abs() < 1e-6 && (hi - 20.0).abs() < 1e-6, "{lo} {hi}");
+    // M16 holes 10 from the edges: under 1.5d.
+    let checks = r["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|c| c["level"] == "warn" && c["text"].as_str().unwrap().contains("edge")), "{checks:?}");
+    assert_eq!(checks.last().unwrap()["text"], "These checks are placeholders; the standards rules come later");
+    let e = s.execute("frame.end_plate.inspect", &json!({"feature": id, "plate": "face"})).unwrap_err().to_string();
+    assert!(e.contains("EP-1 has no face plate"), "{e}");
+    let e = s.execute("frame.end_plate.inspect", &json!({"feature": "Post member"})).unwrap_err().to_string();
+    assert!(e.contains("not an Endplate Connector"), "{e}");
+}
+
+#[test]
+fn end_plate_hostile_params_never_panic() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let plate = |t: Value| json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": t});
+    let hundred: Vec<Value> = (0..100).map(|i| json!({"x": i, "y": 0})).collect();
+    let (mut one, mut also_one) = (top.clone(), bottom.clone());
+    one["number"] = json!(1);
+    also_one["number"] = json!(1);
+    let bad = [
+        json!({}),
+        json!({"faces": []}),
+        json!({"faces": vec![top.clone(); 300]}),
+        json!({"faces": [top.clone()], "plate": plate(json!("NaN"))}),
+        json!({"faces": [top.clone()], "plate": plate(json!(1e308))}),
+        json!({"faces": [top.clone()], "plate": plate(json!("1e308 mm"))}),
+        json!({"faces": [top.clone()], "plate": plate(json!(-5))}),
+        json!({"faces": [top.clone()], "plate": plate(json!(0))}),
+        json!({"faces": [top.clone()], "holes": hundred}),
+        json!({"faces": [top.clone()], "bogus": 1}),
+        json!({"faces": [top.clone()], "plate": {"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10, "bogus": 1}}),
+        json!({"faces": [top.clone()], "bolt": "wide"}),
+        json!({"faces": [top.clone()], "bolt": -16, "holes": [{"x": 0, "y": 30}]}),
+        json!({"faces": [top.clone()], "holes": [{"x": 1e308, "y": 0}]}),
+        json!({"faces": [top.clone()], "holes": [{"x": 0, "y": 0}, {"x": 1, "y": 0}]}),
+        json!({"faces": [top.clone()], "mark": ""}),
+        json!({"faces": [top.clone()], "direction": "sideways"}),
+        json!({"faces": [{"face": [1e308, 0, 0], "body": "Post", "index": 0}]}),
+        json!({"faces": [{"face": [0, 0, 300], "body": "Post", "index": u64::MAX}]}),
+        json!({"faces": [one, also_one]}),
+        json!({"faces": [top.clone()], "face_plate": {"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 1e308}}),
+    ];
+    for p in bad {
+        let before = s.doc.to_json();
+        match s.execute("frame.end_plate", &p) {
+            Err(crate::EngineError::Internal(..)) | Ok(_) => panic!("{p} should be refused, not panic or pass"),
+            Err(_) => {}
+        }
+        assert_eq!(s.doc.to_json(), before, "{p} changed the design");
+    }
+    for p in [json!({}), json!({"feature": "nothing"}), json!({"feature": 1e308}), json!({"feature": "Post member", "plate": "both"})] {
+        match s.execute("frame.end_plate.inspect", &p) {
+            Err(crate::EngineError::Internal(..)) | Ok(_) => panic!("{p} should be refused"),
+            Err(_) => {}
+        }
+    }
+}

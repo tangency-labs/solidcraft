@@ -679,11 +679,18 @@ fn build_to(
             }
             anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
         }
-        if let (FeatureKind::FrameEndCap { ends, .. }, FeatureKind::FrameEndCap { ends: originals, .. }) = (&mut f.kind, &old.kind) {
-            for (end, original) in ends.iter_mut().zip(originals) {
-                if let (Some(anchor), Some(original)) =
-                    (super::sketch::face::anchor_mut(&mut end.plane), super::sketch::face::anchor(&original.plane))
-                {
+        {
+            let end_planes: Vec<(&mut solidcraft_doc::PlaneRef, &solidcraft_doc::PlaneRef)> = match (&mut f.kind, &old.kind) {
+                (FeatureKind::FrameEndCap { ends, .. }, FeatureKind::FrameEndCap { ends: originals, .. }) => {
+                    ends.iter_mut().zip(originals).map(|(e, o)| (&mut e.plane, &o.plane)).collect()
+                }
+                (FeatureKind::FrameEndPlate { ends, .. }, FeatureKind::FrameEndPlate { ends: originals, .. }) => {
+                    ends.iter_mut().zip(originals).map(|(e, o)| (&mut e.plane, &o.plane)).collect()
+                }
+                _ => Vec::new(),
+            };
+            for (plane, original) in end_planes {
+                if let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(plane), super::sketch::face::anchor(original)) {
                     if bodies.contains_key(&original.target.body) {
                         anchor.component =
                             *components.get(&original.component).ok_or_else(|| bad(CMD, "end cap's member is outside the copied graph"))?;
@@ -885,12 +892,17 @@ fn build_to(
         }
         // A cap closes the end of a member it does not copy: that member, and the face it was
         // picked on, stay outside.
-        if let FeatureKind::FrameEndCap { ends, .. } = &feature.kind {
-            for end in ends {
-                if !features.contains_key(&end.member.feature.0) {
-                    notices.push(format!("{} retains external feature reference {}", feature.name, end.member.feature));
+        {
+            let ends: Vec<(&solidcraft_doc::end_cap::Member, &solidcraft_doc::PlaneRef)> = match &feature.kind {
+                FeatureKind::FrameEndCap { ends, .. } => ends.iter().map(|e| (&e.member, &e.plane)).collect(),
+                FeatureKind::FrameEndPlate { ends, .. } => ends.iter().map(|e| (&e.member, &e.plane)).collect(),
+                _ => Vec::new(),
+            };
+            for (member, plane) in ends {
+                if !features.contains_key(&member.feature.0) {
+                    notices.push(format!("{} retains external feature reference {}", feature.name, member.feature));
                 }
-                if let Some(anchor) = super::sketch::face::anchor(&end.plane)
+                if let Some(anchor) = super::sketch::face::anchor(plane)
                     && !bodies.contains_key(&anchor.target.body)
                 {
                     notices.push(format!(
