@@ -707,9 +707,9 @@ impl ProceduralBlend {
     ///
     /// [`SolidError::InvalidInput`] (`SM_ERR_INVALID_INPUT`, named) for an order out of
     /// 0 to 4, inconsistent chamfer sizes or reference offsets, n >= 2 with a law or
-    /// an invalid thumbweight, sides other than +-1, offsets or a bound not finite
-    /// and positive, a circle's offsets that differ, and supports nested deeper than
-    /// [`BLEND_MAX_DEPTH`]; those of copying a support.
+    /// an invalid thumbweight, sides other than +-1, a constant round's offsets or
+    /// the bound not finite and positive, a circle's offsets that differ, and supports
+    /// nested deeper than [`BLEND_MAX_DEPTH`]; those of copying a support.
     pub fn create(
         k: &Kernel,
         net: &BSplineSurface,
@@ -757,7 +757,8 @@ impl ProceduralBlend {
         } else {
             input.offsets
         };
-        if input.law.is_none() {
+        // The chamfer's signed offsets were already checked against its setbacks.
+        if order != 0 && input.law.is_none() {
             for offset in lengths {
                 if !(offset.is_finite() && offset > 0.0) {
                     return Err(SolidError::invalid_input(
@@ -2560,6 +2561,30 @@ mod tests {
         assert!(chord(&k, 0, [1.0, 2.0], c).is_err());
         assert!(chord(&k, 1, [2.0, 1.0], c).is_err());
         assert!(chord(&k, 2, [2.0, 1.0], c).is_err());
+    }
+
+    #[test]
+    fn a_chamfer_with_a_zero_normal_offset_round_trips() {
+        let k = Kernel::default();
+        let wedge = 35_f64.to_radians();
+        let (sin, cos) = det::sin_cos(wedge);
+        // The second foot is the projection of the first onto the second support's
+        // setback ray, so the centre is the first foot and its first offset is zero.
+        let chamfer =
+            ChamferDefinition::new(ChamferSize::Distances([0.5, 0.5 * cos]), wedge).unwrap();
+        let offsets = chamfer.offsets().unwrap();
+        assert_eq!(offsets[0], 0.0);
+        assert!((offsets[1] - 0.5 * sin).abs() <= 1e-14);
+
+        let blend = chord(&k, 0, offsets, Some(chamfer)).unwrap();
+        let record = convert::to_record(&k, &blend).unwrap();
+        assert_eq!(
+            record.definition.radius,
+            record::RadiusRecord::Constant { offsets }
+        );
+        let read = convert::from_record(&Kernel::default(), &record).unwrap();
+        assert_eq!(read.chamfer(), Some(&chamfer));
+        assert_eq!(read.definition().offsets, offsets);
     }
 
     #[test]

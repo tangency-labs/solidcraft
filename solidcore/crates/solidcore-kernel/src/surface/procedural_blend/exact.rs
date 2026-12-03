@@ -616,7 +616,7 @@ mod tests {
         // wedge on the first support and into it on the second.
         let ray = Vec3::new(0.6, 0.8, 0.0);
         let supports = [plane(Vec3::ZERO, Vec3::X), plane(Vec3::ZERO, ray)];
-        let wedge = 0.6_f64.acos();
+        let wedge = det::acos(0.6);
         let short = [1.0, 0.25];
         let long = [1.65625, 1.34375];
         // The short and long sections have the same normal offset lengths (7/16 and
