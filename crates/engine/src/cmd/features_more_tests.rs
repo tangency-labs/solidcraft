@@ -5823,6 +5823,77 @@ fn a_draft_past_where_a_short_walls_sides_meet_ends_the_wall_in_a_point() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+/// #25712: drafting walls extruded from a slot sketch whose semicircular arc ends sit ~1e-11 mm
+/// off their circles (ordinary sketch-solver rounding) must succeed instead of failing
+/// `AnalyticSupport::build`.
+#[test]
+fn draft_accepts_slot_walls_from_near_semicircular_sketch_arcs() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "timeline.add",
+        json!({
+            "feature": {
+                "id": 1,
+                "name": "Slot",
+                "type": "sketch",
+                "plane": {"name": "XY", "type": "origin"},
+                "sketch": {
+                    "curves": [
+                        {"a": 1, "b": 2, "id": "l1", "type": "line"},
+                        {"a": 2, "b": 3, "c": 5, "id": "a1", "type": "arc"},
+                        {"a": 3, "b": 4, "id": "l2", "type": "line"},
+                        {"a": 4, "b": 1, "c": 6, "id": "a2", "type": "arc"}
+                    ],
+                    "points": [
+                        {"fixed": true, "id": "origin", "pos": [0, 0]},
+                        {"id": "p1", "pos": [5, -10]},
+                        {"id": "p2", "pos": [5, 10]},
+                        {"id": "p3", "pos": [-4.999999999993383, 9.99999999998583]},
+                        {"id": "p4", "pos": [-4.999999999988708, -10.00000000002003]},
+                        {"id": "a1.center", "pos": [0, 10]},
+                        {"id": "a2.center", "pos": [0, -10]}
+                    ],
+                    "constraints": [],
+                    "counters": {"a": 2, "k": 0, "l": 2, "p": 4}
+                }
+            }
+        }),
+    );
+    run(
+        &mut s,
+        "timeline.add",
+        json!({
+            "feature": {
+                "id": 2,
+                "name": "Pad",
+                "type": "extrude",
+                "sketch": 1,
+                "operation": "new_body",
+                "profiles": {"type": "all"},
+                "extent": {"convention": "total_distance", "direction": "symmetric", "distance": "8"},
+                "body_names": ["Pad"]
+            }
+        }),
+    );
+    run(
+        &mut s,
+        "solid.draft",
+        json!({
+            "faces": [[5, 0, 0], [-5, 0, 0], [0, 15, 0], [0, -15, 0]],
+            "angle": "1 deg",
+            "neutral": {"origin": [0, 0, -4], "normal": [0, 0, 1]}
+        }),
+    );
+    let (h, r, l, t) = (8.0_f64, 5.0_f64, 20.0_f64, 1.0_f64.to_radians().tan());
+    let want = 2.0 * l * h * (r - 0.5 * h * t) + std::f64::consts::PI * h * (r * r - r * h * t + h * h * t * t / 3.0);
+    let vol = body_volume(&s, "Pad");
+    assert!((vol - want).abs() < 1e-3, "got {vol}, want {want}");
+    let state = s.model.state();
+    let b = &state.body("Pad").unwrap().body;
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
 // ---- Emboss and deboss on any body whose target face is a cylinder or plane patch ----
 
 /// A cylinder r = 10, h = 20 named `Sleeve` with `n` 1 x 1 pockets (5 faces each) cut 3 mm into its top.
