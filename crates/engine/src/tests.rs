@@ -62,7 +62,10 @@ mod weld_tests {
         assert_eq!(reply["number"], "W1");
         assert_eq!(s.doc.welds.len(), 1);
         assert_eq!(s.doc.welds[0].settings.size["a"], 6.35);
-        assert_eq!(s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size, Some(solidcraft_geom::weld::Size::Throat(6.35)));
+        assert_eq!(
+            s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size,
+            Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(6.35))
+        );
         assert!(s.doc.features.is_empty());
         assert!(s.model.state().bodies.is_empty());
         assert_eq!(s.execute("weld.create", &json!({"weld_type":"spot"})).unwrap()["number"], "W2");
@@ -1533,6 +1536,7 @@ fn hostile_params_never_panic() {
         "friction",
         "from",
         "gap",
+        "group",
         "head",
         "head_gap",
         "height",
@@ -1594,6 +1598,7 @@ fn hostile_params_never_panic() {
         "reference_style",
         "references",
         "refs",
+        "remove",
         "reverse",
         "rho",
         "scale",
@@ -1689,9 +1694,10 @@ fn hostile_params_never_panic() {
                                                 | "file.export_stl"
                                                 | "file.export_urdf"
                                                 | "file.export_urdf_options"
+                                                | "file.package"
                                         ))
                                 {
-                                    continue; // parameter, script and export files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, export and package files: covered by their own tests (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });
@@ -2111,16 +2117,21 @@ fn step_open_then_model_on_it() {
     run(&mut s, "solid.hole", json!({"position": at(28.0, 15.0, 20.0), "diameter": 6}));
     want -= PI * 9.0 * 20.0;
     assert!(rel(volume(&mut s), want) < 5e-4, "{} vs {want}", volume(&mut s));
-    // Modified imported faces no longer have an immutable construction certificate; the top
-    // attaches by its exact history name instead.
+    // The top face is modified by the fillet and hole but keeps its imported identity
+    // (FaceSource::Imported carried through booleans, #25067), so the sketch attaches by its
+    // imported certificate.
     let top = run(&mut s, "sketch.create", json!({"plane": {"face": at(10.0, 15.0, 20.0)}}))["sketch"].as_u64().unwrap();
-    assert!(matches!(
-        s.placed_document().sketch_face_attachment(top, &s.model),
-        doc::FaceAttachmentStatus::Healthy {
-            target: doc::config::ConfigFaceTarget { certificate: Some(doc::config::FaceCertificate::Lineage), .. },
-            ..
-        }
-    ));
+    let attachment = s.placed_document().sketch_face_attachment(top, &s.model);
+    assert!(
+        matches!(
+            attachment,
+            doc::FaceAttachmentStatus::Healthy {
+                target: doc::config::ConfigFaceTarget { certificate: Some(doc::config::FaceCertificate::Imported { .. }), .. },
+                ..
+            }
+        ),
+        "expected Imported certificate on modified imported top face, got {attachment:?}"
+    );
     let c = [x0 + 10.0, y0 + 15.0];
     // Sketch coordinates on the face are relative to the model origin projected onto it.
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [c[0] - 4.0, c[1] - 4.0], "p1": [c[0] + 4.0, c[1] + 4.0]}));
@@ -3402,6 +3413,7 @@ fn saved_section_with_a_bad_plane_is_not_shown() {
         origin: solidcore_record::Vec3::ZERO,
         normal,
         hidden: false,
+        slice: None,
     };
     for (name, planes) in [
         ("zero normal", vec![plane(1, solidcore_record::Vec3::ZERO)]),

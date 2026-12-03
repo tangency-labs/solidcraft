@@ -16816,19 +16816,21 @@ fn render_card_scopes_preserve_the_ground_image_navigation_response() {
     assert!(crate::documents::view_activate(&mut h.app, ground));
     let rect = egui::Rect::from_min_size(egui::pos2(40.0, 70.0), egui::vec2(300.0, 200.0));
     let response_id = egui::Id::unique("ground_render_result_navigation");
-    let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
-        let response = ui.interact(rect, response_id, egui::Sense::drag());
-        h.app.render_workspace.result_navigation = Some((rect, response, true));
-        crate::documents::with_view_look(&mut h.app, card, |app| {
-            with_tile_camera(app, |app| {
-                assert!(app.render_workspace.result_navigation.is_none());
-            })
-        });
-        let (kept_rect, kept_response, captured) = h.app.render_workspace.result_navigation.as_ref().unwrap();
-        assert_eq!(*kept_rect, rect);
-        assert_eq!(kept_response.id, response_id);
-        assert!(*captured);
-    });
+    h.ctx
+        .run_ui(egui::RawInput::default(), |ui| {
+            let response = ui.interact(rect, response_id, egui::Sense::drag());
+            h.app.render_workspace.result_navigation = Some((rect, response, true));
+            crate::documents::with_view_look(&mut h.app, card, |app| {
+                with_tile_camera(app, |app| {
+                    assert!(app.render_workspace.result_navigation.is_none());
+                })
+            });
+            let (kept_rect, kept_response, captured) = h.app.render_workspace.result_navigation.as_ref().unwrap();
+            assert_eq!(*kept_rect, rect);
+            assert_eq!(kept_response.id, response_id);
+            assert!(*captured);
+        })
+        .drop_without_applying_deltas();
 }
 
 #[test]

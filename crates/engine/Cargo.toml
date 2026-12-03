@@ -46,6 +46,15 @@ name = "sketch_target_bench"
 required-features = ["solver-profiling"]
 
 [dependencies]
+solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-fabrication = { workspace = true }
+solidcraft-feature-frames = { workspace = true }
+solidcraft-feature-holes = { workspace = true }
+solidcraft-feature-shaft-spline = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
+solidcraft-feature-mesh-fit = { workspace = true }
+solidcraft-feature-plastic = { workspace = true }
+solidcraft-feature-drawing = { workspace = true }
 craft-plugin = { workspace = true }
 solidcraft-viewport = { workspace = true }
 # The printed look of an inserted circuit board (src/cmd/board_layers.rs): its layers drawn
@@ -61,6 +70,7 @@ solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
+solidcraft-feature-cam = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-dynamics = { workspace = true }
 solidcraft-io = { workspace = true }
@@ -79,6 +89,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 toml_edit = "0.25"
+# the generator package file (generator.toml) and its scripts
+toml = { workspace = true }
+craft-script = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }
 serde_path_to_error = { workspace = true }
@@ -98,7 +111,7 @@ solidcraft-io = { workspace = true, features = ["dxf-legacy-baseline-tests", "tr
 # Normal CI exercises profiling assertions without enabling the production feature.
 solidcraft-sketch = { workspace = true, features = ["solver-profiling", "test-font-gate"] }
 # Sheet metal tests read the joints of a sheet made from surfaces.
-solidcraft-develop = { workspace = true }
+solidcraft-feature-sheet-metal = { workspace = true }
 # Render-job tests that check exact native RAM-ledger totals own their ledger.
 solidcraft-render = { workspace = true, features = ["test-support"] }
 # Sheet PDF tests inflate the pages' content to read them back.

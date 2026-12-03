@@ -97,11 +97,7 @@ fn unified_threads_require_a_saved_form_but_new_and_edited_threads_record_it() {
     // support).
     let mut legacy = saved;
     legacy["features"].as_array_mut().unwrap().last_mut().unwrap().as_object_mut().unwrap().remove("series");
-    // A released format names no pending changes, so there is no marker to take out then
-    // (`get_mut`: indexing would add a null `format_pending`, which a file may not have).
-    if let Some(pending) = legacy.get_mut("format_pending").and_then(Value::as_array_mut) {
-        pending.retain(|change| change.as_str() != Some("thread-series"));
-    }
+    crate::format_test_util::saved_without(&mut legacy, "thread-series");
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&legacy.to_string()).unwrap());
     let error = reopened.model.results.last().unwrap().error.as_deref().unwrap();
     assert!(error.contains("`1/4-20 UNC` is a unified designation, not metric"), "{error}");
@@ -954,6 +950,69 @@ fn fillet_beside_a_modelled_thread_finishes() {
     assert!(volume_after < volume_before && volume_after > volume_before * 0.99, "{volume_before} -> {volume_after}");
 }
 
+/// A design saved by the last release (format 76) with custom threads opens (#25449) and builds
+/// them as it did. That release wrote a custom V as the `custom` form and `C<d>x<P>x<angle>`, which
+/// now reads as the Custom series and `Custom <d>x<P>x<angle>`, also where a text parameter the
+/// Thread names holds it. Its groove was ISO 68-1's basic profile with the fundamental triangle at
+/// the included angle α: H = P / (2 tan(α/2)), the root 5H/8 below the crest, root flat P/4, so a
+/// modelled thread over a whole shaft of its major diameter removes length/P turns of a section 2π∫
+/// r g(r) dr wide, g = P/4 + 2 (r - root) tan(α/2) ([`ext_turn_at`]): C10x1.5x90 on a d10 shaft 15
+/// long, and C12x1.75x60 (`Size`) on a d12 shaft 14 long.
+#[test]
+fn an_older_designs_custom_threads_open_and_build_as_they_did() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Size", "expression": "Custom 12x1.75x60", "unit": "text"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 15, "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [40, 0, 0], "radius": 6, "height": 14, "body_name": "B", "operation": "new"}));
+    run(&mut s, "solid.thread", json!({"face": [5, 0, 7.5], "designation": "Custom 10x1.5x90", "modeled": true}));
+    run(&mut s, "solid.thread", json!({"face": [46, 0, 7], "designation": "Size", "modeled": true}));
+    // What format 76 wrote: the `custom` form and the old designation, here and in the parameter.
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!("solidcraft/76");
+    old.as_object_mut().unwrap().remove("format_pending");
+    for f in old["features"].as_array_mut().unwrap().iter_mut().filter(|f| f["type"] == "thread") {
+        let f = f.as_object_mut().unwrap();
+        assert_eq!(f.remove("series"), Some(json!("custom")));
+        f.insert("form".into(), json!("custom"));
+        if f["designation"] == json!("Custom 10x1.5x90") {
+            f.insert("designation".into(), json!("C10x1.5x90"));
+        }
+    }
+    let size = old["text_params"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "Size").unwrap();
+    size["text"] = json!("C12x1.75x60");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let errors: Vec<&String> = reopened.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    for (body, r, len, d, p, angle) in [("A", 5.0, 15.0, 10.0, 1.5, 90.0), ("B", 6.0, 14.0, 12.0, 1.75, 60.0)] {
+        let want = PI * r * r * len - len / p * ext_turn_at(d, p, r, angle);
+        let (got, now) = (exact_volume(&reopened, body), exact_volume(&s, body));
+        assert!((got - want).abs() < want * 2e-4, "{body}: {got} vs {want}");
+        assert!((got - now).abs() < want * 1e-7, "{body}: reopened {got}, made now {now}");
+    }
+    let saved: Value = serde_json::from_str(&reopened.doc.to_json()).unwrap();
+    let designations: Vec<&str> =
+        saved["features"].as_array().unwrap().iter().filter(|f| f["type"] == "thread").filter_map(|f| f["designation"].as_str()).collect();
+    assert_eq!(designations, ["Custom 10x1.5x90", "Size"]);
+    let series: Vec<&str> =
+        saved["features"].as_array().unwrap().iter().filter(|f| f["type"] == "thread").filter_map(|f| f["series"].as_str()).collect();
+    assert_eq!(series, ["custom", "custom"]);
+    assert!(
+        saved["text_params"].as_array().unwrap().iter().any(|p| p["name"] == "Size" && p["text"] == "Custom 12x1.75x60"),
+        "{}",
+        saved["text_params"]
+    );
+}
+
+/// [`ext_turn`] at included angle `angle` (degrees): one turn of the ISO 68-1 basic external groove
+/// with its fundamental triangle at that angle, H = P / (2 tan(α/2)), inside a shaft of radius `rs`.
+fn ext_turn_at(d: f64, p: f64, rs: f64, angle: f64) -> f64 {
+    let t = (angle / 2.0).to_radians().tan();
+    let root = d / 2.0 - 5.0 * p / (2.0 * t) / 8.0;
+    let (a, b) = (p / 4.0 - 2.0 * root * t, 2.0 * t);
+    let f = |r: f64| a * r * r / 2.0 + b * r * r * r / 3.0;
+    2.0 * PI * (f(rs) - f(root))
+}
+
 /// The SMLib volume of a body (exact surfaces), for closed-form checks.
 fn exact_volume(s: &Session, b: &str) -> f64 {
     let st = s.model.state();
@@ -1185,6 +1244,139 @@ fn a_thread_on_a_boss_never_cuts_into_the_plate_below() {
         let left = plate_left(s, 1.0);
         assert!((left - plate(1.0)).abs() < 1e-6 * plate(1.0), "{extra}: the plate below the boss lost {} mm³", plate(1.0) - left);
     }
+}
+
+/// #24989: a pick on a rim of a boss's cylindrical face lies on the cylinder and on the face
+/// beside it (the top, the chamfer, or the body under the boss). The boss is the only cylinder
+/// that touches the pick, so it is the face meant, on a body of any height. The pick was refused
+/// with "no cylindrical face there to thread" when the boss stood on a bigger body.
+///
+/// A Ø1 × 0.5 boss on the axis stands on a Ø6 cylinder or on a cone from Ø6 to Ø1, H tall, or on
+/// nothing; its top edge is plain or chamfered. Each pick at (0, −0.5, z) is on the boss's
+/// cylinder: x² + y² = 0.25 = r², with z inside the face's extent H..H + h. The face's top h is
+/// 0.5 when plain and 0.5 less the chamfer when chamfered. The face found there is the boss's
+/// cylinder over exactly that extent, and the thread is the one a mid-face pick builds. The body
+/// before the thread: π·3²·H (or the cone's π·H·(3² + 3·0.5 + 0.5²)/3), plus the boss's π·0.5²·0.5,
+/// less the chamfer's ring of section c²/2 about the radius 0.5 − c/3 (Pappus).
+#[test]
+fn a_pick_on_a_rim_of_a_boss_threads_the_boss_at_every_size() {
+    #[derive(Clone, Copy, Debug)]
+    enum Base {
+        None,
+        Cylinder,
+        Cone,
+    }
+    let part = |base: Base, h: f64, chamfer: f64| {
+        let mut s = Session::default();
+        let boss_base = match base {
+            Base::None => 0.0,
+            Base::Cylinder | Base::Cone => h,
+        };
+        match base {
+            Base::None => {}
+            Base::Cylinder => {
+                run(
+                    &mut s,
+                    "solid.cylinder",
+                    json!({"radius": 3, "height": h, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}),
+                );
+            }
+            Base::Cone => {
+                run(
+                    &mut s,
+                    "solid.cone",
+                    json!({"radius": 3, "top_radius": 0.5, "height": h, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}),
+                );
+            }
+        }
+        let boss = match base {
+            Base::None => json!({"radius": 0.5, "height": 0.5, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}),
+            Base::Cylinder | Base::Cone => {
+                json!({"radius": 0.5, "height": 0.5, "base": [0, 0, h], "axis": "Z", "operation": "join", "targets": ["Part"]})
+            }
+        };
+        run(&mut s, "solid.cylinder", boss);
+        if chamfer > 0.0 {
+            run(&mut s, "solid.chamfer", json!({"edges": [[0, -0.5, boss_base + 0.5]], "distance": chamfer}));
+        }
+        let under = match base {
+            Base::None => 0.0,
+            Base::Cylinder => PI * 9.0 * h,
+            Base::Cone => PI * h * (9.0 + 1.5 + 0.25) / 3.0,
+        };
+        let want = under + PI * 0.25 * 0.5 - 2.0 * PI * (0.5 - chamfer / 3.0) * chamfer * chamfer / 2.0;
+        let got = exact_volume(&s, "Part");
+        assert!((got - want).abs() < want * 1e-9, "{base:?} {h} chamfer {chamfer}: {got} vs {want}");
+        (s, boss_base)
+    };
+    // The issue's own numbers: π·3²·10 + π·0.5²·0.5 = 283.136 mm³ before the thread.
+    let (base_case, _) = part(Base::Cylinder, 10.0, 0.0);
+    assert!((exact_volume(&base_case, "Part") - 283.136).abs() < 5e-4);
+
+    // (base, height, chamfer, the pick's height above the boss's base, what the pick is)
+    let mut rows = vec![(Base::None, 0.0, 0.0, 0.5, "top rim"), (Base::None, 0.0, 0.25, 0.25, "chamfer rim")];
+    for base in [Base::Cylinder, Base::Cone] {
+        for h in [10.0, 100.0, 1000.0] {
+            rows.push((base, h, 0.0, 0.5, "top rim"));
+            rows.push((base, h, 0.0, 0.0, "bottom rim"));
+            rows.push((base, h, 0.25, 0.25, "chamfer rim"));
+            rows.push((base, h, 0.25, 0.125, "mid-face"));
+        }
+    }
+    rows.push((Base::Cone, 10.0, 0.1, 0.25, "mid-face of a shorter chamfer"));
+    let mut refused = Vec::new();
+    for (base, h, chamfer, up, what) in rows {
+        let row = format!("{base:?} {h} tall, chamfer {chamfer}, {what}");
+        let (mut s, z0) = part(base, h, chamfer);
+        let top = 0.5 - chamfer;
+        let pick = Vec3::new(0.0, -0.5, z0 + up);
+        let mid = Vec3::new(0.0, -0.5, z0 + top / 2.0);
+        // The face at the pick is the boss's cylinder, over its whole extent z0..z0 + top.
+        let found = {
+            let st = s.model.state();
+            solidcraft_kernel::cylinder_face_at(&st.body("Part").unwrap().body, pick)
+        };
+        let Some(c) = found else {
+            refused.push(format!("{row}: no cylindrical face at {pick:?}"));
+            continue;
+        };
+        let at = |t: f64| c.axis_point.z + c.axis.z * t;
+        let (lo, hi) = (at(c.start).min(at(c.end)), at(c.start).max(at(c.end)));
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * (1.0 + b.abs());
+        assert!(near(c.radius, 0.5) && !c.internal, "{row}: {c:?}");
+        assert!(near(c.axis.z.abs(), 1.0) && near(c.axis_point.x, 0.0) && near(c.axis_point.y, 0.0), "{row}: {c:?}");
+        assert!(near(lo, z0) && near(hi, z0 + top), "{row}: the face runs {lo}..{hi}, not {z0}..{}: {c:?}", z0 + top);
+        // The thread from the pick is the one from the middle of the face.
+        let reply = match s.execute("solid.thread", &json!({"face": [pick.x, pick.y, pick.z], "designation": "M1x0.25"})) {
+            Ok(v) => v,
+            Err(e) => {
+                refused.push(format!("{row}: {e}"));
+                continue;
+            }
+        };
+        let (mut at_mid, _) = part(base, h, chamfer);
+        let from_mid = run(&mut at_mid, "solid.thread", json!({"face": [mid.x, mid.y, mid.z], "designation": "M1x0.25"}));
+        let (a, b) = (thread_z(&reply), thread_z(&from_mid));
+        assert!(near(a.0, b.0) && near(a.1, b.1), "{row}: the thread runs {a:?}, from mid-face {b:?}");
+        assert!(a.0 >= z0 - 1e-9 && a.1 <= z0 + 0.5 + 1e-9, "{row}: the thread {a:?} leaves the boss");
+        assert_eq!(reply["thread"]["radius"], from_mid["thread"]["radius"], "{row}");
+        assert_eq!(reply["thread"]["internal"], json!(false), "{row}");
+    }
+    assert!(refused.is_empty(), "rim picks refused:\n{}", refused.join("\n"));
+
+    // The issue's script, modelled: the top rim (0, −0.5, 10.5) cuts the same groove as the middle
+    // of the face, which lies in the boss's outer ring: less than π (0.5² − r3²) 0.5, r3 the
+    // M1 × 0.25 root radius (d3 = d − 1.22687 P).
+    let cut = |z: f64| {
+        let (mut s, _) = part(Base::Cylinder, 10.0, 0.0);
+        run(&mut s, "solid.thread", json!({"face": [0, -0.5, z], "designation": "M1x0.25", "modeled": true}));
+        exact_volume(&s, "Part")
+    };
+    let (rim, mid) = (cut(10.5), cut(10.25));
+    let before = PI * 9.0 * 10.0 + PI * 0.25 * 0.5;
+    let r3 = (1.0 - 1.22687 * 0.25) / 2.0;
+    assert!((rim - mid).abs() < 1e-9 * before, "rim {rim} vs mid-face {mid}");
+    assert!(before - rim > 0.0 && before - rim < PI * (0.25 - r3 * r3) * 0.5, "the groove took {}", before - rim);
 }
 
 /// Rig 602: "from the end nearest the pick" took the head end for a pick a little above the
@@ -4652,9 +4844,7 @@ fn saved_before_scale_dropped_threads(s: &Session) -> String {
     for f in v["features"].as_array_mut().unwrap() {
         f.as_object_mut().unwrap().remove("keeps_thread_records");
     }
-    if let Some(pending) = v.get_mut("format_pending").and_then(Value::as_array_mut) {
-        pending.retain(|name| name != "scale-drops-thread-records");
-    }
+    crate::format_test_util::saved_without(&mut v, "scale-drops-thread-records");
     v.to_string()
 }
 
@@ -4769,5 +4959,128 @@ fn editing_a_hole_thread_class_to_a_non_text_value_is_refused() {
         let error = s.execute("timeline.edit", &json!({"feature":"H","set":{"thread_class":class}})).expect_err("refused");
         assert!(matches!(&error, crate::EngineError::BadParams { .. }), "{class}: {error:?}");
         assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+/// A sketch on the tube's end at height `z` (pick by point), a circle of radius 2 about the world
+/// point (`x`, `y`, `z`) on it, extruded `distance` along the sketch's normal as `operation`.
+fn circle_on_end(s: &mut Session, x: f64, y: f64, z: f64, distance: f64, operation: &str) {
+    let id = run(s, "sketch.create", json!({"plane": {"face": [x, y, z]}, "project_edges": false}))["sketch"].as_u64().unwrap();
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    let at = Vec3::new(x, y, z) - plane.origin;
+    run(s, "sketch.circle.center", json!({"center": [at.dot(plane.x), at.dot(plane.y)], "radius": 2}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": id, "distance": distance, "operation": operation}));
+}
+
+/// #8219: in a tube with a modeled internal thread, a sketch on the tube's end face could not be
+/// extruded either way ("boolean operation error"; the triage's rebuild had the cut into the end
+/// face of the fully threaded tube running for minutes). A Ø40 tube with a Ø28 bore, 20 mm long,
+/// threaded M30x2 its whole length: a Ø4 circle on each end, centred at r = 17.5 in the wall
+/// (r 15.5 to 19.5, clear of the thread, whose grooves reach r = 15, half its major diameter),
+/// joined 5 mm out of the end and cut 5 mm into it. Each extrude builds and changes the body by
+/// exactly the circle's prism, π 2² 5 = 20π mm³, added or removed.
+#[test]
+fn the_end_face_of_a_tube_with_a_modeled_internal_thread_extrudes_both_ways() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 14, "height": 20, "operation": "cut", "targets": ["Tube"]}));
+    run(&mut s, "solid.thread", json!({"face": [14, 0, 10], "designation": "M30x2", "modeled": true}));
+    let mut expected = exact_volume(&s, "Tube");
+    let prism = 20.0 * PI;
+    for (x, y, z, operation) in [(17.5, 0.0, 20.0, "join"), (-17.5, 0.0, 20.0, "cut"), (0.0, 17.5, 0.0, "join"), (0.0, -17.5, 0.0, "cut")] {
+        let distance = if operation == "join" { 5.0 } else { -5.0 };
+        circle_on_end(&mut s, x, y, z, distance, operation);
+        expected += if operation == "join" { prism } else { -prism };
+        let got = exact_volume(&s, "Tube");
+        assert!((got - expected).abs() < 1e-6 * expected, "{operation} at ({x}, {y}, {z}): {got} vs {expected}");
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{operation} at ({x}, {y}, {z}): {errors:?}");
+    }
+}
+
+/// #8448: a bushing (Ø20, 15 mm long, Ø8.5 bore) with a modeled M10 internal thread, and a sketch
+/// on its end face with the face's edges projected. The thread came out as 3419 flat facets, and
+/// the end face projected as 443 short lines (an "array of points") instead of a circle. The
+/// thread is exact helical faces now: the body has tens of faces, not thousands, and the
+/// projection is the end's outer circle (radius 10) plus the few curves of the thread's mouth,
+/// not hundreds of lines (the bounds below are a tenth of what the facets gave, and more).
+#[test]
+fn the_end_of_a_bushing_with_a_modeled_internal_thread_projects_as_a_few_curves() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 15, "body_name": "Bushing"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.25, "height": 15, "operation": "cut", "targets": ["Bushing"]}));
+    run(&mut s, "solid.thread", json!({"face": [4.25, 0, 7.5], "designation": "M10", "modeled": true}));
+    let faces = s.model.state().body("Bushing").unwrap().body.face_count();
+    assert!(faces < 100, "the thread is exact faces, not facets: {faces} faces");
+    let id = run(&mut s, "sketch.create", json!({"plane": {"face": [7, 0, 15]}}))["sketch"].as_u64().unwrap();
+    let sk = s.model.state().sketch(id).unwrap().sketch.clone();
+    assert!(sk.curves.len() < 40, "{} projected curves", sk.curves.len());
+    let circle = sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { r, .. } if (r - 10.0).abs() < 1e-6));
+    assert!(circle, "the end's outer edge projects as one circle of radius 10: {:?}", sk.curves.iter().map(|c| &c.kind).collect::<Vec<_>>());
+    assert!(!sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. })), "no facet lines");
+}
+
+/// #25509: a chamfered internal thread in a shallow flat-bottomed blind hole (Ø30 × 5 mm in a
+/// Ø40 × 20 mm cylinder) must not carve a groove into the flat bottom face at z = 15. Before,
+/// `tip_cones` extended the countersink cone to half the bore radius (`r_in = 0.5 * minor`),
+/// plunging ~8.7 mm below the mouth and cutting through the 5 mm hole's bottom.
+#[test]
+fn a_chamfered_internal_thread_in_a_shallow_blind_hole_does_not_cut_the_bottom() {
+    let make_lid = |extra: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "body_name": "Lid"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 30, "depth": 5}));
+        let mut p = json!({"face": [15, 0, 17.5], "from": [15, 0, 20], "designation": "M30", "modeled": true, "tip": "start"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.thread", p);
+        s
+    };
+
+    for (label, extra, want_cone) in [
+        ("M30 default 45 deg", json!({}), true),
+        ("M30 tip both", json!({"tip": "both"}), true),
+        ("M30x1 fine pitch", json!({"designation": "M30x1", "tip": "both"}), true),
+        // At 25 deg, h_chamfer = 2.147 / tan(25 deg) ≈ 4.604 mm < 5 mm, while a full `reach`
+        // overrun would reach 5.355 mm and stab the bottom unless bounded by axial room.
+        ("M30 shallow 25 deg angle", json!({"chamfer_angle": "25 deg"}), true),
+        // Cosmetic thread on a 30 mm hole with chamfer_depth = 1 mm: r_f ≈ 14.11 < radius 15.0,
+        // so the countersink never reaches the bore wall and must not cut into the bottom either.
+        ("M30 cosmetic smaller than bore", json!({"modeled": false, "chamfer_depth": 1}), false),
+    ] {
+        let s = make_lid(extra);
+        let st = s.model.state();
+        let lid = &st.body("Lid").unwrap().body;
+        assert!(lid.validity().is_empty(), "{label}: {:?}", lid.validity());
+        let faces = lid.faces(1e-4).unwrap();
+        // The flat hole bottom at z = 15 must stay a single unbroken plane (no annular groove
+        // splitting it into a central disk and outer ring).
+        let bottom_planes: Vec<_> =
+            faces.iter().filter(|f| f.plane_normal.is_some_and(|n| n.z > 0.999) && (f.centroid.z - 15.0).abs() < 1e-3).collect();
+        assert_eq!(bottom_planes.len(), 1, "{label}: flat bottom at z=15 should be one unbroken plane, got {bottom_planes:?}");
+        // No chamfer cone or inner cylinder may extend below the hole bottom (z < 15).
+        let below_bottom: Vec<_> = faces
+            .iter()
+            .filter(|f| f.centroid.z > 0.1 && f.centroid.z < 14.99 && f.plane_normal.is_none())
+            .filter(|f| {
+                !matches!(
+                    solidcraft_kernel::face_surface(lid, f.index),
+                    Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 20.0).abs() < 1e-3
+                )
+            })
+            .collect();
+        assert!(below_bottom.is_empty(), "{label}: unexpected faces below hole bottom z=15: {below_bottom:?}");
+        // The entry countersink cone above z = 15 is present when the chamfer reaches the bore.
+        let entry_cones = faces
+            .iter()
+            .filter(|f| {
+                f.centroid.z > 15.0
+                    && matches!(
+                        solidcraft_kernel::face_surface(lid, f.index),
+                        Some(solidcraft_kernel::FaceSurface::Cone { axis, .. }) if axis.z.abs() > 1.0 - 1e-9
+                    )
+            })
+            .count();
+        assert_eq!(entry_cones > 0, want_cone, "{label}: expected entry cone={want_cone}, got {entry_cones}");
     }
 }
