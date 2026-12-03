@@ -20,7 +20,7 @@ layer that needs another layer's job calls that layer; it never carries its own 
 | Convert | `solidcore-convert` | The one record ↔ kernel conversion, used by ops and tess | record `Surface`, `Curve`, `Curve2`, `Frame`, `Plane`, `Vec3` to the kernel's values and back, field by field | any maths |
 | Ops | `solidcore-ops` | The modelling API both apps call: every workflow operation as a sequence of kernel calls, converting through `solidcore-convert` | the align command (picks the edges and the order, calls the kernel's constrained fit); the edge-continuity check (picks sample parameters and tolerances, calls the kernel's continuity measure, compares and reports); CV-curve editing (defaults, calls the kernel's constructor); comb values (calls curvature and normal, scales for display); importing a file (parses into the record, then calls the kernel to build, sew and heal) | any geometric quantity computed itself (see below) |
 | Tess | `solidcore-tess` | Geometry made drawable | display meshes; isoparm and curve polylines | modelling or measurement decisions |
-| Apps | the applications built on solidcore (SolidCraft and others) | State, mapping input to commands, and each feature's own math | document, selection, command ids, settings, construction history and replay; their own interface and drawing crates, which are not solidcore's; feature crates (`crates/features-*`, `crates/feature-sheet-metal`, `crates/feature-mesh-fit`: a cam profile, a flat pattern, shaft spline teeth), which call the kernel's operations | a kernel operation; geometry computed in the document, the engine or the UI |
+| Apps | the applications built on solidcore (SolidCraft and others) | State, mapping input to commands, and each feature's own math | document, selection, command ids, settings, construction history and replay; their own interface and drawing crates, which are not solidcore's; feature crates (`crates/features-*`, `crates/develop`, `crates/mesh-fit`: a cam profile, a flat pattern, shaft spline teeth), which call the kernel's operations | a kernel operation; geometry computed in the document, the engine or the UI |
 
 ### Kernel operations, not features
 
@@ -29,7 +29,7 @@ solidcore is a general kernel, usable by any CAD application the way OCCT is: B-
 - **Kernel operation:** any CAD app would call it. It goes in the layer this page names. B-spline and NURBS curves and surfaces are kernel, including the fitting and evaluation of sketch splines; a shaft spline (the toothed shaft and its hub) is a feature.
 - **Feature or product math:** it serves one application's feature, such as a cam profile, dogbone reliefs, weld symbol marks, shaft spline teeth, a sheet-metal flat pattern, or gear and thread tables. It stays in that application, in a crate named for the feature, and builds on the kernel's operations. It is not added to the kernel, ops, record, convert or tess, however much geometry it computes. When it needs an operation any CAD app would need and the kernel lacks it, that operation is added to the kernel and the feature calls it.
 
-No feature maths is in this tree, and a feature crate depends on no crate of it. A feature takes its plain values from `cad-values`, does its own maths with its application's maths crate, and asks a kernel for work on bodies, curves and surfaces through the application's kernel interface (SolidCraft's `kernel-api`), which `solidcore-ops` implements for this kernel: feature, kernel interface, ops, kernel. The kernel's maths and the application's are two libraries: neither depends on the other, so a different kernel behind the interface needs none of the application's maths, and the application needs none of the kernel's.
+Feature math that landed here before this rule moves out to the application with `git mv`, one area per pull request: a pure-move commit, then a commit with the glue, so every line keeps its history.
 
 ### The line between kernel and ops
 
@@ -47,7 +47,7 @@ Ops may not compute a geometric quantity of a body itself, however simple. No do
 The three tests:
 - **Kernel:** it computes on a body, its curves or its surfaces, and any client could use it.
 - **Ops:** it is a recipe of kernel calls that serves a modelling workflow, with no geometric quantity of its own.
-- **Feature crate:** it is one application feature's maths on values the feature owns; it hands the kernel bodies, curves or surfaces only to build or cut, and calls the kernel for any operation on them through the application's kernel interface, never through a crate of this tree.
+- **Feature crate:** it is one application feature's maths on values the feature owns; it hands the kernel bodies, curves or surfaces only to build or cut, and calls the kernel for any operation on them.
 
 A job in both rows is a mistake: a primitive has one name, in the kernel. An ops operation built on it is named for its workflow (the align command, not "align"), never as a second version of the primitive.
 
@@ -81,11 +81,11 @@ solidcore-convert  -> solidcore, solidcore-record
 solidcore-ops      -> solidcore, solidcore-record, solidcore-convert
 solidcore-tess     -> solidcore, solidcore-record, solidcore-convert
 apps               -> solidcore-ops, solidcore-record, solidcore-tess
-feature crates     -> cad-values only; a kernel through the application's kernel interface
+feature crates     -> solidcore-ops, solidcore-record, solidcore-convert, solidcore-tess; solidcore (stage A)
 ```
 
 - **`solidcore` is the kernel's one public crate.** It holds no code: it re-exports `solidcore-kernel`, so every `solidcore::<module>::…` path names the same item wherever the module lives. Nothing but `solidcore` names `solidcore-kernel`.
-- **A feature crate** (SolidCraft's `crates/feature-*`) holds one feature's maths and names no crate of this tree but `cad-values`. When a feature needs an operation any CAD app would need and the interface lacks it, the operation is added as a pair: an entry in the kernel interface and its implementation in `solidcore-ops` over the kernel's own. Laying a developable surface flat with proved bounds is such an operation (`solidcore::develop`); what a sheet metal part is made of is the feature's.
+- **A feature crate** (`crates/features-*`, `crates/develop`, `crates/mesh-fit`) holds one feature's maths. In stage A it may name `solidcore` directly, each such crate a line of `xtask/solidcore-seam.txt` that only shrinks; in stage B it calls the kernel through `kernel-api` and the line goes.
 
 - **`cad-values` belongs to no kernel.** It lives in this tree so the mirror builds on its own, but it depends on nothing here, and an application may name it without naming solidcore: an app that reaches its kernel through an interface takes its points, planes and profiles from it.
 - **Apps never depend on `solidcore` directly.** A modelling call goes through `solidcore-ops`. A number an app needs (a distance, an area, a nearest face) is an ops call.

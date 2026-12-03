@@ -30,7 +30,7 @@ impl WireSpace {
     /// Coordinate semantics of a retained legacy producer, including a currently lost link.
     pub fn from_legacy_link(link: &Link) -> Self {
         match (&link.kind, &link.source) {
-            (LinkKind::Include, LinkSource::Edge { .. } | LinkSource::SketchCurve { .. })
+            (LinkKind::Include, _)
             | (_, LinkSource::OnSurface { .. } | LinkSource::Intersection { .. } | LinkSource::Iso { .. } | LinkSource::FaceOffset { .. }) => {
                 Self::Component
             }
@@ -321,8 +321,11 @@ fn control_ok(control: &WireControl, w: &Wire) -> bool {
 }
 
 fn clean(w: &[Vec3]) -> Option<Vec<Vec3>> {
-    if w.len() > MAX_WIRE_POINTS {
+    if w.is_empty() || w.len() > MAX_WIRE_POINTS {
         return None;
+    }
+    if let [p] = w {
+        return in_range3(*p).then(|| vec![*p]);
     }
     let mut out: Vec<Vec3> = Vec::new();
     for p in w {
@@ -417,7 +420,7 @@ impl Sketch {
                 || w.pts.len() > MAX_WIRE_POINTS
                 || w.fit.len() > MAX_FIT_POINTS
                 || w.ink_diameter.is_some_and(|w| !(1e-9..=1e9).contains(&w))
-                || (w.pts.len() == 1 && w.fit.len() != 1)
+                || (w.pts.len() == 1 && w.fit.len() != 1 && !(w.fit.is_empty() && w.link.is_some()))
                 || w.pts.iter().chain(&w.fit).any(|p| !in_range3(*p))
                 || w.arc.as_ref().is_some_and(|a| !arc_ok(a, &w.fit))
                 || w.control.as_ref().is_some_and(|c| !control_ok(c, w))
@@ -480,7 +483,7 @@ impl Sketch {
         for (k, pts) in ws.into_iter().enumerate() {
             let wid = match old.get(k) {
                 Some(o) => o.clone(),
-                None => self.fresh("w")?,
+                None => self.fresh(if pts.len() == 1 { "q" } else { "w" })?,
             };
             self.wires.push(Wire {
                 id: wid,

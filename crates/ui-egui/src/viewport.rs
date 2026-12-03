@@ -5273,12 +5273,15 @@ fn measuring_mesh_edges(app: &SolveApp) -> bool {
 
 /// Unsupported dialogs must not let wire nodes displace usable planar point hits.
 /// The same policy participates in the pick cache when the active dialog changes.
+fn dialog_accepts_3d_curve_points(app: &SolveApp) -> bool {
+    app.dialog.as_ref().is_none_or(|d| {
+        matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. })
+            || d.active_input().is_some_and(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS)
+    })
+}
+
 fn picking_3d_curve_points(app: &SolveApp) -> bool {
-    app.preferences.select_3d_curve_points
-        && app.dialog.as_ref().is_none_or(|d| {
-            matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. })
-                || d.active_input().is_some_and(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS)
-        })
+    app.preferences.select_3d_curve_points && dialog_accepts_3d_curve_points(app)
 }
 
 fn edge_pickable(app: &SolveApp, mesh: &solidcraft_engine::geom::Mesh, index: usize) -> bool {
@@ -5317,6 +5320,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.preferences.select_hidden_edges.hash(&mut h);
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.ui.visual_style.hash(&mut h);
+    dialog_accepts_3d_curve_points(app).hash(&mut h);
     picking_3d_curve_points(app).hash(&mut h);
     app.viewport.woken_centre.hash(&mut h);
     crate::sketch3d::drawing(app).hash(&mut h);
@@ -5650,7 +5654,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let external_points = wants_points
         || only_other_points
         || other_sketch_points
-        || (app.dialog.is_none() && app.tool.as_ref().is_none_or(|tool| tool.cmd == "sketch.project"));
+        || (app.dialog.is_none()
+            && app.tool.as_ref().is_none_or(|tool| matches!(tool.cmd, "sketch.project" | "sketch.include_3d" | "sketch.repair_link")));
     let point_sketches: Vec<u64> = if crate::render_workspace::active(app) {
         Vec::new()
     } else if external_points {
@@ -5687,15 +5692,30 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let sid = ss.feature;
         let shown = snapping.then(|| crate::dialogs::SnapPoints::of(&ss.sketch));
         let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
-        if (wire_nodes || move_points) && !ss.sketch.view.hide_points {
-            for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none() && (wire_nodes || w.fit.len() == 1)) {
-                for (index, at) in wire.fit.iter().enumerate() {
-                    if let Some(sp) = proj.to_screen(*at) {
-                        let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
-                        let rank = (dd, false);
-                        if dd < 8.0 && best.wants(rank) {
-                            best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:{index}", wire.id), at: *at });
+        if dialog_accepts_3d_curve_points(app) && !ss.sketch.view.hide_points {
+            for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
+                if wire_nodes || (move_points && wire.fit.len() == 1) {
+                    for (index, at) in wire.fit.iter().enumerate() {
+                        if let Some(sp) = proj.to_screen(*at) {
+                            let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                            let rank = (dd, false);
+                            if dd < 8.0 && best.wants(rank) {
+                                best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:{index}", wire.id), at: *at });
+                            }
                         }
+                    }
+                }
+                if wire.fit.is_empty()
+                    && wire.pts.len() == 1
+                    && !ss.sketch.view.hide_projected
+                    && !wire.link.as_deref().and_then(|l| ss.sketch.link(l)).is_some_and(|l| l.hidden)
+                    && let Some(&at) = wire.pts.first()
+                    && let Some(sp) = proj.to_screen(at)
+                {
+                    let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                    let rank = (dd, false);
+                    if dd < 8.0 && best.wants(rank) {
+                        best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:0", wire.id), at });
                     }
                 }
             }
@@ -9510,6 +9530,9 @@ impl ViewportState {
         self.key = 0;
         self.sketch_key = 0;
         self.hl_key = 0;
+        self.lod_patch = None;
+        self.sketch_hold.coarse = None;
+        self.sketch_hold.stale = false;
         self.drag = None;
         self.scene_world = None;
     }
@@ -10874,10 +10897,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let position = app.preferences.space_mouse_ghost_position;
         let navigation = app.viewport.layout.as_ref().map(|layout| layout.navigation);
         let obstacles = navigation.into_iter().chain(toasts).collect::<Vec<_>>();
-        // The Viewport positions sit in the content area (right of the browser), Left Window in the
-        // corner of the whole window; both stay above the floating History card, like the legend.
+        // The Viewport positions sit in the content area, Left Window in the corner of the whole
+        // window; all stay above the History card and the other bottom panels, like the bottom
+        // readouts. Left Viewport moves right of a Browser grown down over its corner.
         let area = if position == SpaceMouseGhost::LeftWindow { rect } else { crate::shell::content_rect(app, rect) };
-        let picture = crate::space_mouse_model::corner_rect(area, position, &obstacles);
+        let area = crate::shell::bottom_readout_rect(app, area);
+        let beside = if position == SpaceMouseGhost::LeftViewport { crate::shell::left_panels(app) } else { Vec::new() };
+        let picture = crate::space_mouse_model::corner_rect(area, position, &obstacles, &beside);
         crate::space_mouse_model::corner(
             ui,
             picture,
@@ -12571,6 +12597,19 @@ pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
                 .filter(|wire| wire.ink_diameter.is_none() && (app.preferences.select_3d_curve_points || (move_points && wire.fit.len() == 1)))
                 .flat_map(|wire| wire.fit.iter().copied()),
         );
+        if !sk.view.hide_projected {
+            points.extend(
+                sk.wires
+                    .iter()
+                    .filter(|wire| {
+                        wire.ink_diameter.is_none()
+                            && wire.fit.is_empty()
+                            && wire.pts.len() == 1
+                            && !wire.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden)
+                    })
+                    .filter_map(|wire| wire.pts.first().copied()),
+            );
+        }
         let used: std::collections::HashSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
         let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
         for (i, p) in sk.points.iter().enumerate().skip(1) {

@@ -3,7 +3,9 @@
 
 use solidcore_ops::{constraint, footprint, joint_turn, section_corners, sketch_arc};
 use solidcore_record::{Loop2, Plane, Vec2, Vec3};
-use solidcraft_kernel_api::planar::{Planar, PlanarRefused};
+use solidcraft_features_drawing::ops::{paper_gaps, stroke_runs};
+use solidcraft_features_holes::ops::board_drill;
+use solidcraft_kernel_api::planar::{Planar, PlanarRefused, StrokeRun};
 
 use super::Solidcore;
 
@@ -81,6 +83,33 @@ impl Planar for Solidcore {
         most: f64,
     ) -> Result<f64, PlanarRefused> {
         section_corners::reach_through_rounds(end, toward, sections, rounds, most).map_err(|e| PlanarRefused(e.to_string()))
+    }
+
+    fn straight_length(&self, a: [f64; 2], b: [f64; 2]) -> f64 {
+        paper_gaps::straight_length(a, b)
+    }
+
+    fn stroke_runs(&self, points: &[[f64; 2]], closed: bool, min_step: f64, smooth_turn_cos: f64) -> Vec<StrokeRun> {
+        stroke_runs::runs(points, closed, min_step, smooth_turn_cos)
+            .into_iter()
+            .map(|run| StrokeRun { points: run.points, closed: run.closed })
+            .collect()
+    }
+
+    fn projected_endpoints_are_distinct(&self, basis: Plane, ends: [Vec3; 2]) -> bool {
+        paper_gaps::projected_endpoints_are_distinct(basis, ends)
+    }
+
+    fn direction_angle(&self, from: [f64; 2], to: [f64; 2]) -> f64 {
+        board_drill::direction_angle(from, to)
+    }
+
+    fn hole_reaches_loops(&self, center: [f64; 2], size: [f64; 2], angle: f64, loops: &[Vec<[f64; 2]>]) -> bool {
+        board_drill::hole_reaches_loops(center, size, angle, loops)
+    }
+
+    fn side_on_hole_wall(&self, center: [f64; 2], size: [f64; 2], angle: f64, points: &[[f64; 2]], chord: f64) -> bool {
+        board_drill::side_on_hole_wall(center, size, angle, points, chord)
     }
 
     fn path_runs_inside(&self, path: &[[f64; 2]], regions: &[Vec<Vec<[f64; 2]>>], margin: f64) -> bool {
