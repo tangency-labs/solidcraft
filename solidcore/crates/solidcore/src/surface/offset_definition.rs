@@ -284,6 +284,23 @@ impl OffsetDefinition {
         highest_u_deriv: usize,
         highest_v_deriv: usize,
     ) -> Result<Vec<Vec<Vec3>>> {
+        self.partials_on(
+            k,
+            uv,
+            highest_u_deriv,
+            highest_v_deriv,
+            EvaluateFlags::default(),
+        )
+    }
+
+    fn partials_on(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        highest_u_deriv: usize,
+        highest_v_deriv: usize,
+        base_flags: EvaluateFlags,
+    ) -> Result<Vec<Vec<Vec3>>> {
         if highest_u_deriv > MAX_PARTIAL_ORDER || highest_v_deriv > MAX_PARTIAL_ORDER {
             return Err(SolidError::invalid_input(
                 OP,
@@ -298,13 +315,9 @@ impl OffsetDefinition {
         };
         // (a rational base's partials do not vanish past its degrees: every order is the
         // base's own, rational, evaluation)
-        let base = self.base.evaluate(
-            k,
-            self.map.base_uv(uv),
-            pu + 1,
-            pv + 1,
-            EvaluateFlags::default(),
-        )?;
+        let base = self
+            .base
+            .evaluate(k, self.map.base_uv(uv), pu + 1, pv + 1, base_flags)?;
         let o = offset_partials(&base, self.distance, (pu, pv))?;
         let [b0, b1] = self.map.b;
         let power = |x: f64, n: usize| (0..n).fold(1.0, |acc, _| acc * x);
@@ -453,6 +466,177 @@ impl OffsetDefinition {
     /// net, a net past the base's domain, a cancel).
     pub fn recertify(&self, k: &Kernel, net: &BSplineSurface) -> Result<f64> {
         proved_net_bound(k, &self.base, net, &self.map, self.distance)
+    }
+
+    /// A solver support for a closed chamfer on an offset of an extrusion. Interpolation
+    /// controls the offset net's position, but the two normals at its seam can differ:
+    /// rolling another offset along them then gives two positions for one rail vertex.
+    /// The exact offset of the extrusion translates its section by the same sweep vector.
+    /// Interpolate that section with its own one-sided derivatives at every knot and use
+    /// the replacement only if the original offset certificate also covers it.
+    pub(crate) fn closed_chamfer_support(
+        &self,
+        k: &Kernel,
+        surface: &Surface,
+        setback: f64,
+        tolerance: f64,
+    ) -> Result<Option<Surface>> {
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::nurbs::knots::Side;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+
+        let (SurfaceKind::BSpline(base), SurfaceKind::BSpline(sheet)) =
+            (self.base.kind(), surface.kind())
+        else {
+            return Ok(None);
+        };
+        let base_u = base.degree(SurfParamType::V) == 1;
+        let along_u = base_u != self.map.swapped;
+        let uv = |s, t| {
+            if along_u {
+                Point2::new(s, t)
+            } else {
+                Point2::new(t, s)
+            }
+        };
+        let Some(net) = sheet.gw_nurb() else {
+            return Ok(None);
+        };
+        let mut breaks = if along_u {
+            net.u_knots()
+        } else {
+            net.v_knots()
+        }
+        .to_vec();
+        breaks.dedup();
+        let ([s0, s1], [t0, t1]) = {
+            let dom = sheet.natural_uv_domain();
+            let u = [dom.min().x, dom.max().x];
+            let v = [dom.min().y, dom.max().y];
+            if along_u {
+                (u, v)
+            } else {
+                (v, u)
+            }
+        };
+        let mid = 0.5 * (t0 + t1);
+        let normal = |s| {
+            surface
+                .evaluate_normal(k, uv(s, mid), Side::Left, Side::Left)?
+                .unitize()
+        };
+        let jet = |s, after: bool| -> Result<(Point3, Vec3)> {
+            // Evaluate on the piece inside this span, including under a reversed map.
+            let [u_scale, v_scale] = self.map.b;
+            let forwards = (if base_u { u_scale } else { v_scale }) > 0.0;
+            let side = if after == forwards {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            let mut flags = EvaluateFlags::default();
+            if base_u {
+                flags.u_side = side;
+            } else {
+                flags.v_side = side;
+            }
+            let (du, dv) = (usize::from(along_u), usize::from(!along_u));
+            let derivatives = self.partials_on(k, uv(s, t0), du, dv, flags)?;
+            let entry = |i: usize, j: usize| {
+                derivatives
+                    .get(i)
+                    .and_then(|r| r.get(j))
+                    .copied()
+                    .ok_or_else(|| {
+                        SolidError::invalid_input(OP, "the offset section gave no derivative")
+                    })
+            };
+            Ok((entry(0, 0)?, entry(du, dv)?))
+        };
+        // Only select a replacement when the exact extrusion has a smooth closed
+        // seam and the fitted wall's different end normals would split its rail.
+        let select_seam = || -> Result<Option<Point3>> {
+            if SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(k, base, 1.0)?.is_none() {
+                return Ok(None);
+            }
+            // The section builder identifies its first and last station at its solve
+            // precision (GnSectionFsg::build), even within the body's zone.
+            let station_tol = 1.0e-9 * surface.evaluate_point(k, uv(s0, mid))?.length().max(1.0);
+            if normal(s0)?.distance(normal(s1)?) * setback.abs() <= tolerance.min(station_tol) {
+                return Ok(None);
+            }
+            let (first, tangent) = jet(s0, true)?;
+            let (last, end_tangent) = jet(s1, false)?;
+            // A crease has two true rail ends.
+            let closed = first.distance(last) <= 128.0 * f64::EPSILON * (1.0 + first.length())
+                && tangent.unitize()?.distance(end_tangent.unitize()?) <= 128.0 * f64::EPSILON;
+            Ok(closed.then_some(first))
+        };
+        let Some(first) = crate::error::ignored(select_seam())?.flatten() else {
+            return Ok(None);
+        };
+        let sweep = self.evaluate_definition(k, uv(s0, t1))? - first;
+        let row = |p: Vec3| {
+            (0..4)
+                .map(|j| {
+                    let q = p + sweep * (f64::from(j) / 3.0);
+                    CPoint::new(q.x, q.y, q.z, NOW)
+                })
+                .collect::<Vec<_>>()
+        };
+        // The sheet certificate already bounded this subdivision. A finer Hermite
+        // interpolant may be needed to meet that same bound.
+        let initial_stations = breaks.len();
+        let not_certified = |stations: usize| {
+            SolidError::blend(
+                OP,
+                crate::error::blend::BlendFailure::NotCertified {
+                    halvings: stations.saturating_sub(initial_stations),
+                    stations,
+                },
+            )
+        };
+        let max_spans = crate::offset::construction::sheets::MAX_SPANS;
+        while breaks.len() <= max_spans + 1 {
+            let mut rows = vec![row(first)];
+            let mut knots = vec![s0; 4];
+            for pair in breaks.windows(2) {
+                k.check_cancelled(OP)?;
+                let &[a, b] = pair else { continue };
+                let (pa, da) = jet(a, true)?;
+                let (pb, db) = jet(b, false)?;
+                let h = (b - a) / 3.0;
+                rows.extend([row(pa + da * h), row(pb - db * h), row(pb)]);
+                knots.extend([b; 3]);
+            }
+            knots.push(s1);
+            let mut g = Nurb::new(rows, 3, 3, knots, vec![t0, t0, t0, t0, t1, t1, t1, t1])?;
+            if !along_u {
+                g.swap_uv();
+            }
+            let candidate = BSplineSurface::from_nurb(g, false);
+            if self.recertify(k, &candidate)? <= self.bound {
+                let mut support = Surface::from(candidate);
+                support.set_offset_definition(self.clone());
+                return Ok(Some(support));
+            }
+            if breaks.len() > max_spans / 2 + 1 {
+                break;
+            }
+            let mut finer = vec![s0];
+            for pair in breaks.windows(2) {
+                if let &[a, b] = pair {
+                    let middle = 0.5 * (a + b);
+                    if !(middle > a && middle < b) {
+                        return Err(not_certified(breaks.len()));
+                    }
+                    finer.extend([middle, b]);
+                }
+            }
+            breaks = finer;
+        }
+        Err(not_certified(breaks.len()))
     }
 
     /// The net's parameter in `u` (or v) became `w'` with `w = alpha + beta w'` (a reversal

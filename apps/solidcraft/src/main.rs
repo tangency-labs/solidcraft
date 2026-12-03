@@ -1811,6 +1811,11 @@ fn main() -> eframe::Result {
     mark("main");
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    // Each design's work runs with its own "Certify geometry" (tests and the rig, which never
+    // ask, always certify).
+    solidcraft_engine::kernel::rigor::follow_designs();
+    // The kernel SOLIDCRAFT_KERNEL names, of those this build has (none in shipped builds).
+    solidcraft_cli::install_kernel();
     // A large importer plugin compiles once per version, not at the first file of every session.
     solidcraft_engine::plugin::configure_compile_cache();
     solidcraft_ui_egui::i18n::install();
@@ -2329,6 +2334,11 @@ fn main() -> eframe::Result {
         // The administrator's policy holds in safe mode too.
         app.policy = policy;
         solidcraft_ui_egui::policy::enforce(&mut app);
+        // A person with no saved settings gets the organization's settings profile, once. Safe
+        // mode keeps to the defaults, so it does not import the optional customization.
+        if stored_ui.is_none() && !safe_mode {
+            solidcraft_ui_egui::policy::apply_settings_profile(&mut app);
+        }
         #[cfg(feature = "usage-stats")]
         app.load_usage_stats(cc.storage.and_then(|s| s.get_string(solidcraft_ui_egui::usage_stats::STORAGE_KEY)).as_deref());
         if let Some(path) = &theme_file

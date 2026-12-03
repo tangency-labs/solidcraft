@@ -48,6 +48,14 @@ fn is_release_url(url: &str) -> bool {
 
 /// While the app stays open, automatic checks run once a day (every start checks too).
 pub const CHECK_INTERVAL_S: f64 = 24.0 * 3600.0;
+/// Seconds between automatic checks while the app stays open: the policy's hours
+/// (`UpdateCheckInterval`, 1 to 168), else [`CHECK_INTERVAL_S`]. Any other number counts as unset.
+pub fn check_interval_s(policy_hours: Option<u32>) -> f64 {
+    match policy_hours {
+        Some(h) if (crate::policy::MIN_CHECK_HOURS..=crate::policy::MAX_CHECK_HOURS).contains(&h) => f64::from(h) * 3600.0,
+        _ => CHECK_INTERVAL_S,
+    }
+}
 /// Remind me later hides the button for three days.
 pub const REMIND_DELAY_S: f64 = 3.0 * 24.0 * 3600.0;
 /// Check now can't be pressed more often than this (GitHub allows 60 anonymous requests an hour).
@@ -499,12 +507,31 @@ pub struct Release {
     /// The release's page.
     pub page: String,
     pub assets: Vec<Asset>,
+    /// Answered by the organization's update feed (policy `UpdateFeedUrl`), not by GitHub.
+    pub from_feed: bool,
 }
 
 impl Release {
     /// A `releases/latest` answer. Drafts and prereleases are refused (GitHub never returns them
     /// there, but the answer comes from the network).
     pub fn parse(json: &[u8]) -> Result<Release, FetchError> {
+        Self::parse_as(json, false)
+    }
+
+    /// The answer of an organization's own update feed (policy `UpdateFeedUrl`): the same shape,
+    /// but its pages and assets may live on any https server, and it must list `SHA256SUMS.txt`
+    /// (nothing is installed without it).
+    pub fn parse_feed(json: &[u8]) -> Result<Release, FetchError> {
+        let mut release = Self::parse_as(json, true)?;
+        if !release.assets.iter().any(|a| a.name == install::SUMS) {
+            return Err(FetchError::Failed(format!("the feed's release lists no {}", install::SUMS)));
+        }
+        release.from_feed = true;
+        Ok(release)
+    }
+
+    fn parse_as(json: &[u8], custom: bool) -> Result<Release, FetchError> {
+        let ours = |url: &str| if custom { url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")) } else { is_release_url(url) };
         if json.len() > MAX_RELEASE_BYTES {
             return Err(FetchError::Failed("release response is too large".into()));
         }
@@ -526,7 +553,7 @@ impl Release {
             notes.truncate(cut);
             notes.push_str("\n\n…");
         }
-        let page = Some(s("html_url")).filter(|u| is_release_url(u)).unwrap_or_else(|| RELEASES_PAGE.to_string());
+        let page = Some(s("html_url")).filter(|u| ours(u)).unwrap_or_else(|| RELEASES_PAGE.to_string());
         let assets = v
             .get("assets")
             .and_then(Value::as_array)
@@ -536,7 +563,7 @@ impl Release {
             .filter_map(|a| {
                 let name = a.get("name")?.as_str()?.to_string();
                 let url = a.get("browser_download_url")?.as_str()?.to_string();
-                is_release_url(&url).then(|| Asset { name, url, size: a.get("size").and_then(Value::as_u64).unwrap_or(0) })
+                ours(&url).then(|| Asset { name, url, size: a.get("size").and_then(Value::as_u64).unwrap_or(0) })
             })
             .collect();
         Ok(Release {
@@ -545,6 +572,7 @@ impl Release {
             notes,
             page,
             assets,
+            from_feed: false,
         })
     }
 
@@ -598,8 +626,13 @@ impl Memo {
     /// this morning hears about today's release at the next start). GitHub's rate limit always
     /// holds. A clock set back by more than a day counts as due.
     pub fn due(&self, now: f64, launch: bool) -> bool {
+        self.due_every(now, launch, CHECK_INTERVAL_S)
+    }
+
+    /// [`Memo::due`] with `interval_s` between checks (see [`check_interval_s`]).
+    pub fn due_every(&self, now: f64, launch: bool, interval_s: f64) -> bool {
         let limited = now < self.rate_limited_until && self.rate_limited_until - now <= CHECK_INTERVAL_S;
-        !limited && (launch || now >= self.next_check || self.next_check - now > CHECK_INTERVAL_S)
+        !limited && (launch || now >= self.next_check || self.next_check - now > interval_s)
     }
 
     /// The Update button shows for `release`.
@@ -618,10 +651,15 @@ impl Memo {
     /// A check finished: the next one is a day later after a success, an hour after a failure,
     /// and after a rate limit as long as GitHub said (at least a minute, at most a day).
     pub fn checked(&mut self, now: f64, result: &Result<Release, FetchError>) {
+        self.checked_every(now, result, CHECK_INTERVAL_S);
+    }
+
+    /// [`Memo::checked`] with `interval_s` after a success; a failure and a rate limit wait as before.
+    pub fn checked_every(&mut self, now: f64, result: &Result<Release, FetchError>, interval_s: f64) {
         self.last_check = now;
         self.next_check = now
             + match result {
-                Ok(_) => CHECK_INTERVAL_S,
+                Ok(_) => interval_s,
                 Err(FetchError::Failed(_)) => RETRY_AFTER_FAILURE_S,
                 Err(FetchError::RateLimited { retry_after_s }) => (*retry_after_s as f64).clamp(60.0, CHECK_INTERVAL_S),
             };
@@ -741,7 +779,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if app.updater.job.is_none()
         && app.updater.rx.is_none()
         && crate::policy::check_updates(app)
-        && app.preferences.update.due(now, launch)
+        && app.preferences.update.due_every(now, launch, check_interval_s(app.policy.mandatory.update_check_hours()))
         && available(app)
     {
         app.updater.launch_checked = true;
@@ -775,8 +813,16 @@ pub fn check_now(app: &mut SolveApp, ctx: &egui::Context) {
     start(app, ctx, true);
 }
 
-/// Fetch the same bounded feed for automatic checks and an explicit installation.
-fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>) -> Result<Release, FetchError> {
+/// Fetch the same bounded feed for automatic checks and an explicit installation. With the
+/// organization's `feed_url` (policy `UpdateFeedUrl`) only that feed is asked; when it fails for
+/// any reason (down, unusable answer, no `SHA256SUMS.txt`) the check fails with one log line and
+/// GitHub is never asked. The next check tries the feed again.
+fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>, feed_url: Option<&str>) -> Result<Release, FetchError> {
+    if let (None, Some(url), Some(get)) = (feed, feed_url, http) {
+        return get(url)
+            .and_then(|body| Release::parse_feed(&body))
+            .inspect_err(|e| log::warn!("update feed {url} failed ({e}); this check fails and is retried at the next check"));
+    }
     use std::io::Read;
     let body = match (feed, http) {
         (Some(path), _) => {
@@ -797,7 +843,8 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, manual: bool) {
     app.updater.rx = Some((rx, manual));
     let feed = app.updater.feed.clone();
     let http = app.services.http_get.clone();
-    let fetch = move || fetch_latest(feed.as_deref(), http.as_ref());
+    let feed_url = app.policy.update_feed_url().map(str::to_string);
+    let fetch = move || fetch_latest(feed.as_deref(), http.as_ref(), feed_url.as_deref());
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = ctx.clone();
@@ -827,7 +874,8 @@ fn poll(app: &mut SolveApp) {
         Err(TryRecvError::Disconnected) => Err(FetchError::Failed("the check stopped".into())),
     };
     app.updater.rx = None;
-    app.preferences.update.checked(unix_now(), &result);
+    let interval = check_interval_s(app.policy.mandatory.update_check_hours());
+    app.preferences.update.checked_every(unix_now(), &result, interval);
     match result {
         Ok(release) => {
             let newer = is_newer(&release.tag, current_version());
@@ -883,6 +931,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let kind = app.updater.kind().clone();
     let feed = app.updater.feed.clone();
+    let feed_url = app.policy.update_feed_url().map(str::to_string);
     let progress = Arc::new(install::Progress::default());
     let (tx, rx) = std::sync::mpsc::channel();
     app.updater.installed = None;
@@ -891,7 +940,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     {
         let ctx = ctx.clone();
         let staging = std::env::temp_dir().join("solidcraft-update");
-        let net = install::Net { get, download, feed };
+        let net = install::Net { get, download, feed, feed_url };
         let spawned = std::thread::Builder::new().name("update-install".into()).spawn(move || {
             let result = install::run(&release, &kind, &method, std::env::consts::ARCH, &net, &staging, &progress);
             let _ = tx.send(result);
@@ -904,7 +953,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (ctx, tx, release, method, get, download, kind, feed);
+        let _ = (ctx, tx, release, method, get, download, kind, feed, feed_url);
         app.updater.job = None;
     }
 }
@@ -1306,7 +1355,8 @@ pub enum Block {
 
 /// The Markdown GitHub release notes use, enough to read them: headings, paragraphs (soft line
 /// breaks joined), `-`/`*` lists, `|` tables, `**strong**`, `` `code` ``, `[links](…)` and bare
-/// pull-request URLs (shown as `#123`, linking to them). Anything else shows as written.
+/// pull-request URLs (shown as `#123`, linking to them). Disclosure tags are displayed as
+/// an expanded section, with the summary as a heading. Other HTML shows as written.
 pub fn parse_markdown(src: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut para = String::new();
@@ -1323,8 +1373,11 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
     for line in src.lines() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || matches!(trimmed.trim_end(), "<details>" | "</details>") {
             flush(&mut blocks, &mut para, &mut item);
+        } else if let Some(s) = trimmed.trim_end().strip_prefix("<summary>").and_then(|s| s.strip_suffix("</summary>")) {
+            flush(&mut blocks, &mut para, &mut item);
+            blocks.push(Block::Heading(inline(s.trim())));
         } else if let Some(row) = trimmed.strip_prefix('|') {
             flush(&mut blocks, &mut para, &mut item);
             let row = row.trim_end().strip_suffix('|').unwrap_or(row);
