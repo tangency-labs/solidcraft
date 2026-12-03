@@ -1423,6 +1423,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // What the arrow last wrote into this window's value: a drag let go past the largest size
     // that fits, before a preview could name it, ends there once one does (#18722).
     let left_by_drag = arrow_id.with(("left by drag", d.opened));
+    // Read before `primary` borrows the dialog. Extrude, and Section which already did this, put
+    // the box past the arrow. Other tools keep the old step up and to the right (#25902).
+    let along_arrow = matches!(d.kind, Kind::Extrude { .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) | Kind::Section { .. });
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
         return;
@@ -1440,14 +1443,14 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     });
     let before = value.clone();
-    let box_at = bs + vec2(16.0, -30.0);
+    let mut box_at = bs + vec2(16.0, -30.0);
     // Where the box hangs from: the arrow's tip, or the base when there is no arrow.
     let mut anchor = bs;
     let mut reverse = false;
-    // The box goes past the arrow's tip, along the arrow, clear of where a press takes the
-    // arrow. A fixed step up and to the right of the tip lands on the arrow or the taper
-    // handle when the arrow does not point up, and clearing that overlap flung the box
-    // across the view to the command window (#25902).
+    // Extrude, and Section which already did this, put the box past the arrow's tip, along the
+    // arrow. A fixed step up and to the right of the tip lands on the arrow or the taper handle
+    // when the arrow does not point up, and clearing that overlap flung the box across the view
+    // to the command window (#25902). Other tools keep that step: their box was not reported wrong.
     let mut past_tip = None;
     if let (Some(n), Some(l)) = (dir, len.filter(|_| kind == ValueKind::Length)) {
         let n = n * sign;
@@ -1493,7 +1496,11 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             }
             anchor = ts;
             handles.push(arrow_grab(bs, ts));
-            past_tip = Some((bs, ts));
+            if along_arrow {
+                past_tip = Some((bs, ts));
+            } else {
+                box_at = ts + vec2(14.0, -12.0);
+            }
         }
     }
     if one_size {
@@ -1509,8 +1516,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         label = "Distance 1";
     }
     if on_second && let Some(t2) = tip2 {
+        box_at = t2 + vec2(14.0, -12.0);
         anchor = t2;
-        past_tip = Some((bs, t2));
+        past_tip = None;
     }
     let note = crate::drag_extrude::step_note(app);
     // Also without an arrow (the value does not evaluate yet): the box still keeps off the handles.
