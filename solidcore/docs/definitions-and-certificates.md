@@ -501,9 +501,9 @@ An extension that cannot be made exactly is refused with `SolidError::ExtendRefu
 `ExtendRefusal`, naming a distance that works: `WeightVanishes` (a weight would not be positive),
 `PastPole`, `PastApex`, `OverATurn`, `NotExact` (the length could not be measured to the stop).
 `OverATurn` holds on the B-spline route too: Natural keeps a row on its last span's conic, and where
-a side's edge row is one ellipse's arc (each piece proved on it to the rounding of the affine map
+a side's edge row is proved one ellipse's arc (each piece on it to the rounding of the affine map
 that takes it to the unit circle), the extension stops at the turn that row leaves open, naming the
-length across there (solidcore#3481).
+length across there. A row not proved so goes on as before.
 A curve's proportional extension (§6.7) refuses with `LengthNotMet`, naming no distance: the
 growth asked was not bracketed or found, or its certified enclosure is not within 1e-7 d of d.
 
@@ -525,6 +525,8 @@ growth asked was not bracketed or found, or its certified enclosure is not withi
 box the sides before it left, and reports a `SideExtension` per side: a closed direction, a
 collapsed side (a pole or apex), an unbounded plane side or a revolution's side round its axis is
 left and said so.
+A B-spline side whose edge row is proved one ellipse's arc is extended Natural up to a quarter of
+the turn the source leaves open there, as an analytic's round its axis, and said so (`UpToLimit`).
 A side refused as `NotExact` with no distance named (it stands far out on the sides before it) is
 refused naming the longest of d/2ⁱ at which every side extends.
 

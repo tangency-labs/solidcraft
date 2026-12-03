@@ -12,8 +12,9 @@
 //!
 //! - **Natural:** the boundary span's polynomial continued (on the homogeneous rows, so a
 //!   rational row continues as the same rational curve: a conic stays on its conic). An
-//!   ellipse closes, so a side whose edge row turns on it is held within the turn that row
-//!   leaves open, as an analytic's is ([`ExtendRefusal::OverATurn`], solidcore#3481).
+//!   ellipse closes, so a side whose edge row is proved one ellipse's arc is held within the
+//!   turn that row leaves open, as an analytic's is ([`ExtendRefusal::OverATurn`],
+//!   solidcore#3481); a row not proved so goes on as before.
 //! - **Tangent:** the boundary piece mirrored: the extension at `b + s` is `L C(b - s)`, `L` the
 //!   linear map of `R^4` that fixes the hyperplane through the end point lifted from the
 //!   Euclidean mirror plane (normal to the row's last leg) and reverses the row's homogeneous end
@@ -172,7 +173,7 @@ pub enum ExtendRefusal {
     PastApex,
     /// A sweep or tube angle, or a Natural continuation on the ellipse of a side's edge row,
     /// would run over a full turn; the refusal names the arc to the full turn (for a row, the
-    /// length across the side there, when it is not 0).
+    /// length across the side there; none where the row already makes the turn).
     OverATurn,
     /// The length across the side at the distance could not be measured to the stop (a leaf
     /// too short to cut again before it converged, a rounding part or an extension bound past
@@ -276,7 +277,7 @@ impl Surface {
     ///   side that is not its definition's end station;
     /// - [`SolidError::ExtendRefused`]: a weight would not be positive, with a distance whose
     ///   weights are ([`ExtendRefusal::WeightVanishes`]); Natural past the full turn of the
-    ///   ellipse a side's edge row is on, with the length across to it
+    ///   ellipse a side's edge row is proved an arc of, with the length across to it
     ///   ([`ExtendRefusal::OverATurn`]); the length at the distance not
     ///   measurable to the stop, with the longest distance found that is
     ///   ([`ExtendRefusal::NotExact`]);
@@ -406,14 +407,22 @@ impl Surface {
         // Natural keeps each row on its last span's conic, and an ellipse closes: past the
         // turn a side's edge row leaves open, the sheet would run over its own start
         // (solidcore#3481). Refused there, as an analytic's turn is (`continued`), naming the
-        // length across at the turn; where that length is not measured, it is not decided.
+        // length across at the turn; where that is not proved, the ask goes on as before. A
+        // distance below the side's resolution is no extension, as on every path.
         if how == Continuity::Natural {
-            let turn = turn_across(k, &source, at, side)?;
-            if let Some((lower, _)) = turn.filter(|&(_, upper)| distance > upper) {
+            let named = match turn_across(k, &source, at, side)? {
+                Some(Turn::Closed) => Some(None),
+                Some(Turn::Across(lower, upper)) if distance > upper => Some(Some(lower)),
+                _ => None,
+            };
+            if let Some(named) = named {
+                if below_least_step(&|e| made(&source, false, e), &across, &source, distance)? {
+                    return Ok(None);
+                }
                 return Err(SolidError::ExtendRefused {
                     operation: OP,
                     refusal: ExtendRefusal::OverATurn,
-                    distance: Some(lower).filter(|&l| l > 0.0),
+                    distance: named,
                 });
             }
         }
@@ -490,18 +499,28 @@ impl Surface {
     }
 }
 
+/// Where Natural closes a full turn on a side's edge rows ([`turn_across`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Turn {
+    /// The rows close within the side's least step: no extension clears the turn.
+    Closed,
+    /// The length across the side at the turn: its certified enclosure `(lower, upper)`,
+    /// converged, `0 < lower <= upper < inf`.
+    Across(f64, f64),
+}
+
 impl Surface {
-    /// The length across side `side` of the form's box `dom`, measured at `at`'s middle, at
-    /// which Natural closes a full turn on the side's edge rows ([`turn_across`]), on a
-    /// B-spline's own net: `None` for any other kind (an analytic's turn is its label's,
-    /// [`Surface::continued`]) and where the side is not its form's clamped end.
+    /// Where Natural closes a full turn on the edge rows of side `side` of the form's box
+    /// `dom`, the length measured at `at`'s middle ([`turn_across`]), on a B-spline's own net:
+    /// `None` for any other kind (an analytic's turn is its label's, [`Surface::continued`])
+    /// and where the side is not its form's clamped end.
     pub(super) fn natural_turn_across(
         &self,
         k: &Kernel,
         dom: &Extent2d,
         at: &Extent2d,
         side: BoxSide,
-    ) -> Result<Option<(f64, f64)>> {
+    ) -> Result<Option<Turn>> {
         let SurfaceKind::BSpline(b) = self.kind() else {
             return Ok(None);
         };
@@ -520,36 +539,39 @@ impl Surface {
     }
 }
 
-/// The length across side `side`, measured at `at`'s middle, at which Natural closes a full
-/// turn on the side's edge rows of `source` ([`Local::natural_turn`]): its enclosure, `(0, 0)`
-/// where the turn is within the side's least step (no extension clears it); `None` where no
-/// edge row turns on one ellipse, or the length there is not measured (not decided).
-fn turn_across(
-    k: &Kernel,
-    source: &Local,
-    at: &Extent2d,
-    side: BoxSide,
-) -> Result<Option<(f64, f64)>> {
-    let Some(e) = source.natural_turn()? else {
-        return Ok(None);
+/// Where Natural closes a full turn on the side's edge rows of `source`
+/// ([`Local::natural_turn`]), the length across measured at `at`'s middle. `None` where it is
+/// not proved: no edge row is one ellipse's arc, the turn is past the continuation's reach,
+/// the extension there is not made or its length not measured to a converged enclosure. The
+/// probe's own failures are that too (it decides nothing the ask did not), but for a
+/// cancellation or an unported path.
+fn turn_across(k: &Kernel, source: &Local, at: &Extent2d, side: BoxSide) -> Result<Option<Turn>> {
+    let probe = || -> Result<Option<Turn>> {
+        let Some(e) = source.natural_turn()? else {
+            return Ok(None);
+        };
+        if e < source.least_step()? {
+            return Ok(Some(Turn::Closed));
+        }
+        let Some(grown) = source.extended(Continuity::Natural, e)? else {
+            return Ok(None);
+        };
+        if !grown.is_finite() {
+            return Ok(None);
+        }
+        let out = grown.surface(side)?;
+        if !knot_fixup_preserves(out.u_knots()) || !knot_fixup_preserves(out.v_knots()) {
+            return Ok(None);
+        }
+        let a = Surface::from(BSplineSurface::from_gw_nurb(&out))
+            .length_across_side(k, at, side, REL)?;
+        let (lower, upper) = (a.enclosure.lower, a.enclosure.upper);
+        Ok((a.converged && lower > 0.0 && upper.is_finite()).then_some(Turn::Across(lower, upper)))
     };
-    if e < source.least_step()? {
-        return Ok(Some((0.0, 0.0)));
-    }
-    let Some(grown) = source.extended(Continuity::Natural, e)? else {
-        return Ok(None);
-    };
-    if !grown.is_finite() {
-        return Ok(None);
-    }
-    let out = grown.surface(side)?;
-    if !knot_fixup_preserves(out.u_knots()) || !knot_fixup_preserves(out.v_knots()) {
-        return Ok(None);
-    }
-    match Surface::from(BSplineSurface::from_gw_nurb(&out)).length_across_side(k, at, side, REL) {
-        Ok(a) => Ok(Some((a.enclosure.lower, a.enclosure.upper))),
-        Err(SolidError::NotConverged { .. }) => Ok(None),
-        Err(e) => Err(e),
+    match probe() {
+        Err(e) if e.is_unported() || e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        ok => ok,
     }
 }
 
@@ -2252,20 +2274,25 @@ fn bezier_pieces(curve: &[H], knots: &[f64], q: usize) -> Result<Vec<H>> {
 
 /// The extension parameter, over a last span of knot length `h`, at which the Natural continuation
 /// of a rational quadratic row, in Bezier pieces `pts` ([`bezier_pieces`]), has turned with the row
-/// a full turn on the last piece's conic: `Some(0)` where the row already has; `None` where it does
-/// not: the conic not an ellipse, a piece of the row not on it (to the rounding of the map below: a
-/// spiral, a row that only meets it), or the turn past the continuation's reach.
+/// a full turn on the last piece's conic: `Some(0)` where the row already has (to the rounding of
+/// its turn); `None` where that is not proved: the conic not an ellipse, a piece of the row not one
+/// arc of it turning the same way (to the rounding of the map below: a spiral, a row that only
+/// meets it, a cusp), or the turn past the continuation's reach.
 ///
 /// The affine map of the conic's plane taking the last piece's points to `(c, -s)`, `(1 / c, 0)`
 /// and `(c, s)`, `c = cos a = w1 / sqrt(w0 w2)` its normalised middle weight, takes the conic to
 /// the unit circle, where its turn is an angle. A piece is on that circle when its image is a
 /// circle's arc: its ends on it, its middle point where their tangents meet and its normalised
 /// middle weight the cosine of half the angle between its ends; its weights positive, it turns that
-/// angle the short way, and the row's turn is the sum. On the last piece's own parameter `t`, the
-/// normalised piece's ratio is `rho = sqrt(w2 / w0) t / (1 - t)`, and its angle from its middle is
-/// `phi` with `tan(phi / 2) = tan(a / 2) (rho - 1) / (rho + 1)`: the continuation reaches the angle
-/// `a + 2 pi - turn` at the `t` past 1 that gives it, if any (it tends to the conic's point at `t`
-/// infinite, never past it).
+/// angle the short way, and the row's turn is the sum. The map is made on differences of the
+/// row's points, so its rounding bound grows with their distance from the origin only linearly.
+///
+/// On the last piece's own parameter `t`, the normalised piece's ratio is `rho = sqrt(w2 / w0) t /
+/// (1 - t)` and its angle from its middle `phi`, `tan(phi / 2) = tan(a / 2) (rho - 1) / (rho + 1)`:
+/// `rho = (T cos x + sin x) / (T cos x - sin x)` with `T = tan(a / 2)`, `x = phi / 2`, which runs
+/// from minus infinity (at `phi = a`, the piece's end) up to 0 over `phi` in `(a, 2 pi - a)`. The
+/// continuation, `t` past 1, takes `rho` from minus infinity up to `-sqrt(w2 / w0)` (at `t`
+/// infinite, never past it): it reaches the angle `a + 2 pi - turn` where that `rho` is below it.
 fn row_turn(pts: &[H], h: f64) -> Option<f64> {
     let n = pts.len();
     let [a0, a1, a2] = [
@@ -2276,46 +2303,61 @@ fn row_turn(pts: &[H], h: f64) -> Option<f64> {
     let euclid = |x: &H| (x[3] > 0.0).then(|| Vec3::new(x[0] / x[3], x[1] / x[3], x[2] / x[3]));
     let c = a1[3] / det::sqrt(a0[3] * a2[3]);
     // an arc of a parabola or a hyperbola, or a weight not positive: the conic never closes
-    if !(c > 0.0 && c < 1.0) || euclid(&a0).is_none() || euclid(&a2).is_none() {
+    if !(c > 0.0 && c < 1.0) {
         return None;
     }
     let (half, s) = (det::acos(c), det::sqrt(1.0 - c * c));
+    // the frame's own rounding: `c` from three weights, `s` from `1 - c c`
+    let dc = gamma(4) * c;
+    let ds = (gamma(4) + 2.0 * c * dc) / s;
     let o = euclid(&a0)?;
     let (u, v) = (euclid(&a1)? - o, euclid(&a2)? - o);
     let (uu, uv, vv) = (u.dot(u), u.dot(v), v.dot(v));
     let gram = uu * vv - uv * uv;
+    // each point's coordinates from its homogeneous ones, and each difference: at most
+    // `gamma_3` of the row's largest coordinate apart from the exact ones
     let size = pts.iter().filter_map(euclid).fold(0.0_f64, |m, x| {
         m.max(x.x.abs()).max(x.y.abs()).max(x.z.abs())
     });
-    // each point mapped, with a bound on its rounding: the points' own (one division each)
-    // and every difference, dot product, Cramer quotient and the frame's sums after them
+    let d_in = gamma(3) * size;
+    // each point mapped, with a bound on its distance from the exact image: the differences',
+    // every dot product's (`e1`), the Cramer numerators' and the Gram determinant's (`eta`),
+    // the quotients', and the frame's
     let map = |x: &H| -> Option<([f64; 2], f64)> {
         let d = euclid(x)? - o;
-        let l = u.length().max(v.length()).max(d.length()) + size;
-        let eta = gamma(16) * 4.0 * l * l * l * l;
+        let l = u.length().max(v.length()).max(d.length());
+        let e1 = 4.0 * d_in * l + 3.0 * d_in * d_in + gamma(3) * l * l;
+        let eta = 4.0 * l * l * e1 + 2.0 * e1 * e1 + 2.0 * gamma(3) * l * l * l * l;
+        if !(gram > eta) {
+            return None;
+        }
         let (du, dv) = (d.dot(u), d.dot(v));
         let (a, b) = ((du * vv - dv * uv) / gram, (dv * uu - du * uv) / gram);
-        let ab = eta * (1.0 + a.abs() + b.abs()) / gram;
+        let ab = eta * (1.0 + a.abs() + b.abs()) / (gram - eta) + gamma(2) * (a.abs() + b.abs());
         // on the conic's plane, to that rounding
         let off = (d - u * a - v * b).length();
-        let plane = gamma(6) * (size + d.length() + a.abs() * u.length() + b.abs() * v.length())
-            + ab * (u.length() + v.length());
-        if !(gram > eta && ab < 1.0 && off <= plane) {
+        let plane = 2.0 * d_in * (1.0 + a.abs() + b.abs())
+            + ab * (u.length() + v.length())
+            + gamma(4) * (d.length() + a.abs() * u.length() + b.abs() * v.length());
+        if !(ab < 1.0 && off <= plane) {
             return None;
         }
         let q = [c + a * (1.0 / c - c), s * (2.0 * b + a - 1.0)];
-        Some((
-            q,
-            ab * (1.0 / c + 3.0) + gamma(8) * (q[0].abs() + q[1].abs() + 1.0 / c),
-        ))
+        let err = ab * ((1.0 / c - c).abs() + 3.0 * s)
+            + dc * (1.0 + a.abs() * (1.0 / (c * c) + 1.0))
+            + ds * (2.0 * b + a - 1.0).abs()
+            + gamma(4) * (q[0].abs() + q[1].abs() + a.abs() / c);
+        Some((q, err))
     };
-    // `p . q` and how far it may be from the exact images' (their rounding and its own)
-    let dot = |(p, ep): ([f64; 2], f64), (q, eq): ([f64; 2], f64)| {
+    // `p . q` (or `p x q`) and how far it may be from the exact images' (their rounding and
+    // its own)
+    let err = |(p, ep): ([f64; 2], f64), (q, eq): ([f64; 2], f64)| {
         let (np, nq) = (p[0].abs() + p[1].abs(), q[0].abs() + q[1].abs());
-        let err = ep * nq + eq * np + ep * eq + gamma(4) * (np * nq + 1.0);
-        (p[0] * q[0] + p[1] * q[1], err)
+        ep * nq + eq * np + ep * eq + gamma(4) * (np * nq + 1.0)
     };
-    let mut turn = 0.0;
+    let dot =
+        |x: ([f64; 2], f64), y: ([f64; 2], f64)| (x.0[0] * y.0[0] + x.0[1] * y.0[1], err(x, y));
+    let (mut turn, mut turn_err) = (0.0, 0.0);
     for piece in pts.windows(3).step_by(2) {
         let [w0, w1, w2] = [piece.first()?[3], piece.get(1)?[3], piece.get(2)?[3]];
         let [x0, x1, x2] = [
@@ -2328,30 +2370,35 @@ fn row_turn(pts: &[H], h: f64) -> Option<f64> {
         let (k, cos) = (w1 / det::sqrt(w0 * w2), dot(x0, x2));
         let on = [dot(x0, x0), dot(x2, x2), dot(x1, x0), dot(x1, x2)];
         if !(w0 > 0.0 && w1 > 0.0 && w2 > 0.0)
-            || on.iter().any(|&(at, err)| !((at - 1.0).abs() <= err))
+            || on.iter().any(|&(at, e)| !((at - 1.0).abs() <= e))
             || !((k * k - 0.5 * (1.0 + cos.0)).abs() <= gamma(16) * k * k + 0.5 * cos.1)
         {
             return None;
         }
-        // its weights positive, the arc the short way between its ends
+        // its weights positive, the arc the short way between its ends, the way the last
+        // piece turns (a piece turning back, at a cusp, is no turn)
         let (p, q) = (x0.0, x2.0);
-        turn += det::atan2(p[0] * q[1] - p[1] * q[0], cos.0);
+        let sin = (p[0] * q[1] - p[1] * q[0], err(x0, x2));
+        if !(sin.0 > sin.1) {
+            return None;
+        }
+        turn += det::atan2(sin.0, cos.0);
+        turn_err += sin.1 + cos.1 + gamma(4) * std::f64::consts::PI;
     }
     let room = 2.0 * std::f64::consts::PI - turn;
-    if room <= 0.0 {
+    if room <= turn_err + gamma(pts.len()) * turn {
         return Some(0.0);
     }
-    let phi = half + room;
-    if !(phi < std::f64::consts::PI) {
-        return None;
-    }
-    let tau = det::tan(0.5 * phi) / det::tan(0.5 * half);
-    let r = (1.0 + tau) / (1.0 - tau) / det::sqrt(a2[3] / a0[3]);
-    // past `t` infinite (r = -1): beyond the continuation's reach
+    let x = 0.5 * (half + room);
+    let (sx, cx) = det::sin_cos(x);
+    let t_half = det::tan(0.5 * half);
+    let rho = (t_half * cx + sx) / (t_half * cx - sx);
+    let r = rho / det::sqrt(a2[3] / a0[3]);
+    // at or past `t` infinite (r = -1): beyond the continuation's reach
     if !(r < -1.0) {
         return None;
     }
-    Some((r / (1.0 + r) - 1.0) * h)
+    Some(-h / (1.0 + r))
 }
 
 /// (#2878) The product of the curve `a` and the scalar curve `w`, both in Bezier pieces of

@@ -34,9 +34,9 @@
 //!   along them.
 //!
 //! - **Rows that close.** Natural keeps a B-spline's row on its last span's conic; where a
-//!   side's edge rows are each one ellipse's arc, the side is extended up to a quarter of the
-//!   turn the source leaves open there, as an analytic's round its axis, and said so; one
-//!   already a full turn is closed (solidcore#3481).
+//!   side's edge row is proved one ellipse's arc, the side is extended up to a quarter of the
+//!   turn the source leaves open there (the shorter of its two edge rows'), as an analytic's
+//!   round its axis, and said so; one proved a full turn already is closed (solidcore#3481).
 //!
 //! - **Ball patches as themselves.** A ball patch (the sphere's triangle with a pole) is
 //!   extended by its own net continued Natural (the source bit for bit, every point still on
@@ -46,7 +46,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::{Continuity, ExtendRefusal};
+use super::{Continuity, ExtendRefusal, Turn};
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
@@ -342,17 +342,18 @@ impl Surface {
             } else {
                 Extent2d::from_bounds(face.min().x, dom.min().y, face.max().x, dom.max().y)
             };
-            // Natural round a B-spline's edge rows that close on an ellipse: up to a quarter of
+            // Natural round a B-spline's edge row that closes on an ellipse: up to a quarter of
             // the turn the source leaves open there, as an analytic's round its axis, and said
-            // so; a source already a full turn there is closed (solidcore#3481)
+            // so; a source proved a full turn there already is closed (solidcore#3481)
             let mut ask = distance;
             if how == Continuity::Natural {
-                if let Some((lower, _)) = own.natural_turn_across(k, &face, &face, source_side)? {
-                    if lower <= 0.0 {
+                match own.natural_turn_across(k, &face, &face, source_side)? {
+                    Some(Turn::Closed) => {
                         *done = SideExtension::Closed;
                         continue;
                     }
-                    ask = ask.min(0.25 * lower);
+                    Some(Turn::Across(lower, _)) => ask = ask.min(0.25 * lower),
+                    None => {}
                 }
             }
             let Some(grown) = surface.extended_by_distance_at(k, &dom, &at, side, how, ask)? else {
