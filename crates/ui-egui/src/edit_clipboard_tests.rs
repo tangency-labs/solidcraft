@@ -53,7 +53,11 @@ fn start(h: &Harness, id: &str) -> Vec2 {
 }
 
 fn clipboard_frame(h: &mut Harness, ctx: &egui::Context, events: Vec<egui::Event>) {
-    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| super::handle(&mut h.app, ui.ctx())).textures_delta.clear();
+    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+        let _ = super::handle(&mut h.app, ui.ctx());
+    })
+    .textures_delta
+    .clear();
 }
 
 fn middle_button(pressed: bool) -> egui::Event {
@@ -1306,17 +1310,40 @@ fn clipboard_shortcut_between_two_escapes_does_not_finish_sketch() {
         egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND },
     ];
 
-    // Escape, then Ctrl+V, then Escape within 0.4s must not trigger double-Escape sketch finish.
+    // Escape, then Ctrl+V, then Escape across separate frames within 0.4s must not finish sketch.
     press(&mut h, 10.0, esc.clone());
     assert!(h.app.last_escape.is_some());
-    press(&mut h, 10.1, paste);
+    press(&mut h, 10.1, paste.clone());
     assert!(h.app.last_escape.is_none(), "handled Ctrl+V must reset last_escape");
     h.app.run("select.clear", json!({})).unwrap();
     press(&mut h, 10.2, esc.clone());
     assert!(h.app.session.active_sketch.is_some(), "Ctrl+V between two Escapes must not finish the sketch");
 
-    // Two consecutive Escapes within 0.4s still finish the sketch.
-    press(&mut h, 11.0, esc.clone());
-    press(&mut h, 11.1, esc);
-    assert!(h.app.session.active_sketch.is_none(), "two consecutive Escapes must still finish the sketch");
+    // Batched in one pass: Escape followed by Ctrl+V must reset last_escape AFTER Escape so a
+    // following Escape within 0.4s does not finish the sketch.
+    let mut esc_then_paste = esc.clone();
+    esc_then_paste.extend(paste.clone());
+    press(&mut h, 12.0, esc_then_paste);
+    assert!(h.app.last_escape.is_none(), "Ctrl+V after Escape in the same pass must reset last_escape");
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 12.1, esc.clone());
+    assert!(h.app.session.active_sketch.is_some(), "Escape after batched [Escape, Ctrl+V] must not finish the sketch");
+
+    // Batched in one pass: Escape, Ctrl+V, Escape all in one pass must not finish the sketch.
+    let mut esc_paste_esc = esc.clone();
+    esc_paste_esc.extend(paste.clone());
+    esc_paste_esc.extend(esc.clone());
+    press(&mut h, 14.0, esc_paste_esc);
+    assert!(h.app.session.active_sketch.is_some(), "[Escape, Ctrl+V, Escape] in one pass must not finish the sketch");
+
+    // Batched in one pass: Ctrl+V BEFORE Escape keeps Escape's timestamp so a following Escape
+    // within 0.4s still finishes the sketch.
+    let mut paste_then_esc = paste;
+    paste_then_esc.extend(esc.clone());
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 16.0, paste_then_esc);
+    assert!(h.app.last_escape.is_some(), "Escape after Ctrl+V in the same pass must keep last_escape");
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 16.1, esc);
+    assert!(h.app.session.active_sketch.is_none(), "two consecutive Escapes after Ctrl+V must finish the sketch");
 }
