@@ -26,7 +26,9 @@
 use crate::blend::fillet_section::certificate::no_part_of_the_box;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_hull, MAX_K, V3, VZ};
-use crate::blend::fillet_section::station::{ders_basis_flat, knot, span, Nurbs, Partials};
+use crate::blend::fillet_section::station::{
+    ders_basis_flat, ders_basis_into, knot, span, Nurbs, Partials, MAX_STACK_DEG,
+};
 use crate::error::blend::{BlendFailure, SectionProof};
 use crate::error::geom::GeomFailure;
 use crate::error::{Result, SolidError};
@@ -74,6 +76,152 @@ impl Clone for MiddleMemo {
 /// The most middles a [`MiddleMemo`] holds; past it the memo is emptied and starts again
 /// (a bicubic piece's table is about 1 KiB).
 const MIDDLE_MEMO_CAP: usize = 1 << 11;
+
+/// Exact zero interval check.
+#[inline(always)]
+fn is_iz(x: Ivl) -> bool {
+    x.lo == 0.0 && x.hi == 0.0
+}
+
+/// Adds `b` to `a`, avoiding `1e-300` widening when either operand is exact zero.
+#[inline(always)]
+fn add_nz(a: Ivl, b: Ivl) -> Ivl {
+    if is_iz(b) {
+        a
+    } else if is_iz(a) {
+        b
+    } else {
+        a + b
+    }
+}
+
+/// Whether span `(ku, kv)` is non-empty and all `(p+1)*(q+1)` control weights on it are
+/// identically `1.0` (so `W(u, v) == 1` identically as a polynomial on the piece).
+pub(crate) fn is_span_non_rational(cn: &Nurbs, ku: usize, kv: usize) -> bool {
+    if ku < cn.p
+        || ku >= cn.nu
+        || kv < cn.q
+        || kv >= cn.nv
+        || !(knot(&cn.u, ku as isize) < knot(&cn.u, ku as isize + 1)
+            && knot(&cn.v, kv as isize) < knot(&cn.v, kv as isize + 1))
+    {
+        return false;
+    }
+    for i in 0..=cn.p {
+        let row = (ku + i - cn.p) * cn.nv;
+        for j in 0..=cn.q {
+            let li = 4 * (row + (kv + j - cn.q));
+            if pw_at(&cn.pw, li + 3) != 1.0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Separable computation of `Hm[a][b]` (x, y, z, w) at `(um, vm)` into `hm` (length at least
+/// `(p + 1) * (q + 1)`), summing over `j` first and then `i`: `O(p^2 q + p q^2)` instead of
+/// `O(p^2 q^2)`. When `non_rational` is true, only `(x, y, z)` are computed and `hm[0][3] = 1`.
+/// Returns `true` when the zero-order basis functions are all finite (valid non-degenerate span).
+pub(crate) fn middle_derivatives_into(
+    cn: &Nurbs,
+    ku: usize,
+    kv: usize,
+    um: f64,
+    vm: f64,
+    non_rational: bool,
+    hm: &mut [[Ivl; 4]],
+) -> bool {
+    const MAX_DIM: usize = MAX_STACK_DEG + 1;
+    let (la, lb) = (cn.p, cn.q);
+    let nu_cols = la + 1;
+    let nv_cols = lb + 1;
+    let dims = if non_rational { 3 } else { 4 };
+    let total = nu_cols * nv_cols;
+    if let Some(s) = hm.get_mut(..total) {
+        s.fill([IZ; 4]);
+    } else {
+        hm.fill([IZ; 4]);
+    }
+
+    let mut nu_stack = [IZ; MAX_DIM * MAX_DIM];
+    let mut nv_stack = [IZ; MAX_DIM * MAX_DIM];
+    let mut tmp_stack = [[IZ; 4]; MAX_DIM * MAX_DIM];
+    let mut nu_heap = Vec::new();
+    let mut nv_heap = Vec::new();
+    let mut tmp_heap = Vec::new();
+
+    let (nu, nv, tmp): (&mut [Ivl], &mut [Ivl], &mut [[Ivl; 4]]) =
+        if la <= MAX_STACK_DEG && lb <= MAX_STACK_DEG {
+            (
+                &mut nu_stack[..nu_cols * nu_cols],
+                &mut nv_stack[..nv_cols * nv_cols],
+                &mut tmp_stack[..total],
+            )
+        } else {
+            nu_heap.resize(nu_cols * nu_cols, IZ);
+            nv_heap.resize(nv_cols * nv_cols, IZ);
+            tmp_heap.resize(total, [IZ; 4]);
+            (&mut nu_heap, &mut nv_heap, &mut tmp_heap)
+        };
+
+    ders_basis_into(&cn.u, ku, la, Ivl::from(um), la, nu);
+    ders_basis_into(&cn.v, kv, lb, Ivl::from(vm), lb, nv);
+    let basis_ok = nu.get(..nu_cols).is_some_and(|r| r.iter().all(|x| x.is_finite()))
+        && nv.get(..nv_cols).is_some_and(|r| r.iter().all(|x| x.is_finite()));
+
+    // Pass 1: sum over j for each (i, b): tmp[i][b] = sum_j nv[b, j] * pw[ku + i - p, kv + j - q]
+    for i in 0..=la {
+        let base_row = (ku + i - la) * cn.nv;
+        for b in 0..=lb {
+            let mut h = [IZ; 4];
+            let nv_row = b * nv_cols;
+            for j in 0..=lb {
+                let c = nv.get(nv_row + j).copied().unwrap_or(IZ);
+                if is_iz(c) {
+                    continue;
+                }
+                let li = 4 * (base_row + (kv + j - lb));
+                for (e, he) in h.iter_mut().enumerate().take(dims) {
+                    let v = pw_at(&cn.pw, li + e);
+                    *he = add_nz(*he, c.mul_f64(v));
+                }
+            }
+            if let Some(slot) = tmp.get_mut(i * nv_cols + b) {
+                *slot = h;
+            }
+        }
+    }
+
+    // Pass 2: sum over i for each (a, b): hm[a][b] = sum_i nu[a, i] * tmp[i][b]
+    for a in 0..=la {
+        let nu_row = a * nu_cols;
+        for b in 0..=lb {
+            let mut h = [IZ; 4];
+            for i in 0..=la {
+                let c = nu.get(nu_row + i).copied().unwrap_or(IZ);
+                if is_iz(c) {
+                    continue;
+                }
+                let tib = tmp.get(i * nv_cols + b).copied().unwrap_or([IZ; 4]);
+                for (he, &t) in h.iter_mut().zip(&tib).take(dims) {
+                    if !is_iz(t) {
+                        *he = add_nz(*he, c * t);
+                    }
+                }
+            }
+            if let Some(hab) = hm.get_mut(a * nv_cols + b) {
+                *hab = h;
+            }
+        }
+    }
+    if non_rational {
+        if let Some(h0) = hm.first_mut() {
+            h0[3] = Ivl::from(1.0);
+        }
+    }
+    basis_ok
+}
 
 /// `Hm[a][b]` (x, y, z, w) of [`partials_over_piece`]: the homogeneous point derivatives of
 /// the piece (spans `ku`, `kv`) at `(um, vm)`, `a <= p`, `b <= q`, row by row.
