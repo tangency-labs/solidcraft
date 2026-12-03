@@ -20,6 +20,8 @@
 
 #[cfg(not(target_os = "macos"))]
 use solidcraft_viewport::app_icon;
+#[cfg(target_os = "windows")]
+mod cli_console;
 #[cfg(test)]
 mod clipboard_tests;
 mod come_forward;
@@ -57,6 +59,7 @@ mod system_quit;
 mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
+mod winit_pointers;
 
 use solidcraft_engine::{Session, io};
 use solidcraft_ui_egui::{Services, SolveApp};
@@ -141,6 +144,8 @@ struct App {
     native_menu: Option<native_menu::NativeMenu>,
     /// A device's own app moving the view (Preferences › Navigation, off by default).
     nav_bridge: nav_bridge::NavBridge,
+    /// The main window's pointer events with their source, for the app's raw input stream.
+    pointers: winit_pointers::WinitPointers,
     /// Where the next file dialog opens: it follows the open design (#7756).
     dialog_folder: DialogFolder,
     /// Settings go to `app.ron` in the frame they change (#8275).
@@ -402,6 +407,9 @@ impl eframe::App for App {
     /// eframe's answer, as does every event of another window (eframe asks about the main
     /// window's alone).
     fn repaint_on_window_event(&mut self, event: &winit::event::WindowEvent) -> Option<bool> {
+        // Every pointer event goes to the raw input stream first, source and all; the answer below
+        // is only about painting.
+        self.pointers.note(event, self.ctx.pixels_per_point());
         let winit::event::WindowEvent::CursorMoved { position, .. } = event else {
             return None;
         };
@@ -447,7 +455,7 @@ impl eframe::App for App {
             // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, space_mouse.buttons(), raw);
         }
-        self.solve.raw_input_hook(raw);
+        self.solve.raw_input_hook_with_pointers(raw, self.pointers.take());
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
@@ -1301,7 +1309,9 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
                 use std::os::windows::process::CommandExt;
                 command.creation_flags(0x08000000);
             }
-            let _ = command.spawn();
+            if let Ok(mut child) = command.spawn() {
+                std::thread::spawn(move || child.wait());
+            }
         })),
         open_path: Some(Box::new(open_with::open_with_default_app)),
         open_bytes: None,
@@ -1457,7 +1467,47 @@ struct Keychain(&'static str);
 
 impl Keychain {
     fn entry(&self, id: &str) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(self.0, id).map_err(|e| e.to_string())
+        keyring::Entry::new(self.0, id).map_err(keychain_error)
+    }
+}
+
+/// A missing Linux Secret Service is different from a locked wallet or a rejected key.
+/// Give the user a recovery step without changing the secure storage backend.
+fn keychain_message(detail: String, linux: bool) -> String {
+    if linux
+        && (detail.contains("org.freedesktop.DBus.Error.ServiceUnknown")
+            || detail.contains("org.freedesktop.DBus.Error.NameHasNoOwner")
+            || detail.contains("no secret service provider or dbus session found"))
+    {
+        format!(
+            "The Linux Secret Service is unavailable. Restore your desktop's D-Bus session. Start a Secret Service provider. On KDE Plasma, enable the Secret Service API in KWallet settings, then sign out and back in. Details: {detail}"
+        )
+    } else {
+        detail
+    }
+}
+
+fn keychain_error(error: keyring::Error) -> String {
+    keychain_message(error.to_string(), cfg!(target_os = "linux"))
+}
+
+#[cfg(test)]
+#[test]
+fn unavailable_linux_keyring_names_the_recovery_step() {
+    for error in [
+        "org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable",
+        "org.freedesktop.DBus.Error.NameHasNoOwner: no service owns the name",
+        "no secret service provider or dbus session found",
+    ] {
+        let message = keychain_message(error.into(), true);
+        assert!(message.contains("D-Bus session"));
+        assert!(message.contains("Start a Secret Service provider"));
+        assert!(message.contains("KWallet"));
+        assert!(message.ends_with(error));
+        assert_eq!(keychain_message(error.into(), false), error);
+    }
+    for error in ["wallet is locked", "permission denied", "other keyring failure"] {
+        assert_eq!(keychain_message(error.into(), true), error);
     }
 }
 
@@ -1535,16 +1585,16 @@ impl solidcraft_ui_egui::agent_chat::backend::Secrets for Keychain {
         match self.entry(id)?.get_password() {
             Ok(p) => Ok(Some(p)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(keychain_error(e)),
         }
     }
     fn set(&self, id: &str, secret: &str) -> Result<(), String> {
-        self.entry(id)?.set_password(secret).map_err(|e| e.to_string())
+        self.entry(id)?.set_password(secret).map_err(keychain_error)
     }
     fn delete(&self, id: &str) -> Result<(), String> {
         match self.entry(id)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(keychain_error(e)),
         }
     }
 }
@@ -1722,7 +1772,6 @@ impl Drop for DriverClient {
 ///
 /// `main` returns the window's [`eframe::Result`], which carries no status of its own, and
 /// `process::exit` skips the flush the runtime does when `main` returns.
-#[cfg(unix)]
 fn cli_exit(code: std::process::ExitCode) -> ! {
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
@@ -1737,12 +1786,13 @@ fn main() -> eframe::Result {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
         gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
     }
-    // One engine binary serves the window and the CLI on macOS, Linux and FreeBSD: each package's
-    // `solidcraft-cli` starts this program with `--cli` (packaging/*/package.*). Windows keeps the
-    // real CLI, which must start on a headless Server Core box. The CLI never enters the watchdog:
-    // it has no window to lose and no design to restore.
-    #[cfg(unix)]
+    // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
+    // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no
+    // window to lose and no design to restore. On Windows it loads none of the window's libraries
+    // (they are delay-loaded, build.rs), so it also runs on Server Core.
     if solidcraft_cli::invoked_as_cli() {
+        #[cfg(target_os = "windows")]
+        cli_console::attach_to_the_launchers_console();
         cli_exit(solidcraft_cli::run());
     }
     // macOS: the helper that starts the app again after a crash; it never shows anything.
@@ -1761,6 +1811,11 @@ fn main() -> eframe::Result {
     mark("main");
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    // Each design's work runs with its own "Certify geometry" (tests and the rig, which never
+    // ask, always certify).
+    solidcraft_engine::kernel::rigor::follow_designs();
+    // The kernel SOLIDCRAFT_KERNEL names, of those this build has (none in shipped builds).
+    solidcraft_cli::install_kernel();
     // A large importer plugin compiles once per version, not at the first file of every session.
     solidcraft_engine::plugin::configure_compile_cache();
     solidcraft_ui_egui::i18n::install();
@@ -1796,6 +1851,9 @@ fn main() -> eframe::Result {
     // `--read-only`: the files named open read-only (Save asks for a new file), here or in the
     // window they are handed to.
     let mut read_only = false;
+    // An option that shapes the window this launch opens (`--theme-file`, `--view`, ...): such a
+    // launch is not a bare launcher click, so it never asks a running window to come forward.
+    let mut per_run = false;
     // `--open-url solidcraft://workshop/…`: a Workshop page's Open in SolidCraft link, which the
     // system hands over (docs/workshop-links.md). Looked up and asked about in the window.
     // The link is the one argument read then: whatever else the command line holds (text a
@@ -1811,12 +1869,27 @@ fn main() -> eframe::Result {
             "--control" => control_port = args.next().and_then(|p| p.parse().ok()),
             "--sample" => sample = true,
             "--new-instance" => new_instance = true,
-            "--read-only" => read_only = true,
-            "--theme-file" => theme_file = args.next(),
-            "--max-file-size" => max_file_size = Some(args.next()),
-            s if s.starts_with("--max-file-size=") => max_file_size = Some(s.strip_prefix("--max-file-size=").map(str::to_string)),
+            "--read-only" => {
+                read_only = true;
+                per_run = true;
+            }
+            "--theme-file" => {
+                theme_file = args.next();
+                per_run = true;
+            }
+            "--max-file-size" => {
+                max_file_size = Some(args.next());
+                per_run = true;
+            }
+            s if s.starts_with("--max-file-size=") => {
+                max_file_size = Some(s.strip_prefix("--max-file-size=").map(str::to_string));
+                per_run = true;
+            }
             "--safe-mode" => safe_mode = true,
-            "--view" => solidcraft_ui_egui::new_window::set_start_view(&args.next().unwrap_or_default()),
+            "--view" => {
+                solidcraft_ui_egui::new_window::set_start_view(&args.next().unwrap_or_default());
+                per_run = true;
+            }
             "--version" | "-V" => {
                 println!("solidcraft {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -1853,28 +1926,41 @@ fn main() -> eframe::Result {
         links.clear();
     }
     // Files given while SolidCraft already runs open in that window, and this launch ends (#18055).
-    // Not with a control port, the sample or safe mode, which want a window of their own; no answer
-    // within a moment starts normally.
+    // A launch with neither a file nor a link, which is what a taskbar or dock icon runs, asks the
+    // running window to come forward and ends the same way (#25693). Not with a control port, the
+    // sample or safe mode, which want a window of their own; no answer within a moment starts
+    // normally.
     // Workshop links go the same way; a window from before them refuses, and this launch opens them.
-    if (!files.is_empty() || !links.is_empty())
-        && !new_instance
+    // A restart after a crash recovers the crashed run's designs (above), so it never asks for a raise.
+    if !new_instance
         && !safe_mode
         && !sample
         && control_port.is_none()
+        && restart.is_none()
         && let Some(endpoint) = settings.as_deref().and_then(single_instance::Endpoint::in_settings)
     {
-        if !links.is_empty() && single_instance::forward_links(&endpoint, &links) {
-            links.clear();
-        }
-        let absolute: Vec<String> = files.iter().map(|f| single_instance::absolute(f)).collect();
-        // A window from before `--read-only` refuses read-only files, and this launch opens them itself.
-        let handed = files.is_empty()
-            || if read_only { single_instance::forward_read_only(&endpoint, &absolute) } else { single_instance::forward(&endpoint, &absolute) };
-        if handed && links.is_empty() {
+        // A window from before the raise request refuses it, and this launch starts a window of its
+        // own, as before. A launch with an option of its own (`--view`, `--theme-file`, ...) wants
+        // the window that option shapes, so it never folds into the raise.
+        if single_instance::is_bare(per_run, &files, &links) && single_instance::forward_raise(&endpoint) {
             return Ok(());
         }
-        if handed {
-            files.clear();
+        // Only files or links travel: a launch with an option and nothing to hand over goes on to
+        // open its own window, never ends here.
+        if single_instance::hands_over(&files, &links) {
+            if !links.is_empty() && single_instance::forward_links(&endpoint, &links) {
+                links.clear();
+            }
+            let absolute: Vec<String> = files.iter().map(|f| single_instance::absolute(f)).collect();
+            // A window from before `--read-only` refuses read-only files, and this launch opens them itself.
+            let handed = files.is_empty()
+                || if read_only { single_instance::forward_read_only(&endpoint, &absolute) } else { single_instance::forward(&endpoint, &absolute) };
+            if handed && links.is_empty() {
+                return Ok(());
+            }
+            if handed {
+                files.clear();
+            }
         }
     }
     // The window looks the links up once it is ready.
@@ -1949,11 +2035,31 @@ fn main() -> eframe::Result {
     // for, this one starts on the plain path (`startup::SafeGraphics`). Decided and saved before
     // any graphics device is created, so a launch that dies in the driver counts. An out-of-memory
     // loss does not force safe graphics / software rendering (#23651).
+    // Failures are counted per app build and graphics drivers: an update of either tries the
+    // graphics driver again (#24655).
     let tracked = control_port.is_none();
     let previous_failed = failed_starts > 0 || after_driver_loss;
+    let safe_build = format!("{} {}|{}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT, gpu_probe::drivers_fingerprint());
     let safe_graphics = match backend_path_for_safe.as_ref() {
-        Some(path) => match startup::update_safe_graphics(path, |record| record.begin(previous_failed, tracked, safe_mode)) {
-            Ok(reason) => reason,
+        Some(path) => match startup::update_safe_graphics(path, |record| {
+            if let Some((failures, sticky)) = record.for_build(&safe_build) {
+                log::info!(
+                    "graphics: forgot {failures} failed full-graphics launch(es){} from another build or other graphics drivers; trying the graphics driver again",
+                    if sticky { " that kept safe graphics mode on" } else { "" }
+                );
+            }
+            let reason = record.begin(previous_failed, tracked, safe_mode);
+            (reason, record.failures)
+        }) {
+            Ok((reason, failures)) => {
+                if let Some(reason) = reason {
+                    log::warn!(
+                        "graphics: {}; drawing on the software renderer",
+                        startup::safe_graphics_why(reason, failures, failed_starts, after_driver_loss)
+                    );
+                }
+                reason
+            }
             Err(reason) => {
                 log::warn!("graphics: safe graphics record not saved: {reason}");
                 (safe_mode || (tracked && previous_failed)).then_some(startup::SafeGraphicsReason::Failed)
@@ -2254,6 +2360,11 @@ fn main() -> eframe::Result {
         // The administrator's policy holds in safe mode too.
         app.policy = solidcraft_ui_egui::policy::load();
         solidcraft_ui_egui::policy::enforce(&mut app);
+        // A person with no saved settings gets the organization's settings profile, once. Safe
+        // mode keeps to the defaults, so it does not import the optional customization.
+        if stored_ui.is_none() && !safe_mode {
+            solidcraft_ui_egui::policy::apply_settings_profile(&mut app);
+        }
         #[cfg(feature = "usage-stats")]
         app.load_usage_stats(cc.storage.and_then(|s| s.get_string(solidcraft_ui_egui::usage_stats::STORAGE_KEY)).as_deref());
         if let Some(path) = &theme_file
@@ -2495,6 +2606,7 @@ fn main() -> eframe::Result {
             #[cfg(target_os = "macos")]
             native_menu: None,
             nav_bridge,
+            pointers: winit_pointers::WinitPointers::default(),
             dialog_folder,
             ctx: cc.egui_ctx.clone(),
             #[cfg(target_os = "windows")]

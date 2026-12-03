@@ -560,6 +560,48 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
     assert_eq!(list[1]["cloud"], 1, "{r}");
 }
 
+/// #18508: a ball r 12.5 on the origin, cut through by a slot whose walls are x = ±7 and whose
+/// roof is z = 4.5, seen from below. The ball's seam (its meridian at y = 0, x > 0) ends on the
+/// +7 wall's rim at z = 12.5 − √(12.5² − 7²), splitting it into two record edges where the −7
+/// rim is one edge. That point is inside one edge to the user, no vertex: neither rim offers a
+/// vertex at its middle, the mouse or `view.pick`, and both keep theirs at the roof's corners,
+/// y = ±√(12.5² − 7² − 8²).
+#[test]
+fn a_balls_seam_ending_on_a_rim_is_no_vertex_of_it() {
+    use crate::viewport::{Hit, pick as mouse_pick, projection};
+    use solidcraft_engine::geom::prelude::*;
+    let mut h = Harness::new();
+    h.call("engine.execute", json!({"command": "solid.sphere", "params": {"center": [0, 0, 12.5], "radius": 12.5}}));
+    let cut = json!({"corner": [-7, -30, -4.5], "length": 14, "width": 60, "height": 9, "operation": "cut"});
+    h.call("engine.execute", json!({"command": "solid.box", "params": cut}));
+    h.settle();
+    h.app.cam = Camera {
+        target: Vec3::new(0.0, 0.0, 5.0),
+        yaw: 0.0,
+        pitch: -std::f64::consts::FRAC_PI_2,
+        roll: 0.0,
+        distance: 100.0,
+        fov: 0.0,
+        up: Default::default(),
+        frame: None,
+    };
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 600.0));
+    let proj = projection(&h.app, rect);
+    let at = |x: f64, y: f64, z: f64| proj.to_screen(Vec3::new(x, y, z)).unwrap();
+    let vertex = |hits: &[Hit]| hits.iter().find_map(|x| if let Hit::Vertex { point, .. } = x { Some(*point) } else { None });
+    let (rim, corner) = (12.5 - (12.5f64 * 12.5 - 49.0).sqrt(), (12.5f64 * 12.5 - 49.0 - 64.0).sqrt());
+    let px = |p: egui::Pos2| json!({"pixels": [[p.x, p.y]], "width": 600, "height": 600});
+    for x in [7.0, -7.0] {
+        let middle = at(x, 0.0, rim);
+        assert_eq!(vertex(&mouse_pick(&h.app, &proj, middle)), None, "x = {x}: the rim's middle");
+        assert!(mouse_pick(&h.app, &proj, middle).iter().any(|hit| matches!(hit, Hit::Edge { .. })), "x = {x}: the rim itself");
+        let r = pick(&mut h, px(middle));
+        assert!(r["hits"][0]["vertex"].is_null() && r["hits"][0]["edge"].get("index").is_some(), "x = {x}: {}", r["hits"][0]);
+        let got = vertex(&mouse_pick(&h.app, &proj, at(x, corner, 4.5)));
+        assert!(got.is_some_and(|p| p.dist(Vec3::new(x, corner, 4.5)) < 1e-6), "x = {x}: the corner, {got:?}");
+    }
+}
+
 /// #23999: a disabled placement's faces let a click through to an enabled part behind them, and
 /// are picked as any face where nothing enabled is behind; its edges and vertices stay pickable in
 /// front of the enabled part, so a sketch or a reference can snap to them. `view.pick` agrees.
@@ -624,4 +666,41 @@ fn a_disabled_part_lets_clicks_through_its_faces_but_not_its_edges() {
     h.call("engine.execute", json!({"command": "occurrence.enable", "params": {"paths": [[plate]], "enabled": true}}));
     h.settle();
     assert_eq!(face(&mouse_pick(&h.app, &proj, over_box)).unwrap().0, plate_body);
+}
+
+/// `bodies` picks among the named bodies only, as headless `view.pick` does (#24499): a ray over
+/// two stacked boxes meets the lower one when only it is named, a name that is no body is
+/// refused with the headless words, and an empty list meets no body.
+#[test]
+fn bodies_picks_among_the_named_bodies_only() {
+    let mut h = Harness::new();
+    let made = |h: &mut Harness, name: &str, z: f64| {
+        let params = json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, z], "body_name": name, "operation": "new"});
+        let v = h.call("engine.execute", json!({"command": "solid.box", "params": params}));
+        assert_eq!(v["ok"], true, "{v}");
+    };
+    made(&mut h, "Low", 0.0);
+    made(&mut h, "High", 20.0);
+    let down = json!([{"origin": [5.0, 5.0, 50.0], "dir": [0.0, 0.0, -1.0]}]);
+    let top = |r: &serde_json::Value| r["hits"][0]["point"][2].as_f64().unwrap_or(f64::NAN);
+
+    let r = pick(&mut h, json!({"rays": down}));
+    assert!(r["hits"][0]["body"] == "High" && (top(&r) - 30.0).abs() < 1e-9, "{r}");
+    for only in [json!(["Low"]), json!("Low")] {
+        let r = pick(&mut h, json!({"rays": down, "bodies": only}));
+        assert!(r["hits"][0]["body"] == "Low" && (top(&r) - 10.0).abs() < 1e-9, "{only}: {r}");
+    }
+    let r = pick(&mut h, json!({"rays": down, "bodies": ["Low", "High"], "all": true}));
+    let met: Vec<_> = r["hits"][0].as_array().map(|l| l.iter().map(|hit| hit["body"].clone()).collect()).unwrap_or_default();
+    assert_eq!(met, vec![json!("High"), json!("Low")], "{r}");
+    let r = pick(&mut h, json!({"rays": down, "bodies": []}));
+    assert_eq!(r["hits"][0], serde_json::Value::Null, "{r}");
+    let r = pick(&mut h, json!({"rays": down, "bodies": null}));
+    assert_eq!(r["hits"][0]["body"], "High", "{r}");
+
+    let v = h.call("ui.pick", json!({"frame": "model", "rays": down, "bodies": ["Lwo"]}));
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v.to_string().contains("no body `Lwo`"), "{v}");
+    let v = h.call("ui.pick", json!({"frame": "model", "rays": down, "bodies": [3]}));
+    assert_eq!(v["ok"], false, "{v}");
 }

@@ -1,6 +1,7 @@
 //! Healing a part's tolerance-scale defects, the ones SMLib's full check fails on an imported
 //! part (edges shorter than their tolerance, the sliver faces between two edges that lie
-//! within tolerance of each other, curve pieces of no length): solidcore-ops' heal, which
+//! within tolerance of each other, curve pieces of no length, or over-wide edge and vertex
+//! tolerances): solidcore-ops' heal, which
 //! decides every edit on a certified bound, grows no tolerance, and keeps its result only
 //! when the check of it fails fewer tests and no new kind ([`solidcore_ops::heal`]). Run when
 //! a STEP part is read and by Repair.
@@ -110,6 +111,10 @@ pub(crate) fn within_held<R>(held: Option<bool>, f: impl FnOnce() -> R) -> R {
 /// What [`heal_tolerance_defects`] did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToleranceHeal {
+    /// Edges whose tolerance tightened around their original curves.
+    pub tightened_edges: usize,
+    /// Vertices whose tolerance tightened around their original points.
+    pub tightened_vertices: usize,
     /// Edges squeezed into one of their vertices.
     pub squeezed_edges: usize,
     /// Edges re-ended at a vertex a squeeze kept.
@@ -135,6 +140,9 @@ impl ToleranceHeal {
     /// The heal in a line, for an import note or a repair report.
     pub fn summary(&self) -> String {
         let mut done = Vec::new();
+        if self.tightened_edges > 0 {
+            done.push(format!("tolerances tightened on {} edges and {} vertices", self.tightened_edges, self.tightened_vertices));
+        }
         if self.squeezed_edges > 0 {
             done.push(format!("{} edges shorter than their tolerance collapsed into their vertices", self.squeezed_edges));
         }
@@ -260,6 +268,8 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
         }
     }
     let heal = ToleranceHeal {
+        tightened_edges: report.tightened_edges,
+        tightened_vertices: report.tightened_vertices,
         squeezed_edges: report.squeezed_edges,
         re_ended_edges: report.re_ended_edges,
         collapsed_faces: report.collapsed_faces,
@@ -318,12 +328,18 @@ impl GapRepair {
     }
 }
 
+/// Result of attempting `bad-gap` tolerance repair on a `Body`.
+pub(crate) enum GapRepairOutcome {
+    Healed(Box<Body>, GapRepair),
+    Unchanged { refused: Vec<String> },
+}
+
 /// Repairs `SmBrep::Test #0–#4 Bad Gap` defects on `body` up to `max_gap` (`opts.gap`), keeping
 /// the result only when SMLib takes it and its SMLib check fails fewer tests than both the
 /// deciding solidcore check and SMLib's own check of `body`, with zero regressed test classes.
-pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailure>) -> Result<Option<(Body, GapRepair)>> {
+pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailure>) -> Result<GapRepairOutcome> {
     let Some(form) = body.ops_body() else {
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: Vec::new() });
     };
     let (ops, order) = &*form;
     let repair = || solidcore_ops::heal::repair_bad_gaps(ops, order, max_gap);
@@ -345,16 +361,16 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
             report.refused.len(),
             report.refused,
         );
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     };
     let Some(before) = report.before.as_ref() else {
         log::debug!(target: "repair", "bad-gap repair not kept: no check of the body decided it");
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     };
     let out = Body::from_record(repaired.record)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "bad-gap repair not kept: SMLib refuses the repaired body: {}", refused.why);
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
     let check = crate::validation::failing_check(&out).map_err(|e| match e {
         e @ KernelError::Internal(_) => e,
@@ -372,7 +388,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
                 report.refused,
             );
         }
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
     let checked;
     let own = if check.is_some() || before.failures == 0 {
@@ -392,7 +408,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
     };
     if before.failures == 0 && own.is_none() {
         log::debug!(target: "repair", "bad-gap repair not kept: SMLib's check passes the body");
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
     if check.is_some()
         && let Some(why) = own.map_or(Some("SMLib's check passes the body".to_string()), |own| worse_than(own, check.as_ref()))
@@ -407,7 +423,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
                 report.refused,
             );
         }
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
     if !report.refused.is_empty() {
         log::debug!(
@@ -427,7 +443,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
         failed: [before_failures, check.as_ref().map_or(0, |c| c.failures)],
         check,
     };
-    Ok(Some((out, gap_repair)))
+    Ok(GapRepairOutcome::Healed(Box::new(out), gap_repair))
 }
 
 /// Whether the token over this thread's work is stopped.

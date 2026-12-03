@@ -46,6 +46,9 @@ name = "sketch_target_bench"
 required-features = ["solver-profiling"]
 
 [dependencies]
+solidcraft-mesh-fit = { workspace = true }
+solidcraft-features-plastic = { workspace = true }
+solidcraft-features-drawing = { workspace = true }
 craft-plugin = { workspace = true }
 solidcraft-viewport = { workspace = true }
 # The printed look of an inserted circuit board (src/cmd/board_layers.rs): its layers drawn
@@ -61,6 +64,7 @@ solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
+solidcraft-features-cam = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-dynamics = { workspace = true }
 solidcraft-io = { workspace = true }
@@ -79,6 +83,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 toml_edit = "0.25"
+# the generator package file (generator.toml) and its scripts
+toml = { workspace = true }
+craft-script = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }
 serde_path_to_error = { workspace = true }
@@ -87,6 +94,9 @@ log = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+# The tests' `json!`: the value serde_json::json! gives, compiled to far less code (the tests
+# hold over 60,000 of them; crates/derive/src/json.rs).
+solidcraft-derive = { workspace = true }
 # The engine's own tests may stop a plugin call's time-limit clock.
 craft-plugin = { workspace = true, features = ["test-support"] }
 solidcraft-profile = { workspace = true, features = ["enabled"] }
