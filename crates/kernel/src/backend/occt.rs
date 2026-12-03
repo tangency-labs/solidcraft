@@ -429,6 +429,10 @@ impl Modelling for Occt {
         unsupported("a helical sweep")
     }
 
+    fn swept_volume(&self, _body: &Shape, _motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Shape, BackendError> {
+        unsupported("a swept volume")
+    }
+
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Shape, BackendError> {
         // Two sections are a ruled skin on solidcore too (degree 1 across them); through more,
         // its skin's interpolation is its own.
@@ -473,6 +477,10 @@ impl Modelling for Occt {
         let pieces = crate::helix::loft_to_point_plan(plane, section, apex).map_err(refused)?;
         let curves = crate::smlib_sweeps::section_curves(plane, &pieces).map_err(refused)?;
         Shape::loft_to_point(&encode_profile(&curves)?, xyz(apex)).map_err(failed)
+    }
+
+    fn loft_to_point_tangent(&self, _plane: &Plane, _section: &Loop2, _apex: Vec3) -> Result<Shape, BackendError> {
+        unsupported("a loft to a point with a tangent tip")
     }
 }
 

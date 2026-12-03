@@ -13,8 +13,9 @@
 use serde_json::{Value, json};
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind, OPS};
-use crate::ui_kit;
+use crate::tool_form::Field;
 
 /// Where the window keeps the bodies the user ticked, once they change one (removed before the
 /// commands are built). Absent: the list is untouched.
@@ -71,7 +72,7 @@ fn untouched(app: &SolveApp, list: &[(String, String)]) -> Vec<String> {
 }
 
 /// The "Bodies to Cut" section, below the Operation row.
-pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     if d.editing.is_some() || !cutting(&d.kind) {
         return;
     }
@@ -80,20 +81,25 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
         return;
     }
     let mut ticked = chosen(&d.extra).unwrap_or_else(|| untouched(app, &list));
-    let mut changed = false;
-    ui_kit::section(ui, "cut_bodies", "ui.cut_bodies", true, |ui| {
-        for (body, component) in &list {
-            let mut on = ticked.contains(body);
+    let mut choices: Vec<_> = list
+        .iter()
+        .map(|(body, component)| {
             let label = if component.is_empty() { body.clone() } else { format!("{body} ({component})") };
-            if ui_kit::checkbox(ui, &label, &mut on).changed() {
-                ticked.retain(|n| n != body);
-                if on {
-                    ticked.push(body.clone());
-                }
-                changed = true;
+            (body, label, ticked.contains(body))
+        })
+        .collect();
+    let fields = choices.iter_mut().map(|(body, label, on)| Field::toggle(body, label, on)).collect();
+    render(host, [Field::section("cut_bodies", "ui.cut_bodies", true, fields)]);
+    let mut changed = false;
+    for (body, _, on) in choices {
+        if on != ticked.contains(body) {
+            ticked.retain(|name| name != body);
+            if on {
+                ticked.push(body.clone());
             }
+            changed = true;
         }
-    });
+    }
     if changed {
         d.extra.insert(SKIPPED.into(), json!(ticked));
     }
@@ -120,7 +126,7 @@ pub(crate) fn scope(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) ->
             continue;
         }
         if ticked.is_empty() {
-            return Err(solidcraft_ui_text::tr("dialog.no_cut_body").to_string());
+            return Err(tr!("dialog.no_cut_body").to_string());
         }
         if let Some(map) = p.as_object_mut() {
             map.insert("targets".into(), Value::from(ticked.clone()));

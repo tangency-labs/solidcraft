@@ -104,6 +104,12 @@ by default) reads STEP, IGES, FreeCAD and Rhino files with cadmpeg straight into
 through SolidCraft's own STEP and IGES readers, to compare the two. Mesh bodies render,
 measure, move and export, but solid features need B-rep bodies.
 
+A FreeCAD or Rhino object whose shape lists loose edges or points beside its faces (a compound
+made from a vendor STEP often holds the solids' own edges a second time) comes in as its solids:
+when those loose pieces make the file's model fail cadmpeg's check, they are left out with a
+warning naming how many, rather than the whole file being refused. A file that still fails is
+refused with the errors named.
+
 The stand-up offer for STEP and IGES files remembers your answer for unchanged files; Preferences › Design lets you turn this memory off or forget all remembered answers.
 
 Reopening an unchanged STEP or IGES file reuses its untouched import from a local cache,
@@ -539,6 +545,11 @@ none, and is saved exactly as before:
 
 - **SolidCraft's keys are unprefixed** and hold text. Every other unprefixed key is reserved for
   later SolidCraft versions.
+- **`cache_level`** is the one key that holds a number, 1 to 9: how hard a save of this design
+  compresses its saved model (1 is the fastest save, 9 the smallest file), unless that save is
+  given a `cache_level` of its own. Without it a save from the window does as Preferences says,
+  and a save from a script or the command line uses level 6. Only a design takes it, not a component. In the window it is the
+  **Saved model compression** row: Fastest (1), Balanced (6), Smallest (9), or Default.
 - **Other tools keep their data under one reverse-DNS key** of their own (`com.example.tool`:
   two or more dot-separated labels of letters, digits, `-` and `_`), holding an object. A tool
   writes only under its own key and leaves the others alone.
@@ -565,11 +576,18 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   minute and removes it when the design closes. Opening a design that another SolidCraft has open
   says so: **Open Read-Only** (look at it; Save asks for a new file), **Open Anyway** or
   **Cancel**. A lock not refreshed for three minutes (left by a crash or a lost connection) is
-  ignored. Lock files never show in Open or the recent lists, and a design in a folder you can't
-  write to still opens.
-- **Changed on disk.** SolidCraft remembers the file's size and modification time when it opens
-  or saves a design. If another program or computer wrote the file since, Save asks first:
-  **Save a Copy** (the default), **Overwrite** or **Cancel**.
+  ignored (unless it is this computer's and user's and its process is still the one running: it
+  is late, not stale). The lock also records the process's start time and program name, so a
+  lock this computer and user wrote whose process has ended, or whose process id now belongs to
+  another program, counts as stale at once. `doc.open` removes a stale lock and says so in its `warnings`, except for a read-only
+  open and for a lock outside the folders the caller may use. A live lock is never removed. Lock
+  files never show in Open or the recent lists, and a design in a folder you can't write to still
+  opens. `file.locks {folder, prune_stale?}` lists the lock files directly in a folder with their
+  owner and status (`live`, `stale` with its reason, or `unknown` for another computer's or
+  user's); with `prune_stale: true` it deletes the stale ones only.
+- **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
+  checks the contents and saves normally when they match. If another program edits the file,
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
 and reports `open_elsewhere` in its result (`read_only: true` opens it read-only), and `file.save`

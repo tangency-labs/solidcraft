@@ -8,6 +8,8 @@
 use solidcore_record::{Plane, Region2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 
+pub use solidcore_record::{BoundaryLoop, InputBoundary, RegionWithHistory};
+
 use crate::body::Body;
 use crate::{BoolOp, KernelError, Result};
 
@@ -23,19 +25,97 @@ pub const PLANAR_FIT_TOL: f64 = 1e-3;
 /// a canonical order. `tolerance` (mm, 1e-9 to 1) is how far apart a loop's segments may end and
 /// still close it. solidcore's ([`solidcore_ops::prism::planar_regions_boolean`]).
 pub fn planar_regions_boolean(a: &[Region2], b: &[Region2], op: BoolOp, tolerance: f64) -> Result<Vec<Region2>> {
-    let op = match op {
+    crate::guard("planar region boolean", || {
+        solidcore_ops::prism::planar_regions_boolean(a, b, planar_operation(op), tolerance).map_err(planar_error)
+    })
+}
+
+/// The same planar boolean, with each result boundary's exact input sources alongside its
+/// segments. Unknown sources remain unknown; callers must not use them as certified names.
+pub fn planar_regions_boolean_with_history(a: &[Region2], b: &[Region2], op: BoolOp, tolerance: f64) -> Result<Vec<RegionWithHistory>> {
+    crate::guard("planar region boolean", || {
+        solidcore_ops::prism::planar_regions_boolean_with_history(a, b, planar_operation(op), tolerance).map_err(planar_error)
+    })
+}
+
+/// Where `p` lies against `region`, decided exactly by each loop's even–odd test; on a loop or
+/// within rounding of it is the boundary. solidcore's
+/// ([`solidcore_ops::prism::region_place`]).
+pub fn region_place(region: &Region2, p: Vec2) -> Result<solidcraft_kernel_api::RegionPlace> {
+    use solidcore_ops::prism::RegionPlace as Place;
+    use solidcraft_kernel_api::RegionPlace;
+    let place = crate::guard("region place", || {
+        solidcore_ops::prism::region_place(region, p).map_err(|e| match e {
+            solidcore_ops::Error::Argument => KernelError::Invalid("region place: a point that is not finite".into()),
+            e => planar_error(e),
+        })
+    })?;
+    Ok(match place {
+        Place::Inside => RegionPlace::Inside,
+        Place::Outside => RegionPlace::Outside,
+        Place::Boundary => RegionPlace::Boundary,
+    })
+}
+
+/// A certified lower bound of how far `region`'s outer loop reaches from `from` along `along`
+/// (its support along a direction); `None` where the kernel has no bound. solidcore's
+/// ([`solidcraft_kernel_api::Regions::region_reach_lower`]).
+#[must_use]
+pub fn region_reach_lower(region: &Region2, from: Vec2, along: solidcraft_kernel_api::PlaneDirection) -> Option<f64> {
+    solidcraft_kernel_api::Regions::region_reach_lower(&crate::backend::Solidcore, region, from, along)
+}
+
+/// Every planar face of `body` lying in `plane` within `tolerance`, with its outward unit normal
+/// and its regions in the plane's coordinates, in the record's face order. solidcore's
+/// ([`solidcore_ops::prism::planar_faces_on`]); the face index is the body's own.
+pub fn planar_faces_on(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<solidcore_ops::prism::PlanarFaceOn>> {
+    let form = body.ops_body_result("planar faces on a plane", || KernelError::Invalid("planar faces on a plane need an exact body".into()))?;
+    let (ops, order) = &*form;
+    crate::guard("planar faces on a plane", || {
+        solidcore_ops::prism::planar_faces_on(ops, order, plane, tolerance).map_err(|e| plane_read_error("planar faces on a plane", e))
+    })
+}
+
+/// `body`'s section by `plane` as closed regions in the plane's coordinates, loops joined within
+/// `tolerance`. solidcore's ([`solidcore_ops::prism::plane_section_regions`]).
+pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>> {
+    let form = body.ops_body_result("plane section", || KernelError::Invalid("a plane section needs an exact body".into()))?;
+    let (ops, _) = &*form;
+    crate::guard("plane section", || {
+        solidcore_ops::prism::plane_section_regions(ops, plane, tolerance).map_err(|e| plane_read_error("plane section", e))
+    })
+}
+
+/// Whether `a` and `b` share area, by `eps`; `None` where that is not decided. solidcore's
+/// ([`solidcore_ops::prism::regions_overlap`]).
+#[must_use]
+pub fn regions_overlap(a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
+    solidcore_ops::prism::regions_overlap(a, b, eps)
+}
+
+fn plane_read_error(what: &str, e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Argument => KernelError::Invalid(format!("{what}: a tolerance that is not positive and finite")),
+        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("{what}: {why}")),
+        e => KernelError::Failed(format!("{what}: {e}")),
+    }
+}
+
+fn planar_operation(op: BoolOp) -> solidcore_ops::BooleanOp {
+    match op {
         BoolOp::Union => solidcore_ops::BooleanOp::Union,
         BoolOp::Cut => solidcore_ops::BooleanOp::Subtract,
         BoolOp::Intersect => solidcore_ops::BooleanOp::Intersect,
-    };
-    crate::guard("planar region boolean", || {
-        solidcore_ops::prism::planar_regions_boolean(a, b, op, tolerance).map_err(|e| match e {
-            solidcore_ops::Error::Argument => KernelError::Invalid("planar boolean tolerance must be finite and between 1e-9 and 1 mm".into()),
-            solidcore_ops::Error::Profile(_) => KernelError::Invalid(format!("planar boolean: {e}")),
-            solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("planar regions: {m}")),
-            e => KernelError::Failed(format!("planar regions: {e}")),
-        })
-    })
+    }
+}
+
+fn planar_error(e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Argument => KernelError::Invalid("planar boolean tolerance must be finite and between 1e-9 and 1 mm".into()),
+        solidcore_ops::Error::Profile(_) => KernelError::Invalid(format!("planar boolean: {e}")),
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("planar regions: {m}")),
+        e => KernelError::Failed(format!("planar regions: {e}")),
+    }
 }
 
 /// The channel between two walls filled as `options` asks, solidcore's
@@ -76,7 +156,27 @@ pub fn fill_margin(left: &[Seg2], right: &[Seg2]) -> Result<f64> {
     })
 }
 
-pub use solidcore_ops::prism::{ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
+/// `left` and `right` (each one line or one arc, in a plane's coordinates) cut back to the line
+/// touching both from `up`'s side, the face `below` that line, solidcore's
+/// ([`solidcore_ops::prism::bridge_walls`]): each wall from where the line touches it (its toe)
+/// down to where the walls meet or come nearest, ready for [`fill_channel`]. The inner `Err` is
+/// a pair the kernel refuses with a reason ([`FillFailure::NoTouchingLine`],
+/// [`FillFailure::FaceBelowRoot`] with the depth that builds).
+///
+/// # Errors
+/// [`KernelError::Invalid`] for walls, a side or a depth the kernel refuses as input;
+/// [`KernelError::Failed`] for the kernel's other failures.
+pub fn bridge_walls(left: &Seg2, right: &Seg2, up: Vec2, below: f64) -> Result<std::result::Result<BridgedWalls, FillRefusal>> {
+    crate::guard("bridge walls", || {
+        solidcore_ops::prism::bridge_walls(left, right, up, below).map_err(|e| match e {
+            solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument => KernelError::Invalid(format!("bridge walls: {e}")),
+            solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("bridge walls: {message}")),
+            e => KernelError::Failed(format!("bridge walls: {e}")),
+        })
+    })
+}
+
+pub use solidcore_ops::prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 
 /// Each loop closed within ten times `tol` and within the segment budget, each segment finite
 /// and of some length (a line's ends apart, an arc of a positive radius turning at most once).

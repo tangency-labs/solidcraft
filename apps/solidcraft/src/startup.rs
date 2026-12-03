@@ -190,7 +190,7 @@ fn backend_trial(graphics: &GraphicsSettings) -> Option<(BackendAttempt, bool)> 
 pub(super) fn backend_reverted_note(requested: &str, previous: &str) -> String {
     let requested = solidcraft_ui_egui::prefs::graphics_backend_label(requested);
     let previous = solidcraft_ui_egui::prefs::graphics_backend_label(previous);
-    solidcraft_ui_text::format("prefs.graphics_api_start_reverted", &[("requested", &requested), ("previous", &previous)])
+    solidcraft_ui_egui::tr!("prefs.graphics_api_start_reverted", requested = &requested, previous = &previous)
 }
 
 /// Prepare a UI-selected API before any adapter is opened. Safe mode, an explicit environment
@@ -284,7 +284,7 @@ pub fn rollback_backend_start(path: &Path, attempt: &BackendAttempt) -> Result<(
 /// `graphics.json`'s record of how full-graphics launches went (safe graphics mode).
 pub const SAFE_GRAPHICS: &str = "safe_graphics";
 /// Full-graphics launches in a row that failed, after which safe graphics mode stays on until
-/// the user asks for full graphics again.
+/// the user asks for full graphics again, or the app or a graphics driver changes (#24655).
 pub const FAILED_FULL_LAUNCHES_FOR_STICKY: u32 = 2;
 /// How long a full-graphics launch runs after "app up" without losing its device before the
 /// failures before it are forgotten.
@@ -310,6 +310,9 @@ pub struct SafeGraphics {
     /// The graphics API an earlier full-graphics launch noted (`vulkan`, `dx12`, `gl`, `metal`).
     /// Kept so the record reads and writes as before; nothing chooses by it any more.
     pub backend: Option<String>,
+    /// The app build and graphics drivers the failures were counted on ([`Self::for_build`]).
+    /// `None` in a record written by 0.52.0 or older, which kept them for good.
+    pub build: Option<String>,
 }
 
 /// Why a launch is in safe graphics mode.
@@ -334,7 +337,8 @@ impl SafeGraphics {
             .and_then(serde_json::Value::as_str)
             .filter(|b| matches!(*b, "vulkan" | "dx12" | "gl" | "metal"))
             .map(str::to_string);
-        Self { failures, trial: flag("trial"), sticky: flag("sticky"), next: flag("next"), last_safe: flag("last_safe"), backend }
+        let build = record.get("build").and_then(serde_json::Value::as_str).map(|b| b.chars().take(1024).collect());
+        Self { failures, trial: flag("trial"), sticky: flag("sticky"), next: flag("next"), last_safe: flag("last_safe"), backend, build }
     }
 
     /// Put the record in `graphics`, leaving every other setting as it was.
@@ -348,8 +352,29 @@ impl SafeGraphics {
                 "next": self.next,
                 "last_safe": self.last_safe,
                 "backend": self.backend,
+                "build": self.build,
             }),
         );
+    }
+
+    /// The launch's app build and graphics drivers (`build`: version, commit and
+    /// `gpu_probe::drivers_fingerprint`). Failures counted on another build or other drivers, or
+    /// in a record from before builds were kept, say nothing about this one: they are forgotten,
+    /// so an update tries the graphics driver again instead of staying on the software renderer
+    /// for good (#24655: Intel GPUs that failed under Vulkan on 0.49 to 0.51 stayed on WARP on
+    /// 0.52, which starts them on Direct3D 12). The start-up test (`gpu_probe`) still guards that
+    /// first full-graphics launch. Returns the failures forgotten and whether they had stuck.
+    pub fn for_build(&mut self, build: &str) -> Option<(u32, bool)> {
+        if self.build.as_deref() == Some(build) {
+            return None;
+        }
+        let forgotten = (self.failures > 0 || self.sticky || self.trial).then_some((self.failures, self.sticky));
+        self.build = Some(build.to_string());
+        self.failures = 0;
+        self.sticky = false;
+        self.trial = false;
+        self.last_safe = false;
+        forgotten
     }
 
     /// A launch begins. `previous_failed`: the last launch did not reach "app up" (the start
@@ -400,6 +425,26 @@ impl SafeGraphics {
     /// counts this one as failed, even after the proof.
     pub fn lost_device(&mut self) {
         self.trial = true;
+    }
+}
+
+/// Why this launch is in safe graphics mode, for the log a problem report attaches (#24655: the
+/// reports showed the software renderer picked with nothing in the log to say why).
+/// `failures`: the record's full-graphics failures on this build; `failed_starts`: launches in a
+/// row that stopped before the window opened; `after_driver_loss`: the last one lost its device.
+pub fn safe_graphics_why(reason: SafeGraphicsReason, failures: u32, failed_starts: u32, after_driver_loss: bool) -> String {
+    match reason {
+        SafeGraphicsReason::Asked => "safe graphics mode was asked for (Preferences › Graphics or --safe-mode)".into(),
+        SafeGraphicsReason::Sticky => format!(
+            "safe graphics mode stays on: {failures} full-graphics launches of this build failed (Try full graphics, an update or a new graphics driver tries the driver again)"
+        ),
+        SafeGraphicsReason::Failed if after_driver_loss => "safe graphics mode for this launch: the last one lost its graphics device".into(),
+        SafeGraphicsReason::Failed if failed_starts > 0 => {
+            format!("safe graphics mode for this launch: the last {failed_starts} launch(es) stopped before the window opened")
+        }
+        SafeGraphicsReason::Failed => {
+            "safe graphics mode for this launch: the last full-graphics launch ended within a minute without closing normally".into()
+        }
     }
 }
 
@@ -527,7 +572,10 @@ pub fn chosen_backends(preference: Option<&str>) -> Option<eframe::wgpu::Backend
 /// - The software renderer (`cpu`): D3D12 alone on Windows, whose fallback adapter is WARP, so no
 ///   other graphics driver loads beside it; `None` elsewhere (lavapipe, llvmpipe).
 /// - A Preferences › Graphics choice (`preference`): those backends ([`chosen_backends`]).
-/// - Automatic: `None`.
+/// - Automatic: D3D12 alone on Windows, as Firefox's WebGPU (also wgpu) runs there, so neither
+///   the Vulkan nor the OpenGL driver is loaded unless the user picks it: an Intel Vulkan driver
+///   crashed the process while wgpu started it (#22110, T-2962), before any window. `None`
+///   elsewhere (macOS and Linux keep eframe's own set).
 pub fn window_backends(windows: bool, env_set: bool, cpu: bool, preference: Option<&str>) -> Option<eframe::wgpu::Backends> {
     if env_set {
         return None;
@@ -535,7 +583,7 @@ pub fn window_backends(windows: bool, env_set: bool, cpu: bool, preference: Opti
     if cpu {
         return windows.then_some(eframe::wgpu::Backends::DX12);
     }
-    chosen_backends(preference)
+    chosen_backends(preference).or_else(|| windows.then_some(eframe::wgpu::Backends::DX12))
 }
 
 /// `WGPU_BACKEND`: when set, wgpu picks the backends from it, over a Preferences choice.
@@ -925,6 +973,67 @@ mod tests {
         assert_eq!(record.failures, 0);
         assert_eq!(launch(&mut record, false, "crash"), None);
         assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Failed), "a fresh first failure is not sticky");
+    }
+
+    /// #24655: Intel iGPUs whose full-graphics launches failed twice (under Vulkan, 0.49 to
+    /// 0.51) stayed on the software renderer (WARP) on 0.52, which starts them on Direct3D 12,
+    /// although the Intel adapter was listed. Failures belong to the build and drivers they
+    /// happened on: a new build or driver tries the hardware adapter again, which then wins over
+    /// WARP; the same build and drivers stay safe until Try full graphics.
+    #[test]
+    fn sticky_safe_graphics_from_another_build_or_driver_tries_the_hardware_adapter_again() {
+        use eframe::wgpu::DeviceType;
+        let old = "0.51.2 23e6bdd8|drivers-a";
+        let new = "0.53.0 00000000|drivers-a";
+        let mut record = SafeGraphics::default();
+        assert_eq!(record.for_build(old), None, "a fresh record has nothing to forget");
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Failed));
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Sticky));
+        assert_eq!(record.for_build(old), None, "the same build and drivers keep it");
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Sticky));
+
+        // The update: the failures are forgotten and the launch is full graphics.
+        assert_eq!(record.for_build(new), Some((2, true)));
+        assert_eq!(launch(&mut record, false, "proved"), None);
+        assert_eq!(record.for_build(new), None);
+        assert_eq!(launch(&mut record, false, "closed"), None, "and stays full graphics");
+
+        // A new graphics driver on the same build does the same.
+        let mut stuck = SafeGraphics { failures: 2, sticky: true, last_safe: true, build: Some(new.into()), ..SafeGraphics::default() };
+        assert_eq!(stuck.for_build("0.53.0 00000000|drivers-b"), Some((2, true)));
+        assert_eq!(stuck.begin(false, true, false), None);
+
+        // A record written before builds were kept (0.52.0 and older) is from another build.
+        let mut legacy = SafeGraphics { failures: 2, sticky: true, last_safe: true, ..SafeGraphics::default() };
+        assert_eq!(legacy.for_build(new), Some((2, true)));
+        assert_eq!(legacy.begin(false, true, false), None);
+        let dir = scratch("safe-graphics-build");
+        let path = dir.join("graphics.json");
+        std::fs::write(&path, r#"{"safe_graphics":{"failures":2,"trial":false,"sticky":true,"next":false,"last_safe":true,"backend":null}}"#)
+            .unwrap();
+        assert_eq!(update_safe_graphics(&path, |r| r.for_build(new).and(r.begin(false, true, false))).unwrap(), None);
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((saved["safe_graphics"]["sticky"].as_bool(), saved["safe_graphics"]["build"].as_str()), (Some(false), Some(new)));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Still failing on the new build: one safe launch, one more try, then it sticks again.
+        let mut record = SafeGraphics::default();
+        record.for_build(new);
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Failed));
+        assert_eq!(launch(&mut record, false, "crash"), None);
+        assert_eq!(launch(&mut record, false, ""), Some(SafeGraphicsReason::Sticky));
+        assert!(safe_graphics_why(SafeGraphicsReason::Sticky, 2, 0, false).contains("2 full-graphics launches of this build failed"));
+
+        // Full graphics on the adapters these reports list: the Intel adapter, never WARP.
+        let choice = |name: &str| AdapterChoice { name: name.into(), compatible: true };
+        let listed = [choice("Microsoft Basic Render Driver"), choice("Intel(R) UHD Graphics 630")];
+        assert_eq!(best_adapter(&listed, &[DeviceType::Cpu, DeviceType::IntegratedGpu]), Some(1));
+        let listed = [choice("Intel(R) UHD Graphics 620"), choice("Microsoft Basic Render Driver")];
+        assert_eq!(best_adapter(&listed, &[DeviceType::IntegratedGpu, DeviceType::Cpu]), Some(0));
+        assert_eq!(choose_adapter(&listed, None, Some("Intel(R) UHD Graphics 620")), Some(0), "a saved Intel choice is kept");
     }
 
     /// Asked for in Preferences: the next launch only. `--safe-mode` is safe graphics too.
@@ -1437,6 +1546,7 @@ mod tests {
             solve,
             setup: Default::default(),
             gpu_job: None,
+            recovery: Default::default(),
             window_frames: 0,
             starting: Some(d.clone()),
             backend_attempt: Some((path.clone(), attempt)),
@@ -1446,6 +1556,7 @@ mod tests {
             up: false,
             take_focus_unwanted: true,
             come_forward: crate::come_forward::ComeForward::default(),
+            native_window: None,
             settings_input: false,
             gpu: None,
             unkept: Vec::new(),
@@ -1454,6 +1565,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             native_menu: None,
             nav_bridge: crate::nav_bridge::NavBridge::inactive(),
+            pointers: crate::winit_pointers::WinitPointers::default(),
             dialog_folder: crate::DialogFolder::default(),
             ctx: ctx.clone(),
             #[cfg(target_os = "windows")]
@@ -1550,21 +1662,23 @@ mod tests {
         }
     }
 
-    /// Automatic leaves the backends to eframe and wgpu; a Preferences choice names them,
-    /// `WGPU_BACKEND` wins over it, and the software renderer starts D3D12 alone on Windows.
+    /// Automatic is D3D12 alone on Windows and eframe's own backends elsewhere; a Preferences
+    /// choice names them, `WGPU_BACKEND` wins over it, and the software renderer starts D3D12
+    /// alone on Windows.
     #[test]
-    fn only_a_choice_or_the_software_renderer_names_the_window_backends() {
+    fn automatic_is_d3d12_alone_on_windows_and_a_choice_or_the_software_renderer_names_the_rest() {
         use eframe::wgpu::Backends;
         for windows in [true, false] {
             for automatic in [None, Some(""), Some("auto"), Some(" Auto "), Some("nonsense")] {
-                assert_eq!(window_backends(windows, false, false, automatic), None, "{automatic:?}: eframe's own");
+                let expected = windows.then_some(Backends::DX12);
+                assert_eq!(window_backends(windows, false, false, automatic), expected, "{automatic:?} on Windows {windows}");
             }
             assert_eq!(window_backends(windows, false, false, Some("vulkan")), Some(Backends::VULKAN));
             assert_eq!(window_backends(windows, false, false, Some(" DX12 ")), Some(Backends::DX12));
             assert_eq!(window_backends(windows, false, false, Some("vulkan,gl")), Some(Backends::VULKAN | Backends::GL));
             assert_eq!(window_backends(windows, true, false, Some("vulkan")), None, "WGPU_BACKEND wins");
             assert_eq!(window_backends(windows, true, true, None), None, "WGPU_BACKEND wins over the software renderer too");
-            assert_eq!(window_backends(windows, false, false, Some("cpu")), None, "the software renderer is not an API");
+            assert_eq!(window_backends(windows, false, false, Some("cpu")), windows.then_some(Backends::DX12), "the software renderer is not an API");
         }
         assert_eq!(window_backends(true, false, true, Some("vulkan")), Some(Backends::DX12), "WARP");
         assert_eq!(window_backends(false, false, true, None), None, "lavapipe, llvmpipe: wgpu's own set");

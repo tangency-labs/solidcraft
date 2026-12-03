@@ -29,9 +29,9 @@ use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
-use super::ShownSet;
 use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
-use crate::mesh_lines::{self, Placed, Stage};
+use super::{SectionEdges, ShownSet};
+use crate::mesh_lines::{self, Index, Placed, Scene, Stage};
 
 /// The edges the view draws of a body, in its record's order, and which of them are tangent edges.
 pub(super) type Edges<'a> = dyn Fn(&Placed) -> (Vec<bool>, Vec<bool>) + Sync + 'a;
@@ -90,21 +90,61 @@ struct Group {
 }
 
 /// The bodies one shown set's views have prepared for `hlr`, with [`options`]: each body is prepared
-/// when the first view that shows it asks, and lent to the views after it. A view of another model
+/// when the first view that shows it asks, and lent to the views after it that treat tangent edges
+/// alike (a view hiding them leaves them out of the body, so none covers a line on it). A view of another model
 /// state prepares its own and lends nothing. A cancelled prepare leaves nothing behind.
 #[derive(Default)]
 pub struct PreparedBodies {
     state: Option<Arc<ModelState>>,
     defs: Vec<hlr::Prepared>,
-    /// Per body, by its index among the state's bodies: its index in `defs`, or why it can't be
-    /// drawn exact whatever the view.
-    bodies: BTreeMap<usize, std::result::Result<usize, Fallback>>,
+    /// Per body, by its index among the state's bodies and whether its views hide tangent edges: its
+    /// index in `defs`, or why it can't be drawn exact whatever the view.
+    bodies: BTreeMap<(usize, bool), std::result::Result<usize, Fallback>>,
+    /// The meshes the last view that drew bodies from the mesh drew them from, with what finds
+    /// their lines whatever the view: a view that asks for the same ones draws from them.
+    meshes: Option<(MeshesOf, Scene, Arc<Index>)>,
+}
+
+/// Which meshes a view's mesh projection draws from: the shown bodies, by their index among the
+/// state's bodies and in the shown set's order, at a chord (model millimetres, its bits), with the
+/// tangent edges drawn or not.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct MeshesOf {
+    pub bodies: Vec<usize>,
+    pub chord: u64,
+    pub tangent_edges: bool,
 }
 
 impl PreparedBodies {
     /// Whether these are, or can now become, the bodies of `state`.
     fn serves(&mut self, state: &Arc<ModelState>) -> bool {
         Arc::ptr_eq(self.state.get_or_insert_with(|| state.clone()), state)
+    }
+
+    /// The meshes `of` asks for and what finds their lines, as `make` makes them: the last view's
+    /// when it asked for the same ones of `state`, and kept for the next view. The meshing is the
+    /// same for every view of one scale, and on freeform bodies it is most of a view's work (#25781).
+    pub(super) fn meshes(
+        &mut self,
+        state: &Arc<ModelState>,
+        of: MeshesOf,
+        make: impl FnOnce() -> crate::Result<(Scene, Index)>,
+    ) -> crate::Result<(Scene, Arc<Index>)> {
+        let serves = self.serves(state);
+        if serves && let Some((_, scene, index)) = self.meshes.as_ref().filter(|(kept, ..)| *kept == of) {
+            return Ok((scene.clone(), index.clone()));
+        }
+        let (scene, index) = make()?;
+        let index = Arc::new(index);
+        if serves {
+            self.meshes = Some((of, scene.clone(), index.clone()));
+        }
+        Ok((scene, index))
+    }
+
+    /// Whether these are bodies of `state`, or none yet.
+    pub fn is_of(&self, state: &Arc<ModelState>) -> bool {
+        self.state.as_ref().is_none_or(|own| Arc::ptr_eq(own, state))
     }
 }
 
@@ -137,6 +177,7 @@ pub(super) fn lines(
         placed,
         shown,
         opts,
+        !request.tangent_edges,
         edges,
         &cancel,
         &|| {
@@ -257,8 +298,8 @@ impl Calls<'_> {
         let [traced, crossed, classified, covered] = found.stats.phase_ms;
         exact.projection_ms += traced + crossed;
         exact.occlusion_ms += classified + covered;
-        // Every edge the view draws has a line in `hlr`, hidden or not, unless `hlr` calls it a seam:
-        // those are left to the mesh.
+        // A drawable edge without an HLR line goes to the mesh. This includes seams and curved
+        // edges trimmed along a jog.
         let mut has_line: Vec<Vec<bool>> = shown_at.iter().map(|i| self.group(*i).map_or(Vec::new(), |g| vec![false; g.drawn.len()])).collect();
         for line in &found.lines {
             if let (Source::Edge { edge, .. }, Some(seen)) = (line.source, has_line.get_mut(line.placement))
@@ -405,35 +446,75 @@ fn refuse(exact: &mut Exact, which: impl Fn(usize) -> bool) {
 }
 
 /// Per placement group, its first body as `prepared` holds it, prepared for `hlr` with `opts` when no
-/// earlier view has, or why it can't be drawn exact; with the `edges` this view draws of it. Each
-/// body is known by its index among the shown set's state's bodies. The bodies still to prepare
-/// are prepared side by side, on the meshes' own worker cap, because each takes milliseconds and a
-/// frame of a thousand tubes has a thousand of them (#20484); `done` is called as each finishes.
-/// `None` when cancelled, keeping only the bodies prepared whole.
+/// earlier view that `hides` tangent edges alike has, or why it can't be drawn exact; with the
+/// `edges` this view draws of it. When it `hides` them, the tangent edges it leaves out are left out
+/// of the prepared body too, so none covers a line it lies on (a round's silhouette seen along the
+/// flat face the round meets, #24560). Each body is known by its index among the shown set's
+/// state's bodies. The bodies still to prepare are prepared side by side, on the meshes' own worker
+/// cap, because each takes milliseconds and a frame of a thousand tubes has a thousand of them
+/// (#20484); `done` is called as each finishes. `None` when cancelled, keeping only the bodies
+/// prepared whole.
 fn prepare(
     placed: &[Placed],
     shown: &ShownSet,
     opts: &hlr::Options,
+    hides: bool,
     edges: &Edges,
     cancel: &(dyn Fn() -> bool + Sync),
     done: &(dyn Fn() + Sync),
     prepared: &mut PreparedBodies,
 ) -> Option<Vec<std::result::Result<Group, Fallback>>> {
     let firsts: Vec<(usize, &Placed)> = placed.iter().enumerate().filter(|(_, item)| item.first).collect();
-    let index_of = |i: usize| shown.bodies.get(i).map(|b| b.index);
-    // The records of the bodies no earlier view prepared, in order; `None` for a mesh body.
-    let wanted: Vec<Option<&Brep>> = firsts
+    let index_of = |i: usize| shown.bodies.get(i).map(|b| (b.index, hides));
+    // Classify drawn and tangent edges side by side: on a many-body assembly with cold display
+    // meshes, calling `edges(item)` serially tessellates every unique body on one thread (#20484).
+    let results = solidcraft_kernel::map_on_threads(&firsts, mesh_lines::WORKERS, |(i, item)| {
+        if cancel() {
+            return None;
+        }
+        let (mut drawn, mut tangent) = edges(item);
+        if let Some(omit) = shown.bodies.get(*i).and_then(|b| shown.section_edges.get(&b.index)) {
+            omit.show_wall_edges(&mut drawn, &mut tangent);
+            for edge in &omit.omitted {
+                if let Some(slot) = drawn.get_mut(*edge) {
+                    *slot = false;
+                }
+            }
+        }
+        Some((drawn, tangent))
+    });
+    // A worker that panicked lost its body's edges (`None`): the body is read as one `hlr` can't draw,
+    // and is neither prepared nor kept, since what it leaves out isn't known (a later view prepares it
+    // with its own edges).
+    let mut classified: Vec<Option<(Vec<bool>, Vec<bool>)>> = Vec::with_capacity(firsts.len());
+    for result in results {
+        match result {
+            Some(None) => return None,
+            result => classified.push(result.flatten()),
+        }
+    }
+    // Whether the body of first `i` is still to prepare: no earlier view prepared it.
+    let unknown = |i: usize| index_of(i).is_none_or(|index| !prepared.bodies.contains_key(&index));
+    // The records of the classified bodies still to prepare, in order (`None` for a mesh body), with
+    // the section's edges and the tangent edges left out.
+    let wanted: Vec<(Option<&Brep>, Option<&SectionEdges>, Vec<usize>)> = firsts
         .iter()
-        .filter(|(i, _)| index_of(*i).is_none_or(|index| !prepared.bodies.contains_key(&index)))
-        .map(|(_, item)| (!item.body.body.is_mesh()).then(|| item.body.body.record()))
+        .zip(&classified)
+        .filter_map(|((i, item), edges)| {
+            let (drawn, tangent) = edges.as_ref().filter(|_| unknown(*i))?;
+            let omit = shown.bodies.get(*i).and_then(|b| shown.section_edges.get(&b.index));
+            let left_out =
+                if hides { tangent.iter().zip(drawn).enumerate().filter(|(_, (t, d))| **t && !**d).map(|(e, _)| e).collect() } else { Vec::new() };
+            Some(((!item.body.body.is_mesh()).then(|| item.body.body.record()), omit, left_out))
+        })
         .collect();
-    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |record| {
+    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |(record, omit, left_out)| {
         // A body not started by the time of a cancel is not prepared at all: the workers take
         // every queued body, and preparing one reads and copies it before the kernel looks.
         if cancel() {
             return None;
         }
-        let made = prepare_body(*record, opts, cancel);
+        let made = prepare_body(*record, opts, cancel, *omit, left_out);
         // Only a finished body moves the count; a cancelled one is told by the next check.
         if made.is_some() {
             done();
@@ -442,12 +523,13 @@ fn prepare(
     })
     .into_iter();
     let mut cancelled = false;
-    let mut defs_for_firsts: Vec<std::result::Result<usize, Fallback>> = Vec::with_capacity(firsts.len());
+    let mut groups = Vec::with_capacity(firsts.len());
     // Groups are numbered in the order of their first bodies.
-    for &(i, _) in &firsts {
+    for (k, &(i, _)) in firsts.iter().enumerate() {
         let index = index_of(i);
         let def = match index.and_then(|index| prepared.bodies.get(&index)) {
             Some(known) => *known,
+            None if classified.get(k).is_none_or(Option::is_none) => Err(Fallback::Unread),
             None => {
                 // A worker that panicked lost its body: it is read as one `hlr` can't draw.
                 let made = match made.next().flatten() {
@@ -468,35 +550,16 @@ fn prepare(
                 made
             }
         };
-        defs_for_firsts.push(def);
+        let edges = classified.get_mut(k).and_then(Option::take);
+        groups.push(def.and_then(|def| {
+            let Some((drawn, tangent)) = edges else { return Err(Fallback::Unread) };
+            // The edges come in the record's order, as `hlr`'s do; this view's must all be `hlr`'s.
+            let all = prepared.defs.get(def).is_some_and(|d| d.report.edges == drawn.len());
+            if all { Ok(Group { def, drawn, tangent }) } else { Err(Fallback::Unread) }
+        }));
     }
     if cancelled {
         return None;
-    }
-    // Classify drawn and tangent edges side by side too: on a many-body assembly with cold display
-    // meshes, calling `edges(item)` serially tessellates every unique body on one thread (#20484).
-    let edge_jobs: Vec<usize> = defs_for_firsts.iter().enumerate().filter_map(|(k, def)| def.is_ok().then_some(k)).collect();
-    let mut edge_results = solidcraft_kernel::map_on_threads(&edge_jobs, mesh_lines::WORKERS, |&k| {
-        if cancel() {
-            return None;
-        }
-        firsts.get(k).map(|(_, item)| edges(item))
-    })
-    .into_iter();
-    let mut groups = Vec::with_capacity(defs_for_firsts.len());
-    for def in defs_for_firsts {
-        match def {
-            Ok(def) => match edge_results.next() {
-                Some(Some(Some((drawn, tangent)))) => {
-                    // The edges come in the record's order, as `hlr`'s do; this view's must all be `hlr`'s.
-                    let all = prepared.defs.get(def).is_some_and(|d| d.report.edges == drawn.len());
-                    groups.push(if all { Ok(Group { def, drawn, tangent }) } else { Err(Fallback::Unread) });
-                }
-                Some(Some(None)) => return None,
-                _ => groups.push(Err(Fallback::Unread)),
-            },
-            Err(why) => groups.push(Err(why)),
-        }
     }
     Some(groups)
 }
@@ -508,13 +571,36 @@ enum Made {
 }
 
 /// `record` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
-fn prepare_body(record: Option<&Brep>, opts: &hlr::Options, cancel: &(dyn Fn() -> bool + Sync)) -> Option<Made> {
+///  `omit` is the section's edges that draw differently ([`SectionEdges`]), `left_out` the tangent
+/// edges a view hiding them leaves out.
+fn prepare_body(
+    record: Option<&Brep>,
+    opts: &hlr::Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    omit: Option<&SectionEdges>,
+    left_out: &[usize],
+) -> Option<Made> {
     let Some(record) = record else { return Some(Made::Fallback(Fallback::MeshBody)) };
-    Some(match hlr::prepare_cancellable(record, opts, cancel) {
+    Some(match hlr::prepare_unless_freeform(record, opts, cancel) {
         Err(HlrError::Cancelled) => return None,
         Err(_) => Made::Fallback(Fallback::Unread),
-        Ok(def) if !(def.report.freeform_faces.is_empty() && def.report.unsupported_trims.is_empty()) => Made::Fallback(Fallback::Unsupported),
-        Ok(def) => Made::Def(Box::new(def)),
+        Ok(None) => Made::Fallback(Fallback::Unsupported),
+        Ok(Some(def)) if !(def.report.freeform_faces.is_empty() && def.report.unsupported_trims.is_empty()) => Made::Fallback(Fallback::Unsupported),
+        Ok(Some(mut def)) => {
+            def.omit_edges(left_out.iter().copied());
+            if let Some(omit) = omit {
+                def.omit_edges(omit.omitted.iter().copied());
+                hlr::clip_silhouettes(&mut def, &omit.silhouettes);
+                for (&edge, clip) in &omit.partial {
+                    // An edge still marked drawable but absent from HLR is drawn by the mesh.
+                    // A curve can change height nonlinearly; clip its displayed segments there.
+                    if !clip.line_ranges().is_some_and(|ranges| def.restrict_line_edge(edge, &ranges)) {
+                        def.omit_edges([edge]);
+                    }
+                }
+            }
+            Made::Def(Box::new(def))
+        }
     })
 }
 
@@ -672,14 +758,62 @@ mod tests {
         s.execute("solid.box", &serde_json::json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"})).unwrap();
         let shown = crate::drawing_view::shown(&s).unwrap();
         let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
-        let ask = mesh_lines::Ask { tangent_edges: false, sources: true };
-        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.mesh(), ask);
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
         let mut prepared = PreparedBodies::default();
-        assert!(prepare(&placed, &shown, &options(), &edges, &|| true, &|| {}, &mut prepared).is_none());
+        assert!(prepare(&placed, &shown, &options(), true, &edges, &|| true, &|| {}, &mut prepared).is_none());
         assert!(prepared.defs.is_empty() && prepared.bodies.is_empty());
-        let groups = prepare(&placed, &shown, &options(), &edges, &|| false, &|| {}, &mut prepared).unwrap();
+        let groups = prepare(&placed, &shown, &options(), true, &edges, &|| false, &|| {}, &mut prepared).unwrap();
         assert!(matches!(groups.as_slice(), [Ok(Group { def: 0, .. })]));
-        assert_eq!((prepared.defs.len(), prepared.bodies.get(&shown.bodies[0].index)), (1, Some(&Ok(0))));
+        assert_eq!((prepared.defs.len(), prepared.bodies.get(&(shown.bodies[0].index, true))), (1, Some(&Ok(0))));
+    }
+
+    /// A body whose edges a view could not classify (the classifying worker panicked) is drawn from
+    /// the mesh and not kept: what a view hiding tangent edges leaves out of it isn't known. The next
+    /// view prepares it with its own edges, its round's two tangent edges left out, and keeps it.
+    #[test]
+    fn a_body_whose_edges_were_lost_is_not_kept() {
+        let mut s = crate::Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 40, "width": 30, "height": 20, "body_name": "Rounded"})).unwrap();
+        s.execute("solid.fillet", &serde_json::json!({"edges": [[40, 15, 20]], "radius": 5, "body": "Rounded"})).unwrap();
+        let shown = crate::drawing_view::shown(&s).unwrap();
+        let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
+        let lost = |_: &Placed| -> (Vec<bool>, Vec<bool>) { panic!("classifying lost") };
+        let mut prepared = PreparedBodies::default();
+        let groups = prepare(&placed, &shown, &options(), true, &lost, &|| false, &|| {}, &mut prepared).unwrap();
+        assert!(matches!(groups.as_slice(), [Err(Fallback::Unread)]));
+        assert!(prepared.defs.is_empty() && prepared.bodies.is_empty());
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
+        let groups = prepare(&placed, &shown, &options(), true, &edges, &|| false, &|| {}, &mut prepared).unwrap();
+        let [Ok(group)] = groups.as_slice() else { panic!("{:?}", groups.iter().map(Result::is_ok).collect::<Vec<_>>()) };
+        assert_eq!(group.tangent.iter().zip(&group.drawn).filter(|(t, d)| **t && !**d).count(), 2);
+        assert_eq!((prepared.defs.len(), prepared.bodies.get(&(shown.bodies[0].index, true))), (1, Some(&Ok(0))));
+    }
+
+    /// A view's meshes are made once for the views of one state that ask for the same ones (#25781):
+    /// the next view draws from them, a view at another chord makes its own, which are then the
+    /// ones kept, and a view of another state makes its own and leaves the kept ones alone.
+    #[test]
+    fn views_asking_for_the_same_meshes_share_them() {
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            let scene = Scene { meshes: Vec::new(), placements: Vec::new(), triangles: 0, bytes: 0, sources: true, reference_hides_model: true };
+            let index = mesh_lines::index(&scene, &[]).map_err(|e| crate::EngineError::BadParams { cmd: "test".into(), msg: e.to_string() })?;
+            Ok((scene, index))
+        };
+        let of = |chord: f64| MeshesOf { bodies: vec![0, 2], chord: chord.to_bits(), tangent_edges: true };
+        let (state, other) = (Arc::new(ModelState::default()), Arc::new(ModelState::default()));
+        let mut prepared = PreparedBodies::default();
+        let first = prepared.meshes(&state, of(0.05), make).unwrap().1;
+        let again = prepared.meshes(&state, of(0.05), make).unwrap().1;
+        assert!(made.get() == 1 && Arc::ptr_eq(&first, &again));
+        prepared.meshes(&other, of(0.05), make).unwrap();
+        assert!(made.get() == 2 && Arc::ptr_eq(&first, &prepared.meshes(&state, of(0.05), make).unwrap().1));
+        prepared.meshes(&state, of(0.1), make).unwrap();
+        prepared.meshes(&state, of(0.05), make).unwrap();
+        assert_eq!(made.get(), 4);
     }
 
     /// Bodies are prepared side by side, each reporting as it finishes: a frame of many bodies
@@ -700,14 +834,15 @@ mod tests {
         }
         let shown = crate::drawing_view::shown(&s).unwrap();
         let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
-        let ask = mesh_lines::Ask { tangent_edges: false, sources: true };
-        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.mesh(), ask);
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
         let mut prepared = PreparedBodies::default();
         let reported = AtomicUsize::new(0);
         let groups = prepare(
             &placed,
             &shown,
             &options(),
+            true,
             &edges,
             &|| false,
             &|| {
@@ -725,6 +860,7 @@ mod tests {
             &placed,
             &shown,
             &options(),
+            true,
             &edges,
             &|| false,
             &|| {
@@ -877,8 +1013,8 @@ mod tests {
             chord_mm: super::super::CHORD_MM,
         };
         let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
-        let ask = mesh_lines::Ask { tangent_edges: false, sources: true };
-        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.mesh(), ask);
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
 
         let parallel = super::lines(&placed, &shown, &frame, &request, &options(), &edges, &mut PreparedBodies::default()).unwrap();
         let serial_opts = hlr::Options { threads: 1, ..options() };

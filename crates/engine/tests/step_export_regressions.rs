@@ -55,7 +55,7 @@ fn a_mirrored_cylinder_exports_its_circles_as_circles() {
         .edges
         .iter()
         .filter_map(|e| match e.curve {
-            solidcore_record::brep::Curve::Circle { radius, .. } => Some(radius),
+            solidcraft_kernel::api::record::brep::Curve::Circle { radius, .. } => Some(radius),
             _ => None,
         })
         .collect();

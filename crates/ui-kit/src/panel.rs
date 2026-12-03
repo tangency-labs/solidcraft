@@ -69,7 +69,7 @@ fn header_actions(
         vec2(t.form_close_size, t.form_close_size),
     );
     if closeable {
-        let close = icon_button_at(ui, close_rect, "close", "Close");
+        let close = icon_button_at(ui, close_rect, "close", "ui.close");
         solidcraft_ui_registry::publish_handle("dialog:close", close.rect.center());
         if close.clicked() {
             on_close();
@@ -176,7 +176,7 @@ impl<'a> TopHeader<'a> {
             solidcraft_ui_registry::publish_handle("dialog:close", cancel_rect.center());
         } else {
             let close_rect = target(right);
-            let response = icon_button_at(ui, close_rect, "close", "Close");
+            let response = icon_button_at(ui, close_rect, "close", "ui.close");
             solidcraft_ui_registry::publish_handle("dialog:close", response.rect.center());
             if response.clicked() {
                 *close = true;
@@ -259,7 +259,7 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str, names:
         egui::pos2(rect.right() - (t.space_16 + t.space_4), rect.center().y),
         vec2(t.form_close_size, t.form_close_size),
     );
-    let close = super::icon_button_at(ui, close_rect, "close", solidcraft_ui_text::tr_label("Close"));
+    let close = super::icon_button_at(ui, close_rect, "close", solidcraft_ui_text::tr_label("ui.close"));
     solidcraft_ui_registry::publish_target(names.close, close.rect);
     if close.clicked() {
         action = Some(InspectorAction::Close);
@@ -934,7 +934,7 @@ impl<'a> Panel<'a> {
         collapsed: Option<&mut bool>,
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, collapsed, (body, None::<fn(&mut Ui)>))
+        self.feature_contents(ui, heading, disabled, valid, collapsed, (body, None::<fn(&mut Ui)>, None::<(f32, fn(&mut Ui))>))
     }
 
     /// Feature card with an explicit left footer control. Keeps the bottom action row together
@@ -948,7 +948,19 @@ impl<'a> Panel<'a> {
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
         left: impl FnOnce(&mut Ui),
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, None, (body, Some(left)))
+        self.feature_contents(ui, heading, disabled, valid, None, (body, Some(left), None::<(f32, fn(&mut Ui))>))
+    }
+
+    /// Standard feature chrome with a fixed-height diagram between the scrolling form and actions.
+    pub fn feature_with_diagram(
+        &self,
+        ui: &mut Ui,
+        heading: FeatureOptions<'_>,
+        state: (bool, bool),
+        body: impl FnOnce(&mut Ui) -> ComputeStatus,
+        diagram: (f32, impl FnOnce(&mut Ui)),
+    ) -> (bool, super::Action) {
+        self.feature_contents(ui, heading, state.0, state.1, None, (body, None::<fn(&mut Ui)>, Some(diagram)))
     }
 
     fn feature_contents(
@@ -958,9 +970,10 @@ impl<'a> Panel<'a> {
         disabled: bool,
         valid: bool,
         mut collapsed: Option<&mut bool>,
-        contents: (impl FnOnce(&mut Ui) -> ComputeStatus, Option<impl FnOnce(&mut Ui)>),
+        contents: (impl FnOnce(&mut Ui) -> ComputeStatus, Option<impl FnOnce(&mut Ui)>, Option<(f32, impl FnOnce(&mut Ui))>),
     ) -> (bool, super::Action) {
-        let (body, left) = contents;
+        let (body, left, diagram) = contents;
+        let pinned = diagram.is_some();
         let card = |ui: &mut Ui| {
             let t = Tokens::get();
             let min = ui.cursor().min;
@@ -971,7 +984,7 @@ impl<'a> Panel<'a> {
                 crate::frame::drag_dock(ui, band, heading.drag_key, heading.moved, self.bounded_anchor(ui.ctx()) - heading.docked);
             }
             let mut close = false;
-            let top = if left.is_none() && DialogButtons::current(ui.ctx()) == DialogButtons::Top {
+            let top = if !pinned && left.is_none() && DialogButtons::current(ui.ctx()) == DialogButtons::Top {
                 Some(TopHeader::new(ui, self.ok, heading.apply_label, self.cancel, collapsed.as_deref_mut(), &mut close))
             } else {
                 if let Some(collapsed) = collapsed.as_deref_mut() {
@@ -986,7 +999,9 @@ impl<'a> Panel<'a> {
                 - self.frame.inner_margin.bottomf()
                 - self.frame.stroke.width;
             let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
-            let fields_height = (bottom - ui.cursor().top() - footer_height - ui.spacing().item_spacing.y).max(0.0);
+            let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
+            let gaps = if pinned { 2.0 } else { 1.0 };
+            let fields_height = (bottom - ui.cursor().top() - footer_height - diagram_height - gaps * ui.spacing().item_spacing.y).max(0.0);
             let fields_height = match self.body_height {
                 Some(height) => fields_height.min(height),
                 None => self.body_rows.map_or(fields_height, |rows| fields_height.min(rows * t.control_height + t.space_12 * 2.0)),
@@ -1020,8 +1035,12 @@ impl<'a> Panel<'a> {
                                 .show(ui, body)
                                 .inner
                         });
+                    // egui's `inner_rect` is the room the body may take; a body that shrinks to
+                    // short content is shown at its content's height (#23917).
+                    let shown =
+                        if self.body_height.is_none() { scroll.inner_rect.height().min(scroll.content_size.y) } else { scroll.inner_rect.height() };
                     ui.ctx().data_mut(|d| {
-                        d.insert_temp(self.id.with("body_height"), scroll.inner_rect.height());
+                        d.insert_temp(self.id.with("body_height"), shown);
                         let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                         d.insert_temp(self.id.with("body_scrollbar"), scrolls.then_some(scroll.inner_rect));
                     });
@@ -1059,6 +1078,9 @@ impl<'a> Panel<'a> {
                 })
                 .inner
             };
+            if let Some((_, paint)) = diagram {
+                paint(ui);
+            }
             if let Some(top) = &top {
                 let action = top.finish(ui, heading.icon, heading.title, &state, valid && !state.applying);
                 super::Container::finish_content(ui, self.positioned_frame(ui.ctx()));
@@ -1072,7 +1094,14 @@ impl<'a> Panel<'a> {
                 self.ok,
                 self.cancel,
                 valid && !state.applying,
-                super::Footer { apply: heading.apply_label, status: state.text.as_deref(), corners: Some(corners), ..Default::default() },
+                super::Footer {
+                    apply: heading.apply_label,
+                    status: state.text.as_deref(),
+                    corners: Some(corners),
+                    secondary_left: pinned,
+                    nothing_to_apply: pinned && (!valid || state.applying),
+                    ..Default::default()
+                },
                 |ui| {
                     if let Some(left) = left {
                         left(ui);
@@ -1545,8 +1574,18 @@ fn page_list_sized<S>(
     // The search strip, the gap under it, and the following item spacing sit above the page.
     // They must not eat the rows the page already had, or the graphics checkboxes fall out of view.
     let header_band = if header.is_some() { t.control_height + t.form_gap_y + t.space_8 } else { 0.0 };
+    // The window grows to show its whole page list when the screen has room, so opening a page low
+    // in the list never scrolls the ones at the top out of reach. Each row and group heading is as
+    // the list below allocates it, with the item gap after it.
+    let list_needs = pages
+        .iter()
+        .map(|page| t.control_height + t.space_4 + t.space_2 + if page.group.is_some() { t.space_8 + t.space_24 + t.space_2 } else { 0.0 })
+        .sum::<f32>()
+        + t.space_6
+        + if sidebar_footer.is_some() { t.space_10 } else { t.space_6 }
+        + sidebar_footer.map_or(0.0, |(height, _)| dimension(height));
     let height = (dimension(ui.ctx().content_rect().height()) - t.form_header_height - t.form_footer_height - t.space_24 * 3.0)
-        .clamp(0.0, t.control_height * rows + header_band);
+        .clamp(0.0, (t.control_height * rows + header_band).max(list_needs));
     let (body, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), height), egui::Sense::hover());
     let width = if body.width() + 2.0 * super::NAV_BORDER < WINDOW_PAGES_NARROW_AT {
         WINDOW_PAGES_NARROW_WIDTH
@@ -1581,9 +1620,16 @@ fn page_list_sized<S>(
                     ui.add_space(t.space_8);
                     let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.space_24), egui::Sense::hover());
                     let rect = rect.shrink2(vec2(t.space_10, 0.0));
-                    paint_text(ui, rect, &solidcraft_ui_text::tr(group).to_uppercase(), crate::type_face::semibold(t.font_small), t.form_dim, true);
+                    paint_text(
+                        ui,
+                        rect,
+                        &solidcraft_ui_text::tr_by_id(group).to_uppercase(),
+                        crate::type_face::semibold(t.font_small),
+                        t.form_dim,
+                        true,
+                    );
                 }
-                let label = solidcraft_ui_text::tr(page.label);
+                let label = solidcraft_ui_text::tr_by_id(page.label);
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.control_height + t.space_4), egui::Sense::click());
                 if response.clicked() {
@@ -1599,7 +1645,8 @@ fn page_list_sized<S>(
                 if on || response.hovered() || response.has_focus() {
                     ui.painter().rect_filled(rect, t.control_radius, if on { t.selected_bg } else { t.hover });
                 }
-                let ink = if on { t.form_primary } else { t.form_ink };
+                // On SolidCraft 95 and CGA the primary colour is the selected fill: the selection ink reads instead.
+                let ink = if on { super::layout::selection_ink(&t) } else { t.form_ink };
                 let icon =
                     egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_10 + t.space_8, rect.center().y), vec2(t.space_16, t.space_16));
                 match page.icon {
