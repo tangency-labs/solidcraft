@@ -11338,6 +11338,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
         && computing_since.is_none()
         && !agent_computing
         && crate::space_mouse_offer::offerable(app).is_none()
+        && !crate::pen_offer::offerable(app)
         && !crate::wheel_hint::pending(app)
         && !crate::stand_up::note_pending(app)
         && crate::safe_graphics::line(app).is_none()
@@ -11444,6 +11445,34 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
                 if toast.closed { Some(crate::space_mouse_offer::Action::Close) } else { toast.clicked.and_then(|i| offer.actions.get(i).copied()) };
             if let Some(action) = action {
                 crate::space_mouse_offer::act(app, ui.ctx(), &offer, action);
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+    // The first-pen offer of Pencil mode: drawn like the 3D mouse offer above.
+    if crate::pen_offer::due(app, ui.ctx()) {
+        use crate::pen_offer::Action;
+        let label = solidcraft_ui_text::tr_by_id(Action::TurnOn.label()).to_string();
+        let extras = ToastExtras {
+            close: Some("toast:pen_offer:close"),
+            countdown: Some((crate::pen_offer::left(app, ui.ctx()), crate::space_mouse_offer::SHOW_SECONDS)),
+            ..Default::default()
+        };
+        if let Some(toast) =
+            paint_toast_ext(ui, free, tr!("ui.pen_offer").to_string(), ToastLead::Dot(false), &[(label.as_str(), ToastKind::Primary)], extras)
+        {
+            let r = toast.rect;
+            crate::scenario::publish_rect("toast:pen_offer", r);
+            for (index, button) in toast.buttons.iter().enumerate() {
+                crate::scenario::publish_rect(&format!("toast:pen_offer:button:{index}"), *button);
+            }
+            obstacles.push(r);
+            free.max.y = r.top() - t.space_8;
+            shown.push(r);
+            crate::pen_offer::keep(app, ui.ctx(), r);
+            let action = if toast.closed { Some(Action::Close) } else { toast.clicked.map(|_| Action::TurnOn) };
+            if let Some(action) = action {
+                crate::pen_offer::act(app, ui.ctx(), action);
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
