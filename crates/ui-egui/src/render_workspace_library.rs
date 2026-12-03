@@ -441,7 +441,7 @@ pub(super) fn tile_sphere(entry: &Value) -> ui_kit::Sphere {
     ui_kit::Sphere { color, kind, opacity: Some(opacity as f32) }
 }
 fn user_count(entry: &Value) -> usize {
-    ["bodies", "faces", "components"].iter().filter_map(|key| entry[*key].as_array()).map(Vec::len).fold(0, usize::saturating_add)
+    crate::dialogs_appearance::IN_DESIGN_USERS.iter().filter_map(|key| entry[*key].as_array()).map(Vec::len).fold(0, usize::saturating_add)
 }
 fn usage_for<'a>(entry: &Value, used: &'a [Value]) -> Option<&'a Value> {
     let source = entry.get("resource").unwrap_or(entry);
@@ -1129,7 +1129,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
             let p = preview_parameters(entry);
             let usage = usage_for(entry, &used).unwrap_or(entry);
             let users = user_count(usage);
-            let names: Vec<_> = ["bodies", "faces", "components"]
+            let names: Vec<_> = crate::dialogs_appearance::IN_DESIGN_USERS
                 .iter()
                 .filter_map(|key| usage[*key].as_array())
                 .flatten()

@@ -89,6 +89,12 @@ fn choose_look(k: &mut Ap, look: &Look) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a library swatch shows as the dialog's look: the whole look matches, not only its
+/// name, so an imported "Steel - Satin" in another colour does not light up the library's (#14856).
+fn library_swatch_picked(k: &Ap, l: &Look) -> bool {
+    k.look.as_deref() == Some(l.name.as_str()) && k.color == l.color && k.opacity == l.opacity && k.pbr == l.pbr
+}
+
 fn preset_available(look: &Look) -> bool {
     look.preset.as_ref().is_none_or(|preset| {
         preset.available
@@ -346,13 +352,14 @@ fn drop_target(app: &SolveApp, faces: bool) -> Vec<Sel> {
     }
 }
 
-/// The looks in this design (colour and how many items wear it): the engine's list when it has
-/// one, else the body colours.
-fn in_design(app: &mut SolveApp) -> Vec<(Look, usize)> {
+/// The looks in this design (colour, how many items show it, and where it comes from:
+/// `assigned`, `material`, `imported`): the engine's list when it has one, else the body colours.
+fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
     if let Ok(v) = app.session.execute("appearance.list", &json!({}))
         && let Some(list) = v.get("in_design").and_then(Value::as_array)
     {
-        let count = |x: &Value, k: &str| x.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+        let count =
+            |x: &Value| IN_DESIGN_USERS.iter().filter_map(|k| x.get(*k).and_then(Value::as_array)).map(Vec::len).fold(0, usize::saturating_add);
         return list
             .iter()
             .filter_map(|x| {
@@ -365,25 +372,43 @@ fn in_design(app: &mut SolveApp) -> Vec<(Look, usize)> {
                         opacity: x.get("opacity").and_then(Value::as_f64).unwrap_or(1.0),
                         pbr: x.get("pbr").and_then(|p| serde_json::from_value(p.clone()).ok()),
                     },
-                    count(x, "bodies") + count(x, "faces") + count(x, "components"),
+                    count(x),
+                    x.get("sources").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
                 ))
             })
             .collect();
     }
-    let mut out: Vec<(Look, usize)> = Vec::new();
+    let mut out: Vec<(Look, usize, Vec<String>)> = Vec::new();
     for l in app.session.doc.appearances.bodies.values() {
         let look = Look { preset: None, name: l.name.clone(), category: "In This Design".into(), color: l.color, opacity: l.opacity, pbr: l.pbr };
-        match out.iter_mut().find(|(x, _)| *x == look) {
+        match out.iter_mut().find(|(x, ..)| *x == look) {
             Some(e) => e.1 += 1,
-            None => out.push((look, 1)),
+            None => out.push((look, 1, vec!["assigned".into()])),
         }
     }
     out
 }
 
+/// The lists of an `appearance.list` `in_design` entry that name the items showing its look.
+pub(crate) const IN_DESIGN_USERS: [&str; 6] = ["bodies", "faces", "components", "material_bodies", "imported_bodies", "imported_faces"];
+
+/// "Material, imported": where an In This Design look comes from, in the user's language.
+fn sources_text(app: &SolveApp, sources: &[String]) -> String {
+    let words: Vec<&str> = sources
+        .iter()
+        .filter_map(|s| match s.as_str() {
+            "assigned" => Some(tr!(app, "appearance.source_assigned")),
+            "material" => Some(tr!(app, "appearance.source_material")),
+            "imported" => Some(tr!(app, "appearance.source_imported")),
+            _ => None,
+        })
+        .collect();
+    words.join(", ")
+}
+
 /// Replacement pickers share the dialog's design looks and admitted library recipes.
 pub(crate) fn replacement_library(app: &mut SolveApp) -> Vec<Look> {
-    let mut looks: Vec<_> = in_design(app).into_iter().map(|(look, _)| look).collect();
+    let mut looks: Vec<_> = in_design(app).into_iter().map(|(look, ..)| look).collect();
     for look in library(app).into_iter().filter(preset_available) {
         if !looks.iter().any(|saved| saved.name == look.name && saved.color == look.color && saved.opacity == look.opacity && saved.pbr == look.pbr) {
             looks.push(look);
@@ -554,13 +579,13 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
     if !used.is_empty() {
         ui_kit::section_count(ui, "in_design", "In This Design", true, Some(used.len()), |ui| {
             let items: Vec<_> = used.iter().enumerate().collect();
-            ui_kit::swatch_grid(ui, &items, |ui, (i, (look, n))| {
+            ui_kit::swatch_grid(ui, &items, |ui, (i, (look, n, sources))| {
                 if ui_kit::color_swatch(
                     ui,
                     egui::Id::unique(("ap_used", *i)),
                     c32(look.color, look.opacity),
                     k.color == look.color && k.opacity == look.opacity && k.pbr == look.pbr,
-                    &format!("{} · {n} item(s)", look.name),
+                    &format!("{} · {n} item(s)\n{}", look.name, sources_text(app, sources)),
                     look.clone(),
                 )
                 .clicked()
@@ -599,7 +624,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
         ui_kit::text(ui, solidcraft_ui_text::tr_label("No matching appearances"), ui_kit::Text::Note("appearances_empty"));
     }
     ui_kit::swatch_grid(ui, &shown, |ui, (i, l)| {
-        let picked_look = k.look.as_deref() == Some(l.name.as_str()) && k.pbr == l.pbr;
+        let picked_look = library_swatch_picked(k, l);
         let available = preset_available(l);
         let tip = l.preset.as_ref().map_or_else(
             || format!("{} (drag onto a body or face)", l.name),
@@ -808,6 +833,26 @@ mod tests {
         let p = apply_params(&[Sel::Body { name: "Body2".into() }], look.color, look.opacity, Some(&look.name), look.pbr).unwrap();
         a.run("appearance.assign", p).unwrap();
         assert_eq!(a.session.doc.appearances.bodies.get("Body1"), a.session.doc.appearances.bodies.get("Body2"));
+    }
+
+    /// In This Design lists a physical material's look with what shows it (#14856), and a look
+    /// that only shares a library look's name does not select that library swatch.
+    #[test]
+    fn in_this_design_lists_a_material_look_and_a_namesake_is_not_the_library_look() {
+        let mut a = app();
+        a.run("material.assign", json!({"bodies": ["Body1"], "material": "Brass"})).unwrap();
+        let used = in_design(&mut a);
+        assert_eq!(used.len(), 1);
+        assert_eq!((used[0].0.name.as_str(), used[0].0.color, used[0].1), ("Brass", [208, 172, 88], 1));
+        assert_eq!(used[0].2, ["material"]);
+        let lib = library(&mut a).into_iter().find(|l| l.preset.is_none()).unwrap();
+        a.session.selection = vec![Sel::Body { name: "Body2".into() }];
+        a.start("appearance.assign");
+        let Kind::Appearance(k) = &mut a.dialog.as_mut().unwrap().kind else { panic!("appearance dialog") };
+        choose_look(k, &lib).unwrap();
+        assert!(library_swatch_picked(k, &lib));
+        k.color = [lib.color[0] ^ 0xff, lib.color[1], lib.color[2]];
+        assert!(!library_swatch_picked(k, &lib), "same name, another colour");
     }
 
     #[test]

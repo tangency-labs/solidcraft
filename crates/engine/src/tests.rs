@@ -5173,6 +5173,110 @@ fn appearances_by_face_body_and_component() {
     assert!(s.execute("appearance.assign", &json!({"faces": [[500, 500, 500]], "color": "#ffffff"})).is_err(), "no face there");
 }
 
+/// `appearance.list`'s `in_design` lists every look the design shows, not only assigned ones
+/// (#14856): a physical material's look on a body with no look of its own, and the body and face
+/// colours a STEP file gave, each with its source and the items that show it. A look hidden by a
+/// body, component or face look, and a body with no colour, are not listed.
+#[test]
+fn in_design_lists_material_and_imported_looks_with_their_sources() {
+    let entry = |list: &Value, name: &str| -> Value {
+        let found: Vec<&Value> = list["in_design"].as_array().unwrap().iter().filter(|l| l["name"] == name).collect();
+        assert_eq!(found.len(), 1, "one `{name}` entry: {list}");
+        found[0].clone()
+    };
+    let names = |list: &Value| -> Vec<String> {
+        let mut out: Vec<String> = list["in_design"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect();
+        out.sort();
+        out
+    };
+    let box_at = |s: &mut Session, x: i32, name: &str| {
+        run(s, "solid.box", json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": name}));
+    };
+    let mut s = Session::default();
+    box_at(&mut s, 0, "Plain");
+    box_at(&mut s, 20, "Brassy");
+    box_at(&mut s, 40, "Red");
+    box_at(&mut s, 60, "Painted");
+    box_at(&mut s, 80, "Glassy");
+    box_at(&mut s, 100, "Wrapped");
+    run(&mut s, "material.assign", json!({"bodies": ["Brassy", "Painted"], "material": "Brass"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Glassy"], "material": "Glass"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Wrapped"], "material": "Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Red"], "color": "#ff0000"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[45, 5, 10]], "body": "Red", "color": "#0000ff", "name": "Top blue"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Painted"], "appearance": "ABS - Blue"}));
+    // Every face of Wrapped has a look of its own, so its Steel shows nowhere.
+    let wrap = [[105, 5, 0], [105, 5, 10], [105, 0, 5], [105, 10, 5], [100, 5, 5], [110, 5, 5]];
+    run(&mut s, "appearance.assign", json!({"faces": wrap, "body": "Wrapped", "color": "#123456"}));
+    run(&mut s, "component.create", json!({"name": "Case"}));
+    box_at(&mut s, 120, "Cased");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Cased"], "material": "Copper"}));
+    run(&mut s, "appearance.assign", json!({"components": ["Case"], "appearance": "ABS - Red"}));
+    let list = run(&mut s, "appearance.list", json!({}));
+    // Assigned: Custom (Red, and Wrapped's six faces), Top blue, ABS - Blue, ABS - Red. Shown
+    // without being assigned: Brass on Brassy (Painted has its own), Glass on Glassy. Not Steel
+    // (covered), not Copper (under the component's look), nothing for Plain.
+    assert_eq!(names(&list), ["ABS - Blue", "ABS - Red", "Brass", "Custom", "Custom", "Glass", "Top blue"].map(String::from), "{list}");
+    let brass = entry(&list, "Brass");
+    assert_eq!((brass["color"].as_str(), brass["opacity"].as_f64()), (Some("#d0ac58"), Some(1.0)), "{brass}");
+    assert_eq!(brass["sources"], json!(["material"]));
+    assert_eq!(brass["material_bodies"], json!(["Brassy"]));
+    assert_eq!([&brass["bodies"], &brass["faces"], &brass["components"], &brass["imported_bodies"], &brass["imported_faces"]], [&json!([]); 5]);
+    let glass = entry(&list, "Glass");
+    assert_eq!((glass["color"].as_str(), glass["opacity"].as_f64(), &glass["material_bodies"]), (Some("#aad0da"), Some(0.25), &json!(["Glassy"])));
+    let blue = entry(&list, "ABS - Blue");
+    assert_eq!((&blue["sources"], &blue["bodies"], &blue["material_bodies"]), (&json!(["assigned"]), &json!(["Painted"]), &json!([])), "{blue}");
+    let wrapped = list["in_design"].as_array().unwrap().iter().find(|l| l["color"] == "#123456").unwrap();
+    assert_eq!((wrapped["faces"].as_array().map(Vec::len), &wrapped["sources"]), (Some(6), &json!(["assigned"])), "{wrapped}");
+
+    // Plain, Brassy and Red through STEP: their colours come back as imported paint.
+    let dir = std::env::temp_dir().join(format!("solidcraft-in-design-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Looks.step");
+    run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "bodies": ["Plain", "Brassy", "Red"]}));
+    let mut d = Session::default();
+    run(&mut d, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let at = |d: &Session, x: f64| -> String {
+        let st = d.model.state();
+        let found: Vec<_> = st.bodies.iter().filter(|b| (b.outline_bounds().min.x - x).abs() < 1e-6).collect();
+        assert_eq!(found.len(), 1, "one body at x = {x}");
+        found[0].name.clone()
+    };
+    let (plain, brassy, red) = (at(&d, 0.0), at(&d, 20.0), at(&d, 40.0));
+    let top = d.model.state().body(&red).unwrap().body.paint().unwrap().faces[0].face;
+    let list = run(&mut d, "appearance.list", json!({}));
+    // The unnamed red comes back as `Custom(255,0,0)`; the named looks keep their names.
+    assert_eq!(names(&list), ["Brass", "Custom(255,0,0)", "Top blue"].map(String::from), "{list}");
+    let brass = entry(&list, "Brass");
+    assert_eq!(
+        (&brass["sources"], &brass["imported_bodies"], brass["color"].as_str()),
+        (&json!(["imported"]), &json!([brassy]), Some("#d0ac58")),
+        "{brass}"
+    );
+    let custom = entry(&list, "Custom(255,0,0)");
+    assert_eq!(
+        (&custom["sources"], &custom["imported_bodies"], &custom["imported_faces"]),
+        (&json!(["imported"]), &json!([red]), &json!([])),
+        "{custom}"
+    );
+    let top_blue = entry(&list, "Top blue");
+    assert_eq!((&top_blue["imported_bodies"], &top_blue["imported_faces"]), (&json!([]), &json!([{"body": red, "face": top}])), "{top_blue}");
+    // Brass as Plain's material is the same look as Brassy's imported Brass: one entry, two
+    // sources. A body look on Red replaces its imported body and face colours.
+    run(&mut d, "material.assign", json!({"bodies": [plain], "material": "Brass"}));
+    run(&mut d, "appearance.assign", json!({"bodies": [red], "appearance": "ABS - Blue"}));
+    let list = run(&mut d, "appearance.list", json!({}));
+    assert_eq!(names(&list), ["ABS - Blue", "Brass"].map(String::from), "{list}");
+    let brass = entry(&list, "Brass");
+    assert_eq!(
+        (&brass["sources"], &brass["material_bodies"], &brass["imported_bodies"]),
+        (&json!(["material", "imported"]), &json!([plain]), &json!([brassy])),
+        "{brass}"
+    );
+}
+
 /// A face look on a counterbore's floor does not move to the top face, which lies within pick
 /// distance of its point, while the counterbore is suppressed, rolled back or deleted (#23861).
 #[test]

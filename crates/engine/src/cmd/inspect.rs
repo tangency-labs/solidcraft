@@ -204,7 +204,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST_CONTRACT)
         .output(crate::schema::output_schema_for::<AppearanceListResult>)
         .params(
-            "body?: name (or a placed copy's, `KB (K:2)`: the body it shows); active_only?: bool (default false; true omits overrides whose body or component is not in the active model) → assigned appearances (inactive_bodies lists body overrides absent from the active model); with body, its resolved look and its faces' (face index, look)",
+            "body?: name (or a placed copy's, `KB (K:2)`: the body it shows); active_only?: bool (default false; true omits overrides whose body or component is not in the active model) → assigned appearances (inactive_bodies lists body overrides absent from the active model); in_design: every look the design shows, with sources (assigned|material|imported), the bodies, faces and components it is given to, material_bodies, imported_bodies and imported_faces [{body, face}]; with body, its resolved look and its faces' (face index, look)",
         ),
     CommandSpec::new("material.list", "List Materials", crate::checked!("material.list", material_list))
         .icon("list")
@@ -1147,7 +1147,7 @@ use crate::schema::appearance::{
     AppearanceAssignParams, AppearanceAssignResult, AppearanceChainParams, AppearanceChainResult, AppearanceCopyParams, AppearanceCopyResult,
     AppearanceFavoriteParams, AppearanceFavoriteResult, AppearanceLibraryParams, AppearanceLibraryResult, AppearanceListParams, AppearanceListResult,
     AppearancePasteParams, AppearanceReplaceParams, AppearanceReplaceResult, BodyLooks, ComponentLookReply, FaceIndexLook, FaceLookReply, FaceSpot,
-    LibraryAppearance, LookInDesign, LookReply, PbrReply, PlainAppearance, StarterAppearance,
+    ImportedFace, LibraryAppearance, LookInDesign, LookReply, LookSourceReply, PbrReply, PlainAppearance, StarterAppearance,
 };
 
 const ASSIGN_CONTRACT: TypedContract<AppearanceAssignParams> = TypedContract::new();
@@ -1486,38 +1486,74 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let include_body = |name: &str| !active_only || live_bodies.contains(name);
     let include_component = |id: u64| !active_only || live_components.contains(&id);
-    // "In this design": each look used, with where.
-    type Used = Vec<(solidcraft_doc::appearance::Look, Vec<String>, Vec<FaceSpot>, Vec<u64>)>;
-    let mut used: Used = Vec::new();
-    fn slot(used: &mut Used, l: &solidcraft_doc::appearance::Look) -> usize {
-        match used.iter().position(|(u, ..)| u == l) {
-            Some(i) => i,
-            None => {
-                used.push((l.clone(), Vec::new(), Vec::new(), Vec::new()));
-                used.len() - 1
+    // "In this design": each look the design shows, with where and from what (#14856). One entry
+    // per whole look (name, colour, opacity, PBR), found through its colour: the dialog asks
+    // for this list as it draws.
+    #[derive(Default)]
+    struct Used {
+        looks: Vec<solidcraft_doc::appearance::Look>,
+        entries: Vec<LookInDesign>,
+        by_color: std::collections::HashMap<[u8; 3], Vec<usize>>,
+    }
+    impl Used {
+        fn slot(&mut self, l: &solidcraft_doc::appearance::Look, source: LookSourceReply) -> Option<&mut LookInDesign> {
+            let same = self.by_color.entry(l.color).or_default();
+            let i = match same.iter().copied().find(|&i| self.looks.get(i) == Some(l)) {
+                Some(i) => i,
+                None => {
+                    same.push(self.looks.len());
+                    self.looks.push(l.clone());
+                    self.entries.push(LookInDesign {
+                        look: LookReply::from(l),
+                        sources: Vec::new(),
+                        bodies: Vec::new(),
+                        faces: Vec::new(),
+                        components: Vec::new(),
+                        material_bodies: Vec::new(),
+                        imported_bodies: Vec::new(),
+                        imported_faces: Vec::new(),
+                    });
+                    self.entries.len() - 1
+                }
+            };
+            let entry = self.entries.get_mut(i)?;
+            if !entry.sources.contains(&source) {
+                entry.sources.push(source);
+                entry.sources.sort_by_key(|s| *s as u8);
             }
+            Some(entry)
         }
     }
+    let mut used = Used::default();
     for (b, l) in a.bodies.iter().filter(|&(b, _)| include_body(b)) {
-        let i = slot(&mut used, l);
-        if let Some(u) = used.get_mut(i) {
-            u.1.push(b.clone());
+        if let Some(u) = used.slot(l, LookSourceReply::Assigned) {
+            u.bodies.push(b.clone());
         }
     }
     for f in a.faces.iter().filter(|f| include_body(&f.body)) {
-        let i = slot(&mut used, &f.look);
-        if let Some(u) = used.get_mut(i) {
-            u.2.push(FaceSpot { body: f.body.clone(), point: [f.point.x, f.point.y, f.point.z] });
+        if let Some(u) = used.slot(&f.look, LookSourceReply::Assigned) {
+            u.faces.push(FaceSpot { body: f.body.clone(), point: [f.point.x, f.point.y, f.point.z] });
         }
     }
     for (c, l) in a.components.iter().filter(|&(c, _)| include_component(*c)) {
-        let i = slot(&mut used, l);
-        if let Some(u) = used.get_mut(i) {
-            u.3.push(*c);
+        if let Some(u) = used.slot(l, LookSourceReply::Assigned) {
+            u.components.push(*c);
         }
     }
-    let in_design =
-        used.into_iter().map(|(l, bodies, faces, components)| LookInDesign { look: LookReply::from(&l), bodies, faces, components }).collect();
+    for shown in s.doc.shown_unassigned_looks(&st) {
+        use solidcraft_doc::appearance::LookSource;
+        let source = match shown.source {
+            LookSource::Material => LookSourceReply::Material,
+            LookSource::Imported => LookSourceReply::Imported,
+        };
+        let Some(u) = used.slot(&shown.look, source) else { continue };
+        match (shown.source, shown.face) {
+            (LookSource::Material, _) => u.material_bodies.push(shown.body),
+            (LookSource::Imported, None) => u.imported_bodies.push(shown.body),
+            (LookSource::Imported, Some(face)) => u.imported_faces.push(ImportedFace { body: shown.body, face }),
+        }
+    }
+    let in_design = used.entries;
     let mut out = AppearanceListResult {
         in_design,
         bodies: a.bodies.iter().filter(|&(b, _)| include_body(b)).map(|(b, l)| (b.clone(), LookReply::from(l))).collect(),
