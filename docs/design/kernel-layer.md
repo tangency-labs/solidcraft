@@ -433,8 +433,59 @@ Each conversion is counted per call site, so the rig shows what each stage still
   normals, triangles, `tri_face`, edge polylines), and the per-feature data. They are defined once,
   in a crate that belongs to no kernel, and both the app and solidcore depend on it. They are not
   copied into a SolidCraft version, which would be a second implementation of one job.
-- **The rule for new code:** if it needs a body's insides, it goes in the kernel. If it is maths on
-  plain values, it goes in the neutral crate.
+- **A feature's maths is the app's.** Maths on plain values one feature owns (a cell grid's layout
+  in a sketch region, hole spacing, frame member lines, a tube cope's template, a shaft spline's
+  teeth, a flat pattern) lives in that feature's SolidCraft crate (`crates/features-*`,
+  `crates/develop`, `crates/mesh-fit`). It is not a kernel job and not a `kernel-api` family, so
+  no second kernel re-implements it; it hands the kernel bodies, curves or surfaces only to build
+  or cut.
+- **The rule for new code:** if it computes on a body, its curves or its surfaces, it goes in the
+  kernel. If it is one feature's maths on plain values, it goes in that feature's crate. If it is
+  plain-value maths the kernel needs too, it goes in the neutral crate.
+
+#### The neutral crate: `cad-values` (amendment, 2026-12-01)
+
+The neutral crate is `cad-values`, at `solidcore/crates/cad-values`. Why there, and what it holds:
+
+- **It sits in the solidcore subtree only so the mirror stays whole.** solidcore's own repository
+  builds on its own (`.github/workflows/solidcore-mirror.yml`), and solidcore-record must name the
+  same types, so the crate lives where both trees see it. It belongs to no kernel: it depends on
+  serde alone, names no solidcore crate, and its name says nothing about solidcore. A build with
+  the solidcore crates removed keeps it, as it keeps serde.
+- **It holds plain values and computes nothing.** Like the record, it has clippy's
+  `disallowed-methods` ban on square roots, trigonometry and the rest. A function that measures
+  or builds goes in a kernel; maths on plain values that several kernels would share is a later
+  decision, and until then stays solidcore's.
+- **solidcore-record re-exports it under the record's own paths.** `solidcore_record::Vec3` and
+  `cad_values::Vec3` are one type, so no caller changes when a type moves, and nothing converts.
+
+What moves, one landable pull request each, with no path change for any caller:
+
+1. **Values.** `Vec2`, `Vec3`, `Plane`, `Seg2`, `Loop2`, `Region2` and the Bézier limits. The
+   operation metadata on profiles (`BoundaryLoop`, `InputBoundary`, `RegionWithHistory`,
+   `line_family`) stays in the record for now.
+2. **kernel-api names the values from `cad-values`.** Its `pub use` of the value types comes from
+   the neutral crate. App crates that use only values (the shared display crates, layer-0 crates
+   that cannot depend on kernel-api) depend on `cad-values` instead of solidcore-record, and their
+   lines in `xtask/kernel-coupling.txt` fall.
+3. **Feature data leaves kernel-api; it does not come here.** Feature and product maths is not
+   the kernel's (owner, 2026-12-01): sheet development and flat patterns, shaft splines, cams,
+   dogbones, weld marks, embossing, hole stacks, tube copes and frame members move out of
+   kernel-api into SolidCraft's feature crates, with their data types. They are not moved into
+   `cad-values`, which holds only values a kernel itself takes or gives (and the mesh shape),
+   and `HeldKernel` gains no feature-level operation: only kernel operations (extrude, revolve,
+   booleans, sweep, loft, blends, offsets, queries, tessellation, mass).
+4. **The exchange record's schema.** The body record (`brep`: `Brep`, `Surface`, `Curve`,
+   `Curve2`, the history records) is exact data with no kernel inside (§3, "The record as the
+   exchange format"), so its types move too. solidcore-record keeps what is solidcore's about it:
+   structural validation, the native body file and the STEP model and parser. A schema change is
+   still made in the solidcore tree, and still updates every adapter (as above).
+5. **kernel-api drops solidcore-record.** Once the feature modules have left (step 3), its only
+   geometry dependency is `cad-values`, and a `cargo xtask layers` rule keeps it that way:
+   kernel-api may depend on no `solidcore*` crate.
+
+Steps 1 and 2 change no type and no behaviour, so they need no rig or ladder run (gates: the
+naming corpus on solidcore and through the loopback, the app tests of the crates touched).
 
 ### The acceptance test
 
@@ -683,9 +734,14 @@ That holds by construction and is checked on every pull request.
   - on the default build;
   - on a build with an alternative backend compiled in but `SOLIDCRAFT_KERNEL` unset, which
     proves that compiling a backend in changes nothing.
-- **The kernel rig** gives a `results.json` identical byte for byte to main's (an empty `diff`),
-  and the ladder's `golden.json` is unchanged.
-- **Goldens and NLT** are unchanged, judged by their REGRESSION lines.
+- **The app's tests** for every crate the pull request touches pass, and NLT (Native Linux
+  tests) shows no REGRESSION lines.
+- **The kernel rig and the ladder only when solidcore changes.** The owner, 2026-11-30: "kernel
+  rig is for when the kernel changes". A pull request that moves app plumbing (the router, the
+  adapter's call sites, the held-body path) and changes no geometry in `solidcore/` and no
+  `solidcore-ops` result skips them. One that does change solidcore shows a rig `results.json`
+  identical byte for byte to main's (an empty `diff`) and the ladder's `golden.json` unchanged,
+  as every kernel pull request does.
 - **The loopback backend** (§12, step 12) must give 180/180 identical names. Loopback is
   solidcore forced through `export` → `import` and tag-and-read history on every operation. It
   proves the exchange and the renumbering exact before any foreign kernel is involved.
@@ -741,7 +797,8 @@ metal's role rules read geometry, not topology. They move with stage 3's queries
 - the naming corpus (180/180 identical) on solidcore, and again with the loopback kernel, which
   holds every result as a held body that answers `topology()` and its history and exports nothing
   unless asked: the proof that names come out identical without the record;
-- the kernel rig, base against branch, 0 differ;
+- the app's tests for the crates it touches, and NLT with no REGRESSION lines (the kernel rig
+  only when it changes solidcore, as above);
 - real saved designs (the corpus's `.sc` files and the action-matrix designs) opened, rebuilt and
   saved before and after, with identical stored names and identical rebuilt bodies;
 - the record-read counter from stage 0, showing naming and lookup of a held body read no record.
@@ -917,6 +974,30 @@ The rig lists every disagreement as a finding:
 - the shared check refuses and the native check passes: a backend bug, or a solidcore check that
   is too strict (a solidcore issue);
 - the native check refuses and the shared check passes: a gap in the shared check.
+
+### Rigor and per-face certainty ("Certify geometry")
+
+A design's "Certify geometry" setting reaches the kernel as `solidcraft_kernel_api::Rigor`
+(`Fast`, or `Certified`, the default): a session setting of the calling thread, which the doc
+evaluation installs around a design's work (`solidcraft_kernel::rigor::with_rigor`, carried to
+the worker threads as the validation mode is) and the router tells each kernel through
+`Runtime::set_thread_rigor`. solidcore maps it onto its proofs (`Kernel::certify_geometry`); a
+kernel with nothing to prove ignores it. Until the application asks to follow each design's
+setting (`rigor::follow_designs`, called by the app, the web app and the CLI's design commands),
+every design's work is certified: tests, the rig and the naming corpus never run fast.
+
+A face a kernel built fast comes back `Certainty::Unchecked`. The application keeps that per
+face, beside the body's record (`Body::unchecked_faces`, the saved model's `unchecked_faces`),
+not in the record, and hands it back whenever the record goes into a kernel again, so the kernel
+takes those faces as built and never refuses them for want of a proof. One query proves them, the
+same one that checks a body: `HeldBody::check(faces, rigor)` gives the body's `Validity` and, with
+`Rigor::Certified`, each asked face's certainty after its proof (`Proved` within its stated bound,
+`Checked` within a looser one, `Unchecked` not proved). The router's `Body::prove` asks it of a
+held body and runs solidcore's proof for its own; a check of the bodies on request
+(`diagnostics.validation` with `prove`), a feature that fails fast and is run again certified,
+and a STEP export of a design with the setting on call it. With the setting off, an export
+writes the bodies as built, unproved, as other CAD programs write theirs. Nothing is refused for
+an unproved face: it is kept as built, and reported.
 
 ### The per-feature background check (#21689)
 
@@ -1330,8 +1411,10 @@ Rules for every step:
 
 - one pull request, landable alone; a series is stacked into `main`, bases first;
 - no change to the default path;
-- each one shows the checks from §4: an identical naming corpus, an identical rig `results.json`,
-  the ladder golden unchanged, and NLT with no REGRESSION lines.
+- each one shows the checks from §4: an identical naming corpus (on solidcore, and through the
+  loopback kernel once a stage moves a concern off the record), the app's tests for the crates
+  it touches, and NLT with no REGRESSION lines. The kernel rig and the ladder golden are shown
+  only by a pull request that changes solidcore's geometry or an ops result (§4).
 
 The steps that move existing call sites don't change any function that runs.
 
@@ -1339,8 +1422,8 @@ The steps that move existing call sites don't change any function that runs.
 
 These deliver §3: a body lives in its own kernel's form, and the app compiles without solidcore.
 They run alongside the steps below and follow the same rules. Stages 1 to 3 are gated on the
-naming corpus (180/180 identical) and the rig, run with a loopback adapter that keeps a native
-form and exports nothing until asked. That is the cheapest proof that each stage really removes
+naming corpus (180/180 identical), run with a loopback adapter that keeps a native form and
+exports nothing until asked, and on the app's tests. That is the cheapest proof that each stage really removes
 its conversions. The solidcore path stays at zero cost throughout: a solidcore body keeps its
 record as its form (§9).
 
@@ -1401,12 +1484,16 @@ The owner approved them on 2026-11-26. Each step follows the rules at the top of
    - Then one io pull request switches its `solidcore-step`, `-cadir` and record STEP uses to
      `crates/kernel`.
    - The `solidcore-cadir` line leaves the public list.
+   - This step follows RFC 0021 (`docs/rfcs/0021-cadmpeg-boundary.md`). `kernel-api` carries no
+     CADIR or cadmpeg types. Foreign formats come in through io's readers, then exchange to the
+     active kernel.
 8. **smlib below ops.** This is the existing stage 3b switch, one ops family per pull request
    (boolean, blend, offset, sweep, split, trim, measure and check, merge, convert and file,
    history, ssi, transform). Each family's missing ops entry points go to solidcore first. The
    `crates/smlib -> solidcore` seam line goes in the last one.
 9. **The kernel's own STEP and IGES code** switches to the new ops entry points. The
-   `solidcore-step` line leaves the public list.
+   `solidcore-step` line leaves the public list. This step follows RFC 0021: STEP is read and
+   written by our own reader, and `kernel-api` carries no CADIR or cadmpeg types.
 10. **The split.**
     - `git mv` the solidcore code of `crates/kernel`, together with all of `crates/smlib`, into
       `crates/kernel-solidcore`, leaving `crates/kernel` as the router with the same public API.
@@ -1424,6 +1511,11 @@ The owner approved them on 2026-11-26. Each step follows the rules at the top of
       history on every operation.
     - A scheduled CI job runs the naming corpus and the rig under loopback; both must be
       identical to the default. Any difference is a bug in the exchange path, fixed here.
+    - This step follows RFC 0021. `kernel-api` carries no CADIR or cadmpeg types. Foreign
+      formats come in through io's readers, then exchange to the active kernel.
+    - A backend may also declare native import/export formats. The router then prefers that
+      backend's native path for those formats, and every other format goes through our readers
+      plus exchange.
 13. **Measurement.** `--kernel` and strict mode on the rig, `NAMING_CORPUS_KERNEL`,
     `xtask kernel-compare`, and the brep-bench runner. The loopback table is the first table, and
     every row in it equals solidcore's.

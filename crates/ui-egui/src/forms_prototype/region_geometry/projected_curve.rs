@@ -2,8 +2,8 @@
 //! Exact curve witnesses and certified hull bounds share the selection work budget.
 
 use crate::selection::BoxSel;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::bspline::HPoint;
+use solidcraft_kernel::api::record::Vec3;
 
 const MAX_CONTROLS: usize = 33;
 const MAX_DEPTH: usize = 24;

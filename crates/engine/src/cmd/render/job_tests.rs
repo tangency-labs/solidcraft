@@ -1,4 +1,5 @@
 use super::*;
+use solidcraft_derive::json;
 use solidcraft_render::job::{CpuHost, JobId};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -905,6 +906,36 @@ fn queue_cancellation_and_replacement_keep_the_last_successful_image() {
     finish(&host);
     assert!(s.render_jobs.frame(good).is_ok());
     assert_eq!(s.execute("render.status", &json!({"job":a})).unwrap()["progress"]["phase"], "cancelled");
+}
+
+#[test]
+fn replacement_reports_cancelled_jobs_and_export_explains_cancellation() {
+    let (mut s, host) = session();
+    let good = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job":good})).unwrap();
+    let a = start(&mut s);
+    let b = start(&mut s);
+    let replacement = s.execute("render.start", &json!({"settings":{"width":16,"height":16},"replace":true})).unwrap();
+    assert_eq!(replacement["replaced"], json!([a, b]));
+    let path = std::env::temp_dir().join(format!("solidcraft-replaced-job-{}-{}.png", std::process::id(), good.session));
+    s.execute("render.export", &json!({"job":good,"path":path})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    for id in [a, b] {
+        let status = s.execute("render.status", &json!({"job":id})).unwrap();
+        assert_eq!(status["progress"]["phase"], "cancelled");
+        let error = s.execute("render.export", &json!({"job":id,"path":path,"overwrite":true})).unwrap_err().to_string();
+        assert!(error.contains("Cancelled"), "{error}");
+        assert!(error.contains("replaced by a new render"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    let unknown = JobId { serial: u64::MAX, ..a };
+    let error = s.execute("render.export", &json!({"job":unknown,"path":path,"overwrite":true})).unwrap_err().to_string();
+    assert!(error.contains("UnknownJob"), "{error}");
+    let foreign = JobId { session: a.session + 1, ..a };
+    let error = s.execute("render.export", &json!({"job":foreign,"path":path,"overwrite":true})).unwrap_err().to_string();
+    assert!(error.contains("WrongOwner"), "{error}");
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -3945,4 +3976,36 @@ fn cpu_quality_limits_refuse_before_input_io_and_scene_capture() {
             assert_eq!(before, (s.revision, s.evaluations, s.undo.len(), s.redo.len()));
         }
     }
+}
+
+/// #23754: a fixed-sampling CPU request over its profile's camera-sample envelope is refused
+/// where the request is checked, naming the profile that admits it, instead of queueing a job
+/// that its cumulative work budget stops part way through the image.
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn a_saved_cpu_job_over_its_camera_envelope_is_refused_where_the_request_is_checked() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":50,"width":68,"height":1.5,"name":"Chapa","body_name":"Chapa"})).unwrap();
+    let setup = |name: &str, samples: u8, budget: &str| {
+        json!({"name":name,"set":{"width":2400,"height":1600,"job":{"method":"cpu_raytrace",
+            "options":{"budget":budget,"primary_samples":samples,"shadows":true,"lights":[]}}}})
+    };
+    s.execute("render.settings.set", &setup("over", 16, "compact")).unwrap();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("render.scene", &json!({})).unwrap();
+    let error = s.execute("render.preflight", &json!({"setup":"over"})).unwrap_err().to_string();
+    assert!(error.contains("admits at most 16777216 camera samples"), "{error}");
+    assert!(error.contains("choose the Studio CPU resource profile, fewer samples or a smaller image"), "{error}");
+    assert!(s.execute("render.start", &json!({"setup":"over"})).unwrap_err().to_string().contains("camera samples"));
+    // The saved setup stays as authored: the refusal is at the job, not at the file.
+    assert_eq!(s.doc.render.setups["over"].width, 2400);
+    assert_eq!(serde_json::to_value(&s.doc.render.setups["over"]).unwrap()["job"]["options"]["primary_samples"], 16);
+    // The same image inside the envelope, and the same request under the profile that admits
+    // it, both still check with nothing to report.
+    s.execute("render.settings.set", &setup("inside", 4, "compact")).unwrap();
+    assert!(s.execute("render.preflight", &json!({"setup":"inside"})).unwrap()["resolved"]["warnings"].as_array().unwrap().is_empty());
+    s.execute("render.settings.set", &setup("admitted", 16, "studio")).unwrap();
+    let admitted = s.execute("render.preflight", &json!({"setup":"admitted"})).unwrap();
+    assert_eq!(admitted["cpu_budget"], "studio");
+    assert!(admitted["resolved"]["warnings"].as_array().unwrap().is_empty());
 }

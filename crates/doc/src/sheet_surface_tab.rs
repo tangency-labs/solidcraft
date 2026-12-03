@@ -244,7 +244,7 @@ impl SurfaceSheet {
                 (PieceMetal::Bent(own), Some(piece), Some((dev, fold))) => {
                     let zone = [(*piece, own.clone())];
                     let source = crate::sheet_surface::PieceSource { geometry: &zone, origins: &[] };
-                    match crate::sheet_surface_fold::solid(dev, fold, t, source, &[], &mut FlatWork::new(), &|_, _| None) {
+                    match crate::sheet_surface_fold::solid(dev, fold, t, source, &[], &[], &mut FlatWork::new(), &|_, _| None) {
                         Ok((body, _)) => body,
                         Err(_) => return err(TAB_OVERLAPS),
                     }

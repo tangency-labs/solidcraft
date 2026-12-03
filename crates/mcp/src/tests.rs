@@ -986,6 +986,24 @@ fn body_topology_lists_merged_cylinders_with_their_extent() {
     assert!(r["error"]["message"].as_str().unwrap().contains("cylinders"), "{r}");
 }
 
+#[test]
+fn body_topology_filters_planar_normals_and_edge_lengths() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10}}));
+    let full = tool(&mut s, "body_topology", json!({"body": "Body1"}));
+    let top = tool(&mut s, "body_topology", json!({"body": "Body1", "face_normal": [0,0,2]}));
+    assert!(top.get("edges").is_none(), "{top}");
+    assert_eq!(top["faces"].as_array().map(Vec::len), Some(1), "{top}");
+    assert_eq!(top["faces"][0]["plane_normal"], json!([0.0, 0.0, 1.0]));
+    let edges = tool(&mut s, "body_topology", json!({"body": "Body1", "edges": {"min_length": 19.9, "max_length": 20.1}}));
+    assert!(edges.get("faces").is_none(), "{edges}");
+    assert_eq!(edges["edges"].as_array().map(Vec::len), Some(4), "{edges}");
+    let both = tool(&mut s, "body_topology", json!({"body": "Body1", "face_normal": [0,0,1], "edges": {"min_length": 19.9, "max_length": 20.1}}));
+    assert_eq!(both["faces"], top["faces"]);
+    assert_eq!(both["edges"], edges["edges"]);
+    assert_eq!(tool(&mut s, "body_topology", json!({"body": "Body1"})), full);
+}
+
 /// `measure {summary: true}` keeps what a stage check needs, as a tool and as a batch step (#3380).
 #[test]
 fn measure_summary_keeps_only_the_check_fields() {
@@ -1639,6 +1657,149 @@ fn batch_stops_at_first_error_and_rolls_back() {
     assert_eq!(tool(&mut s, "measure", json!({"names_only": true, "summary": true})), n, "summary has nothing to narrow in a names list");
     let r = tool(&mut s, "batch", json!({"commands": [{"command": "measure", "params": {"names_only": true, "summary": true}}]}));
     assert!(r.to_string().contains("\"definition\""), "{r}");
+}
+
+/// #24349: every step of a batch can go through and still leave a feature failing. A parameter
+/// change makes the shell's wall thicker than the box, and `parameters.change` only lists the
+/// shell in its own `errors`. The batch is an error that names the shell first, as an unmet
+/// `expect` is, and the design stays as built. A feature that failed before the batch is not
+/// reported again.
+#[test]
+fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
+    let mut s = server();
+    tool(
+        &mut s,
+        "batch",
+        json!({"commands": [
+            {"command": "parameters.add", "params": {"name": "wall", "expression": "1 mm"}},
+            {"command": "solid.box", "params": {"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]}},
+            {"command": "solid.shell", "params": {"faces": [[10, 5, 6]], "thickness": "wall", "name": "Hollow"}},
+        ]}),
+    );
+    // 20 x 10 x 6 less the 18 x 8 x 5 cavity.
+    assert!(rel(volume(&mut s), 1200.0 - 720.0) < 1e-9);
+    let thick = json!([{"command": "parameters.change", "params": {"name": "wall", "expression": "30 mm"}}]);
+    let failing = |r: &Value| {
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let content = r["result"]["content"].as_array().unwrap();
+        let first = content[0]["text"].as_str().unwrap().to_string();
+        assert!(
+            first.starts_with("features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall is too thick"),
+            "{first}"
+        );
+        let body: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], true, "every step went through: {body}");
+        assert_eq!(body["completed"], 1, "{body}");
+        let listed = body["failing"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{body}");
+        assert_eq!(
+            (&listed[0]["name"], &listed[0]["type"], &listed[0]["new_feature"]),
+            (&json!("Hollow"), &json!("ShellFeature"), &json!(false)),
+            "{body}"
+        );
+        first
+    };
+    // A dry run says so too, and puts the design back.
+    let first = failing(&raw_tool(&mut s, "batch", json!({"commands": thick.clone(), "dry_run": true})));
+    assert!(first.ends_with("The dry run was rolled back, so the design is unchanged."), "{first}");
+    assert!(rel(volume(&mut s), 480.0) < 1e-9);
+    let first = failing(&raw_tool(&mut s, "batch", json!({"commands": thick})));
+    assert!(first.contains("kept as built"), "{first}");
+    // Kept as built: the shell fails and the box is whole.
+    assert!(rel(volume(&mut s), 1200.0) < 1e-9);
+    let d = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false, "timeline": "summary"}));
+    assert!(d["timeline"][1]["error"].as_str().is_some_and(|e| e.contains("too thick")), "{d}");
+    // The shell failed before the next batch, which changes nothing it needs: no error.
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "solid.sphere", "params": {"radius": 2, "center": [50, 0, 0]}}]}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    assert!(!r.to_string().contains("failing"), "{r}");
+    // Bridged, the app's one `engine.batch` names them itself, and the server reads nothing more.
+    let hollow = json!({"id": 2, "name": "Hollow", "type": "ShellFeature", "error": "too thick", "new_feature": false});
+    let mut b = Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"x": 1}], "undone": 0, "failing": [hollow.clone()]})) };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"commands": [{"command": "a.one"}]}));
+    assert_eq!(methods(&b), ["engine.batch"]);
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(
+        r["content"][0]["text"].as_str().unwrap().starts_with("features fail after this batch that did not fail before it: Hollow (too thick)."),
+        "{r}"
+    );
+    let body: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["failing"], json!([hollow]), "{body}");
+    // A failed step is the error: nothing is added for features the steps before it broke.
+    let failed = json!({"index": 1, "command": "a.two", "error": "boom"});
+    let mut b = Recorder {
+        calls: Vec::new(),
+        batch: Ok(
+            json!({"completed": 1, "results": [{"x": 1}], "failed": failed, "undone": 1, "failing": [{"id": 2, "name": "Hollow", "error": "too thick"}]}),
+        ),
+    };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"commands": [{"command": "a.one"}, {"command": "a.two"}]}));
+    let body: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(r["isError"] == true && body["failed"]["index"] == 1 && body.get("failing").is_none(), "{r}");
+}
+
+/// #24349: a batch that opens another design names nothing that fails there. The saved design's
+/// shell already fails, and the feature ids of the design the batch started on say nothing about it.
+#[test]
+fn a_batch_that_opens_a_design_with_a_failing_feature_names_nothing() {
+    let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-batch-opened-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("thick-wall.sc");
+    let mut saved = solidcraft_engine::Session::default();
+    for (command, params) in [
+        ("parameters.add", json!({"name": "wall", "expression": "1 mm"})),
+        ("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]})),
+        ("solid.shell", json!({"faces": [[10, 5, 6]], "thickness": "wall", "name": "Hollow"})),
+        ("parameters.change", json!({"name": "wall", "expression": "30 mm"})),
+        ("file.save_as", json!({"path": path, "overwrite": true})),
+    ] {
+        saved.execute(command, &params).unwrap();
+    }
+    let mut s = server();
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "open", "params": {"path": path}}]}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body["ok"] == true && body.get("failing").is_none(), "{body}");
+    let d = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false, "timeline": "summary"}));
+    assert!(d["timeline"][1]["error"].as_str().is_some_and(|e| e.contains("too thick")), "the opened shell fails: {d}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// #24349: a step this server does not know may switch the app to another design (a newer app,
+/// step by step with `rollback: false`), so feature ids before and after say nothing about each
+/// other. Feature 1 of the design it switches to fails; the batch names nothing.
+#[test]
+fn a_batch_with_a_command_this_server_does_not_know_names_nothing_failing() {
+    struct OtherDesign {
+        switched: bool,
+    }
+    impl crate::backend::Backend for OtherDesign {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            match (method, params["command"].as_str()) {
+                ("engine.batch", _) => Err("unknown method `engine.batch`".into()),
+                ("engine.execute", Some("newer.open_other_design")) => {
+                    self.switched = true;
+                    Ok(json!({}))
+                }
+                ("document.inspect", _) if self.switched => {
+                    Ok(json!({"timeline": [{"id": 1, "name": "Pad", "type": "ExtrudeFeature", "error": "no profile"}]}))
+                }
+                ("document.inspect", _) => Ok(json!({"timeline": [{"id": 1, "name": "Box", "type": "BoxFeature"}]})),
+                (other, _) => Err(format!("unknown method `{other}`")),
+            }
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "a newer app".into()
+        }
+    }
+    let mut b = OtherDesign { switched: false };
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"rollback": false, "commands": [{"command": "newer.open_other_design"}]}));
+    assert!(b.switched, "{r}");
+    assert_ne!(r["isError"], true, "{r}");
+    assert!(!r.to_string().contains("failing"), "{r}");
 }
 
 /// Regression (#15865): a batch that went through forgot its own rollback checkpoint and every
@@ -6838,7 +6999,11 @@ fn batch_report_gives_the_volume_a_parameter_moved_and_the_feature_it_broke() {
     assert_eq!(wider["report"]["features"]["newly_in_error"], json!([]), "{wider}");
     assert!(rel(volume(&mut s), box_with_cylinder_volume(40.0)) < 5e-4, "the dry run was rolled back");
 
-    let broken = tool(&mut s, "batch", json!({"report": true, "commands": [{"command": "set_parameter", "params": {"name": "len", "value": 0}}]}));
+    // The batch that breaks a feature is an error that names it first (#24349); the reply follows.
+    let r = raw_tool(&mut s, "batch", json!({"report": true, "commands": [{"command": "set_parameter", "params": {"name": "len", "value": 0}}]}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let broken: Value = serde_json::from_str(r["result"]["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(broken["failing"], broken["report"]["features"]["newly_in_error"], "{broken}");
     let failing = broken["report"]["features"]["newly_in_error"].as_array().unwrap();
     assert!(!failing.is_empty(), "{broken}");
     assert!(failing.iter().all(|f| f["error"].as_str().is_some_and(|e| !e.is_empty()) && f["id"].is_u64() && f["type"].is_string()), "{broken}");

@@ -100,6 +100,12 @@ chamfer
     Distance 2 = chamfer.distance2 (Length)
     Angle = chamfer.angle (Angle)
   expressions: chamfer.distance, chamfer.distance2, chamfer.angle
+vertex_chamfer
+  inputs:
+    Distance = vchamfer.distance (Length)
+    Distance 2 = vchamfer.distance2 (Length)
+    Distance 3 = vchamfer.distance3 (Length)
+  expressions: vchamfer.distance, vchamfer.distance2, vchamfer.distance3
 box
   inputs:
     Length = box.length (Length)
@@ -185,7 +191,8 @@ hole_countersink
     Depth = hole.depth (Length)
     Countersink diameter = hole.cs_diameter (Length)
     Countersink angle = hole.cs_angle (Angle)
-  expressions: hole.diameter, hole.depth, hole.cs_diameter, hole.cs_angle, 0, 0, 1
+    Head clearance = hole.head_clearance (Length)
+  expressions: hole.diameter, hole.depth, hole.cs_diameter, hole.cs_angle, hole.head_clearance, 0, 0, 1
 hole_references
   inputs:
     Diameter = hole.diameter (Length)
@@ -407,7 +414,8 @@ tab_slot
     Seed = tab_slot.seed (Unitless)
     Width Jitter = tab_slot.width_jitter (Length)
     Tip Chamfer = tab_slot.tip_chamfer (Length)
-  expressions: tab_slot.count, tab_slot.spacing, tab_slot.tab_width, tab_slot.end_distance, tab_slot.clearance, tab_slot.thickness_clearance, tab_slot.protrusion, tab_slot.seed, tab_slot.width_jitter, tab_slot.tip_chamfer
+    Bit Diameter = tab_slot.bit_diameter (Length)
+  expressions: tab_slot.count, tab_slot.spacing, tab_slot.tab_width, tab_slot.end_distance, tab_slot.clearance, tab_slot.thickness_clearance, tab_slot.protrusion, tab_slot.seed, tab_slot.width_jitter, tab_slot.tip_chamfer, tab_slot.bit_diameter
 sheet_base
 sheet_contour
   inputs:

@@ -72,10 +72,15 @@ pub struct Recess {
     pub depth: f64,
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 /// A conical countersink cut into a flat panel of a sheet made from surfaces: centred at `center`
 /// (in the panel's chart), opening at `outer_radius` on the panel's own face (the sheet's surface)
-/// or on its other face when `far`, tapering at half angle `half_angle` (radians) to `depth` into
-/// the thickness (at most the thickness, where the cone meets its bore or exits the other face).
+/// or on its other face when `far`, optionally recessed by a cylindrical pocket `head_clearance` deep
+/// from that face, tapering at half angle `half_angle` (radians) to `depth` into the thickness
+/// (at most `t - head_clearance`, where the cone meets its bore or exits the other face).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Countersink {
     /// Index of the planar panel in `SurfaceSheet::sheet.panels`.
@@ -85,12 +90,15 @@ pub struct Countersink {
     /// Opens on the panel's far face (one thickness into the material) when `true`, else on the
     /// sheet's surface (`z = 0`).
     pub far: bool,
-    /// Opening radius on the entry face, in mm.
+    /// Opening radius of the cone (and head-clearance cylinder, if any) in mm.
     pub outer_radius: f64,
     /// Half of the included countersink angle, in radians (`0 < half_angle < π/2`).
     pub half_angle: f64,
-    /// Depth of the conical wall into the thickness from the entry face, in mm (`0 < depth <= t`).
+    /// Depth of the conical wall into the thickness from the cone's start, in mm (`0 < depth <= t - head_clearance`).
     pub depth: f64,
+    /// Cylindrical pocket depth from the entry face before the cone begins, in mm (`>= 0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub head_clearance: f64,
 }
 
 impl Countersink {
@@ -151,9 +159,11 @@ fn drawn_depth(measured: f64, face: Vec3, floor: Vec3, z: Vec3, drawn: Option<&D
 
 /// The planar faces of `b` parallel to a panel whose frame is `frame` (its material toward
 /// `z`, `t` deep), within its region `own` (or, unfolded, the whole flat's regions), together with
-/// any conical countersinks square to the panel opening from either face. A floor the extrude
-/// `drawn` made is as deep as it ran (see [`drawn_depth`]).
-fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f64, drawn: Option<&Drawn>) -> Result<OnPanel> {
+/// any conical countersinks square to the panel opening from either face. A face within `level`
+/// of one of the panel's faces is that face, no floor. A floor the extrude `drawn` made is as deep
+/// as it ran (see [`drawn_depth`]).
+#[allow(clippy::too_many_arguments)]
+fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f64, level: f64, drawn: Option<&Drawn>) -> Result<OnPanel> {
     struct ConeGroup {
         center: Vec2,
         far: bool,
@@ -163,12 +173,19 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
         z_max: f64,
         faces: Vec<usize>,
     }
+    struct CylGroup {
+        center: Vec2,
+        radius: f64,
+        z_min: f64,
+        z_max: f64,
+    }
     let mut out = OnPanel::default();
     let inv = frame.inverse();
     let size = b.size();
     let sag = (size * 1e-4).max(1e-4);
     let z_tol = tol * 10.0;
     let mut cone_groups: Vec<ConeGroup> = Vec::new();
+    let mut cyl_groups: Vec<CylGroup> = Vec::new();
     for f in 0..q.record().faces.len() {
         match face_surface(b, f) {
             Some(FaceSurface::Plane { normal, .. }) => {
@@ -179,7 +196,7 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 }
                 let Some((plane, face_out)) = crate::sheet_surface_convert::planar_face(b, q, f, tol) else { continue };
                 let depth = (plane.origin - frame.shift).dot(frame.z);
-                if !(depth > -tol && depth < t + tol) {
+                if !(depth > -level && depth < t + level) {
                     continue;
                 }
                 // The panel's chart, at the face's depth.
@@ -197,14 +214,14 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                     continue;
                 }
                 let toward = face_out.dot(frame.z) > 0.0;
-                if depth.abs() <= tol && !toward {
+                if depth.abs() <= level && !toward {
                     out.near.extend(mine);
-                } else if (depth - t).abs() <= tol && toward {
+                } else if (depth - t).abs() <= level && toward {
                     out.far.extend(mine);
-                } else if !toward && depth > tol {
+                } else if !toward && depth > level {
                     let depth = drawn_depth(depth, frame.shift, plane.origin, frame.z, drawn, rounding(b));
                     out.near_floors.extend(mine.into_iter().map(|r| (depth, r)));
-                } else if toward && depth < t - tol {
+                } else if toward && depth < t - level {
                     let depth = drawn_depth(t - depth, frame.shift + frame.z * t, plane.origin, frame.z, drawn, rounding(b));
                     out.far_floors.extend(mine.into_iter().map(|r| (depth, r)));
                 }
@@ -269,25 +286,85 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                     cone_groups.push(ConeGroup { center, far, outer_radius, half_angle, z_min, z_max, faces: vec![f] });
                 }
             }
+            Some(FaceSurface::Cylinder { origin, axis, radius }) if !own.is_empty() => {
+                let a = inv.vector(axis.vec());
+                if Vec2::new(a.x, a.y).len() * size > tol || !(radius.is_finite() && radius > tol) {
+                    continue;
+                }
+                let Some(face) = q.record().faces.get(f) else { continue };
+                let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+                let mut pts_3d = Vec::new();
+                for l in &face.loops {
+                    let Bounds::Edges { edges } = l else { continue };
+                    for oe in edges {
+                        let Some(pts) = q.edge_points(oe.edge as usize, sag) else { continue };
+                        for (_, p) in pts {
+                            let loc = inv.point(p);
+                            z_min = z_min.min(loc.z);
+                            z_max = z_max.max(loc.z);
+                            pts_3d.push(p);
+                        }
+                    }
+                }
+                if !(z_min.is_finite() && z_max.is_finite()) || pts_3d.is_empty() || z_min < -z_tol || z_max > t + z_tol {
+                    continue;
+                }
+                let origin_loc = inv.point(origin);
+                let center = Vec2::new(origin_loc.x, origin_loc.y);
+                let concave = pts_3d.iter().find_map(|p| {
+                    let uv = q.face_uv(f, *p, z_tol)?;
+                    let n = inv.vector(q.face_normal(f, uv)?);
+                    let loc = inv.point(*p);
+                    let radial = Vec2::new(loc.x - center.x, loc.y - center.y);
+                    Some(radial.x * n.x + radial.y * n.y < -0.5 * radius)
+                });
+                if concave != Some(true) {
+                    continue;
+                }
+                if let Some(group) = cyl_groups.iter_mut().find(|g| g.center.dist(center) <= z_tol && (g.radius - radius).abs() <= z_tol) {
+                    group.z_min = group.z_min.min(z_min);
+                    group.z_max = group.z_max.max(z_max);
+                } else {
+                    cyl_groups.push(CylGroup { center, radius, z_min, z_max });
+                }
+            }
             _ => continue,
         }
     }
     for g in cone_groups {
-        let opens = if g.far { (t - g.z_max).abs() <= z_tol } else { g.z_min.abs() <= z_tol };
-        if !opens {
-            continue;
-        }
-        let raw_depth = if g.far { t - g.z_min } else { g.z_max };
-        let depth = if (t - raw_depth).abs() <= z_tol { t } else { raw_depth.clamp(0.0, t) };
+        let raw_hc = if g.far { (t - g.z_max).max(0.0) } else { g.z_min.max(0.0) };
+        let (head_clearance, outer_radius, raw_depth) = if raw_hc <= z_tol {
+            (0.0, g.outer_radius, if g.far { t - g.z_min } else { g.z_max })
+        } else {
+            let r_top = g.outer_radius - raw_hc * g.half_angle.tan();
+            if r_top <= tol {
+                continue;
+            }
+            let has_pocket = cyl_groups.iter().any(|c| {
+                c.center.dist(g.center) <= z_tol
+                    && (c.radius - r_top).abs() <= z_tol
+                    && if g.far {
+                        (t - c.z_max).abs() <= z_tol && c.z_min <= g.z_max + z_tol
+                    } else {
+                        c.z_min.abs() <= z_tol && c.z_max >= g.z_min - z_tol
+                    }
+            });
+            if !has_pocket {
+                continue;
+            }
+            (raw_hc, r_top, g.z_max - g.z_min)
+        };
+        let avail = (t - head_clearance).max(0.0);
+        let depth = if (avail - raw_depth).abs() <= z_tol { avail } else { raw_depth.clamp(0.0, avail) };
         if depth <= z_tol {
             continue;
         }
-        let inner_radius = g.outer_radius - depth * g.half_angle.tan();
+        let inner_radius = outer_radius - depth * g.half_angle.tan();
         if inner_radius <= tol {
             continue;
         }
         out.countersinks
-            .push((Countersink { panel: 0, center: g.center, far: g.far, outer_radius: g.outer_radius, half_angle: g.half_angle, depth }, g.faces));
+            .push((Countersink { panel: 0, center: g.center, far: g.far, outer_radius, half_angle: g.half_angle, depth, head_clearance }, g.faces));
     }
     Ok(out)
 }
@@ -387,7 +464,7 @@ fn lying(
         }
         if !(near && far) {
             return Err(format!(
-                "leaves walls that are not square to the sheet and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)"
+                "{NOT_SQUARE} and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)"
             ));
         }
         if stray {
@@ -454,12 +531,14 @@ fn union(regions: Vec<Region2>, tol: f64) -> Result<Vec<Region2>> {
 }
 
 /// Whether no two of `regions` come within `tol` of each other by their boxes (see [`loop_box`]):
-/// each pair's outlines' boxes are apart, or one lies inside the box of a hole of the other made
-/// of lines and arcs. A hole with any other curve has a box that may reach past it, which says
-/// nothing of what lies inside the hole.
+/// each pair's outlines' boxes, grown by `tol`, are apart, or one's grown box lies inside the box
+/// of a hole of the other made of lines and arcs. The hole's box is not grown: a piece that fills
+/// a hole to within `tol` (a pocket's floor in the hole it leaves in the face it is sunk from, the
+/// same circle a rounding smaller) touches it all round. A hole with any other curve has a box
+/// that may reach past it, which says nothing of what lies inside the hole.
 fn apart(regions: &[Region2], tol: f64) -> bool {
     let bounds = |l: &Loop2| loop_box(l).inflated(tol);
-    let hole = |l: &Loop2| l.segs.iter().all(|s| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })).then(|| bounds(l));
+    let hole = |l: &Loop2| l.segs.iter().all(|s| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })).then(|| loop_box(l));
     let boxes: Vec<(solidcraft_geom::Aabb2, Vec<solidcraft_geom::Aabb2>)> =
         regions.iter().map(|r| (bounds(&r.outer), r.holes.iter().filter_map(hole).collect())).collect();
     let clear =
@@ -522,6 +601,7 @@ fn same_countersinks(a: &[Countersink], b: Vec<&Countersink>, tol: f64) -> bool 
                     && (x.outer_radius - y.outer_radius).abs() <= tol
                     && (x.half_angle - y.half_angle).abs() <= 1e-6
                     && (x.depth - y.depth).abs() <= tol
+                    && (x.head_clearance - y.head_clearance).abs() <= tol
             })
         })
 }
@@ -548,26 +628,39 @@ fn disjoint(list: Vec<Region2>, tol: f64) -> std::result::Result<Vec<Region2>, S
 /// sum of their conical depths reaches `t`, `k_a |p - c_a| + k_b |p - c_b| <= k_a R_a + k_b R_b - t`
 /// with `k = 1 / tan(half_angle)`. Exact circle when coaxial, exact 4-conic ellipse when their
 /// half-angles match, and a smooth fitted closed oval otherwise.
-fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64) -> Option<Region2> {
+fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64) -> std::result::Result<Vec<Region2>, String> {
     let (tan_a, tan_b) = (a.half_angle.tan(), b.half_angle.tan());
     if !(tan_a > 0.0 && tan_b > 0.0 && tan_a.is_finite() && tan_b.is_finite()) {
-        return None;
+        return Ok(Vec::new());
     }
-    if a.depth + b.depth <= t + tol {
-        return None;
+    if a.head_clearance + a.depth + b.head_clearance + b.depth <= t + tol {
+        return Ok(Vec::new());
     }
     let d = a.center.dist(b.center);
     if d >= a.outer_radius + b.outer_radius - tol {
-        return None;
+        return Ok(Vec::new());
     }
     let (ka, kb) = (1.0 / tan_a, 1.0 / tan_b);
-    let rhs = ka * a.outer_radius + kb * b.outer_radius - t;
+    let rhs = ka * a.outer_radius + kb * b.outer_radius + a.head_clearance + b.head_clearance - t;
     if rhs <= tol {
-        return None;
+        return Ok(Vec::new());
     }
+    let clip = |mut regions: Vec<Region2>| -> std::result::Result<Vec<Region2>, String> {
+        for c in [a, b] {
+            if c.head_clearance > 0.0 && !regions.is_empty() {
+                let disc = Region2 { outer: c.outer_loop(), holes: Vec::new() };
+                regions = planar_regions_boolean(&regions, std::slice::from_ref(&disc), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(regions)
+    };
     if d <= tol {
-        let r = rhs / (ka + kb);
-        return (r > tol).then(|| Region2 { outer: Loop2::circle(a.center, r), holes: Vec::new() });
+        let r = (rhs / (ka + kb)).min(if a.head_clearance > 0.0 { a.outer_radius } else { f64::INFINITY }).min(if b.head_clearance > 0.0 {
+            b.outer_radius
+        } else {
+            f64::INFINITY
+        });
+        return Ok(if r > tol { vec![Region2 { outer: Loop2::circle(a.center, r), holes: Vec::new() }] } else { Vec::new() });
     }
     let u = (b.center - a.center) * (1.0 / d);
     let v = Vec2::new(-u.y, u.x);
@@ -575,11 +668,11 @@ fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64
         let semi_major = rhs / (2.0 * ka);
         let semi_focal = 0.5 * d;
         if semi_major <= semi_focal + tol {
-            return None;
+            return Ok(Vec::new());
         }
         let semi_minor = (semi_major * semi_major - semi_focal * semi_focal).max(0.0).sqrt();
         if semi_minor <= tol {
-            return None;
+            return Ok(Vec::new());
         }
         let mid = (a.center + b.center) * 0.5;
         let w = std::f64::consts::FRAC_1_SQRT_2;
@@ -599,18 +692,18 @@ fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64
             ],
         }
         .ccw();
-        return Some(Region2 { outer, holes: Vec::new() });
+        return clip(vec![Region2 { outer, holes: Vec::new() }]);
     }
     // General Cartesian oval `ka |p - c_a| + kb |p - c_b| <= rhs`: strictly convex. Solve its
     // exact interval along the line joining `c_a` and `c_b`, then sample rays around the midpoint.
     let (f0, fd) = (kb * d, ka * d);
     if f0 >= rhs - tol && fd >= rhs - tol {
-        return None;
+        return Ok(Vec::new());
     }
     let x_min = if f0 < rhs { (kb * d - rhs) / (ka + kb) } else { (kb * d - rhs) / (kb - ka) };
     let x_max = if fd < rhs { (rhs + kb * d) / (ka + kb) } else { (rhs - kb * d) / (ka - kb) };
     if !(x_max - x_min > tol) {
-        return None;
+        return Ok(Vec::new());
     }
     let origin = a.center + u * (0.5 * (x_min + x_max));
     let r_hi = (x_max - x_min) + d + a.outer_radius + b.outer_radius;
@@ -631,12 +724,12 @@ fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64
         }
         pts.push(origin + dir * (0.5 * (lo + hi)));
     }
-    let first = pts.first().copied()?;
+    let Some(first) = pts.first().copied() else { return Ok(Vec::new()) };
     pts.push(first);
-    let (Some(head), Some(tail)) = (pts.get(..=N / 2), pts.get(N / 2..)) else { return None };
+    let (Some(head), Some(tail)) = (pts.get(..=N / 2), pts.get(N / 2..)) else { return Ok(Vec::new()) };
     let mut segs = curve_through(head);
     segs.extend(curve_through(tail));
-    (!segs.is_empty()).then(|| Region2 { outer: Loop2 { segs }.ccw(), holes: Vec::new() })
+    if segs.is_empty() { Ok(Vec::new()) } else { clip(vec![Region2 { outer: Loop2 { segs }.ccw(), holes: Vec::new() }]) }
 }
 
 /// Union of the 2D breakthrough regions where opposing countersinks on one panel of thickness `t`
@@ -645,9 +738,7 @@ pub(crate) fn opposing_breakthrough(countersinks: &[Countersink], t: f64, tol: f
     let mut regions = Vec::new();
     for a in countersinks.iter().filter(|c| !c.far) {
         for b in countersinks.iter().filter(|c| c.far) {
-            if let Some(r) = opposing_breakthrough_pair(a, b, t, tol) {
-                regions.push(r);
-            }
+            regions.extend(opposing_breakthrough_pair(a, b, t, tol)?);
         }
     }
     disjoint(regions, tol)
@@ -1383,6 +1474,26 @@ pub(crate) fn lift(base: &Rigid3, r: &Rigid2) -> Rigid3 {
 /// the sheet (see the module docs): the sheet's index, the sheet, and its body built again.
 /// Features that are sheet metal build their sheets themselves, and moves leave a sheet as it is.
 /// Checking each step (`weigh`), each body built again is weighed against the body cut.
+/// How a refusal of walls a cut leaves not square to the sheet begins: walls that lean into the
+/// fibers or don't run through the sheet from face to face. [`absorb`] words it for a fillet or a
+/// chamfer, which leaves such walls only on an edge of the sheet's outline across the thickness.
+pub(crate) const NOT_SQUARE: &str = "leaves walls that are not square to the sheet";
+
+/// Why fillet or chamfer `f` can't be kept on sheet `body`, when what it cut leaves walls not
+/// square to the sheet (#19688): it rounds or chamfers an edge of the sheet's outline across the
+/// thickness, which a sheet has no place for yet; a round through the thickness it does keep.
+fn outline_edge(body: &str, f: &Feature) -> Option<String> {
+    let did = match f.kind {
+        FeatureKind::Fillet { .. } => "rounds",
+        FeatureKind::Chamfer { .. } => "chamfers",
+        _ => return None,
+    };
+    Some(format!(
+        "`{body}`: {} {did} an edge of the sheet's outline across the thickness: a rounded or chamfered outline edge can't be kept in sheet metal yet, so round the corner through the thickness instead",
+        f.name
+    ))
+}
+
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
@@ -1399,7 +1510,8 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 | FeatureKind::Rest { .. }
                 | FeatureKind::BodyTransfer { .. }
                 | FeatureKind::SplitFace { .. }
-                | FeatureKind::Thread { modeled: false, .. }
+                // (a cosmetic thread only marks faces, unless it chamfers its ends)
+                | FeatureKind::Thread { modeled: false, tip: crate::thread_forms::ThreadTip::None, .. }
         )
     {
         return Ok(Vec::new());
@@ -1426,8 +1538,22 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
             continue;
         }
         match cut(&sk, &was, &now, weigh, drawn) {
-            Ok((cut, built)) => out.push((i, Absorbed::Read(Box::new(cut), built))),
-            Err(e) => out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {e}", sk.body, f.name)))),
+            Ok((cut, built)) => {
+                let drilled_tip = matches!(
+                    &f.kind,
+                    FeatureKind::Hole { hole: crate::HoleKind::Drilled { .. } | crate::HoleKind::Counterbore { tip_angle: Some(_), .. }, .. }
+                ) && cut.countersinks.iter().filter(|c| c.head_clearance > 0.0).count()
+                    > sk.countersinks.iter().filter(|c| c.head_clearance > 0.0).count();
+                if drilled_tip {
+                    out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {NOT_SQUARE}: not supported yet (a drill point)", sk.body, f.name))));
+                } else {
+                    out.push((i, Absorbed::Read(Box::new(cut), built)));
+                }
+            }
+            Err(e) => {
+                let why = e.starts_with(NOT_SQUARE).then(|| outline_edge(&sk.body, f)).flatten();
+                out.push((i, Absorbed::Refused(why.unwrap_or_else(|| format!("`{}`: what {} cut {e}", sk.body, f.name)))));
+            }
         }
     }
     Ok(out)
@@ -1446,7 +1572,7 @@ pub(crate) fn cut(
     drawn: Option<&Drawn>,
 ) -> std::result::Result<(SurfaceSheet, Body), String> {
     let walls = made(was, now, tolerance(was));
-    let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn)?;
+    let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was))?;
     // Nothing else may have been cut: a bend's material, or anything the panels' faces don't show.
     if walls.iter().any(|f| !read.claimed.contains(f)) {
         return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
@@ -1490,9 +1616,12 @@ fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shad
 /// A converted sheet `sk`, built as `built`, with the recesses of the faces it was converted
 /// from (of `body`) read onto its flat panels, and its body built again with them. Where the
 /// body's two faces of a panel end apart at its outline (as a bent part drawn with sharp
-/// corners has them), that is how it was drawn, not a cut.
+/// corners has them), that is how it was drawn, not a cut. A face of `body` that Recognize read
+/// as a panel's, within ten of its tolerances (a step of the sheet's side that small), is that
+/// panel's face, no recess.
 pub(crate) fn engraved(sk: &SurfaceSheet, built: &Body, body: &Body) -> Result<(SurfaceSheet, Body)> {
-    let (mut out, _) = onto_panels(sk, built, body, None, None).map_err(DocError::Invalid)?;
+    let level = (body.size() * 1e-6).max(1e-6) * 10.0;
+    let (mut out, _) = onto_panels(sk, built, body, None, None, level).map_err(DocError::Invalid)?;
     if out.recesses.is_empty() && out.countersinks.is_empty() && out.sheet == sk.sheet {
         return Ok((out, built.clone()));
     }
@@ -1727,18 +1856,20 @@ fn holders(sk: &SurfaceSheet, p: usize) -> Vec<Vec2> {
 /// what went through is the shadow they cast: of a bore lying in a flat panel, its band (see
 /// [`lying`]). Reading a converted body's engravings (no `walls`), a panel's walls must be
 /// square, away from its outline. The
-/// extrude `drawn` that made the cut gives the floors it made their depths.
+/// extrude `drawn` that made the cut gives the floors it made their depths. A face of `now` within
+/// `level` of a panel's face is that face (see [`on_panel`]).
 fn onto_panels(
     sk: &SurfaceSheet,
     was: &Body,
     now: &Body,
     walls: Option<&[usize]>,
     drawn: Option<&Drawn>,
+    level: f64,
 ) -> std::result::Result<(SurfaceSheet, Read), String> {
     let strict = walls.is_some();
     let dev = sk.develop().map_err(|e| e.to_string())?;
     let frames = frames(sk, &dev).map_err(|e| e.to_string())?;
-    let (qa, qb) = (Query::new(was.record()), Query::new(now.record()));
+    let (qa, qb) = (Query::of(was), Query::of(now));
     let t = sk.sheet.thickness;
     let tol = tolerance(was);
     let sag = (was.size() * 1e-4).max(1e-4);
@@ -1861,7 +1992,7 @@ fn onto_panels(
         // surfaces too: a wall that leans is not square to the panel, whatever its faces show,
         // except a conical countersink opening square from either face, which the panel keeps.
         let (bands, bored) = lying(now, &qb, frame, t, &here, &panel.name, tol)?;
-        let read = |b: &Body, q: &Query| on_panel(b, q, frame, t, std::slice::from_ref(&region), tol, drawn).map_err(|e| e.to_string());
+        let read = |b: &Body, q: &Query| on_panel(b, q, frame, t, std::slice::from_ref(&region), tol, level, drawn).map_err(|e| e.to_string());
         let (before, after) = (read(was, &qa)?, read(now, &qb)?);
         let cs_faces: BTreeSet<usize> = after.countersinks.iter().flat_map(|(_, faces)| faces.iter().copied()).collect();
         let others: Vec<usize> = here.iter().copied().filter(|f| !bored.contains(f) && !cs_faces.contains(f)).collect();
@@ -1972,7 +2103,7 @@ fn onto_panels(
             return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
         } else {
             return Err(format!(
-                "leaves walls that are not square to the sheet on {}: not supported yet (a rounded or chamfered face edge, a drill point, a hole at a slant)",
+                "{NOT_SQUARE} on {}: not supported yet (a rounded or chamfered face edge, a drill point, a hole at a slant)",
                 panel.name
             ));
         };
@@ -2105,7 +2236,7 @@ fn given_back(
     let loose: Vec<Region2> = sk.loose.iter().filter(|l| l.panel == p).map(|l| l.region.clone()).collect();
     let holes = if loose.is_empty() { holes } else { planar_regions_boolean(&holes, &loose, BoolOp::Cut, tol).map_err(|e| e.to_string())? };
     let t = sk.sheet.thickness;
-    let o = on_panel(now, qb, frame, t, &holes, tol, None).map_err(|e| e.to_string())?;
+    let o = on_panel(now, qb, frame, t, &holes, tol, tol, None).map_err(|e| e.to_string())?;
     if o.near.is_empty() || !o.near_floors.is_empty() || !o.far_floors.is_empty() || !o.countersinks.is_empty() {
         return Ok(None);
     }
@@ -2152,21 +2283,39 @@ fn held(
     let taken = gone.iter().find(|(i, _)| *i == p).map(|(_, g)| g);
     let (Some(taken), Some(at)) = (taken, dev.placements.get(p).copied().flatten()) else { return Ok(true) };
     let own: Vec<Region2> = pieces.iter().filter(|(piece, _)| *piece == Piece::Panel(p)).map(|(_, r)| r.clone()).collect();
-    let taken: Vec<Region2> = taken.iter().map(|r| at.region(r)).collect();
-    let kept = planar_regions_boolean(&own, &taken, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
     let Some(d) = (b - a).normalized() else { return Ok(false) };
     // The panel's side of its tangent line: away from the zone's other line. What lies past the
     // line, beyond the zone's end, is no hold of the bend's.
     let across = Vec2::new(-d.y, d.x);
     let outward = if (c - a).dot(across) > 0.0 { across * -1.0 } else { across };
-    // Far enough that the region below holds all of the panel's pieces on that side.
-    let bounds = std::iter::once(zr).chain(&kept).map(|r| loop_box(&r.outer)).reduce(|x, y| x.union(&y));
+    // The zone lies on the line's other side, so the panel can share only a stretch of the line
+    // with it: what the panel keeps within a strip along the line, as wide as the zone (a
+    // millimetre at least), shares all the line it does. Long enough that the strip runs past
+    // all of the panel's pieces and the zone's along the line.
+    let bounds = std::iter::once(zr).chain(&own).map(|r| loop_box(&r.outer)).reduce(|x, y| x.union(&y));
     let reach = bounds.map_or(0.0, |x| x.size().len()) + (b - a).len() + (c - a).len() + 1.0;
-    let side = Region2 {
-        outer: Loop2::polygon(&[a - d * reach, b + d * reach, b + d * reach + outward * reach, a - d * reach + outward * reach]).ccw(),
+    let width = (c - a).dot(across).abs().max(1.0);
+    let strip = Region2 {
+        outer: Loop2::polygon(&[a - d * reach, b + d * reach, b + d * reach + outward * width, a - d * reach + outward * width]).ccw(),
         holes: Vec::new(),
     };
-    let kept = planar_regions_boolean(&kept, std::slice::from_ref(&side), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+    // A loop whose box (which holds it, see [`loop_box`]) lies clear of the strip's changes
+    // nothing of what is kept in the strip: left out of the booleans, the panel's holes and what
+    // was taken from it far from the line no longer cost them their time (a pattern of hundreds
+    // of cuts in a panel).
+    let window = loop_box(&strip.outer).inflated(tol * 100.0);
+    let reaches = |l: &Loop2| loop_box(l).meets(&window);
+    let own: Vec<Region2> = own
+        .into_iter()
+        .filter(|r| reaches(&r.outer))
+        .map(|mut r| {
+            r.holes.retain(|h| reaches(h));
+            r
+        })
+        .collect();
+    let taken: Vec<Region2> = taken.iter().map(|r| at.region(r)).filter(|r| reaches(&r.outer)).collect();
+    let kept = planar_regions_boolean(&own, &taken, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
+    let kept = planar_regions_boolean(&kept, std::slice::from_ref(&strip), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
     if kept.is_empty() {
         return Ok(false);
     }
@@ -2221,7 +2370,7 @@ fn flat_gone(
         return Ok(None);
     }
     let t = sk.sheet.thickness;
-    let read = |b: &Body, q: &Query| on_panel(b, q, &sk.flat, t, &sk.regions, tol, None).map_err(|e| e.to_string());
+    let read = |b: &Body, q: &Query| on_panel(b, q, &sk.flat, t, &sk.regions, tol, tol, None).map_err(|e| e.to_string());
     let (before, after) = (read(was, qa)?, read(now, qb)?);
     let seen = |own: &[Region2], floors: &[(f64, Region2)]| {
         union(own.iter().cloned().chain(floors.iter().map(|x| x.1.clone())).collect(), tol).map_err(|e| e.to_string())
