@@ -284,7 +284,7 @@ pub fn round_too_small(
 /// A closed edge's two ends are one vertex, so a variable round of it ends there twice: with a
 /// ball of the law's radius at the edge's start and with one of its radius at the edge's end.
 /// A closed blend meeting itself shares one section where its two balls are one within the
-/// body's intersection tolerance (the Join of `docs/generic-blend.md` §4, the gap
+/// body's intersection tolerance (the Join of `docs/generic-blend.md` §3.2, the gap
 /// [`crate::blend::blend_corner::join_within_xsect_tolerance_deg`] holds below it). Past that
 /// tolerance the vertex needs two radii at once, and no round has them.
 ///
@@ -292,9 +292,10 @@ pub fn round_too_small(
 /// whose balls are one is never refused. Both balls touch the same face at the vertex, each
 /// centre its own radius off that face, and a point's distance to a face changes no faster than
 /// the point moves: the centres stand at least `|r0 - r1|` apart, whatever the angle between
-/// the faces. The bound is shrunk by the rounding of the two radii and their difference, eight
-/// `eps` of each radius, before it is compared with the tolerance. A law whose radii are not
-/// finite is left to the trace's own refusals.
+/// the faces. The bound is shrunk by the rounding of the two radii and their difference,
+/// sixteen `eps` of the larger radius (eight of each, without the sum's overflow), before it is
+/// compared with the tolerance. A law whose radii are not finite is left to the trace's own
+/// refusals.
 ///
 /// # Errors
 /// Those of [`edge::is_closed`] and of the law's evaluation at the edge's ends.
@@ -314,7 +315,7 @@ pub fn law_ends_apart(
     if !(start_radius.is_finite() && end_radius.is_finite()) {
         return Ok(None);
     }
-    let rounding = 8.0 * f64::EPSILON * (start_radius.abs() + end_radius.abs());
+    let rounding = 16.0 * f64::EPSILON * start_radius.abs().max(end_radius.abs());
     let apart = (start_radius - end_radius).abs() - rounding;
     let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b);
     Ok((apart >= tolerance).then_some(BlendRefusal::LawEndsApart {

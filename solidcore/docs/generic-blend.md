@@ -827,7 +827,7 @@ Each cause is decided from its own geometry, before the construction that it wou
   and both radii (`blend_refusal::law_ends_apart`). Each ball's centre stands its radius off the
   same face, so the centres stand at least the radii's difference apart whatever the faces' angle:
   a law refused has its balls apart, and one whose radii differ by less than the tolerance is
-  traced as any other.
+  traced as any other. This refusal names no size: what builds is a law whose two ends agree.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 
