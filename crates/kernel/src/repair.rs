@@ -145,6 +145,9 @@ pub struct RepairReport {
     /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
     /// repaired within `gap`.
     pub gap_repaired: Option<crate::GapRepair>,
+    /// Periodic seam crossings, missing seam edges, near-miss seams, and coincident multi-turn
+    /// wound boundaries healed without growing tolerances.
+    pub seam_defects_healed: Option<crate::SeamDefectHeal>,
     /// The heal of those defects failed inside the kernel (a panic it caught), and this is
     /// why: the repair went on without it, from the part as it was.
     pub heal_failed: Option<String>,
@@ -159,6 +162,7 @@ impl RepairReport {
         self.reoriented
             || self.healed.is_some()
             || self.gap_repaired.is_some()
+            || self.seam_defects_healed.is_some()
             || !self.rebuilt.is_empty()
             || !self.sewn.is_empty()
             || self.holes.iter().any(|h| h.patched)
@@ -256,6 +260,40 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
             std::borrow::Cow::Owned(repaired)
         }
         None => std::borrow::Cow::Borrowed(body_step0),
+    };
+    let body_step0b: &Body = &body;
+
+    // 0c. A part SMLib takes whose check still fails: heal periodic seam crossings (#29),
+    // missing seam edges (#31 / Vertexuse #5), near-miss seams (#36), and coincident multi-turn
+    // wound boundaries (SmSurface #6) with zero tolerance growth.
+    let seam_own = report.gap_repaired.as_ref().map_or_else(|| report.healed.as_ref().and_then(|h| h.check.as_ref()), |g| g.check.as_ref());
+    let seam_repaired =
+        if opts.heal_first && body_step0b.smlib().is_ok() && (seam_own.is_some() || (report.healed.is_none() && report.gap_repaired.is_none())) {
+            match crate::tolerance_heal::repair_seam_defects(body_step0b, seam_own) {
+                Ok(crate::tolerance_heal::SeamRepairOutcome::Healed(repaired, seam_report)) => Some((*repaired, seam_report)),
+                Ok(crate::tolerance_heal::SeamRepairOutcome::Unchanged) => None,
+                Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+                Err(KernelError::Internal(e)) => {
+                    log::warn!(target: "repair", "the seam heal failed: kernel internal error: {e}");
+                    if report.heal_failed.is_none() {
+                        report.heal_failed = Some(format!("kernel internal error: {e}"));
+                    }
+                    None
+                }
+                Err(e) => {
+                    log::debug!(target: "repair", "the seam heal could not run: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    let body = match seam_repaired {
+        Some((repaired, seam_report)) => {
+            report.seam_defects_healed = Some(seam_report);
+            std::borrow::Cow::Owned(repaired)
+        }
+        None => std::borrow::Cow::Borrowed(body_step0b),
     };
     let body: &Body = &body;
 
