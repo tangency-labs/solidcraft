@@ -57,7 +57,7 @@ pub const LIST: &str = "xtask/app-geometry.txt";
 /// The crates that are apps or sit between an app and the kernel: the document, the engine, the
 /// UI, file formats, and SolidCraft's own kernel and geometry layers, whose geometry moves into
 /// solidcore.
-pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/ui-egui", "crates/io", "crates/kernel", "crates/geom", "crates/ifc"];
+pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/ui-egui", "crates/io", "crates/kernel", "crates/geom"];
 
 /// The geometry operation `call` is, if it is one.
 fn geometry_use(call: &Call) -> Option<&'static str> {
@@ -172,9 +172,8 @@ fn sites_at(root: &Path, rev: &str, dir: &Path) -> Result<BTreeSet<String>, Stri
         .arg("-C")
         .arg(root)
         .args(["archive", "--format=tar", rev, "--"])
-        // The crates' Rust, and the assets' Rust their `#[path]` modules include. A pathspec that
-        // matches nothing fails the archive, so a crate added since `rev` is left out.
-        .args(present(root, rev, CRATES.iter().chain(&["assets"]).copied()).map(|c| format!(":(glob){c}/**/*.rs")))
+        // The crates' Rust, and the assets' Rust their `#[path]` modules include.
+        .args(CRATES.iter().chain(&["assets"]).map(|c| format!(":(glob){c}/**/*.rs")))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -186,19 +185,6 @@ fn sites_at(root: &Path, rev: &str, dir: &Path) -> Result<BTreeSet<String>, Stri
         return Err(format!("cannot read the crates at {rev}"));
     }
     Ok(scan(dir, true)?.into_keys().collect())
-}
-
-/// The directories of `dirs` that revision `rev` has.
-fn present<'a>(root: &'a Path, rev: &'a str, dirs: impl Iterator<Item = &'a str> + 'a) -> impl Iterator<Item = &'a str> + 'a {
-    dirs.filter(move |d| {
-        Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["cat-file", "-e", &format!("{rev}:{d}")])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
 }
 
 /// Every site under `root`: `<path>:<function>` with the operations it uses, sorted. With
@@ -534,17 +520,5 @@ mod tests {
         if let Ok((rev, _)) = super::base(root, Some("HEAD")) {
             assert!(rev.contains("merge base with HEAD"), "{rev}");
         }
-    }
-
-    /// A crate added to [`CRATES`] that the base does not have yet is left out of the base's
-    /// archive: a pathspec matching nothing would fail `git archive` and with it the check.
-    #[test]
-    fn a_crate_the_base_lacks_is_not_archived() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        if super::present(root, "HEAD", ["xtask"].into_iter()).next().is_none() {
-            return; // no git history to read
-        }
-        let found: Vec<_> = super::present(root, "HEAD", ["xtask", "crates/no-such-crate"].into_iter()).collect();
-        assert_eq!(found, ["xtask"]);
     }
 }
