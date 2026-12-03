@@ -624,7 +624,8 @@ struct BuiltSheet {
 /// [`build`]'s sheet. With `kept`, a view the provider cache holds as it draws now, from the model
 /// as it is, is taken as it was last drawn instead of being drawn again: a command that reads a
 /// sheet the window has drawn projects nothing (#25781). The lines are the ones drawing it again
-/// would give, as a view's job draws as [`build`] does.
+/// would give, as a view's job draws as [`build`] does. A view whose reason was replaced since it
+/// was drawn is drawn again, so the read says all that drawing it says.
 fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64, kept: bool) -> Result<BuiltSheet> {
     let record = sheet_of(drawing, sheet)?;
     let on = views_on(s, drawing, sheet)?;
@@ -633,7 +634,8 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64, kept: bool) -> Result
     let standing = cache.and_then(|_| s.world_state().ok());
     let last_drawn = |id: u64, view: &DrawnView, choice: &Choice| {
         let (cache, state) = (cache?, standing.as_ref()?);
-        (choice.is_placed() && cache.fresh(id, state, view)).then(|| cache.views.get(&id).map(|entry| (entry.drawn.clone(), entry.shows.clone())))?
+        let entry = cache.views.get(&id).filter(|entry| !entry.retold)?;
+        (choice.is_placed() && cache.fresh(id, state, view)).then(|| (entry.drawn.clone(), entry.shows.clone()))
     };
     // Where the design places its parts, as the provider draws them.
     let from_copy = !s.pending_moves.is_empty();
@@ -805,7 +807,7 @@ fn record_built(s: &mut Session, d: &Drawing, recorded: Vec<RecordedView>) {
             cache.serial = cache.serial.wrapping_add(1);
             let serial = cache.serial;
             let pixels = cache.views.remove(&id).map(|e| e.pixels).unwrap_or_default();
-            cache.views.insert(id, Entry { state: state.clone(), shows, view, drawn, marks, serial, pixels });
+            cache.views.insert(id, Entry { state: state.clone(), shows, view, drawn, marks, serial, pixels, retold: false });
         }
         let Some(view_serial) = cache.views.get(&id).map(|e| e.serial) else { continue };
         cache.serial = cache.serial.wrapping_add(1);
@@ -2550,6 +2552,10 @@ struct Entry {
     serial: u64,
     /// Its pictures' pixels, by source, carried over from its last drawing until drawn again.
     pixels: BTreeMap<u64, Pixels>,
+    /// Its reason was replaced when it took a model state that shows the same
+    /// ([`keep_what_shows_the_same`]): what drawing it said besides (a section's uncut parts, a
+    /// hatch left out) is no longer in it, so a command's read draws it again for its words.
+    retold: bool,
 }
 
 /// One picture's pixels as [`step`] drew them, centred on its view as its lines are, or why it
@@ -3700,7 +3706,7 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let serial = cache.serial;
     // Its last pictures show, stale, until they are drawn again.
     let pixels = cache.views.remove(&ticket.view).map(|e| e.pixels).unwrap_or_default();
-    let entry = Entry { state: ticket.state.clone(), shows, view: ticket.resolved, drawn, marks, serial, pixels };
+    let entry = Entry { state: ticket.state.clone(), shows, view: ticket.resolved, drawn, marks, serial, pixels, retold: false };
     cache.views.insert(ticket.view, entry);
     cache.keep_dimensions(dimensions, lines, &ticket.state, serial, &ticket.lettering, ticket.revision);
     #[cfg(test)]
@@ -3839,7 +3845,7 @@ fn keep_what_shows_the_same(s: &mut Session, on: impl Iterator<Item = u64> + Clo
             // A new reason is a new drawing of the view, so the sheet is assembled again.
             if entry.drawn.why != why {
                 cache.serial += 1;
-                (entry.serial, entry.drawn.why) = (cache.serial, why);
+                (entry.serial, entry.drawn.why, entry.retold) = (cache.serial, why, true);
             }
         }
     }

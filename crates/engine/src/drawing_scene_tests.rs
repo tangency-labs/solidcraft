@@ -4129,7 +4129,11 @@ fn a_read_of_a_sheet_takes_the_views_the_window_drew() {
     let (scaled, drawn) = read(&mut s, &d);
     assert_eq!((drawn, &scaled), (2, &bytes(&built(&s, sheet).scene)), "the top view follows its parent's scale");
     super::built_views::take();
-    assert_eq!(read(&mut s, &d), (scaled, 0));
+    assert_eq!(read(&mut s, &d), (scaled.clone(), 0));
+    // A view whose reason was replaced when it took a new model state is drawn again for the read:
+    // what drawing it says besides is not in what was kept.
+    s.drawing_scenes.views.get_mut(&front).unwrap().retold = true;
+    assert_eq!(read(&mut s, &d), (scaled, 1));
 }
 
 /// Only the latest request's lines are taken: asking again leaves the earlier result to be
