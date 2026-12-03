@@ -825,7 +825,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 } else {
                     &shown
                 };
-                Some(ui_kit::text(ui, number, ui_kit::Text::Value(&format!("value:{}", r.name), error)).backing_on_hover_text(&shown))
+                Some(ui_kit::value_cell_with_tooltip(ui, number, &format!("value:{}", r.name), error, &shown))
             }
             COMMENT => {
                 let request = egui::Id::unique(("sc_parameter_comment_expand", self.d.opening, self.salt, &r.name));
@@ -1583,7 +1583,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                         submit = !completed && enter_for(ui, focused_id.is_some());
                         left |= !completed && response.lost_focus();
                     } else {
-                        ui_kit::text(ui, &value, ui_kit::Text::Value("new_value", invalid)).backing_on_hover_text(&value);
+                        ui_kit::text(ui, &value, ui_kit::Text::Value("new_value", invalid));
                     }
                 }
                 COMMENT => {
@@ -2338,6 +2338,76 @@ mod tests {
                 assert!(h.app.params.as_ref().unwrap().renaming.is_some(), "the name still renames by double-click");
             }
         }
+    }
+
+    /// #25751: hovering a parameter value cell (with or without a unit, and in the new-parameter
+    /// row) must show one tooltip box containing the formatted value, never stacked duplicate boxes.
+    #[test]
+    fn parameter_values_show_one_tooltip_without_duplicating_the_value() {
+        fn text_in(shape: &egui::Shape, within: egui::Rect, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) if within.contains(text.pos) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        text_in(shape, within, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (name, expression, unit, expected) in [("with_unit", "140 mm", Some("mm"), "140.0000 mm"), ("unitless", "5", Some(""), "5.0000")] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            let mut params = json!({"name": name, "expression": expression});
+            if let Some(u) = unit {
+                params["unit"] = json!(u);
+            }
+            h.app.run("parameters.add", params).unwrap();
+            h.step(&json!({"start":"parameters.change"})).unwrap();
+            h.frames(6);
+            let at = crate::scenario::handle_at(&format!("dialog:report:value:{name}")).unwrap();
+            h.step(&json!({"move":[at.x,at.y]})).unwrap();
+            h.frames(90);
+            let tooltips: Vec<_> = h.ctx.memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .filter(|layer| layer.order == egui::Order::Tooltip)
+                    .filter_map(|layer| m.area_rect(layer.id))
+                    .collect()
+            });
+            assert_eq!(tooltips.len(), 1, "value cell must not stack tooltips for {name}");
+            let mut texts = Vec::new();
+            for shape in &h.shapes {
+                text_in(&shape.shape, tooltips[0], &mut texts);
+            }
+            assert_eq!(texts.last().map(String::as_str), Some(expected), "tooltip for {name}: {texts:?}");
+            assert_ne!(texts.iter().rev().nth(1).map(String::as_str), Some(expected), "tooltip text must not repeat for {name}: {texts:?}");
+        }
+
+        // New-parameter preview value cell also shows a single tooltip box.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(6);
+        let d = h.app.params.as_mut().unwrap();
+        d.adding = true;
+        d.new_name = "fresh".into();
+        d.new_expr = "25".into();
+        h.frames(6);
+        let at = crate::scenario::handle_at("dialog:report:new_value").unwrap();
+        h.step(&json!({"move":[at.x,at.y]})).unwrap();
+        h.frames(90);
+        let tooltips: Vec<_> = h.ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|layer| layer.order == egui::Order::Tooltip)
+                .filter_map(|layer| m.area_rect(layer.id))
+                .collect()
+        });
+        assert_eq!(tooltips.len(), 1, "new-parameter value cell must not stack tooltips");
     }
 
     fn escape_dialog() -> crate::scenario::Harness {
