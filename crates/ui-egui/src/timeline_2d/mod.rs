@@ -552,8 +552,7 @@ mod tests {
                 assert_eq!(discrete, !elastic);
                 for max in [0.0, 200.0] {
                     for (start, delta) in [(0.0, 40.0), (max, -40.0)] {
-                        let mut timeline = state::Timeline2DState::default();
-                        timeline.scroll_y = start;
+                        let mut timeline = state::Timeline2DState { scroll_y: start, ..Default::default() };
                         timeline.scroll_wheel_y(delta, max, discrete);
                         assert_eq!(timeline.scroll_y, start);
                         assert_eq!(timeline.overscroll_y, if elastic { -delta * 0.35 } else { 0.0 });
