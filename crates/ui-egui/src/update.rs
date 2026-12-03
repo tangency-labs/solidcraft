@@ -1623,5 +1623,9 @@ pub mod install;
 
 #[cfg(test)]
 mod install_tests;
-#[cfg(test)]
+// The updater's behaviour, in a build that has it: the store build (`mas`) leaves it out.
+#[cfg(all(test, not(feature = "mas")))]
 mod tests;
+// What the store build leaves out, and that every other build keeps it.
+#[cfg(test)]
+mod store_tests;
