@@ -1204,8 +1204,9 @@ impl<'t, 's, O: SolutionObject + 't> LsiGlobalSolver<'t, 's, O> {
                     let Some(point) = ignored(leaf.eval.evaluate_point(k, uv))? else {
                         continue;
                     };
-                    let t = ((point - self.line_point).dot(self.line_vector) / speed2)
-                        .clamp(job.interval.min(), job.interval.max());
+                    let t = job
+                        .interval
+                        .clamp_value((point - self.line_point).dot(self.line_vector) / speed2);
                     let Some(Some(hit)) = ignored(surface_local_curve_intersect(
                         k,
                         leaf.eval,
