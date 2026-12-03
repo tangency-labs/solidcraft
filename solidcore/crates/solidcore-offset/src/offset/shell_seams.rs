@@ -30,7 +30,18 @@
 //! axis, whose seam edges' loops are made of seams, closed edges and rims a feature breaks
 //! (a band between two rims, as an extruded circle makes, with a notch cut into a rim: no
 //! hole already crosses the seam), with one inner loop or more, or a feature on a rim, whose
-//! angles are enclosed, that leave a gap. The rim's pieces are the loop's edges on one
+//! angles are enclosed, that leave a gap. A hole whose rim the boolean put through a vertex of
+//! the seam (a radial hole whose wall passes within the tolerance of the seam line) is not an
+//! inner loop but part of the seam's loop, touching it at that vertex; its edges close up among
+//! themselves, and it is a hole like an inner loop ([`touching_holes`]). Left by the turn of
+//! the holes, the shell built a body that fails the check (pointers), and the turn of rims'
+//! features, made only where the first shell is refused, was never tried
+//! (tangency-labs/solidcore#3475). Such a face is not turned back after the shell: the seam
+//! put back on its ruling runs within the tolerance of the hole's rim along a short stretch
+//! instead of through one vertex, the seam's completion splits the rim at both ends of that
+//! stretch (1.5e-3 apart on a Ø4 hole 1e-5 off the seam line), and the piece between, lying
+//! on the seam, is given its trim on the hole's side of the seam, which leaves its loop a
+//! full turn open. It keeps the turned seam, as a face whose turn back fails does. The rim's pieces are the loop's edges on one
 //! parallel of the surface (a circle about its axis); a feature on a rim is every other edge
 //! of the loop and its vertices, a seam's end on the feature included. Where the notch's rim
 //! grows in the offset (a Ø20 cylinder with a Ø2.4 notch on its top rim, shelled 1 in: the
@@ -111,6 +122,9 @@ const TURN: f64 = 2.0 * PI;
 pub(crate) struct TurnedSeam {
     was: Surface,
     turned: Surface,
+    /// Whether [`seams_back`] turns the faces the shell keeps back to `was`: not where the
+    /// face's seam ran through the vertex at which a hole touched it ([`touching_holes`]).
+    back: bool,
 }
 
 /// Why a face is not one whose seam the module turns: the face does not apply, which is
@@ -214,13 +228,13 @@ pub(crate) fn seams_clear_of_loops(
         join_seam_splits(k, b, open, &mut out)?;
     }
     for f in bp1::faces(b, None)? {
-        let (was, placed, rim) = match placement_with(k, b, f, clearance) {
-            Ok((Placement::Turn(placed), rim)) => match b.face(f)?.surface.clone() {
-                Some(was) => (was, *placed, rim),
+        let (was, placed, rim, touching) = match placement_with(k, b, f, clearance) {
+            Ok((Placement::Turn(placed), rim, touching)) => match b.face(f)?.surface.clone() {
+                Some(was) => (was, *placed, rim, touching),
                 // `placement` turns only a face with a surface
                 None => continue,
             },
-            Ok((Placement::Leave(_), _)) => continue,
+            Ok((Placement::Leave(_), ..)) => continue,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(cause) => {
                 out.not_cleared.push(SeamNotTurned { face: f, cause });
@@ -233,6 +247,7 @@ pub(crate) fn seams_clear_of_loops(
                 out.turned.push(TurnedSeam {
                     was,
                     turned: placed,
+                    back: !touching,
                 });
             }
             Some(cause) => out.not_cleared.push(SeamNotTurned { face: f, cause }),
@@ -278,6 +293,7 @@ fn join_seam_splits(
                 out.turned.push(TurnedSeam {
                     was: split.was,
                     turned: split.turned,
+                    back: true,
                 });
             }
             Some(cause) => out.not_cleared.push(SeamNotTurned {
@@ -341,6 +357,9 @@ pub(crate) fn seams_back(
         };
         for t in turned {
             if t.turned.approx_eq(k, now)? {
+                if !t.back {
+                    break;
+                }
                 if let Some(cause) = turn_on_copy(k, b, f, t.was.clone())? {
                     not_restored.push(SeamNotTurned { face: f, cause });
                 }
@@ -388,7 +407,7 @@ pub fn placement(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement> {
         Some(SurfaceKind::Torus(_)) => Clearance::TorusRims(0.0),
         _ => Clearance::Features,
     };
-    placement_with(k, b, f, clearance).map(|(placed, _)| placed)
+    placement_with(k, b, f, clearance).map(|(placed, ..)| placed)
 }
 
 /// [`placement`] with the clearance `clearance`, and whether a rim's feature (not an inner
@@ -403,8 +422,8 @@ fn placement_with(
     b: &mut Brep,
     f: FaceId,
     clearance: Clearance,
-) -> Result<(Placement, bool)> {
-    let leave = |why| Ok((Placement::Leave(why), false));
+) -> Result<(Placement, bool, bool)> {
+    let leave = |why| Ok((Placement::Leave(why), false, false));
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return leave(Leave::NotAClosedCone);
     };
@@ -447,6 +466,7 @@ fn placement_with(
     let mut seam: Option<EdgeId> = None;
     let mut windows: Vec<(f64, f64)> = Vec::new();
     let mut rim = false;
+    let mut touching = false;
     let mut loop_edges: Vec<(Vec<EdgeId>, Vec<EdgeId>)> = Vec::new();
     for lu in b.faceuse(fu)?.loopuses.clone() {
         let mut edges: Vec<EdgeId> = Vec::new();
@@ -503,6 +523,7 @@ fn placement_with(
                 };
                 ends.extend([s, z]);
             }
+            let mut hole: Vec<(EdgeId, VertexId, VertexId)> = Vec::new();
             for &e in &edges {
                 if seams.contains(&e) {
                     continue;
@@ -515,7 +536,8 @@ fn placement_with(
                     continue;
                 }
                 if clearance == Clearance::Holes {
-                    return leave(Leave::NotABand);
+                    hole.push((e, s, z));
+                    continue;
                 }
                 match on_a_parallel(k, b, &position, e)? {
                     Some(true) => continue,
@@ -534,6 +556,15 @@ fn placement_with(
                 }
                 match covered_in_pieces(k, b, &position, e)? {
                     Ok(w) => windows.extend(w),
+                    Err(why) => return leave(why),
+                }
+            }
+            if !hole.is_empty() {
+                match touching_holes(k, b, &position, &hole, &ends)? {
+                    Ok(w) => {
+                        windows.push(w);
+                        touching = true;
+                    }
                     Err(why) => return leave(why),
                 }
             }
@@ -604,7 +635,7 @@ fn placement_with(
         {
             continue;
         }
-        return Ok((Placement::Turn(Box::new(placed)), rim));
+        return Ok((Placement::Turn(Box::new(placed)), rim, touching));
     }
     leave(Leave::NoGap)
 }
@@ -663,6 +694,56 @@ fn covered(
         return Ok(Err(Leave::LoopSpansHalfTurn));
     }
     Ok(Ok(w))
+}
+
+/// The angles [`Clearance::Holes`] keeps the seam clear of for the edges of a seam's loop
+/// that are neither seams nor closed (`edges`, each with its two ends; `seam_ends`: the ends
+/// of the loop's seam edges, one entry per seam edge's end): a hole the loop touches at one
+/// vertex, where a boolean put the hole's rim through a vertex of the seam (a radial hole
+/// whose wall passes within the tolerance of the seam line). Such edges close up among
+/// themselves, every end the end of two of them, none runs along a parallel, and they meet
+/// the seam at one vertex only, which ends two seam edges (the seam runs on through it):
+/// they are the hole's rim, an inner loop joined to the loop at that vertex, enclosed as one
+/// ([`covered`]). Anything else is left as before: a rim a feature breaks
+/// ([`Leave::NotABand`]; a notch's edges run from one piece of the rim to another), and a
+/// hole the seam crosses, which meets it at two vertices.
+///
+/// # Errors
+///
+/// Those of the edges' queries and trimmed B-splines.
+fn touching_holes(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    edges: &[(EdgeId, VertexId, VertexId)],
+    seam_ends: &[VertexId],
+) -> Result<std::result::Result<(f64, f64), Leave>> {
+    let mut ends: Vec<VertexId> = edges.iter().flat_map(|&(_, s, z)| [s, z]).collect();
+    ends.sort_unstable();
+    if ends.chunk_by(|a, z| a == z).any(|run| run.len() % 2 != 0) {
+        return Ok(Err(Leave::NotABand));
+    }
+    ends.dedup();
+    let on_seam: Vec<VertexId> = ends
+        .iter()
+        .copied()
+        .filter(|v| seam_ends.contains(v))
+        .collect();
+    let [touch] = on_seam.as_slice() else {
+        return Ok(Err(Leave::NotABand));
+    };
+    if seam_ends.iter().filter(|&v| v == touch).count() < 2 {
+        return Ok(Err(Leave::NotABand));
+    }
+    for &(e, ..) in edges {
+        match on_a_parallel(k, b, position, e)? {
+            Some(false) => {}
+            Some(true) => return Ok(Err(Leave::NotABand)),
+            None => return Ok(Err(Leave::LoopNotEnclosed)),
+        }
+    }
+    let rim: Vec<EdgeId> = edges.iter().map(|&(e, ..)| e).collect();
+    covered(k, b, position, &rim)
 }
 
 /// Whether edge `e` of a surface of revolution placed by `position` lies on one of
