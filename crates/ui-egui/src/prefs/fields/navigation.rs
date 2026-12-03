@@ -16,9 +16,11 @@ macro_rules! navigation_preferences {
             browser_scroll_wheel: BrowserScrollWheel = BrowserScrollWheel::Automatic, PAGE_NAVIGATION;
             /// The browser's one-time question to make a smooth mouse wheel zoom was answered "don't ask again".
             browser_wheel_hint_dismissed: bool = false, PAGE_NAVIGATION;
-            /// Opt in to rotation through both poles with roll, without the Shift axis-snap spring.
-            /// Independent of mouse bindings; false also preserves existing saved presets' behavior.
-            free_orbit: bool = false, PAGE_NAVIGATION;
+            /// Rotation through both poles with roll, without the Shift axis-snap spring (#25816). On by
+            /// default: most parts have no natural up direction, so keeping one axis upright only gets
+            /// in the way. False is the turntable, which keeps the world's up axis upright and stops at
+            /// the poles; saved preferences and profiles that store false keep it.
+            free_orbit: bool = true, PAGE_NAVIGATION;
             /// A key that, held when a mouse orbit drag starts, makes that drag the other orbit style:
             /// free where the orbit is turntable, turntable where `free_orbit` is on (#20917). `none`
             /// (default), `alt` or `ctrl`. A key the mouse mapping already needs for that orbit does nothing.

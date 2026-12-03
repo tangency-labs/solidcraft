@@ -12754,10 +12754,14 @@ mod tests {
     }
 
     #[test]
-    fn free_orbit_defaults_off_and_follows_preferences_transactions() {
+    fn free_orbit_defaults_on_and_follows_preferences_transactions() {
         let old: Prefs = serde_json::from_value(json!({"nav":"solidworks"})).unwrap();
-        assert!(!old.free_orbit);
+        assert!(old.free_orbit, "free orbit is the default: most parts have no natural up direction (#25816)");
+        let saved: Prefs = serde_json::from_value(json!({"nav":"solidworks","free_orbit":false})).unwrap();
+        assert!(!saved.free_orbit, "a saved turntable stays a turntable");
         let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Navigation","free_orbit":false,"button":"apply"}));
+        assert!(!h.app.preferences.free_orbit);
         h.call("ui.prefs", json!({"open":"Navigation"}));
         h.app.preferences.free_orbit_upright = true;
         h.frames(2);
@@ -12771,11 +12775,12 @@ mod tests {
         assert!(!restored.preferences.free_orbit, "a change that was not applied is not saved (#9730)");
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert!(!h.app.preferences.free_orbit);
-        h.call("ui.prefs", json!({"open":"Navigation","free_orbit":true,"button":"apply"}));
+        h.call("ui.prefs", json!({"open":"Navigation","free_orbit":false,"button":"apply"}));
+        h.call("ui.prefs", json!({"open":"Navigation"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert!(!h.app.preferences.free_orbit);
+        assert!(h.app.preferences.free_orbit, "Defaults restores free orbit");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert!(h.app.preferences.free_orbit);
+        assert!(!h.app.preferences.free_orbit);
     }
 
     #[test]
