@@ -1194,7 +1194,7 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
     };
     let skipped = listed("skipped");
     if !skipped.is_empty() {
-        line.push_str(&format!(" (skipped {})", skipped.join(", ")));
+        line.push_str(&tr!(language, "ui.exported_skipped", items = &skipped.join(", ")));
     }
     app.set_localized_status(line, false);
 }
@@ -3746,16 +3746,16 @@ mod header_report_tests {
         });
         exported(&mut h.app, "part.3dm", &result);
         let (line, _, error) = h.app.status.clone().expect("a status line");
-        assert_eq!(
-            line,
-            tr!(
-                solidcraft_ui_text::Locale::for_language(&h.app.preferences.language),
-                "ui.exported_with_warnings",
-                path = "part.3dm",
-                count = "2",
-                warning = "Pin: written as its mesh, without its name or colour"
-            ) + " (skipped Hidden)"
+        let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+        let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
+        let expected = tr!(
+            language,
+            "ui.exported_with_warnings",
+            path = "part.3dm",
+            count = "2",
+            warning = "Pin: written as its mesh, without its name or colour"
         );
+        assert_eq!(line, expected + &skipped);
         assert!(!error, "a warning, not a failure");
         let messages: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
         assert!(messages.iter().any(|m| m.contains("Pin: written as its mesh")), "{messages:?}");
@@ -3784,16 +3784,16 @@ mod header_report_tests {
         assert_eq!(line, format!("Exported {path}"));
         exported(&mut h.app, &path, &json!({"path": path, "warnings": [sentence], "skipped": ["Hidden"]}));
         let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(
-            line,
-            tr!(
-                solidcraft_ui_text::Locale::for_language(&h.app.preferences.language),
-                "ui.exported_with_warnings",
-                path = &path,
-                count = "1",
-                warning = &stitch
-            ) + " (skipped Hidden)"
+        let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+        let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
+        let expected = tr!(
+            language,
+            "ui.exported_with_warnings",
+            path = &path,
+            count = "1",
+            warning = &stitch
         );
+        assert_eq!(line, expected + &skipped);
     }
 
     /// New designs are saved as `.sc`. A design opened from a `.solidcraft` file is saved back to

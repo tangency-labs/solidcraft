@@ -963,8 +963,10 @@ pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<Str
     if reply.get("link_warning").is_some() {
         return None;
     }
-    // Built in the app's language, not this thread's ambient locale: the direct command paths
-    // (`open_path`, `insert_path_with`) call us outside the frame's language scope.
+    // Both the report and the fallback are built from the thread's locale. The direct command
+    // paths (`open_path`, `insert_path_with`) call us outside the frame's language scope, so enter
+    // it here to keep every sentence in the app's language.
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
