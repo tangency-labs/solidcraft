@@ -785,3 +785,81 @@ fn hole_rims_skip_the_search_between_their_stations() {
     let (sections, _) = blend(&mut k, b, &rims, 0.5, 1);
     assert_eq!(sections, 2 * 32 * rims.len() as u64);
 }
+
+/// #25320: a sharp notch corner's round crosses the cylinder/boss's G1 seam.
+/// Expected volumes are the issue's independent Green-theorem arc integrals,
+/// multiplied by the notch depth 2, rather than measurements of this construction.
+#[test]
+fn notch_round_crosses_tangent_boss_seam() {
+    let mut k = kernel(|_| {});
+    let cy = det::sqrt(24.0_f64 * 24.0 - 7.0 * 7.0);
+    let t = det::atan2(cy, 7.0);
+    let tx = 20.0 * 7.0 / 24.0;
+    let ty = 20.0 * cy / 24.0;
+    let curves = [
+        line((3.0, 24.0), (3.0, cy)),
+        arc((7.0, cy), 4.0, PI, PI + t),
+        line((tx, ty), (0.75 * tx, 0.75 * ty)),
+        arc((0.0, 0.0), 15.0, t, PI - t),
+        line((-0.75 * tx, 0.75 * ty), (-tx, ty)),
+        arc((-7.0, cy), 4.0, -t, 0.0),
+        line((-3.0, cy), (-3.0, 24.0)),
+        line((-3.0, 24.0), (3.0, 24.0)),
+    ];
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let boss = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, -1.0), 20.0, true).unwrap();
+    let cylinder = create_cylinder(&mut k, Point3::new(0.0, 0.0, -20.0), 20.0, 20.0).unwrap();
+    let body = boolean_union(&mut k, cylinder, boss).unwrap();
+    // For the near notch/cylinder intersection at angle a = t - S/20, the
+    // notch centre is at a - alpha: the cosine rule gives cos(alpha) =
+    // (20^2 + 21^2 - 4^2)/(2*20*21). The section does not depend on z.
+    let alpha = det::acos(825.0 / 840.0);
+    for (separation, radius, expected) in [
+        (1.0, 0.5, 25663.545616668),
+        (0.2, 0.5, 25663.549470859),
+        (0.05, 0.5, 25663.554842475),
+        (0.2, 0.3, 25663.585996346),
+    ] {
+        let angle = t - separation / 20.0;
+        let centre_angle = angle - alpha;
+        let notch = create_cylinder(
+            &mut k,
+            Point3::new(
+                21.0 * det::cos(centre_angle),
+                21.0 * det::sin(centre_angle),
+                -2.0,
+            ),
+            4.0,
+            2.0,
+        )
+        .unwrap();
+        let mut rounded =
+            boolean_difference(&mut k, body.clone_standing_for_self().unwrap(), notch).unwrap();
+        let before = volume(&k, &mut rounded);
+        assert!(
+            (before - 25663.610291635).abs() < 1e-5,
+            "S={separation}: unrounded volume {before}"
+        );
+        let e = pick(
+            &k,
+            &rounded,
+            [20.0 * det::cos(angle), 20.0 * det::sin(angle), -1.0],
+        );
+        fillet_edges(&mut k, &mut rounded, &[e], radius, 1, 1, 1.0).unwrap();
+        let after = volume(&k, &mut rounded);
+        assert!(
+            (after - expected).abs() < 1e-5,
+            "S={separation}, r={radius}: rounded volume {after}, expected {expected}"
+        );
+        let validation = solidcore::topology::brep::validation::check_brep(
+            &mut k,
+            &mut rounded,
+            solidcore::topology::brep::validation::CheckLevel::Level2,
+        )
+        .unwrap();
+        assert!(
+            validation.lines().is_empty(),
+            "S={separation}, r={radius}: {validation:?}"
+        );
+    }
+}

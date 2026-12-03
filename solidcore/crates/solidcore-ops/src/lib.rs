@@ -27,7 +27,8 @@
 //! [`pick`] (the edge or vertex nearest a point), [`boolean`], [`stitch`], [`prism`] (planar
 //! region booleans and extrusion, prism sections),
 //! [`cell_grid`] (the cells of a grid over a profile), [`profile`] (line families clipped to a
-//! region), [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
+//! region), [`lines`] (where two lines come closest, where a line crosses a plane),
+//! [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
 //!
 //! Operations change the body they are given, as the kernel does. An application that keeps
 //! its input copies it first ([`Body::copy`]).
@@ -56,10 +57,12 @@ pub mod curve_gap;
 pub mod curve_knots;
 pub mod curve_plane;
 pub mod curve_sweep;
+pub mod cylinder_circle;
 pub mod cylinder_wall;
 pub mod datum;
 pub mod dxf;
 pub mod edge_contacts;
+pub mod endpoint_incidence;
 pub mod error;
 pub mod eval_curve;
 pub mod extend;
@@ -93,6 +96,7 @@ pub mod joint_turn;
 pub mod keep_edge;
 pub mod label;
 pub mod line_split;
+pub mod lines;
 pub mod measure;
 pub mod mesh_edit;
 pub mod mid_joint;

@@ -15,7 +15,10 @@
 //! meets a curved face, along whose own faces the blend's band fits, gets a plan ([`fits`]):
 //! anything else is the executives' to refuse or settle. Two edges whose lines come within
 //! their sections' reaches of each other get no plan: their prisms would cut into each other's
-//! band, which the blend executives settle and the prisms do not.
+//! band, which the blend executives settle and the prisms do not. Two edges on one line between
+//! faces in the same two planes, at one size, carry one prism and are planned
+//! (tangency-labs/solidcraft#12316); where their pieces of it meet, the application finds the
+//! second's band already cut and refuses.
 //!
 //! A concave edge's fill ends where the faces at the edge's ends, carried on, close it. Where
 //! those faces are extrusions along one of the edge's faces' normals (a section extruded, its
@@ -242,7 +245,8 @@ pub fn slab_is_prism(k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
 /// (`kind`): `None` where an edge has no wedge ([`straight_wedge`]), a size is not positive and
 /// finite, the faces are too close to flat or to folded for the section, no face at an edge's
 /// ends is curved or a face of the edge is too narrow for the blend's contact line ([`fits`]),
-/// or two edges' lines come within their sections' reaches of each other.
+/// or two edges' lines come within their sections' reaches of each other and they do not carry
+/// one prism ([`one_prism`]).
 ///
 /// # Errors
 /// The kernel's errors from the wedges and the bounding box.
@@ -280,16 +284,33 @@ pub fn plan(
         }
         plans.push(p);
     }
-    for (i, (a, pa)) in wedges.iter().zip(&plans).enumerate() {
-        for (c, pc) in wedges.iter().zip(&plans).skip(i + 1) {
+    for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
+        for ((c, pc), &dc) in wedges.iter().zip(&plans).zip(each).skip(i + 1) {
             let apart = line_distance(a.start, a.along, c.start, c.along);
-            if apart <= pa.reach + pc.reach + tolerance {
+            if apart <= pa.reach + pc.reach + tolerance
+                && !one_prism([a, c], [da, dc], apart, tolerance)
+            {
                 return Ok(None);
             }
         }
     }
     Ok(Some(plans))
 }
+
+/// Whether two wedges blended `d` carry one prism: their edges lie on one line (`apart` the
+/// lines' distance), between faces in the same two planes, at one size.
+fn one_prism([a, c]: [&StraightWedge; 2], d: [f64; 2], apart: f64, tolerance: f64) -> bool {
+    let same = |u: Vec3, v: Vec3| (u - v).length() <= ONE_PRISM_ANGLE;
+    let [m, n] = [a.normals, c.normals];
+    apart <= tolerance
+        && a.along.cross(c.along).length() <= ONE_PRISM_ANGLE
+        && a.concave == c.concave
+        && (d[0] - d[1]).abs() <= tolerance
+        && ((same(m[0], n[0]) && same(m[1], n[1])) || (same(m[0], n[1]) && same(m[1], n[0])))
+}
+
+/// The most two unit directions may differ by for [`one_prism`] to take them as one.
+const ONE_PRISM_ANGLE: f64 = 1e-9;
 
 /// [`plan`] for one wedge `w`, `d` the distance or radius, `size` the part's.
 fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -> Option<RunOut> {
