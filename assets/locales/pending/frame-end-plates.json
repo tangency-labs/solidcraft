@@ -38,7 +38,7 @@
     "ui.end_plate.delete_hole": "Delete Hole",
     "ui.end_plate.centre_plate": "Centre Plate",
     "ui.end_plate.caption": "{mark} {plate}, seen from outside the end of a {variant}. Dashes: the section, projected",
-    "ui.end_plate.window_hint": "Drag the plate, its edges and holes, click a dimension to type it. Snaps to 5 mm, the section's edges and other holes' centrelines (Alt: 1 mm). H: Hole tool, S: Select, R turns the slots, F switches plate, Del deletes the hole, Esc: Select, then clear the hole, then close",
+    "ui.end_plate.window_hint": "Drag the plate, its edges and holes, click a dimension to type it. Snaps to the Snap step, the section's edges and other holes' centrelines (Alt: no snapping). H: Hole tool, S: Select, R turns the slots, F switches plate, Del deletes the hole, Esc: Select, then clear the hole, then close",
     "ui.end_plate.holes_one": "1 hole",
     "ui.end_plate.holes_other": "{n} holes",
     "ui.end_plate.summary_round": "{plate} {w} × {h} × {t} mm · {holes}, round",
@@ -50,7 +50,11 @@
     "ui.end_plate.profile_thick": "{t} thick",
     "ui.end_plate.pick_refused": "That end doesn't fit: {reason}",
     "error.end_plate_mirrored": "Every hole already has a mirror image across the centreline",
-    "error.end_plate_centred": "The plate is already centred"
+    "error.end_plate_centred": "The plate is already centred",
+    "ui.end_plate.snap_fine_mm": "1 mm",
+    "ui.end_plate.snap_coarse_mm": "5 mm",
+    "ui.end_plate.snap_fine_in": "0.1\"",
+    "ui.end_plate.snap_coarse_in": "0.5\""
   },
   "ja": {
     "cmd.frame.end_plate": "エンドプレート接合",
@@ -91,7 +95,7 @@
     "ui.end_plate.delete_hole": "穴を削除",
     "ui.end_plate.centre_plate": "プレートを中央へ",
     "ui.end_plate.caption": "{mark} {plate}、{variant} の端を外側から見た図。破線: 投影した断面",
-    "ui.end_plate.window_hint": "プレート、その辺、穴をドラッグし、寸法をクリックして値を入力します。5 mm、断面の辺、他の穴の中心線にスナップします (Alt: 1 mm)。H: 穴ツール、S: 選択、R: 長穴の向きを切替、F: プレートを切替、Del: 穴を削除、Esc: 選択に戻る、穴の選択を解除、閉じる",
+    "ui.end_plate.window_hint": "プレート、その辺、穴をドラッグし、寸法をクリックして値を入力します。スナップの刻み、断面の辺、他の穴の中心線にスナップします (Alt: スナップなし)。H: 穴ツール、S: 選択、R: 長穴の向きを切替、F: プレートを切替、Del: 穴を削除、Esc: 選択に戻る、穴の選択を解除、閉じる",
     "ui.end_plate.holes_one": "穴 1 個",
     "ui.end_plate.holes_other": "穴 {n} 個",
     "ui.end_plate.summary_round": "{plate} {w} × {h} × {t} mm · {holes}、丸穴",
@@ -103,7 +107,11 @@
     "ui.end_plate.profile_thick": "厚さ {t}",
     "ui.end_plate.pick_refused": "その端は合いません: {reason}",
     "error.end_plate_mirrored": "すべての穴に中心線を挟んだミラーの穴があります",
-    "error.end_plate_centred": "プレートはすでに中央にあります"
+    "error.end_plate_centred": "プレートはすでに中央にあります",
+    "ui.end_plate.snap_fine_mm": "1 mm",
+    "ui.end_plate.snap_coarse_mm": "5 mm",
+    "ui.end_plate.snap_fine_in": "0.1\"",
+    "ui.end_plate.snap_coarse_in": "0.5\""
   },
   "zh": {
     "cmd.frame.end_plate": "端板连接",
@@ -144,7 +152,7 @@
     "ui.end_plate.delete_hole": "删除孔",
     "ui.end_plate.centre_plate": "板居中",
     "ui.end_plate.caption": "{mark} {plate}，从 {variant} 端部外侧看。虚线：投影的截面",
-    "ui.end_plate.window_hint": "拖动板、板边和孔，单击尺寸以输入数值。捕捉到 5 mm、截面边和其他孔的中心线（Alt：1 mm）。H：孔工具，S：选择，R：旋转槽孔，F：切换板，Del：删除孔，Esc：回到选择、取消选中孔、关闭",
+    "ui.end_plate.window_hint": "拖动板、板边和孔，单击尺寸以输入数值。捕捉到所选步长、截面边和其他孔的中心线（Alt：不捕捉）。H：孔工具，S：选择，R：旋转槽孔，F：切换板，Del：删除孔，Esc：回到选择、取消选中孔、关闭",
     "ui.end_plate.holes_one": "1 个孔",
     "ui.end_plate.holes_other": "{n} 个孔",
     "ui.end_plate.summary_round": "{plate} {w} × {h} × {t} mm · {holes}，圆孔",
@@ -156,7 +164,11 @@
     "ui.end_plate.profile_thick": "厚 {t}",
     "ui.end_plate.pick_refused": "该端部不适合：{reason}",
     "error.end_plate_mirrored": "每个孔都已有关于中心线的镜像孔",
-    "error.end_plate_centred": "板已居中"
+    "error.end_plate_centred": "板已居中",
+    "ui.end_plate.snap_fine_mm": "1 mm",
+    "ui.end_plate.snap_coarse_mm": "5 mm",
+    "ui.end_plate.snap_fine_in": "0.1\"",
+    "ui.end_plate.snap_coarse_in": "0.5\""
   },
   "de": {
     "cmd.frame.end_plate": "Kopfplattenanschluss",
@@ -197,7 +209,7 @@
     "ui.end_plate.delete_hole": "Bohrung löschen",
     "ui.end_plate.centre_plate": "Platte zentrieren",
     "ui.end_plate.caption": "{mark} {plate}, von außen auf das Ende eines {variant} gesehen. Strichlinien: der projizierte Querschnitt",
-    "ui.end_plate.window_hint": "Platte, Kanten und Bohrungen ziehen, auf ein Maß klicken, um es einzugeben. Fängt auf 5 mm, die Kanten des Querschnitts und die Mittellinien anderer Bohrungen (Alt: 1 mm). H: Bohrungswerkzeug, S: Auswählen, R dreht die Langlöcher, F wechselt die Platte, Entf löscht die Bohrung, Esc: Auswählen, dann Bohrung abwählen, dann schließen",
+    "ui.end_plate.window_hint": "Platte, Kanten und Bohrungen ziehen, auf ein Maß klicken, um es einzugeben. Fängt auf den Fangschritt, die Kanten des Querschnitts und die Mittellinien anderer Bohrungen (Alt: kein Fangen). H: Bohrungswerkzeug, S: Auswählen, R dreht die Langlöcher, F wechselt die Platte, Entf löscht die Bohrung, Esc: Auswählen, dann Bohrung abwählen, dann schließen",
     "ui.end_plate.holes_one": "1 Bohrung",
     "ui.end_plate.holes_other": "{n} Bohrungen",
     "ui.end_plate.summary_round": "{plate} {w} × {h} × {t} mm · {holes}, rund",
@@ -209,7 +221,11 @@
     "ui.end_plate.profile_thick": "{t} dick",
     "ui.end_plate.pick_refused": "Dieses Ende passt nicht: {reason}",
     "error.end_plate_mirrored": "Jede Bohrung hat schon ein Spiegelbild über die Mittellinie",
-    "error.end_plate_centred": "Die Platte ist schon zentriert"
+    "error.end_plate_centred": "Die Platte ist schon zentriert",
+    "ui.end_plate.snap_fine_mm": "1 mm",
+    "ui.end_plate.snap_coarse_mm": "5 mm",
+    "ui.end_plate.snap_fine_in": "0.1\"",
+    "ui.end_plate.snap_coarse_in": "0.5\""
   },
   "ko": {
     "cmd.frame.end_plate": "엔드 플레이트 연결",
@@ -250,7 +266,7 @@
     "ui.end_plate.delete_hole": "구멍 삭제",
     "ui.end_plate.centre_plate": "판 가운데 맞춤",
     "ui.end_plate.caption": "{mark} {plate}, {variant} 끝을 바깥에서 본 모습. 점선: 투영한 단면",
-    "ui.end_plate.window_hint": "판, 판 모서리, 구멍을 끌고 치수를 클릭해 값을 입력합니다. 5 mm, 단면 모서리, 다른 구멍의 중심선에 맞춥니다 (Alt: 1 mm). H: 구멍 도구, S: 선택, R: 슬롯 방향 전환, F: 판 전환, Del: 구멍 삭제, Esc: 선택으로, 구멍 선택 해제, 닫기",
+    "ui.end_plate.window_hint": "판, 판 모서리, 구멍을 끌고 치수를 클릭해 값을 입력합니다. 스냅 간격, 단면 모서리, 다른 구멍의 중심선에 맞춥니다 (Alt: 스냅 없음). H: 구멍 도구, S: 선택, R: 슬롯 방향 전환, F: 판 전환, Del: 구멍 삭제, Esc: 선택으로, 구멍 선택 해제, 닫기",
     "ui.end_plate.holes_one": "구멍 1개",
     "ui.end_plate.holes_other": "구멍 {n}개",
     "ui.end_plate.summary_round": "{plate} {w} × {h} × {t} mm · {holes}, 원형",
@@ -262,7 +278,11 @@
     "ui.end_plate.profile_thick": "두께 {t}",
     "ui.end_plate.pick_refused": "이 끝은 맞지 않습니다: {reason}",
     "error.end_plate_mirrored": "모든 구멍에 이미 중심선 대칭 구멍이 있습니다",
-    "error.end_plate_centred": "판이 이미 가운데에 있습니다"
+    "error.end_plate_centred": "판이 이미 가운데에 있습니다",
+    "ui.end_plate.snap_fine_mm": "1 mm",
+    "ui.end_plate.snap_coarse_mm": "5 mm",
+    "ui.end_plate.snap_fine_in": "0.1\"",
+    "ui.end_plate.snap_coarse_in": "0.5\""
   },
   "ar": {
     "cmd.frame.end_plate": "وصلة صفيحة طرفية",
@@ -303,7 +323,7 @@
     "ui.end_plate.delete_hole": "حذف الثقب",
     "ui.end_plate.centre_plate": "توسيط اللوح",
     "ui.end_plate.caption": "{mark} {plate}، كما يُرى من خارج طرف {variant}. الخطوط المتقطعة: المقطع مُسقَطًا",
-    "ui.end_plate.window_hint": "اسحب اللوح وحوافه وثقوبه، وانقر على بُعد لكتابته. يلتقط إلى 5 مم وحواف المقطع وخطوط مراكز الثقوب الأخرى (Alt: ‏1 مم). H: أداة الثقب، S: تحديد، R تدير الفتحات، F تبدّل اللوح، Del تحذف الثقب، Esc: تحديد ثم إلغاء تحديد الثقب ثم إغلاق",
+    "ui.end_plate.window_hint": "اسحب اللوح وحوافه وثقوبه، وانقر على بُعد لكتابته. يلتقط إلى خطوة الالتقاط وحواف المقطع وخطوط مراكز الثقوب الأخرى (Alt: بلا التقاط). H: أداة الثقب، S: تحديد، R تدير الفتحات، F تبدّل اللوح، Del تحذف الثقب، Esc: تحديد ثم إلغاء تحديد الثقب ثم إغلاق",
     "ui.end_plate.holes_one": "ثقب واحد",
     "ui.end_plate.holes_other": "{n} ثقوب",
     "ui.end_plate.summary_round": "{plate} {w} × {h} × {t} مم · {holes}، دائرية",
@@ -315,7 +335,11 @@
     "ui.end_plate.profile_thick": "سماكة {t}",
     "ui.end_plate.pick_refused": "هذا الطرف لا يناسب: {reason}",
     "error.end_plate_mirrored": "لكل ثقب بالفعل صورة معكوسة عبر خط المركز",
-    "error.end_plate_centred": "اللوح في المنتصف بالفعل"
+    "error.end_plate_centred": "اللوح في المنتصف بالفعل",
+    "ui.end_plate.snap_fine_mm": "‏1 مم",
+    "ui.end_plate.snap_coarse_mm": "‏5 مم",
+    "ui.end_plate.snap_fine_in": "0.1\"",
+    "ui.end_plate.snap_coarse_in": "0.5\""
   },
   "he": {
     "cmd.frame.end_plate": "חיבור לוח קצה",
@@ -356,7 +380,7 @@
     "ui.end_plate.delete_hole": "מחיקת חור",
     "ui.end_plate.centre_plate": "מירכוז לוח",
     "ui.end_plate.caption": "{mark} {plate}, במבט מבחוץ על קצה של {variant}. קווים מקווקווים: החתך, מוטל",
-    "ui.end_plate.window_hint": "גררו את הלוח, את שוליו ואת החורים, לחצו על מידה כדי להקליד אותה. נצמד ל־5 מ\"מ, לשולי החתך ולקווי המרכז של חורים אחרים (Alt: ‏1 מ\"מ). H: כלי חור, S: בחירה, R מסובב את החריצים, F מחליף לוח, Del מוחק את החור, Esc: בחירה, ניקוי החור, סגירה",
+    "ui.end_plate.window_hint": "גררו את הלוח, את שוליו ואת החורים, לחצו על מידה כדי להקליד אותה. נצמד לצעד ההצמדה, לשולי החתך ולקווי המרכז של חורים אחרים (Alt: ללא הצמדה). H: כלי חור, S: בחירה, R מסובב את החריצים, F מחליף לוח, Del מוחק את החור, Esc: בחירה, ניקוי החור, סגירה",
     "ui.end_plate.holes_one": "חור אחד",
     "ui.end_plate.holes_other": "{n} חורים",
     "ui.end_plate.summary_round": "{plate} {w} × {h} × {t} מ\"מ · {holes}, עגולים",
@@ -368,7 +392,11 @@
     "ui.end_plate.profile_thick": "עובי {t}",
     "ui.end_plate.pick_refused": "הקצה הזה לא מתאים: {reason}",
     "error.end_plate_mirrored": "לכל חור כבר יש תמונת ראי מעבר לקו המרכז",
-    "error.end_plate_centred": "הלוח כבר ממורכז"
+    "error.end_plate_centred": "הלוח כבר ממורכז",
+    "ui.end_plate.snap_fine_mm": "‏1 מ\"מ",
+    "ui.end_plate.snap_coarse_mm": "‏5 מ\"מ",
+    "ui.end_plate.snap_fine_in": "0.1\"",
+    "ui.end_plate.snap_coarse_in": "0.5\""
   },
   "vi": {
     "cmd.frame.end_plate": "Liên kết tấm đầu",
@@ -409,7 +437,7 @@
     "ui.end_plate.delete_hole": "Xóa lỗ",
     "ui.end_plate.centre_plate": "Căn giữa bản",
     "ui.end_plate.caption": "{mark} {plate}, nhìn từ ngoài đầu của {variant}. Nét đứt: mặt cắt, chiếu xuống",
-    "ui.end_plate.window_hint": "Kéo bản, các cạnh và lỗ, bấm vào một kích thước để nhập. Bắt theo 5 mm, các cạnh mặt cắt và đường tâm lỗ khác (Alt: 1 mm). H: công cụ lỗ, S: chọn, R xoay rãnh, F đổi bản, Del xóa lỗ, Esc: về chọn, bỏ chọn lỗ, rồi đóng",
+    "ui.end_plate.window_hint": "Kéo bản, các cạnh và lỗ, bấm vào một kích thước để nhập. Bắt theo bước bắt, các cạnh mặt cắt và đường tâm lỗ khác (Alt: không bắt). H: công cụ lỗ, S: chọn, R xoay rãnh, F đổi bản, Del xóa lỗ, Esc: về chọn, bỏ chọn lỗ, rồi đóng",
     "ui.end_plate.holes_one": "1 lỗ",
     "ui.end_plate.holes_other": "{n} lỗ",
     "ui.end_plate.summary_round": "{plate} {w} × {h} × {t} mm · {holes}, tròn",
@@ -421,6 +449,10 @@
     "ui.end_plate.profile_thick": "dày {t}",
     "ui.end_plate.pick_refused": "Đầu này không khớp: {reason}",
     "error.end_plate_mirrored": "Mọi lỗ đã có ảnh đối xứng qua đường tâm",
-    "error.end_plate_centred": "Bản đã ở giữa"
+    "error.end_plate_centred": "Bản đã ở giữa",
+    "ui.end_plate.snap_fine_mm": "1 mm",
+    "ui.end_plate.snap_coarse_mm": "5 mm",
+    "ui.end_plate.snap_fine_in": "0.1\"",
+    "ui.end_plate.snap_coarse_in": "0.5\""
   }
 }

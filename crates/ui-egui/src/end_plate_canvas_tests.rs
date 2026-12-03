@@ -138,8 +138,9 @@ fn end_plate_hole_dimensions_to_the_plate_and_the_section() {
     let before = p.clone();
     assert!(set(&mut p, &s, "ex", -1.0).is_err());
     assert_eq!(p, before);
-    // No hole selected: no hole dimensions.
-    assert!(dims(&p, false, &s, &none(), None, 1.0).iter().all(|d| d.hole.is_none()));
+    // No hole selected: only the first hole's size.
+    let keys: Vec<&str> = dims(&p, false, &s, &none(), None, 1.0).iter().filter(|d| d.hole.is_some()).map(|d| d.key).collect();
+    assert_eq!(keys, ["dia"]);
 }
 
 #[test]
@@ -187,7 +188,7 @@ fn hit_finds_a_hole_before_the_plate_edge() {
 fn end_plate_drags_snap_to_the_grid_the_section_and_other_holes() {
     let mut p = params();
     let base = p.clone();
-    let (grid, fine) = (Snap::new(&[], 1.0, false), Snap::new(&[], 1.0, true));
+    let (grid, fine) = (Snap::new(&[], 1.0, Some(5.0)), Snap::new(&[], 1.0, Some(1.0)));
     let hole = |p: &mut Value, at, snap: &Snap| drag_to(p, &base, false, (&Hit::Hole(0), [0.0; 2]), at, &none(), snap);
     hole(&mut p, [12.4, -21.6], &grid);
     assert_eq!(xy(&p, 0), (json!("10 mm"), json!("-20 mm")));
@@ -202,7 +203,7 @@ fn end_plate_drags_snap_to_the_grid_the_section_and_other_holes() {
     hole(&mut p, [35.5, 44.0], &fine);
     assert_eq!(xy(&p, 0), (json!("33 mm"), json!("47 mm")));
     // The section's sides.
-    hole(&mut p, [-29.0, 57.5], &Snap::new(&ibeam(), 1.0, true));
+    hole(&mut p, [-29.0, 57.5], &Snap::new(&ibeam(), 1.0, Some(1.0)));
     assert_eq!(xy(&p, 0), (json!("-32 mm"), json!("60 mm")));
     // An edge stops 10 mm short of the opposite one.
     drag_to(&mut p, &base, false, (&Hit::Edge(Side::X1), [0.0; 2]), [-100.0, 0.0], &none(), &grid);
@@ -219,6 +220,63 @@ fn end_plate_drags_snap_to_the_grid_the_section_and_other_holes() {
     assert_eq!(add_hole(&mut p, [5.0, 7.0], true), Some(0));
     assert_eq!(p["holes"][0], json!({"x": "5 mm", "y": "7 mm", "vertical": true}));
     assert!(vertical(&p, false));
+}
+
+#[test]
+fn end_plate_snap_steps_none_one_and_five_mm_or_tenths_of_an_inch() {
+    assert_eq!([Grid::None, Grid::Fine, Grid::Coarse].map(|g| g.step(false)), [None, Some(1.0), Some(5.0)]);
+    assert_eq!([Grid::None, Grid::Fine, Grid::Coarse].map(|g| g.step(true)), [None, Some(2.54), Some(12.7)]);
+    assert_eq!(Grid::default(), Grid::Coarse);
+    // None: no grid and nothing to line up with, the whole plate moves as far as the pointer.
+    let free = Snap::new(&ibeam(), 1.0, None);
+    assert_eq!((free.at(31.3, 0, [30.0]), free.at(2.0, 1, []), free.step(3.3)), (31.3, 2.0, 3.3));
+    // Inches: 30 mm is 1.18", on 0.1" steps 30.48 mm, on 0.5" steps 25.4 mm.
+    let tenth = Snap::new(&[], 1.0, Grid::Fine.step(true));
+    let half = Snap::new(&[], 1.0, Grid::Coarse.step(true));
+    assert!((tenth.at(30.0, 0, []) - 30.48).abs() < 1e-9 && (half.at(30.0, 0, []) - 25.4).abs() < 1e-9);
+    assert!((half.step(20.0) - 25.4).abs() < 1e-9);
+}
+
+/// The hole's Ø and the slot's centre to centre are dimensions too: typing one sets the plate's
+/// own hole or slot (an unset hole shows the bolt's clearance), the face plate's on the face plate.
+#[test]
+fn end_plate_hole_and_slot_dimensions_set_the_plates_hole_and_slot() {
+    let mut p = params();
+    let of = |p: &Value, face: bool, key: &str| dims(p, face, &[], &none(), None, 1.0).into_iter().find(|d| d.key == key);
+    let dia = of(&p, false, "dia").expect("the first hole's size");
+    assert_eq!((dia.value, dia.hole), (18.0, Some(0)), "M16's clearance");
+    assert!(of(&p, false, "slot").is_none(), "round holes have no slot dimension");
+    apply_dim(&mut p, false, &dia, 20.0, &none()).unwrap();
+    assert_eq!(p["plate"]["hole"], "20 mm");
+    p["slot"] = json!("20 mm");
+    p["holes"][0]["vertical"] = json!(true);
+    let slot = of(&p, false, "slot").expect("a slotted hole");
+    assert_eq!((slot.value, slot.from, slot.to), (20.0, [0.0, 62.0], [0.0, 82.0]));
+    apply_dim(&mut p, false, &slot, 30.0, &none()).unwrap();
+    assert_eq!(p["slot"], "30 mm");
+    // Refused, and nothing changes: nothing, less, not a number, too large, an expression.
+    let before = p.clone();
+    let dia = of(&p, false, "dia").unwrap();
+    for v in [0.0, -1.0, f64::NAN, 2e6] {
+        assert!(apply_dim(&mut p, false, &dia, v, &none()).is_err(), "{v}");
+        assert!(apply_dim(&mut p, false, &slot, v, &none()).is_err(), "{v}");
+    }
+    assert_eq!(p, before);
+    p["plate"]["hole"] = json!("bolt + 2 mm");
+    let dia = of(&p, false, "dia").unwrap();
+    assert_eq!(apply_dim(&mut p, false, &dia, 22.0, &none()), Err(crate::end_plate_geom::driven()));
+    assert_eq!(p["plate"]["hole"], "bolt + 2 mm");
+    // The face plate's own hole and slot.
+    p["plate"]["hole"] = json!("20 mm");
+    crate::dialogs_end_plate::set_face_plate(&mut p, true);
+    p["face_plate"]["hole"] = json!("14 mm");
+    let dia = of(&p, true, "dia").unwrap();
+    assert_eq!(dia.value, 14.0);
+    apply_dim(&mut p, true, &dia, 16.0, &none()).unwrap();
+    let slot = of(&p, true, "slot").unwrap();
+    apply_dim(&mut p, true, &slot, 24.0, &none()).unwrap();
+    assert_eq!((p["face_plate"]["hole"].as_str(), p["face_plate"]["slot"].as_str()), (Some("16 mm"), Some("24 mm")));
+    assert_eq!((p["plate"]["hole"].as_str(), p["slot"].as_str()), (Some("20 mm"), Some("30 mm")));
 }
 
 #[test]
@@ -529,6 +587,35 @@ fn end_plate_typed_hole_dimension_stays_with_its_hole() {
     h.frames_after_preview(3);
     let (p, ..) = canvas(&h, "after");
     assert_eq!(p["holes"], two, "neither hole moves");
+}
+
+/// Edit Plate… sits above the preview, centred, as large as OK; neither the dialog nor the Edit
+/// Plate window reaches over History; the window's Snap switch picks the step, in inches in an
+/// inch design.
+#[test]
+fn end_plate_dialog_and_window_keep_clear_of_history() {
+    let mut h = editor();
+    let history = h.app.shell.history.expect("History is shown");
+    let (_, c, _) = canvas(&h, "open");
+    let (button, preview) = (crate::scenario::rect_of("end_plate:edit_plate").expect("Edit Plate…"), c.preview.unwrap());
+    assert!(button.bottom() <= preview.top(), "above the preview: {button:?} {preview:?}");
+    assert!((button.center().x - preview.center().x).abs() < 1.0, "centred: {button:?} {preview:?}");
+    let ok = crate::scenario::rect_of("dialog:ok").expect("OK");
+    assert_eq!(button.height(), ok.height(), "as high as OK");
+    let dialog = h.app.viewport.dialog_rect.unwrap();
+    assert!(dialog.bottom() <= history.top(), "the dialog {dialog:?} ends above History {history:?}");
+    open_window(&mut h);
+    let window = canvas(&h, "window").1.window_rect.unwrap();
+    assert!(window.bottom() <= history.top(), "the window {window:?} ends above History {history:?}");
+    assert_eq!(canvas(&h, "snap").1.snap, Grid::Coarse);
+    let at = h.widget("1 mm").expect("the Snap switch");
+    h.step(&json!({"click": at})).unwrap();
+    h.frames(2);
+    let c = canvas(&h, "fine").1;
+    assert!(c.snap == Grid::Fine && !c.hole_tool, "{:?}", c.snap);
+    std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+    h.frames(2);
+    assert!(h.widget("0.5\"").is_some() && h.widget("5 mm").is_none(), "inch steps in an inch design");
 }
 
 /// The dialog's preview only shows the plate: a drag and the wheel over it change neither the

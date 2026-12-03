@@ -5,7 +5,7 @@ use crate::dialogs_end_plate::{mm, set_field};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{Document, expr};
 use std::collections::BTreeMap;
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 /// The design's values the type's expressions read ([`Document::evaluation_values`]).
 pub type Vals = BTreeMap<String, expr::Value>;
@@ -14,9 +14,6 @@ pub type Vals = BTreeMap<String, expr::Value>;
 pub(crate) const MAX_HOLES: usize = 64;
 /// The smallest plate side an edge drag leaves, mm (the prototype's).
 pub(crate) const MIN_SIDE: f64 = 10.0;
-/// What drags and new holes snap to, mm: the grid, and with Alt held.
-const GRID: f64 = 5.0;
-const FINE: f64 = 1.0;
 /// How near a coordinate snaps to the centreline, a section edge or another hole's centreline,
 /// points.
 const REACH: f64 = 7.0;
@@ -258,7 +255,9 @@ fn signed(key: &str) -> bool {
 
 /// The dimensions of the plate being edited (the prototype's): width `w` and height `h`, the
 /// plate top above the section's `top`, its centre from the section's centreline `off`, the
-/// corner chamfer `cor` (when there is one); and for the selected hole `sel`: its edge to the
+/// corner chamfer `cor` (when there is one); the plate's hole size `dia` and slot centre to centre
+/// `slot` (when slotted), on the selected hole or else the first; and for the selected hole `sel`:
+/// its edge to the
 /// nearest plate sides `ex` / `ey`, to the nearest section edges across `px` and up or down `py`
 /// (edges its centrelines meet win), to the nearest hole the section doesn't stand between, edge
 /// to edge `nh` and centre to centre `nc`, and its centre from the centreline `hx` and from the
@@ -284,7 +283,8 @@ pub fn dims(params: &Value, face: bool, section: &[Vec<[f64; 2]>], vals: &Vals, 
         out.push(d("cor", p.corner, at, at, [at, [p.x1 + 14.0 * k, p.y1 + 14.0 * k]]));
     }
     let all = holes(params, vals);
-    let Some((i, h)) = sel.and_then(|i| Some((i, (*all.get(i)?)?))) else { return out };
+    let shown = sel.or_else(|| all.iter().position(Option::is_some));
+    let Some((i, h)) = shown.and_then(|i| Some((i, (*all.get(i)?)?))) else { return out };
     let (r, slot) = hole_size(params, face, vals);
     let hd_ = |key, value, from, to, line, away| Dim { key, value, from, to, line, hole: Some(i), away };
     // The slot's half-extents, and which plate sides are nearer.
@@ -292,6 +292,18 @@ pub fn dims(params: &Value, face: bool, section: &[Vec<[f64; 2]>], vals: &Vals, 
     let right_side = p.x1 - (h.x + ex) <= (h.x - ex) - p.x0;
     let top_side = p.y1 - (h.y + ey) <= (h.y - ey) - p.y0;
     let (sx, sy) = (if right_side { 1.0 } else { -1.0 }, if top_side { 1.0 } else { -1.0 });
+    // The size: a leader from the hole's edge towards the plate's middle; the slot's centres,
+    // set off beside the slot.
+    let [a, b] = slot_ends(&h, slot);
+    let edge = [b[0] - sx * r * FRAC_1_SQRT_2, b[1] - sy * r * FRAC_1_SQRT_2];
+    out.push(hd_("dia", 2.0 * r, edge, edge, [edge, [edge[0] - sx * 16.0 * k, edge[1] - sy * 16.0 * k]], [0.0; 2]));
+    if slot > 0.0 {
+        let off = [if h.vertical { -sx * (r + 14.0 * k) } else { 0.0 }, if h.vertical { 0.0 } else { -sy * (r + 14.0 * k) }];
+        out.push(hd_("slot", slot, a, b, [[a[0] + off[0], a[1] + off[1]], [b[0] + off[0], b[1] + off[1]]], [0.0; 2]));
+    }
+    if sel != Some(i) {
+        return out;
+    }
     let (a, b) = (h.x + sx * ex, if right_side { p.x1 } else { p.x0 });
     out.push(hd_("ex", sx * (b - a), [a, h.y], [b, h.y], [[a, h.y], [b, h.y]], [-sx, 0.0]));
     let (a, b) = (h.y + sy * ey, if top_side { p.y1 } else { p.y0 });
@@ -375,13 +387,13 @@ pub(crate) fn shift(params: &mut Value, face: bool, dx: f64, dy: f64, vals: &Val
 
 /// Set dimension `dim` to `value` (mm; a signed one keeps its side unless `value` is negative).
 /// `w` keeps the plate's centre, `h` its top; `top` and `off` move the whole plate; `cor` sets the
-/// corner chamfer; a hole's moves that hole. A plate left under 1 mm, a value out of range, or one
+/// corner chamfer; `dia` and `slot` the plate's hole size and slot; a hole's moves that hole. A plate left under 1 mm, a value out of range, or one
 /// on a field an expression of parameters drives is refused and the parameters stay as they were.
 pub fn apply_dim(params: &mut Value, face: bool, dim: &Dim, value: f64, vals: &Vals) -> Result<(), String> {
     if !value.is_finite() || value.abs() > 1e6 {
         return Err(tr!("error.end_plate_dim_large").into());
     }
-    if matches!(dim.key, "w" | "h" | "nc") && value <= 0.0 {
+    if matches!(dim.key, "w" | "h" | "nc" | "dia" | "slot") && value <= 0.0 {
         return Err(tr!("error.end_plate_dim_positive").into());
     }
     if !signed(dim.key) && value < 0.0 {
@@ -409,6 +421,20 @@ pub fn apply_dim(params: &mut Value, face: bool, dim: &Dim, value: f64, vals: &V
             }
             free
         }
+        ("dia" | "slot", _) => {
+            // The face plate's own, else the end plate's hole and the type's slot.
+            let own = key == "face_plate";
+            let at = match dim.key {
+                "dia" => format!("/{key}/hole"),
+                _ if own => "/face_plate/slot".into(),
+                _ => "/slot".into(),
+            };
+            let free = out.pointer(&at).is_none_or(plain);
+            if free {
+                set_field(&mut out, own, if dim.key == "dia" { "hole" } else { "slot" }, json!(mm(target)));
+            }
+            free
+        }
         ("hx", Some((i, _))) => put(&mut out, &format!("/holes/{i}/x"), target),
         ("hy", Some((i, _))) => put(&mut out, &format!("/holes/{i}/y"), dim.from[1] + target),
         (_, Some((i, h))) => {
@@ -429,31 +455,61 @@ pub fn apply_dim(params: &mut Value, face: bool, dim: &Dim, value: f64, vals: &V
     Ok(())
 }
 
+/// The Edit Plate window's Snap switch: no snapping, 1 mm or 5 mm (0.1" or 0.5" in an inch
+/// design).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Grid {
+    None,
+    Fine,
+    #[default]
+    Coarse,
+}
+
+impl Grid {
+    /// In the switch's order.
+    pub(crate) const ALL: [Grid; 3] = [Grid::None, Grid::Fine, Grid::Coarse];
+
+    /// The grid step, mm: none for no snapping.
+    pub(crate) fn step(self, inch: bool) -> Option<f64> {
+        match (self, inch) {
+            (Grid::None, _) => None,
+            (Grid::Fine, false) => Some(1.0),
+            (Grid::Coarse, false) => Some(5.0),
+            (Grid::Fine, true) => Some(2.54),
+            (Grid::Coarse, true) => Some(12.7),
+        }
+    }
+}
+
 /// Where drags and new holes land: within [`REACH`] points of the centreline (0), a side of the
-/// section or one of `others` it snaps there, else to the 5 mm grid (1 mm with Alt, `fine`).
+/// section or one of `others` it snaps there, else to the `grid`. With no grid (Snap: None, or
+/// Alt held) nothing snaps.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Snap {
     lo: [f64; 2],
     hi: [f64; 2],
     reach: f64,
-    grid: f64,
+    grid: Option<f64>,
 }
 
 impl Snap {
-    pub(crate) fn new(section: &[Vec<[f64; 2]>], scale: f64, fine: bool) -> Snap {
+    pub(crate) fn new(section: &[Vec<[f64; 2]>], scale: f64, grid: Option<f64>) -> Snap {
         let (lo, hi) = section_box(section);
-        Snap { lo, hi, reach: REACH / scale.max(1e-6), grid: if fine { FINE } else { GRID } }
+        Snap { lo, hi, reach: REACH / scale.max(1e-6), grid: grid.filter(|g| *g > 0.0) }
     }
 
     /// `v` along `axis` (0 x, 1 y) snapped.
     pub(crate) fn at(&self, v: f64, axis: usize, others: impl IntoIterator<Item = f64>) -> f64 {
+        if self.grid.is_none() {
+            return v;
+        }
         let fixed = [0.0, self.lo[axis.min(1)], self.hi[axis.min(1)]];
-        others.into_iter().chain(fixed).find(|c| (v - c).abs() < self.reach).unwrap_or_else(|| (v / self.grid).round() * self.grid)
+        others.into_iter().chain(fixed).find(|c| (v - c).abs() < self.reach).unwrap_or_else(|| self.step(v))
     }
 
     /// A whole number of grid steps nearest `v` (a move of the whole plate).
     pub(crate) fn step(&self, v: f64) -> f64 {
-        (v / self.grid).round() * self.grid
+        self.grid.map_or(v, |g| (v / g).round() * g)
     }
 }
 

@@ -25,8 +25,8 @@ use solidcraft_viewport::Camera;
 pub(crate) use crate::end_plate_geom::vertical;
 pub use crate::end_plate_geom::{Dim, Vals, apply_dim, dims};
 use crate::end_plate_geom::{
-    Hole, Snap, add_hole, centre_plate, driven, hole_size, holes, inset, mirror_holes, nearest_clear, outline, plain, plate, plate_key, put_all,
-    section, shift, slot_ends, slot_outline, snap_hole,
+    Grid, Hole, Snap, add_hole, centre_plate, driven, hole_size, holes, inset, mirror_holes, nearest_clear, outline, plain, plate, plate_key,
+    put_all, section, shift, slot_ends, slot_outline, snap_hole,
 };
 
 /// How near a plate edge counts as on it, points.
@@ -115,6 +115,8 @@ pub struct Canvas {
     sel: Option<usize>,
     /// The Hole tool is on (else Select).
     hole_tool: bool,
+    /// The Snap switch: the grid drags and new holes snap to, for the dialog's life.
+    snap: Grid,
     /// The slot direction new holes take while the type has none: what Slot Direction shows.
     pub vertical: bool,
     /// Keys taken for the sketches before the app's shortcuts saw them.
@@ -139,11 +141,17 @@ fn hole_dim(d: &Dim) -> bool {
     d.hole.is_some() && !matches!(d.key, "px" | "py")
 }
 
-/// The label's box: on the line's middle; the corner chamfer's at the leader's end.
+/// Whether the dimension is a leader to its value (the corner chamfer, the hole's size).
+fn leader(d: &Dim) -> bool {
+    matches!(d.key, "cor" | "dia")
+}
+
+/// The label's box: on the line's middle; a leader's at its end, on the side it points to.
 fn label_rect(d: &Dim, view: &View) -> Rect {
     let [a, b] = d.line.map(|q| view.screen(q));
-    if d.key == "cor" {
-        Rect::from_min_size(b + vec2(2.0, -18.0), vec2(64.0, 16.0))
+    if leader(d) {
+        let x = if b.x >= a.x { b.x + 2.0 } else { b.x - 66.0 };
+        Rect::from_min_size(pos2(x, b.y - 18.0), vec2(64.0, 16.0))
     } else {
         Rect::from_center_size(a.lerp(b, 0.5), vec2(46.0, 16.0))
     }
@@ -412,7 +420,7 @@ fn paint_dim(painter: &egui::Painter, view: &View, d: &Dim, ink: Color32, t: &To
     let [a, b] = d.line.map(|q| view.screen(q));
     let label = label_rect(d, view);
     let thin = Stroke::new(1.0, ink);
-    if d.key == "cor" {
+    if leader(d) {
         painter.line_segment([a, b], thin);
     } else if d.value.abs() >= 0.5 {
         for (foot, end) in [(from, a), (to, b)] {
@@ -427,7 +435,11 @@ fn paint_dim(painter: &egui::Painter, view: &View, d: &Dim, ink: Color32, t: &To
             arrow(painter, b, along, ink);
         }
     }
-    let text = if d.key == "cor" { format!("{} × 45°", fmt(d.value)) } else { fmt(d.value.abs()) };
+    let text = match d.key {
+        "cor" => format!("{} × 45°", fmt(d.value)),
+        "dia" => format!("Ø{}", fmt(d.value)),
+        _ => fmt(d.value.abs()),
+    };
     let galley = painter.layout_no_wrap(text, FontId::monospace(t.font_small), ink);
     let at = label.center() - galley.size() / 2.0;
     painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(2.0), 2.0, t.control_fill);
@@ -598,7 +610,9 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
         view = View::of(&cam, rect);
     }
     k.canvas.big.cam = Some(cam);
-    let snap = Snap::new(&section, f64::from(view.scale), ui.input(|i| i.modifiers.alt));
+    // Alt: no snapping while it is held.
+    let grid = if ui.input(|i| i.modifiers.alt) { None } else { k.canvas.snap.step(inch(app)) };
+    let snap = Snap::new(&section, f64::from(view.scale), grid);
     let pointer = response.interact_pointer_pos();
     if let (Some(drag), Some(at)) = (&mut k.canvas.big.drag, pointer)
         && response.dragged()
@@ -703,6 +717,23 @@ fn tool_switch(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     k.canvas.hole_tool = tool == 1;
 }
 
+/// Whether the design's lengths are imperial: the Snap switch offers tenths of an inch.
+fn inch(app: &SolveApp) -> bool {
+    matches!(crate::prefs::unit_scale(&app.session.doc.units).1, "in" | "ft")
+}
+
+/// The Snap switch: None | 1 mm | 5 mm, or None | 0.1" | 0.5" in an inch design; its own id.
+fn snap_switch(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
+    let steps = if inch(app) {
+        [tr!(app, "ui.end_plate.snap_fine_in"), tr!(app, "ui.end_plate.snap_coarse_in")]
+    } else {
+        [tr!(app, "ui.end_plate.snap_fine_mm"), tr!(app, "ui.end_plate.snap_coarse_mm")]
+    };
+    let mut at = Grid::ALL.iter().position(|g| *g == k.canvas.snap).unwrap_or(2);
+    ui.push_id("end_plate_window_snap", |ui| segmented(ui, &mut at, &[tr!(app, "None"), steps[0], steps[1]], Default::default()));
+    k.canvas.snap = Grid::ALL.get(at).copied().unwrap_or_default();
+}
+
 /// `4 × Ø18`, or `4 × Ø18 · Slot c-c 20` for slots: the plate's holes, for the preview.
 fn hole_label(k: &EndPlate, vals: &Vals) -> Option<String> {
     let n = holes(&k.params, vals).len();
@@ -711,7 +742,21 @@ fn hole_label(k: &EndPlate, vals: &Vals) -> Option<String> {
     (n > 0).then(|| if slot > 0.0 { format!("{round} · {} {}", tr!("ui.end_plate.slot"), fmt(slot)) } else { round })
 }
 
-/// The dialog's preview of the plate, then Edit Plate…: fitted to its place every frame, with the
+/// Edit Plate…, centred across `width`, as large as the dialog's OK and Cancel: whether it was
+/// clicked.
+fn edit_plate_button(app: &SolveApp, ui: &mut egui::Ui, width: f32) -> bool {
+    let t = Tokens::get();
+    let label = tr!(app, "ui.end_plate.edit_plate");
+    let text = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(t.font_label), t.text).size().x;
+    let size = vec2((text + 2.0 * t.space_12).min(width), t.form_button_height);
+    let (row, _) = ui.allocate_exact_size(vec2(width, size.y), Sense::hover());
+    let rect = Rect::from_center_size(row.center(), size);
+    crate::scenario::publish_rect("end_plate:edit_plate", rect);
+    let label = egui::RichText::new(label).size(t.font_label);
+    crate::ui_kit::button_at(ui, "end_plate_edit_plate", rect, label, Button::Normal).clicked()
+}
+
+/// Edit Plate…, then the dialog's preview of the plate: fitted to its place every frame, with the
 /// plate's width, height and hole size. It takes no drags, wheel or keys; a click opens Edit Plate.
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     take_keys(k);
@@ -719,6 +764,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     let section = section(k.inspect.as_ref());
     let vals = app.session.doc.evaluation_values();
     let width = ui.available_width();
+    let edit = edit_plate_button(app, ui, width);
     let (rect, response) = ui.allocate_exact_size(vec2(width, width.clamp(240.0, 420.0)), Sense::click());
     k.canvas.preview = Some(rect);
     let view = View::of(&fitted(rect, &k.params, &section, &vals), rect);
@@ -732,7 +778,6 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
         let at = rect.left_top() + vec2(t.space_8, t.space_8);
         painter.text(at, egui::Align2::LEFT_TOP, label, FontId::monospace(t.font_small), t.dimension);
     }
-    let edit = button(ui, tr!(app, "ui.end_plate.edit_plate"), Button::Small).clicked();
     if response.on_hover_cursor(CursorIcon::PointingHand).clicked() || edit {
         k.canvas.window = true;
     }
@@ -749,7 +794,8 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
     };
     let t = Tokens::get();
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
-    let mut bounds = crate::shell::tool_drag_rect(app, vp);
+    // Above History, like the dialog (`dialogs::show`).
+    let mut bounds = crate::shell::bottom_readout_rect(app, crate::shell::tool_drag_rect(app, vp));
     let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
     if let Some(browser) = app.shell.browser.filter(|b| app.ui.show_browser && b.right() < dialog.left()) {
         bounds.min.x = bounds.left().max(browser.right() + gap);
@@ -790,26 +836,30 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
             if button(ui, tr!(app, "ui.fit"), Button::Small).clicked() {
                 k.canvas.big.cam = None;
             }
+            crate::ui_kit::text(ui, tr!(app, "ui.snap"), crate::ui_kit::Text::Inline);
+            ui.allocate_ui(vec2(10.0 * t.space_16, t.control_height), |ui| snap_switch(app, ui, k));
         });
-        // The sketch takes what the caption, the summary and the edge profile leave (as high as
-        // they were last frame; until they are drawn, a guess).
-        let below = k.canvas.below.unwrap_or(PROFILE_HEIGHT + 6.0 * t.control_height);
+        // The sketch takes what the edge profile and the text beside it leave (as high as they
+        // were last frame; until they are drawn, a guess).
+        let below = k.canvas.below.unwrap_or(PROFILE_HEIGHT + 2.0 * t.control_height);
         let room = vec2(ui.available_width() - 2.0 * t.space_8, (ui.available_height() - below).max(200.0));
         ui.horizontal(|ui| {
             ui.add_space(t.space_8);
             sketch(app, ui, k, room);
         });
-        let bottom = ui.horizontal(|ui| {
+        // The edge profile, and the caption, keys and summary beside it.
+        let bottom = ui.horizontal_top(|ui| {
             ui.add_space(t.space_8);
+            let profile = (0.4 * room.x).clamp(120.0, 320.0);
+            ui.allocate_ui(vec2(profile, PROFILE_HEIGHT), |ui| edge_profile(app, ui, k, &vals));
             ui.vertical(|ui| {
-                ui.set_width(room.x);
+                ui.set_width((room.x - profile - ui.spacing().item_spacing.x).max(0.0));
                 crate::ui_kit::text(ui, &caption(app, k), crate::ui_kit::Text::Hint("end_plate_caption"));
                 crate::ui_kit::text(ui, tr!(app, "ui.end_plate.window_hint"), crate::ui_kit::Text::Hint("end_plate_window_hint"));
                 if let Some(e) = &k.canvas.note {
                     status_line(ui, e, StatusTone::Warning);
                 }
                 status_line(ui, &summary(app, k, &vals), StatusTone::Dim);
-                edge_profile(app, ui, k, &vals);
             });
         });
         k.canvas.below = Some(bottom.response.rect.height() + ui.spacing().item_spacing.y);
