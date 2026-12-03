@@ -76,11 +76,7 @@ fn chat_and_report_keep_japanese_composition_across_logic_polls() {
     fn draw(ctx: &egui::Context, text: &mut String, report: bool, events: Vec<egui::Event>, focus: bool) {
         raw_frame(ctx, egui::RawInput { events, ..Default::default() }, |ui| {
             let id = egui::Id::unique("japanese draft");
-            let response = if report {
-                text_area(ui, "Description", id, text, 5, 24_000)
-            } else {
-                assistant_input(ui, id, text, "Message")
-            };
+            let response = if report { text_area(ui, "Description", id, text, 5, 24_000) } else { assistant_input(ui, id, text, "Message") };
             if focus {
                 response.request_focus();
             }
@@ -92,9 +88,7 @@ fn chat_and_report_keep_japanese_composition_across_logic_polls() {
         let mut text = String::new();
         draw(&ctx, &mut text, report, Vec::new(), true);
         draw(&ctx, &mut text, report, typed("説明："), false);
-        let preedit = |text: &str| {
-            vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None })]
-        };
+        let preedit = |text: &str| vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None })];
         draw(&ctx, &mut text, report, preedit("にほん"), false);
         assert_eq!(text, "説明：にほん");
         for _ in 0..4 {
