@@ -500,7 +500,7 @@ fn merge_knot_multiplicities(knots: &mut [Vec<f64>], tol: Option<f64>) -> Result
             reason: "no knot vectors",
         });
     }
-    let mut ms = Vec::with_capacity(knots.len());
+    let mut ms = Vec::new();
     for u in knots.iter() {
         ms.push(sgn(last_index(u, OP)?, OP)?);
     }
