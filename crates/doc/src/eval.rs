@@ -1330,6 +1330,26 @@ impl ModelState {
         self.fitted.get(&feature)?.iter().fold(None, |acc, r| Some(acc.map_or((*r, *r), |(lo, hi): (f64, f64)| (lo.min(*r), hi.max(*r)))))
     }
 
+    /// Exact boxes that hold every bit of material this state's bodies have that the bodies of
+    /// `before` (the state just before the feature that made this one) had not, in each body's
+    /// own coordinates; `None` when that is not known. A body that is the very one of the same
+    /// name in `before` added none, and one a Join made from that body and its tools alone added
+    /// material only inside the tools. Any other body (a new one, one changed another way) is
+    /// not known.
+    pub(crate) fn added_since(&self, before: &ModelState) -> Option<Vec<solidcraft_geom::Aabb3>> {
+        let was: std::collections::HashMap<&str, &Body> = before.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        let mut boxes = Vec::new();
+        for b in &self.bodies {
+            let old = was.get(b.name.as_str());
+            if old.is_some_and(|o| o.same_shape(&b.body)) {
+                continue;
+            }
+            let g = self.grown.get(&b.name).filter(|g| g.to.same_shape(&b.body) && old.is_some_and(|o| o.same_shape(&g.from)))?;
+            boxes.extend_from_slice(g.boxes()?);
+        }
+        Some(boxes)
+    }
+
     /// How the pieces join `feature` split off into bodies of their own touched the others, when
     /// it split any off.
     pub fn kept_separate(&self, feature: u64) -> Option<KeptSeparate> {
@@ -1506,6 +1526,35 @@ pub struct ModelState {
     /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
     /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
     pub(crate) fold_runs: BTreeMap<u64, FoldRun>,
+    /// What a Join made of each body it joined tools to alone, by the body's name: the body
+    /// before and after, and the tools, so a reader can tell where the join can have put
+    /// material ([`ModelState::added_since`]). An entry counts only while both bodies are
+    /// the very ones of the states it is read against.
+    grown: BTreeMap<String, Grown>,
+}
+
+/// A body a Join made from one body and its tools alone: `to` is `from` united with `tools`,
+/// all in the body's own coordinates, so the material `to` has that `from` had not lies in the
+/// tools.
+#[derive(Clone, Debug)]
+struct Grown {
+    from: Body,
+    to: Body,
+    tools: Arc<[Body]>,
+    /// The tools' exact boxes, grown by their tolerance and `to`'s, measured on first use; `None`
+    /// when one cannot be measured.
+    boxes: Arc<OnceLock<Option<Vec<solidcraft_geom::Aabb3>>>>,
+}
+
+impl Grown {
+    fn boxes(&self) -> Option<&[solidcraft_geom::Aabb3]> {
+        self.boxes
+            .get_or_init(|| {
+                let pad = 2.0 * self.to.tolerance() + 1e-6;
+                self.tools.iter().map(|t| more::exact_box(t).map(|b| b.inflated(pad))).collect()
+            })
+            .as_deref()
+    }
 }
 
 /// Resolved geometry of one evaluated [`FeatureKind::SheetFold`], in the folded sheet's component
@@ -1615,6 +1664,7 @@ impl ModelState {
             hole_start_moved,
             dogbones,
             tab_slots,
+            grown,
         } = self;
         ModelState {
             frame_bodies: frame_bodies.clone(),
@@ -1643,6 +1693,7 @@ impl ModelState {
             hole_start_moved: hole_start_moved.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
+            grown: grown.clone(),
         }
     }
 
@@ -4166,7 +4217,7 @@ impl PlacementReads {
                 }
                 None => self.all = true,
             },
-            G::SketchPoint { sketch, .. } | G::SketchCurve { sketch, .. } => match doc.feature(*sketch) {
+            G::SketchPoint { sketch, .. } | G::SketchCurve { sketch, .. } | G::SketchPlane { sketch } => match doc.feature(*sketch) {
                 Some(sk) => {
                     if sk.component != comp
                         || doc.sketch(*sketch).is_ok_and(|s| s.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World))
@@ -11010,6 +11061,17 @@ fn flush_pending_join(state: &mut ModelState, batch: PendingJoin) -> Result<()> 
 /// body, kept under the first one's name; a tool that meets none joins the first target as a
 /// separate piece. A sheet metal body keeps its own identity: only the first body met may be
 /// one. The names of the bodies the tools went into.
+/// Keeps that the body `name` of `state` is `from` joined with `tools` alone (see
+/// [`ModelState::added_since`]), and drops what is kept of bodies that have changed since.
+fn record_grown(state: &mut ModelState, name: &str, from: Body, tools: &[Traced]) {
+    let bodies = &state.bodies;
+    state.grown.retain(|n, g| n != name && bodies.iter().any(|b| b.name == *n && b.body.same_shape(&g.to)));
+    if let Some(to) = bodies.iter().find(|b| b.name == name).map(|b| b.body.clone()) {
+        let tools: Arc<[Body]> = tools.iter().map(|t| t.body.clone()).collect();
+        state.grown.insert(name.to_string(), Grown { from, to, tools, boxes: Arc::default() });
+    }
+}
+
 fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Result<Joined> {
     let mut live: Vec<String> = target_idx.iter().filter_map(|i| state.bodies.get(*i).map(|b| b.name.clone())).collect();
     if live.is_empty() || tools.is_empty() {
@@ -11028,6 +11090,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         if let Some(mb) = state.bodies.iter_mut().find(|b| b.name == *keep) {
             *mb = mb.remade(acc);
         }
+        record_grown(state, keep, base.body, &placed);
         return Ok(Joined { names: vec![keep.clone()], all_apart });
     }
     let mut joined = Vec::new();
@@ -17949,7 +18012,7 @@ pub(crate) fn extent_sides(
 }
 
 /// Operation and targets of a feature that makes tools.
-fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
+pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
     match &f.kind {
         FeatureKind::Extrude { operation, targets, .. }
         | FeatureKind::Form { operation, targets, .. }
@@ -24395,6 +24458,70 @@ fn eval_finger_joint(
 
 /// Adapt the one SolidCore converter's record to the document body. Recognition and faceted
 /// construction both live below the record boundary; document replay only restores state.
+/// A mesh repaired for Convert Mesh's Repair option, refused with what is still wrong when the
+/// repair cannot close it.
+fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_feature_mesh_fit::ops::mesh::MeshRepair> {
+    // A cancelled repair stays a cancelled kernel step (the words of the kernel's own), not a
+    // refusal of the mesh.
+    let repaired = solidcraft_feature_mesh_fit::ops::mesh::repair_mesh(positions, triangles).map_err(|error| {
+        let stopped = kernel::stop_token().is_some_and(|token| token.is_cancelled());
+        if stopped || kernel::watch::cancelled() || crate::progress::cancelled() {
+            DocError::Kernel(kernel::KernelError::Failed("mesh repair cancelled".into()))
+        } else {
+            DocError::Invalid(error.to_string())
+        }
+    })?;
+    let report = &repaired.report;
+    if !report.closed() {
+        // A lone sheet is said to be one: it is no damage the repair failed at.
+        let sheets = match report.sheets_left_open {
+            0 => String::new(),
+            1 => "; one of its holes is the rim of a part flat to within rounding, which may be a lone sheet or a solid too thin to tell, so it was not closed".to_string(),
+            n => format!("; {n} of its holes are the rims of parts flat to within rounding, which may be lone sheets or solids too thin to tell, so they were not closed"),
+        };
+        return Err(DocError::Invalid(format!(
+            "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left{sheets}",
+            report.open_edges, report.crowded_edges
+        )));
+    }
+    Ok(repaired)
+}
+
+#[cfg(test)]
+mod repair_mesh_tests {
+    use super::*;
+
+    #[test]
+    fn a_repair_cancelled_while_it_runs_is_a_cancelled_kernel_step_not_an_invalid_mesh() {
+        let positions = [[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.], [0., 0., 10.], [10., 0., 10.], [10., 10., 10.], [0., 10., 10.]]
+            .map(|[x, y, z]| Vec3::new(x, y, z));
+        // A cube with its top missing.
+        let triangles = [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+        // Stopped at its third check for a stop, inside the repair.
+        let (answer, stopped) = kernel::within_polls(3, || repair_mesh(&positions, &triangles));
+        assert!(stopped);
+        match answer {
+            Err(DocError::Kernel(kernel::KernelError::Failed(why))) => assert_eq!(why, "mesh repair cancelled"),
+            other => panic!("expected a cancelled kernel step, got {other:?}"),
+        }
+        // Not stopped, the same mesh is repaired and closed.
+        let (answer, stopped) = kernel::within_polls(1_000_000, || repair_mesh(&positions, &triangles));
+        assert!(!stopped);
+        assert!(answer.unwrap().report.closed());
+    }
+
+    #[test]
+    fn a_lone_flat_sheet_is_refused_as_one() {
+        // A flat square of two facets: whether it encloses anything cannot be told, and the
+        // refusal says so.
+        let positions = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].map(|[x, y, z]| Vec3::new(x, y, z));
+        match repair_mesh(&positions, &[[0, 1, 2], [0, 2, 3]]) {
+            Err(DocError::Invalid(why)) => assert!(why.contains("flat to within rounding") && why.contains("too thin to tell"), "{why}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+}
+
 fn reconstruct_mesh(
     positions: &[Vec3],
     triangles: &[[u32; 3]],
@@ -26496,7 +26623,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance } => {
+        FeatureKind::MeshConvert { body, tolerance, repair } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -26504,6 +26631,11 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid("activate the mesh body's component before converting it".into()));
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
+            let repaired = if *repair { Some(repair_mesh(positions, triangles)?) } else { None };
+            let (positions, triangles) = match &repaired {
+                Some(solidcraft_feature_mesh_fit::ops::mesh::MeshRepair { positions, triangles, .. }) => (positions.as_slice(), triangles.as_slice()),
+                None => (positions, triangles),
+            };
             let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance)?;
             let converted = converted.with_color(source.body.color());
             let converted = crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind);
