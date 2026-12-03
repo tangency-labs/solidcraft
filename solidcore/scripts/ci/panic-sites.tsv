@@ -510,8 +510,8 @@ crates/solidcore-kernel/src/eval/ray_tensor.rs	Search::derivative_bounds	int-rem
 crates/solidcore-kernel/src/eval/ray_tensor.rs	Search::evaluate	chunks	1	proven	chunks_exact(nu)	Only prove_with reaches these private methods; it validates degree in 1..=16 and sets immutable size=degree+1, so nu is in 2..=17 through every subdivision
 crates/solidcore-kernel/src/eval/ray_tensor.rs	Search::root	f64::clamp	1	proven	clamp(i.lo, i.hi)	The first enclosure is an ordered interval strictly inside (0,1); refinements only keep nonempty interval intersections, so clamp bounds stay finite and ordered
 crates/solidcore-kernel/src/eval/ray_tensor.rs	curve_value	copy_from_slice	1	proven	copy_from_slice(controls)	row is the checked mutable prefix ..controls.len() of the fixed buffer; source and destination lengths are exactly controls.len()
-crates/solidcore-kernel/src/eval/sphere.rs	curve_on_sphere	int-div	1	proven	b / p	degree calls basis_check, which requires 1 <= p <= 16
-crates/solidcore-kernel/src/eval/sphere.rs	curve_on_sphere	int-rem	1	proven	(n - 1) % p	degree calls basis_check, which requires 1 <= p <= 16
+crates/solidcore-kernel/src/eval/sphere.rs	curve_coefficients	int-div	1	proven	b / p	degree calls basis_check, which requires 1 <= p <= 16
+crates/solidcore-kernel/src/eval/sphere.rs	curve_coefficients	int-rem	1	proven	(n - 1) % p	degree calls basis_check, which requires 1 <= p <= 16
 crates/solidcore-kernel/src/eval/sphere.rs	cuts	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/eval/sphere.rs	insert	Vec::insert	1	proven	insert(k + 1, t)	k + 1 < knots.len() checked before insertion
 crates/solidcore-kernel/src/eval/sphere.rs	surface_on_sphere	int-div	1	proven	bu / p	degree calls basis_check for both directions, requiring p and q in 1..=16
