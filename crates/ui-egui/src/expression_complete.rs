@@ -210,9 +210,16 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
     // A unit right after a number (`2 in`, `10 mm`, the form every dialog starts its sizes in)
     // is a unit, not the start of a name: no popup there, so nothing sits over the OK button.
     let number_before = before.is_some_and(|c| c.is_ascii_digit() || c == '.' || c == ')');
+    let suppress_unit = !popup.explicit && number_before && unit_token(&ctx, &popup.word);
+    let wants_completions = !popup.dismissed
+        && (popup.every
+            || (!suppress_unit && (popup.explicit || !popup.word.is_empty()) && !popup.word.chars().next().is_some_and(|c| c.is_ascii_digit())));
+    if wants_completions {
+        crate::params_dialog::request_completions(&ctx);
+    }
     let list = if popup.every {
         every_parameter(&ctx)
-    } else if !popup.explicit && number_before && unit_token(&ctx, &popup.word) {
+    } else if suppress_unit {
         Vec::new()
     } else {
         suggestions_for(&ctx, &popup.word, popup.explicit)

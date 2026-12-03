@@ -75,6 +75,8 @@ pub(crate) struct Counts {
     pub step_joint_solves: usize,
     /// Historical states whose bodies `Model::release_left` had to scan.
     pub release_states_scanned: usize,
+    /// Prior feature states scanned to build `kept_before` during `Model::evaluate`.
+    pub kept_before_scanned: usize,
 }
 
 thread_local! {
@@ -116,6 +118,7 @@ thread_local! {
             join_unions: 0,
             step_joint_solves: 0,
             release_states_scanned: 0,
+            kept_before_scanned: 0,
         })
     };
 }
@@ -221,6 +224,7 @@ pub(crate) fn add(delta: Counts) {
         join_unions,
         step_joint_solves,
         release_states_scanned,
+        kept_before_scanned,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -259,6 +263,7 @@ pub(crate) fn add(delta: Counts) {
         c.join_unions += join_unions;
         c.step_joint_solves += step_joint_solves;
         c.release_states_scanned += release_states_scanned;
+        c.kept_before_scanned += kept_before_scanned;
     });
 }
 
@@ -11507,4 +11512,96 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
     model.evaluate(&doc);
     assert_eq!((model.last_recomputed, model.last_restored), (3, 1), "pattern rebuilds when target changes");
     assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
+}
+
+/// Appending a sketch on a face and projecting one edge of another body must not scan every
+/// historical state for `kept_before` or move every unrelated placed component into the sketch's
+/// frame (#24011).
+#[test]
+fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated_bodies() {
+    use solidcraft_sketch::{LinkKind, LinkSource};
+
+    let mut doc = Document::new("sketch and project cost");
+    let base = doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "box", "corner": [0, 0, 0], "length": "40", "width": "20", "height": "10"
+            }))
+            .unwrap(),
+            Some("Base"),
+        )
+        .unwrap();
+    doc.feature_mut(base).unwrap().component = 0;
+    doc.feature_mut(base).unwrap().body_names = vec!["Base".into()];
+
+    let motor_comp = doc.add_component(Some("Motor"), 0).unwrap();
+    let motor_occ = doc.occurrences.iter_mut().find(|o| o.component == motor_comp).unwrap();
+    motor_occ.transform = rigid(Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let motor_path = vec![motor_occ.id];
+    let motor = doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "box", "corner": [0, 0, 0], "length": "10", "width": "10", "height": "10"
+            }))
+            .unwrap(),
+            Some("Motor"),
+        )
+        .unwrap();
+    doc.feature_mut(motor).unwrap().component = motor_comp;
+    doc.feature_mut(motor).unwrap().body_names = vec!["Motor".into()];
+
+    // 10 unrelated placed components, each with a non-identity transform.
+    for i in 0..10 {
+        let comp = doc.add_component(Some(&format!("Extra {i}")), 0).unwrap();
+        let occ = doc.occurrences.iter_mut().find(|o| o.component == comp).unwrap();
+        occ.transform = rigid(Vec3::new(0.0, 40.0 * (i as f64 + 1.0), 0.0), Vec3::ZERO, Vec3::Z, 0.1 * (i as f64 + 1.0));
+        let b = doc
+            .add_feature(
+                serde_json::from_value(serde_json::json!({
+                    "type": "box", "corner": [0, 0, 0], "length": "8", "width": "8", "height": "8"
+                }))
+                .unwrap(),
+                Some(&format!("ExtraBox{i}")),
+            )
+            .unwrap();
+        doc.feature_mut(b).unwrap().component = comp;
+        doc.feature_mut(b).unwrap().body_names = vec![format!("ExtraBody{i}")];
+    }
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let raw = state.body("Motor").unwrap();
+    let index = raw.body.face_sources().unwrap().iter().position(|s| matches!(s, Some(kernel::FaceSource::Box { axis: 2, high: true, .. }))).unwrap();
+    let world = world_state(&doc, &state).unwrap();
+    let picked = world.body("Motor").unwrap().body.face_plane(index).unwrap();
+    let anchor = doc.capture_face_anchor(raw, index, &picked, &motor_path, 0, &[]).unwrap();
+
+    // 1. Append a sketch on Motor's top face with its auto-projected face link.
+    let face_src = LinkSource::Face { body: raw.name.clone(), at: Vec3::new(105.0, 5.0, 10.0) };
+    let face_res = crate::project::resolve(&doc, &BTreeMap::new(), &world, &picked, LinkKind::Project, &face_src).unwrap();
+    let mut sketch = Sketch::new();
+    let link_id = sketch.add_link(LinkKind::Project, face_src, &face_res.geom).unwrap();
+    if let Some(l) = sketch.links.iter_mut().find(|l| l.id == link_id) {
+        l.face_name = Some(anchor.target.name.clone());
+        l.auto_face = true;
+    }
+    let plane = PlaneRef::Face { plane: picked, at: Vec3::new(105.0, 5.0, 10.0), name: None, anchor: Some(Box::new(anchor)) };
+    let sk_id = doc.add_feature(FeatureKind::Sketch { plane, sketch }, Some("OnMotor")).unwrap();
+    doc.feature_mut(sk_id).unwrap().component = 0;
+
+    let first = counted(|| model.evaluate(&doc));
+    assert!(model.result(sk_id).unwrap().error.is_none(), "{:?}", model.result(sk_id).unwrap().error);
+    assert_eq!(first.kept_before_scanned, 0, "appending a sketch must not scan every historical state: {first:?}");
+    assert!(first.moved <= 1, "sketch on a face must move only its anchored body: {first:?}");
+
+    // 2. Project an edge of Base (a named body in another component): must not move the 10 unrelated bodies.
+    let edge_src = LinkSource::Edge { body: "Base".into(), at: Vec3::new(20.0, 0.0, 10.0) };
+    let edge_res = crate::project::resolve(&doc, &BTreeMap::new(), &world, &picked, LinkKind::Project, &edge_src).unwrap();
+    doc.sketch_mut(sk_id).unwrap().add_link(LinkKind::Project, edge_src, &edge_res.geom).unwrap();
+
+    let second = counted(|| model.evaluate(&doc));
+    assert!(model.result(sk_id).unwrap().error.is_none(), "{:?}", model.result(sk_id).unwrap().error);
+    assert_eq!(second.kept_before_scanned, 0, "projecting an edge must not scan every historical state: {second:?}");
+    assert!(second.moved <= 2, "projecting an edge of Base must not move the 10 unrelated placed components: {second:?}");
 }

@@ -7577,14 +7577,12 @@ impl Model {
         let previous_context = self.context;
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
-        // untouched while a scratch copy evaluates (#19629).
-        let kept_before: std::collections::HashSet<usize> = self
-            .results
-            .iter()
-            .map(|r| &r.state)
-            .chain(rolled_results.values().map(|(_, _, r)| &r.state))
-            .flat_map(|s| s.bodies.iter().map(|b| b.body.solid_id()))
-            .collect();
+        // untouched while a scratch copy evaluates (#19629). Built lazily only when a body
+        // newly introduced in this pass is superseded by a later feature in the same pass,
+        // avoiding an O(features × bodies) scan on every incremental edit (#24011).
+        let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
+        let mut kept_before: Option<std::collections::HashSet<usize>> = None;
+        let mut built_this_pass: std::collections::HashSet<usize> = std::collections::HashSet::new();
         self.context = base_ctx;
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
@@ -8294,17 +8292,46 @@ impl Model {
                         // Release kernel forms of bodies newly built in this pass once a later
                         // feature supersedes them so long timelines do not keep every intermediate
                         // SMLib/ops form live simultaneously.
-                        for prev in &before.bodies {
-                            let mut cur = Some(&prev.body);
-                            while let Some(body) = cur {
-                                let id = body.solid_id();
-                                if !kept_before.contains(&id) && !state.bodies.iter().any(|b| b.body.solid_id() == id) {
-                                    body.release_kernel_form();
-                                    // A check still running may make this form again: see `let_go`.
-                                    if checks.running() {
-                                        let_go.push((id, body.kernel_forms()));
+                        let unchanged_prefix = state.bodies.len() >= before.bodies.len()
+                            && before.bodies.iter().zip(&state.bodies).all(|(a, b)| a.body.solid_id() == b.body.solid_id());
+                        if !built_this_pass.is_empty() && !unchanged_prefix {
+                            let state_ids: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+                            for prev in &before.bodies {
+                                let mut cur = Some(&prev.body);
+                                while let Some(body) = cur {
+                                    let id = body.solid_id();
+                                    if built_this_pass.contains(&id) && !state_ids.contains(&id) {
+                                        let kept = kept_before.get_or_insert_with(|| {
+                                            #[cfg(test)]
+                                            cost_tests::count(|c| c.kept_before_scanned += self.results.len());
+                                            self.results
+                                                .iter()
+                                                .map(|r| &r.state)
+                                                .chain(rolled_states.iter())
+                                                .flat_map(|s| s.bodies.iter().map(|b| b.body.solid_id()))
+                                                .collect()
+                                        });
+                                        if !kept.contains(&id) {
+                                            body.release_kernel_form();
+                                            // A check still running may make this form again: see `let_go`.
+                                            if checks.running() {
+                                                let_go.push((id, body.kernel_forms()));
+                                            }
+                                        }
                                     }
+                                    cur = body.rounds().map(|(earlier, _)| earlier);
                                 }
+                            }
+                        }
+                        // Record bodies introduced or changed by this feature so a later feature
+                        // in the same pass knows whether any superseded body was built here.
+                        for (idx, b) in state.bodies.iter().enumerate() {
+                            if before.bodies.get(idx).is_some_and(|prev| prev.body.solid_id() == b.body.solid_id()) {
+                                continue;
+                            }
+                            let mut cur = Some(&b.body);
+                            while let Some(body) = cur {
+                                built_this_pass.insert(body.solid_id());
                                 cur = body.rounds().map(|(earlier, _)| earlier);
                             }
                         }
@@ -25350,19 +25377,26 @@ fn eval_sketch(
     lost_names: crate::project::LostNames,
 ) -> Result<()> {
     let anchor = crate::face_anchor::plane_face_anchor(plane);
-    let anchor_only = |anchor: &crate::FaceAnchor| {
-        !plane_outer_reads_geometry(plane)
-            && !sketch.wire_constraints.iter().any(|c| c.kind.model_plane().is_some())
-            && sketch.links.iter().all(|l| {
-                link_reads_own_frames(l)
-                    || (l.auto_face
-                        && l.placement.is_none()
-                        && l.sketch_placements.is_empty()
-                        && matches!(&l.source, solidcraft_sketch::LinkSource::Face { body, .. } if *body == anchor.target.body))
-            })
+    let named = sketch.linked_bodies();
+    let link_bodies_known = |l: &solidcraft_sketch::Link| {
+        link_reads_own_frames(l)
+            || match &l.source {
+                solidcraft_sketch::LinkSource::Edge { body, .. }
+                | solidcraft_sketch::LinkSource::Face { body, .. }
+                | solidcraft_sketch::LinkSource::Body { body }
+                | solidcraft_sketch::LinkSource::Vertex { body, .. }
+                | solidcraft_sketch::LinkSource::OnSurface { body, .. }
+                | solidcraft_sketch::LinkSource::Iso { body, .. }
+                | solidcraft_sketch::LinkSource::Spun { body, .. } => !body.is_empty(),
+                solidcraft_sketch::LinkSource::Origin => true,
+                _ => false,
+            }
     };
+    let anchor_bodies_only = !plane_outer_reads_geometry(plane)
+        && !sketch.wire_constraints.iter().any(|c| c.kind.model_plane().is_some())
+        && sketch.links.iter().all(link_bodies_known);
     let fst = match anchor {
-        Some(anchor) if anchor_only(anchor) => crate::anchor_frame::state_for_face_anchor_only(doc, st, anchor, f.component)?,
+        Some(anchor) if anchor_bodies_only => crate::anchor_frame::state_for_face_anchor_bodies(doc, st, anchor, f.component, &named)?,
         Some(anchor) => crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?,
         // A sketch that reads no geometry (a fixed plane, no projections) needs no other
         // component's bodies moved into its frame: placing every body of a large
@@ -25377,7 +25411,6 @@ fn eval_sketch(
         None => state_in_frame(doc, st, f.component)?,
     };
     // A further placement a link reads is placed in its frame too (#9957).
-    let named = sketch.linked_bodies();
     let fst = match anchor.map(|anchor| anchor.author_frame(doc, f.component)) {
         _ if named.is_empty() => fst,
         Some(Ok(frame)) => with_placed_copies(doc, st, fst, &frame, &named),

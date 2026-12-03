@@ -186,6 +186,9 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
             let inverse = mat_inverse(&frame).ok_or_else(|| bad(cmd, "invalid selected face frame"))?;
             let local_point = apply_point(&inverse, point);
             let tolerance = (body.body.size() * 1e-4).max(1e-5);
+            if !body_could_hold_point(&body.body, local_point, tolerance) {
+                continue;
+            }
             // The cost of asking a body for its faces grows with their number (a large body of
             // B-spline faces is the slow case), so each body is charged by its faces.
             work = work.saturating_add(body.body.face_count());
@@ -385,6 +388,285 @@ pub(in crate::cmd) fn pick_owner(s: &Session, value: &Value, captured: &PlaneRef
         return Ok(state.body(body).map(|body| doc.model_body_component(body)).map(|component| (component, doc.first_path(component))));
     }
     Ok(anchor(captured).map(|anchor| (anchor.component, anchor.path.clone())))
+}
+
+/// Whether `body` could hold a B-rep face within `tolerance` of `p`, checked from its exact
+/// record (or held kernel bounds) without building SMLib or solidcore-ops forms (#24011).
+/// Returns `true` whenever a conservative bound cannot be proved directly from the record so no
+/// candidate face is ever skipped.
+fn body_could_hold_point(body: &solidcraft_kernel::Body, p: solidcore_record::Vec3, tolerance: f64) -> bool {
+    if body.is_mesh() {
+        return false;
+    }
+    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && tolerance.is_finite() && tolerance >= 0.0) {
+        return true;
+    }
+    if body.held_body().is_some() {
+        let Ok(bb) = body.exact_bounds() else { return true };
+        if bb.is_empty() || !(bb.min.is_finite() && bb.max.is_finite()) {
+            return true;
+        }
+        let margin = tolerance + body.ray_tolerance().max(0.0) * 2.0;
+        return !(p.x < bb.min.x - margin
+            || p.x > bb.max.x + margin
+            || p.y < bb.min.y - margin
+            || p.y > bb.max.y + margin
+            || p.z < bb.min.z - margin
+            || p.z > bb.max.z + margin);
+    }
+    if body.has_pending_lazy_record() {
+        return true;
+    }
+    let rec = body.record();
+    if rec.faces.is_empty() {
+        return false;
+    }
+    let Some((lo, hi, tol)) = record_conservative_bounds(rec) else {
+        return true;
+    };
+    let margin = tolerance + tol * 2.0;
+    !(p.x < lo[0] - margin || p.x > hi[0] + margin || p.y < lo[1] - margin || p.y > hi[1] + margin || p.z < lo[2] - margin || p.z > hi[2] + margin)
+}
+
+/// Conservative axis-aligned box containing every face, edge and vertex of `rec`, plus the
+/// largest record/edge tolerance. Uses only exact record data (convex hulls and analytic surface
+/// bounds, never display meshes); returns `None` for any face or curve whose conservative box is
+/// not directly bounded here.
+fn record_conservative_bounds(rec: &solidcore_record::brep::Brep) -> Option<([f64; 3], [f64; 3], f64)> {
+    use solidcore_record::brep::{Curve, Frame, Loop, Surface};
+
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut max_tol = if rec.tolerance.is_finite() && rec.tolerance > 0.0 { rec.tolerance } else { 0.0 };
+
+    let frame_z = |f: &Frame| -> [f64; 3] {
+        [
+            f.x_axis[1] * f.y_axis[2] - f.x_axis[2] * f.y_axis[1],
+            f.x_axis[2] * f.y_axis[0] - f.x_axis[0] * f.y_axis[2],
+            f.x_axis[0] * f.y_axis[1] - f.x_axis[1] * f.y_axis[0],
+        ]
+    };
+
+    let add_pt = |lo: &mut [f64; 3], hi: &mut [f64; 3], pt: [f64; 3]| -> bool {
+        if !(pt[0].is_finite() && pt[1].is_finite() && pt[2].is_finite()) {
+            return false;
+        }
+        for k in 0..3 {
+            lo[k] = lo[k].min(pt[k]);
+            hi[k] = hi[k].max(pt[k]);
+        }
+        true
+    };
+
+    let add_nurbs_surface = |lo: &mut [f64; 3], hi: &mut [f64; 3], surface: &Surface| -> bool {
+        match surface {
+            Surface::Spline { points, .. } => {
+                let mut any = false;
+                for row in points {
+                    for pt in row {
+                        if !add_pt(lo, hi, *pt) {
+                            return false;
+                        }
+                        any = true;
+                    }
+                }
+                any
+            }
+            Surface::RationalSpline { homogeneous, .. } => {
+                let mut any = false;
+                for row in homogeneous {
+                    for h in row {
+                        let w = h[3];
+                        if !(w.is_finite() && w > 0.0) {
+                            return false;
+                        }
+                        if !add_pt(lo, hi, [h[0] / w, h[1] / w, h[2] / w]) {
+                            return false;
+                        }
+                        any = true;
+                    }
+                }
+                any
+            }
+            _ => false,
+        }
+    };
+
+    for v in &rec.vertices {
+        if !add_pt(&mut lo, &mut hi, v.point) {
+            return None;
+        }
+    }
+
+    for e in &rec.edges {
+        if e.tolerance.is_finite() && e.tolerance > max_tol {
+            max_tol = e.tolerance;
+        }
+        match e.parameters() {
+            Curve::Line { start, end } => {
+                for t in e.interval {
+                    if !t.is_finite() {
+                        return None;
+                    }
+                    let pt = [start[0] + t * (end[0] - start[0]), start[1] + t * (end[1] - start[1]), start[2] + t * (end[2] - start[2])];
+                    if !add_pt(&mut lo, &mut hi, pt) {
+                        return None;
+                    }
+                }
+            }
+            Curve::Circle { frame, radius } => {
+                let r = radius.abs();
+                if !r.is_finite() {
+                    return None;
+                }
+                let mut c_lo = [0.0; 3];
+                let mut c_hi = [0.0; 3];
+                for k in 0..3 {
+                    let span = r * (frame.x_axis[k].abs() + frame.y_axis[k].abs());
+                    c_lo[k] = frame.origin[k] - span;
+                    c_hi[k] = frame.origin[k] + span;
+                }
+                if !(add_pt(&mut lo, &mut hi, c_lo) && add_pt(&mut lo, &mut hi, c_hi)) {
+                    return None;
+                }
+            }
+            Curve::Ellipse { frame, radii } => {
+                let (a, b) = (radii[0].abs(), radii[1].abs());
+                if !(a.is_finite() && b.is_finite()) {
+                    return None;
+                }
+                let mut c_lo = [0.0; 3];
+                let mut c_hi = [0.0; 3];
+                for k in 0..3 {
+                    let span = a * frame.x_axis[k].abs() + b * frame.y_axis[k].abs();
+                    c_lo[k] = frame.origin[k] - span;
+                    c_hi[k] = frame.origin[k] + span;
+                }
+                if !(add_pt(&mut lo, &mut hi, c_lo) && add_pt(&mut lo, &mut hi, c_hi)) {
+                    return None;
+                }
+            }
+            Curve::Polyline { points } | Curve::Spline { points, .. } => {
+                if points.is_empty() {
+                    return None;
+                }
+                for pt in points {
+                    if !add_pt(&mut lo, &mut hi, *pt) {
+                        return None;
+                    }
+                }
+            }
+            Curve::RationalSpline { homogeneous, .. } => {
+                if homogeneous.is_empty() {
+                    return None;
+                }
+                for h in homogeneous {
+                    let w = h[3];
+                    if !(w.is_finite() && w > 0.0) {
+                        return None;
+                    }
+                    if !add_pt(&mut lo, &mut hi, [h[0] / w, h[1] / w, h[2] / w]) {
+                        return None;
+                    }
+                }
+            }
+            Curve::SurfaceIntersection { .. } => return None,
+        }
+    }
+
+    for f in &rec.faces {
+        match &f.surface {
+            Surface::Plane { .. } | Surface::PlaneThrough { .. } => {
+                if f.loops.is_empty() || !f.loops.iter().all(|l| matches!(l, Loop::Edges { edges } if !edges.is_empty())) {
+                    return None;
+                }
+            }
+            Surface::Cylinder { frame, radius } => {
+                if let Some(nurbs) = &f.nurbs
+                    && add_nurbs_surface(&mut lo, &mut hi, nurbs)
+                {
+                    continue;
+                }
+                let [v0, v1] = f.domain[1];
+                let r = radius.abs();
+                if !(v0.is_finite() && v1.is_finite() && r.is_finite()) {
+                    return None;
+                }
+                let z = frame_z(frame);
+                let mut c_lo = [0.0; 3];
+                let mut c_hi = [0.0; 3];
+                for k in 0..3 {
+                    let z0 = frame.origin[k] + v0 * z[k];
+                    let z1 = frame.origin[k] + v1 * z[k];
+                    let span = r * (frame.x_axis[k].abs() + frame.y_axis[k].abs());
+                    c_lo[k] = z0.min(z1) - span;
+                    c_hi[k] = z0.max(z1) + span;
+                }
+                if !(add_pt(&mut lo, &mut hi, c_lo) && add_pt(&mut lo, &mut hi, c_hi)) {
+                    return None;
+                }
+            }
+            Surface::Sphere { frame, radius } => {
+                let r = radius.abs();
+                if !r.is_finite() {
+                    return None;
+                }
+                let z = frame_z(frame);
+                let mut s_lo = [0.0; 3];
+                let mut s_hi = [0.0; 3];
+                for k in 0..3 {
+                    let span = r * (frame.x_axis[k].abs() + frame.y_axis[k].abs() + z[k].abs());
+                    s_lo[k] = frame.origin[k] - span;
+                    s_hi[k] = frame.origin[k] + span;
+                }
+                if !(add_pt(&mut lo, &mut hi, s_lo) && add_pt(&mut lo, &mut hi, s_hi)) {
+                    return None;
+                }
+            }
+            Surface::BallPatch { center, radius } => {
+                let r = radius.abs();
+                if !r.is_finite() {
+                    return None;
+                }
+                let s_lo = [center[0] - r, center[1] - r, center[2] - r];
+                let s_hi = [center[0] + r, center[1] + r, center[2] + r];
+                if !(add_pt(&mut lo, &mut hi, s_lo) && add_pt(&mut lo, &mut hi, s_hi)) {
+                    return None;
+                }
+            }
+            Surface::Torus { frame, major_radius, minor_radius, .. } => {
+                let r = major_radius.abs() + minor_radius.abs();
+                if !r.is_finite() {
+                    return None;
+                }
+                let z = frame_z(frame);
+                let mut t_lo = [0.0; 3];
+                let mut t_hi = [0.0; 3];
+                for k in 0..3 {
+                    let span = r * (frame.x_axis[k].abs() + frame.y_axis[k].abs() + z[k].abs());
+                    t_lo[k] = frame.origin[k] - span;
+                    t_hi[k] = frame.origin[k] + span;
+                }
+                if !(add_pt(&mut lo, &mut hi, t_lo) && add_pt(&mut lo, &mut hi, t_hi)) {
+                    return None;
+                }
+            }
+            Surface::Spline { .. } | Surface::RationalSpline { .. } => {
+                if !add_nurbs_surface(&mut lo, &mut hi, &f.surface) {
+                    return None;
+                }
+            }
+            Surface::Cone { .. } | Surface::PlacedRevolution { .. } => {
+                let nurbs = f.nurbs.as_ref()?;
+                if !add_nurbs_surface(&mut lo, &mut hi, nurbs) {
+                    return None;
+                }
+            }
+            Surface::Blend { .. } | Surface::Sweep { .. } => return None,
+        }
+    }
+
+    if lo.iter().chain(hi.iter()).all(|v| v.is_finite()) && (0..3).all(|k| lo[k] <= hi[k]) { Some((lo, hi, max_tol)) } else { None }
 }
 
 #[cfg(test)]

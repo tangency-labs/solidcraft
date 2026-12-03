@@ -872,7 +872,7 @@ pub fn parameter_completions(s: &Session, prefixes: &[String]) -> Vec<Value> {
 /// The design's parameters as [`completions`] reads them, with the sketches' driven values.
 fn completion_rows(s: &Session) -> Vec<solidcraft_doc::ParamRow> {
     let live_driven = s.model.state().driven_params();
-    s.doc.param_rows_with(Some(&live_driven))
+    s.doc.param_completion_rows_with(Some(&live_driven))
 }
 
 /// What `parameters.complete` answers for `text` (the text before the cursor).
