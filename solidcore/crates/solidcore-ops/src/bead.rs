@@ -227,13 +227,24 @@ pub struct Run {
 /// past the record, a leg or a throat not finite, positive and at most [`MAX_SIZE`] (a throat's
 /// legs too); the kernel's refusals as [`beads`] gives them ([`Error::TooLarge`] with the size
 /// that builds, [`Error::NoRoom`], [`Error::BlendFailed`], [`Error::Refused`]).
-pub fn weld_body(body: &Body, order: &Order, runs: &[Run], sagitta: f64, spans: &[[f64; 2]], ends: [End; 2]) -> Result<Body> {
+pub fn weld_body(
+    body: &Body,
+    order: &Order,
+    runs: &[Run],
+    sagitta: f64,
+    spans: &[[f64; 2]],
+    ends: [End; 2],
+) -> Result<Body> {
     let ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
     let sized = |r: &Run| match r.size {
         Size::Legs(legs) => legs.into_iter().all(ok),
         Size::Throat(a) => ok(a),
     };
-    if runs.is_empty() || !sagitta.is_finite() || !runs.iter().all(sized) || !spans.iter().flatten().all(|v| v.is_finite()) {
+    if runs.is_empty()
+        || !sagitta.is_finite()
+        || !runs.iter().all(sized)
+        || !spans.iter().flatten().all(|v| v.is_finite())
+    {
         return Err(Error::Argument);
     }
     // the order's ids name the faces and edges of the copy it maps to, not of `body` itself
@@ -285,7 +296,8 @@ pub fn weld_body(body: &Body, order: &Order, runs: &[Run], sagitta: f64, spans: 
             Ok(bead) => bead,
             Err(e) => return refused(k, b, e).map(Err),
         };
-        Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?.map(|(bead, proof)| Body::held(bead, proof)))
+        Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
+            .map(|(bead, proof)| Body::held(bead, proof)))
     })?
 }
 
@@ -306,7 +318,10 @@ pub fn inside_corners(body: &Body, order: &Order, edge: usize) -> Result<Vec<[us
         let corners = solidcore::blend::weld_bead::inside_corners(k, b, e)?;
         let mut indexed = Vec::new();
         for [f, g] in corners {
-            match (mapped.faces.iter().position(|x| *x == f), mapped.faces.iter().position(|x| *x == g)) {
+            match (
+                mapped.faces.iter().position(|x| *x == f),
+                mapped.faces.iter().position(|x| *x == g),
+            ) {
                 (Some(f), Some(g)) => indexed.push([f, g]),
                 _ => return Ok(Err(Error::Argument)),
             }
@@ -322,7 +337,12 @@ pub fn inside_corners(body: &Body, order: &Order, edge: usize) -> Result<Vec<[us
 /// # Errors
 /// [`Error::Argument`] for an index past the record; [`Error::Refused`] for faces that bound no
 /// inside corner of the edge ([`beads`]); the kernel's other errors.
-pub fn pair_angle(body: &Body, order: &Order, edge: usize, faces: Option<[usize; 2]>) -> Result<f64> {
+pub fn pair_angle(
+    body: &Body,
+    order: &Order,
+    edge: usize,
+    faces: Option<[usize; 2]>,
+) -> Result<f64> {
     let (copy, mapped) = body.copy_with_order(order)?;
     let e = mapped.edges.get(edge).copied().ok_or(Error::Argument)?;
     let pair = match faces {
@@ -333,10 +353,12 @@ pub fn pair_angle(body: &Body, order: &Order, edge: usize, faces: Option<[usize;
         None => None,
     };
     with_body("pair_angle", &copy, |k, b| {
-        Ok(match solidcore::blend::weld_bead::pair_angle(k, b, e, pair) {
-            Ok(angle) => Ok(angle),
-            Err(e) => Err(refused(k, b, e)?),
-        })
+        Ok(
+            match solidcore::blend::weld_bead::pair_angle(k, b, e, pair) {
+                Ok(angle) => Ok(angle),
+                Err(e) => Err(refused(k, b, e)?),
+            },
+        )
     })?
 }
 

@@ -449,7 +449,9 @@ fn bad_arguments_are_refused() {
 /// The record index of the edge of `body`'s record through `p`, and the record's order.
 fn record_edge_at(body: &Body, p: [f64; 3]) -> (usize, solidcore_ops::Order) {
     let (record, order) = body.to_record().unwrap();
-    let e = (0..record.edges.len()).find(|&e| solidcore_ops::pick::stored_edge(&record, e, p).unwrap()).unwrap();
+    let e = (0..record.edges.len())
+        .find(|&e| solidcore_ops::pick::stored_edge(&record, e, p).unwrap())
+        .unwrap();
     (e, order)
 }
 
@@ -467,9 +469,16 @@ fn one_weld_s_beads_are_one_body_sized_by_legs_or_throat_along_spans() {
     let corners = inside_corners(&t, &order, e).unwrap();
     assert_eq!(corners.len(), 1, "{corners:?}");
     let angle = pair_angle(&t, &order, e, None).unwrap();
-    assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{angle}");
+    assert!(
+        (angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12,
+        "{angle}"
+    );
     let triangle = LEG * LEG / 2.0;
-    let run = |size| Run { edge: e, faces: None, size };
+    let run = |size| Run {
+        edge: e,
+        faces: None,
+        size,
+    };
     let square = [End::Square; 2];
     for size in [Size::Legs([LEG, LEG]), Size::Throat(LEG / 2.0_f64.sqrt())] {
         let bead = weld_body(&t, &order, &[run(size)], 0.0, &[], square).unwrap();
@@ -478,11 +487,27 @@ fn one_weld_s_beads_are_one_body_sized_by_legs_or_throat_along_spans() {
         assert!(close(v, triangle * LENGTH), "{size:?}: {v}");
     }
     let spans = [[0.1, 0.4], [0.6, 0.9]];
-    let bead = weld_body(&t, &order, &[run(Size::Legs([LEG, LEG]))], 0.0, &spans, square).unwrap();
+    let bead = weld_body(
+        &t,
+        &order,
+        &[run(Size::Legs([LEG, LEG]))],
+        0.0,
+        &spans,
+        square,
+    )
+    .unwrap();
     let v = bead.volume(1e-12).unwrap();
     assert!(close(v, triangle * LENGTH * 0.6), "spans: {v}");
     for ends in [[End::Taper; 2], [End::Round; 2]] {
-        let shaped = weld_body(&t, &order, &[run(Size::Legs([LEG, LEG]))], 1.0, &spans, ends).unwrap();
+        let shaped = weld_body(
+            &t,
+            &order,
+            &[run(Size::Legs([LEG, LEG]))],
+            1.0,
+            &spans,
+            ends,
+        )
+        .unwrap();
         shaped.check_solid().unwrap();
         assert!(shaped.volume(1e-12).unwrap() > 0.0, "{ends:?}");
     }
@@ -490,11 +515,29 @@ fn one_weld_s_beads_are_one_body_sized_by_legs_or_throat_along_spans() {
         (vec![], 0.0, vec![]),
         (vec![run(Size::Throat(f64::NAN))], 0.0, vec![]),
         (vec![run(Size::Legs([LEG, 0.0]))], 0.0, vec![]),
-        (vec![Run { edge: usize::MAX, faces: None, size: Size::Legs([LEG, LEG]) }], 0.0, vec![]),
+        (
+            vec![Run {
+                edge: usize::MAX,
+                faces: None,
+                size: Size::Legs([LEG, LEG]),
+            }],
+            0.0,
+            vec![],
+        ),
         (vec![run(Size::Legs([LEG, LEG]))], f64::INFINITY, vec![]),
-        (vec![run(Size::Legs([LEG, LEG]))], 0.0, vec![[0.5, f64::NAN]]),
+        (
+            vec![run(Size::Legs([LEG, LEG]))],
+            0.0,
+            vec![[0.5, f64::NAN]],
+        ),
     ] {
-        assert!(matches!(weld_body(&t, &order, &runs, sagitta, &spans, square), Err(Error::Argument)), "{runs:?} {sagitta} {spans:?}");
+        assert!(
+            matches!(
+                weld_body(&t, &order, &runs, sagitta, &spans, square),
+                Err(Error::Argument)
+            ),
+            "{runs:?} {sagitta} {spans:?}"
+        );
     }
     assert_eq!(t.to_smb(false).unwrap(), before, "the tee changed");
 }
@@ -508,25 +551,44 @@ fn one_weld_s_beads_are_one_body_sized_by_legs_or_throat_along_spans() {
 fn a_bead_on_a_turned_tee_is_the_bead_in_place() {
     // the turns by 37 degrees about z, about x and about (1, 2, 3), as numbers (rows the images
     // of x, y and z): written out, so the test turns the part by exactly these
-    let about_z = [[0.7986355100472928, 0.6018150231520483, 0.0], [-0.6018150231520483, 0.7986355100472928, 0.0], [0.0, 0.0, 1.0]];
-    let about_x = [[1.0, 0.0, 0.0], [0.0, 0.7986355100472928, 0.6018150231520483], [0.0, -0.6018150231520483, 0.7986355100472928]];
+    let about_z = [
+        [0.7986355100472928, 0.6018150231520483, 0.0],
+        [-0.6018150231520483, 0.7986355100472928, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let about_x = [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.7986355100472928, 0.6018150231520483],
+        [0.0, -0.6018150231520483, 0.7986355100472928],
+    ];
     let about_123 = [
         [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
         [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
         [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
     ];
     let triangle = LEG * LEG / 2.0;
-    for (name, a, shift) in [("z", about_z, [0.0; 3]), ("x", about_x, [0.0; 3]), ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0])] {
+    for (name, a, shift) in [
+        ("z", about_z, [0.0; 3]),
+        ("x", about_x, [0.0; 3]),
+        ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0]),
+    ] {
         let t = tee(0.0);
         let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
-        t.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]]).unwrap();
+        t.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+            .unwrap();
         let (record, _) = t.to_record().unwrap();
         let (moved, _) = Body::from_record(&record, false).unwrap();
         let p = [45.0, 50.0, 10.0];
-        let q: [f64; 3] = std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j]);
+        let q: [f64; 3] =
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j]);
         let (e, order) = record_edge_at(&moved, q);
-        let run = Run { edge: e, faces: None, size: Size::Legs([LEG, LEG]) };
-        let bead = weld_body(&moved, &order, &[run], 0.0, &[], [End::Square; 2]).unwrap_or_else(|err| panic!("{name}: {err:?}"));
+        let run = Run {
+            edge: e,
+            faces: None,
+            size: Size::Legs([LEG, LEG]),
+        };
+        let bead = weld_body(&moved, &order, &[run], 0.0, &[], [End::Square; 2])
+            .unwrap_or_else(|err| panic!("{name}: {err:?}"));
         bead.check_solid().unwrap();
         // a foot at the joint's end is taken at its face's edge, within twice the end's gap
         // (nanometres) of the solved foot, so the volume is the one in place to the bead's area
@@ -535,9 +597,15 @@ fn a_bead_on_a_turned_tee_is_the_bead_in_place() {
         assert!((v - triangle * LENGTH).abs() <= 1e-5, "{name}: {v}");
         // a leg past the base's 45 mm is still refused on the turned part, with a leg that fits:
         // only a foot past its face's edge by the edge's own rounding is taken at that edge
-        let long = Run { edge: e, faces: None, size: Size::Legs([60.0, 60.0]) };
+        let long = Run {
+            edge: e,
+            faces: None,
+            size: Size::Legs([60.0, 60.0]),
+        };
         match weld_body(&moved, &order, &[long], 0.0, &[], [End::Square; 2]) {
-            Err(Error::TooLarge { size, .. }) => assert!(size > 0.0 && size < 60.0, "{name}: fits at {size}"),
+            Err(Error::TooLarge { size, .. }) => {
+                assert!(size > 0.0 && size < 60.0, "{name}: fits at {size}")
+            }
             other => panic!("{name}: a leg of 60 gave {:?}", other.map(|_| "a bead")),
         }
     }

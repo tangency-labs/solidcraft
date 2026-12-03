@@ -64,7 +64,8 @@ use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, WeldGap};
 use crate::error::{
-    ErrorKind, Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge, TargetFace, TargetVertex,
+    ErrorKind, Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge, TargetFace,
+    TargetVertex,
 };
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
@@ -1662,7 +1663,12 @@ fn edge_faces(target: &Brep, edge_id: EdgeId) -> Result<Vec<FaceId>> {
 ///
 /// Those of the pair: invalid input for faces that are not two different faces of the edge, no pair on an edge with more than two
 /// faces, no inside corner between them, or another face standing in their corner.
-pub fn pair_angle(k: &Kernel, target: &Brep, edge_id: EdgeId, pair: Option<[FaceId; 2]>) -> Result<f64> {
+pub fn pair_angle(
+    k: &Kernel,
+    target: &Brep,
+    edge_id: EdgeId,
+    pair: Option<[FaceId; 2]>,
+) -> Result<f64> {
     let middle = edge::interval(target, edge_id)?.evaluate(0.5);
     let [first, second] = bead_pair(k, target, edge_id, pair, middle)?;
     // from the sine and the cosine, so no rounding past 1 needs a clamp
@@ -1687,7 +1693,7 @@ pub fn pair_angle(k: &Kernel, target: &Brep, edge_id: EdgeId, pair: Option<[Face
 pub fn inside_corners(k: &Kernel, target: &Brep, edge_id: EdgeId) -> Result<Vec<[FaceId; 2]>> {
     let middle = edge::interval(target, edge_id)?.evaluate(0.5);
     for eu in edge::edgeuses(target, edge_id, None, None)? {
-        if solidcore::topology::edgeuse::p1::face(target, eu)?.is_some() {
+        if crate::topology::edgeuse::p1::face(target, eu)?.is_some() {
             read_edge_use(k, target, eu, middle)?;
         }
     }

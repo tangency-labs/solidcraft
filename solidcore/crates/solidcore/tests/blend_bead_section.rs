@@ -5844,10 +5844,20 @@ fn the_pair_angle_and_the_inside_corners_are_read_without_changing_the_part() {
         let corners = inside_corners(&k, &b, e).unwrap();
         assert_eq!(corners.len(), 1, "{alpha}: {corners:?}");
         let got = pair_angle(&k, &b, e, Some(corners[0])).unwrap();
-        assert!((got - alpha).abs() < 1e-12, "{alpha}: {got} on the corner's pair");
+        assert!(
+            (got - alpha).abs() < 1e-12,
+            "{alpha}: {got} on the corner's pair"
+        );
         assert!(smb(&k, &b) == before, "{alpha}: the part changed");
     }
-    let mut b = sheet(&mut k, &[([-SHEET_ARM, 0.0], [0.0, 0.0]), ([0.0, 0.0], [SHEET_ARM, 0.0]), ([0.0, 0.0], [0.0, SHEET_ARM])]);
+    let mut b = sheet(
+        &mut k,
+        &[
+            ([-SHEET_ARM, 0.0], [0.0, 0.0]),
+            ([0.0, 0.0], [SHEET_ARM, 0.0]),
+            ([0.0, 0.0], [0.0, SHEET_ARM]),
+        ],
+    );
     solidcore::topology::brep::p4::stitch_faces(&mut k, &mut b, 1e-5, None, true).unwrap();
     let joint = pick(&k, &b, [0.0, 0.0, LENGTH / 2.0]);
     let [left, right, upright] = t_faces(&k, &b, joint);
@@ -5863,9 +5873,18 @@ fn the_pair_angle_and_the_inside_corners_are_read_without_changing_the_part() {
     }
     assert!(corners.iter().any(|p| p.contains(&left)), "{corners:?}");
     assert!(corners.iter().any(|p| p.contains(&right)), "{corners:?}");
-    assert!(rank(corners[0][0]) <= rank(corners[1][0]), "{corners:?} not in order");
-    assert!(pair_angle(&k, &b, joint, None).is_err(), "no pair on three faces");
-    assert!(pair_angle(&k, &b, joint, Some([left, right])).is_err(), "the flanges are no corner");
+    assert!(
+        rank(corners[0][0]) <= rank(corners[1][0]),
+        "{corners:?} not in order"
+    );
+    assert!(
+        pair_angle(&k, &b, joint, None).is_err(),
+        "no pair on three faces"
+    );
+    assert!(
+        pair_angle(&k, &b, joint, Some([left, right])).is_err(),
+        "the flanges are no corner"
+    );
     assert!(smb(&k, &b) == before, "the sheet changed");
 }
 

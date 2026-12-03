@@ -3,8 +3,8 @@
 //! corners at an edge ([`corners`]) and the angle of one ([`angle`]). The part is only read.
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
-use solidcore_record::Vec3;
 pub use solidcore_ops::bead::{End, Run, Size};
+use solidcore_record::Vec3;
 
 use crate::body::Body;
 use crate::{KernelError, Result, guard};
