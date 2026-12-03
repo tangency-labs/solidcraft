@@ -12,10 +12,10 @@
 use std::sync::Arc;
 
 use solidcraft_doc::{Document, FabricationMode, IntentSetup, IntentValue, ModelBody};
+use solidcraft_feature_print_bridges::{Finding, Kind};
 use solidcraft_io::Format;
 use solidcraft_kernel::EdgeCurveKind;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_feature_print_bridges::{Finding, Kind};
 
 use super::{Ctx, Entry, ExportCopy, IntentKind, OverlayShape, Solids, Suggestion};
 
