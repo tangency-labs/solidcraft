@@ -676,7 +676,7 @@ fn loft_target_bodies_follow_a_section_added_on_a_body() {
         let Kind::Loft { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
         *operation = 1;
     }
-    h.ctx.data_mut(|m| m.insert_temp(crate::op_auto::picked_id(), true));
+    h.app.dialog.as_mut().unwrap().op_auto.manual = true;
     h.frames(2);
     let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
     assert_eq!(shown(&h), Some(vec![]), "a section on no body: All");
@@ -705,7 +705,7 @@ fn loft_join_joins_the_target_bodies_picked_in_the_dialog() {
             *operation = 1;
         }
         // The operation is picked by hand, as in the window's list.
-        h.ctx.data_mut(|m| m.insert_temp(crate::op_auto::picked_id(), true));
+        h.app.dialog.as_mut().unwrap().op_auto.manual = true;
         h.frames(2);
         let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
         assert_eq!(shown(&h), Some(vec![]), "sections on no body: All");

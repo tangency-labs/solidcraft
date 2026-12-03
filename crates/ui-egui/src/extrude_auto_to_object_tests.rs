@@ -204,6 +204,26 @@ fn with_the_preference_off_a_face_off_the_profile_plane_joins_the_profiles() {
 }
 
 #[test]
+fn returning_to_object_restores_its_pick_and_face_extension_without_affecting_distance() {
+    let mut h = scene_with(false);
+    let extent = |h: &mut Harness, value: &str| {
+        h.step(&json!({"click": {"handle": "dialog:Extent Type"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:Extent Type:{value}")}})).unwrap();
+    };
+    extent(&mut h, "To Object");
+    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0) }));
+    h.app.dialog.as_mut().unwrap().extra.insert("extend_to_face".into(), json!(true));
+    extent(&mut h, "Distance");
+    let distance = &apply_commands(&h.app, dialog(&h)).unwrap()[0].1;
+    assert!(distance.get("to").is_none());
+    assert!(distance.get("extend_to_face").is_none());
+    extent(&mut h, "To Object");
+    let restored = &apply_commands(&h.app, dialog(&h)).unwrap()[0].1;
+    assert_eq!(restored["to"], json!([0.0, 0.0, 25.0]));
+    assert_eq!(restored["extend_to_face"], json!(true));
+}
+
+#[test]
 fn manual_to_object_accepts_a_parallel_plane_with_automatic_switching_off() {
     let mut h = scene_with(false);
     h.step(&json!({"click": {"handle": "dialog:Extent Type"}})).unwrap();

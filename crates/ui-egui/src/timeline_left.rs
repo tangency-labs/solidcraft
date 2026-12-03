@@ -649,10 +649,11 @@ fn timeline_group_name(
         if !names {
             return false;
         }
+        let display_name = solidcraft_ui_text::bidi::visual(&group.name);
         ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(
             pos2(rect.left() + 40.0 + offset, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            &group.name,
+            &display_name,
             egui::FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             if faint { t.text.gamma_multiply(0.42) } else { t.text },
         );
@@ -1214,9 +1215,10 @@ fn feature_row_body(
     // Dragged features take the colour of their drop bar, with the sketches listed under them.
     let dragged = matches!(&rows.drag, Some(Drag::Items(items)) if items.features.contains(&id)
         || (row_kind == RowKind::Nested && plan.host(id).is_some_and(|host| items.features.contains(&host))));
+    let display_name = crate::i18n::tr_name(name);
     crate::ui_kit::HistoryChip {
         icon,
-        name,
+        name: &display_name,
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
         selected,
         hovered: response.hovered() || rows.from_view.contains(&Some(id)) || rows.linked_hover == Some(id),
@@ -1249,7 +1251,8 @@ fn feature_row_body(
         crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
-            let listed = tr!("ui.history_sketch_listed_under", feature = host);
+            let host = crate::i18n::tr_name(host);
+            let listed = tr!("ui.history_sketch_listed_under", feature = &host);
             crate::ui_kit::text(ui, &listed, crate::ui_kit::Text::Value("history_listed_under", false));
         }
     });
@@ -2875,5 +2878,94 @@ mod tests {
 
         assert!(handle_at("timeline:HiddenExtrude").is_none(), "hidden feature is left out");
         assert!(handle_at("timeline:RootSketch").is_some(), "visible sketch keeps its own row");
+    }
+
+    /// Default auto-generated feature names in Historique (`timeline_left`) localize according to
+    /// the active UI locale while user-renamed features, `timeline:` handles, and underlying
+    /// document feature names remain unchanged.
+    #[test]
+    fn vertical_history_localizes_default_feature_names_while_preserving_handles_and_custom_names() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+        h.app.preferences.language = "fr".into();
+
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 10})).unwrap();
+        h.app.run("solid.chamfer", json!({"edges": [[10, 0, 10]], "distance": 1})).unwrap();
+        h.app.run("solid.mirror", json!({"bodies": ["Body1"], "plane": "YZ"})).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "name": "CustomBox", "body_name": "CustomBody"}),
+            )
+            .unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 5, "width": 5, "height": 5, "corner": [70, 0, 0], "operation": "new_body", "name": "Boss", "body_name": "BossBody"}),
+            )
+            .unwrap();
+        h.app.run("solid.pattern.rectangular", json!({"bodies": ["CustomBody"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20})).unwrap();
+        h.settle();
+        h.frames(4);
+
+        // Underlying document feature names must remain intact for persistence and replay.
+        let doc_names: Vec<&str> = h.app.session.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(doc_names, ["Sketch1", "Extrude1", "Chamfer1", "Mirror1", "CustomBox", "Boss", "RectangularPattern1"]);
+
+        // Scenario handles remain keyed on the stable feature name.
+        for raw in &doc_names {
+            assert!(handle_at(&format!("timeline:{raw}")).is_some(), "missing handle timeline:{raw}");
+        }
+
+        let output = egui::FullOutput { shapes: h.shapes.clone(), ..Default::default() };
+        let painted: Vec<&str> = crate::test_support::text_shapes(&output).map(|t| t.galley.text()).collect();
+
+        for localized in ["Esquisse1", "Extrusion1", "Chanfrein1", "Symétrie1", "Répétition rectangulaire1", "CustomBox", "Boss"] {
+            assert!(painted.contains(&localized), "missing localized/custom feature name {localized:?} in painted texts: {painted:?}");
+        }
+        for untranslated in ["Sketch1", "Extrude1", "Chamfer1", "Mirror1", "RectangularPattern1"] {
+            assert!(!painted.contains(&untranslated), "raw English default name {untranslated:?} should not be painted in French: {painted:?}");
+        }
+
+        // Hovering Extrude1 shows localized feature name and type in tooltip.
+        let extrude_at = handle_at("timeline:Extrude1").unwrap();
+        h.app.synthetic.push(egui::Event::PointerMoved(extrude_at));
+        h.frames(90);
+        let tip_output = egui::FullOutput { shapes: h.shapes.clone(), ..Default::default() };
+        let tip_texts: Vec<&str> = crate::test_support::text_shapes(&tip_output).map(|t| t.galley.text()).collect();
+        assert!(tip_texts.contains(&"Extrusion1  (Extrusion)"), "expected localized tooltip header, got {tip_texts:?}");
+    }
+
+    #[test]
+    fn browser_history_localizes_default_feature_names_while_preserving_handles() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("view.history_layout", json!({"dock": "browser"})).unwrap();
+        h.app.preferences.language = "fr".into();
+
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 10})).unwrap();
+        h.app.run("solid.chamfer", json!({"edges": [[10, 0, 10]], "distance": 1})).unwrap();
+        h.settle();
+        h.frames(4);
+
+        for raw in ["Sketch1", "Extrude1", "Chamfer1"] {
+            assert!(handle_at(&format!("row:{raw}")).is_some(), "missing browser handle row:{raw}");
+        }
+
+        let output = egui::FullOutput { shapes: h.shapes.clone(), ..Default::default() };
+        let painted: Vec<&str> = crate::test_support::text_shapes(&output).map(|t| t.galley.text()).collect();
+        for localized in ["Esquisse1", "Extrusion1", "Chanfrein1"] {
+            assert!(painted.contains(&localized), "missing {localized:?} in browser history: {painted:?}");
+        }
+        for untranslated in ["Sketch1", "Extrude1", "Chamfer1"] {
+            assert!(!painted.contains(&untranslated), "raw {untranslated:?} should not be painted in French browser history: {painted:?}");
+        }
     }
 }
