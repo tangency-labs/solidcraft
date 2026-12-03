@@ -7650,3 +7650,101 @@ fn the_size_rule_leaves_a_part_of_normal_size_at_the_default_tolerance() {
     assert_eq!(record.tolerance, 2e-5);
     assert!(((b.volume(1e-10).unwrap()) - s * s * h).abs() <= 1e-12);
 }
+
+/// #24636: a concave-neck rod and its coaxial washer share the bore and a cap.
+/// The washer touches the rod only at z=-2.5, so volumes add. Green's theorem
+/// gives the outline area: each line contributes cross(a,b)/2; each circular
+/// arc contributes (cross(center,b-a) + radius²*sweep)/2.
+#[test]
+#[allow(clippy::disallowed_methods)] // analytic construction and area in a test
+fn a_turned_concave_neck_rod_joins_its_bored_ring() {
+    all_fixes();
+    let v = |x, y| Vec2 { x, y };
+    let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+    for degrees in [5.0_f64, 30.0] {
+        let t = (degrees - 5.0).to_radians();
+        let at = |x: f64, y: f64| {
+            v(
+                (35.0 + (x - 35.0) * t.cos() - y * t.sin())
+                    .mul_add(1e6, 0.0)
+                    .round()
+                    / 1e6,
+                ((x - 35.0) * t.sin() + y * t.cos())
+                    .mul_add(1e6, 0.0)
+                    .round()
+                    / 1e6,
+            )
+        };
+        let a = at(30.954185, -4.430732);
+        let b = at(30.246262, 3.660871);
+        let c = at(26.015459, 1.344574);
+        let d = at(-0.051804, -0.936016);
+        let e = at(0.318175, -5.164886);
+        let f = at(26.385437, -2.884296);
+        let arc = |a: Vec2, m: Vec2, b: Vec2| {
+            let u = v(m.x - a.x, m.y - a.y);
+            let w = v(b.x - a.x, b.y - a.y);
+            let det = 2.0 * cross(u, w);
+            let u2 = u.x * u.x + u.y * u.y;
+            let w2 = w.x * w.x + w.y * w.y;
+            let center = v(
+                a.x + (u2 * w.y - w2 * u.y) / det,
+                a.y + (u.x * w2 - w.x * u2) / det,
+            );
+            let start = (a.y - center.y).atan2(a.x - center.x);
+            let mut sweep = ((b.y - center.y).atan2(b.x - center.x) - start).rem_euclid(TAU);
+            let middle = ((m.y - center.y).atan2(m.x - center.x) - start).rem_euclid(TAU);
+            if middle > sweep {
+                sweep -= TAU;
+            }
+            let radius = (a.x - center.x).hypot(a.y - center.y);
+            let area = (cross(center, v(b.x - a.x, b.y - a.y)) + radius * radius * sweep) / 2.0;
+            (
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start,
+                    sweep,
+                },
+                area,
+            )
+        };
+        let (ab, sab) = arc(a, at(40.977168, 0.522934), b);
+        let (bc, sbc) = arc(b, at(28.373866, 2.058865), c);
+        let (fa, sfa) = arc(f, at(28.83205, -3.178202), a);
+        let area = sab + sbc + sfa + (cross(c, d) + cross(d, e) + cross(e, f)) / 2.0;
+        let center = v(35.0, 0.0);
+        let rod = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    ab,
+                    bc,
+                    Seg2::Line { a: c, b: d },
+                    Seg2::Line { a: d, b: e },
+                    Seg2::Line { a: e, b: f },
+                    fa,
+                ],
+            },
+            holes: vec![Loop2::circle(center, 4.0)],
+        };
+        let ring = Region2 {
+            outer: Loop2::circle(center, 6.0),
+            holes: vec![Loop2::circle(center, 4.0)],
+        };
+        let rod = extrude_planar_regions(&Plane::XY, &[rod], -2.5, 2.5).unwrap();
+        let ring = extrude_planar_regions(&Plane::XY, &[ring], -3.175, -2.5).unwrap();
+        let joined = boolean(round_tripped(&rod), round_tripped(&ring), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{degrees} degrees: {e:?}"))
+            .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{degrees} degrees: {}", report.text);
+        assert!(joined.is_manifold_solid().unwrap());
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let want = 5.0 * (area - 16.0 * PI) + 0.675 * 20.0 * PI;
+        let got = volume(&joined);
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "{degrees} degrees: {got} vs {want}"
+        );
+    }
+}
