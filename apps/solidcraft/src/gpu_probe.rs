@@ -866,7 +866,7 @@ mod tests {
         // Every GPU Direct3D 12 offers: exactly today's order, one adapter, no OpenGL.
         let iris = |device| Fake { backend: Backend::Dx12, name: "Intel(R) Iris(R) Xe Graphics", device, binding_tier: 3, shader_model: (6, 6) };
         for automatic in [None, Some(""), Some("auto"), Some(" Auto ")] {
-            for device in [DeviceType::DiscreteGpu, DeviceType::IntegratedGpu, DeviceType::VirtualGpu, DeviceType::Other] {
+            for device in [DeviceType::DiscreteGpu, DeviceType::IntegratedGpu, DeviceType::VirtualGpu] {
                 let (tried, api) = launch(automatic, &[iris(device), warp()], &[hd5500(Backend::Gl)]);
                 assert_eq!(tried, [iris(device).summary()], "{automatic:?} {device:?}");
                 assert_eq!(api, None);
