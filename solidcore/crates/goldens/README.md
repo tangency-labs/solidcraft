@@ -274,7 +274,7 @@ for harness errors; verdicts never fail the run.
   * `rust` (`src/ssi/engine.rs`): the case's surfaces with solidcore's types and
     `Surface::global_surface_intersect`, after the input contract ported from the
     reference's corpus wrapper. Any `SolidError::Unported` makes the case `DEFERRED`.
-  * `ssi` (`src/ssi/ssi_engine.rs`): the `ssi` crate (`crates/ssi`, a method of its own,
+  * `ssi` (`src/ssi/ssi_engine.rs`): the `ssi` crate (`solidcore-ssi`'s `patches` module, a method of its own,
     not a port; see its README), as its own corpus runner runs it.
   * `solidcore-ssi` (`src/ssi/solidcore_ssi_engine.rs`): the `ssi` crate on solidcore's
     own surfaces, into the port's output form.
@@ -377,7 +377,7 @@ nice -n 10 cargo run -p goldens -- --solidcraft-cases '3526-*'        # ids (<fi
   With no matching cases, the report still contains an empty case list and zero
   verdict counts, replacing any earlier report at that path. `--no-report` writes nothing.
 * `cargo test -p goldens --lib solidcraft` checks that every case file loads, every
-  case runs to a verdict, and every deferral names a plan unit.
+  case runs to a verdict, and every deferral names a registered unit.
 * **Adding cases:** add a new `fixtures/solidcraft/<issue>-<slug>.json`. Files load in
   sorted order and nothing counts them, so no Rust file changes unless the case needs
   a new step kind.
@@ -433,7 +433,7 @@ nice -n 10 cargo run --profile goldens -p goldens -- --step-corpus 'ap203/block*
 nice -n 10 cargo run --profile goldens -p goldens -- --step-corpus --constructor --jobs 4
 ```
 
-* **Import.** `solidcore-record`'s Part 21 parser (`step::p21`) and `step-export`'s mapper (`map`) parse
+* **Import.** `solidcore-record`'s Part 21 parser (`step::p21`) and `solidcore-step-export`'s mapper (`map`) parse
   each file and maps its `MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, `FACETED_BREP` and
   `SHELL_BASED_SURFACE_MODEL` bodies to a plain-data model in millimetres. A body that
   reaches an unsupported entity is skipped with `unsupported: <ENTITY>`. Assembly

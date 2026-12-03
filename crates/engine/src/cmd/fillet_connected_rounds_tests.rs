@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -125,8 +126,10 @@ fn a_tube_to_flange_round_beside_a_crossing_pipe_is_the_same_with_the_tangent_ch
 
 /// A 1.5 mm round on the vertical edge of a shallow (about 176°) outline corner where a pocket's
 /// wall starts, so the edge ends on the pocket's floor, runs up to that floor. Without the pocket
-/// it builds; with it SMLib's corner fails ("Fillet Corner Error: Unable to Make Topology",
-/// status 1001) ([T-103](https://tickets.solidcraft.io/t/103), #17600).
+/// it builds. With it the tangent chain takes the pocket wall's edge above the floor too, and the
+/// two rounds meet at the floor in a step, which the kernel does not build yet: it is refused in
+/// words (it failed with "Fillet Corner Error: Unable to Make Topology", status 1001)
+/// ([T-103](https://tickets.solidcraft.io/t/103), #17600).
 #[test]
 fn a_round_on_an_outline_edge_ending_at_a_pocket_floor_builds() {
     let mut s = outline_with_pocket();

@@ -10,14 +10,14 @@
 
 use std::collections::HashSet;
 
-use solidcore_record::Vec3;
 use solidcraft_doc::{Document, IDENTITY, ModelBody, ModelState};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::urdf::{
-    BodyMass, CollisionGeom, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, decal_dae, image_kind, inertial,
-    metres, num, token, triple, walk, xyz_rpy,
+    BodyMass, CollisionGeom, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, decal_dae, image_kind, metres,
+    num, token, triple, walk, xyz_rpy,
 };
 use crate::{IoError, MeshQuality, Result};
 
@@ -158,7 +158,7 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
     let inertial_xml = if options.is_static {
         String::new()
     } else {
-        let i = inertial(&masses, &IDENTITY).unwrap_or_else(|| {
+        let i = solidcraft_geom::inertia::combine(&masses, &IDENTITY).unwrap_or_else(|| {
             warnings.push("no closed body gives the model a mass: it has a token mass of 1 mg".into());
             token()
         });

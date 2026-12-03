@@ -155,6 +155,11 @@ impl State {
     pub(crate) fn install(&mut self, rs: &egui_wgpu::RenderState) {
         *self = Self { render: Some(rs.clone()), ..Self::default() };
     }
+
+    /// The window's GPU, once the window has one.
+    pub(crate) fn render_state(&self) -> Option<&egui_wgpu::RenderState> {
+        self.render.as_ref()
+    }
 }
 
 /// The folder of the turned-on plugin that offers background `key`, if one is installed.
@@ -520,11 +525,13 @@ pub(crate) fn linear(c: egui::Color32) -> [f32; 4] {
 }
 
 /// The values of `key`'s settings (`sc.settings`) from the preference, keyed `plugin/shader/setting`.
+/// A load key with chosen pictures reads the shader's own settings.
 pub(crate) fn settings(
     stored: &std::collections::BTreeMap<String, f32>,
     key: &str,
     shader: &solidcraft_engine::plugin::shader::Shader,
 ) -> [f32; solidcraft_engine::plugin::shader::MAX_SETTINGS] {
+    let key = shown(key);
     shader.setting_values(|id| stored.get(&format!("{key}/{id}")).copied())
 }
 
@@ -683,7 +690,7 @@ fn build(rs: &egui_wgpu::RenderState, key: &str, loaded: Loaded) -> Result<Activ
     })
 }
 
-fn make_pipeline(
+pub(crate) fn make_pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
@@ -1109,6 +1116,27 @@ mod tests {
         assert!(keys(1).keys().all(|key| super::valid_picture(key, &path)), "the keys are valid");
         assert!(super::valid_pictures(&keys(crate::plugins::MAX_PICTURES)));
         assert!(!super::valid_pictures(&keys(crate::plugins::MAX_PICTURES + 1)));
+    }
+
+    /// A background drawn with a chosen picture still reads its sliders, stored under the shader's key.
+    #[test]
+    fn a_chosen_picture_keeps_the_background_sliders() {
+        let h = crate::scenario::Harness::new();
+        let dir = h.dir.join("own");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"own","name":"Own","version":"1","capabilities":["shaders@0.2"],"shaders":[{"id":"own","name":"Own","kind":"background","source":"own.wgsl","textures":[{"name":"picture","choose":"Picture"}],"settings":[{"id":"brightness","name":"Brightness","min":0,"max":100,"default":100}]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("own.wgsl"), PICTURE_SHADER).unwrap();
+        let red = dir.join("red.png");
+        write_png(&red, [255, 0, 0]);
+        let chosen: std::collections::BTreeMap<String, String> = [("own/own/picture".to_owned(), red.to_string_lossy().into_owned())].into();
+        let loaded = super::load(dir.to_string_lossy().into_owned(), "own/own".into(), chosen.clone(), 512).unwrap();
+        let stored: std::collections::BTreeMap<String, f32> = [("own/own/brightness".to_owned(), 5.0)].into();
+        assert_eq!(super::settings(&stored, "own/own", &loaded.shader)[0], 5.0);
+        assert_eq!(super::settings(&stored, &super::load_key("own/own", &chosen), &loaded.shader)[0], 5.0, "the slider still counts");
     }
 
     /// A plugin update that reorders its textures keeps each picture with its texture.

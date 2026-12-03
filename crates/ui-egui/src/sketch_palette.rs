@@ -545,6 +545,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut slice_changed = false;
     let mut tie = false;
     let mut start = None;
+    // A group open for editing its contents: its name, and Close Group.
+    let open_group = crate::sketch_group_tree::open_group(app);
+    let mut close_group = false;
     let feature = active_feature(app);
     // The Canvas and Decal tools' mode (#18405): whether the image they place on this sketch's
     // plane gets a construction rectangle in it to follow. A tool's mode, so it is here and not
@@ -578,6 +581,16 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     let draw_body = |ui: &mut egui::Ui| {
         let t = Tokens::get();
+        if let Some((name, _)) = &open_group {
+            let text = solidcraft_ui_text::format("ui.group_open_banner", &[("name", name)]);
+            let banner = ui.label(egui::RichText::new(text).strong().color(t.sketch_group)).backing_on_hover_text(app.tr("ui.group_open_tip"));
+            crate::scenario::publish_rect("sketch_palette:open_group", banner.rect);
+            let button = crate::ui_kit::button(ui, app.tr_command("sketch.group.close", "Close Group"), crate::ui_kit::Button::Primary);
+            crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+            crate::scenario::publish_handle("sketch_palette:close_group", button.rect.center());
+            close_group = button.clicked();
+            ui.separator();
+        }
         let status_label = crate::ui_kit::text(ui, &status, crate::ui_kit::Text::Report("sketch_constraints", !solved));
         let meter = crate::ui_kit::progress(ui, "sketch_palette", fraction);
         crate::scenario::publish_target("sketch_palette:status_header", status_label.rect.union(meter.rect).intersect(ui.clip_rect()));
@@ -822,6 +835,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if tie && let Err(error) = app.run("sketch.loose_ends.tie", json!({})) {
         app.set_status(error, true);
+    }
+    if close_group && let Some((_, group)) = &open_group {
+        crate::sketch_group_tree::close_contents(app, group);
     }
     if look {
         if app.universal_panel_host_enabled() {
@@ -1269,6 +1285,47 @@ mod tests {
         let (yaw, pitch) = (h.app.cam.yaw, h.app.cam.pitch);
         assert!((pitch - std::f64::consts::FRAC_PI_2).abs() < 0.01, "must look straight down the XY sketch plane: pitch={pitch}");
         assert!(yaw.abs() < 0.01, "must align with the sketch's own x axis: yaw={yaw}");
+    }
+
+    #[test]
+    fn a_gap_between_ends_held_past_each_other_is_marked_open() {
+        use egui::epaint::Shape;
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        // A half disc of radius 10: the arc over the top, a U of lines under it. The arc's left end
+        // is 0.002 mm above the horizontal, the left line's top end 0.002 mm below it.
+        let left = -(100.0_f64 - 0.002_f64.powi(2)).sqrt();
+        h.app.run("sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[left,0.002]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[left,-0.002],[left,-10],[10,-10],[10,0]],"infer":false,"connect":false})).unwrap();
+        h.app.run("sketch.constraint.coincident", json!({"a":"l3.end","b":"a1.start"})).unwrap();
+        // Each end held on the other curve, where only its line or circle runs.
+        h.app.run("sketch.constraint.coincident", json!({"a":"l1.start","b":"a1"})).unwrap();
+        h.app.run("sketch.constraint.coincident", json!({"a":"a1.end","b":"l1"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.settle();
+        let sketch = h.app.run("sketch.inspect", json!({})).unwrap();
+        assert!(sketch["profiles"].as_array().is_some_and(Vec::is_empty), "the gap keeps the half disc open");
+        let ends = h.app.run("sketch.loose_ends", json!({})).unwrap();
+        let open: Vec<&str> = ends["open"].as_array().unwrap().iter().filter_map(|e| e["point"].as_str()).collect();
+        assert_eq!(open, ["a1.end", "l1.start"], "{ends}");
+        assert!(h.widget("Open 2").is_some(), "the status counts both ends of the gap");
+        // The ring at the gap: as before this fix, and nothing painted over it.
+        let at = h.call("ui.at", json!({"sketch":[left, 0.0]}));
+        let xy = |i: usize| at["result"][i].as_f64().unwrap_or_else(|| panic!("ui.at: {at}")) as f32;
+        let gap = egui::pos2(xy(0), xy(1));
+        let warning = solidcraft_theme::Tokens::view().warning;
+        let mut shapes: Vec<Shape> = Vec::new();
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |s| shapes.push(s.clone()));
+        }
+        let ring = |s: &Shape| matches!(s, Shape::Circle(c) if c.center.distance(gap) < 1.0 && c.radius == 7.0 && c.fill == egui::Color32::TRANSPARENT && c.stroke.width == 1.8 && c.stroke.color == warning);
+        let rings: Vec<usize> = shapes.iter().enumerate().filter(|(_, s)| ring(s)).map(|(i, _)| i).collect();
+        assert_eq!(rings.len(), 2, "one ring at each end of the gap, at {gap:?}");
+        let area = egui::Rect::from_center_size(gap, egui::vec2(14.0, 14.0));
+        let first = rings[0];
+        let over: Vec<&Shape> = shapes.iter().skip(first + 1).filter(|s| !ring(s) && s.visual_bounding_rect().intersects(area)).collect();
+        assert!(over.is_empty(), "nothing is painted over the ring: {over:?}");
     }
 
     #[test]
