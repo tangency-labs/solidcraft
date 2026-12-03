@@ -2717,31 +2717,6 @@ pub(crate) fn pick_mode(v: &Value) -> std::result::Result<PickMode, String> {
     PickMode::deserialize(v).map_err(|_| "mode must be faces, bodies, features, parts, components or sketch".to_string())
 }
 
-/// Lines within this angle (radians) of each other, either way along, are parallel: a hundredth
-/// of a degree.
-const PARALLEL: f64 = 0.01 * std::f64::consts::PI / 180.0;
-
-/// The ends of edge `edge` of `rec` when its exact curve is one straight line (pieces that all
-/// run along one line count), from its start to its end; `None` for a curved or degenerate edge.
-fn straight_edge(rec: &solidcore_record::brep::Brep, edge: usize) -> Option<(solidcore_record::Vec3, solidcore_record::Vec3)> {
-    let e = rec.edges.get(edge)?;
-    let path = crate::kernel::curve_path(e.parameters(), e.interval).ok()?;
-    let ends = |seg: &crate::kernel::PathSeg| match seg {
-        crate::kernel::PathSeg::Line { a, b } => Some((*a, *b)),
-        _ => None,
-    };
-    let (start, _) = ends(path.first()?)?;
-    let (_, end) = ends(path.last()?)?;
-    if !((end - start).len() > 1e-9) {
-        return None;
-    }
-    let along = (end - start).normalized()?;
-    let on_line = |(a, b): (solidcore_record::Vec3, solidcore_record::Vec3)| {
-        (b - a).len() <= 1e-12 || (b - a).normalized().is_some_and(|d| d.cross(along).len() <= PARALLEL.sin())
-    };
-    path.iter().all(|seg| ends(seg).is_some_and(on_line)).then_some((start, end))
-}
-
 fn select_parallel_edges(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "select.parallel_edges";
     if !p.is_object() {
@@ -2769,12 +2744,15 @@ fn select_parallel_edges(s: &mut Session, p: &Value) -> Result<Value> {
     if index >= rec.edges.len() {
         return Err(bad(CMD, format!("`{name}` has no edge {index}")));
     }
-    let (a, b) = straight_edge(rec, index).ok_or_else(|| bad(CMD, format!("edge {index} of `{name}` is not straight")))?;
-    let along = (b - a).normalized().ok_or_else(|| bad(CMD, format!("edge {index} of `{name}` is not straight")))?;
+    let line = crate::kernel::edge_line(rec, index).ok_or_else(|| bad(CMD, format!("edge {index} of `{name}` is not straight")))?;
     let items: Vec<Sel> = (0..rec.edges.len())
         .filter_map(|i| {
-            let (a, b) = straight_edge(rec, i)?;
-            ((b - a).normalized()?.dot(along).abs() >= PARALLEL.cos()).then(|| Sel::Edge { body: name.clone(), index: i, point: a.lerp(b, 0.5) })
+            let edge = crate::kernel::edge_line(rec, i)?;
+            crate::kernel::directions_parallel(edge.direction, line.direction, crate::kernel::PARALLEL_ANGLE).then(|| Sel::Edge {
+                body: name.clone(),
+                index: i,
+                point: edge.start.lerp(edge.end, 0.5),
+            })
         })
         .collect();
     select_set(s, &json!({"items": items}))
