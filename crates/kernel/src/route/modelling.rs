@@ -34,7 +34,11 @@ pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
 
 fn primitive(p: &Primitive) -> Result<Body> {
     if let Some(held) = super::held_kernel::run(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
-        return Ok(Body::held(held));
+        let body = Body::held(held);
+        return Ok(match *p {
+            Primitive::Box { a, b } => with_box_sources(body, a, b),
+            _ => body,
+        });
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::of_primitive(p), &[], |k, _| k.primitive(p).map(Some)) {
@@ -47,6 +51,41 @@ fn primitive(p: &Primitive) -> Result<Body> {
     }
     match which(OpKind::of_primitive(p)) {
         Which::Solidcore => Solidcore.primitive(p),
+    }
+}
+
+/// A registered kernel's box from `a` to `b` with the construction sources solidcore gives its
+/// own box's faces, each found by the plane the kernel gives it (square to an axis, at one end
+/// of the box); a box whose faces are not six such planes, one at each end of each axis, keeps none.
+fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
+    use solidcraft_geom::prelude::*;
+    let (lo, hi) = (a.min(b), a.max(b));
+    // A box face lies square to the axis its plane does not run along, at the box's low or high
+    // end of it.
+    let role = |f: usize| {
+        let p = body.planar_face(f)?;
+        let along = |v: Vec3| [v.x, v.y, v.z];
+        let (x, y, at) = (along(p.x), along(p.y), along(p.origin));
+        let axis = (0..3).find(|&k| x[k] == 0.0 && y[k] == 0.0)?;
+        let high = if at[axis] == along(hi)[axis] {
+            true
+        } else if at[axis] == along(lo)[axis] {
+            false
+        } else {
+            return None;
+        };
+        Some((u8::try_from(axis).ok()?, high))
+    };
+    let roles: Option<Vec<(u8, bool)>> = (0..body.face_count()).map(role).collect();
+    match roles {
+        Some(roles) if roles.len() == 6 && roles.iter().collect::<std::collections::HashSet<_>>().len() == 6 => {
+            let sources = roles.into_iter().map(|(axis, high)| Some(crate::build::box_face_source(axis, high, lo, hi))).collect();
+            body.with_face_sources(Some(std::sync::Arc::new(sources)))
+        }
+        _ => {
+            log::warn!("box: the registered kernel's faces are not a box's six planes; they have no construction sources");
+            body
+        }
     }
 }
 
@@ -81,7 +120,7 @@ pub fn extrude_whole_sides(plane: &Plane, regions: &[Region2], start: f64, end: 
 
 fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>) -> Result<Vec<Body>> {
     if let Some(made) = held_make_each(OpKind::Extrude, |k| k.extrude(plane, regions, start, end, sides)) {
-        return made;
+        return made.map(|bodies| with_extrusion_sources(plane, regions, start, end, sides, bodies));
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run_each(
@@ -105,6 +144,42 @@ fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: Ext
     match which(OpKind::Extrude) {
         Which::Solidcore => Solidcore.extrude(plane, regions, start, end, sides),
     }
+}
+
+/// A registered kernel's extrusion of `regions` (one body per region, in their order), each body
+/// with the construction sources solidcore gives its own extrusion's faces, read from the
+/// history the kernel gave ([`crate::smlib_sweeps::extrusion_sources`]). A body with no history,
+/// or bodies that are not one per region, keep none (logged): sources are never guessed.
+fn with_extrusion_sources(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>, bodies: Vec<Body>) -> Vec<Body> {
+    let one_curve = match sides {
+        ExtrudeSides::AsDrawn => None,
+        ExtrudeSides::Whole(f) => Some(f),
+    };
+    let plans = match crate::build::extrusion_plans(plane, regions, start, end, one_curve, Ok) {
+        Ok(plans) if plans.len() == bodies.len() => plans,
+        Ok(plans) => {
+            log::warn!("extrude: {} bodies for {} regions from the registered kernel; they have no construction sources", bodies.len(), plans.len());
+            return bodies;
+        }
+        Err(e) => {
+            log::warn!("extrude: the registered kernel's profiles do not plan ({e}); its bodies have no construction sources");
+            return bodies;
+        }
+    };
+    bodies
+        .into_iter()
+        .zip(plans)
+        .map(|(body, x)| {
+            let Some(history) = body.history() else { return body };
+            match crate::smlib_sweeps::extrusion_sources(history, plane, &x.pieces, x.region, x.from, x.distance) {
+                Ok(sources) => body.with_face_sources(Some(std::sync::Arc::new(sources))),
+                Err(e) => {
+                    log::warn!("extrude: the registered kernel's faces have no construction sources ({e})");
+                    body
+                }
+            }
+        })
+        .collect()
 }
 
 /// The material of `regions` on `plane` (overlapping ones merged) extruded from `start` to `end`
@@ -824,6 +899,61 @@ pub fn loft_regions_joined(sections: &[(Plane, Region2)], joins: &[bool]) -> Res
 /// [`loft_regions_joined`].
 pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
     crate::build::loft_with_rails_joined(sections, joins, rails, fit)
+}
+
+/// [`loft_regions_joined`] with its shape control (#16528): connectors on the outlines (refused
+/// on sections with holes) and how it leaves its first section and arrives at its last. A plain
+/// [`crate::LoftShape`] is [`loft_regions_joined`].
+pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &crate::LoftShape) -> Result<Body> {
+    crate::build::loft_regions_shaped(sections, joins, shape)
+}
+
+/// [`loft_with_rails_joined`] with its shape control, as [`loft_regions_shaped`]; with rails the
+/// rails also turn the sections' pairing (each rail's point on a section pairs with its point on
+/// the next), and an end angle or strength is refused.
+pub fn loft_with_rails_shaped(
+    sections: &[(Plane, Loop2)],
+    joins: &[bool],
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    shape: &crate::LoftShape,
+) -> Result<Body> {
+    crate::build::loft_with_rails_shaped(sections, joins, rails, fit, shape)
+}
+
+/// What the solid loft [`loft_regions_shaped`] builds through the outlines `sections` (no holes,
+/// no rails) does where it leaves its first section given and arrives at its last, with no end
+/// condition (#16528): the frames at the middle of each end section's first curve as the loft's
+/// skin takes it (after matching), from the same curves the loft is built through. `joins` and
+/// `shape` as the loft takes them (its connectors change the curves).
+pub fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &crate::LoftShape) -> Result<[crate::LoftEndFrame; 2]> {
+    crate::build::loft_end_frames(sections, joins, shape)
+}
+
+/// [`loft_end_frames`] for the surface loft [`crate::loft_sheet_shaped`] builds through
+/// `sections` (`rails` and `fit` as it takes them).
+pub fn loft_sheet_end_frames(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    shape: &crate::LoftShape,
+) -> Result<[crate::LoftEndFrame; 2]> {
+    crate::surfaces::loft_sheet_end_frames(sections, joins, rails, fit, shape)
+}
+
+/// The connectors a loft through `sections` (all closed loops, or all open chains, in the order
+/// given) shows with `shape`'s connectors and `rails`: every connector given and every pair of
+/// vertices its matching finds by itself, each with its point on every section as given. What
+/// the app draws as the loft's connector dots. `joins[s]` says which segments of section `s`
+/// come from the drawn curve of the segment before them.
+pub fn loft_shown(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    shape: &crate::LoftShape,
+) -> Result<Vec<crate::LoftShown>> {
+    crate::surfaces::loft_shown(sections, joins, rails, shape)
 }
 
 /// A solid from a planar loop of straight segments to an apex point off its plane (a pyramid).
