@@ -3,9 +3,10 @@
 # GitHub reads this file to order it. A merged pull request is listed under the first category
 # whose label it carries, so these are the repository's own labels, in the order someone reading
 # a release looks for them: the `area:*` labels the triage bot gives from changed paths, and the
-# labels only a person gives — `area:assemblies` is one of those, because assembly code has no
-# path of its own. Nothing is left out: the last category takes every pull request that matched
-# none, so a change no one labelled still appears.
+# labels triage never gives — `area:assemblies`, because assembly code has no path of its own, and
+# the `accessibility`, `documentation`, `ci` and dependency labels, which a person or Dependabot
+# sets. Nothing is left out: the last category takes every pull request that carries none of the
+# labels named above, so a change no one labelled still appears.
 changelog:
   categories:
     - title: Sketcher and constraints
