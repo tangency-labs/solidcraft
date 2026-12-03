@@ -49,7 +49,10 @@
 //! face whose tube direction is closed (`360°`) yet whose boundary leaves a gap around the
 //! tube gets its torus re-parameterised with its tube seam in the middle of that gap
 //! (`clear_torus_tube_seams`), so extending the torus past its trimmed rims never crosses
-//! the tube's periodic seam.
+//! the tube's periodic seam. (not upstream, tangency-labs/solidcore#3478) A kept sphere
+//! face whose pole is a vertex it shares with a moved face gets its sphere placed again
+//! about the axis through the face's middle (`clear_sphere_poles`), so the moved face's
+//! rim, which leaves the pole, does not change the kept face's loops round it.
 
 use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet};
@@ -756,6 +759,7 @@ fn local_operation_on(
         }
     }
     clear_torus_tube_seams(k, b, &all_faces, &moving)?;
+    clear_sphere_poles(k, b, &all_faces, &moving)?;
     let mut continued = continued_planes(k, b, &all_faces, &moving)?;
     for &face in &all_faces {
         let index = faces.iter().position(|&f| f == face);
@@ -1459,6 +1463,93 @@ fn clear_torus_tube_seams(
         })();
         b.set_editing_enabled(editing);
         replaced?;
+    }
+    Ok(())
+}
+
+/// (not upstream, tangency-labs/solidcore#3478) Places the sphere of every kept face beside a
+/// moved face again, about the axis through the face's middle, where a pole of the sphere is
+/// a vertex the face shares with a moved face.
+///
+/// A sphere's poles are its parameterisation, not a feature of the body: the sphere placed
+/// about another axis through its centre is the same point set, as a seam turned about the
+/// axis is ([`turn_seam`](crate::topology::brep::seam_turn::turn_seam)). A face whose loop
+/// runs through a pole (a ball halved through its poles: the flat face's rim is a great
+/// circle over both) has a vertex there, where its loop in parameters runs along the pole's
+/// row. When the face beside it moves, the rim leaves the pole, and the pole then lies
+/// inside the kept face or outside it: the kept face's loops round it change, and the
+/// extended offset keeps every face's loops. Offset Face refused the half ball's flat face
+/// moved out as an edge vanishing, and a draft of it as not a manifold solid, though the
+/// same half ball on a sphere placed with its poles off the rim builds both.
+///
+/// The new axis runs from the centre through the point of the sphere at the middle of the
+/// face's parameter box (on each quarter of the half ball, the middle of the quarter). The
+/// face takes the sphere placed about it only where neither new pole lies on one of its
+/// edges, within that edge's tolerance; otherwise it keeps its sphere. Its edges and
+/// vertices stay; where the new seam crosses the face, its seam edge is put in.
+///
+/// # Errors
+///
+/// Those of the topology queries, [`crate::topology::vertexuse::is_on_pole`], the sphere's
+/// construction, the edges' closest points and `turn_seam`.
+fn clear_sphere_poles(
+    k: &mut Kernel,
+    b: &mut Brep,
+    all_faces: &[FaceId],
+    moving: &[FaceId],
+) -> Result<()> {
+    use crate::query::edge::closest_point;
+    use crate::surface::sphere::Sphere;
+    use crate::topology::brep::seam_turn::turn_seam;
+    use crate::topology::{vertex, vertexuse};
+
+    for &face in all_faces {
+        if moving.contains(&face) {
+            continue;
+        }
+        let Some(surface) = face_ops::surface(b, face)? else {
+            continue;
+        };
+        if surface.procedural_definition().is_some() {
+            continue;
+        }
+        let SurfaceKind::Sphere(sphere) = surface.kind() else {
+            continue;
+        };
+        let centre = sphere.base().position().origin();
+        let radius = if sphere.inside_out() {
+            -sphere.radius()
+        } else {
+            sphere.radius()
+        };
+        let middle = surface.evaluate_point(k, b.face(face)?.uv_domain.evaluate(0.5, 0.5))?;
+        let mut pole = false;
+        for v in face4::vertices(b, face, None, false, None)? {
+            if pole || !vertex::faces(b, v)?.iter().any(|f| moving.contains(f)) {
+                continue;
+            }
+            for vu in vertex::vertexuses_of_face(b, v, Some(face), None)? {
+                pole |= vertexuse::is_on_pole(k, b, vu)?;
+            }
+        }
+        if !pole {
+            continue;
+        }
+        // the axis through the face's middle, the frame's x and y square to it
+        let [axis, x, y] = (middle - centre).make_unit_ortho_vectors(None)?;
+        let new_poles = [centre + axis * radius.abs(), centre - axis * radius.abs()];
+        let mut off_edges = true;
+        for e in face4::edges(b, face, None, false, None)? {
+            let tolerance = b.edge(e)?.tolerance;
+            for p in new_poles {
+                off_edges &= closest_point(k, b, e, p)?.is_none_or(|c| c.distance > tolerance);
+            }
+        }
+        if !off_edges {
+            continue;
+        }
+        let placed = Sphere::create_canonical(k, &Axis2Placement::new(centre, x, y), radius)?;
+        turn_seam(k, b, face, Surface::from(placed))?;
     }
     Ok(())
 }

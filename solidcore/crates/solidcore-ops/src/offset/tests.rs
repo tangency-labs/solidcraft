@@ -2790,8 +2790,14 @@ fn a_half_balls_flat_face_moves_out_with_its_poles_on_the_rim() {
         let b = half_ball(poles_on_rim);
         let o = order(&b);
         let flat = through(&b, &o, [0.0, 1.0, 1.0]);
+        let [faces, ..] = b.counts().unwrap();
         offset_faces(&b, &o, &[flat], 0.5)
             .unwrap_or_else(|e| panic!("poles on the rim {poles_on_rim}: {e:?}"));
+        // the move keeps every face, and the result is one closed surface without a handle:
+        // V - E + F = 2
+        let [f, e, v] = b.counts().unwrap();
+        assert_eq!(f, faces, "poles on the rim {poles_on_rim}");
+        assert_eq!(v + f, e + 2, "poles on the rim {poles_on_rim}: {f} {e} {v}");
         let measured = volume(&b);
         assert!(
             rel(measured, expected) < 1e-9,
@@ -6578,8 +6584,14 @@ mod drafts {
             let b = super::half_ball(poles_on_rim);
             let o = order(&b);
             let flat = super::through(&b, &o, [0.0, 1.0, 1.0]);
+            let [faces, ..] = b.counts().unwrap();
             draft(&b, &o, &[flat], [0.0; 3], Z, Z, THREE_DEGREES)
                 .unwrap_or_else(|e| panic!("poles on the rim {poles_on_rim}: {e:?}"));
+            // the draft keeps every face, and the result is one closed surface without a
+            // handle: V - E + F = 2
+            let [f, e, v] = b.counts().unwrap();
+            assert_eq!(f, faces, "poles on the rim {poles_on_rim}");
+            assert_eq!(v + f, e + 2, "poles on the rim {poles_on_rim}: {f} {e} {v}");
             let measured = volume(&b);
             assert!(
                 rel(measured, expected) < 1e-9,

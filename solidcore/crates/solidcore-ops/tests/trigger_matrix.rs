@@ -86,8 +86,6 @@ const TRIGGERS: [&str; 7] = [
 /// - `hole_hair_off_seam`: fillet and chamfer `NoRoom` (solidcore#3474), shell invalid
 ///   (solidcore#3475), Offset Face and draft `SeamOpened` (solidcore#3476, #3477); the same hole a
 ///   quarter turn from the seam passes every one.
-/// - `pole_on_rim`: Offset Face `EdgeVanishes` (solidcore#3478), draft `NotManifoldSolid`
-///   (solidcore#3479); with the poles off the rim both pass.
 /// - `tangent_chain_to_pole`: Offset Face and draft `ReachUncertified` (solidcore#3480), poles or
 ///   not.
 /// - `short_edge_sliver` x draft: `EdgeVanishes` is right: the drafted face leans 0.52 in at its
@@ -115,14 +113,7 @@ const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "pole_on_rim",
         [
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "refused:OffsetRefused",
-            "refused:OffsetRefused",
-            "n/a",
+            "pass", "pass", "pass", "pass", "pass", "pass", "pass", "n/a",
         ],
     ),
     (
