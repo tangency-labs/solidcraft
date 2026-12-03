@@ -1760,6 +1760,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #25555: Break Link keeps full history when renumbering pushes one face of a numbered edge
+    /// (`~2`) from one digit to two while the other stays single-digit, flipping text sort order.
+    #[test]
+    fn break_link_keeps_history_when_renumbering_flips_edge_face_sort_order() {
+        let dir = folder("break-digit-flip");
+        let make_slotted_tube = |path: &Path, spacers: usize| {
+            let mut part = Session::default();
+            run(&mut part, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+            run(&mut part, "sketch.line", json!({"points": [[18, 0], [25, 0]]}));
+            run(&mut part, "sketch.line", json!({"points": [[25, 0], [25, 40]]}));
+            run(&mut part, "sketch.line", json!({"points": [[25, 40], [18, 40]]}));
+            run(&mut part, "sketch.line", json!({"points": [[18, 40], [18, 0]]}));
+            run(&mut part, "sketch.finish", json!({}));
+            run(&mut part, "solid.revolve", json!({"sketch": "Profile", "axis": "Y", "angle": "360 deg", "body_name": "Tube", "name": "Tube"}));
+            for i in 0..spacers {
+                run(&mut part, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60 + i * 8, 0, 0]}));
+            }
+            run(
+                &mut part,
+                "solid.box",
+                json!({"length": 10, "width": 20, "height": 5, "corner": [17, 10, -2.5], "operation": "cut", "targets": ["Tube"], "name": "Slot"}),
+            );
+            run(&mut part, "solid.chamfer", json!({"edges": [[18, 30, 0]], "distance": 1, "tangent_chain": false, "name": "Lead-in"}));
+            assert!(part.model.results.iter().all(|r| r.error.is_none()), "source part errors: {:?}", part.model.results);
+            run(&mut part, "file.save", json!({"path": path}));
+        };
+
+        // Case 1: 4 spacer boxes into an empty design (Tube F2->F5, Slot F7->F10).
+        let part4 = dir.join("part4.sc");
+        make_slotted_tube(&part4, 4);
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": part4}))["component"].as_u64().unwrap();
+        let before = shapes(&s);
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+        assert_eq!(out["features"].as_array().map(Vec::len), Some(8), "{out}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "assembly errors: {:?}", s.model.results);
+        assert_eq!(shapes(&s), before);
+
+        // Case 2: 9 spacer boxes into a design that already has 5 features (Tube F2->F10, Slot F12->F20).
+        let part9 = dir.join("part9.sc");
+        make_slotted_tube(&part9, 9);
+        let mut s2 = Session::default();
+        for i in 0..5 {
+            run(&mut s2, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [-40 - i * 8, 0, 0]}));
+        }
+        let comp2 = run(&mut s2, "component.insert_design", json!({"path": part9}))["component"].as_u64().unwrap();
+        let before2 = shapes(&s2);
+        let out2 = run(&mut s2, "component.break_link", json!({"component": comp2}));
+        assert_eq!((&out2["history"], &out2["warnings"]), (&json!(true), &json!([])), "{out2}");
+        assert_eq!(out2["features"].as_array().map(Vec::len), Some(13), "{out2}");
+        assert!(s2.model.results.iter().all(|r| r.error.is_none()), "assembly2 errors: {:?}", s2.model.results);
+        assert_eq!(shapes(&s2), before2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Whether the design file at `path` holds a rebuild cache.
     fn has_cache(path: &Path) -> bool {
         let bytes = std::fs::read(path).unwrap();

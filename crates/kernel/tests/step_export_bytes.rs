@@ -198,6 +198,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6b2f15c1dc602029"),
     ("tests/step-regressions/torus_ring_flat_one_loop.step", "ded747bda316bbb6"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "fb3871bc4126a806"),
+    ("tests/step-regressions/tube_windows_covering_every_angle.step", "1f1c703470962d5e"),
     ("(assembly)", "45b6ef6cf64529e2"),
 ];
 
