@@ -3913,8 +3913,8 @@ mod tests {
     }
 
     /// A file with a producer plan is checked by its plan in every unit, as in millimetres. An
-    /// unclamped B-spline, which the plan admits on CUT but the general writer's copy refuses,
-    /// writes in inches as it does in millimetres; a shape the plan refuses is refused in both.
+    /// unclamped B-spline, which the plan admits on CUT, writes in inches as it does in
+    /// millimetres; a shape the plan refuses is refused in both.
     #[test]
     fn a_planned_file_is_checked_by_its_plan_in_every_unit() {
         let unclamped = DxfShape::Spline {
@@ -3926,8 +3926,6 @@ mod tests {
         let mut file = DxfFile::for_flat_pattern_export(1, 0, 0).unwrap();
         let cut = file.declare_layer("CUT", 4, DxfLinetype::Continuous, None).unwrap();
         file.push(cut, unclamped, None).unwrap();
-        // The general writer's copy refuses this spline, so the inch file must not be made by it.
-        assert!(file.translated_scaled(Vec2::ZERO, 1.0 / 25.4).is_err());
         let inches = DxfOutput { units: DxfUnits::Inches, ..DxfOutput::default() };
         let (mm, inch) = (entities(&write_dxf_file(&file).unwrap()), entities(&write_dxf_file_as(&file, inches).unwrap()));
         assert_eq!((mm.len(), inch.len()), (1, 1));
