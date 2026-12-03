@@ -435,6 +435,19 @@ impl CurveMemoKey {
             owner_zone_tol_bits: None,
         })
     }
+
+    /// [`Self::of_kernel`] without the Boolean flag, for a memo of work that never reads it:
+    /// the edge/face gap samples ([`crate::topology::edgeuse::p3::fit_tolerance`],
+    /// [`crate::topology::edgeuse::p1::calc_max_edge_face_gap`]) evaluate the edge's curve and
+    /// drop its points on the face's surface, and no evaluation or drop reads
+    /// `Context::doing_boolean` (only Boolean, split, trim, stitch and primitive-building
+    /// steps do). So a Boolean's kernel finds the gaps its operand's check measured.
+    pub(crate) fn of_kernel_outside_boolean(k: &Kernel) -> Option<Self> {
+        Self::of_kernel(k).map(|key| Self {
+            context_flags: [false],
+            ..key
+        })
+    }
 }
 
 /// Whether `curve`'s cache build reads nothing but the curve's own value, so that a memo

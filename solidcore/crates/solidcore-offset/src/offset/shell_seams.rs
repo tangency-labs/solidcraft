@@ -1,5 +1,5 @@
 //! Not upstream (solidcore#3353, acid-8 stage 5): turn the seams of a shell's cones,
-//! cylinders and ring-torus bands clear of features before the offset, and turn them
+//! cylinders, spheres and ring-torus bands clear of features before the offset, and turn them
 //! back on the faces the shell keeps.
 //!
 //! The offset keeps each face's topology: an offset face has the loops of its face, a seam
@@ -51,6 +51,10 @@
 //! land at the opposite end of the offset rim and trim its entire arc away. The same angular
 //! clearance applies to a toroidal band whose seam edges all run along meridians. Turning the surface
 //! about its axis moves that seam and leaves every parallel and the tube's parameter alone.
+//! A cut sphere uses the same angular enclosure about its polar axis: its rim is a
+//! parallel and its meridian is a chart seam, so a notch must not consume the small
+//! arc between the rim and that seam (#25577). A meridian endpoint at a pole has no
+//! azimuth; its other endpoint on the rim supplies the seam angle.
 //! Every other face is not one the module turns, and [`Leave`] says why: that is not a
 //! failure, and the face is passed by.
 //!
@@ -114,7 +118,7 @@ pub(crate) struct TurnedSeam {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leave {
     /// The face has no support that this clearance can turn about its axis: a closed
-    /// cone or cylinder, or (for rim features) a ring torus closed in that direction.
+    /// cone or cylinder, a sphere, or (for rim features) a ring torus closed in that direction.
     NotAClosedCone,
     /// No upward face use or seam, a missing rim vertex, a seam end on the axis, or a
     /// toroidal seam that is not a meridian.
@@ -406,6 +410,7 @@ fn placement_with(
     };
     let (rev, allow_open_rev) = match surface.kind() {
         SurfaceKind::Cone(c) if !matches!(clearance, Clearance::TorusRims(_)) => (c.rev(), false),
+        SurfaceKind::Sphere(s) if clearance == Clearance::Features => (&s.base, false),
         SurfaceKind::SurfOfRevolution(r) if clearance == Clearance::Features => {
             (r.as_ref(), r.anal_uv_domain.u_interval().length() > 180.0)
         }
@@ -533,10 +538,17 @@ fn placement_with(
                 }
             }
         }
-        let Some(from) = edge::start_end_vertices(b, seam)?.0 else {
-            return leave(Leave::NotABand);
-        };
-        let Some(now) = angle_about(&position, b.vertex(from)?.point) else {
+        // A spherical meridian may start at a pole, whose azimuth is undefined.
+        // Use either off-axis end; both lie on the same meridian.
+        let (from, to) = edge::start_end_vertices(b, seam)?;
+        let mut now = None;
+        for v in [from, to].into_iter().flatten() {
+            if let Some(angle) = angle_about(&position, b.vertex(v)?.point) {
+                now = Some(angle);
+                break;
+            }
+        }
+        let Some(now) = now else {
             return leave(Leave::NotABand);
         };
         now

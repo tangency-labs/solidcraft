@@ -834,7 +834,8 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 if response.clicked() && !ui.input(|input| input.modifiers.shift) {
                     ui.data_mut(|data| data.insert_temp(request, true));
                 }
-                Some(response)
+                // The cell clips a long comment: the tooltip has all of it, wrapped (#25750).
+                Some(if text.is_empty() { response } else { response.backing_on_hover_text(text) })
             }
             redesign::MEASURES => Some(ui_kit::text(ui, &r.measures, ui_kit::Text::MonoCell)),
             redesign::USED => Some(redesign::used_by(self.app, ui, self.d, r)),
@@ -3942,6 +3943,27 @@ mod tests {
         h.frames(2);
         let d = h.app.params.as_ref().unwrap();
         assert!(d.listed.as_ref().unwrap().1.iter().any(|r| r.name == "p1" && r.comment == "hello"));
+    }
+
+    /// #25750: a comment cell clips a long comment; resting the pointer on it shows all of it.
+    #[test]
+    fn resting_on_a_comment_cell_shows_the_whole_comment() {
+        let long = "bore for the left bearing, ream after printing and check against the shaft END";
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1200}));
+        h.app.run("parameters.add", json!({"name":"w","expression":"1 mm"})).unwrap();
+        h.app.run("parameters.comment", json!({"name":"w","comment":long})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(6);
+        let cell = crate::scenario::handle_at("param:comment:w").unwrap();
+        let shown = |h: &crate::scenario::Harness| {
+            h.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == long && !t.galley.elided)).count()
+        };
+        assert_eq!(shown(&h), 0, "the cell itself clips it");
+        h.frame_with(vec![egui::Event::PointerMoved(cell - egui::vec2(20.0, 0.0))]);
+        h.frames(120);
+        assert_eq!(shown(&h), 1, "the tooltip has it whole");
     }
 
     /// #8551 review: a long name only in User cannot shift its Expression column relative to Favorites.
