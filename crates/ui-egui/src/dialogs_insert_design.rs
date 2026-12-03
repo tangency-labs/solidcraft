@@ -51,10 +51,17 @@ pub fn rows(ui: &mut egui::Ui, f: &mut InsertDesign) {
 }
 
 /// OK: insert the design, read beside the window, as these options ask
-/// ([`crate::linked_source::insert_design_options`]). The choice is remembered for a paste of a
+/// ([`crate::linked_source::insert_design_options`]); as one component, its parameters are read
+/// first and asked for when it has any. The choice is remembered for a paste of a
 /// copied occurrence, which has no panel of its own.
 pub fn run(app: &mut SolveApp, f: &InsertDesign) -> Result<(), String> {
     app.insert_design_keeps_components = f.keep;
-    app.insert_design_async(&f.path, f.note.clone(), &crate::linked_source::insert_design_options(f.keep, f.flexible));
+    if f.keep {
+        app.insert_design_async(&f.path, f.note.clone(), &crate::linked_source::insert_design_options(f.keep, f.flexible));
+    } else {
+        // In one component, a design with user parameters asks which values its link passes
+        // first (`link_parameters_dialog`); a link that keeps the design's components passes none.
+        crate::link_parameters_dialog::ask_insert(app, &f.path, f.note.clone());
+    }
     Ok(())
 }

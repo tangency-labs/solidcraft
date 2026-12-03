@@ -3323,7 +3323,8 @@ fn insert_design_offers_the_other_open_designs_then_browse() {
     // The panel's OK, run here so the read is caught before a frame finishes it.
     let Some(crate::dialogs::Kind::InsertDesign(panel)) = h.app.dialog.take().map(|d| d.kind) else { panic!("the options panel") };
     crate::dialogs_insert_design::run(&mut h.app, &panel).unwrap();
-    assert!(h.app.file_load.busy(), "the design is read off the window thread");
+    // Its parameters first (it has none, so no dialog asks), then the design itself.
+    assert!(h.app.link_parameters_reading.is_some() || h.app.file_load.busy(), "the design is read off the window thread");
     h.settle();
     assert_eq!(linked(&h.app, "bracket.solidcraft"), 1);
     assert!(h.app.status.as_ref().is_none_or(|(s, _, _)| !s.contains("unsaved")), "{:?}", h.app.status);

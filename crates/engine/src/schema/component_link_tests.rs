@@ -5,9 +5,9 @@ use solidcraft_derive::json;
 use solidcraft_doc::DesignLink;
 
 use super::{
-    BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, ExtractParams, ExtractResult, InsertDesignParams, InsertDesignResult,
-    LinkModeParams, LinksParams, LinksResult, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, UpdateLinksParams,
-    UpdateLinksResult,
+    BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignParametersParams, ExtractParams, ExtractResult, InsertDesignParams,
+    InsertDesignResult, LinkModeParams, LinkParametersParams, LinksParams, LinksResult, RelinkParams, RelinkResult, ReplaceWithLinkParams,
+    ReplaceWithLinkResult, UpdateLinksParams, UpdateLinksResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -20,14 +20,17 @@ fn schemas_and_the_key_check_agree() {
         &[
             "angle",
             "axis",
+            "by_name",
             "configuration",
             "document",
             "flexible",
             "format",
+            "keep",
             "matrix",
             "name",
             "options",
             "origin",
+            "parameters",
             "parent",
             "path",
             "reuse",
@@ -42,6 +45,8 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<LinkModeParams>(), &["component", "flexible", "occurrence", "structure"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
     assert_keys(input_schema_for::<LinksParams>(), &[]);
+    assert_keys(input_schema_for::<LinkParametersParams>(), &["by_name", "component", "keep", "set", "update"]);
+    assert_keys(input_schema_for::<DesignParametersParams>(), &["component", "path"]);
     assert_keys(input_schema_for::<ExtractParams>(), &["component", "path"]);
     assert_keys(input_schema_for::<CopiesParams>(), &["component"]);
     assert_keys(input_schema_for::<ReplaceWithLinkParams>(), &["component", "components", "path", "with"]);

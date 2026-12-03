@@ -2263,11 +2263,15 @@ fn occurrence_rows_inner(
     let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
     let link = app.tree.links.get(placement.component).cloned();
     // A placement a linked design made is locked where that design has it.
-    let badges: &[&str] = match (placement.grounded, placement.kept) {
-        (true, true) => &["pin", "lock"],
-        (true, false) => &["pin"],
-        (false, true) => &["lock"],
-        (false, false) => &[],
+    let badges: &[&str] = match (placement.grounded, placement.kept, placement.driven) {
+        (true, true, true) => &["pin", "lock", "link"],
+        (true, true, false) => &["pin", "lock"],
+        (true, false, true) => &["pin", "link"],
+        (true, false, false) => &["pin"],
+        (false, true, true) => &["lock", "link"],
+        (false, true, false) => &["lock"],
+        (false, false, true) => &["link"],
+        (false, false, false) => &[],
     };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);

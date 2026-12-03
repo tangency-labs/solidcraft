@@ -1962,6 +1962,7 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
         own.push(act("ui.relinkSource", "Relink Source (All Instances)…", "update").with(json!({"component": id})));
         own.push(cmd(app, "component.break_link", "Break Link").with(json!({ "component": id })));
         own.push(act("ui.relinkSourceNames", "Relink Source and Use Its Names…", "update").with(json!({"component": id})));
+        own.push(act("ui.linkParameters", "Link Parameters…", "chain").with(json!({"component": id})));
         // How the link keeps a design that has components: all in one, or as a subassembly
         // whose occurrences are each rigid or flexible. As Ground does, the component's menu
         // asks its first occurrence.
@@ -2641,6 +2642,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.relinkSourceNames" => {
             if let Some(component) = id_of(&p, "component") {
                 crate::linked_source::start_with(app, component, None, true);
+            }
+        }
+        "ui.linkParameters" => {
+            if let Some(component) = id_of(&p, "component") {
+                crate::link_parameters_dialog::open_link(app, component);
             }
         }
         "ui.extractComponent" => {

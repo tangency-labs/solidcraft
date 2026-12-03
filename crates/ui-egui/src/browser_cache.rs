@@ -19,6 +19,8 @@ pub(super) struct Node {
     pub key: String,
     pub tooltip: String,
     pub grounded: bool,
+    /// Its link passes values to its design (`component.link_parameters`).
+    pub driven: bool,
     /// A linked design placed it: it stays where that design has it.
     pub kept: bool,
     pub first: bool,
@@ -218,6 +220,11 @@ impl Cache {
             tooltip.push_str(&doc.occurrences.get(*self.ids.get(id)?)?.name);
         }
         tooltip.push_str("\nGeometry edits apply to every instance of this component.");
+        let passed = crate::link_parameters_dialog::tooltip(&doc, component);
+        if let Some(lines) = &passed {
+            tooltip.push('\n');
+            tooltip.push_str(lines);
+        }
         // A placement a linked design made says so: it is changed in that design.
         let keeper = self.kept_by.get(&occurrence.id).and_then(|top| doc.components.iter().find(|c| c.id == *top));
         if let Some(keeper) = keeper {
@@ -236,6 +243,7 @@ impl Cache {
                 key: occurrence_key(path),
                 tooltip,
                 grounded: occurrence.grounded,
+                driven: passed.is_some(),
                 kept: keeper.is_some(),
                 first,
                 children,
