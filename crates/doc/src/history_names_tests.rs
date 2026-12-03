@@ -149,6 +149,24 @@ fn a_name_in_the_older_form_still_finds_the_face_it_names() {
     assert_eq!(matches(&names, 1, "F3:inner:F2:top"), None);
 }
 
+/// A blend whose edge's second side was split after the design was saved names that piece inside
+/// its parentheses (`F5:blend(F2:+x|F2:+z#[F6:-y])`); the older form wrote that qualifier at the
+/// end (`F5:blend:F2:+x|F2:+z#[F6:-y]`), where it made the face a piece of the blend of the whole
+/// sides. A name saved as that blend (`F5:blend:F2:+x|F2:+z`) still finds it, and only it (#14977).
+#[test]
+fn a_name_in_the_older_form_finds_the_blend_of_a_side_split_since() {
+    let names = qualify(named(&["F5:blend(F2:+x|F2:+z#[F6:-y])", "F2:+x", "F2:+z#[F6:-y]", "F5:blend(F2:+x|F2:+y)"]), &[]);
+    assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), Some(Match::Piece), "the older form names the blend it was");
+    assert_eq!(matches(&names, 0, "F5:blend(F2:+x|F2:+z)"), Some(Match::Piece), "the current form as well");
+    // The blend of another edge, and another feature's blend, are not that face.
+    assert_eq!(matches(&names, 3, "F5:blend:F2:+x|F2:+z"), None);
+    assert_eq!(matches(&names, 0, "F7:blend:F2:+x|F2:+z"), None);
+    // A qualifier on the edge's first side was never at the end of the older form's name: the
+    // name finds no more than it did then.
+    let names = qualify(named(&["F5:blend(F2:+x#[F6:-y]|F2:+z)", "F2:+x#[F6:-y]", "F2:+z"]), &[]);
+    assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), None);
+}
+
 #[test]
 fn a_merged_face_takes_the_shared_stem_or_the_first_name_and_answers_to_the_others() {
     let m = merged(named(&["top#[a]", "top#[b]"])).unwrap();
@@ -336,10 +354,10 @@ fn a_face_named_by_its_index_never_qualifies_an_exact_piece() {
     assert!(!names.verified(0) && !names.verified(1));
 }
 
-/// A modelled thread in a hole wider than its minor diameter narrows the bore with a tool whose
-/// faces have no roles. Its end is flush with the part's top face and merges into it: the top
-/// face keeps its exact name (a sketch can attach to it and follows a taller part), and a face
-/// made only of such a tool's faces still has none (#20594).
+/// A modelled thread in a hole wider than its minor diameter narrows the bore to it first, with the
+/// kernel's face move, which carries the part's top face on in to the new bore: the top face keeps its
+/// exact name (a sketch can attach to it and follows a taller part), and a face made only of an
+/// unnamed tool's faces still has none (#20594).
 #[test]
 fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
     let doc_of = |height: f64| {
@@ -370,7 +388,9 @@ fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
     assert_eq!(tops.len(), 1, "one top face");
     let names = crate::naming::names(&body);
     assert!(names.verified(tops[0]), "the top face's name follows exact history: {:?}", names.faces);
-    let target = doc.lineage_face_target(&body, tops[0], solidcore_record::Vec3::new(10.0, 0.0, 25.0)).expect("a sketch can attach to the top face");
+    let target = doc
+        .lineage_face_target(&body, tops[0], solidcraft_kernel::api::record::Vec3::new(10.0, 0.0, 25.0))
+        .expect("a sketch can attach to the top face");
 
     // A taller part: the attachment finds the top face at its new height.
     let taller = doc_of(35.0);
@@ -382,7 +402,7 @@ fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
 
     // A face made only of an unnamed tool's faces has no exact name.
     let unnamed = Operand::Made(vec![Vec::new()]);
-    let one = OperandNames { operand: &unnamed, body: None, names: Arc::default(), edges: OnceLock::new() };
+    let one = OperandNames { operand: &unnamed, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false };
     let only = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }], change: solidcraft_kernel::history::Change::Kept };
     assert!(from_origins(&only, &[one], 1).is_none());
 }
@@ -630,4 +650,35 @@ fn a_planar_face_piece_stays_resolved_when_an_adjacent_cut_shortens() {
     assert!(crate::name_lookup::locate_face(&split_state, &stored, Vec3::new(100.0, 6.0, 35.0)).is_none());
     assert!(crate::name_lookup::locate_one(&split_state, Some("Body1"), &stored).is_err());
     assert!(split_doc.lineage_face_indices(split_body, &stored).is_err());
+}
+
+#[test]
+fn qualifier_status_tracks_surviving_and_missing_context_for_whole_and_split_faces() {
+    let whole = qualify(named(&["F15:side:l15", "F10:side:l7", "F123:side:l2"]), &[(0, 1), (0, 2)]);
+    let status = qualifier_status(&whole, 0, "F15:side:l15#[F10:side:l7,F25:side:l2]", "F123:side:l2").expect("whole face matches by stem");
+    assert_eq!(status.matched, 1);
+    assert!(!status.lists_other);
+    assert_eq!(status.missing, vec!["F25:side:l2".to_string()]);
+
+    let corner = qualify(named(&["F48:side:l2", "F48:side:l1"]), &[(0, 1)]);
+    let status = qualifier_status(&corner, 0, "F48:side:l2#[F48:side:l1,F52:side:l1]", "F48:side:l1").expect("whole corner face");
+    assert_eq!(status.matched, 1);
+    assert!(status.lists_other);
+    assert_eq!(status.missing, vec!["F52:side:l1".to_string()]);
+
+    // Numbered pieces and mismatched copy instances return None.
+    assert_eq!(qualifier_status(&whole, 0, "F15:side:l15#1", "F123:side:l2"), None);
+    assert_eq!(qualifier_status(&whole, 0, "F15:side:l15#[F10:side:l7]#2", "F123:side:l2"), None);
+    let copied = qualify(named(&["F48:side:l2@F60.1", "F48:side:l1@F60.1"]), &[(0, 1)]);
+    let status = qualifier_status(&copied, 0, "F48:side:l2#[F48:side:l1,F52:side:l1]@F60.1", "F48:side:l1@F60.1").expect("copy matches");
+    assert_eq!(status.matched, 1);
+    assert!(status.lists_other);
+    assert_eq!(qualifier_status(&copied, 0, "F48:side:l2#[F48:side:l1,F52:side:l1]@F60.2", "F48:side:l1@F60.2"), None);
+
+    // On a still-split face where one sibling piece has bare stem (`own` empty), `unique_resuffixed_on_body`
+    // must not abort on the unqualified sibling and must still recover the qualified piece.
+    let split_with_bare_sibling = qualify(named(&["side", "side", "common_a", "hole1", "hole2", "hole3"]), &[(0, 2), (0, 3), (0, 4), (0, 5), (1, 2)]);
+    assert_eq!(split_with_bare_sibling.faces[0], "side#[hole1,hole2,hole3]");
+    assert_eq!(split_with_bare_sibling.faces[1], "side");
+    assert_eq!(crate::name_lookup::unique_resuffixed_on_body(&split_with_bare_sibling, "side#[bevel,hole1,hole2,hole3]"), Some(0));
 }
