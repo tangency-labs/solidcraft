@@ -44,7 +44,16 @@ pub struct PanelSpec {
     pub id: String,
     pub title: String,
     pub zones: Vec<DockZone>,
+    /// `false` keeps the panel out of the dock until the plugin calls `show-panel(id, true)`.
+    #[serde(default = "shown", skip_serializing_if = "is_shown")]
+    pub initially_visible: bool,
     pub layout: Layout,
+}
+fn shown() -> bool {
+    true
+}
+fn is_shown(value: &bool) -> bool {
+    *value
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]

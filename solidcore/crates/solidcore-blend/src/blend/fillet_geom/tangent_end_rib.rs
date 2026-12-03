@@ -1098,6 +1098,7 @@ fn tangent_end_rib_with(
                     NurbsCurve::of(&c_end)?,
                 ],
                 standoff,
+                start: core::cell::Cell::new(0),
             }),
             None => None,
         };

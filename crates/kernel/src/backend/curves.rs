@@ -1,7 +1,7 @@
 //! solidcore's curves and fitting ([`Curves`]): each the solidcore-ops call this crate's callers
 //! made before the interface existed, its refusal's words kept whole.
 
-use solidcore_ops::{curve, curve_fit, fit_projection, pcurve, point_identity};
+use solidcore_ops::{curve, curve_fit, fit_projection, pcurve, point_identity, spline};
 use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
@@ -50,6 +50,10 @@ impl Curves for Solidcore {
 
     fn closest_to_ray(&self, curve: &Curve, origin: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<Option<CurveRayPoint>, CurveRefused> {
         curve::closest_to_ray(curve, origin, direction, tolerance).map_err(refused)
+    }
+
+    fn curve_interval(&self, curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]> {
+        solidcore_ops::label::curve_interval(curve, nurbs, interval)
     }
 
     fn arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused> {
@@ -121,8 +125,71 @@ impl Curves for Solidcore {
         pcurve::eval(c, t)
     }
 
+    fn curve_points(&self, curve: &Curve, ts: &[f64]) -> Option<Vec<Option<[f64; 3]>>> {
+        let exact = solidcore_ops::eval_curve::ExactCurve::new(curve).ok()?;
+        Some(ts.iter().map(|&t| exact.point(t)).collect())
+    }
+
     fn seg_curve(&self, seg: &Seg2, plane: &Plane) -> Result<Option<Curve>, CurveRefused> {
         let Some(placed) = solidcore_ops::sweep::Curve::from_seg2(seg, plane) else { return Ok(None) };
         placed.to_record().map(|r| Some(r.curve)).map_err(refused)
+    }
+
+    type Spline = spline::Spline;
+
+    fn spline_max_degree(&self) -> usize {
+        spline::MAX_DEGREE
+    }
+
+    fn spline(&self, degree: usize, knots: &[f64], control: &[[f64; 2]]) -> Result<spline::Spline, CurveRefused> {
+        spline::spline(degree, knots, control).map_err(refused)
+    }
+
+    fn spline_degree(&self, s: &spline::Spline) -> usize {
+        spline::degree(s)
+    }
+
+    fn spline_knots(&self, s: &spline::Spline) -> Vec<f64> {
+        spline::knots(s).to_vec()
+    }
+
+    fn spline_control(&self, s: &spline::Spline) -> Vec<[f64; 2]> {
+        spline::control(s)
+    }
+
+    fn spline_point(&self, s: &spline::Spline, u: f64, from_left: bool) -> Result<[f64; 2], CurveRefused> {
+        spline::point(s, u, from_left).map_err(refused)
+    }
+
+    fn spline_derivatives(&self, s: &spline::Spline, u: f64, order: usize, from_left: bool) -> Result<Vec<[f64; 2]>, CurveRefused> {
+        spline::derivatives(s, u, order, from_left).map_err(refused)
+    }
+
+    fn knot_span(&self, degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<usize> {
+        spline::knot_span(degree, knots, u, from_left)
+    }
+
+    fn basis_functions(&self, degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<(usize, Vec<f64>)> {
+        spline::basis_functions(degree, knots, u, from_left)
+    }
+
+    fn spline_distance_bound(&self, a: &spline::Spline, b: &spline::Spline) -> Result<f64, CurveRefused> {
+        spline::distance_bound(a, b).map_err(refused)
+    }
+
+    fn spline_bezier_pieces(&self, s: &spline::Spline) -> Result<Vec<spline::Spline>, CurveRefused> {
+        spline::bezier_pieces(s).map_err(refused)
+    }
+
+    fn spline_clamped(&self, s: &spline::Spline, range: [f64; 2]) -> Result<spline::Spline, CurveRefused> {
+        spline::clamped(s, range).map_err(refused)
+    }
+
+    fn spline_split(&self, s: &spline::Spline, u: f64) -> Result<(spline::Spline, spline::Spline), CurveRefused> {
+        spline::split(s, u).map_err(refused)
+    }
+
+    fn spline_degree_reduced(&self, s: &spline::Spline) -> Option<spline::Spline> {
+        spline::degree_reduced(s)
     }
 }
