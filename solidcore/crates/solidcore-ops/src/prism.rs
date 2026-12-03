@@ -25,7 +25,9 @@ use solidcore::eval::Frame;
 use solidcore::kernel::{Kernel, Tolerances};
 use solidcore::primitive::api_trim_ops::{create_planar_faces, create_planar_faces_with_edges};
 use solidcore::primitive::primitive_creation::Boolean2d;
-use solidcore::prism::{bridge, extrude, fill, measure, profile as kp, reach, read, sheet};
+use solidcore::prism::{
+    bridge, extrude, fill, measure, profile as kp, reach, read, section, sheet,
+};
 use solidcore::topology::EdgeId;
 use solidcore::Brep;
 use solidcore_convert as convert;
@@ -755,10 +757,22 @@ pub fn planar_edges(
     })
 }
 
-/// The signed area of `region` (its loops' signed areas summed), with a proved bound on its
-/// rounding ([`kp::Region2::signed_area`]).
+/// The signed area of the closed loop `lp`, positive running counter-clockwise, with a proved
+/// bound on its rounding ([`kp::Loop2::signed_area`]). A loop left open at a join within its
+/// tolerance counts the straight chord across the gap.
 ///
 /// # Errors
+///
+/// The kernel's words for a malformed segment.
+pub fn loop_area(lp: &Loop2) -> std::result::Result<kp::Area, String> {
+    convert::loop2(lp).signed_area().map_err(|e| e.to_string())
+}
+
+/// The signed area of `region`, its loops' summed, with a proved bound on its rounding
+/// ([`kp::Region2::signed_area`]).
+///
+/// # Errors
+///
 /// [`Error::Profile`] for a malformed segment.
 pub fn region_area(region: &Region2) -> Result<kp::Area> {
     convert::region2(region)
@@ -827,6 +841,15 @@ pub fn region_reach_lower_projected(
     let v = |a: [f64; 3]| solidcore::math::Vec3::new(a[0], a[1], a[2]);
     let (dx, dy) = reach::projected_direction(v(x), v(y), v(onto));
     reach::region_reach_lower(&convert::region2(region), convert::vec2(from), dx, dy)
+}
+
+/// How far `region` reaches along the unit `d`, as its least and greatest coordinates along
+/// it, each within `eps` ([`kp::Region2::extent_along`]). `None` for a `d` that is not finite
+/// and of unit length, an `eps` that is not finite and positive, an empty or malformed loop,
+/// or a span that will not tighten.
+#[must_use]
+pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
+    convert::region2(region).extent_along(convert::vec2(d), eps)
 }
 
 /// Where a point lies against a planar region ([`region_place`]).
@@ -1003,7 +1026,7 @@ pub fn loop_placement(lp: &Loop2, other: &Loop2, tol: f64) -> Option<LoopPlaceme
 /// Whether the closed loop `lp` (in one plane's coordinates) crosses or touches itself anywhere
 /// but where its neighbouring pieces join, pieces within `tol` of each other counting as meeting
 /// ([`kp::loop_crosses`]): what a loop moved past a neck does
-/// (`solidcraft_develop::ops::offset_closed_contour`). `None` for a loop with a segment other than a
+/// (`solidcraft_feature_sheet_metal::ops::offset_closed_contour`). `None` for a loop with a segment other than a
 /// line or an arc, or a `tol` that is not positive and finite.
 #[must_use]
 pub fn loop_crosses_itself(lp: &Loop2, tol: f64) -> Option<bool> {
@@ -1262,4 +1285,114 @@ pub fn bridge_walls(
         }
     })?;
     Ok(out.0)
+}
+
+/// A planar face of a body lying in a plane, as [`planar_faces_on`] reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanarFaceOn {
+    /// The face's index in the body's record.
+    pub face: usize,
+    /// The face's outward unit normal.
+    pub outward: Vec3,
+    /// The face as regions in the plane's coordinates, holes included.
+    pub regions: Vec<Region2>,
+}
+
+impl Answer for Vec<PlanarFaceOn> {}
+impl Answer for Vec<Region2> {}
+
+/// Every planar face of `body` lying in `plane` (every vertex within `tolerance` of it), with its
+/// outward unit normal and its regions in the plane's coordinates ([`sheet::planar_face_regions`]),
+/// in the record's face order. Nothing is changed.
+///
+/// # Errors
+/// [`Error::Argument`] for a `tolerance` that is not positive and finite; the kernel's refusal for
+/// a face on the plane whose outward side is not decided or whose edges are not read exactly in
+/// the plane; those of the session.
+pub fn planar_faces_on(
+    body: &Body,
+    order: &Order,
+    plane: &Plane,
+    tolerance: f64,
+) -> Result<Vec<PlanarFaceOn>> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let frame = convert::plane(plane);
+    read_body("planar_faces_on", body, |k, b| {
+        let found = std::cell::RefCell::new(Vec::new());
+        sheet::planar_face_regions(k, b, &frame, tolerance, |face, normal| {
+            let Some(normal) = normal else {
+                return Ok(false);
+            };
+            let loops = solidcore::query::api_queries::face_get_boundary_loops(b, face)?;
+            for &e in &loops.edges {
+                let ends = [
+                    solidcore::topology::edge::start_vertex(b, e)?,
+                    solidcore::topology::edge::end_vertex(b, e)?,
+                ];
+                for v in ends.into_iter().flatten() {
+                    let level = kp::height(&frame, b.vertex(v)?.point);
+                    if level.is_nan() || level.abs() > tolerance {
+                        return Ok(false);
+                    }
+                }
+            }
+            let natural =
+                measure::outward_is_natural(b, face).ok_or(solidcore::SolidError::Unsupported {
+                    operation: "planar_faces_on",
+                    reason: "a face whose outward side is not decided",
+                })?;
+            found
+                .borrow_mut()
+                .push((face, if natural { normal } else { -normal }));
+            Ok(false)
+        })?;
+        let mut out = Vec::new();
+        for (face, outward) in found.into_inner() {
+            let Some(index) = order.faces.iter().position(|f| *f == face) else {
+                return Err(solidcore::SolidError::Unsupported {
+                    operation: "planar_faces_on",
+                    reason: "a face outside the body's record",
+                });
+            };
+            let read = sheet::planar_face_regions(k, b, &frame, tolerance, |f, _| Ok(f == face))?;
+            out.push(PlanarFaceOn {
+                face: index,
+                outward: convert::record_vec3(outward),
+                regions: read.regions.iter().map(convert::record_region2).collect(),
+            });
+        }
+        out.sort_by_key(|f| f.face);
+        Ok(out)
+    })
+}
+
+/// `body`'s section by `plane` as closed regions in the plane's coordinates, loops joined end to
+/// end within `tolerance` and holes placed ([`section::plane_section_regions`]). Nothing is
+/// changed.
+///
+/// # Errors
+/// [`Error::Argument`] for a `tolerance` that is not positive and finite; the kernel's refusal for
+/// a section that is not read exactly, does not close or whose loops' places are not decided;
+/// those of the session.
+pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let frame = convert::plane(plane);
+    read_body("plane_section_regions", body, |k, b| {
+        let regions = section::plane_section_regions(k, b, &frame, tolerance)?;
+        Ok(regions
+            .iter()
+            .map(convert::record_region2)
+            .collect::<Vec<_>>())
+    })
+}
+
+/// Whether `a` and `b` share area, by `eps` ([`kp::regions_overlap`]); `None` where that is not
+/// decided.
+#[must_use]
+pub fn regions_overlap(a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
+    kp::regions_overlap(&convert::region2(a), &convert::region2(b), eps)
 }
