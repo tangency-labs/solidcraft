@@ -507,6 +507,7 @@ pub fn check_brep_local(
         keys: &keys,
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     // the tolerance pass on the edges' uses, where the whole check runs it: before the walk
     let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
@@ -570,6 +571,7 @@ pub(crate) fn edges_read_in_radial_order(
         keys: &keys,
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     let mut ok = true;
     for &e in edges {
@@ -858,6 +860,7 @@ fn assert_valid_with(
         keys,
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     brep::brep(k, b, &mut cx, walk, pointers)
 }
@@ -972,6 +975,22 @@ pub fn curve_assert_valid(
     )
 }
 
+/// Per-run upper bounds computed via certified B-spline nets during a validate-only
+/// `AssertValid` run, reused across `brep::tolerances`, Edge test 13, and Vertex test 1 so
+/// exact procedural definitions `S` need not be solved when the net triangle inequality
+/// already bounds the check.
+///
+/// `certified_vertex_face` holds exact single-point proofs (`|V - N(uv)| + bound`).
+/// `sampled_edge_face` holds sampled measurements over the same 20 sample parameters as
+/// `GapFunction::crv_srf_gap`, bounded per sample via `N` + `bound` — it is NOT a full-span
+/// curve-to-surface certificate (`docs/validity-and-tolerances.md` §10).
+#[derive(Default)]
+pub(super) struct NetGapCache {
+    pub(super) sampled_edge_face: BTreeMap<crate::topology::EdgeuseId, f64>,
+    pub(super) certified_vertex_face:
+        BTreeMap<(crate::topology::VertexId, crate::topology::FaceId), f64>,
+}
+
 /// The state of one `AssertValid` run: the reports, the requested level, the geometry
 /// owner identities and the list membership index.
 struct Cx<'a> {
@@ -979,6 +998,7 @@ struct Cx<'a> {
     keys: &'a dyn Fn(EntityRef) -> ObjectRef,
     index: base::Index,
     edge_sets: edge::EdgeSets,
+    net_gaps: NetGapCache,
 }
 
 impl Cx<'_> {
