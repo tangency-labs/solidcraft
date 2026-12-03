@@ -1703,12 +1703,23 @@ pub(crate) fn offset_net_bound(
             // rigorously, not as a tuning. No tolerance enters, so a writer and a reader prove the
             // same value.
             let forms = error_forms_for_patch(spatch, [a, bb, c, e], gpatch, d, &b)?;
-            let (quarters, _) = forms.quarter_bound(d);
-            let bound = forms.bound(d).min(quarters);
-            worst = worst.max(bound);
+            worst = include_patch_bound(worst, forms.bound(d), || forms.quarter_bound(d).0);
         }
     }
     Ok(worst)
+}
+
+/// Accumulate `min(whole, quarters)` into the sheet's maximum. If `whole` is already
+/// below that maximum, quartering cannot change the answer: `min(whole, quarters) <=
+/// whole <= worst`. Keep the comparison explicit so NaN takes the original min/max path.
+/// This avoids subdividing the high-degree error forms of patches that cannot set the
+/// sheet's certificate, without changing a bit of the bound a record stores.
+fn include_patch_bound(worst: f64, whole: f64, quarters: impl FnOnce() -> f64) -> f64 {
+    if whole <= worst {
+        worst
+    } else {
+        worst.max(whole.min(quarters()))
+    }
 }
 
 /// The certified offset of `s` by `d` along its normal (`S_u x S_v`, as the NURB's),
@@ -3715,6 +3726,35 @@ mod tests {
                 reference.to_bits(),
                 "{name}: {proved} vs {reference}"
             );
+        }
+    }
+
+    /// A certificate is a maximum of per-patch minima. Once a patch establishes
+    /// 4, the following whole-patch bounds of 3 cannot affect it, whatever their
+    /// quarter bounds. Count subdivisions rather than measuring wall-clock time.
+    #[test]
+    fn offset_certificate_skips_quarters_below_the_running_maximum() {
+        let mut worst = 0.0;
+        let mut reference: f64 = 0.0;
+        let mut subdivisions = 0;
+        for (whole, quarter) in [(8.0_f64, 4.0), (3.0, 2.0), (3.0, 1.0), (9.0, 5.0)] {
+            reference = reference.max(whole.min(quarter));
+            worst = include_patch_bound(worst, whole, || {
+                subdivisions += 1;
+                quarter
+            });
+            assert_eq!(worst.to_bits(), reference.to_bits());
+        }
+        assert_eq!(subdivisions, 2); // Four before pruning.
+        // Non-finite bounds must retain f64::min/max's original behaviour.
+        for whole in [f64::NAN, f64::INFINITY, 0.0] {
+            for quarter in [f64::NAN, f64::INFINITY, 0.0, 2.0] {
+                let reference = 1.0_f64.max(whole.min(quarter));
+                assert_eq!(
+                    include_patch_bound(1.0, whole, || quarter).to_bits(),
+                    reference.to_bits()
+                );
+            }
         }
     }
 
