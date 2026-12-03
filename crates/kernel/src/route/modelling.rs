@@ -1008,3 +1008,9 @@ pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[
         Which::Solidcore => Solidcore.loft_to_point(plane, lp, apex, rails, fit),
     }
 }
+
+/// Everything `b` passes through as `motion` carries it (its swept volume): solidcore's, the only
+/// kernel that builds it.
+pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    Solidcore.swept_volume(b, motion)
+}

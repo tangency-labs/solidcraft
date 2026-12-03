@@ -1608,6 +1608,45 @@ fn rational_circle(r: f64, k: f64) -> Vec<Curve2> {
         .collect()
 }
 
+/// A closed cubic pcurve with `n` control points on a circle of radius `r` about `centre` (the
+/// first repeated last): `n - 2` polynomial spans, as a fitted trim of a modelled thread has.
+fn dense_cubic_loop(n: usize, centre: [f64; 2], r: f64) -> (Vec<f64>, Vec<[f64; 2]>) {
+    let mut points: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / n as f64;
+            [centre[0] + r * det::cos(a), centre[1] + r * det::sin(a)]
+        })
+        .collect();
+    points.push(points[0]);
+    let spans = points.len() - 3;
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..spans).map(|i| i as f64 / spans as f64));
+    knots.extend([1.0; 4]);
+    (knots, points)
+}
+
+/// A loop of a dense polynomial pcurve far from the parameter origin (a trim of a modelled thread
+/// on a periodic face: 256 cubic spans of a circle of radius 0.01 at (1000, 1000)). The
+/// eight-point rule is exact on each span (the Green integrand has degree 5), so the loop takes
+/// one piece per span and one halving: three pieces each. Its evaluations round at 1e-13 of 1000,
+/// a millionth of the loop's own size, so halves that differ by rounding alone must not be
+/// halved again. The same curve with unit weights (a rational spline) is refined adaptively and
+/// encloses the same area.
+#[test]
+fn a_dense_polynomial_loop_takes_three_pieces_per_span() {
+    let (knots, points) = dense_cubic_loop(258, [1000.0, 1000.0], 0.01);
+    let spans = points.len() - 3;
+    let scale = std::f64::consts::PI * 1e-4;
+    let uses = [(0_u32, true)];
+    let polynomial = [Curve2::Spline { knots: knots.clone(), points: points.clone() }];
+    let rational = [Curve2::RationalSpline { knots, homogeneous: points.iter().map(|&[x, y]| [x, y, 1.0]).collect() }];
+    let ((area, error), pieces) = loop_area_pieces(&uses, &polynomial, scale).unwrap();
+    let ((area_r, error_r), pieces_r) = loop_area_pieces(&uses, &rational, scale).unwrap();
+    assert!(area > 0.99 * scale && area < scale, "area {area}");
+    assert!((area - area_r).abs() <= error + error_r + 1e-9 * scale, "{area} against {area_r}");
+    assert_eq!(pieces, 3 * spans, "pieces of the polynomial loop (the rational one took {pieces_r})");
+}
+
 /// #20514: of two nested loops of nearly one size, the larger is told whatever the loops'
 /// parameterisation: a ring 3.1 m across and 0.05 mm wide, its inner circle's arcs parameterised
 /// fifty times more unevenly than its outer circle's. Each area is the circle's to well within the
