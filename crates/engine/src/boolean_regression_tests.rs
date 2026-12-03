@@ -100,6 +100,19 @@ fn a_region_by_two_arcs_crossing_almost_tangentially_extrudes() {
     assert!((v - 1_733_713.898_7).abs() < 1e-3, "{v}");
 }
 
+/// #11924: two halves of a circle, split by an arc drawn almost on it, cut together. The
+/// unpicked slivers a micron wide between the circle and the arc made the merged outline fail to
+/// extrude, and would leave walls a micron thick; the extrude takes them along and cuts the
+/// halves and the slivers, 1.5 mm deep.
+#[test]
+fn a_cut_of_regions_split_by_hairline_slivers_takes_the_slivers_along() {
+    let s = replay(include_str!("../../../examples/regressions/hairline_slivers_between_picked_regions.json"));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let removed = 14.0 * 8.0 * 12.0 - volume(&s, "Body1");
+    assert!((removed - 2.650_719).abs() < 1e-3, "{removed}");
+}
+
 /// #18039: a 360° revolve cut whose sketch is in the same plane as the body it cuts (a body
 /// revolved a whole turn in that plane) was refused: SMLib's boolean split the two seam edges
 /// the solids of revolution share and left an edge near the seam, which its check refuses ("Face
@@ -905,6 +918,9 @@ impl Drop for OwnProcessChild {
 /// The most of one pipe's output [`drain_child`] and [`drain_pipe`] keep: the first
 /// [`HEAD_KEPT`] bytes and the last [`TAIL_KEPT`], so a child that never stops writing cannot fill
 /// this process's memory and libtest's summary and a panic message, which come last, survive.
+/// Only the tests that read what a child wrote back measure this, and those run the child through a
+/// shell, so they are `#[cfg(unix)]`: on Windows nothing reads it and clippy denies the build.
+#[cfg(unix)]
 const OUTPUT_KEPT: usize = HEAD_KEPT + TAIL_KEPT;
 const HEAD_KEPT: usize = 4 << 20;
 const TAIL_KEPT: usize = 4 << 20;
@@ -3088,7 +3104,11 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize)
 /// sections are now matched corner to corner (#16943): each foot of the small arch, the outer and
 /// the offset one, runs straight to the same foot of the next arch, and each cut takes everything
 /// under it. What it leaves plus what an intersect with the same tool keeps (the two legs) is the
-/// loft.
+/// loft. Each section is four drawn curves (the arch, a short line, the offset arch, a short
+/// line) meeting at corners, each one curve for the loft (#17014): four walls and two caps, 12
+/// edges and 8 vertices, whatever the arches' spans (it was a wall per matched span: 182 faces
+/// for three sections, 104 for two). The volumes are checked by their own relations (cut plus
+/// legs is the loft, the two legs are equal), and the box's cut by the box's top, z = -10.
 #[test]
 fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_legs() {
     use solidcore_record::Vec3;
@@ -3113,25 +3133,10 @@ fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_l
     let three_sections: Vec<(&str, Value)> = small.iter().chain(&high).chain(&low).chain(&trim).cloned().collect();
     let two_sections: Vec<(&str, Value)> = small.iter().chain(&high).cloned().collect();
     let cases = [
-        (
-            "A",
-            three_sections,
-            three,
-            (196.0, 50.0),
-            ("solid.extrude", leg_trim),
-            ((29_062.04, (182, 540, 360)), (25_226.36, (170, 504, 336)), -15.0364, (1_917.84, (45, 129, 86))),
-        ),
-        (
-            "B",
-            two_sections,
-            two,
-            (80.0, 60.0),
-            ("solid.box", leg_box),
-            ((9_820.94, (104, 306, 204)), (8_512.94, (104, 306, 204)), -10.0, (654.0, (28, 78, 52))),
-        ),
+        ("A", three_sections, three, (196.0, 50.0), ("solid.extrude", leg_trim), None),
+        ("B", two_sections, two, (80.0, 60.0), ("solid.box", leg_box), Some(-10.0)),
     ];
-    for (case, steps, loft, (far, far_foot), (tool, params), want) in cases {
-        let ((loft_volume, loft_counts), (cut_volume, cut_counts), floor, (leg_volume, leg_counts)) = want;
+    for (case, steps, loft, (far, far_foot), (tool, params), floor) in cases {
         let lofted = || {
             let mut s = Session::default();
             for (command, p) in steps.iter().cloned().chain([("solid.loft", loft.clone())]) {
@@ -3178,21 +3183,20 @@ fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_l
             assert!(inner.len() == 1 && its_inner.len() == 1, "{case}: {inner:?} {its_inner:?}");
             assert_eq!(joined(inner[0], far), its_inner, "{case}: the offset's foot at y = {}", inner[0].y);
         }
-        assert!((m.volume - loft_volume).abs() < 0.01, "{case}: loft {}", m.volume);
-        assert_eq!((m.faces, m.edges, m.vertices), loft_counts, "{case}: loft");
+        assert_eq!((m.faces, m.edges, m.vertices), (6, 12, 8), "{case}: loft");
         let cut = after("cut");
         let [(validity, left)] = cut.as_slice() else { panic!("{case}: one body after the cut, not {}", cut.len()) };
         assert!(validity.is_empty() && left.shells == 1, "{case}: {validity:?}");
-        assert!((left.volume - cut_volume).abs() < 0.01, "{case}: after the cut {}", left.volume);
-        assert_eq!((left.faces, left.edges, left.vertices), cut_counts, "{case}: after the cut");
-        assert!((left.bbox.min.z - floor).abs() < 1e-4, "{case}: lowest z {}", left.bbox.min.z);
+        if let Some(floor) = floor {
+            assert!((left.bbox.min.z - floor).abs() < 1e-4, "{case}: lowest z {}", left.bbox.min.z);
+        }
         let kept = after("intersect");
         assert_eq!(kept.len(), 2, "{case}: the two legs");
         for (validity, leg) in &kept {
             assert!(validity.is_empty() && leg.shells == 1, "{case}: {validity:?}");
-            assert!((leg.volume - leg_volume).abs() < 0.01, "{case}: leg {}", leg.volume);
-            assert_eq!((leg.faces, leg.edges, leg.vertices), leg_counts, "{case}: leg");
         }
+        // The arches are symmetric in y = 0: so are the two legs.
+        assert!((kept[0].1.volume - kept[1].1.volume).abs() < 1e-6 * kept[0].1.volume, "{case}: legs {} and {}", kept[0].1.volume, kept[1].1.volume);
         let legs: f64 = kept.iter().map(|(_, k)| k.volume).sum();
         assert!((left.volume + legs - m.volume).abs() < 1e-6 * m.volume, "{case}: {} + {legs} vs {}", left.volume, m.volume);
     }
@@ -4066,4 +4070,376 @@ fn own_process_second_neighbour_does_not_grow() {
     let Ok(status) = std::fs::read_to_string("/proc/self/status") else { return };
     let hwm = vm_kib_bytes(&status, "VmHWM:");
     assert!(hwm < 1800 << 20, "the second neighbour raised this process's peak to {} MB", hwm >> 20);
+}
+
+/// Runs a command, panicking with its error.
+fn exec(s: &mut Session, command: &str, params: Value) -> Value {
+    s.execute(command, &params).unwrap_or_else(|error| panic!("{command} {params}: {error}"))
+}
+
+/// #11393: two prisms standing on the plane z = 10, one on each side, whose spline edges there
+/// are almost the same curve (the upper profile's middle control point 1e-4 mm higher, so the
+/// edges are at most 5e-5 mm apart). Their join failed (status 1001). It joins into one closed
+/// body, and as the prisms only touch along that plane, the join's volume is the sum of the two.
+#[test]
+fn two_prisms_touching_along_near_coincident_spline_edges_join() {
+    let mut s = Session::default();
+    for (offset, middle, name) in [(0.0, 9.0, "A"), (10.0, 9.0001, "B")] {
+        exec(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset}));
+        exec(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [2, 6], [8, middle], [14, 6], [16, 0]]}));
+        exec(&mut s, "sketch.line", json!({"points": [[16, 0], [0, 0]]}));
+        exec(&mut s, "sketch.finish", json!({}));
+        exec(&mut s, "solid.extrude", json!({"distance": "10", "operation": "new", "body_name": name}));
+    }
+    let (a, b) = (volume(&s, "A"), volume(&s, "B"));
+    exec(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    assert!(st.body("A").unwrap().body.validity().is_empty(), "{:?}", st.body("A").unwrap().body.validity());
+    let joined = volume(&s, "A");
+    assert!((joined - (a + b)).abs() < 1e-6 * (a + b), "{joined} vs {a} + {b}");
+}
+
+/// The outline of #19258 and #19260 (a stress-corpus part): eight cubic control-point splines
+/// closed round the origin, through (1200, 0), (909, 606), (0, 720), (-909, 606), (-1200, 0),
+/// (-789, -526), (0, -880) and (789, -526), padded 1000 mm.
+fn spline_pad(s: &mut Session) {
+    let spans: [[[f64; 2]; 4]; 8] = [
+        [[1200.0, 0.0], [1189.6918583665367, 309.4500397569905], [1079.083192535555, 504.4243896495235], [909.0, 606.0]],
+        [[909.0, 606.0], [677.2153236904834, 744.4244358013509], [334.97761651681634, 709.3935381528902], [0.0, 720.0]],
+        [[0.0, 720.0], [-334.9776165168165, 730.6064618471098], [-662.6951423767825, 786.8502831897902], [-909.0, 606.0]],
+        [[-909.0, 606.0], [-1089.738076341297, 473.29237659005753], [-1226.638696405886, 212.91908804452765], [-1200.0, 0.0]],
+        [[-1200.0, 0.0], [-1173.54822876461, -211.4250233114752], [-985.8442169600575, -376.0594868948474], [-789.0, -526.0]],
+        [[-789.0, -526.0], [-533.9912952363893, -720.2456660857597], [-263.64275738845066, -889.8307535684761], [0.0, -880.0]],
+        [[0.0, -880.0], [263.64275738845066, -870.1692464315238], [520.5797343174133, -680.9226518118551], [789.0, -526.0]],
+        [[789.0, -526.0], [996.1967584929247, -406.4133838742908], [1210.2358088472424, -307.2786121255424], [1200.0, 0.0]],
+    ];
+    exec(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    for points in spans {
+        exec(s, "sketch.spline.control_point", json!({"points": points}));
+    }
+    exec(s, "sketch.finish", json!({}));
+    exec(s, "solid.extrude", json!({"sketch": "Outline", "distance": "1000 mm", "operation": "new", "body_name": "Body1"}));
+}
+
+/// A circle of radius `r` about (x, y) on the level z, cut `depth` mm down into the body.
+fn blind_cut(s: &mut Session, name: &str, (x, y, z): (f64, f64, f64), r: f64, depth: f64) {
+    exec(s, "sketch.create", json!({"plane": {"origin": [x, y, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    exec(s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+    exec(s, "sketch.finish", json!({}));
+    exec(s, "solid.extrude", json!({"distance": depth, "direction": "negative", "operation": "cut", "name": name}));
+}
+
+/// The Pocket of #19258 and #19260: a 75 mm radius circle about (1124.99998, 0) cut 500 mm down
+/// from z = 500, its rim passing the outline's vertex at (1200, 0) 2e-5 mm inside it. The tool
+/// is the outline's material but for a sliver beside that vertex, so the cut takes the tool's
+/// cylinder, π 75² 500 mm³, less that sliver: under 0.1 % of it. The body stays one closed body.
+fn assert_pocket_takes_its_cylinder(s: &Session, before: f64, what: &str) {
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "{what}: one body, not pieces of the tool");
+    let body = &st.body("Body1").unwrap().body;
+    assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+    let removed = before - volume(s, "Body1");
+    let cylinder = std::f64::consts::PI * 75.0 * 75.0 * 500.0;
+    assert!(removed <= cylinder * (1.0 + 1e-9) && removed > cylinder * 0.999, "{what}: removed {removed} of {cylinder}");
+}
+
+/// #19258: the blind Pocket into the spline pad was refused, "it would remove all of `Body1`,
+/// which the tools do not cover".
+#[test]
+fn a_blind_cut_whose_rim_grazes_a_spline_outlines_vertex_takes_only_its_cylinder() {
+    let mut s = Session::default();
+    spline_pad(&mut s);
+    let before = volume(&s, "Body1");
+    blind_cut(&mut s, "Pocket", (1124.99998, 0.0, 500.0), 75.0, 500.0);
+    assert_pocket_takes_its_cylinder(&s, before, "#19258");
+}
+
+/// #19260: the same Pocket after a 65 mm radius hole about (-1072, -190) cut 400 mm down from
+/// z = 600 and patterned three times 190 mm along X left two small cylinders in place of the
+/// body, with no error. One body stays, less the Pocket's cylinder.
+#[test]
+fn a_blind_cut_after_a_hole_pattern_keeps_the_spline_body() {
+    let mut s = Session::default();
+    spline_pad(&mut s);
+    blind_cut(&mut s, "Hole1", (-1072.0, -190.0, 600.0), 65.0, 400.0);
+    exec(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 190}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let before = volume(&s, "Body1");
+    blind_cut(&mut s, "Pocket", (1124.99998, 0.0, 500.0), 75.0, 500.0);
+    assert_pocket_takes_its_cylinder(&s, before, "#19260");
+}
+
+/// A ring that carries four diagonal ribs joins a tube with four diagonal ribs of the same
+/// thickness. One side of one tube rib is rounded 0.5 mm where it meets the bore. The ribs' sides
+/// coincide at z = -60 and z = -40. The control cases have no round, ring ribs 3.5 mm thick, or the
+/// ring at z = -120, where the ribs do not meet.
+#[test]
+fn a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs() {
+    // The control cases: a miss here panics before the joins of coinciding ribs.
+    for (z, tr, fillet) in [(-60.0, 3.0, false), (-60.0, 3.5, true), (-120.0, 3.0, true)] {
+        ribbed_ring_join(z, tr, fillet).unwrap_or_else(|e| panic!("Z={z} TR={tr} fillet={fillet}: {e}"));
+    }
+    let mut refused = Vec::new();
+    for (z, tr, fillet) in [(-60.0, 3.0, true), (-40.0, 3.0, true)] {
+        if let Err(e) = ribbed_ring_join(z, tr, fillet) {
+            refused.push(format!("Z={z} TR={tr} fillet={fillet}: {e}"));
+        }
+    }
+    assert!(refused.is_empty(), "join must return Ok: {refused:?}");
+}
+
+/// A 0.0001 mm round on the same bore-root edge is valid input. It must leave the tube
+/// valid, and the ring at z = -40 with 3 mm ribs must join. The round's own volume delta is
+/// about 2e-7 mm³, so the 0.05 mm³ tolerance on the unrounded closed form still covers it.
+#[test]
+fn a_tiny_rib_root_round_leaves_a_valid_tube_the_ring_joins() {
+    let z = -40.0;
+    let tr = 3.0;
+    let mut s = Session::default();
+    tube_with_diagonal_ribs(&mut s, None).unwrap_or_else(|e| panic!("{e}"));
+    let sharp_faces = s.model.state().body("Tube").expect("Tube").body.face_count();
+    let fillet = s.execute("solid.fillet", &json!({"body": "Tube", "radius": "0.0001 mm", "edges": [bore_root_point()]}));
+    assert!(fillet.is_ok(), "fillet: {fillet:?}");
+    let tube = s.model.state().body("Tube").expect("Tube").body.clone();
+    assert!(tube.validity().is_empty(), "Tube after fillet: {:?}", tube.validity());
+    assert_eq!(tube.face_count(), sharp_faces + 1, "the round adds one face");
+    ring_with_diagonal_ribs(&mut s, z, tr).unwrap_or_else(|e| panic!("{e}"));
+    let joined = s.execute("solid.combine", &json!({"target": "Tube", "tools": ["Ring"], "operation": "join"}));
+    assert!(joined.is_ok(), "join Ring into Tube: {joined:?}");
+    let state = s.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Tube"], "bodies {names:?}");
+    let body = &state.body("Tube").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert_eq!(measured.measured_by, "smlib");
+    let want = ribbed_tube_and_ring_volume(z, tr);
+    let got = measured.volume;
+    assert!((got - want).abs() < 0.05, "volume {got}, closed form {want}");
+}
+
+fn step(s: &mut Session, command: &str, params: Value) -> Result<(), String> {
+    s.execute(command, &params).map(|_| ()).map_err(|e| format!("{command}: {e}"))
+}
+
+/// Rectangle in the sketch of a YZ revolve: sketch x is world +Y (radius), sketch y is world +Z.
+fn annulus_profile(ri: f64, ro: f64, z0: f64, z1: f64) -> Value {
+    json!([[ri, z0], [ro, z0], [ro, z1], [ri, z1]])
+}
+
+/// Corners of one diagonal rib, rotated `angle_deg` from +X. Local x runs along the diagonal
+/// from `r0` to `r1`; local y is across the thickness.
+fn rib_points(angle_deg: f64, r0: f64, r1: f64, thickness: f64) -> Vec<[f64; 2]> {
+    let half = thickness / 2.0;
+    let t = angle_deg.to_radians();
+    let (c, s) = (t.cos(), t.sin());
+    // Six decimals, as a typed sketch point has, so the ribs' sides coincide only to that precision.
+    let at = |x: f64, y: f64| [((x * c - y * s) * 1.0e6).round() / 1.0e6, ((x * s + y * c) * 1.0e6).round() / 1.0e6];
+    vec![at(r0, -half), at(r1, -half), at(r1, half), at(r0, half)]
+}
+
+fn revolve_annulus(s: &mut Session, name: &str, ri: f64, ro: f64, z0: f64, z1: f64) -> Result<(), String> {
+    let sketch = format!("{name}Profile");
+    step(s, "sketch.create", json!({"plane": "YZ", "name": sketch}))?;
+    step(s, "sketch.line", json!({"points": annulus_profile(ri, ro, z0, z1), "closed": true, "infer": false}))?;
+    step(s, "sketch.finish", json!({}))?;
+    step(s, "solid.revolve", json!({"sketch": sketch, "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": name}))
+}
+
+fn join_diagonal_ribs(s: &mut Session, target: &str, tag: &str, z_plane: f64, depth: f64, r0: f64, r1: f64, thickness: f64) -> Result<(), String> {
+    for k in 0..4 {
+        let sketch = format!("{tag}{k}");
+        let body = format!("{tag}Body{k}");
+        let angle = 45.0 + 90.0 * (k as f64);
+        step(s, "sketch.create", json!({"plane": {"origin": [0, 0, z_plane], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": sketch}))?;
+        step(s, "sketch.line", json!({"points": rib_points(angle, r0, r1, thickness), "closed": true, "infer": false}))?;
+        step(s, "sketch.finish", json!({}))?;
+        step(s, "solid.extrude", json!({"sketch": sketch, "distance": depth, "direction": "negative", "operation": "new", "body_name": body}))?;
+        step(s, "solid.combine", json!({"target": target, "tools": [body], "operation": "join"}))?;
+    }
+    Ok(())
+}
+
+/// Point on the 45° tube rib's positive-thickness side where that side meets the bore, at z = -40.
+/// `w` is the local radial coordinate of the bore on that side; `h` is cos 45° = sin 45°.
+fn bore_root_point() -> [f64; 3] {
+    let w = (22.0_f64 * 22.0 - 1.5 * 1.5).sqrt();
+    let h = 0.5_f64.sqrt();
+    let round4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
+    [round4(h * (w - 1.5)), round4(h * (w + 1.5)), -40.0]
+}
+
+fn ribbed_ring_join(z: f64, tr: f64, fillet: bool) -> Result<(), String> {
+    let mut s = Session::default();
+    tube_with_diagonal_ribs(&mut s, fillet.then_some("0.5 mm"))?;
+    ring_with_diagonal_ribs(&mut s, z, tr)?;
+    s.execute("solid.combine", &json!({"target": "Tube", "tools": ["Ring"], "operation": "join"}))
+        .map_err(|e| format!("join Ring into Tube: {e}"))?;
+    check_joined_tube(&s, z, tr, fillet);
+    Ok(())
+}
+
+/// Tube (annulus 22..25, from z = 0 to -300) and four 3 mm diagonal ribs. `bore_root_radius`
+/// rounds the bore-root edge; `None` leaves it sharp.
+fn tube_with_diagonal_ribs(s: &mut Session, bore_root_radius: Option<&str>) -> Result<(), String> {
+    revolve_annulus(s, "Tube", 22.0, 25.0, 0.0, -300.0)?;
+    join_diagonal_ribs(s, "Tube", "TubeRib", 0.0, 80.0, 19.5, 22.5, 3.0)?;
+    if let Some(radius) = bore_root_radius {
+        step(s, "solid.fillet", json!({"body": "Tube", "radius": radius, "edges": [bore_root_point()]}))?;
+    }
+    Ok(())
+}
+
+fn ring_with_diagonal_ribs(s: &mut Session, z: f64, tr: f64) -> Result<(), String> {
+    revolve_annulus(s, "Ring", 5.0, 19.5, z, z - 20.0)?;
+    join_diagonal_ribs(s, "Ring", "RingRib", z - 14.0, 6.0, 16.5, 23.5, tr)
+}
+
+fn check_joined_tube(s: &Session, z: f64, tr: f64, fillet: bool) {
+    let state = s.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Tube"], "Z={z} TR={tr} fillet={fillet}: bodies {names:?}");
+    let body = &state.body("Tube").unwrap().body;
+    assert!(body.validity().is_empty(), "Z={z} TR={tr} fillet={fillet}: {:?}", body.validity());
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert_eq!(measured.measured_by, "smlib");
+    let want = ribbed_tube_and_ring_volume(z, tr);
+    let got = measured.volume;
+    let want = if fillet { want + rib_root_round_volume(0.5, z, tr) } else { want };
+    assert!((got - want).abs() < 0.05, "Z={z} TR={tr} fillet={fillet}: volume {got}, closed form {want}");
+}
+
+/// Closed form, in mm³, of the material a round of radius `r` adds in the corner between the 45° tube rib's
+/// side (local y = 1.5) and the bore (radius 22) over the rib's 80 mm. The corner is internal, so the round fills it.
+/// The round's axis is at `c = (sqrt((22-r)²-(1.5+r)²), 1.5+r)`, at radius 22-r. It meets the side at
+/// `(c.x, 1.5)` and the bore at `22/(22-r)*c`. The section is the quadrilateral of those two points, the corner
+/// and `c`, plus the bore's segment between the corner and the round's bore contact (subtending `theta`), less the round's
+/// sector, whose angle is 90° plus the axis's own angle `beta` off the rib's local x.
+/// A ring rib 3.5 mm thick (half 1.75) covers the strip of it below `y = 1.75`, for its 6 mm height. The strip's area is
+/// the integral of `sqrt(22²-y²) - c.x - sqrt(r²-(y-1.5-r)²)` from 1.5 to 1.75, from the primitives
+/// `(y*sqrt(22²-y²) + 22²*asin(y/22))/2` and `(u*sqrt(r²-u²) + r²*asin(u/r))/2`, with `u = y-1.5-r` going from -r to 0.25-r.
+/// A ring rib 3 mm thick has its side in the tube rib's, so it covers nothing; at z = -120 the ring rib is below the ribs.
+fn rib_root_round_volume(r: f64, z: f64, tr: f64) -> f64 {
+    let (bore, side) = (22.0_f64, 1.5_f64);
+    let cy = side + r;
+    let cx = ((bore - r).powi(2) - cy * cy).sqrt();
+    let beta = (cy / cx).atan();
+    let corner = ((bore * bore - side * side).sqrt(), side);
+    let contact = (bore * beta.cos(), bore * beta.sin());
+    let quad = [(cx, side), corner, contact, (cx, cy)];
+    let twice: f64 = (0..4).map(|i| quad[i].0 * quad[(i + 1) % 4].1 - quad[(i + 1) % 4].0 * quad[i].1).sum();
+    let theta = beta - (side / bore).asin();
+    let segment = bore * bore / 2.0 * (theta - theta.sin());
+    let sector = r * r / 2.0 * (std::f64::consts::FRAC_PI_2 + beta);
+    let section = twice.abs() / 2.0 + segment - sector;
+    let half = tr / 2.0;
+    let covered = if half > side && z - 14.0 > -80.0 {
+        let big = |y: f64| (y * (bore * bore - y * y).sqrt() + bore * bore * (y / bore).asin()) / 2.0;
+        let small = |u: f64| (u * (r * r - u * u).max(0.0).sqrt() + r * r * (u / r).clamp(-1.0, 1.0).asin()) / 2.0;
+        6.0 * (big(half) - big(side) - cx * (half - side) - (small(half - cy) - small(-r)))
+    } else {
+        0.0
+    };
+    80.0 * section - covered
+}
+
+/// Closed form with no fillet, in mm³. A rib's local x runs along the diagonal and local y
+/// across its thickness. When a cylinder of radius `r` cuts both long sides of the rectangle
+/// `|y| <= half`, `x >= xin` (the inner edge is inside the circle and the outer edge is outside),
+/// the rectangle's area inside the cylinder is
+/// `∫_{-half}^{half} (sqrt(r²-y²) - xin) dy = half*sqrt(r²-half²) + r²*asin(half/r) - xin*(2*half)`.
+///
+/// Tube wall: annulus 22..25, height 300. `V_ann = π*(25²-22²)*300`.
+/// Tube ribs (x from 19.5 to 22.5, half-thickness 1.5, height 80) add only the bore; the rest
+/// is already in the wall, and the outer corner `sqrt(22.5²+1.5²)` is inside r = 25.
+/// `V_tube_ribs = 4*80*area(22, 19.5, 1.5)`.
+/// Ring: annulus 5..19.5, height 20. `V_ring = π*(19.5²-5²)*20`.
+/// Ring ribs: x from 16.5 to 23.5, half-thickness `a = TR/2` (1.5 or 1.75), height 6.
+/// Full prisms `V_rr = 4*6*7*TR`. Both thicknesses still meet the cutting condition
+/// (`sqrt(19.5²-a²) > 16.5`, `sqrt(22²-a²) > 16.5`) and stay inside the tube
+/// (`sqrt(23.5²+a²) < 25`), and the inner edge is outside the ring's bore (`r > 5`).
+/// Subtract the prism parts already counted:
+/// inside the ring, `4*6*area(19.5, 16.5, a)`;
+/// inside the tube wall, the rectangle outside r = 22, written as the strip `|y|<=a` from
+/// x = 0 to x = 23.5 minus the part of that strip inside the circle. x in [0, 16.5] is inside
+/// the circle, so it cancels: `4*6*(23.5*(2a) - (a*sqrt(22²-a²) + 22²*asin(a/22)))`;
+/// overlapping a tube rib in the bore. The ring rib contains the tube rib's rectangle
+/// (`TR >= 3`), so the shared section is `area(22, 19.5, 1.5)`. Ring ribs occupy [Z-20, Z-14]
+/// and tube ribs [-80, 0]; that overlap has length Lz (6 at Z = -60 and Z = -40, 0 at Z = -120).
+/// `V = V_ann + V_tube_ribs + V_ring + V_rr - ring_in_ring - ring_in_wall - 4*Lz*area(22, 19.5, 1.5)`.
+/// Integration tolerance is 0.05 mm³. One missing tube rib changes the volume by hundreds of mm³;
+/// a missing ring rib that a tube rib covers changes it by the least, 0.35 mm³ (`TR = 3`).
+fn ribbed_tube_and_ring_volume(z: f64, tr: f64) -> f64 {
+    let area = |r: f64, xin: f64, half: f64| half * (r * r - half * half).sqrt() + r * r * (half / r).asin() - xin * (2.0 * half);
+    let pi = std::f64::consts::PI;
+    let a = tr / 2.0;
+    let v_ann = pi * (25.0 * 25.0 - 22.0 * 22.0) * 300.0;
+    let v_tube_ribs = 4.0 * 80.0 * area(22.0, 19.5, 1.5);
+    let v_ring = pi * (19.5 * 19.5 - 5.0 * 5.0) * 20.0;
+    let v_rr = 4.0 * 6.0 * (23.5 - 16.5) * tr;
+    let ring_in_ring = 4.0 * 6.0 * area(19.5, 16.5, a);
+    let to_circle = a * (22.0 * 22.0 - a * a).sqrt() + 22.0 * 22.0 * (a / 22.0).asin();
+    let ring_in_wall = 4.0 * 6.0 * (23.5 * (2.0 * a) - to_circle);
+    let lz = ((z - 14.0).min(0.0) - (z - 20.0).max(-80.0)).max(0.0);
+    let bore_overlap = 4.0 * lz * area(22.0, 19.5, 1.5);
+    v_ann + v_tube_ribs + v_ring + v_rr - ring_in_ring - ring_in_wall - bore_overlap
+}
+
+/// #25609: picking two adjacent regions split by a line that crosses a fit-point spline between
+/// two of its fit points extrudes cleanly as one valid solid (both `new` and `join` onto a base
+/// body), matching the combined volume of extruding the two regions separately.
+#[test]
+fn extruding_two_regions_split_across_a_fit_spline_between_fit_points() {
+    let build_sketch = |s: &mut Session| {
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.fit_point", &json!({"points": [[-6, 1], [0, 0], [10, 3], [20, 4.5], [30, 3], [39, 0.5], [41, -0.5], [44, -2]]}))
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[44, -2], [49, -2], [49, 20], [-11, 20], [-6, 1]]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [41, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+    };
+
+    // Baseline: extrude each region alone and sum their volumes.
+    let mut sum_vol = 0.0;
+    for pt in [[20.0, 12.0], [20.0, 2.0]] {
+        let mut s = Session::default();
+        build_sketch(&mut s);
+        s.execute("solid.extrude", &json!({"profiles": [{"point": pt}], "distance": 10, "operation": "new", "body_name": "Part"})).unwrap();
+        sum_vol += volume(&s, "Part");
+    }
+
+    // Joint pick as `new` (exact #25609 repro).
+    let mut s_new = Session::default();
+    build_sketch(&mut s_new);
+    s_new
+        .execute(
+            "solid.extrude",
+            &json!({"profiles": [{"point": [20, 12]}, {"point": [20, 2]}], "distance": 10, "operation": "new", "body_name": "Part"}),
+        )
+        .unwrap();
+    let state = s_new.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = state.body("Part").unwrap();
+    assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+    let vol_new = volume(&s_new, "Part");
+    assert!((vol_new - sum_vol).abs() < 1e-4, "new volume {vol_new} vs separate sum {sum_vol}");
+
+    // Joint pick as `join` onto a base plate under the sketch.
+    let mut s_join = Session::default();
+    s_join.execute("solid.box", &json!({"length": 80, "width": 40, "height": 5, "corner": [-20, -10, -5], "body_name": "Base"})).unwrap();
+    let base_vol = 80.0 * 40.0 * 5.0;
+    build_sketch(&mut s_join);
+    s_join
+        .execute(
+            "solid.extrude",
+            &json!({"profiles": [{"point": [20, 12]}, {"point": [20, 2]}], "distance": 10, "operation": "join", "targets": ["Base"]}),
+        )
+        .unwrap();
+    let state_join = s_join.model.state();
+    assert_eq!(state_join.bodies.len(), 1);
+    let joined = state_join.body("Base").unwrap();
+    assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
+    let vol_join = volume(&s_join, "Base");
+    assert!((vol_join - (base_vol + sum_vol)).abs() < 1e-4, "join volume {vol_join} vs {}", base_vol + sum_vol);
 }

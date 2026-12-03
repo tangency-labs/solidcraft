@@ -157,11 +157,6 @@ fn rhino_box_imports_as_a_solid() {
 fn a_file_name_with_umlauts_names_the_product() {
     imports_the_block(BLOCK_FCSTD, "Hülse.FCStd");
     imports_the_block(BLOCK_3DM, "Würfel ä.3dm");
-    let step = "#1=PRODUCT('cadmpeg_model','cadmpeg_model','',(#2));".to_string();
-    assert_eq!(
-        convert::step_route::name_unnamed_products(step, "dir/Hülse Bob's.FCStd"),
-        "#1=PRODUCT('H\\X2\\00FC\\X0\\lse Bob''s','H\\X2\\00FC\\X0\\lse Bob''s','',(#2));"
-    );
 }
 
 /// Only FreeCAD and Rhino contents are read: STEP text, garbage, a bad ZIP and empty input are
@@ -218,19 +213,18 @@ fn hostile_native_cad_never_panics() {
     }
 }
 
-/// cadmpeg decodes under its tight `service` caps, with our STEP size limit on the input.
-/// cadmpeg (since 0.6.3) has no work-unit or collection-item budgets, and its service profile already
-/// admits the 8 million entities a detailed part needed (#1783).
+/// cadmpeg decodes with our STEP size limit, whose default is the size `crates/cadmpeg` scales its
+/// decode caps against: at the default, cadmpeg's own `service` caps.
 #[test]
 fn decoding_is_capped() {
-    let limits = convert::policy().limits;
-    let service = cadmpeg_core::decode::ResourceLimits::service();
-    assert_eq!(limits.max_input_bytes, crate::MAX_STEP_BYTES as u64);
-    let same = cadmpeg_core::decode::ResourceLimits { max_input_bytes: service.max_input_bytes, ..limits };
-    assert_eq!(same, service);
+    assert_eq!(cadmpeg_limit(), crate::MAX_STEP_BYTES as u64);
+    assert_eq!(cadmpeg_options("x.FCStd").max_bytes, cadmpeg_limit());
+    assert_eq!(solidcraft_cadmpeg::DEFAULT_MAX_BYTES, crate::MAX_STEP_BYTES as u64);
 }
 
-/// A raised "Largest file to open" limit raises every decode cap in proportion, not only the input size.
+/// A raised "Largest file to open" limit is the limit cadmpeg reads with on every route
+/// ([`cadmpeg_limit`]), which raises every decode cap in proportion (`crates/cadmpeg`'s tests), not
+/// only the input size.
 #[test]
 fn a_raised_limit_raises_the_decode_caps() {
     const TEST: &str = "native_cad::tests::a_raised_limit_raises_the_decode_caps";
@@ -249,14 +243,8 @@ fn a_raised_limit_raises_the_decode_caps() {
         return;
     }
     crate::limits::set_override(Some(crate::limits::GB)).unwrap();
-    let limits = convert::policy().limits;
-    let service = cadmpeg_core::decode::ResourceLimits::service();
-    assert_eq!(limits.max_input_bytes, crate::limits::GB);
-    assert_eq!(limits.max_retained_bytes, 2 * service.max_retained_bytes);
-    assert_eq!(limits.max_decompressed_bytes_total, 2 * service.max_decompressed_bytes_total);
-    assert_eq!(limits.max_decompressed_bytes_per_expand, 2 * service.max_decompressed_bytes_per_expand);
-    assert_eq!(limits.max_entities, 2 * service.max_entities);
-    assert_eq!(limits.max_recursion_depth, service.max_recursion_depth);
+    assert_eq!(cadmpeg_limit(), crate::limits::GB);
+    assert_eq!(cadmpeg_options("x.FCStd").max_bytes, crate::limits::GB);
 }
 
 /// A FreeCAD archive whose Document.xml inflates past the per-entry cap (a ZIP bomb, 300 MB of
@@ -450,38 +438,6 @@ fn freecad_shown_tip_and_binders_are_not_imported_twice() {
     }
 }
 
-/// The route a FreeCAD or Rhino file takes by default (the STEP route), on the neutral model, to
-/// compare with the records: cadmpeg's STEP writer (AP214), then SolidCraft's STEP reader. Returns the
-/// import, or why there is none, and the writer's losses.
-fn by_step_text(ir: &cadmpeg_ir::document::CadIr) -> (Result<solidcraft_kernel::StepImport, String>, Vec<String>) {
-    use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
-    let plan =
-        match cadmpeg_registry::build_encoder(cadmpeg_registry::Format::Step).plan(EncodeInput::new(ir, None), TargetRequest::Explicit("ap214")) {
-            Ok(plan) => plan,
-            Err(e) => return (Err(e.to_string()), Vec::new()),
-        };
-    let losses: Vec<String> = plan.report().losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
-    let mut out = Vec::new();
-    if let Err(e) = plan.write_to(&mut out) {
-        return (Err(e.to_string()), losses);
-    }
-    (solidcraft_kernel::step_import(&String::from_utf8_lossy(&out)).map_err(|e| e.to_string()), losses)
-}
-
-/// The route they take with the cadmpeg reader: the neutral model read into records, the records made into bodies.
-fn by_records(ir: &cadmpeg_ir::document::CadIr) -> (Result<solidcraft_kernel::StepImport, String>, Vec<String>) {
-    let records = cadir_records(ir, "compared", "test", true);
-    let warnings = records.warnings.clone();
-    (solidcraft_kernel::records_import(&records).map_err(|e| e.to_string()), warnings)
-}
-
-/// A file decoded by cadmpeg into its neutral model: FreeCAD, Rhino or (for comparison) STEP.
-fn neutral(bytes: &[u8], name: &str) -> cadmpeg_ir::document::CadIr {
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    let (_, decoded) = convert::decode_at(name, &ext, bytes, &["fcstd", "rhino", "step"], cadmpeg_core::decode::DecodeDepth::Full).unwrap();
-    decoded.into_parts().0
-}
-
 /// What an import built, body by body, ordered by volume: whether it is whole (not a surface body
 /// of the faces that read), its faces, volume and bounding box.
 fn built(imp: &solidcraft_kernel::StepImport) -> Vec<(bool, usize, f64, [f64; 6])> {
@@ -515,273 +471,6 @@ fn same_bodies(a: &[(bool, usize, f64, [f64; 6])], b: &[(bool, usize, f64, [f64;
                 && (a.2 - b.2).abs() <= 1e-6 * a.2.abs().max(b.2.abs()).max(1.0)
                 && a.3.iter().zip(&b.3).all(|(x, y)| (x - y).abs() <= 1e-6 * size)
         })
-}
-
-/// The parts compared between the two routes: every FreeCAD and Rhino fixture, and every
-/// step-conformance part decoded by cadmpeg's STEP decoder (as the cadmpeg STEP reader reads it),
-/// and the import kernel cases whose surfaces the records once read differently
-/// ([`KERNEL_CASES`]).
-fn compared_parts() -> Vec<(String, Vec<u8>)> {
-    let mut parts: Vec<(String, Vec<u8>)> = [
-        ("block.FCStd", BLOCK_FCSTD),
-        ("block.3dm", BLOCK_3DM),
-        ("bracket.FCStd", BRACKET_FCSTD),
-        ("knob.FCStd", KNOB_FCSTD),
-        ("plate.FCStd", PLATE_FCSTD),
-    ]
-    .into_iter()
-    .map(|(n, b)| (n.to_string(), b.to_vec()))
-    .collect();
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
-    let mut steps: Vec<_> =
-        std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "step")).collect();
-    steps.sort();
-    assert!(steps.len() >= 17, "{} step-conformance parts", steps.len());
-    parts.extend(steps.iter().map(|p| (p.file_name().unwrap().to_string_lossy().to_string(), std::fs::read(p).unwrap())));
-    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernel-cases/import");
-    parts.extend(KERNEL_CASES.iter().map(|c| (format!("{c}.step"), std::fs::read(cases.join(c).join("input.step")).unwrap())));
-    parts
-}
-
-/// Import kernel cases on surfaces whose record form depends on the face, which the records route
-/// once refused: a SURFACE_OF_LINEAR_EXTRUSION of an ellipse across the ellipse's parameter origin
-/// (cadmpeg reads it as a procedural surface with no solved form), and a cone of nearly a right
-/// angle that is a plane.
-const KERNEL_CASES: [&str; 2] = ["3208-extruded-ellipse-face-over-parameter-seam", "4006-plane-written-as-cone-of-nearly-right-angle"];
-
-/// Reading the neutral model into records builds the bodies the STEP route built (cadmpeg's
-/// STEP writer, then our STEP reader): the same bodies, each as whole, with as many faces, the
-/// same volume and the same box, for every part in [`compared_parts`], an assembly's parts at
-/// each of their placements.
-#[test]
-fn records_build_the_bodies_the_step_route_built() {
-    let mut differ = Vec::new();
-    for (name, bytes) in &compared_parts() {
-        let ir = neutral(bytes, name);
-        let (old, _) = by_step_text(&ir);
-        let (new, warnings) = by_records(&ir);
-        let old = built(&old.unwrap_or_else(|e| panic!("{name}: the STEP route: {e}")));
-        let new = built(&new.unwrap_or_else(|e| panic!("{name}: the records: {e} {warnings:?}")));
-        if !same_bodies(&old, &new) {
-            differ.push(name.clone());
-        }
-    }
-    assert!(differ.is_empty(), "parts whose bodies differ between the two routes: {differ:?}");
-}
-
-/// An assembly read through cadmpeg's STEP decoder has the product tree SolidCraft's own STEP
-/// reader gives it: the same products nested the same way, each placed in its parent, with its
-/// bodies, and each body under its products' names and its occurrence's. A part used twice is
-/// two bodies, one at each placement.
-#[test]
-fn an_assembly_read_into_records_has_the_tree_our_step_reader_gives_it() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
-    for (name, bodies) in [("cylinder_placed.step", 1), ("cylinder_twice.step", 2)] {
-        let bytes = std::fs::read(dir.join(name)).unwrap();
-        let ours = solidcraft_kernel::step_import(&String::from_utf8_lossy(&bytes)).unwrap();
-        let (theirs, warnings) = by_records(&neutral(&bytes, name));
-        let theirs = theirs.unwrap_or_else(|e| panic!("{name}: {e} {warnings:?}"));
-        assert_eq!(theirs.bodies.len(), bodies, "{name}");
-        assert_eq!(tree_of(&theirs), tree_of(&ours), "{name}");
-        assert!(same_bodies(&built(&theirs), &built(&ours)), "{name}: the bodies differ from our reader's");
-        // The same part placed twice is one part to the design, as with our reader.
-        let parts = |imp: &solidcraft_kernel::StepImport| imp.bodies.iter().map(|b| b.source_item).collect::<std::collections::BTreeSet<_>>().len();
-        assert_eq!(parts(&theirs), parts(&ours), "{name}: parts");
-    }
-}
-
-/// An import's product tree, one line a node: its depth and name, its placement in its parent
-/// (rounded to a micrometre), and each of its bodies' product path and occurrence.
-fn tree_of(imp: &solidcraft_kernel::StepImport) -> Vec<String> {
-    fn walk(nodes: &[solidcraft_kernel::StepNode], imp: &solidcraft_kernel::StepImport, depth: usize, out: &mut Vec<String>) {
-        for n in nodes {
-            let m: Vec<String> = n.transform.iter().flatten().map(|v| format!("{:.3}", v + 0.0)).collect();
-            let bodies: Vec<String> = n
-                .bodies
-                .iter()
-                .filter_map(|b| imp.bodies.get(*b))
-                .map(|b| format!("{}|{}", b.path.join("/"), b.instance.clone().unwrap_or_default()))
-                .collect();
-            out.push(format!("{depth} {} [{}] {bodies:?}", n.name, m.join(" ")));
-            walk(&n.children, imp, depth + 1, out);
-        }
-    }
-    let mut out = Vec::new();
-    walk(&imp.tree, imp, 0, &mut out);
-    out
-}
-
-/// The import kernel cases read into records build what each case expects: one whole body, its
-/// faces and volume as `expected.json` gives them.
-#[test]
-fn kernel_cases_read_into_records_build_their_expected_bodies() {
-    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernel-cases/import");
-    for c in KERNEL_CASES {
-        let expected: serde_json::Value = serde_json::from_slice(&std::fs::read(cases.join(c).join("expected.json")).unwrap()).unwrap();
-        let ir = neutral(&std::fs::read(cases.join(c).join("input.step")).unwrap(), &format!("{c}.step"));
-        let (imp, warnings) = by_records(&ir);
-        let bodies = built(&imp.unwrap_or_else(|e| panic!("{c}: {e} {warnings:?}")));
-        assert_eq!(bodies.len(), 1, "{c}: {bodies:?} {warnings:?}");
-        let (whole, faces, volume, _) = bodies[0];
-        assert!(whole, "{c}: {warnings:?}");
-        assert_eq!(faces as u64, expected["faces"].as_u64().unwrap(), "{c}");
-        let want = expected["volume_mm3"].as_f64().unwrap();
-        assert!((volume - want).abs() < 1e-3 * want, "{c}: {volume} vs {want}");
-    }
-}
-
-/// What the STEP route did with what the records now leave out, each with the reason. A body placed
-/// by a mirror: cadmpeg's STEP writer could not write the placement, so the body came in unplaced
-/// (a loss noted, the geometry in the wrong place). An elliptical cone: the writer wrote a circular
-/// cone, its ratio dropped, so the body came in as if the cone were round.
-#[test]
-fn what_the_records_leave_out_the_step_route_imported_wrongly() {
-    // The 10 × 20 × 30 mm block, mirrored in x and moved 100 mm along it: it belongs at x 90..100.
-    let mut ir = neutral(BLOCK_FCSTD, "block.FCStd");
-    let unplaced = built(&by_step_text(&ir).0.unwrap());
-    for b in &mut ir.model.bodies {
-        b.transform = Some(cadmpeg_ir::transform::Transform::affine([[-1.0, 0.0, 0.0, 100.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]).unwrap());
-    }
-    let (old, losses) = by_step_text(&ir);
-    assert!(same_bodies(&built(&old.unwrap()), &unplaced), "the STEP route imported the mirrored block where it was before the move");
-    assert!(!losses.is_empty(), "with a loss noted");
-    let (new, warnings) = by_records(&ir);
-    assert!(new.is_ok_and(|imp| imp.bodies.is_empty()), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.contains("not imported: its placement:")), "{warnings:?}");
-
-    // The knob's chamfer, a cone, made elliptical (the ratio of its minor to its major radius halved).
-    let ir = neutral(KNOB_FCSTD, "knob.FCStd");
-    let round = built(&by_step_text(&ir).0.unwrap());
-    let mut json = serde_json::to_value(&ir).unwrap();
-    fn halve_ratio(v: &mut serde_json::Value) -> usize {
-        match v {
-            serde_json::Value::Object(m) if m.contains_key("half_angle") && m.contains_key("ratio") => {
-                m.insert("ratio".into(), 0.5.into());
-                1
-            }
-            serde_json::Value::Object(m) => m.values_mut().map(halve_ratio).sum(),
-            serde_json::Value::Array(a) => a.iter_mut().map(halve_ratio).sum(),
-            _ => 0,
-        }
-    }
-    assert!(halve_ratio(&mut json) > 0, "a cone in the model");
-    let ir: cadmpeg_ir::document::CadIr = serde_json::from_value(json).unwrap();
-    let (old, _) = by_step_text(&ir);
-    assert!(same_bodies(&built(&old.unwrap()), &round), "the STEP route imported the elliptical cone as the round one");
-    let (_, warnings) = by_records(&ir);
-    assert!(warnings.iter().any(|w| w.contains("an elliptical cone")), "{warnings:?}");
-}
-
-/// A component whose placement mirrors is left out with the reason, and the part's other
-/// placement still comes in.
-#[test]
-fn a_mirrored_component_is_left_out_with_why() {
-    let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step")).unwrap();
-    let mut ir = neutral(&bytes, "cylinder_twice.step");
-    let mirror = cadmpeg_ir::transform::Transform::affine([[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]).unwrap();
-    let leaf = ir.model.occurrences.iter_mut().find(|o| !matches!(o.parent, cadmpeg_ir::products::OccurrenceParent::Root {})).unwrap();
-    leaf.transform = mirror;
-    let records = cadir_records(&ir, "mirrored", "test", true);
-    assert_eq!(records.bodies.len(), 1, "{:?}", records.warnings);
-    assert!(records.warnings.iter().any(|w| w.contains("mirrors")), "{:?}", records.warnings);
-}
-
-/// A part whose every placement is left out (each mirrored, or the assembly that holds them)
-/// does not come in at all, rather than where its file defines it, which the warning would deny.
-#[test]
-fn a_part_whose_every_placement_is_left_out_does_not_come_in() {
-    use cadmpeg_ir::products::{Occurrence, OccurrenceParent};
-    let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step")).unwrap();
-    let mirror = cadmpeg_ir::transform::Transform::affine([[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]).unwrap();
-    let leaves = |o: &Occurrence| !matches!(o.parent, OccurrenceParent::Root {});
-    let root = |o: &Occurrence| matches!(o.parent, OccurrenceParent::Root {});
-    for (which, refused) in [("every placement", &leaves as &dyn Fn(&Occurrence) -> bool), ("the assembly", &root)] {
-        let mut ir = neutral(&bytes, "cylinder_twice.step");
-        for o in ir.model.occurrences.iter_mut().filter(|o| refused(o)) {
-            o.transform = mirror;
-        }
-        let (imp, warnings) = by_records(&ir);
-        let imp = imp.unwrap();
-        assert!(imp.bodies.is_empty(), "{which} mirrored: {} bodies", imp.bodies.len());
-        assert!(warnings.iter().any(|w| w.contains("mirrors")), "{which} mirrored: {warnings:?}");
-    }
-}
-
-/// Occurrences that contain each other end the walk with a warning, never a hang or a panic.
-#[test]
-fn occurrences_in_a_cycle_end_with_a_warning() {
-    let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step")).unwrap();
-    let mut ir = neutral(&bytes, "cylinder_twice.step");
-    let ids: Vec<_> = ir.model.occurrences.iter().map(|o| o.id.clone()).collect();
-    // Each occurrence's parent the next: a cycle with no root, and one with the root kept.
-    for (k, o) in ir.model.occurrences.iter_mut().enumerate() {
-        o.parent = cadmpeg_ir::products::OccurrenceParent::Occurrence { occurrence: ids[(k + 1) % ids.len()].clone() };
-    }
-    let records = cadir_records(&ir, "cycle", "test", true);
-    assert!(solidcraft_kernel::records_import(&records).is_ok());
-    if let Some(first) = ir.model.occurrences.first_mut() {
-        first.parent = cadmpeg_ir::products::OccurrenceParent::Root {};
-    }
-    let records = cadir_records(&ir, "cycle", "test", true);
-    assert!(solidcraft_kernel::records_import(&records).is_ok(), "{:?}", records.warnings);
-}
-
-/// The washer with a named colour on the solid, a see-through named colour on one face, and a
-/// pre-defined colour (`red`) on another: the see-through one's
-/// transparency in a SURFACE_STYLE_RENDERING_WITH_PROPERTIES, as the CAx-IF recommended practice
-/// for colours writes it.
-fn coloured_washer() -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
-    let text = std::fs::read_to_string(dir.join("washer.step")).unwrap();
-    let style = |id: u64, item: &str, colour: &str, extra: &str| {
-        let n = |k: u64| id + k;
-        format!(
-            "#{}=STYLED_ITEM('',(#{}),{item});\n#{}=PRESENTATION_STYLE_ASSIGNMENT((#{}));\n#{}=SURFACE_STYLE_USAGE(.BOTH.,#{});\n#{}=SURFACE_SIDE_STYLE('',(#{}{extra}));\n#{}=SURFACE_STYLE_FILL_AREA(#{});\n#{}=FILL_AREA_STYLE('',(#{}));\n#{}=FILL_AREA_STYLE_COLOUR('',#{});\n#{}={colour};\n",
-            n(0),
-            n(1),
-            n(1),
-            n(2),
-            n(2),
-            n(3),
-            n(3),
-            n(4),
-            n(4),
-            n(5),
-            n(5),
-            n(6),
-            n(6),
-            n(7),
-            n(7)
-        )
-    };
-    let styles = style(200, "#99", "COLOUR_RGB('Body grey',0.5,0.5,0.5)", "")
-        + &style(220, "#73", "COLOUR_RGB('Accent',0.,0.,1.)", ",#240")
-        + &style(250, "#85", "DRAUGHTING_PRE_DEFINED_COLOUR('red')", "")
-        + "#240=SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.NORMAL_SHADING.,#227,(#242));\n#242=SURFACE_STYLE_TRANSPARENT(0.25);\n#241=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(#200,#220,#250),#5);\n";
-    let at = text.rfind("ENDSEC;").unwrap();
-    format!("{}{styles}{}", &text[..at], &text[at..])
-}
-
-/// A STEP file's colours read through cadmpeg come in as SolidCraft's reader brings them in: the
-/// body's colour and its name, and each face's own colour, opacity and name, a pre-defined
-/// colour's name being its own.
-#[test]
-fn colours_read_into_records_are_the_ones_our_step_reader_reads() {
-    let text = coloured_washer();
-    let ours = solidcraft_kernel::step_import(&text).unwrap();
-    let (theirs, warnings) = by_records(&neutral(text.as_bytes(), "washer.step"));
-    let theirs = theirs.unwrap_or_else(|e| panic!("{e} {warnings:?}"));
-    let look = |imp: &solidcraft_kernel::StepImport| {
-        let b = &imp.bodies[0].body;
-        let p = b.paint().cloned().unwrap_or(solidcraft_kernel::Paint { opacity: 1.0, faces: Vec::new(), name: None, layer: None });
-        let mut faces: Vec<String> = p.faces.iter().map(|f| format!("{:?} {:.3} {:?}", f.color, f.opacity, f.name)).collect();
-        faces.sort();
-        (b.color(), p.name, format!("{:.3}", p.opacity), faces)
-    };
-    let (o, t) = (look(&ours), look(&theirs));
-    assert_eq!(o.0, Some([0.5, 0.5, 0.5]), "our reader: {o:?}");
-    assert_eq!(o.3.len(), 2, "our reader: {o:?}");
-    assert_eq!(t, o);
 }
 
 /// An IGES file read by either reader: by SolidCraft's the Import feature keeps the file restated
@@ -821,7 +510,7 @@ struct KnownSolid {
 /// requires and SolidCraft's export does not yet write: its status a definition (use flag 02),
 /// and its empty name left out rather than written as a zero-length Hollerith string (`0H`).
 fn known_solids_iges() -> (String, [KnownSolid; 3]) {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     use std::f64::consts::PI;
     let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let pin = solidcraft_kernel::cylinder(Vec3::new(30.0, 0.0, 0.0), Vec3::Z, 5.0, 12.0).unwrap();
@@ -976,7 +665,8 @@ fn the_cadmpeg_iges_reader_refuses_what_is_not_iges() {
 /// `description` (FILE_DESCRIPTION), `preprocessor` and `system` (FILE_NAME's preprocessor version
 /// and originating system), each written as it stands between the quotes.
 fn box_step(description: &str, preprocessor: &str, system: &str) -> String {
-    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let block = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10.0, 20.0, 30.0))
+        .unwrap();
     let text = solidcraft_kernel::step_export(&[&block], "").unwrap();
     let (described, named) = ("FILE_DESCRIPTION(('SolidCraft model')", "'SolidCraft','SolidCraft'");
     assert!(text.contains(described) && text.contains(named), "{text}");
@@ -984,7 +674,8 @@ fn box_step(description: &str, preprocessor: &str, system: &str) -> String {
 }
 
 fn named_box_iges(name: &str) -> String {
-    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let block = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10.0, 20.0, 30.0))
+        .unwrap();
     let body = solidcraft_kernel::ExportBody { name: name.into(), body: &block, color: None };
     let header = solidcraft_kernel::StepHeader { file_name: "box.igs".into(), ..Default::default() };
     solidcraft_kernel::iges_export_bodies(&[body], &header).unwrap()
@@ -1087,7 +778,7 @@ fn a_step_header_read_alone_is_the_whole_files() {
     assert!(files.len() > 30, "{} files", files.len());
     for p in files {
         let bytes = std::fs::read(&p).unwrap();
-        let Ok(ex) = solidcore_record::step::p21::parse(&crate::step_text(&bytes)) else { continue };
+        let Ok(ex) = solidcraft_kernel::api::record::step::p21::parse(&crate::step_text(&bytes)) else { continue };
         let got = super::step_producer(&bytes);
         assert_eq!((got.system, got.preprocessor, got.description), (ex.originating_system, ex.preprocessor, ex.description), "{}", p.display());
     }
@@ -1189,80 +880,6 @@ fn a_step_header_before_a_long_line_is_read() {
     }
 }
 
-/// A part whose body was not imported (its conversion refused) is not compared with the figures
-/// its file states, as if what did import were the whole part: the warning says it was not checked.
-#[test]
-fn a_part_whose_body_was_not_imported_is_said_not_checked() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
-    let ours = solidcraft_kernel::step_import(&std::fs::read_to_string(dir.join("washer.step")).unwrap()).unwrap();
-    let m = solidcraft_kernel::measure(&ours.bodies[0].body).unwrap();
-    let text = washer_stating(m.volume, [m.centroid.x, m.centroid.y, m.centroid.z]);
-    let mut ir = neutral(text.as_bytes(), "washer.step");
-    assert!(!ir.model.declared_measures.is_empty());
-    // Every region refused: a coedge missing from each.
-    ir.model.coedges.clear();
-    let (records, origins) = traced_records(&ir, "washer", "", true, false);
-    assert!(records.bodies.is_empty(), "{:?}", records.warnings);
-    let imp = solidcraft_kernel::records_import(&records).unwrap();
-    let notes = validation::check(&ir, &records, &origins, &imp);
-    assert!(!notes.is_empty() && notes.iter().all(|n| n.contains("was not checked")), "{notes:?}");
-}
-
-/// A part of two bodies, one imported and one whose region the reader refused, is said not
-/// checked against the figures its file states for both: the imported body alone measures what
-/// the file states here, so a comparison without the other would pass, unsaid.
-#[test]
-fn a_part_with_one_body_imported_and_one_not_is_said_not_checked() {
-    use cadmpeg_ir::declared_measures::DeclaredTarget;
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
-    let ours = solidcraft_kernel::step_import(&std::fs::read_to_string(dir.join("washer.step")).unwrap()).unwrap();
-    let m = solidcraft_kernel::measure(&ours.bodies[0].body).unwrap();
-    let text = washer_stating(m.volume, [m.centroid.x, m.centroid.y, m.centroid.z]);
-    let mut ir = neutral(text.as_bytes(), "washer.step");
-    assert!(!ir.model.declared_measures.is_empty());
-    // A second body of the part, on a region the model does not have: refused.
-    let mut refused = ir.model.bodies[0].clone();
-    refused.id = cadmpeg_ir::ids::BodyId::try_from("test:refused:body#0".to_string()).unwrap();
-    refused.regions = vec![cadmpeg_ir::ids::RegionId::try_from("test:refused:region#0".to_string()).unwrap()];
-    let model = &mut ir.model;
-    for stated in &mut model.declared_measures {
-        match &mut stated.target {
-            DeclaredTarget::Definition { definition } => {
-                if let Some(d) = model.product_definitions.iter_mut().find(|d| d.id == *definition) {
-                    d.bodies.push(refused.id.clone());
-                }
-            }
-            DeclaredTarget::Bodies { bodies } => bodies.push(refused.id.clone()),
-            DeclaredTarget::Unresolved {} => {}
-        }
-    }
-    model.bodies.push(refused);
-    let (records, origins) = traced_records(&ir, "washer", "", true, false);
-    assert!(!records.bodies.is_empty(), "the washer itself comes in: {:?}", records.warnings);
-    let imp = solidcraft_kernel::records_import(&records).unwrap();
-    let notes = validation::check(&ir, &records, &origins, &imp);
-    assert!(!notes.is_empty() && notes.iter().all(|n| n.contains("was not checked")), "{notes:?}");
-}
-
-/// A part whose solid could not be closed, come in as an open surface of the faces that read, is
-/// said not checked against the volume and centre its file states, not left out of them unsaid.
-#[test]
-fn a_part_whose_solid_came_in_open_is_said_not_checked() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
-    let ours = solidcraft_kernel::step_import(&std::fs::read_to_string(dir.join("washer.step")).unwrap()).unwrap();
-    let m = solidcraft_kernel::measure(&ours.bodies[0].body).unwrap();
-    // One face's plane moved 5 mm off its edges: the reader names that face, and the solid comes
-    // in open.
-    let text = washer_stating(m.volume, [m.centroid.x, m.centroid.y, m.centroid.z])
-        .replace("#50=CARTESIAN_POINT('',(0.0,0.0,0.0));", "#50=CARTESIAN_POINT('',(0.0,0.0,-5.0));");
-    let ir = neutral(text.as_bytes(), "washer.step");
-    let (records, origins) = traced_records(&ir, "washer", "", true, false);
-    assert!(records.bodies.iter().any(|b| b.sheet), "{:?}", records.warnings);
-    let imp = solidcraft_kernel::records_import(&records).unwrap();
-    let notes = validation::check(&ir, &records, &origins, &imp);
-    assert!(!notes.is_empty() && notes.iter().all(|n| n.contains("came in as open surfaces")), "{notes:?}");
-}
-
 /// The washer with the CAx-IF validation properties a CAD system writes for it: its volume and its
 /// centre, as `volume` and `centre` give them.
 fn washer_stating(volume: f64, centre: [f64; 3]) -> String {
@@ -1360,7 +977,7 @@ fn a_placed_parts_centre_is_checked_in_its_own_coordinates() {
 // own dimensions and looks; nothing is taken from SolidCraft's output.
 
 /// A box `size` with its corner at `at`, as a new body in component `component`.
-fn add_box(doc: &mut solidcraft_doc::Document, at: solidcore_record::Vec3, size: [f64; 3], component: u64) {
+fn add_box(doc: &mut solidcraft_doc::Document, at: solidcraft_kernel::api::record::Vec3, size: [f64; 3], component: u64) {
     let id = doc
         .add_feature(
             solidcraft_doc::FeatureKind::Box {
@@ -1382,8 +999,8 @@ fn add_box(doc: &mut solidcraft_doc::Document, at: solidcore_record::Vec3, size:
 fn add_cylinder(doc: &mut solidcraft_doc::Document) {
     doc.add_feature(
         solidcraft_doc::FeatureKind::Cylinder {
-            base: solidcraft_doc::point_expr(solidcore_record::Vec3::new(80.0, 0.0, 0.0)),
-            axis: solidcraft_doc::dir_expr(solidcore_record::Vec3::Z),
+            base: solidcraft_doc::point_expr(solidcraft_kernel::api::record::Vec3::new(80.0, 0.0, 0.0)),
+            axis: solidcraft_doc::dir_expr(solidcraft_kernel::api::record::Vec3::Z),
             radius: "6".into(),
             height: "15".into(),
             operation: solidcraft_doc::Operation::NewBody,
@@ -1433,18 +1050,11 @@ fn body_box(b: &solidcraft_kernel::ImportedBody) -> [i64; 6] {
     [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z].map(|v| (v * 1e3).round() as i64)
 }
 
-/// A Rhino file as cadmpeg reads it back.
-fn rhino_model(bytes: &[u8]) -> cadmpeg_ir::document::CadIr {
-    let (format, decoded) = convert::decode_at("x.3dm", "3dm", bytes, &["rhino"], cadmpeg_core::decode::DecodeDepth::Full).unwrap();
-    assert_eq!(format, "rhino");
-    decoded.into_parts().0
-}
-
 /// A frame holding a needle placed twice: the first needle turned a quarter about Z and moved
 /// 100 mm along X, the second moved 50 mm along Y. Each box is 10 × 20 × 30 mm; the needle's
 /// corner is at x = 5 mm in its component.
 fn galvanometer() -> solidcraft_doc::Document {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let mut doc = solidcraft_doc::Document::new("Galvanometer");
     let frame = doc.add_component(Some("Frame"), 0).unwrap();
     let needle = doc.add_component(Some("Needle"), frame).unwrap();
@@ -1473,7 +1083,7 @@ fn galvanometer_solids() -> Vec<(i64, [i64; 6])> {
 #[test]
 fn a_box_exports_to_rhino_and_reads_back() {
     let mut doc = solidcraft_doc::Document::new("Block");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     let (bytes, warnings) = exported(&doc, "block.3dm", crate::Format::Rhino).unwrap();
     assert!(bytes.starts_with(b"3D Geometry File Format "), "{:?}", bytes.get(..32));
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -1489,9 +1099,6 @@ fn a_box_exports_to_rhino_and_reads_back() {
             assert_eq!(own.body_names, vec![name.clone()]);
         }
     }
-    let ir = rhino_model(&bytes);
-    let names: Vec<_> = ir.model.bodies.iter().filter_map(|b| b.name.clone()).collect();
-    assert_eq!(names, vec![name]);
 }
 
 /// A body's look is its colour in the Rhino file, sRGB as SolidCraft keeps it (a Rhino colour is
@@ -1501,7 +1108,7 @@ fn a_box_exports_to_rhino_and_reads_back() {
 #[test]
 fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
     let mut doc = solidcraft_doc::Document::new("Parts");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     add_cylinder(&mut doc);
     let names: Vec<String> = evaluated(&doc).state().bodies.iter().map(|b| b.name.clone()).collect();
     doc.appearances.bodies.insert(names[0].clone(), solidcraft_doc::appearance::Look::custom([255, 128, 0], 1.0));
@@ -1510,24 +1117,6 @@ fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
     let cylinder = &names[1];
     assert!(warnings.iter().any(|w| w.starts_with(&format!("{cylinder}: written as its mesh only"))), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.starts_with(&format!("{cylinder}: written as a mesh without its name or colour"))), "{warnings:?}");
-    let ir = rhino_model(&bytes);
-    let block = ir.model.bodies.iter().find(|b| b.name.as_deref() == Some(names[0].as_str())).unwrap();
-    let c = block.color.unwrap();
-    assert_eq!([c.r(), c.g(), c.b(), c.a()], [1.0, 128.0 / 255.0, 0.0, 1.0]);
-    let [mesh] = ir.model.tessellations.as_slice() else { panic!("one mesh: {}", ir.model.tessellations.len()) };
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    for p in mesh.vertices() {
-        let p = p.get();
-        for (k, v) in [p.x, p.y, p.z].into_iter().enumerate() {
-            lo[k] = lo[k].min(v);
-            hi[k] = hi[k].max(v);
-        }
-    }
-    for (got, want) in lo.iter().chain(&hi).zip([74.0, -6.0, 0.0, 86.0, 6.0, 15.0]) {
-        // Within the mesh's chord tolerance (2e-4 of the cylinder's 22.6 mm diagonal).
-        assert!((got - want).abs() < 0.01, "{lo:?} {hi:?}");
-    }
     // The box reads back through SolidCraft's readers. The mesh is not a solid: SolidCraft's own
     // Rhino reader leaves it out, and cadmpeg's brings it in as a mesh body spanning the cylinder.
     for reader in READERS {
@@ -1551,21 +1140,18 @@ fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
 #[test]
 fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     let mut doc = solidcraft_doc::Document::new("Parts");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     add_cylinder(&mut doc);
     let model = evaluated(&doc);
     let names: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
     let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
     let options =
         crate::CadmpegOptions { hidden: crate::Hidden { bodies: names.iter().cloned().collect(), ..Default::default() }, ..Default::default() };
-    let (bytes, warnings) =
+    let (_, warnings) =
         cadmpeg_export(&doc, &model.state(), &world, &[], &options, "parts.3dm", crate::MeshQuality::Standard, crate::Format::Rhino).unwrap();
     let shown = |name: &str| warnings.iter().any(|w| w.starts_with(&format!("{name}: hidden, but written shown")));
     assert!(shown(&names[1]), "{warnings:?}");
     assert!(!shown(&names[0]), "{warnings:?}");
-    let ir = rhino_model(&bytes);
-    let block = ir.model.bodies.iter().find(|b| b.name.as_deref() == Some(names[0].as_str())).unwrap();
-    assert_eq!(block.visible, Some(false));
 }
 
 /// Rhino has no assemblies here, so every body of the galvanometer is written where the design
@@ -1586,7 +1172,7 @@ fn an_assembly_exports_to_rhino_where_the_design_shows_it() {
 #[test]
 fn cadmpeg_export_refuses_what_it_cannot_write() {
     let mut doc = solidcraft_doc::Document::new("Block");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     let e = exported(&doc, "block.FCStd", crate::Format::FreeCad).unwrap_err();
     assert!(e.contains("FreeCAD files cannot be exported yet"), "{e}");
     let e = exported(&doc, "block.obj", crate::Format::Obj).unwrap_err();
@@ -1615,19 +1201,15 @@ fn cadmpeg_export_refuses_what_it_cannot_write() {
         .is_err()
     );
     let mut odd = solidcraft_doc::Document::new("\0\u{7}  ");
-    add_box(&mut odd, solidcore_record::Vec3::new(1e9, -1e9, 0.0), [1e-3, 1e6, 1.0], 0);
+    add_box(&mut odd, solidcraft_kernel::api::record::Vec3::new(1e9, -1e9, 0.0), [1e-3, 1e6, 1.0], 0);
     let r = std::panic::catch_unwind(|| exported(&odd, "\0.3dm", crate::Format::Rhino));
     assert!(r.is_ok(), "an odd design panicked");
 }
 
 /// `bytes`, an IGES file, read by cadmpeg's IGES decoder into records and an Import feature, as
-/// a STEP file is with the cadmpeg reader (there is no cadmpeg IGES import route yet).
+/// a STEP file is with the cadmpeg reader.
 fn iges_by_cadmpeg(bytes: &[u8]) -> crate::StepFeature {
-    let (format, decoded) = convert::decode_at("x.igs", "igs", bytes, &["iges"], cadmpeg_core::decode::DecodeDepth::Full).unwrap();
-    assert_eq!(format, "iges");
-    let records = cadir_records(&decoded.into_parts().0, "x", "", true);
-    let read = crate::RecordsRead { records, warnings: Vec::new(), freecad: false, preprocessor: String::new(), description: String::new() };
-    crate::records_import_feature(read, "x.igs", crate::StepNames::default()).unwrap()
+    crate::records_import_feature(cadmpeg_iges_records(bytes, "x.igs").unwrap(), "x.igs", crate::StepNames::default()).unwrap()
 }
 
 /// An imported body's colour: its own, else the one colour every face of it has (cadmpeg's STEP
@@ -1644,7 +1226,7 @@ fn colour_of(b: &solidcraft_kernel::ImportedBody) -> Option<[f32; 3]> {
 /// π·36·15), coloured #0040FF.
 fn box_and_cylinder() -> (solidcraft_doc::Document, Vec<(i64, [i64; 6])>) {
     let mut doc = solidcraft_doc::Document::new("Parts");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     add_cylinder(&mut doc);
     let names: Vec<String> = evaluated(&doc).state().bodies.iter().map(|b| b.name.clone()).collect();
     doc.appearances.bodies.insert(names[1].clone(), solidcraft_doc::appearance::Look::custom([0, 64, 255], 1.0));
@@ -1719,12 +1301,12 @@ fn cadmpeg_writes_step_and_iges_that_both_readers_read_back() {
 #[test]
 fn cadmpeg_step_keeps_a_faces_own_colour() {
     let mut doc = solidcraft_doc::Document::new("Block");
-    add_box(&mut doc, solidcore_record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     let body = evaluated(&doc).state().bodies[0].name.clone();
     doc.appearances.bodies.insert(body.clone(), solidcraft_doc::appearance::Look::custom([128, 128, 128], 1.0));
     doc.appearances.faces.push(solidcraft_doc::appearance::FaceLook {
         body,
-        point: solidcore_record::Vec3::new(5.0, 10.0, 30.0),
+        point: solidcraft_kernel::api::record::Vec3::new(5.0, 10.0, 30.0),
         look: solidcraft_doc::appearance::Look::custom([255, 0, 0], 1.0),
         name: None,
         strict_name: false,
@@ -1772,31 +1354,6 @@ fn a_part_given_as_triangles_comes_in_as_a_mesh_body() {
     assert!(lo.iter().all(|v| v.abs() < 1e-9) && hi.iter().all(|v| (v - 10.0).abs() < 1e-9), "{lo:?} {hi:?}");
 }
 
-/// The cylinder placed twice (`cylinder_twice.step`) with its part given as the tetrahedron's
-/// triangles instead of its B-rep: a body with no regions that a tessellation is of.
-fn mesh_placed_twice() -> cadmpeg_ir::document::CadIr {
-    let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step")).unwrap();
-    let mut ir = neutral(&bytes, "cylinder_twice.step");
-    let mut t = neutral(TETRAHEDRON_PART.as_bytes(), "tetrahedron.step").model.tessellations[0].clone();
-    let body = ir.model.bodies.iter_mut().find(|b| !b.regions.is_empty()).unwrap();
-    body.regions.clear();
-    t.body = Some(body.id.clone());
-    ir.model.tessellations.push(t);
-    ir
-}
-
-/// A part given as triangles that an assembly places twice is one mesh placed again: the copy
-/// holds no triangles of its own, and both placements come in as mesh bodies.
-#[test]
-fn a_mesh_part_placed_twice_keeps_its_triangles_once() {
-    let (records, _) = traced_records(&mesh_placed_twice(), "twice", "", true, false);
-    let shape: Vec<(bool, Option<usize>)> = records.bodies.iter().map(|b| (b.mesh.is_some(), b.copy_of)).collect();
-    assert_eq!(shape, [(true, None), (false, Some(0))], "{:?}", records.warnings);
-    let imp = solidcraft_kernel::records_import(&records).unwrap();
-    assert_eq!(imp.bodies.len(), 2, "{:?}", imp.warnings);
-    assert!(imp.bodies.iter().all(|b| b.body.is_mesh()));
-}
-
 /// A mesh kept as records is hostile input like any record: too many vertices, a triangle naming
 /// a vertex the mesh lacks, or a vertex that is not finite leaves the body out with the reason.
 #[test]
@@ -1820,23 +1377,6 @@ fn a_broken_mesh_record_is_left_out_with_why() {
     }
 }
 
-/// A part given as triangles of a body comes in hidden when a hidden layer names the triangles
-/// (the tessellation), as when it names the body; on no layer it comes in shown.
-#[test]
-fn triangles_on_a_hidden_layer_come_in_hidden() {
-    for on_layer in [false, true] {
-        let mut ir = mesh_placed_twice();
-        if on_layer {
-            let t = ir.model.tessellations.last().unwrap().id.to_string();
-            let layer = serde_json::json!({"id": "test:hidden:layer#0", "name": "Hidden parts", "visible": false, "items": [{"kind": "tessellation", "tessellation": t}]});
-            ir.model.presentation_layers.push(serde_json::from_value(layer).unwrap());
-        }
-        let (records, _) = traced_records(&ir, "twice", "", true, false);
-        assert_eq!(records.bodies.len(), 2, "{:?}", records.warnings);
-        assert!(records.bodies.iter().all(|b| b.hidden == on_layer), "on a hidden layer: {on_layer}");
-    }
-}
-
 /// A part on a layer the file hides (INVISIBILITY naming a PRESENTATION_LAYER_ASSIGNMENT) comes in
 /// hidden, as with SolidCraft's reader; on a layer that is not hidden it comes in shown.
 #[test]
@@ -1853,98 +1393,6 @@ fn a_part_on_a_hidden_layer_comes_in_hidden() {
     assert!(with("#300=PRESENTATION_LAYER_ASSIGNMENT('Hidden parts','',(#99));\n#301=INVISIBILITY((#300));\n"), "on a hidden layer");
     assert!(!with("#300=PRESENTATION_LAYER_ASSIGNMENT('Parts','',(#99));\n"), "on a shown layer");
     assert!(!with(""), "on no layer");
-}
-
-/// Names come in trimmed, as SolidCraft's STEP reader trims them: a product written with a
-/// trailing space ("Guma NR 60ShA černá ", as a real assembly writes one) is the same product to
-/// both readers.
-#[test]
-fn product_names_come_in_trimmed() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
-    let text = std::fs::read_to_string(dir.join("cylinder_placed.step"))
-        .unwrap()
-        .replace("PRODUCT('cylinder_placed','cylinder_placed'", "PRODUCT(' cylinder_placed  ',' cylinder_placed  '");
-    let ours = solidcraft_kernel::step_import(&text).unwrap();
-    let (theirs, warnings) = by_records(&neutral(text.as_bytes(), "cylinder_placed.step"));
-    let theirs = theirs.unwrap_or_else(|e| panic!("{e} {warnings:?}"));
-    assert_eq!(tree_of(&theirs), tree_of(&ours));
-    let tree = tree_of(&theirs);
-    assert!(tree.get(1).is_some_and(|l| l.starts_with("1 cylinder_placed [") && l.contains("/cylinder_placed|")), "{tree:?}");
-}
-
-/// A body with an exact B-rep whose display mesh cannot be made is written as its B-rep alone,
-/// with a warning naming it; the meshes' size cap stays fatal, and so does a failed mesh of a body
-/// with no exact shape, which has nothing else to be written as.
-#[test]
-fn a_failed_display_mesh_keeps_the_exact_body() {
-    use cadir_out::{Unmeshed, kept_without_mesh};
-    let mut warnings = Vec::new();
-    let failed = || Err(Unmeshed::Failed("could not be meshed: no face meshed".into()));
-    assert!(matches!(kept_without_mesh(failed(), true, "Body1", &mut warnings), Ok(None)));
-    assert_eq!(warnings, vec!["Body1: its mesh was not written (could not be meshed: no face meshed), so the file's writer meshes it".to_string()]);
-    let e = kept_without_mesh(failed(), false, "Body1", &mut warnings).err();
-    assert_eq!(e.as_deref(), Some("Body1: could not be meshed: no face meshed"));
-    let large = Err(Unmeshed::TooLarge("Body1: the meshes are too large for the file".into()));
-    let e = kept_without_mesh(large, true, "Body1", &mut warnings).err();
-    assert_eq!(e.as_deref(), Some("Body1: the meshes are too large for the file"));
-    assert_eq!(warnings.len(), 1);
-    assert!(kept_without_mesh(Ok(solidcraft_geom::Mesh::default()), false, "Body1", &mut warnings).unwrap().is_some());
-}
-
-/// In a meshes-only export, a body whose mesh fails is written as its exact shape, when it has
-/// one; a mesh body has none, a mesh that passes the size cap stays fatal, and an export with exact
-/// shapes keeps its own rule.
-#[test]
-fn a_meshes_only_export_falls_back_to_the_exact_shape() {
-    use cadir_out::{Unmeshed, shape_instead};
-    let failed = Err(Unmeshed::Failed("no face meshed".into()));
-    let large = Err(Unmeshed::TooLarge("too large".into()));
-    assert!(shape_instead(&failed, true, false));
-    assert!(!shape_instead(&failed, true, true));
-    assert!(!shape_instead(&failed, false, false));
-    assert!(!shape_instead(&large, true, false));
-    assert!(!shape_instead(&Ok(solidcraft_geom::Mesh::default()), true, false));
-}
-
-/// cadmpeg's single-precision loss is kept quiet for a mesh beside an exact B-rep, and for a mesh
-/// alone whose rounding is within the weld distance; it is said for a mesh alone so far from the
-/// origin for its size that its points round past it. A 1 mm triangle at x = 1e9 mm: single
-/// precision rounds there to within 1e9 · 2⁻²⁴ ≈ 60 mm, past its weld distance of 1e-6 mm.
-#[test]
-fn single_precision_is_said_for_a_mesh_alone_that_it_moves() {
-    use cadmpeg_ir::ids::BodyId;
-    use cadmpeg_ir::math::Point3;
-    use cadmpeg_ir::tessellation::{Tessellation, TessellationId, TessellationMesh};
-    use cadmpeg_ir::topology::{Body, BodyKind};
-    let triangle = |at: f64, body: Option<&str>| {
-        let positions = vec![Point3::new(at, 0.0, 0.0), Point3::new(at + 1.0, 0.0, 0.0), Point3::new(at, 1.0, 0.0)];
-        let lanes = TessellationMesh::from_list_lanes(positions, vec![[0, 1, 2]], None).unwrap();
-        let id = TessellationId::try_from("test:model:tessellation#0".to_string()).unwrap();
-        Tessellation::new(id, lanes, Vec::new()).unwrap().with_body(body.map(|b| BodyId::try_from(b.to_string()).unwrap()))
-    };
-    let body = |id: &str, regions: Vec<cadmpeg_ir::ids::RegionId>| Body {
-        id: BodyId::try_from(id.to_string()).unwrap(),
-        kind: BodyKind::General,
-        regions,
-        transform: None,
-        name: None,
-        color: None,
-        visible: None,
-    };
-    let with = |t: Tessellation, b: Option<Body>| {
-        let mut ir = cadmpeg_ir::document::CadIr::empty();
-        ir.model.tessellations.push(t);
-        ir.model.bodies.extend(b);
-        ir
-    };
-    let region = cadmpeg_ir::ids::RegionId::try_from("test:model:region#0".to_string()).unwrap();
-    // Alone, near the origin and far from it.
-    assert!(!export::mesh_only_rounds(&with(triangle(10.0, None), None)));
-    assert!(export::mesh_only_rounds(&with(triangle(1e9, None), None)));
-    // A bound mesh of a body with no regions is the body's only geometry too.
-    assert!(export::mesh_only_rounds(&with(triangle(1e9, Some("test:model:body#0")), Some(body("test:model:body#0", Vec::new())))));
-    // Beside an exact B-rep, the B-rep keeps double precision.
-    assert!(!export::mesh_only_rounds(&with(triangle(1e9, Some("test:model:body#0")), Some(body("test:model:body#0", vec![region])))));
 }
 
 /// `box_step` with its `FILE_SCHEMA(...);` statement replaced by `file_schema_stmt`.

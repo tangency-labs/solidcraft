@@ -42,6 +42,32 @@ fn boss_from_a_face_pick() {
     assert_eq!(c[0].1["params"]["direction"], json!([0.0, 0.0, 1.0]));
 }
 
+/// Paint the same host used when the tool is opened from the application ribbon.
+#[test]
+fn boss_panel_shows_its_fields_and_shared_actions() {
+    let mut app = app_with(&[("solid.box", json!({"length":60,"width":60,"height":3}))]);
+    app.session.selection = face_sel(&app.session, Vec3::new(30.0, 30.0, 3.0)).into_iter().collect();
+    app.start("plastic.boss");
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
+    let mut textures = Default::default();
+    let mut output = None;
+    for _ in 0..5 {
+        let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::dialogs::show(&mut app, ui.ctx()));
+        crate::ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
+        output = Some(frame);
+    }
+    let frame = output.unwrap();
+    let panel = app.viewport.dialog_rect.expect("open desktop panel");
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_BOSS_PANEL_EVIDENCE") {
+        crate::ui_kit::test_raster(&ctx, frame.shapes.clone(), frame.pixels_per_point, panel.expand(5.0), &textures).save(path).unwrap();
+    }
+    let labels: Vec<_> = crate::test_support::text_shapes(&frame).map(|shape| shape.galley.text()).collect();
+    for label in ["Height", "Cancel", "OK"] {
+        assert!(labels.contains(&solidcraft_ui_text::tr_label(label)), "{labels:?}");
+    }
+}
+
 /// A snap fit's catch points across the face; a groove takes its clearance; rests can be round
 /// or rectangular.
 #[test]
@@ -77,10 +103,20 @@ fn snap_lip_rest() {
     app.start("plastic.rest");
     let mut d = app.dialog.clone().unwrap();
     assert!(apply_commands(&app, &d).unwrap()[0].1.get("length").is_none(), "round");
-    if let Kind::Plastic(Pl::Rest { round, .. }) = &mut d.kind {
+    if let Kind::Plastic(Pl::Rest { round, diameter, width, .. }) = &mut d.kind {
+        *diameter = "8 mm".into();
+        *width = "17 mm".into();
         *round = false;
     }
-    assert_eq!(apply_commands(&app, &d).unwrap()[0].1["length"], "15 mm");
+    let rectangular = &apply_commands(&app, &d).unwrap()[0].1;
+    assert_eq!(rectangular["length"], "15 mm");
+    assert_eq!(rectangular["width"], "17 mm");
+    if let Kind::Plastic(Pl::Rest { round, .. }) = &mut d.kind {
+        *round = true;
+    }
+    let circular = &apply_commands(&app, &d).unwrap()[0].1;
+    assert!(circular.get("length").is_none());
+    assert_eq!(circular["width"], "8 mm");
 }
 
 #[test]
