@@ -1947,7 +1947,9 @@ fn map_edge(curve: &Curve, ps: P3, pe: P3, same_sense: bool, closed: bool, full:
             if points.windows(2).any(|w| w.first() == w.get(1)) {
                 return Err("a polyline with a repeated point".into());
             }
-            if !(2..=MAX_SPLINE_POINTS * 16).contains(&points.len()) {
+            // The ceiling a polyline had when a spline held 4096 points. The spline cap does not raise it.
+            const MAX_POLYLINE_POINTS: usize = 65_536;
+            if !(2..=MAX_POLYLINE_POINTS).contains(&points.len()) {
                 return Err(unsupported(format!("a polyline of {} points", points.len())));
             }
             open_or_closed(BCurve::Polyline { points: points.clone() }, ps, pe, same_sense, closed, tol)
@@ -2309,12 +2311,12 @@ fn loop_on_open_curve(eval: &CurveEval, a: f64, b: f64, knots: &[f64], p: P3, to
     }
 }
 
-/// The parameter in [a, b] of the curve's point nearest `p`: the nearest of samples along each
-/// knot span, refined by golden-section search between its neighbours. On a curve that closes
-/// there (`closed`: its points at `a` and `b` are one, its seam) the seam is the first sample and
-/// the last, and its neighbours are those beside both: a point a hair before the seam is as
-/// near the first sample as the last, and refined beside the first alone it came out at the
-/// curve's start, as far from `p` as the seam is.
+/// The parameter in [a, b] of the curve's point nearest `p`: samples along each knot span, every
+/// sampled local minimum refined by golden-section search between its neighbours, and the nearest
+/// kept. On a curve that closes there (`closed`: its points at `a` and `b` are one, its seam) the
+/// seam is the first sample and the last, and its neighbours are those beside both: a point a hair
+/// before the seam is as near the first sample as the last, and refined beside the first alone it
+/// came out at the curve's start, as far from `p` as the seam is.
 pub(crate) fn project(c: &CurveEval, a: f64, b: f64, knots: &[f64], p: Vec3, closed: bool) -> Option<f64> {
     let mut breaks: Vec<f64> = knots.iter().copied().filter(|k| *k > a && *k < b).collect();
     breaks.dedup();
@@ -2336,7 +2338,8 @@ pub(crate) fn project(c: &CurveEval, a: f64, b: f64, knots: &[f64], p: Vec3, clo
         ts.push(last);
     }
     let dist = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(p));
-    let (best, _) = ts.iter().enumerate().map(|(i, t)| (i, dist(*t))).min_by(|x, y| x.1.total_cmp(&y.1))?;
+    let d: Vec<f64> = ts.iter().map(|t| dist(*t)).collect();
+    let (best, _) = d.iter().enumerate().min_by(|x, y| x.1.total_cmp(y.1))?;
     let last = ts.len() - 1;
     let g = 0.5 * (5f64.sqrt() - 1.0);
     // The nearest parameter between the neighbours of sample `i`.
@@ -2373,9 +2376,16 @@ pub(crate) fn project(c: &CurveEval, a: f64, b: f64, knots: &[f64], p: Vec3, clo
             t = other;
         }
     }
+    // A thread's helix winds tighter than its samples: the nearest sample can be on the next turn.
+    let dip = |i: usize| {
+        let at = |j: Option<usize>| j.and_then(|j| d.get(j)).copied().unwrap_or(f64::INFINITY);
+        let here = at(Some(i));
+        here < at(i.checked_sub(1)) && here <= at(Some(i + 1))
+    };
+    let dips = (0..ts.len()).filter(|&i| i != best && dip(i)).filter_map(refined);
     // Keep the best sampled parameter: an exact point on an interior knot must
     // not be replaced by a less accurate refinement beside that knot.
-    let t = [a, b, *ts.get(best)?, t].into_iter().min_by(|x, y| dist(*x).total_cmp(&dist(*y)))?;
+    let (t, _) = [a, b, *ts.get(best)?, t].into_iter().chain(dips).map(|t| (t, dist(t))).min_by(|x, y| x.1.total_cmp(&y.1))?;
     // Prefer the domain's ends when they are just as near (a vertex at the seam).
     let near_end = |e: f64| (dist(e) - dist(t)).abs() <= 1e-12 * (1.0 + p.len());
     Some(

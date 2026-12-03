@@ -71,7 +71,9 @@ pub fn phase(kind: &str) -> Option<Phase> {
         "pointerdown" => Phase::Down,
         "pointermove" => Phase::Move,
         "pointerup" => Phase::Up,
-        "pointercancel" => Phase::Cancel,
+        // A capture lost with a button still held (another element took it, or the browser let it
+        // go): the release won't come here. The one after every `pointerup` holds none.
+        "pointercancel" | "lostpointercapture" => Phase::Cancel,
         "pointerover" => Phase::Enter,
         "pointerleave" => Phase::Leave,
         _ => return None,
@@ -110,6 +112,9 @@ pub fn sample(p: &WebPointer, canvas: Canvas) -> Sample {
 /// event type the stream doesn't take or a position that is not usable. An end without a usable
 /// position becomes a cancellation, so the contact ends without a tap.
 pub fn convert(p: &WebPointer, coalesced: &[WebPointer], predicted: &[WebPointer], canvas: Canvas, on_canvas: bool) -> Option<PointerEvent> {
+    if p.kind == "lostpointercapture" && p.buttons == 0 {
+        return None;
+    }
     let mut phase = phase(&p.kind)?;
     let mut own_sample = sample(p, canvas);
     if own_sample.sanitized().is_none() && matches!(phase, Phase::Up | Phase::Cancel) {
@@ -213,7 +218,7 @@ mod web {
             // The listeners live as long as the page.
             on.forget();
         };
-        for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerover", "pointerleave"] {
+        for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "lostpointercapture", "pointerover", "pointerleave"] {
             let (pending, canvas, ctx) = (pending.clone(), canvas.clone(), ctx.clone());
             listen(
                 name,
@@ -372,6 +377,12 @@ mod tests {
             assert_eq!(convert(&pointer(kind, "pen"), &[], &[], CANVAS, true).map(|e| e.phase), Some(phase));
         }
         assert!(convert(&pointer("gotpointercapture", "pen"), &[], &[], CANVAS, true).is_none());
+        // A lost capture cancels a contact only while it still holds a button.
+        let mut lost = pointer("lostpointercapture", "pen");
+        lost.buttons = 0;
+        assert!(convert(&lost, &[], &[], CANVAS, true).is_none(), "the one after every pointerup");
+        lost.buttons = 4;
+        assert_eq!(convert(&lost, &[], &[], CANVAS, true).map(|e| e.phase), Some(Phase::Cancel));
         assert_eq!(touch_source(Some("stylus")), Some(Source::Pen));
         assert_eq!(touch_source(Some("direct")), Some(Source::Touch));
         assert_eq!(touch_source(Some("other")), None);
