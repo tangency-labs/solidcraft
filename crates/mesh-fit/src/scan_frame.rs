@@ -1,12 +1,13 @@
 //! Reusable plane-fitting, right-handed 3-2-1 reference-frame construction, and rigid alignment
 //! mathematics for scan/mesh placement (#14353).
 //!
-//! Keeps fitting and frame math inside `solidcore` so both `solidcore-ops` recipes and SolidCraft
-//! commands share one exact, deterministic, proper-rigid (`det(R) = +1`) implementation:
+//! Keeps fitting and frame math in one deterministic, proper-rigid (`det(R) = +1`) implementation,
+//! built on `solidcore` geometry and called through [`crate::ops::scan_align`]:
 //!
 //! - [`fit_plane`]: fits a plane to `>= 3` noncollinear points via [`best_fit_plane_to_points`]
 //!   and reports unsigned **RMS** and **maximum absolute** residuals in caller units (unlike
-//!   [`BestFitPlane::max_plane_gap`], which is signed).
+//!   [`BestFitPlane::max_plane_gap`](solidcore::geom::geom_utility::p2::BestFitPlane::max_plane_gap),
+//!   which is signed).
 //! - [`project_direction_onto_plane`]: projects a two-point or explicit direction into a primary
 //!   plane and rejects coincident points or near-normal directions.
 //! - [`project_origin_onto_plane`]: projects an explicit origin point orthogonally onto the
@@ -259,7 +260,7 @@ impl Frame3D {
         self.x_axis.cross(self.y_axis).dot(self.z_axis)
     }
 
-    /// Transforms a world point by the frame's columns (`R_frame * local + origin`).
+    /// Transforms a point from frame to world coordinates (`R_frame * local + origin`).
     #[must_use]
     pub fn to_world(&self, local: Point3) -> Point3 {
         self.origin + self.x_axis * local.x + self.y_axis * local.y + self.z_axis * local.z

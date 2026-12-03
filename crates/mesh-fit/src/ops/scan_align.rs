@@ -2,8 +2,8 @@
 //!
 //! All least-squares plane fitting, residual computation, projection, orthonormal right-handed
 //! frame construction, and proper rigid matrix computation live in [`crate::scan_frame`].
-//! This module only converts plain `[f64; 3]` / `[[f64; 4]; 4]` values across the `solidcore-ops`
-//! seam without performing floating-point arithmetic.
+//! This module only converts plain `[f64; 3]` / `[[f64; 4]; 4]` values and maps errors to
+//! [`solidcore_ops::Error`], without performing floating-point arithmetic.
 
 use crate::scan_frame::{
     self, Frame3D as CoreFrame3D, PlaneFit as CorePlaneFit, ProjectedOrigin as CoreProjectedOrigin, RigidAlignment as CoreRigidAlignment,
@@ -156,7 +156,7 @@ impl Frame3D {
 /// Fits a least-squares plane to `>= 3` points and reports unsigned RMS and max absolute residuals.
 ///
 /// # Errors
-/// Returns [`Error::Refused`] for `< 3` points, non-finite coordinates, or coincident/collinear samples.
+/// Returns [`solidcore_ops::Error::Refused`] for `< 3` points, non-finite coordinates, or coincident/collinear samples.
 pub fn fit_plane(points: &[[f64; 3]], tol: f64) -> Result<PlaneFit> {
     let pts: Vec<Point3> = points.iter().copied().map(to_pt).collect();
     scan_frame::fit_plane(&pts, tol).map(from_plane_fit).map_err(map_err)
@@ -167,7 +167,7 @@ pub fn fit_plane(points: &[[f64; 3]], tol: f64) -> Result<PlaneFit> {
 /// Projects `x_axis` into the plane orthogonal to `z_axis` and derives `y_axis = z_axis × x_axis`.
 ///
 /// # Errors
-/// Returns [`Error::Refused`] for degenerate, parallel, or non-finite inputs.
+/// Returns [`solidcore_ops::Error::Refused`] for degenerate, parallel, or non-finite inputs.
 pub fn build_frame(
     plane_origin: [f64; 3],
     plane_normal: [f64; 3],
@@ -187,7 +187,7 @@ pub fn build_frame(
 /// origin onto `target`, returning the rigid transform (`det = +1`) and fit/projection statistics.
 ///
 /// # Errors
-/// Returns [`Error::Refused`] if any input is incomplete, non-finite, or degenerate (collinear
+/// Returns [`solidcore_ops::Error::Refused`] if any input is incomplete, non-finite, or degenerate (collinear
 /// plane points, coincident direction points, or direction normal to the plane).
 #[allow(clippy::too_many_arguments)]
 pub fn solve_alignment(
