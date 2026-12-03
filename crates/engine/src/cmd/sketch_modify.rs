@@ -1964,6 +1964,13 @@ fn move_cluster(sk: &mut Sketch, end: usize, q: Vec2, stop: Option<usize>, cutte
     let roots = coincident_points(sk);
     let mine = roots.get(end).copied().unwrap_or(end);
     let cluster: Vec<usize> = roots.iter().enumerate().filter(|(_, root)| **root == mine).map(|(i, _)| i).collect();
+    // A fixed, linked or pierced point in the cluster has to stay. Moving the whole cluster
+    // would carry it along, because a locked point is a constant at wherever it sits when the
+    // solve starts. Leave every point, and the caller gives the line a new end (#25534).
+    let locked = sk.locked_points();
+    if cluster.iter().any(|i| locked.get(*i).copied().unwrap_or(false)) {
+        return Ok(None);
+    }
     let mut attempt = sk.clone();
     for i in &cluster {
         if let Some(pt) = attempt.points.get_mut(*i) {

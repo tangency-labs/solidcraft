@@ -1485,6 +1485,28 @@ fn extend_lengthens_a_line_whose_end_is_coincident_with_another_curves_end() {
 }
 
 #[test]
+fn extend_leaves_a_fixed_point_that_a_free_end_is_coincident_with() {
+    // The line's own end is free, but a constraint glues it to another line's start, and that
+    // start is fixed. Extend lengthens the line. The fixed point stays where it was.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[20,-10],[20,10]],"connect":false,"infer":false}));
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]],"connect":false,"infer":false}))["curves"])[0].clone();
+    let l2 = ids(&run(&mut s, "sketch.line", json!({"points":[[10,0],[10,10]],"connect":false,"infer":false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{l1}.end"), "b": format!("{l2}.start")}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [format!("{l2}.start")]}));
+    let before = sketch(&s);
+    let fixed = before.resolve_point(&format!("{l2}.start")).expect("l2's start");
+    let curves = before.curves.len();
+    run(&mut s, "sketch.extend", json!({"curve": l1, "at": [9, 0]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.curves.len(), curves, "no second line");
+    let end = sk.resolve_point(&format!("{l1}.end")).expect("l1's end");
+    assert!(sk.point(end).is_some_and(|p| p.dist(Vec2::new(20.0, 0.0)) < 1e-6), "{:?}", sk.point(end));
+    assert!(end != fixed && sk.point(fixed).is_some_and(|p| p.dist(Vec2::new(10.0, 0.0)) < 1e-6), "the fixed point stays");
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Fix { p } if p == fixed)), "still fixed");
+}
+
+#[test]
 fn extend_lengthens_a_line_off_a_fixed_corner_another_curve_keeps() {
     // #25534: the end is fixed and is also the next line's start. The line reaches the wall.
     // The fixed point stays, and the other line stays on it.
