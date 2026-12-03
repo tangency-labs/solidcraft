@@ -53,9 +53,14 @@ impl StageBar {
     pub const HEIGHT: f32 = 88.0;
     pub const HEADER_HEIGHT: f32 = 36.0;
 
-    /// Shared compact workspace shell; independent of modelling ribbon label preferences.
-    pub fn cards(available: Rect) -> Cards {
-        let gap = Tokens::get().space_8;
+    /// Separation around the Render stage bar and its switcher.
+    pub fn gap(mode: LayoutMode) -> f32 {
+        if Container::for_layout(mode, Surface::Chrome).floating() { Tokens::get().space_8 } else { 0.0 }
+    }
+
+    /// Render workspace shell geometry, independent of modelling ribbon label preferences.
+    pub fn cards(available: Rect, mode: LayoutMode) -> Cards {
+        let gap = Self::gap(mode);
         let min = pos2(available.left() + gap, (available.top() + gap).min(available.bottom()));
         let right = (available.right() - gap).max(min.x);
         let bottom = (min.y + Self::HEIGHT).min(available.bottom()).max(min.y);
