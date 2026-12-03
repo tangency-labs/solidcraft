@@ -419,13 +419,16 @@ fn a_tube_of_rolls_opens_with_a_rip() {
 fn a_hole_in_a_roll_flattens_to_an_exact_ellipse() {
     let (r, c, hole) = (40.0, Vec2::new(50.0, 30.0), 10.0);
     let on_surface = |p: Vec2| Vec2::new(p.x, p.y / r);
-    let quarters: Vec<Seg2> = super::chart::arc_as_conics(c, hole, 0.0, std::f64::consts::TAU)
-        .into_iter()
-        .map(|s| match s {
-            Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: on_surface(a), apex: on_surface(apex), b: on_surface(b), w },
-            other => other,
-        })
-        .collect();
+    let at = |h: [f64; 3]| on_surface(Vec2::new(h[0] / h[2], h[1] / h[2]));
+    let quarters: Vec<Seg2> =
+        solidcraft_kernel::profiles::seg_spans(&Seg2::Arc { center: c, radius: hole, start: 0.0, sweep: std::f64::consts::TAU })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| match s.as_slice() {
+                &[a, apex, b] => Seg2::Conic { a: at(a), apex: at(apex), b: at(b), w: apex[2] },
+                other => panic!("{other:?}"),
+            })
+            .collect();
     let mut panel = roll(r, false, 100.0, 60.0 / r);
     panel.region.holes.push(Loop2 { segs: quarters }.reversed());
     let sheet = Sheet { thickness: T, k_factor: K, panels: vec![panel], joints: Vec::new(), corners: Vec::new(), cuts: Vec::new() };
@@ -556,7 +559,7 @@ fn a_cones_flat_maps_back_to_its_parameters() {
         let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).unwrap_or_else(|e| panic!("{e}"));
         let (Ok(map), Some(Some(place))) = (super::chart::Flatten::of(&surface, &sheet), dev.placements.first()) else { panic!() };
         for q in [Vec2::new(40.0, 0.5), Vec2::new(90.0, 5.5), Vec2::new(65.0, 3.0)] {
-            let p = place.point(map.point(q));
+            let p = place.point(map.point(q).unwrap());
             let back = folded.param(0, p).unwrap_or_default();
             assert!(near(back, q), "{inward}: {back:?} vs {q:?}");
             let (Some(surface_p), Some(deep)) = (folded.panel_point(0, p, 0.0), folded.panel_point(0, p, T)) else { panic!() };
