@@ -4814,8 +4814,8 @@ impl SolveApp {
     /// A dropped mesh joins the design shown, as Insert Mesh does, even when that design is new
     /// and empty: dropping two meshes at once leaves one design holding both, not a tab each with
     /// only the newest one shown (#25908). Another CAD, drawing or point cloud file joins a design
-    /// that has features or point clouds, and otherwise opens; a mesh dropped on Home opens too,
-    /// as Home shows no design to join.
+    /// that has features or point clouds, and otherwise opens, as a mesh dropped on Home over a new
+    /// design does: there Home shows no design to join.
     /// A dropped PNG or JPEG is a canvas to place, not a design to open: it starts the Canvas
     /// tool with that image chosen (#13926).
     /// A dropped ZIP goes through the plugin install review, which validates its contents
