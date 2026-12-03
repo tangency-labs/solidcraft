@@ -188,9 +188,13 @@ impl PackRule {
             let no_parameters = std::collections::BTreeMap::new();
             let values = crate::Document::default().rule_values(&no_parameters, &rule).ok()?;
             let with_thickness = |n: &str| {
-                if n == "Thickness" { Ok(expr::Value::length(1.0)) } else { Err(crate::DocError::Expr(format!("unknown parameter `{n}`"))) }
+                if n == "Thickness" {
+                    Ok(expr::Value::length(values.thickness))
+                } else {
+                    Err(crate::DocError::Expr(format!("unknown parameter `{n}`")))
+                }
             };
-            if expr::eval_with(&rule.unfold_value, &with_thickness).is_ok_and(|v| v.unitless()) {
+            if expr::eval_with(&rule.unfold_value, &with_thickness).ok()?.unitless() {
                 return None;
             }
             rule.k_factor = values.k_factor.to_string();
@@ -519,6 +523,15 @@ fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Re
     let no_parameters = std::collections::BTreeMap::new();
     let values = crate::Document::default().rule_values(&no_parameters, &rule).map_err(|e| fail(e.to_string()))?;
     if unfold_method != UnfoldMethod::KFactor {
+        let with_thickness = |n: &str| {
+            if n == "Thickness" { Ok(expr::Value::length(values.thickness)) } else { Err(crate::DocError::Expr(format!("unknown parameter `{n}`"))) }
+        };
+        if !expr::eval_with(&rule.unfold_value, &with_thickness).is_ok_and(|v| !v.unitless()) {
+            return Err(fail(format!(
+                "`unfold_value` is `{}` with no unit: write it in mm or in (`2 mm`, `0.0598 in`), since a pack goes into designs of any unit",
+                rule.unfold_value
+            )));
+        }
         if given.k_factor {
             // `rule_values` ignores `k_factor` on a deduction/allowance rule, so still check a
             // supplied `k_factor` expression before accepting the row.

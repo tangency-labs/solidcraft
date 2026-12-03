@@ -269,6 +269,14 @@ fn a_rule_that_unfolds_from_a_90_degree_value_round_trips_through_json_and_csv()
     assert!(PackRule::of(SheetRule { unfold_value: "BD90".into(), ..chart.clone() }).is_none());
     assert!(PackRule::of(SheetRule { thickness: "Stock".into(), ..chart.clone() }).is_none());
     assert!(PackRule::of(SheetRule { unfold_value: "3.5".into(), ..chart.clone() }).is_none());
+    // A unitless expression that divides by zero at 1 mm still cannot slip past the unit check
+    // on export or import when evaluated at the rule's actual thickness (2 mm).
+    let tricky = "3.5 * (Thickness - 1 mm) / (Thickness - 1 mm)";
+    assert!(PackRule::of(SheetRule { unfold_value: tricky.into(), ..chart.clone() }).is_none());
+    let bad_tricky = format!(
+        r#"{{"format":"solidcraft-sheet-rules","version":1,"rules":[{{"name":"Tricky","thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"{tricky}"}}]}}"#
+    );
+    assert!(read(bad_tricky.as_bytes()).is_err());
 
     // A K-factor rule goes in as it is, without writing `unfold_method`/`unfold_value` in JSON.
     let plain = SheetRule { k_factor: "0.44".into(), ..SheetRule::named("Plain") };
