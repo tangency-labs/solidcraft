@@ -626,6 +626,12 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         key: "history_origin_bodies",
                         value: |p| &mut p.timeline_origin_bodies,
                     },
+                    Check {
+                        label: msg!("prefs.history_row_eyes"),
+                        help: msg!("prefs.history_row_eyes_note"),
+                        key: "history_row_eyes",
+                        value: |p| &mut p.timeline_row_eyes,
+                    },
                     // A folder's icon from its features (#12514).
                     Check {
                         label: msg!("prefs.history_folder_kind_icon"),

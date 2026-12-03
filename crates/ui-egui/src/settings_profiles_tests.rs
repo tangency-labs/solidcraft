@@ -46,9 +46,10 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // Navigation preferences; 113 -> 115 because show_discord_button and show_donate_button ride
     // along so a profile can deploy the common setup (#25189); 115 -> 117 because
     // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences.
+    // 117 -> 118 because timeline_row_eyes (#25707) is a portable Layout preference.
     assert_eq!(
         keys.len(),
-        117,
+        118,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -916,6 +917,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "theme_night",
         "theme_options",
         "timeline_origin_bodies",
+        "timeline_row_eyes",
         "toast_place",
         "trackpad_pan",
         "trackpad_twist_rolls",
@@ -946,7 +948,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, keyboard_profile (the keyboard profile your keys sit on, #15302).
     // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
     // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
-    assert_eq!(expected.len(), 117);
+    // Test change: one more portable key, timeline_row_eyes (the eyes on History rows, #25707).
+    assert_eq!(expected.len(), 118);
     assert_eq!(actual, expected);
 }
 

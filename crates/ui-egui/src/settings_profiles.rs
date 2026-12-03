@@ -144,6 +144,7 @@ const PROFILE_KEYS: &[&str] = &[
     "theme_night",
     "theme_options",
     "timeline_origin_bodies",
+    "timeline_row_eyes",
     "toast_place",
     "trackpad_pan",
     "trackpad_twist_rolls",

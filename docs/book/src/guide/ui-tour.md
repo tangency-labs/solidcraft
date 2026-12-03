@@ -199,6 +199,7 @@ view.
   With names shown, each feature and Feature Folder with something to show or hide has an eye
   at the right of its row, as in the browser: a sketch's lines, a construction plane, axis or
   point, or the bodies a feature made. A folder's eye acts on everything in it, in one undo step.
+  Preferences › Interface › **Eyes on History rows** (on by default) turns them off.
   Docked under the browser, the two share the column: drag the seam between them to give either
   more height, and the split is remembered.
   Its controls jump to the beginning, step back one feature, play, step forward one feature or

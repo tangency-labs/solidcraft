@@ -194,6 +194,8 @@ macro_rules! layout_preferences {
             timeline_2d_unsuppress_mode: Timeline2dUnsuppressMode = Default::default(), PAGE_LAYOUT;
             /// Vertical History starts with the active component's Bodies folder and the Origin (#6490).
             timeline_origin_bodies: bool = false, PAGE_LAYOUT;
+            /// Vertical History rows have a show/hide eye (#25707). Off: rows as before, without it.
+            timeline_row_eyes: bool = true, PAGE_LAYOUT;
             /// Where notices and offers stack: the view's bottom-right corner (the default) or the bottom
             /// centre, as before #7893.
             toast_place: crate::viewport::ToastPlace = Default::default(), PAGE_LAYOUT;

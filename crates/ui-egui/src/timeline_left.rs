@@ -790,7 +790,7 @@ fn vertical_group_row(
     if suppressed {
         painter.line_segment([icon.left_bottom(), icon.right_top()], Stroke::new(1.5, t.text_dim));
     }
-    let eye = (names && ui.is_rect_visible(rect)).then(|| eye_items(app, contents)).flatten();
+    let eye = (names && app.preferences.timeline_row_eyes && ui.is_rect_visible(rect)).then(|| eye_items(app, contents)).flatten();
     let trailing = if eye.is_some() { EYE_COLUMN } else { 0.0 };
     // Folded, it carries the worst mark of its features, as a feature chip marks its own (#8592).
     let (status, tip) = if open { (None, None) } else { crate::timeline::worst_status(app, contents) };
@@ -1264,7 +1264,7 @@ fn feature_row_body(
     let dragged = matches!(&rows.drag, Some(Drag::Items(items)) if items.features.contains(&id)
         || (row_kind == RowKind::Nested && plan.host(id).is_some_and(|host| items.features.contains(&host))));
     // A reference row points at a sketch that has its own row, and its eye, elsewhere.
-    let eye = (names && !reference).then(|| eye_items(app, &[id])).flatten();
+    let eye = (names && app.preferences.timeline_row_eyes && !reference).then(|| eye_items(app, &[id])).flatten();
     let trailing = if eye.is_some() { EYE_COLUMN } else { 0.0 };
     crate::ui_kit::HistoryChip {
         icon,
@@ -1465,6 +1465,10 @@ mod tests {
         assert_eq!(h.app.session.visibility.hidden_bodies, ["Block", "Other"], "the folder's eye hides all its features made");
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.visibility.hidden_bodies.is_empty(), "in one undo step");
+
+        h.call("ui.prefs", json!({"timeline_row_eyes": false}));
+        h.frames(3);
+        assert!(h.step(&json!({"click":{"handle":"eye:timeline:First"}})).is_err(), "the preference takes the eyes away");
     }
 
     /// Show origin and bodies at the top (#6490): off by default; on, the vertical history starts
