@@ -1113,9 +1113,10 @@ pub trait OffsetBrep<O>: ProtoGeometry<O> {
     /// merged (`ExtendTrimEdges`' copy of the original trim where the lifted curve did not
     /// drop onto the other extended surface; `extend_result_faces_prefix` makes every trim
     /// of the face again from its edge's curve, on the extended surface). The edge is raised
-    /// for `max_dist`, as upstream raises it, and not to the stand-in's proved distance from
-    /// the edge curve: that distance is the stand-in's, not the trim's the edge will have, and
-    /// a tolerance never shrinks back. The default sets it as any other trim.
+    /// for `max_dist` at most, as upstream raises it, and not to a larger proved distance of
+    /// the stand-in from the edge curve: that distance is the stand-in's, not the trim's the
+    /// edge will have, and a tolerance never shrinks back. A smaller proved distance stands,
+    /// as for any trim. The default sets it as any other trim.
     ///
     /// # Errors
     ///
@@ -2421,6 +2422,42 @@ fn proved_apart(
         [new_ivl.min(), new_ivl.max()],
         tol,
     )
+}
+
+/// Not upstream (#24961): the parameter at which the lifted curve `lifted` passes the point
+/// the UV curve `uv` has at `t` on `surface`. A lift keeps its UV curve's interval, not
+/// always its parameter: an iso curve is set to that interval at one speed
+/// (`sm_ExtractIsoCurve`), and a UV curve continued past its own ends (`ExtendTrimEdges`'
+/// G1 extensions) does not run at one speed. `t` itself where `lifted` is within `tol` of
+/// that point there; else the parameter of `lifted`'s point nearest to it, and `None` where
+/// the drop finds no such point: the point is then not found on `lifted`.
+///
+/// # Errors
+///
+/// Those of the evaluations and the drop.
+fn lifted_parameter_at(
+    k: &Kernel,
+    lifted: &Curve,
+    surface: &Surface,
+    uv: &Curve,
+    t: f64,
+    tol: f64,
+) -> Result<Option<f64>> {
+    let at = uv.evaluate_point(k, t)?;
+    let on = surface.evaluate_point(k, Point2::new(at.x, at.y))?;
+    if (lifted.evaluate_point(k, t)? - on).length() <= tol {
+        return Ok(Some(t));
+    }
+    let nearest = lifted.drop_point(
+        k,
+        &lifted.natural_interval(),
+        on,
+        None,
+        tol,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    Ok(nearest.success.then_some(nearest.parameter))
 }
 
 /// Whether `c` is a line or a conic, the kinds [`exact_piece`] gives (`IsKindOf(SmLine_TYPE)`
@@ -6935,19 +6972,28 @@ impl OffsetGeometryCreation {
                 }
                 // Not upstream (#24961): a dropped piece is the edge's trim only where it holds
                 // the edge, the middle of the edge's own interval (as the kept piece of the
-                // extended UV curve was chosen, `find_uv_curve_ivl_in_domain`). The trace
-                // works on the G1 part of the surface it starts on and stops where the curve
+                // extended UV curve was chosen, `find_uv_curve_ivl_in_domain`), taken on the
+                // lifted curve, whose parameter the pieces have ([`lifted_parameter_at`]). The
+                // trace works on the G1 part of the surface it starts on and stops where the curve
                 // leaves it: a lifted curve that runs along the other surface's side, and
                 // past it wherever the two offsets leave a gap, can end its first piece
                 // before the edge begins. That piece is the extension's, and with no piece
                 // that holds the edge the curve did not drop.
-                let edge_middle = ivl.evaluate(0.5);
+                let edge_middle = lifted_parameter_at(
+                    k,
+                    &lifted_curve,
+                    &ext_surface,
+                    &Curve::from(uv_curve_extended.clone()),
+                    ivl.evaluate(0.5),
+                    edge_tol,
+                )?;
                 let uv_curves: Vec<Curve> = dropped
                     .uv_curves
                     .into_iter()
                     .filter(|piece| {
                         let over = piece.natural_interval();
-                        over.min() <= edge_middle && edge_middle <= over.max()
+                        edge_middle
+                            .is_some_and(|middle| over.min() <= middle && middle <= over.max())
                     })
                     .collect();
                 let mut closest_idx = 0usize;
@@ -10160,6 +10206,43 @@ mod tests {
         let ivl = arc.natural_interval();
         let t = ivl.min() + step / 2.0;
         assert!(!is_first_point_again(&k, &arc, ivl.min(), t, tol, true).unwrap());
+    }
+
+    /// #24961 review (CodeRabbit): a lift keeps its UV curve's interval, not always its
+    /// parameter. On a plane, the UV curve `(t^2, 0)` over `[0, 1]` lifted as the iso curve
+    /// it runs along is the segment from `S(0, 0)` to `S(1, 0)` at one speed: the UV curve's
+    /// middle, `t = 1/2`, is the plane's point at `u = 1/4`, a quarter of the way along the
+    /// segment and not half. A UV curve at one speed, `(t, 0)`, keeps its parameter.
+    #[test]
+    fn the_edges_middle_is_found_on_a_lift_that_runs_at_another_speed() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let plane = Surface::from(crate::surface::plane::Plane::from_normal(
+            Vec3::ZERO,
+            Vec3::Z,
+        ));
+        let at = |u: f64| {
+            plane
+                .evaluate_point(&k, Point2::new(u, 0.0))
+                .expect("a point")
+        };
+        let ends = [at(0.0), at(1.0)].map(|p| CPoint::new(p.x, p.y, p.z, NOW));
+        let lifted = Curve::from(
+            BSplineCurve::from_data(3, 1, 3, 1, &ends, &[0.0, 0.0, 1.0, 1.0]).expect("a segment"),
+        );
+        let uv = |x: [f64; 3]| {
+            let pw = x.map(|x| CPoint::new(x, 0.0, NOZ, NOW));
+            Curve::from(
+                BSplineCurve::from_data(2, 2, 5, 2, &pw, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+                    .expect("a quadratic"),
+            )
+        };
+        let squared = lifted_parameter_at(&k, &lifted, &plane, &uv([0.0, 0.0, 1.0]), 0.5, 1.0e-6)
+            .expect("no error")
+            .expect("a parameter");
+        assert!((squared - 0.25).abs() < 1.0e-9, "{squared}");
+        let even = lifted_parameter_at(&k, &lifted, &plane, &uv([0.0, 0.5, 1.0]), 0.5, 1.0e-6)
+            .expect("no error");
+        assert_eq!(even, Some(0.5));
     }
 
     /// The segment from `(0, 0, 0)` to `(1, 0, 0)` at unit speed as a cubic of four Bezier

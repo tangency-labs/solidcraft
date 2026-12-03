@@ -212,7 +212,14 @@ patches one tangent plane: the seams leaving the point start in directions that
 lie in one plane, as on the subdivision surface, and next to such a point the fit
 samples the surface at least every 1/32 of a cage face where its budget allows.
 The patches' normals agree exactly at the star point and the seams beside it stay
-smooth, so Shell and Surface Thicken can offset a finished Form (#24961).
+smooth, so Shell and Surface Thicken can offset a finished Form (#24961). The
+wall still has to fit the Form: beside a tightly curved star point the offset
+folds and is refused (a box with one extruded face, smallest radius 2.2 mm at its
+five-patch points, shells at 0.8 and 1 mm and is refused at 1.5 and 2 mm). A Form
+with a point where only two cage edges meet (a cusp, or a corner of an open rim)
+keeps the plain fit, without the common tangent plane: where such a point is
+smooth its patches become one CAD face for every knot cell of the fit, and the
+denser fit would multiply them. Hierarchical Forms keep the plain fit as well.
 
 In the browser, Check Form CAD runs in a background worker for independent
 Forms within its source and refinement limits. It checks the saved refinement

@@ -422,7 +422,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   onto that extension, the piece that holds the edge; where the trace gives none, the face's
   original trim stands in until its trims are made again on the extended surface
   (`extend_result_faces_prefix`), and neither a stand-in nor a trim past the face's present
-  box raises the edge to its distance from that box's side.
+  box raises the edge to its distance from that box's side: upstream's distance is the most
+  either raises it by, and a smaller proved distance stands, as for any trim (the trims of
+  a plane's neighbours in a local operation run past their boxes and keep their edges'
+  tolerances).
 - **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is
   bridged: a cap from the edge to its offset, one wall away, so the wall ends square
   (`edgeuse_offset`'s shell-tangent gap, `reconcile_shell_tangent_rails`). A round is never
@@ -712,7 +715,7 @@ local operation.
 | the collapse and fold refusals | `tests/offset_shell_extrusion_extend.rs` (`inset_by_the_rounds_radius_is_refused_naming_why`, `inset_past_face_2s_radius_is_refused_naming_its_largest_wall`); `tests/offset_fillet2_rounded_outset.rs`; `tests/hang_51_extrusion_old_offset.rs` |
 | rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |
 | the reach | `offset/offset_executive/reach.rs` tests (`signed_reach_is_the_foot_of_the_offsets_meeting`, `an_unmoved_face_is_met_where_it_stands`) |
-| a seam tangent only within the tangency angle | `nurbs/crv_deviation.rs` tests (`curves_that_bow_apart_between_shared_points_are_proved_apart`); `offset/offset_geometry_creation.rs` tests (`a_curve_that_bows_off_another_between_shared_points_does_not_lie_on_it`); `offset/offset_executive/edgeuse.rs` tests (`a_trim_past_its_faces_box_is_on_the_extension`, `a_stand_in_trim_raises_its_edge_as_upstream_and_not_to_its_own_distance`); kernel cases `shell/24961-shell-finished-form-box-08` and `-20` (one edge a seam, the wall's volume by Steiner's formula) |
+| a seam tangent only within the tangency angle | `nurbs/crv_deviation.rs` tests (`curves_that_bow_apart_between_shared_points_are_proved_apart`); `offset/offset_geometry_creation.rs` tests (`a_curve_that_bows_off_another_between_shared_points_does_not_lie_on_it`); `offset/offset_executive/edgeuse.rs` tests (`a_trim_past_its_faces_box_is_on_the_extension`, `a_stand_in_trim_raises_its_edge_as_upstream_and_not_to_its_own_distance`, `a_trim_on_the_extension_raises_its_edge_by_upstreams_distance_at_most`); kernel cases `shell/24961-shell-finished-form-box-08` and `-20` (one edge a seam, the wall's volume by Steiner's formula) |
 | the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`) |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
 | a moved face whose offset is implicit | `crates/solidcore-ops/src/offset/tests.rs` (`a_spline_wall_between_planes_moves_onto_its_parallel`, `a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel`) |

@@ -435,6 +435,10 @@ pub fn star_tangents(derivatives: &[Vec3]) -> crate::Result<Vec<Vec3>> {
                         .get(k)
                         .ok_or_else(|| bad("invalid harmonic index"))?;
             }
+            // (finite derivatives near the largest number can sum past it)
+            if !sum.is_finite() {
+                return Err(bad("edge derivatives overflow their first harmonic"));
+            }
             Ok(sum)
         })
         .collect()
@@ -826,6 +830,15 @@ mod tests {
         assert!(star_tangents(&fitted[..2]).is_err());
         assert!(star_tangents(&vec![Vec3::X; 66]).is_err());
         assert!(star_tangents(&[Vec3::X, Vec3::Y, Vec3::new(f64::NAN, 0.0, 0.0)]).is_err());
+        // finite derivatives whose harmonic is not: at valence 3 the weights are 2/3, -1/3
+        // and -1/3, so `MAX, -MAX, -MAX` sum to 4/3 of the largest number
+        let huge = Vec3::X * f64::MAX;
+        assert!(star_tangents(&[huge, -huge, -huge]).is_err());
+        // zero derivatives (a scalar influence that vanishes there) stay zero tangents
+        assert_eq!(
+            star_tangents(&[Vec3::ZERO; 3]).unwrap(),
+            vec![Vec3::ZERO; 3]
+        );
     }
 
     #[test]

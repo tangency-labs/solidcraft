@@ -63,7 +63,10 @@
 //! sum) at each of the `p` levels of a halving, `γ_(p h)` of `M` after `h` halvings; a
 //! coordinate error `e` moves a point by at most `2 e`; the distance to the box is one
 //! subtraction a coordinate and a norm, which a factor `1 + γ_16` on the distance to pass
-//! covers.
+//! covers. Both curves are read in the first one's frame (moved by minus its first control
+//! point, one rounding a coordinate, `γ_2` of `M` for each curve), so `M` is their size and
+//! not their distance from the origin; a norm whose squares overflow is at least its
+//! largest component, which then decides.
 //!
 //! Deviations: none (no upstream counterpart). Non-rational 3D curves only, of degree 1 to
 //! [`MAX_DEGREE`]; their knot vectors clamped, on one domain for [`certified_distance`] and
@@ -424,7 +427,16 @@ pub fn proved_farther_than(
     {
         return Ok(false);
     }
+    // in the curves' own frame, as [`certified_hausdorff`] takes them: the rounding counted
+    // follows their size, not their distance from the origin (a pair proved apart is proved
+    // apart wherever it lies). A frame the coordinates overflow in proves nothing.
+    let (a_local, b_local) = in_own_frame(a, b, OP_FARTHER)?;
+    if !(finite(&a_local) && finite(&b_local)) {
+        return Ok(false);
+    }
+    let (a, b) = (&a_local, &b_local);
     let size = largest_coordinate(a).max(largest_coordinate(b));
+    let moved = gamma(2) * size;
     let p = b.degree();
     // `b`'s Bézier pieces over `ib` (cut at its ends), with their coordinates' error
     let (all, cut_err) = pieces(b, b, &ib, p, size, OP_FARTHER)?;
@@ -441,7 +453,7 @@ pub fn proved_farther_than(
     }
     let eval_err = gamma(a.degree().saturating_mul(12).saturating_add(4)) * size;
     let halved_err = gamma(p.saturating_mul(FARTHER_HALVINGS)) * size;
-    let need = (tol + 2.0 * (eval_err + cut_err + halved_err)) * (1.0 + gamma(16));
+    let need = (tol + 2.0 * (eval_err + cut_err + halved_err + 2.0 * moved)) * (1.0 + gamma(16));
     // `a`'s breakpoints within `ia`, its ends included
     let mut breaks: Vec<f64> = std::iter::once(ia[0])
         .chain(
@@ -497,8 +509,16 @@ fn farther_than_every_piece(at: Vec3, pieces: &[Vec<CPoint>], p: usize, need: f6
             *d = (lo - x).max(x - hi).max(0.0);
         }
         let [dx, dy, dz] = off;
-        // (written so that a distance that is not a number is not far)
-        if (dx * dx + dy * dy + dz * dz).sqrt() > need {
+        // (written so that a distance that is not a number is not far; where the squares
+        // overflow, the distance is at least its largest component, which decides alone: an
+        // infinite sum says nothing of a tolerance near the largest number)
+        let squares = dx * dx + dy * dy + dz * dz;
+        let far = if squares.is_finite() {
+            squares.sqrt() > need
+        } else {
+            squares == f64::INFINITY && dx.max(dy).max(dz) > need
+        };
+        if far {
             continue;
         }
         if halvings >= FARTHER_HALVINGS {
@@ -790,12 +810,43 @@ mod tests {
         // over other stretches: the first quarter is at least 1/4 from the second half
         assert!(proved_farther_than(&straight, [0.0, 0.25], &straight, [0.5, 1.0], 0.24).unwrap());
         assert!(!proved_farther_than(&straight, [0.0, 0.25], &straight, [0.0, 1.0], 0.0).unwrap());
+        // the same pair 1e12 along x from the origin (coordinates there are 1.2e-4 apart, the
+        // bow of 2.8125e-3 at the point tried is twenty-three of those): proved apart all the
+        // same, the rounding counted in the curves' own frame
+        let away = |c: &Curve| {
+            let pw = c
+                .cpts()
+                .iter()
+                .map(|p| CPoint::from_point(Vec3::new(p.x + 1.0e12, p.y, p.z)))
+                .collect();
+            Curve::new(pw, 3, c.knots().to_vec()).unwrap()
+        };
+        let (straight_away, far_away) = (away(&straight), away(&far));
+        assert!(proved_farther_than(&far_away, whole, &straight_away, whole, 1.0e-5).unwrap());
+        assert!(proved_farther_than(&straight_away, whole, &far_away, whole, 1.0e-5).unwrap());
+        assert!(!proved_farther_than(&far_away, whole, &straight_away, whole, 3.0e-3).unwrap());
         // nothing is proved of a tolerance that is not a number, nor of a rational curve
         assert!(!proved_farther_than(&far, whole, &straight, whole, f64::NAN).unwrap());
         let mut pw = far.cpts().to_vec();
         pw[1].w = 2.0;
         let rational = Curve::new(pw, 3, far.knots().to_vec()).unwrap();
         assert!(!proved_farther_than(&rational, whole, &straight, whole, 1.0e-5).unwrap());
+    }
+
+    /// Two parallel segments `d` apart are proved apart below `d` and not above it, also
+    /// where `d * d` overflows: 1e155 apart, every point of the one is within 1.5e155 of the
+    /// other (the sum of squares is infinite, which is no distance), and farther than 1e150
+    /// from it (the largest component alone, 1e155, is).
+    #[test]
+    fn parallel_segments_are_proved_apart_below_their_distance_only() {
+        let whole = [0.0, 1.0];
+        let at = |y: f64| spline(&[[0.0, y, 0.0], [0.0, y, 1.0]], 1);
+        let base = at(0.0);
+        assert!(proved_farther_than(&base, whole, &at(1.0), whole, 0.5).unwrap());
+        assert!(!proved_farther_than(&base, whole, &at(1.0), whole, 1.5).unwrap());
+        assert!(proved_farther_than(&base, whole, &at(1.0e155), whole, 1.0e150).unwrap());
+        assert!(!proved_farther_than(&base, whole, &at(1.0e155), whole, 1.5e155).unwrap());
+        assert!(!proved_farther_than(&at(1.0e155), whole, &base, whole, 1.5e155).unwrap());
     }
 
     #[test]

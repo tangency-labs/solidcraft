@@ -13,7 +13,11 @@ mod projected_curve;
 
 const MAX_ELEMENTS: usize = 262_144;
 const PREPARATION_WORK: usize = 64_000_000;
-const QUERY_WORK: usize = 64_000_000;
+// The roots at a Form's star points carry two more knots an axis since Finish gives them one
+// tangent plane (#24961), so their exact queries cost more: the face query of the tight sphere
+// (480 faces at 0.01 mm) takes 66.8 million units, 54.0 million before. 80 million leaves it the
+// headroom it had (84% used).
+const QUERY_WORK: usize = 80_000_000;
 const CANCELLED: &str = "Form selection cancelled";
 
 #[cfg(test)]

@@ -1152,17 +1152,20 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
                 let c = self.cloned_curve(h)?;
                 // (not upstream, #18009: bounded by the trim's proved distance from the edge
                 // curve where it is enclosed, see the trait method)
-                //
+                raise_by = eu3::trim_raise_distance(k, self.brep_mut(arena), u, &c, max_dist)?;
                 // Not upstream (#24961): that bound is taken on the face's present surface. A
                 // trim past that surface's box lies on the face's extension, which the face
                 // takes only once all its trims are set ([`trim_is_on_extension`]): bounded
-                // on the present surface it would be measured against the surface's side,
+                // on the present surface it can be measured against the surface's side,
                 // which is all the surface has past its box, and the edge raised for good to
                 // the trim's reach past the side (about `d θ` where the offsets of two faces
                 // tangent within `θ` leave a gap), not to its distance from the edge's curve
-                // on the surface it lies on. Such a trim takes upstream's distance.
-                if !trim_is_on_extension(k, self.brep(arena), u, &c)? {
-                    raise_by = eu3::trim_raise_distance(k, self.brep_mut(arena), u, &c, max_dist)?;
+                // on the surface it lies on. Such a trim raises the edge by upstream's
+                // distance at most. A smaller proved distance stands, as for any trim (a
+                // plane's trim past its box, where a local operation moved a neighbour, is
+                // on the plane all the same).
+                if raise_by > max_dist && trim_is_on_extension(k, self.brep(arena), u, &c)? {
+                    raise_by = max_dist;
                 }
                 eu::UvTrimCurveArg::New(Box::new(c))
             }
@@ -1179,13 +1182,20 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         curve: Option<Handle>,
         max_dist: f64,
     ) -> Result<()> {
-        let _ = k;
         let (arena, u) = u.edgeuse()?;
+        let mut raise_by = max_dist;
         let arg = match curve {
-            Some(h) => eu::UvTrimCurveArg::New(Box::new(self.cloned_curve(h)?)),
+            Some(h) => {
+                let c = self.cloned_curve(h)?;
+                // (upstream's distance at most; a smaller proved distance stands, as for
+                // any trim)
+                raise_by = eu3::trim_raise_distance(k, self.brep_mut(arena), u, &c, max_dist)?
+                    .min(max_dist);
+                eu::UvTrimCurveArg::New(Box::new(c))
+            }
             None => eu::UvTrimCurveArg::Null,
         };
-        eu::set_uv_trim_curve(self.brep_mut(arena), u, arg, max_dist, true, None)?;
+        eu::set_uv_trim_curve(self.brep_mut(arena), u, arg, raise_by, true, None)?;
         Ok(())
     }
 
@@ -1841,6 +1851,42 @@ mod tests {
         Ok(())
     }
 
+    /// The tolerance of a top edge of the box `[0, 10]^3` before and after its own trim on
+    /// the top face, moved by `by` in the face's plane (towards the face's middle where
+    /// positive, out past the face's box where negative), is set as its trim, or as a
+    /// stand-in for it, for the edge's tolerance as upstream's distance.
+    fn tolerance_with_moved_trim(k: &mut Kernel, by: f64, stand_in: bool) -> Result<(f64, f64)> {
+        let mut original = create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+        let mut offset = create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+        let k: &Kernel = k;
+        let (_, e, u, trim, into) = top_edge_trim(k, &mut offset, by.abs())?;
+        let off = moved_trim(k, &trim, into * by.signum())?;
+        let before = offset.edge(e)?.tolerance;
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut backend = EdgeBrep {
+            kernel: k,
+            original: &mut original,
+            offset: &mut offset,
+            curves: Vec::new(),
+            surfaces: Vec::new(),
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            original_key_of: &dummy_key,
+            offset_key_of: &dummy_key,
+            marks: MarkSource::Records,
+        };
+        let curve = backend.insert_curve(off).unwrap();
+        let use_h = Handle::topology(Arena::Offset, EntityRef::Edgeuse(u));
+        if stand_in {
+            backend.edgeuse_set_stand_in_uv_trim_curve(k, use_h, Some(curve), before)?;
+        } else {
+            backend.edgeuse_set_uv_trim_curve(k, use_h, Some(curve), before)?;
+        }
+        Ok((before, offset.edge(e)?.tolerance))
+    }
+
     /// #24961: a trim whose image is 0.004 from its edge's curve (the edge's own trim moved
     /// that far into its plane face, so its image is the edge's line moved by it) raises the
     /// edge to that proved distance where it is set as the edge's trim, and to twice the
@@ -1849,42 +1895,32 @@ mod tests {
     #[test]
     fn a_stand_in_trim_raises_its_edge_as_upstream_and_not_to_its_own_distance() -> Result<()> {
         let mut k = Kernel::default();
-        let mut tolerances = Vec::new();
-        for stand_in in [false, true] {
-            let mut original = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)?;
-            let mut offset = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)?;
-            let (_, e, u, trim, into) = top_edge_trim(&k, &mut offset, 0.004)?;
-            let off = moved_trim(&k, &trim, into)?;
-            let before = offset.edge(e)?.tolerance;
-            let mut records = NotifyRecords::new();
-            let mut attributes = AttributeStore::default();
-            let mut backend = EdgeBrep {
-                kernel: &k,
-                original: &mut original,
-                offset: &mut offset,
-                curves: Vec::new(),
-                surfaces: Vec::new(),
-                records: &mut records,
-                attributes: &mut attributes,
-                context: None,
-                original_key_of: &dummy_key,
-                offset_key_of: &dummy_key,
-                marks: MarkSource::Records,
-            };
-            let curve = backend.insert_curve(off).unwrap();
-            let use_h = Handle::topology(Arena::Offset, EntityRef::Edgeuse(u));
-            if stand_in {
-                backend.edgeuse_set_stand_in_uv_trim_curve(&k, use_h, Some(curve), before)?;
-            } else {
-                backend.edgeuse_set_uv_trim_curve(&k, use_h, Some(curve), before)?;
-            }
-            tolerances.push((before, offset.edge(e)?.tolerance));
-        }
-        let [(before, proved), (_, stood_in)] = tolerances[..] else {
-            unreachable!()
-        };
+        let (_, proved) = tolerance_with_moved_trim(&mut k, 0.004, false)?;
+        let (before, stood_in) = tolerance_with_moved_trim(&mut k, 0.004, true)?;
         assert!((0.004..0.004 + 1.0e-6).contains(&proved), "{proved}");
         assert_eq!(stood_in, 2.0 * before);
+        Ok(())
+    }
+
+    /// #24961: upstream's distance is the most a trim on its face's extension, or a stand-in,
+    /// raises its edge by, not what it raises it by. The edge's own trim moved 1e-9 out past
+    /// its plane face's box is on the extension and 1e-9 from the edge's line, a tenth of a
+    /// thousandth of the edge's tolerance: the edge keeps its tolerance, as it does with that
+    /// trim moved 1e-9 into the face, and as `topology.brep_local_operation`'s rows have it
+    /// for the trims of a moved plane's neighbours (taking upstream's distance for every
+    /// trim past the box doubled 50 tolerances there). Moved 0.004 out, 400 tolerances, the
+    /// edge is raised to twice its tolerance, upstream's raise, and not to 0.004.
+    #[test]
+    fn a_trim_on_the_extension_raises_its_edge_by_upstreams_distance_at_most() -> Result<()> {
+        let mut k = Kernel::default();
+        for stand_in in [false, true] {
+            for by in [-1.0e-9, 1.0e-9] {
+                let (before, after) = tolerance_with_moved_trim(&mut k, by, stand_in)?;
+                assert_eq!(after, before, "moved by {by}, stand-in {stand_in}");
+            }
+        }
+        let (before, after) = tolerance_with_moved_trim(&mut k, -0.004, false)?;
+        assert_eq!(after, 2.0 * before);
         Ok(())
     }
 

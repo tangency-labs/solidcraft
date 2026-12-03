@@ -442,6 +442,14 @@ impl Cage {
             return Ok(Vec::new());
         }
         let topology = self.topology()?;
+        // Where only two edges meet (a cusp, or the corner of an open rim) and the point is
+        // not sharp, the roots' charts are singular, and Finish gives each of them an exact
+        // pole chart, one CAD face for every knot cell of the fit. The denser fit of the
+        // star roots would multiply those faces (a cube with one dissolved edge: 38 faces
+        // to 926), so a cage with such a point keeps the plain fit, whatever its creases.
+        if topology.incident.iter().any(|edges| edges.len() == 2) {
+            return Ok(Vec::new());
+        }
         let creased: BTreeSet<_> = self.edge_creases.iter().filter(|c| c.sharpness > 0.0).map(|c| super::key(c.edge[0], c.edge[1])).collect();
         let pinned: BTreeSet<_> = self.vertex_creases.iter().filter(|c| c.sharpness > 0.0).map(|c| c.vertex).collect();
         let mut corners = vec![Vec::new(); self.points.len()];
@@ -779,7 +787,7 @@ mod tests {
         let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let normal = |patch: &crate::bspline::NurbsSurface, uv: [f64; 2]| {
             let (_, du, dv) = patch.derivs(uv).unwrap();
-            du.cross(dv).normalized().unwrap()
+            solidcraft_kernel_services::form_curves::selection_normal(du, dv).unwrap()
         };
         let quadball = super::super::primitives::Parameters { kind: "quadball".into(), dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
         let ridged = super::super::primitive("box", 40.0, 2).unwrap().extrude_faces(&[0], super::Vec3::Z * 8.0).unwrap();
@@ -830,6 +838,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_cage_with_a_cusp_keeps_the_plain_fit() {
+        // A cube with one edge dissolved: that edge's two ends keep two edges each (cusps),
+        // the other six corners three; after the quad step the hexagon's face point has six.
+        // The cusps' roots get exact pole charts, one CAD face a knot cell, so the cage is
+        // fitted as without star points: five stations at level 2 of the stepped cage, five
+        // controls an axis (the star fit starts at seventeen stations).
+        use std::collections::BTreeSet;
+        let cube = super::super::primitives::Parameters { segments: [1; 3], dimensions: [10.0; 3], ..Default::default() }.build().unwrap();
+        let cage = cube.dissolve_edge([cube.faces[0][0], cube.faces[0][1]]).unwrap();
+        let quads = cage.step().unwrap();
+        let mut neighbours = vec![BTreeSet::new(); quads.points.len()];
+        for face in &quads.faces {
+            for i in 0..4 {
+                let (a, b) = (face[i], face[(i + 1) % 4]);
+                neighbours[a].insert(b);
+                neighbours[b].insert(a);
+            }
+        }
+        let mut valences: Vec<_> = neighbours.iter().map(BTreeSet::len).filter(|&n| n != 4).collect();
+        valences.sort_unstable();
+        assert_eq!(valences, [2, 2, 3, 3, 3, 3, 3, 3, 6]);
+        assert!(quads.star_rings().unwrap().is_empty());
+        // The whole cube, stepped, has its eight corners as star points.
+        assert_eq!(cube.step().unwrap().star_rings().unwrap().len(), 8);
+        let fit = cage.fit_patches(0.05).unwrap();
+        assert_eq!(fit.subdivision_level, 3);
+        assert!(fit.patches.iter().all(|p| p.count() == [5, 5]), "{:?}", fit.patches.iter().map(|p| p.count()).collect::<BTreeSet<_>>());
     }
 
     #[test]

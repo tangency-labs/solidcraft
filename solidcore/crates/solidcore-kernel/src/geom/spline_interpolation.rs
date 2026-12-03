@@ -249,10 +249,25 @@ impl System {
         };
         let (start, after) = (at(3)?, at(4)?);
         let (before, end) = (at(n - 1)?, at(n)?);
-        let inner = [
-            start + END_TANGENT_KNOT * (after - start),
-            end - END_TANGENT_KNOT * (end - before),
-        ];
+        // Each knot lies strictly inside its span, or the end would hold five knots and its
+        // slope no control. Stations far from zero for their spacing round the inset onto
+        // the end; the number next to the end is the knot then, where the span holds one.
+        let first = start + END_TANGENT_KNOT * (after - start);
+        let first = if first > start {
+            first
+        } else {
+            super::certified::next_up(start)
+        };
+        let last = end - END_TANGENT_KNOT * (end - before);
+        let last = if last < end {
+            last
+        } else {
+            super::certified::next_down(end)
+        };
+        if !(start < first && first < after && before < last && last < end && first < last) {
+            return Err(invalid("an end span holds no knot for its end tangent"));
+        }
+        let inner = [first, last];
         let mut knots = plain
             .knots
             .iter()
@@ -482,6 +497,43 @@ mod tests {
         let to = CORNERS[if side == 0 { (c + 1) % 4 } else { (c + 3) % 4 }];
         let axis = usize::from(from[0] == to[0]);
         (axis, to[axis] - from[axis])
+    }
+
+    /// Stations at `2^52 + 0, 1, 3, 4`, where neighbouring numbers are 1 apart: a tenth of
+    /// the one span, 0.4, rounds onto its ends, so the end tangents' knots are the numbers
+    /// next to the ends, `2^52 + 1` and `2^52 + 3`. The values `0, 1, 3, 4` with slope 1 at
+    /// both ends are the line `t - 2^52`, whose controls are its values at the knots'
+    /// Greville points: `0, 1/3, 4/3, 8/3, 11/3, 4` past `2^52`.
+    #[test]
+    fn end_tangent_knots_stay_inside_their_spans_where_the_inset_rounds_away() {
+        let a = 4_503_599_627_370_496.0_f64; // 2^52
+        let stations = [a, a + 1.0, a + 3.0, a + 4.0];
+        let system = System::hermite(&stations).unwrap();
+        assert_eq!(
+            system.knots,
+            [
+                a,
+                a,
+                a,
+                a,
+                a + 1.0,
+                a + 3.0,
+                a + 4.0,
+                a + 4.0,
+                a + 4.0,
+                a + 4.0
+            ]
+        );
+        let controls = system
+            .solve(&[[0.0], [1.0], [3.0], [4.0], [1.0], [1.0]])
+            .unwrap();
+        let line = [0.0, 1.0 / 3.0, 4.0 / 3.0, 8.0 / 3.0, 11.0 / 3.0, 4.0];
+        for (c, expected) in controls.iter().zip(line) {
+            assert!((c[0] - expected).abs() < 1e-12, "{controls:?}");
+        }
+        // the narrowest span four stations fit in, three numbers wide, still holds both
+        let narrow = System::hermite(&[a, a + 1.0, a + 2.0, a + 3.0]).unwrap();
+        assert_eq!(narrow.knots.get(4..6), Some(&[a + 1.0, a + 2.0][..]));
     }
 
     #[test]
