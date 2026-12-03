@@ -253,7 +253,7 @@ fn remap_geo(
         return Err(crate::DocError::Invalid("clone plane reference depth exceeded".into()));
     }
     match g {
-        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } => {
+        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } | GeoRef::SketchPlane { sketch } => {
             if let Some(new) = ids.get(sketch) {
                 *sketch = *new;
             }
@@ -507,6 +507,11 @@ impl crate::Feature {
             | K::SurfaceRevolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => checked_geo(geo, 0)?,
+            K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
+                for end in [reference1, reference2].into_iter().flatten() {
+                    checked_geo(&end.target, 0)?;
+                }
+            }
             K::FrameMember { pairs, .. } => {
                 for p in pairs {
                     checked_geo(&p.a, 0)?;
@@ -625,6 +630,11 @@ impl crate::Feature {
             | K::SurfaceRevolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => remap_geo(geo, ids, bodies, 0, placements)?,
+            K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
+                for end in [reference1, reference2].into_iter().flatten() {
+                    remap_geo(&mut end.target, ids, bodies, 0, placements)?;
+                }
+            }
             K::FrameMember { pairs, .. } => {
                 for p in pairs {
                     remap_geo(&mut p.a, ids, bodies, 0, placements)?;

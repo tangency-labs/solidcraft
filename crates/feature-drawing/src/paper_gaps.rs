@@ -27,9 +27,6 @@ pub struct Piece {
     pub distance: f64,
 }
 
-fn cross(a: Vec2, b: Vec2) -> f64 {
-    a.x * b.y - a.y * b.x
-}
 fn valid(p: [f64; 2]) -> bool {
     p.into_iter().all(|x| x.is_finite() && x.abs() <= LIMIT)
 }
@@ -94,9 +91,9 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
         if e.length() <= EPS {
             return Err(bad());
         }
-        let denominator = cross(d, e);
+        let denominator = d.cross(e);
         if denominator.abs() <= ANGLE_EPS * length * e.length() {
-            if cross(p - a, d).abs() <= EPS * length {
+            if (p - a).cross(d).abs() <= EPS * length {
                 let first = (p - a).dot(d) / d.len2();
                 let second = (q - a).dot(d) / d.len2();
                 let lo = (first.min(second) - margin / length).max(0.0);
@@ -107,8 +104,8 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
             }
             continue;
         }
-        let t = cross(p - a, e) / denominator;
-        let u = cross(p - a, d) / denominator;
+        let t = (p - a).cross(e) / denominator;
+        let u = (p - a).cross(d) / denominator;
         if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
             cuts.push(((t - margin / length).max(0.0), (t + margin / length).min(1.0)));
         }
@@ -124,15 +121,15 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
             return Err(bad());
         }
         let [e0, e1, e2, e3] = edges;
-        let sign = cross(e0, e1).signum();
+        let sign = e0.cross(e1).signum();
         let turns = [(e0, e1), (e1, e2), (e2, e3), (e3, e0)];
-        if sign == 0.0 || turns.into_iter().any(|(first, second)| sign * cross(first, second) <= ANGLE_EPS * first.length() * second.length()) {
+        if sign == 0.0 || turns.into_iter().any(|(first, second)| sign * first.cross(second) <= ANGLE_EPS * first.length() * second.length()) {
             return Err(bad());
         }
         let (mut lo, mut hi): (f64, f64) = (0.0, 1.0);
         for (&p, &edge) in points.iter().zip(edges.iter()) {
-            let c = sign * cross(edge, a - p) + margin * edge.length();
-            let slope = sign * cross(edge, d);
+            let c = sign * edge.cross(a - p) + margin * edge.length();
+            let slope = sign * edge.cross(d);
             if slope.abs() <= ANGLE_EPS * edge.length() * length {
                 if c < 0.0 {
                     lo = 1.0;

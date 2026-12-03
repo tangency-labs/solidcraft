@@ -1003,6 +1003,12 @@ impl Hub {
                 break;
             }
         }
+        // End what we send before the socket goes: closing one whose input the client has already
+        // half-closed resets it, and on Windows that reset reaches the client as error 10054 in
+        // place of the clean end of stream (`refuse` ends the same way, for the same reason). A
+        // client that hung up while its request ran, and is waiting to see how its connection
+        // ended, reads an end instead of a reset.
+        let _ = out.shutdown(std::net::Shutdown::Write);
         // The window can discard work owned by this connection even with no requests left.
         drop(connection_owner);
         if let Some(pending) = pending.filter(|p| self.protocol.stop_on_disconnect(&p.method)) {

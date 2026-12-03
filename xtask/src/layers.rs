@@ -75,6 +75,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-plastic", Class::Layer(1)),
     // weld symbols and their drawing, on geom's shapes
     ("feature-weld", Class::Layer(1)),
+    // the older wrapper over solidcore, which the adapter still calls for the families not yet on solidcore-ops
+    ("smlib", Class::Layer(1)),
     // STEP (ISO 10303) exchange structure and geometry, no modelling backend
     ("step", Class::Layer(1)),
     ("kernel", Class::Layer(1)),
@@ -154,6 +156,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel-services", "geom"],
     &["gpu", "ui-egui"],
     &["gpu", "mcp"],
+    &["smlib", "kernel"],
     &["step", "kernel"],
     &["kernel", "sketch"],
     &["io", "exchange"],
@@ -222,7 +225,7 @@ pub struct Dep {
 #[derive(Debug, Clone)]
 pub struct Crate {
     pub name: String,
-    /// The crate's directory relative to the workspace root (`crates/kernel`).
+    /// The crate's directory relative to the workspace root (`crates/smlib`).
     pub path: String,
     pub deps: Vec<Dep>,
 }
@@ -634,7 +637,7 @@ pub const ADAPTER_LIST: &str = "xtask/kernel-adapter.txt";
 /// The SolidCraft crates that are solidcore's adapter to the kernel interface
 /// (docs/design/kernel-layer.md): only they may depend on solidcore crates beyond
 /// `solidcore-record`.
-pub const ADAPTER_CRATES: &[&str] = &["crates/kernel"];
+pub const ADAPTER_CRATES: &[&str] = &["crates/kernel", "crates/smlib"];
 
 /// The cadmpeg boundary (RFC 0021 §3.2): `crates/cadmpeg` is the one caller of `solidcore-cadir`,
 /// which reads CADIR into B-rep records and writes records into CADIR. That use is the boundary's
@@ -1143,8 +1146,8 @@ mod tests {
 
     fn seam_crate(dep: &str, kind: DepKind, from_solidcore: bool) -> Crate {
         Crate {
-            name: "solidcraft-kernel".into(),
-            path: "crates/kernel".into(),
+            name: "solidcraft-smlib".into(),
+            path: "crates/smlib".into(),
             deps: vec![Dep { name: dep.into(), kind, workspace: false, from_solidcore }],
         }
     }
@@ -1154,7 +1157,7 @@ mod tests {
         for kind in [Normal, Dev, Build] {
             let e = seam_check(&[seam_crate("solidcore", kind, true)], "", PUB);
             assert_eq!(e.len(), 1, "{kind:?}");
-            assert!(e[0].contains("crates/kernel") && e[0].contains("`solidcore`"), "{}", e[0]);
+            assert!(e[0].contains("crates/smlib") && e[0].contains("`solidcore`"), "{}", e[0]);
             assert!(e[0].contains("call solidcore-ops or solidcore-tess instead (solidcore docs/layers.md") && e[0].contains("solidcore_ops::Order"));
         }
         for dep in ["solidcore-convert", "solidcore-ssi", "step-import", "step-reader"] {
@@ -1238,7 +1241,7 @@ mod tests {
 
     #[test]
     fn seam_allowlisted_use_passes() {
-        let list = "# today\ncrates/kernel -> solidcore  the adapter, until the switch\n";
+        let list = "# today\ncrates/smlib -> solidcore  the kernel wrapper, until the switch\n";
         assert!(seam_check(&[seam_crate("solidcore", Normal, true)], list, PUB).is_empty());
         // listing one crate does not cover another solidcore crate
         assert_eq!(seam_check(&[seam_crate("solidcore-convert", Normal, true)], list, PUB).len(), 2);
@@ -1246,7 +1249,7 @@ mod tests {
 
     #[test]
     fn seam_removed_use_must_leave_the_list() {
-        let list = "crates/kernel -> solidcore  the adapter\n";
+        let list = "crates/smlib -> solidcore  the kernel wrapper\n";
         let e = seam_check(&[seam_crate("solidcore-ops", Normal, true)], list, PUB);
         assert_eq!(e.len(), 1);
         assert!(e[0].contains("remove it from the list"), "{}", e[0]);
@@ -1274,20 +1277,20 @@ mod tests {
 
     #[test]
     fn seam_list_lines_need_a_reason() {
-        let e = seam_check(&[seam_crate("solidcore", Normal, true)], "crates/kernel -> solidcore\n", PUB);
+        let e = seam_check(&[seam_crate("solidcore", Normal, true)], "crates/smlib -> solidcore\n", PUB);
         assert!(e.iter().any(|m| m.contains("needs a one-line reason")), "{e:?}");
     }
 
     #[test]
     fn seam_matches_by_package_name_not_source() {
         let meta: Value = serde_json::from_str(
-            r#"{"packages":[{"name":"solidcraft-kernel","manifest_path":"/w/crates/kernel/Cargo.toml","dependencies":[
+            r#"{"packages":[{"name":"solidcraft-smlib","manifest_path":"/w/crates/smlib/Cargo.toml","dependencies":[
                 {"name":"solidcore","kind":null,"path":"/w/solidcore/crates/solidcore"},
                 {"name":"solidcore-ops","kind":null,"source":"git+https://github.com/tangency-labs/solidcore?rev=abc"}]}]}"#,
         )
         .unwrap();
         let g = from_metadata(&meta, Some(std::path::Path::new("/w"))).unwrap();
-        assert_eq!(g[0].path, "crates/kernel");
+        assert_eq!(g[0].path, "crates/smlib");
         let e = seam_check(&g, "", PUB);
         assert_eq!(e.len(), 1, "{e:?}");
         assert!(e[0].contains("`solidcore`"));

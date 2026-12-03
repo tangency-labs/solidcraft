@@ -31,7 +31,7 @@ on:
     paths:
       - "crates/kernel/**"
       - "crates/geom/**"
-      - "solidcore/crates/solidcore-ops/src/isolated/**"
+      - "crates/smlib/**"
       - "crates/io/src/**"
       - "crates/doc/src/**"
       - "crates/feature-sheet-metal/**"

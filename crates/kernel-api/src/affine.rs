@@ -29,18 +29,19 @@ pub enum LoopPlacement {
     Crossing,
 }
 
-/// A planar loop's signed area with the bound the kernel proves on its rounding
+/// A loop's signed area (positive counter-clockwise) and a proved bound on its rounding
 /// ([`Affine::loop_signed_area`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LoopArea {
-    /// The area as computed: positive for a loop running counter-clockwise.
+pub struct SignedArea {
+    /// The area as computed.
     pub value: f64,
     /// The bound on its error.
     pub bound: f64,
 }
 
-impl LoopArea {
-    /// Its sign where the bound decides it: `Some(true)` positive, `Some(false)` negative.
+impl SignedArea {
+    /// Its sign when the bound decides it: `Some(true)` positive (counter-clockwise),
+    /// `Some(false)` negative, `None` when the area is within its bound of zero.
     #[must_use]
     pub fn sign(&self) -> Option<bool> {
         if self.value > self.bound {
@@ -154,19 +155,6 @@ pub trait Affine: Backend {
     /// The dot product of `point - origin` with `direction`: the distance from `origin` along a
     /// unit `direction` (a longer one scales it by its length); negative behind `origin`.
     fn distance_along(&self, origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64;
-    /// A proved lower bound, at most 0, of `(p - at) . (dx, dy)` over the outer outline of
-    /// `region`: the control hulls of its segments and the supporting circles of its arcs, in
-    /// outward-rounded interval arithmetic.
-    ///
-    /// # Errors
-    /// [`AffineRefused`]: a number not finite, or a segment the bound does not cover.
-    fn region_inward_bound(&self, region: &Region2, at: Vec2, dx: f64, dy: f64) -> Result<f64, AffineRefused>;
-    /// As `region_inward_bound` along the direction `(x . radial, y . radial)`, each dot product
-    /// taken in interval arithmetic so the bound holds for the rounding of its components.
-    ///
-    /// # Errors
-    /// As `region_inward_bound`.
-    fn region_inward_bound_dotted(&self, region: &Region2, at: Vec2, x: [f64; 3], y: [f64; 3], radial: [f64; 3]) -> Result<f64, AffineRefused>;
     /// How far the box from `min` to `max` reaches from `origin` along `direction`, `[low,
     /// high]`.
     fn span_along(&self, min: [f64; 3], max: [f64; 3], origin: [f64; 3], direction: [f64; 3]) -> Result<[f64; 2], AffineRefused>;
@@ -240,7 +228,11 @@ pub trait Affine: Backend {
     fn loop_placement(&self, a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement>;
     /// The signed area of the closed loop `lp` with a proved bound on its rounding. A malformed
     /// segment is refused, in the kernel's words.
-    fn loop_signed_area(&self, lp: &Loop2) -> Result<LoopArea, AffineRefused>;
+    fn loop_signed_area(&self, lp: &Loop2) -> Result<SignedArea, AffineRefused>;
+    /// The point a fraction `t` of the way along `seg`'s parameter (an arc's angle, a Bézier's
+    /// own parameter), as the kernel evaluates the segment: a point that is no number for a
+    /// malformed segment.
+    fn segment_point(&self, seg: &Seg2, t: f64) -> Vec2;
     /// Whether the closed loop `lp` of lines and arcs crosses or touches itself anywhere but
     /// where its neighbouring pieces join, pieces within `tol` counting as meeting. `None` for a
     /// loop with another kind of segment or a `tol` that is not positive and finite.
@@ -256,6 +248,14 @@ pub trait Affine: Backend {
     /// line's ends; on an arc the radial distance where `p` is within its angles, else the
     /// distance to the nearer end. `None` for a free-form segment or a point that is no number.
     fn segment_distance(&self, seg: &Seg2, p: Vec2) -> Option<f64>;
+    /// The points where the lines or circles carrying `a` and `b` cross: none for parallel
+    /// lines or circles that miss, two for a line through a circle or two circles that meet in
+    /// two places.
+    fn segment_crossings(&self, a: &Seg2, b: &Seg2) -> Vec<Vec2>;
+    /// The least distance between the closed loops `a` and `b` (in one frame): zero where they
+    /// cross or touch within `tolerance`. `None` for a loop of other than lines and arcs, an
+    /// empty or oversized loop, or a `tolerance` that is not positive and finite.
+    fn loop_distance(&self, a: &Loop2, b: &Loop2, tolerance: f64) -> Option<f64>;
     /// Whether the circles `a` and `b` (centre and radius) are one hole: their centres and their
     /// radii each less than `tol` apart.
     fn same_circle(&self, a: (Vec2, f64), b: (Vec2, f64), tol: f64) -> bool;

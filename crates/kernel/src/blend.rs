@@ -1265,7 +1265,7 @@ const LEANS_APART: f64 = 1e-9;
 
 /// Whether the second of an edge's two faces takes a two-sided chamfer's first distance, from
 /// how far each leans along the chooser's direction, as SMLib decides it
-/// (`solidcore_ops::isolated::Brep::chamfer_sides`): the second only where it leans more, so the first
+/// (`solidcraft_smlib::Brep::chamfer_sides`): the second only where it leans more, so the first
 /// where they lean alike. `None` where the leans differ by less than [`LEANS_APART`]: rounding
 /// decides there, and SMLib's own copy of the body need not round as the copy asked here.
 fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
@@ -2821,17 +2821,17 @@ mod tests {
         assert_eq!(std::mem::discriminant(&kept), std::mem::discriminant(&plain));
     }
 
-    /// One error of each kind the solidcore wrapper gives ([`solidcore_ops::isolated::Error`]), the
+    /// One error of each kind the solidcore wrapper gives ([`solidcraft_smlib::Error`]), the
     /// statuses its words name among them, and the blend failure SMLib gives the two-sided chamfer
     /// of [`a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error`] (its status 1001).
-    fn wrapper_errors() -> Vec<solidcore_ops::isolated::Error> {
+    fn wrapper_errors() -> Vec<solidcraft_smlib::Error> {
         use solidcore_ops::Error as Ops;
-        use solidcore_ops::isolated::Error as E;
+        use solidcraft_smlib::Error as E;
         let body = boss_on_rounded_plate();
         let (sb, _) = crate::native::smlib_body_ordered(&body).unwrap();
         let tol = body.size() * 0.05 + 1e-3;
         let pick = [BOSS_EDGE.x, BOSS_EDGE.y, BOSS_EDGE.z];
-        let blend_failed = sb.chamfer_sides(&[pick], tol, 6.0, solidcore_ops::isolated::ChamferSecond::Distance(12.0), [0.0, 0.0, 1.0]).unwrap_err();
+        let blend_failed = sb.chamfer_sides(&[pick], tol, 6.0, solidcraft_smlib::ChamferSecond::Distance(12.0), [0.0, 0.0, 1.0]).unwrap_err();
         let E::Refused(refusal) = &blend_failed else { panic!("{blend_failed:?}") };
         let at = [1.0, 2.0, 3.0];
         vec![
@@ -2848,7 +2848,7 @@ mod tests {
             E::NoRoom,
             E::WallsTouch,
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
-            E::TooLarge { size: 0.5, kind: solidcore_ops::isolated::FitKind::Scale, at: Some(at), face: Some(at), why: None },
+            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None },
             E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
             E::WallFolds { largest: Some(0.25) },
             E::Unsupported,
@@ -2861,9 +2861,9 @@ mod tests {
             E::NoEffect,
             E::ToolStopsShort,
             E::NotExact,
-            E::Corner { why: solidcore_ops::isolated::sweeps::CornerRefusal::Apart, at },
+            E::Corner { why: solidcraft_smlib::sweeps::CornerRefusal::Apart, at },
             E::Exception,
-            E::Record(solidcore_ops::isolated::import::Unsupported::NotYet("a part")),
+            E::Record(solidcraft_smlib::import::Unsupported::NotYet("a part")),
             E::Solidcore("smlib_chamfer_sides: the kernel's failure".into()),
             E::Refused(Ops::Status(1001)),
             E::Refused(Ops::NoRoom),
@@ -2889,7 +2889,7 @@ mod tests {
         for e in errors {
             let made = KernelError::smlib(CALL, e.clone());
             let text = match &e {
-                solidcore_ops::isolated::Error::Internal(m) => KernelError::Internal(format!("{CALL}: {m}")),
+                solidcraft_smlib::Error::Internal(m) => KernelError::Internal(format!("{CALL}: {m}")),
                 e => KernelError::Failed(format!("{CALL}: {e}")),
             };
             assert_eq!(made.to_string(), text.to_string(), "{e:?}");
@@ -2906,11 +2906,11 @@ mod tests {
     #[test]
     fn a_failed_wrapper_call_keeps_its_error_and_its_status_by_type() {
         const CALL: &str = "SMLib chamfer: operation";
-        let text = KernelError::smlib(CALL, solidcore_ops::isolated::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
+        let text = KernelError::smlib(CALL, solidcraft_smlib::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
         assert_eq!(text.wrapper_status(), None);
         for e in wrapper_errors() {
             let made = KernelError::smlib(CALL, e.clone());
-            if let solidcore_ops::isolated::Error::Internal(_) = e {
+            if let solidcraft_smlib::Error::Internal(_) = e {
                 assert!(matches!(made, KernelError::Internal(_)), "{made:?}");
                 continue;
             }
@@ -2937,16 +2937,16 @@ mod tests {
                 "the operation failed: the blend runs off the flat face beside its edge, and building it with that face carried on failed {WHAT}: {why}"
             )
         };
-        let step = KernelError::smlib("SMLib boolean: union", solidcore_ops::isolated::Error::Status(1001));
+        let step = KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001));
         let why = step.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
         assert_eq!(failed.to_string(), said(&why));
         assert_eq!(failed.wrapper_status(), Some(1001));
-        let noted = with_continuation(KernelError::smlib("SMLib boolean: union", solidcore_ops::isolated::Error::Status(1001)), Some(Vec3::ZERO));
+        let noted = with_continuation(KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
         let why = noted.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(noted)));
         assert_eq!((failed.to_string(), failed.wrapper_status()), (said(&why), Some(1001)));
-        let fit = solidcore_ops::isolated::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
+        let fit = solidcraft_smlib::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
         let step = KernelError::smlib("SMLib fillet: operation", fit);
         let why = without_fit_note(&step.failed_words().unwrap());
         assert!(!why.contains("2 mm"), "{why}");

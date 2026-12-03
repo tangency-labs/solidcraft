@@ -30,47 +30,18 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::Refused;
+use crate::fit::mirror;
 use crate::mesh::Material;
 use crate::outline::{Outline, Piece, Point, Role, checked_tolerance, rotated};
 use crate::pair::{Motion, Pair, Part};
 use crate::teeth_error::{TeethFailure, Why};
 use crate::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
 
 // -------------------------------------------------------------------------------------------------
 // Plane geometry
 // -------------------------------------------------------------------------------------------------
-
-fn add(a: Point, b: Point) -> Point {
-    [a[0] + b[0], a[1] + b[1]]
-}
-
-fn sub(a: Point, b: Point) -> Point {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-fn scaled(a: Point, k: f64) -> Point {
-    [a[0] * k, a[1] * k]
-}
-
-fn dot(a: Point, b: Point) -> f64 {
-    a[0] * b[0] + a[1] * b[1]
-}
-
-fn cross(a: Point, b: Point) -> f64 {
-    a[0] * b[1] - a[1] * b[0]
-}
-
-fn length(a: Point) -> f64 {
-    a[0].hypot(a[1])
-}
-
-fn angle_of(a: Point) -> f64 {
-    a[1].atan2(a[0])
-}
-
-fn mirrored(p: Point) -> Point {
-    [p[0], -p[1]]
-}
 
 /// An angle brought into the range from minus a half turn to a half turn.
 fn wrapped(angle: f64) -> f64 {
@@ -102,23 +73,25 @@ pub(super) fn pieces_near(outline: &Outline) -> Vec<Piece> {
 
 /// Whether `q`, a point on the circle or the line of `piece`, lies within the piece, to `within`
 /// millimetres.
-fn within_piece(piece: &Piece, q: Point, within: f64) -> bool {
+fn within_piece(piece: &Piece, q: Vec2, within: f64) -> bool {
     match piece {
         Piece::Line { from, to, .. } => {
-            let along = sub(*to, *from);
-            let long = length(along);
+            let from = Vec2::from(*from);
+            let along = Vec2::from(*to) - from;
+            let long = along.len();
             if !(long > 0.0) {
-                return length(sub(q, *from)) <= within;
+                return (q - from).len() <= within;
             }
-            let t = dot(sub(q, *from), along) / long;
+            let t = (q - from).dot(along) / long;
             t >= -within && t <= long + within
         }
         Piece::Arc { centre, radius, start, sweep, .. } => {
+            let centre = Vec2::from(*centre);
             if !(*radius > within) {
-                return length(sub(q, *centre)) <= radius + within;
+                return (q - centre).len() <= radius + within;
             }
             let slack = within / radius;
-            let into = ((angle_of(sub(q, *centre)) - start) * sweep.signum()).rem_euclid(TAU);
+            let into = (((q - centre).angle() - start) * sweep.signum()).rem_euclid(TAU);
             into <= sweep.abs() + slack || into >= TAU - slack
         }
         _ => false,
@@ -128,12 +101,12 @@ fn within_piece(piece: &Piece, q: Point, within: f64) -> bool {
 /// The turns (radians, from 0 up to a whole turn) by which a point `p` turned about the origin in
 /// the sense `sense` (1 counter-clockwise, -1 clockwise) comes to an angle `alpha` that satisfies
 /// `cos(alpha - towards) = ratio`.
-fn turns_to(p: Point, sense: f64, towards: f64, ratio: f64) -> Vec<f64> {
+fn turns_to(p: Vec2, sense: f64, towards: f64, ratio: f64) -> Vec<f64> {
     if !(ratio.abs() <= 1.0 + 1e-12) {
         return Vec::new();
     }
     let half = ratio.clamp(-1.0, 1.0).acos();
-    let from = angle_of(p);
+    let from = p.angle();
     [half, -half]
         .into_iter()
         .map(|x| {
@@ -145,34 +118,34 @@ fn turns_to(p: Point, sense: f64, towards: f64, ratio: f64) -> Vec<f64> {
 
 /// Turns at which a point turned about the origin comes onto the line of points `q` with `q .
 /// normal = offset`.
-fn onto_line(p: Point, sense: f64, normal: Point, offset: f64) -> Vec<f64> {
-    let r = length(p);
+fn onto_line(p: Vec2, sense: f64, normal: Vec2, offset: f64) -> Vec<f64> {
+    let r = p.len();
     if !(r > 0.0) {
         return Vec::new();
     }
-    turns_to(p, sense, angle_of(normal), offset / r)
+    turns_to(p, sense, normal.angle(), offset / r)
 }
 
 /// Turns at which a point turned about the origin comes onto the circle of `centre` and `radius`.
 /// None for a circle about the origin: the turning point keeps its distance from it.
-fn onto_circle(p: Point, sense: f64, centre: Point, radius: f64) -> Vec<f64> {
-    let (r, c) = (length(p), length(centre));
+fn onto_circle(p: Vec2, sense: f64, centre: Vec2, radius: f64) -> Vec<f64> {
+    let (r, c) = (p.len(), centre.len());
     if !(r > 0.0 && c > 1e-12 * (1.0 + r)) {
         return Vec::new();
     }
-    turns_to(p, sense, angle_of(centre), (r * r + c * c - radius * radius) / (2.0 * r * c))
+    turns_to(p, sense, centre.angle(), (r * r + c * c - radius * radius) / (2.0 * r * c))
 }
 
 /// The line of a straight piece as its unit normal (to the right of the direction of travel) and
 /// offset.
-fn line_of(from: Point, to: Point) -> Option<(Point, f64)> {
-    let along = sub(to, from);
-    let long = length(along);
+fn line_of(from: Vec2, to: Vec2) -> Option<(Vec2, f64)> {
+    let along = to - from;
+    let long = along.len();
     if !(long > 0.0) {
         return None;
     }
-    let normal = [along[1] / long, -along[0] / long];
-    Some((normal, dot(normal, from)))
+    let normal = Vec2::new(along.y / long, -along.x / long);
+    Some((normal, normal.dot(from)))
 }
 
 /// The smallest turn, from 0 up to `limit` radians, by which the part `turning` can be turned
@@ -186,7 +159,7 @@ fn line_of(from: Point, to: Point) -> Option<(Point, f64)> {
 /// first of them is the answer. Pieces that turn on themselves (arcs about the origin) never come
 /// into contact by turning and are passed over.
 pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Option<f64> {
-    let size = fixed.iter().chain(turning).flat_map(|p| [p.start(), p.end()]).flatten().map(length).fold(1.0, f64::max);
+    let size = fixed.iter().chain(turning).flat_map(|p| [p.start(), p.end()]).flatten().map(|p| Vec2::from(p).len()).fold(1.0, f64::max);
     let within = 1e-9 * size;
     let mut best: Option<f64> = None;
     let mut keep = |turn: f64| {
@@ -194,7 +167,7 @@ pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Opt
             best = Some(turn);
         }
     };
-    let corners = |pieces: &[Piece]| -> Vec<Point> { pieces.iter().flat_map(|p| [p.start(), p.end()]).flatten().collect() };
+    let corners = |pieces: &[Piece]| -> Vec<Vec2> { pieces.iter().flat_map(|p| [p.start(), p.end()]).flatten().map(Vec2::from).collect() };
     // A corner of one part reaching a piece of the other, the other standing still: a corner of the
     // turning part turns forwards, a corner of the fixed part backwards as seen from the turning
     // part.
@@ -202,12 +175,14 @@ pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Opt
         for &corner in &corners {
             for piece in pieces {
                 let turns = match piece {
-                    Piece::Line { from, to, .. } => line_of(*from, *to).map_or(Vec::new(), |(n, k)| onto_line(corner, sense, n, k)),
-                    Piece::Arc { centre, radius, .. } => onto_circle(corner, sense, *centre, *radius),
+                    Piece::Line { from, to, .. } => {
+                        line_of(Vec2::from(*from), Vec2::from(*to)).map_or(Vec::new(), |(n, k)| onto_line(corner, sense, n, k))
+                    }
+                    Piece::Arc { centre, radius, .. } => onto_circle(corner, sense, Vec2::from(*centre), *radius),
                     _ => Vec::new(),
                 };
                 for turn in turns {
-                    if within_piece(piece, rotated(corner, sense * turn), within) {
+                    if within_piece(piece, Vec2::from(rotated(corner.into(), sense * turn)), within) {
                         keep(turn);
                     }
                 }
@@ -219,37 +194,39 @@ pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Opt
         let Piece::Arc { centre: ct, radius: e, .. } = round else {
             continue;
         };
-        if !(length(*ct) > within && *e > 0.0) {
+        let ct = Vec2::from(*ct);
+        if !(ct.len() > within && *e > 0.0) {
             continue;
         }
         for piece in fixed {
             match piece {
                 Piece::Line { from, to, .. } => {
-                    let Some((n, k)) = line_of(*from, *to) else {
+                    let Some((n, k)) = line_of(Vec2::from(*from), Vec2::from(*to)) else {
                         continue;
                     };
-                    for turn in [k + e, k - e].into_iter().flat_map(|level| onto_line(*ct, 1.0, n, level)) {
-                        let at = rotated(*ct, turn);
-                        let q = sub(at, scaled(n, dot(n, at) - k));
-                        if within_piece(piece, q, within) && within_piece(round, rotated(q, -turn), within) {
+                    for turn in [k + e, k - e].into_iter().flat_map(|level| onto_line(ct, 1.0, n, level)) {
+                        let at = Vec2::from(rotated(ct.into(), turn));
+                        let q = at - n * (n.dot(at) - k);
+                        if within_piece(piece, q, within) && within_piece(round, Vec2::from(rotated(q.into(), -turn)), within) {
                             keep(turn);
                         }
                     }
                 }
                 Piece::Arc { centre: cf, radius: d, .. } => {
+                    let cf = Vec2::from(*cf);
                     for (reach, outward) in [(d + e, true), ((d - e).abs(), d > e)] {
                         if !(reach > 0.0) {
                             continue;
                         }
-                        for turn in onto_circle(*ct, 1.0, *cf, reach) {
-                            let at = rotated(*ct, turn);
-                            let apart = length(sub(at, *cf));
+                        for turn in onto_circle(ct, 1.0, cf, reach) {
+                            let at = Vec2::from(rotated(ct.into(), turn));
+                            let apart = (at - cf).len();
                             if !(apart > 0.0) {
                                 continue;
                             }
-                            let toward = scaled(sub(at, *cf), if outward { d / apart } else { -d / apart });
-                            let q = add(*cf, toward);
-                            if within_piece(piece, q, within) && within_piece(round, rotated(q, -turn), within) {
+                            let toward = (at - cf) * (if outward { d / apart } else { -d / apart });
+                            let q = cf + toward;
+                            if within_piece(piece, q, within) && within_piece(round, Vec2::from(rotated(q.into(), -turn)), within) {
                                 keep(turn);
                             }
                         }
@@ -264,20 +241,21 @@ pub(super) fn first_touch(fixed: &[Piece], turning: &[Piece], limit: f64) -> Opt
         let Piece::Arc { centre: cf, radius: d, .. } = round else {
             continue;
         };
-        if !(length(*cf) > within && *d > 0.0) {
+        let cf = Vec2::from(*cf);
+        if !(cf.len() > within && *d > 0.0) {
             continue;
         }
         for line in turning {
             let Piece::Line { from, to, .. } = line else {
                 continue;
             };
-            let Some((n, k)) = line_of(*from, *to) else {
+            let Some((n, k)) = line_of(Vec2::from(*from), Vec2::from(*to)) else {
                 continue;
             };
-            for turn in [k + d, k - d].into_iter().flat_map(|level| onto_line(*cf, -1.0, n, level)) {
-                let at = rotated(*cf, -turn);
-                let q = sub(at, scaled(n, dot(n, at) - k));
-                if within_piece(line, q, within) && within_piece(round, rotated(q, turn), within) {
+            for turn in [k + d, k - d].into_iter().flat_map(|level| onto_line(cf, -1.0, n, level)) {
+                let at = Vec2::from(rotated(cf.into(), -turn));
+                let q = at - n * (n.dot(at) - k);
+                if within_piece(line, q, within) && within_piece(round, Vec2::from(rotated(q.into(), turn)), within) {
                     keep(turn);
                 }
             }
@@ -379,7 +357,7 @@ const HUB: Kind = Kind {
 #[derive(Clone, Copy, Debug)]
 struct Profile {
     teeth: u32,
-    normal: Point,
+    normal: Vec2,
     offset: f64,
     outer: f64,
     inner: f64,
@@ -392,41 +370,41 @@ struct Profile {
 #[derive(Clone, Copy, Debug)]
 enum OuterLaid {
     Plain,
-    Chamfer { on_flank: Point, on_circle: Point },
-    Round { centre: Point, radius: f64 },
+    Chamfer { on_flank: Vec2, on_circle: Vec2 },
+    Round { centre: Vec2, radius: f64 },
 }
 
 /// The upper flank of a profile and its corners, laid out.
 #[derive(Clone, Copy, Debug)]
 struct Laid {
     /// Where the flank meets the outer and the inner circle, sharp.
-    outer_apex: Point,
-    inner_apex: Point,
+    outer_apex: Vec2,
+    inner_apex: Vec2,
     /// Where the straight flank ends at the outer and at the inner corner.
-    flank_outer: Point,
-    flank_inner: Point,
+    flank_outer: Vec2,
+    flank_inner: Vec2,
     /// The angle, from the x axis, at which the outer arc ends and the inner arc begins.
     outer_half: f64,
     inner_half: f64,
     outer: OuterLaid,
     /// The centre of the inner round, if there is one.
-    inner_centre: Option<Point>,
+    inner_centre: Option<Vec2>,
 }
 
 impl Profile {
     /// Along the flank, towards the axis.
-    fn inward(&self) -> Point {
-        [-self.normal[1], self.normal[0]]
+    fn inward(&self) -> Vec2 {
+        self.normal.perp()
     }
 
     /// Where the line `q . normal = level` (parallel to the flank) first meets the circle of
     /// `radius` about the axis, coming in from outside along the tooth.
-    fn crossing(&self, level: f64, radius: f64) -> Option<Point> {
+    fn crossing(&self, level: f64, radius: f64) -> Option<Vec2> {
         if !(radius > level.abs()) {
             return None;
         }
         let along = -(radius * radius - level * level).sqrt();
-        Some(add(scaled(self.normal, level), scaled(self.inward(), along)))
+        Some(self.normal * level + self.inward() * along)
     }
 
     fn laid(&self) -> Result<Laid, TeethFailure> {
@@ -436,31 +414,31 @@ impl Profile {
         let outer_apex = self.crossing(c, self.outer).ok_or(missing)?;
         let inner_apex = self.crossing(c, self.inner).ok_or(missing)?;
         let (flank_outer, outer_half, outer) = match self.outer_corner {
-            Corner::Plain => (outer_apex, angle_of(outer_apex), OuterLaid::Plain),
+            Corner::Plain => (outer_apex, outer_apex.angle(), OuterLaid::Plain),
             Corner::Chamfer(size) => {
-                let on_flank = add(outer_apex, scaled(w, size));
-                if !(length(on_flank) < self.outer) {
+                let on_flank = outer_apex + w * size;
+                if !(on_flank.len() < self.outer) {
                     return Err(TeethFailure::Invalid(Why::ChamferTooLarge));
                 }
-                let way = scaled(sub([0.0, 0.0], add(w, n)), std::f64::consts::FRAC_1_SQRT_2);
-                let (b, k) = (dot(on_flank, way), dot(on_flank, on_flank) - self.outer * self.outer);
-                let on_circle = add(on_flank, scaled(way, -b + (b * b - k).max(0.0).sqrt()));
-                (on_flank, angle_of(on_circle), OuterLaid::Chamfer { on_flank, on_circle })
+                let way = (Vec2::new(0.0, 0.0) - (w + n)) * std::f64::consts::FRAC_1_SQRT_2;
+                let (b, k) = (on_flank.dot(way), on_flank.dot(on_flank) - self.outer * self.outer);
+                let on_circle = on_flank + way * (-b + (b * b - k).max(0.0).sqrt());
+                (on_flank, on_circle.angle(), OuterLaid::Chamfer { on_flank, on_circle })
             }
             Corner::Round(radius) => {
                 let centre = self
                     .crossing(c - radius, self.outer - radius)
                     .filter(|_| radius < self.outer)
                     .ok_or(TeethFailure::Invalid(Why::MajorRoundTooLarge))?;
-                (add(centre, scaled(n, radius)), angle_of(centre), OuterLaid::Round { centre, radius })
+                (centre + n * radius, centre.angle(), OuterLaid::Round { centre, radius })
             }
         };
         let (flank_inner, inner_half, inner_centre) = if self.inner_round > 0.0 {
             let rho = self.inner_round;
             let centre = self.crossing(c + rho, self.inner + rho).ok_or(TeethFailure::Invalid(Why::MinorRoundTooLarge))?;
-            (sub(centre, scaled(n, rho)), angle_of(centre), Some(centre))
+            (centre - n * rho, centre.angle(), Some(centre))
         } else {
-            (inner_apex, angle_of(inner_apex), None)
+            (inner_apex, inner_apex.angle(), None)
         };
         if !(outer_half >= -1e-12) {
             return Err(TeethFailure::Invalid(self.kind.outer_meet));
@@ -468,7 +446,7 @@ impl Profile {
         if !(inner_half <= pitch / 2.0 + 1e-12 && outer_half < pitch / 2.0) {
             return Err(TeethFailure::Invalid(self.kind.inner_meet));
         }
-        if !(dot(flank_inner, w) - dot(flank_outer, w) >= -1e-12 * self.outer) {
+        if !(flank_inner.dot(w) - flank_outer.dot(w) >= -1e-12 * self.outer) {
             return Err(TeethFailure::Invalid(Why::NoStraightFlank));
         }
         Ok(Laid {
@@ -493,20 +471,20 @@ impl Profile {
         let tiny = 1e-12 * (1.0 + self.outer);
         let mut tooth = Vec::new();
         let line = |tooth: &mut Vec<Piece>, from: Point, to: Point, role: Role| {
-            if length(sub(to, from)) > tiny {
+            if (Vec2::from(to) - Vec2::from(from)).len() > tiny {
                 tooth.push(Piece::Line { from, to, role });
             }
         };
-        line(&mut tooth, mirrored(laid.flank_inner), mirrored(laid.flank_outer), Role::Flank);
-        let up = angle_of(self.normal);
-        let round_sweep = |centre: Point| wrapped(up - angle_of(centre));
+        line(&mut tooth, mirror(laid.flank_inner.into()), mirror(laid.flank_outer.into()), Role::Flank);
+        let up = self.normal.angle();
+        let round_sweep = |centre: Vec2| wrapped(up - centre.angle());
         match laid.outer {
             OuterLaid::Plain => {}
             OuterLaid::Chamfer { on_flank, on_circle } => {
-                line(&mut tooth, mirrored(on_flank), mirrored(on_circle), kind.outer_corner);
+                line(&mut tooth, mirror(on_flank.into()), mirror(on_circle.into()), kind.outer_corner);
             }
             OuterLaid::Round { centre, radius } => {
-                tooth.push(Piece::Arc { centre: mirrored(centre), radius, start: -up, sweep: round_sweep(centre), role: kind.outer_corner });
+                tooth.push(Piece::Arc { centre: mirror(centre.into()), radius, start: -up, sweep: round_sweep(centre), role: kind.outer_corner });
             }
         }
         if laid.outer_half > 1e-15 {
@@ -520,18 +498,18 @@ impl Profile {
         }
         match laid.outer {
             OuterLaid::Plain => {}
-            OuterLaid::Chamfer { on_flank, on_circle } => line(&mut tooth, on_circle, on_flank, kind.outer_corner),
+            OuterLaid::Chamfer { on_flank, on_circle } => line(&mut tooth, on_circle.into(), on_flank.into(), kind.outer_corner),
             OuterLaid::Round { centre, radius } => {
-                tooth.push(Piece::Arc { centre, radius, start: angle_of(centre), sweep: round_sweep(centre), role: kind.outer_corner });
+                tooth.push(Piece::Arc { centre: centre.into(), radius, start: centre.angle(), sweep: round_sweep(centre), role: kind.outer_corner });
             }
         }
-        line(&mut tooth, laid.flank_outer, laid.flank_inner, Role::Flank);
+        line(&mut tooth, laid.flank_outer.into(), laid.flank_inner.into(), Role::Flank);
         let inner_round = laid.inner_centre.map(|centre| {
-            let start = angle_of(scaled(self.normal, -1.0));
-            (centre, start, wrapped(angle_of(scaled(centre, -1.0)) - start))
+            let start = (self.normal * -1.0).angle();
+            (centre, start, wrapped((centre * -1.0).angle() - start))
         });
         if let Some((centre, start, sweep)) = inner_round {
-            tooth.push(Piece::Arc { centre, radius: self.inner_round, start, sweep, role: kind.inner_round });
+            tooth.push(Piece::Arc { centre: centre.into(), radius: self.inner_round, start, sweep, role: kind.inner_round });
         }
         let inner_sweep = pitch - 2.0 * laid.inner_half;
         if inner_sweep > 1e-15 {
@@ -539,7 +517,7 @@ impl Profile {
         }
         if let Some((centre, start, sweep)) = inner_round {
             tooth.push(Piece::Arc {
-                centre: rotated(mirrored(centre), pitch),
+                centre: rotated(mirror(centre.into()), pitch),
                 radius: self.inner_round,
                 start: -start - sweep + pitch,
                 sweep,
@@ -558,7 +536,7 @@ impl Profile {
 /// The circles about which the outer corner of a part is made: the points, each with its own
 /// radius, whose circles together make up the corner (a sharp corner is a circle of no radius at
 /// its point).
-fn outer_circles(laid: &Laid) -> Vec<(Point, f64)> {
+fn outer_circles(laid: &Laid) -> Vec<(Vec2, f64)> {
     match laid.outer {
         OuterLaid::Plain => vec![(laid.outer_apex, 0.0)],
         OuterLaid::Chamfer { on_flank, on_circle } => vec![(on_flank, 0.0), (on_circle, 0.0)],
@@ -578,12 +556,12 @@ fn corners_keep(shaft: &Profile, shaft_laid: &Laid, hub: &Profile, hub_laid: &La
     let slack = 1e-9 * (1.0 + hub.outer);
     for (q, own) in outer_circles(shaft_laid) {
         let need = own + gap;
-        let mut fits = dot(q, n) <= hub.offset - need + slack && length(q) <= hub.outer - need + slack;
+        let mut fits = q.dot(n) <= hub.offset - need + slack && q.len() <= hub.outer - need + slack;
         if let OuterLaid::Round { centre, radius } = hub_laid.outer
             && radius > need
         {
-            let in_corner = dot(sub(q, centre), w) <= 0.0 && cross(centre, q) >= 0.0;
-            fits &= !in_corner || length(sub(q, centre)) <= radius - need + slack;
+            let in_corner = (q - centre).dot(w) <= 0.0 && centre.cross(q) >= 0.0;
+            fits &= !in_corner || (q - centre).len() <= radius - need + slack;
         }
         if !fits {
             return Err(TeethFailure::Invalid(Why::HubRootRoundsTooClose));
@@ -591,12 +569,12 @@ fn corners_keep(shaft: &Profile, shaft_laid: &Laid, hub: &Profile, hub_laid: &La
     }
     let (q, own) = (hub_laid.inner_centre.unwrap_or(hub_laid.inner_apex), hub.inner_round);
     let need = own + gap;
-    let mut fits = dot(q, n) >= shaft.offset + need - slack && length(q) >= shaft.inner + need - slack;
+    let mut fits = q.dot(n) >= shaft.offset + need - slack && q.len() >= shaft.inner + need - slack;
     if let Some(centre) = shaft_laid.inner_centre
         && shaft.inner_round > need
     {
-        let in_corner = dot(sub(q, centre), w) >= 0.0 && cross(centre, q) <= 0.0;
-        fits &= !in_corner || length(sub(q, centre)) <= shaft.inner_round - need + slack;
+        let in_corner = (q - centre).dot(w) >= 0.0 && centre.cross(q) <= 0.0;
+        fits &= !in_corner || (q - centre).len() <= shaft.inner_round - need + slack;
     }
     if !fits {
         return Err(TeethFailure::Invalid(Why::HubTipsTooClose));
@@ -717,7 +695,7 @@ impl StraightSpline {
         let width = in_range("tooth width", self.tooth_width, 0.0, MAX_LENGTH)?;
         let profile = Profile {
             teeth,
-            normal: [0.0, 1.0],
+            normal: Vec2::new(0.0, 1.0),
             offset: width / 2.0,
             outer,
             inner,
@@ -770,7 +748,7 @@ impl StraightHub {
         let width = in_range("space width", self.space_width, 0.0, MAX_LENGTH)?;
         let profile = Profile {
             teeth,
-            normal: [0.0, 1.0],
+            normal: Vec2::new(0.0, 1.0),
             offset: width / 2.0,
             outer,
             inner,
@@ -876,10 +854,10 @@ impl Serration {
         let half = in_range("flank angle", self.flank_angle, 0.0, 170.0)?.to_radians() / 2.0;
         // The flank turned by half the flank angle from the tooth's middle line, through the point
         // of the mean circle a quarter of a pitch from the middle of the tooth.
-        let normal = [half.sin(), half.cos()];
+        let normal = Vec2::new(half.sin(), half.cos());
         let quarter = PI / (2.0 * f64::from(teeth));
         let mean = (outer + inner) / 2.0;
-        let offset = dot(normal, [mean * quarter.cos(), mean * quarter.sin()]);
+        let offset = normal.dot(Vec2::new(mean * quarter.cos(), mean * quarter.sin()));
         let profile = Profile {
             teeth,
             normal,
@@ -917,10 +895,10 @@ impl Serration {
     pub(crate) fn sharp_tip_radius_typed(&self) -> Result<f64, TeethFailure> {
         let p = self.profile()?;
         // On the x axis: q = (x, 0) with x * normal.x = offset.
-        if !(p.normal[0] > 0.0) {
+        if !(p.normal.x > 0.0) {
             return Err(TeethFailure::Invalid(Why::FlanksParallel));
         }
-        let radius = p.offset / p.normal[0];
+        let radius = p.offset / p.normal.x;
         if !(radius.is_finite() && radius <= MAX_LENGTH) {
             return Err(TeethFailure::Invalid(Why::FlanksNearlyParallel));
         }

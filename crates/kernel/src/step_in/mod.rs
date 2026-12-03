@@ -11,6 +11,7 @@ mod checks;
 pub mod p21;
 mod parallel;
 pub mod records;
+mod store;
 mod tessellated;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -27,6 +28,7 @@ pub use checks::ImportCheckStage;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
+pub use store::{ImportStore, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// The representation the file's unlisted topology is read as, under an id the reader keeps for
 /// it (it is used only when the file's representations hold nothing to read).
@@ -1677,7 +1679,7 @@ impl Reader {
 /// the file does not parse or has no solid the reader can read.
 pub fn step_orientation_errors(text: &str) -> std::result::Result<Vec<String>, String> {
     let ex = p21::parse(text)?;
-    let read = solidcore_step::topology::read_solids_with(&ex, &solidcore_ops::isolated::pcurves::SmlibImportTrims);
+    let read = solidcore_step::topology::read_solids_with(&ex, &solidcraft_smlib::pcurves::SmlibImportTrims);
     if read.solids.is_empty() {
         return Err(read.failures.first().map_or_else(|| "the file has no solids".into(), |f| format!("solid #{}: {}", f.item, f.message)));
     }
@@ -1806,7 +1808,21 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
         return Ok(imp);
     }
     let _span = solidcraft_profile::span("import", "step.import");
-    StepReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index)?.finish_shared()
+    // The same bytes read under the same settings by this build before, checked: taken as kept
+    // ([`store`]), not read again.
+    let stored = store::find(text, body_index, heal);
+    if let Some((store, stored_key)) = &stored
+        && let Some(imp) = store::load(store.as_ref(), stored_key)
+    {
+        let imp = Arc::new(imp);
+        remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
+        return Ok(imp);
+    }
+    let imp = StepReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index)?.finish_shared()?;
+    if let Some((store, stored_key)) = stored {
+        store::keep_when_checked(store, stored_key, &imp);
+    }
+    Ok(imp)
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -1890,6 +1906,15 @@ pub(crate) mod recent_for_tests {
             return None;
         }
         Some(GATE.read().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// Let go of every recent import ([`step_import_shared`]'s cache), so the next read of a text
+/// does not find it there: for tests of what a read finds elsewhere.
+#[doc(hidden)]
+pub fn forget_recent_step_imports() {
+    if let Ok(mut cache) = RECENT.lock() {
+        cache.clear();
     }
 }
 
@@ -2094,18 +2119,18 @@ impl StepReading {
     /// The import, once [`Self::step`] has converted every solid, with SMLib's check of its parts
     /// done: what the check found is in its warnings, after the read's own.
     pub fn finish(self) -> Result<StepImport> {
-        let over = solidcore_ops::isolated::stop::current();
+        let over = solidcraft_smlib::stop::current();
         self.finish_checking(over)?.settled()
     }
 
     /// The import, once [`Self::step`] has converted every solid, with SMLib's check of its parts
     /// started (under `over` too, when given): [`ImportReport::checks`].
-    fn finish_checking(mut self, over: Option<solidcore_ops::isolated::stop::Stop>) -> Result<StepImport> {
+    fn finish_checking(mut self, over: Option<solidcraft_smlib::stop::Stop>) -> Result<StepImport> {
         // Explicit frame-by-frame reads keep their original step size. A desktop caller
         // finishing the whole read can start independent parts across the next window boundary.
         #[cfg(not(target_arch = "wasm32"))]
         if !self.single && self.rd.plan.len() - self.rd.converted > MAX_WINDOW {
-            let parent = solidcore_ops::isolated::stop::current();
+            let parent = solidcraft_smlib::stop::current();
             parallel::with_queue(&self.rd.ex.clone(), self.rd.workers, self.rd.converted, |mut queue| {
                 loop {
                     if parent.as_ref().is_some_and(|token| token.is_stopped()) {
