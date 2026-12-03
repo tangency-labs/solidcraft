@@ -80,7 +80,7 @@ impl Stage {
                 stage.tip_angle = text(tip_angle);
                 stage.bridge = text(bridge);
             }
-            HoleKind::Countersink { cs_diameter, cs_angle, tip_angle } => {
+            HoleKind::Countersink { cs_diameter, cs_angle, tip_angle, .. } => {
                 stage.kind = 2;
                 stage.cs_diameter = cs_diameter.to_string();
                 stage.cs_angle = cs_angle.to_string();
