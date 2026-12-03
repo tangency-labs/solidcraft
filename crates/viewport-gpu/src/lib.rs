@@ -330,6 +330,120 @@ pub struct GpuMesh {
     _inputs: [wgpu::Buffer; 4],
 }
 
+#[cfg(target_arch = "wasm32")]
+impl Drop for GpuMesh {
+    fn drop(&mut self) {
+        self.vertices.destroy();
+        self.indices.destroy();
+        for buf in &self._inputs {
+            buf.destroy();
+        }
+    }
+}
+
+/// GPU buffer handle that calls [`wgpu::Buffer::destroy`] when the last clone drops on WebGPU
+/// (`wasm32`), and is a zero-cost wrapper around [`wgpu::Buffer`] on native targets.
+///
+/// On WebGPU (`wasm32`), dropping a `wgpu::Buffer` without `.destroy()` leaves the underlying
+/// `GPUBuffer` alive until JS garbage collection (which does not track GPU memory pressure).
+/// Wrapping shared buffers in `Arc` on `wasm32` guarantees `.destroy()` runs once, only after
+/// every clone (arena slabs, GPU-cull shared buffers, `Batches::clone` rollback copies) has been
+/// released, while keeping native buffer lifetimes completely unchanged.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Debug)]
+pub(crate) struct GpuBuf(std::sync::Arc<OwnedBuffer>);
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+struct OwnedBuffer(wgpu::Buffer);
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for OwnedBuffer {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(crate) struct GpuBuf(wgpu::Buffer);
+
+impl GpuBuf {
+    pub(crate) fn new(buffer: wgpu::Buffer) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self(std::sync::Arc::new(OwnedBuffer(buffer)))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self(buffer)
+        }
+    }
+}
+
+impl std::ops::Deref for GpuBuf {
+    type Target = wgpu::Buffer;
+    fn deref(&self) -> &wgpu::Buffer {
+        #[cfg(target_arch = "wasm32")]
+        {
+            &self.0.0
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            &self.0
+        }
+    }
+}
+
+/// GPU texture handle that calls [`wgpu::Texture::destroy`] when the last clone drops on WebGPU
+/// (`wasm32`), and is a zero-cost wrapper around [`wgpu::Texture`] on native targets (see
+/// [`GpuBuf`]).
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Debug)]
+pub(crate) struct GpuTex(std::sync::Arc<OwnedTexture>);
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+struct OwnedTexture(wgpu::Texture);
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for OwnedTexture {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(crate) struct GpuTex(wgpu::Texture);
+
+impl GpuTex {
+    pub(crate) fn new(texture: wgpu::Texture) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self(std::sync::Arc::new(OwnedTexture(texture)))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self(texture)
+        }
+    }
+}
+
+impl std::ops::Deref for GpuTex {
+    type Target = wgpu::Texture;
+    fn deref(&self) -> &wgpu::Texture {
+        #[cfg(target_arch = "wasm32")]
+        {
+            &self.0.0
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            &self.0
+        }
+    }
+}
+
 /// One plan's share of a [`GpuMesh`]: its vertices and its entries in the index buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Part {
@@ -569,23 +683,24 @@ impl TessGpu {
         let bytes_f32 = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let count = u32::try_from(n).map_err(|_| GpuError::Failed("batch too large".into()))?;
         let queue = &self.queue;
-        let params = tess_buffer::<[u32; 4]>(d, queue, "tess params", bytes_u32(&[count, 0, 0, 0]), wgpu::BufferUsages::UNIFORM)?;
-        let surfaces = tess_buffer::<[u32; SURFACE_WORDS]>(d, queue, "tess surfaces", bytes_u32(&packed.surfaces), wgpu::BufferUsages::STORAGE)?;
-        let data = tess_buffer::<f32>(d, queue, "tess data", bytes_f32(&packed.data), wgpu::BufferUsages::STORAGE)?;
-        let verts = tess_buffer::<[u32; VERTEX_WORDS]>(d, queue, "tess vertices", bytes_u32(vertices), wgpu::BufferUsages::STORAGE)?;
+        let params = GpuBuf::new(tess_buffer::<[u32; 4]>(d, queue, "tess params", bytes_u32(&[count, 0, 0, 0]), wgpu::BufferUsages::UNIFORM)?);
+        let surfaces =
+            GpuBuf::new(tess_buffer::<[u32; SURFACE_WORDS]>(d, queue, "tess surfaces", bytes_u32(&packed.surfaces), wgpu::BufferUsages::STORAGE)?);
+        let data = GpuBuf::new(tess_buffer::<f32>(d, queue, "tess data", bytes_f32(&packed.data), wgpu::BufferUsages::STORAGE)?);
+        let verts = GpuBuf::new(tess_buffer::<[u32; VERTEX_WORDS]>(d, queue, "tess vertices", bytes_u32(vertices), wgpu::BufferUsages::STORAGE)?);
         let size = (n as u64) * VERTEX_STRIDE;
-        let out = d.create_buffer(&wgpu::BufferDescriptor {
+        let out = GpuBuf::new(d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tess out"),
             size,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
-        });
-        let read = d.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let read = GpuBuf::new(d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tess read"),
             size,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tess"),
             layout: &self.layout,

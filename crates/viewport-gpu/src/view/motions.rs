@@ -110,7 +110,7 @@ impl Motions {
 
 /// The table on the GPU, and the motions it holds.
 pub(crate) struct MotionTable {
-    texture: wgpu::Texture,
+    texture: crate::GpuTex,
     view: wgpu::TextureView,
     /// The motions written into it.
     held: Motions,
@@ -119,7 +119,7 @@ pub(crate) struct MotionTable {
 impl MotionTable {
     /// An empty table: every slot unmoved (a texture is zeroed when made).
     pub fn new(device: &wgpu::Device) -> MotionTable {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sc_motions"),
             size: wgpu::Extent3d { width: MOTIONS_PER_ROW * SLOT_TEXELS, height: ROWS, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -128,7 +128,7 @@ impl MotionTable {
             format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
+        }));
         let view = texture.create_view(&Default::default());
         MotionTable { texture, view, held: Motions::default() }
     }

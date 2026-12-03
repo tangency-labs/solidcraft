@@ -1829,7 +1829,7 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
 #[derive(Clone)]
 struct Batch {
     /// Each buffer and its vertex (instance) count.
-    parts: Vec<(wgpu::Buffer, u32)>,
+    parts: Vec<(crate::GpuBuf, u32)>,
     /// Bytes per buffer (all but the last are full).
     chunk: usize,
 }
@@ -1838,7 +1838,7 @@ struct Batch {
 #[derive(Clone)]
 struct PlannedDraw {
     mesh: Arc<crate::GpuMesh>,
-    colors: wgpu::Buffer,
+    colors: crate::GpuBuf,
     /// Its bodies' class and whether they are closed: a chunk holds bodies of one class, all
     /// closed or all open.
     class: TriClass,
@@ -1859,12 +1859,12 @@ impl PlannedDraw {
 #[derive(Clone)]
 enum SharedGpu {
     /// Shared vertices and their indices.
-    Indexed { vertices: wgpu::Buffer, indices: wgpu::Buffer, count: u32 },
+    Indexed { vertices: crate::GpuBuf, indices: crate::GpuBuf, count: u32 },
     /// Too large for one buffer: unshared, in as many buffers as it takes.
     Unshared(Batch),
     /// In the indirect draws' arena ([`indirect::Arena`]), `count` indices from `first_index`,
     /// not uploaded a second time.
-    InArena { vertices: wgpu::Buffer, indices: wgpu::Buffer, first_index: u32, count: u32, base_vertex: i32 },
+    InArena { vertices: crate::GpuBuf, indices: crate::GpuBuf, first_index: u32, count: u32, base_vertex: i32 },
 }
 
 impl SharedGpu {
@@ -2050,7 +2050,7 @@ struct LevelDraw {
     /// How far it strays from the full triangles (mm; 0 for them).
     error: f32,
     /// The placements drawn from it, first `count` of them ([`Batches::cull`]).
-    instances: wgpu::Buffer,
+    instances: crate::GpuBuf,
     count: u32,
 }
 
@@ -2150,7 +2150,7 @@ const MAX_RUNS: usize = 64;
 #[derive(Clone)]
 enum ClassGpu {
     Runs(Arc<Vec<std::ops::Range<u32>>>),
-    Indexed { indices: wgpu::Buffer, count: u32 },
+    Indexed { indices: crate::GpuBuf, count: u32 },
     Unindexed(Batch),
 }
 
@@ -2159,7 +2159,7 @@ enum ClassGpu {
 #[derive(Clone)]
 struct BlockGpu {
     bytes: Arc<BlockBytes>,
-    vertices: Option<wgpu::Buffer>,
+    vertices: Option<crate::GpuBuf>,
     opaque: Option<ClassGpu>,
     /// The opaque runs of closed bodies ([`BlockBytes::closed`]): `opaque`'s own when they are
     /// all of them.
@@ -2340,7 +2340,7 @@ fn lit_lines(
 /// The blocks' buffers, then the scene's own, as one batch (the blocks' buffers are shared,
 /// not copied).
 fn joined<'a>(blocks: impl Iterator<Item = &'a Option<Batch>>, own: Option<Batch>) -> Option<Batch> {
-    let mut parts: Vec<(wgpu::Buffer, u32)> = blocks.flatten().flat_map(|b| b.parts.iter().cloned()).collect();
+    let mut parts: Vec<(crate::GpuBuf, u32)> = blocks.flatten().flat_map(|b| b.parts.iter().cloned()).collect();
     let chunk = own.as_ref().map(|b| b.chunk).unwrap_or(0);
     parts.extend(own.into_iter().flat_map(|b| b.parts));
     (!parts.is_empty()).then_some(Batch { parts, chunk })
@@ -2352,9 +2352,9 @@ fn joined<'a>(blocks: impl Iterator<Item = &'a Option<Batch>>, own: Option<Batch
 struct PaletteGpu {
     palette: Arc<Palette>,
     /// Held for the bind group, which views it.
-    _texture: wgpu::Texture,
+    _texture: crate::GpuTex,
     /// The PBR materials ([`Material`]): `MATERIAL_TEXEL_ROWS` texel rows for each palette row that has any.
-    materials: wgpu::Texture,
+    materials: crate::GpuTex,
     material_rows: u32,
     bind: wgpu::BindGroup,
     rows: u32,
@@ -2364,8 +2364,8 @@ struct PaletteGpu {
 const PALETTE_TEXEL: u32 = 8;
 
 /// The material texture for `rows` palette rows of materials (`MATERIAL_TEXEL_ROWS` texel rows each).
-fn material_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
+fn material_texture(device: &wgpu::Device, rows: u32) -> crate::GpuTex {
+    crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sc_materials"),
         size: wgpu::Extent3d { width: PALETTE_WIDTH, height: MATERIAL_TEXEL_ROWS * rows.max(1), depth_or_array_layers: 1 },
         mip_level_count: 1,
@@ -2374,7 +2374,7 @@ fn material_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
         format: wgpu::TextureFormat::Rgba32Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    })
+    }))
 }
 
 /// Palette rows `first..last` of `materials` as the material texture's texels: for each palette
@@ -2421,8 +2421,8 @@ fn write_materials(queue: &wgpu::Queue, texture: &wgpu::Texture, materials: &[Ma
     );
 }
 
-fn palette_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
+fn palette_texture(device: &wgpu::Device, rows: u32) -> crate::GpuTex {
+    crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sc_palette"),
         size: wgpu::Extent3d { width: PALETTE_WIDTH, height: rows.max(1), depth_or_array_layers: 1 },
         mip_level_count: 1,
@@ -2431,7 +2431,7 @@ fn palette_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
         format: wgpu::TextureFormat::Rg32Uint,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
-    })
+    }))
 }
 
 /// Rows `first..last` of `palette` as the texture's texels (zero past the end).
@@ -2654,7 +2654,7 @@ struct Batches {
     /// Each resident chunk's colour buffer by the same key, with what it was built from (the
     /// chunk's mesh and its bodies' face colours): a scene rebuilt for a change that leaves the
     /// colours alone keeps it, instead of filling a colour for every vertex of every chunk again.
-    chunk_colors: std::collections::HashMap<Vec<usize>, (u64, wgpu::Buffer)>,
+    chunk_colors: std::collections::HashMap<Vec<usize>, (u64, crate::GpuBuf)>,
 }
 
 impl Batches {
@@ -2675,7 +2675,20 @@ impl Batches {
         tess: Option<(&crate::TessGpu, &mut wgpu::CommandEncoder)>,
         oit_available: bool,
     ) -> Result<(), String> {
-        self.take_sharing(device, queue, uniform, bgl, key, slot, tess, oit_available, None, None)
+        self.take_sharing(
+            device,
+            queue,
+            uniform,
+            bgl,
+            key,
+            slot,
+            tess,
+            oit_available,
+            None,
+            None,
+            #[cfg(target_arch = "wasm32")]
+            None,
+        )
     }
 
     /// [`Batches::take`], taking over the blocks, evaluated chunks and instanced triangles the
@@ -2696,6 +2709,7 @@ impl Batches {
         oit_available: bool,
         donor: Option<&mut Batches>,
         model: Option<&Batches>,
+        #[cfg(target_arch = "wasm32")] retired_meshes: Option<&mut Vec<Arc<crate::GpuMesh>>>,
     ) -> Result<(), String> {
         if self.key == Some(key) {
             return Ok(());
@@ -2709,6 +2723,8 @@ impl Batches {
         let _ = take_upload_failure();
         let mut next = self.clone();
         let mut taken = donor.as_deref().cloned();
+        #[cfg(target_arch = "wasm32")]
+        let had_tess = tess.is_some();
         next.upload_scene(device, queue, uniform, bgl, key, &sc, tess, oit_available, taken.as_mut(), model);
         match take_upload_failure() {
             None => {
@@ -2720,6 +2736,14 @@ impl Batches {
                 Ok(())
             }
             Some(reason) => {
+                #[cfg(target_arch = "wasm32")]
+                if had_tess && let Some(retired) = retired_meshes {
+                    for (k, (_, m)) in next.resident {
+                        if !self.resident.contains_key(&k) {
+                            retired.push(m);
+                        }
+                    }
+                }
                 if self.failed_upload.is_none() {
                     log::error!("scene upload failed, keeping the previous picture: {reason}");
                 }
@@ -3528,15 +3552,18 @@ pub struct Renderer {
     /// Reference planes, axes and the ground shadow: as `trans` and `line`, but not cut by a section.
     guide_trans: wgpu::RenderPipeline,
     guide_line: wgpu::RenderPipeline,
-    uniform: wgpu::Buffer,
+    uniform: crate::GpuBuf,
     /// The layout of group 0 (the uniform and a palette), for per-scene bind groups.
     uniform_bgl: Group0,
     /// The motions bodies are drawn moved by, on the GPU.
     motions: MotionTable,
+    /// Stand-in 1-entry palette/material textures held for `bind` and `moving_bind`.
+    _dummy_palette: crate::GpuTex,
+    _dummy_materials: crate::GpuTex,
     /// Group 0 with a one-entry palette: draws that do not read colours (images, AO, depth).
     bind: wgpu::BindGroup,
     linear_out: bool,
-    moving_uniform: wgpu::Buffer,
+    moving_uniform: crate::GpuBuf,
     moving_bind: wgpu::BindGroup,
     product: Batches,
     empty: Batches,
@@ -3544,14 +3571,15 @@ pub struct Renderer {
     image: wgpu::RenderPipeline,
     image_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// Textures by image id: (version, bind group).
-    textures: std::collections::HashMap<u64, (u64, wgpu::BindGroup)>,
+    /// Textures by image id: (version, owning texture, bind group).
+    textures: std::collections::HashMap<u64, (u64, crate::GpuTex, wgpu::BindGroup)>,
     /// This frame's quads: (image id, vertices).
     quads: Vec<(u64, Batch)>,
     cloud_pipes: clouds::CloudPipes,
     clouds: clouds::CloudDraws,
     access_bgl: wgpu::BindGroupLayout,
     /// The accessibility depth map (a 1 × 1 stand-in when there is none) and its version.
+    _access_tex: crate::GpuTex,
     access_bind: wgpu::BindGroup,
     access_version: u64,
     /// The target the pipelines draw into (format, depth, samples): a supersampled frame is
@@ -3592,6 +3620,20 @@ pub struct Renderer {
     hiz_kernel: Option<hiz::Kernel>,
     hiz_failed: bool,
     hiz: Option<hiz::Hiz>,
+    /// Previous depth pyramids kept alive until after `paint_view` runs (so the host submits the
+    /// encoder before they are destroyed on the next frame's `prepare_frame`), even when multiple
+    /// viewport callbacks prepare in the same frame before `queue.submit`.
+    #[cfg(target_arch = "wasm32")]
+    retired_hiz: Vec<hiz::Hiz>,
+    /// Newly evaluated `GpuMesh`es from a rolled-back scene upload, kept alive until the next
+    /// frame after `paint_view` so compute dispatches recorded before the failure never submit
+    /// against destroyed buffers.
+    #[cfg(target_arch = "wasm32")]
+    retired_meshes: Vec<Arc<crate::GpuMesh>>,
+    /// Set by `paint_view` once the current frame's `prepare` phase has finished; cleared by the
+    /// first `prepare_frame` of the next frame right before draining `retired_hiz`/`retired_meshes`.
+    #[cfg(target_arch = "wasm32")]
+    retired_ready: std::sync::atomic::AtomicBool,
     hiz_generation: u64,
     /// The picture slot the pyramid was built for (a pyramid is one picture's depth).
     hiz_slot: u64,
@@ -3666,10 +3708,13 @@ struct Picture {
 /// A supersampled frame: the scene drawn at a multiple of the viewport's pixels.
 struct Supersampled {
     size: [u32; 2],
+    _color_tex: crate::GpuTex,
     /// Drawn into (multisampled with the viewport's MSAA).
     color: wgpu::TextureView,
+    _resolve_tex: Option<crate::GpuTex>,
     /// The resolved colour (when `color` is multisampled).
     resolve: Option<wgpu::TextureView>,
+    _depth_tex: Option<crate::GpuTex>,
     depth: Option<wgpu::TextureView>,
     /// Its depth aspect, read by the depth pyramid ([`hiz`]).
     depth_read: Option<wgpu::TextureView>,
@@ -3679,6 +3724,7 @@ struct Supersampled {
 
 /// A frame filtered down to the viewport's own pixels, for a still view to blit as it is.
 struct CachedPicture {
+    _texture: crate::GpuTex,
     /// Kept for the bind group, which samples it.
     _view: wgpu::TextureView,
     bind: wgpu::BindGroup,
@@ -3783,9 +3829,15 @@ fn fs(i: O) -> @location(0) vec4<f32> {
 }
 "#;
 
-fn access_texture(device: &wgpu::Device, queue: Option<&wgpu::Queue>, bgl: &wgpu::BindGroupLayout, size: u32, depth: &[f32]) -> wgpu::BindGroup {
+fn access_texture(
+    device: &wgpu::Device,
+    queue: Option<&wgpu::Queue>,
+    bgl: &wgpu::BindGroupLayout,
+    size: u32,
+    depth: &[f32],
+) -> (crate::GpuTex, wgpu::BindGroup) {
     let extent = wgpu::Extent3d { width: size.max(1), height: size.max(1), depth_or_array_layers: 1 };
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+    let tex = crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sc_access"),
         size: extent,
         mip_level_count: 1,
@@ -3794,7 +3846,7 @@ fn access_texture(device: &wgpu::Device, queue: Option<&wgpu::Queue>, bgl: &wgpu
         format: wgpu::TextureFormat::R32Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
+    }));
     if let Some(q) = queue
         && depth.len() == (size as usize) * (size as usize)
     {
@@ -3807,11 +3859,12 @@ fn access_texture(device: &wgpu::Device, queue: Option<&wgpu::Queue>, bgl: &wgpu
         );
     }
     let view = tex.create_view(&Default::default());
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sc_access"),
         layout: bgl,
         entries: &[wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) }],
-    })
+    });
+    (tex, bind)
 }
 
 pub const SHADER: &str = include_str!("../shaders/viewport.wgsl");
@@ -4087,12 +4140,12 @@ impl Renderer {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        let uniform = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_viewport_u"),
             size: UNIFORM_SIZE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         let dummy_palette = palette_texture(device, 1);
         let dummy_view = dummy_palette.create_view(&Default::default());
         let dummy_materials = material_texture(device, 1);
@@ -4112,12 +4165,12 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(motions.view()) },
             ],
         });
-        let moving_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        let moving_uniform = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_viewport_moving_u"),
             size: UNIFORM_SIZE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         // The layer's stand-in for draws that read no colours, like `bind` (a scene with a palette
         // binds its own, with `moving_uniform`).
         let [e3, e4, e5, e6] = environment.entries();
@@ -4424,7 +4477,7 @@ impl Renderer {
         type Marks = (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline);
         let cut =
             |marks: Option<Marks>, cap: Option<wgpu::RenderPipeline>| marks.zip(cap).map(|((count, fill, rest), cap)| Cut { count, fill, cap, rest });
-        let access_bind = access_texture(device, None, &access_bgl, 1, &[]);
+        let (access_tex, access_bind) = access_texture(device, None, &access_bgl, 1, &[]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sc_image"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -4751,6 +4804,12 @@ impl Renderer {
                 hiz_kernel: None,
                 hiz_failed: false,
                 hiz: None,
+                #[cfg(target_arch = "wasm32")]
+                retired_hiz: Vec::new(),
+                #[cfg(target_arch = "wasm32")]
+                retired_meshes: Vec::new(),
+                #[cfg(target_arch = "wasm32")]
+                retired_ready: std::sync::atomic::AtomicBool::new(false),
                 hiz_generation: 0,
                 hiz_slot: 0,
                 frames: 0,
@@ -4778,6 +4837,7 @@ impl Renderer {
                 #[cfg(not(target_arch = "wasm32"))]
                 tess_later: None,
                 access_bgl,
+                _access_tex: access_tex,
                 access_bind,
                 access_version: 0,
                 tri_hl,
@@ -4818,6 +4878,8 @@ impl Renderer {
                     edges: edge_layout.clone(),
                 },
                 motions,
+                _dummy_palette: dummy_palette,
+                _dummy_materials: dummy_materials,
                 bind,
                 linear_out: t.format.is_srgb(),
                 moving_uniform,
@@ -4959,7 +5021,7 @@ fn upload_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: 
 }
 
 /// `bytes` of `stride` in as many buffers made by `buffer` as the device's limit takes.
-fn batch(device: &wgpu::Device, bytes: &[u8], stride: usize, buffer: impl Fn(&[u8]) -> Option<wgpu::Buffer>) -> Option<Batch> {
+fn batch(device: &wgpu::Device, bytes: &[u8], stride: usize, buffer: impl Fn(&[u8]) -> Option<crate::GpuBuf>) -> Option<Batch> {
     if bytes.len() < stride || stride == 0 || upload_refused() {
         return None;
     }
@@ -5035,12 +5097,12 @@ fn spilled_lines(sc: &GpuScene, spill: Spill) -> Option<(Vec<u8>, Vec<u8>)> {
 /// refused the buffer (or already refused an earlier buffer in this upload), with the reason kept
 /// for [`take_upload_failure`] so the whole scene's upload can fail and leave the previous picture
 /// in place without cascading invalid-buffer errors.
-fn buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
+fn buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Option<crate::GpuBuf> {
     if upload_refused() {
         return None;
     }
     match crate::buffer_init(device, label, contents, usage) {
-        Ok(buffer) => Some(buffer),
+        Ok(buffer) => Some(crate::GpuBuf::new(buffer)),
         Err(error) => {
             refused(error.to_string());
             None
@@ -5049,12 +5111,12 @@ fn buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu:
 }
 
 /// As [`buffer_init`], written through `queue` ([`crate::buffer_write`]).
-fn buffer_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
+fn buffer_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Option<crate::GpuBuf> {
     if upload_refused() {
         return None;
     }
     match crate::buffer_write(device, queue, label, contents, usage) {
-        Ok(buffer) => Some(buffer),
+        Ok(buffer) => Some(crate::GpuBuf::new(buffer)),
         Err(error) => {
             refused(error.to_string());
             None
@@ -5397,6 +5459,15 @@ impl Renderer {
     fn prepare_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame, isolated: bool) {
         let res = self;
         let cb = frame;
+        // Resources retired in the previous frame's encoder have been submitted once `paint_view`
+        // ran for that frame: release them on the first `prepare_frame` of the next frame so
+        // multiple viewport callbacks preparing in the same frame never destroy each other's
+        // in-flight retired resources before `queue.submit`.
+        #[cfg(target_arch = "wasm32")]
+        if res.retired_ready.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            res.retired_hiz.clear();
+            res.retired_meshes.clear();
+        }
         res.pic.isolated = isolated;
         if res.pic.product_highlights {
             res.pic.product_highlights = false;
@@ -5447,6 +5518,8 @@ impl Renderer {
                 oit,
                 Some(&mut res.pic.model),
                 None,
+                #[cfg(target_arch = "wasm32")]
+                Some(&mut res.retired_meshes),
             ));
         }
         res.uniform_bgl.environment.upload(queue);
@@ -5463,6 +5536,8 @@ impl Renderer {
             oit,
             Some(&mut res.pic.moving),
             None,
+            #[cfg(target_arch = "wasm32")]
+            Some(&mut res.retired_meshes),
         ));
 
         match &cb.moving {
@@ -5494,6 +5569,8 @@ impl Renderer {
             oit,
             None,
             Some(&res.pic.model),
+            #[cfg(target_arch = "wasm32")]
+            Some(&mut res.retired_meshes),
         ));
 
         uploads.push(res.preview.take(device, queue, &res.uniform, &res.uniform_bgl, cb.pv_key, &cb.pv_slot, None, oit));
@@ -5539,7 +5616,9 @@ impl Renderer {
         if let Some(a) = &cb.access
             && a.version != res.access_version
         {
-            res.access_bind = access_texture(device, Some(queue), &res.access_bgl, a.size, &a.depth);
+            let (tex, bind) = access_texture(device, Some(queue), &res.access_bgl, a.size, &a.depth);
+            res._access_tex = tex;
+            res.access_bind = bind;
             res.access_version = a.version;
         }
         let preview = if cb.pv_hide { &res.empty } else { &res.preview };
@@ -5561,7 +5640,7 @@ impl Renderer {
             }
             if res.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
                 let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                let tex = crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("sc_image"),
                     size,
                     mip_level_count: 1,
@@ -5570,7 +5649,7 @@ impl Renderer {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
-                });
+                }));
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                     &img.rgba,
@@ -5586,7 +5665,7 @@ impl Renderer {
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&res.sampler) },
                     ],
                 });
-                res.textures.insert(img.id, (img.version, bind));
+                res.textures.insert(img.id, (img.version, tex, bind));
             }
             let c = img.corners;
             let uv = [[0.0_f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
@@ -5620,6 +5699,8 @@ impl Renderer {
 
     /// [`Renderer::paint`] for the view `slot` ([`Renderer::prepare_view`]).
     pub fn paint_view(&self, slot: u64, frame: &Frame, pass: &mut wgpu::RenderPass<'static>, viewport: [f32; 4]) {
+        #[cfg(target_arch = "wasm32")]
+        self.retired_ready.store(true, std::sync::atomic::Ordering::Relaxed);
         let [x, y, w, h] = viewport;
         if !(w > 0.0 && h > 0.0) {
             return;
@@ -6057,7 +6138,7 @@ impl Renderer {
             tris(pass, &res.ground_ao, &m.ground_ao);
         }
         for (id, q) in res.quads.iter().filter(|_| !cb.product) {
-            if let Some((_, bind)) = res.textures.get(id) {
+            if let Some((_, _, bind)) = res.textures.get(id) {
                 pass.set_pipeline(&res.image);
                 pass.set_bind_group(1, bind, &[]);
                 for (buffer, count) in &q.parts {
@@ -6243,7 +6324,7 @@ impl Renderer {
             })
         });
         let texture = match made {
-            Ok(texture) => texture,
+            Ok(texture) => crate::GpuTex::new(texture),
             Err(e) => {
                 log::warn!("still frames are filtered every time: the GPU refused a {} × {} picture: {e}", size[0], size[1]);
                 self.no_cache = true;
@@ -6279,7 +6360,7 @@ impl Renderer {
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             pass.draw(0..3, 0..1);
         }
-        self.pic.cached = Some(CachedPicture { _view: view, bind });
+        self.pic.cached = Some(CachedPicture { _texture: texture, _view: view, bind });
     }
 
     /// Build the depth pyramid ([`hiz`]) from the frame just drawn into its own frame, for the
@@ -6295,7 +6376,13 @@ impl Renderer {
         if made {
             self.hiz_kernel = hiz::Kernel::new(device, samples);
             self.hiz_failed = self.hiz_kernel.is_none();
-            self.hiz = None;
+            let old = self.hiz.take();
+            #[cfg(target_arch = "wasm32")]
+            if let Some(old) = old {
+                self.retired_hiz.push(old);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            drop(old);
         }
         let Some(kernel) = &self.hiz_kernel else { return };
         // The frame just drawn had no kernel when it chose its store operation
@@ -6305,13 +6392,30 @@ impl Renderer {
             return;
         }
         // A pyramid per frame size; a new frame of the same size is a new depth texture.
+        // On WebGPU (`wasm32`), move any replaced pyramid to `retired_hiz` rather than
+        // dropping/destroying it now: `model.cull` may have recorded a compute pass reading it in
+        // this same unsubmitted encoder.
         if self.hiz.as_ref().is_none_or(|h| h.frame != size || !h.reads(&depth)) {
             self.hiz_generation += 1;
             match allocated(device, || hiz::Hiz::new(device, kernel, &depth, size, self.hiz_generation)) {
-                Ok(hiz) => self.hiz = Some(hiz),
+                Ok(hiz) => {
+                    let old = self.hiz.replace(hiz);
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(old) = old {
+                        self.retired_hiz.push(old);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    drop(old);
+                }
                 Err(e) => {
                     log::warn!("hidden placements are drawn while the view moves: the GPU refused the depth pyramid: {e}");
-                    self.hiz = None;
+                    let old = self.hiz.take();
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(old) = old {
+                        self.retired_hiz.push(old);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    drop(old);
                     self.hiz_failed = true;
                     return;
                 }
@@ -6503,29 +6607,32 @@ impl Renderer {
     fn supersampled(&self, device: &wgpu::Device, size: [u32; 2]) -> Supersampled {
         let t = self.target;
         let texture = |label: &str, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: samples,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+            let tex = crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            }));
+            let view = tex.create_view(&Default::default());
+            (tex, view)
         };
         let samples = t.samples.max(1);
         let sampled = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let (color, resolve) = if samples > 1 {
-            (texture("sc_ssaa_ms", t.format, samples, wgpu::TextureUsages::RENDER_ATTACHMENT), Some(texture("sc_ssaa", t.format, 1, sampled)))
+        let (_color_tex, color, _resolve_tex, resolve) = if samples > 1 {
+            let (ct, cv) = texture("sc_ssaa_ms", t.format, samples, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            let (rt, rv) = texture("sc_ssaa", t.format, 1, sampled);
+            (ct, cv, Some(rt), Some(rv))
         } else {
-            (texture("sc_ssaa", t.format, 1, sampled), None)
+            let (ct, cv) = texture("sc_ssaa", t.format, 1, sampled);
+            (ct, cv, None, None)
         };
         // Its depth is read too, for the depth pyramid ([`hiz`]): through a view of its depth aspect.
         let depth_texture = t.depth.map(|f| {
-            device.create_texture(&wgpu::TextureDescriptor {
+            crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("sc_ssaa_depth"),
                 size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
                 mip_level_count: 1,
@@ -6534,7 +6641,7 @@ impl Renderer {
                 format: f,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-            })
+            }))
         });
         let depth = depth_texture.as_ref().map(|d| d.create_view(&Default::default()));
         let depth_read = depth_texture
@@ -6548,7 +6655,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        Supersampled { size, color, resolve, depth, depth_read, bind }
+        Supersampled { size, _color_tex, color, _resolve_tex, resolve, _depth_tex: depth_texture, depth, depth_read, bind }
     }
 }
 
