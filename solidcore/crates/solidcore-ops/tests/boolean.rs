@@ -7226,3 +7226,76 @@ fn a_ball_ended_hole_cutting_a_hair_across_a_circular_edge_cuts_like_the_touch()
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Booleans of a part 0.0015 across whose faces are a hundredth of it apart
+/// (tangency-labs/solidcore#3528, brep-bench tangent/small-*): the operands are read at the
+/// zone tolerance of their size (1e-7), so the 1.5e-5 slab is kept. Closed forms: the cube
+/// s = 0.0015 and its copy raised h = s / 100 leave the slab s^2 h, area 2 s^2 + 4 s h, cut;
+/// s^2 (s - h) and 2 s^2 + 4 s (s - h) in common; s^2 (s + h) and 2 s^2 + 4 s (s + h) united.
+/// The cylinder r = s / 2 raised h has the common pi r^2 (s - h), area 2 pi r^2 + 2 pi r (s - h).
+#[test]
+fn a_part_a_thousandth_across_keeps_features_a_hundredth_of_it_apart() {
+    let s = 0.0015;
+    let h = s / 100.0;
+    let cube = || make_box([0.0; 3], [s; 3]).unwrap();
+    let raised = || make_box([0.0, 0.0, h], [s; 3]).unwrap();
+    let rel = |got: f64, want: f64| (got - want).abs() <= 1e-9 * want;
+    let mut failures = Vec::new();
+    let mut expect = |what: &str, b: Option<Body>, v: f64, a: f64| match b {
+        Some(b) => {
+            let (gv, ga) = (b.volume(1e-10).unwrap(), b.area(1e-10).unwrap());
+            if !rel(gv, v) || !rel(ga, a) {
+                failures.push(format!("{what}: V {gv:e} A {ga:e}, want {v:e} {a:e}"));
+            }
+            if !b.check(CheckLevel::All).unwrap().is_valid() {
+                failures.push(format!("{what}: not valid"));
+            }
+        }
+        None => failures.push(format!("{what}: empty, want V {v:e}")),
+    };
+    expect(
+        "cut",
+        boolean(cube(), raised(), BooleanOp::Subtract).unwrap(),
+        s * s * h,
+        2.0 * s * s + 4.0 * s * h,
+    );
+    expect(
+        "common",
+        boolean(cube(), raised(), BooleanOp::Intersect).unwrap(),
+        s * s * (s - h),
+        2.0 * s * s + 4.0 * s * (s - h),
+    );
+    expect(
+        "union",
+        boolean(cube(), raised(), BooleanOp::Union).unwrap(),
+        s * s * (s + h),
+        2.0 * s * s + 4.0 * s * (s + h),
+    );
+    let r = s / 2.0;
+    let cylinder = |z: f64| solidcore_ops::make_cylinder([0.0, 0.0, z], r, s).unwrap();
+    expect(
+        "cylinder common",
+        boolean(cylinder(0.0), cylinder(h), BooleanOp::Intersect).unwrap(),
+        PI * r * r * (s - h),
+        2.0 * PI * r * r + 2.0 * PI * r * (s - h),
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The same cut a thousand times larger is of normal size: its operands keep the default
+/// tolerance (the size rule of #3528 leaves parts 0.5 across and larger as they were).
+#[test]
+fn the_size_rule_leaves_a_part_of_normal_size_at_the_default_tolerance() {
+    let s = 1.5;
+    let h = s / 100.0;
+    let b = boolean(
+        make_box([0.0; 3], [s; 3]).unwrap(),
+        make_box([0.0, 0.0, h], [s; 3]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let (record, _) = b.to_record().unwrap();
+    assert_eq!(record.tolerance, 2e-5);
+    assert!(((b.volume(1e-10).unwrap()) - s * s * h).abs() <= 1e-12);
+}
