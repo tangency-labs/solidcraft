@@ -2734,7 +2734,7 @@ fn face_point_tol(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<f64> {
 /// Membership precedes material-side selection: an unrelated partition has no normal
 /// to request and must not refuse a query on another face. Membership is tested at
 /// [`face_point_tol`], so a point classification puts on `f` is found on `f`.
-fn face_normal_in_body(
+pub(crate) fn face_normal_in_body(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,

@@ -10335,6 +10335,8 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["arc".into()] }],
                 rail_fit: RailFit::Stretch,
                 centerline: None,
+                connectors: Vec::new(),
+                leave: [None, None],
             },
             None,
         )
@@ -10424,6 +10426,8 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rail_fit: RailFit::Stretch,
                 faced: true,
                 stays_surface: true,
+                connectors: Vec::new(),
+                leave: [None, None],
             },
             None,
         )
@@ -11001,4 +11005,516 @@ fn a_hole_at_an_apex_beside_another_bodys_face_is_decided_by_the_faces_with_a_no
     state.bodies.push(ModelBody::new("Under".into(), block, 1));
     let got = super::hole_dir_into_face(&state, apex, dir, &[], true).unwrap();
     assert!((got + dir).len2() < 1e-18, "the block's top face mirrors the direction into the block: {got:?}");
+}
+
+/// Two circles of radius 10 (curves `c0` at z = 0 and `c1` at z = 40) lofted into `Loft`, with
+/// `connectors` and `leave` (#16528): the document and the loft's feature id.
+fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2]) -> (Document, u64, u64) {
+    let mut doc = Document::new("loft shape");
+    let xy = || PlaneRef::Origin { name: "XY".into() };
+    let s0 = add_circle_sketch(&mut doc, 0, xy(), Vec2::ZERO, 10.0, "c0");
+    let s1 = add_circle_sketch(&mut doc, 0, PlaneRef::Offset { base: Box::new(xy()), distance: "40 mm".into() }, Vec2::ZERO, 10.0, "c1");
+    let section = |sketch: u64| LoftSection { sketch: SketchId(sketch), profiles: ProfileSel::All, point: None, tip: Default::default() };
+    let loft = doc
+        .add_feature(
+            FeatureKind::Loft {
+                sections: vec![section(s0), section(s1)],
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                rails: Vec::new(),
+                rail_fit: RailFit::Scale,
+                centerline: None,
+                connectors,
+                leave,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(loft).unwrap().body_names = vec!["Loft".into()];
+    (doc, loft, s1)
+}
+
+/// A connector point on a curve of the circle loft's sections.
+fn on_curve(curve: &str, at: f64) -> LoftConnectorPoint {
+    LoftConnectorPoint { curve: curve.into(), at }
+}
+
+/// A loft connector names its sections' curves: when the curve one point names is deleted (the
+/// section's circle drawn again, under another id), the loft fails with the typed error that
+/// names the connector and the section, instead of dropping the connector (#16528).
+#[test]
+fn a_loft_connector_on_a_deleted_curve_fails_the_loft_naming_it() {
+    let connector = LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.25)] };
+    let (mut doc, loft, top) = circle_loft(vec![connector], [None, None]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let Some(FeatureKind::Sketch { sketch, .. }) = doc.feature_mut(top).map(|f| &mut f.kind) else { panic!("the top section is a sketch") };
+    sketch.remove_curves(&[0]);
+    sketch.add_circle(Vec2::ZERO, 10.0, None, Some("c2")).unwrap();
+    model.evaluate(&doc);
+    let error = model.result(loft).and_then(|r| r.error.clone()).unwrap_or_default();
+    let want = DocError::LoftConnectorLost { connector: 0, section: 1, what: "curve `c1`".into() }.to_string();
+    assert!(error.contains(&want), "{error}");
+}
+
+/// A loft without connectors or end angles saves exactly as lofts saved before them, keys and
+/// all, and reads back to the same text; one with them saves them and reads them back as they
+/// were (#16528).
+#[test]
+fn an_untouched_loft_saves_as_before_and_shape_control_reads_back() {
+    let (plain, _, _) = circle_loft(Vec::new(), [None, None]);
+    let text = plain.to_json();
+    assert!(!text.contains("\"connectors\"") && !text.contains("\"leave\""), "{text}");
+    assert_eq!(Document::from_json(&text).unwrap().to_json(), text);
+    let connectors = vec![LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.5)] }];
+    let leave = [Some(LoftEndLeave { angle: 20.0, strength: 1.5 }), None];
+    let (shaped, loft, _) = circle_loft(connectors.clone(), leave);
+    let reopened = Document::from_json(&shaped.to_json()).unwrap();
+    match &reopened.feature(loft).unwrap().kind {
+        FeatureKind::Loft { connectors: read, leave: read_leave, .. } => assert_eq!((read, read_leave), (&connectors, &leave)),
+        other => panic!("not a loft: {other:?}"),
+    }
+}
+
+/// #25459: bodies built in the root and moved into components with `BodyTransfer`
+/// (`component.move_bodies` / `component.from_bodies`), including chained transfers and
+/// component-local edits after the transfer, keep `Model::evaluate_shared` on its placement-only
+/// reuse fast path. Cross-component cuts or patterns replaying a feature across a transfer into
+/// another component still fall back conservatively to ordinary evaluation.
+#[test]
+fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
+    use crate::BodyName;
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    use crate::points::{Dir, FacePick, Position};
+
+    // 1. Positive reuse: boxes built in root, moved via BodyTransfer into Static (with non-identity
+    //    transfer frame) and Rotor, plus a chained transfer and a local Fillet in Rotor.
+    {
+        let mut doc = Document::new("body transfer reuse");
+        let static_comp = doc.add_component(Some("Static"), 0).unwrap();
+        let staging = doc.add_component(Some("Staging"), 0).unwrap();
+        let rotor = doc.add_component(Some("Rotor"), 0).unwrap();
+        let static_occ = doc.occurrences.iter().find(|o| o.component == static_comp).unwrap().id;
+        let rotor_occ = doc.occurrences.iter().find(|o| o.component == rotor).unwrap().id;
+        doc.occurrences.iter_mut().find(|o| o.id == static_occ).unwrap().grounded = true;
+
+        let make_box = |doc: &mut Document, corner: Vec3, size: Vec3, name: &str| {
+            let id = doc
+                .add_feature(
+                    FeatureKind::Box {
+                        corner: point_expr(corner),
+                        length: format!("{}", size.x).into(),
+                        width: format!("{}", size.y).into(),
+                        height: format!("{}", size.z).into(),
+                        operation: Operation::NewBody,
+                        centred: false,
+                        turn: None,
+                    },
+                    Some(name),
+                )
+                .unwrap();
+            doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+            id
+        };
+        let b0 = make_box(&mut doc, Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0), "B0");
+        let _arm = make_box(&mut doc, Vec3::new(0.0, -105.0, 45.0), Vec3::new(200.0, 10.0, 10.0), "Arm");
+
+        let shift = rigid(Vec3::new(12.0, -4.0, 3.0), Vec3::ZERO, Vec3::Z, 0.2);
+        let t0 = doc
+            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("B0".into())], from: 0, to: static_comp, transform: shift }, None)
+            .unwrap();
+        doc.feature_mut(t0).unwrap().component = static_comp;
+
+        // Chained transfer: root -> Staging -> Rotor.
+        let t1 = doc
+            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("Arm".into())], from: 0, to: staging, transform: crate::IDENTITY }, None)
+            .unwrap();
+        doc.feature_mut(t1).unwrap().component = staging;
+        let t2 = doc
+            .add_feature(
+                FeatureKind::BodyTransfer { bodies: vec![BodyName("Arm".into())], from: staging, to: rotor, transform: crate::IDENTITY },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(t2).unwrap().component = rotor;
+
+        // Component-local fillet in Rotor on the transferred body.
+        let fillet = doc
+            .add_feature(
+                FeatureKind::Fillet {
+                    edges: vec![Position(Vec3::new(100.0, -105.0, 55.0))],
+                    radius: "1.5".into(),
+                    body: Some(BodyName("Arm".into())),
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: Default::default(),
+                    tangent_chain: false,
+                    edge_radii: Vec::new(),
+                },
+                Some("ArmFillet"),
+            )
+            .unwrap();
+        doc.feature_mut(fillet).unwrap().component = rotor;
+
+        doc.assembly.joints.push(Joint {
+            id: 1,
+            name: "J".into(),
+            kind: JointKind::Revolute,
+            a: JointOrigin::new(static_occ, Snap::Frame { origin: Vec3::new(0.0, -100.0, 50.0), z: Vec3::Z, x: Some(Vec3::X) }),
+            b: JointOrigin::new(rotor_occ, Snap::Frame { origin: Vec3::new(0.0, -100.0, 50.0), z: Vec3::Z, x: Some(Vec3::X) }),
+            values: vec![0.0],
+            limits: Vec::new(),
+            flip: false,
+            offset: 0.0,
+            angle: 0.0,
+            suppressed: false,
+            exprs: Default::default(),
+            offset_xy: [0.0; 2],
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            constraint: None,
+            dynamics: Vec::new(),
+        });
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let proven = model.state();
+
+        for deg in [30.0_f64, 90.0, 180.0, -45.0] {
+            let d = Arc::make_mut(&mut doc);
+            d.assembly.joints[0].values[0] = deg.to_radians();
+            let solution = joints::solve(d, &model.state());
+            assert!(solution.errors.is_empty() && solution.conflicts.is_empty(), "deg={deg}: {solution:?}");
+            d.apply_joint_solution(&solution);
+
+            assert!(!model.evaluate_shared(&doc), "joint drive to {deg} deg must hit placement-only reuse");
+            assert_eq!(model.last_recomputed, 0);
+            assert!(Arc::ptr_eq(&proven, &model.state()));
+            assert!(model.is_current(&doc));
+            assert_world_bit_exact(&doc, &model, &format!("body transfer joint {deg} deg"));
+        }
+
+        // Editing a geometry input or transfer matrix invalidates and then re-proves.
+        let FeatureKind::Box { length, .. } = &mut Arc::make_mut(&mut doc).feature_mut(b0).unwrap().kind else { panic!("box") };
+        *length = "14".into();
+        assert!(model.evaluate_shared(&doc), "geometry edit before BodyTransfer must invalidate");
+        let next_proven = model.state();
+        place(Arc::make_mut(&mut doc), rotor, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.3));
+        assert!(!model.evaluate_shared(&doc), "move after re-evaluation must hit placement-only reuse");
+        assert!(Arc::ptr_eq(&next_proven, &model.state()));
+        assert_world_bit_exact(&doc, &model, "body transfer after edit");
+    }
+
+    // 2. Negative fallback: a root Cut modifying a body after BodyTransfer moved it into Rotor.
+    {
+        let mut doc = Document::new("cross-component cut after transfer");
+        let rotor = doc.add_component(Some("Rotor"), 0).unwrap();
+        let plate = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Plate"),
+            )
+            .unwrap();
+        doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+        let tr = doc
+            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("Plate".into())], from: 0, to: rotor, transform: crate::IDENTITY }, None)
+            .unwrap();
+        doc.feature_mut(tr).unwrap().component = rotor;
+        // Cut stays in root (0) while targeting Plate (now in Rotor).
+        let cut = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(5.0, 5.0, 0.0)),
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::Cut,
+                    centred: false,
+                    turn: None,
+                },
+                Some("RootCut"),
+            )
+            .unwrap();
+        doc.feature_mut(cut).unwrap().participants = vec!["Plate".into()];
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        place(Arc::make_mut(&mut doc), rotor, rigid(Vec3::new(4.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "root cut into transferred body must fall back to ordinary evaluation");
+        assert_world_bit_exact(&doc, &model, "root cut after transfer");
+    }
+
+    // 3. Negative fallback: a root Pattern replaying a root Hole after BodyTransfer moved the
+    //    body into Rotor (even when the pattern copy misses the body at the initial pose).
+    {
+        let mut doc = Document::new("pattern across body transfer");
+        let rotor = doc.add_component(Some("Rotor"), 0).unwrap();
+        let plate = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Plate"),
+            )
+            .unwrap();
+        doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+        let hole = doc
+            .add_feature(
+                FeatureKind::Hole {
+                    position: FacePick(Vec3::new(5.0, 10.0, 10.0)),
+                    at: None,
+                    direction: point_expr(-Vec3::Z),
+                    diameter: "4".into(),
+                    depth: Some("10".into()),
+                    hole: HoleKind::Simple,
+                    points: None,
+                    thread: None,
+                    auto_thread_diameter: false,
+                    saved_drill_for: None,
+                    thread_depth: None,
+                    hand: Default::default(),
+                    thread_class: None,
+                    modeled: false,
+                    ease_out: None,
+                    to: None,
+                    references: Vec::new(),
+                    old_surface_start: false,
+                    mirror_outward: false,
+                    measure_from: Default::default(),
+                    hardware: None,
+                    from_position: false,
+                    position_in_component: false,
+                    face_as_drawn: false,
+                    far: None,
+                },
+                Some("Hole1"),
+            )
+            .unwrap();
+        let tr = doc
+            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("Plate".into())], from: 0, to: rotor, transform: crate::IDENTITY }, None)
+            .unwrap();
+        doc.feature_mut(tr).unwrap().component = rotor;
+        let pat = doc
+            .add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(hole)],
+                    pattern: crate::PatternKind::Rectangular {
+                        dir1: Dir(Vec3::X),
+                        count1: "2".into(),
+                        spacing1: "8".into(),
+                        dir2: None,
+                        count2: None,
+                        spacing2: None,
+                        alignment: Default::default(),
+                        alignment2: Default::default(),
+                        reversed: false,
+                        reversed2: false,
+                        distance1: Default::default(),
+                        distance2: Default::default(),
+                        extent1: Default::default(),
+                        extent2: Default::default(),
+                        copy_at_end1: false,
+                        copy_at_end2: false,
+                        spacing_list1: Vec::new(),
+                        spacing_list2: Vec::new(),
+                    },
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    join: false,
+                },
+                Some("Pat"),
+            )
+            .unwrap();
+        doc.feature_mut(pat).unwrap().participants = vec!["Plate".into()];
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        place(Arc::make_mut(&mut doc), rotor, rigid(Vec3::new(0.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.5));
+        assert!(model.evaluate_shared(&doc), "pattern across BodyTransfer into another component must fall back");
+        assert_world_bit_exact(&doc, &model, "pattern across transfer");
+    }
+}
+
+/// #25703: an Extrude Through All that names its target bodies reads only those bodies'
+/// bounds, so changing an unrelated body restores the cut instead of rebuilding it (including
+/// two-sided `through_all2` and a pattern replaying the cut). An untargeted Through All reads
+/// every body and still rebuilds when any body changes.
+#[test]
+fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_changes() {
+    let make_doc = |targets: Vec<BodyName>, through_all: bool, through_all2: bool, with_pattern: bool| {
+        let mut doc = Document::new("through-all-cache");
+        doc.set_param("L", "50 mm", None, None).unwrap();
+        doc.set_param("W", "20 mm", None, None).unwrap();
+        let mover = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(-200.0, 0.0, 0.0)),
+                    length: "L".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Mover"),
+            )
+            .unwrap();
+        doc.feature_mut(mover).unwrap().body_names = vec!["Mover".into()];
+        let block = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(0.0, -5.0, 0.0)),
+                    length: "30".into(),
+                    width: "W".into(),
+                    height: "20".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Block"),
+            )
+            .unwrap();
+        doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+        let mut sk = solidcraft_sketch::Sketch::new();
+        // Plane::XZ has x = +X, y = -Z, normal = +Y, so y in [-15, -5] maps to z in [5, 15].
+        let p0 = sk.add_point(Vec2::new(5.0, -15.0), None).unwrap();
+        let p1 = sk.add_point(Vec2::new(11.0, -15.0), None).unwrap();
+        let p2 = sk.add_point(Vec2::new(11.0, -5.0), None).unwrap();
+        let p3 = sk.add_point(Vec2::new(5.0, -5.0), None).unwrap();
+        for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
+            sk.add_curve(solidcraft_sketch::CurveKind::Line { a, b }, None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, Some("Sk")).unwrap();
+        let extent: Extent = serde_json::from_value(serde_json::json!({
+            "distance": if through_all { "1" } else { "5" },
+            "distance2": through_all2.then_some("1"),
+            "direction": if through_all2 { "positive" } else { "symmetric" },
+            "through_all": through_all,
+            "through_all2": through_all2,
+        }))
+        .unwrap();
+        let cut = doc
+            .add_feature(
+                FeatureKind::Extrude { sketch: SketchId(sketch), profiles: ProfileSel::All, extent, operation: Operation::Cut, targets, thin: None },
+                Some("Cut"),
+            )
+            .unwrap();
+        if with_pattern {
+            doc.add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(cut)],
+                    pattern: crate::PatternKind::Rectangular {
+                        dir1: Dir(Vec3::X),
+                        count1: "2".into(),
+                        spacing1: "12".into(),
+                        dir2: None,
+                        count2: None,
+                        spacing2: None,
+                        alignment: Default::default(),
+                        alignment2: Default::default(),
+                        reversed: false,
+                        reversed2: false,
+                        distance1: Default::default(),
+                        distance2: Default::default(),
+                        extent1: Default::default(),
+                        extent2: Default::default(),
+                        copy_at_end1: false,
+                        copy_at_end2: false,
+                        spacing_list1: Vec::new(),
+                        spacing_list2: Vec::new(),
+                    },
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    join: false,
+                },
+                Some("Pat"),
+            )
+            .unwrap();
+        }
+        doc
+    };
+
+    // 1. Targeted symmetric Through All cut: changing Mover restores Block, Sk, and Cut.
+    let mut doc = make_doc(vec![BodyName("Block".into())], true, false, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert!((volume(&model, "Block") - (30.0 * 20.0 * 20.0 - 6.0 * 10.0 * 20.0)).abs() < 1e-4);
+
+    for l in ["60 mm", "70 mm"] {
+        doc.set_param("L", l, None, None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!((model.last_recomputed, model.last_restored), (1, 3), "L={l}");
+        assert!((volume(&model, "Block") - (30.0 * 20.0 * 20.0 - 6.0 * 10.0 * 20.0)).abs() < 1e-4);
+    }
+
+    // Changing the targeted body Block must rebuild Block and Cut (Mover stays in the unchanged prefix).
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 1));
+    assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 6.0 * 10.0 * 30.0)).abs() < 1e-4);
+
+    // 2. Targeted two-sided Through All (`through_all2`): changing Mover restores Cut.
+    let mut doc = make_doc(vec![BodyName("Block".into())], false, true, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (1, 3), "through_all2 targeted");
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 1), "through_all2 target changed");
+
+    // 3. Untargeted Through All: reads all bodies' bounds, so changing Mover still rebuilds Cut.
+    let mut doc = make_doc(vec![], true, false, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 2), "untargeted through_all must rebuild");
+
+    // 4. Pattern replaying a targeted Through All cut: changing Mover restores Cut and Pat.
+    let mut doc = make_doc(vec![BodyName("Block".into())], true, false, true);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (1, 4), "pattern of targeted through_all");
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (3, 1), "pattern rebuilds when target changes");
+    assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
 }

@@ -137,6 +137,7 @@ fn schemas_and_the_key_check_agree() {
             "operation",
             "participants",
             "radius",
+            "references",
             "targets",
             "top_diameter",
             "top_radius",

@@ -3051,6 +3051,14 @@ impl Body {
         }
     }
 
+    /// Per edge of `mesh` (this body's, as [`Body::flag_mesh_edges`] takes it): whether its faces
+    /// meet with one tangent plane all along it and it is not an authored split: a drawing view's
+    /// tangent edge, a fillet's boundary included, wider than the smooth joins the shaded view
+    /// leaves out. Empty for a mesh body or where the geometry can't be measured.
+    pub fn tangent_joins(&self, mesh: &Mesh) -> Vec<bool> {
+        if self.is_mesh() { Vec::new() } else { crate::smooth_edges::tangent_joins(self, mesh) }
+    }
+
     /// Edges with polylines (index = the record's edge index).
     pub fn edges(&self, tol: f64) -> Result<Vec<EdgeInfo>> {
         if let Some(mb) = &self.mesh {
@@ -3073,8 +3081,9 @@ impl Body {
             let mut out = Vec::with_capacity(topology.edges.len());
             for index in 0..topology.edges.len() {
                 let exact = self.edge_exact(index).ok_or_else(|| KernelError::Invalid(format!("edge {index} has no curve")))?;
-                let points = edge_points(&edge_of_exact(exact), tol)?;
-                let (mid, length) = polyline_mid(&points);
+                let edge = edge_of_exact(exact);
+                let points = edge_points(&edge, tol)?;
+                let (mid, length) = edge_mid_length(&edge, &points);
                 out.push(EdgeInfo { index, points, mid, length });
             }
             return Ok(out);
@@ -3083,7 +3092,7 @@ impl Body {
         let mut out = Vec::with_capacity(rec.edges.len());
         for (index, edge) in rec.edges.iter().enumerate() {
             let points = edge_points(edge, tol)?;
-            let (mid, length) = polyline_mid(&points);
+            let (mid, length) = edge_mid_length(edge, &points);
             out.push(EdgeInfo { index, points, mid, length });
         }
         Ok(out)
@@ -4483,6 +4492,29 @@ impl EdgeCurveKind {
     }
 }
 
+/// Exact midpoint (at half arc length) and arc length of a B-rep edge's curve via solidcore
+/// ([`solidcore_ops::curve::samples_at_fractions`]), falling back to the sampled polyline only
+/// when the curve is a straight line (already exact from its two endpoints) or cannot be measured
+/// directly.
+fn edge_mid_length(edge: &brep::Edge, points: &[Vec3]) -> (Vec3, f64) {
+    let curve = edge.parameters();
+    if matches!(curve, Curve::Line { .. }) {
+        return polyline_mid(points);
+    }
+    let [t0, t1] = edge.interval;
+    if t0.is_finite() && t1.is_finite() {
+        let range = if t0 <= t1 { [t0, t1] } else { [t1, t0] };
+        if range[1] > range[0]
+            && let Ok((length, samples)) = solidcore_ops::curve::samples_at_fractions(curve, Some(range), &[0.5])
+            && length.is_finite()
+            && let Some(mid) = samples.first().map(|s| v3(s.point)).filter(|p| p.is_finite())
+        {
+            return (mid, length);
+        }
+    }
+    polyline_mid(points)
+}
+
 /// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the
 /// rest at the evaluator's points (capped).
 fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
@@ -4493,14 +4525,21 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     if let Curve::Line { .. } = e.curve {
         return Ok(vec![at(t0)?, at(t1)?]);
     }
-    // Halve until every chord's midpoint is within `chord` of the curve.
+    // Halve until every chord's midpoint is within `chord` of the curve, and no segment spans more
+    // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
+    // round on a large part would be left as one straight segment. Below a micron, only `chord`.
+    let half_turn = (DISPLAY_ANGLE * 0.5).cos();
     let mut ts = vec![t0, t1];
     let mut k = 0;
     while k + 1 < ts.len() && ts.len() < MAX_POINTS {
         let (a, b) = (ts[k], ts[k + 1]);
         let m = 0.5 * (a + b);
         let (pa, pb, pm) = (at(a)?, at(b)?, at(m)?);
-        if pm.dist(pa.lerp(pb, 0.5)) > chord {
+        let (first, second) = (pa.dist(pm), pm.dist(pb));
+        // The turn between the two half chords, by the law of cosines: half the segment's own.
+        let across = pa.dist(pb);
+        let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
             ts.insert(k + 1, m);
         } else {
             k += 1;

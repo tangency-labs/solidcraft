@@ -7,8 +7,9 @@
 //! cut-outs for an edge, and the boundary of a bend's zone, where the flat sheet ends and the bend
 //! starts, for a bend (docs/hardware-catalogue.md, "Near a bend").
 
-use solidcore_record::{Loop2, Region2, Vec2};
+use solidcraft_develop::prelude::*;
 use solidcraft_kernel::affine::{loop_circle, loop_holds, same_circle, segment_distance};
+use solidcraft_kernel::api::record::{Loop2, Region2, Vec2, Vec3};
 
 use crate::hardware_catalog::{HOLE_TOLERANCE, HardwareSize, hardware_size};
 use crate::sheet::SheetHardware;
@@ -150,6 +151,47 @@ impl SurfaceSheet {
     pub fn hardware_holes(&self) -> Vec<&SheetHardware> {
         let circles: Vec<(Vec2, f64)> = self.regions.iter().flat_map(|r| &r.holes).filter_map(loop_circle).collect();
         self.hardware.iter().filter(|h| circles.iter().any(|c| same_circle(*c, (h.center, h.radius), SAME))).collect()
+    }
+
+    /// The holes [`Self::hardware_holes`] lists, in its order, each with its copy: its place (from 0) among
+    /// all its feature's hardware as cut. A later cut that removes another of the feature's holes doesn't
+    /// change it, so a callout that names a hole keeps naming that hole, and is lost when that hole goes.
+    pub fn hardware_copies(&self) -> Vec<(&SheetHardware, u32)> {
+        let present = self.hardware_holes();
+        let mut seen: Vec<u64> = Vec::new();
+        self.hardware
+            .iter()
+            .filter_map(|h| {
+                let copy = u32::try_from(seen.iter().filter(|f| **f == h.feature).count()).unwrap_or(u32::MAX);
+                seen.push(h.feature);
+                present.iter().any(|p| std::ptr::eq(*p, h)).then_some((h, copy))
+            })
+            .collect()
+    }
+}
+
+impl SurfaceSheet {
+    /// For each hole [`Self::hardware_holes`] lists, in its order, a point on the circular edge the hole
+    /// has on each face of its panel, in the body's frame as the sheet is folded: the panel's frame
+    /// carries the hole's circle from the flat, and a hole in no flat panel (in a bend, or the sheet
+    /// can't be laid out) has none. Edges are then named from these points as any picked edge is.
+    pub fn hardware_edge_points(&self) -> Vec<Option<[Vec3; 2]>> {
+        let holes = self.hardware_holes();
+        let (Some((panels, _)), Ok(dev)) = (self.pieces_in_space(), self.develop()) else { return vec![None; holes.len()] };
+        let placements = dev.placements;
+        holes
+            .iter()
+            .map(|h| {
+                panels.iter().find_map(|(i, frame, own)| {
+                    let local = placements.get(*i).copied().flatten()?.inverse().point(h.center);
+                    let there = own.holes.iter().filter_map(loop_circle).any(|c| same_circle(c, (local, h.radius), SAME));
+                    // A quarter turn round from the circle's start: a hole's edge may be two half circles
+                    // meeting at 0 and 180 degrees, and a point where they meet is on both.
+                    let on = |z: f64| frame.point(Vec3::new(local.x, local.y + h.radius, z));
+                    there.then(|| [on(0.0), on(self.thickness)])
+                })
+            })
+            .collect()
     }
 }
 
