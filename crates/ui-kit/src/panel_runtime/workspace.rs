@@ -331,6 +331,8 @@ pub struct WorkspacePanelHost {
     preview_started: Option<f64>,
     live_drag: bool,
     float_on_empty_drop: bool,
+    /// Panels drawn with no card, each tree row on its own backing (`set_row_backings`).
+    row_backings: std::collections::BTreeSet<InstanceId>,
     /// The panel a drag popped out, and the screen rectangle its window was
     /// shown at; the desktop adapter opens the window there.
     window_landing: Option<(InstanceId, LogicalRect)>,
@@ -443,6 +445,17 @@ impl WorkspacePanelHost {
         };
         if changed {
             self.invalidate_geometry();
+        }
+    }
+
+    /// Draws `instance` with no card behind it: each tree row it shows has its own see-through
+    /// backing (`begin_row_backings`), the header has one, and a press beside or below the rows
+    /// goes to what is behind the panel. Off gives the card back.
+    pub fn set_row_backings(&mut self, instance: InstanceId, on: bool) {
+        if on {
+            self.row_backings.insert(instance);
+        } else {
+            self.row_backings.remove(&instance);
         }
     }
 
@@ -580,6 +593,7 @@ impl WorkspacePanelHost {
             last_mount_revision: None,
             preview_started: None,
             live_drag: false,
+            row_backings: std::collections::BTreeSet::new(),
             float_on_empty_drop: false,
             window_landing: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1266,6 +1280,7 @@ impl WorkspacePanelHost {
             commands: &mut commands,
             allow_actions,
             unpainted: &mut unpainted,
+            row_backings: &self.row_backings,
         };
         let mut overlays = std::mem::take(&mut self.overlays);
         let reconcile = self.last_mount_frame != Some(frame_number) || self.last_mount_revision != Some(frame.layout.revision);
@@ -2623,6 +2638,7 @@ struct WorkspaceContentHost<'a> {
     commands: &'a mut Vec<HostCommand>,
     allow_actions: bool,
     unpainted: &'a mut Vec<(egui::LayerId, LogicalRect, bool)>,
+    row_backings: &'a std::collections::BTreeSet<InstanceId>,
 }
 
 impl PanelHost for WorkspaceContentHost<'_> {
@@ -2700,12 +2716,16 @@ impl PanelHost for WorkspaceContentHost<'_> {
         let content_context = paint_context.as_ref().unwrap_or(context);
         let start = self.drag_cards.as_ref().map(|_| shape_count(self.ui.ctx(), layer));
         let reach = if section.zone == Zone::Floating && !section.collapsed { self.layout.metrics.floating_grab_reach } else { 0.0 };
+        // No card: the rows stand on the view, each on its own backing. A side card painted for a
+        // window keeps its card, as does a one-row panel.
+        let bare = self.row_backings.contains(&section.instance) && side_card.is_none() && !section.inline && !paint_section.side_strip;
         ui_kit::panel_host_surface_reaching(
             self.ui,
             panel_id,
             paint_bounds,
             section.peek || section.zone == Zone::Floating,
             reach,
+            bare,
             appearance.fill,
             style.paint_palette(appearance),
             |ui, content_clip| {
@@ -2715,8 +2735,15 @@ impl PanelHost for WorkspaceContentHost<'_> {
                 }
                 // A surface response provides semantic focus and owns only the actual
                 // painted card; child controls retain their own accessible responses.
-                let response = ui.interact(paint_bounds, surface_id, egui::Sense::click());
+                // With no card it only hovers, so a press between the rows reaches the view behind.
+                let response = ui.interact(paint_bounds, surface_id, if bare { egui::Sense::hover() } else { egui::Sense::click() });
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, ui.is_enabled(), &presentation.title));
+                if bare {
+                    // The header keeps a backing of its own, under its title and controls.
+                    let header = egui_rect(paint_section.header).intersect(paint_bounds);
+                    let radius = solidcraft_theme::Tokens::get().radius_lg;
+                    ui.painter().rect_filled(header, radius, ui_kit::row_backing_fill());
+                }
                 if section.tabs.len() + section.hidden_tabs.len() > 1 {
                     let mut tablist = ui.new_child(
                         egui::UiBuilder::new()
@@ -2963,7 +2990,7 @@ impl PanelHost for WorkspaceContentHost<'_> {
                 let t = solidcraft_theme::Tokens::get();
                 // The title and its controls share the card background. One
                 // kit separator spans the header, rather than per-control tiles.
-                if !section.inline && !paint_section.side_strip {
+                if !section.inline && !paint_section.side_strip && !bare {
                     let header = egui_rect(paint_section.header);
                     if !section.collapsed {
                         t.secondary_hline(ui.painter(), header.x_range(), header.bottom(), t.dialog_rule);
@@ -2982,6 +3009,9 @@ impl PanelHost for WorkspaceContentHost<'_> {
                 let mut content_ui = ui.new_child(egui::UiBuilder::new().id_salt("content_clip").max_rect(paint_bounds));
                 content_ui.set_clip_rect(content_clip);
                 let content_ui = &mut content_ui;
+                if bare {
+                    ui_kit::begin_row_backings(content_ui.ctx(), content_ui.layer_id());
+                }
                 if let Some(title) = paint_section.header_content {
                     render_slot(
                         content_ui,
@@ -3108,6 +3138,29 @@ impl PanelHost for WorkspaceContentHost<'_> {
                             &mut failure,
                         );
                     }
+                }
+                if bare {
+                    let (mut holes, bottom) = ui_kit::end_row_backings(ui.ctx(), ui.layer_id());
+                    // Below the last row the body is empty view too.
+                    if let (Some(bottom), Some(body)) = (bottom, paint_section.body) {
+                        let body = egui_rect(body);
+                        let below = egui::Rect::from_min_max(egui::pos2(body.left(), bottom.max(body.top())), body.max).intersect(content_clip);
+                        if below.is_positive() {
+                            holes.push(below);
+                        }
+                    }
+                    // The card's edges keep their resize handles.
+                    let inside =
+                        paint_bounds.shrink(solidcraft_theme::Tokens::get().space_8.min(paint_bounds.width().min(paint_bounds.height()) / 4.0));
+                    holes = holes.into_iter().map(|hole| hole.intersect(inside)).filter(|hole| hole.is_positive()).collect();
+                    // Its own layer (a floating card) lets the pointer through there; a card on the
+                    // shared layer takes no press there already (rows take theirs on their backing).
+                    if section.peek || section.zone == Zone::Floating {
+                        let layer = ui.layer_id();
+                        let holes = holes.clone();
+                        ui.ctx().memory_mut(|memory| memory.areas_mut().set_pass_through(layer, holes));
+                    }
+                    ui_kit::publish_see_through(ui.ctx(), paint_bounds, holes);
                 }
                 // Resize must be above content on the card's actual UI/layer. Its
                 // published bounds and scoped ID remain the layout authority's.

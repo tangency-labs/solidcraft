@@ -22,6 +22,9 @@ pub(crate) struct State {
     pub content: Option<Rect>,
     /// The status bar along the window's bottom edge, while it is shown (#7243).
     pub status_bar: Option<Rect>,
+    /// Panels drawn with no card (the Browser with a backing for each row) and the holes in them
+    /// where the pointer is the view's, as the panels drew them in the last pass.
+    pub see_through: Vec<(Rect, Vec<Rect>)>,
 }
 
 /// Register the actual card, so fitting and pointer shielding use the same rectangle.
@@ -134,8 +137,10 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
     rects
 }
 
+/// Whether a panel, menu or window takes the pointer at `p` from the view; not in a hole of a panel
+/// drawn with no card (beside or below the Browser's rows when each has its own backing).
 pub(crate) fn covered(app: &SolveApp, p: egui::Pos2) -> bool {
-    occluding_rects(app, false, true, true).iter().any(|r| r.contains(p))
+    crate::ui_kit::covered_except_holes(&occluding_rects(app, false, true, true), &app.shell.see_through, p)
 }
 
 /// The full workspace remains the anchor for independent controls.

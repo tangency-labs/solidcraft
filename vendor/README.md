@@ -139,6 +139,12 @@ SolidCraft changes to egui and eframe:
   `TextEdit`'s hint, prefix and suffix atoms share its lifted baseline and centred labels in
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
+- `crates/egui/src/memory/mod.rs`, `crates/egui/src/context.rs`: `Areas::set_pass_through(layer,
+  holes)`, holes in a layer (global rectangles, set each pass, used from the next like the
+  widget rectangles) where the pointer goes through it: `Areas::layer_id_at` passes the layer by
+  there and the hit test (`prev_pass_hits`) leaves out its widgets. A layer drawn as separate
+  pieces (SolidCraft's Browser with one backing per row) lets a press between them reach the 3D
+  view behind. Test: `a_hole_in_a_layer_lets_the_pointer_through`.
 
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The

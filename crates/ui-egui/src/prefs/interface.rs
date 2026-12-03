@@ -685,6 +685,13 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         key: "browser_body_features",
                         value: |p| &mut p.browser_body_features,
                     },
+                    // No card: a see-through backing for each row; clicks between them reach the view.
+                    Check {
+                        label: msg!("prefs.browser_row_backings"),
+                        help: msg!("prefs.browser_row_backings_note"),
+                        key: "browser_row_backings",
+                        value: |p| &mut p.browser_row_backings,
+                    },
                 ],
             );
         });

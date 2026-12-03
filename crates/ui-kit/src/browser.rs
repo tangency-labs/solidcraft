@@ -637,12 +637,14 @@ impl<'s> Browser<'s> {
             list.done
         };
         let (done, panel, content_height) = if scroll {
+            // Beside rows that have their own backings the wheel is the view's.
+            let wheel = !ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| crate::pointer_in_see_through_hole(ui.ctx(), at));
             let area = egui::ScrollArea::vertical()
                 .id_salt(base.with("rows"))
                 .min_scrolled_height(0.0)
                 .auto_shrink([false, shrink])
                 // A drag on the rows drags rows: only the bar and the wheel scroll.
-                .scroll_source(egui::scroll_area::ScrollSource { scroll_bar: true, mouse_wheel: true, ..egui::scroll_area::ScrollSource::NONE })
+                .scroll_source(egui::scroll_area::ScrollSource { scroll_bar: true, mouse_wheel: wheel, ..egui::scroll_area::ScrollSource::NONE })
                 .show(ui, body);
             (area.inner, area.inner_rect, area.content_size.y)
         } else {

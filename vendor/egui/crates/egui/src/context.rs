@@ -101,9 +101,13 @@ impl Default for WrappedTextureManager {
 // SolidCraft: shared by `begin_pass` and `Context::widget_hits_at`.
 fn prev_pass_hits(memory: &Memory, widgets: &crate::WidgetRects, pos: Pos2) -> WidgetHits {
     // Areas that are not interactable are click-through: skip them in the hit-test.
+    // SolidCraft: so is a layer where it has a hole at `pos` (`Areas::set_pass_through`).
     let mut layers: Vec<LayerId> = widgets
         .layer_ids()
-        .filter(|layer_id| memory.areas().is_interactable(*layer_id))
+        .filter(|layer_id| {
+            memory.areas().is_interactable(*layer_id)
+                && !memory.areas().passes_through(*layer_id, pos)
+        })
         .collect();
     layers.sort_by(|&a, &b| memory.areas().compare_order(a, b));
     let interact_radius = memory.options.style().interaction.interact_radius;
@@ -5520,6 +5524,58 @@ mod test {
         assert!(!ids_at(pos2(300.0, 250.0)).contains(&button), "not the button");
         let hits = ctx.widget_hits_at(pos2(40.0, 40.0));
         assert_eq!(hits.click.map(|w| w.id), Some(button), "the button over it");
+    }
+
+    /// In a hole of an area's layer the pointer reaches the widgets behind it, and the layer is
+    /// not the one at that point; elsewhere the area keeps the pointer.
+    // SolidCraft
+    #[test]
+    fn a_hole_in_a_layer_lets_the_pointer_through() {
+        use crate::{Area, CentralPanel, Id, LayerId, Order, RawInput, Rect, Sense, pos2, vec2};
+
+        let ctx = Context::default();
+        let card = Rect::from_min_size(pos2(50.0, 50.0), vec2(200.0, 100.0));
+        let hole = Rect::from_min_size(pos2(150.0, 50.0), vec2(100.0, 100.0));
+        let layer = LayerId::new(Order::Middle, Id::unique("card"));
+        let ids = core::cell::Cell::new((Id::NULL, Id::NULL));
+        let run = |holes: bool| {
+            let out = ctx.run_ui(RawInput::default(), |ui| {
+                let back = CentralPanel::default()
+                    .show(ui, |ui| {
+                        ui.interact(ui.max_rect(), ui.scope_id().with("back"), Sense::click())
+                            .id
+                    })
+                    .inner;
+                let row = Area::new(layer.id)
+                    .order(layer.order)
+                    .fixed_pos(card.min)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_min_size(card.size());
+                        ui.interact(card, ui.scope_id().with("row"), Sense::click()).id
+                    })
+                    .inner;
+                if holes {
+                    ui.ctx()
+                        .memory_mut(|m| m.areas_mut().set_pass_through(layer, vec![hole]));
+                }
+                ids.set((back, row));
+            });
+            out.drop_without_applying_deltas();
+        };
+        for _ in 0..3 {
+            run(false);
+        }
+        let (back, row) = ids.get();
+        let (inside, through) = (pos2(80.0, 100.0), pos2(200.0, 100.0));
+        assert_eq!(ctx.layer_id_at(through), Some(layer), "no hole yet");
+        assert_eq!(ctx.widget_hits_at(through).click.map(|w| w.id), Some(row));
+        run(true);
+        assert_eq!(ctx.layer_id_at(inside), Some(layer), "outside the hole");
+        assert_eq!(ctx.widget_hits_at(inside).click.map(|w| w.id), Some(row));
+        assert_ne!(ctx.layer_id_at(through), Some(layer), "the hole");
+        assert_eq!(ctx.widget_hits_at(through).click.map(|w| w.id), Some(back), "what is behind");
+        run(false);
+        assert_eq!(ctx.layer_id_at(through), Some(layer), "a pass without holes leaves it whole");
     }
 
     /// Pointer motion alone may be asked not to schedule a frame; a click still does.

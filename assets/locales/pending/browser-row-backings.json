@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.browser_row_backings": "A backing for each row",
+    "prefs.browser_row_backings_note": "The Browser has no card behind it: each row has its own see-through backing, and a click between the rows reaches the 3D view. Floating panels only."
+  },
+  "ar": {
+    "prefs.browser_row_backings": "خلفية لكل صف",
+    "prefs.browser_row_backings_note": "لا توجد بطاقة خلف المستعرض: لكل صف خلفيته الشفافة، والنقر بين الصفوف يصل إلى العرض ثلاثي الأبعاد. للوحات العائمة فقط."
+  },
+  "de": {
+    "prefs.browser_row_backings": "Ein Hintergrund je Zeile",
+    "prefs.browser_row_backings_note": "Der Browser hat keine Karte dahinter: Jede Zeile hat ihren eigenen durchscheinenden Hintergrund, und ein Klick zwischen die Zeilen erreicht die 3D-Ansicht. Nur für schwebende Panels."
+  },
+  "he": {
+    "prefs.browser_row_backings": "רקע לכל שורה",
+    "prefs.browser_row_backings_note": "אין כרטיס מאחורי עץ התכן: לכל שורה רקע שקוף משלה, ולחיצה בין השורות מגיעה לתצוגת התלת־ממד. ללוחות צפים בלבד."
+  },
+  "ja": {
+    "prefs.browser_row_backings": "行ごとの背景",
+    "prefs.browser_row_backings_note": "ブラウザーの後ろにカードを置かず、各行に半透明の背景を付けます。行と行の間をクリックすると 3D ビューに届きます。フローティングパネルのみ。"
+  },
+  "ko": {
+    "prefs.browser_row_backings": "행마다 배경",
+    "prefs.browser_row_backings_note": "브라우저 뒤에 카드가 없고 각 행에 반투명 배경이 있으며, 행 사이를 클릭하면 3D 뷰로 전달됩니다. 떠 있는 패널에서만 적용됩니다."
+  },
+  "vi": {
+    "prefs.browser_row_backings": "Nền riêng cho từng hàng",
+    "prefs.browser_row_backings_note": "Trình duyệt không có thẻ phía sau: mỗi hàng có nền nửa trong suốt riêng, và nhấp vào giữa các hàng sẽ đến khung nhìn 3D. Chỉ với bảng nổi."
+  },
+  "zh": {
+    "prefs.browser_row_backings": "每行单独背景",
+    "prefs.browser_row_backings_note": "浏览器后面没有卡片：每一行都有自己的半透明背景，点击行与行之间的空白处会作用到三维视图。仅适用于浮动面板。"
+  }
+}

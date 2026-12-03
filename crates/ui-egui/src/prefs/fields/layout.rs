@@ -32,6 +32,10 @@ macro_rules! layout_preferences {
             /// With the History in the Browser, each component lists its features straight under its
             /// row, after its folders, instead of in a History folder. Off by default: the folder.
             browser_history_without_folder: bool = false, PAGE_LAYOUT;
+            /// The Browser floats with no card behind it: each row has its own see-through backing, and
+            /// a click between the rows reaches the 3D view. Floating panels only. Off by default: one
+            /// card behind the whole Browser, as before.
+            browser_row_backings: bool = false, PAGE_LAYOUT;
             /// Folders in the Browser start closed, and placements too whatever "Components start open"
             /// says, and they open only on request (#8768): with their arrow, Expand All or Find in
             /// Browser, which opens just the rows down to its body and closes again the ones the last find

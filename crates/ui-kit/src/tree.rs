@@ -206,6 +206,61 @@ pub fn eye_drag_id() -> egui::Id {
     egui::Id::unique("sc_tree_eye_drag")
 }
 
+/// How opaque a row's own backing is, when rows have one (`begin_row_backings`): the text on it
+/// stays fully opaque.
+pub const ROW_BACKING_OPACITY: f32 = 0.4;
+
+/// The fill of a row's own backing: the panel's colour at [`ROW_BACKING_OPACITY`], whatever the
+/// theme's own panel opacity.
+pub fn row_backing_fill() -> Color32 {
+    let [r, g, b, _] = Tokens::get().toolbar.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, (255.0 * ROW_BACKING_OPACITY).round() as u8)
+}
+
+/// What the rows drawn on one layer gathered while their host had them draw their own backings.
+#[derive(Clone, Default)]
+struct RowBackings {
+    /// Where a row has no backing (beside it, in its band): there the pointer is not the row's.
+    holes: Vec<Rect>,
+    /// The bottom of the lowest row drawn.
+    bottom: Option<f32>,
+}
+
+fn row_backings_id(layer: egui::LayerId) -> egui::Id {
+    egui::Id::unique(("sc_row_backings", layer))
+}
+
+/// The host's side: until [`end_row_backings`], each tree row drawn on `layer` paints its own
+/// see-through backing, as wide as what it shows, instead of sitting on the host's card, and
+/// takes the pointer only there. The host paints no card behind them.
+pub fn begin_row_backings(ctx: &egui::Context, layer: egui::LayerId) {
+    ctx.data_mut(|d| d.insert_temp(row_backings_id(layer), RowBackings::default()));
+}
+
+/// Ends [`begin_row_backings`] on `layer`: the places in the rows' bands that no backing covers,
+/// clipped to what was visible, and the bottom of the lowest row (None when no row was drawn).
+pub fn end_row_backings(ctx: &egui::Context, layer: egui::LayerId) -> (Vec<Rect>, Option<f32>) {
+    ctx.data_mut(|d| d.remove_temp::<RowBackings>(row_backings_id(layer))).map_or((Vec::new(), None), |b| (b.holes, b.bottom))
+}
+
+fn row_backings(ui: &egui::Ui) -> bool {
+    ui.data(|d| d.get_temp::<RowBackings>(row_backings_id(ui.layer_id()))).is_some()
+}
+
+/// Where a row's backing reaches: its left and right edge, from the row's left. Kept from frame to
+/// frame, so the row takes the pointer only on its backing before this frame has laid it out.
+fn backing_span_id(id: egui::Id) -> egui::Id {
+    id.with("sc_row_backing_span")
+}
+
+/// The rectangles of `band` left and right of `backing`, inside `clip` and clear of the scroll
+/// bar's strip at the band's right end (`bar`): where the pointer passes the row by.
+fn holes_beside(band: Rect, backing: Rect, bar: f32, clip: Rect) -> Vec<Rect> {
+    let left = Rect::from_min_max(band.left_top(), pos2(backing.left(), band.bottom()));
+    let right = Rect::from_min_max(pos2(backing.right(), band.top()), pos2(band.right() - bar, band.bottom()));
+    [left, right].into_iter().map(|r| r.intersect(clip)).filter(|r| r.is_positive()).collect()
+}
+
 /// The badge on a row icon's lower right corner: a small circle standing past the icon's edge, kept
 /// clear of the icon by a ring in the panel colour, with the glyph centred in it. A faded row fades
 /// its badge with its label.
@@ -256,15 +311,28 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     // A stable id per row (not the layout position), so a press and its release stay on the
     // same row while rows above open or close.
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    let resp = ui.interact(r, id, Sense::click_and_drag());
+    // With its own backing (`begin_row_backings`) the row takes the pointer only on it, as wide as
+    // it was last laid out; a press beside it goes to what is behind the rows.
+    let backed = row_backings(ui);
+    let span = backed.then(|| ui.data(|d| d.get_temp::<(f32, f32)>(backing_span_id(id)))).flatten();
+    let hit = span.map_or(r, |(left, right)| Rect::from_x_y_ranges((r.left() + left)..=(r.left() + right), r.y_range()).intersect(r));
+    let resp = ui.interact(hit, id, Sense::click_and_drag());
     // While something is dragged (an appearance swatch, drawn under the pointer) `hovered` is
     // off; the row under the pointer still counts, so a drop lands on it.
-    let dragged_over = egui::DragAndDrop::has_any_payload(ui.ctx()) && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
+    let dragged_over = egui::DragAndDrop::has_any_payload(ui.ctx()) && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| hit.contains(p));
     let mut out = RowResp { rect: Some(r), row_id: Some(id), hovered: resp.hovered() || dragged_over, ..Default::default() };
-    if row.selected {
-        ui.painter().rect_filled(r, if row.compact { 0 } else { t.radius_sm.saturating_sub(1) }, solidcraft_theme::TabAccent::current(ui.ctx()).soft);
-    } else if resp.hovered() || row.mark == Mark::Here {
-        ui.painter().rect_filled(r, t.radius_sm.saturating_sub(1), t.hover);
+    // The backing goes under everything the row draws; its width is known once they are laid out.
+    let backing_slot = backed.then(|| ui.painter().add(egui::Shape::Noop));
+    if !backed {
+        if row.selected {
+            ui.painter().rect_filled(
+                r,
+                if row.compact { 0 } else { t.radius_sm.saturating_sub(1) },
+                solidcraft_theme::TabAccent::current(ui.ctx()).soft,
+            );
+        } else if resp.hovered() || row.mark == Mark::Here {
+            ui.painter().rect_filled(r, t.radius_sm.saturating_sub(1), t.hover);
+        }
     }
     // A lit item (selected, or under the pointer in the 3D view): a bar down the left of its row,
     // and a fainter, thinner one on each row leading to it, so the bars trace its branch.
@@ -284,6 +352,8 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.top() + t.space_2), vec2(COLOUR_BAR_W, r.height() - 4.0)), t.radius_sm / 4, colour);
     }
     let mut x = r.left() + if row.compact { t.space_8 + row.depth as f32 * t.space_14 } else { 2.0 + row.depth as f32 * INDENT };
+    // Where the row's own backing starts: at its first control, so it moves in with its depth.
+    let ink_left = x;
     let cy = r.top() + row_height / 2.0;
     // Where the row's depth puts it, whatever controls it has.
     solidcraft_ui_registry::publish_handle(&format!("indent:{handle}"), pos2(x, cy));
@@ -502,7 +572,7 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     let elided = galley.elided;
     solidcraft_ui_registry::publish_rect(&format!("row_label:{handle}"), Rect::from_min_size(pos2(x, cy - galley.size().y / 2.0), galley.size()));
     ui.painter().with_clip_rect(ui.painter().clip_rect().intersect(r)).galley(pos2(x, cy - galley.size().y / 2.0), galley, col);
-    if row.cut {
+    if row.cut && !backed {
         let inside = r.shrink2(vec2(t.space_2, t.space_2));
         let corners = [inside.left_top(), inside.right_top(), inside.right_bottom(), inside.left_bottom(), inside.left_top()];
         ui.painter().add(egui::Shape::dashed_line(&corners, Stroke::new(1.2, t.text_dim), 4.0, 3.0));
@@ -531,6 +601,59 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         icons::paint_icon(ui.painter(), ir, icon, if action_hover { 1.0 } else { 0.6 });
         out.action = resp.clicked() && action_click;
         solidcraft_ui_registry::publish_handle(&format!("action:{handle}"), action_r.center());
+    }
+    if let Some(slot) = backing_slot {
+        // The backing reaches from the first control to the last thing the row shows: its name and
+        // the badges and button after it, or the eye, actions and marks at the row's end.
+        let mut ink_right = x + lw + name_action_width;
+        if !row.badges.is_empty() {
+            ink_right = ink_right.max(bx - 3.0);
+        }
+        if row.eye.is_some() && (row.compact || eye_end) {
+            ink_right = ink_right.max(eye_r.right());
+        }
+        if !row.actions.is_empty() {
+            ink_right = ink_right.max(action_left + action_width * row.actions.len() as f32);
+        }
+        if right < end {
+            ink_right = ink_right.max(end);
+        }
+        let inset = t.space_2.min(r.height() / 4.0);
+        let backing = Rect::from_min_max(
+            pos2((ink_left - t.space_4).max(r.left()), r.top() + inset),
+            pos2((ink_right + t.space_6).min(r.right()).max(ink_left), r.bottom() - inset),
+        );
+        let radius = t.control_radius;
+        let mut shapes = vec![egui::Shape::rect_filled(backing, radius, row_backing_fill())];
+        if row.selected {
+            shapes.push(egui::Shape::rect_filled(backing, radius, solidcraft_theme::TabAccent::current(ui.ctx()).soft));
+        } else if resp.hovered() || row.mark == Mark::Here {
+            shapes.push(egui::Shape::rect_filled(backing, radius, t.hover));
+        }
+        if row.cut {
+            let inside = backing.shrink(t.space_2 / 2.0);
+            let corners = [inside.left_top(), inside.right_top(), inside.right_bottom(), inside.left_bottom(), inside.left_top()];
+            shapes.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.2, t.text_dim), 4.0, 3.0));
+        }
+        ui.painter().set(slot, egui::Shape::Vec(shapes));
+        // Beside the backing the row lets the pointer through; the bands' thin gaps between
+        // backings stay the rows', so the pointer does not flicker between a row and the view.
+        let band = Rect::from_x_y_ranges(r.x_range(), backing.top() - inset..=backing.bottom() + inset);
+        let bar = {
+            let scroll = &ui.spacing().scroll;
+            scroll.bar_width + scroll.bar_inner_margin + scroll.bar_outer_margin
+        };
+        let holes = holes_beside(band, backing, bar.min(r.width() / 4.0), ui.clip_rect());
+        let shown = r.intersect(ui.clip_rect());
+        ui.data_mut(|d| {
+            d.insert_temp(backing_span_id(id), (backing.left() - r.left(), backing.right() - r.left()));
+            let gathered = d.get_temp_mut_or_default::<RowBackings>(row_backings_id(ui.layer_id()));
+            gathered.holes.extend(holes);
+            if shown.is_positive() {
+                gathered.bottom = Some(gathered.bottom.map_or(shown.bottom(), |b| b.max(shown.bottom())));
+            }
+        });
+        solidcraft_ui_registry::publish_rect(&format!("row_backing:{handle}"), backing);
     }
     solidcraft_ui_registry::publish_handle(&format!("row:{handle}"), r.center());
     let tip = match hover_on {

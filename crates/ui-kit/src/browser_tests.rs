@@ -776,3 +776,72 @@ fn a_badge_after_a_cut_off_name_stays_clear_of_the_count() {
         assert!(badge.right() <= count.left(), "{label}: badge {badge:?} overlaps the count {count:?}");
     }
 }
+
+/// Every shape `shapes` holds, those inside a `Shape::Vec` too.
+fn flat_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Shape> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(inner) => inner.iter().for_each(|s| walk(s, out)),
+            other => out.push(other.clone()),
+        }
+    }
+    let mut out = Vec::new();
+    shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut out));
+    out
+}
+
+/// With no card behind the Browser, each row paints its own see-through backing, only as wide as
+/// what it shows and moved in with its depth; its name stays fully opaque, and the rest of its band
+/// is a hole where the pointer is the view's. A row on a card paints no backing of its own.
+#[test]
+fn a_row_with_its_own_backing_hugs_its_name_and_leaves_a_hole_beside_it() {
+    use crate::{ROW_BACKING_OPACITY, begin_row_backings, end_row_backings, row_backing_fill};
+    let ctx = egui::Context::default();
+    let input = || RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0))), ..Default::default() };
+    let row = Row { label: "Housing", name: true, depth: 2, eye: Some(true), eye_left: true, ..Default::default() };
+    solidcraft_ui_registry::clear_handles();
+    let mut gathered = (Vec::new(), None);
+    let mut band = Rect::NOTHING;
+    let out = crate::test_support::raw_frame(&ctx, input(), |ui| {
+        ui.set_width(300.0);
+        begin_row_backings(ui.ctx(), ui.layer_id());
+        band = tree_row(ui, ui.scope_id().with("Housing"), &row).rect.unwrap_or(Rect::NOTHING);
+        gathered = end_row_backings(ui.ctx(), ui.layer_id());
+    });
+    let backing = solidcraft_ui_registry::rect_of("row_backing:Housing").expect("the row has its own backing");
+    let shapes = flat_shapes(&out.shapes);
+    let fill = shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.rect == backing => Some(rect.fill),
+            _ => None,
+        })
+        .expect("the backing is painted");
+    assert_eq!(fill, row_backing_fill());
+    assert_eq!(fill.a(), (255.0 * ROW_BACKING_OPACITY).round() as u8, "40 % opaque");
+    let (name, opaque) = shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Text(text) if text.galley.text() == "Housing" => {
+                Some((shape.visual_bounding_rect(), text.galley.job.sections.iter().all(|s| s.format.color.a() == 255)))
+            }
+            _ => None,
+        })
+        .expect("the name is drawn");
+    assert!(opaque, "the name is drawn fully opaque on its backing");
+    assert!(backing.contains_rect(name), "the backing {backing:?} holds the name {name:?}");
+    assert!(backing.left() > band.left() + 2.0 * 14.0 - 6.0, "moved in with its depth: {backing:?} in {band:?}");
+    assert!(backing.right() < name.right() + 24.0, "as wide as what it shows: {backing:?}, name {name:?}");
+    let (holes, bottom) = gathered;
+    assert!(holes.iter().any(|hole| hole.left() >= backing.right() - 0.5 && hole.width() > 100.0), "a hole beside it: {holes:?}");
+    assert!(holes.iter().all(|hole| !hole.intersects(backing.shrink(0.5))), "no hole on the backing: {holes:?}");
+    assert_eq!(bottom, Some(band.bottom()));
+
+    solidcraft_ui_registry::clear_handles();
+    let out = crate::test_support::raw_frame(&ctx, input(), |ui| {
+        ui.set_width(300.0);
+        tree_row(ui, ui.scope_id().with("Housing"), &row);
+    });
+    assert!(solidcraft_ui_registry::rect_of("row_backing:Housing").is_none(), "on a card, no backing of its own");
+    assert!(!flat_shapes(&out.shapes).iter().any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == row_backing_fill())));
+}

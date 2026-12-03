@@ -1222,6 +1222,14 @@ pub struct Areas {
     ///
     /// The parent sublayer is moved directly above the child sublayers in the ordering.
     sublayers: ahash::HashMap<LayerId, HashSet<LayerId>>,
+
+    /// SolidCraft: holes in a layer, in global coordinates, where the pointer goes through it to
+    /// the layers below (see [`Self::set_pass_through`]). The last pass's, which this pass's hit
+    /// test and [`Self::layer_id_at`] read, and this pass's, which become them at its end.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pass_through: ahash::HashMap<LayerId, Vec<Rect>>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pass_through_current_frame: ahash::HashMap<LayerId, Vec<Rect>>,
 }
 
 impl Areas {
@@ -1281,6 +1289,25 @@ impl Areas {
         }
     }
 
+    /// SolidCraft: inside these `holes` (global coordinates) the pointer goes through `layer_id` to
+    /// the layers below it, as if the layer were not there: [`Self::layer_id_at`] passes it by and
+    /// the hit test leaves out its widgets. For an area that is drawn as separate pieces, so a
+    /// press between them reaches what is behind.
+    ///
+    /// Call this every pass the layer is shown; it takes effect from the next pass, like the
+    /// widget rectangles the hit test uses. A pass that does not call it leaves the layer whole.
+    pub fn set_pass_through(&mut self, layer_id: LayerId, holes: Vec<Rect>) {
+        self.pass_through_current_frame.insert(layer_id, holes);
+    }
+
+    /// SolidCraft: whether the pointer at `pos` (global coordinates) goes through `layer_id`
+    /// (see [`Self::set_pass_through`]).
+    pub fn passes_through(&self, layer_id: LayerId, pos: Pos2) -> bool {
+        self.pass_through
+            .get(&layer_id)
+            .is_some_and(|holes| holes.iter().any(|hole| hole.contains(pos)))
+    }
+
     /// Top-most layer at the given position.
     pub fn layer_id_at(
         &self,
@@ -1288,6 +1315,10 @@ impl Areas {
         layer_to_global: &HashMap<LayerId, TSTransform>,
     ) -> Option<LayerId> {
         for layer in self.order.iter().rev() {
+            // SolidCraft: a hole in the layer (`set_pass_through`).
+            if self.passes_through(*layer, pos) {
+                continue;
+            }
             if self.is_visible(layer)
                 && let Some(state) = self.areas.get(&layer.id)
             {
@@ -1402,11 +1433,16 @@ impl Areas {
             order,
             wants_to_be_on_top,
             sublayers,
+            pass_through,
+            pass_through_current_frame,
             ..
         } = self;
 
         core::mem::swap(visible_areas_last_frame, visible_areas_current_frame);
         visible_areas_current_frame.clear();
+        // SolidCraft: this pass's holes are the next pass's (`set_pass_through`).
+        core::mem::swap(pass_through, pass_through_current_frame);
+        pass_through_current_frame.clear();
 
         order.sort_by_key(|layer| (layer.order, wants_to_be_on_top.contains(layer)));
         wants_to_be_on_top.clear();

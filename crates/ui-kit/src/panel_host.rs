@@ -35,9 +35,11 @@ pub fn panel_host_surface<R>(
     palette: Option<&Tokens>,
     body: impl FnOnce(&mut egui::Ui, egui::Rect) -> R,
 ) -> R {
-    panel_host_surface_reaching(ui, id, bounds, floating, 0.0, fill, palette, body)
+    panel_host_surface_reaching(ui, id, bounds, floating, 0.0, false, fill, palette, body)
 }
 
+/// `bare`: no card at all (no fill, outline or inset); what the body draws stands on the view, each
+/// piece with its own backing (`begin_row_backings`).
 #[allow(clippy::too_many_arguments)]
 pub fn panel_host_surface_reaching<R>(
     ui: &mut egui::Ui,
@@ -45,6 +47,7 @@ pub fn panel_host_surface_reaching<R>(
     bounds: egui::Rect,
     floating: bool,
     reach: f32,
+    bare: bool,
     fill: egui::Color32,
     palette: Option<&Tokens>,
     body: impl FnOnce(&mut egui::Ui, egui::Rect) -> R,
@@ -63,7 +66,9 @@ pub fn panel_host_surface_reaching<R>(
     let paint = |ui: &mut egui::Ui| {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(bounds));
         child.set_clip_rect(clip);
-        container.paint_background(child.painter(), frame, bounds - frame.total_margin());
+        if !bare {
+            container.paint_background(child.painter(), frame, bounds - frame.total_margin());
+        }
         if let Some(tokens) = palette {
             let visuals = child.visuals_mut();
             visuals.override_text_color = Some(tokens.text);
@@ -74,7 +79,9 @@ pub fn panel_host_surface_reaching<R>(
             }
         }
         let result = body(&mut child, content_clip);
-        Container::paint_inset_clipped(child.painter(), bounds, frame, clip);
+        if !bare {
+            Container::paint_inset_clipped(child.painter(), bounds, frame, clip);
+        }
         result
     };
     if floating {
@@ -92,6 +99,67 @@ pub fn panel_host_surface_reaching<R>(
     } else {
         paint(ui)
     }
+}
+
+/// The cards drawn with no backing of their own (`set_row_backings`) and the holes in them, where
+/// the pointer is the view's: this pass's so far, and the last whole pass's, which
+/// [`see_through_cards`] reads.
+#[derive(Clone, Default)]
+struct SeeThrough {
+    pass: u64,
+    current: Vec<(egui::Rect, Vec<egui::Rect>)>,
+    last: Vec<(egui::Rect, Vec<egui::Rect>)>,
+}
+
+fn see_through_id() -> egui::Id {
+    egui::Id::unique("sc_see_through_cards")
+}
+
+/// Records that `card` was drawn this pass with no backing, and where in it (`holes`) the pointer
+/// goes to the view behind.
+pub fn publish_see_through(ctx: &egui::Context, card: egui::Rect, holes: Vec<egui::Rect>) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let seen = d.get_temp_mut_or_default::<SeeThrough>(see_through_id());
+        if seen.pass != pass {
+            seen.last = if seen.pass + 1 == pass { std::mem::take(&mut seen.current) } else { Vec::new() };
+            seen.current.clear();
+            seen.pass = pass;
+        }
+        seen.current.push((card, holes));
+    });
+}
+
+/// The cards with no backing the last whole pass drew, each with its holes
+/// ([`publish_see_through`]): what egui's own hit test reads, the last pass's widgets.
+pub fn see_through_cards(ctx: &egui::Context) -> Vec<(egui::Rect, Vec<egui::Rect>)> {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<SeeThrough>(see_through_id()))
+        .map(|seen| {
+            if seen.pass == pass {
+                seen.last
+            } else if seen.pass + 1 == pass {
+                seen.current
+            } else {
+                Vec::new()
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `at` is in a hole of a card drawn with no backing ([`see_through_cards`]).
+pub fn pointer_in_see_through_hole(ctx: &egui::Context, at: egui::Pos2) -> bool {
+    see_through_cards(ctx).iter().any(|(_, holes)| holes.iter().any(|hole| hole.contains(at)))
+}
+
+/// Whether a rectangle of `covers` holds `at`, leaving out a card with no backing
+/// ([`see_through_cards`]) where `at` is in one of its holes. Only the card's own rectangle is
+/// left out: a window or menu over the hole still covers it.
+pub fn covered_except_holes(covers: &[egui::Rect], see_through: &[(egui::Rect, Vec<egui::Rect>)], at: egui::Pos2) -> bool {
+    let same = |a: egui::Rect, b: egui::Rect| (a.min - b.min).abs().max_elem() <= 1.0 && (a.max - b.max).abs().max_elem() <= 1.0;
+    covers
+        .iter()
+        .any(|cover| cover.contains(at) && !see_through.iter().any(|(card, holes)| same(*card, *cover) && holes.iter().any(|hole| hole.contains(at))))
 }
 
 /// Actual accessible egui targets, with IDs independent of ordering and labels.

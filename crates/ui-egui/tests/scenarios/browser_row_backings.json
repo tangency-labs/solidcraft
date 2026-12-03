@@ -1,0 +1,23 @@
+[
+  {"note": "A backing for each row (Preferences › Layout): with floating panels the Browser has no card behind it. Each row has its own see-through backing, only as wide as what it shows, and a click beside it reaches the 3D view behind. The model is fitted clear of the Browser, so the view picks nothing there."},
+  {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 40, "width": 20, "height": 5, "body_name": "Plate"}}},
+  {"call": "ui.prefs", "params": {"browser_row_backings": true}},
+  {"frames": 3},
+  {"expect": {"prefs": {"browser_row_backings": true}, "browser_has": ["Plate"], "browser_selected": false}},
+
+  {"note": "The middle of Plate's row is past its short name's backing: the click is the view's."},
+  {"click": {"browser": "Plate"}},
+  {"expect": {"browser_selected": false}},
+
+  {"note": "On its backing, where its depth puts it, the row is the Browser's."},
+  {"click": {"handle": "indent:Plate"}},
+  {"expect": {"browser_selected": true}},
+  {"key": "Escape"},
+  {"expect": {"browser_selected": false}},
+
+  {"note": "Off again, the card is back and the whole row is the Browser's."},
+  {"call": "ui.prefs", "params": {"browser_row_backings": false}},
+  {"frames": 3},
+  {"click": {"browser": "Plate"}},
+  {"expect": {"browser_selected": true}}
+]

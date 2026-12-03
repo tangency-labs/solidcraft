@@ -1502,6 +1502,11 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
                 host.set_header_action_trailing(history.clone(), action);
             }
             host.set_header_content(InstanceId("browser".into()), browser_header);
+            // No card behind the Browser, a backing for each row (Preferences › Layout), with floating panels.
+            host.set_row_backings(
+                InstanceId("browser".into()),
+                app.preferences.browser_row_backings && app.ui.layout == crate::ui_kit::LayoutMode::Floating,
+            );
             // The open search box holds the magnifier.
             host.set_header_action_visible(InstanceId("browser".into()), ControlId("magnifier".into()), browser_header.is_none());
             host.set_live_drag(app.preferences.live_panel_drag_preview);
@@ -1849,6 +1854,8 @@ impl crate::SolveApp {
         self.shell.browser = None;
         self.shell.history = None;
         self.shell.workspace_panels.clear();
+        // The view, drawn next, reads the holes the panels left last pass, as egui's hit test does.
+        self.shell.see_through = crate::ui_kit::see_through_cards(ui.ctx());
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);

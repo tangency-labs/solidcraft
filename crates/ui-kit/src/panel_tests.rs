@@ -2308,3 +2308,34 @@ fn a_dialog_replaced_on_the_next_frame_opens_docked_and_one_hidden_a_frame_stays
     owned_dock_frame(&ctx, None);
     assert_eq!(dock_frame(&ctx, true), egui::Vec2::ZERO);
 }
+
+/// A card drawn with no backing (the Browser with one per row) takes the pointer from the view
+/// everywhere but its holes; anything else over the same point (a window over the hole) still does,
+/// and only the last whole pass's holes count.
+#[test]
+fn a_hole_in_a_card_with_no_backing_gives_the_pointer_to_the_view() {
+    let card = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 300.0));
+    let hole = egui::Rect::from_min_size(egui::pos2(120.0, 40.0), egui::vec2(80.0, 20.0));
+    let window = egui::Rect::from_min_size(egui::pos2(100.0, 30.0), egui::vec2(60.0, 60.0));
+    let see_through = [(card, vec![hole])];
+    let (in_hole, on_row) = (egui::pos2(190.0, 50.0), egui::pos2(60.0, 50.0));
+    assert!(!covered_except_holes(&[card], &see_through, in_hole), "the hole is the view's");
+    assert!(covered_except_holes(&[card], &see_through, on_row), "the row is the card's");
+    assert!(covered_except_holes(&[card], &[], in_hole), "a card with backing covers all of it");
+    assert!(covered_except_holes(&[card, window], &see_through, egui::pos2(130.0, 50.0)), "a window over the hole still covers it");
+
+    let ctx = crate::test_support::context();
+    let pass = |publish: bool| {
+        raw_frame(&ctx, egui::RawInput::default(), |ui| {
+            if publish {
+                publish_see_through(ui.ctx(), card, vec![hole]);
+            }
+        });
+    };
+    pass(true);
+    assert!(pointer_in_see_through_hole(&ctx, in_hole), "read after the pass that drew it");
+    assert!(!pointer_in_see_through_hole(&ctx, on_row));
+    pass(false);
+    pass(false);
+    assert!(!pointer_in_see_through_hole(&ctx, in_hole), "a card no longer drawn has no holes");
+}
