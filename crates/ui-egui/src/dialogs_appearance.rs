@@ -206,6 +206,9 @@ pub struct Ap {
     /// `applied` came from a live preview (a swatch or colour change): the next change replaces it
     /// and Cancel takes it back, so OK leaves one undo step.
     pub live: bool,
+    /// Whether the user has edited any look parameter in this dialog session since opening or
+    /// committing, so picking or changing targets previews the look right away.
+    pub touched: bool,
     /// What the last drop or Apply did.
     pub note: Option<String>,
 }
@@ -248,6 +251,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 remove_override: false,
                 applied: None,
                 live: false,
+                touched: false,
                 note: None,
             }),
             vec![SelInput::new("Objects", if faces { FACES } else { BODIES }, true)],
@@ -403,15 +407,21 @@ fn look_state(k: &Ap) -> LookState {
     (hex(k.color), k.opacity, k.pbr, k.look.clone(), k.preset_id.clone())
 }
 
+fn revert_live(app: &mut SolveApp, k: &mut Ap) {
+    if std::mem::take(&mut k.live) {
+        let _ = app.run("edit.undo", json!({}));
+    }
+    k.applied = None;
+}
+
 /// Shows the look on the picked objects now (as Fusion does): the earlier preview is taken back
 /// first, so the whole dialog is one undo step.
 fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
     let Some(p) = selected_params(k, picked) else { return };
-    if k.live {
-        let _ = app.run("edit.undo", json!({}));
-        k.live = false;
-        k.applied = None;
+    if k.live && k.applied.as_ref() == Some(&p) {
+        return;
     }
+    revert_live(app, k);
     k.note = Some(match app.run("appearance.assign", p.clone()) {
         Ok(_) => {
             k.applied = Some(p);
@@ -424,18 +434,33 @@ fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
 
 /// Cancel: takes back the live preview.
 pub fn cancelled(app: &mut SolveApp, k: &mut Ap) {
-    if std::mem::take(&mut k.live) {
-        let _ = app.run("edit.undo", json!({}));
-    }
+    revert_live(app, k);
+    k.touched = false;
 }
 
-/// Previews the look on the picked objects if the user changed it since `before`.
-fn live_if_changed(app: &mut SolveApp, k: &mut Ap, inputs: &[SelInput], before: &LookState) {
-    if look_state(k) != *before && !k.remove_override && !k.local.materials {
-        let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
-        if !picked.is_empty() || k.component.is_some() {
+/// Previews the look on the picked objects whenever the look or target changes while a look edit
+/// or active live preview is in progress; reverts any live preview when targets become empty.
+fn sync_live_preview(app: &mut SolveApp, k: &mut Ap, inputs: &[SelInput], before: &LookState) {
+    if look_state(k) != *before {
+        k.touched = true;
+    }
+    if k.remove_override || k.local.materials {
+        if k.live {
+            revert_live(app, k);
+        }
+        return;
+    }
+    let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+    match selected_params(k, &picked) {
+        None => {
+            if k.live {
+                revert_live(app, k);
+            }
+        }
+        Some(p) if (k.touched || k.live) && k.applied.as_ref() != Some(&p) => {
             live_apply(app, k, &picked);
         }
+        Some(_) => {}
     }
 }
 
@@ -516,39 +541,43 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
             && let Some(p) = selected_params(k, &picked)
         {
             k.remove_override = false;
+            k.touched = false;
             if k.applied.as_ref() == Some(&p) {
                 k.live = false;
                 k.note = Some("Appearance applied".into());
-                return;
+            } else {
+                revert_live(app, k);
+                k.note = Some(match app.run("appearance.assign", p.clone()) {
+                    Ok(_) => {
+                        k.applied = Some(p);
+                        "Appearance applied".into()
+                    }
+                    Err(e) => e,
+                });
             }
-            k.note = Some(match app.run("appearance.assign", p.clone()) {
-                Ok(_) => {
-                    k.applied = Some(p);
-                    k.live = false;
-                    "Appearance applied".into()
-                }
-                Err(e) => e,
-            });
         }
         if ui_kit::button(ui, "Remove override", ui_kit::Button::Enabled(has_target))
             .backing_on_hover_text(solidcraft_ui_text::tr_label("Restore the inherited component or physical material appearance"))
             .clicked()
             && let Some(p) = clear_params(k, &picked)
         {
+            revert_live(app, k);
             k.note = Some(match app.run("appearance.assign", p) {
                 Ok(_) => {
                     k.remove_override = true;
                     k.applied = None;
-                    k.live = false;
+                    k.touched = false;
                     "Inherited appearance restored".into()
                 }
                 Err(e) => e,
             });
         }
     });
-    live_if_changed(app, k, inputs, &before);
-    crate::dialogs_library::rows(app, ui, k, inputs);
-    let before = look_state(k);
+    sync_live_preview(app, k, inputs, &before);
+    let mut before = look_state(k);
+    if crate::dialogs_library::rows(app, ui, k, inputs) {
+        before = look_state(k);
+    }
     // In this design.
     let used = in_design(app);
     if !used.is_empty() {
@@ -607,6 +636,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
         );
         ui.add_enabled_ui(available, |ui| {
             let response = ui_kit::color_swatch(ui, egui::Id::unique(("ap_lib", *i)), c32(l.color, l.opacity), picked_look, &tip, (*l).clone());
+            crate::scenario::publish_handle(&format!("appearance:swatch:{}", l.name), response.rect.center());
             if let Some(preset) = &l.preset {
                 crate::scenario::publish_handle(&format!("appearance:preset:{}", preset.id), response.rect.center());
             }
@@ -624,30 +654,32 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
     if released && let Some(look) = egui::DragAndDrop::take_payload::<Look>(ui.ctx()) {
         if let Err(error) = choose_look(k, &look) {
             k.note = Some(error);
-            return false;
-        }
-        let targets = drop_target(app, k.faces);
-        if let Some(mut p) = apply_params(&targets, look.color, look.opacity, k.look.as_deref(), look.pbr) {
-            if let Some(pbr) = look.pbr {
-                p["pbr"] = json!(pbr);
-            }
-            if let Some(id) = &k.preset_id {
-                if let Some(object) = p.as_object_mut() {
-                    object.remove("name");
+        } else {
+            let targets = drop_target(app, k.faces);
+            if let Some(mut p) = apply_params(&targets, look.color, look.opacity, k.look.as_deref(), look.pbr) {
+                if let Some(pbr) = look.pbr {
+                    p["pbr"] = json!(pbr);
                 }
-                p["appearance"] = json!(id);
-            }
-            k.note = Some(match app.run("appearance.assign", p.clone()) {
-                Ok(_) => {
-                    k.applied = Some(p);
-                    k.live = false;
-                    format!("{} on {}", look.name, target_names(&targets))
+                if let Some(id) = &k.preset_id {
+                    if let Some(object) = p.as_object_mut() {
+                        object.remove("name");
+                    }
+                    p["appearance"] = json!(id);
                 }
-                Err(e) => e,
-            });
+                revert_live(app, k);
+                k.note = Some(match app.run("appearance.assign", p.clone()) {
+                    Ok(_) => {
+                        k.applied = Some(p);
+                        k.touched = false;
+                        before = look_state(k);
+                        format!("{} on {}", look.name, target_names(&targets))
+                    }
+                    Err(e) => e,
+                });
+            }
         }
     }
-    live_if_changed(app, k, inputs, &before);
+    sync_live_preview(app, k, inputs, &before);
     if let Some(n) = &k.note {
         ui_kit::text(ui, n, ui_kit::Text::Report("appearance_status", false));
     }
@@ -979,6 +1011,8 @@ mod tests {
             assert!(crate::scenario::handle_at(handle).is_some(), "missing {handle}");
         }
         let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Appearance") };
+        k.live = false;
+        k.touched = false;
         k.component = Some("Example component".into());
         k.note = Some("Appearance applied".into());
         h.frames(4);
@@ -1213,7 +1247,18 @@ mod tests {
                 h.step(&json!({"click":{"handle":"appearance:pbr"}})).unwrap();
                 assert_eq!(pbr(&h.app.session.doc), Some(None), "faces={faces}: the second change shows too");
                 assert_eq!(h.app.session.undo.len(), before + 1, "two changes, one undo step");
-                assert!(h.app.highlighted().is_empty(), "no blue over the previewed colour");
+                assert!(!h.app.highlighted().is_empty(), "selection stays active during Appearance preview");
+                let hl = crate::viewport::build_highlight(&h.app).merged();
+                assert!(
+                    hl.tris.is_empty()
+                        && hl.selected_planned.is_empty()
+                        && hl.selected_blocks.is_empty()
+                        && hl.selected_instanced.is_empty()
+                        && hl.selected_face_instanced.is_empty()
+                        && hl.recoloured.is_empty(),
+                    "faces={faces}: no fill over the previewed colour"
+                );
+                assert!(!hl.lines.is_empty(), "faces={faces}: outline remains visible during preview");
                 if how == "Escape" {
                     h.step(&json!({"key":"Escape"})).unwrap();
                 } else {
@@ -1320,5 +1365,184 @@ mod tests {
             a.run("edit.undo", json!({})).unwrap();
             assert_eq!(a.session.doc, original);
         }
+    }
+
+    #[test]
+    fn live_preview_follows_target_changes_reverts_removed_targets_and_clears_on_command_switch() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Body1"})).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Body2"})).unwrap();
+        let before = h.app.session.undo.len();
+        h.app.start("appearance.assign");
+        h.frames(3);
+        let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+        k.search = "ABS - Red".into();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"appearance:swatch:ABS - Red"}})).unwrap();
+        assert_eq!(h.app.session.undo.len(), before, "no target picked yet: doc remains untouched");
+        assert!(h.app.session.doc.appearances.bodies.is_empty());
+
+        // Picking Body1 after choosing a swatch immediately previews on Body1.
+        let mut d = h.app.dialog.take().unwrap();
+        d.pick(&h.app.session, Sel::Body { name: "Body1".into() });
+        h.app.dialog = Some(d);
+        h.frames(2);
+        assert_eq!(h.app.session.doc.appearances.bodies.get("Body1").map(|l| l.color), Some([196, 40, 40]));
+        assert_eq!(h.app.session.undo.len(), before + 1);
+
+        // Adding Body2 previews on both bodies with a single undo step.
+        let mut d = h.app.dialog.take().unwrap();
+        d.pick(&h.app.session, Sel::Body { name: "Body2".into() });
+        h.app.dialog = Some(d);
+        h.frames(2);
+        assert_eq!(h.app.session.doc.appearances.bodies.get("Body1").map(|l| l.color), Some([196, 40, 40]));
+        assert_eq!(h.app.session.doc.appearances.bodies.get("Body2").map(|l| l.color), Some([196, 40, 40]));
+        assert_eq!(h.app.session.undo.len(), before + 1);
+
+        // Removing Body1 reverts Body1 cleanly while keeping Body2 previewed.
+        let mut d = h.app.dialog.take().unwrap();
+        d.remove_listed(&h.app.session, 0, 0, &Sel::Body { name: "Body1".into() });
+        h.app.dialog = Some(d);
+        h.frames(2);
+        assert!(!h.app.session.doc.appearances.bodies.contains_key("Body1"));
+        assert_eq!(h.app.session.doc.appearances.bodies.get("Body2").map(|l| l.color), Some([196, 40, 40]));
+        assert_eq!(h.app.session.undo.len(), before + 1);
+
+        // Clearing Objects reverts Body2 cleanly without leaving dirty undo entries.
+        h.step(&json!({"click":{"handle":"dialog:clear:Objects"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.doc.appearances.bodies.is_empty());
+        assert_eq!(h.app.session.undo.len(), before);
+
+        // Re-picking Body1 resumes live preview, then switching Apply To -> Faces reverts Body1.
+        let mut d = h.app.dialog.take().unwrap();
+        d.pick(&h.app.session, Sel::Body { name: "Body1".into() });
+        h.app.dialog = Some(d);
+        h.frames(2);
+        assert_eq!(h.app.session.doc.appearances.bodies.get("Body1").map(|l| l.color), Some([196, 40, 40]));
+        h.step(&json!({"click":{"handle":"dialog:Apply To"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"dialog:Apply To:Faces"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.doc.appearances.bodies.is_empty());
+        assert_eq!(h.app.session.undo.len(), before);
+
+        // Picking a face previews on that face; starting another command cancels the live preview.
+        let mut d = h.app.dialog.take().unwrap();
+        d.pick(&h.app.session, Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(5.0, 5.0, 10.0) });
+        h.app.dialog = Some(d);
+        h.frames(2);
+        assert_eq!(h.app.session.doc.appearances.faces.len(), 1);
+        assert_eq!(h.app.session.undo.len(), before + 1);
+        h.app.start("solid.box");
+        assert!(h.app.session.doc.appearances.faces.is_empty());
+        assert_eq!(h.app.session.undo.len(), before);
+    }
+
+    #[test]
+    fn editing_color_opacity_pbr_and_applying_live_previews_with_outline_only_highlight() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        let before = h.app.session.undo.len();
+        h.app.start("appearance.assign");
+        h.frames(3);
+        assert_eq!(h.app.session.undo.len(), before, "opening dialog does not mutate doc");
+        assert!(h.app.session.doc.appearances.bodies.is_empty());
+        let initial_hl = crate::viewport::build_highlight(&h.app).merged();
+        assert!(initial_hl.tris.is_empty() && initial_hl.selected_blocks.is_empty() && !initial_hl.lines.is_empty(), "outline-only before edits");
+
+        // Edit color + opacity via Hex field.
+        h.step(&json!({"click":{"handle":"dialog:color:Colour"}})).unwrap();
+        h.step(&json!({"click":{"handle":"color:format:Hex"}})).unwrap();
+        h.step(&json!({"click":{"handle":"color:hex"}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true,"ctrl":true})).unwrap();
+        h.frame_with(vec![egui::Event::Paste("#11223380".into())]);
+        h.frames(2);
+        let look = h.app.session.doc.appearances.bodies.get("Body1").unwrap();
+        assert_eq!(look.color, [0x11, 0x22, 0x33]);
+        assert!((look.opacity - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(h.app.session.undo.len(), before + 1);
+
+        // Toggle PBR opaque surface response and adjust parameters.
+        h.step(&json!({"click":{"handle":"appearance:pbr"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.doc.appearances.bodies["Body1"].pbr.is_some());
+        assert_eq!(h.app.session.doc.appearances.bodies["Body1"].opacity, 1.0);
+        if let Some(Kind::Appearance(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            k.pbr = Some(PbrParameters::new(0.85, 0.2, 1.6).unwrap());
+        }
+        h.frames(2);
+        assert_eq!(h.app.session.doc.appearances.bodies["Body1"].pbr.unwrap().metallic(), 0.85);
+        assert_eq!(h.app.session.undo.len(), before + 1);
+
+        // Apply to selection keeps outline-only highlight (no obscuring fill) and leaves 1 undo step.
+        h.step(&json!({"widget":"Apply to selection"})).unwrap();
+        assert_eq!(h.app.session.undo.len(), before + 1);
+        let Kind::Appearance(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("appearance editor") };
+        assert!(!k.live);
+        let applied_hl = crate::viewport::build_highlight(&h.app).merged();
+        assert!(
+            applied_hl.tris.is_empty() && applied_hl.selected_blocks.is_empty() && !applied_hl.lines.is_empty(),
+            "outline-only highlight stays active after Apply to selection"
+        );
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.undo.len(), before + 1);
+    }
+
+    #[test]
+    fn local_library_entry_click_live_previews_and_cancel_or_remove_override_leaves_clean_history() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        let path = h.dir.join("preview-library.json").to_string_lossy().into_owned();
+        let mut source = Session::default();
+        source.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+        source
+            .execute(
+                "appearance.assign",
+                &json!({"bodies":["Body1"],"appearance":"Emerald coat","color":[20,160,90],"opacity":1.0,"pbr":{"metallic":0.2,"roughness":0.3,"dielectric_ior":1.5}}),
+            )
+            .unwrap();
+        source.execute("library.export", &json!({"path":path})).unwrap();
+
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        let before = h.app.session.undo.len();
+        h.app.start("appearance.assign");
+        if let Some(Kind::Appearance(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            k.local.path = path;
+        }
+        h.frames(3);
+        h.step(&json!({"widget":"Load library"})).unwrap();
+        h.step(&json!({"click":{"handle":"library:entry:0"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.appearances.bodies.get("Body1").map(|l| l.color), Some([20, 160, 90]));
+        assert_eq!(h.app.session.undo.len(), before + 1);
+
+        // Cancel reverts the local-library live preview cleanly.
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert!(h.app.session.doc.appearances.bodies.is_empty());
+        assert_eq!(h.app.session.undo.len(), before);
+
+        // Remove override after a live edit leaves a single undo step and keeps outline-only highlight.
+        h.app.run("appearance.assign", json!({"bodies":["Body1"],"color":"#123456"})).unwrap();
+        let with_look = h.app.session.undo.len();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        h.frames(3);
+        let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+        k.search = "ABS - Red".into();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"appearance:swatch:ABS - Red"}})).unwrap();
+        assert_eq!(h.app.session.doc.appearances.bodies["Body1"].color, [196, 40, 40]);
+        h.step(&json!({"widget":"Remove override"})).unwrap();
+        assert!(!h.app.session.doc.appearances.bodies.contains_key("Body1"));
+        assert_eq!(h.app.session.undo.len(), with_look + 1);
+        let hl = crate::viewport::build_highlight(&h.app).merged();
+        assert!(hl.tris.is_empty() && hl.selected_blocks.is_empty() && !hl.lines.is_empty());
     }
 }

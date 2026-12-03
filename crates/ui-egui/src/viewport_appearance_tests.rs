@@ -1226,3 +1226,115 @@ fn a_failed_sketch_is_not_drawn_while_the_model_cannot_be_placed() {
     h.app.session.pending_moves.remove(&part);
     assert!(sketch_lines_in(&h.app, t.sketch_lost) > 0, "placed again");
 }
+
+#[test]
+fn appearance_dialog_suppresses_selection_and_hover_fill_while_keeping_distinct_outlines_and_restores_on_close() {
+    use solidcraft_engine::Sel;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.ui.ground_shadow = false;
+    h.app.set_origin_shown(false);
+    h.app.viewport.suspend_refinement = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Body2"})).unwrap();
+    h.app.viewport.gpu =
+        Some(super::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+    let top_face = Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(5.0, 5.0, 10.0) };
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    h.frame();
+
+    let has_fill = |sc: &crate::gpu::GpuScene| {
+        !sc.tris.is_empty()
+            || !sc.open_tris.is_empty()
+            || !sc.selected_planned.is_empty()
+            || !sc.selected_blocks.is_empty()
+            || !sc.selected_instanced.is_empty()
+            || !sc.selected_face_instanced.is_empty()
+            || !sc.hover_planned.is_empty()
+            || !sc.hover_blocks.is_empty()
+            || !sc.hover_instanced.is_empty()
+            || !sc.hover_faces.is_empty()
+            || !sc.hover_face_instanced.is_empty()
+            || !sc.recoloured.is_empty()
+            || sc.hover_body.is_some()
+    };
+
+    let normal_body = super::build_highlight(&h.app).merged();
+    assert!(has_fill(&normal_body), "normal body selection uses fill highlight");
+
+    // Open Appearance: body selection uses outline-only highlight (all 12 edges), zero fill.
+    let key_normal = super::highlight_key(&h.app);
+    h.app.start("appearance.assign");
+    h.frame();
+    assert_ne!(super::highlight_key(&h.app), key_normal, "opening Appearance invalidates highlight cache");
+    let body_outlines = super::build_highlight(&h.app).merged();
+    assert!(!has_fill(&body_outlines), "Appearance suppresses opaque selection fill on selected body");
+    assert!(!body_outlines.lines.is_empty(), "selected body draws edge outlines");
+
+    // Hovering Body2 (body and face) also emits outline-only feedback with zero fill.
+    h.app.viewport.hover_bodies = vec!["Body2".into()];
+    let body_plus_hover = super::build_highlight(&h.app).merged();
+    assert!(!has_fill(&body_plus_hover), "Appearance suppresses hover body fill");
+    assert!(body_plus_hover.lines.len() > body_outlines.lines.len(), "hovered body adds outline edges");
+    h.app.viewport.hover_bodies.clear();
+    h.app.viewport.hover = Some(super::Hit::Face { body: "Body2".into(), index: 0, point: Vec3::new(35.0, 5.0, 10.0) });
+    let body_plus_face_hover = super::build_highlight(&h.app).merged();
+    assert!(!has_fill(&body_plus_face_hover), "Appearance suppresses hover face fill");
+    assert!(body_plus_face_hover.lines.len() > body_outlines.lines.len(), "hovered face adds outline edges");
+    h.app.viewport.hover = None;
+
+    // Selecting a single face draws fewer outline edges than the whole body, with zero fill.
+    crate::dialogs::cancel(&mut h.app);
+    h.app.session.selection = vec![top_face];
+    h.app.start("appearance.assign");
+    h.frame();
+    let face_outlines = super::build_highlight(&h.app).merged();
+    assert!(!has_fill(&face_outlines), "Appearance suppresses opaque selection fill on selected face");
+    assert!(!face_outlines.lines.is_empty(), "selected face draws boundary edges");
+    assert!(face_outlines.lines.len() < body_outlines.lines.len(), "single face outline has fewer edges than whole body");
+
+    // Closing Appearance restores normal selection fill.
+    crate::dialogs::cancel(&mut h.app);
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    h.frame();
+    let restored = super::build_highlight(&h.app).merged();
+    assert!(has_fill(&restored), "closing Appearance restores normal selection fill");
+}
+
+#[test]
+fn appearance_dialog_outlines_edgeless_sphere_without_fill() {
+    use solidcraft_engine::Sel;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.ui.ground_shadow = false;
+    h.app.set_origin_shown(false);
+    h.app.viewport.suspend_refinement = true;
+    h.app.run("solid.sphere", json!({"radius": 10})).unwrap();
+    h.app.fit_view();
+    let mesh = crate::open_meshing::session_world(&h.app.session).bodies[0].mesh();
+    assert!(!super::has_pickable_outline(&mesh), "sphere has no pickable B-rep edges");
+
+    for sel in [Sel::Body { name: "Body1".into() }, Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(10.0, 0.0, 0.0) }] {
+        h.app.session.selection = vec![sel];
+        h.app.start("appearance.assign");
+        h.frame();
+        let hl = super::build_highlight(&h.app).merged();
+        assert!(
+            hl.tris.is_empty()
+                && hl.selected_planned.is_empty()
+                && hl.selected_blocks.is_empty()
+                && hl.selected_instanced.is_empty()
+                && hl.selected_face_instanced.is_empty()
+                && hl.recoloured.is_empty(),
+            "edgeless sphere must not get opaque fill during Appearance"
+        );
+        assert!(!hl.lines.is_empty(), "edgeless sphere draws silhouette contour outline");
+
+        let before = super::highlight_key(&h.app);
+        h.app.cam.yaw += 0.4;
+        assert_ne!(super::highlight_key(&h.app), before, "orbiting updates edgeless silhouette key");
+        crate::dialogs::cancel(&mut h.app);
+    }
+}
