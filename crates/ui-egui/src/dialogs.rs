@@ -5934,9 +5934,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     sync_reach(app, &mut d);
-    targets::sync(&app.session, &mut d);
     auto_operation(app, &mut d);
     crate::op_auto::update(app, &mut d, ctx);
+    // After the operation is chosen: Target Bodies come and go with it in the same frame, so the
+    // rows below (OK among them) don't move a frame later, under a click aimed at them.
+    targets::sync(&app.session, &mut d);
     d.sync_thread(&app.session);
     d.sync_material(&app.session);
     update_measure(app, &mut d);
