@@ -497,7 +497,7 @@ fn perforated_sheet_hole_a_later_fold_runs_through_weighs_as_the_same_hole_cut_a
 }
 
 /// The session's first body's volume, centre and inertia at unit density, integrated by SMLib on
-/// its exact faces (at `solidcore_ops::isolated::MEASURE_ACCURACY`, 1e-8).
+/// its exact faces (at `solidcraft_smlib::MEASURE_ACCURACY`, 1e-8).
 fn exact_mass(s: &Session) -> solidcraft_geom::MassProperties {
     let state = s.model.state();
     let m = state.bodies[0].body.smlib().unwrap().mass_properties(1e-8).unwrap();

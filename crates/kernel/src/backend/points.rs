@@ -4,7 +4,8 @@
 use solidcore_ops::{measure, pick};
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Vec3};
-use solidcraft_kernel_api::points::{Distance, EdgeEnd, PointSetSummary, Points, PointsRefused};
+use solidcraft_features_holes::ops::hole_spacing;
+use solidcraft_kernel_api::points::{Distance, EdgeEnd, HoleSpacing, PitchCircle, PointSetSummary, Points, PointsRefused, SpacingPattern};
 
 use super::Solidcore;
 
@@ -14,12 +15,32 @@ fn refused(e: solidcore_ops::Error) -> PointsRefused {
 }
 
 impl Points for Solidcore {
-    fn point_distance(&self, a: [f64; 3], b: [f64; 3]) -> Result<Distance, PointsRefused> {
-        measure::point_distance(a, b).map(|d| Distance { value: d.value, bound: d.bound }).map_err(refused)
+    fn hole_spacing(&self, items: &[([f64; 3], [f64; 3])]) -> Result<HoleSpacing, PointsRefused> {
+        let s = hole_spacing::spacing(items).map_err(refused)?;
+        Ok(HoleSpacing {
+            pattern: match s.pattern {
+                hole_spacing::Pattern::Line => SpacingPattern::Line,
+                hole_spacing::Pattern::Circle => SpacingPattern::Circle,
+                hole_spacing::Pattern::None => SpacingPattern::None,
+            },
+            order: s.order,
+            gaps: s.gaps,
+            gap_points: s.gap_points,
+            span: s.span,
+            even: s.even,
+            pitch: s.pitch,
+            odd_gaps: s.odd_gaps,
+            circle: s.circle.map(|c| PitchCircle {
+                diameter: c.diameter,
+                centre: c.centre,
+                angles_deg: c.angles_deg,
+                angle_pitch_deg: c.angle_pitch_deg,
+            }),
+        })
     }
 
-    fn best_fit_plane(&self, points: &[[f64; 3]], tolerance: f64) -> Result<Option<([f64; 3], [f64; 3])>, PointsRefused> {
-        measure::best_fit_plane(points, tolerance).map_err(refused)
+    fn point_distance(&self, a: [f64; 3], b: [f64; 3]) -> Result<Distance, PointsRefused> {
+        measure::point_distance(a, b).map(|d| Distance { value: d.value, bound: d.bound }).map_err(refused)
     }
 
     fn point_bounds_center(&self, points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]> {
