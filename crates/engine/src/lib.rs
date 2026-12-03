@@ -1258,6 +1258,9 @@ pub struct Session {
     /// The design as `doc.open` made it from a STEP, IGES or mesh file, never saved yet: while it
     /// is still that, closing it loses nothing the file doesn't hold ([`Session::unchanged_import`]).
     opened_import: Option<Arc<Document>>,
+    // The full unmodified stream includes non-drawing data that cannot be
+    // regenerated from a B-rep. Keep a snapshot, never re-read an external path.
+    imported_osd: Option<(Arc<[u8]>, std::sync::Weak<solidcraft_doc::ModelState>)>,
     /// States to go back to (`edit.checkpoint`, `edit.restore_checkpoint`): how batches of
     /// commands are undone however long the undo history is.
     pub(crate) checkpoints: Vec<Checkpoint>,
@@ -1816,6 +1819,7 @@ impl Session {
             saved_visibility: visibility.clone(),
             scratch_visibility: None,
             opened_import: None,
+            imported_osd: None,
             visibility,
             camera: None,
             render_viewport: None,
@@ -4514,6 +4518,7 @@ impl Session {
             scratch_visibility: Some(Box::new(self.visibility.clone())),
             dimension_values: self.dimension_values.clone(),
             opened_import: self.opened_import.clone(),
+            imported_osd: self.imported_osd.clone(),
             evaluations: 0,
             #[cfg(test)]
             body_name_passes: 0,

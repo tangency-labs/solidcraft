@@ -47,6 +47,7 @@ path = "tests/round_between_crossing_cylinders.rs"
 
 # Layers §3: ops sits on the kernel, the record and the conversion only.
 [dependencies]
+solidcore-osd = { path = "../solidcore-osd" }
 solidcore = { path = "../solidcore" }
 solidcore-record = { path = "../solidcore-record" }
 solidcore-convert = { path = "../solidcore-convert" }

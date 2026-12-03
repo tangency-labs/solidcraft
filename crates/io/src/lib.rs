@@ -150,9 +150,16 @@ pub mod test_support {
     pub use crate::dxf_out::DxfLayer;
     pub use crate::dxf_out::legacy_dxf_baseline;
 }
+pub mod osd;
+mod osd_out;
 mod threemf;
 pub mod urdf;
 pub mod vfs;
+
+/// Whether this path selects the built-in SprutCAM OSD importer.
+pub fn is_osd_path(path: &str) -> bool {
+    formats::import_for_path(path).is_some_and(|format| format.id == "osd")
+}
 
 pub use airfoil::Airfoil;
 pub use airfoil::AirfoilFormat;
@@ -1026,6 +1033,7 @@ pub enum Format {
     StlBinary,
     StlAscii,
     Obj,
+    Osd,
     Step,
     Iges,
     ThreeMf,
@@ -1066,6 +1074,7 @@ impl Format {
             "stl" => Format::StlBinary,
             "stla" | "stl-ascii" => Format::StlAscii,
             "obj" => Format::Obj,
+            "osd" => Format::Osd,
             "step" | "stp" => Format::Step,
             "igs" | "iges" => Format::Iges,
             "3mf" => Format::ThreeMf,
@@ -1164,16 +1173,15 @@ pub fn export_mesh_at(b: &solidcraft_kernel::Body, quality: MeshQuality) -> Resu
 /// export, naming the face. With it, a note for each face left short of the smallest angle or
 /// the chord tolerance (and each edge whose sampling stopped off it), for the export's warnings.
 pub fn export_mesh_noted(b: &solidcraft_kernel::Body, quality: MeshQuality) -> Result<(Mesh, Vec<String>)> {
-    export_mesh_sized(b, b.size(), quality)
+    export_mesh_spec(b, &quality.spec(b.size()))
 }
 
-/// [`export_mesh_noted`] with the chord taken from `size` rather than the body's own: placements
-/// of one part ([`shared_placements`]) all take their first placement's, so they ask for the one
+/// Export to an explicit mesh specification. Placements
+/// of one part ([`shared_placements`]) take the same specification and ask for one
 /// mesh (a rotated copy's box, and so its own size, is not the part's).
-fn export_mesh_sized(b: &solidcraft_kernel::Body, size: f64, quality: MeshQuality) -> Result<(Mesh, Vec<String>)> {
-    let spec = quality.spec(size);
-    let (mesh, stats) = b.export_mesh(&spec)?;
-    Ok((mesh, mesh_notes(&stats, &spec)))
+fn export_mesh_spec(b: &solidcraft_kernel::Body, spec: &solidcraft_kernel::MeshSpec) -> Result<(Mesh, Vec<String>)> {
+    let (mesh, stats) = b.export_mesh(spec)?;
+    Ok((mesh, mesh_notes(&stats, spec)))
 }
 
 /// A line for each face the mesh path left short of its shape or its tolerance, and each edge
@@ -1719,7 +1727,11 @@ fn obj_export(sel: &[&solidcraft_doc::ModelBody], mtl_name: &str, quality: MeshQ
 /// ([`PartMesh::placed`]) for a placement of a part, else its own ([`export_mesh_sized`]), its
 /// chord from `size`, with its notes, each led by the body's name. A mesh it cannot make is an
 /// error led by the body's name too, so an export of several bodies says whose face it is.
-fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality: MeshQuality) -> Result<(Mesh, Vec<String>)> {
+fn body_mesh(b: &solidcraft_doc::ModelBody, placed: &Placed, quality: MeshQuality) -> Result<(Mesh, Vec<String>)> {
+    body_mesh_spec(b, placed, &quality.spec(placed.1))
+}
+
+fn body_mesh_spec(b: &solidcraft_doc::ModelBody, (body, _, part): &Placed, spec: &solidcraft_kernel::MeshSpec) -> Result<(Mesh, Vec<String>)> {
     #[cfg(test)]
     if test_unmeshable::is(&b.name) {
         return Err(IoError::Invalid(format!("{}: tessellation: face 7 (cylinder): boundary crosses itself", b.name)));
@@ -1729,12 +1741,12 @@ fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality
         other => other,
     };
     let placed = match part {
-        Some((part, rel)) => part.placed(&quality.spec(*size), rel).map_err(named)?,
+        Some((part, rel)) => part.placed(spec, rel).map_err(named)?,
         None => None,
     };
     let (mesh, notes) = match placed {
         Some(placed) => placed,
-        None => export_mesh_sized(body, *size, quality).map_err(named)?,
+        None => export_mesh_spec(body, spec).map_err(named)?,
     };
     Ok((mesh, notes.into_iter().map(|n| format!("{}: {n}", b.name)).collect()))
 }
@@ -1854,7 +1866,7 @@ fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_k
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MeshFailures {
     KeepSuccessfulBodies,
-    RequireAllSelected,
+    RequireAllSelected(&'static str),
 }
 
 /// `f` for each body of an export and the body it is meshed as ([`shared_placements`]), on
@@ -1883,8 +1895,8 @@ fn per_placed_body<'a, R: Send>(
                 notes.extend(item_notes);
             }
             Some(Err(e)) => {
-                if failures == MeshFailures::RequireAllSelected {
-                    return Err(IoError::Invalid(format!("3MF export could not mesh selected body `{}`: {e}", b.name)));
+                if let MeshFailures::RequireAllSelected(format) = failures {
+                    return Err(IoError::Invalid(format!("{format} export could not mesh selected body `{}`: {e}", b.name)));
                 }
                 notes.push(format!("{}: skipped: meshing failed ({e})", b.name));
                 if first_err.is_none() {
@@ -1893,7 +1905,7 @@ fn per_placed_body<'a, R: Send>(
             }
             None => {
                 let e = IoError::Invalid(format!("body {}: meshing it failed", b.name));
-                if failures == MeshFailures::RequireAllSelected {
+                if matches!(failures, MeshFailures::RequireAllSelected(_)) {
                     return Err(e);
                 }
                 notes.push(format!("{}: skipped: meshing failed ({e})", b.name));
@@ -2036,6 +2048,21 @@ pub fn export_with_parts_noted(
             let bytes = if format == Format::StlBinary { stl_binary(&meshes, name) } else { stl_ascii(&meshes, name).into_bytes() };
             (bytes, notes)
         }
+        Format::Osd => {
+            let (items, notes) = per_placed_body(&sel, MeshFailures::RequireAllSelected("OSD"), |b, placed| {
+                if let Some(mesh) = osd_out::polygon_mesh(&b.body) {
+                    return Ok((mesh, Vec::new()));
+                }
+                // A display stream needs the chosen chord accuracy, including on holes. Slender
+                // triangles on flat regions do not need refinement solely to improve their angles.
+                let spec = solidcraft_kernel::MeshSpec { min_angle: 1.0, ..quality.spec(placed.1) };
+                body_mesh_spec(b, placed, &spec).or_else(|error| {
+                    let mesh = osd_out::verified_planar_mesh(&b.body, spec.chord).ok_or(error)?;
+                    Ok((mesh, vec![format!("{}: verified the polygon triangulation against every planar face area", b.name)]))
+                })
+            })?;
+            (osd_out::write(&items)?, notes)
+        }
         Format::Obj => {
             // One file, so no material library: a mesh file that names a library nobody wrote
             // would come out in the reader's default grey.
@@ -2053,7 +2080,7 @@ pub fn export_with_parts_noted(
         Format::ThreeMf | Format::ThreeMfTagged => {
             // The Save As Mesh dialog passes every body the user selected, including
             // Select All. Reject an incomplete selection before a caller writes the file.
-            let failures = if bodies.is_empty() { MeshFailures::KeepSuccessfulBodies } else { MeshFailures::RequireAllSelected };
+            let failures = if bodies.is_empty() { MeshFailures::KeepSuccessfulBodies } else { MeshFailures::RequireAllSelected("3MF") };
             let (items, notes) = per_placed_body(&sel, failures, |b, body| mesh_object(b, body, format == Format::ThreeMfTagged, quality))?;
             let (kept_bodies, objs): (Vec<_>, Vec<_>) = items.into_iter().unzip();
             let index = |n: &String| kept_bodies.iter().position(|b| &b.name == n);
@@ -2942,7 +2969,7 @@ mod tests {
                 body_mesh(b, body, MeshQuality::default())
             }
         };
-        let error = per_placed_body(&sel, MeshFailures::RequireAllSelected, mesh).unwrap_err().to_string();
+        let error = per_placed_body(&sel, MeshFailures::RequireAllSelected("3MF"), mesh).unwrap_err().to_string();
         assert!(error.contains("BrokenSliver") && error.contains("face 0"), "{error}");
         let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, mesh)?;
         assert_eq!(items.len(), 1, "only the valid body is kept");
