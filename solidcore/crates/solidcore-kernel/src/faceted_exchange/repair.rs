@@ -214,7 +214,7 @@ pub fn repair(
                         *slot = true;
                     }
                 }
-                let mut kept = Vec::with_capacity(rest.len());
+                let mut kept = Vec::new();
                 for (i, gone) in rest.into_iter().zip(out) {
                     if gone {
                         held.push(i);
@@ -314,7 +314,8 @@ fn keep_whole(
         }
         for (t, of) in local.iter_mut().zip(&piece) {
             if cavity.contains(of) {
-                t.swap(1, 2);
+                let [a, b, c] = *t;
+                *t = [a, c, b];
             }
         }
     }
@@ -365,7 +366,7 @@ fn winding(
 fn own_points(positions: &[V3], triangles: &[Tri]) -> Result<(Vec<V3>, Vec<Tri>), RepairError> {
     let mut at: HashMap<u32, u32> = HashMap::new();
     let mut points = Vec::new();
-    let mut tris = Vec::with_capacity(triangles.len());
+    let mut tris = Vec::new();
     for t in triangles {
         let mut out = [0; 3];
         for (slot, corner) in out.iter_mut().zip(t) {
