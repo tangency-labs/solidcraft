@@ -190,6 +190,7 @@ pub use mesh::MeshGeom;
 pub use mesh::MeshMeasure;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
+pub use mesh::weld_distance;
 pub use solidcraft_math::Aabb2;
 pub use solidcraft_math::ArcMap;
 pub use solidcraft_math::Chain;

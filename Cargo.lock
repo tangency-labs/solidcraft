@@ -6247,10 +6247,12 @@ dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
  "cadmpeg-registry",
+ "png",
  "serde_json",
  "solidcore-cadir",
  "solidcraft-color",
  "solidcraft-doc",
+ "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-profile",
  "thiserror 2.0.21",
@@ -6643,9 +6645,6 @@ dependencies = [
 name = "solidcraft-io"
 version = "0.54.0"
 dependencies = [
- "cadmpeg-core",
- "cadmpeg-ir",
- "cadmpeg-registry",
  "cavalier_contours",
  "chardetng",
  "ciborium",
