@@ -167,6 +167,19 @@ fn end_plate_sketch_takes_clicks_typing_drags_keys_and_the_wheel() {
     h.step(&json!({"click": [spot.x, spot.y]})).unwrap();
     h.frames(3);
     assert_eq!(canvas(&h, "step 5").0["holes"], json!([{"x": "-30 mm", "y": "30 mm", "vertical": false}]));
+    // With a face plate, Select | Hole and End Plate | Face Plate are separate switches.
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        crate::dialogs_end_plate::set_face_plate(&mut k.params, true);
+        k.canvas.hole_tool = false;
+    }
+    h.frames_after_preview(3);
+    let at = h.widget("Hole").expect("the Hole tool");
+    h.step(&json!({"click": at})).unwrap();
+    h.frames(3);
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::EndPlate(k)) => assert!(k.canvas.hole_tool && !k.face, "Hole picks the tool, not the face plate"),
+        k => panic!("step 5b: {k:?}"),
+    }
     // The wheel zooms the sketch and leaves the model's camera.
     let model = h.app.cam;
     h.call("ui.scroll", json!({"x": spot.x, "y": spot.y, "delta": 120}));

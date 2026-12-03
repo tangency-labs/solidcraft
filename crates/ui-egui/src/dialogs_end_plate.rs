@@ -283,7 +283,10 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[S
     k.face &= on;
     if on {
         let mut sel = usize::from(k.face);
-        segmented(ui, &mut sel, &[tr!(app, "ui.end_plate.end_plate"), tr!(app, "ui.end_plate.face_plate")], Default::default());
+        // Own id: segment ids are per index, and the sketch's Select | Hole sits in this Ui too.
+        ui.push_id("end_plate_which", |ui| {
+            segmented(ui, &mut sel, &[tr!(app, "ui.end_plate.end_plate"), tr!(app, "ui.end_plate.face_plate")], Default::default())
+        });
         k.face = sel == 1;
     } else {
         section_heading(ui, "ui.end_plate.end_plate");

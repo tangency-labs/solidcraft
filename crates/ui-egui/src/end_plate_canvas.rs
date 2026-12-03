@@ -679,7 +679,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     let section = section(k.inspect.as_ref());
     let vals = app.session.doc.evaluation_values();
     let mut tool = usize::from(k.canvas.hole_tool);
-    segmented(ui, &mut tool, &[tr!(app, "ui.select"), tr!(app, "ui.hole")], Default::default());
+    ui.push_id("end_plate_tool", |ui| segmented(ui, &mut tool, &[tr!(app, "ui.select"), tr!(app, "ui.hole")], Default::default()));
     k.canvas.hole_tool = tool == 1;
     ui.horizontal(|ui| {
         if button(ui, tr!(app, "ui.fit"), Button::Small).clicked() {
