@@ -23071,6 +23071,30 @@ fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<kernel::mes
     Ok(repaired)
 }
 
+#[cfg(test)]
+mod repair_mesh_tests {
+    use super::*;
+
+    #[test]
+    fn a_repair_cancelled_while_it_runs_is_a_cancelled_kernel_step_not_an_invalid_mesh() {
+        let positions = [[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.], [0., 0., 10.], [10., 0., 10.], [10., 10., 10.], [0., 10., 10.]]
+            .map(|[x, y, z]| Vec3::new(x, y, z));
+        // A cube with its top missing.
+        let triangles = [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+        // Stopped at its third check for a stop, inside the repair.
+        let (answer, stopped) = kernel::within_polls(3, || repair_mesh(&positions, &triangles));
+        assert!(stopped);
+        match answer {
+            Err(DocError::Kernel(kernel::KernelError::Failed(why))) => assert_eq!(why, "mesh repair cancelled"),
+            other => panic!("expected a cancelled kernel step, got {other:?}"),
+        }
+        // Not stopped, the same mesh is repaired and closed.
+        let (answer, stopped) = kernel::within_polls(1_000_000, || repair_mesh(&positions, &triangles));
+        assert!(!stopped);
+        assert!(answer.unwrap().closed());
+    }
+}
+
 fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<(Body, kernel::mesh::ReconstructionKind)> {
     use solidcore_record::brep::envelope;
     use solidcore_record::native::{self, Runtime, Saved};

@@ -1319,8 +1319,10 @@ fn measure(points: &[V3], tris: &[Tri], piece: &[usize]) -> BTreeMap<usize, Piec
 }
 
 /// Which triangles are in a piece that encloses nothing: a sheet doubled onto its own back.
-/// Such a piece is flat: every corner of it lies in the plane of its largest facet, to within
-/// [`FLAT`]. A solid, however thin, has a corner off that plane, and keeps its fill.
+/// Such a piece is flat: its fill's corners are the sheet's own, so every corner lies in the
+/// plane of its largest facet up to the rounding of the coordinates ([`ROUNDING`] of its
+/// distance from that facet). A solid, however thin, has a corner off that plane by more, and
+/// keeps its fill: there is no thickness below which a solid is taken for a sheet.
 fn flat_pieces(points: &[V3], tris: &[Tri]) -> Vec<bool> {
     let piece = pieces(tris);
     // Each piece's largest facet: its plane (a corner and the unit normal) and its area.
@@ -1341,9 +1343,10 @@ fn flat_pieces(points: &[V3], tris: &[Tri]) -> Vec<bool> {
             continue;
         };
         if t.iter().any(|c| {
-            points
-                .get(*c as usize)
-                .is_none_or(|p| dot(sub(*p, origin), n).abs() > FLAT)
+            points.get(*c as usize).is_none_or(|p| {
+                let d = sub(*p, origin);
+                dot(d, n).abs() > ROUNDING * dot(d, d).sqrt()
+            })
         }) {
             off.insert(*of);
         }
@@ -1354,9 +1357,9 @@ fn flat_pieces(points: &[V3], tris: &[Tri]) -> Vec<bool> {
         .collect()
 }
 
-/// How far (mm) a corner may lie off the plane of a flat piece: rounding, a hundredth of a
-/// micrometre.
-const FLAT: f64 = 1e-5;
+/// How far a corner of a flat piece may lie off its plane, per unit of distance along it: a
+/// million times a double's rounding, and a millionth of the least tilt any repair keeps.
+const ROUNDING: f64 = 1e-9;
 
 /// Facets thinner than this (mm: their least height) are slivers: no printer or mill makes them,
 /// and a solid built over them fails its checks, as their plane is lost in rounding (#25209).

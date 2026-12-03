@@ -823,26 +823,29 @@ fn cancel_stops_the_pair_search_on_one_edge_while_it_runs() {
 
 #[test]
 fn a_thin_tetrahedron_keeps_its_fill_and_only_a_flat_sheet_loses_it() {
-    // A tetrahedron 0.1 µm high at one corner, its face [1, 2, 3] missing: it has volume, so
-    // the face is filled, though its mean thickness is under a sliver.
-    let points = [
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [1.0, 1.0, 0.0001],
-    ];
-    let triangles = [[0, 3, 2], [0, 1, 3], [0, 2, 1]];
-    let mut whole = triangles.to_vec();
-    whole.push([1, 2, 3]);
-    if volume(&points, &whole) < 0.0 {
-        for t in &mut whole {
-            t.swap(1, 2);
+    // A tetrahedron 0.1 µm, then 0.005 µm, then 1 nm high at one corner, its face [1, 2, 3]
+    // missing: it has volume, so the face is filled, though its mean thickness is far under a
+    // sliver and its corners are all within 0.01 µm of one plane.
+    for high in [0.0001, 0.000005, 0.000001] {
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, high],
+        ];
+        let triangles = [[0, 3, 2], [0, 1, 3], [0, 2, 1]];
+        let mut whole = triangles.to_vec();
+        whole.push([1, 2, 3]);
+        if volume(&points, &whole) < 0.0 {
+            for t in &mut whole {
+                t.swap(1, 2);
+            }
         }
+        let r = repaired(&points, &triangles);
+        assert!(r.report.closed(), "{:?}", r.report);
+        assert_eq!((r.report.holes_filled, r.report.triangles_after), (1, 4));
+        assert!((r.mesh.volume_mm3().abs() - volume(&points, &whole).abs()).abs() < 1e-12);
     }
-    let r = repaired(&points, &triangles);
-    assert!(r.report.closed(), "{:?}", r.report);
-    assert_eq!((r.report.holes_filled, r.report.triangles_after), (1, 4));
-    assert!((r.mesh.volume_mm3().abs() - volume(&points, &whole).abs()).abs() < 1e-12);
 }
 
 #[test]
