@@ -3926,8 +3926,8 @@ const COMPOSED_MAX_DEGREE: usize = 32;
 
 /// Not upstream (#22930): the third case of [`structured_trim_gap_bound_as`], a bound at equal
 /// parameters, `max |C(s) - S(W(s))|` over `range` (with `ψ` the identity, also one of the
-/// trim image gap), for a curve and a trim that are chains of rational Bézier segments on the
-/// same breakpoints ([`bezier_chain`]), on a net that is a chain of rational Bézier patches in
+/// trim image gap), for a curve and a trim that are chains of rational Bézier segments on possibly different
+/// breakpoints ([`bezier_chain`]), on a net that is a chain of rational Bézier patches in
 /// both directions, every weight positive. A screw sweep's path on its cylinder piece is one:
 /// its trim is the path taken back through the cylinder's net exactly, some 1e-13 from it,
 /// where the bisection bounds it under 1e-5 only after some 3000 pieces.
@@ -3976,7 +3976,7 @@ fn composed_trim_gap_bound(
     let [lo, hi] = range;
     let mut worst = 0.0_f64;
     let mut any = false;
-    for (j, ends) in breaks.windows(2).enumerate() {
+    for ends in breaks.windows(2) {
         let &[a, b] = ends else {
             return Ok(None);
         };
@@ -3985,7 +3985,7 @@ fn composed_trim_gap_bound(
             continue;
         }
         k.check_cancelled(OP)?;
-        let Some(bound) = composed_segment_bound(cn, wn, net, &knots, j) else {
+        let Some(bound) = composed_segment_bound(cn, wn, net, &knots, [a, b]) else {
             return Ok(None);
         };
         worst = worst.max(bound);
@@ -4021,10 +4021,15 @@ fn composed_inputs(
     {
         return None;
     }
-    let breaks = distinct_knots(&cn.u);
-    if breaks != distinct_knots(&wn.u) {
+    let mut breaks = distinct_knots(&cn.u);
+    let trim_breaks = distinct_knots(&wn.u);
+    // Both chains must cover the same domain; interior knots need not agree.
+    if breaks.first() != trim_breaks.first() || breaks.last() != trim_breaks.last() {
         return None;
     }
+    breaks.extend(trim_breaks);
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
     let positive = |pw: &[f64]| {
         pw.chunks_exact(4)
             .all(|c| c.iter().all(|x| x.is_finite()) && c.get(3).is_some_and(|&w| w > 0.0))
@@ -4046,7 +4051,7 @@ fn distinct_knots(k: &[f64]) -> Vec<f64> {
     out
 }
 
-/// [`composed_trim_gap_bound`] on the `j`-th segment of the curve and the trim, `knots` the
+/// [`composed_trim_gap_bound`] on a common interval of the curve and trim, `knots` the
 /// net's distinct knots in `u` and `v`.
 ///
 /// A trim segment that crosses a knot line of the net (a trim running round a cylinder
@@ -4062,28 +4067,48 @@ fn composed_segment_bound(
     wn: &NurbsCurve,
     net: &Nurbs,
     knots: &[Vec<f64>; 2],
-    j: usize,
+    range: [f64; 2],
 ) -> Option<f64> {
-    let (d, r) = (cn.p, wn.p);
-    let homogeneous = |pw: &[f64], i: usize| -> Option<[f64; 4]> {
-        let s = pw.get(4 * i..4 * i + 4)?;
-        Some([*s.first()?, *s.get(1)?, *s.get(2)?, *s.get(3)?])
-    };
-    // (the curve's segment, homogeneous, and the trim's, `(U, V, Ω)`)
-    let mut cw: Vec<[Ivl; 4]> = Vec::with_capacity(d + 1);
-    for i in 0..=d {
-        cw.push(homogeneous(&cn.pw, j.checked_mul(d)?.checked_add(i)?)?.map(Ivl::from));
-    }
-    let mut tw: Vec<[Ivl; 3]> = Vec::with_capacity(r + 1);
-    for i in 0..=r {
-        let [x, y, _, w] = homogeneous(&wn.pw, j.checked_mul(r)?.checked_add(i)?)?;
-        tw.push([Ivl::from(x), Ivl::from(y), Ivl::from(w)]);
-    }
-    // (the reference point: the curve segment's first point, for every piece of it)
-    let [rx, ry, rz, rw] = homogeneous(&cn.pw, j.checked_mul(d)?)?;
-    let reference = [rx / rw, ry / rw, rz / rw].map(Ivl::from);
+    let cw = composed_curve_piece(cn, range)?;
+    let tw = composed_curve_piece(wn, range)?
+        .into_iter()
+        .map(|[u, v, _, w]| [u, v, w])
+        .collect();
+    let [rx, ry, rz, rw] = *cw.first()?;
+    let reference = [rx / rw, ry / rw, rz / rw];
     let mut cuts = COMPOSED_MAX_CUTS;
     composed_piece_bound(&cw, tw, net, knots, reference, &mut cuts)
+}
+
+/// Restrict one Bézier chain segment to a common knot interval. Ratios are enclosed,
+/// so de Casteljau encloses the exact restriction even for non-binary knot values.
+fn composed_curve_piece(c: &NurbsCurve, [a, b]: [f64; 2]) -> Option<Vec<[Ivl; 4]>> {
+    let breaks = distinct_knots(&c.u);
+    let j = breaks.partition_point(|&t| t <= a).checked_sub(1)?;
+    let (lo, hi) = (*breaks.get(j)?, *breaks.get(j + 1)?);
+    if !(lo <= a && a < b && b <= hi) {
+        return None;
+    }
+    let mut points = Vec::new();
+    for i in 0..=c.p {
+        let at = j.checked_mul(c.p)?.checked_add(i)?.checked_mul(4)?;
+        let h = c.pw.get(at..at.checked_add(4)?)?;
+        points.push([
+            Ivl::from(*h.first()?),
+            Ivl::from(*h.get(1)?),
+            Ivl::from(*h.get(2)?),
+            Ivl::from(*h.get(3)?),
+        ]);
+    }
+    if b < hi {
+        let t = (Ivl::from(b) - Ivl::from(lo)) / (Ivl::from(hi) - Ivl::from(lo));
+        points = split_bezier_enclosed(&points, t).0;
+    }
+    if a > lo {
+        let t = (Ivl::from(a) - Ivl::from(lo)) / (Ivl::from(b) - Ivl::from(lo));
+        points = split_bezier_enclosed(&points, t).1;
+    }
+    Some(points)
 }
 
 /// Not upstream: the most cuts [`composed_segment_bound`] makes in one segment.
@@ -4282,7 +4307,17 @@ fn knot_crossing(tw: &[[Ivl; 3]], knots: &[Vec<f64>; 2]) -> Option<f64> {
 /// convex combination of the two it comes from, so its enclosure is cut to their hull: a
 /// coordinate the points share stays exact (a trim along its net's end row stays on it).
 fn split_bezier<const N: usize>(pts: &[[Ivl; N]], s: f64) -> (Vec<[Ivl; N]>, Vec<[Ivl; N]>) {
-    let t = Ivl::from(s);
+    split_bezier_enclosed(pts, Ivl::from(s))
+}
+
+fn split_bezier_enclosed<const N: usize>(
+    pts: &[[Ivl; N]],
+    t: Ivl,
+) -> (Vec<[Ivl; N]>, Vec<[Ivl; N]>) {
+    let t = Ivl {
+        lo: t.lo.max(0.0),
+        hi: t.hi.min(1.0),
+    };
     let mut work: Vec<[Ivl; N]> = pts.to_vec();
     let n = work.len();
     let mut left = Vec::new();
@@ -10102,11 +10137,12 @@ mod tests {
             let seen = sampled_data_gap(c, w, &net, range, 1000);
             assert!(seen > 1e-5 && h >= seen, "{h:e} against {seen:e}");
         }
-        // (other structures are left to the other cases or the bisection: a trim on other
-        // breakpoints, a weight that is not positive, a trim past the net's end)
+        // (independent breakpoints are enclosed too; non-positive weights and trims
+        // past the net's end remain outside this proof)
         let mut other = wn.clone();
         other.u = vec![0.0, 0.0, 0.3, 0.5, 0.75, 1.0, 1.0];
-        assert_eq!(composed(&cn, &other), None);
+        let g = composed(&cn, &other).unwrap();
+        assert!(g >= sampled_data_gap(&cn, &other, &net, range, 1000));
         let mut weightless = wn.clone();
         weightless.pw[7] = 0.0;
         assert_eq!(composed(&cn, &weightless), None);
@@ -10114,6 +10150,42 @@ mod tests {
         let end = beyond.len() - 1;
         beyond[end] += 1e-3;
         assert_eq!(composed(&cn, &polyline(&beyond)), None);
+    }
+
+    /// #23213: the exact UV construction may split a section at cylinder patch
+    /// boundaries that are not knots of its edge. Alignment must not send such a
+    /// pair to gap bisection. Here S(u,v)=(0,v,u), so the exact gap is the x offset.
+    #[test]
+    fn issue_23213_composed_trims_with_independent_breakpoints() {
+        let k = Kernel::default();
+        let net = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 2,
+            nv: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![
+                0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0,
+            ],
+        };
+        let trim = NurbsCurve {
+            p: 1,
+            n: 4,
+            u: vec![0.0, 0.0, 0.3, 0.7, 1.0, 1.0],
+            pw: [0.0, 0.3, 0.7, 1.0]
+                .into_iter()
+                .flat_map(|u| [u, 0.5, 0.0, 1.0])
+                .collect(),
+        };
+        for offset in [0.0, 1e-3] {
+            let curve = segment([[offset, 0.5, 0.0, 1.0], [offset, 0.5, 1.0, 1.0]]);
+            // The algebraic proof closes on three common pieces, without gap bisection.
+            let bound = composed_trim_gap_bound(&k, &curve, &trim, &net, [0.0, 1.0])
+                .unwrap()
+                .unwrap();
+            assert!(bound >= offset && bound <= offset + 1e-10, "{bound:e}");
+        }
     }
 
     /// #22930 (review of #23045): a trim whose hull passes its patch's neighbours would be
