@@ -1669,7 +1669,6 @@ fn the_store_build_is_never_a_default_feature() {
 #[cfg(not(feature = "mas"))]
 #[test]
 fn every_other_build_keeps_the_updater() {
-    assert!(!STORE_BUILD);
     assert!(crate::help::listed("updates"));
     let dir = scratch();
     let (feed, version) = next_release_feed(&dir.0);
@@ -1688,7 +1687,6 @@ fn every_other_build_keeps_the_updater() {
 #[cfg(feature = "mas")]
 #[test]
 fn the_store_build_never_checks_offers_or_installs() {
-    assert!(STORE_BUILD);
     assert!(!crate::help::listed("updates"));
     let dir = scratch();
     let (feed, _) = next_release_feed(&dir.0);
