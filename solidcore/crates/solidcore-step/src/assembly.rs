@@ -337,6 +337,8 @@ pub struct Assembly<'t> {
     pub(crate) sense_mismatches: usize,
     /// Line edges whose vertices lie off their line, read as the segment between the vertices.
     pub(crate) lines_between_vertices: usize,
+    /// Edges the file gives no curve, their curve traced where their two faces' surfaces meet.
+    pub(crate) curves_rebuilt: usize,
     /// Inner loops written running the way the outer loop runs, run the other way.
     pub(crate) inner_loops_turned: usize,
     /// Loops that touched another loop of their face at one vertex, made one loop with it
@@ -382,6 +384,7 @@ impl<'t> Assembly<'t> {
             faces: Vec::new(),
             sense_mismatches: 0,
             lines_between_vertices: 0,
+            curves_rebuilt: 0,
             inner_loops_turned: 0,
             loops_joined: 0,
             loops_left_touching: Vec::new(),
@@ -1065,6 +1068,9 @@ impl<'t> Assembly<'t> {
                 "{} sides of spline surfaces that close to a point within {} mm made exact poles (their control points made one)",
                 self.poles_made_exact, self.tol
             ));
+        }
+        if self.curves_rebuilt > 0 {
+            notes.push(format!("{} edges with no curve rebuilt from their faces' intersection", self.curves_rebuilt));
         }
         if self.lines_between_vertices > 0 {
             notes.push(format!("{} line edges whose vertices lie off their LINE read as the segment between them", self.lines_between_vertices));
@@ -2038,7 +2044,7 @@ impl<'t> Assembly<'t> {
             }
             None => None,
         };
-        let (form, box_on_form, extent) = match form {
+        let (mut form, box_on_form, extent) = match form {
             Some((f, d, e)) => (Some(f), Some(d), Some(e)),
             None => (None, None, None),
         };
@@ -2154,7 +2160,20 @@ impl<'t> Assembly<'t> {
         // A form ends on a quarter line its face's boundary runs past by up to the tolerance: the
         // pcurves are put on its range, as the face's domain is ([`face_domain`]), and the edges'
         // tolerances cover the move.
-        if let (Some(f), Some(e)) = (&form, extent) {
+        // A cylinder or cone NURBS form is exact and linear in height (`v`). When a fitted smooth
+        // pcurve's control polygon dips slightly past the form's height range (for example, a cubic
+        // Bezier tangent to `v_min` on an obliquely trimmed cone), extending the linear `v` span
+        // covers the control polygon exactly instead of shifting a joint group and creating an
+        // artificial edge gap.
+        if let (Some(f), Some(mut e)) = (form.as_ref(), extent)
+            && !wound
+            && let Some((wider_form, wider_v)) = widen_linear_height_form(&label, f, e, tol, &pcs)
+        {
+            e[1] = wider_v;
+            form = Some(wider_form.clone());
+            surface = wider_form;
+            onto_form(&surface, &label, e, tol, &mut pcs);
+        } else if let (Some(f), Some(e)) = (&form, extent) {
             onto_form(f, &label, e, tol, &mut pcs);
         }
         // A spline face's pcurve may end a little past the patch's knot range (a closed form
@@ -3214,6 +3233,111 @@ fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
 /// domain); the pcurve moves by no more than its points did, a gap the edges' tolerances are
 /// measured to cover (`raise_edges`). A point further out than its share of the reach is left as
 /// it is, for the record check to refuse. The number of control point coordinates moved.
+/// Extend a cylinder or cone NURBS form's linear height (`v`) range to cover pcurve control points
+/// that lie slightly outside `[v0, v1]` (within [`form_reach`]'s height allowance and strictly clear
+/// of a cone's apex), keeping `u_knots` and the `(u, v)` parametrisation unchanged.
+fn widen_linear_height_form(
+    label: &BSurface,
+    form: &BSurface,
+    domain: [[f64; 2]; 2],
+    tolerance: f64,
+    pcs: &[Vec<Curve2>],
+) -> Option<(BSurface, [f64; 2])> {
+    let cone_params = match label {
+        BSurface::Cylinder { .. } => None,
+        BSurface::Cone { radius_at_origin, half_angle, .. } => Some((*radius_at_origin, det::tan(*half_angle))),
+        _ => return None,
+    };
+    let BSurface::RationalSpline { u_knots, v_knots, homogeneous } = form else {
+        return None;
+    };
+    let [v0, v0_dup, v1_dup, v1] = *v_knots.as_slice() else {
+        return None;
+    };
+    if v0 != v0_dup || v1 != v1_dup || !(v0.is_finite() && v1.is_finite() && v1 > v0) {
+        return None;
+    }
+    if homogeneous.is_empty() || homogeneous.iter().any(|row| row.len() != 2) {
+        return None;
+    }
+    let reach = form_reach(label, domain[1], tolerance)[1];
+    if !(reach.is_finite() && reach > 0.0) {
+        return None;
+    }
+    let (mut new_v0, mut new_v1) = (v0, v1);
+    for c in pcs.iter().flatten() {
+        let mut consider = |v: f64| {
+            if !v.is_finite() {
+                return;
+            }
+            if v < new_v0 && v0 - v <= reach {
+                new_v0 = v;
+            } else if v > new_v1 && v - v1 <= reach {
+                new_v1 = v;
+            }
+        };
+        match c {
+            Curve2::Spline { points, .. } => {
+                for p in points {
+                    consider(p[1]);
+                }
+            }
+            Curve2::RationalSpline { homogeneous, .. } => {
+                for h in homogeneous {
+                    if h[2].is_finite() && h[2] > 0.0 {
+                        consider(h[1] / h[2]);
+                    }
+                }
+            }
+        }
+    }
+    if new_v0 == v0 && new_v1 == v1 {
+        return None;
+    }
+    // Keep a cone strictly on the same nappe, away from its apex.
+    if let Some((r0, slope)) = cone_params {
+        let r_old_lo = r0 + v0 * slope;
+        let r_old_hi = r0 + v1 * slope;
+        let max_r = r_old_lo.abs().max(r_old_hi.abs());
+        let min_r = 1e-6 * max_r;
+        let r_new_lo = r0 + new_v0 * slope;
+        let r_new_hi = r0 + new_v1 * slope;
+        let sign = if r_old_lo + r_old_hi >= 0.0 { 1.0 } else { -1.0 };
+        if !(r_new_lo * sign > min_r) {
+            new_v0 = v0;
+        }
+        if !(r_new_hi * sign > min_r) {
+            new_v1 = v1;
+        }
+        if new_v0 == v0 && new_v1 == v1 {
+            return None;
+        }
+    }
+    let span = v1 - v0;
+    let s0 = (new_v0 - v0) / span;
+    let s1 = (new_v1 - v0) / span;
+    let widened: Vec<Vec<[f64; 4]>> = homogeneous
+        .iter()
+        .map(|row| {
+            let [a, b] = *row.as_slice() else {
+                return None;
+            };
+            let (wa, wb) = (a[3], b[3]);
+            if !(wa.is_finite() && wb.is_finite() && wa > 0.0 && wb > 0.0 && (wa - wb).abs() <= 1e-12 * wa.max(wb)) {
+                return None;
+            }
+            let pa = [a[0] / wa, a[1] / wa, a[2] / wa];
+            let pb = [b[0] / wb, b[1] / wb, b[2] / wb];
+            let lerp = |s: f64, w: f64| [(pa[0] + (pb[0] - pa[0]) * s) * w, (pa[1] + (pb[1] - pa[1]) * s) * w, (pa[2] + (pb[2] - pa[2]) * s) * w, w];
+            Some(vec![lerp(s0, wa), lerp(s1, wb)])
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((
+        BSurface::RationalSpline { u_knots: u_knots.clone(), v_knots: vec![new_v0, new_v0, new_v1, new_v1], homogeneous: widened },
+        [new_v0, new_v1],
+    ))
+}
+
 pub(crate) fn onto_form(form: &BSurface, label: &BSurface, domain: [[f64; 2]; 2], tolerance: f64, pcs: &mut [Vec<Curve2>]) -> usize {
     let reach = form_reach(label, domain[1], tolerance);
     let ranges = solidcore_ops::label::surface_natural(form);

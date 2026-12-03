@@ -425,8 +425,16 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   the curve passes through the neighbour's offset by more than the face's tolerance
   (`passes_through`): the curve's second-order model locates the deepest point, the depth is
   that point's height under the offset where it drops square onto it (the model's own value
-  where it falls past the offset's extension), and the contact rule reads it (`within_contact_tol`,
-  [booleans.md](booleans.md) §6). A boss overhanging its face's edge by the contact tolerance
+  where it falls past the offset's extension), and the contact rule reads it
+  (`within_contact_tol`, [booleans.md](booleans.md) §6). Where that point lies over the offset
+  by more than the tolerance, the curve is back through the offset before the model's deepest
+  point, as an offset edge crossing on a cubic is: the point is in no dip, and the model's depth
+  is of no use. The crossing then passes through only where a point of the curve between the
+  crossing and that point is measured under the offset by more than the tolerance
+  (`dips_past`: eight points in each of pieces that halve towards the crossing, until the
+  curve is within the tolerance of it). Without such a point it reads as a touch, as before;
+  that is no proof that no dip is there, a dip that falls between the points is not seen. A
+  boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
 - **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is

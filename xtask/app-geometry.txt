@@ -1188,9 +1188,6 @@ crates/ui-egui/src/dialogs_assembly.rs:snap_of dot,normalized
 crates/ui-egui/src/dialogs_assembly.rs:straight_edge_axis cross,normalized
 crates/ui-egui/src/dialogs_end_cap.rs:for_feature triangles
 crates/ui-egui/src/dialogs_frame_plate.rs:for_feature dot
-crates/ui-egui/src/dialogs_hole.rs:dimension distance,normalized
-crates/ui-egui/src/dialogs_hole.rs:head normalized
-crates/ui-egui/src/dialogs_hole.rs:paint hypot
 crates/ui-egui/src/dialogs_move.rs:euler_from_axis_angle atan2,normalized
 crates/ui-egui/src/dialogs_move.rs:for_feature cross,dot
 crates/ui-egui/src/dialogs_move.rs:modelled_axis cross,normalized
