@@ -654,7 +654,8 @@ impl GeoRef {
             | Self::Face { .. }
             | Self::World { .. }
             | Self::SketchPoint { .. }
-            | Self::SketchCurve { .. } => {}
+            | Self::SketchCurve { .. }
+            | Self::SketchPlane { .. } => {}
         }
     }
 
@@ -675,7 +676,8 @@ impl GeoRef {
             | Self::Face { .. }
             | Self::World { .. }
             | Self::SketchPoint { .. }
-            | Self::SketchCurve { .. } => {}
+            | Self::SketchCurve { .. }
+            | Self::SketchPlane { .. } => {}
         }
     }
 }
