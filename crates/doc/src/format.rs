@@ -4049,4 +4049,59 @@ mod tests {
         let err_param = read(&bad_param.to_string()).unwrap_err().to_string();
         assert!(err_param.contains("out-of-order parameter keys"), "{err_param}");
     }
+
+    /// Component `metadata` and `links.<id>.inherited_metadata` follow the same rules as top-level
+    /// design `metadata`: arbitrary other-tool numbers (including floats beyond `±MAX_REAL`) round-trip
+    /// through both current streaming reads and legacy upgrades, while every other field of a
+    /// component or link still rejects out-of-range floats and excessive nesting (#25543).
+    #[test]
+    fn component_and_link_metadata_keep_large_floats_while_other_fields_stay_bounded() {
+        let mut d = Document::new("large-meta");
+        let comp = d.add_component(Some("Linked"), 0).unwrap();
+        let meta = serde_json::json!({
+            "com.example.test": {
+                "figure": 3.1e11,
+                "negative": -2_147_483_647.0,
+                "huge": 1.0e22,
+            }
+        });
+        let parsed: crate::Metadata = serde_json::from_value(meta.clone()).unwrap();
+        d.components.iter_mut().find(|c| c.id == comp).unwrap().metadata = parsed.clone();
+        d.links.insert(comp, crate::DesignLink { path: "part.sc".into(), feature: 0, inherited_metadata: parsed.clone(), ..Default::default() });
+
+        // Current-format streaming path + check_typed_numbers.
+        let json = d.to_json();
+        let reopened = read(&json).expect("current format round-trip");
+        assert_eq!(reopened.components.iter().find(|c| c.id == comp).unwrap().metadata, parsed);
+        assert_eq!(reopened.links[&comp].inherited_metadata, parsed);
+
+        // Legacy-format upgrade path (decode -> validate_design_value -> check_typed_numbers).
+        let mut legacy: Value = serde_json::from_str(&json).unwrap();
+        legacy["format"] = Value::from(format_string(56));
+        legacy.as_object_mut().unwrap().remove("format_pending");
+        let upgraded = read(&legacy.to_string()).expect("legacy format round-trip");
+        assert_eq!(upgraded.components.iter().find(|c| c.id == comp).unwrap().metadata, parsed);
+        assert_eq!(upgraded.links[&comp].inherited_metadata, parsed);
+
+        // Non-metadata fields on components and links still reject out-of-range floats.
+        let mut bad_comp: Value = serde_json::from_str(&json).unwrap();
+        bad_comp["components"][0]["bad_extra"] = Value::from(1e10);
+        let err = read(&bad_comp.to_string()).unwrap_err().to_string();
+        assert!(err.contains("out of range"), "{err}");
+
+        let mut bad_link: Value = serde_json::from_str(&json).unwrap();
+        bad_link["links"][comp.to_string()]["bad_extra"] = Value::from(-2e9);
+        let err = read(&bad_link.to_string()).unwrap_err().to_string();
+        assert!(err.contains("out of range"), "{err}");
+
+        // Non-metadata fields on components and links still enforce depth limits.
+        let deep: Value = serde_json::from_str(&format!("{}1{}", "[".repeat(65), "]".repeat(65))).unwrap();
+        let mut deep_comp: Value = serde_json::from_str(&json).unwrap();
+        deep_comp["components"][0]["bad_nested"] = deep.clone();
+        assert_eq!(read(&deep_comp.to_string()).unwrap_err().to_string(), "damaged design: nested too deeply");
+
+        let mut deep_link: Value = serde_json::from_str(&json).unwrap();
+        deep_link["links"][comp.to_string()]["bad_nested"] = deep;
+        assert_eq!(read(&deep_link.to_string()).unwrap_err().to_string(), "damaged design: nested too deeply");
+    }
 }

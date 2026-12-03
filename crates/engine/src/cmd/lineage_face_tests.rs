@@ -24,7 +24,7 @@ fn status(s: &Session, sketch: &str) -> FaceAttachmentStatus {
     s.placed_document().sketch_face_attachment(id, &s.model)
 }
 
-fn healthy(s: &Session, sketch: &str) -> (solidcore_record::Plane, Option<FaceCertificate>) {
+fn healthy(s: &Session, sketch: &str) -> (solidcraft_kernel::api::record::Plane, Option<FaceCertificate>) {
     match status(s, sketch) {
         FaceAttachmentStatus::Healthy { plane, target, .. } => (plane, target.certificate),
         other => panic!("{sketch}: {other:?}"),
@@ -231,7 +231,7 @@ fn a_chamfer_face_takes_a_sketch_that_follows_the_chamfer() {
     let n = std::f64::consts::FRAC_1_SQRT_2;
     assert!((plane.normal().x - n).abs() < 1e-9 && (plane.normal().z - n).abs() < 1e-9, "{plane:?}");
     // A bigger chamfer moves the face inward: the sketch goes with it.
-    let height = |p: &solidcore_record::Plane| (p.origin - solidcore_record::Vec3::new(40., 0., 10.)).dot(p.normal());
+    let height = |p: &solidcraft_kernel::api::record::Plane| (p.origin - solidcraft_kernel::api::record::Vec3::new(40., 0., 10.)).dot(p.normal());
     assert!((height(&plane) + 3. * n).abs() < 1e-9, "{plane:?}");
     run(&mut s, "parameters.change", json!({"name": "bevel", "expression": "5 mm"}));
     no_errors(&s);
@@ -266,7 +266,7 @@ fn a_sketch_on_a_chamfer_face_saved_in_the_older_name_form_opens() {
 /// do, on the origin and placed along a slanted axis. The sketch on the top follows the height.
 #[test]
 fn the_flat_faces_of_a_cone_take_a_sketch_that_follows_the_cone() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let slant = Vec3::new(1., 1., 0.).normalized().unwrap();
     for (base, axis, along) in [(Vec3::ZERO, json!("Z"), Vec3::Z), (Vec3::new(5., -3., 2.), json!([1, 1, 0]), slant)] {
         let mut s = Session::default();
@@ -279,7 +279,7 @@ fn the_flat_faces_of_a_cone_take_a_sketch_that_follows_the_cone() {
         sketch_on(&mut s, [top(20.).x, top(20.).y, top(20.).z], "OnTop");
         sketch_on(&mut s, at, "OnBase");
         sketch_on(&mut s, [40., 0., 0.], "OnFullBase");
-        let height = |p: &solidcore_record::Plane| (p.origin - base).dot(along);
+        let height = |p: &solidcraft_kernel::api::record::Plane| (p.origin - base).dot(along);
         for (name, role) in [("OnTop", ":top"), ("OnBase", ":bottom"), ("OnFullBase", ":bottom")] {
             let FaceAttachmentStatus::Healthy { plane, target, .. } = status(&s, name) else { panic!("{name}: {:?}", status(&s, name)) };
             assert_eq!(target.certificate, Some(FaceCertificate::Lineage), "{name}");
@@ -303,7 +303,7 @@ fn the_flat_faces_of_a_cone_take_a_sketch_that_follows_the_cone() {
 /// gets longer and keep their faces after a save.
 #[test]
 fn the_end_faces_of_a_pipe_take_a_sketch_that_follows_the_pipe() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [25, 25]]}));
@@ -582,10 +582,10 @@ fn a_fillet_and_a_sketch_on_rib_walls_saved_under_numbered_names_open() {
     assert!(result.warning.is_none(), "{:?}", result.warning);
     assert!((t.model.state().bodies[0].volume().unwrap() - volume).abs() < 1e-6, "the same edge is rounded");
     let state = t.model.state();
-    let hit = solidcraft_doc::naming::locate_face(&state, &old_minus, solidcore_record::Vec3::new(29., 20., 5.)).expect("the -x wall");
+    let hit = solidcraft_doc::naming::locate_face(&state, &old_minus, solidcraft_kernel::api::record::Vec3::new(29., 20., 5.)).expect("the -x wall");
     assert_eq!(solidcraft_doc::naming::face_names(&state.bodies[hit.body])[hit.face], minus);
     assert!(
-        solidcraft_doc::naming::locate_face(&state, &old_minus, solidcore_record::Vec3::new(10., 20., 1.)).is_none(),
+        solidcraft_doc::naming::locate_face(&state, &old_minus, solidcraft_kernel::api::record::Vec3::new(10., 20., 1.)).is_none(),
         "the floor is no face of the rib"
     );
 }
@@ -736,7 +736,7 @@ fn transform_face_edits_each_rebuilt_body_not_the_source_or_a_coincident_neighbo
 
 #[test]
 fn transform_face_on_a_placed_move_copy_is_not_applied_twice_by_a_mirror() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
 
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
@@ -821,7 +821,7 @@ fn counterbore_floors_and_their_pattern_copies_take_a_sketch() {
 }
 
 /// The middle of the largest triangle of each flat face of the first body.
-fn flat_faces(s: &Session) -> Vec<(usize, solidcore_record::Vec3)> {
+fn flat_faces(s: &Session) -> Vec<(usize, solidcraft_kernel::api::record::Vec3)> {
     let state = s.model.state();
     let body = &state.bodies[0].body;
     let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();

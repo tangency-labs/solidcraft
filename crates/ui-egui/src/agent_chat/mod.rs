@@ -32,6 +32,7 @@ pub mod discover;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
 pub mod gate;
+mod hole_review;
 mod markdown;
 mod markdown_view;
 mod panel;
@@ -57,6 +58,8 @@ use crate::{ControlRequest, SolveApp};
 use backend::{ChatBackend, Event, PermissionOption, PromptPart, ToolStatus};
 use solidcraft_ui_text::tr_by_id;
 
+pub(crate) const HOLE_REVIEW_COMMAND: &str = hole_review::COMMAND;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use panel::finish_native_window;
 pub(crate) use panel::finish_shared;
@@ -71,6 +74,7 @@ pub use panel::tip as panel_tip;
 pub use panel::toggle;
 pub use panel::toggle_shortcut;
 pub(crate) use panel::tool_space;
+use solidcraft_ui_text::tr;
 
 /// Most entries kept in the conversation; older ones are dropped.
 const MAX_ITEMS: usize = 2000;
@@ -451,6 +455,7 @@ struct Held {
     id: u64,
     req: ControlRequest,
     since: f64,
+    review: Option<hole_review::Review>,
 }
 
 /// Starts the chat's own control endpoint for the agent's MCP server (the desktop host provides
@@ -779,6 +784,14 @@ impl AgentChat {
 
     pub(crate) fn has_active_turn(&self) -> bool {
         self.turn.is_some()
+    }
+
+    pub(crate) fn has_queued(&self) -> bool {
+        self.queued.is_some()
+    }
+
+    pub(crate) fn has_held(&self) -> bool {
+        !self.held.is_empty()
     }
 
     pub(crate) fn target_tab(&self) -> Option<u64> {
@@ -1901,6 +1914,7 @@ pub(crate) fn follow_new_tab(app: &mut SolveApp, switch: impl FnOnce(&mut SolveA
         switch(app);
         return;
     }
+    leave_hole_review(app);
     merge_active_turn_for_switch(app);
     let mut chat = AgentChat::default();
     app.agent_chat.swap_document(&mut chat);
@@ -2802,6 +2816,7 @@ pub(crate) fn attach_dropped(app: &mut SolveApp, paths: impl Iterator<Item = std
 /// Messages queued meanwhile stay queued (they wait for Send).
 pub fn cancel(app: &mut SolveApp) {
     crate::edit_in_place::forget_after_turn(app);
+    cancel_reviewed_edits(app);
     cancel_on(&mut app.agent_chat);
 }
 
@@ -2813,6 +2828,7 @@ fn cancel_on(chat: &mut AgentChat) {
 
 /// Ask the agent to stop the message it is on and decline what waits for approval.
 fn interrupt(app: &mut SolveApp) {
+    cancel_reviewed_edits(app);
     interrupt_on(&mut app.agent_chat);
 }
 
@@ -2848,11 +2864,18 @@ fn decline_all_on(chat: &mut AgentChat, why: &str) {
 
 /// Allow or deny a held request.
 pub fn approve(app: &mut SolveApp, id: u64, allow: bool) {
+    if allow && app.agent_chat.held.iter().any(|held| held.id == id && held.review.is_some()) {
+        apply_hole_review(app, id);
+        return;
+    }
     approve_with(app, id, allow, "the user declined this call");
 }
 
 /// Allow a held request and remember to allow its tool for this agent from now on.
 pub fn approve_always(app: &mut SolveApp, id: u64) {
+    if app.agent_chat.held.iter().any(|held| held.id == id && held.review.is_some()) {
+        return;
+    }
     let tool = app.agent_chat.items.iter().find_map(|i| match i {
         Item::Approval { id: x, tool, .. } if *x == id => Some(tool.clone()),
         _ => None,
@@ -3243,6 +3266,105 @@ pub fn undo_changes(app: &mut SolveApp, index: usize) {
     }
 }
 
+/// The pending proposal's native command, if it still belongs to the design being shown.
+pub(crate) fn hole_review_commands(app: &mut SolveApp) -> Option<Vec<(String, Value)>> {
+    let review = app.agent_chat.held.iter().find_map(|held| held.review.as_ref())?;
+    if !matches_review_document(&mut app.session, &review.document) {
+        return None;
+    }
+    Some(vec![("solid.hole".into(), review.params()?)])
+}
+
+fn matches_review_document(session: &mut solidcraft_engine::Session, guard: &solidcraft_control::DesignGuard) -> bool {
+    guard.document_id == session.document_id && guard.session_revision == session.revision && guard.design_revision == session.design_revision()
+}
+
+pub(crate) fn refuse_stale_review(session: &mut solidcraft_engine::Session, request: &ControlRequest) -> bool {
+    let Some(guard) = &request.design_guard else { return false };
+    if matches_review_document(session, guard) {
+        return false;
+    }
+    request.ticket.cancel();
+    let _ = request.reply.send(json!({
+        "ok": false,
+        "error": format!("{} the design changed after the edit was reviewed", solidcraft_control::NOT_RUN)
+    }));
+    true
+}
+
+fn cancel_reviewed_edits(app: &SolveApp) {
+    for request in app.control_held.iter().chain(&app.chat_jobs.held).filter(|request| request.design_guard.is_some()) {
+        request.ticket.cancel();
+    }
+    for job in app.control_job.iter().chain(&app.chat_jobs.job) {
+        job.cancel_reviewed_edit();
+    }
+}
+
+/// Review belongs to the visible design even when its Assistant turn can continue in the background.
+pub(crate) fn leave_hole_review(app: &mut SolveApp) {
+    if let Some(id) = app.agent_chat.held.iter().find(|held| held.review.is_some()).map(|held| held.id) {
+        approve_with(app, id, false, "the design tab was left before the Hole proposal was applied");
+    }
+    cancel_reviewed_edits(app);
+}
+
+fn hole_review_state(app: &mut SolveApp) -> Option<Result<bool, String>> {
+    app.agent_chat.held.iter().find_map(|held| held.review.as_ref())?;
+    let Some(commands) = hole_review_commands(app) else { return Some(Err(tr("ui.agent_hole_review_invalid").to_owned())) };
+    Some(crate::preview::hole_review_state(app, &commands))
+}
+
+fn apply_hole_review(app: &mut SolveApp, id: u64) {
+    if !matches!(hole_review_state(app), Some(Ok(true))) {
+        return;
+    }
+    let limit = app.preferences.agent_chat_turn_limit;
+    let Some(turn) = app.agent_chat.turn.as_mut() else { return };
+    if limit > 0 && turn.changes >= limit.clamp(1, 1000) {
+        approve_with(app, id, false, "this message reached its limit on design changes");
+        return;
+    }
+    let Some(held) = app.agent_chat.held.iter_mut().find(|held| held.id == id) else { return };
+    let Some(review) = held.review.as_ref() else { return };
+    let Some(params) = review.params() else { return };
+    held.req.design_guard = Some(review.document.clone());
+    held.req.params["command"] = json!("solid.hole");
+    if let Some(request) = held.req.params.as_object_mut() {
+        request.remove("id");
+    }
+    held.req.params["params"] = params;
+    // The person has just reviewed the cut in the viewport. Dispatch it directly so
+    // the cursor does not replay the operation or replace the trusted request.
+    held.req.params["animate"] = json!(false);
+    turn.changes += 1;
+    approve_with(app, id, true, "");
+}
+
+fn hold_hole_review(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, req: ControlRequest, foreground: bool) {
+    let result = if !foreground {
+        Err("show the design's Model view before asking to review a Hole proposal".into())
+    } else if chat.stopped || chat.steering || req.ticket.is_cancelled() {
+        Err("the message or the request was stopped".into())
+    } else if chat.held.iter().any(|held| held.review.is_some()) {
+        Err("another Hole proposal is already waiting for review".into())
+    } else {
+        hole_review::Review::new(session, &req.params["params"])
+    };
+    match result {
+        Ok(review) => {
+            chat.next_approval += 1;
+            let id = chat.next_approval;
+            let tool = HOLE_REVIEW_COMMAND.to_owned();
+            chat.push(Item::Approval { id, title: tr("ui.agent_hole_review_title").to_owned(), tool, answer: None });
+            chat.held.push(Held { id, req, since: crate::now_ms(), review: Some(review) });
+        }
+        Err(error) => {
+            let _ = req.reply.send(json!({"ok": false, "error": format!("{} {error}", solidcraft_control::NOT_RUN)}));
+        }
+    }
+}
+
 fn model_changes_view_visible(app: &SolveApp) -> bool {
     !app.home.open
         && app.docs.views.active().kind == solidcraft_views::ViewKind::Model
@@ -3289,20 +3411,21 @@ fn pump_tools(app: &mut SolveApp) {
     {
         let SolveApp { agent_chat, docs, preferences, policy, control_held, .. } = app;
         if let Some(slot) = docs.slot_for_tab_mut(tab) {
-            pump_tools_for(agent_chat, &slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, Some(control_held));
+            pump_tools_for(agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, Some(control_held), false);
         }
         return;
     }
-    pump_tools_for(&mut app.agent_chat, &app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None);
+    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, true);
 }
 
 fn pump_tools_for(
     chat: &mut AgentChat,
-    session: &solidcraft_engine::Session,
+    session: &mut solidcraft_engine::Session,
     preferences: &crate::prefs::Prefs,
     policy: &crate::policy::Policy,
     out_held: &mut std::collections::VecDeque<ControlRequest>,
     mut foreground_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
+    foreground: bool,
 ) {
     let Some(rx) = chat.tools_rx.take() else { return };
     let configured = preferences.agent_chat_turn_limit;
@@ -3313,12 +3436,16 @@ fn pump_tools_for(
         let refuse = |req: ControlRequest, e: String| {
             let _ = req.reply.send(json!({"ok": false, "error": e}));
         };
-        if let Err(error) = crate::plugins::normalize_request(session, &req.method, &mut req.params) {
-            refuse(req, error);
-            continue;
+        let review = req.method == "engine.execute"
+            && req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str) == Some(HOLE_REVIEW_COMMAND);
+        if !review {
+            if let Err(error) = crate::plugins::normalize_request(session, &req.method, &mut req.params) {
+                refuse(req, error);
+                continue;
+            }
+            // What runs after the gate is what the gate decided on: the registered command ids.
+            gate::canonicalize(&req.method, &mut req.params);
         }
-        // What runs after the gate is what the gate decided on: the registered command ids.
-        gate::canonicalize(&req.method, &mut req.params);
         let undo_len = session.undo.len();
         let Some(turn) = chat.turn.as_mut() else {
             refuse(req, "the agent chat has no message in progress".into());
@@ -3344,6 +3471,12 @@ fn pump_tools_for(
                     }
                 }
             }
+        }
+        // Explicit review is a held, in-app-only action. It does not inherit the
+        // permission setting or an Always allow answer for a normal Hole.
+        if review {
+            hold_hole_review(chat, session, req, foreground);
+            continue;
         }
         let undo_left = undo_len.saturating_sub(turn.start_undo.get::<UndoMark>().map_or(0, |m| m.depth));
         // The permission mode (the agent's own, else the global one) and "always allow" answers.
@@ -3399,7 +3532,7 @@ fn pump_tools_for(
                 chat.next_approval += 1;
                 let id = chat.next_approval;
                 chat.push(Item::Approval { id, title, tool, answer: None });
-                chat.held.push(Held { id, req, since: crate::now_ms() });
+                chat.held.push(Held { id, req, since: crate::now_ms(), review: None });
             }
             gate::Verdict::Refuse(e) => {
                 chat.gate_refused(&e);
@@ -3412,9 +3545,25 @@ fn pump_tools_for(
     chat.tools_rx = Some(rx);
     // Questions nobody answered: the agent stopped waiting long ago.
     let now = crate::now_ms();
-    let stale: Vec<u64> = chat.held.iter().filter(|h| now - h.since > APPROVAL_TIMEOUT_MS).map(|h| h.id).collect();
-    for id in stale {
-        approve_with_on(chat, out_held, id, false, "nobody answered in time");
+    let stale: Vec<_> = chat
+        .held
+        .iter()
+        .filter_map(|held| {
+            if let Some(review) = &held.review
+                && !matches_review_document(session, &review.document)
+            {
+                Some((held.id, "the design changed before the Hole proposal was applied"))
+            } else if held.review.is_some() && held.req.ticket.is_cancelled() {
+                Some((held.id, "the agent cancelled this call"))
+            } else if now - held.since > APPROVAL_TIMEOUT_MS {
+                Some((held.id, "nobody answered in time"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (id, why) in stale {
+        approve_with_on(chat, out_held, id, false, why);
     }
 }
 
@@ -3627,7 +3776,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
         for (endpoint, models) in slot.agent_chat.models_cache.drain() {
             agent_chat.models_cache.insert(endpoint, models);
         }
-        pump_tools_for(&mut slot.agent_chat, &slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, None);
+        pump_tools_for(&mut slot.agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, None, false);
         if slot.jobs.chat_jobs.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {

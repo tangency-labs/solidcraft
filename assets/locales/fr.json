@@ -6986,7 +6986,6 @@
   "thread.fits_the_face": "s’adapte à la face, par exemple {example}",
   "thread.form_bspp": "Filetage de tuyauterie G (ISO 228-1)",
   "thread.form_bspt": "Filetage conique de tuyauterie R, Rc (ISO 7-1)",
-  "thread.form_custom": "Personnalisé (diamètre x pas x angle)",
   "thread.form_npt": "Filetage conique de tuyauterie NPT (ASME B1.20.1)",
   "thread.form_rp": "Filetage de tuyauterie Rp (ISO 7-1)",
   "thread.form_unified": "Filetage unifié (ASME B1.1)",

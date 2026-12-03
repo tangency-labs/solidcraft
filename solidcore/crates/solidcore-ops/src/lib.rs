@@ -27,7 +27,8 @@
 //! [`pick`] (the edge or vertex nearest a point), [`boolean`], [`stitch`], [`prism`] (planar
 //! region booleans and extrusion, prism sections),
 //! [`cell_grid`] (the cells of a grid over a profile), [`profile`] (line families clipped to a
-//! region), [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
+//! region), [`lines`] (where two lines come closest, where a line crosses a plane),
+//! [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
 //!
 //! Operations change the body they are given, as the kernel does. An application that keeps
 //! its input copies it first ([`Body::copy`]).
@@ -37,19 +38,14 @@
 
 pub mod affine;
 pub mod axial_section;
-pub mod bead;
 pub mod blend;
 pub mod blend_definition;
 pub mod blend_surface;
-pub mod board_drill;
 pub mod body;
 pub mod boolean;
-pub mod bore_copies;
 pub mod bspline;
-pub mod cam;
 pub mod cancel;
 pub mod cap;
-pub mod cell_grid;
 pub mod check;
 pub mod conic_projection;
 pub mod constraint;
@@ -63,12 +59,9 @@ pub mod curve_plane;
 pub mod curve_sweep;
 pub mod cylinder_wall;
 pub mod datum;
-pub mod develop;
-pub mod dogbone;
-pub mod dome;
 pub mod dxf;
 pub mod edge_contacts;
-pub mod entry_rise;
+pub mod endpoint_incidence;
 pub mod error;
 pub mod eval_curve;
 pub mod extend;
@@ -79,8 +72,8 @@ pub mod faceted;
 pub mod faceted_exchange;
 pub mod facing_trough;
 pub mod file;
-pub mod finger_joint;
 pub mod fit_projection;
+pub mod foot_blend;
 pub mod footprint;
 pub mod form_cage;
 pub mod form_curves;
@@ -92,24 +85,18 @@ pub mod form_subdivision;
 pub mod form_surface_replace;
 pub mod form_transform;
 pub mod forms_view_queries;
-pub mod frame_gusset;
-pub mod frame_member;
-pub mod frame_trim;
 pub mod fuel;
 pub mod gap_wedge;
 pub mod heal;
 pub mod history;
 pub mod hlr;
-pub mod hole_spacing;
-pub mod hole_stacks;
 pub mod joint_offset;
 pub mod joint_turn;
 pub mod keep_edge;
 pub mod label;
 pub mod line_split;
-pub mod machinability;
+pub mod lines;
 pub mod measure;
-pub mod mesh;
 pub mod mesh_edit;
 pub mod mid_joint;
 pub mod mid_sheet;
@@ -119,14 +106,13 @@ pub mod offset;
 pub mod order;
 pub mod ordered_solve;
 pub mod outline;
-pub mod paper_gaps;
 pub mod parameter_line;
 pub mod path_plane;
 pub mod pcurve;
 pub mod pick;
-pub mod plate_contact;
 pub mod point_identity;
 pub mod prism;
+pub mod probe;
 pub mod profile;
 pub mod provenance;
 pub mod query;
@@ -136,13 +122,9 @@ pub use solidcore::eval::ray_spline;
 #[doc(hidden)]
 pub use solidcore::eval::ray_tensor;
 pub mod record_check;
-pub mod round_face;
 pub mod ruled_strip;
-pub mod scan_align;
 pub mod section_corners;
-pub mod section_reach;
 pub mod session;
-pub mod shaft_spline;
 pub mod sketch_arc;
 pub mod spline_projection;
 pub mod spline_space;
@@ -150,15 +132,14 @@ pub mod split;
 pub mod step_assembly;
 pub mod stitch;
 pub mod stop;
-pub mod stroke_runs;
 pub mod surface;
 pub mod surface_cvs;
 pub mod surface_intersection;
 pub mod sweep;
 pub mod sweep_definition;
 pub mod tangent;
+pub mod threads;
 pub mod trim;
-pub mod tube_cope;
 pub mod untrim;
 pub mod vertex_chamfer;
 pub mod vertex_meet;
@@ -227,6 +208,7 @@ pub use error::SolidTest;
 pub use error::Unblendable;
 pub use error::Unsoundness;
 pub use faceted::faceted_volume;
+pub use foot_blend::foot_blend_body;
 pub use measure::centroid_and_mean_radius;
 pub use measure::distance_across_surface;
 pub use measure::nearer_line_meeting;
@@ -285,8 +267,6 @@ pub fn reduce_mesh(
 
 #[cfg(test)]
 mod ball_corner_tests;
-#[cfg(test)]
-mod dome_tests;
 #[cfg(test)]
 mod noisy_round_tests;
 #[cfg(test)]

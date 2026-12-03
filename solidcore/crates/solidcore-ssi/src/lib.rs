@@ -31,7 +31,7 @@ use solidcore::kernel::Kernel;
 use solidcore::surface::surface::p2::SurfaceIntersection;
 use solidcore::surface::surface::Surface;
 use solidcore::SolidError;
-use ssi::{densify, intersect_bodies, shapes, Options, Patch};
+use solidcore_ssi_core::{densify, intersect_bodies, shapes, Options, Patch};
 
 /// The most a filled-in curve turns between points (radians) when the caller gives no
 /// angular tolerance, and the most it may turn when the caller gives a larger one: the
@@ -48,7 +48,7 @@ pub enum Error {
     /// curve.
     Kernel(SolidError),
     /// `ssi` refused (a contact it has not built, named) or failed.
-    Ssi(ssi::Error),
+    Ssi(solidcore_ssi_core::Error),
 }
 
 impl fmt::Display for Error {
@@ -69,8 +69,8 @@ impl From<SolidError> for Error {
     }
 }
 
-impl From<ssi::Error> for Error {
-    fn from(e: ssi::Error) -> Self {
+impl From<solidcore_ssi_core::Error> for Error {
+    fn from(e: solidcore_ssi_core::Error) -> Self {
         Error::Ssi(e)
     }
 }
