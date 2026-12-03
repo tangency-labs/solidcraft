@@ -2235,6 +2235,9 @@ impl Sketch {
         for w in &mut self.wires {
             if w.link.as_deref() == Some(id) {
                 w.link = None;
+                if w.pts.len() == 1 && w.fit.is_empty() {
+                    w.fit = w.pts.clone();
+                }
             }
         }
         self.links.retain(|l| l.id != id);
