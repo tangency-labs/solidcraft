@@ -441,7 +441,7 @@ fn meeting_planar_insets(
                         break;
                     }
                     Ok(_) => {}
-                    Err(e) if e.sm_status().is_some() => {}
+                    Err(e) if e.is_operation_failure() => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -507,8 +507,8 @@ impl MeetingInsets {
 /// work before the offset as a side effect, and #23005 moved the check after the offset faces
 /// were built, so the tail's shell was refused. It is now one explicit step, so the inset no
 /// longer relies on what a refusal check happens to read ([`meeting_planar_insets`] runs
-/// after it). A face whose interior point the query does not give (an `SM_ERR` status) is
-/// left as it is.
+/// after it). A face whose interior point the query does not give (an operation failure,
+/// `SolidError::is_operation_failure`) is left as it is.
 fn settle_planar_trims(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -526,7 +526,7 @@ fn settle_planar_trims(
         }
         match face_internal_point(kernel, original, f) {
             Ok(_) => {}
-            Err(e) if e.sm_status().is_some() => {}
+            Err(e) if e.is_operation_failure() => {}
             Err(e) => return Err(e),
         }
     }
@@ -589,7 +589,7 @@ fn planar_walls(
         };
         let at = match face_internal_point(kernel, original, f) {
             Ok(at) => at,
-            Err(e) if e.sm_status().is_some() => continue,
+            Err(e) if e.is_operation_failure() => continue,
             Err(e) => return Err(e),
         };
         let Some(uv) = plane_uv(original, f, at)? else {

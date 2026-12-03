@@ -7606,6 +7606,80 @@ fn a_round_runs_over_knot_lines_where_a_loft_face_s_normal_turns() {
     assert!((removed - 127.1).abs() < 1.0, "removed {removed}");
 }
 
+/// A slot of width 9, its arc centres 20 apart along y, in the plane z = `z` with its centre
+/// line at x = `x`: the arc about y = 10, the side x - 4.5, the arc about y = -10, the side
+/// x + 4.5.
+fn slot_section(x: f64, z: f64) -> Vec<Curve> {
+    let arc = |y: f64, start: f64| Curve::Arc {
+        center: [x, y, z],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 4.5,
+        start,
+        end: start + PI,
+    };
+    vec![
+        arc(10.0, 0.0),
+        Curve::Line {
+            start: [x - 4.5, 10.0, z],
+            end: [x - 4.5, -10.0, z],
+        },
+        arc(-10.0, PI),
+        Curve::Line {
+            start: [x + 4.5, -10.0, z],
+            end: [x + 4.5, 10.0, z],
+        },
+    ]
+}
+
+/// #12030: a round on the end arc of a leaning slot. The loft runs from a slot of width 9 at
+/// z = 0 to the same slot 98.67 along x at z = 40, so each end wall is an oblique cylinder whose
+/// rulings rise atan(40 / 98.67) from the top. Square to its rulings the wall is a half ellipse,
+/// whose tip radius is 4.5 sin^2 of that slope, 4.5 * 1600 / (1600 + 98.67^2) = 0.635158. The
+/// top arc's dihedral runs from 22 to 158 degrees along it, so the ball's contact crosses that
+/// tip and no ball wider than it fits. Asked above it, the refusal must name it less the fit
+/// margin of 0.01, and that size builds. On main every size asked named another size just
+/// below it (2 -> 1.943, 0.8 -> 0.79), from a section the ball check judged off its station.
+#[test]
+fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
+    all_fixes();
+    let lean = 98.67;
+    let tip = 4.5 * 1600.0 / (1600.0 + lean * lean);
+    let loft = || {
+        solidcore_ops::sweep::loft(&[slot_section(0.0, 0.0), slot_section(lean, 40.0)], 1, true)
+            .unwrap()
+    };
+    let b = loft();
+    let before = volume(&b);
+    let arc = edge_at(&b, [lean, 14.5, 40.0]);
+    for r in [2.0, 1.5, 1.2, 0.8, 0.7] {
+        let refused = blend(&b, Blend::Round, &[arc], &[r], &[], Corners::Filled);
+        let Err(Error::TooLarge {
+            size,
+            why: Some(solidcore_ops::RoomReason::BallDoesNotFit),
+            ..
+        }) = refused
+        else {
+            panic!("r {r}: {refused:?}");
+        };
+        assert!((size - (tip - 0.01)).abs() < 1e-3, "r {r}: named {size}");
+        assert!(rel(volume(&b), before) < 1e-12, "r {r}");
+    }
+    let b = loft();
+    let made = blend(
+        &b,
+        Blend::Round,
+        &[arc],
+        &[tip - 0.01],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(made.dropped, vec![false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!(volume(&b) < before);
+}
+
 /// The plate of [`shallow_corner_plate`] drafted `draft` degrees in (its walls meet the cap at
 /// z = 0, its outline, at 90 - `draft` degrees), with the record indices of the two edges of
 /// that cap at the kink.
