@@ -722,6 +722,68 @@ fn an_outline_with_a_segment_shorter_than_the_tolerance_crosses_a_region() {
     );
 }
 
+/// #25850: a closed-corner bend face's chart (`490.8 x pi/2`) has two ~1 um outward diagonal
+/// corner steps along its top edge, shorter than both the sheet's read tolerance (~1.1e-3) and
+/// the face builder's tolerance (1e-5). Intersecting and cutting it with a covering rectangle
+/// previously failed with status 1001 (`LoopWithoutNormal`) because `order_curves_into_loops`
+/// skipped the outward step and left it as a collinear single-curve loop.
+#[test]
+fn an_outline_with_outward_sub_tolerance_steps_intersects_and_cuts_cleanly() {
+    all_fixes();
+    let dy = 2.1739e-7;
+    let y0 = -PI;
+    let y1 = -FRAC_PI_2;
+    let bend_chart = Region2 {
+        outer: Loop2::polygon(&[
+            v(490.8, y0),
+            v(490.8, y1),
+            v(490.55, y1),
+            v(490.549_999, y1 + dy),
+            v(0.250_001, y1 + dy),
+            v(0.25, y1),
+            v(0.0, y1),
+            v(0.0, y0),
+        ]),
+        holes: vec![],
+    };
+    let exact = area(&bend_chart);
+    // The 2.17e-7 bump is 50x finer than the face builder's 1e-5 B-rep tolerance, so the 2D
+    // boolean may either retain or absorb its 490.3 * dy (~1.07e-4) sliver.
+    let sliver = 490.8 * dy + 1e-6;
+    let cover = rectangle(v(-1.0, y0 - 0.1), v(492.0, y1 + 0.1));
+    let half = rectangle(v(0.0, y0 - 0.1), v(245.4, y1 + 0.1));
+    let tol = 1.118_749e-3;
+
+    let inter = planar_regions_boolean(
+        std::slice::from_ref(&bend_chart),
+        std::slice::from_ref(&cover),
+        BooleanOp::Intersect,
+        tol,
+    )
+    .unwrap();
+    assert!(inter.len() == 1 && inter[0].holes.is_empty(), "{inter:?}");
+    assert!(
+        (area(&inter[0]) - exact).abs() < sliver,
+        "{} vs {exact}",
+        area(&inter[0])
+    );
+
+    let cut = planar_regions_boolean(
+        std::slice::from_ref(&bend_chart),
+        std::slice::from_ref(&half),
+        BooleanOp::Subtract,
+        tol,
+    )
+    .unwrap();
+    assert!(cut.len() == 1 && cut[0].holes.is_empty(), "{cut:?}");
+    assert!(
+        (area(&cut[0]) - 0.5 * exact).abs() < sliver,
+        "{} vs {}",
+        area(&cut[0]),
+        0.5 * exact
+    );
+}
+
 #[test]
 fn free_form_cut_outs_stay_exact_whole_or_cut() {
     all_fixes();
