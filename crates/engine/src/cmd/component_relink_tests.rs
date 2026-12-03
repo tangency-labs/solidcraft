@@ -1940,6 +1940,38 @@ fn linked_configurations_reject_invalid_or_deleted_rows_without_retargeting() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A configured part written again by the same steps keeps its links (#24267): the rows get the
+/// identities they had, so Update Links follows the rebuilt file and its changed values.
+#[test]
+fn linked_configurations_follow_a_source_rebuilt_by_the_same_steps() {
+    let dir = folder("configuration-rebuilt");
+    let file = dir.join("family.sc");
+    let (source, _, long) = configured_part(&file);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": "Long"}));
+    let component = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    let identity = s.doc.links[&component].configuration_identity;
+    assert_eq!(identity, source.doc.configs.row_identity(long));
+    assert!(identity.is_some());
+    assert_variant_length(&mut s, occurrence, 30.0);
+
+    // The same steps again, in a new session, over the same file.
+    let (mut rebuilt, _, long_again) = configured_part(&file);
+    assert_eq!(long_again, long);
+    assert_eq!(rebuilt.doc.configs.row_identity(long), identity);
+    run(&mut s, "component.update_links", json!({"component": component}));
+    assert_variant_length(&mut s, occurrence, 30.0);
+
+    // And the link follows a value the rebuilt design changes afterwards.
+    run(&mut rebuilt, "config.row", json!({"name": "Long", "values": {"L": "42 mm"}}));
+    run(&mut rebuilt, "file.save", json!({"path": file}));
+    run(&mut s, "component.update_links", json!({"component": component}));
+    assert_variant_length(&mut s, occurrence, 42.0);
+    assert_eq!(s.doc.links[&component].configuration_identity, identity);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
     for legacy in [false, true] {

@@ -67,6 +67,19 @@ pub struct ConfigTable {
     pub rules: Vec<ConfigRule>,
 }
 
+/// The seed of a new row's creation identity: FNV-1a over the row's id and the name it is made
+/// with. The same design built again by the same steps gives its rows the same identities, so a
+/// link to one of them still finds it (#24267), while a row made under another name on a reused
+/// numeric id gets another identity.
+fn row_identity_seed(id: u64, name: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in id.to_le_bytes().into_iter().chain(name.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 pub const MAX_COLUMNS: usize = 500;
 pub const MAX_ROWS: usize = 2000;
 
@@ -374,8 +387,8 @@ impl Document {
             return Err(DocError::Invalid("too many rows".into()));
         }
         let in_use: BTreeSet<_> = self.configs.row_identities.values().copied().collect();
-        let identity = crate::ids::IdSource::from_entropy().next(&in_use)?;
         let id = self.allocate_id()?;
+        let identity = crate::ids::IdSource::seeded(row_identity_seed(id, &name)).next(&in_use)?;
         self.configs.rows.push(ConfigRow { id, name, cells });
         self.configs.row_identities.insert(id, identity);
         Ok(id)
@@ -616,6 +629,29 @@ mod tests {
         assert!(d.allocate_id().unwrap() > large, "a deleted row's id is never given again");
         let gone = d.apply_configuration(large).unwrap_err().to_string();
         assert!(gone.contains(&format!("configuration `{large}`")), "{gone}");
+    }
+
+    /// A design built twice by the same steps gives its rows the same identities (#24267); a row
+    /// made under another name, or a second row, gets its own.
+    #[test]
+    fn configuration_row_identities_repeat_for_the_same_build_and_differ_by_name() {
+        let build = |names: &[&str]| {
+            let mut d = Document::new("Family");
+            d.set_param("L", "25 mm", None, None).unwrap();
+            d.configs.columns.push(Column::Param("L".into()));
+            let ids: Vec<u64> = names.iter().map(|n| d.add_configuration_row((*n).into(), vec!["30 mm".into()]).unwrap()).collect();
+            (ids.clone(), ids.iter().map(|id| d.configs.row_identity(*id).unwrap()).collect::<Vec<_>>())
+        };
+        let (ids, first) = build(&["Short", "Long"]);
+        let (again_ids, again) = build(&["Short", "Long"]);
+        assert_eq!(ids, again_ids);
+        assert_eq!(first, again, "the same steps give the same identities");
+        assert_ne!(first[0], first[1]);
+        assert!(first.iter().all(|identity| *identity != 0));
+        let (other_ids, other) = build(&["Short", "Wide"]);
+        assert_eq!(other_ids, ids);
+        assert_eq!(other[0], first[0]);
+        assert_ne!(other[1], first[1], "another name on the same numeric id is another row");
     }
 
     #[test]
