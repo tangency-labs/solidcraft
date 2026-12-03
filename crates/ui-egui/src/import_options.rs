@@ -259,8 +259,8 @@ fn next_prompt(app: &mut SolveApp) {
 /// dropped at once) waits its turn, and is asked once that one is answered.
 pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
     let Some(target) = formats::import_for_path(path).and_then(|f| f.import.as_ref()).map(|i| i.target) else { return false };
-    let board = target == ImportTarget::Kicad;
-    if !app.preferences.ask_import_options && !board {
+    let opens_as_design = matches!(target, ImportTarget::Kicad | ImportTarget::Osd);
+    if !app.preferences.ask_import_options && !opens_as_design {
         return false;
     }
     let preferred = file_load::preferred_options(app, path);
@@ -269,7 +269,7 @@ pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
         return false;
     }
     // A board chosen to insert opens as a design of its own (see the module docs).
-    let insert = insert && !board;
+    let insert = insert && !opens_as_design;
     let tab = insert.then(|| app.docs.active_tab());
     enqueue(app, Prompt::Options(Ask { path: path.into(), insert, values, tab }));
     true

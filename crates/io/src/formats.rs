@@ -24,6 +24,8 @@ pub enum ImportTarget {
     Brep,
     /// A KiCad board read as a design of its own (`doc.open`).
     Kicad,
+    /// A SprutCAM OSD model reconstructed as its own editable document.
+    Osd,
     /// Mesh read as a MeshImport feature (`doc.open` / `file.insert_mesh`).
     Mesh,
     /// A reference scan, separate from model bodies (`doc.open` / `pointcloud.insert`).
@@ -314,6 +316,22 @@ pub static FORMATS: &[FormatSpec] = &[
         export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Bodies, lossless: false }),
     },
     FormatSpec {
+        id: "osd",
+        label: "SprutCAM OSD",
+        extensions: &["osd"],
+        role: Role::Artifact,
+        import: Some(ImportSpec {
+            target: ImportTarget::Osd,
+            options: &[OptionSpec {
+                param: "osd_geometry",
+                label: "Geometry",
+                kind: OptionKind::Choice { choices: &[("solid", "Solid"), ("mesh", "Mesh")], default: 0 },
+            }],
+            native_only: false,
+        }),
+        export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Bodies, lossless: false }),
+    },
+    FormatSpec {
         id: "kicad",
         label: "KiCad PCB",
         extensions: &["kicad_pcb", "kicad_pro"],
@@ -538,7 +556,9 @@ pub fn open_extensions(native: bool) -> Vec<&'static str> {
 /// The extensions Start › Import offers: foreign CAD files, boards, meshes and scans. Designs open
 /// with Open, and sketch drawings go into a sketch with Insert. Without duplicates, in table order.
 pub fn import_extensions(native: bool) -> Vec<&'static str> {
-    extensions_where(native, |target| matches!(target, ImportTarget::Brep | ImportTarget::Kicad | ImportTarget::Mesh | ImportTarget::PointCloud))
+    extensions_where(native, |target| {
+        matches!(target, ImportTarget::Brep | ImportTarget::Kicad | ImportTarget::Osd | ImportTarget::Mesh | ImportTarget::PointCloud)
+    })
 }
 
 /// The extensions of the importing rows whose target `keep` takes, each once, in table order.
@@ -575,7 +595,7 @@ pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
             ImportTarget::Design => add("SolidCraft design (container or JSON)", f.extensions),
             ImportTarget::Brep if import.native_only => add("FreeCAD and Rhino", f.extensions),
             ImportTarget::Brep => add(f.label, f.extensions),
-            ImportTarget::Kicad => add(f.label, f.extensions),
+            ImportTarget::Kicad | ImportTarget::Osd => add(f.label, f.extensions),
             // An OpenUSD scene is read as meshes, but it is its own kind of file to most people.
             ImportTarget::Mesh if f.id == "usd" => add(f.label, f.extensions),
             ImportTarget::Mesh => add("Mesh (3MF, STL, OBJ, glTF)", f.extensions),
@@ -774,13 +794,13 @@ mod tests {
     #[test]
     fn import_extensions_are_the_foreign_cad_mesh_and_scan_files() {
         let import = import_extensions(true);
-        for e in ["step", "igs", "fcstd", "3dm", "kicad_pcb", "stl", "usdz", "ply"] {
+        for e in ["step", "igs", "fcstd", "3dm", "kicad_pcb", "osd", "stl", "usdz", "ply"] {
             assert!(import.contains(&e), "{e} missing from {import:?}");
         }
         for e in ["sc", "solidcraft", "json", "dxf", "svg"] {
             assert!(!import.contains(&e), "{e} is not imported: {import:?}");
         }
-        let foreign = [ImportTarget::Brep, ImportTarget::Kicad, ImportTarget::Mesh, ImportTarget::PointCloud];
+        let foreign = [ImportTarget::Brep, ImportTarget::Kicad, ImportTarget::Osd, ImportTarget::Mesh, ImportTarget::PointCloud];
         for f in importable(true).filter(|f| f.import.as_ref().is_some_and(|i| foreign.contains(&i.target))) {
             assert!(f.extensions.iter().all(|e| import.contains(e)), "{} missing", f.id);
         }

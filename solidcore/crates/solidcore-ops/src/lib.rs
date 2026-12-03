@@ -36,6 +36,8 @@
 #![deny(clippy::disallowed_methods)]
 #![cfg_attr(not(test), deny(clippy::float_arithmetic))]
 
+/// SprutCAM stream decoding and shape recovery.
+pub use solidcore_osd as osd;
 pub mod affine;
 pub mod axial_section;
 pub mod blend;
