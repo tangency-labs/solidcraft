@@ -237,6 +237,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             .filter(|v| !v.trim().is_empty())
             .collect(),
         D::Move { x, y, z, .. } => vec![x, y, z],
+        D::HoleSeries(h) => h.stages.iter_mut().flat_map(|s| s.lengths()).collect(),
         D::CapturePosition(c) => {
             let mut values = Vec::new();
             for m in &mut c.moves {
