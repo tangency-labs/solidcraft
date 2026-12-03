@@ -10,4 +10,4 @@ workspace = true
 
 [dependencies]
 # The tooth forms (`involute`, `outline`, `bspline`) and their refusals.
-solidcraft-features-shaft-spline = { workspace = true }
+solidcraft-feature-shaft-spline = { workspace = true }

@@ -476,10 +476,10 @@ impl SplineForm {
         hub_addendum: f64,
         hub_dedendum: f64,
         root_radius: f64,
-    ) -> solidcraft_features_shaft_spline::Result<SplineForm> {
+    ) -> solidcraft_feature_shaft_spline::Result<SplineForm> {
         use crate::involute::{MOST_RACK_HEIGHT, MOST_RACK_ROOT_RADIUS};
-        use solidcraft_features_shaft_spline::{in_range, zero_up_to};
-        let refuse = |f| solidcraft_features_shaft_spline::SolidError::teeth("gear::plan::extras::SplineForm::new", f);
+        use solidcraft_feature_shaft_spline::{in_range, zero_up_to};
+        let refuse = |f| solidcraft_feature_shaft_spline::Refused::teeth("gear::plan::extras::SplineForm::new", f);
         let height = |what, v| in_range(what, v, 0.0, MOST_RACK_HEIGHT).map_err(refuse);
         Ok(SplineForm {
             reference_offset: zero_up_to("reference offset", reference_offset, MOST_RACK_HEIGHT).map_err(refuse)?,
@@ -525,7 +525,7 @@ impl SplineForm {
 
 /// An involute spline connection's numbers by its standard: the shaft generated like a gear by
 /// its basic rack, the hub's spaces taking its teeth. The teeth themselves are
-/// `solidcraft_features_shaft_spline::involute`'s ([`solidcraft_features_shaft_spline::involute::hub_for`] fits the hub).
+/// `solidcraft_feature_shaft_spline::involute`'s ([`solidcraft_feature_shaft_spline::involute::hub_for`] fits the hub).
 ///
 /// Proportions (× module, from the pitch circle moved out by the shift x·m):
 /// - DIN 5480 flat root: shaft addendum 0.45 and dedendum 0.60 (the standard's hobbed form,
@@ -563,7 +563,7 @@ const SPLINE_SPACE_LAND: f64 = 0.005;
 
 /// A hub fitted to its shaft: the tooth module's spaces and what had to give way.
 struct SplineHub {
-    spaces: solidcraft_features_shaft_spline::involute::Internal,
+    spaces: solidcraft_feature_shaft_spline::involute::Internal,
     /// The minor diameter was raised to clear the shaft's root fillets.
     raised: bool,
     /// The major diameter was lowered where the spaces come to a point.
@@ -630,12 +630,12 @@ impl Spline {
         }
     }
     /// The hub that fits the shaft `f` (its generated flank) with the clearance, by the tooth
-    /// module ([`solidcraft_features_shaft_spline::involute::hub_for`]): the standard's minor diameter, raised where the
+    /// module ([`solidcraft_feature_shaft_spline::involute::hub_for`]): the standard's minor diameter, raised where the
     /// shaft's involute starts above it (to [`SPLINE_FORM_CLEARANCE`] modules above the start), and
     /// its major diameter, lowered where the spaces would come to a point (to
     /// [`SPLINE_SPACE_LAND`] modules of width). A fillet root has rounds at the root corners half
     /// as wide as the space is there. Refused as the tooth module refuses it.
-    fn hub(&self, f: &ToothFlank) -> solidcraft_features_shaft_spline::Result<SplineHub> {
+    fn hub(&self, f: &ToothFlank) -> solidcraft_feature_shaft_spline::Result<SplineHub> {
         let m = self.m();
         let shaft = self.shaft();
         let r = self.pitch_diameter() / 2.0;
@@ -662,7 +662,7 @@ impl Spline {
             (lo, true)
         };
         let round = if self.fillet_root { 0.5 * hub.half_angle_at(major).max(0.0) * major } else { 0.0 };
-        let fit = solidcraft_features_shaft_spline::involute::Fit {
+        let fit = solidcraft_feature_shaft_spline::involute::Fit {
             side_clearance: self.clearance,
             // A hub whose minor circle is the pitch circle (DIN 5480) has none, and the tooth
             // module takes only more than none: a nanometre in, which no part can show.
@@ -671,14 +671,14 @@ impl Spline {
             hub_fillet_radius: round,
             form_clearance: SPLINE_FORM_CLEARANCE * m,
         };
-        let spaces = solidcraft_features_shaft_spline::involute::hub_for(&shaft.cut_external(), &fit)?;
+        let spaces = solidcraft_feature_shaft_spline::involute::hub_for(&shaft.cut_external(), &fit)?;
         Ok(SplineHub { spaces, raised, pointed })
     }
 }
 
 /// What to say of a hub the tooth module refused.
-fn hub_words(e: &solidcraft_features_shaft_spline::SolidError) -> &'static str {
-    use solidcraft_features_shaft_spline::{TeethFailure, Why};
+fn hub_words(e: &solidcraft_feature_shaft_spline::Refused) -> &'static str {
+    use solidcraft_feature_shaft_spline::{TeethFailure, Why};
     match e.teeth_failure() {
         Some(TeethFailure::Invalid(Why::HubRoundsReachTips)) => {
             "the rounds at the hub's roots reach the shaft's tips: use a flat root or a larger clearance"

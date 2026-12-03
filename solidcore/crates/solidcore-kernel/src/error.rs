@@ -1047,7 +1047,7 @@ pub enum Reason {
     Blend(blend::BlendFailure),
     /// A channel fill cannot be built as asked (`prism::fill`; not upstream, #18500).
     Fill(fill::FillFailure),
-    /// A tooth outline, fit or shaft-spline plan refused (`solidcraft_features_shaft_spline`).
+    /// A tooth outline, fit or shaft-spline plan refused (`solidcraft_feature_shaft_spline`).
     Teeth(teeth::TeethFailure),
     /// A screw thread, its size, class or tap drill refused (`crate::threads`).
     Threads(threads::ThreadFailure),
@@ -1820,6 +1820,40 @@ impl SolidError {
             | Self::ExtendRefused { .. }
             | Self::DefinitionNotCertified { .. }
             | Self::Unported { .. } => None,
+        }
+    }
+
+    /// True for the five variants that carry a status today: a typed failure
+    /// ([`SolidError::Failed`]), a status not typed yet ([`SolidError::Upstream`]) and the
+    /// refused blends ([`SolidError::FilletRefused`], [`SolidError::BlendRefused`],
+    /// [`SolidError::RoundRefused`]), named without reading the status, so it answers as
+    /// `sm_status().is_some()` for every error. A [`SolidError::Failed`] counts whatever its
+    /// cause chain holds, so unlike [`SolidError::is_status_answer`] it is true over a port
+    /// failure or a cancellation. Callers that skip an entity when a call fails use it to
+    /// pass every other variant on; redefining it on the cause would change what they skip,
+    /// a behaviour step of its own (RFC 0024 §11 step 7).
+    #[must_use]
+    pub const fn is_operation_failure(&self) -> bool {
+        match self {
+            Self::Upstream { .. }
+            | Self::FilletRefused { .. }
+            | Self::BlendRefused { .. }
+            | Self::RoundRefused { .. }
+            | Self::Failed(_) => true,
+            Self::InvalidInput { .. }
+            | Self::NotFound { .. }
+            | Self::Degenerate { .. }
+            | Self::NotConverged { .. }
+            | Self::Unsupported { .. }
+            | Self::PortInvariant { .. }
+            | Self::PreparationRequired { .. }
+            | Self::Cancelled { .. }
+            | Self::OutOfFuel { .. }
+            | Self::FaceTrimsUnavailable { .. }
+            | Self::UnsureRegion { .. }
+            | Self::ExtendRefused { .. }
+            | Self::DefinitionNotCertified { .. }
+            | Self::Unported { .. } => false,
         }
     }
 
@@ -3558,6 +3592,107 @@ mod tests {
             "mass/integrator.rs",
         ] {
             assert!(!library(rel).contains("nl_ser("), "nl_ser in {rel}");
+        }
+    }
+
+    /// `is_operation_failure` names the variants without reading a status, and answers as
+    /// `sm_status().is_some()` does for one error of every variant (RFC 0024 step 2d).
+    #[test]
+    fn an_operation_failure_is_one_of_the_variants_that_carried_a_status() {
+        use crate::blend::round_room::RoundRefusal;
+        use crate::error::blend::{BlendRefusal, FitKind, FitSize, NoRoomReason};
+        use crate::surface::extend::ExtendRefusal;
+
+        let (op, edge, face) = ("op", EdgeId::from_index(3), FaceId::from_index(4));
+        let failures = [
+            SolidError::Upstream {
+                operation: op,
+                code: SM_ERR,
+                entity: None,
+            },
+            SolidError::FilletRefused {
+                operation: op,
+                code: SM_ERR,
+                entity: Some(EntityRef::Edge(edge)),
+                reason: Some(NoRoomReason::RailLeavesFace),
+                fit: FitSize {
+                    size: 3.0,
+                    edge: Some(edge),
+                    kind: FitKind::Radius,
+                },
+            },
+            BlendRefusal::RoundTooSmall {
+                edge,
+                turn: 0.1,
+                tolerance: 1e-6,
+                smallest_radius: 1e-5,
+            }
+            .error(op, SM_ERR_INVALID_INPUT),
+            SolidError::RoundRefused {
+                operation: op,
+                code: SM_ERR,
+                refusal: RoundRefusal::LawRadiusUnusable {
+                    at: 2.0,
+                    radius: f64::INFINITY,
+                },
+            },
+            Failure::new(op, offset::OffsetFailure::Failed("x")).into_error(),
+            // an offset refusal that replaced no status
+            Failure::new(op, offset::OffsetFailure::LaminaEdgeOtherSide).into_error(),
+        ];
+        let others = [
+            SolidError::invalid_input(op, "x"),
+            SolidError::NotFound {
+                operation: op,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::Degenerate {
+                operation: op,
+                entity: None,
+            },
+            SolidError::NotConverged {
+                operation: op,
+                iterations: 9,
+            },
+            SolidError::UnsureRegion {
+                operation: op,
+                region: RegionId::from_index(1),
+            },
+            SolidError::Unsupported {
+                operation: op,
+                reason: "x",
+            },
+            SolidError::FaceTrimsUnavailable {
+                operation: op,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::port_invariant(op, "owner"),
+            SolidError::PreparationRequired { operation: op },
+            SolidError::cancelled(op),
+            SolidError::OutOfFuel {
+                operation: op,
+                spent: 11,
+                limit: 10,
+            },
+            SolidError::ExtendRefused {
+                operation: op,
+                refusal: ExtendRefusal::WeightVanishes,
+                distance: Some(1.0),
+            },
+            SolidError::DefinitionNotCertified {
+                operation: op,
+                face: EntityRef::Face(face),
+                eps: 1e-9,
+            },
+            SolidError::unported("X::y", "geom.x"),
+        ];
+        for e in &failures {
+            assert!(e.is_operation_failure(), "{e:?}");
+            assert!(e.sm_status().is_some(), "{e:?}");
+        }
+        for e in &others {
+            assert!(!e.is_operation_failure(), "{e:?}");
+            assert_eq!(e.sm_status(), None, "{e:?}");
         }
     }
 

@@ -188,7 +188,7 @@ fn din_5480_and_ansi_splines() {
     assert!(close(da1, 24.75, 1e-9) && close(df1, 22.125, 1e-9) && close(da2, 22.5, 1e-9) && close(df2, 25.0, 1e-9));
     let g = s.shaft();
     assert!(close(g.ra(), da1 / 2.0, 1e-9) && close(g.rf(), df1 / 2.0, 1e-9));
-    // The shaft and the hub as the plan draws them (`solidcraft_features_shaft_spline::involute`'s teeth).
+    // The shaft and the hub as the plan draws them (`solidcraft_feature_shaft_spline::involute`'s teeth).
     let p = plan(&spline_spec(SplineStandard::Din5480, 1.25, 18, 25.0, 30.0, false, 0.0)).unwrap();
     let fact = |p: &crate::plan::Plan, l: &str| p.facts.iter().find(|f| f.label == l).unwrap_or_else(|| panic!("no fact {l}")).value;
     // With no clearance the hub's space equals the shaft's tooth.

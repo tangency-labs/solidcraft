@@ -3,7 +3,7 @@
 //!
 //! A segment of a gear outline is what a sketch draws: a line, an arc, or a fit point spline (the
 //! sketch's natural cubic through its points, [`natural_spline`]). The tooth module's outlines
-//! (`solidcraft_features_shaft_spline::outline::Outline`, lines, arcs and points on the true curve) become gear
+//! (`solidcraft_feature_shaft_spline::outline::Outline`, lines, arcs and points on the true curve) become gear
 //! outlines through [`Outline::from_teeth`].
 //!
 //! Not upstream: SolidCraft's gear library.
@@ -12,8 +12,8 @@ use crate::det;
 use std::f64::consts::{PI, TAU};
 use std::ops::{Add, Mul, Neg, Sub};
 
-use solidcraft_features_shaft_spline::Piece;
-use solidcraft_features_shaft_spline::outline::rotated;
+use solidcraft_feature_shaft_spline::Piece;
+use solidcraft_feature_shaft_spline::outline::rotated;
 
 /// A point or vector in the plane, millimetres.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -248,7 +248,7 @@ impl Seg {
             Piece::Curve { points, .. } => Seg::Spline(points.iter().map(|p| at(*p)).collect()),
             Piece::Spline { degree, knots, control, .. } => {
                 const PER_PIECE: u32 = 8;
-                let breaks = solidcraft_features_shaft_spline::bspline::breaks(*degree, knots, control).ok()?;
+                let breaks = solidcraft_feature_shaft_spline::bspline::breaks(*degree, knots, control).ok()?;
                 let mut points = Vec::new();
                 if let Some(&first) = breaks.first() {
                     points.push(first);
@@ -257,7 +257,7 @@ impl Seg {
                     points.extend((1..=PER_PIECE).map(|i| t0 + (t1 - t0) * f64::from(i) / f64::from(PER_PIECE)));
                 }
                 let fit: Option<Vec<V2>> =
-                    points.into_iter().map(|t| solidcraft_features_shaft_spline::bspline::point(*degree, knots, control, t).ok().map(at)).collect();
+                    points.into_iter().map(|t| solidcraft_feature_shaft_spline::bspline::point(*degree, knots, control, t).ok().map(at)).collect();
                 Seg::Spline(fit?)
             }
         })
@@ -465,11 +465,11 @@ impl Outline {
     pub fn circle(c: V2, r: f64) -> Self {
         Self { segs: vec![Seg::Circle(c, r)] }
     }
-    /// The outline of a tooth module's part (`solidcraft_features_shaft_spline::outline::Outline`), every tooth, the
+    /// The outline of a tooth module's part (`solidcraft_feature_shaft_spline::outline::Outline`), every tooth, the
     /// whole turned by `phase` about the origin: the pieces of each tooth one segment each
     /// ([`Seg`] says how), each segment's start snapped onto the end of the one before. None when
     /// a B-spline piece is not one.
-    pub fn from_teeth(o: &solidcraft_features_shaft_spline::Outline, phase: f64) -> Option<Outline> {
+    pub fn from_teeth(o: &solidcraft_feature_shaft_spline::Outline, phase: f64) -> Option<Outline> {
         let mut segs = Vec::new();
         for k in 0..o.teeth() {
             let turn = phase + o.pitch_angle() * f64::from(k);
@@ -538,7 +538,7 @@ pub struct Region {
 
 /// The involute function: tan a − a.
 pub fn inv(a: f64) -> f64 {
-    solidcraft_features_shaft_spline::involute::inv(a)
+    solidcraft_feature_shaft_spline::involute::inv(a)
 }
 
 /// The angle whose involute function is `v` (0 ≤ v < ~2), by Newton's method.

@@ -4,7 +4,7 @@
 //! Every pulley comes from those numbers alone, never from a table of belts: an application keeps
 //! its belts as names for the numbers and hands the numbers in. [`Belt::new`] and [`Pulley::new`]
 //! check every number before it is used and refuse, with the number named, what makes no groove
-//! ([`solidcraft_features_shaft_spline::SolidError::teeth_failure`] reads the reason).
+//! ([`solidcraft_feature_shaft_spline::Refused::teeth_failure`] reads the reason).
 //!
 //! A groove has one of two forms:
 //!
@@ -24,9 +24,9 @@ use crate::det;
 use std::f64::consts::{PI, TAU};
 
 use crate::geom::{Outline, Seg, V2};
-use solidcraft_features_shaft_spline::SolidError;
-use solidcraft_features_shaft_spline::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
-use solidcraft_features_shaft_spline::{TeethFailure, Why};
+use solidcraft_feature_shaft_spline::Refused;
+use solidcraft_feature_shaft_spline::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
+use solidcraft_feature_shaft_spline::{TeethFailure, Why};
 
 /// The steepest flank of a trapezoidal groove accepted, in degrees from the radial.
 pub const MOST_FLANK_ANGLE: f64 = 60.0;
@@ -79,8 +79,8 @@ impl Belt {
     /// The belt of tooth pitch `pitch`, pitch line differential `pld` and groove `groove`, every
     /// number checked: the pitch above 0, the differential from 0 to the pitch, and the groove as
     /// [`Groove::checked`] checks it.
-    pub fn new(pitch: f64, pld: f64, groove: Groove) -> solidcraft_features_shaft_spline::Result<Belt> {
-        check_belt(pitch, pld, groove).map_err(|f| SolidError::teeth("gear::pulley::Belt::new", f))
+    pub fn new(pitch: f64, pld: f64, groove: Groove) -> solidcraft_feature_shaft_spline::Result<Belt> {
+        check_belt(pitch, pld, groove).map_err(|f| Refused::teeth("gear::pulley::Belt::new", f))
     }
 }
 
@@ -118,8 +118,8 @@ impl Groove {
     /// than the depth (so that they reach the bottom arc) and its fillets above 0; a trapezoidal
     /// groove's bottom above 0 wide, its flanks from 0 to [`MOST_FLANK_ANGLE`] degrees, and its
     /// root fillets and tip rounds at least 0 and together no deeper than the groove.
-    pub fn checked(self) -> solidcraft_features_shaft_spline::Result<Groove> {
-        check_groove(self).map_err(|f| SolidError::teeth("gear::pulley::Groove::checked", f))
+    pub fn checked(self) -> solidcraft_feature_shaft_spline::Result<Groove> {
+        check_groove(self).map_err(|f| Refused::teeth("gear::pulley::Groove::checked", f))
     }
     /// How deep the groove is.
     pub fn depth(&self) -> f64 {
@@ -205,8 +205,8 @@ pub struct Pulley {
 impl Pulley {
     /// The pulley of `teeth` grooves for `belt`, every number checked: the belt as [`Belt::new`]
     /// checks it, from 3 to [`MAX_TEETH`] teeth, and grooves that stay outside the axis.
-    pub fn new(belt: Belt, teeth: u32) -> solidcraft_features_shaft_spline::Result<Pulley> {
-        let refuse = |f| SolidError::teeth("gear::pulley::Pulley::new", f);
+    pub fn new(belt: Belt, teeth: u32) -> solidcraft_feature_shaft_spline::Result<Pulley> {
+        let refuse = |f| Refused::teeth("gear::pulley::Pulley::new", f);
         let belt = check_belt(belt.pitch, belt.pld, belt.groove).map_err(refuse)?;
         if !(3..=MAX_TEETH).contains(&teeth) {
             return Err(refuse(TeethFailure::OutOfRange { what: "teeth", value: f64::from(teeth), above: 2.0, up_to: f64::from(MAX_TEETH) }));

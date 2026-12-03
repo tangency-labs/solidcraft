@@ -1,13 +1,13 @@
 //! Involute gears in the transverse plane: external teeth, internal (ring) teeth and racks, and
 //! the mesh of two gears.
 //!
-//! The teeth are `solidcraft_features_shaft_spline::involute`'s. An external tooth is what [`External`] cuts: the
+//! The teeth are `solidcraft_feature_shaft_spline::involute`'s. An external tooth is what [`External`] cuts: the
 //! involute flank, the true trochoid root fillet the rounded tip of the rack cutter leaves, and the
 //! undercut where the rack reaches too deep, every chord of a flank or fillet proved within the
 //! tolerance asked ([`PROFILE_TOLERANCE`]). [`Involute`] is the gear's own description of the
 //! tooth (normal module and pressure angle, helix, profile shift, basic rack, backlash): it says
 //! the tooth in the tooth module's terms ([`Involute::external`]) and keeps what only a gear has,
-//! its mesh with another gear. The spaces of a ring gear are [`solidcraft_features_shaft_spline::involute::Internal`]'s.
+//! its mesh with another gear. The spaces of a ring gear are [`solidcraft_feature_shaft_spline::involute::Internal`]'s.
 //!
 //! A tooth is handed on as a [`ToothFlank`]: one side as (radius, half angle) pairs, which the
 //! sketches draw as fit point splines ([`teeth_outline`]).
@@ -20,9 +20,9 @@ use crate::det;
 use std::f64::consts::{PI, TAU};
 
 use crate::geom::{Outline, Seg, V2, inv, inv_inv};
-use solidcraft_features_shaft_spline::involute::{External, Internal as Spaces, Tips, Tooth};
-use solidcraft_features_shaft_spline::{Piece, Point, Role, in_range, zero_up_to};
-use solidcraft_features_shaft_spline::{TeethFailure, Why};
+use solidcraft_feature_shaft_spline::involute::{External, Internal as Spaces, Tips, Tooth};
+use solidcraft_feature_shaft_spline::{Piece, Point, Role, in_range, zero_up_to};
+use solidcraft_feature_shaft_spline::{TeethFailure, Why};
 
 /// The basic rack: tooth proportions in multiples of the normal module.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,8 +54,8 @@ impl BasicRack {
     /// root radius coefficient `root_radius` (all in normal modules), every number checked: the
     /// addendum and the dedendum above 0 and at most [`MOST_RACK_HEIGHT`], the root radius from 0
     /// to [`MOST_RACK_ROOT_RADIUS`].
-    pub fn new(addendum: f64, dedendum: f64, root_radius: f64) -> solidcraft_features_shaft_spline::Result<BasicRack> {
-        let refuse = |f| solidcraft_features_shaft_spline::SolidError::teeth("gear::involute::BasicRack::new", f);
+    pub fn new(addendum: f64, dedendum: f64, root_radius: f64) -> solidcraft_feature_shaft_spline::Result<BasicRack> {
+        let refuse = |f| solidcraft_feature_shaft_spline::Refused::teeth("gear::involute::BasicRack::new", f);
         let addendum = in_range("addendum", addendum, 0.0, MOST_RACK_HEIGHT).map_err(refuse)?;
         let dedendum = in_range("dedendum", dedendum, 0.0, MOST_RACK_HEIGHT).map_err(refuse)?;
         let root_radius = zero_up_to("root radius", root_radius, MOST_RACK_ROOT_RADIUS).map_err(refuse)?;
@@ -228,7 +228,7 @@ impl Involute {
         (m, dp)
     }
 
-    /// The external tooth in `solidcraft_features_shaft_spline::involute`'s terms: in the transverse plane (the
+    /// The external tooth in `solidcraft_feature_shaft_spline::involute`'s terms: in the transverse plane (the
     /// transverse module and pressure angle, the heights and the shift in transverse modules),
     /// the backlash taken off the tooth's thickness, the tip shortening off its addendum. The
     /// rack cutter's tip round is the basic rack's, made no larger than the cutter's tip has room
@@ -438,7 +438,7 @@ pub fn tooth_half_sampler(g: &Involute) -> impl Fn(f64) -> Option<f64> {
 }
 
 /// The flank of an external involute tooth with its trochoidal root fillet, as the rack cutter
-/// generates it (`solidcraft_features_shaft_spline::involute`): the fillet from the root circle, the flank above it,
+/// generates it (`solidcraft_feature_shaft_spline::involute`): the fillet from the root circle, the flank above it,
 /// every chord between neighbouring points within [`PROFILE_TOLERANCE`] of the true curve. A tooth
 /// that would come to a point has its tip lowered to keep a land of [`LEAST_LAND`] modules; one
 /// the tooth module refuses comes back with no sides and the reason ([`ToothFlank::defect`]).
@@ -637,7 +637,7 @@ impl ToothFlank {
 }
 
 /// Tip relief and tip rounding on a generated external tooth (`f` from [`external_flank`] of
-/// `g`), as the tooth module finishes the tips (`solidcraft_features_shaft_spline::involute`).
+/// `g`), as the tooth module finishes the tips (`solidcraft_feature_shaft_spline::involute`).
 ///
 /// - Tip relief: over the top `relief_height` (mm of radius) the flank falls away from the
 ///   involute, linearly with radius, to `relief` (mm, normal to the flank) at the tip, so a tooth
@@ -768,7 +768,7 @@ impl Internal {
     /// would close before the root circle have the root lowered (`pointed`).
     ///
     /// The involute sides are those of the tooth module's spaces
-    /// ([`solidcraft_features_shaft_spline::involute::Internal`], sharp root corners), every chord within
+    /// ([`solidcraft_feature_shaft_spline::involute::Internal`], sharp root corners), every chord within
     /// [`PROFILE_TOLERANCE`]; below the base circle a space's sides run straight in, radially.
     pub fn space_flank(&self) -> ToothFlank {
         let g = &self.gear;
@@ -831,7 +831,7 @@ impl Internal {
 
 /// One side of a ring's tooth space from its tip circle out to its root circle, as (radius,
 /// space half angle) pairs: the tooth module's lower flank, mirrored onto the upper side.
-fn space_side(spaces: &Spaces, tolerance: f64) -> solidcraft_features_shaft_spline::Result<Vec<(f64, f64)>> {
+fn space_side(spaces: &Spaces, tolerance: f64) -> solidcraft_feature_shaft_spline::Result<Vec<(f64, f64)>> {
     let outline = spaces.outline(tolerance)?;
     let lower = outline.tooth().iter().find_map(|p| match p {
         Piece::Curve { points, role: Role::Flank } => Some(points),
@@ -841,7 +841,7 @@ fn space_side(spaces: &Spaces, tolerance: f64) -> solidcraft_features_shaft_spli
 }
 
 /// What to say of ring spaces the tooth module refused.
-fn ring_words(e: &solidcraft_features_shaft_spline::SolidError) -> &'static str {
+fn ring_words(e: &solidcraft_feature_shaft_spline::Refused) -> &'static str {
     match e.teeth_failure() {
         Some(TeethFailure::Invalid(Why::SpacesMeetAtTips)) => "the ring's teeth come to a point at their tips",
         Some(TeethFailure::Invalid(Why::RootRoundsOverlap | Why::SpacesAsWideAsPitch)) => "the ring's tooth spaces close before the root circle",
