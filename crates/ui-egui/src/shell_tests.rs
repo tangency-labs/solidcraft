@@ -1369,12 +1369,15 @@ fn short_sketch_options_paints_and_scrolls_inside_the_viewport() {
 fn selection_drag_released_over_a_card_leaves_no_rubber_band() {
     let mut h = Harness::new();
     h.call("ui.resize", json!({"width":1400,"height":900}));
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
     h.settle();
     let ribbon = rect_of("ribbon:card").unwrap();
     let viewport = h.app.viewport.rect.unwrap();
+    // From the lower left, so the box would hold the body had the release applied it.
     h.call(
         "ui.drag",
-        json!({"x0":viewport.right()-20.0,"y0":viewport.bottom()-100.0,
+        json!({"x0":viewport.left()+300.0,"y0":viewport.bottom()-100.0,
         "x1":ribbon.right()-12.0,"y1":ribbon.bottom()-28.0,"steps":12}),
     );
     assert!(h.app.viewport.boxsel.is_none());

@@ -386,3 +386,17 @@ fn a_selection_box_reaches_into_a_floating_panel_and_applies_there() {
     assert!(h.app.viewport.boxsel.is_none());
     assert!(!h.app.session.selection.is_empty(), "the release over the panel applies the box");
 }
+
+/// A selection box let go over the axis view (not a panel) is dropped and selects nothing.
+#[test]
+fn a_selection_box_released_over_the_axis_view_selects_nothing() {
+    let (mut h, _, _) = two_parts();
+    run(&mut h, "select.clear", json!({}));
+    let a = screen(&mut h, Vec3::new(-40.0, -20.0, 0.0));
+    let b = h.app.viewport.layout.as_ref().map(|l| l.axis_view.center()).expect("the axis view");
+    assert!(!crate::shell::over_panel(&h.app, b), "the axis view is not a panel");
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(h.app.viewport.boxsel.is_none());
+    assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+}

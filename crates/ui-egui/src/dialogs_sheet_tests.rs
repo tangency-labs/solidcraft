@@ -1963,6 +1963,28 @@ fn design_camera_is_unchanged_while_the_flat_pattern_has_focus() {
     }
 }
 
+/// A plain drag in the flat pattern that ends over a panel draws no selection box and selects
+/// nothing of the design hidden under the flat pattern (#25872).
+#[test]
+fn a_flat_pattern_drag_into_a_panel_selects_nothing_underneath() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = crate::fonts::test_context();
+    let mut app = flat_app("fusion", crate::ui_kit::LayoutMode::Floating);
+    app.shell.workspace_panels.insert("test:panel", Rect::from_min_size(pos2(20.0, 60.0), vec2(160.0, 200.0)));
+    let (mut t, none) = (0.0, Modifiers::NONE);
+    let (a, b) = (pos2(760.0, 560.0), pos2(100.0, 160.0));
+    frame(&mut app, &ctx, &mut t, none, vec![]);
+    frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(a)]);
+    frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: none }]);
+    for k in 1..=8 {
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(a + (b - a) * (k as f32 / 8.0))]);
+    }
+    assert!(app.viewport.boxsel.is_none(), "no selection box in the flat pattern");
+    frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: b, button: PointerButton::Primary, pressed: false, modifiers: none }]);
+    frame(&mut app, &ctx, &mut t, none, vec![]);
+    assert!(app.session.selection.is_empty(), "nothing underneath is selected");
+}
+
 /// Fit and Home frame the flat pattern (not the model), and leave the Design camera alone.
 #[test]
 fn fit_and_home_frame_the_flat_pattern() {

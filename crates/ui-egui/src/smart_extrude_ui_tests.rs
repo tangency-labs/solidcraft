@@ -262,7 +262,7 @@ fn a_pull_keeps_following_the_pointer_over_a_floating_panel() {
         .filter(|r| r.min.x > a.x && r.min.y < a.y - 120.0)
         .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
         .expect("the Bill of Materials floats up and right of the face");
-    let b = egui::pos2(panel.min.x + 40.0, panel.min.y + 60.0);
+    let b = egui::pos2(panel.center().x, panel.min.y + 60.0);
     let mut tops = Vec::new();
     for open in [true, false] {
         let (mut h, a) = setup(open);

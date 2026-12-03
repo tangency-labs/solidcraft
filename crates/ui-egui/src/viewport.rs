@@ -9687,14 +9687,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
     let CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode } =
         input;
-    // A drag that began on the canvas keeps following the pointer over a floating panel
-    // (#25872): `hover` stops at the panel, and hover, picking and highlights keep it.
-    let drag_at = hover.or_else(|| {
-        (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary))
-            .then(|| ui.input(|i| i.pointer.interact_pos()))
-            .flatten()
-            .filter(|p| p.is_finite())
-    });
+    // A drag that began on the canvas keeps following the pointer over a panel inside the view
+    // (#25872): `hover` stops at the panel, and hover, picking and highlights keep it. Anywhere
+    // else (the flat pattern, cards, dialogs, outside the view) the drag reads `hover` as before.
+    let pointer = ui.input(|i| i.pointer.interact_pos()).filter(|p| p.is_finite());
+    let over_panel = !flat && pointer.is_some_and(|p| rect.contains(p) && crate::shell::over_panel(app, p));
+    let canvas_drag = resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary);
+    let drag_at = hover.or_else(|| pointer.filter(|_| over_panel && canvas_drag));
     app.viewport.layer = Some(ui.layer_id());
     app.viewport.axes = Some(axes);
     app.viewport.physical_scale = ui.ctx().pixels_per_point();
@@ -10685,7 +10684,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         own.iter().filter_map(|&p| if grab.is_some() { sk.point(p).map(|x| (p, x + d)) } else { Some((p, q_raw)) }).collect();
                     Some((crate::drag_snap::find_for_drag(sk, &id, q_raw, d, &moving, &exclude, mm_px), mm_px))
                 });
-                found.unwrap_or((None, 0.0))
+                // Over a panel the geometry under the pointer is hidden: nothing snaps there.
+                found.filter(|_| hover.is_some()).unwrap_or((None, 0.0))
             };
             if let Some(s) = &snap {
                 q += s.offset;
@@ -10889,8 +10889,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // A shell card disables its underlying widgets. The release still ends a
         // rubber band even when egui no longer sends drag_stopped to the viewport;
-        // a release over a floating panel does send it, and the box applies.
-        if !primary_down && !inside && !resp.drag_stopped() {
+        // a release over a panel inside the view applies it.
+        if !primary_down && !inside && !(over_panel && resp.drag_stopped()) {
             app.viewport.boxsel = None;
         }
         if resp.drag_stopped()
