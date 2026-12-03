@@ -345,6 +345,9 @@ fn project_records(
             }
             DxfShape::SourcePolyline { vertices, closed } => {
                 let count = if *closed { vertices.len() } else { vertices.len().saturating_sub(1) };
+                // Repeated INSERTs must pay for every segment examined, even
+                // if coincident vertices produce no sketch geometry.
+                visit(work, count)?;
                 for i in 0..count {
                     let (Some(a), Some(b)) = (vertices.get(i), vertices.get((i + 1) % vertices.len())) else { continue };
                     if a.at.dist(b.at) < 1e-12 {
@@ -413,9 +416,9 @@ fn project_records(
 /// or when the knots or weights are not a valid spline: the caller imports it as before. (A
 /// piece too big for a sketch spline is left to the sketch import, which draws it as before.)
 fn knotted_pieces(degree: f64, ctrl: &[Vec2], knots: &[f64], weights: &[f64], work: &mut usize) -> Option<Vec<Geom2>> {
-    use solidcore_record::Vec3;
     use solidcraft_geom::bspline::{self, HPoint};
-    let (n, max) = (ctrl.len(), solidcore_record::MAX_BEZIER_DEGREE);
+    use solidcraft_kernel::api::record::Vec3;
+    let (n, max) = (ctrl.len(), solidcraft_kernel::api::record::MAX_BEZIER_DEGREE);
     if !(degree.is_finite() && degree >= 1.0 && degree <= max as f64 && degree.fract() == 0.0) {
         return None;
     }

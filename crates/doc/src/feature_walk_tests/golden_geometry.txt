@@ -36,6 +36,8 @@ fillet_spline
   moves: edges[0][0], edges[0][1], edges[0][2], style.start[0], style.start[1], style.start[2]
 chamfer
   moves: edges[0][0], edges[0][1], edges[0][2]
+vertex_chamfer
+  moves: vertices[0][0], vertices[0][1], vertices[0][2]
 box
   moves: corner[0], corner[1], corner[2]
   placement: box.x, box.y, box.z
@@ -54,6 +56,9 @@ torus
 cone
   moves: axis[0], axis[2], base[0], base[1], base[2]
   placement: cone.x, cone.y, cone.z
+cone_references
+  moves: axis[0], axis[2], base[0], base[1], base[2], references[0].edge[0], references[0].edge[1], references[0].edge[2], references[1].edge[0], references[1].edge[1], references[1].edge[2]
+  placement: 0, 0, 0
 combine
 finger_joint
 pattern_rectangular

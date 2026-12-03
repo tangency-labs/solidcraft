@@ -6,6 +6,29 @@ SolidCraft reads STEP (ISO 10303-21; AP203, AP214 and AP242 geometry) with its o
 - **Insert** into the current design: File → Insert STEP… or SOLID → INSERT (`file.insert_step {path}`).
 - **Drag and drop** a STEP file on the window: inserted when the design has features, opened otherwise.
 
+## Inspect one body from a script
+
+With SolidCraft's STEP reader, pass `body_index` to `file.insert_step` or `doc.open`.
+The index starts at zero and follows the reader's body order. Each placement of a
+repeated part has its own index, and unreadable bodies still count. The reader scans
+the file's structure and converts only the selected body, keeping its placement.
+An out-of-range index or an unreadable selected body returns an error. Omit the
+index to import all bodies.
+
+This example selects the second body in `frame.step`, which imports as `Beam`.
+Use the body name from `bodies[0]` in the import reply as `model.faces`'s `body`.
+Save the script as `faces.json` and run `solidcraft-cli run faces.json --results`.
+Run `solidcraft-cli eval faces.json` to report the selected body's measurements.
+
+```json
+{
+  "commands": [
+    {"command": "file.insert_step", "params": {"path": "frame.step", "body_index": 1}},
+    {"command": "model.faces", "params": {"body": "Beam"}}
+  ]
+}
+```
+
 ## Imports are components
 
 Every import (STEP, IGES, 3MF, STL, OBJ; inserted, dropped, opened as a new design, or run as `file.insert_step`, `file.insert_mesh` or `doc.open` from a script, the CLI or MCP) becomes a **new component named after the file** (`bracket.step` → component `bracket`), placed in the active component at the file's origin. The Import feature belongs to it, so the file's bodies never land loose next to your own. Opening a file as a design makes the component too, so the browser shows the file's name. The command's reply reports it: `component` (id), `component_name` and `occurrence`. With the top level (or any component above the part) active, an extrude, revolve or press-pull from a sketch on a part's face cuts or joins that part's body in its own component, wherever the part is placed, and every placement of the part shows the change. It is refused, with the reason, for a part linked to another design and for a face on a further placement of a part placed more than once (activate that placement to change it there).
@@ -13,6 +36,8 @@ Every import (STEP, IGES, 3MF, STL, OBJ; inserted, dropped, opened as a new desi
 A STEP **assembly** keeps its structure: each product under the file's root becomes a component nested under the import's, named after the product, at the place the file gives it. IGES groups and subfigures become nested components the same way. A part (or sub-assembly) the file places more than once becomes **one component with an occurrence per placement**: the Import feature builds the part once and skips the file's later copies (`skip` in the feature, format 22), and the occurrences show it everywhere else. Placements that are scaled, mirrored or otherwise non-rigid keep their geometry in place in the parent component. The reply adds `subcomponents` (how many components were made below the import's) and `rigid_members` (how many occurrences its rigid group holds).
 
 A part bought in, such as a circuit board's 3D model, never moves inside, and its structure costs hundreds of components and joints. `file.insert_step` with **`flatten: true`** brings every solid in as a body of the import's own component instead: no components below it, no further occurrences, no joints and no rigid group, so the reply has no `subcomponents` or `rigid_members`. A part the file places several times becomes one body per placement, each where the file puts it (nothing is skipped). As no component says any more which part a body belongs to, each body's name is prefixed with the outermost named product holding it below the file's root (`R63: Terminal`), and a placeholder name (empty, a bare number such as a library model's id, or the names an exporter makes up for sub-shapes, such as Open CASCADE's `Open CASCADE STEP translator 7.5 2.1.1`) gives way to its nearest named product's. The names are stored with the Import feature, so reopening, undo and rebuilding give the same bodies.
+
+A solid no closed B-rep can be made of comes in as open surfaces of its faces, with no volume, so clearance and interference checks do not see it. `file.insert_step` (with or without `split_to_files`) lists each such body in `surface_bodies`, as `{name, reason?}` with the reason the import gives; the key is absent when every body is a solid. A face whose loop encloses no (u, v) area and whose neighbours coincide along its sides (a face of no width or no size) is left out instead, the faces beside it meeting where it was, and the solid stays closed, with a note saying how many faces were left out (naming the face for a face of no size or of several coincident pairs of edges).
 
 The Browser reuses body, sketch and construction-plane membership, child lists and resolved placements while the
 camera moves. Large assemblies keep their tree open without resolving every part and
@@ -36,7 +61,7 @@ The contents of an imported assembly are **rigid by default**: one rigid group (
 
 Designs saved before imports made components keep their Import where it is (no component is made for it) and rebuild as they did.
 
-Read: manifold solid breps (with voids), faceted breps, shell-based surface models; planes, cylinders, cones, spheres, tori, B-spline and rational B-spline surfaces (with knots, Bézier, uniform, quasi-uniform), surfaces of revolution and linear extrusion, trimmed surfaces; lines, circles, ellipses, hyperbolas and parabolas (as exact rational curves, which export writes back as exact rational B-splines), B-spline curves, polylines, trimmed/surface/seam curves; length and angle units (SI prefixes, conversion-based units such as inches); product names (meaningful solid names are kept, placeholders use part names; `names` below chooses); surface colours; assemblies (next-assembly-usage occurrences placed by item-defined transformations, and mapped items) — the product tree is kept in the feature and becomes the import's components (above). Files are untrusted: sizes, entity counts and nesting are capped and every kernel call is guarded. What cannot be read becomes a warning on the feature (a face left out gives an open body); not read yet: offset surfaces, pcurve-only edges.
+Read: manifold solid breps (with voids), faceted breps, shell-based surface models; planes, cylinders, cones, spheres, tori, B-spline and rational B-spline surfaces (with knots, Bézier, uniform, quasi-uniform), surfaces of revolution and linear extrusion, trimmed surfaces, offset surfaces (of an analytic surface exactly; of a B-spline or a sweep as the kernel's certified bicubic offset, within the file's distance uncertainty); lines, circles, ellipses, hyperbolas and parabolas (as exact rational curves, which export writes back as exact rational B-splines), B-spline curves, polylines, trimmed/surface/seam curves; length and angle units (SI prefixes, conversion-based units such as inches); product names (meaningful solid names are kept, placeholders use part names; `names` below chooses); surface colours; assemblies (next-assembly-usage occurrences placed by item-defined transformations, and mapped items) — the product tree is kept in the feature and becomes the import's components (above). Files are untrusted: sizes, entity counts and nesting are capped and every kernel call is guarded. What cannot be read becomes a warning on the feature (a face left out gives an open body); not read yet: pcurve-only edges, and an offset of a spline that cannot be certified within the file's uncertainty.
 
 Extruded circular and elliptical faces keep their profile's parameter seam outside
 the face trim, or on an explicit seam edge. Narrow faces such as rounded gear tooth

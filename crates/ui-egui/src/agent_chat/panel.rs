@@ -11,6 +11,8 @@ use super::export::export_dialog;
 use super::*;
 use crate::ui_kit;
 use solidcraft_theme::Tokens;
+use solidcraft_ui_text::format as trf;
+use solidcraft_ui_text::tr;
 
 const MIN_WIDTH: f32 = 280.0;
 
@@ -114,6 +116,12 @@ pub enum PanelAction {
     OpenSettings,
     /// Preferences, adding an agent.
     AddAgent,
+    /// Switch back to the design tab (`index`) where a shared Assistant turn is running.
+    SwitchTab(usize),
+    /// Insert a quoted excerpt from an Assistant reply into the composer.
+    QuoteSelection {
+        text: String,
+    },
 }
 
 /// Run one thing the panel recorded.
@@ -185,6 +193,8 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         }
         PanelAction::OpenSettings => crate::prefs::open_at(app, crate::prefs::PAGE_ASSISTANT),
         PanelAction::AddAgent => super::settings::open_add(app),
+        PanelAction::SwitchTab(index) => crate::documents::switch(app, index),
+        PanelAction::QuoteSelection { text } => super::quote_selection(app, ctx, &text),
     }
 }
 
@@ -225,6 +235,8 @@ pub struct PanelView {
     /// The undo history as a message's changes left it, while it still is: their Undo is offered
     /// only then, so it never takes a step made after them.
     pub undo_history: Option<super::Revision>,
+    /// Whether the Hole in the review card is shown for the currently entered parameters.
+    hole_review: Option<Result<bool, String>>,
     /// Whether the current view can show a feature highlight, and which card is showing one.
     model_view_visible: bool,
     model_changes: Option<usize>,
@@ -262,6 +274,8 @@ pub struct PanelView {
     /// The host's file dialog chooses files and folders together (macOS): the + menu offers a
     /// coding agent one Choose files or folders… instead of Choose files… and Choose folders….
     pub mixed_picker: bool,
+    /// In shared-session mode, when a turn is busy on another tab, that working tab's `(index, name)`.
+    pub busy_other_tab: Option<(usize, String)>,
 }
 
 impl PanelView {
@@ -276,6 +290,7 @@ impl PanelView {
             document: app.session.doc.name.clone(),
             revision: super::Revision::of(&app.session.doc),
             undo_history: super::UndoMark::current(&app.agent_chat.items, &app.session.undo),
+            hole_review: super::hole_review_state(app),
             model_view_visible: super::model_changes_view_visible(app),
             model_changes: super::model_changes_index(app),
             units: app.session.doc.units.clone(),
@@ -295,6 +310,7 @@ impl PanelView {
             shared: crate::panel_runtime::shared_content_measurement(ctx),
             composer_height: crate::panel_runtime::shared_content_composer_height(ctx),
             mixed_picker: app.services.pick_files_or_folders.is_some(),
+            busy_other_tab: super::busy_other_tab(app),
         }
     }
 }
@@ -342,22 +358,30 @@ pub fn toggle_shortcut(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// Take a press of the toggle's keys out of this frame's input.
 fn toggle_pressed(ctx: &egui::Context, keys: &[String]) -> bool {
+    toggle_pressed_on(ctx, keys, cfg!(target_os = "windows"))
+}
+
+/// `windows`: a held AltGr is Ctrl+Alt ([`crate::keymap::with_altgr`]).
+fn toggle_pressed_on(ctx: &egui::Context, keys: &[String], windows: bool) -> bool {
     let typing = ctx.egui_wants_keyboard_input();
     ctx.input_mut(|input| {
         // One per key event, in order: AltGr held on Windows is Ctrl+Alt (#23867).
-        let mut chords = crate::keymap::chord_keys(input).into_iter();
+        let mut chords = crate::keymap::chord_keys_on(input, windows).into_iter();
         let mut pressed = false;
         // A right Alt press taken here takes its release too: left alone, the release would read
         // as AltGr held from the frame's start in the later shortcut pass.
         let mut take_altgr_release = false;
-        input.events.retain(|event| {
-            if !matches!(event, egui::Event::Key { .. }) {
-                return true;
-            }
+        input.events.retain_mut(|event| {
+            let egui::Event::Key { modifiers, .. } = event else { return true };
             let Some(chord) = chords.next() else { return true };
             if chord.key == egui::Key::AltRight && !chord.pressed && take_altgr_release {
                 take_altgr_release = false;
                 return false;
+            }
+            // Between a right Alt press and release taken here, the later pass can't see that
+            // AltGr is held: a key there keeps the chord it has now (AltGr+T stays Ctrl+Alt+T).
+            if take_altgr_release {
+                *modifiers = chord.modifiers;
             }
             if chord.pressed {
                 // In a text field AltGr types (AltGr+Q is `@`): judge that by egui's own modifiers.
@@ -510,12 +534,16 @@ pub(crate) fn finish_shared(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if !shown(app) || !app.agent_chat.open {
         app.agent_chat.keyboard_owned = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        app.agent_chat.quote_anchor.clear();
         app.agent_chat.hover.clear();
         app.agent_chat.model_changes_shown = None;
         return;
     }
     if app.agent_chat.panel_rect.is_none() {
         app.agent_chat.keyboard_owned = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        app.agent_chat.quote_anchor.clear();
         // Not drawn this frame: nothing in it is under the pointer.
         app.agent_chat.hover.clear();
     }
@@ -1299,6 +1327,8 @@ struct ComposerOutcome {
     enter: bool,
     steer: bool,
     esc: bool,
+    no_agent: bool,
+    locked: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1309,11 +1339,24 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
     // the box are always in view.
     let edit_max = (ui.available_height() * 0.4).clamp(48.0, 160.0);
     let busy = state == State::Busy;
+    let busy_other = view.busy_other_tab.as_ref();
+    let input_enabled = busy_other.is_none();
+    // An empty agent list cannot take a message. Keep typing available while setup opens, but
+    // refuse Send and Enter until an agent is found (#18763).
+    let no_agent = view.agents.is_empty() && chat.detecting.is_none() && !state.running();
+    // A short shared panel has room for its message and footer only if setup lives in the
+    // existing action row, instead of adding a whole line above it (#18763).
+    let compact_setup = no_agent && ui.available_height() < 400.0;
     // Enter sends (queues while the agent works); Ctrl/Cmd+Enter sends now; Esc stops. They are
     // read before the field sees them so no newline is typed.
     let focused = ui.memory(|m| m.has_focus(input_id()));
     let (steer, esc) = if focused {
-        ui.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter), busy && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        ui.input_mut(|i| {
+            (
+                input_enabled && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
+                busy && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            )
+        })
     } else {
         (false, false)
     };
@@ -1322,29 +1365,53 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
     let composer = Container::new(ui.ctx(), Surface::Viewport).edge("sc_agent_chat_composer", Edge::Bottom);
     let composer = composer.resizable(false).show_separator_line(false).frame(frame).show(ui, |ui| {
         let footer = ui_kit::assistant_composer_footer(ui, |ui| {
-            let boxed = ui_kit::assistant_composer(ui, focused, |ui| {
+            if let Some((tab_index, tab_name)) = busy_other {
+                let banner = ui_kit::assistant_banner(ui, ui_kit::AssistantTone::Working, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(tr!("ui.agent_chat_working_other_tab", tab = tab_name))
+                                .color(Tokens::get().text)
+                                .size(Tokens::get().font_small),
+                        );
+                        let jump = ui_kit::button(ui, tr!("ui.agent_chat_switch_to_tab"), ui_kit::Button::Small);
+                        solidcraft_ui_registry::publish_handle("agent_chat:switch_to_tab", jump.rect.center());
+                        if jump.clicked() {
+                            chat.actions.push(PanelAction::SwitchTab(*tab_index));
+                        }
+                    });
+                });
+                solidcraft_ui_registry::publish_rect("agent_chat:other_tab_banner", banner.response.rect);
+            }
+            let boxed = ui_kit::assistant_composer(ui, focused && input_enabled, |ui| {
                 // The files for the next message (#1744), as chips of their own.
-                attachment_chips(chat, ui);
+                ui.add_enabled_ui(input_enabled, |ui| attachment_chips(chat, ui));
                 // Ctrl/Cmd+V: files and pictures on the clipboard attach; text goes to the box below.
                 #[cfg(not(target_arch = "wasm32"))]
-                if focused && let Some(action) = super::paste::handle(chat, ui) {
+                if input_enabled
+                    && focused
+                    && let Some(action) = super::paste::handle(chat, ui)
+                {
                     chat.actions.push(action);
                 }
-                let r = egui::ScrollArea::vertical()
-                    .id_salt("sc_agent_chat_input_scroll")
-                    .max_height(edit_max)
-                    // Grow the bottom panel to the editor's scroll limit instead of letting
-                    // its previous short-message height clip the action rows below it.
-                    .min_scrolled_height(edit_max)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        pill_input(
-                            chat,
-                            view,
-                            ui,
-                            focused,
-                            tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
-                        )
+                let r = ui
+                    .add_enabled_ui(input_enabled, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sc_agent_chat_input_scroll")
+                            .max_height(edit_max)
+                            // Grow the bottom panel to the editor's scroll limit instead of letting
+                            // its previous short-message height clip the action rows below it.
+                            .min_scrolled_height(edit_max)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                pill_input(
+                                    chat,
+                                    view,
+                                    ui,
+                                    focused && input_enabled,
+                                    tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
+                                )
+                            })
+                            .inner
                     })
                     .inner;
                 solidcraft_ui_registry::publish_rect("agent_chat:input", r.rect);
@@ -1354,16 +1421,27 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                 // window becomes active, so the text cursor shows and the first click places the caret.
                 let (chat_active, main_active) =
                     (ui.ctx().input(|i| i.viewport().focused), ui.ctx().input_for(egui::ViewportId::ROOT, |i| i.viewport().focused));
-                if take_focus_for_text(prefs.popped, r.hovered(), chat_active, main_active) {
+                if input_enabled && take_focus_for_text(prefs.popped, r.hovered(), chat_active, main_active) {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                enter = input_enabled && r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                if no_agent && !compact_setup {
+                    ui.horizontal_wrapped(|ui| {
+                        let hint = ui_kit::text(ui, tr!("ui.agent_chat_setup_to_send"), ui_kit::Text::Hint("setup_to_send"));
+                        solidcraft_ui_registry::publish_rect("agent_chat:setup_hint", hint.rect);
+                        let setup = ui_kit::button(ui, tr!("ui.ai_add_agent"), ui_kit::Button::Small);
+                        solidcraft_ui_registry::publish_handle("agent_chat:setup", setup.rect.center());
+                        if setup.clicked() {
+                            chat.actions.push(PanelAction::AddAgent);
+                        }
+                    });
+                }
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), Tokens::get().control_height + Tokens::get().space_2),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.set_min_height(Tokens::get().control_height + Tokens::get().space_2);
-                        add_menu(chat, view, ui);
+                        ui.add_enabled_ui(input_enabled, |ui| add_menu(chat, view, ui));
                         let mode = view.permission;
                         let permissions = ui
                             .allocate_ui(vec2(Tokens::get().space_24 * 4.0, Tokens::get().control_height), |ui| {
@@ -1393,21 +1471,30 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let action = ui_kit::assistant_send(
                                 ui,
-                                busy || !reading,
+                                busy || (!reading && !no_agent && input_enabled),
                                 busy,
                                 tr_by_id(if busy { "ui.agent_chat_stop_turn_tip" } else { "ui.agent_chat_send" }),
                             );
                             if busy {
                                 solidcraft_ui_registry::publish_handle("agent_chat:stopturn", action.rect.center());
                                 stop_clicked = action.clicked();
-                                let queued = ui_kit::button(ui, tr!("ui.agent_chat_queue"), ui_kit::Button::Enabled(!reading));
+                                let queued = ui_kit::button(ui, tr!("ui.agent_chat_queue"), ui_kit::Button::Enabled(input_enabled && !reading));
                                 solidcraft_ui_registry::publish_rect("agent_chat:send", queued.rect);
                                 solidcraft_ui_registry::publish_handle("agent_chat:send", queued.rect.center());
-                                send_clicked = queued.clicked();
+                                send_clicked = input_enabled && queued.clicked();
                             } else {
                                 solidcraft_ui_registry::publish_rect("agent_chat:send", action.rect);
                                 solidcraft_ui_registry::publish_handle("agent_chat:send", action.rect.center());
-                                send_clicked = action.clicked();
+                                send_clicked = input_enabled && action.clicked();
+                            }
+                            if compact_setup {
+                                let setup = ui_kit::button(ui, tr!("ui.ai_add_agent"), ui_kit::Button::Small)
+                                    .backing_on_hover_text(tr!("ui.agent_chat_setup_to_send"));
+                                solidcraft_ui_registry::publish_rect("agent_chat:setup_hint", setup.rect);
+                                solidcraft_ui_registry::publish_handle("agent_chat:setup", setup.rect.center());
+                                if setup.clicked() {
+                                    chat.actions.push(PanelAction::AddAgent);
+                                }
                             }
                         });
                     },
@@ -1420,7 +1507,9 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         // A picture of the view goes with the message to agents that take pictures.
                         let images = chat.images || !state.running();
                         let attach = ui
-                            .add_enabled_ui(images, |ui| ui_kit::checkbox(ui, tr!("ui.agent_chat_attach_view"), &mut chat.attach_view))
+                            .add_enabled_ui(input_enabled && images, |ui| {
+                                ui_kit::checkbox(ui, tr!("ui.agent_chat_attach_view"), &mut chat.attach_view)
+                            })
                             .inner
                             .backing_on_hover_text(tr!("ui.agent_chat_attach_view_tip"))
                             .backing_on_disabled_hover_text(tr!("ui.agent_chat_no_images"));
@@ -1433,14 +1522,17 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         } else {
                             tr!("ui.agent_chat_attach_selection").to_string()
                         };
-                        let pick =
-                            ui_kit::checkbox(ui, &label, &mut chat.attach_selection).backing_on_hover_text(tr!("ui.agent_chat_attach_selection_tip"));
+                        let pick = ui
+                            .add_enabled_ui(input_enabled, |ui| ui_kit::checkbox(ui, &label, &mut chat.attach_selection))
+                            .inner
+                            .backing_on_hover_text(tr!("ui.agent_chat_attach_selection_tip"));
                         solidcraft_ui_registry::publish_handle("agent_chat:attach_selection", pick.rect.center());
                         // Choose faces, edges, features and bodies on purpose, then OK.
-                        let picker = ui_kit::button(ui, tr!("ui.agent_chat_pick_context"), ui_kit::Button::Enabled(!view.dialog_open))
-                            .backing_on_hover_text(tr!("ui.agent_chat_pick_context_tip"));
+                        let picker =
+                            ui_kit::button(ui, tr!("ui.agent_chat_pick_context"), ui_kit::Button::Enabled(input_enabled && !view.dialog_open))
+                                .backing_on_hover_text(tr!("ui.agent_chat_pick_context_tip"));
                         solidcraft_ui_registry::publish_handle("agent_chat:pick_context", picker.rect.center());
-                        pick_clicked = picker.clicked();
+                        pick_clicked = input_enabled && picker.clicked();
                         if let Some(turn) = &chat.turn {
                             let n = turn.changes.to_string();
                             let count = match view.turn_limit {
@@ -1471,7 +1563,7 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
         // The pill goes where the caret is in the box.
         chat.actions.push(PanelAction::StartPick { at: caret(ui.ctx()) });
     }
-    ComposerOutcome { height: composer.inner, send_clicked, stop_clicked, enter, steer, esc }
+    ComposerOutcome { height: composer.inner, send_clicked, stop_clicked, enter, steer, esc, no_agent, locked: !input_enabled }
 }
 
 /// Compact human-readable token count (`850`, `12.4k`, `200k`, `1.2M`).
@@ -1519,6 +1611,152 @@ fn format_usage(usage: backend::Usage) -> (String, String) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct QuoteAnchor {
+    selecting: bool,
+    just_released: bool,
+    pressing_button: bool,
+    pos: Option<egui::Pos2>,
+    button_rect: Option<Rect>,
+    button_size: Option<egui::Vec2>,
+    latched_text: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl QuoteAnchor {
+    pub(crate) fn clear(&mut self) {
+        self.selecting = false;
+        self.just_released = false;
+        self.pressing_button = false;
+        self.pos = None;
+        self.button_rect = None;
+        self.latched_text = None;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn quote_selection_overlay(chat: &mut AgentChat, ui: &egui::Ui, prose_rects: &[Rect]) {
+    let ctx = ui.ctx();
+    let (primary_pressed, primary_down, primary_released, press_origin, latest_pos) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.press_origin(),
+            i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()),
+        )
+    });
+    let in_reply = |p: egui::Pos2| prose_rects.iter().any(|r| r.contains(p));
+    if primary_pressed {
+        let hit_pos = press_origin.or(latest_pos);
+        if chat.quote_anchor.button_rect.is_some_and(|r| hit_pos.is_some_and(|p| r.contains(p))) {
+            chat.quote_anchor.pressing_button = true;
+        } else {
+            chat.quote_anchor.clear();
+            if hit_pos.is_some_and(in_reply) {
+                chat.quote_anchor.selecting = true;
+                chat.quote_anchor.pos = hit_pos;
+            }
+        }
+    } else if primary_down
+        && !chat.quote_anchor.pressing_button
+        && let Some(p) = latest_pos
+    {
+        if !chat.quote_anchor.selecting && (press_origin.is_some_and(in_reply) || in_reply(p)) {
+            chat.quote_anchor.selecting = true;
+        }
+        if chat.quote_anchor.selecting {
+            chat.quote_anchor.pos = Some(p);
+        }
+    }
+    if primary_released && !chat.quote_anchor.pressing_button {
+        if !chat.quote_anchor.selecting && (press_origin.is_some_and(in_reply) || latest_pos.is_some_and(in_reply)) {
+            chat.quote_anchor.selecting = true;
+        }
+        if chat.quote_anchor.selecting {
+            if let Some(p) = latest_pos {
+                chat.quote_anchor.pos = Some(p);
+            }
+            chat.quote_anchor.just_released = true;
+            ctx.request_repaint();
+        }
+    }
+    if ui_kit::Menu::any_open(ctx) {
+        chat.quote_anchor.button_rect = None;
+        return;
+    }
+    let has_selection = ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
+    let quote_text = if chat.quote_anchor.pressing_button {
+        chat.quote_anchor.latched_text.clone()
+    } else if !primary_down && chat.quote_anchor.selecting {
+        if let Some(selected) = ui_kit::selected_label_text(ctx).filter(|s| !s.trim().is_empty()) {
+            chat.quote_anchor.just_released = false;
+            chat.quote_anchor.latched_text = Some(selected.clone());
+            Some(selected)
+        } else if chat.quote_anchor.just_released || has_selection {
+            chat.quote_anchor.just_released = false;
+            ctx.request_repaint();
+            None
+        } else {
+            chat.quote_anchor.clear();
+            None
+        }
+    } else if !primary_down && has_selection && (press_origin.is_some_and(in_reply) || latest_pos.is_some_and(in_reply)) {
+        if let Some(selected) = ui_kit::selected_label_text(ctx).filter(|s| !s.trim().is_empty()) {
+            chat.quote_anchor.selecting = true;
+            chat.quote_anchor.latched_text = Some(selected.clone());
+            if chat.quote_anchor.pos.is_none() {
+                chat.quote_anchor.pos = latest_pos.or(press_origin);
+            }
+            Some(selected)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(quote_text) = quote_text else {
+        if !chat.quote_anchor.pressing_button {
+            chat.quote_anchor.button_rect = None;
+        }
+        return;
+    };
+    let t = Tokens::get();
+    let bounds = chat.panel_rect.unwrap_or_else(|| ctx.content_rect()).shrink(4.0);
+    let size = chat.quote_anchor.button_size.unwrap_or(vec2(104.0, 32.0));
+    let anchor = chat.quote_anchor.pos.unwrap_or(bounds.center());
+    let x = (anchor.x - size.x * 0.5).clamp(bounds.left(), (bounds.right() - size.x).max(bounds.left()));
+    let above = anchor.y - size.y - 8.0;
+    let y = if above >= bounds.top() { above } else { (anchor.y + 8.0).clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top())) };
+    let pos = pos2(x, y);
+    let area = ui_kit::Container::new(ctx, Surface::Viewport)
+        .area(Id::unique("sc_agent_chat_quote_popup"))
+        .movable(false)
+        .default_size(size)
+        .constrain_to(bounds)
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            ui_kit::scope(ui, |ui| {
+                ui.spacing_mut().button_padding = vec2(14.0, 7.0);
+                ui_kit::button(ui, RichText::new(format!("“ {}", tr!("ui.agent_chat_quote"))).size(t.font_heading).semibold(), ui_kit::Button::Normal)
+            })
+        });
+    let resp = area.inner;
+    chat.quote_anchor.button_rect = Some(resp.rect);
+    chat.quote_anchor.button_size = Some(resp.rect.size());
+    solidcraft_ui_registry::publish_rect("agent_chat:quote_selection", resp.rect);
+    solidcraft_ui_registry::publish_handle("agent_chat:quote_selection", resp.rect.center());
+    if resp.clicked() {
+        ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+        chat.quote_anchor.clear();
+        chat.actions.push(PanelAction::QuoteSelection { text: quote_text });
+    } else if !primary_down && chat.quote_anchor.pressing_button {
+        chat.quote_anchor.clear();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) -> f32 {
     // Select All and Copy of the whole conversation, read before its labels see the keys.
     super::select_all::handle(chat, ui.ctx());
@@ -1538,6 +1776,7 @@ fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) ->
     let height = ui.available_height();
     // The height inside the margins, less a point so rounding never shows a scroll bar.
     let room = (height - 2.0 * f32::from(margin) - 1.0).max(0.0);
+    let mut prose_rects = Vec::new();
     let conversation = egui::ScrollArea::vertical()
         .id_salt("sc_agent_chat_scroll")
         .min_scrolled_height(0.0)
@@ -1547,20 +1786,25 @@ fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) ->
         .show(ui, |ui| {
             egui::Frame::NONE.inner_margin(egui::Margin::same(margin)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = Tokens::get().space_10;
-                conversation(chat, view, ui, room);
+                prose_rects = conversation(chat, view, ui, room);
             });
             // Last, so the scroll goes to this area and not to one nested in the conversation.
             scroll_while_selecting(ui);
         });
     solidcraft_ui_registry::publish_rect("agent_chat:conversation", conversation.inner_rect);
+    quote_selection_overlay(chat, ui, &prose_rects);
     stage_height + conversation.content_size.y
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_composer(chat: &mut AgentChat, outcome: ComposerOutcome) {
-    let ComposerOutcome { send_clicked, stop_clicked, enter, steer, esc, .. } = outcome;
+    let ComposerOutcome { send_clicked, stop_clicked, enter, steer, esc, no_agent, locked, .. } = outcome;
     if esc || stop_clicked {
         chat.actions.push(PanelAction::Cancel);
+    }
+    if no_agent || locked {
+        // Preserve the draft: setup can finish without the composer sending or losing words.
+        return;
     }
     // A message waits for files still being read, and files alone make a message.
     let reading = !chat.loading.is_empty();
@@ -2355,20 +2599,26 @@ fn took_line(ui: &mut egui::Ui, stamp: &times::Stamp) {
 /// keeps the selection, and the menu holds the text it opened with, since the press on its row
 /// ends the selection before the click is reported.
 #[cfg(not(target_arch = "wasm32"))]
-fn copy_message_menu(ui: &egui::Ui, response: &egui::Response, n: usize, text: &str) {
+fn copy_message_menu(ui: &egui::Ui, response: &egui::Response, n: usize, text: &str, allow_quote: bool) -> Option<String> {
     solidcraft_ui_registry::publish_rect(&format!("agent_chat:msg:{n}"), response.rect);
     ui_kit::keep_selection_on_right_click(response);
     let selection_id = response.id.with("selection");
     let opening = !ui_kit::Menu::response_is_open(response);
     if !ui_kit::Menu::context_active(response) {
-        return;
+        return None;
     }
     if opening {
         let selected = ui_kit::selected_label_text(ui.ctx());
         ui.data_mut(|d| d.insert_temp(selection_id, selected));
     }
     let selected = ui.data(|d| d.get_temp::<Option<String>>(selection_id)).flatten();
-    let mut items = Vec::with_capacity(2);
+    let has_quote = allow_quote && selected.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let mut items = Vec::with_capacity(3);
+    if has_quote {
+        let mut item = ui_kit::Item::action("quote_selection", tr!("ui.agent_chat_quote"), "");
+        item.aliases.push(format!("agent_chat:quote_selection_menu:{n}"));
+        items.push(item);
+    }
     if selected.is_some() {
         let mut item = ui_kit::Item::action("copy_selection", tr!("ui.agent_chat_copy"), "copy");
         item.aliases.push(format!("agent_chat:copy_selection_menu:{n}"));
@@ -2377,13 +2627,22 @@ fn copy_message_menu(ui: &egui::Ui, response: &egui::Response, n: usize, text: &
     let mut item = ui_kit::Item::action("copy_message", tr!("ui.agent_chat_copy_message"), "copy");
     item.aliases.push(format!("agent_chat:copy_menu:{n}"));
     items.push(item);
-    let copy = match ui_kit::Menu::context_items(response, &items) {
-        Some(picked) if picked.id == "copy_selection" => selected,
-        Some(_) => Some(text.to_owned()),
+    match ui_kit::Menu::context_items(response, &items) {
+        Some(picked) if picked.id == "quote_selection" => {
+            ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+            selected.filter(|s| !s.trim().is_empty())
+        }
+        Some(picked) if picked.id == "copy_selection" => {
+            if let Some(copy) = selected {
+                ui.ctx().copy_text(copy);
+            }
+            None
+        }
+        Some(_) => {
+            ui.ctx().copy_text(text.to_owned());
+            None
+        }
         None => None,
-    };
-    if let Some(copy) = copy {
-        ui.ctx().copy_text(copy);
     }
 }
 
@@ -2421,10 +2680,12 @@ fn scroll_while_selecting(ui: &egui::Ui) {
     ui.scroll_with_delta_animation(vec2(0.0, -step), egui::style::ScrollAnimation::none());
 }
 
-/// The conversation, in `room` points of height before it scrolls.
+/// The conversation, in `room` points of height before it scrolls. Returns the visible prose
+/// rectangles of Assistant replies (`Item::Agent { thought: false, .. }`).
 #[cfg(not(target_arch = "wasm32"))]
-fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room: f32) {
+fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room: f32) -> Vec<Rect> {
     let t = Tokens::get();
+    let mut prose_rects = Vec::new();
     let mut answer: Option<(usize, Option<String>)> = None;
     // Allow (true), Deny (false), Always allow (None).
     let mut approval: Option<(u64, Option<bool>)> = None;
@@ -2444,14 +2705,14 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
     for (n, item) in chat.items.iter().enumerate() {
         let stamp = chat.stamp(n);
         match item {
-            Item::User { text, image, pictures, context, files } => {
+            Item::User { text, image, pictures, context, files, quotes } => {
                 // A picture-only prompt has no text to copy: no action rather than an empty copy (#10675).
                 let copyable = !text.is_empty();
                 let before = ui.cursor();
                 let bubble = ui_kit::assistant_bubble(ui, |ui| {
                     let gone = chat.gone.sent.get(&n).map_or(&[][..], Vec::as_slice);
                     if !text.is_empty()
-                        && let Some(group) = user_text(ui, text, context, gone, &format!("agent_chat:sent:{n}"), all_selected)
+                        && let Some(group) = user_text(ui, text, context, quotes, gone, &format!("agent_chat:sent:{n}"), all_selected, true)
                     {
                         hovered = Some(Hovered::Group { sent: true, at: n, group });
                     }
@@ -2487,7 +2748,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                 if copyable {
                     let drawn = egui::Rect::from_x_y_ranges(before.x_range(), before.min.y..=ui.cursor().min.y);
                     let resp = ui.interact(drawn, Id::unique(("agent_chat_msg", n)), Sense::hover());
-                    copy_message_menu(ui, &resp, n, text);
+                    copy_message_menu(ui, &resp, n, text, false);
                 }
             }
             Item::Agent { thought, text } => {
@@ -2518,14 +2779,22 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                 } else {
                     let before = ui.cursor();
                     ui_kit::assistant_prose(ui, |ui| super::markdown_view::show(ui, n, text, all_selected));
+                    let prose_rect = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), (before.min.y - 6.0)..=(ui.cursor().min.y + 6.0));
                     if !text.is_empty() {
+                        let visible_prose = prose_rect.intersect(ui.clip_rect());
+                        if visible_prose.is_positive() {
+                            prose_rects.push(visible_prose);
+                        }
                         ui.horizontal(|ui| {
                             copy_message_button(ui, n, text);
                             time_label(ui, n, &stamp, now);
                         });
                         let drawn = egui::Rect::from_x_y_ranges(before.x_range(), before.min.y..=ui.cursor().min.y);
                         let resp = ui.interact(drawn, Id::unique(("agent_chat_msg", n)), Sense::hover());
-                        copy_message_menu(ui, &resp, n, text);
+                        if let Some(quote) = copy_message_menu(ui, &resp, n, text, true) {
+                            chat.quote_anchor.clear();
+                            chat.actions.push(PanelAction::QuoteSelection { text: quote });
+                        }
                     }
                 }
             }
@@ -2624,6 +2893,42 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                 }
             }
             Item::Approval { id, title, tool, answer: given } => {
+                let review = chat.held.iter_mut().find(|held| held.id == *id).and_then(|held| held.review.as_mut());
+                if let Some(review) = review {
+                    let card = ui_kit::assistant_approval(ui, tr("ui.agent_hole_review_title"), |ui| {
+                        ui.label(trf("ui.agent_hole_review_target", &[("name", &review.target)]));
+                        let before = review.params();
+                        review.fields(ui);
+                        let current = review.params();
+                        let ready = current.is_some() && current == before && matches!(view.hole_review, Some(Ok(true)));
+                        let error = if current.is_none() {
+                            Some(tr("ui.agent_hole_review_invalid"))
+                        } else if current == before {
+                            view.hole_review.as_ref().and_then(|status| status.as_ref().err()).map(String::as_str)
+                        } else {
+                            None
+                        };
+                        if let Some(error) = error {
+                            ui.label(RichText::new(error).color(t.error));
+                        } else if !ready {
+                            ui.label(RichText::new(tr("ui.agent_hole_review_checking")).color(t.text_dim));
+                        }
+                        ui_kit::assistant_actions(ui, |ui| {
+                            let apply = ui.add_enabled_ui(ready, |ui| ui_kit::primary_button(ui, tr("ui.apply"))).inner;
+                            let cancel = ui_kit::button(ui, tr("ui.cancel"), ui_kit::Button::Normal);
+                            solidcraft_ui_registry::publish_handle("agent_chat:hole_review:apply", apply.rect.center());
+                            solidcraft_ui_registry::publish_handle("agent_chat:hole_review:cancel", cancel.rect.center());
+                            if apply.clicked() {
+                                approval = Some((*id, Some(true)));
+                            }
+                            if cancel.clicked() {
+                                approval = Some((*id, Some(false)));
+                            }
+                        });
+                    });
+                    waiting = waiting.or(Some(card.response.rect.top()));
+                    continue;
+                }
                 let card = ui_kit::assistant_approval(ui, tr!("ui.agent_chat_approval"), |ui| {
                     ui_kit::assistant_tool_detail(ui, |ui| {
                         super::markdown_view::selectable(
@@ -2803,7 +3108,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                 }
                 _ => {
                     if !p.text.is_empty()
-                        && let Some(group) = user_text(ui, &p.text, &p.context, &[], &format!("agent_chat:queued:{n}"), false)
+                        && let Some(group) = user_text(ui, &p.text, &p.context, &p.quotes, &[], &format!("agent_chat:queued:{n}"), false, false)
                     {
                         hovered = Some(Hovered::Group { sent: false, at: n, group });
                     }
@@ -2824,17 +3129,20 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
         });
     }
     if !chat.pending.is_empty() && editing.is_none() {
-        ui.horizontal(|ui| {
-            if busy {
-                let b = ui_kit::button(ui, tr!("ui.agent_chat_send_now"), ui_kit::Button::Normal)
-                    .backing_on_hover_text(tr!("ui.agent_chat_send_now_tip"));
-                solidcraft_ui_registry::publish_handle("agent_chat:send_now", b.rect.center());
-                send_now_clicked = b.clicked();
-            } else {
-                let b = ui_kit::primary_button(ui, tr!("ui.agent_chat_send"));
-                solidcraft_ui_registry::publish_handle("agent_chat:send_queue", b.rect.center());
-                send_queue_clicked = b.clicked();
-            }
+        let can_send = view.busy_other_tab.is_none();
+        ui.add_enabled_ui(can_send, |ui| {
+            ui.horizontal(|ui| {
+                if busy {
+                    let b = ui_kit::button(ui, tr!("ui.agent_chat_send_now"), ui_kit::Button::Normal)
+                        .backing_on_hover_text(tr!("ui.agent_chat_send_now_tip"));
+                    solidcraft_ui_registry::publish_handle("agent_chat:send_now", b.rect.center());
+                    send_now_clicked = can_send && b.clicked();
+                } else {
+                    let b = ui_kit::primary_button(ui, tr!("ui.agent_chat_send"));
+                    solidcraft_ui_registry::publish_handle("agent_chat:send_queue", b.rect.center());
+                    send_queue_clicked = can_send && b.clicked();
+                }
+            });
         });
     }
     if let Some(start) = start_edit {
@@ -2890,6 +3198,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
     if let Some(n) = toggle_model_changes {
         chat.actions.push(PanelAction::ShowModelChanges(n));
     }
+    prose_rects
 }
 
 /// A new chat's short introduction and the hint to type in the message box, at the bottom of the
@@ -2961,9 +3270,19 @@ fn unplaced<'a>(context: &'a Context, gone: &'a [bool]) -> (std::borrow::Cow<'a,
 /// selected (#10676). Returns the number of the pill under the pointer (its group), for the host to
 /// light what it stands for.
 #[cfg(not(target_arch = "wasm32"))]
-fn user_text(ui: &mut egui::Ui, text: &str, context: &Context, gone: &[bool], handle: &str, selected: bool) -> Option<u32> {
+#[allow(clippy::too_many_arguments)]
+fn user_text(
+    ui: &mut egui::Ui,
+    text: &str,
+    context: &Context,
+    quotes: &[QuotePill],
+    gone: &[bool],
+    handle: &str,
+    selected: bool,
+    in_bubble: bool,
+) -> Option<u32> {
     let t = Tokens::get();
-    if context.groups.is_empty() {
+    if context.groups.is_empty() && quotes.is_empty() {
         super::markdown_view::selectable(ui, egui::Label::new(RichText::new(text).color(t.text)).wrap(), selected);
         return None;
     }
@@ -2975,8 +3294,15 @@ fn user_text(ui: &mut egui::Ui, text: &str, context: &Context, gone: &[bool], ha
             pills::Look { background: t.chip, text: if gone { t.text_dim } else { t.text }, gone }
         })
     };
+    let quote_look = |id: u32| {
+        quotes.iter().any(|q| q.id == id).then_some(pills::Look {
+            background: if in_bubble { t.chip } else { t.accent_soft },
+            text: if in_bubble { t.on_accent } else { t.selected_ink },
+            gone: false,
+        })
+    };
     let font = egui::FontId::proportional(ui.style().text_styles.get(&egui::TextStyle::Body).map_or(t.font_label, |f| f.size));
-    let galley = ui.fonts_mut(|f| f.layout_job(pills::job(text, &font, t.text, ui.available_width(), &look)));
+    let galley = ui.fonts_mut(|f| f.layout_job(pills::job_with_quotes(text, &font, t.text, ui.available_width(), &look, &quote_look)));
     // Through the conversation's selectable label, so it stays in a selection scrolled out of view.
     let response = super::markdown_view::selectable(ui, egui::Label::new(egui::WidgetText::Galley(Arc::clone(&galley))), selected);
     // Where each pill is, for tests and scripts.
@@ -2984,15 +3310,26 @@ fn user_text(ui: &mut egui::Ui, text: &str, context: &Context, gone: &[bool], ha
         let row = galley.pos_from_cursor(egui::text::CCursor::new(span.start + 2));
         solidcraft_ui_registry::publish_handle(&format!("{handle}:pill:{}", span.id), response.rect.min + row.center().to_vec2());
     }
+    for span in pills::quote_spans(text) {
+        if quotes.iter().any(|q| q.id == span.id) {
+            let row = galley.pos_from_cursor(egui::text::CCursor::new(span.start + 2));
+            solidcraft_ui_registry::publish_handle(&format!("{handle}:quote:{}", span.id), response.rect.min + row.center().to_vec2());
+        }
+    }
     // The pointer on a pill: which one is read from the text layout, which starts at the label's corner.
     let pos = response.hover_pos()?;
     let at = galley.cursor_from_pos(pos - response.rect.min).index.0;
+    if let Some(quote) = pills::quote_spans(text).into_iter().find(|s| s.start <= at && at < s.end).and_then(|s| quotes.iter().find(|q| q.id == s.id))
+    {
+        let _ = response.backing_on_hover_text(&quote.full_text);
+        return None;
+    }
     pills::spans(text).into_iter().find(|s| s.start <= at && at < s.end).map(|s| s.id)
 }
 
 /// The id of the message box.
 #[cfg(not(target_arch = "wasm32"))]
-fn input_id() -> Id {
+pub(super) fn input_id() -> Id {
     Id::unique("sc_agent_chat_input")
 }
 
@@ -3011,10 +3348,10 @@ fn place_caret(ctx: &egui::Context, at: usize) {
     ctx.memory_mut(|m| m.request_focus(input_id()));
 }
 
-/// The message box, with the pills of its picks drawn as pills. A pill is text (see [`pills`]), so
-/// the box edits, selects and pastes as always; what is added here: the caret goes after a pill just
-/// made, Backspace and Delete take a pill whole, typing `@` asks the host to open the picker where
-/// the `@` was, and the pointer on a pill says what it holds and has the host light it.
+/// The message box, with the pills of its picks and quotes drawn as pills. A pill is text (see
+/// [`pills`]), so the box edits, selects and pastes as always; what is added here: the caret goes
+/// after a pill just made, Backspace and Delete take a pill whole, typing `@` asks the host to open
+/// the picker where the `@` was, and the pointer on a pill shows what it stands for.
 #[cfg(not(target_arch = "wasm32"))]
 fn pill_input(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, focused: bool, hint: &str) -> egui::Response {
     let ctx = ui.ctx().clone();
@@ -3028,10 +3365,14 @@ fn pill_input(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, focused
         && r.primary == r.secondary
     {
         let at = r.primary.index.0;
-        let known = |id: u32| chat.pills.iter().any(|p| p.id == id);
-        let spans = pills::spans(&chat.input);
-        let back = spans.iter().find(|s| s.end == at && known(s.id)).cloned();
-        let forward = spans.iter().find(|s| s.start == at && known(s.id)).cloned();
+        let known_pick = |id: u32| chat.pills.iter().any(|p| p.id == id);
+        let known_quote = |id: u32| chat.quotes.iter().any(|q| q.id == id);
+        let pick_spans = pills::spans(&chat.input);
+        let quote_spans = pills::quote_spans(&chat.input);
+        let all_known =
+            pick_spans.into_iter().filter(|s| known_pick(s.id)).chain(quote_spans.into_iter().filter(|s| known_quote(s.id))).collect::<Vec<_>>();
+        let back = all_known.iter().find(|s| s.end == at).cloned();
+        let forward = all_known.iter().find(|s| s.start == at).cloned();
         // Plain, and with the word-delete modifiers (Ctrl, Alt): a word would take only part of a mark.
         let modifiers = |k: egui::Key, ui: &egui::Ui| {
             [egui::Modifiers::NONE, egui::Modifiers::CTRL, egui::Modifiers::ALT]
@@ -3061,11 +3402,22 @@ fn pill_input(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, focused
             })
         }
     };
-    let mut layouter =
-        |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| ui.fonts_mut(|f| f.layout_job(pills::job(text.as_str(), &font, t.text, wrap, &look)));
+    let quote_look = {
+        let quote_ids: Vec<u32> = chat.quotes.iter().map(|q| q.id).collect();
+        move |id: u32| quote_ids.contains(&id).then_some(pills::Look { background: t.accent_soft, text: t.selected_ink, gone: false })
+    };
+    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
+        ui.fonts_mut(|f| f.layout_job(pills::job_with_quotes(text.as_str(), &font, t.text, wrap, &look, &quote_look)))
+    };
     let out = ui_kit::assistant_input_laid_out(ui, input_id(), &mut chat.input, hint, &mut layouter);
     let chars = chat.input.chars().count();
     chat.input_chars = chars;
+    for span in pills::quote_spans(&chat.input) {
+        if chat.quotes.iter().any(|q| q.id == span.id) {
+            let row = out.galley.pos_from_cursor(egui::text::CCursor::new(span.start + 2));
+            solidcraft_ui_registry::publish_handle(&format!("agent_chat:input:quote:{}", span.id), out.galley_pos + row.center().to_vec2());
+        }
+    }
     // `@` typed as a new word opens the picker (the host opens it after the frame), and is not
     // left in the text.
     if out.response.changed()
@@ -3084,16 +3436,20 @@ fn pill_input(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, focused
             chat.actions.push(PanelAction::StartPick { at: Some(at - 1) });
         }
     }
-    // The pointer on a pill lights what it stands for in the model, and says what that is.
+    // The pointer on a pill lights what it stands for in the model, or shows the full quoted text.
     if out.response.hovered()
         && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
     {
         let at = out.galley.cursor_from_pos(pos - out.galley_pos).index.0;
-        let over = pills::spans(&chat.input).into_iter().find(|s| s.start <= at && at < s.end);
-        if let Some(pill) = over.and_then(|s| chat.pills.iter().find(|p| p.id == s.id)) {
+        let over_pick = pills::spans(&chat.input).into_iter().find(|s| s.start <= at && at < s.end);
+        if let Some(pill) = over_pick.and_then(|s| chat.pills.iter().find(|p| p.id == s.id)) {
             chat.hovered = Some(Hovered::Pill(pill.id));
             let tip = pill.context.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join("\n");
-            return out.response.response.on_hover_text(tip);
+            return out.response.response.backing_on_hover_text(tip);
+        }
+        let over_quote = pills::quote_spans(&chat.input).into_iter().find(|s| s.start <= at && at < s.end);
+        if let Some(quote) = over_quote.and_then(|s| chat.quotes.iter().find(|q| q.id == s.id)) {
+            return out.response.response.backing_on_hover_text(&quote.full_text);
         }
     }
     out.response.response
@@ -3582,6 +3938,50 @@ mod tests {
         assert!(app.agent_chat.items.is_empty(), "the panel itself sends nothing");
     }
 
+    /// An empty installation says what to do next beside the composer. The disabled Send
+    /// button and Enter cannot discard the draft or start a failed connection (#18763).
+    #[test]
+    fn no_agent_composer_disables_send_and_offers_setup() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.detection = Some(discover::Detection::default());
+        app.agent_chat.picking = Some(false);
+        app.agent_chat.input = "Make a plate".into();
+        assert!(agents::entries(&app).is_empty());
+        for _ in 0..4 {
+            composer_frame(&ctx, &mut app, Vec::new());
+        }
+        assert!(solidcraft_ui_registry::rect_of("agent_chat:setup_hint").is_some(), "the explanation is beside the composer");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:setup").is_some(), "Add agent is one click away");
+        let send = solidcraft_ui_registry::handle_at("agent_chat:send").expect("the Send button");
+        for pressed in [true, false] {
+            composer_frame(&ctx, &mut app, crate::test_support::pointer(send, pressed));
+        }
+        assert!(app.agent_chat.actions.is_empty(), "the disabled button starts no send");
+        finish_composer(
+            &mut app.agent_chat,
+            ComposerOutcome {
+                height: 0.0,
+                send_clicked: false,
+                stop_clicked: false,
+                enter: true,
+                steer: true,
+                esc: false,
+                no_agent: true,
+                locked: false,
+            },
+        );
+        assert!(app.agent_chat.actions.is_empty(), "Enter and Ctrl+Enter also cannot send");
+        assert_eq!(app.agent_chat.input, "Make a plate", "the draft stays until setup is complete");
+
+        let setup = solidcraft_ui_registry::handle_at("agent_chat:setup").unwrap();
+        for pressed in [true, false] {
+            composer_frame(&ctx, &mut app, crate::test_support::pointer(setup, pressed));
+        }
+        assert_eq!(app.agent_chat.actions, [PanelAction::AddAgent], "the setup button opens Add agent");
+        assert_eq!(app.agent_chat.input, "Make a plate");
+    }
+
     /// The button that continues a task the agent could not finish asks the host to continue it
     /// (#16318); the panel itself continues nothing.
     #[test]
@@ -3598,7 +3998,9 @@ mod tests {
             // The conversation is drawn in the room it has before it scrolls (#17355).
             let mut output = ctx.run_ui(input, |ui| {
                 let room = ui.available_height();
-                ui_kit::scope(ui, |ui| conversation(&mut app.agent_chat, &view, ui, room))
+                ui_kit::scope(ui, |ui| {
+                    conversation(&mut app.agent_chat, &view, ui, room);
+                })
             });
             output.textures_delta.clear();
         };
@@ -3677,6 +4079,7 @@ mod tests {
             document: "Plate".into(),
             revision: Revision::of(&solidcraft_engine::Session::default().doc),
             undo_history: None,
+            hole_review: None,
             model_view_visible: true,
             model_changes: None,
             units: "mm".into(),
@@ -3696,6 +4099,7 @@ mod tests {
             shared,
             composer_height: None,
             mixed_picker: false,
+            busy_other_tab: None,
         }
     }
 
@@ -3999,5 +4403,49 @@ mod tests {
         assert!(intro.height() > conversation.height(), "the introduction is taller than the conversation: {intro:?} in {conversation:?}");
         assert!(intro.bottom() <= conversation.bottom(), "the hint is not cut off: {intro:?} in {conversation:?}");
         assert!(intro.bottom() > conversation.top(), "the hint is not scrolled out of view: {intro:?} in {conversation:?}");
+    }
+
+    /// #23867: the assistant on bare Alt takes a right Alt press and its release, and a key the
+    /// later shortcut pass reads keeps the chord it had: Ctrl+Alt+T while AltGr was held, T before
+    /// it was pressed, in one frame or across two.
+    #[test]
+    fn the_assistant_on_alt_leaves_other_keys_their_altgr_chord() {
+        use egui::{Key, Modifiers};
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        let ctx = crate::fonts::test_context();
+        let keys = ["Alt".to_string()];
+        for (frames, expected) in [
+            (
+                vec![vec![key(Key::AltRight, true), key(Key::T, true), key(Key::T, false), key(Key::AltRight, false)]],
+                vec![(true, vec!["Ctrl+Alt+T"])],
+            ),
+            (vec![vec![key(Key::T, true), key(Key::AltRight, true), key(Key::AltRight, false)]], vec![(true, vec!["T"])]),
+            (
+                vec![
+                    vec![key(Key::AltRight, true), key(Key::T, true)],
+                    vec![key(Key::T, false), key(Key::T, true), key(Key::AltRight, false), key(Key::T, true)],
+                ],
+                vec![(true, vec!["Ctrl+Alt+T"]), (false, vec!["Ctrl+Alt+T", "T"])],
+            ),
+        ] {
+            let mut seen = Vec::new();
+            for events in frames {
+                let raw = egui::RawInput { events, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let toggled = toggle_pressed_on(ui.ctx(), &keys, true);
+                    let names: Vec<String> = ui.input(|input| {
+                        crate::keymap::chord_keys_on(input, true)
+                            .into_iter()
+                            .filter(|c| c.pressed)
+                            .map(|c| crate::keymap::key_name(c.key, c.modifiers))
+                            .collect()
+                    });
+                    seen.push((toggled, names));
+                });
+                out.textures_delta.clear();
+            }
+            let expected: Vec<(bool, Vec<String>)> = expected.into_iter().map(|(t, n)| (t, n.into_iter().map(String::from).collect())).collect();
+            assert_eq!(seen, expected);
+        }
     }
 }

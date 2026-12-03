@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use super::{
@@ -714,6 +715,44 @@ fn document_inspect_gives_a_short_timeline_and_body_names_when_asked() {
     }
 }
 
+#[test]
+fn document_inspect_lists_timeline_folders_and_their_direct_members() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let initial = run(&mut s, "document.inspect", json!({"bodies": false}));
+    assert_eq!(initial["timeline_folders"], json!([]));
+
+    run(&mut s, "solid.box", json!({"name": "Box", "length": 10, "width": 10, "height": 10}));
+    let feature = s.doc.features[0].id;
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    let hinge = run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "name": "Hinge"}));
+    let joint = hinge["joint"].as_u64().unwrap();
+    let parent = run(&mut s, "timeline.group", json!({"name": "Parent"}))["group"].as_u64().unwrap();
+    let child = run(&mut s, "timeline.group", json!({"name": "Features", "features": [feature], "parent": parent}))["group"].as_u64().unwrap();
+    let empty = run(&mut s, "timeline.group", json!({"name": "Empty"}))["group"].as_u64().unwrap();
+    let joint_folder = run(&mut s, "timeline.group", json!({"name": "Joints", "joints": [joint]}))["group"].as_u64().unwrap();
+    let expected = [
+        json!({"id": parent, "name": "Parent", "parent": null, "features": [], "joints": []}),
+        json!({"id": child, "name": "Features", "parent": parent, "features": [feature], "joints": []}),
+        json!({"id": empty, "name": "Empty", "parent": null, "features": [], "joints": []}),
+        json!({"id": joint_folder, "name": "Joints", "parent": null, "features": [], "joints": [joint]}),
+    ];
+
+    for params in [json!({"bodies": false}), json!({"timeline": "summary", "bodies": false})] {
+        let reply = run(&mut s, "document.inspect", params);
+        matches::<DocumentInspectResult>("document.inspect", &reply, false);
+        let folders = reply["timeline_folders"].as_array().unwrap();
+        assert_eq!(folders.len(), expected.len(), "{reply}");
+        for folder in &expected {
+            assert!(folders.contains(folder), "{folder} missing from {reply}");
+        }
+        assert!(reply["timeline"].as_array().unwrap().iter().any(|row| row["id"] == feature), "{reply}");
+    }
+
+    let reply = run(&mut s, "document.inspect", json!({"timeline": false, "bodies": false}));
+    matches::<DocumentInspectResult>("document.inspect", &reply, false);
+    assert!(reply.get("timeline_folders").is_none(), "{reply}");
+}
+
 /// #16740: `document.revision` answers the design's id and the revision its contents were last
 /// seen under: the same pair while nothing changes, the same id and another number after an
 /// edit, and a reply that matches the published output schema in both cases.
@@ -1344,4 +1383,39 @@ fn document_inspection_lists_every_body_placement_without_changing_the_design() 
     assert_eq!(moved["timeline"], full["timeline"]);
     assert_eq!(state(&s), before);
     assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
+}
+
+/// A measure reply with a body that could not be measured names it (`unmeasured_bodies`) and
+/// warns, and matches the schema; a reply of bodies that all measured has neither key.
+#[test]
+fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
+    use super::{BodyFailure, BodyMeasurement, BodyOutcome, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, UnmeasuredBody};
+    let total = || MeasureTotal { open_bodies_skipped: 0, volume_mm3: 0.0, area_mm2: 0.0, mass_g: 0.0, faces: 0, edges: 0, vertices: 0 };
+    let body = MeasuredBody {
+        measurement: BodyMeasurement {
+            name: "Housing".into(),
+            outcome: BodyOutcome::Failed(BodyFailure { error: "boom".into(), faces: None, edges: None, vertices: None }),
+        },
+        material: "Steel".into(),
+        density_g_cm3: None,
+        mass_g: None,
+        sheet_metal: None,
+    };
+    let reported = MeasuredBodies {
+        body_count: 1,
+        bodies: vec![body],
+        total: total(),
+        unmeasured_bodies: vec![UnmeasuredBody { body: "Housing".into(), reason: "boom".into() }],
+        warnings: vec!["1 of 1 bodies could not be measured".into()],
+    };
+    let reply = serde_json::to_value(MeasureResult { measured: Measured::Bodies(reported), param_warnings: Vec::new() }).unwrap_or_default();
+    assert_eq!(reply["unmeasured_bodies"], json!([{"body": "Housing", "reason": "boom"}]), "{reply}");
+    assert_eq!(reply["total"]["open_bodies_skipped"], 0, "{reply}");
+    let schema = output_schema_for::<MeasureResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+
+    let plain = MeasuredBodies { body_count: 0, bodies: Vec::new(), total: total(), unmeasured_bodies: Vec::new(), warnings: Vec::new() };
+    let reply = serde_json::to_value(MeasureResult { measured: Measured::Bodies(plain), param_warnings: Vec::new() }).unwrap_or_default();
+    assert!(reply.get("unmeasured_bodies").is_none() && reply.get("warnings").is_none(), "{reply}");
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
 }

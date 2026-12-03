@@ -400,7 +400,7 @@ fn convert(
     let (imported, _, fresh) = run_importer(session, importer, path, options, consent, |session, imported| -> Result<Session> {
         #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
-            let mut doc = solidcraft_io::read_design(&imported.design)
+            let mut doc = solidcraft_io::read_imported_design(&imported.design)
                 .map_err(|e| HostError::InvalidInput { field: "design".into(), reason: format!("it wrote a design SolidCraft can't read: {e}") })?;
             if let Some(stem) = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned())
                 && doc.name.trim().is_empty()
@@ -460,10 +460,8 @@ pub fn file_facts(path: &str, format: &str, generation: u64) -> Result<dialog::F
     if !std::fs::symlink_metadata(path).map_err(|e| error(e.to_string()))?.is_file() {
         return Err(HostError::InvalidInput { field: "path".into(), reason: "choose a regular file, without a link".into() }.into());
     }
+    // No size limit: an importer streams the file the user chose, whatever its size.
     let size = solidcraft_io::vfs::len(path).map_err(|e| error(e.to_string()))?;
-    if size > craft_plugin::MAX_IMPORT_INPUT_BYTES {
-        return Err(HostError::LimitExceeded { limit: "source: the file is larger than 1 GiB".into() }.into());
-    }
     Ok(dialog::FileFacts { name, extension, size, format: format.into(), generation })
 }
 

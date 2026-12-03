@@ -4,6 +4,7 @@
 //! would overlap are refused, and the body becomes its folded sheet. Shells and bent sections,
 //! sheet metal already, are Recognize's (`recognize`), which reads one side of them.
 
+use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 use solidcore_record::{Region2, Seg2, Vec3};
@@ -310,7 +311,7 @@ fn a_thin_block_converts_to_six_panels_parted_by_rips() {
     rule(&mut s, "Foil", t, TEST.k_factor, t, gap);
     thin_block(&mut s);
     let c = convert(&s, "Block", ConvertRule { thickness: t, bend_radius: t, gap, ..TEST }, &[], &[], false).unwrap_or_else(|e| panic!("{e}"));
-    let ripped = c.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_develop::JointKind::Rip(_))).count();
+    let ripped = c.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_))).count();
     assert_eq!((c.sheet.panels.len(), ripped, c.development.zones.len(), c.development.pieces.len()), (6, 12, 0, 6));
     assert!(c.thickness == t && c.own_thickness.is_none(), "the rule's thickness, none read off the body");
     let cut = t + gap / SQRT_2;
@@ -970,7 +971,9 @@ fn flanges_meeting_at_a_corner_close_it_as_converting_the_same_metal_does() {
 /// How many rips the sheet made from surfaces has.
 fn rips(s: &Session) -> usize {
     let st = s.model.state();
-    st.surface_sheets.first().map_or(0, |k| k.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_develop::JointKind::Rip(_))).count())
+    st.surface_sheets
+        .first()
+        .map_or(0, |k| k.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_))).count())
 }
 
 /// Four flanges round a plate make a tray (#6748), each corner closed: the same as a box 100 x
@@ -1088,4 +1091,69 @@ fn a_flange_trims_the_leaning_side_of_a_converted_wall_it_meets() {
         json!({"body": "Plate", "skip": [[30, 30, 40], [30, 60, 10], [-10, 30, 10]], "bends": [[50, 0, 0], [100, 30, 0]]}),
     );
     same_sheet("a leaning wall and a flange", &mut flanged, &mut boxed, 1);
+}
+
+/// The two source edges the Corner Join dialog finds from a pick on each of two walls: the
+/// corner's bend joints at the picks, named by their sources.
+fn picked_corner(s: &Session, picks: [Vec3; 2]) -> solidcraft_doc::Result<[solidcraft_doc::SheetEdgeName; 2]> {
+    let state = s.model.state();
+    let (Some(sheet), Some(body)) = (state.surface_sheets.first(), state.body("Plate")) else { panic!("no sheet Plate") };
+    let [first, second] = sheet.corner_joints_at(&body.body, picks, 1e-6)?;
+    Ok([sheet.bend_source_edge(first, body)?, sheet.bend_source_edge(second, body)?])
+}
+
+/// Corner Join joins a corner of a box made sheet metal by Convert as it joins the same corner
+/// made by two edge flanges (#25526). The box 100 x 60 x 20 converted from its floor, front and
+/// right side is the same metal as the plate flanged up its front and right edges (see
+/// `flanges_meeting_at_a_corner_close_it_as_converting_the_same_metal_does`), whether the floor is
+/// picked as the sheet's face or the other faces are skipped (the sheet then hangs from a wall, so
+/// that wall bends to the floor rather than from it). So picking the outsides of the front and
+/// right walls, as the dialog does, in either order (the first pick covers), and joining them
+/// each way gives the same sheet; an overlap changes the metal. Joining the corner again butt
+/// puts back what the first join cut, as on the flanged plate.
+#[test]
+fn a_converted_corner_joins_as_the_same_flanged_corner_does() {
+    let t = TEST.thickness;
+    let (front, right) = (Vec3::new(50.0, 0.0, 12.0), Vec3::new(100.0, 30.0, 12.0));
+    let join = |s: &mut Session, what: &str, picks: [Vec3; 2], kind: &Value| {
+        let [covering, covered] = picked_corner(s, picks).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let mut params = json!({"covering": covering.to_string(), "covered": covered.to_string(), "kind": kind["kind"]});
+        if let Some(overlap) = kind.get("overlap") {
+            params["overlap"] = overlap.clone();
+        }
+        run(s, "sheet.corner_join", params);
+    };
+    let butt = json!({"kind": "butt"});
+    for picks in [[front, right], [right, front]] {
+        for kind in [butt.clone(), json!({"kind": "partial_overlap", "overlap": t / 2.0}), json!({"kind": "full_overlap"})] {
+            let mut flanged = thickened_plate(t);
+            run(&mut flanged, "sheet.flange", json!({"edges": [[50, 0, t], [100, 30, t]], "height": 20}));
+            let open = body_volume(&flanged, "Plate");
+            join(&mut flanged, "flanged", picks, &kind);
+            let overlaps = kind != butt;
+            assert_eq!((body_volume(&flanged, "Plate") - open).abs() > 1e-6, overlaps, "{kind}");
+            let mut flanged_again = thickened_plate(t);
+            run(&mut flanged_again, "sheet.flange", json!({"edges": [[50, 0, t], [100, 30, t]], "height": 20}));
+            join(&mut flanged_again, "flanged", picks, &kind);
+            join(&mut flanged_again, "flanged", picks, &butt);
+            for (how, faces) in [
+                ("its floor picked", json!({"face": [50, 30, 0]})),
+                ("its other faces skipped", json!({"skip": [[50, 30, 20], [50, 60, 10], [0, 30, 10]]})),
+            ] {
+                let what = format!("{kind}, front wall first {}, on a box converted with {how}", picks[0] == front);
+                let mut boxed = Session::default();
+                rule(&mut boxed, "Test", t, TEST.k_factor, TEST.bend_radius, TEST.gap);
+                run(&mut boxed, "solid.box", json!({"length": 100, "width": 60, "height": 20, "body_name": "Plate"}));
+                let mut convert = json!({"body": "Plate", "bends": [[50, 0, 0], [100, 30, 0]]});
+                for (key, value) in faces.as_object().into_iter().flatten() {
+                    convert[key] = value.clone();
+                }
+                run(&mut boxed, "sheet.convert", convert);
+                join(&mut boxed, &what, picks, &kind);
+                same_sheet(&what, &mut flanged, &mut boxed, 1);
+                join(&mut boxed, &what, picks, &butt);
+                same_sheet(&format!("{what}, joined again butt"), &mut flanged_again, &mut boxed, 1);
+            }
+        }
+    }
 }

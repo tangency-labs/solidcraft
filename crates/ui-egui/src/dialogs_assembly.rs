@@ -5,7 +5,7 @@
 //! before the click. Joints and drives preview on the placed (world) model: the moving
 //! component shows where it goes, and with Animate the joint plays its motion.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::type_face::RichTextExt as _;
@@ -287,11 +287,19 @@ pub struct JointForm {
     pub between_sides: [Option<[Option<Sel>; 3]>; 2],
     /// Flip B relative to the mate (faces apart instead of together).
     pub flip: bool,
+    /// Edit Joint: derive flip, offsets and angle to keep both occurrences in their current world poses.
+    pub keep_in_place: bool,
     pub angle: String,
     /// Edit Joint: the angle as the dialog opened on it. Sent only when changed, so a side moved
     /// without it turns B as joint.create would.
     pub angle_shown: String,
+    /// Offset X, Y (along world axes, #23822) and Z (along the joint's z), as typed.
     pub offset: [String; 3],
+    /// Editor ids for the offset rows, refreshed whenever Position is drawn.
+    offset_fields: [Option<egui::Id>; 3],
+    /// Edit Joint: Offset X and Y as the dialog opened on them; `None` when side A's frame could
+    /// not be found, so they show (and are sent) as the joint keeps them.
+    pub offset_shown: Option<[String; 2]>,
     /// Per joint value: limited, minimum, maximum.
     pub limits: Vec<(bool, String, String)>,
     /// Find Limits: the search under way (`joint.find_limits`'s reply lands here).
@@ -347,9 +355,12 @@ impl JointForm {
             between_faces: [false, false],
             between_sides: [None, None],
             flip: false,
+            keep_in_place: false,
             angle: "0 deg".into(),
             angle_shown: "0 deg".into(),
             offset: std::array::from_fn(|_| crate::length_input::default(doc, "0")),
+            offset_fields: [None; 3],
+            offset_shown: None,
             limits: Vec::new(),
             search: None,
             found: Vec::new(),
@@ -979,8 +990,14 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     // the joint keeps following its parameters.
     f.angle = j.exprs.angle.clone().unwrap_or_else(|| num(j.angle.to_degrees(), "deg"));
     f.angle_shown = f.angle.clone();
-    f.offset[0] = j.exprs.offset_x.clone().unwrap_or_else(|| crate::length_input::model(&app.session.doc, j.offset_xy[0]));
-    f.offset[1] = j.exprs.offset_y.clone().unwrap_or_else(|| crate::length_input::model(&app.session.doc, j.offset_xy[1]));
+    f.offset_shown = shown_offsets(app, j);
+    [f.offset[0], f.offset[1]] = match &f.offset_shown {
+        Some(shown) => shown.clone(),
+        None => [
+            j.exprs.offset_x.clone().unwrap_or_else(|| crate::length_input::model(&app.session.doc, j.offset_xy[0])),
+            j.exprs.offset_y.clone().unwrap_or_else(|| crate::length_input::model(&app.session.doc, j.offset_xy[1])),
+        ],
+    };
     f.offset[2] = j.exprs.offset.clone().unwrap_or_else(|| crate::length_input::model(&app.session.doc, j.offset));
     f.fit_limits(&app.session.doc);
     for (i, l) in f.limits.iter_mut().enumerate() {
@@ -1185,8 +1202,14 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
     if !matches!(k, Asm::NewComponent { .. }) {
         return None;
     }
-    let commands = commands(app, k, inputs).ok()?;
-    let [(create, create_params), (moving, move_params)] = commands.as_slice() else { return None };
+    let commands = match commands(app, k, inputs) {
+        Ok(commands) => commands,
+        Err(error) => return Some(Err(error)),
+    };
+    let ((create, create_params), moves) = commands.split_first()?;
+    if moves.is_empty() {
+        return None;
+    }
     Some((|| {
         // What a refused move puts back: the create drops redo steps (and at the undo limit the
         // oldest undo step), and taking the component out again leaves the root active.
@@ -1195,26 +1218,32 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
         let (active, path) = (s.active_component, s.active_occurrence_path.clone());
         let (selection, all_bodies) = (s.selection.clone(), s.selection_all_bodies);
         let made = app.run(create, create_params.clone())?;
-        let mut move_params = move_params.clone();
-        if let Some(id) = made.get("component") {
-            move_params["component"] = id.clone();
-        }
         let history = std::mem::take(&mut app.session.undo);
-        let moved = match app.run(moving, move_params) {
-            Ok(moved) => moved,
-            Err(error) => {
-                app.session.undo = history;
-                if let Err(why) = app.run("edit.undo", json!({})) {
-                    return Err(format!("{error}; the new component could not be taken back out: {why}"));
-                }
-                let s = &mut app.session;
-                (s.undo, s.redo) = (undo, redo);
-                (s.active_component, s.active_occurrence_path) = (active, path);
-                (s.selection, s.selection_all_bodies) = (selection, all_bodies);
-                return Err(error);
+        let mut features = Vec::new();
+        for (moving, move_params) in moves {
+            let mut params = move_params.clone();
+            if let Some(id) = made.get("component") {
+                params["component"] = id.clone();
             }
-        };
-        let features = moved.get("features").and_then(Value::as_array).cloned().unwrap_or_default();
+            match app.run(moving, params) {
+                Ok(moved) => {
+                    if let Some(added) = moved["features"].as_array() {
+                        features.extend(added.iter().cloned());
+                    }
+                }
+                Err(error) => {
+                    app.session.undo = history;
+                    if let Err(why) = app.run("edit.undo", json!({})) {
+                        return Err(format!("{error}; the new component could not be taken back out: {why}"));
+                    }
+                    let s = &mut app.session;
+                    (s.undo, s.redo) = (undo, redo);
+                    (s.active_component, s.active_occurrence_path) = (active, path);
+                    (s.selection, s.selection_all_bodies) = (selection, all_bodies);
+                    return Err(error);
+                }
+            }
+        }
         if features.len() > 1
             && let Err(error) = app.run("timeline.group", json!({ "name": made["name"], "features": features }))
         {
@@ -1724,17 +1753,162 @@ fn snap_hovered(app: &SolveApp, sel: &Sel) -> Option<SnapPt> {
     picked_snap(app, &authored).map(|snap| placed_snap(app, &authored, snap))
 }
 
-/// The frame used for lateral offsets, with the same axes as the original shifted snap.
-fn offset_frame(s: &SnapPt) -> Value {
-    let ax = s.z.any_perp();
-    let mut p = json!({"frame": {"origin": pt(s.at), "z": pt(s.z), "x": pt(ax)}});
-    if let Some(path) = s.param.get("path") {
-        p["path"] = path.clone();
+// ---- Offset X and Offset Y (#23822) ----
+//
+// A joint keeps its lateral offsets along side A's own frame (`Joint::offset_frame_a`), whose x
+// is whatever `any_perp` gives for the picked face. The dialog shows them along world axes
+// instead: Offset X and Y are where Component 1's origin sits from Component 2's, along world X
+// and Y laid onto the joint's plane. It turns them into A's frame when it sends them and back
+// when Edit Joint opens, so what a joint keeps (and where saved designs put their parts) is
+// unchanged.
+
+/// The world directions Offset X and Offset Y go along on a joint plane with normal `n`: world X
+/// and Y laid onto the plane, with world Z in place of the one the normal is closest to
+/// (solidcore's `query::joint_offset::offset_axes`). `None` for a normal that is no direction.
+pub(crate) fn offset_axes(n: Vec3) -> Option<[Vec3; 2]> {
+    let [u, v] = solidcraft_kernel::joint_offset::joint_offset_axes([n.x, n.y, n.z]).ok()?;
+    Some([Vec3::new(u[0], u[1], u[2]), Vec3::new(v[0], v[1], v[2])])
+}
+
+/// How Offset X and Y become the joint's own offsets: `frame = m · shown` (solidcore's
+/// `query::joint_offset::offset_map`). `a` is side A's solved frame in the world (its axes don't
+/// depend on the offsets: they only move A's point within its plane); `sign` is -1 when side A
+/// is the dialog's Component 2.
+fn offset_map(a: &[[f64; 4]; 4], sign: f64) -> Result<[[f64; 2]; 2], String> {
+    solidcraft_kernel::joint_offset::joint_offset_map(a, sign).map_err(|e| e.to_string())
+}
+
+/// The map's inverse (`shown = m⁻¹ · frame`); `None` when it has none.
+fn offset_unmap(m: &[[f64; 2]; 2]) -> Option<[[f64; 2]; 2]> {
+    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    (det.abs() > 1e-9).then(|| [[m[1][1] / det, -m[0][1] / det], [-m[1][0] / det, m[0][0] / det]])
+}
+
+/// Where each output of the map is one input either way round (a joint plane square to a world
+/// axis): per output, that input and its sign. Then expressions can be kept as typed.
+fn offset_swap(m: &[[f64; 2]; 2]) -> Option<[(usize, f64); 2]> {
+    let one = |row: &[f64; 2]| -> Option<(usize, f64)> {
+        let near = |v: f64, to: f64| (v - to).abs() < 1e-9;
+        match (near(row[0].abs(), 1.0) && near(row[1], 0.0), near(row[0], 0.0) && near(row[1].abs(), 1.0)) {
+            (true, false) => Some((0, row[0].signum())),
+            (false, true) => Some((1, row[1].signum())),
+            _ => None,
+        }
+    };
+    Some([one(&m[0])?, one(&m[1])?]).filter(|r| r[0].0 != r[1].0)
+}
+
+/// `text` with the sign `s`: as typed, or negated (`-(…)`, undoing one already there).
+fn signed_text(text: &str, s: f64) -> String {
+    let t = text.trim();
+    if t.is_empty() {
+        return "0".into();
     }
-    if let Some(o) = s.param.get("occurrence") {
-        p["occurrence"] = o.clone();
+    if s > 0.0 {
+        return t.into();
     }
-    p
+    match t.strip_prefix("-(").and_then(|r| r.strip_suffix(')')).filter(|inner| !inner.contains(['(', ')'])) {
+        Some(inner) => inner.trim().into(),
+        None => format!("-({t})"),
+    }
+}
+
+/// A plain zero (`0`, `0 mm`, blank), not an expression that is zero now.
+fn plain_zero(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty() || plain_number(t).is_some_and(|v| v == 0.0)
+}
+
+/// The value of a plain number with an optional unit word (`10`, `2.5 mm`, `-1 in`); `None` for
+/// an expression.
+fn plain_number(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let (number, unit) = t.split_at(t.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(t.len()));
+    let unit_only = unit.trim().chars().all(|c| c.is_ascii_alphabetic() || c == '"' || c == '\'');
+    if unit_only { number.parse::<f64>().ok() } else { None }
+}
+
+/// The joint's own `offset_x` and `offset_y` for Offset X and Y shown as `texts` (worth
+/// `values`). Where each of A's axes is one world axis they are the texts as typed (or negated).
+/// Elsewhere, when a text is an expression, each is that row of the map as an expression (say
+/// `0.7071067811865476 * (gap)` on a part turned 45 degrees about Z), so the joint still follows
+/// its parameters; plain numbers give the values.
+fn frame_offsets(m: &[[f64; 2]; 2], texts: [&str; 2], values: [f64; 2]) -> [Value; 2] {
+    if let Some(swap) = offset_swap(m) {
+        return swap.map(|(i, s)| if plain_zero(texts[i]) { json!(0.0) } else { json!(signed_text(texts[i], s)) });
+    }
+    if texts.iter().all(|t| t.trim().is_empty() || plain_number(t).is_some()) {
+        return std::array::from_fn(|r| json!(m[r][0] * values[0] + m[r][1] * values[1]));
+    }
+    std::array::from_fn(|r| {
+        let terms: Vec<String> = (0..2)
+            .filter(|&i| m[r][i].abs() > 1e-12 && !plain_zero(texts[i]))
+            .map(
+                |i| if (m[r][i].abs() - 1.0).abs() < 1e-12 { signed_text(texts[i], m[r][i]) } else { format!("{} * ({})", m[r][i], texts[i].trim()) },
+            )
+            .collect();
+        if terms.is_empty() { json!(0.0) } else { json!(terms.join(" + ")) }
+    })
+}
+
+/// A `solved_a_frame` kept with the design it was found in: by session, revision, command and
+/// the design itself, as the live preview asks for it every frame.
+struct SolvedA {
+    key: String,
+    design: std::sync::Weak<solidcraft_engine::doc::Document>,
+    frame: Result<[[f64; 4]; 4], String>,
+}
+
+thread_local! {
+    /// The last `solved_a_frame`: typing an offset doesn't change it.
+    static SOLVED_A: std::cell::RefCell<Option<SolvedA>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Side A's frame in the world once the joint `id` (or, with `None`, the joint `cmd` makes) has
+/// placed its parts without lateral offsets, from the command run on a copy of the session.
+fn solved_a_frame(s: &Session, cmd: &str, p: &Value, id: Option<u64>) -> Result<[[f64; 4]; 4], String> {
+    let mut p = p.clone();
+    p["offset_x"] = json!(0.0);
+    p["offset_y"] = json!(0.0);
+    let key = format!("{}:{}:{cmd}:{p}", s.uid, s.revision);
+    let same = |c: &SolvedA| c.key == key && c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &s.doc));
+    if let Some(found) = SOLVED_A.with(|c| c.borrow().as_ref().filter(|c| same(c)).map(|c| c.frame.clone())) {
+        return found;
+    }
+    let found = solve_a_frame(s, cmd, &p, id);
+    SOLVED_A.with(|c| *c.borrow_mut() = Some(SolvedA { key, design: std::sync::Arc::downgrade(&s.doc), frame: found.clone() }));
+    found
+}
+
+fn solve_a_frame(s: &Session, cmd: &str, p: &Value, id: Option<u64>) -> Result<[[f64; 4]; 4], String> {
+    let mut scratch = s.scratch();
+    scratch.execute(cmd, p).map_err(|e| e.to_string())?;
+    let joints = &scratch.doc.assembly.joints;
+    let j = match id {
+        Some(id) => joints.iter().find(|j| j.id == id),
+        None => joints.iter().max_by_key(|j| j.id),
+    };
+    let j = j.ok_or("the joint was not made")?;
+    scratch.doc.origin_world(&scratch.model.state(), &j.a).map_err(|e| e.to_string())
+}
+
+/// Edit Joint: a joint's offsets as Offset X and Y show them, as expressions where they can be
+/// kept so; `None` when side A's frame can't be found (the dialog then shows them as kept).
+fn shown_offsets(app: &SolveApp, j: &solidcraft_engine::doc::joints::Joint) -> Option<[String; 2]> {
+    let doc = &app.session.doc;
+    let m = offset_map(&doc.origin_world(&app.session.model.state(), &j.a).ok()?, 1.0).ok()?;
+    let exprs = [j.exprs.offset_x.as_deref(), j.exprs.offset_y.as_deref()];
+    if let Some(swap) = offset_swap(&m) {
+        // frame[r] = s · shown[i] with s = ±1, so shown[i] = s · frame[r].
+        let mut out: [String; 2] = Default::default();
+        for (r, (i, s)) in swap.into_iter().enumerate() {
+            let text = exprs[r].map_or_else(|| crate::length_input::model(doc, j.offset_xy[r]), str::to_string);
+            out[i] = if plain_zero(&text) { text } else { signed_text(&text, s) };
+        }
+        return Some(out);
+    }
+    let inv = offset_unmap(&m)?;
+    Some(std::array::from_fn(|i| crate::length_input::model(doc, inv[i][0] * j.offset_xy[0] + inv[i][1] * j.offset_xy[1])))
 }
 
 // ---- rows ----
@@ -1743,7 +1917,10 @@ fn offset_frame(s: &SnapPt) -> Value {
 pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let t = Tokens::get();
     let mut enter = false;
-    let problem = joint_problem(app, k, inputs);
+    // The dialog is temporarily taken out of app while its rows are drawn.
+    // Use the form itself, just as the preview does when the dialog is present.
+    let offset_draft = matches!(&*k, Asm::Joint(f) if pending_offset_form(app, ui.ctx(), f));
+    let problem = joint_problem(app, k, inputs, offset_draft);
     match k {
         Asm::FromBodies => {
             ui.add(egui::Label::new(tr!(app, "ui.components_from_bodies_hint")).wrap());
@@ -1831,34 +2008,57 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
                         ui.label(RichText::new(solidcraft_ui_text::tr_by_id(problem)).color(t.warning));
                     });
                 }
-                enter |= expr_row(ui, "Angle", &mut f.angle);
-                let lateral = f.lateral_offsets(&app.session.doc);
-                if std::mem::take(&mut f.show_position) {
-                    // The same disclosure can have persisted closed from creating a joint:
-                    // reopen it once when editing, then respect subsequent user clicks.
-                    let id = ui.make_persistent_id("joint_position");
-                    ui.ctx().data_mut(|d| d.insert_persisted(id, true));
-                }
-                crate::ui_kit::section(ui, "joint_position", "Position", false, |ui| {
-                    for (l, v) in ["Offset X", "Offset Y", "Offset Z"].iter().zip(f.offset.iter_mut()) {
-                        if !lateral && *l != "Offset Z" {
-                            continue;
-                        }
-                        enter |= expr_row(ui, l, v);
+                f.offset_fields = [None; 3];
+                ui.add_enabled_ui(!f.keep_in_place, |ui| {
+                    enter |= expr_row(ui, "Angle", &mut f.angle);
+                    let lateral = f.lateral_offsets(&app.session.doc);
+                    if std::mem::take(&mut f.show_position) {
+                        // The same disclosure can have persisted closed from creating a joint:
+                        // reopen it once when editing, then respect subsequent user clicks.
+                        let id = ui.make_persistent_id("joint_position");
+                        ui.ctx().data_mut(|d| d.insert_persisted(id, true));
                     }
+                    crate::ui_kit::section(ui, "joint_position", "Position", false, |ui| {
+                        for (i, (l, v)) in ["Offset X", "Offset Y", "Offset Z"].iter().zip(f.offset.iter_mut()).enumerate() {
+                            if !lateral && *l != "Offset Z" {
+                                continue;
+                            }
+                            // What the three axes are (#23822), on hover so the rows keep their height.
+                            let row = ui.scope(|ui| expr_row(ui, l, v));
+                            enter |= row.inner;
+                            f.offset_fields[i] = crate::ui_kit::last_value_field(ui.ctx());
+                            if lateral {
+                                row.response.on_hover_text(app.tr("ui.joint_offset_axes_hint"));
+                            }
+                        }
+                    });
                 });
                 let was_between = f.between_faces;
                 let [b0, b1] = &mut f.between_faces;
-                crate::ui_kit::options(
-                    ui,
-                    "joint_options",
-                    &mut [
-                        ("Flip", &mut f.flip),
-                        ("dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
-                        ("joint.side_1_between_faces", b0),
-                        ("joint.side_2_between_faces", b1),
-                    ],
-                );
+                if f.editing.is_some() {
+                    crate::ui_kit::options(
+                        ui,
+                        "joint_options",
+                        &mut [
+                            ("Flip", &mut f.flip),
+                            ("joint.keep_in_place", &mut f.keep_in_place),
+                            ("dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
+                            ("joint.side_1_between_faces", b0),
+                            ("joint.side_2_between_faces", b1),
+                        ],
+                    );
+                } else {
+                    crate::ui_kit::options(
+                        ui,
+                        "joint_options",
+                        &mut [
+                            ("Flip", &mut f.flip),
+                            ("dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
+                            ("joint.side_1_between_faces", b0),
+                            ("joint.side_2_between_faces", b1),
+                        ],
+                    );
+                }
                 if was_between != f.between_faces {
                     sync_joint_side_inputs(app, was_between, f, inputs, active);
                 }
@@ -2509,6 +2709,23 @@ pub(crate) fn alignment_side(k: &Kind, input: usize) -> Option<usize> {
     f.alignment_order.get(side).copied()
 }
 
+/// An unfinished offset is only a draft while its own editor holds the keyboard.
+pub(crate) fn pending_offset(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let Some(d) = app.dialog.as_ref() else { return false };
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    pending_offset_form(app, ctx, f)
+}
+
+fn pending_offset_form(app: &SolveApp, ctx: &egui::Context, f: &JointForm) -> bool {
+    if f.as_built || f.keep_in_place || ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Tab)) {
+        return false;
+    }
+    let focus = ctx.memory(|m| m.focused());
+    f.offset_fields.iter().zip(&f.offset).any(|(id, text)| {
+        id.is_some() && *id == focus && !text.trim().is_empty() && crate::length_input::eval(&app.session.doc, text, ValueKind::Length).is_err()
+    })
+}
+
 pub(crate) fn alignment_dialog(d: &Dialog) -> bool {
     matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if !f.as_built)
 }
@@ -2705,7 +2922,7 @@ pub(crate) fn alignment_input_available(d: &Dialog, index: usize) -> bool {
 
 pub(crate) fn alignment_hover_commands(app: &SolveApp, d: &Dialog) -> Option<Vec<(String, Value)>> {
     let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return None };
-    if !f.preview_alignment_on_hover {
+    if !f.preview_alignment_on_hover || d.list_hover.is_some() {
         return None;
     }
     let side = alignment_side(&d.kind, d.active)?;
@@ -2937,7 +3154,7 @@ pub(crate) fn body_of(sel: &Sel) -> Option<&str> {
 /// quiet, and no option seems to do anything (#1239). With it, the bodies Create Components from
 /// Bodies would part (none when that would not help). The usual case is every pick on one
 /// component: a STEP file with several parts often brings them as bodies of one component.
-fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Option<(String, Vec<String>)> {
+fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput], offset_draft: bool) -> Option<(String, Vec<String>)> {
     let Asm::Joint(f) = k else { return None };
     let picks: Vec<&Sel> = if f.as_built {
         sel_items(inputs, 0).iter().collect()
@@ -2983,6 +3200,11 @@ fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Option<(String
             [body] => (tr!("joint.one_body", body = body.as_str()), Vec::new()),
             _ => (tr!("joint.one_component", bodies = &bodies.join(", ")), bodies),
         });
+    }
+    // Keep the structural pick warnings above. Do not evaluate draft offsets
+    // solely to draw a warning; OK still uses the ordinary command validation.
+    if offset_draft {
+        return None;
     }
     commands(app, k, inputs).err().map(|e| (e, Vec::new()))
 }
@@ -3101,6 +3323,52 @@ fn occurrences(s: &Session, items: &[Sel], whole: &[WholeComponent]) -> Vec<u64>
     out
 }
 
+/// Pack successive picks from the same placement into one transfer. A world label for
+/// another placement needs both its definition name and the placement that was picked.
+fn new_component_moves(s: &Session, bodies: Vec<String>) -> Result<Vec<(String, Value)>, String> {
+    if bodies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let model = s.model.state();
+    let placements: HashMap<_, _> = if bodies.iter().any(|name| model.body(name).is_none()) {
+        s.doc
+            .body_frames_with_source(&model)
+            .into_iter()
+            .filter_map(|(world, source, _, path, _)| (world != source && !path.is_empty()).then_some((world, (source, path))))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut seen = HashSet::new();
+    let mut groups: Vec<(Option<Vec<u64>>, Vec<String>)> = Vec::new();
+    for picked in bodies {
+        let (body, path) = match placements.get(&picked) {
+            Some((name, path)) => (name.clone(), Some(path.clone())),
+            None => (picked, None),
+        };
+        if !seen.insert(body.clone()) {
+            return Err(tr!("ui.new_component_one_placement_per_body").into());
+        }
+        if let Some((from, names)) = groups.last_mut()
+            && *from == path
+        {
+            names.push(body);
+        } else {
+            groups.push((path, vec![body]));
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(path, names)| {
+            let mut params = json!({ "bodies": names, "component": s.doc.next_id.max(1) });
+            if let Some(path) = path {
+                params["from_path"] = json!(path);
+            }
+            ("component.move_bodies".into(), params)
+        })
+        .collect())
+}
+
 /// The commands the dialog's OK runs.
 pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
     let s = &app.session;
@@ -3126,11 +3394,8 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                 p["name"] = json!(name.trim());
             }
             let mut out = cmd("component.create", p);
-            // The picked bodies go into the component just made (#21840); `run_new_component`
-            // sends the move with the id the create returned.
-            if !bodies.is_empty() {
-                out.push(("component.move_bodies".into(), json!({ "bodies": bodies, "component": s.doc.next_id.max(1) })));
-            }
+            // `run_new_component` sends the moves with the id the create returned (#21840).
+            out.extend(new_component_moves(s, bodies)?);
             out
         }
         Asm::Joint(f) => {
@@ -3141,19 +3406,28 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             let limits: Vec<Value> =
                 f.limits.iter().take(jk.dofs().len()).map(|(on, lo, hi)| if *on { json!([lo, hi]) } else { Value::Null }).collect();
             if let Some(id) = f.editing {
-                let mut p = json!({"joint": id, "type": kind, "flip": f.flip, "offset": f.offset[2]});
-                if f.lateral_offsets(&app.session.doc) {
-                    let _ = eval(&f.offset[0], ValueKind::Length)?;
-                    let _ = eval(&f.offset[1], ValueKind::Length)?;
-                    p["offset_x"] = if f.offset[0].trim().is_empty() { json!(0.0) } else { json!(f.offset[0]) };
-                    p["offset_y"] = if f.offset[1].trim().is_empty() { json!(0.0) } else { json!(f.offset[1]) };
-                }
+                let mut p = json!({"joint": id, "type": kind});
+                let xy = if f.keep_in_place {
+                    p["keep_in_place"] = json!(true);
+                    None
+                } else {
+                    p["flip"] = json!(f.flip);
+                    p["offset"] = json!(f.offset[2]);
+                    let lateral = f.lateral_offsets(&app.session.doc);
+                    let xy = if lateral { Some([eval(&f.offset[0], ValueKind::Length)?, eval(&f.offset[1], ValueKind::Length)?]) } else { None };
+                    if lateral && f.offset_shown.is_none() {
+                        // Side A's frame wasn't found when the dialog opened: the offsets show as kept.
+                        p["offset_x"] = if f.offset[0].trim().is_empty() { json!(0.0) } else { json!(f.offset[0]) };
+                        p["offset_y"] = if f.offset[1].trim().is_empty() { json!(0.0) } else { json!(f.offset[1]) };
+                    }
+                    // The angle only when the user changed it: a side moved without it turns B as joint.create would.
+                    if f.angle != f.angle_shown {
+                        p["angle"] = json!(f.angle);
+                    }
+                    xy
+                };
                 if !custom_name.is_empty() {
                     p["name"] = json!(custom_name);
-                }
-                // The angle only when the user changed it: a side moved without it turns B as joint.create would.
-                if f.angle != f.angle_shown {
-                    p["angle"] = json!(f.angle);
                 }
                 // A side picked again moves the joint's attachment there; one left as it was keeps its origin.
                 for (i, key) in ["a", "b"].into_iter().enumerate() {
@@ -3186,6 +3460,21 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                         )
                     {
                         p[key] = alignment[i].clone().unwrap_or(Value::Null);
+                    }
+                }
+                if !f.keep_in_place
+                    && let (Some([x, y]), Some(shown)) = (xy, &f.offset_shown)
+                {
+                    // Offset X and Y go along world axes; the joint keeps them along A's frame
+                    // (#23822). Left as shown on a joint that turns no other way, they aren't sent,
+                    // so the joint keeps its own offsets and their expressions exactly.
+                    let turns = ["a", "b", "angle", "a_alignment", "b_alignment"].iter().any(|k| p.get(k).is_some())
+                        || f.flip != old.flip
+                        || f.joint_kind() != old.kind;
+                    if turns || [&f.offset[0], &f.offset[1]] != [&shown[0], &shown[1]] {
+                        let m = offset_map(&solved_a_frame(s, "joint.edit", &p, Some(id))?, 1.0)?;
+                        let [ox, oy] = frame_offsets(&m, [&f.offset[0], &f.offset[1]], [x, y]);
+                        (p["offset_x"], p["offset_y"]) = (ox, oy);
                     }
                 }
                 let mut out = cmd("joint.edit", p);
@@ -3245,14 +3534,12 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             if (x.abs() > 1e-12 || y.abs() > 1e-12) && alignment.iter().any(Option::is_some) {
                 return Err("Secondary alignment needs Offset X and Offset Y to be zero".into());
             }
-            let a_param = if (x.abs() > 1e-12 || y.abs() > 1e-12) && a.param.get("sketch").is_none() { offset_frame(&a) } else { a.param };
             // Picked origins mate by default (the engine's default: B's z opposite A's, faces
             // meet face to face, a pin goes into its hole); the dialog's Flip is the command's
-            // `flip`, which turns B the other way.
-            let offset_x = if f.offset[0].trim().is_empty() { json!(0.0) } else { json!(f.offset[0]) };
-            let offset_y = if f.offset[1].trim().is_empty() { json!(0.0) } else { json!(f.offset[1]) };
-            let mut p = json!({"type": kind, "a": a_param, "b": b.param, "flip": f.flip,
-                "offset_x": offset_x, "offset_y": offset_y, "offset": f.offset[2], "angle": f.angle, "limits": limits});
+            // `flip`, which turns B the other way. Component 1's origin stays on what was picked,
+            // so it follows that face or edge.
+            let mut p = json!({"type": kind, "a": a.param, "b": b.param, "flip": f.flip,
+                "offset_x": 0.0, "offset_y": 0.0, "offset": f.offset[2], "angle": f.angle, "limits": limits});
             if !custom_name.is_empty() {
                 p["name"] = json!(custom_name);
             }
@@ -3260,6 +3547,13 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                 if let Some(value) = &alignment[i] {
                     p[key] = value.clone();
                 }
+            }
+            if !plain_zero(&f.offset[0]) || !plain_zero(&f.offset[1]) {
+                // Offset X and Y go along world axes; the joint keeps them along A's frame (#23822).
+                let sign = if f.primary_order[0] == 0 { 1.0 } else { -1.0 };
+                let m = offset_map(&solved_a_frame(s, "joint.create", &p, None)?, sign)?;
+                let [ox, oy] = frame_offsets(&m, [&f.offset[0], &f.offset[1]], [x, y]);
+                (p["offset_x"], p["offset_y"]) = (ox, oy);
             }
             cmd("joint.create", p)
         }
@@ -3511,6 +3805,9 @@ pub fn drive_stop(reply: &Value) -> Option<String> {
 
 /// Snap glyphs under the cursor and at the picked origins; the overlap of an interference.
 pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    // Offset X and Y go along side A's solved plane (Perpendicular and Angle joints turn it away
+    // from Component 2's); the arrows show the same axes.
+    let a_normal = matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if !f.as_built).then(|| solved_a_normal(app, d)).flatten();
     let aligning = alignment_side(&d.kind, d.active).is_some();
     let center = matches!(&d.kind, Kind::Assembly(Asm::Constrain(f)) if f.center);
     let between_origin = matches!(&d.kind, Kind::Assembly(Asm::JointOrigin { between_faces: true, .. }));
@@ -3567,6 +3864,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     // a side's wall picks share a colour, and the resolved midplane origin is shown once both
     // faces are picked.
     let two = !planar_pair && matches!(k, Asm::Joint(_) | Asm::Constrain(_));
+    let offsets_shown = matches!(k, Asm::Joint(f) if !f.as_built && f.between_faces == [false, false] && f.lateral_offsets(&app.session.doc));
     let side_0_end = match k {
         Asm::Joint(f) => f.side_len(0),
         _ if center => 2,
@@ -3608,6 +3906,12 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     for (n, (s, c)) in picked.iter().enumerate() {
         let tag = format!("Component {}", n + 1);
         glyph(painter, proj, s, *c, app.cam.half_height(), two.then_some(tag.as_str()));
+    }
+    if offsets_shown
+        && let [_, (component_2, _)] = picked.as_slice()
+        && let Some(axes) = offset_axes(a_normal.unwrap_or(component_2.z))
+    {
+        offset_arrows(painter, proj, component_2.at, axes, app.cam.half_height());
     }
     for (s, c) in &midplane_glyphs {
         glyph(painter, proj, s, *c, app.cam.half_height(), None);
@@ -3703,6 +4007,30 @@ fn glyph(painter: &egui::Painter, proj: &Proj, s: &SnapPt, col: Color32, half_he
     let len = half_height * 2.0 * 0.06;
     plane_disc(painter, proj, s.at, s.z, len * 0.5, col);
     crate::icons::markers::snap(painter, c, proj.to_screen(s.at + s.z * len), s.kind, col, tag);
+}
+
+/// Side A's solved normal for the joint the dialog would make or edit (as OK sends it, without
+/// lateral offsets); `None` while its picks make none.
+fn solved_a_normal(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
+    let (cmd, p) = crate::dialogs::apply_commands(app, d).ok()?.into_iter().next()?;
+    if cmd != "joint.create" && cmd != "joint.edit" {
+        return None;
+    }
+    let a = solved_a_frame(&app.session, &cmd, &p, p.get("joint").and_then(Value::as_u64)).ok()?;
+    Some(Vec3::new(a[2][0], a[2][1], a[2][2]))
+}
+
+/// Which way Offset X and Offset Y move Component 1: arrows in the X and Y axis colours along
+/// `axes` from Component 2's origin `at` (#23822).
+fn offset_arrows(painter: &egui::Painter, proj: &Proj, at: Vec3, axes: [Vec3; 2], half_height: f64) {
+    let t = Tokens::get();
+    let Some(from) = proj.to_screen(at) else { return };
+    let len = half_height * 2.0 * 0.06 * 1.5;
+    for (dir, col) in axes.into_iter().zip([t.axis_x, t.axis_y]) {
+        let Some(to) = proj.to_screen(at + dir * len) else { continue };
+        painter.arrow(from, to - from, Stroke::new(3.5, t.icons.marker_halo));
+        painter.arrow(from, to - from, Stroke::new(1.5, col));
+    }
 }
 
 /// The plane a joint origin's z stands square to, as a circle of radius `r` about its point, so
@@ -4663,7 +4991,8 @@ pub(crate) fn joint_glyph_tip(app: &SolveApp, id: u64) -> Option<String> {
 /// type, the same size wherever it sits ([`crate::joint_symbols::badge_shapes`]): joints that
 /// don't let their parts move draw quiet, a joint with a limit has a mark on its rim, and a picked
 /// joint's badge is larger and filled.
-/// Glyphs are never picked in the viewport; hovering one names the joint and its type.
+/// Clicking a glyph picks its joint before the face, edge or vertex under it, and a right-click
+/// opens the joint's menu; hovering one names the joint and its type.
 pub fn joint_glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let plan = joint_glyph_plan(app, proj);
     if plan.is_empty() {
@@ -4721,10 +5050,12 @@ pub fn joint_glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
-/// A joint glyph's core stroke and, while it is picked or its browser row is hovered, the
-/// lighter rim under it: the colours and widths a selected or hovered body's edges use.
+/// A joint glyph's core stroke and, while it is picked or hovered (its browser row or the glyph
+/// itself), the lighter rim under it: the colours and widths a selected or hovered body's edges
+/// use.
 pub(crate) fn glyph_strokes(app: &SolveApp, id: u64, picked: bool, suppressed: bool) -> (Stroke, Option<Stroke>) {
-    lit_strokes(&Tokens::get(), picked, app.viewport.hover_joint == Some(id), suppressed)
+    let hovered = app.viewport.hover_joint == Some(id) || app.viewport.hover_glyph == Some(id);
+    lit_strokes(&Tokens::get(), picked, hovered, suppressed)
 }
 
 /// [`glyph_strokes`] from a joint's state alone: picked, it takes the selection's core and rim,

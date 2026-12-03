@@ -1,7 +1,8 @@
 //! Healing tolerance-scale defects of a body (an imported one, typically) that the kernel's full
 //! check fails: edges shorter than their tolerance squeezed into a vertex, the edges that met
 //! the removed vertex re-ended there exactly, and the sliver faces that leaves between two
-//! coincident edges collapsed (`solidcore::heal::tolerance_defects`, where every edit is
+//! coincident edges collapsed, and over-wide edge and vertex tolerances tightened to the gaps
+//! they bound (`solidcore::heal::tolerance_defects`, where every edit is
 //! decided on a certified bound and no tolerance grows).
 //!
 //! The recipe: the heal on a copy, then, only when it proved an edit, the full check of the body
@@ -58,6 +59,10 @@ pub struct HealReport {
     pub after: Option<CheckReport>,
     /// Whether the healed copy is the result.
     pub kept: bool,
+    /// Over-wide edge tolerances tightened to certified bounds.
+    pub tightened_edges: usize,
+    /// Over-wide vertex tolerances tightened to certified bounds.
+    pub tightened_vertices: usize,
     /// Edges squeezed into a vertex.
     pub squeezed_edges: usize,
     /// Edges re-ended at a vertex a squeeze kept.
@@ -145,6 +150,8 @@ fn refusal_text(r: &Refusal) -> String {
 }
 
 fn summarise(healed: &Healed, report: &mut HealReport) {
+    report.tightened_edges = healed.tightened_edges;
+    report.tightened_vertices = healed.tightened_vertices;
     report.squeezed_edges = healed.squeezed.len();
     report.re_ended_edges = healed.squeezed.iter().map(|s| s.re_ended.len()).sum();
     report.collapsed_faces = healed.collapsed.len();
@@ -189,6 +196,8 @@ pub fn heal_tolerance_defects(
         before: None,
         after: None,
         kept: false,
+        tightened_edges: 0,
+        tightened_vertices: 0,
         squeezed_edges: 0,
         re_ended_edges: 0,
         collapsed_faces: 0,
@@ -276,7 +285,11 @@ pub fn heal_tolerance_defects(
         }
     };
     summarise(&healed, &mut report);
-    if healed.squeezed.is_empty() && healed.collapsed.is_empty() && healed.cut_pieces.is_empty() {
+    if healed.tightened_edges == 0
+        && healed.squeezed.is_empty()
+        && healed.collapsed.is_empty()
+        && healed.cut_pieces.is_empty()
+    {
         report.why_not = Some("nothing the heal takes could be proved".into());
         return Ok((None, report));
     }
@@ -335,7 +348,10 @@ pub struct GapRepairReport {
     /// The full check of the body as it came; `None` when the repair changed nothing (or could
     /// not run).
     pub before: Option<CheckReport>,
-    /// The full check of the repaired copy; `None` when no repair was kept.
+    /// The full check of the repaired copy, or `None` if no repair was tried or checked.
+    ///
+    /// This can still be `Some` when `kept` is `false` (a candidate repair ran and was checked,
+    /// then rejected). Check `kept` to know whether the body was replaced.
     pub after: Option<CheckReport>,
     /// Whether the repaired copy is the result.
     pub kept: bool,
@@ -360,6 +376,9 @@ fn gap_refusal_text(r: &GapRefusal) -> String {
     match r {
         GapRefusal::ExceedsMaxGap { gap, max_gap } => {
             format!("gap {gap:e} mm exceeds repair limit {max_gap:e} mm")
+        }
+        GapRefusal::NotCertifiedWithinMaxGap { max_gap } => {
+            format!("gap could not be certified within repair limit {max_gap:e} mm")
         }
         GapRefusal::ExceedsRatioLimit { needed, limit } => {
             format!("needed tolerance {needed:e} mm reaches ratio limit {limit:e} mm")
@@ -444,12 +463,19 @@ pub fn repair_bad_gaps(
     if !(max_gap.is_finite() && max_gap > 0.0) {
         return Err(Error::Argument);
     }
+    {
+        let g = body.lock();
+        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect();
+        if unique.len() != order.faces.len()
+            || order.faces.len() != g.face_list().len()
+            || order.faces.iter().any(|&f| g.face(f).is_err())
+        {
+            return Err(Error::Argument);
+        }
+    }
     let made = run_on("repair_bad_gaps", &[("brep", body)], |k| {
         let (mut a, mut expect_copy, copies) = {
             let g = body.lock();
-            if order.faces.iter().any(|&f| g.face(f).is_err()) {
-                return Ok(Err(Error::Argument));
-            }
             let (a, map) = brep_copy_mapped(k, &g)?;
             let (expect_copy, _) = brep_copy_mapped(k, &g)?;
             let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
