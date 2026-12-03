@@ -171,7 +171,10 @@ fn hole_from(
             }
             match (floor, consumed::plane(b, g)?) {
                 (Some((had, _)), _) if had == g => {}
-                (None, Some(p)) if p.normal.dot(plane.normal) >= det::cos(TANGENCY_TOL_DEG * (crate::math::PI / 180.0)) => {
+                (None, Some(p))
+                    if p.normal.dot(plane.normal)
+                        >= det::cos(TANGENCY_TOL_DEG * (crate::math::PI / 180.0)) =>
+                {
                     floor = Some((g, p));
                 }
                 _ => {
@@ -320,7 +323,8 @@ impl OffsetFacesExecutive {
             remove_patch_rims(k, b, &supports, &caps)?;
             b.refresh_cached_topology();
             for f in crate::topology::brep::p1::faces(b, None)? {
-                if caps.contains(&f) && !FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED)
+                if caps.contains(&f)
+                    && !FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED)
                 {
                     return Err(self.refuse(
                         OffsetFacesRefusal::Unsupported,

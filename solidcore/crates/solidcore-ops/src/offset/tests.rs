@@ -7810,7 +7810,10 @@ fn a_hole_the_narrowing_cone_passes_through_is_drilled_up_to_the_moved_top() {
             .map(|w| integral(w[0], w[1], |z| lens(radius(z))))
             .sum();
         let want = rounded - hole;
-        assert!(rel(want, hand) < 1e-12, "c {c}: the closed form {want}, by hand {hand}");
+        assert!(
+            rel(want, hand) < 1e-12,
+            "c {c}: the closed form {want}, by hand {hand}"
+        );
 
         let part = crate::make_cone([0.0; 3], 2.0, 1.0, 3.0).unwrap();
         let rim = edge_at(&part, [0.0, 1.0, 3.0]);
@@ -7829,7 +7832,10 @@ fn a_hole_the_narrowing_cone_passes_through_is_drilled_up_to_the_moved_top() {
         assert!(report.is_valid(), "c {c}: {}", report.text);
         assert!(body.is_manifold_solid().unwrap(), "c {c}");
         let got = volume(&body);
-        assert!(rel(got, want) < 1e-9, "c {c}: volume {got:.13}, want {want:.13}");
+        assert!(
+            rel(got, want) < 1e-9,
+            "c {c}: volume {got:.13}, want {want:.13}"
+        );
     }
 }
 
