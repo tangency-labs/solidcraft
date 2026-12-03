@@ -7969,9 +7969,7 @@ impl Document {
                     (axis_origin, d)
                 };
                 let b = if *through_axis && !*direction_only { onto_axis(b, axis_origin, d)? } else { b };
-                let rot = |v: Vec3| v * a.cos() + d.cross(v) * a.sin() + d * (d.dot(v) * (1.0 - a.cos()));
-                let o = axis_origin + rot(b.origin - axis_origin);
-                Plane::new(o, rot(b.x), rot(b.y)).ok_or_else(|| DocError::Invalid("degenerate plane".into()))
+                solidcraft_kernel::datum::plane_at_angle(&b, (axis_origin, d), a).map_err(DocError::from)
             }
             PlaneRef::Flipped { base, about_y } => Ok(self.resolve_plane_in(vals, base, depth + 1, component, st)?.flipped(*about_y)),
             PlaneRef::Construction { feature, placement } => {

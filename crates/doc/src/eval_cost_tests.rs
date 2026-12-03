@@ -11437,3 +11437,161 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
         assert_world_bit_exact(&doc, &model, "pattern across transfer");
     }
 }
+
+/// #25703: an Extrude Through All that names its target bodies reads only those bodies'
+/// bounds, so changing an unrelated body restores the cut instead of rebuilding it (including
+/// two-sided `through_all2` and a pattern replaying the cut). An untargeted Through All reads
+/// every body and still rebuilds when any body changes.
+#[test]
+fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_changes() {
+    let make_doc = |targets: Vec<BodyName>, through_all: bool, through_all2: bool, with_pattern: bool| {
+        let mut doc = Document::new("through-all-cache");
+        doc.set_param("L", "50 mm", None, None).unwrap();
+        doc.set_param("W", "20 mm", None, None).unwrap();
+        let mover = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(-200.0, 0.0, 0.0)),
+                    length: "L".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Mover"),
+            )
+            .unwrap();
+        doc.feature_mut(mover).unwrap().body_names = vec!["Mover".into()];
+        let block = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(0.0, -5.0, 0.0)),
+                    length: "30".into(),
+                    width: "W".into(),
+                    height: "20".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Block"),
+            )
+            .unwrap();
+        doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+        let mut sk = solidcraft_sketch::Sketch::new();
+        // Plane::XZ has x = +X, y = -Z, normal = +Y, so y in [-15, -5] maps to z in [5, 15].
+        let p0 = sk.add_point(Vec2::new(5.0, -15.0), None).unwrap();
+        let p1 = sk.add_point(Vec2::new(11.0, -15.0), None).unwrap();
+        let p2 = sk.add_point(Vec2::new(11.0, -5.0), None).unwrap();
+        let p3 = sk.add_point(Vec2::new(5.0, -5.0), None).unwrap();
+        for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
+            sk.add_curve(solidcraft_sketch::CurveKind::Line { a, b }, None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, Some("Sk")).unwrap();
+        let extent: Extent = serde_json::from_value(serde_json::json!({
+            "distance": if through_all { "1" } else { "5" },
+            "distance2": through_all2.then_some("1"),
+            "direction": if through_all2 { "positive" } else { "symmetric" },
+            "through_all": through_all,
+            "through_all2": through_all2,
+        }))
+        .unwrap();
+        let cut = doc
+            .add_feature(
+                FeatureKind::Extrude { sketch: SketchId(sketch), profiles: ProfileSel::All, extent, operation: Operation::Cut, targets, thin: None },
+                Some("Cut"),
+            )
+            .unwrap();
+        if with_pattern {
+            doc.add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(cut)],
+                    pattern: crate::PatternKind::Rectangular {
+                        dir1: Dir(Vec3::X),
+                        count1: "2".into(),
+                        spacing1: "12".into(),
+                        dir2: None,
+                        count2: None,
+                        spacing2: None,
+                        alignment: Default::default(),
+                        alignment2: Default::default(),
+                        reversed: false,
+                        reversed2: false,
+                        distance1: Default::default(),
+                        distance2: Default::default(),
+                        extent1: Default::default(),
+                        extent2: Default::default(),
+                        copy_at_end1: false,
+                        copy_at_end2: false,
+                        spacing_list1: Vec::new(),
+                        spacing_list2: Vec::new(),
+                    },
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    join: false,
+                },
+                Some("Pat"),
+            )
+            .unwrap();
+        }
+        doc
+    };
+
+    // 1. Targeted symmetric Through All cut: changing Mover restores Block, Sk, and Cut.
+    let mut doc = make_doc(vec![BodyName("Block".into())], true, false, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert!((volume(&model, "Block") - (30.0 * 20.0 * 20.0 - 6.0 * 10.0 * 20.0)).abs() < 1e-4);
+
+    for l in ["60 mm", "70 mm"] {
+        doc.set_param("L", l, None, None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!((model.last_recomputed, model.last_restored), (1, 3), "L={l}");
+        assert!((volume(&model, "Block") - (30.0 * 20.0 * 20.0 - 6.0 * 10.0 * 20.0)).abs() < 1e-4);
+    }
+
+    // Changing the targeted body Block must rebuild Block and Cut (Mover stays in the unchanged prefix).
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 1));
+    assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 6.0 * 10.0 * 30.0)).abs() < 1e-4);
+
+    // 2. Targeted two-sided Through All (`through_all2`): changing Mover restores Cut.
+    let mut doc = make_doc(vec![BodyName("Block".into())], false, true, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (1, 3), "through_all2 targeted");
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 1), "through_all2 target changed");
+
+    // 3. Untargeted Through All: reads all bodies' bounds, so changing Mover still rebuilds Cut.
+    let mut doc = make_doc(vec![], true, false, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 2), "untargeted through_all must rebuild");
+
+    // 4. Pattern replaying a targeted Through All cut: changing Mover restores Cut and Pat.
+    let mut doc = make_doc(vec![BodyName("Block".into())], true, false, true);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (1, 4), "pattern of targeted through_all");
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (3, 1), "pattern rebuilds when target changes");
+    assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
+}

@@ -5595,11 +5595,11 @@ mod tests {
 
     /// The round of a spline-sided extrusion (no exact class: a blend by its definition). Built
     /// where the design's setting is followed (as the app does) with the setting off, its faces
-    /// are marked uncertified, the STEP export proves them first and writes the file, and with the
-    /// setting on nothing is marked. Built where nobody asked to follow designs (tests, the kernel
-    /// rig), the design certifies whatever its setting says.
+    /// are marked uncertified, the STEP export writes them as built, a check on request proves
+    /// them, and with the setting on nothing is marked. Built where nobody asked to follow designs
+    /// (tests, the kernel rig), the design certifies whatever its setting says.
     #[test]
-    fn certify_geometry_off_marks_the_rounds_and_an_export_proves_them() {
+    fn certify_geometry_off_marks_the_rounds_and_a_check_proves_them() {
         let script = [
             ("sketch.create", json!({"plane": "XY"})),
             ("sketch.line", json!({"points": [[0, 0], [60, 0]]})),
