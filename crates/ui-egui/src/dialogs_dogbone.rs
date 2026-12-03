@@ -57,29 +57,35 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Dogbone, extra: &mut Map<
     // refuses would otherwise fail every Apply of this feature.
     let kept = kept_picks(extra);
     if kept > 0 {
-        crate::ui_kit::text(ui, &app.tr("ui.dogbone.kept").replace("{count}", &kept.to_string()), crate::ui_kit::Text::Hint("dogbone_kept"));
-        if crate::ui_kit::button(ui, app.tr("ui.dogbone.drop_kept"), crate::ui_kit::Button::Normal).clicked() {
+        crate::ui_kit::text(ui, &tr!(app, "ui.dogbone.kept", count = &kept.to_string()), crate::ui_kit::Text::Hint("dogbone_kept"));
+        if crate::ui_kit::button(ui, tr!(app, "ui.dogbone.drop_kept"), crate::ui_kit::Button::Normal).clicked() {
             for key in [KEPT_EDGES, KEPT_FACES, KEPT_BODY] {
                 extra.remove(key);
             }
         }
     }
-    let mut enter = expr_row(ui, app.tr("ui.dogbone.diameter"), &mut c.diameter);
+    let mut enter = expr_row(ui, tr!(app, "ui.dogbone.diameter"), &mut c.diameter);
     choice_row(
         ui,
-        app.tr("ui.dogbone.style"),
+        tr!(app, "ui.dogbone.style"),
         "dogbone_style",
         &mut c.style,
-        &[app.tr("ui.dogbone.normal"), app.tr("ui.dogbone.minimal"), app.tr("ui.dogbone.t_bone")],
+        &[tr!(app, "ui.dogbone.normal"), tr!(app, "ui.dogbone.minimal"), tr!(app, "ui.dogbone.t_bone")],
     );
     match STYLES.get(c.style) {
-        Some(DogboneStyle::Minimal) => enter |= expr_row(ui, app.tr("ui.dogbone.gap"), &mut c.gap),
+        Some(DogboneStyle::Minimal) => enter |= expr_row(ui, tr!(app, "ui.dogbone.gap"), &mut c.gap),
         Some(DogboneStyle::TBone) => {
-            choice_row(ui, app.tr("ui.dogbone.side"), "dogbone_side", &mut c.side, &[app.tr("ui.dogbone.longer"), app.tr("ui.dogbone.shorter")]);
+            choice_row(
+                ui,
+                tr!(app, "ui.dogbone.side"),
+                "dogbone_side",
+                &mut c.side,
+                &[tr!(app, "ui.dogbone.longer"), tr!(app, "ui.dogbone.shorter")],
+            );
         }
         _ => {}
     }
-    enter |= expr_row(ui, app.tr("ui.dogbone.max_angle"), &mut c.max_angle);
+    enter |= expr_row(ui, tr!(app, "ui.dogbone.max_angle"), &mut c.max_angle);
     enter
 }
 
@@ -121,7 +127,7 @@ pub fn commands(app: &SolveApp, c: &Dogbone, inputs: &[SelInput], extra: &Map<St
         }
     }
     if edges.is_empty() && faces.is_empty() {
-        return Err(app.tr("error.dogbone_corners").into());
+        return Err(tr!(app, "error.dogbone_corners").into());
     }
     let style = STYLES.get(c.style).copied().unwrap_or_default();
     let mut args = json!({"diameter": c.diameter});

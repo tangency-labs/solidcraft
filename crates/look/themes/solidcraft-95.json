@@ -2,6 +2,15 @@
   "order": 70,
   "provenance": "Original SolidCraft theme",
   "base": "light",
+  "requires": 3,
+  "options": [
+    {
+      "id": "accent",
+      "type": "accent",
+      "swatches": ["own","#800080","#006666","#585800"],
+      "custom": false
+    }
+  ],
   "colors": {
     "accent": "#000080",
     "accent_soft": "#c0c0c0",
@@ -126,7 +135,7 @@
       "#c0c0c0",
       "#808080"
     ],
-    "manipulator": "#000080",
+    "manipulator": "#ffffff",
     "mesh_accent": "#808000",
     "mesh_fill": "#808000",
     "mesh_ink": "#4c4c00",
@@ -139,7 +148,7 @@
     "overlay": "#c0c0c0ff",
     "panel": "#c0c0c0",
     "panel_header": "#c0c0c0",
-    "preview_add": "#000080",
+    "preview_add": "#ffffff",
     "preview_cut": "#ff00006e",
     "preview_new": "#ffff00",
     "preview_sketch": "#008000",
@@ -163,6 +172,7 @@
     "sheet_soft": "#b1bbbb",
     "sketch": "#000080",
     "sketch_accent": "#008000",
+    "sketch_group": "#00ffff",
     "sketch_centerline": "#808000",
     "sketch_construction": "#808000",
     "sketch_fixed": "#000000",

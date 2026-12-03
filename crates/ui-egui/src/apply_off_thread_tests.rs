@@ -541,3 +541,142 @@ fn a_changed_display_quality_warms_the_result_without_replaying_commands() {
     assert!(h.app.dialog.is_none());
     h.step(&json!({"expect":{"bodies":1,"volume":13000}})).unwrap();
 }
+
+/// OK's result waits for the display quality this window draws at, not for the process-wide
+/// level: another window in the process (every other test's, on a busy test run) setting its own
+/// level each frame kept the result waiting until `until_applied` gave up.
+#[test]
+fn a_result_warmed_for_a_new_display_quality_is_adopted_while_another_window_draws_at_its_own() {
+    use solidcraft_engine::doc::display_quality::DisplayQuality;
+    let mut h = square_on_a_block();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    h.app.preferences.display_quality = "fine".into();
+    let _other = crate::dialogs::other_window_draws_at(DisplayQuality::Normal);
+    finish.send(prepared).ok().unwrap();
+    h.frames(1);
+    let progress = h.app.applying.as_ref().expect("the new display plans run off the window thread").progress.clone();
+    until_applied(&mut h);
+    assert!(h.app.applying.is_none(), "the warmed result is still waiting for the process-wide display quality");
+    assert_eq!(progress.features(), (0, 0), "changing display quality does not replay the geometry commands");
+    assert!(h.app.dialog.is_none());
+    h.step(&json!({"expect":{"bodies":1,"volume":13000}})).unwrap();
+}
+
+/// #2698: Section Stack fits a sketch for every plane, which takes seconds on a large scan, so OK
+/// computes it beside the window though the dialog has no live preview, and adopts it as one
+/// undo step.
+#[test]
+fn a_section_stack_is_computed_beside_the_window() {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let body = solidcraft_engine::kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.)).unwrap();
+    let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "box.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: mesh.triangles.iter().flatten().copied().collect(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.session = solidcraft_engine::Session::new(doc);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];
+    h.app.start("mesh.section_stack");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().expect("the Section Stack dialog");
+    d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+    if let crate::dialogs::Kind::MeshSectionStack { spacing, .. } = &mut d.kind {
+        *spacing = "10 mm".into();
+    }
+    let undo = h.app.session.undo.len();
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    assert!(h.app.applying.is_some(), "computing beside the window");
+    finish.send(()).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let sketches = h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).count();
+    assert_eq!(sketches, 4, "0.001, 10.001, 20.001 and 29.999");
+}
+
+/// An imported 10 × 20 × 30 box mesh, selected, with the Convert Mesh dialog open on it.
+fn imported_mesh_for_conversion() -> Harness {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let body = solidcraft_engine::kernel::box_solid(solidcraft_kernel::api::Vec3::ZERO, solidcraft_kernel::api::Vec3::new(10., 20., 30.)).unwrap();
+    let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "box.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: mesh.triangles.iter().flatten().copied().collect(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.session = solidcraft_engine::Session::new(doc);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];
+    h.app.start("mesh.convert");
+    h.frames(1);
+    assert!(!h.app.dialog.as_ref().unwrap().previews(), "Convert Mesh has no live preview");
+    h
+}
+
+/// Convert Mesh has no preview but takes seconds on a large mesh: OK computes it beside the
+/// window, which goes on drawing, and applies it once it is in, without evaluating it again.
+#[test]
+fn convert_mesh_is_computed_beside_the_window() {
+    let mut h = imported_mesh_for_conversion();
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.applying.is_some(), "OK computes beside the window");
+    assert_eq!(h.app.session.doc.to_json(), before, "nothing applied in the frame OK starts");
+    finish.send(()).unwrap();
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_applied(&mut h));
+    assert_eq!(window.features(), (0, 0), "adoption does not evaluate on the window thread");
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert!(!h.app.session.model.state().body("Mesh").unwrap().body.is_mesh(), "rebuilt as faces");
+}
+
+/// Cancel while Convert Mesh computes stops it and leaves the imported mesh and the design as they were.
+#[test]
+fn cancelling_convert_mesh_while_it_computes_keeps_the_mesh() {
+    let mut h = imported_mesh_for_conversion();
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.applying.is_some());
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+    assert!(progress.is_cancelled(), "the worker is told to stop");
+    finish.send(()).ok();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert!(h.app.session.model.state().body("Mesh").unwrap().body.is_mesh());
+}

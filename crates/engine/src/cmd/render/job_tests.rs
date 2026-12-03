@@ -1,4 +1,5 @@
 use super::*;
+use solidcraft_derive::json;
 use solidcraft_render::job::{CpuHost, JobId};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -264,6 +265,47 @@ fn saved_gpu_job_routes_before_dispatch_and_reaches_preflight_and_start_without_
     assert_eq!(json!(status.options), checked["options"]);
     assert!(Arc::ptr_eq(&doc, &s.doc));
     assert_eq!(before, (s.revision, s.undo.len(), s.redo.len(), s.is_dirty()));
+}
+
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn cpu_preflight_warns_about_fully_metallic_surfaces_without_added_lighting() {
+    let mut s = Session::default();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("solid.box", &json!({"length":50,"width":68,"height":1.5,"name":"Plate","body_name":"Plate"})).unwrap();
+    s.execute(
+        "render.settings.set",
+        &json!({"name":"CPU","set":{"width":16,"height":16,"job":{"method":"cpu_raytrace","options":{"primary_samples":4}}}}),
+    )
+    .unwrap();
+    let named = json!({"setup":"CPU"});
+    assert!(s.execute("render.preflight", &named).unwrap().get("warnings").is_none());
+    s.execute("appearance.assign", &json!({"bodies":["Plate"],"color":"#b4b8bc","pbr":{"metallic":1,"roughness":0.3,"dielectric_ior":1.5}})).unwrap();
+    let checked = s.execute("render.preflight", &named).unwrap();
+    assert_eq!(
+        checked["warnings"],
+        json!(["Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections."])
+    );
+    for options in
+        [json!({"environment":{"color":[0.1,0.2,0.3],"intensity":1}}), json!({"lights":[{"direction":[0,0,1],"color":[1,1,1],"intensity":2}]})]
+    {
+        let runtime = json!({"integrator":"raytrace","settings":{"width":16,"height":16},"raytrace":options});
+        assert!(s.execute("render.preflight", &runtime).unwrap().get("warnings").is_none(), "{runtime}");
+    }
+    let faces = [[0.0, 34.0, 0.75], [50.0, 34.0, 0.75], [25.0, 0.0, 0.75], [25.0, 68.0, 0.75], [25.0, 34.0, 0.0], [25.0, 34.0, 1.5]];
+    let paint = |s: &mut Session, picks: &[[f64; 3]], metallic| {
+        s.execute(
+            "appearance.assign",
+            &json!({"body":"Plate","faces":picks,"color":"#b4b8bc","pbr":{"metallic":metallic,"roughness":0.3,"dielectric_ior":1.5}}),
+        )
+        .unwrap();
+    };
+    paint(&mut s, &faces[..5], 0);
+    assert_eq!(s.execute("render.preflight", &named).unwrap()["warnings"], checked["warnings"]);
+    paint(&mut s, &faces[5..], 0);
+    assert!(s.execute("render.preflight", &named).unwrap().get("warnings").is_none());
+    paint(&mut s, &faces[5..], 1);
+    assert_eq!(s.execute("render.preflight", &named).unwrap()["warnings"], checked["warnings"]);
 }
 
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
@@ -864,6 +906,36 @@ fn queue_cancellation_and_replacement_keep_the_last_successful_image() {
     finish(&host);
     assert!(s.render_jobs.frame(good).is_ok());
     assert_eq!(s.execute("render.status", &json!({"job":a})).unwrap()["progress"]["phase"], "cancelled");
+}
+
+#[test]
+fn replacement_reports_cancelled_jobs_and_export_explains_cancellation() {
+    let (mut s, host) = session();
+    let good = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job":good})).unwrap();
+    let a = start(&mut s);
+    let b = start(&mut s);
+    let replacement = s.execute("render.start", &json!({"settings":{"width":16,"height":16},"replace":true})).unwrap();
+    assert_eq!(replacement["replaced"], json!([a, b]));
+    let path = std::env::temp_dir().join(format!("solidcraft-replaced-job-{}-{}.png", std::process::id(), good.session));
+    s.execute("render.export", &json!({"job":good,"path":path})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    for id in [a, b] {
+        let status = s.execute("render.status", &json!({"job":id})).unwrap();
+        assert_eq!(status["progress"]["phase"], "cancelled");
+        let error = s.execute("render.export", &json!({"job":id,"path":path,"overwrite":true})).unwrap_err().to_string();
+        assert!(error.contains("Cancelled"), "{error}");
+        assert!(error.contains("replaced by a new render"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    let unknown = JobId { serial: u64::MAX, ..a };
+    let error = s.execute("render.export", &json!({"job":unknown,"path":path,"overwrite":true})).unwrap_err().to_string();
+    assert!(error.contains("UnknownJob"), "{error}");
+    let foreign = JobId { session: a.session + 1, ..a };
+    let error = s.execute("render.export", &json!({"job":foreign,"path":path,"overwrite":true})).unwrap_err().to_string();
+    assert!(error.contains("WrongOwner"), "{error}");
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -3904,4 +3976,36 @@ fn cpu_quality_limits_refuse_before_input_io_and_scene_capture() {
             assert_eq!(before, (s.revision, s.evaluations, s.undo.len(), s.redo.len()));
         }
     }
+}
+
+/// #23754: a fixed-sampling CPU request over its profile's camera-sample envelope is refused
+/// where the request is checked, naming the profile that admits it, instead of queueing a job
+/// that its cumulative work budget stops part way through the image.
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn a_saved_cpu_job_over_its_camera_envelope_is_refused_where_the_request_is_checked() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":50,"width":68,"height":1.5,"name":"Chapa","body_name":"Chapa"})).unwrap();
+    let setup = |name: &str, samples: u8, budget: &str| {
+        json!({"name":name,"set":{"width":2400,"height":1600,"job":{"method":"cpu_raytrace",
+            "options":{"budget":budget,"primary_samples":samples,"shadows":true,"lights":[]}}}})
+    };
+    s.execute("render.settings.set", &setup("over", 16, "compact")).unwrap();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("render.scene", &json!({})).unwrap();
+    let error = s.execute("render.preflight", &json!({"setup":"over"})).unwrap_err().to_string();
+    assert!(error.contains("admits at most 16777216 camera samples"), "{error}");
+    assert!(error.contains("choose the Studio CPU resource profile, fewer samples or a smaller image"), "{error}");
+    assert!(s.execute("render.start", &json!({"setup":"over"})).unwrap_err().to_string().contains("camera samples"));
+    // The saved setup stays as authored: the refusal is at the job, not at the file.
+    assert_eq!(s.doc.render.setups["over"].width, 2400);
+    assert_eq!(serde_json::to_value(&s.doc.render.setups["over"]).unwrap()["job"]["options"]["primary_samples"], 16);
+    // The same image inside the envelope, and the same request under the profile that admits
+    // it, both still check with nothing to report.
+    s.execute("render.settings.set", &setup("inside", 4, "compact")).unwrap();
+    assert!(s.execute("render.preflight", &json!({"setup":"inside"})).unwrap()["resolved"]["warnings"].as_array().unwrap().is_empty());
+    s.execute("render.settings.set", &setup("admitted", 16, "studio")).unwrap();
+    let admitted = s.execute("render.preflight", &json!({"setup":"admitted"})).unwrap();
+    assert_eq!(admitted["cpu_budget"], "studio");
+    assert!(admitted["resolved"]["warnings"].as_array().unwrap().is_empty());
 }

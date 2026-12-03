@@ -58,7 +58,7 @@ pub const PATH_GATES: &[Gate] = &[
 
 /// The checks every run makes, in order, for the report.
 const ALWAYS: &str = "fmt --check, assets, icons, licences --check, lists, skills, layers, shared, ui-containers, \
-mesh-decisions, app-geometry, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
+mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
@@ -212,10 +212,14 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     crate::skills::run(root)?;
     gate("scripts/test-format-pending.sh")?;
     crate::cmd_layers()?;
+    crate::package_includes::run(root)?;
     crate::shared::run(root)?;
     crate::ui_containers::run(root)?;
     crate::mesh_decisions::run(root)?;
-    crate::app_geometry::run(root, &[])?;
+    // The same base as the path-picked checks (#22688): a fork clone's `origin/main` may be weeks old.
+    let base: Vec<&str> = o.base.as_deref().map(|b| vec!["--base", b]).unwrap_or_default();
+    crate::app_geometry::run(root, &base)?;
+    crate::ui_text_ids::run(root, &base)?;
     let mut c = crate::cargo();
     c.args(["clippy", "--workspace", "--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
     crate::run(c, "cargo clippy -D warnings")?;

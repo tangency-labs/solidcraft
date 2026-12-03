@@ -14,13 +14,13 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch};
 use solidcraft_doc::{
     AxisRef, Dir, Direction, Document, Expr, Extent, ExtrudeConvention, FeatureKind, Operation, PlaneRef, Position, ProfileSel, RevolveConvention,
     SketchId,
 };
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 /// Features read at most (a design with more is imported as solids).
 const MAX_FEATURES: usize = 2000;
@@ -410,22 +410,29 @@ impl Builder {
                 symmetric_offset: false,
                 through_all: through,
                 taper: None,
+                taper2: None,
                 to: None,
                 to_offset: None,
                 from: None,
                 // The PR was written before these: no second side follows the first (the
                 // FreeCAD two-sided extent is one side each way), no taper, no join apart.
                 second_follows_first: false,
+                through_all_to_corner: through,
+                through_all_by_direction: false,
                 corner: None,
                 to_body_apart: false,
                 through_all2: false,
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                pick_clamped: false,
+                from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
                 to_ref: None,
                 from_ref: None,
+                extend_to_face: false,
+                to_snapped_face: false,
             },
             operation,
             targets,
@@ -462,6 +469,7 @@ impl Builder {
                 operation: op,
                 // FreeCAD places a Part box by its lowest corner, as `corner` is.
                 centred: false,
+                turn: None,
             },
             Some("cylinder") if whole("angle", TAU) => FeatureKind::Cylinder {
                 base: corner,
@@ -548,6 +556,8 @@ impl Builder {
                 let dir = axis.map(|a| a.1).or_else(|| vec3(p.get("direction")));
                 let dir = dir.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no direction"))?;
                 FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
                     features,
                     pattern: solidcraft_doc::PatternKind::Rectangular {
                         dir1: Dir(dir),
@@ -584,6 +594,8 @@ impl Builder {
                 let origin = apply(&self.frame, at.ok_or_else(|| format!("{name}: no axis"))?);
                 let axis = along.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no axis"))?;
                 FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
                     features,
                     pattern: solidcraft_doc::PatternKind::Circular {
                         origin: solidcraft_doc::point_expr(origin),
@@ -653,6 +665,7 @@ impl Builder {
             angle2: second.map(deg),
             symmetric,
             convention: RevolveConvention::SketchNormal,
+            join_profile_arcs: false,
             to: None,
         };
         let id = self.add(kind, name)?;
@@ -949,7 +962,7 @@ fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketc
         }
         let value = s(def, "parameter").and_then(|p| arenas.parameters.get(p)).and_then(|p| p.pointer("/value/value")).and_then(Value::as_f64);
         for candidate in ctx.candidates(def, value) {
-            if let Some(d) = try_add(&mut sk, doc, candidate, dof, &solved) {
+            if let Some(d) = try_add(&mut sk, doc, candidate, dof, &solved)? {
                 dof = d;
                 kept += 1;
                 break;
@@ -961,11 +974,11 @@ fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketc
 
 /// Add `k` when the sketch still solves, loses a degree of freedom, and keeps every point where
 /// FreeCAD put it.
-fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, geometry: &Sketch) -> Option<usize> {
+fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, geometry: &Sketch) -> Result<Option<usize>, String> {
     let param = match k.value() {
         Some(v) => {
             let (e, unit) = if k.is_angle() { (format!("{} deg", round(v.to_degrees())), "deg") } else { (format!("{} mm", round(v)), "mm") };
-            Some(doc.new_model_param(&e, unit))
+            Some(doc.new_model_param(&e, unit).map_err(|e| e.to_string())?)
         }
         None => None,
     };
@@ -977,16 +990,16 @@ fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, g
     let mut trial = sk.clone();
     if trial.add_constraint(k, param.clone()).is_err() {
         undo(doc, &param);
-        return None;
+        return Ok(None);
     }
     let rep = solidcraft_doc::sketch::solve(&mut trial);
     let moved = trial.points.iter().zip(&geometry.points).any(|(a, b)| a.pos.dist(b.pos) > KEPT);
     if rep.ok() && rep.dof < dof && !moved {
         *sk = trial;
-        return Some(rep.dof);
+        return Ok(Some(rep.dof));
     }
     undo(doc, &param);
-    None
+    Ok(None)
 }
 
 struct Ctx<'a> {

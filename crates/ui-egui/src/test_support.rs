@@ -186,3 +186,35 @@ pub(crate) fn lit_alike_around(h: &Harness, at: egui::Pos2, skip: impl Fn(egui::
         .filter(|p| !skip(*p) && lit(h, *p) == want)
         .collect()
 }
+
+thread_local! {
+    /// How far [`skip_wall_clock`] moved this test's wall clock on.
+    static WALL_CLOCK_SKIPPED_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Move the wall clock ([`crate::now_ms`]) on by `ms` for this test's thread, as a machine so
+/// loaded that `ms` go by between two frames.
+pub(crate) fn skip_wall_clock(ms: f64) {
+    WALL_CLOCK_SKIPPED_MS.with(|s| s.set(s.get() + ms));
+}
+
+/// How far this test's wall clock was moved on ([`crate::now_ms`] adds it).
+pub(crate) fn wall_clock_skipped_ms() -> f64 {
+    WALL_CLOCK_SKIPPED_MS.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The status clock of the scenario harness running on this test's thread, in ms.
+    static HARNESS_STATUS_CLOCK_MS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the harness's status clock, which an app without its own ([`crate::SolveApp::status_clock_ms`]
+/// is `None` until its first frame) ages its status message on.
+pub(crate) fn set_harness_status_clock(ms: f64) {
+    HARNESS_STATUS_CLOCK_MS.with(|c| c.set(Some(ms)));
+}
+
+/// The harness's status clock on this thread, if a harness has run.
+pub(crate) fn harness_status_clock() -> Option<f64> {
+    HARNESS_STATUS_CLOCK_MS.with(std::cell::Cell::get)
+}
