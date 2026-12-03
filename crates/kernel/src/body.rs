@@ -4435,14 +4435,21 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     if let Curve::Line { .. } = e.curve {
         return Ok(vec![at(t0)?, at(t1)?]);
     }
-    // Halve until every chord's midpoint is within `chord` of the curve.
+    // Halve until every chord's midpoint is within `chord` of the curve, and no segment spans more
+    // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
+    // round on a large part would be left as one straight segment. Below a micron, only `chord`.
+    let half_turn = (DISPLAY_ANGLE * 0.5).cos();
     let mut ts = vec![t0, t1];
     let mut k = 0;
     while k + 1 < ts.len() && ts.len() < MAX_POINTS {
         let (a, b) = (ts[k], ts[k + 1]);
         let m = 0.5 * (a + b);
         let (pa, pb, pm) = (at(a)?, at(b)?, at(m)?);
-        if pm.dist(pa.lerp(pb, 0.5)) > chord {
+        let (first, second) = (pa.dist(pm), pm.dist(pb));
+        // The turn between the two half chords, by the law of cosines: half the segment's own.
+        let across = pa.dist(pb);
+        let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
             ts.insert(k + 1, m);
         } else {
             k += 1;

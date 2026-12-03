@@ -477,7 +477,21 @@ fn loft_of(section: Value) -> Value {
 fn surface_loft_contract_and_reply() {
     assert_keys(
         input_schema_for::<SurfaceLoftParams>(),
-        &["body_name", "body_names", "continuity", "crown", "faced", "name", "participants", "rail_fit", "rails", "sections", "stays_surface"],
+        &[
+            "body_name",
+            "body_names",
+            "connectors",
+            "continuity",
+            "crown",
+            "faced",
+            "leave",
+            "name",
+            "participants",
+            "rail_fit",
+            "rails",
+            "sections",
+            "stays_surface",
+        ],
     );
     let schema = input_schema_for::<SurfaceLoftParams>();
     let schema = schema.as_value();

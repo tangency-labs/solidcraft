@@ -5020,3 +5020,67 @@ fn the_end_of_a_bushing_with_a_modeled_internal_thread_projects_as_a_few_curves(
     assert!(circle, "the end's outer edge projects as one circle of radius 10: {:?}", sk.curves.iter().map(|c| &c.kind).collect::<Vec<_>>());
     assert!(!sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. })), "no facet lines");
 }
+
+/// #25509: a chamfered internal thread in a shallow flat-bottomed blind hole (Ø30 × 5 mm in a
+/// Ø40 × 20 mm cylinder) must not carve a groove into the flat bottom face at z = 15. Before,
+/// `tip_cones` extended the countersink cone to half the bore radius (`r_in = 0.5 * minor`),
+/// plunging ~8.7 mm below the mouth and cutting through the 5 mm hole's bottom.
+#[test]
+fn a_chamfered_internal_thread_in_a_shallow_blind_hole_does_not_cut_the_bottom() {
+    let make_lid = |extra: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "body_name": "Lid"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 30, "depth": 5}));
+        let mut p = json!({"face": [15, 0, 17.5], "from": [15, 0, 20], "designation": "M30", "modeled": true, "tip": "start"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.thread", p);
+        s
+    };
+
+    for (label, extra, want_cone) in [
+        ("M30 default 45 deg", json!({}), true),
+        ("M30 tip both", json!({"tip": "both"}), true),
+        ("M30x1 fine pitch", json!({"designation": "M30x1", "tip": "both"}), true),
+        // At 25 deg, h_chamfer = 2.147 / tan(25 deg) ≈ 4.604 mm < 5 mm, while a full `reach`
+        // overrun would reach 5.355 mm and stab the bottom unless bounded by axial room.
+        ("M30 shallow 25 deg angle", json!({"chamfer_angle": "25 deg"}), true),
+        // Cosmetic thread on a 30 mm hole with chamfer_depth = 1 mm: r_f ≈ 14.11 < radius 15.0,
+        // so the countersink never reaches the bore wall and must not cut into the bottom either.
+        ("M30 cosmetic smaller than bore", json!({"modeled": false, "chamfer_depth": 1}), false),
+    ] {
+        let s = make_lid(extra);
+        let st = s.model.state();
+        let lid = &st.body("Lid").unwrap().body;
+        assert!(lid.validity().is_empty(), "{label}: {:?}", lid.validity());
+        let faces = lid.faces(1e-4).unwrap();
+        // The flat hole bottom at z = 15 must stay a single unbroken plane (no annular groove
+        // splitting it into a central disk and outer ring).
+        let bottom_planes: Vec<_> =
+            faces.iter().filter(|f| f.plane_normal.is_some_and(|n| n.z > 0.999) && (f.centroid.z - 15.0).abs() < 1e-3).collect();
+        assert_eq!(bottom_planes.len(), 1, "{label}: flat bottom at z=15 should be one unbroken plane, got {bottom_planes:?}");
+        // No chamfer cone or inner cylinder may extend below the hole bottom (z < 15).
+        let below_bottom: Vec<_> = faces
+            .iter()
+            .filter(|f| f.centroid.z > 0.1 && f.centroid.z < 14.99 && f.plane_normal.is_none())
+            .filter(|f| {
+                !matches!(
+                    solidcraft_kernel::face_surface(lid, f.index),
+                    Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 20.0).abs() < 1e-3
+                )
+            })
+            .collect();
+        assert!(below_bottom.is_empty(), "{label}: unexpected faces below hole bottom z=15: {below_bottom:?}");
+        // The entry countersink cone above z = 15 is present when the chamfer reaches the bore.
+        let entry_cones = faces
+            .iter()
+            .filter(|f| {
+                f.centroid.z > 15.0
+                    && matches!(
+                        solidcraft_kernel::face_surface(lid, f.index),
+                        Some(solidcraft_kernel::FaceSurface::Cone { axis, .. }) if axis.z.abs() > 1.0 - 1e-9
+                    )
+            })
+            .count();
+        assert_eq!(entry_cones > 0, want_cone, "{label}: expected entry cone={want_cone}, got {entry_cones}");
+    }
+}
