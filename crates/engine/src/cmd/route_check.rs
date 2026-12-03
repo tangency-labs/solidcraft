@@ -7,7 +7,7 @@
 //! leaves, and the tube around the route's clearance to chosen parts (part of #24253).
 
 use serde_json::{Value, json};
-use solidcraft_feature_route::tube;
+use solidcraft_features_route::tube;
 use solidcraft_geom::mesh_distance::TriangleSet;
 use solidcraft_kernel::api::record::Vec3;
 

@@ -1,5 +1,5 @@
 //! The record queries' cases, on records built as producers make them (moved with the queries
-//! from SolidCraft's `crates/feature-sheet-metal`).
+//! from SolidCraft's `crates/develop`).
 #![allow(
     clippy::disallowed_methods, // closed-form oracles and the forms' set-up, not ops geometry
     clippy::float_arithmetic,
