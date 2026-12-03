@@ -32,7 +32,7 @@ impl Item {
         let usage = (0x0D_u32 << 16) | u32::from(usage);
         !self.is_constant
             && (if self.is_range {
-                self.usage_minimum <= usage && usage <= self.usage_maximum && self.usage_minimum >> 16 == 0x0D && self.usage_maximum >> 16 == 0x0D
+                (self.usage_minimum..=self.usage_maximum).contains(&usage) && self.usage_minimum >> 16 == 0x0D && self.usage_maximum >> 16 == 0x0D
             } else {
                 self.usages.contains(&usage)
             })
