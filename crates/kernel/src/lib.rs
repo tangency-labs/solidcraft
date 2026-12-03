@@ -12,6 +12,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+pub mod emboss_refusal;
+pub use emboss_refusal::EmbossRefusal;
 pub mod lip_refusal;
 pub use lip_refusal::LipRefusal;
 pub mod assemble;
@@ -886,6 +888,11 @@ pub enum KernelError {
     /// A dome the face or the height cannot take.
     #[error("the operation failed: {0}")]
     Dome(#[from] DomeRefusal),
+    /// An emboss raised along a face's normal, stopped at a face's edge or put on several faces
+    /// that does not apply to the face or the profiles (#21423); worded as the emboss's other
+    /// refusals.
+    #[error("invalid input: emboss: {0}")]
+    Emboss(#[from] EmbossRefusal),
     /// An offset (`op`: a thicken, a shell, an offset) whose wall is thicker than a face curves,
     /// so the face's offset would fold: SMLib's refusal from solidcore's one construction, with the
     /// largest wall that works where the kernel names one. The same words as an invalid input.

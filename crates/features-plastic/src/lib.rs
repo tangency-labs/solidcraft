@@ -6,6 +6,8 @@
 pub mod dome;
 pub mod dome_guard;
 pub mod emboss;
+pub mod emboss_direction;
+pub mod lay_frame;
 pub mod lip;
 pub mod ops;
 
