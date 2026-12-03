@@ -1835,6 +1835,27 @@ fn importer_invalid_input_refusal_keeps_the_plugins_reason_on_screen() {
     assert!(crate::scenario::handle_at("dialog:OK").is_none());
 }
 
+/// An import that began on Home reopens Home when it fails, so the person is not left on an
+/// empty workspace; an edit made while it ran keeps its design on screen instead.
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn a_refused_import_from_home_leaves_an_edited_design_on_screen() {
+    let (mut h, path) = importer_window("home-edited", b"I", "the model has no solids");
+    // The toolbar closes Home before the file is chosen and remembers where Open started.
+    h.app.home.open = false;
+    h.app.file_load.home_at_start = true;
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    h.app.file_load.worker_gate = Some((started_tx, release_rx));
+    h.app.open_path_async(&path);
+    started_rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the import worker started");
+    h.app.run("solid.box", json!({"length":5,"width":5,"height":5})).expect("the design is editable while the import runs");
+    release_tx.send(()).expect("release the import worker");
+    finish_import(&mut h);
+    assert!(!h.app.home.open, "an edit made during the import stays on screen");
+    assert!(h.widget("the model has no solids").is_some(), "the refusal still explains itself");
+}
+
 /// A trap is not a refusal, but an interactive import that failed still keeps the plugin's
 /// explanation on screen, not only in the status line, until the person acknowledges it.
 #[test]
