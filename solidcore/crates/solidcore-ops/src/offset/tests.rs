@@ -627,12 +627,11 @@ fn radial_disc_to_wall(big: f64, r: f64, off: f64, x0: f64) -> f64 {
 }
 
 /// A cylinder r 10, h 20 about +Z (its seam the line at +X) with a blind radial hole r 2 from
-/// the wall in to x = 6 at z = 10, the hole's axis `2 + 1e-5` beside the seam's plane, so its
-/// wall passes 1e-5 from the seam line; turned `quarter` quarter turns about +Z
-/// (tangency-labs/solidcore#3475).
+/// the wall in to x = 6 at z = 10, the hole's axis `off` beside the seam's plane (at
+/// `2 + 1e-5` its wall passes 1e-5 from the seam line); with `quarter`, the hole a quarter turn
+/// round the axis (tangency-labs/solidcore#3475).
 #[allow(clippy::disallowed_methods)] // the hole's place, not ops geometry
-fn radial_hole_off_seam(quarter: bool) -> Body {
-    let off = 2.0 + 1e-5;
+fn radial_hole_off_seam(off: f64, quarter: bool) -> Body {
     let body = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
     let hole = make_cylinder([0.0; 3], 2.0, 8.0).unwrap();
     // its axis along +X from x = 6, or along +Y from y = 6 a quarter turn on
@@ -659,41 +658,68 @@ fn radial_hole_off_seam(quarter: bool) -> Body {
 
 /// The cylinder with a radial hole a hair off its seam, shelled 1 in and open at its top, is the
 /// same part as the hole a quarter turn round the axis (tangency-labs/solidcore#3475). Before,
-/// the boolean put the hole's mouth through a vertex on the seam line and the shell's result
-/// failed the check (`NotSolidBecause(PointersInvalid)`).
+/// with the hole's wall 1e-5 off the seam line, the boolean put the hole's mouth through a
+/// vertex on the seam line and the shell's result failed the check
+/// (`NotSolidBecause(PointersInvalid)`). The hole 1e-5 across the seam line and 1e-3 off it
+/// are checked beside it.
 ///
 /// Every face but the open top moves in by 1 and the shell's convex edges are extended, so the
 /// cavity is the r 9 cylinder from z = 1 to the top less the hole grown to r 3 from its floor
 /// moved out to x = 5: π·81·19 − ∫ over the r 3 disc of (√(81 − y²) − 5). The body before is
 /// π·100·20 − ∫ over the r 2 disc of (√(100 − y²) − 6).
+///
+/// The shell adds the same faces, edges and vertices to the body as to its quarter-turn twin
+/// where the outside is turned back to its seam (the hole across the seam line keeps the
+/// mouth split there, as the body has it). Where the hole touches the seam, the turn back
+/// fails the loop check and the outside keeps the turned seam, its mouth one inner loop as on
+/// the twin: that shell has the twin's faces, edges and vertices.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
 fn a_cylinder_with_a_radial_hole_a_hair_off_its_seam_shells_to_its_closed_form() {
     crate::test_corpus::rig_fixes();
-    let off = 2.0 + 1e-5;
-    let before = PI * 100.0 * 20.0 - radial_disc_to_wall(10.0, 2.0, off, 6.0);
-    let cavity = PI * 81.0 * 19.0 - radial_disc_to_wall(9.0, 3.0, off, 5.0);
-    let want = before - cavity;
-    for quarter in [false, true] {
-        let body = radial_hole_off_seam(quarter);
-        let got = volume(&body);
-        assert!(
-            rel(got, before) < 1e-9,
-            "quarter {quarter}: the body {got:.13} want {before:.13}"
-        );
-        let o = order(&body);
-        let top = face(&body, &o, |bx| {
-            (bx.min().z - 20.0).abs() < 1e-9 && (bx.max().z - 20.0).abs() < 1e-9
-        });
-        shell(&body, &o, &[top], -1.0).unwrap_or_else(|e| panic!("quarter {quarter}: {e:?}"));
-        let report = body.check(crate::CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "quarter {quarter}: {}", report.text);
-        assert!(body.is_manifold_solid().unwrap(), "quarter {quarter}");
-        let got = volume(&body);
-        assert!(
-            rel(got, want) < 1e-9,
-            "quarter {quarter}: {got:.13} want {want:.13}"
-        );
+    for (off, touching) in [(2.0 + 1e-5, true), (2.0 - 1e-5, false), (2.0 + 1e-3, false)] {
+        let before = PI * 100.0 * 20.0 - radial_disc_to_wall(10.0, 2.0, off, 6.0);
+        let cavity = PI * 81.0 * 19.0 - radial_disc_to_wall(9.0, 3.0, off, 5.0);
+        let want = before - cavity;
+        let mut counts: Vec<([usize; 3], [usize; 3])> = Vec::new();
+        for quarter in [false, true] {
+            let at = format!("off {off}, quarter {quarter}");
+            let body = radial_hole_off_seam(off, quarter);
+            let got = volume(&body);
+            assert!(
+                rel(got, before) < 1e-9,
+                "{at}: the body {got:.13} want {before:.13}"
+            );
+            let o = order(&body);
+            let top = face(&body, &o, |bx| {
+                (bx.min().z - 20.0).abs() < 1e-9 && (bx.max().z - 20.0).abs() < 1e-9
+            });
+            let input = body.counts().unwrap();
+            shell(&body, &o, &[top], -1.0).unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{at}: {}", report.text);
+            assert!(body.is_manifold_solid().unwrap(), "{at}");
+            let got = volume(&body);
+            assert!(rel(got, want) < 1e-9, "{at}: {got:.13} want {want:.13}");
+            counts.push((input, body.counts().unwrap()));
+        }
+        let [(input, shelled), (twin_input, twin)] = counts.as_slice() else {
+            panic!("off {off}: two shells");
+        };
+        if touching {
+            assert_eq!(
+                shelled, twin,
+                "off {off}: the shell's faces, edges and vertices"
+            );
+        } else {
+            let added =
+                |a: &[usize; 3], b: &[usize; 3]| [0, 1, 2].map(|i| a[i] as i64 - b[i] as i64);
+            assert_eq!(
+                added(shelled, input),
+                added(twin, twin_input),
+                "off {off}: the faces, edges and vertices the shell adds"
+            );
+        }
     }
 }
 

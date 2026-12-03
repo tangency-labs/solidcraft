@@ -633,13 +633,15 @@ stitch:
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to
 the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): the offset keeps
 each face's loops, so a hole whose offset grows past a seam its rim did not reach would cross an
-edge nothing splits. A hole whose rim the boolean put through a vertex of the seam (its wall
+edge nothing splits. One hole whose rim the boolean put through a vertex of the seam (its wall
 within the tolerance of the seam line) is part of the seam's loop, touching it at that vertex;
-its edges close up among themselves, and the seam is turned clear of it as of an inner loop.
-Such a face the shell keeps is not turned back: put back, the seam runs within the rim's
-tolerance along a short stretch, the seam's completion splits the rim at both its ends, and the
-piece between, on the seam, gets its trim on the wrong side; the face keeps the turned seam.
-The faces the shell keeps get their seams back afterwards. Where that shell
+where its rim's edges close up among themselves and meet the seam there only, the seam is
+turned clear of it as of an inner loop. The faces the shell keeps get their seams back
+afterwards. A turn stands only where the turned face passes the trimming check of its loops
+(`check_face`): put back through such a touching hole, the seam runs within the rim's tolerance
+along a short stretch, the seam's completion splits the rim at both its ends, and the piece
+between, on the seam, gets its trim on the hole's side, so its loop jumps a period in UV; that
+face keeps the turned seam. Where that shell
 is refused, the shell is made again with more seams turned (#18285). A notch cut into such a
 band's rim then counts as a hole: the rim's pieces are the loop's edges on one parallel (a circle
 about the axis), and the seam is turned clear of every other edge of the loop and its vertices
