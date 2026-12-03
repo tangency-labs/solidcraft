@@ -36,6 +36,7 @@ mod mouse3d;
 mod navbar;
 pub(crate) mod navigation;
 mod panel_layout;
+mod pen;
 mod platform;
 mod privacy;
 mod security;
@@ -573,6 +574,7 @@ pub const PAGES: &[&str] = &[
     "Tools",
     "Navigation",
     "3D mouse",
+    "Pen & Touch",
     "Shortcuts",
     "Assistant",
     "Plugins",
@@ -588,10 +590,11 @@ pub const PAGE_SKETCH: usize = 6;
 pub const PAGE_TOOLS: usize = 7;
 pub const PAGE_NAVIGATION: usize = 8;
 pub const PAGE_MOUSE3D: usize = 9;
-pub const PAGE_SHORTCUTS: usize = 10;
-pub const PAGE_ASSISTANT: usize = 11;
-pub const PAGE_PLUGINS: usize = 12;
-pub const PAGE_PRIVACY: usize = 13;
+pub const PAGE_PEN: usize = 10;
+pub const PAGE_SHORTCUTS: usize = 11;
+pub const PAGE_ASSISTANT: usize = 12;
+pub const PAGE_PLUGINS: usize = 13;
+pub const PAGE_PRIVACY: usize = 14;
 /// What Preferences accepts for `parameter_list_rows`: `parameters.complete` answers at most 200.
 pub const PARAMETER_LIST_ROWS: std::ops::RangeInclusive<u16> = 5..=200;
 const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
@@ -685,6 +688,15 @@ const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
         scroll: true,
         draw: page_draw::<PAGE_MOUSE3D>,
         defaults: page_defaults::<PAGE_MOUSE3D>,
+    }),
+    prefs_window::Page::Host(prefs_window::HostPage {
+        icon: ui_kit::Icon::Kit("prefs_pen"),
+        label: "prefs.structure.pen",
+        group: None,
+        handle: "prefs:page:Pen & Touch",
+        scroll: true,
+        draw: page_draw::<PAGE_PEN>,
+        defaults: page_defaults::<PAGE_PEN>,
     }),
     prefs_window::Page::Host(prefs_window::HostPage {
         icon: ui_kit::Icon::Kit("prefs_shortcuts"),
@@ -2996,6 +3008,7 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
         PAGE_MOUSE3D => {
             space_mouse_section(app, ui);
         }
+        PAGE_PEN => pen::show(app, ui),
         PAGE_DESIGN => design::show(app, ui),
         PAGE_SECURITY => security::show(app, ui),
         PAGE_PRIVACY => privacy::show(app, ui),
@@ -7967,6 +7980,72 @@ mod tests {
         assert!(!app.session.project_construction, "off by default (#13142)");
     }
 
+    /// The desktop app reads no pens yet, so its Pen & Touch card says so instead of asking for
+    /// a pen touch that could never arrive; once a pen has been heard, the card shows it.
+    /// The readout shows the pen's raw button bits, a 0.5 pressure as maybe a stand-in, and the
+    /// fingers down; until a pen touches with an eraser, the card says how the eraser button
+    /// shows up.
+    #[test]
+    fn pen_readout_shows_what_the_pen_reports() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"language": "en"}));
+        h.call("ui.resize", json!({"width": 1600, "height": 2000}));
+        open_at(&mut h.app, PAGE_PEN);
+        let mut frame = PointerFrame::default();
+        let mut barrel =
+            PointerEvent { buttons: 1 | 4, on_canvas: true, ..PointerEvent::new(Source::Pen, 2, Phase::Move, egui::pos2(9.0, 9.0), 0.0) };
+        barrel.sample.pressure = Some(0.5);
+        frame.push(barrel);
+        frame.push(PointerEvent::new(Source::Touch, 8, Phase::Down, egui::pos2(20.0, 20.0), 0.0));
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("5 = 1 + 4").is_some(), "the raw bits");
+        assert!(h.widget("0.50, exactly 0.5: maybe a stand-in, not a reading").is_some());
+        assert!(h.widget("Touching").is_some());
+        assert!(h.widget("A button that turns the tip into an eraser shows up once you touch the screen with it held.").is_some());
+        let mut frame = PointerFrame::default();
+        frame.push(PointerEvent {
+            buttons: 32,
+            button: Some(5),
+            on_canvas: true,
+            ..PointerEvent::new(Source::Eraser, 3, Phase::Down, egui::pos2(9.0, 9.0), 0.0)
+        });
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("Eraser (end or button)").is_some(), "the eraser shows once it touches");
+        assert!(h.widget("A button that turns the tip into an eraser shows up once you touch the screen with it held.").is_none());
+    }
+
+    #[test]
+    fn pen_card_says_the_desktop_reads_no_pens_until_one_is_heard() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"language": "en"}));
+        open_at(&mut h.app, PAGE_PEN);
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_some());
+        assert!(h.widget("Touch the view with a pen to see what it can do.").is_none());
+        let mut frame = crate::input_sources::PointerFrame::default();
+        frame.push(crate::input_sources::PointerEvent {
+            buttons: 1,
+            button: Some(0),
+            on_canvas: true,
+            ..crate::input_sources::PointerEvent::new(
+                crate::input_sources::Source::Pen,
+                1,
+                crate::input_sources::Phase::Down,
+                egui::pos2(9.0, 9.0),
+                0.0,
+            )
+        });
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
+        assert!(h.widget("In use").is_some());
+    }
+
     #[test]
     fn preferences_structure_order_groups_and_unique_field_homes() {
         crate::i18n::install();
@@ -7983,6 +8062,7 @@ mod tests {
                 "Tools",
                 "Navigation",
                 "3D mouse",
+                "Pen & Touch",
                 "Shortcuts",
                 "Assistant",
                 "Plugins",

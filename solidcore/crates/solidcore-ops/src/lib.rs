@@ -143,6 +143,7 @@ pub mod surface_cvs;
 pub mod surface_intersection;
 pub mod sweep;
 pub mod sweep_definition;
+pub mod swept_volume;
 pub mod tangent;
 pub mod threads;
 pub mod trim;

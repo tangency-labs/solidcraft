@@ -4721,6 +4721,91 @@ pub struct CircleOffset {
     pub y: Expr,
 }
 
+/// The end of a rectangular pattern direction. The offset is measured towards the seed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PatternEnd {
+    pub target: GeoRef,
+    pub offset: Expr,
+}
+
+/// A placement in a rectangular grid or along a row, followed by any nested pattern steps.
+/// Every step stores its source pattern feature ID (0 for the first step), and its two
+/// zero-based indices. A one-direction layout uses the first index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PatternStep(pub FeatureId, pub usize, pub usize);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PatternAddress {
+    /// An authoring selector, resolved to `Steps` before the feature is stored.
+    /// Instance 1 is the original; the first copy is 2.
+    Ordinal(usize),
+    Steps(Vec<PatternStep>),
+}
+
+/// A copy's stable placement, source feature, and semantic source member.
+/// For body patterns the source feature is 0; the key stores the body and occurrence path.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PatternMember(pub PatternAddress, pub FeatureId, pub PatternMemberKey);
+
+/// A numeric command selector is resolved once, before the feature is stored.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PatternMemberKey {
+    Index(usize),
+    Stable(PatternMemberIdentity),
+}
+
+/// Persistent source identity, independent of the current ordering of tools or bodies.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PatternMemberIdentity {
+    Single,
+    SketchPoint { sketch: SketchId, point: String },
+    Profile { sketch: SketchId, curves: Vec<String> },
+    Body { body: BodyName, path: Vec<u64> },
+}
+
+/// A placement exists even when all its source members are temporarily unavailable.
+#[derive(Clone, Debug)]
+pub struct PatternGroupChoice {
+    pub number: usize,
+    pub address: PatternAddress,
+}
+
+#[derive(Clone, Debug)]
+pub struct PatternMemberChoice {
+    pub member: PatternMember,
+    pub index: usize,
+    pub number: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PatternCatalogue {
+    pub groups: Vec<PatternGroupChoice>,
+    pub members: Vec<PatternMemberChoice>,
+    /// Source tools with no certified persistent per-opening identity.
+    pub unavailable_members: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PatternMarkerInfo {
+    /// Active instance addresses, including instances with no individually selectable member.
+    pub groups: Vec<PatternGroupChoice>,
+    pub markers: Vec<PatternMarker>,
+    pub unavailable_members: usize,
+}
+
+/// The selectable positions of one copy. Some cuts have two entrances.
+#[derive(Clone, Debug)]
+pub struct PatternMarker {
+    pub member: PatternMember,
+    /// Current source selector, for display only; persistent selections use `member`.
+    pub index: usize,
+    pub slot: usize,
+    pub positions: [Vec3; 2],
+}
+
 /// Pattern layouts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -4739,6 +4824,15 @@ pub enum PatternKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Spacing 2")]
         spacing2: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference1: Option<Box<PatternEnd>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference2: Option<Box<PatternEnd>>,
+        /// Persistent whole-placement exclusions. The original always stays.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip: Vec<PatternAddress>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip_members: Vec<PatternMember>,
         #[serde(default, skip_serializing_if = "default_pattern_alignment")]
         alignment: solidcraft_sketch::PatternAlignment,
         #[serde(default, skip_serializing_if = "default_pattern_alignment")]
@@ -4806,6 +4900,10 @@ pub enum PatternKind {
         /// `origin` and `axis` are where it was when the pattern was made.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         axis_feature: Option<FeatureName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip: Vec<PatternAddress>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip_members: Vec<PatternMember>,
     },
     /// Copies along a chain of sketch curves, or along a chain of a body's edges: instance k
     /// moves by path(s + k·spacing) − path(s). `s` is the start point when one is set. With none,
@@ -4858,6 +4956,10 @@ pub enum PatternKind {
         /// open path, copies measured from the bodies carry on straight past its ends.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         from_seed: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip: Vec<PatternAddress>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip_members: Vec<PatternMember>,
     },
 }
 
@@ -5340,116 +5442,276 @@ impl FeatureKind {
         })
     }
     /// Default name prefix (`Extrude` → `Extrude1`).
-    pub fn base_name(&self) -> &'static str {
+    pub const fn base_name(&self) -> &'static str {
+        self.default_name_kind().prefix()
+    }
+
+    /// Canonical catalog message id for this feature's auto-generated name (`"feature_name.<Prefix>"`,
+    /// or `"browser.sketch_name"` for [`FeatureKind::Sketch`]).
+    pub const fn base_name_id(&self) -> &'static str {
+        self.default_name_kind().message_id()
+    }
+
+    /// Canonical default-name entry for this feature kind.
+    pub const fn default_name_kind(&self) -> DefaultFeatureKind {
         match self {
-            FeatureKind::NewerFileFeature { .. } => "Unknown",
-            FeatureKind::BodyTransfer { .. } => "BodyTransfer",
-            FeatureKind::Sketch { .. } => "Sketch",
-            FeatureKind::Extrude { .. } => "Extrude",
-            FeatureKind::Revolve { .. } => "Revolve",
-            FeatureKind::Fillet { .. } => "Fillet",
-            FeatureKind::Chamfer { .. } => "Chamfer",
-            FeatureKind::VertexChamfer { .. } => "VertexChamfer",
-            FeatureKind::Dogbone { .. } => "Dogbone",
-            FeatureKind::Box { .. } => "Box",
-            FeatureKind::Cylinder { .. } => "Cylinder",
-            FeatureKind::Sphere { .. } => "Sphere",
-            FeatureKind::Torus { .. } => "Torus",
-            FeatureKind::Cone { .. } => "Cone",
-            FeatureKind::Combine { .. } => "Combine",
-            FeatureKind::FingerJoint { .. } => "FingerJoint",
-            FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. }, .. } => "RectangularPattern",
-            FeatureKind::Pattern { pattern: PatternKind::Path { .. }, .. } => "PathPattern",
-            FeatureKind::Pattern { .. } => "CircularPattern",
-            FeatureKind::Mirror { .. } => "Mirror",
-            FeatureKind::ConstructionPlane { .. } => "Plane",
-            FeatureKind::Hole { .. } => "Hole",
-            FeatureKind::Thread { .. } => "Thread",
-            FeatureKind::Loft { .. } => "Loft",
-            FeatureKind::Sweep { .. } => "Sweep",
-            FeatureKind::Shell { .. } => "Shell",
-            FeatureKind::Dome { .. } => "Dome",
-            FeatureKind::Draft { .. } => "Draft",
-            FeatureKind::Split { .. } => "Split",
-            FeatureKind::SplitFace { .. } => "SplitFace",
-            FeatureKind::ConstructionAxis { .. } => "Axis",
-            FeatureKind::ConstructionPoint { .. } => "Point",
-            FeatureKind::Move { .. } => "Move",
-            FeatureKind::Scale { .. } => "Scale",
-            FeatureKind::OffsetFace { .. } => "OffsetFace",
-            FeatureKind::TransformFace { .. } => "TransformFace",
-            FeatureKind::DeleteFace { .. } => "DeleteFace",
-            FeatureKind::SurfaceOffset { .. } => "OffsetSurface",
-            FeatureKind::SurfaceMidsurface { .. } => "Midsurface",
-            FeatureKind::BoundingSolid { .. } => "BoundingSolid",
-            FeatureKind::Pipe { .. } => "Pipe",
-            FeatureKind::FrameEndCap { .. } => "EndCap",
-            FeatureKind::FrameMemberTurn { .. } => "Rotate",
-            FeatureKind::FrameGusset { .. } => "Gusset",
-            FeatureKind::FrameMember { .. } => "Member",
-            FeatureKind::FrameTrim { .. } => "MemberTrim",
-            FeatureKind::FrameCope { .. } => "Cope",
-            FeatureKind::FramePlate { .. } => "MountingPlate",
-            FeatureKind::Emboss { .. } => "Emboss",
-            FeatureKind::Boss { .. } => "Boss",
-            FeatureKind::Lip { groove: false, .. } => "Lip",
-            FeatureKind::Lip { .. } => "Groove",
-            FeatureKind::SnapFit { .. } => "SnapFit",
-            FeatureKind::Rest { .. } => "Rest",
-            FeatureKind::BoundaryFill { .. } => "BoundaryFill",
-            FeatureKind::SheetBase { .. } => "BaseFlange",
-            FeatureKind::SheetContour { .. } => "ContourFlange",
-            FeatureKind::SheetFlange { .. } => "EdgeFlange",
-            FeatureKind::SheetCornerJoin { .. } => "CornerJoin",
-            FeatureKind::SheetHem { .. } => "Hem",
-            FeatureKind::SheetPerforate { .. } => "Perforate",
-            FeatureKind::SheetFold { .. } => "Fold",
-            FeatureKind::SheetPath { .. } => "PathFlange",
-            FeatureKind::SheetTab { .. } => "Tab",
-            FeatureKind::SheetBead { .. } => "Bead",
-            FeatureKind::SheetUnfold { refold: false, .. } => "Unfold",
-            FeatureKind::SheetUnfold { .. } => "Refold",
-            FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. } => "ConvertToSheetMetal",
-            FeatureKind::SheetRecognize { .. } => "RecognizeSheetMetal",
-            FeatureKind::Coil { .. } => "Coil",
-            FeatureKind::CellGrid { .. } => "CellGrid",
-            FeatureKind::TabSlot { .. } => "TabSlot",
-            FeatureKind::ShaftSpline { .. } => "Shaft Spline",
-            FeatureKind::Rib { web: false, .. } => "Rib",
-            FeatureKind::Rib { .. } => "Web",
-            FeatureKind::ReplaceFace { .. } => "ReplaceFace",
-            FeatureKind::Align { .. } => "Align",
-            FeatureKind::Remove { .. } => "Remove",
-            FeatureKind::Patch { .. } => "Patch",
-            FeatureKind::SurfaceExtrude { .. } => "SurfaceExtrude",
-            FeatureKind::SurfaceRevolve { .. } => "SurfaceRevolve",
-            FeatureKind::SurfaceSweep { .. } => "SurfaceSweep",
-            FeatureKind::SurfaceLoft { .. } => "SurfaceLoft",
-            FeatureKind::SurfaceBlend { .. } => "Blend",
-            FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "Boundary",
-            FeatureKind::SurfaceMatch { .. } => "Match",
-            FeatureKind::SurfaceFair { .. } => "Fair",
-            FeatureKind::SurfaceMorph { .. } => "Morph",
-            FeatureKind::Stitch { .. } => "Stitch",
-            FeatureKind::Thicken { .. } => "Thicken",
-            FeatureKind::SurfaceTrim { .. } => "Trim",
-            FeatureKind::SurfaceFillet { .. } => "SurfaceFillet",
-            FeatureKind::SurfaceChamfer { .. } => "SurfaceChamfer",
-            FeatureKind::SurfaceExtend { .. } => "Extend",
-            FeatureKind::SurfaceRuled { .. } => "RuledSurface",
-            FeatureKind::Unstitch { .. } => "Unstitch",
-            FeatureKind::ReverseNormal { .. } => "ReverseNormal",
-            FeatureKind::SurfaceUntrim { .. } => "Untrim",
-            FeatureKind::Import { .. } => "Import",
-            FeatureKind::MeshImport { .. } => "Mesh",
-            FeatureKind::Form { .. } => "Form",
-            FeatureKind::MeshConvert { .. } => "ConvertMesh",
-            FeatureKind::MeshReduce { .. } => "ReduceMesh",
-            FeatureKind::Repair { .. } => "Repair",
-            FeatureKind::CapturePosition { .. } => "CapturePosition",
+            FeatureKind::NewerFileFeature { .. } => DefaultFeatureKind::Unknown,
+            FeatureKind::BodyTransfer { .. } => DefaultFeatureKind::BodyTransfer,
+            FeatureKind::Sketch { .. } => DefaultFeatureKind::Sketch,
+            FeatureKind::Extrude { .. } => DefaultFeatureKind::Extrude,
+            FeatureKind::Revolve { .. } => DefaultFeatureKind::Revolve,
+            FeatureKind::Fillet { .. } => DefaultFeatureKind::Fillet,
+            FeatureKind::Chamfer { .. } => DefaultFeatureKind::Chamfer,
+            FeatureKind::VertexChamfer { .. } => DefaultFeatureKind::VertexChamfer,
+            FeatureKind::Dogbone { .. } => DefaultFeatureKind::Dogbone,
+            FeatureKind::Box { .. } => DefaultFeatureKind::Box,
+            FeatureKind::Cylinder { .. } => DefaultFeatureKind::Cylinder,
+            FeatureKind::Sphere { .. } => DefaultFeatureKind::Sphere,
+            FeatureKind::Torus { .. } => DefaultFeatureKind::Torus,
+            FeatureKind::Cone { .. } => DefaultFeatureKind::Cone,
+            FeatureKind::Combine { .. } => DefaultFeatureKind::Combine,
+            FeatureKind::FingerJoint { .. } => DefaultFeatureKind::FingerJoint,
+            FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. }, .. } => DefaultFeatureKind::RectangularPattern,
+            FeatureKind::Pattern { pattern: PatternKind::Path { .. }, .. } => DefaultFeatureKind::PathPattern,
+            FeatureKind::Pattern { .. } => DefaultFeatureKind::CircularPattern,
+            FeatureKind::Mirror { .. } => DefaultFeatureKind::Mirror,
+            FeatureKind::ConstructionPlane { .. } => DefaultFeatureKind::Plane,
+            FeatureKind::Hole { .. } => DefaultFeatureKind::Hole,
+            FeatureKind::Thread { .. } => DefaultFeatureKind::Thread,
+            FeatureKind::Loft { .. } => DefaultFeatureKind::Loft,
+            FeatureKind::Sweep { .. } => DefaultFeatureKind::Sweep,
+            FeatureKind::Shell { .. } => DefaultFeatureKind::Shell,
+            FeatureKind::Dome { .. } => DefaultFeatureKind::Dome,
+            FeatureKind::Draft { .. } => DefaultFeatureKind::Draft,
+            FeatureKind::Split { .. } => DefaultFeatureKind::Split,
+            FeatureKind::SplitFace { .. } => DefaultFeatureKind::SplitFace,
+            FeatureKind::ConstructionAxis { .. } => DefaultFeatureKind::Axis,
+            FeatureKind::ConstructionPoint { .. } => DefaultFeatureKind::Point,
+            FeatureKind::Move { .. } => DefaultFeatureKind::Move,
+            FeatureKind::Scale { .. } => DefaultFeatureKind::Scale,
+            FeatureKind::OffsetFace { .. } => DefaultFeatureKind::OffsetFace,
+            FeatureKind::TransformFace { .. } => DefaultFeatureKind::TransformFace,
+            FeatureKind::DeleteFace { .. } => DefaultFeatureKind::DeleteFace,
+            FeatureKind::SurfaceOffset { .. } => DefaultFeatureKind::OffsetSurface,
+            FeatureKind::SurfaceMidsurface { .. } => DefaultFeatureKind::Midsurface,
+            FeatureKind::BoundingSolid { .. } => DefaultFeatureKind::BoundingSolid,
+            FeatureKind::Pipe { .. } => DefaultFeatureKind::Pipe,
+            FeatureKind::FrameEndCap { .. } => DefaultFeatureKind::EndCap,
+            FeatureKind::FrameMemberTurn { .. } => DefaultFeatureKind::Rotate,
+            FeatureKind::FrameGusset { .. } => DefaultFeatureKind::Gusset,
+            FeatureKind::FrameMember { .. } => DefaultFeatureKind::Member,
+            FeatureKind::FrameTrim { .. } => DefaultFeatureKind::MemberTrim,
+            FeatureKind::FrameCope { .. } => DefaultFeatureKind::Cope,
+            FeatureKind::FramePlate { .. } => DefaultFeatureKind::MountingPlate,
+            FeatureKind::Emboss { .. } => DefaultFeatureKind::Emboss,
+            FeatureKind::Boss { .. } => DefaultFeatureKind::Boss,
+            FeatureKind::Lip { groove: false, .. } => DefaultFeatureKind::Lip,
+            FeatureKind::Lip { .. } => DefaultFeatureKind::Groove,
+            FeatureKind::SnapFit { .. } => DefaultFeatureKind::SnapFit,
+            FeatureKind::Rest { .. } => DefaultFeatureKind::Rest,
+            FeatureKind::BoundaryFill { .. } => DefaultFeatureKind::BoundaryFill,
+            FeatureKind::SheetBase { .. } => DefaultFeatureKind::BaseFlange,
+            FeatureKind::SheetContour { .. } => DefaultFeatureKind::ContourFlange,
+            FeatureKind::SheetFlange { .. } => DefaultFeatureKind::EdgeFlange,
+            FeatureKind::SheetCornerJoin { .. } => DefaultFeatureKind::CornerJoin,
+            FeatureKind::SheetHem { .. } => DefaultFeatureKind::Hem,
+            FeatureKind::SheetPerforate { .. } => DefaultFeatureKind::Perforate,
+            FeatureKind::SheetFold { .. } => DefaultFeatureKind::Fold,
+            FeatureKind::SheetPath { .. } => DefaultFeatureKind::PathFlange,
+            FeatureKind::SheetTab { .. } => DefaultFeatureKind::Tab,
+            FeatureKind::SheetBead { .. } => DefaultFeatureKind::Bead,
+            FeatureKind::SheetUnfold { refold: false, .. } => DefaultFeatureKind::Unfold,
+            FeatureKind::SheetUnfold { .. } => DefaultFeatureKind::Refold,
+            FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. } => DefaultFeatureKind::ConvertToSheetMetal,
+            FeatureKind::SheetRecognize { .. } => DefaultFeatureKind::RecognizeSheetMetal,
+            FeatureKind::Coil { .. } => DefaultFeatureKind::Coil,
+            FeatureKind::CellGrid { .. } => DefaultFeatureKind::CellGrid,
+            FeatureKind::TabSlot { .. } => DefaultFeatureKind::TabSlot,
+            FeatureKind::ShaftSpline { .. } => DefaultFeatureKind::ShaftSpline,
+            FeatureKind::Rib { web: false, .. } => DefaultFeatureKind::Rib,
+            FeatureKind::Rib { .. } => DefaultFeatureKind::Web,
+            FeatureKind::ReplaceFace { .. } => DefaultFeatureKind::ReplaceFace,
+            FeatureKind::Align { .. } => DefaultFeatureKind::Align,
+            FeatureKind::Remove { .. } => DefaultFeatureKind::Remove,
+            FeatureKind::Patch { .. } => DefaultFeatureKind::Patch,
+            FeatureKind::SurfaceExtrude { .. } => DefaultFeatureKind::SurfaceExtrude,
+            FeatureKind::SurfaceRevolve { .. } => DefaultFeatureKind::SurfaceRevolve,
+            FeatureKind::SurfaceSweep { .. } => DefaultFeatureKind::SurfaceSweep,
+            FeatureKind::SurfaceLoft { .. } => DefaultFeatureKind::SurfaceLoft,
+            FeatureKind::SurfaceBlend { .. } => DefaultFeatureKind::Blend,
+            FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => DefaultFeatureKind::Boundary,
+            FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
+            FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
+            FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
+            FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
+            FeatureKind::Thicken { .. } => DefaultFeatureKind::Thicken,
+            FeatureKind::SurfaceTrim { .. } => DefaultFeatureKind::Trim,
+            FeatureKind::SurfaceFillet { .. } => DefaultFeatureKind::SurfaceFillet,
+            FeatureKind::SurfaceChamfer { .. } => DefaultFeatureKind::SurfaceChamfer,
+            FeatureKind::SurfaceExtend { .. } => DefaultFeatureKind::Extend,
+            FeatureKind::SurfaceRuled { .. } => DefaultFeatureKind::RuledSurface,
+            FeatureKind::Unstitch { .. } => DefaultFeatureKind::Unstitch,
+            FeatureKind::ReverseNormal { .. } => DefaultFeatureKind::ReverseNormal,
+            FeatureKind::SurfaceUntrim { .. } => DefaultFeatureKind::Untrim,
+            FeatureKind::Import { .. } => DefaultFeatureKind::Import,
+            FeatureKind::MeshImport { .. } => DefaultFeatureKind::Mesh,
+            FeatureKind::Form { .. } => DefaultFeatureKind::Form,
+            FeatureKind::MeshConvert { .. } => DefaultFeatureKind::ConvertMesh,
+            FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
+            FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
+            FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
         }
     }
 }
+
+macro_rules! define_default_feature_kinds {
+    ($( $Variant:ident => ($prefix:literal, $id:literal, $fallback:expr) ),* $(,)?) => {
+        /// Canonical default feature name prefixes and their catalog message ids (`#23850` / UI).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum DefaultFeatureKind {
+            $( $Variant, )*
+        }
+
+        impl DefaultFeatureKind {
+            /// Every default feature name kind, defined once next to [`FeatureKind::base_name`].
+            pub const ALL: &'static [Self] = &[
+                $( Self::$Variant, )*
+            ];
+
+            /// Default name prefix (`Extrude` → `Extrude1`).
+            #[must_use]
+            pub const fn prefix(self) -> &'static str {
+                match self {
+                    $( Self::$Variant => $prefix, )*
+                }
+            }
+
+            /// Primary catalog message id (`"feature_name.<Prefix>"` or `"browser.sketch_name"`).
+            #[must_use]
+            pub const fn message_id(self) -> &'static str {
+                match self {
+                    $( Self::$Variant => $id, )*
+                }
+            }
+
+            /// Existing catalog label key used when `feature_name.*` is not yet in a locale.
+            #[must_use]
+            pub const fn fallback_ui_id(self) -> Option<&'static str> {
+                match self {
+                    $( Self::$Variant => $fallback, )*
+                }
+            }
+        }
+    };
+}
+
+define_default_feature_kinds!(
+    Unknown => ("Unknown", "feature_name.Unknown", Some("ui.material_review.unknown")),
+    BodyTransfer => ("BodyTransfer", "feature_name.BodyTransfer", Some("ui.feature_kind.body_transfer")),
+    Sketch => ("Sketch", "browser.sketch_name", None),
+    Extrude => ("Extrude", "feature_name.Extrude", Some("ui.extrude")),
+    Revolve => ("Revolve", "feature_name.Revolve", Some("ui.revolve")),
+    Fillet => ("Fillet", "feature_name.Fillet", Some("ui.fillet")),
+    Chamfer => ("Chamfer", "feature_name.Chamfer", Some("ui.chamfer")),
+    VertexChamfer => ("VertexChamfer", "feature_name.VertexChamfer", None),
+    Dogbone => ("Dogbone", "feature_name.Dogbone", Some("cmd.solid_dogbone")),
+    Box => ("Box", "feature_name.Box", Some("ui.box")),
+    Cylinder => ("Cylinder", "feature_name.Cylinder", Some("ui.cylinder")),
+    Sphere => ("Sphere", "feature_name.Sphere", Some("ui.sphere")),
+    Torus => ("Torus", "feature_name.Torus", Some("ui.torus")),
+    Cone => ("Cone", "feature_name.Cone", Some("ui.cone")),
+    Combine => ("Combine", "feature_name.Combine", Some("ui.combine")),
+    FingerJoint => ("FingerJoint", "feature_name.FingerJoint", Some("cmd.solid.finger_joint")),
+    RectangularPattern => ("RectangularPattern", "feature_name.RectangularPattern", Some("ui.rectangular_pattern")),
+    PathPattern => ("PathPattern", "feature_name.PathPattern", Some("ui.pattern_on_path")),
+    CircularPattern => ("CircularPattern", "feature_name.CircularPattern", Some("ui.circular_pattern")),
+    Mirror => ("Mirror", "feature_name.Mirror", Some("ui.mirror")),
+    Plane => ("Plane", "feature_name.Plane", Some("ui.plane")),
+    Hole => ("Hole", "feature_name.Hole", Some("ui.hole")),
+    Thread => ("Thread", "feature_name.Thread", Some("ui.thread")),
+    Loft => ("Loft", "feature_name.Loft", Some("ui.loft")),
+    Sweep => ("Sweep", "feature_name.Sweep", Some("ui.sweep")),
+    Shell => ("Shell", "feature_name.Shell", Some("ui.shell")),
+    Dome => ("Dome", "feature_name.Dome", Some("cmd.solid_dome")),
+    Draft => ("Draft", "feature_name.Draft", None),
+    Split => ("Split", "feature_name.Split", Some("ui.split_body")),
+    SplitFace => ("SplitFace", "feature_name.SplitFace", Some("cmd.solid_split_face")),
+    Axis => ("Axis", "feature_name.Axis", Some("ui.axis")),
+    Point => ("Point", "feature_name.Point", Some("ui.point")),
+    Move => ("Move", "feature_name.Move", Some("ui.move")),
+    Scale => ("Scale", "feature_name.Scale", Some("ui.scale")),
+    OffsetFace => ("OffsetFace", "feature_name.OffsetFace", Some("cmd.solid_offset_face")),
+    TransformFace => ("TransformFace", "feature_name.TransformFace", Some("cmd.solid_transform_face")),
+    DeleteFace => ("DeleteFace", "feature_name.DeleteFace", Some("cmd.face_delete")),
+    OffsetSurface => ("OffsetSurface", "feature_name.OffsetSurface", Some("cmd.surface_offset")),
+    Midsurface => ("Midsurface", "feature_name.Midsurface", Some("cmd.surface_midsurface")),
+    BoundingSolid => ("BoundingSolid", "feature_name.BoundingSolid", Some("cmd.solid_bounding_solid")),
+    Pipe => ("Pipe", "feature_name.Pipe", Some("ui.pipe")),
+    EndCap => ("EndCap", "feature_name.EndCap", Some("cmd.frame_end_cap")),
+    Rotate => ("Rotate", "feature_name.Rotate", Some("cmd.frame_rotate_member")),
+    Gusset => ("Gusset", "feature_name.Gusset", Some("cmd.frame.gusset")),
+    Member => ("Member", "feature_name.Member", Some("ui.rotate_member.member")),
+    MemberTrim => ("MemberTrim", "feature_name.MemberTrim", None),
+    Cope => ("Cope", "feature_name.Cope", Some("cmd.frame_cope")),
+    MountingPlate => ("MountingPlate", "feature_name.MountingPlate", Some("cmd.frame.plate")),
+    Emboss => ("Emboss", "feature_name.Emboss", Some("cmd.solid_emboss")),
+    Boss => ("Boss", "feature_name.Boss", Some("cmd.plastic_boss")),
+    Lip => ("Lip", "feature_name.Lip", Some("cmd.plastic_lip")),
+    Groove => ("Groove", "feature_name.Groove", None),
+    SnapFit => ("SnapFit", "feature_name.SnapFit", Some("cmd.plastic_snap_fit")),
+    Rest => ("Rest", "feature_name.Rest", Some("cmd.plastic_rest")),
+    BoundaryFill => ("BoundaryFill", "feature_name.BoundaryFill", Some("cmd.solid_boundary_fill")),
+    BaseFlange => ("BaseFlange", "feature_name.BaseFlange", None),
+    ContourFlange => ("ContourFlange", "feature_name.ContourFlange", None),
+    EdgeFlange => ("EdgeFlange", "feature_name.EdgeFlange", None),
+    CornerJoin => ("CornerJoin", "feature_name.CornerJoin", Some("cmd.sheet.corner_join")),
+    Hem => ("Hem", "feature_name.Hem", Some("cmd.sheet_hem")),
+    Perforate => ("Perforate", "feature_name.Perforate", Some("cmd.sheet_perforate")),
+    Fold => ("Fold", "feature_name.Fold", Some("cmd.sheet_fold")),
+    PathFlange => ("PathFlange", "feature_name.PathFlange", Some("cmd.sheet_path_flange")),
+    Tab => ("Tab", "feature_name.Tab", Some("cmd.sheet_tab")),
+    Bead => ("Bead", "feature_name.Bead", Some("cmd.sheet_bead")),
+    Unfold => ("Unfold", "feature_name.Unfold", Some("cmd.sheet_unfold")),
+    Refold => ("Refold", "feature_name.Refold", Some("cmd.sheet_refold")),
+    ConvertToSheetMetal => ("ConvertToSheetMetal", "feature_name.ConvertToSheetMetal", Some("cmd.sheet_convert")),
+    RecognizeSheetMetal => ("RecognizeSheetMetal", "feature_name.RecognizeSheetMetal", Some("cmd.sheet_recognize")),
+    Coil => ("Coil", "feature_name.Coil", Some("ui.coil")),
+    CellGrid => ("CellGrid", "feature_name.CellGrid", Some("cmd.solid_cell_grid")),
+    TabSlot => ("TabSlot", "feature_name.TabSlot", Some("cmd.solid_tab_slot")),
+    ShaftSpline => ("Shaft Spline", "feature_name.Shaft Spline", Some("cmd.shaft_spline_insert")),
+    Rib => ("Rib", "feature_name.Rib", Some("cmd.solid_rib")),
+    Web => ("Web", "feature_name.Web", Some("cmd.solid_web")),
+    ReplaceFace => ("ReplaceFace", "feature_name.ReplaceFace", Some("cmd.solid_replace_face")),
+    Align => ("Align", "feature_name.Align", Some("ui.feature_kind.align")),
+    Remove => ("Remove", "feature_name.Remove", Some("cmd.solid_remove")),
+    Patch => ("Patch", "feature_name.Patch", Some("cmd.surface_patch")),
+    SurfaceExtrude => ("SurfaceExtrude", "feature_name.SurfaceExtrude", Some("cmd.surface_extrude")),
+    SurfaceRevolve => ("SurfaceRevolve", "feature_name.SurfaceRevolve", Some("cmd.surface_revolve")),
+    SurfaceSweep => ("SurfaceSweep", "feature_name.SurfaceSweep", Some("cmd.surface_sweep")),
+    SurfaceLoft => ("SurfaceLoft", "feature_name.SurfaceLoft", Some("cmd.surface_loft")),
+    Blend => ("Blend", "feature_name.Blend", Some("cmd.surface_blend")),
+    Boundary => ("Boundary", "feature_name.Boundary", None),
+    Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
+    Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
+    Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
+    Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
+    Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),
+    Trim => ("Trim", "feature_name.Trim", Some("ui.trim")),
+    SurfaceFillet => ("SurfaceFillet", "feature_name.SurfaceFillet", Some("cmd.surface_fillet")),
+    SurfaceChamfer => ("SurfaceChamfer", "feature_name.SurfaceChamfer", Some("cmd.surface_chamfer")),
+    Extend => ("Extend", "feature_name.Extend", Some("ui.extend")),
+    RuledSurface => ("RuledSurface", "feature_name.RuledSurface", Some("cmd.surface_ruled")),
+    Unstitch => ("Unstitch", "feature_name.Unstitch", Some("cmd.surface_unstitch")),
+    ReverseNormal => ("ReverseNormal", "feature_name.ReverseNormal", Some("cmd.surface_reverse_normal")),
+    Untrim => ("Untrim", "feature_name.Untrim", Some("cmd.surface_untrim")),
+    Import => ("Import", "feature_name.Import", Some("ui.feature_kind.import")),
+    Mesh => ("Mesh", "feature_name.Mesh", Some("ui.feature_kind.mesh_import")),
+    Form => ("Form", "feature_name.Form", None),
+    ConvertMesh => ("ConvertMesh", "feature_name.ConvertMesh", Some("cmd.mesh_convert")),
+    ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
+    Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
+    CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
+);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
@@ -5588,9 +5850,16 @@ impl Feature {
     /// skipped file bodies keep the names stored for them, and so do the solids its reader left
     /// out, whose names it keeps after its bodies (#16857). The copies of the sources a body
     /// Pattern left out keep theirs too (`left_out`, see [`Self::pattern_pins`]).
-    pub fn pin_body_names(&mut self, made: &[String], left_out: &[usize]) {
-        if let Some((names, _)) = self.pattern_pins(made, left_out) {
+    pub fn pin_body_names(&mut self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) {
+        let ordered_by_layout = layout.is_some_and(|layout| {
+            layout.made_slots.len() == made.len()
+                && layout.copies_per_source <= made.len().saturating_add(self.body_names.len()).saturating_add(crate::MAX_PATTERN_INSTANCES)
+        });
+        if let Some((names, _)) = self.pattern_pins(made, left_out, layout) {
             self.body_names = names;
+            if ordered_by_layout {
+                self.pattern_names_in_order = false;
+            }
             return;
         }
         let slots = self.body_name_slots(made.len());
@@ -5611,7 +5880,7 @@ impl Feature {
         matches!(&self.kind, FeatureKind::Pattern { bodies, .. } if bodies.len() > 1)
     }
 
-    /// The names a body Pattern of several bodies stores when it made the copies `made` (in the
+    /// The names a Pattern stores when it made the copies `made` (in the
     /// order it made them) and could not copy the sources `left_out` (indices into its bodies),
     /// with the slot each of `made` takes among them. The names are stored source by source,
     /// one for every copy of every source (`eval::pattern_name_slot`): a left-out source's copies
@@ -5619,9 +5888,34 @@ impl Feature {
     /// one after another instead, the next source's copies would take a left-out source's
     /// places, and its copies the next source's names once it is back. `None` when the pattern
     /// left none out (or `made` does not split evenly into the sources it copied).
-    pub fn pattern_pins(&self, made: &[String], left_out: &[usize]) -> Option<(Vec<String>, Vec<usize>)> {
+    pub fn pattern_pins(&self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) -> Option<(Vec<String>, Vec<usize>)> {
         let FeatureKind::Pattern { bodies, .. } = &self.kind else { return None };
         let sources = bodies.len();
+        if let Some(layout) = layout.filter(|layout| {
+            layout.made_slots.len() == made.len()
+                && layout.copies_per_source <= made.len().saturating_add(self.body_names.len()).saturating_add(crate::MAX_PATTERN_INSTANCES)
+        }) {
+            // Feature patterns that make separate bodies have one ordered sequence of output slots.
+            let sources = sources.max(1);
+            let copies = layout.copies_per_source;
+            // A single source has one sequence of names. Keep its temporarily absent tail,
+            // as ordinary name pinning does when the quantity is reduced.
+            let per = if sources == 1 { copies.max(self.body_names.len()) } else { copies };
+            let mut names: Vec<_> = (0..sources)
+                .flat_map(|source| {
+                    (0..per).map(move |copy| {
+                        crate::eval::pattern_name_slot(self.body_names.len(), sources, copies, source, copy, self.pattern_names_in_order)
+                            .and_then(|slot| self.body_names.get(slot))
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                })
+                .collect();
+            for (name, &slot) in made.iter().zip(&layout.made_slots) {
+                names.get_mut(slot)?.clone_from(name);
+            }
+            return Some((names, layout.made_slots.clone()));
+        }
         let left: std::collections::BTreeSet<usize> = left_out.iter().copied().filter(|s| *s < sources).collect();
         let copied = sources.checked_sub(left.len()).filter(|c| *c > 0)?;
         if sources < 2 || left.is_empty() || !made.len().is_multiple_of(copied) {

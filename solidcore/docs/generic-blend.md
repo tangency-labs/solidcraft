@@ -688,11 +688,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   boss whose seam lies just short of a pocket's side wall, leaving a short piece of the
   pocket floor's edge along it), the two faces are given their surface turned into the
   widest gap they leave round the axis and joined across the split, as the shell joins them
-  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). Pieces asked at different sizes,
+  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). Where the seam of a cone or
+  cylinder only touches the chain at a vertex, running on through it (a hole's opening a hair
+  off a cylinder's seam, which the cut leaves touching it within tolerance), the seam's two
+  edges lie between the two pieces' blends at the Join whatever the size: the seam is moved off
+  the chain whatever the pieces' length (`seam_pieces::seam_touch`; solidcore-ops'
+  `tests/blend_seam_band.rs`). Pieces asked at different sizes,
   or chamfered along different sides, stay apart: joined, they are one edge, which takes one
-  size and runs along one face. The
-  unequal chamfer (`chamfer_sides`) and the rounds (`blend`, on a copy: a turn that fails
-  leaves the body as it was) take it
+  size and runs along one face. A face's seam is turned whole, which joins the pieces at every
+  vertex it ended at, so a face with such a pair at any of its seam's vertices is not turned. The
+  chamfers (`chamfer_sides`, and `blend`'s equal chamfer) and the rounds (`blend`, on a copy:
+  a turn that fails leaves the body as it was) take it
   (`fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`,
   `fillets/23648-cone-rim-notched-beside-its-seam-r0-1`, and #19689's half torus in
   solidcore-ops' `tests/blend.rs`).

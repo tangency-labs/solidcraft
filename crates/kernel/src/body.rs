@@ -3061,17 +3061,28 @@ impl Body {
 
     /// Edges with polylines (index = the record's edge index).
     pub fn edges(&self, tol: f64) -> Result<Vec<EdgeInfo>> {
+        self.each_edge(tol, |index, edge, points| {
+            let (mid, length) = match edge {
+                Some(edge) => edge_mid_length(edge, &points),
+                None => polyline_mid(&points),
+            };
+            EdgeInfo { index, points, mid, length }
+        })
+    }
+
+    /// Each edge's polyline (index = the record's edge index), the points [`Body::edges`] gives,
+    /// without the exact midpoint and arc length it measures on every curved edge: for callers
+    /// that read only the points (picking an edge, its ends), which run on every pick.
+    pub fn edge_polylines(&self, tol: f64) -> Result<Vec<Vec<Vec3>>> {
+        self.each_edge(tol, |_, _, points| points)
+    }
+
+    /// `make(index, edge, polyline)` for each edge in record order; `edge` is the B-rep edge the
+    /// polyline was sampled from (none for a mesh body's edges).
+    fn each_edge<T>(&self, tol: f64, mut make: impl FnMut(usize, Option<&brep::Edge>, Vec<Vec3>) -> T) -> Result<Vec<T>> {
         if let Some(mb) = &self.mesh {
             let m = mb.to_mesh();
-            return Ok(m
-                .edges
-                .into_iter()
-                .enumerate()
-                .map(|(index, points)| {
-                    let (mid, length) = polyline_mid(&points);
-                    EdgeInfo { index, points, mid, length }
-                })
-                .collect());
+            return Ok(m.edges.into_iter().enumerate().map(|(index, points)| make(index, None, points)).collect());
         }
         // A body another kernel holds: each edge on the exact curve its kernel gives
         // ([`Body::edge_exact`]), in canonical order.
@@ -3083,8 +3094,7 @@ impl Body {
                 let exact = self.edge_exact(index).ok_or_else(|| KernelError::Invalid(format!("edge {index} has no curve")))?;
                 let edge = edge_of_exact(exact);
                 let points = edge_points(&edge, tol)?;
-                let (mid, length) = edge_mid_length(&edge, &points);
-                out.push(EdgeInfo { index, points, mid, length });
+                out.push(make(index, Some(&edge), points));
             }
             return Ok(out);
         }
@@ -3092,8 +3102,7 @@ impl Body {
         let mut out = Vec::with_capacity(rec.edges.len());
         for (index, edge) in rec.edges.iter().enumerate() {
             let points = edge_points(edge, tol)?;
-            let (mid, length) = edge_mid_length(edge, &points);
-            out.push(EdgeInfo { index, points, mid, length });
+            out.push(make(index, Some(edge), points));
         }
         Ok(out)
     }
@@ -3349,14 +3358,14 @@ impl Body {
 
     /// Index of the edge closest to `p` (by polyline distance).
     pub fn nearest_edge(&self, p: Vec3, tol: f64) -> Result<Option<(usize, f64)>> {
-        let edges = self.edges(tol)?;
+        let edges = self.edge_polylines(tol)?;
         let mut best: Option<(usize, f64)> = None;
-        for e in &edges {
-            for w in e.points.windows(2) {
+        for (index, points) in edges.iter().enumerate() {
+            for w in points.windows(2) {
                 if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
                     let d = p.dist_to_segment(*a, *b);
                     if best.is_none_or(|(_, bd)| d < bd) {
-                        best = Some((e.index, d));
+                        best = Some((index, d));
                     }
                 }
             }
