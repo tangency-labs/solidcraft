@@ -822,16 +822,20 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if owns_tools {
         crate::dim_view::show_sheet_editor(app, ui.ctx());
     }
-    let states = view_states(&painter, &at, &view.views, &view.stale, &view.objects);
+    let (states, state_words) = view_states(&painter, &at, &view.views, &view.stale, &view.objects);
     // What is hovered or selected is drawn again in the accent colour, as a sketch draws its
-    // hovered and selected dimensions and curves: no box round it. After the views' state boxes,
-    // so a view that can't be drawn shows its accent box over its red one.
+    // hovered and selected dimensions and curves: no box round it. Between the views' state boxes
+    // and their words, so a view that can't be drawn shows its accent box over its red one, and
+    // its words stay readable over a lit label.
     let mut lit = view_tools::selected(app, drawing.id);
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object)).map(|hit| hit.object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
+    }
+    for (r, text, colour, view) in state_words {
+        say(&painter, r, text, colour, view);
     }
     let first_lines = waiting_views(&painter, &at, &drawing, &view);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
@@ -945,10 +949,12 @@ fn message(ui: &egui::Ui, canvas: Rect, text: &str, colour: Color32) {
 
 /// The words for each view whose state isn't simply drawn and current, drawn beside its boundary
 /// with the boundary's shape: dashed when it needs an update, dotted when there's nothing to draw,
-/// crossed when it can't be drawn. Returns each view's state for `ui.inspect`.
-fn view_states(painter: &egui::Painter, at: &OnScreen, views: &[drawing_scene::ViewState], stale: &[u64], objects: &[SheetObject]) -> Vec<Value> {
+/// crossed when it can't be drawn. Returns each view's state for `ui.inspect`, and the words with
+/// where and how [`say`] writes them, for the caller to write over what it draws after the boxes.
+fn view_states(painter: &egui::Painter, at: &OnScreen, views: &[drawing_scene::ViewState], stale: &[u64], objects: &[SheetObject]) -> (Vec<Value>, Vec<(Rect, String, Color32, u64)>) {
     let t = Tokens::get();
     let mut out = Vec::new();
+    let mut said = Vec::new();
     for state in views {
         let out_of_date = stale.contains(&state.view);
         let words = words(&state.status, out_of_date);
@@ -985,9 +991,9 @@ fn view_states(painter: &egui::Painter, at: &OnScreen, views: &[drawing_scene::V
         }
         // D26's shape for Needs update, ahead of the words.
         let mark = if out_of_date { "⟳ " } else { "" };
-        say(painter, r, format!("{mark}{}", words.join(" · ")), colour, state.view);
+        said.push((r, format!("{mark}{}", words.join(" · ")), colour, state.view));
     }
-    out
+    (out, said)
 }
 
 /// A view's state in words on a chip above its box `r`, for every state alike.
