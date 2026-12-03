@@ -861,7 +861,7 @@ impl FilletBrep {
     }
 
     /// `pEdgeuse->SetUVCurve(pCurve)` with its defaults.
-    fn set_uv(&mut self, eu: EdgeuseId, curve: Option<Curve>) -> Result<()> {
+    pub(crate) fn set_uv(&mut self, eu: EdgeuseId, curve: Option<Curve>) -> Result<()> {
         self.set_edgeuse_uv_curve(eu, curve, false, true)
     }
 

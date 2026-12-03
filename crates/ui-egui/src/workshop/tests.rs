@@ -532,9 +532,10 @@ fn the_question_ignores_keys_for_its_first_second() {
     let enter = || egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
     let mut frame = |time: f64, events: Vec<egui::Event>| {
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(time), events, ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(time), events, ..Default::default() }, |ui| {
             crate::ui_kit::scope(ui, |ui| show(&mut h.app, ui.ctx()));
-        });
+        })
+        .drop_without_applying_deltas();
         h.app.workshop.ask.is_some()
     };
     assert!(frame(0.0, Vec::new()));

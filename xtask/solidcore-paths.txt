@@ -11,7 +11,6 @@
 crates/smlib 300
 crates/develop 142
 crates/features-cell-grid 44
-crates/features-drawing 9
 crates/features-fabrication 283
 crates/features-frames 71
 crates/features-holes 65

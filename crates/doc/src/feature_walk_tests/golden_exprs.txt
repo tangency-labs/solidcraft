@@ -139,6 +139,14 @@ cone
     Top radius = cone.top_radius (Length)
     Height = cone.height (Length)
   expressions: cone.radius, cone.top_radius, cone.height, cone.x, cone.y, cone.z, 0, 0, 1
+cone_references
+  inputs:
+    Radius = cone.radius (Length)
+    Top radius = cone.top_radius (Length)
+    Height = cone.height (Length)
+    Reference distance = cone.reference1 (Length)
+    Reference distance = cone.reference2 (Length)
+  expressions: cone.radius, cone.top_radius, cone.height, cone.reference1, cone.reference2, 0, 0, 0, 0, 0, 1
 combine
 finger_joint
   inputs:
@@ -414,7 +422,8 @@ tab_slot
     Seed = tab_slot.seed (Unitless)
     Width Jitter = tab_slot.width_jitter (Length)
     Tip Chamfer = tab_slot.tip_chamfer (Length)
-  expressions: tab_slot.count, tab_slot.spacing, tab_slot.tab_width, tab_slot.end_distance, tab_slot.clearance, tab_slot.thickness_clearance, tab_slot.protrusion, tab_slot.seed, tab_slot.width_jitter, tab_slot.tip_chamfer
+    Bit Diameter = tab_slot.bit_diameter (Length)
+  expressions: tab_slot.count, tab_slot.spacing, tab_slot.tab_width, tab_slot.end_distance, tab_slot.clearance, tab_slot.thickness_clearance, tab_slot.protrusion, tab_slot.seed, tab_slot.width_jitter, tab_slot.tip_chamfer, tab_slot.bit_diameter
 sheet_base
 sheet_contour
   inputs:

@@ -405,6 +405,15 @@ pub trait Develop: Backend {
     /// `at`, that panel laid in the flat by `place`. `None` when the zone's end has no way or no
     /// corner reaches past `from`.
     fn tear_slit(&self, from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]>;
+    /// The slit that parts two flanges at an inside corner of a panel: where two straight edges of
+    /// `region` meet at `corner`, running to `a` and to `b`, and the panel's material does not
+    /// fill the angle between them, along the corner's bisector into the panel, `gap` wide and
+    /// wider by `spread` at the cosine of half the corner's angle, reaching `depth` square to
+    /// either edge. Its four corners, in turn round it; `None` where there is no inside corner.
+    fn inside_corner_slit(&self, region: &Region2, corner: Vec2, a: Vec2, b: Vec2, gap: f64, spread: f64, depth: f64) -> Option<[Vec2; 4]>;
+    /// The straight stretch of `region`'s outline or holes that the edge from `a` to `b` is part
+    /// of once a slit has shortened it, running `a`'s way to `b`'s; `None` where none runs there.
+    fn stretch_through(&self, region: &Region2, a: Vec2, b: Vec2) -> Option<[Vec2; 2]>;
     /// What each perforation hole of a sheet laid out flat, `t` thick, takes out of the body: the
     /// holes are circles (centre and radius) in the flat, whose plane lies in space at `flat`.
     fn flat_hole_masses(&self, flat: &Rigid3, holes: &[(Vec2, f64)], t: f64) -> Result<Vec<HoleMass>, HoleRefusal>;
