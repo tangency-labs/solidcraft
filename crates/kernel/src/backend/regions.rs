@@ -27,6 +27,7 @@ impl Regions for Solidcore {
             PlaneDirection::Plane(d) => prism::region_reach_lower(region, from, d),
             PlaneDirection::Projected { x, y, onto } => prism::region_reach_lower_projected(region, from, x, y, onto),
         }
+    }
 
     fn planar_faces_on(&self, body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<PlanarFaceOn>> {
         let faces = crate::planar_faces_on(body, plane, tolerance)?;

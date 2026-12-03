@@ -25,7 +25,9 @@ use solidcore::eval::Frame;
 use solidcore::kernel::{Kernel, Tolerances};
 use solidcore::primitive::api_trim_ops::{create_planar_faces, create_planar_faces_with_edges};
 use solidcore::primitive::primitive_creation::Boolean2d;
-use solidcore::prism::{bridge, extrude, fill, measure, profile as kp, reach, read, section, sheet};
+use solidcore::prism::{
+    bridge, extrude, fill, measure, profile as kp, reach, read, section, sheet,
+};
 use solidcore::topology::EdgeId;
 use solidcore::Brep;
 use solidcore_convert as convert;
@@ -839,6 +841,7 @@ pub fn region_reach_lower_projected(
     let v = |a: [f64; 3]| solidcore::math::Vec3::new(a[0], a[1], a[2]);
     let (dx, dy) = reach::projected_direction(v(x), v(y), v(onto));
     reach::region_reach_lower(&convert::region2(region), convert::vec2(from), dx, dy)
+}
 
 /// How far `region` reaches along the unit `d`, as its least and greatest coordinates along
 /// it, each within `eps` ([`kp::Region2::extent_along`]). `None` for a `d` that is not finite
