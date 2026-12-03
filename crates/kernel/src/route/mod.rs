@@ -14,7 +14,6 @@ pub mod developables;
 pub mod dxf;
 pub mod hatch;
 pub mod held_kernel;
-pub mod mesh;
 pub mod planar;
 pub mod points;
 pub mod probe;

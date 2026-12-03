@@ -2,21 +2,16 @@
 //!
 //! Deviations: no upstream counterpart. No recursion.
 
-use crate::math::det;
+use solidcore::math::det;
 use std::collections::BTreeMap;
 
-use crate::kernel::Kernel;
-use crate::math::{Vec2, Vec3};
-use crate::prism::profile::{Loop2, Seg2};
-use crate::{Brep, Result};
+use solidcore::kernel::Kernel;
+use solidcore::math::{Vec2, Vec3};
+use solidcore::prism::profile::{Loop2, Seg2};
+use solidcore::{Brep, Result};
 
-use super::geometry::{
-    circle, distance_to_segment, nest_regions, polygon, ring_at_sharpest_corner, segment_length,
-    MeshPlane, PlanarVector,
-};
-use super::{
-    certify_nesting, fit_loop, invalid, native, straight_corners, TriMesh, MAX_BOUNDARY, MAX_LOOPS,
-};
+use super::geometry::{MeshPlane, PlanarVector, circle, distance_to_segment, nest_regions, polygon, ring_at_sharpest_corner, segment_length};
+use super::{MAX_BOUNDARY, MAX_LOOPS, TriMesh, certify_nesting, fit_loop, invalid, native, straight_corners};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Circle {
@@ -29,11 +24,7 @@ fn section(mesh: &TriMesh, plane: &MeshPlane, height: f64, epsilon: f64) -> Opti
     let axis = plane.normal();
     let mut edges = BTreeMap::<(u32, u32), usize>::new();
     for t in &mesh.triangles {
-        if !t.iter().all(|&i| {
-            mesh.positions
-                .get(i as usize)
-                .is_some_and(|p| (p.dot(axis) - height).abs() <= epsilon * 3.)
-        }) {
+        if !t.iter().all(|&i| mesh.positions.get(i as usize).is_some_and(|p| (p.dot(axis) - height).abs() <= epsilon * 3.)) {
             continue;
         }
         let [a, b, c] = *t;
@@ -52,10 +43,7 @@ fn section(mesh: &TriMesh, plane: &MeshPlane, height: f64, epsilon: f64) -> Opti
         adjacency.entry(a).or_default().push(b);
         adjacency.entry(b).or_default().push(a);
     }
-    if adjacency.is_empty()
-        || adjacency.len() > MAX_BOUNDARY
-        || adjacency.values().any(|v| v.len() != 2)
-    {
+    if adjacency.is_empty() || adjacency.len() > MAX_BOUNDARY || adjacency.values().any(|v| v.len() != 2) {
         return None;
     }
     let mut out = Vec::new();
@@ -67,10 +55,7 @@ fn section(mesh: &TriMesh, plane: &MeshPlane, height: f64, epsilon: f64) -> Opti
         let mut previous = None;
         let mut points = Vec::new();
         loop {
-            let next = adjacency
-                .remove(&at)?
-                .into_iter()
-                .find(|v| Some(*v) != previous)?;
+            let next = adjacency.remove(&at)?.into_iter().find(|v| Some(*v) != previous)?;
             points.push(plane.to_local(*mesh.positions.get(at as usize)?));
             if next == start {
                 break;
@@ -93,17 +78,10 @@ pub(super) fn hints(mesh: &TriMesh, axis: Vec3, tolerance: f64, epsilon: f64) ->
     };
     let mut levels = Vec::new();
     for t in &mesh.triangles {
-        let Some(h) = t
-            .iter()
-            .map(|&i| mesh.positions.get(i as usize).map(|p| p.dot(axis)))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some(h) = t.iter().map(|&i| mesh.positions.get(i as usize).map(|p| p.dot(axis))).collect::<Option<Vec<_>>>() else {
             return Vec::new();
         };
-        if h.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-            - h.iter().copied().fold(f64::INFINITY, f64::min)
-            <= epsilon * 3.
-        {
+        if h.iter().copied().fold(f64::NEG_INFINITY, f64::max) - h.iter().copied().fold(f64::INFINITY, f64::min) <= epsilon * 3. {
             levels.push(h.iter().sum::<f64>() / 3.);
         }
     }
@@ -120,10 +98,7 @@ pub(super) fn hints(mesh: &TriMesh, axis: Vec3, tolerance: f64, epsilon: f64) ->
         for points in loops {
             for seg in fit_loop(&points, tolerance, epsilon).segs {
                 if let Seg2::Arc { center, radius, .. } = seg {
-                    if !out.iter().any(|c| {
-                        c.center.dist(center) <= epsilon * 10.
-                            && (c.radius - radius).abs() <= epsilon * 10.
-                    }) {
+                    if !out.iter().any(|c| c.center.dist(center) <= epsilon * 10. && (c.radius - radius).abs() <= epsilon * 10.) {
                         out.push(Circle { center, radius });
                     }
                     if out.len() > 128 {
@@ -142,10 +117,7 @@ fn arc(points: &[Vec2], circle: Circle, tolerance: f64, epsilon: f64) -> Option<
         return None;
     }
     let Circle { center, radius } = circle;
-    let residual = points
-        .iter()
-        .map(|p| (p.dist(center) - radius).abs())
-        .fold(0., f64::max);
+    let residual = points.iter().map(|p| (p.dist(center) - radius).abs()).fold(0., f64::max);
     if residual + epsilon * 10. > tolerance {
         return None;
     }
@@ -166,24 +138,12 @@ fn arc(points: &[Vec2], circle: Circle, tolerance: f64, epsilon: f64) -> Option<
         sweep += angle;
     }
     let p = *points.first()? - center;
-    Some(Seg2::Arc {
-        center,
-        radius,
-        start: det::atan2(p.y, p.x),
-        sweep,
-    })
+    Some(Seg2::Arc { center, radius, start: det::atan2(p.y, p.x), sweep })
 }
 
 /// Read circular parameters from an arc; other segment kinds provide no circle hint.
 fn circle_of(s: &Seg2) -> Option<Circle> {
-    if let Seg2::Arc { center, radius, .. } = s {
-        Some(Circle {
-            center: *center,
-            radius: *radius,
-        })
-    } else {
-        None
-    }
+    if let Seg2::Arc { center, radius, .. } = s { Some(Circle { center: *center, radius: *radius }) } else { None }
 }
 /// Choose the analytic junction nearest the original vertex, refusing movement beyond tolerance.
 fn join(a: &Seg2, b: &Seg2, near: Vec2, tolerance: f64) -> Option<Vec2> {
@@ -224,10 +184,7 @@ fn join(a: &Seg2, b: &Seg2, near: Vec2, tolerance: f64) -> Option<Vec2> {
         }
         (None, None) => return Some(near),
     }
-    points
-        .into_iter()
-        .filter(|p| p.dist(near) <= tolerance)
-        .min_by(|a, b| a.dist(near).total_cmp(&b.dist(near)))
+    points.into_iter().filter(|p| p.dist(near) <= tolerance).min_by(|a, b| a.dist(near).total_cmp(&b.dist(near)))
 }
 
 /// Recover a section from certified circle hints and fall back to its independently fitted source loop.
@@ -242,16 +199,10 @@ fn fitted(points: &[Vec2], models: &[Circle], tolerance: f64, epsilon: f64) -> L
     let ring = ring_at_sharpest_corner(&points);
     // A whole circle has no preferred seam.
     for &model in models {
-        if let Some(Seg2::Arc {
-            center,
-            radius,
-            sweep,
-            ..
-        }) = arc(&ring, model, tolerance, epsilon)
+        if let Some(Seg2::Arc { center, radius, sweep, .. }) = arc(&ring, model, tolerance, epsilon)
+            && (sweep.abs() - std::f64::consts::TAU).abs() < 1e-5
         {
-            if (sweep.abs() - std::f64::consts::TAU).abs() < 1e-5 {
-                return circle(center, radius);
-            }
+            return circle(center, radius);
         }
     }
     let mut at = 0;
@@ -303,25 +254,12 @@ fn fitted(points: &[Vec2], models: &[Circle], tolerance: f64, epsilon: f64) -> L
     for (segment, (&a, &b)) in segs.iter().zip(ends) {
         match segment {
             Seg2::Line { .. } => out.push(Seg2::Line { a, b }),
-            Seg2::Arc {
-                center,
-                radius,
-                sweep,
-                ..
-            } => {
+            Seg2::Arc { center, radius, sweep, .. } => {
                 let start = det::atan2((a - *center).y, (a - *center).x);
                 let end = det::atan2((b - *center).y, (b - *center).x);
-                let angle = if *sweep > 0. {
-                    (end - start).rem_euclid(std::f64::consts::TAU)
-                } else {
-                    -(start - end).rem_euclid(std::f64::consts::TAU)
-                };
-                out.push(Seg2::Arc {
-                    center: *center,
-                    radius: *radius,
-                    start,
-                    sweep: angle,
-                });
+                let angle =
+                    if *sweep > 0. { (end - start).rem_euclid(std::f64::consts::TAU) } else { -(start - end).rem_euclid(std::f64::consts::TAU) };
+                out.push(Seg2::Arc { center: *center, radius: *radius, start, sweep: angle });
             }
             _ => return original,
         }
@@ -336,32 +274,17 @@ fn line_distance(a: Vec2, b: Vec2, p: Vec2) -> f64 {
 /// Certify projected polygon coverage against line or circular walls, including chord and angular bounds.
 pub(super) fn certified(points: &[Vec2], curves: &[Seg2], tolerance: f64) -> bool {
     curves.iter().any(|curve| match curve {
-        Seg2::Line { a, b } => points
-            .iter()
-            .all(|p| line_distance(*a, *b, *p) <= tolerance),
-        Seg2::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } => {
+        Seg2::Line { a, b } => points.iter().all(|p| line_distance(*a, *b, *p) <= tolerance),
+        Seg2::Arc { center, radius, start, sweep } => {
             if points.iter().any(|p| p.dist(*center) > radius + tolerance) {
                 return false;
             }
             let mut minimum = f64::INFINITY;
-            for (&a, &b) in points
-                .iter()
-                .zip(points.iter().cycle().skip(1))
-                .take(points.len())
-            {
+            for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)).take(points.len()) {
                 minimum = minimum.min(line_distance(a, b, *center));
             }
             if points.len() == 3 {
-                let mut signs = points
-                    .iter()
-                    .zip(points.iter().cycle().skip(1))
-                    .take(3)
-                    .map(|(a, b)| (*b - *a).cross(*center - *a));
+                let mut signs = points.iter().zip(points.iter().cycle().skip(1)).take(3).map(|(a, b)| (*b - *a).cross(*center - *a));
                 let first = signs.next().unwrap_or(0.);
                 if first.abs() > 1e-14 && signs.all(|s| s * first > 0.) {
                     minimum = 0.;
@@ -373,18 +296,8 @@ pub(super) fn certified(points: &[Vec2], curves: &[Seg2], tolerance: f64) -> boo
             let full = curves
                 .iter()
                 .filter_map(|s| {
-                    if let Seg2::Arc {
-                        center: c,
-                        radius: r,
-                        sweep: w,
-                        ..
-                    } = s
-                    {
-                        if c.dist(*center) < 1e-8 && (*r - radius).abs() < 1e-8 {
-                            Some(w.abs())
-                        } else {
-                            None
-                        }
+                    if let Seg2::Arc { center: c, radius: r, sweep: w, .. } = s {
+                        if c.dist(*center) < 1e-8 && (*r - radius).abs() < 1e-8 { Some(w.abs()) } else { None }
                     } else {
                         None
                     }
@@ -394,18 +307,14 @@ pub(super) fn certified(points: &[Vec2], curves: &[Seg2], tolerance: f64) -> boo
             if full {
                 return true;
             }
-            if points
-                .iter()
-                .any(|p| distance_to_segment(curve, *p) > tolerance)
-            {
+            if points.iter().any(|p| distance_to_segment(curve, *p) > tolerance) {
                 return false;
             }
             let angular = tolerance / radius.max(tolerance);
             let mut angles = Vec::new();
             for p in points {
                 let d = *p - *center;
-                let mut angle = ((det::atan2(d.y, d.x) - start) * sweep.signum())
-                    .rem_euclid(std::f64::consts::TAU);
+                let mut angle = ((det::atan2(d.y, d.x) - start) * sweep.signum()).rem_euclid(std::f64::consts::TAU);
                 if angle > std::f64::consts::TAU - angular {
                     angle -= std::f64::consts::TAU;
                 }
@@ -414,8 +323,7 @@ pub(super) fn certified(points: &[Vec2], curves: &[Seg2], tolerance: f64) -> boo
                 }
                 angles.push(angle);
             }
-            angles.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-                - angles.iter().copied().fold(f64::INFINITY, f64::min)
+            angles.iter().copied().fold(f64::NEG_INFINITY, f64::max) - angles.iter().copied().fold(f64::INFINITY, f64::min)
                 <= std::f64::consts::PI / 6. + angular
         }
         _ => false,
@@ -425,23 +333,11 @@ pub(super) fn certified(points: &[Vec2], curves: &[Seg2], tolerance: f64) -> boo
 /// Recognize a bounded extrusion whose projected caps and walls match the hinted section curves.
 /// Returns `None` when applicability or a boundary, nesting, solid or volume certificate
 /// is not proved. Cancellation and unexpected construction errors propagate.
-pub(super) fn extrusion(
-    k: &mut Kernel,
-    mesh: &TriMesh,
-    axis: Vec3,
-    tolerance: f64,
-    models: &[Circle],
-) -> Result<Option<Brep>> {
+pub(super) fn extrusion(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, models: &[Circle]) -> Result<Option<Brep>> {
     if models.is_empty() {
         return Ok(None);
     }
-    let (lo, hi) = mesh
-        .positions
-        .iter()
-        .map(|p| p.dot(axis))
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), h| {
-            (a.min(h), b.max(h))
-        });
+    let (lo, hi) = mesh.positions.iter().map(|p| p.dot(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), h| (a.min(h), b.max(h)));
     let size = mesh.size();
     let epsilon = (size.max(1.) * 1e-7).min(tolerance * 0.01).max(1e-9);
     if hi - lo <= epsilon {
@@ -450,23 +346,14 @@ pub(super) fn extrusion(
     let Some(plane) = MeshPlane::from_normal(axis * lo, axis) else {
         return Ok(None);
     };
-    let (Some(lower), Some(upper)) = (
-        section(mesh, &plane, lo, epsilon),
-        section(mesh, &plane, hi, epsilon),
-    ) else {
+    let (Some(lower), Some(upper)) = (section(mesh, &plane, lo, epsilon), section(mesh, &plane, hi, epsilon)) else {
         return Ok(None);
     };
     if lower.len() != upper.len() {
         return Ok(None);
     }
-    let a: Vec<_> = lower
-        .iter()
-        .map(|p| fitted(p, models, tolerance, epsilon))
-        .collect();
-    let b: Vec<_> = upper
-        .iter()
-        .map(|p| fitted(p, models, tolerance, epsilon))
-        .collect();
+    let a: Vec<_> = lower.iter().map(|p| fitted(p, models, tolerance, epsilon)).collect();
+    let b: Vec<_> = upper.iter().map(|p| fitted(p, models, tolerance, epsilon)).collect();
     let count = |p: &[Loop2]| p.iter().map(|p| p.segs.len()).sum::<usize>();
     let loops = if count(&a) <= count(&b) { a } else { b };
     let curves: Vec<_> = loops.iter().flat_map(|p| p.segs.iter().copied()).collect();
@@ -481,12 +368,7 @@ pub(super) fn extrusion(
             let matches: Vec<_> = loops
                 .iter()
                 .enumerate()
-                .filter(|(_, lp)| {
-                    raw.iter()
-                        .zip(raw.iter().cycle().skip(1))
-                        .take(raw.len())
-                        .all(|(&a, &b)| certified(&[a, b], &lp.segs, tolerance))
-                })
+                .filter(|(_, lp)| raw.iter().zip(raw.iter().cycle().skip(1)).take(raw.len()).all(|(&a, &b)| certified(&[a, b], &lp.segs, tolerance)))
                 .map(|(i, _)| i)
                 .collect();
             let [index] = matches.as_slice() else {
@@ -504,20 +386,10 @@ pub(super) fn extrusion(
         }
     }
     for t in &mesh.triangles {
-        let Some(points) = t
-            .iter()
-            .map(|&i| mesh.positions.get(i as usize).copied())
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some(points) = t.iter().map(|&i| mesh.positions.get(i as usize).copied()).collect::<Option<Vec<_>>>() else {
             return Err(invalid("missing analytic section vertex"));
         };
-        if points
-            .iter()
-            .all(|p| (p.dot(axis) - lo).abs() <= epsilon * 3.)
-            || points
-                .iter()
-                .all(|p| (p.dot(axis) - hi).abs() <= epsilon * 3.)
-        {
+        if points.iter().all(|p| (p.dot(axis) - lo).abs() <= epsilon * 3.) || points.iter().all(|p| (p.dot(axis) - hi).abs() <= epsilon * 3.) {
             continue;
         }
         let projected: Vec<_> = points.iter().map(|p| plane.to_local(*p)).collect();
