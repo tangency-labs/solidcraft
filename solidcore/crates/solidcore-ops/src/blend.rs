@@ -1115,8 +1115,10 @@ struct Made {
 /// patch has no face is [`Error::Unsupported`]. With `overflow`, a stop for overflowing blends
 /// fills `stopped`.
 ///
-/// A single open round first places any cylinder seam whose boundary meets the selection at
-/// an end ([`seam_turns_for_open_round`], #24782). The round is built in that chart once.
+/// A single open round beside a cylinder seam whose boundary meets the selection at an end runs
+/// first on `b` as it is, kept only when it builds; when it is refused, the seam is placed
+/// ([`seam_turns_for_open_round`], #24782) and the round built in that chart once. The turned
+/// chart can break a face whose loop meets the selection (#20532), so it is the fallback.
 ///
 /// Otherwise, a pass beside a cylinder whose seam may lie in the band the blend covers (solidcore#3459)
 /// runs first on `b` as it is, exactly as one with no such cylinder. Only when that pass fails
@@ -1149,6 +1151,16 @@ fn pass(
         {
             let turns = seam_turns_for_open_round(k, b, p.edges)?;
             if !turns.is_empty() {
+                let (given, note) = (stopped.clone(), crate::session::note());
+                let first = b.with_rollback(
+                    |b| pass_on(k, b, p.clone(), stopped, &[], None),
+                    |r| matches!(r, Ok(Ok(_))),
+                )?;
+                if first.is_ok() {
+                    return Ok(first);
+                }
+                *stopped = given;
+                crate::session::note_back(note);
                 return pass_turning_seams(k, b, p, stopped, turns);
             }
         }
