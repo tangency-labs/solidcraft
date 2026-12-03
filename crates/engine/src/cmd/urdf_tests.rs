@@ -1565,6 +1565,33 @@ fn a_folder_prefix_creates_the_folder_and_the_meshes_are_in_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn default_meshes_stay_in_relative_and_symlinked_export_folders() {
+    let cwd = std::env::current_dir().unwrap();
+    let temp = tempfile::tempdir_in(&cwd).unwrap();
+    let relative = temp.path().join("relative");
+    let linked = temp.path().join("linked");
+    let physical = temp.path().join("physical");
+    std::fs::create_dir(&relative).unwrap();
+    std::fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, &linked).unwrap();
+
+    let mut session = two_cubes();
+    for (destination, folder) in [(relative.strip_prefix(&cwd).unwrap(), &relative), (linked.as_path(), &physical)] {
+        let path = destination.join("robot.urdf");
+        run(&mut session, "file.export", json!({"path": path.to_string_lossy()}));
+        let xml = std::fs::read_to_string(folder.join("robot.urdf")).unwrap();
+        assert!(xml.contains(r#"filename="robot-A.stl""#), "{xml}");
+        assert!(xml.contains(r#"filename="robot-B.stl""#), "{xml}");
+        let mut files: Vec<_> = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, ["robot-A.stl", "robot-B.stl", "robot.urdf"]);
+    }
+    assert!(!temp.path().join("robot-A.stl").exists());
+    assert!(!temp.path().join("robot-B.stl").exists());
+}
+
 #[test]
 fn a_nested_folder_prefix_without_a_trailing_slash_is_a_name_start_in_that_folder() {
     let (dir, _, xml) = export_with_prefix("prefix-name", "robot.urdf", "out/parts/v1_");
