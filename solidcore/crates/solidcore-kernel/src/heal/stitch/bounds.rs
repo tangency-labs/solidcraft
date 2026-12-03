@@ -214,18 +214,64 @@ fn validate(n: &Nurbs, range: Ivl) -> Result<()> {
     Ok(())
 }
 
-/// The exact rational polynomial on one nonempty knot span, evaluated in intervals.
-fn piece(n: &Nurbs, span: usize, t: Ivl) -> Result<Box3> {
+/// Exact rational B-spline polynomial on one nonempty knot span `[a, b]`, evaluated in intervals
+/// over `t` after subtracting an `anchor` (either `shift` when supplied, or the first active
+/// control point when `shift` is `None`) via Boehm/de Boor blossoming (`t.lo` then `t.hi`
+/// inserted `p` times) so origin-distance rounding never bloats small spans.
+fn piece_blossom(n: &Nurbs, span: usize, t: Ivl, shift: Option<Point3>) -> Result<Box3> {
     let p = n.degree();
     let first = span
         .checked_sub(p)
         .ok_or_else(|| invalid("invalid spline span"))?;
+    let mut raw = Vec::new();
+    for j in 0..=p {
+        raw.push(homogeneous(at(n.cpts(), first + j)?)?);
+    }
+    let anchor = if let Some(origin) = shift {
+        origin
+    } else {
+        let h0 = at(&raw, 0)?;
+        let w0 = at(&h0, 3)?.lo;
+        Point3::new(
+            at(&h0, 0)?.lo / w0,
+            at(&h0, 1)?.lo / w0,
+            at(&h0, 2)?.lo / w0,
+        )
+    };
+    let anchor_box = point_box(anchor)?;
     let mut d = Vec::new();
     let mut min_weight = f64::INFINITY;
-    for j in 0..=p {
-        let h = homogeneous(at(n.cpts(), first + j)?)?;
-        min_weight = min_weight.min(at(&h, 3)?.lo);
-        d.push(h);
+    for h in raw {
+        let w = at(&h, 3)?;
+        min_weight = min_weight.min(w.lo);
+        let shifted = [
+            at(&h, 0)? - at(&anchor_box, 0)? * w,
+            at(&h, 1)? - at(&anchor_box, 1)? * w,
+            at(&h, 2)? - at(&anchor_box, 2)? * w,
+            w,
+        ];
+        d.push(shifted);
+    }
+    if p == 0 {
+        let h = at(&d, 0)?;
+        let w = at(&h, 3)?;
+        let local = [at(&h, 0)? / w, at(&h, 1)? / w, at(&h, 2)? / w];
+        let out = if shift.is_some() {
+            local
+        } else {
+            core::array::from_fn(|i| axis(anchor_box, i) + axis(local, i))
+        };
+        if !out.into_iter().all(finite) {
+            return Err(invalid("curve enclosure overflows"));
+        }
+        return Ok(out);
+    }
+    let u = Ivl::from(t.lo);
+    let v = Ivl::from(t.hi);
+    // 1. Insert `t.lo` `p` times into the span to get B-spline CPs `q` on `[t.lo, k_{span+1}]`.
+    let mut q = vec![[Ivl::from(0.0); 4]; p + 1];
+    if let (Some(slot), Some(&val)) = (q.get_mut(p), d.get(p)) {
+        *slot = val;
     }
     for r in 1..=p {
         for j in (r..=p).rev() {
@@ -235,7 +281,7 @@ fn piece(n: &Nurbs, span: usize, t: Ivl) -> Result<Box3> {
             if denominator.lo <= 0.0 {
                 return Err(invalid("unproved knot denominator"));
             }
-            let alpha = (t - Ivl::from(at(n.knots(), i)?)) / denominator;
+            let alpha = (u - Ivl::from(at(n.knots(), i)?)) / denominator;
             // On the selected span, the exact alpha is in [0, 1]. Intersecting
             // with that proved range removes rounding spill, not geometric error.
             let alpha = Ivl::new(alpha.lo.max(0.0), alpha.hi.min(1.0));
@@ -252,19 +298,66 @@ fn piece(n: &Nurbs, span: usize, t: Ivl) -> Result<Box3> {
             *d.get_mut(j)
                 .ok_or_else(|| invalid("invalid spline workspace"))? = value;
         }
+        if let (Some(slot), Some(&val)) = (q.get_mut(p - r), d.get(p)) {
+            *slot = val;
+        }
     }
-    let h = at(&d, p)?;
-    // Positive basis functions sum to one, so W is at least the least active weight.
-    let w = at(&h, 3)?;
-    let w = Ivl::new(w.lo.max(min_weight), w.hi);
-    if !finite(w) || w.lo <= 0.0 {
-        return Err(invalid("unproved spline denominator"));
+    // 2. Insert `t.hi` `p` times to read off the Bézier CPs of `[t.lo, t.hi]`.
+    let mut bezier = Vec::new();
+    bezier.push(at(&q, 0)?);
+    for r in 1..=p {
+        for j in (r..=p).rev() {
+            let k_right = at(n.knots(), span + j - r + 1)?;
+            let denominator = Ivl::from(k_right) - u;
+            let alpha = if denominator.lo <= 0.0 {
+                Ivl::from(0.0)
+            } else {
+                let a = (v - u) / denominator;
+                Ivl::new(a.lo.max(0.0), a.hi.min(1.0))
+            };
+            if !finite(alpha) {
+                return Err(invalid("invalid spline parameter enclosure"));
+            }
+            let left = at(&q, j - 1)?;
+            let right = at(&q, j)?;
+            let value = core::array::from_fn(|axis| {
+                let a = left.get(axis).copied().unwrap_or(Ivl::whole());
+                let b = right.get(axis).copied().unwrap_or(Ivl::whole());
+                (Ivl::from(1.0) - alpha) * a + alpha * b
+            });
+            *q.get_mut(j)
+                .ok_or_else(|| invalid("invalid spline workspace"))? = value;
+        }
+        bezier.push(at(&q, r)?);
     }
-    let result = [at(&h, 0)? / w, at(&h, 1)? / w, at(&h, 2)? / w];
+    let mut hull: Option<Box3> = None;
+    for b in bezier {
+        let w = at(&b, 3)?;
+        let w = Ivl::new(w.lo.max(min_weight), w.hi);
+        if !finite(w) || w.lo <= 0.0 {
+            return Err(invalid("unproved spline denominator"));
+        }
+        let pt = [at(&b, 0)? / w, at(&b, 1)? / w, at(&b, 2)? / w];
+        hull = Some(match hull {
+            None => pt,
+            Some(old) => hull3(old, pt),
+        });
+    }
+    let local = hull.ok_or_else(|| invalid("invalid spline span"))?;
+    let result = if shift.is_some() {
+        local
+    } else {
+        core::array::from_fn(|i| axis(anchor_box, i) + axis(local, i))
+    };
     if !result.into_iter().all(finite) {
         return Err(invalid("curve enclosure overflows"));
     }
     Ok(result)
+}
+
+/// The exact rational polynomial on one nonempty knot span, evaluated in intervals.
+fn piece(n: &Nurbs, span: usize, t: Ivl) -> Result<Box3> {
+    piece_blossom(n, span, t, None)
 }
 
 fn spline_box(n: &Nurbs, range: Ivl) -> Result<Box3> {
@@ -1327,6 +1420,58 @@ pub(crate) fn point_at_curve(point: Point3, curve: &Curve, parameter: f64) -> Re
 /// `[0, |p| + |q|]` even where `p = q`). The end boxes hold what the evaluation returns at a
 /// natural end, the end control point ([`spline_box`]), which no span holds on an unclamped end.
 pub(crate) fn curve_to_point(curve: &Curve, interval: &Extent1d, point: Point3) -> Result<f64> {
+    if !matches!(
+        curve.kind(),
+        CurveKind::Line(_)
+            | CurveKind::Conic(_)
+            | CurveKind::Hermite(_)
+            | CurveKind::Composite(_)
+            | CurveKind::CrvOnSurf(_)
+            | CurveKind::Iso(_)
+            | CurveKind::TangentField(_)
+    ) {
+        if let Some(n) = rational_base(curve)? {
+            let range = checked_range([interval.min(), interval.max()])?;
+            validate(n, range)?;
+            let p = point_box(point)?;
+            let mut far = 0.0_f64;
+            let count = n.cpts().len();
+            for (end, index) in [
+                (at(n.knots(), n.degree())?, 0),
+                (at(n.knots(), count)?, count - 1),
+            ] {
+                if range.lo <= end && end <= range.hi {
+                    let pt = control_point_box(at(n.cpts(), index)?)?;
+                    far = far.max(norm(difference(pt, p))?);
+                }
+            }
+            let mut covered = false;
+            for (span, pair) in n.knots().windows(2).enumerate() {
+                let [ka, kb] = pair else {
+                    continue;
+                };
+                if span < n.degree()
+                    || span >= count
+                    || ka >= kb
+                    || *kb < range.lo
+                    || *ka > range.hi
+                {
+                    continue;
+                }
+                covered = true;
+                let t = Ivl::new(range.lo.max(*ka), range.hi.min(*kb));
+                let delta = piece_blossom(n, span, t, Some(point))?;
+                far = far.max(norm(delta)?);
+            }
+            if !covered {
+                return Err(invalid("no knot span covers the curve interval"));
+            }
+            if !far.is_finite() {
+                return Err(invalid("non-finite curve-to-point bound"));
+            }
+            return Ok(far);
+        }
+    }
     let p = point_box(point)?;
     let ends = [interval.min(), interval.max()]
         .into_iter()
@@ -2570,5 +2715,37 @@ mod tests {
         assert!(curve_box_at(&c, t, MAX_GEOMETRY_NESTING - 1).is_ok());
         assert!(curve_box_at(&c, t, MAX_GEOMETRY_NESTING).is_err());
         assert!(curve_rate(&c, t, MAX_GEOMETRY_NESTING).is_err());
+    }
+
+    #[test]
+    fn tiny_arc_far_from_origin_stays_tight_to_chord_midpoint() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::eval::vec::VecExt;
+        let k = Kernel::default();
+        let circle: Curve = Ellipse::new_circle(
+            &k,
+            Point3::new(125.0, 110.0, 125.0),
+            Vec3::new(0.77, 0.0, -0.63).normalized().unwrap(),
+            Vec3::new(-0.63, 0.0, -0.77).normalized().unwrap(),
+            Extent1d::from_min_max(0.0, 360.0),
+            25.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap()
+        .into();
+        let ivl = Extent1d::from_min_max(0.99953, 0.999543);
+        let p0 = circle.evaluate_point(&k, ivl.min()).unwrap();
+        let p1 = circle.evaluate_point(&k, ivl.max()).unwrap();
+        let mid = Point3::new(
+            0.5 * (p0.x + p1.x),
+            0.5 * (p0.y + p1.y),
+            0.5 * (p0.z + p1.z),
+        );
+        let chord = p0.distance(p1);
+        let bound = curve_to_point(&circle, &ivl, mid).unwrap();
+        assert!(
+            bound.is_finite() && bound <= 0.75 * chord,
+            "bound {bound:e} vs chord {chord:e}"
+        );
     }
 }
