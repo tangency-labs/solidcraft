@@ -3786,13 +3786,7 @@ mod header_report_tests {
         let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
         let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
-        let expected = tr!(
-            language,
-            "ui.exported_with_warnings",
-            path = &path,
-            count = "1",
-            warning = &stitch
-        );
+        let expected = tr!(language, "ui.exported_with_warnings", path = &path, count = "1", warning = &stitch);
         assert_eq!(line, expected + &skipped);
     }
 
