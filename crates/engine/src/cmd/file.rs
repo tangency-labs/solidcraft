@@ -3880,12 +3880,20 @@ fn export_to(
 /// Writes the file and replies; `proof_notes` are the blends an exact export could not prove
 /// ([`prove_for_export`]), reported after what the exporter skipped.
 fn write_export_reply(path: &str, format: Format, bytes: &[u8], mut warnings: Vec<String>, proof_notes: Vec<String>) -> Result<Value> {
-    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_file(path, bytes)?;
     let skipped = skipped_from_warnings(&warnings);
     warnings.extend(proof_notes);
     let reply =
         ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), skipped, warnings, ..ExportResult::default() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
+fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
+    if solidcraft_doc::progress::cancelled() {
+        return Err(EngineError::Cancelled("export".into()));
+    }
+    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
 /// For a design with Certify Geometry on: proves the unchecked blend faces of the bodies an exact
@@ -3986,7 +3994,7 @@ fn write_laid(
     let (bytes, notes) =
         solidcraft_io::export_with_parts_noted(&state, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())?;
     laid.warnings.extend(notes);
-    solidcraft_io::vfs::write(path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_file(path, &bytes)?;
     Ok((bytes.len(), laid))
 }
 
