@@ -114,7 +114,17 @@ fn blended(b: &Body, kind: Blend, size: f64, at: [f64; 3]) -> Result<(f64, usize
 
 /// `kind` of `size` on edge `e` of `b`: its volume and its face count.
 fn blended_edge(b: &Body, kind: Blend, size: f64, e: usize) -> Result<(f64, usize), String> {
-    blend(b, kind, &[e], &[size], &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
+    blended_edges(b, kind, size, &[e])
+}
+
+/// `kind` of `size` on the edges `edges` of `b`: its volume and its face count.
+fn blended_edges(
+    b: &Body,
+    kind: Blend,
+    size: f64,
+    edges: &[usize],
+) -> Result<(f64, usize), String> {
+    blend(b, kind, edges, &[size], &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
     b.check_solid().map_err(|e| format!("{e:?}"))?;
     if !b.check(CheckLevel::All).unwrap().is_valid() {
         return Err("invalid".into());
@@ -292,7 +302,9 @@ fn mouth_top(turn: f64, off: f64) -> [f64; 3] {
 
 /// A round or chamfer of 0.3 on the mouth of a blind radial hole whose wall passes 1e-5 from the
 /// cylinder's seam builds the solid its twin a quarter turn round builds (solidcore#3474: both
-/// were refused as `NoRoom`): the same volume and face count, a valid body.
+/// were refused as `NoRoom`): the same volume and face count, a valid body. The cut leaves the
+/// mouth touching the seam within the body's tolerance, split there in two: picked by its top
+/// piece alone (the session runs it on into the other, #2864) or by both.
 #[test]
 fn a_blend_on_a_hole_s_mouth_a_hair_off_the_seam_equals_its_twin() {
     all_fixes();
@@ -300,25 +312,26 @@ fn a_blend_on_a_hole_s_mouth_a_hair_off_the_seam_equals_its_twin() {
     let mut failed = Vec::new();
     for kind in [Blend::Round, Blend::Chamfer] {
         let twin = radial_hole(90.0, off);
-        let reference = blended_edge(
-            &twin,
-            kind,
-            0.3,
-            edge_within(&twin, mouth_top(90.0, off), 1e-5),
-        )
-        .unwrap_or_else(|e| panic!("{kind:?} on the twin a quarter turn round: {e}"));
-        let body = radial_hole(0.0, off);
-        match blended_edge(
-            &body,
-            kind,
-            0.3,
-            edge_within(&body, mouth_top(0.0, off), 1e-5),
-        ) {
-            Ok(got) if rel(got.0, reference.0) < 1e-7 && got.1 == reference.1 => {}
-            Ok(got) => failed.push(format!(
-                "{kind:?}: {got:?} against the twin's {reference:?}"
-            )),
-            Err(e) => failed.push(format!("{kind:?}: {e}")),
+        let picked = edge_within(&twin, mouth_top(90.0, off), 1e-5);
+        let reference = blended_edges(&twin, kind, 0.3, &[picked])
+            .unwrap_or_else(|e| panic!("{kind:?} on the twin a quarter turn round: {e}"));
+        for whole in [false, true] {
+            let body = radial_hole(0.0, off);
+            let top = edge_within(&body, mouth_top(0.0, off), 1e-5);
+            let picks = if whole {
+                solidcore_ops::tangent_chain(&body, None, &[top], &[], 2f64.to_radians())
+                    .unwrap()
+                    .members
+            } else {
+                vec![top]
+            };
+            match blended_edges(&body, kind, 0.3, &picks) {
+                Ok(got) if rel(got.0, reference.0) < 1e-7 && got.1 == reference.1 => {}
+                Ok(got) => failed.push(format!(
+                    "{kind:?} on {picks:?}: {got:?} against the twin's {reference:?}"
+                )),
+                Err(e) => failed.push(format!("{kind:?} on {picks:?}: {e}")),
+            }
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
