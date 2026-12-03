@@ -3,6 +3,15 @@
 //! something names its binary, gets a `[[test]]` of its own in Cargo.toml):
 //! `every_test_file_is_built` fails until it does.
 
+/// Fixtures the sketch tests share (tests/support/).
+mod support;
+
+/// Renders a harness frame to an image (tests/support/raster.rs, which takes `Harness` from here).
+#[path = "support/raster.rs"]
+mod raster;
+
+use solidcraft_ui_egui::scenario::Harness;
+
 #[path = "assistant_render.rs"]
 mod assistant_render;
 #[path = "browser_search.rs"]
