@@ -2567,8 +2567,9 @@ fn sweep_about(
 /// - **Inside out:** the end rows (iso curves at the ends of the linear direction) are
 ///   circles about the axis; the NURBS's linear direction runs from the first to the last
 ///   along the axis or against it, and its sweep turns about the axis one way or the other
-///   (read at the first row's first two control points, which a rational quadratic arc's span
-///   of under 180 degrees keeps on its own side). The cone is inside out where the two
+///   (read at the first two control points of the end row farther from the axis, which a
+///   rational quadratic arc's span of under 180 degrees keeps on its own side; a cone's apex
+///   row, on the axis, shows no turn). The cone is inside out where the two
 ///   disagree, and its STEP z is then against the linear direction, so that the sweep always
 ///   turns counter-clockwise about it.
 /// - **Frame and sweep:** x is the first meridian's direction from the axis (each meridian's
@@ -2579,9 +2580,8 @@ fn sweep_about(
 ///   from and along the axis.
 ///
 /// Nothing is proved here: the caller proves the support's numbers on the result
-/// ([`AnalyticSupport::build`]). `None` where the form is not rational of degree 1 by 2, an
-/// end row lies on the axis where its turn or a meridian is read, or the rows do not stand
-/// apart along the axis.
+/// ([`AnalyticSupport::build`]). `None` where the form is not rational of degree 1 by 2, both
+/// end rows lie on the axis, or the rows do not stand apart along the axis.
 ///
 /// # Errors
 ///
@@ -2624,7 +2624,9 @@ fn cone_conventions_on(
         let s = p - o;
         s - z * s.dot(z)
     };
-    let (Some(&f0), Some(&f1), Some(&l0)) = (first.first(), first.get(1), last.first()) else {
+    let (Some(&f0), Some(&f1), Some(&l0), Some(&l1)) =
+        (first.first(), first.get(1), last.first(), last.get(1))
+    else {
         return Ok(None);
     };
     let (h_first, h_last) = (height_of(f0), height_of(l0));
@@ -2633,7 +2635,12 @@ fn cone_conventions_on(
         return Ok(None);
     }
     let along = if h_last > h_first { 1.0 } else { -1.0 };
-    let turn = radial(f0).cross(radial(f1)).dot(z);
+    // on the end row farther from the axis: a cone's apex row lies on it (a drill point)
+    let turn = if radial(f0).length() >= radial(l0).length() {
+        radial(f0).cross(radial(f1)).dot(z)
+    } else {
+        radial(l0).cross(radial(l1)).dot(z)
+    };
     if turn == 0.0 || !turn.is_finite() {
         return Ok(None);
     }
