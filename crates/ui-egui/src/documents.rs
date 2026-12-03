@@ -2228,10 +2228,38 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
     s.path.is_none() && s.doc.features.is_empty() && s.doc.params.is_empty() && s.doc.components.is_empty() && !s.is_dirty()
 }
 
+/// Whether [`adopt`] may replace the active blank design in place rather than opening a new tab.
+/// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab.
+fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
+    if !active_is_blank(app) {
+        return false;
+    }
+    if app.agent_chat.following_document {
+        return true;
+    }
+    let chat = &app.agent_chat;
+    let has_user_item = chat.items.iter().any(|i| matches!(i, crate::agent_chat::Item::User { .. }));
+    let busy_starting = chat.state() == crate::agent_chat::State::Starting && has_user_item;
+    if app.preferences.agent_shared_session {
+        let on_active = crate::agent_chat::is_turn_on_active_tab(app);
+        let active_turn_here = chat.has_active_turn() && on_active;
+        let busy_here = chat.state() == crate::agent_chat::State::Busy && on_active;
+        let held_here = chat.has_held() && on_active;
+        return !active_turn_here && !busy_here && !busy_starting && !chat.has_queued() && !held_here && !app.chat_jobs.is_busy();
+    }
+    !chat.has_active_turn()
+        && chat.state() != crate::agent_chat::State::Busy
+        && !busy_starting
+        && !chat.has_queued()
+        && chat.pending.is_empty()
+        && !chat.has_held()
+        && !app.chat_jobs.is_busy()
+}
+
 /// Show `session` (a design built or read elsewhere): in place of a blank active design,
 /// otherwise in a new tab. Whether it is shown (no tab left for it: the status says so).
 pub fn adopt(app: &mut SolveApp, session: Session) -> bool {
-    if active_is_blank(app) {
+    if can_replace_blank_on_adopt(app) {
         take_in_active(app, session, true)
     } else if let Err(e) = open_tab(app, session) {
         app.set_status(e, true);
@@ -2452,12 +2480,14 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
 
 /// The active design as its file holds it (`document.export`): what a host that keeps the files
 /// itself writes (#8517). `text` is the design's JSON, the same a `.json` design file holds, and
-/// `revision` is the one `document.revision` names this state by.
+/// `revision` is the one `document.revision` names this state by, and `document_id` the id it
+/// gives for this design.
 pub fn export(app: &mut SolveApp) -> Result<Value, String> {
     let revision = app.session.design_revision();
     let design = app.session.design();
     let text = String::from_utf8(solidcraft_engine::io::write_design(&design).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok(json!({"name": design.name, "revision": revision, "dirty": app.session.is_dirty(), "format": "json", "text": text}))
+    let id = &app.session.document_id;
+    Ok(json!({"document_id": id, "name": design.name, "revision": revision, "dirty": app.session.is_dirty(), "format": "json", "text": text}))
 }
 
 /// Replace the active design with one a host kept (`document.import {text, name?}`): the text of
@@ -2637,6 +2667,9 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         // boundary targets the new blank session rather than the closed one (Part of #23624).
         let following = app.agent_chat.following_document;
         if !following {
+            if app.preferences.agent_shared_session && app.agent_chat.is_busy_on_tab(closing_tab) {
+                crate::agent_chat::leave_document(app);
+            }
             reset_chat(app);
         }
         if let Some(a) = app.autosave.as_mut().and_then(|a| a.active.take()) {
@@ -2704,15 +2737,25 @@ pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
     app.pre_sketch_component = None;
 }
 
-/// A replacement starts a fresh conversation, unless the current chat itself requested it.
+/// A replacement starts a fresh conversation, unless the current chat itself requested it
+/// (or a shared-session turn is active or queued across tabs).
 pub(crate) fn reset_chat(app: &mut SolveApp) {
     if app.agent_chat.following_document {
         crate::agent_chat::continue_in_document(app);
         return;
     }
     if app.preferences.agent_shared_session {
-        crate::agent_chat::leave_document(app);
+        let keep_turn = app.agent_chat.has_active_turn()
+            || app.agent_chat.state() == crate::agent_chat::State::Busy
+            || app.agent_chat.has_queued()
+            || !app.agent_chat.pending.is_empty()
+            || app.agent_chat.has_held()
+            || crate::agent_chat::is_busy_in_background(app);
         app.docs.parked_agent_chat = None;
+        if keep_turn {
+            return;
+        }
+        crate::agent_chat::leave_document(app);
         crate::agent_chat::continue_in_document(app);
         return;
     }

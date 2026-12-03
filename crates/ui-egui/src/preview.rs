@@ -878,6 +878,14 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
         return;
     }
+    // Do not turn a half-typed joint offset into a preview refusal. In particular,
+    // drawing the refusal scrolls the form away from the active editor.
+    if crate::dialogs_assembly::pending_offset(app, ctx) {
+        if app.preview.error.take().is_some() {
+            app.preview.shown_key = None;
+        }
+        return;
+    }
     crate::dialogs_assembly::update_alignment_order(app);
     app.preview.retain_joint_pose = app.dialog.as_ref().is_some_and(|d| d.preview_enabled && crate::dialogs_assembly::alignment_dialog(d));
     // A Mirror's operation follows whether a copy meets the body it was made from: Join when one
@@ -1189,7 +1197,11 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             Ok(b)
         }
         None => {
-            let p = s.preview(cmds).map_err(|e| e.to_string())?;
+            let p = match crate::dialogs::pattern_edit_all_copies(cmds) {
+                Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)),
+                None => s.preview(cmds),
+            }
+            .map_err(|e| e.to_string())?;
             let guard =
                 |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
             let mut combine = combine_of(cmds);
