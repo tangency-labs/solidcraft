@@ -6467,7 +6467,6 @@ name = "solidcraft-feature-drawing"
 version = "0.54.0"
 dependencies = [
  "cad-values",
- "solidcore-record",
  "solidcraft-geom",
  "solidcraft-math",
  "thiserror 2.0.21",
@@ -6483,7 +6482,6 @@ dependencies = [
  "solidcore-convert",
  "solidcore-record",
  "solidcraft-feature-holes",
- "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
@@ -6497,7 +6495,6 @@ dependencies = [
  "cad-values",
  "serde",
  "serde_json",
- "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
@@ -6524,7 +6521,6 @@ version = "0.54.0"
 dependencies = [
  "cad-values",
  "serde",
- "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
@@ -6552,7 +6548,6 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-record",
- "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
@@ -6567,7 +6562,6 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-record",
- "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",
  "thiserror 2.0.21",

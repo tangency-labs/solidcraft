@@ -13,6 +13,5 @@ workspace = true
 [dependencies]
 cad-values = { workspace = true }
 solidcraft-math = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-geom = { workspace = true }
 thiserror = { workspace = true }

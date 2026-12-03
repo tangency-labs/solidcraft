@@ -51,13 +51,13 @@ struct JointFrame {
 impl JointFrame {
     fn from_a(joint: &Joint, a: &Rigid2) -> Option<JointFrame> {
         let along = a.vector(joint.a.dir).normalized()?;
-        Some(JointFrame { origin: a.point(joint.a.origin), along, toward_b: right_of(along) })
+        Some(JointFrame { origin: a.point(joint.a.origin), along, toward_b: -along.perp() })
     }
 
     /// The frame seen from the `b` panel, whose anchor lies `offset` from the `a` one.
     fn from_b(joint: &Joint, b: &Rigid2, offset: f64) -> Option<JointFrame> {
         let along = b.vector(joint.b.dir).normalized()?;
-        let toward_b = right_of(along);
+        let toward_b = -along.perp();
         Some(JointFrame { origin: b.point(joint.b.origin) - toward_b * offset, along, toward_b })
     }
 
@@ -72,12 +72,6 @@ impl JointFrame {
     fn at(&self, along: f64, across: f64) -> Vec2 {
         self.origin + self.along * along + self.toward_b * across
     }
-}
-
-/// Rotated -90 degrees: with a panel's material on the left of an anchor, the other panel's
-/// side.
-fn right_of(v: Vec2) -> Vec2 {
-    Vec2::new(v.y, -v.x)
 }
 
 /// How far the `b` anchor lies from the `a` one in the flat, toward the `b` panel, for a joint
@@ -1121,13 +1115,8 @@ fn seg_param(s: &Seg2, k: usize, x: f64, at: Vec2) -> f64 {
 
 /// The point at `x` of a span of homogeneous points (see [`spans`]).
 fn span_point(c: &[[f64; 3]], x: f64) -> Option<Vec2> {
-    let [hx, hy, w] = *split(c, |p, q| toward(p, q, x)).0.last()?;
+    let [hx, hy, w] = *split(c, |p, q| Vec3::from(p).lerp(Vec3::from(q), x).into()).0.last()?;
     (w > 0.0).then(|| Vec2::new(hx / w, hy / w))
-}
-
-/// The homogeneous point `x` of the way from `p` to `q`.
-fn toward(p: [f64; 3], q: [f64; 3], x: f64) -> [f64; 3] {
-    [p[0] + (q[0] - p[0]) * x, p[1] + (q[1] - p[1]) * x, p[2] + (q[2] - p[2]) * x]
 }
 
 /// A Bézier's control points (or a Bernstein polynomial's coefficients) split by de Casteljau,
@@ -1240,7 +1229,7 @@ fn span_crossings(a: &[[f64; 3]], b: &[[f64; 3]], scale: f64) -> Vec<(f64, f64)>
     let margin = ROUNDING * scale;
     let points = |c: &[[f64; 3]]| c.iter().map(|h| (h[2] > 0.0).then(|| Vec2::new(h[0] / h[2], h[1] / h[2]))).collect::<Option<Vec<Vec2>>>();
     let mid = |r: [f64; 2]| 0.5 * (r[0] + r[1]);
-    let half = |p: [f64; 3], q: [f64; 3]| toward(p, q, 0.5);
+    let half = |p: [f64; 3], q: [f64; 3]| -> [f64; 3] { Vec3::from(p).lerp(Vec3::from(q), 0.5).into() };
     let mut out = Vec::new();
     let mut todo = vec![(a.to_vec(), [0.0, 1.0], b.to_vec(), [0.0, 1.0])];
     let mut looked = 0usize;

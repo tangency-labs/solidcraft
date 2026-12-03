@@ -41,9 +41,11 @@ use std::f64::consts::TAU;
 use crate::MAX_TEETH;
 use crate::Refused;
 use crate::mesh::Material;
-use crate::outline::{Outline, Piece, Point, Role, rotated};
+use crate::outline::{Outline, Piece, Role, rotated};
 use crate::pair::{Motion, Pair};
 use crate::teeth_error::{TeethFailure, Why};
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
 
 /// Which part gives up a tooth for the master spline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,11 +154,6 @@ pub(super) fn turned_piece(piece: &Piece, angle: f64) -> Piece {
     }
 }
 
-/// The angle of a point about the axis.
-fn angle_of(p: Point) -> f64 {
-    p[1].atan2(p[0])
-}
-
 /// The outline turned about its axis by `angle` (radians, counter-clockwise): the same pieces at
 /// their new places, with the same count of teeth and the same tolerance.
 pub fn turned(outline: &Outline, angle: f64) -> crate::Result<Outline> {
@@ -211,7 +208,7 @@ impl Period {
         };
         let pitch = outline.pitch_angle();
         let pieces = tooth.iter().skip(at).cloned().chain(tooth.iter().take(at).map(|p| turned_piece(p, pitch))).collect();
-        Ok(Period { pieces, start: angle_of(first), radius, pitch, teeth: outline.teeth() })
+        Ok(Period { pieces, start: Vec2::from(first).angle(), radius, pitch, teeth: outline.teeth() })
     }
 
     /// The number of the period that holds the angle `angle`, counted from this one.
