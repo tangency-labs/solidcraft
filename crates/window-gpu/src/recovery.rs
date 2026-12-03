@@ -194,6 +194,21 @@ mod tests {
         assert_eq!(white, vec![7, 11]);
     }
 
+    #[test]
+    fn surface_configuration_requires_a_completed_error_free_scope() {
+        use crate::painter::surface_configuration_succeeded;
+        use std::task::Poll;
+
+        assert!(surface_configuration_succeeded(Poll::Ready(None)));
+        let description = "Failed to wait for GPU to come idle before reconfiguring the Surface";
+        let error = crate::wgpu::Error::Validation { source: description.into(), description: description.into() };
+        assert!(!surface_configuration_succeeded(Poll::Ready(Some(error))));
+        // Pending used to be treated as Ready(None), allowing acquisition even though the
+        // configure's validation result was unknown. No GPU or driver timing is needed here.
+        assert!(!surface_configuration_succeeded(Poll::Pending));
+        assert!(surface_configuration_succeeded(Poll::Ready(None)), "a later successful configure can draw again");
+    }
+
     /// #25217: the UI's frame uploaded on a lost device skips the frame instead of ending the app
     /// with egui-wgpu's "Failed to create staging buffer". Needs a graphics adapter; skipped
     /// without one.
