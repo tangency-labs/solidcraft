@@ -6902,6 +6902,64 @@ fn a_crowded_cell_finds_what_testing_every_pair_finds() {
     assert!(tests * 5 < tests_every, "{tests} of {tests_every}");
 }
 
+/// Chords too long for a crowded cell's finer grid leave it out (SolidCraft #26049): 200 lines
+/// lying on each other across most of one cell would each cover most of its finer cells, so the
+/// cell tests every pair, as it always did, and finds the same. The finer grid's room is bounded
+/// by the chords it holds.
+#[test]
+fn chords_long_for_the_finer_grid_are_tested_as_before() {
+    let def = prepare(&cuboid([0.; 3], [1.; 3]), &Options::default()).unwrap();
+    let scene = [identity(0, [0.; 3])];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let defs = [def];
+    let ctx = context(&defs, &scene, &view, &Options::default(), &never).unwrap();
+    // One line sets the scene's extent, so the others all lie in the grid's first cell.
+    let mut curves = vec![C3::Line {
+        a: Vec3::ZERO,
+        b: Vec3::new(20., 20., 0.),
+    }];
+    curves.extend((0..200).map(|_| C3::Line {
+        a: Vec3::new(0.1, 0.1, 0.),
+        b: Vec3::new(0.9, 0.9, 0.),
+    }));
+    let tracks = || -> Vec<Track> {
+        curves
+            .iter()
+            .map(|curve| Track {
+                placement: 0,
+                curve,
+                range: [0., 1.],
+                source: Source::Edge {
+                    edge: 0,
+                    tangent: false,
+                },
+                acc: CurveAccuracy::Analytic,
+                own: Vec::new(),
+                bound: 0.,
+                own_eps: 1e-6,
+                samples: vec![
+                    (0., view.screen(curve.at(0.))),
+                    (1., view.screen(curve.at(1.))),
+                ],
+                sags: vec![0.],
+                splits: Vec::new(),
+            })
+            .collect()
+    };
+    let (mut fine, mut every) = (tracks(), tracks());
+    let found = crossings_past(&mut fine, &ctx, CROWDED).unwrap();
+    assert_eq!(found, crossings_past(&mut every, &ctx, usize::MAX).unwrap());
+    // Every pair of the 201 lines, once.
+    assert_eq!(found.1, 201 * 200 / 2);
+    let splits = |tracks: &[Track]| -> Vec<Vec<u64>> {
+        tracks
+            .iter()
+            .map(|t| t.splits.iter().map(|s| s.to_bits()).collect())
+            .collect()
+    };
+    assert_eq!(splits(&fine), splits(&every));
+}
+
 /// What the crossing search tests on shapes that crowd its grid (SolidCraft #25781): a plate of
 /// 256 holes seen from the top, where each hole's two rims lie on each other, and 64 pins seen
 /// from the side, eight behind each other. Before a crowded cell had a grid of its own these

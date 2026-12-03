@@ -2466,6 +2466,8 @@ fn piece_geometry(
 /// A cell of the crossing grid holding more chords than this finds its pairs through a finer
 /// grid of its own ([`crossings`]): below it, testing every pair costs less than the grid.
 const CROWDED: usize = 32;
+/// The entries a crowded cell's finer grid holds at most, for each chord on it.
+const CROWD_ENTRIES: usize = 16;
 
 /// Finds where projected tracks cross or touch and records the split parameters on both.
 /// Says how many crossings it found, and how many pairs of chords it tested for one.
@@ -2532,6 +2534,18 @@ fn crossings_past(
             let from = self.wide.partition_point(|l| *l <= k);
             out.extend(self.wide.get(from..).unwrap_or_default());
             out.sort_unstable();
+        }
+
+        /// How many places [`Crowd::partners`] gives chord `k`, without listing those of a
+        /// chord that is tested against every later one: `out` is scratch.
+        fn count(&self, k: usize, len: usize, out: &mut Vec<usize>) -> usize {
+            match self.fine.get(k) {
+                Some(Some(_)) => {
+                    self.partners(k, len, out);
+                    out.len()
+                }
+                _ => len.saturating_sub(k + 1),
+            }
         }
     }
     let mut segs = Vec::new();
@@ -2632,6 +2646,12 @@ fn crossings_past(
             cells: vec![Vec::new(); m * m],
             wide: Vec::new(),
         };
+        // The finer grid is worth its room only while a chord is about a finer cell long. Chords
+        // that each cover many finer cells (long ones lying on each other inside one cell) gain
+        // nothing from it and would fill it without bound: past this many entries the cell
+        // tests every pair, as it always did.
+        let most = count.saturating_mul(CROWD_ENTRIES);
+        let mut entries = 0usize;
         for (k, i) in cellv.iter().enumerate() {
             let own = segs.get(*i).filter(|s| inside(s)).map(|s| {
                 let g = s.sag + 1e-9 * ctx.scale;
@@ -2643,6 +2663,11 @@ fn crossings_past(
             });
             match own {
                 Some(own) => {
+                    entries = entries
+                        .saturating_add((own[2] - own[0] + 1).saturating_mul(own[3] - own[1] + 1));
+                    if entries > most {
+                        return None;
+                    }
                     for fy in own[1]..=own[3] {
                         for fx in own[0]..=own[2] {
                             if let Some(c) = crowd.cells.get_mut(fy * m + fx) {
@@ -2673,8 +2698,11 @@ fn crossings_past(
                         if k % 1024 == 0 && ctx.cancelled() {
                             return Err(HlrError::Cancelled);
                         }
-                        crowd.partners(k, cellv.len(), &mut partners);
-                        visits = visits.saturating_add(partners.len());
+                        visits = visits.saturating_add(crowd.count(k, cellv.len(), &mut partners));
+                        // Past the budget the sum is refused whatever the rest adds.
+                        if visits > 500_000_000 {
+                            return Ok(visits);
+                        }
                     }
                 }
                 None => {
