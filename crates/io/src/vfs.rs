@@ -742,6 +742,12 @@ fn device_name(name: &str) -> bool {
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
 }
 
+/// Public form of [`device_name`] for callers that rename reserved stems (export / split-to-files)
+/// instead of refusing the whole path.
+pub fn is_windows_device_name(name: &str) -> bool {
+    device_name(name)
+}
+
 /// Where a path would lead other than to a file on this computer, judged from its text by Windows
 /// rules on every platform (a design made on one system is opened on another).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1034,6 +1040,26 @@ pub fn scoped<T>(scope: Option<PathScope>, f: impl FnOnce() -> T) -> T {
 /// The scope active on this thread.
 pub fn current_scope() -> Option<PathScope> {
     SCOPE.with(|s| s.borrow().clone())
+}
+
+/// Thread-local file access rules (`PathScope` and one-action allowed network hosts) captured
+/// from a calling thread so helper threads running parallel reads enforce the exact same rules.
+#[derive(Clone, Default)]
+pub struct ThreadContext {
+    scope: Option<PathScope>,
+    once_hosts: Vec<String>,
+}
+
+impl ThreadContext {
+    /// Capture this thread's active scope and one-action allowed network hosts.
+    pub fn current() -> Self {
+        Self { scope: current_scope(), once_hosts: ONCE_HOSTS.with(|h| h.borrow().clone()) }
+    }
+
+    /// Run `f` under this captured context on the current thread.
+    pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        scoped(self.scope.clone(), || if self.once_hosts.is_empty() { f() } else { allowing_hosts(&self.once_hosts, f) })
+    }
 }
 
 /// Refuse `path` if a scope is active and it lies outside. Code that reaches the disk without

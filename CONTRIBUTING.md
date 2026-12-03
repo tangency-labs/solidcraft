@@ -19,19 +19,37 @@ Questions, ideas or want to say what you're working on? Join the [Discord](https
 
 ## Kernel work goes in solidcore/
 
-Kernel and geometry work is welcome: booleans, fillets, chamfers, shell, offsets, sweeps and lofts,
-threads and holes, STEP/IGES import and export, tessellation. It goes in `solidcore/`, the vendored
-solidcore kernel, following [`solidcore/docs/layers.md`](solidcore/docs/layers.md) and
+Kernel work is welcome: booleans, fillets, chamfers, shell, offsets, sweeps and lofts, curves and
+surfaces, STEP/IGES import and export, tessellation. It goes in `solidcore/`, the vendored solidcore
+kernel, following [`solidcore/docs/layers.md`](solidcore/docs/layers.md) and
 `.agents/skills/solidcraft-layers/SKILL.md`. SolidCraft's own `crates/kernel`, `crates/smlib` and
 `crates/geom` only shrink toward the seam (ops, tess, record); please don't grow them.
 
-Since 0.40 the kernel operations still in SolidCraft's own crates are migrating to solidcore. The split:
+solidcore is a general kernel, usable by any CAD application the way OCCT is. Only kernel operations
+go in it. The test: **would any CAD app need this operation, or is it one SolidCraft feature?**
 
-- **SolidCraft** is the application: commands, the timeline, sketches, the UI, file handling. A new
-  feature calls the solidcore API and builds on the operations it offers.
-- **solidcore** holds the geometry: evaluators, intersections, booleans, blends, shells, sweeps,
-  tessellation and the rest of the math. If a feature needs kernel functionality solidcore does not
-  have yet, add it in `solidcore/` first, then use it from the app.
+- **Kernel operations go in solidcore:** B-rep, curves and surfaces, evaluation and measurement,
+  intersections, booleans, blends, shells and offsets, sweeps and lofts, sewing and healing,
+  tessellation, import and export. B-spline and NURBS curves and surfaces are kernel too, including
+  the fitting and evaluation of sketch splines: they stay in solidcore.
+- **Feature and product math goes in SolidCraft crates:** a cam profile, dogbone reliefs, weld
+  symbol marks, shaft spline teeth, a sheet-metal flat pattern, gear and thread tables, and the like.
+  It lives in a SolidCraft crate named for the feature (sheet metal in `crates/develop`, for
+  example) and calls the kernel through `kernel-api`, so another kernel behind that interface never
+  has to implement it. Neither solidcore nor `kernel-api` grows a feature's own operation.
+
+The split:
+
+- **SolidCraft** is the application: commands, the timeline, sketches, the UI, file handling, and the
+  feature crates that hold each feature's math. A new feature builds on the operations the kernel
+  offers through `kernel-api`.
+- **solidcore** holds the kernel: evaluators, intersections, booleans, blends, shells, sweeps,
+  tessellation and the rest of the general geometry. If a feature needs an operation any CAD app
+  would need and solidcore does not have it yet, add it in `solidcore/` first, then use it from the
+  feature.
+
+Feature math that landed in `solidcore/` before this rule moves out with `git mv`, one area per
+pull request: a pure-move commit, then a commit with the glue, so every line keeps its history.
 
 Work started before 0.40 was written against the earlier kernel. It is still welcome: port it onto
 today's code, calling solidcore for the geometry, before it can land. Expect a substantial rework
@@ -155,8 +173,9 @@ The [architecture page](docs/architecture.md) has the layer table. The short ver
 Whether a change belongs in SolidCraft or in SolidCore is decided by
 [`solidcore/docs/layers.md`](solidcore/docs/layers.md). Its tests: the **kernel** (`solidcore`)
 computes geometry any client could use; **ops** (`solidcore-ops`) is a recipe of kernel calls for a
-workflow, with no geometric quantity of its own; the **app** (SolidCraft) holds state and maps input
-to commands, with no geometry math.
+workflow any CAD app has, with no geometric quantity of its own; a **feature crate** (SolidCraft)
+holds one feature's math and calls the kernel through `kernel-api`; the **app** (SolidCraft's
+document, engine and UI) holds state and maps input to commands, with no geometry math.
 
 ## Rules that aren't negotiable
 
@@ -584,6 +603,6 @@ about 250 KB and a clip under about 1 MB.
 ## Licence
 
 By contributing you agree that your contribution is licensed as MIT OR Apache-2.0, like the rest
-of SolidCraft. A contribution to the brand and interface (`crates/ui-kit`, `crates/look`,
-`crates/theme`, `assets/branding`, `assets/icons/app`) is licensed under
+of SolidCraft. A contribution to the branding or the interface icon artwork (`assets/branding`,
+`assets/icons/app`, the SVG masters in `crates/look/icons/design/svg`) is licensed under
 [LICENSE-BRAND](LICENSE-BRAND), which lets the maintainers also license it as MIT OR Apache-2.0. SolidCraft isn't affiliated with any CAD vendor; product names are trademarks of their owners (see NOTICE).

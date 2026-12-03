@@ -216,7 +216,7 @@ pub(crate) fn snap_trim_ends(record: &mut solidcore_record::brep::Brep) {
 /// The first of the import's record checks `record` fails, in a sentence, or `None` where it
 /// passes them all.
 pub(crate) fn import_check_failure(record: &solidcore_record::brep::Brep) -> Option<String> {
-    if let Err(e) = crate::record_check::validate(record) {
+    if let Err(e) = crate::record_check::validate_built(record) {
         return Some(format!("the completed record is invalid: {e}"));
     }
     if let Err(e) = crate::record_check::agreement(record) {
@@ -373,6 +373,32 @@ pub fn exact_pcurves(
         .collect())
 }
 
+/// The proved gaps (mm) of a face's edge uses where the face is the whole polynomial spline patch
+/// `surface` and each use is a whole copy of one of its four boundary curves, one of each, every
+/// one taken by [`exact_pcurves`] as the straight line along it: `None` otherwise
+/// ([`solidcore::eval::pcurve::boundary_covers`]). `uses` are the face's one loop, each with the
+/// tolerance the importer asks at (the largest of the face's and its edge's), covered `margin`
+/// times within `max_tolerance`; `domain` is the face's parameter box where it has one. The
+/// surface is checked and converted once for the face, each curve once.
+///
+/// # Errors
+/// [`Error::Invalid`] for a malformed record, an interval, a tolerance, a margin or a maximum that
+/// is not valid.
+pub fn boundary_covers(
+    surface: &Surface,
+    uses: &[EdgeUse<'_>],
+    domain: Option<[[f64; 2]; 2]>,
+    margin: f64,
+    max_tolerance: f64,
+) -> Result<Option<Vec<f64>>> {
+    let face = Converted::new(surface, &[uses.to_vec()])?;
+    let loops = face.loops();
+    let Some(converted) = loops.first() else {
+        return Ok(None);
+    };
+    k::boundary_covers(&face.surface, converted, domain, margin, max_tolerance)
+}
+
 /// The pcurve on a cylinder or cone face `label` (on its NURBS form `form` when the face has
 /// one) of a B-spline edge `curve` folded across it, on the edge's `interval`
 /// ([`solidcore::eval::folded::folded_pcurve`]). `None` for another face or curve, a record
@@ -406,11 +432,76 @@ pub fn monotone_breaks(c: &Curve2) -> crate::Result<Vec<f64>> {
     })?
 }
 
+/// Whether a loop's pcurves (each paired with its forward sense) wind clockwise.
+/// `None` means the kernel's certified bounds could not determine the orientation.
+///
+/// # Errors
+/// The pcurve records are malformed or the kernel cancelled the check.
+pub fn loop_is_clockwise(pcurves: &[(&Curve2, bool)]) -> crate::Result<Option<bool>> {
+    let mut budget = Budget::input();
+    let mut curves = Vec::new();
+    for &(curve, forward) in pcurves {
+        check_curve2(curve, &mut budget).map_err(|e| crate::Error::Record(e.to_string()))?;
+        curves.push((solidcore_convert::curve2(curve), forward));
+    }
+    let curves: Vec<_> = curves
+        .iter()
+        .map(|(curve, forward)| (curve, *forward))
+        .collect();
+    crate::session::run("pcurve::loop_is_clockwise", |k| {
+        k::loop_is_clockwise(k, &curves)
+    })
+}
+
 /// The point of pcurve `c` at `t` (`None` outside its interval or for a malformed record)
 /// ([`solidcore::eval::pcurve::eval`]).
 #[must_use]
 pub fn eval(c: &Curve2, t: f64) -> Option<[f64; 2]> {
     k::eval(&solidcore_convert::curve2(c), t)
+}
+
+/// A record edge curve prepared for repeated point queries. Supports lines and
+/// polynomial or rational splines. The spline domain is retained so callers
+/// cannot accidentally use an extrapolated point to certify a trim.
+pub struct EdgePointEval {
+    curve: solidcore::eval::CurveEval,
+    domain: Option<[f64; 2]>,
+}
+
+impl EdgePointEval {
+    /// Prepare a supported, valid edge curve.
+    #[must_use]
+    pub fn new(curve: &Curve) -> Option<Self> {
+        let domain = match curve {
+            Curve::Line { .. } => None,
+            Curve::Spline { knots, points } => Some(spline_domain(knots, points.len())?),
+            Curve::RationalSpline { knots, homogeneous } => {
+                Some(spline_domain(knots, homogeneous.len())?)
+            }
+            _ => return None,
+        };
+        check_curve(curve, &mut Budget::input()).ok()?;
+        let curve = solidcore_convert::curve(curve).ok()?;
+        Some(Self {
+            curve: solidcore::eval::CurveEval::new(&curve).ok()?,
+            domain,
+        })
+    }
+
+    /// Evaluate the point at a finite parameter, refusing spline extrapolation.
+    #[must_use]
+    pub fn point(&self, t: f64) -> Option<[f64; 3]> {
+        if !t.is_finite() || self.domain.is_some_and(|[lo, hi]| t < lo || t > hi) {
+            return None;
+        }
+        let p = self.curve.point(t)?;
+        Some([p.x, p.y, p.z])
+    }
+}
+
+fn spline_domain(knots: &[f64], count: usize) -> Option<[f64; 2]> {
+    let degree = knots.len().checked_sub(count.checked_add(1)?)?;
+    Some([*knots.get(degree)?, *knots.get(count)?])
 }
 
 /// The points of `surface` at each of `uvs`, in the surface's own (u, v) (`None` for a surface
