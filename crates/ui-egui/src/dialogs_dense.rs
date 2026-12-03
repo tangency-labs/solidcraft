@@ -855,13 +855,6 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let project = project_tool;
             let mut selected = usize::from(*bodies);
             let mut fields = Vec::new();
-            if project {
-                fields.push(
-                    Field::toggle("link_tools", tr!("ui.project_link_tools"), &mut app.ui.project_link_tools)
-                        .with_help(tr!("ui.project_link_tools_note"))
-                        .target("project:link-tools"),
-                );
-            }
             fields.extend([
                 Field::segments("filter", tr!("ui.sketch_intersect_selection_filter"), &mut selected, &["Geometry", "Bodies"], &[]),
                 Field::toggle("projection_link", tr!("ui.sketch_intersect_projection_link"), projection_link),
