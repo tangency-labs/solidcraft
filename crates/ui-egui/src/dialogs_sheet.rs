@@ -4,9 +4,9 @@
 //! its bend lines, the bend table and DXF export).
 
 use crate::dialogs::put;
-use crate::ui_kit::BackingTooltipExt as _;
-use crate::ui_kit::{IconSegment, choice_row, expr_row, hint_row, row, segmented_icons};
-use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, pos2, vec2};
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::{Accessory, Content, Control, Field, Report};
+use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, pos2, vec2};
 use serde_json::{Map, Value, json};
 use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
@@ -16,9 +16,10 @@ use solidcraft_engine::doc::sheet::SheetRule;
 use solidcraft_engine::doc::{CornerJoinKind, FeatureKind, FoldSide, ModelState, ProfileSel, SheetEdgeName};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle};
+use solidcraft_panel_layout::form::Quantity;
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, edge_sel_on, face_sel, form_row, profile_indices};
+use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, edge_sel_on, face_sel, profile_indices};
 use crate::selection::{AXES, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PROFILES, SelInput, SelectionExt as _, items, point_value as pt};
 use solidcraft_theme::Tokens;
 
@@ -203,37 +204,37 @@ pub(crate) fn dxf_profile_changes(profile: &DxfExportProfile) -> Vec<(DxfRole, O
 /// or go back to the standard layers, and why a profile cannot be used. What a profile changes
 /// is listed by `dxf_profile_change_rows`, below the export buttons.
 /// True when the profile was dropped here: what the last export said no longer applies.
-fn dxf_profile_rows(app: &mut SolveApp, ui: &mut egui::Ui, profile: &mut Option<DxfProfileChoice>) -> bool {
+fn dxf_profile_rows(app: &mut SolveApp, host: &mut impl ToolBody, profile: &mut Option<DxfProfileChoice>) -> bool {
+    let mut choose = false;
     let mut dropped = false;
-    let t = Tokens::get();
-    form_row(ui, tr!("sheet.dxf_profile.label"), |ui| match profile.as_ref() {
-        Some(choice) => {
-            ui.add(egui::Label::new(choice.shown()).truncate()).backing_on_hover_text(choice.path.as_str());
-        }
-        None => {
-            ui.label(tr!("sheet.dxf_profile.none"));
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        let choose = crate::ui_kit::button(ui, tr!("sheet.dxf_profile.choose"), crate::ui_kit::Button::Normal)
-            .backing_on_hover_text(tr!("sheet.dxf_profile.hint"));
-        if choose.clicked() {
-            app.pick_file(tr!("sheet.dxf_profile.label"), &["json"], |app, path| {
-                if let Some(path) = path {
-                    choose_dxf_profile(app, path);
-                }
-            });
-        }
-        if profile.is_some() && crate::ui_kit::button(ui, tr!("sheet.dxf_profile.clear"), crate::ui_kit::Button::Normal).clicked() {
-            *profile = None;
-            dropped = true;
-        }
-    });
-    if let Some(DxfProfileChoice { read: Err(e), .. }) = profile.as_ref() {
-        ui.vertical(|ui| {
-            let text = tr!("sheet.dxf_profile.error", error = e.as_str());
-            ui.add(egui::Label::new(RichText::new(text).color(t.error)).wrap());
+    let label = tr!("sheet.dxf_profile.label");
+    let shown = profile.as_ref().map(DxfProfileChoice::shown);
+    let value = Field::value("sheet_dxf_profile", label, shown.unwrap_or(tr!("sheet.dxf_profile.none")));
+    let value = match profile.as_ref() {
+        Some(choice) => value.with_help(choice.path.as_str()),
+        None => value,
+    };
+    let mut fields = vec![
+        value,
+        Field::action("sheet_dxf_profile_choose", tr!("sheet.dxf_profile.choose"), true, &mut choose).with_help(tr!("sheet.dxf_profile.hint")),
+    ];
+    if profile.is_some() {
+        fields.push(Field::action("sheet_dxf_profile_clear", tr!("sheet.dxf_profile.clear"), true, &mut dropped));
+    }
+    render(host, fields);
+    if choose {
+        app.pick_file(label, &["json"], |app, path| {
+            if let Some(path) = path {
+                choose_dxf_profile(app, path);
+            }
         });
+    }
+    if dropped {
+        *profile = None;
+    }
+    if let Some(DxfProfileChoice { read: Err(e), .. }) = profile.as_ref() {
+        let rows = [Report::Error(tr!("sheet.dxf_profile.error", error = e.as_str()).to_string())];
+        render(host, [Field::content("sheet_dxf_profile_error", Content::Report(&rows))]);
     }
     dropped
 }
@@ -241,19 +242,17 @@ fn dxf_profile_rows(app: &mut SolveApp, ui: &mut egui::Ui, profile: &mut Option<
 /// What the chosen profile changes, one row for each role it writes otherwise than the standard
 /// layers do. A foldable section drawn below the export buttons: however long the list, it never
 /// pushes Export DXF… out of reach.
-fn dxf_profile_change_rows(ui: &mut egui::Ui, profile: Option<&DxfProfileChoice>) {
+fn dxf_profile_change_rows(host: &mut impl ToolBody, profile: Option<&DxfProfileChoice>) {
     use solidcraft_ui_text::tr;
     let Some(DxfProfileChoice { read: Ok(read), .. }) = profile else { return };
-    let t = Tokens::get();
     let changes = dxf_profile_changes(read);
     if changes.is_empty() {
-        ui.vertical(|ui| {
-            ui.add(egui::Label::new(RichText::new(tr!("sheet.dxf_profile.same")).color(t.text_dim)).wrap());
-        });
+        render(host, [Field::hint("sheet_dxf_profile_same", tr!("sheet.dxf_profile.same"))]);
         return;
     }
-    crate::ui_kit::section_count(ui, "dxf_profile_changes", tr!("sheet.dxf_profile.changes"), true, Some(changes.len()), |ui| {
-        for (role, style) in changes {
+    let values: Vec<_> = changes
+        .into_iter()
+        .map(|(role, style)| {
             let text = match style {
                 Some(style) => {
                     let linetype = tr(match style.linetype {
@@ -266,9 +265,17 @@ fn dxf_profile_change_rows(ui: &mut egui::Ui, profile: Option<&DxfProfileChoice>
                 None => tr!("sheet.dxf_profile.off").to_string(),
             };
             // The value wraps: a long layer name is never cut short.
-            crate::ui_kit::value_row(ui, solidcraft_ui_text::tr_by_id(dxf_role_label(role)), &text);
-        }
-    });
+            (dxf_role_label(role), text)
+        })
+        .collect();
+    let children = values.iter().map(|(id, text)| Field::value(id, solidcraft_ui_text::tr_by_id(id), text)).collect();
+    render(
+        host,
+        [Field::accessory(
+            "dxf_profile_changes",
+            Accessory::CountedSection { label: tr!("sheet.dxf_profile.changes"), expanded: true, count: values.len(), children },
+        )],
+    );
 }
 
 /// The chosen profile's file for an export, read again first: the file may have been edited since
@@ -315,8 +322,10 @@ impl Default for DxfExportOptions {
 
 /// One stretch of a picked edge in the Flange dialog: `from`…`to` as fractions of the stretch the
 /// sheet still has of the edge, and the stretch's own angle, height and side (text, as typed).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SegmentRow {
+    /// A stretch keeps its field identities when another stretch is removed.
+    id: u64,
     pub from: String,
     pub to: String,
     pub angle: String,
@@ -477,6 +486,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 corner_pairs: Vec<[SheetEdgeName; 2]>,
                 corner_picks: Vec<Sel>,
                 corner_query: Option<Box<(u64, Vec<(String, Value)>)>>,
+                references: Box<FlangeReferences>,
             },
             Unfold {
                 refold: bool,
@@ -621,6 +631,7 @@ fn new_flange(app: &SolveApp, ty: usize) -> Sm {
         corner_pairs: Vec::new(),
         corner_picks: Vec::new(),
         corner_query: None,
+        references: Box::default(),
     }
 }
 
@@ -683,20 +694,10 @@ fn rule_names(app: &SolveApp) -> Vec<String> {
     std::iter::once("(active rule)".to_string()).chain(rule_list(app).into_iter().map(|r| r.name)).collect()
 }
 
-fn rule_combo(app: &SolveApp, ui: &mut egui::Ui, id: &str, rule: &mut usize) {
+fn rule_combo(app: &SolveApp, host: &mut impl ToolBody, id: &str, rule: &mut usize) {
     let names = rule_names(app);
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    choice_row(ui, "Rule", id, rule, &refs);
-}
-
-/// The Flange window's rule box with a note under it, wrapped in the control column, that says where the rule's values are
-/// changed: the window itself has no thickness or K-factor (#17421).
-fn flange_rule_combo(app: &SolveApp, ui: &mut egui::Ui, rule: &mut usize) {
-    rule_combo(app, ui, "sm_rule", rule);
-    let hint = tr!("ui.sheet_flange_rule_values");
-    crate::ui_kit::below_row_control(ui, "Rule", ui.available_width(), |ui| {
-        crate::ui_kit::text(ui, hint, crate::ui_kit::Text::Note("sheet_flange_rule_values"))
-    });
+    render(host, [Field::choice(id, "Rule", rule, &refs)]);
 }
 
 /// The flange type the picks make: edges an edge flange, sketch lines a contour, else base.
@@ -845,54 +846,53 @@ fn corner_icon(overlap: bool, flipped: bool) -> &'static str {
     }
 }
 
-fn corner_rows(
-    app: &SolveApp,
-    ui: &mut egui::Ui,
-    kind: &mut usize,
-    overlap: &mut String,
-    gap: &mut String,
-    thickness: Option<f64>,
-    swap: (bool, bool),
-) -> (bool, bool) {
-    let (can_swap, flipped) = swap;
-    let mut selected = usize::from(*kind != 0);
-    let swapped = row(ui, "ui.surface_corner_type", |ui| {
-        let butt = tr!("ui.surface_corner_butt");
-        let overlap = tr!("ui.surface_corner_overlap");
-        let layout = if solidcraft_ui_text::bidi::has_rtl(tr!(app, "ui.surface_corner_type")) {
-            egui::Layout::right_to_left(egui::Align::Center)
-        } else {
-            egui::Layout::left_to_right(egui::Align::Center)
-        };
-        ui.with_layout(layout, |ui| {
-            let side = crate::ui_kit::row_height().min(ui.available_width().max(0.0) / 3.0);
-            let (rect, _) = ui.allocate_exact_size(vec2(side, crate::ui_kit::row_height()), egui::Sense::hover());
-            let swapped = if can_swap && selected != 0 {
-                solidcraft_ui_registry::publish_target("dialog:corner_swap", rect);
-                crate::ui_kit::bare_icon_button_at(ui, rect, "swap", tr!(app, "ui.surface_corner_swap")).clicked()
-            } else {
-                false
-            };
-            let options = [
-                IconSegment { key: butt, icon: corner_icon(false, false), tip: butt.to_owned() },
-                IconSegment { key: overlap, icon: corner_icon(true, flipped ^ swapped), tip: overlap.to_owned() },
-            ];
-            ui.push_id("sm_corner_type", |ui| segmented_icons(ui, &mut selected, &options, &[]));
-            swapped
-        })
-        .inner
-    });
-    *kind = selected;
-    let mut enter = hint_row(ui, "ui.surface_corner_gap", gap, solidcraft_ui_text::tr_label("from the rule"));
-    if selected != 0 {
-        let error = corner_overlap_error(&app.session.doc, *kind, overlap, thickness);
-        enter |=
-            crate::ui_kit::checked_expr_row(ui, "ui.surface_corner_overlap", overlap, tr!(app, "ui.surface_corner_overlap_hint"), error.is_some());
-        if let Some(error) = error {
-            crate::ui_kit::status_line(ui, &error, crate::ui_kit::StatusTone::Warning);
+fn corner_fields<'a>(
+    kind: &'a mut usize,
+    overlap: &'a mut String,
+    gap: &'a mut String,
+    error: Option<&'a str>,
+    can_swap: bool,
+    flipped: bool,
+    swap: &'a mut bool,
+) -> Vec<Field<'a>> {
+    let overlap_selected = *kind != 0;
+    *kind = usize::from(overlap_selected);
+    let icons: &[&str] =
+        if flipped { &["sheet_corner_butt", "sheet_corner_overlap_flipped"] } else { &["sheet_corner_butt", "sheet_corner_overlap"] };
+    let mut fields = vec![Field::control(
+        "sm_corner_type",
+        Control::Icons {
+            label: "ui.surface_corner_type",
+            selected: kind,
+            labels: &["ui.surface_corner_butt", "ui.surface_corner_overlap"],
+            icons,
+            leading: can_swap.then_some(solidcraft_panel_layout::form::IconAction {
+                icon: "swap",
+                label: "ui.surface_corner_swap",
+                target: "dialog:corner_swap",
+                visible: overlap_selected,
+                clicked: swap,
+            }),
+        },
+    )];
+    fields.push(
+        Field::expr("sm_corner_gap", "ui.surface_corner_gap", gap, solidcraft_ui_text::tr_label("from the rule")).with_quantity(Quantity::Length),
+    );
+    if overlap_selected {
+        fields.push(Field::accessory(
+            "sm_corner_overlap",
+            Accessory::Checked {
+                label: "ui.surface_corner_overlap",
+                value: overlap,
+                hint: tr!("ui.surface_corner_overlap_hint"),
+                flagged: error.is_some(),
+            },
+        ));
+        if let Some(message) = error {
+            fields.push(Field::warning("sm_corner_error", message));
         }
     }
-    (enter, swapped)
+    fields
 }
 
 fn same_corner(first: &[SheetEdgeName; 2], second: &[SheetEdgeName; 2]) -> bool {
@@ -900,7 +900,8 @@ fn same_corner(first: &[SheetEdgeName; 2], second: &[SheetEdgeName; 2]) -> bool 
 }
 
 pub(crate) fn discover_flange_corners(app: &SolveApp, dialog: &mut Dialog) {
-    let Kind::Sheet(Sm::Flange { corners, .. }) = &mut dialog.kind else { return };
+    let Kind::Sheet(Sm::Flange { corners, references, own, segments, .. }) = &mut dialog.kind else { return };
+    references.refresh(app, items(&dialog.inputs, 0), own, segments);
     let saved = std::mem::take(corners);
     let commands = (flange_type(&dialog.inputs) == 1).then(|| crate::dialogs::preview_commands(app, dialog));
     let Kind::Sheet(Sm::Flange { corners, corner_pairs, corner_picks, corner_query, .. }) = &mut dialog.kind else { return };
@@ -931,70 +932,497 @@ pub(crate) fn discover_flange_corners(app: &SolveApp, dialog: &mut Dialog) {
     *corner_query = Some(Box::new(query));
 }
 
-fn flange_corner_rows(
-    app: &mut SolveApp,
-    ui: &mut egui::Ui,
-    corners: &mut Vec<FlangeCorner>,
-    discovered: &[[SheetEdgeName; 2]],
-    thickness: Option<f64>,
-) -> bool {
+struct CornerRow {
+    id: String,
+    label: String,
+    saved: Option<usize>,
+    flipped: bool,
+    corner: FlangeCorner,
+    error: Option<String>,
+    hovered: bool,
+    swapped: bool,
+}
+fn corner_rows(app: &SolveApp, corners: &[FlangeCorner], discovered: &[[SheetEdgeName; 2]], thickness: Option<f64>) -> Vec<CornerRow> {
     let mut pairs = discovered.to_vec();
     for corner in corners.iter() {
         if !pairs.iter().any(|pair| same_corner(pair, &corner.sources)) {
             pairs.push(corner.sources.clone());
         }
     }
-    if pairs.is_empty() {
-        return false;
-    }
-    let mut enter = false;
-    let default_open = pairs.len() <= 4;
-    crate::ui_kit::section(ui, "flange_corners", "ui.surface_corners", true, |ui| {
-        for (index, sources) in pairs.into_iter().enumerate() {
+    pairs
+        .into_iter()
+        .enumerate()
+        .map(|(index, sources)| {
             let saved = corners.iter().position(|corner| same_corner(&corner.sources, &sources));
-            let mut corner = saved.and_then(|index| corners.get(index)).cloned().unwrap_or_else(|| FlangeCorner {
+            let corner = saved.and_then(|i| corners.get(i)).cloned().unwrap_or_else(|| FlangeCorner {
                 sources: sources.clone(),
                 kind: 0,
                 overlap: String::new(),
                 gap: String::new(),
             });
-            let flipped = corner.sources != sources;
-            let mut hovered = false;
-            ui.push_id(("sm_flange_corner", index), |ui| {
-                ui.add_enabled_ui(saved.is_some() || corners.len() < 2000, |ui| {
-                    let title = format!("{} {}", tr!(app, "ui.surface_corner"), index + 1);
-                    if let Some((accepted, swapped)) = crate::ui_kit::card_section_with_hover(
-                        ui,
-                        "card",
-                        &title,
-                        default_open,
-                        Some(corner_icon(corner.kind != 0, flipped)),
-                        |pointer| hovered = pointer,
-                        |ui| corner_rows(app, ui, &mut corner.kind, &mut corner.overlap, &mut corner.gap, thickness, (true, flipped)),
-                    ) {
-                        enter |= accepted;
-                        if swapped {
-                            corner.sources.swap(0, 1);
-                        }
-                    }
-                });
-            });
-            if hovered {
-                app.preview.hovered_corner = app.preview.flange_faces.iter().position(|preview| same_corner(&preview.sources, &corner.sources));
+            let error = corner_overlap_error(&app.session.doc, corner.kind, &corner.overlap, thickness);
+            CornerRow {
+                id: {
+                    let mut key = sources.each_ref().map(ToString::to_string);
+                    key.sort();
+                    format!("corner:{}:{}", key[0], key[1])
+                },
+                label: format!("{} {}", tr!(app, "ui.surface_corner"), index + 1),
+                saved,
+                flipped: corner.sources != sources,
+                corner,
+                error,
+                hovered: false,
+                swapped: false,
             }
-            if let Some(saved) = saved.and_then(|index| corners.get_mut(index)) {
-                *saved = corner;
-            } else if (corner.kind != 0 || !corner.gap.trim().is_empty()) && corners.len() < 2000 {
-                corners.push(corner);
+        })
+        .collect()
+}
+
+fn corner_section<'a>(rows: &'a mut [CornerRow], can_add: bool) -> Field<'a> {
+    let default_open = rows.len() <= 4;
+    let cards = rows
+        .iter_mut()
+        .map(|row| {
+            let corner = &mut row.corner;
+            let icon = corner_icon(corner.kind != 0, row.flipped);
+            let children =
+                corner_fields(&mut corner.kind, &mut corner.overlap, &mut corner.gap, row.error.as_deref(), true, row.flipped, &mut row.swapped);
+            Field::reference_card(&row.id, &row.label, icon, default_open, children)
+                .with_card_hover(&mut row.hovered)
+                .enabled(row.saved.is_some() || can_add)
+        })
+        .collect();
+    Field::section("flange_corners", "ui.surface_corners", true, cards)
+}
+
+fn apply_corner_rows(app: &mut SolveApp, corners: &mut Vec<FlangeCorner>, rows: Vec<CornerRow>) {
+    for row in rows {
+        let mut corner = row.corner;
+        if row.swapped && corner.kind != 0 {
+            corner.sources.swap(0, 1);
+        }
+        if row.hovered {
+            app.preview.hovered_corner = app.preview.flange_faces.iter().position(|preview| same_corner(&preview.sources, &corner.sources));
+        }
+        if let Some(saved) = row.saved.and_then(|index| corners.get_mut(index)) {
+            *saved = corner;
+        } else if (corner.kind != 0 || !corner.gap.trim().is_empty()) && corners.len() < 2000 {
+            corners.push(corner);
+        }
+    }
+}
+
+/// Source names are the same persistent rim references that Sheet Flange writes into its feature.
+#[derive(Clone, Debug, Default)]
+pub struct FlangeReferences {
+    picks: Vec<Sel>,
+    revision: u64,
+    keys: Vec<String>,
+    points: std::collections::BTreeMap<String, Vec3>,
+    hovered: Option<Sel>,
+}
+
+/// Hovering a reference's heading highlights the same geometry as its row in the pick list.
+pub(super) fn hovered_edge(k: &Sm) -> Option<&Sel> {
+    match k {
+        Sm::Flange { ty: 1, references, .. } => references.hovered.as_ref(),
+        _ => None,
+    }
+}
+
+impl FlangeReferences {
+    fn refresh(&mut self, app: &SolveApp, picks: &[Sel], own: &mut [(Vec3, String, String)], segments: &mut [(Vec3, Vec<SegmentRow>)]) {
+        if self.revision == app.session.revision && self.picks == picks {
+            return;
+        }
+        self.revision = app.session.revision;
+        self.picks = picks.to_vec();
+        self.keys.clear();
+        let points = picks.edge_points();
+        let state = crate::open_meshing::session_world(&app.session);
+        let names = solidcraft_engine::doc::sheet::sheet_edge_names(&state, &points);
+        let edges: Vec<_> = picks
+            .iter()
+            .filter_map(|s| match s {
+                Sel::Edge { body, index, point } => Some((body.as_str(), *index, *point)),
+                _ => None,
+            })
+            .collect();
+        let mut named_counts = std::collections::BTreeMap::new();
+        let mut topology_counts = std::collections::BTreeMap::new();
+        for ((body, index, _), name) in edges.iter().zip(&names) {
+            *named_counts.entry((*body, name.as_str())).or_insert(0usize) += 1;
+            *topology_counts.entry((*body, *index)).or_insert(0usize) += 1;
+        }
+        for ((body, index, point), name) in edges.into_iter().zip(&names) {
+            let key = if !name.is_empty() && named_counts.get(&(body, name.as_str())) == Some(&1) {
+                format!("edge:{body}:{name}")
+            } else if topology_counts.get(&(body, index)) == Some(&1) {
+                // A raw topology index identifies the same edge across hit points in this model revision.
+                format!("edge:{body}:topology:{}:{index}", self.revision)
+            } else {
+                // A malformed selection can repeat both the name and topology index.
+                // Keep its individual inputs separate until the caller resolves the ambiguity.
+                format!("edge:{body}:topology:{}:{index}:{:x}:{:x}:{:x}", self.revision, point.x.to_bits(), point.y.to_bits(), point.z.to_bits())
+            };
+            // Re-picking a different point on this same rim retains its overrides and stretch drafts.
+            if let Some(old) = self.points.insert(key.clone(), point)
+                && old != point
+            {
+                if let Some(entry) = own.iter_mut().find(|entry| entry.0 == old) {
+                    entry.0 = point;
+                }
+                if let Some(entry) = segments.iter_mut().find(|entry| entry.0 == old) {
+                    entry.0 = point;
+                }
+            }
+            self.keys.push(key);
+        }
+    }
+}
+
+struct StretchFields {
+    ids: [String; 5],
+    handles: [String; 5],
+    title: String,
+    from: String,
+    to: String,
+    way: usize,
+    remove: bool,
+}
+
+impl StretchFields {
+    fn new(index: usize, row: &SegmentRow, flip: bool) -> Self {
+        let part = index + 1;
+        Self {
+            ids: ["heading", "range", "angle", "height", "way"].map(|role| format!("stretch_{}_{role}", row.id)),
+            handles: [
+                format!("Segment {part}"),
+                format!("Segment {part} from"),
+                format!("Segment {part} to"),
+                format!("dialog:Segment {part} angle"),
+                format!("dialog:Segment {part} height"),
+            ],
+            title: tr!("sheet.flange.segment", number = &part.to_string()),
+            from: row.from.clone(),
+            to: row.to.clone(),
+            way: usize::from(row.flip.is_some_and(|side| side != flip)),
+            remove: false,
+        }
+    }
+
+    fn fields<'a>(&'a mut self, row: &'a mut SegmentRow) -> [Field<'a>; 5] {
+        let [heading, range, angle, height, way] = &self.ids;
+        let [legacy_heading, from_name, to_name, angle_name, height_name] = &self.handles;
+        [
+            Field::accessory(
+                heading,
+                Accessory::RemovableHeading {
+                    title: &self.title,
+                    action_name: legacy_heading,
+                    tooltip: solidcraft_ui_text::tr_label("Remove this segment"),
+                    removed: &mut self.remove,
+                },
+            ),
+            Field::control(
+                range,
+                Control::TextPair {
+                    label: "sheet.flange.segment_range",
+                    values: [&mut row.from, &mut row.to],
+                    names: [from_name, to_name],
+                    hints: ["0", "1"],
+                },
+            ),
+            Field::expr(angle, "Angle", &mut row.angle, "").with_quantity(Quantity::Angle).target(angle_name),
+            Field::expr(height, "Height", &mut row.height, "").with_quantity(Quantity::Length).target(height_name),
+            Field::choice(way, "ui.fillet_turn", &mut self.way, &BEND_WAY_LABELS),
+        ]
+    }
+}
+
+// A picked edge owns its model drafts for the duration of one complete form visit.
+// Taking the strings and stretches keeps their allocations across frames.
+struct EdgeRow<'a> {
+    pick: &'a Sel,
+    key: &'a str,
+    label: String,
+    targets: [String; 3],
+    own: usize,
+    segments: usize,
+    // Legacy edits can contain coincident pick points. Only write a shared draft when its control changed.
+    alias: Option<(String, String, Vec<SegmentRow>)>,
+    angle: String,
+    height: String,
+    list: Vec<SegmentRow>,
+    stretches: Vec<StretchFields>,
+    expanded: bool,
+    split: bool,
+    hovered: bool,
+}
+
+impl EdgeRow<'_> {
+    fn card<'a>(&'a mut self, angle: &'a str, height: &'a str) -> Field<'a> {
+        let [card_target, angle_target, height_target] = &self.targets;
+        let mut children = vec![
+            Field::expr("override_angle", "sheet.flange.edge_angle", &mut self.angle, angle).with_quantity(Quantity::Angle).target(angle_target),
+            Field::expr("override_height", "sheet.flange.edge_height", &mut self.height, height)
+                .with_quantity(Quantity::Length)
+                .target(height_target),
+            Field::labeled_action("split", "Segments", "Split Edge", self.list.len() < 64, &mut self.split)
+                .with_help(solidcraft_ui_text::tr_label("One more stretch of the picked edge, each with its own angle, height and turns")),
+        ];
+        for (fields, row) in self.stretches.iter_mut().zip(&mut self.list) {
+            children.extend(fields.fields(row));
+        }
+        Field::reference_card(self.key, &self.label, "flange", self.expanded, children).with_card_hover(&mut self.hovered).target(card_target)
+    }
+
+    fn finish(&mut self, flip: bool) {
+        let mut remove = None;
+        for (i, (fields, row)) in self.stretches.iter().zip(&mut self.list).enumerate() {
+            row.equal &= row.from == fields.from && row.to == fields.to;
+            if fields.way == 1 {
+                row.flip = Some(!flip);
+            } else if row.flip == Some(!flip) {
+                row.flip = None;
+            }
+            if fields.remove {
+                remove = Some(i);
             }
         }
-    });
-    enter
+        if let Some(i) = remove {
+            remove_segment(&mut self.list, i);
+        }
+        if self.split && self.list.len() < 64 {
+            add_segment(&mut self.list);
+        }
+    }
+}
+
+fn edge_rows<'a>(
+    picks: &'a [Sel],
+    keys: &'a [String],
+    own: &mut Vec<(Vec3, String, String)>,
+    segments: &mut Vec<(Vec3, Vec<SegmentRow>)>,
+    flip: bool,
+) -> Vec<EdgeRow<'a>> {
+    let mut rows: Vec<EdgeRow<'_>> = Vec::new();
+    let mut first = std::collections::BTreeMap::<(usize, usize), usize>::new();
+    for (n, (pick, key)) in picks.iter().filter(|pick| matches!(pick, Sel::Edge { .. })).zip(keys).enumerate() {
+        let Sel::Edge { body, index, point } = pick else { continue };
+        let oi = own_slot(own, *point);
+        let si = segments_slot(segments, *point);
+        let alias = first.get(&(oi, si)).and_then(|&i| rows.get(i)).map(|prior| (prior.angle.clone(), prior.height.clone(), prior.list.clone()));
+        let (angle, height, list) = if let Some(shared) = &alias {
+            shared.clone()
+        } else {
+            first.insert((oi, si), rows.len());
+            let (_, a, h) = &mut own[oi];
+            (std::mem::take(a), std::mem::take(h), std::mem::take(&mut segments[si].1))
+        };
+        let expanded = picks.len() == 1 || !list.is_empty() || !angle.is_empty() || !height.is_empty();
+        let number = n + 1;
+        rows.push(EdgeRow {
+            pick,
+            key,
+            label: tr!("sheet.flange.reference_edge", body = body, edge = &index.to_string()),
+            targets: [format!("dialog:flange:edge:{number}"), format!("dialog:Edge {number} angle"), format!("dialog:Edge {number} height")],
+            alias,
+            own: oi,
+            segments: si,
+            angle,
+            height,
+            stretches: list.iter().enumerate().map(|(i, row)| StretchFields::new(i, row, flip)).collect(),
+            list,
+            expanded,
+            split: false,
+            hovered: false,
+        });
+    }
+    rows
+}
+
+/// Each further bend extends the preceding bend on every selected edge.
+struct BendRow {
+    ids: [String; 4],
+    targets: [String; 2],
+    title: String,
+    way: usize,
+    removed: bool,
+}
+impl BendRow {
+    fn new(index: usize, other: bool) -> Self {
+        let title = format!("Bend {}", index + 2);
+        Self {
+            ids: ["remove_bend", "sm_then_angle", "sm_then_height", "sm_then_way"].map(|role| format!("{role}_{index}")),
+            targets: [format!("dialog:{title} angle"), format!("dialog:{title} height")],
+            title,
+            way: usize::from(other),
+            removed: false,
+        }
+    }
+    fn fields<'a>(&'a mut self, angle: &'a mut String, height: &'a mut String) -> [Field<'a>; 4] {
+        let [heading, a, h, way] = &self.ids;
+        let [at, ht] = &self.targets;
+        [
+            Field::accessory(
+                heading,
+                Accessory::RemovableHeading {
+                    title: &self.title,
+                    action_name: &self.title,
+                    tooltip: solidcraft_ui_text::tr_label("Remove this bend"),
+                    removed: &mut self.removed,
+                },
+            ),
+            Field::expr(a, "Angle", angle, "").with_quantity(Quantity::Angle).target(at),
+            Field::expr(h, "Height", height, "").with_quantity(Quantity::Length).target(ht),
+            Field::choice(way, "ui.fillet_turn", &mut self.way, &BEND_WAY_LABELS),
+        ]
+    }
+}
+
+pub(crate) fn flange_fields(app: &mut SolveApp, k: &mut Sm, inputs: &[SelInput], body: &mut impl crate::dialogs::tool_body::ToolBody) {
+    let Sm::Flange {
+        ty,
+        height,
+        angle,
+        radius,
+        position,
+        height_from,
+        offset,
+        ends,
+        orientation,
+        symmetric,
+        flip,
+        distance,
+        reverse,
+        rule,
+        own,
+        relief,
+        relief_size,
+        bend_relief,
+        then,
+        segments,
+        corners,
+        corner_pairs,
+        references,
+        ..
+    } = k
+    else {
+        return;
+    };
+    *ty = flange_type(inputs);
+    let kind = FLANGE_TYPES.get(*ty).copied().map(solidcraft_ui_text::tr_by_id).unwrap_or("");
+    let mut fields = vec![Field::value("sm_flange_type", "Type", kind)];
+    let from_rule = solidcraft_ui_text::tr_label("from the rule");
+    let none = solidcraft_ui_text::tr_label("none");
+    app.preview.hovered_corner = None;
+    references.hovered = None;
+    if *ty != 1 {
+        let names = rule_names(app);
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        if *ty == 2 {
+            fields.push(Field::expr("sm_flange_distance", "Distance", distance, "").with_quantity(Quantity::Length));
+        }
+        fields.push(Field::choice("sm_rule", "Rule", rule, &names));
+        fields.push(Field::accessory("sheet_flange_rule_values", Accessory::BelowNote { label: "Rule", text: tr!("ui.sheet_flange_rule_values") }));
+        let mut direction = usize::from(*symmetric);
+        if *ty == 2 {
+            fields.push(Field::section(
+                "sheet_contour_options",
+                "Options",
+                true,
+                vec![
+                    Field::choice("sm_contour_orientation", "ui.orientation", orientation, &CONTOUR_ORIENTATIONS),
+                    Field::choice("sm_contour_direction", "ui.direction", &mut direction, &CONTOUR_DIRECTIONS),
+                    Field::expr("sm_contour_radius", "Bend Radius", radius, from_rule).with_quantity(Quantity::Length),
+                    Field::toggle("sm_contour_flip", "Flip", flip),
+                    Field::toggle("sm_contour_other_side", "Other side", reverse),
+                ],
+            ));
+        } else {
+            fields.push(Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_flange_flip", "Flip", flip)]));
+        }
+        body.fields(fields);
+        *symmetric = direction == 1;
+        return;
+    }
+    let picks = items(inputs, 0);
+    let was_flipped = *flip;
+    let mut edges = edge_rows(picks, &references.keys, own, segments, was_flipped);
+    let mut bends: Vec<_> = then.iter().enumerate().map(|(index, (_, _, other))| BendRow::new(index, *other)).collect();
+    let mut joins = corner_rows(app, corners, corner_pairs, corner_sheet_thickness(app, inputs, false, None));
+    // Overrides display the inherited value until a reference has its own draft.
+    let inherited_angle = angle.clone();
+    let inherited_height = height.clone();
+    fields.extend([
+        Field::expr("sm_flange_height", "Height", height, "").with_quantity(Quantity::Length),
+        Field::expr("sm_flange_angle", "Angle", angle, "").with_quantity(Quantity::Angle),
+        Field::choice("sm_pos", "Bend Position", position, &POSITION_LABELS),
+        Field::choice("sm_height_from", "Height From", height_from, &HEIGHT_FROM_LABELS),
+    ]);
+    let mut add = false;
+    let mut further = vec![
+        Field::action("sm_add_bend", "Add bend", then.len() < 16, &mut add)
+            .with_help(solidcraft_ui_text::tr_label("Another bend on the far edge of the last flange")),
+    ];
+    for (row, (a, h, _)) in bends.iter_mut().zip(then.iter_mut()) {
+        further.extend(row.fields(a, h));
+    }
+    fields.push(Field::section("sm_further_bends", "Further Bends", true, further));
+    fields.push(Field::section(
+        "flange_edges",
+        "Per Edge",
+        true,
+        edges.iter_mut().map(|edge| edge.card(&inherited_angle, &inherited_height)).collect(),
+    ));
+    let mut advanced = vec![
+        Field::expr("sm_flange_radius", "Bend Radius", radius, from_rule).with_quantity(Quantity::Length),
+        Field::expr("sm_flange_offset", "Bend Offset", offset, none).with_quantity(Quantity::Length),
+        Field::choice("sm_flange_bend_relief", "Bend Relief Shape", bend_relief, &FLANGE_BEND_RELIEF_LABELS),
+        Field::choice("sm_flange_relief", "Corner Relief Shape", relief, &FLANGE_RELIEF_LABELS),
+        Field::expr("sm_flange_relief_size", "Corner Relief", relief_size, from_rule).with_quantity(Quantity::Length),
+    ];
+    advanced.extend(
+        FLANGE_ENDS.iter().zip(ends.iter_mut()).map(|((id, label), value)| Field::expr(id, label, value, none).with_quantity(Quantity::Length)),
+    );
+    fields.push(Field::section("flange_advanced", "Advanced", false, advanced));
+    if !joins.is_empty() {
+        fields.push(corner_section(&mut joins, corners.len() < 2000));
+    }
+    fields.push(Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_flange_flip", "Flip", flip)]));
+    body.fields(fields);
+
+    for (entry, row) in then.iter_mut().zip(&bends) {
+        entry.2 = row.way == 1;
+    }
+    if let Some(index) = bends.iter().position(|row| row.removed) {
+        then.remove(index);
+    }
+    if add && then.len() < 16 {
+        then.push(("45 deg".into(), "20 mm".into(), false));
+    }
+    for mut edge in edges {
+        edge.finish(was_flipped);
+        if edge.alias.as_ref().is_none_or(|(a, _, _)| edge.angle != *a) {
+            own[edge.own].1 = edge.angle;
+        }
+        if edge.alias.as_ref().is_none_or(|(_, h, _)| edge.height != *h) {
+            own[edge.own].2 = edge.height;
+        }
+        if edge.alias.as_ref().is_none_or(|(_, _, list)| edge.list != *list) {
+            segments[edge.segments].1 = edge.list;
+        }
+        if edge.hovered {
+            references.hovered = Some(edge.pick.clone());
+        }
+    }
+    apply_corner_rows(app, corners, joins);
 }
 
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<SelInput>, extra: &Map<String, Value>) -> bool {
-    let t = Tokens::get();
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &mut Vec<SelInput>, extra: &Map<String, Value>) -> bool {
     let mut enter = false;
     let join = matches!(k, Sm::CornerJoin { .. });
     let saved_body = matches!(k, Sm::CornerJoin { saved: Some(_), .. }).then(|| extra.get("body").and_then(Value::as_str)).flatten();
@@ -1003,285 +1431,127 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
     match k {
         Sm::CornerJoin { kind, overlap, gap, saved, flipped } => {
             if let Some(names) = saved.as_ref() {
-                for (label, source) in ["ui.surface_corner_covering", "ui.surface_corner_covered"].into_iter().zip(names) {
-                    form_row(ui, label, |ui| {
-                        let name = source.to_string();
-                        ui.add(egui::Label::new(&name).truncate()).backing_on_hover_text(name);
-                    });
-                }
+                let names: Vec<_> = names.iter().map(ToString::to_string).collect();
+                let sources = [("sm_corner_covering", "ui.surface_corner_covering"), ("sm_corner_covered", "ui.surface_corner_covered")];
+                render(host, sources.into_iter().zip(&names).map(|((id, label), name)| Field::value(id, label, name).with_help(name)));
             }
             let can_swap =
                 saved.is_some() || matches!(inputs.as_slice(), [covering, covered] if !covering.items.is_empty() && !covered.items.is_empty());
-            let (accepted, swapped) = corner_rows(app, ui, kind, overlap, gap, thickness, (can_swap, *flipped));
-            enter |= accepted;
+            let error = corner_overlap_error(&app.session.doc, *kind, overlap, thickness);
+            let mut swapped = false;
+            enter |= render(host, corner_fields(kind, overlap, gap, error.as_deref(), can_swap, *flipped, &mut swapped));
             if swapped {
                 swap_corner(saved, inputs);
                 *flipped = !*flipped;
             }
         }
-        Sm::Flange {
-            ty,
-            height,
-            angle,
-            radius,
-            position,
-            height_from,
-            offset,
-            ends,
-            orientation,
-            symmetric,
-            flip,
-            distance,
-            reverse,
-            rule,
-            own,
-            relief,
-            relief_size,
-            bend_relief,
-            then,
-            segments,
-            corners,
-            corner_pairs,
-            ..
-        } => {
-            *ty = flange_type(inputs);
-            form_row(ui, "Type", |ui| {
-                ui.label(FLANGE_TYPES.get(*ty).copied().map(solidcraft_ui_text::tr_by_id).unwrap_or(""));
-            });
-            match *ty {
-                1 => {
-                    enter |= expr_row(ui, "Height", height);
-                    enter |= expr_row(ui, "Angle", angle);
-                    choice_row(ui, "Bend Position", "sm_pos", position, &POSITION_LABELS);
-                    choice_row(ui, "Height From", "sm_height_from", height_from, &HEIGHT_FROM_LABELS);
-                    // Further bends: each a flange on the far edge of the one before it.
-                    form_row(ui, "Further Bends", |ui| {
-                        let add = crate::ui_kit::button(ui, "Add bend", crate::ui_kit::Button::Normal)
-                            .backing_on_hover_text(solidcraft_ui_text::tr_label("Another bend on the far edge of the last flange"));
-                        if add.clicked() && then.len() < 16 {
-                            then.push(("45 deg".into(), "20 mm".into(), false));
-                        }
-                    });
-                    let mut drop = None;
-                    for (n, (a, h, other)) in then.iter_mut().enumerate() {
-                        let bend = n + 2;
-                        // The bend's heading: what it makes, and a bin to take it out.
-                        form_row(ui, &format!("Bend {bend}"), |ui| {
-                            if crate::ui_kit::bin_button(ui, solidcraft_ui_text::tr_label("Remove this bend")).clicked() {
-                                drop = Some(n);
-                            }
-                            ui.label(format!("{} · {}", a.trim(), h.trim()));
-                        });
-                        enter |= expr_row(ui, &format!("Bend {bend} angle"), a);
-                        enter |= expr_row(ui, &format!("Bend {bend} height"), h);
-                        let mut way = usize::from(*other);
-                        choice_row(ui, &format!("Bend {bend} turns"), &format!("sm_then_way_{n}"), &mut way, &BEND_WAY_LABELS);
-                        *other = way == 1;
-                    }
-                    if let Some(n) = drop {
-                        then.remove(n);
-                    }
-                    // The picked edges, each split into its own stretches: `from`…`to` as fractions
-                    // of what the sheet still has of that edge, with each stretch's own angle,
-                    // height and side (the command's per-edge `segments`).
-                    form_row(ui, "Segments", |_ui| {});
-                    for (n, p) in edge_point_list(inputs).iter().enumerate() {
-                        let slot = segments_slot(segments, *p);
-                        let Some((_, list)) = segments.get_mut(slot) else { continue };
-                        // Every picked edge carries the same row labels, and a row's scrub (label
-                        // drag) id is its scope id plus the label: each edge's block needs a scope
-                        // of its own, or dragging one edge's `Segment 1 height` moves every edge's.
-                        ui.scope_builder(egui::UiBuilder::new().id_salt(("sm_edge_segments", n)), |ui| {
-                            form_row(ui, &format!("Edge {}", n + 1), |ui| {
-                                let add = crate::ui_kit::button(ui, "Split Edge", crate::ui_kit::Button::Normal).backing_on_hover_text(
-                                    solidcraft_ui_text::tr_label("One more stretch of the picked edge, each with its own angle, height and turns"),
-                                );
-                                if add.clicked() && list.len() < 64 {
-                                    add_segment(list);
-                                }
-                            });
-                            let mut drop = None;
-                            for (m, row) in list.iter_mut().enumerate() {
-                                let part = m + 1;
-                                form_row(ui, &format!("Segment {part}"), |ui| {
-                                    if crate::ui_kit::bin_button(ui, solidcraft_ui_text::tr_label("Remove this segment")).clicked() {
-                                        drop = Some(m);
-                                    }
-                                    ui.label(format!("{} … {}", row.from.trim(), row.to.trim()));
-                                });
-                                let (e, changed) = crate::ui_kit::text_row(ui, &format!("Segment {part} from"), &mut row.from, "0");
-                                enter |= e;
-                                row.equal &= !changed;
-                                let (e, changed) = crate::ui_kit::text_row(ui, &format!("Segment {part} to"), &mut row.to, "1");
-                                enter |= e;
-                                row.equal &= !changed;
-                                enter |= expr_row(ui, &format!("Segment {part} angle"), &mut row.angle);
-                                enter |= expr_row(ui, &format!("Segment {part} height"), &mut row.height);
-                                // The stretch's own side: the feature's, or the other one. A side the
-                                // design spelled out (even the feature's) stays as it was until this
-                                // choice is moved off the one it shows.
-                                let mut way = usize::from(matches!(row.flip, Some(f) if f != *flip));
-                                choice_row(ui, &format!("Segment {part} turns"), &format!("sm_segment_way_{n}_{m}"), &mut way, &BEND_WAY_LABELS);
-                                if way == 1 {
-                                    row.flip = Some(!*flip);
-                                } else if row.flip == Some(!*flip) {
-                                    row.flip = None;
-                                }
-                            }
-                            if let Some(m) = drop {
-                                remove_segment(list, m);
-                            }
-                        });
-                    }
-                    crate::ui_kit::section(ui, "flange_advanced", "Advanced", false, |ui| {
-                        enter |= hint_row(ui, "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule"));
-                        enter |= hint_row(ui, "Bend Offset", offset, solidcraft_ui_text::tr_label("none"));
-                        // The relief beside the bends' ends: the rule's unless set here.
-                        choice_row(ui, "Bend Relief Shape", "sm_flange_bend_relief", bend_relief, &FLANGE_BEND_RELIEF_LABELS);
-                        // The relief at the corners these flanges make: the rule's unless set here.
-                        choice_row(ui, "Corner Relief Shape", "sm_flange_relief", relief, &FLANGE_RELIEF_LABELS);
-                        enter |= hint_row(ui, "Corner Relief", relief_size, solidcraft_ui_text::tr_label("from the rule"));
-                        // With several edges, a row for each: an angle and a height of its own, left
-                        // empty for the values above (shown as the hints).
-                        let points = edge_point_list(inputs);
-                        if points.len() > 1 || own.iter().any(|o| !(o.1.trim().is_empty() && o.2.trim().is_empty())) {
-                            form_row(ui, "Per Edge", |ui| {
-                                ui.label(RichText::new(solidcraft_ui_text::tr_label("angle, height")).weak())
-                                    .backing_on_hover_text("An edge's own angle and height. Empty: the values above.");
-                            });
-                            for (n, p) in points.iter().enumerate() {
-                                let slot = own_slot(own, *p);
-                                let Some((_, a, h)) = own.get_mut(slot) else { continue };
-                                form_row(ui, &format!("Edge {}", n + 1), |ui| {
-                                    ui.horizontal(|ui| {
-                                        let w = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(0.0);
-                                        for (text, hint, what, id) in
-                                            [(a, angle.as_str(), "angle", "sm_edge_angle"), (h, height.as_str(), "height", "sm_edge_height")]
-                                        {
-                                            ui.push_id((id, n), |ui| {
-                                                ui.allocate_ui_with_layout(
-                                                    vec2(w, Tokens::get().control_height),
-                                                    egui::Layout::left_to_right(egui::Align::Center),
-                                                    |ui| {
-                                                        enter |= crate::ui_kit::hint_field(ui, text, hint);
-                                                    },
-                                                );
-                                                let at = ui.min_rect().center();
-                                                crate::scenario::publish_handle(&format!("dialog:Edge {} {what}", n + 1), at);
-                                            });
-                                        }
-                                    });
-                                });
-                            }
-                        }
-                        for ((_, label), value) in FLANGE_ENDS.iter().zip(ends.iter_mut()) {
-                            enter |= hint_row(ui, label, value, solidcraft_ui_text::tr_label("none"));
-                        }
-                    });
-                    enter |= flange_corner_rows(app, ui, corners, corner_pairs, thickness);
-                }
-                2 => {
-                    enter |= expr_row(ui, "Distance", distance);
-
-                    flange_rule_combo(app, ui, rule);
-                }
-                _ => flange_rule_combo(app, ui, rule),
-            }
-            if *ty == 2 {
-                crate::ui_kit::section(ui, "sheet_contour_options", "Options", true, |ui| {
-                    choice_row(ui, "ui.orientation", "sm_contour_orientation", orientation, &CONTOUR_ORIENTATIONS);
-                    let mut direction = usize::from(*symmetric);
-                    choice_row(ui, "ui.direction", "sm_contour_direction", &mut direction, &CONTOUR_DIRECTIONS);
-                    *symmetric = direction == 1;
-                    enter |= hint_row(ui, "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule"));
-                    crate::ui_kit::checkbox_grid(ui, &mut [("Flip", flip), ("Other side", reverse)], 2);
-                });
-            } else {
-                crate::ui_kit::options(ui, "sheet_options", &mut [("Flip", flip)]);
-            }
-        }
+        Sm::Flange { .. } => {} // The shared tool body emits the complete Flange declaration.
         Sm::Perforate { diameter, pitch, margin, pattern, cut } => {
-            enter |= expr_row(ui, "ui.diameter", diameter);
-            enter |= expr_row(ui, "ui.perforate_pitch", pitch);
-            enter |= hint_row(ui, "Margin", margin, solidcraft_ui_text::tr_label("ui.perforate_margin_default"));
-            choice_row(ui, "Pattern", "sm_perforate_pattern", pattern, &PERFORATION_LABELS);
-            crate::ui_kit::options(ui, "sm_perforate_options", &mut [("ui.perforate_cut_model", cut)]);
+            enter |= render(
+                host,
+                [
+                    Field::expr("sm_perforate_diameter", "ui.diameter", diameter, ""),
+                    Field::expr("sm_perforate_pitch", "ui.perforate_pitch", pitch, ""),
+                    Field::expr("sm_perforate_margin", "Margin", margin, solidcraft_ui_text::tr_label("ui.perforate_margin_default")),
+                    Field::choice("sm_perforate_pattern", "Pattern", pattern, &PERFORATION_LABELS),
+                    Field::section(
+                        "sm_perforate_options",
+                        "Options",
+                        true,
+                        vec![Field::toggle("sm_perforate_cut_model", "ui.perforate_cut_model", cut)],
+                    ),
+                ],
+            );
         }
         Sm::Hem { length, gap, flip } => {
-            form_row(ui, "Type", |ui| {
-                ui.label(solidcraft_ui_text::tr_label("Flat"));
-            });
-            enter |= expr_row(ui, "Length", length);
-            enter |= hint_row(ui, "ui.sheet_gap", gap, solidcraft_ui_text::tr_label("from the rule"));
-            crate::ui_kit::options(ui, "sheet_options", &mut [("Flip", flip)]);
+            enter |= render(
+                host,
+                [
+                    Field::value("sm_hem_type", "Type", solidcraft_ui_text::tr_label("Flat")),
+                    Field::expr("sm_hem_length", "Length", length, ""),
+                    Field::expr("sm_hem_gap", "ui.sheet_gap", gap, solidcraft_ui_text::tr_label("from the rule")),
+                    Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_hem_flip", "Flip", flip)]),
+                ],
+            );
         }
         Sm::Fold { angle, radius, position, flip, stays } => {
-            choice_row(ui, "Bend Line Position", "sm_fold_pos", position, &FOLD_POSITION_LABELS);
-            enter |= expr_row(ui, "Angle", angle);
-            enter |= hint_row(ui, "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule"));
-            crate::ui_kit::options(ui, "sheet_options", &mut [("Flip", flip)]);
-            stays_row(ui, inputs, stays);
+            enter |= render(
+                host,
+                [
+                    Field::choice("sm_fold_pos", "Bend Line Position", position, &FOLD_POSITION_LABELS),
+                    Field::expr("sm_fold_angle", "Angle", angle, ""),
+                    Field::expr("sm_fold_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule")),
+                    Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_fold_flip", "Flip", flip)]),
+                ],
+            );
+            stays_row(host, inputs, stays, "sm_fold_stays", "sm_fold_swap");
         }
         Sm::Path { radius } => {
             path_chain(app, inputs);
             // What the path makes: a flange per line, as long as the line (the sketch's lengths).
             let lengths = path_lengths(app, inputs);
-            form_row(ui, "Flanges", |ui| {
-                ui.label(if lengths.is_empty() {
-                    solidcraft_ui_text::tr_label("pick the path").to_string()
-                } else {
-                    let each: Vec<String> = lengths.iter().map(|l| format!("{l:.1}")).collect();
-                    format!("{} mm", each.join(" · "))
-                });
-            });
-            crate::ui_kit::caption(ui, "Flanges", solidcraft_ui_text::tr_label("set by the sketch's lines"));
-            enter |= hint_row(ui, "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule"));
+            let flanges = if lengths.is_empty() {
+                solidcraft_ui_text::tr_label("pick the path").to_string()
+            } else {
+                let each: Vec<String> = lengths.iter().map(|l| format!("{l:.1}")).collect();
+                format!("{} mm", each.join(" · "))
+            };
+            render(host, [Field::value("sm_path_flanges", "Flanges", &flanges)]);
+            render(host, [Field::hint("sm_flange_path_hint", solidcraft_ui_text::tr_label("set by the sketch's lines"))]);
+            enter |= render(host, [Field::expr("sm_path_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule"))]);
         }
         Sm::Jog { offset, measure, angle, radius, position, flip, stays } => {
-            enter |= expr_row(ui, "Offset", offset);
-            choice_row(ui, "Measure", "sm_jog_measure", measure, &JOG_MEASURE_LABELS);
-            enter |= expr_row(ui, "Angle", angle);
-            choice_row(ui, "Bend Line Position", "sm_jog_pos", position, &JOG_POSITION_LABELS);
-            enter |= hint_row(ui, "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule"));
-            crate::ui_kit::options(ui, "sheet_options", &mut [("Flip", flip)]);
-            stays_row(ui, inputs, stays);
+            enter |= render(
+                host,
+                [
+                    Field::expr("sm_jog_offset", "Offset", offset, ""),
+                    Field::choice("sm_jog_measure", "Measure", measure, &JOG_MEASURE_LABELS),
+                    Field::expr("sm_jog_angle", "Angle", angle, ""),
+                    Field::choice("sm_jog_pos", "Bend Line Position", position, &JOG_POSITION_LABELS),
+                    Field::expr("sm_jog_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule")),
+                    Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_jog_flip", "Flip", flip)]),
+                ],
+            );
+            stays_row(host, inputs, stays, "sm_jog_stays", "sm_jog_swap");
         }
         Sm::Hardware { kind, thread, length } => {
-            choice_row(ui, "Type", "sm_hardware_kind", kind, &HARDWARE_LABELS);
+            render(host, [Field::choice("sm_hardware_kind", "Type", kind, &HARDWARE_LABELS)]);
             let which = HARDWARE_KINDS.get(*kind).copied().unwrap_or(HardwareKind::Nut);
             // The sizes the table has for the kind: a thread it lacks falls back to the first.
             let sizes = hardware_sizes_of(which);
             let names: Vec<&str> = sizes.iter().map(|size| size.thread).collect();
             let mut at = names.iter().position(|name| *name == thread.as_str()).unwrap_or(0);
-            choice_row(ui, "ui.hardware_thread", "sm_hardware_thread", &mut at, &names);
+            render(host, [Field::choice("sm_hardware_thread", "ui.hardware_thread", &mut at, &names)]);
             if let Some(name) = names.get(at).filter(|name| **name != thread.as_str()) {
                 *thread = (*name).to_string();
             }
-            if which.has_length() {
-                enter |= expr_row(ui, "Length", length);
-            }
-            if let Some(size) = sizes.get(at) {
+            let limits = sizes.get(at).map(|size| {
                 let (hole, sheet, edge) = (size.hole.to_string(), size.min_sheet.to_string(), size.edge.to_string());
-                let limits = tr!("ui.hardware_limits", hole = hole.as_str(), sheet = sheet.as_str(), edge = edge.as_str());
-                crate::ui_kit::status_line(ui, &limits, crate::ui_kit::StatusTone::Dim);
-            }
+                tr!("ui.hardware_limits", hole = hole.as_str(), sheet = sheet.as_str(), edge = edge.as_str())
+            });
+            enter |= render(
+                host,
+                which
+                    .has_length()
+                    .then(|| Field::expr("sm_hardware_length", "Length", length, ""))
+                    .into_iter()
+                    .chain(limits.as_deref().map(|text| Field::hint("sm_hardware_limits", text))),
+            );
             // What the sheet cannot hold is said as it is previewed: a sheet too thin is refused (the
             // preview's error, shown with the dialog's), a centre too near an edge or a bend warns.
             if let Some(warning) = app.preview.warning.as_deref() {
-                crate::ui_kit::status_line(ui, warning, crate::ui_kit::StatusTone::Warning);
+                render(host, [Field::warning("sheet_warning", warning)]);
             }
         }
         Sm::Tab {} => {
             // No thickness to set: the tab takes the sheet's own.
-            form_row(ui, "Thickness", |ui| {
-                ui.label(solidcraft_ui_text::tr_label("from the rule"));
-            });
+            render(host, [Field::value("sm_tab_thickness", "Thickness", solidcraft_ui_text::tr_label("from the rule"))]);
         }
         Sm::Unfold { .. } => {}
         Sm::Convert { rule, side, thin } => {
-            rule_combo(app, ui, "sm_conv_rule", rule);
+            rule_combo(app, host, "sm_conv_rule", rule);
             let labels = MATERIAL_SIDES.map(|(_, label)| label);
-            choice_row(ui, "Material", "sm_conv_side", side, &labels);
+            render(host, [Field::choice("sm_conv_side", "Material", side, &labels)]);
             // A solid that is sheet metal already: Recognize keeps its own sides. Never shown
             // for a surface body, which is surfaces only.
             if let Some(name) = picked_body(inputs)
@@ -1292,7 +1562,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
             }
             if let Some((_, Some(t))) = thin.as_ref() {
                 let hint = tr!("sheet.convert_thin_hint", thickness = &format!("{t:.3}"));
-                crate::ui_kit::status_line(ui, &hint, crate::ui_kit::StatusTone::Dim);
+                render(host, [Field::hint("sm_convert_thin_hint", &hint)]);
             }
         }
         Sm::Recognize { rule, new_rule, measured } => {
@@ -1306,20 +1576,20 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
             }
             match measured.as_ref() {
                 Some((_, Ok(text))) => {
-                    crate::ui_kit::status_line(ui, text, crate::ui_kit::StatusTone::Dim);
+                    render(host, [Field::hint("sm_recognize_measurement", text)]);
                 }
                 Some((_, Err(why))) => {
-                    crate::ui_kit::status_line(ui, why, crate::ui_kit::StatusTone::Warning);
+                    render(host, [Field::warning("sheet_warning", why)]);
                 }
                 None => {}
             }
-            rule_combo(app, ui, "sm_rec_rule", rule);
-            enter |= hint_row(ui, "New Rule", new_rule, solidcraft_ui_text::tr_label("none: the rule above"));
+            rule_combo(app, host, "sm_rec_rule", rule);
+            enter |= render(host, [Field::expr("sm_rec_new_rule", "New Rule", new_rule, solidcraft_ui_text::tr_label("none: the rule above"))]);
         }
         Sm::Rules { pick, name, values, relief, bend_relief, angles, unfold, active, loaded, material } => {
             let rules = rule_list(app);
             crate::rule_editor::rule_editor! {
-                ui, "sm_rules", rules, pick, name, active, loaded;
+                host, "sm_rules", rules, pick, name, active, loaded;
                 new_name: format!("Rule{}", rules.len() + 1),
                 load: {
                     // A new rule starts from the first rule.
@@ -1347,7 +1617,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                     material.clone_from(&base.material);
                 },
                 fields: {
-                    crate::ui_kit::text_row(ui, "Material", material, "Material");
+                    render(host, [Field::text("sm_rule_material", "Material", material, "Material")]);
                     // The 90° value (the last field) takes the K Factor row's place when the rule
                     // unfolds by bend deduction or allowance.
                     let split = values.len().min(RULE_FIELDS.len() - 1);
@@ -1356,32 +1626,33 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                     for ((key, label), v) in RULE_FIELDS.iter().zip(main.iter_mut()) {
                         if *key == "relief_width" {
                             // The bend relief's shape goes with its size, the two rows below.
-                            choice_row(ui, "Bend Relief Shape", "sm_bend_relief_shape", bend_relief, &BEND_RELIEF_SHAPE_LABELS);
+                            render(host, [Field::choice("sm_bend_relief_shape", "Bend Relief Shape", bend_relief, &BEND_RELIEF_SHAPE_LABELS)]);
                         }
                         if *key == "corner_relief" {
                             // The shape goes with its size, the row below.
-                            choice_row(ui, "Corner Relief Shape", "sm_relief_shape", relief, &RELIEF_SHAPE_LABELS);
+                            render(host, [Field::choice("sm_relief_shape", "Corner Relief Shape", relief, &RELIEF_SHAPE_LABELS)]);
                         }
                         if *key == "k_factor" {
                             switched_from = Some(*unfold);
-                            choice_row(ui, "Unfold", "sm_unfold_method", unfold, &UNFOLD_METHOD_LABELS);
+                            render(host, [Field::choice("sm_unfold_method", "Unfold", unfold, &UNFOLD_METHOD_LABELS)]);
                             if let (Some(value_label), Some(value)) = (UNFOLD_VALUE_LABELS.get(*unfold).filter(|l| !l.is_empty()), extra.first_mut()) {
-                                enter |= expr_row(ui, value_label, value);
+                                enter |= render(host, [Field::expr("sm_unfold_value", value_label, value, "")]);
                                 continue;
                             }
                         }
-                        enter |= expr_row(ui, label, v);
+                        enter |= render(host, [Field::expr(key, label, v, "")]);
                     }
                     if let Some(before) = switched_from.filter(|before| before != unfold) {
                         switch_unfold(&app.session.doc, main, extra, before, *unfold);
                     }
-                    choice_row(ui, "Angle Display", "sm_angle_display", angles, &ANGLE_DISPLAY_LABELS);
+                    render(host, [Field::choice("sm_angle_display", "Angle Display", angles, &ANGLE_DISPLAY_LABELS)]);
                 }
             }
-            if *pick < rules.len()
-                && !app.session.doc.sheet.rules.is_empty()
-                && crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Delete rule"), crate::ui_kit::Button::Normal).clicked()
-            {
+            let mut delete = false;
+            if *pick < rules.len() && !app.session.doc.sheet.rules.is_empty() {
+                render(host, [Field::action("sm_delete_rule", solidcraft_ui_text::tr_label("Delete rule"), true, &mut delete)]);
+            }
+            if delete {
                 let n = rules.get(*pick).map(|r| r.name.clone()).unwrap_or_default();
                 match app.run("sheet.manage_rules", json!({"name": n, "delete": true})) {
                     Ok(_) => {
@@ -1392,7 +1663,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                 }
             }
         }
-        Sm::ExportDxf { options, .. } => dxf_options_rows(ui, options),
+        Sm::ExportDxf { options, .. } => dxf_options_rows(host, options),
         Sm::FlatPattern { data, key, status, export, hardware_notes, profile } => {
             let body = inputs.first().and_then(|i| i.items.first()).and_then(|x| if let Sel::Body { name } = x { Some(name.clone()) } else { None });
             let want = (app.session.revision, body.clone());
@@ -1408,71 +1679,86 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
             match data {
                 Some(Ok(v)) => {
                     let size = &v["flat_size_mm"];
-                    form_row(ui, "Body", |ui| {
-                        ui.label(v["body"].as_str().unwrap_or(""));
-                    });
-                    // One number per row, X and Y as in the DXF: on one row the panel's width cut the
-                    // flat size off after its first side, and the second is the one people read most.
-                    for (label, i) in [("Flat size X", 0), ("Flat size Y", 1), ("Thickness", 2)] {
-                        form_row(ui, label, |ui| {
-                            ui.label(crate::prefs::show_mm(app, size[i].as_f64().unwrap_or(0.0), 1));
-                        });
-                    }
+                    // Keep the X and Y dimensions on separate rows so both fit in the panel.
+                    let [size_x, size_y, flat_thickness] = [0, 1, 2].map(|i| crate::prefs::show_mm(app, size[i].as_f64().unwrap_or(0.0), 1));
                     let bends = v["bends"].as_array().cloned().unwrap_or_default();
-                    form_row(ui, "Bends", |ui| {
-                        ui.label(format!("{}", bends.len()));
-                    });
+                    let bend_count = bends.len().to_string();
+                    render(
+                        host,
+                        [
+                            Field::value("sm_flat_body", "Body", v["body"].as_str().unwrap_or("")),
+                            Field::value("sm_flat_size_x", "Flat size X", &size_x),
+                            Field::value("sm_flat_size_y", "Flat size Y", &size_y),
+                            Field::value("sm_flat_thickness", "Thickness", &flat_thickness),
+                            Field::value("sm_flat_bend_count", "Bends", &bend_count),
+                        ],
+                    );
                     for b in bends.iter().take(50) {
+                        let number = b["bend"].as_u64().unwrap_or(0);
                         let up = b["direction"] == "up";
-                        let (up_col, down_col) = bend_colors();
-                        form_row(ui, &format!("  Bend {}", b["bend"].as_u64().unwrap_or(0)), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {:.1}°  R{}",
-                                    if up { "Up" } else { "Down" },
-                                    b["angle_deg"].as_f64().unwrap_or(0.0),
-                                    crate::prefs::show_mm(app, b["radius"].as_f64().unwrap_or(0.0), 1)
-                                ))
-                                .color(if up { up_col } else { down_col }),
-                            );
-                        });
+                        let value = format!(
+                            "{} {:.1}°  R{}",
+                            if up { "Up" } else { "Down" },
+                            b["angle_deg"].as_f64().unwrap_or(0.0),
+                            crate::prefs::show_mm(app, b["radius"].as_f64().unwrap_or(0.0), 1)
+                        );
+                        render(host, [Field::value(&format!("bend_{number}"), &format!("  Bend {number}"), &value)]);
                     }
                     // Rolls (#6748), each as a bend has its row: how far it turns, its inside
                     // radius (a cone's runs along it), and how wide it lies in the flat.
                     let rolls = v["roll_table"].as_array().cloned().unwrap_or_default();
                     if !rolls.is_empty() {
-                        form_row(ui, "Rolls", |ui| {
-                            ui.label(format!("{}", rolls.len()));
-                        });
-                    }
-                    for r in rolls.iter().take(50) {
-                        form_row(ui, &format!("  Roll {}", r["roll"].as_u64().unwrap_or(0)), |ui| {
-                            let radius = r["radius"].as_f64().map(|x| format!("  R{}", crate::prefs::show_mm(app, x, 1))).unwrap_or_default();
-                            ui.label(format!(
-                                "{:.1}°{radius}  {} x {}",
-                                r["angle_deg"].as_f64().unwrap_or(0.0),
-                                crate::prefs::show_mm(app, r["width"].as_f64().unwrap_or(0.0), 1),
-                                crate::prefs::show_mm(app, r["length"].as_f64().unwrap_or(0.0), 1)
-                            ));
-                        });
+                        let roll_count = rolls.len().to_string();
+                        let roll_values: Vec<_> = rolls
+                            .iter()
+                            .take(50)
+                            .enumerate()
+                            .map(|(index, r)| {
+                                let id = format!("sm_flat_roll_{index}");
+                                let label = format!("  Roll {}", r["roll"].as_u64().unwrap_or(0));
+                                let radius = r["radius"].as_f64().map(|x| format!("  R{}", crate::prefs::show_mm(app, x, 1))).unwrap_or_default();
+                                let value = format!(
+                                    "{:.1}°{radius}  {} x {}",
+                                    r["angle_deg"].as_f64().unwrap_or(0.0),
+                                    crate::prefs::show_mm(app, r["width"].as_f64().unwrap_or(0.0), 1),
+                                    crate::prefs::show_mm(app, r["length"].as_f64().unwrap_or(0.0), 1)
+                                );
+                                (id, label, value)
+                            })
+                            .collect();
+                        render(
+                            host,
+                            std::iter::once(Field::value("sm_flat_roll_count", "Rolls", &roll_count))
+                                .chain(roll_values.iter().map(|(id, label, value)| Field::value(id, label, value))),
+                        );
                     }
                     // Only a sheet with press-in hardware has notes to ask for.
                     if v["hardware"].as_array().is_some_and(|h| !h.is_empty()) {
-                        crate::ui_kit::options(ui, "sheet_flat_options", &mut [("ui.hardware_notes", &mut *hardware_notes)]);
+                        render(
+                            host,
+                            [Field::section(
+                                "sheet_flat_options",
+                                "Options",
+                                true,
+                                vec![Field::toggle("sm_flat_hardware_notes", "ui.hardware_notes", hardware_notes)],
+                            )],
+                        );
                     }
-                    if dxf_profile_rows(app, ui, profile) {
+                    if dxf_profile_rows(app, host, profile) {
                         *status = None;
                     }
                     if let Some(options) = export {
-                        dxf_options_rows(ui, options);
-                        let (save, cancel) = ui
-                            .horizontal_wrapped(|ui| {
-                                let save = export_button(ui, "dialog:sheet_dxf:save");
-                                let cancel = crate::ui_kit::button(ui, tr!(app, "ui.cancel"), crate::ui_kit::Button::Normal);
-                                crate::scenario::publish_target("dialog:sheet_dxf:cancel", cancel.rect);
-                                (save, cancel.clicked())
-                            })
-                            .inner;
+                        dxf_options_rows(host, options);
+                        let mut save = false;
+                        let mut cancel = false;
+                        render(
+                            host,
+                            [
+                                Field::action("sm_flat_dxf_save", solidcraft_ui_text::tr_label("Export DXF…"), true, &mut save)
+                                    .target("dialog:sheet_dxf:save"),
+                                Field::action("sm_flat_dxf_cancel", tr!(app, "ui.cancel"), true, &mut cancel).target("dialog:sheet_dxf:cancel"),
+                            ],
+                        );
                         if save {
                             *status = Some(match dxf_profile_checked(profile) {
                                 Err(refusal) => refusal,
@@ -1487,28 +1773,33 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                         if save || cancel {
                             *export = None;
                         }
-                    } else if export_button(ui, "dialog:sheet_dxf:options") {
+                    } else if export_button(host, "dialog:sheet_dxf:options") {
                         match dxf_profile_checked(profile) {
                             Err(refusal) => *status = Some(refusal),
                             Ok(_) => *export = Some(DxfExportOptions::default()),
                         }
                     }
-                    ui.vertical(|ui| {
-                        if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Export Bend Table…"), crate::ui_kit::Button::Normal).clicked() {
-                            *status = Some(export_flat(app, v["body"].as_str().unwrap_or(""), None));
-                        }
-                    });
-                    if let Some(s) = status {
-                        ui.vertical(|ui| {
-                            ui.add(egui::Label::new(RichText::new(s.as_str()).color(t.text_dim)).wrap());
-                        });
+                    let mut export_bend_table = false;
+                    render(
+                        host,
+                        [Field::action(
+                            "sm_flat_export_bend_table",
+                            solidcraft_ui_text::tr_label("Export Bend Table…"),
+                            true,
+                            &mut export_bend_table,
+                        )],
+                    );
+                    if export_bend_table {
+                        *status = Some(export_flat(app, v["body"].as_str().unwrap_or(""), None));
                     }
-                    dxf_profile_change_rows(ui, profile.as_ref());
+                    if let Some(s) = status {
+                        render(host, [Field::hint("sm_flat_export_status", s.as_str())]);
+                    }
+                    dxf_profile_change_rows(host, profile.as_ref());
                 }
                 Some(Err(e)) => {
-                    ui.vertical(|ui| {
-                        ui.add(egui::Label::new(RichText::new(e.as_str()).color(t.error)).wrap());
-                    });
+                    let rows = [Report::Error(e.to_string())];
+                    render(host, [Field::content("sm_flat_error", Content::Report(&rows))]);
                 }
                 None => {}
             }
@@ -1517,23 +1808,22 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
     enter
 }
 
-fn export_button(ui: &mut egui::Ui, handle: &str) -> bool {
-    let response = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Export DXF…"), crate::ui_kit::Button::Normal);
-    crate::scenario::publish_target(handle, response.rect);
-    response.clicked()
+fn export_button(host: &mut impl ToolBody, handle: &str) -> bool {
+    let mut clicked = false;
+    render(host, [Field::action("sm_export_dxf", solidcraft_ui_text::tr_label("Export DXF…"), true, &mut clicked).target(handle)]);
+    clicked
 }
 
-fn dxf_options_rows(ui: &mut egui::Ui, options: &mut DxfExportOptions) {
+fn dxf_options_rows(host: &mut impl ToolBody, options: &mut DxfExportOptions) {
     let units = [tr!("unit.mm.short"), tr!("unit.inch.short")];
-    let response = choice_row(ui, tr!("ui.units"), "sheet_dxf_units", &mut options.units, &units);
-    crate::scenario::publish_target("dialog:sheet_dxf:units", response.rect);
-    for (label, handle, value) in [
-        ("sheet.dxf.bend_lines", "dialog:sheet_dxf:bend_lines", &mut options.bend_lines),
-        ("sheet.dxf.markings", "dialog:sheet_dxf:markings", &mut options.markings),
-    ] {
-        let response = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_by_id(label), value);
-        crate::scenario::publish_target(handle, response.rect);
-    }
+    render(
+        host,
+        [
+            Field::choice("sheet_dxf_units", tr!("ui.units"), &mut options.units, &units).target("dialog:sheet_dxf:units"),
+            Field::toggle("sheet_dxf_bend_lines", tr!("sheet.dxf.bend_lines"), &mut options.bend_lines).target("dialog:sheet_dxf:bend_lines"),
+            Field::toggle("sheet_dxf_markings", tr!("sheet.dxf.markings"), &mut options.markings).target("dialog:sheet_dxf:markings"),
+        ],
+    );
 }
 
 /// The ribbon exports use the same options and save picker as the flat-pattern panel. Keep the
@@ -1632,19 +1922,23 @@ fn rule_value(app: &SolveApp, rule: usize) -> Option<String> {
 /// decides it as it is made (the side of the face picked, else the side more of the sheet
 /// joins) and keeps it; an edit shows the feature's own side, and swaps it. A face picked
 /// decides it again.
-fn stays_row(ui: &mut egui::Ui, inputs: &[SelInput], stays: &mut usize) {
+fn stays_row(host: &mut impl ToolBody, inputs: &[SelInput], stays: &mut usize, value_id: &str, swap_id: &str) {
     let picked = inputs.get(1).is_some_and(|i| !i.items.is_empty());
-    form_row(ui, "Stationary Side", |ui| {
-        ui.label(solidcraft_ui_text::tr_label(match *stays {
-            _ if picked => "Fixed Face",
-            1 => "Left",
-            2 => "Right",
-            _ => "Automatic",
-        }));
-        if !picked && *stays > 0 && crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Swap"), crate::ui_kit::Button::Normal).clicked() {
-            *stays = 3 - *stays;
-        }
+    let stationary_side = solidcraft_ui_text::tr_label(match *stays {
+        _ if picked => "Fixed Face",
+        1 => "Left",
+        2 => "Right",
+        _ => "Automatic",
     });
+    let mut swapped = false;
+    render(
+        host,
+        std::iter::once(Field::value(value_id, "Stationary Side", stationary_side))
+            .chain((!picked && *stays > 0).then(|| Field::action(swap_id, solidcraft_ui_text::tr_label("Swap"), true, &mut swapped))),
+    );
+    if swapped {
+        *stays = 3 - *stays;
+    }
 }
 
 fn path_chain(app: &SolveApp, inputs: &mut [SelInput]) {
@@ -1779,7 +2073,8 @@ fn segments_slot(segments: &mut Vec<(Vec3, Vec<SegmentRow>)>, p: Vec3) -> usize 
 /// equal, and a list the design gave keeps its fractions with the new stretch splitting the last
 /// one where it ends.
 fn add_segment(list: &mut Vec<SegmentRow>) {
-    list.push(SegmentRow { equal: true, ..Default::default() });
+    let id = list.iter().map(|row| row.id).max().unwrap_or_default().saturating_add(1);
+    list.push(SegmentRow { id, equal: true, ..Default::default() });
     if list.iter().all(|r| r.equal) {
         let n = list.len();
         for (i, r) in list.iter_mut().enumerate() {
@@ -2396,7 +2691,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                     let rows = e
                         .segments
                         .iter()
-                        .map(|x| SegmentRow {
+                        .enumerate()
+                        .map(|(index, x)| SegmentRow {
+                            id: index as u64 + 1,
                             from: format!("{}", x.from),
                             to: format!("{}", x.to),
                             angle: x.angle.as_deref().map(str::to_string).unwrap_or_default(),
@@ -2453,6 +2750,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                 corner_pairs: Vec::new(),
                 corner_picks: Vec::new(),
                 corner_query: None,
+                references: Box::default(),
             };
             (f, picked)
         }

@@ -1634,7 +1634,19 @@ fn a_band_on_a_spline_closed_in_both_parameters_keeps_its_face() {
         minor_radius: 5.0,
         tube_start: 0.0,
     };
-    let (form, _) = crate::kernel::form::surface_within(&torus, [[0.0, TAU]; 2], 0.0).unwrap();
+    let (mut form, _) = crate::kernel::form::surface_within(&torus, [[0.0, TAU]; 2], 0.0).unwrap();
+    // Modulate the tube height around the ring (1.0 at the seam u = 0, rising smoothly to 1.4 at
+    // u = pi) while leaving z = 0 rims untouched so the surface stays a genuinely non-revolved
+    // spline closed in both parameters rather than being recognised as a torus.
+    if let BSurface::RationalSpline { homogeneous, .. } = &mut form {
+        const SCALE: [f64; 9] = [1.0, 1.0, 1.2, 1.4, 1.4, 1.4, 1.2, 1.0, 1.0];
+        assert_eq!(homogeneous.len(), SCALE.len());
+        for (row, s) in homogeneous.iter_mut().zip(SCALE) {
+            for pt in row {
+                pt[2] *= s;
+            }
+        }
+    }
     let (surface, _) = crate::write::topology::surface(&form).unwrap();
     let mut writer = Writer::new();
     let id = GeomWriter::new(&mut writer).surface(&surface);
@@ -1642,6 +1654,7 @@ fn a_band_on_a_spline_closed_in_both_parameters_keeps_its_face() {
     let solid = one_solid(&capped_torus_band(w, id));
     assert!(!solid.sheet);
     assert_eq!(counts(&solid.brep), [2, 1, 2, 3, 2]);
+    assert!(matches!(solid.brep.faces[0].surface, BSurface::RationalSpline { .. }));
     // Both halves of the torus have these rims. The seam belongs to the upper half.
     let seam = solid.brep.edges.iter().find(|e| e.vertices[0] != e.vertices[1]).unwrap();
     let [a, b] = seam.interval;
@@ -2927,6 +2940,26 @@ fn closed_spline_seam_mapping_preserves_sense_and_geometry() {
         }
         assert!(open_or_closed(curve.clone(), array(lo), array(lo), true, false, 1e-7).is_err());
     }
+}
+
+/// A vertex on a helix-like spline whose turns lie closer together than its samples (#22991):
+/// the nearest sample is on the next turn, yet the edge ends at the vertex, on its own turn.
+#[test]
+fn an_edge_on_a_tightly_wound_spline_ends_on_its_vertexs_own_turn() {
+    let points = (0..30)
+        .map(|i| {
+            let a = f64::from(i) * 100f64.to_radians();
+            [10.0 * det::cos(a), 10.0 * det::sin(a), 0.5 * a / TAU]
+        })
+        .collect();
+    let knots = [vec![0.0; 3], (1..28).map(f64::from).collect(), vec![28.0; 3]].concat();
+    let curve = BCurve::Spline { knots, points };
+    let eval = CurveEval::new(&curve).unwrap();
+    let array = |p: Vec3| [p.x, p.y, p.z];
+    let (ps, pe) = (array(eval.point(0.0).unwrap()), array(eval.point(14.07).unwrap()));
+    let m = open_or_closed(curve, ps, pe, true, false, 1e-7).unwrap();
+    assert!(m.with_step);
+    assert!(m.interval[0] == 0.0 && (m.interval[1] - 14.07).abs() < 1e-9, "{:?}", m.interval);
 }
 
 /// An edge with one vertex runs round its curve the way its `same_sense` says, wherever on a
@@ -6869,6 +6902,192 @@ fn an_inside_out_outer_shell_is_read_facing_out() {
     let s = one_solid(&w.file(&[solid]));
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
     assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
+}
+
+/// #25511: a closed solid whose wall is a surface of revolution written as two 180-degree
+/// rational B-spline halves is recognised as its exact surface: a cylinder when the profile is
+/// straight, a torus when the profile is a circular arc, and a canonicalised `PlacedRevolution`
+/// when the profile is a general curve (a parabolic barrel), with valid solids and exact volumes.
+#[test]
+fn rational_bspline_revolution_halves_recognise_cylinder_torus_and_barrel() {
+    let build_halves = |profile: [([f64; 2], f64); 3], meridian_circle: Option<(f64, f64, f64)>| -> p21::Exchange {
+        let mut w = W::default();
+        let s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let ([r0, z0], w0) = profile[0];
+        let ([r1, z1], w1) = profile[1];
+        let ([r2, z2], w2) = profile[2];
+        let va = w.vertex([r0, 0.0, z0]);
+        let vb = w.vertex([-r0, 0.0, z0]);
+        let vc = w.vertex([r2, 0.0, z2]);
+        let vd = w.vertex([-r2, 0.0, z2]);
+        let c_bot = w.circle([0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r0);
+        let c_top = w.circle([0.0, 0.0, z2], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r2);
+        let e1 = w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c_bot},.T.)"));
+        let e2 = w.add(format!("EDGE_CURVE('',#{vb},#{va},#{c_bot},.T.)"));
+        let e3 = w.add(format!("EDGE_CURVE('',#{vc},#{vd},#{c_top},.T.)"));
+        let e4 = w.add(format!("EDGE_CURVE('',#{vd},#{vc},#{c_top},.T.)"));
+        let meridian_curve = |w: &mut W, sign: f64| {
+            if let Some((rc, zc, rad)) = meridian_circle {
+                // Circle in the xz-plane centred at (sign * rc, 0, zc), sweeping from z0 to z2.
+                return w.circle([sign * rc, 0.0, zc], [0.0, -sign, 0.0], [sign, 0.0, 0.0], rad);
+            }
+            let p0 = w.pt([sign * r0, 0.0, z0]);
+            let p1 = w.pt([sign * r1, 0.0, z1]);
+            let p2 = w.pt([sign * r2, 0.0, z2]);
+            if (w1 - 1.0).abs() < 1e-12 {
+                w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)"))
+            } else {
+                w.add(format!(
+                    "(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({},{},{}))REPRESENTATION_ITEM(''))",
+                    real(w0),
+                    real(w1),
+                    real(w2)
+                ))
+            }
+        };
+        let sc0 = meridian_curve(&mut w, 1.0);
+        let sc1 = meridian_curve(&mut w, -1.0);
+        let s0 = w.add(format!("EDGE_CURVE('',#{va},#{vc},#{sc0},.T.)"));
+        let s1 = w.add(format!("EDGE_CURVE('',#{vb},#{vd},#{sc1},.T.)"));
+
+        let half_surface = |w: &mut W, sign: f64| {
+            let dir_xy = [(1.0, 0.0, 1.0), (1.0, 1.0, s2), (0.0, 1.0, 1.0), (-1.0, 1.0, s2), (-1.0, 0.0, 1.0)];
+            let mut rows = Vec::new();
+            let mut wrows = Vec::new();
+            for (ux, uy, wu) in dir_xy {
+                let mut rpts = Vec::new();
+                let mut rwts = Vec::new();
+                for ([r, z], wv) in profile {
+                    let pid = w.pt([sign * ux * r, sign * uy * r, z]);
+                    rpts.push(format!("#{pid}"));
+                    rwts.push(real(wu * wv));
+                }
+                rows.push(format!("({})", rpts.join(",")));
+                wrows.push(format!("({})", rwts.join(",")));
+            }
+            w.add(format!(
+                "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,3),(3,3),(0.,0.5,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+                rows.join(","),
+                wrows.join(",")
+            ))
+        };
+        let sf0 = half_surface(&mut w, 1.0);
+        let sf1 = half_surface(&mut w, -1.0);
+        let b0_es = [w.oe(e1, true), w.oe(s1, true), w.oe(e3, false), w.oe(s0, false)];
+        let b1_es = [w.oe(e2, true), w.oe(s0, true), w.oe(e4, false), w.oe(s1, false)];
+        let b0 = w.bound(&b0_es, true, true);
+        let b1 = w.bound(&b1_es, true, true);
+        let f0 = w.face(&[b0], sf0, true);
+        let f1 = w.face(&[b1], sf1, true);
+        let p_bot = w.plane([0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let p_top = w.plane([0.0, 0.0, z2], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let b_bot_es = [w.oe(e2, false), w.oe(e1, false)];
+        let b_top_es = [w.oe(e3, true), w.oe(e4, true)];
+        let b_bot = w.bound(&b_bot_es, true, true);
+        let b_top = w.bound(&b_top_es, true, true);
+        let f_bot = w.face(&[b_bot], p_bot, false);
+        let f_top = w.face(&[b_top], p_top, true);
+        let shell = closed_shell(&mut w, &[f0, f1, f_bot, f_top]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('part',#{shell})"));
+        w.file(&[solid])
+    };
+
+    // 1. Straight-profile rational B-spline cylinder halves (R = 20, H = 30).
+    let cyl = one_solid(&build_halves([([20.0, 0.0], 1.0), ([20.0, 15.0], 1.0), ([20.0, 30.0], 1.0)], None));
+    let cyl_walls: Vec<_> =
+        cyl.brep.faces.iter().filter(|f| matches!(f.surface, BSurface::Cylinder { radius, .. } if (radius - 20.0).abs() < 1e-6)).collect();
+    assert_eq!(cyl_walls.len(), 2, "{:?}", cyl.brep.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
+    let (cyl_body, _) = solidcore_ops::body::Body::from_record(&cyl.brep, false).unwrap();
+    assert!(cyl_body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+    let cyl_vol = cyl_body.mass_properties(1e-6).unwrap().volume;
+    assert!((cyl_vol - PI * 400.0 * 30.0).abs() < 1e-3, "cyl volume {cyl_vol}");
+
+    // 2. Tapered-profile rational B-spline cone frustum halves (r = 20 -> 10, H = 30).
+    let cone = one_solid(&build_halves([([20.0, 0.0], 1.0), ([15.0, 15.0], 1.0), ([10.0, 30.0], 1.0)], None));
+    let expected_half = det::atan(10.0_f64 / 30.0_f64);
+    let cone_walls: Vec<_> = cone
+        .brep
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, BSurface::Cone { half_angle, .. } if (half_angle - expected_half).abs() < 1e-6))
+        .collect();
+    assert_eq!(cone_walls.len(), 2, "{:?}", cone.brep.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
+    let (cone_body, _) = solidcore_ops::body::Body::from_record(&cone.brep, false).unwrap();
+    assert!(cone_body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+
+    // 3. Spherical-belt rational B-spline halves (R = 20, -45°..+45° about z = 20).
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let sphere = one_solid(&build_halves(
+        [([20.0 * s2, 20.0 - 20.0 * s2], 1.0), ([20.0 * std::f64::consts::SQRT_2, 20.0], s2), ([20.0 * s2, 20.0 + 20.0 * s2], 1.0)],
+        Some((0.0, 20.0, 20.0)),
+    ));
+    let sphere_walls: Vec<_> =
+        sphere.brep.faces.iter().filter(|f| matches!(f.surface, BSurface::Sphere { radius, .. } if (radius - 20.0).abs() < 1e-6)).collect();
+    assert_eq!(sphere_walls.len(), 2, "{:?}", sphere.brep.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
+    let (sphere_body, _) = solidcore_ops::body::Body::from_record(&sphere.brep, false).unwrap();
+    assert!(sphere_body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+
+    // 4. Circular-arc rational B-spline torus halves (R_maj = 20, r_min = 10, 90° outer belt).
+    let torus = one_solid(&build_halves(
+        [
+            ([20.0 + 10.0 * s2, 10.0 - 10.0 * s2], 1.0),
+            ([20.0 + 10.0 * std::f64::consts::SQRT_2, 10.0], s2),
+            ([20.0 + 10.0 * s2, 10.0 + 10.0 * s2], 1.0),
+        ],
+        Some((20.0, 10.0, 10.0)),
+    ));
+    let torus_walls: Vec<_> = torus
+        .brep
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, BSurface::Torus { major_radius, minor_radius, .. } if (major_radius - 20.0).abs() < 1e-6 && (minor_radius - 10.0).abs() < 1e-6))
+        .collect();
+    assert_eq!(torus_walls.len(), 2, "{:?}", torus.brep.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
+    let (torus_body, _) = solidcore_ops::body::Body::from_record(&torus.brep, false).unwrap();
+    assert!(torus_body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+
+    // 5. Parabolic barrel rational B-spline halves (R = 20, bulge 4, H = 30).
+    let barrel = one_solid(&build_halves([([20.0, 0.0], 1.0), ([24.0, 15.0], 1.0), ([20.0, 30.0], 1.0)], None));
+    let barrel_walls: Vec<_> = barrel.brep.faces.iter().filter(|f| matches!(f.surface, BSurface::PlacedRevolution { .. })).collect();
+    assert_eq!(barrel_walls.len(), 2, "{:?}", barrel.brep.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
+    let (barrel_body, _) = solidcore_ops::body::Body::from_record(&barrel.brep, false).unwrap();
+    assert!(barrel_body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+
+    // 6. OFFSET_SURFACE of a rational B-spline barrel must still succeed at both distance 0
+    // (returning the recognised PlacedRevolution) and non-zero distance (offsetting the basis
+    // spline instead of refusing PlacedRevolution).
+    let mut w = W::default();
+    let dir_xy = [(1.0, 0.0, 1.0), (1.0, 1.0, s2), (0.0, 1.0, 1.0), (-1.0, 1.0, s2), (-1.0, 0.0, 1.0)];
+    let prof = [([20.0, 0.0], 1.0), ([24.0, 15.0], 1.0), ([20.0, 30.0], 1.0)];
+    let mut rows = Vec::new();
+    let mut wrows = Vec::new();
+    for (ux, uy, wu) in dir_xy {
+        let mut rpts = Vec::new();
+        let mut rwts = Vec::new();
+        for ([r, z], wv) in prof {
+            let pid = w.pt([ux * r, uy * r, z]);
+            rpts.push(format!("#{pid}"));
+            rwts.push(real(wu * wv));
+        }
+        rows.push(format!("({})", rpts.join(",")));
+        wrows.push(format!("({})", rwts.join(",")));
+    }
+    let sf = w.add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,3),(3,3),(0.,0.5,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+        rows.join(","),
+        wrows.join(",")
+    ));
+    let off0 = w.add(format!("OFFSET_SURFACE('',#{sf},0.,.F.)"));
+    let off1 = w.add(format!("OFFSET_SURFACE('',#{sf},1.,.F.)"));
+    let ex = parse(&w.s);
+    let mut r = crate::read::Reader::new(&ex, crate::read::Units::default());
+    let s0 = r.surface(off0).unwrap();
+    let s1 = r.surface(off1).unwrap();
+    let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
+    let (m0, _) = swept::map_surface(&s0, &ext, 1e-3).unwrap();
+    assert!(matches!(m0, BSurface::PlacedRevolution { .. }), "{m0:?}");
+    let (m1, _) = swept::map_surface(&s1, &ext, 1e-3).unwrap();
+    assert!(matches!(m1, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "{m1:?}");
 }
 
 /// Clamped knot vector of `degree` over `count` control points: multiplicity `degree + 1` at each end.

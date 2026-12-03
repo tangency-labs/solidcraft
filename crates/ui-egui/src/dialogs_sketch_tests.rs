@@ -3,6 +3,32 @@ use super::*;
 use crate::scenario::{self, Harness};
 use crate::sketch_modify_ui::Mod;
 
+#[test]
+fn equation_forms_keep_their_own_formulas_when_switching_back() {
+    let mut h = fixture();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    let Some(Kind::SketchModify(Mod::Equation { y, end, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no equation window") };
+    *y = "2 * t".into();
+    *end = "90".into();
+    for (option, expected, limit) in [("Explicit", "5 * sin(x)", "360"), ("Parametric", "2 * t", "90"), ("Explicit", "x * x", "12 mm")] {
+        h.step(&json!({"click": {"handle": "dialog:Form"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:Form:{option}")}})).unwrap();
+        h.settle();
+        let dialog = h.app.dialog.as_ref().unwrap();
+        let cmds = apply_commands(&h.app, dialog).unwrap();
+        assert_eq!(cmds[0].1["y"], expected);
+        assert_eq!(cmds[0].1["end"], limit);
+        if option == "Explicit" {
+            let Some(Kind::SketchModify(Mod::Equation { explicit_y, explicit_range, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+                panic!("no equation window")
+            };
+            *explicit_y = "x * x".into();
+            explicit_range[1] = "12 mm".into();
+        }
+    }
+}
+
 fn fixture() -> Harness {
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -140,9 +166,11 @@ fn equation_curve_window_draws_and_reopens_on_its_formulas() {
     let mut h = fixture();
     h.app.start("sketch.equation_curve");
     h.settle();
-    let Some(Kind::SketchModify(Mod::Equation { form, y, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no equation window") };
+    let Some(Kind::SketchModify(Mod::Equation { form, explicit_y, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+        panic!("no equation window")
+    };
     *form = 1;
-    *y = "sin(90)".into();
+    *explicit_y = "sin(90)".into();
     h.settle();
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     h.settle();
@@ -155,10 +183,11 @@ fn equation_curve_window_draws_and_reopens_on_its_formulas() {
     assert!(crate::sketch_modify_ui::selected_equation(&h.app).is_some());
     assert!(crate::sketch_modify_ui::edit_equation(&mut h.app, &eq.curve));
     h.settle();
-    let Some(Kind::SketchModify(Mod::Equation { form, y, end, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+    let Some(Kind::SketchModify(Mod::Equation { form, explicit_y, explicit_range: [_, end], .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind)
+    else {
         panic!("no equation window")
     };
-    assert_eq!((*form, y.as_str()), (1, "sin(90)"));
+    assert_eq!((*form, explicit_y.as_str()), (1, "sin(90)"));
     *end = "20".into();
     let curves = sk.curves.len();
     h.settle();
@@ -251,6 +280,7 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
     h.step(&json!({"click":{"handle":"dialog:Selection Filter"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:Selection Filter:Bodies"}})).unwrap();
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, super::BODIES);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Body { name: "Post".into() }]);
     h.step(&json!({"click":{"handle":"dialog:Projection Link"}})).unwrap();
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::SketchIntersect { projection_link: false, .. }));
 
@@ -1455,24 +1485,20 @@ fn project_tangent_chain_projects_the_smooth_outline() {
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, Some(false), "Geometry offers the switch, off");
     let pick = Sel::Edge { body: "B".into(), index, point: solidcore_record::Vec3::new(20.0, 0.0, 10.0) };
-    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick.clone());
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick);
     h.frames(2);
     h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
     h.frames(2);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 8, "{:?}", h.app.dialog.as_ref().unwrap().inputs[0].items);
-    // Bodies: no switch; back to Geometry: the switch again, unticked and empty.
+    // Each filter keeps its own selection. Returning to Geometry restores its chain and all eight edges.
     h.step(&json!({"click":{"handle":"dialog:Selection Filter"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:Selection Filter:Bodies"}})).unwrap();
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, None);
     h.step(&json!({"click":{"handle":"dialog:Selection Filter"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:Selection Filter:Geometry"}})).unwrap();
-    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, Some(false));
-    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
-    // Ticked again, one pick, OK: the sketch gets the whole outline.
-    h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
-    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick);
-    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, Some(true));
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 8);
+    // Confirm with the restored edges.
     h.app.status = None;
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     h.settle();
