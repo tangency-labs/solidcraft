@@ -421,7 +421,8 @@ fn fmt(v: f64) -> String {
     format!("{}", (v * 10.0).round() / 10.0 + 0.0)
 }
 
-fn closed(mut pts: Vec<Pos2>) -> Vec<Pos2> {
+/// `pts` with its first point again at the end: the outline drawn round.
+fn looped(mut pts: Vec<Pos2>) -> Vec<Pos2> {
     if let Some(&first) = pts.first() {
         pts.push(first);
     }
@@ -512,7 +513,7 @@ fn paint(
     // The other plate under this one: its outline dashed.
     let other = plate(params, !face, vals).filter(|_| params.get("face_plate").is_some());
     if let Some(o) = &other {
-        painter.extend(Shape::dashed_line(&closed(screen(outline(o))), Stroke::new(1.2, t.accent), 7.0, 4.0));
+        painter.extend(Shape::dashed_line(&looped(screen(outline(o))), Stroke::new(1.2, t.accent), 7.0, 4.0));
     }
     let p = plate(params, face, vals).unwrap_or_default();
     let fill = t.accent.gamma_multiply(if face { 0.1 } else { 0.2 });
@@ -523,10 +524,10 @@ fn paint(
         painter.add(Shape::closed_line(screen(q), thin));
     }
     if let Some(q) = inset(&p, p.bottom) {
-        painter.extend(Shape::dashed_line(&closed(screen(q)), thin, 4.0, 3.0));
+        painter.extend(Shape::dashed_line(&looped(screen(q)), thin, 4.0, 3.0));
     }
     for l in section {
-        painter.extend(Shape::dashed_line(&closed(screen(l.clone())), Stroke::new(1.5, t.sketch_construction), 6.0, 3.0));
+        painter.extend(Shape::dashed_line(&looped(screen(l.clone())), Stroke::new(1.5, t.sketch_construction), 6.0, 3.0));
     }
     let (r, slot) = hole_size(params, face, vals);
     let near = sel.and_then(|i| nearest_clear(&all, slot, r, section, i)).map(|n| n.0);
@@ -546,7 +547,7 @@ fn paint(
             painter.add(Shape::closed_line(screen(slot_outline(h, r + p.hole_top, slot)), thin));
         }
         if p.hole_bottom > 0.0 {
-            painter.extend(Shape::dashed_line(&closed(screen(slot_outline(h, r + p.hole_bottom, slot))), thin, 3.0, 3.0));
+            painter.extend(Shape::dashed_line(&looped(screen(slot_outline(h, r + p.hole_bottom, slot))), thin, 3.0, 3.0));
         }
         let stroke = if sel == Some(i) {
             Stroke::new(2.4, t.accent)
@@ -573,13 +574,13 @@ fn paint(
     if other.is_some() {
         let (r, slot) = hole_size(params, !face, vals);
         for h in all.iter().flatten() {
-            painter.extend(Shape::dashed_line(&closed(screen(slot_outline(h, r, slot))), Stroke::new(1.2, t.text_dim), 2.0, 3.0));
+            painter.extend(Shape::dashed_line(&looped(screen(slot_outline(h, r, slot))), Stroke::new(1.2, t.text_dim), 2.0, 3.0));
         }
     }
     // Where the Hole tool puts the next hole.
     if let Some(g) = guide.filter(|g| g.hole.is_none()) {
         let ghost = Hole { x: g.at[0], y: g.at[1], vertical: vertical(params, new_vertical) };
-        painter.extend(Shape::dashed_line(&closed(screen(slot_outline(&ghost, r, slot))), Stroke::new(1.2, t.accent), 4.0, 3.0));
+        painter.extend(Shape::dashed_line(&looped(screen(slot_outline(&ghost, r, slot))), Stroke::new(1.2, t.accent), 4.0, 3.0));
     }
     for d in shown {
         let ink = if hole_dim(d) {
@@ -715,10 +716,8 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
         && let Some(d) = dims_now.iter().find(|d| d.key == key && d.hole == hole)
     {
         let (enter, escape) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Enter), i.consume_key(egui::Modifiers::NONE, Key::Escape)));
-        let field = ui.place(
-            label_rect(d, &view).expand2(vec2(14.0, 3.0)),
-            egui::TextEdit::singleline(&mut text).id(edit_id).font(FontId::monospace(t.font_small)),
-        );
+        let mut over = ui.new_child(egui::UiBuilder::new().max_rect(label_rect(d, &view).expand2(vec2(14.0, 3.0))));
+        let field = crate::ui_kit::cell_editor(&mut over, edit_id, &mut text, "", false);
         // The box takes the keyboard once it is there to take it.
         if !had_focus {
             field.request_focus();
