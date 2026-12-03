@@ -1845,3 +1845,36 @@ fn driven_dimension_parameter_rejects_cycles_forward_refs_and_mutations() {
     let fwd_err = err(&mut s, "parameters.change", json!({"name": "w", "expression": "late_dim"}));
     assert!(fwd_err.contains("forward reference"), "{fwd_err}");
 }
+
+/// #26038: a text parameter typed as an expression, and a part number built from it, follow the
+/// number parameter they read, in the change's own undo step; a part number typed as text ends it.
+#[test]
+fn a_part_number_follows_the_count_it_is_built_from() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+    let added = run(&mut s, "parameters.add", json!({"name": "code", "expression": "\"STRIP-\" + number(k, 0)", "unit": "text"}));
+    assert_eq!(added["text"], "STRIP-4", "{added}");
+    let preview = run(&mut s, "expr.evaluate", json!({"expression": "code + '-' + k", "unit": "text"}));
+    assert_eq!(preview["text"], "STRIP-4-4", "{preview}");
+    run(&mut s, "component.create", json!({"name": "Strip"}));
+    let set = run(&mut s, "component.metadata.set", json!({"component": "Strip", "part_number_expression": "code"}));
+    assert_eq!(set["metadata"]["part_number"], "STRIP-4", "{set}");
+    run(&mut s, "document.metadata.set", json!({"key": "part_number_expression", "value": "'KIT-' + number(k * 2, 0)"}));
+    let part_number = |s: &mut Session| run(s, "component.metadata", json!({"component": "Strip"}))["part_number"].clone();
+    let design_number = |s: &mut Session| run(s, "document.metadata", json!({}))["properties"]["part_number"].clone();
+    assert_eq!((part_number(&mut s), design_number(&mut s)), (json!("STRIP-4"), json!("KIT-8")));
+
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "12"}));
+    assert_eq!((part_number(&mut s), design_number(&mut s)), (json!("STRIP-12"), json!("KIT-24")));
+    assert_eq!(row(&run(&mut s, "parameters.list", json!({})), "code")["text"], "STRIP-12");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((part_number(&mut s), design_number(&mut s)), (json!("STRIP-4"), json!("KIT-8")), "one undo step");
+
+    let e = err(&mut s, "parameters.delete", json!({"name": "code"}));
+    assert!(e.contains("component Strip (part number)"), "{e}");
+    assert!(err(&mut s, "component.metadata.set", json!({"component": "Strip", "part_number_expression": "'A' + nope"})).contains("nope"));
+    let typed = run(&mut s, "component.metadata.set", json!({"component": "Strip", "part_number": "MANUAL-1"}));
+    assert!(typed["metadata"].get("part_number_expression").is_none(), "{typed}");
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "5"}));
+    assert_eq!(part_number(&mut s), json!("MANUAL-1"));
+}

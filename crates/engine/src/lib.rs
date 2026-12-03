@@ -3912,6 +3912,16 @@ impl Session {
             }
             value => value,
         };
+        // Texts and part numbers built from parameters follow them, in the same undo step (#26038).
+        if r.is_ok()
+            && outermost
+            && spec.undoable
+            && self.replacements == replacements
+            && !Arc::ptr_eq(&self.doc, &before.doc)
+            && let Some(next) = self.doc.refreshed_texts()
+        {
+            self.doc = Arc::new(next);
+        }
         // A parameter error that did not name the command names it here: the engine knows which
         // command ran, and the reader of the parameters may not (#6651).
         let r = match r {

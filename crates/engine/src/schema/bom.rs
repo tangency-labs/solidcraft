@@ -243,6 +243,12 @@ pub struct ComponentMetadataSetParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_or_null_schema")]
     pub part_number: Option<Value>,
+    /// A text expression the part number follows as parameters change, as a text parameter's
+    /// (`'STRIP-' + number(k, 0)`, or a text parameter's name). Empty text or null removes it and
+    /// keeps the part number; a `part_number` given as text ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "text_or_null_schema")]
+    pub part_number_expression: Option<Value>,
     /// The description: text of at most 4096 bytes. Empty text or null removes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_or_null_schema")]
@@ -312,6 +318,7 @@ fn set_form(p: &Map<String, Value>) -> Result<ComponentMetadataSetParams, serde_
     let mut form = ComponentMetadataSetParams {
         component,
         part_number: None,
+        part_number_expression: None,
         description: None,
         revision: None,
         bom_type: None,
@@ -328,6 +335,7 @@ fn set_form(p: &Map<String, Value>) -> Result<ComponentMetadataSetParams, serde_
     }
     form.values = key_with(p, "values", values)?;
     form.part_number = p.get("part_number").cloned();
+    form.part_number_expression = p.get("part_number_expression").cloned();
     form.description = p.get("description").cloned();
     form.revision = p.get("revision").cloned();
     form.bom_type = p.get("bom_type").cloned();

@@ -39,7 +39,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "key and value, or values: {key: value, …} (all or nothing, one undo step). SolidCraft's keys, the ones document.metadata's \
              properties lists, take text (\"\" or null removes); cache_level takes 1..9, how hard every save of this design \
-             compresses its saved model (1 fastest, 9 smallest; null: the default); another tool's data goes under its reverse-DNS \
+             compresses its saved model (1 fastest, 9 smallest; null: the default); part_number_expression takes a text \
+             expression the part number follows as parameters change (\"'STRIP-' + number(k, 0)\", or a text parameter's name; \
+             a part_number set as text ends it); another tool's data goes under its reverse-DNS \
              key such as com.example.tool (an object; null removes) → metadata, changed: [keys]",
         ),
     CommandSpec::new("document.metadata.remove", "Remove Design Property", crate::checked!("document.metadata.remove", remove))
@@ -92,6 +94,35 @@ pub(super) fn setting(cmd: &str, m: &Metadata, p: &Value) -> Result<(Metadata, V
     Ok((next, changed))
 }
 
+/// A part number built from an expression (#26038): when a call changed `part_number_expression`,
+/// the part number in `next` is worked out from it now (refused when it can't be, with the design's
+/// parameters as they are); a part number set as text without one ends the expression. Later
+/// parameter changes keep it up to date ([`solidcraft_doc::Document::refreshed_texts`]).
+pub(super) fn built_part_number(
+    cmd: &str,
+    doc: &solidcraft_doc::Document,
+    owner: Owner,
+    next: &mut Metadata,
+    changed: &mut Vec<String>,
+) -> Result<()> {
+    use metadata::{PART_NUMBER, PART_NUMBER_EXPRESSION};
+    let set = |k: &str| changed.iter().any(|c| c == k);
+    if set(PART_NUMBER) && !set(PART_NUMBER_EXPRESSION) && next.remove(PART_NUMBER_EXPRESSION) {
+        changed.push(PART_NUMBER_EXPRESSION.to_string());
+        return Ok(());
+    }
+    if !set(PART_NUMBER_EXPRESSION) {
+        return Ok(());
+    }
+    let Some(e) = next.text(PART_NUMBER_EXPRESSION) else { return Ok(()) };
+    let (vals, _) = doc.param_values();
+    let text = doc.eval_words(e, &vals).map_err(|e| bad(cmd, format!("`{PART_NUMBER_EXPRESSION}`: {e}")))?;
+    if next.set(owner, PART_NUMBER, text.into()).map_err(|e| bad(cmd, e.to_string()))? && !set(PART_NUMBER) {
+        changed.push(PART_NUMBER.to_string());
+    }
+    Ok(())
+}
+
 /// `m` with a call's `key`, or its `keys`, removed, and the keys that were there.
 pub(super) fn removing(cmd: &str, m: &Metadata, p: &Value) -> Result<(Metadata, Vec<String>)> {
     let keys: Vec<&str> = match (p.get("keys"), p.get("key")) {
@@ -121,7 +152,8 @@ fn read(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "document.metadata.set";
-    let (next, changed) = setting(cmd, &s.doc.metadata, p)?;
+    let (mut next, mut changed) = setting(cmd, &s.doc.metadata, p)?;
+    built_part_number(cmd, &s.doc, Owner::Design, &mut next, &mut changed)?;
     // Only a real change touches the design (an undo step, unsaved changes).
     if next != s.doc.metadata {
         s.doc_mut().metadata = next;

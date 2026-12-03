@@ -318,7 +318,12 @@ fn a_column_for_a_text_parameter_leaves_the_table_out() {
     let mut s = Session::default();
     plate(&mut s);
     // The script does not create text parameters, so a replay would have no `Label` to configure.
-    s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam { name: "Label".into(), text: "Plate".into(), comment: String::new() });
+    s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam {
+        name: "Label".into(),
+        text: "Plate".into(),
+        expression: None,
+        comment: String::new(),
+    });
     run(&mut s, "config.configure", json!({"params": ["Label"]}));
     left_out(&mut s, "parameter `Label`");
 }

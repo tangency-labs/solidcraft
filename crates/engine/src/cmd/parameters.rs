@@ -802,9 +802,17 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "expr.evaluate";
     let e = expr_arg(p, "expression").ok_or_else(|| bad(cmd, "`expression` must be text or a number"))?;
     let unit = str_(p, "unit");
-    // A text parameter's expression is its text.
+    // A text parameter's expression is its text, or the words it builds (#26038).
     if unit.is_some_and(solidcraft_doc::text_params::is_text_unit) {
-        let body = ExprEvaluatedBody::Text { ok: true, kind: "text".into(), text: solidcraft_doc::text_params::unquote(&e), references: Vec::new() };
+        let references = solidcraft_doc::text_params::references(&e);
+        let built = solidcraft_doc::text_params::is_expression(&e) && references.iter().all(|n| known(s, n));
+        let (text, references) = if built {
+            let (vals, _) = s.doc.param_values();
+            (s.doc.eval_words(&e, &vals).map_err(|error| bad(cmd, error.to_string()))?, references)
+        } else {
+            (solidcraft_doc::text_params::unquote(&e), Vec::new())
+        };
+        let body = ExprEvaluatedBody::Text { ok: true, kind: "text".into(), text, references };
         return reply(cmd, ExprEvaluated { body, param_warnings: Vec::new() });
     }
     if let Some(why) = unit.and_then(expr::unit_problem) {

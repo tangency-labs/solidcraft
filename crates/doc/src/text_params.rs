@@ -8,6 +8,13 @@
 //! `Width: 85 mm`, a length in the design's units, an angle in degrees (`30°`), or a mass in
 //! kilograms, up to three decimals without trailing zeros. `number(Width)` is the number alone (`85`) and
 //! `number(Width, 2)` gives it two decimals (`85.00`).
+//!
+//! A text parameter can be built the same way (#26038): typed as an expression that joins texts
+//! and parameters with `+`, or shows a number with `number()`, and names only parameters the design
+//! has (`'STRIP-' + number(k, 0)`), it keeps that `expression` and its `text` follows it, worked out
+//! again whenever a parameter changes ([`Document::refreshed_texts`]). Anything else typed is the
+//! text itself, as before: `TAG-1`, a lone name, or one quoted text (`'A + B'`). A part number can
+//! follow such an expression too ([`crate::metadata::PART_NUMBER_EXPRESSION`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +33,11 @@ const MAX_LEN: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextParam {
     pub name: String,
+    /// The text; with an `expression`, what it last came to.
     pub text: String,
+    /// The words expression the text is built from (#26038), when it is built from one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
 }
@@ -280,6 +291,12 @@ pub fn references(s: &str) -> Vec<String> {
     out
 }
 
+/// Whether `s` is a words expression rather than a text: it parses, and either joins two or more
+/// terms with `+` or shows a number with `number()` (#26038). One quoted text or a lone word is not.
+pub fn is_expression(s: &str) -> bool {
+    terms(s).is_ok_and(|t| t.len() > 1 || t.iter().any(|(t, _, _)| matches!(t, Term::Number { .. } | Term::NumberExpr { .. })))
+}
+
 /// The words expression with every reference to `old` renamed to `new` (quoted texts kept).
 pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
     let Ok(terms) = terms(s) else { return s.to_string() };
@@ -341,6 +358,25 @@ impl Document {
 
     /// The words a words expression comes to in this design, number parameters from `vals`.
     pub fn eval_words(&self, e: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
+        self.eval_words_within(e, vals, 0)
+    }
+
+    /// The text a text parameter shows with number parameters at `vals`: its expression's words
+    /// when it is built from one, else its text.
+    pub fn text_param_value(&self, p: &TextParam, vals: &BTreeMap<String, Value>) -> Result<String> {
+        self.text_param_value_within(p, vals, 0)
+    }
+
+    fn text_param_value_within(&self, p: &TextParam, vals: &BTreeMap<String, Value>, depth: usize) -> Result<String> {
+        let Some(e) = &p.expression else { return Ok(p.text.clone()) };
+        // Each step reads another text parameter: more steps than there are of them is a loop.
+        if depth > self.text_params.len() {
+            return Err(DocError::Expr(format!("text parameter `{}` is built from itself", p.name)));
+        }
+        self.eval_words_within(e, vals, depth + 1).map_err(|error| DocError::Expr(format!("`{}`: {error}", p.name)))
+    }
+
+    fn eval_words_within(&self, e: &str, vals: &BTreeMap<String, Value>, depth: usize) -> Result<String> {
         let number = |expr: &str, show: Show| {
             let value = crate::expr::eval_with(expr, &|n| {
                 if self.text_param(n).is_some() {
@@ -355,7 +391,7 @@ impl Document {
             e,
             &|n, show| match (self.text_param(n), vals.get(n)) {
                 (Some(_), _) if show != Show::Named => Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number parameter"))),
-                (Some(p), _) => Ok(p.text.clone()),
+                (Some(p), _) => self.text_param_value_within(p, vals, depth),
                 (None, Some(v)) => show_number(*v, &self.units, show).map_err(|error| DocError::Expr(format!("`{n}`: {error}"))),
                 (None, None) if self.name_taken(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
                 (None, None) => Err(DocError::Expr(format!("unknown parameter `{n}`"))),
@@ -364,7 +400,75 @@ impl Document {
         )
     }
 
-    /// Set text parameter `name` to `text` (as typed: [`unquote`]), adding it when new.
+    /// What text parameter `name` holds when `typed` is typed for it: the text and, when `typed` is
+    /// an expression ([`is_expression`]) naming only parameters this design has, that expression,
+    /// worked out now. One quoted text, a lone word or anything that is no expression is the text
+    /// itself ([`unquote`]).
+    pub fn typed_text(&self, name: &str, typed: &str) -> Result<(String, Option<String>)> {
+        let names = references(typed);
+        if !is_expression(typed) || !names.iter().all(|n| n != name && self.name_taken(n)) {
+            if is_expression(typed) && names.iter().any(|n| n == name) {
+                return Err(DocError::Expr(format!("text parameter `{name}` can't be built from itself")));
+            }
+            return Ok((unquote(typed), None));
+        }
+        let expression = typed.trim().to_string();
+        let mut probe = self.clone();
+        match probe.text_params.iter_mut().find(|p| p.name == name) {
+            Some(p) => p.expression = Some(expression.clone()),
+            None => probe.text_params.push(TextParam {
+                name: name.into(),
+                text: String::new(),
+                expression: Some(expression.clone()),
+                comment: String::new(),
+            }),
+        }
+        let (vals, _) = self.param_values();
+        let text = probe.eval_words(name, &vals)?;
+        Ok((text, Some(expression)))
+    }
+
+    /// This design with every text parameter built from an expression, and every part number built
+    /// from one ([`crate::metadata::PART_NUMBER_EXPRESSION`]), as the parameters make them now
+    /// (#26038); `None` when none changes. An expression that can't be worked out keeps the text it
+    /// had. A design without such expressions costs nothing.
+    pub fn refreshed_texts(&self) -> Option<Document> {
+        use crate::metadata::{Owner, PART_NUMBER, PART_NUMBER_EXPRESSION};
+        let built = |m: &crate::Metadata| m.text(PART_NUMBER_EXPRESSION).is_some();
+        if !self.text_params.iter().any(|p| p.expression.is_some()) && !built(&self.metadata) && !self.components.iter().any(|c| built(&c.metadata)) {
+            return None;
+        }
+        let (vals, _) = self.param_values();
+        let mut next: Option<Document> = None;
+        for (i, p) in self.text_params.iter().enumerate() {
+            if p.expression.is_none() {
+                continue;
+            }
+            if let Ok(text) = self.text_param_value(p, &vals)
+                && text != p.text
+                && let Some(q) = next.get_or_insert_with(|| self.clone()).text_params.get_mut(i)
+            {
+                q.text = text;
+            }
+        }
+        let number = |m: &crate::Metadata| -> Option<String> {
+            let text = self.eval_words(m.text(PART_NUMBER_EXPRESSION)?, &vals).ok()?;
+            (m.part_number() != Some(text.as_str())).then_some(text)
+        };
+        if let Some(text) = number(&self.metadata) {
+            let _ = next.get_or_insert_with(|| self.clone()).metadata.set(Owner::Design, PART_NUMBER, text.into());
+        }
+        for (i, c) in self.components.iter().enumerate() {
+            if let Some(text) = number(&c.metadata)
+                && let Some(c) = next.get_or_insert_with(|| self.clone()).components.get_mut(i)
+            {
+                let _ = c.metadata.set(Owner::Component, PART_NUMBER, text.into());
+            }
+        }
+        next
+    }
+
+    /// Set text parameter `name` to `text` (as typed: [`Document::typed_text`]), adding it when new.
     pub fn set_text_param(&mut self, name: &str, text: &str, comment: Option<&str>) -> Result<()> {
         if let Some(p) = Self::param_name_problem(name) {
             return Err(DocError::Invalid(p));
@@ -375,9 +479,10 @@ impl Document {
         if comment.is_some_and(|c| c.len() > 4096) {
             return Err(DocError::Invalid("comment too long".into()));
         }
-        let text = unquote(text);
+        let (text, expression) = self.typed_text(name, text)?;
         if let Some(p) = self.text_params.iter_mut().find(|p| p.name == name) {
             p.text = text;
+            p.expression = expression;
             if let Some(c) = comment {
                 p.comment = c.to_string();
             }
@@ -389,7 +494,7 @@ impl Document {
         if self.params.len() + self.text_params.len() >= MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
         }
-        self.text_params.push(TextParam { name: name.to_string(), text, comment: comment.unwrap_or_default().to_string() });
+        self.text_params.push(TextParam { name: name.to_string(), text, expression, comment: comment.unwrap_or_default().to_string() });
         Ok(())
     }
 
@@ -492,6 +597,68 @@ mod tests {
         for bad in ["number(m_left +, 0)", "number(m_left / 0)", "number(nope + 1)", "number((m_left)", "number(m_left,)", "number('a' + 1)"] {
             assert!(doc.eval_words(bad, &vals).is_err(), "{bad}");
         }
+    }
+
+    /// #26038: a text parameter typed as an expression follows the number parameters it reads, and
+    /// so does a part number built from one; anything else typed stays the text it was.
+    #[test]
+    fn a_text_parameter_and_a_part_number_follow_the_numbers_they_are_built_from() {
+        use crate::metadata::{Owner, PART_NUMBER_EXPRESSION};
+        let mut doc = Document::new("Strip");
+        doc.add_user_param("k", "4", Some(""), None).unwrap();
+        doc.add_user_param("code", "'STRIP-' + number(k, 0)", Some(TEXT_UNIT), None).unwrap();
+        doc.add_user_param("label", "code + ' (' + k + ' pins)'", Some(TEXT_UNIT), None).unwrap();
+        assert_eq!(doc.text_param("code").map(|p| (p.text.as_str(), p.expression.as_deref())), Some(("STRIP-4", Some("'STRIP-' + number(k, 0)"))));
+        assert_eq!(doc.text_param("label").unwrap().text, "STRIP-4 (4 pins)");
+        assert!(doc.refreshed_texts().is_none(), "nothing to follow yet");
+
+        // Texts, a lone word, one quoted text and names the design doesn't have stay as typed.
+        for (typed, text) in [("TAG-1", "TAG-1"), ("k", "k"), ("'k + code'", "k + code"), ("A + B", "A + B"), ("\"x\"", "x")] {
+            doc.set_text_param("plain", typed, None).unwrap();
+            let p = doc.text_param("plain").unwrap();
+            assert_eq!((p.text.as_str(), p.expression.as_deref()), (text, None), "{typed}");
+        }
+        assert!(doc.add_user_param("loop", "'x' + loop", Some(TEXT_UNIT), None).is_err());
+        assert!(doc.change_param("code", "label + 'x'", None, None).is_err(), "code -> label -> code");
+        assert!(doc.add_user_param("bad", "'x' + number(code, 0)", Some(TEXT_UNIT), None).is_err(), "number() of a text");
+
+        let mut c = crate::Component { id: 1, name: "Strip".into(), ..Default::default() };
+        c.metadata.set(Owner::Component, PART_NUMBER_EXPRESSION, "code".into()).unwrap();
+        doc.components.push(c);
+        doc.metadata.set(Owner::Design, PART_NUMBER_EXPRESSION, "'DES-' + code".into()).unwrap();
+        doc = doc.refreshed_texts().expect("the part numbers are built");
+        assert_eq!((doc.components[0].metadata.part_number(), doc.metadata.part_number()), (Some("STRIP-4"), Some("DES-STRIP-4")));
+
+        doc.change_param("k", "12", None, None).unwrap();
+        let sketch_words = doc.eval_words("label", &doc.param_values().0).unwrap();
+        assert_eq!(sketch_words, "STRIP-12 (12 pins)", "a sketch text reads the new value at once");
+        doc = doc.refreshed_texts().expect("k changed");
+        assert_eq!(doc.text_param("code").unwrap().text, "STRIP-12");
+        assert_eq!(doc.text_param("label").unwrap().text, "STRIP-12 (12 pins)");
+        assert_eq!(doc.components[0].metadata.part_number(), Some("STRIP-12"));
+        assert_eq!(doc.metadata.part_number(), Some("DES-STRIP-12"));
+        assert!(doc.refreshed_texts().is_none(), "up to date");
+
+        // What the texts read can't go, a rename reaches inside them, and the rows list them.
+        assert!(doc.remove_param("k").is_err());
+        assert!(doc.remove_text_param("code").is_err());
+        doc.rename_param("k", "pins").unwrap();
+        doc.rename_param("code", "mpn").unwrap();
+        assert_eq!(doc.text_param("mpn").unwrap().expression.as_deref(), Some("'STRIP-' + number(pins, 0)"));
+        assert_eq!(doc.text_param("label").unwrap().expression.as_deref(), Some("mpn + ' (' + pins + ' pins)'"));
+        assert_eq!(doc.components[0].metadata.text(PART_NUMBER_EXPRESSION), Some("mpn"));
+        let rows = doc.param_rows();
+        let row = rows.iter().find(|r| r.name == "mpn").unwrap();
+        assert_eq!(
+            (row.expression.as_str(), row.text.as_deref(), row.uses.clone()),
+            ("'STRIP-' + number(pins, 0)", Some("STRIP-12"), vec!["pins".to_string()])
+        );
+
+        // Typed as plain text again, it stops following.
+        doc.change_param("mpn", "CUSTOM-1", None, None).unwrap();
+        assert_eq!(doc.text_param("mpn").map(|p| (p.text.as_str(), p.expression.is_none())), Some(("CUSTOM-1", true)));
+        let saved = serde_json::to_value(doc.text_param("mpn").unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({"name": "mpn", "text": "CUSTOM-1"}), "a plain text saves as before");
     }
 
     /// Inch and foot marks after a number and constants work in `number()`; quoted texts do not.
