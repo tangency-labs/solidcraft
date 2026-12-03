@@ -88,6 +88,8 @@ pub(crate) struct ViewScenes {
     ss_view: (u64, f64),
     slot: SceneSlot,
     key: u64,
+    key_base: u64,
+    published: std::sync::Mutex<Option<PublishedBlocks>>,
     lod: std::sync::Mutex<crate::display_lod::Lod>,
     lod_view: u64,
     lod_rest: CameraRest,
@@ -109,6 +111,9 @@ pub(crate) struct ViewScenes {
     moving_key: u64,
     body_tris: std::sync::Mutex<std::collections::HashMap<String, crate::gpu::BlockTris>>,
     body_lines: std::sync::Mutex<std::collections::HashMap<String, (u64, std::ops::Range<u32>)>>,
+    edge_placements:
+        std::sync::Mutex<std::collections::HashMap<String, (std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat)>>,
+    instanced_at: std::sync::Mutex<std::sync::Arc<std::collections::HashMap<String, (u32, u32)>>>,
     origin_hidden: std::sync::Mutex<Option<OriginHiddenCache>>,
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
 }
@@ -146,6 +151,8 @@ impl ViewScenes {
         std::mem::swap(&mut self.ss_view, &mut vp.ss_view);
         std::mem::swap(&mut self.slot, &mut vp.slot);
         std::mem::swap(&mut self.key, &mut vp.key);
+        std::mem::swap(&mut self.key_base, &mut vp.key_base);
+        std::mem::swap(&mut self.published, &mut vp.published);
         std::mem::swap(&mut self.lod, &mut vp.lod);
         std::mem::swap(&mut self.lod_view, &mut vp.lod_view);
         std::mem::swap(&mut self.lod_rest, &mut vp.lod_rest);
@@ -167,6 +174,8 @@ impl ViewScenes {
         std::mem::swap(&mut self.moving_key, &mut vp.moving_key);
         std::mem::swap(&mut self.body_tris, &mut vp.body_tris);
         std::mem::swap(&mut self.body_lines, &mut vp.body_lines);
+        std::mem::swap(&mut self.edge_placements, &mut vp.edge_placements);
+        std::mem::swap(&mut self.instanced_at, &mut vp.instanced_at);
         std::mem::swap(&mut self.origin_hidden, &mut vp.origin_hidden);
         std::mem::swap(&mut self.origin_hidden_postponed, &mut vp.origin_hidden_postponed);
     }

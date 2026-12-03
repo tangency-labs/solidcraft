@@ -3069,9 +3069,11 @@ impl Session {
             && self.model.rename_body(&self.doc, &old, &new)
         {
             self.revision += 1;
+            let renamed_doc = self.doc.clone();
             if !self.doc.assembly.joints.is_empty() {
                 let _ = self.solve_joints();
-            } else {
+            }
+            if Arc::ptr_eq(&renamed_doc, &self.doc) {
                 self.body_name_change = self.keep_body_rename(previous, &before_model, old, new);
             }
             return;
@@ -3131,10 +3133,9 @@ impl Session {
             let before_names = solidcraft_doc::WorldNames::new(previous, before);
             let after_names = solidcraft_doc::WorldNames::new(&self.doc, &after);
             self.doc
-                .placements()
+                .component_placement_paths(component)?
                 .into_iter()
-                .filter(|(owner, _, _)| *owner == component)
-                .map(|(_, path, _)| (before_names.name(&old, component, &path), after_names.name(&new, component, &path)))
+                .map(|path| (before_names.name(&old, component, &path), after_names.name(&new, component, &path)))
                 .collect()
         };
         let world = if assembled {
