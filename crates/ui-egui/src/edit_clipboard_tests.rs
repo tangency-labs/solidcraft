@@ -1278,3 +1278,45 @@ fn logic_passes_do_not_replay_shortcuts_or_dropped_files_between_painted_frames(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn clipboard_shortcut_between_two_escapes_does_not_finish_sketch() {
+    let (mut h, _) = rectangle();
+    crate::install_logic_input_guard(&h.ctx);
+    assert!(super::copy(&mut h.app));
+    h.app.run("select.clear", json!({})).unwrap();
+    assert!(h.app.session.active_sketch.is_some());
+
+    let press = |h: &mut Harness, time: f64, events: Vec<egui::Event>| {
+        h.ctx
+            .run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            })
+            .drop_without_applying_deltas();
+    };
+    let esc = vec![
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+    ];
+    let paste = vec![
+        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+        egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+        egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND },
+    ];
+
+    // Escape, then Ctrl+V, then Escape within 0.4s must not trigger double-Escape sketch finish.
+    press(&mut h, 10.0, esc.clone());
+    assert!(h.app.last_escape.is_some());
+    press(&mut h, 10.1, paste);
+    assert!(h.app.last_escape.is_none(), "handled Ctrl+V must reset last_escape");
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 10.2, esc.clone());
+    assert!(h.app.session.active_sketch.is_some(), "Ctrl+V between two Escapes must not finish the sketch");
+
+    // Two consecutive Escapes within 0.4s still finish the sketch.
+    press(&mut h, 11.0, esc.clone());
+    press(&mut h, 11.1, esc);
+    assert!(h.app.session.active_sketch.is_none(), "two consecutive Escapes must still finish the sketch");
+}

@@ -891,6 +891,9 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
             d.remove::<f64>(release_id);
         }
     });
+    if copies > 0 || cuts > 0 || pastes > 0 {
+        app.last_escape = None;
+    }
     if copies > 0 {
         copy(app);
     }
