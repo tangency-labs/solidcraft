@@ -15,6 +15,9 @@ default = ["usage-stats"]
 # Anonymous usage statistics (docs/privacy.md, src/usage_stats.rs). Without it none of the
 # counting, the notice, the network code or the endpoint is compiled in.
 usage-stats = ["dep:getrandom", "solidcraft-engine/usage-stats"]
+# The Mac App Store build (issue #26091): the store updates the app, so the updater is left out
+# (`update::STORE_BUILD`). Never a default feature; every other build is unchanged.
+mas = []
 
 [dependencies]
 solidcraft-feature-weld = { workspace = true }
