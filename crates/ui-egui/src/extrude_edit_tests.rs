@@ -2334,7 +2334,7 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
         // Fillet and chamfer pick an edge of the box: the one along the front of its top.
         if command == "solid.fillet" || command == "solid.chamfer" {
             h.frames(2);
-            let at = solidcore_record::Vec3::new(20.0, 0.0, 20.0);
+            let at = solidcraft_kernel::api::record::Vec3::new(20.0, 0.0, 20.0);
             let st = h.app.session.world_state().unwrap();
             let edges = &st.body("Body1").unwrap().mesh().edges;
             let index = edges.iter().position(|e| e.windows(2).any(|w| at.dist_to_segment(w[0], w[1]) < 1e-9)).expect("an edge there");
@@ -2347,7 +2347,7 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
             let faces = st.body("Body1").unwrap().body.faces(0.01).unwrap();
             let index = faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.5)).expect("a top face").index;
             drop(st);
-            let point = solidcore_record::Vec3::new(20.0, 15.0, 20.0);
+            let point = solidcraft_kernel::api::record::Vec3::new(20.0, 15.0, 20.0);
             h.app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Body1".into(), index, point }];
         }
         h.app.start(command);
