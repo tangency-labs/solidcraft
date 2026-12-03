@@ -17,6 +17,7 @@
 
 pub mod agreement;
 mod boundary_reparam;
+pub mod chart;
 pub mod check;
 pub mod collapse;
 pub mod constraint;
@@ -26,6 +27,7 @@ pub mod form;
 pub mod form_guide_curves;
 pub mod form_transform;
 pub mod forms_view_queries;
+pub mod geodesic;
 pub mod geometry;
 pub mod label;
 pub mod normal_section;
@@ -47,14 +49,19 @@ pub mod sweep_along;
 pub mod uv;
 pub mod vec;
 
+pub use chart::Chart;
 pub use collapse::{Collapse, OntoKnots};
 pub use curve::{CurveEval, CurveJet};
+pub use geodesic::{
+    arc, circle, distance, geodesic, Geodesic, GeodesicCircle, GeodesicError, GeodesicSolver,
+    DEFAULT_TOLERANCE,
+};
 pub use geometry::{Curve, Curve2, Curve2Eval, Frame, Surface};
 pub use spline::{
     EvalCurve, EvalSurface, Partials, MAX_EVAL_KNOTS, MAX_EVAL_POINTS, MAX_PARTIAL_ORDER,
     MAX_SPLINE_DEGREE,
 };
-pub use surface::{face_flux, Axes, SurfaceEval};
+pub use surface::{face_flux, Axes, Metric, SurfaceEval};
 pub use uv::{Domain, Starts};
 
 /// Why a curve or surface cannot be evaluated.

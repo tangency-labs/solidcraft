@@ -46,6 +46,7 @@ mod shape;
 mod solver;
 mod sparse;
 mod spline_points;
+pub mod surface;
 mod symmetry_seed;
 mod text;
 mod thin;

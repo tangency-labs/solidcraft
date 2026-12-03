@@ -940,6 +940,21 @@ pub struct SolvedSketch {
     pub ends: solidcraft_sketch::EndReport,
 }
 
+/// A sketch on a curved face, solved in its chart, with its curves lifted to the body.
+#[derive(Clone, Debug)]
+pub struct SolvedSurfaceSketch {
+    pub feature: u64,
+    pub name: String,
+    /// The face it follows and the chart its (u, v) live in.
+    pub surface: crate::SurfaceRef,
+    /// The sketch as solved, in chart coordinates.
+    pub sketch: solidcraft_sketch::Sketch,
+    pub report: solidcraft_sketch::surface::SurfaceSolveReport,
+    /// Its drawn curves in millimetres, one polyline each: the chart's samples taken through the
+    /// surface, so a viewport draws them like any other sketch's lines.
+    pub lines: Vec<Vec<[f64; 3]>>,
+}
+
 /// One more placement of a component's sketch than the one it is drawn and edited at: where the
 /// sketch shows on another copy of its part, and what picks there are made on.
 #[derive(Clone, Debug, PartialEq)]
@@ -1431,6 +1446,9 @@ pub struct ModelState {
     pub bodies: Vec<ModelBody>,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
     pub sketches: Vec<Arc<SolvedSketch>>,
+    /// Sketches on curved faces: no plane to store in [`SolvedSketch`], so their curves are
+    /// lifted to the body as polylines.
+    pub surface_sketches: Vec<Arc<SolvedSurfaceSketch>>,
     /// The other placements of each component sketch (by sketch feature id), in a world state:
     /// a part placed more than once shows its sketches on every copy, not only on the one they
     /// are edited at. Empty in a model's own state.
@@ -1574,6 +1592,7 @@ impl ModelState {
             threads,
             bodies: _,
             sketches,
+            surface_sketches,
             sketch_copies,
             body_counter,
             reserved_body_names,
@@ -1601,6 +1620,7 @@ impl ModelState {
             threads: threads.clone(),
             bodies,
             sketches: sketches.clone(),
+            surface_sketches: surface_sketches.clone(),
             sketch_copies: sketch_copies.clone(),
             body_counter: *body_counter,
             reserved_body_names: reserved_body_names.clone(),
@@ -23848,6 +23868,49 @@ fn eval_feature_kind(
     refuse_ambiguous_targets(doc, st, f, &f.participants)?;
     match &f.kind {
         FeatureKind::NewerFileFeature { raw } => Err(DocError::Invalid(raw.why())),
+        // The solver (solidcraft_sketch::surface) and the attachment resolver are both here; what
+        // is missing is a place to keep a solved surface sketch for display (no plane to store in
+        // SolvedSketch). Report the real blocker: a lost face first, then an unsupported
+        // constraint, then the missing display.
+        FeatureKind::SurfaceSketch { surface, sketch } => {
+            if let Some(refusal) = solidcraft_sketch::surface::first_refusal(sketch) {
+                return Err(DocError::Invalid(refusal.message()));
+            }
+            let chart = match doc.surface_attachment(surface, st) {
+                crate::surface_sketch::SurfaceAttachment::Healthy { chart, .. } => chart,
+                crate::surface_sketch::SurfaceAttachment::Lost { message } => return Err(DocError::Invalid(message)),
+            };
+            let mut solved = sketch.clone();
+            let report = match solidcraft_sketch::surface::surface_solve(&mut solved, &*chart) {
+                Ok(report) => report,
+                Err(refusal) => return Err(DocError::Invalid(refusal.message())),
+            };
+            if !report.solved() {
+                *warning = Some(match report.refused.as_ref() {
+                    Some(refusal) => refusal.message(),
+                    None => "the surface sketch is not solved".into(),
+                });
+            }
+            // The curves lifted to the body for display: each drawn curve sampled in the chart
+            // and taken to millimetres through the surface.
+            let mut lines = Vec::new();
+            for index in 0..solved.curves.len() {
+                let samples: Vec<[f64; 3]> = solved.polyline(index).into_iter().filter_map(|p| chart.point(p.x, p.y)).collect();
+                if samples.len() >= 2 {
+                    lines.push(samples);
+                }
+            }
+            st.surface_sketches.retain(|s| s.feature != f.id);
+            st.surface_sketches.push(Arc::new(SolvedSurfaceSketch {
+                feature: f.id,
+                name: f.name.clone(),
+                surface: surface.clone(),
+                sketch: solved,
+                report,
+                lines,
+            }));
+            Ok(())
+        }
         FeatureKind::Form { definition, operation, targets, .. } => {
             if definition.profile.is_some() {
                 return evaluate_form_surface(doc, vals, f, st);

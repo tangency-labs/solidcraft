@@ -1188,6 +1188,8 @@ impl SavedModel {
                 origin_frames: origin_frames.clone(),
                 bodies: ids("bodies", model_bodies.len())?.into_iter().filter_map(|i| model_bodies.get(i).cloned()).collect(),
                 sketches: ids("sketches", sketches.len())?.into_iter().filter_map(|i| sketches.get(i).cloned()).collect(),
+                // A cached model's own state re-solves them; the saved model does not carry them.
+                surface_sketches: Vec::new(),
                 // A world state's alone: a model's own state has none.
                 sketch_copies: BTreeMap::new(),
                 body_counter: index(s.get("body_counter"), usize::MAX)?,

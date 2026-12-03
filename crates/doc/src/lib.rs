@@ -141,6 +141,7 @@ mod sheet_surface_perforation;
 mod sheet_surface_shadow;
 mod sheet_surface_tab;
 pub mod sketch_equation;
+pub mod surface_sketch;
 pub use sheet_plain_threads::plain_threaded_holes;
 pub use sheet_surface_bead::MAX_BEADS;
 pub use sheet_surface_bead::SurfaceBead;
@@ -324,6 +325,7 @@ pub use shaft_spline::SplineRefusal;
 pub use solidcraft_feature_sheet_metal as develop;
 pub use solidcraft_kernel as kernel;
 pub use solidcraft_sketch as sketch;
+pub use surface_sketch::{SurfaceChart, SurfaceRef, SurfaceSketch};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum DocError {
