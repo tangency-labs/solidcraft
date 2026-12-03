@@ -765,12 +765,7 @@ fn smlib_tools(groups: &[Vec<Patch>], reach: &Aabb3) -> Result<Vec<solidcraft_sm
 }
 
 /// A result checked by SMLib and brought back with its history over `[body]`.
-pub(crate) fn brought_back(
-    name: &str,
-    body: &Body,
-    ob: &solidcraft_smlib::history::Order,
-    r: &solidcraft_smlib::Brep,
-) -> Result<(Body, History)> {
+pub(crate) fn brought_back(name: &str, body: &Body, ob: &solidcraft_smlib::history::Order, r: &solidcraft_smlib::Brep) -> Result<(Body, History)> {
     let check = r.check(solidcraft_smlib::CheckLevel::All).map_err(|e| failed(name, e))?;
     if !check.is_valid() {
         return Err(failed(name, format!("SMLib's check refuses the result: {check}")));
@@ -1148,9 +1143,7 @@ const SPLIT_BODY: &str = "split body";
 fn sliced(
     body: &Body,
     flip: bool,
-    cut: impl FnOnce(
-        &solidcraft_smlib::Brep,
-    ) -> solidcraft_smlib::Result<Option<(solidcraft_smlib::Brep, solidcraft_smlib::Brep)>>,
+    cut: impl FnOnce(&solidcraft_smlib::Brep) -> solidcraft_smlib::Result<Option<(solidcraft_smlib::Brep, solidcraft_smlib::Brep)>>,
 ) -> Result<Vec<Body>> {
     let counts = record::counts(&[body]);
     let whole = || crate::boolean_record::operand(body, 0, &counts);

@@ -573,12 +573,6 @@ pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
-pub use solidcraft_smlib::hold_a_kernel;
-pub use solidcraft_smlib::start;
-pub use solidcraft_smlib::stop::Stop;
-/// A limit on the kernel work of a call, in the kernel's checks for a stop (a count of work, the
-/// same on every machine): for work that may go nowhere, stopped rather than left to run.
-pub use solidcraft_smlib::stop::within_polls;
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
 pub use solidcore_ops::measure::coaxial_overlap;
@@ -597,6 +591,12 @@ pub use solidcore_tess::GuidedMesh;
 pub use solidcraft_kernel_api as api;
 pub use solidcraft_kernel_api::EdgeExact;
 pub use solidcraft_kernel_api::FaceExact;
+pub use solidcraft_smlib::hold_a_kernel;
+pub use solidcraft_smlib::start;
+pub use solidcraft_smlib::stop::Stop;
+/// A limit on the kernel work of a call, in the kernel's checks for a stop (a count of work, the
+/// same on every machine): for work that may go nowhere, stopped rather than left to run.
+pub use solidcraft_smlib::stop::within_polls;
 
 pub use route::runtime::stop_token;
 pub use solidcraft_smlib::trace as smlib_trace;

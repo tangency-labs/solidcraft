@@ -13,9 +13,9 @@ use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
 use solidcore_record::{Region2, Vec3};
+use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
-use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 
 use crate::SolvedSketch;
 

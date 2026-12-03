@@ -74,7 +74,6 @@ pub fn credit(times: KernelTimes) {
     });
 }
 
-
 /// Time `f` as `kind` when a capture is running and no timed call is; it is also the
 /// profiler's span `name` (category `kernel`) whenever the profiler records.
 pub(crate) fn timed<T>(kind: Kind, name: &'static str, f: impl FnOnce() -> T) -> T {

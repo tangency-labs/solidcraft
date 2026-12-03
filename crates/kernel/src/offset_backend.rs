@@ -16,9 +16,9 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+use solidcore_record::Vec3;
 use solidcraft_smlib::history::Order;
 use solidcraft_smlib::{Brep, CheckLevel, Error as SmError};
-use solidcore_record::Vec3;
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};

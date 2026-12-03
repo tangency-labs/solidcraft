@@ -117,8 +117,7 @@ fn partition_tensor(source: &solidcraft_geom::bspline::NurbsSurface, tolerance: 
 }
 
 fn checked_rechart(sheet: &Body) -> Result<()> {
-    let native =
-        solidcraft_smlib::Brep::from_record(sheet.record(), true).map_err(|e| KernelError::smlib("recharted subdivision sheet", e))?;
+    let native = solidcraft_smlib::Brep::from_record(sheet.record(), true).map_err(|e| KernelError::smlib("recharted subdivision sheet", e))?;
     let checked = native.check(solidcraft_smlib::CheckLevel::All).map_err(|e| KernelError::smlib("recharted subdivision sheet", e))?;
     if !checked.is_valid() {
         return Err(KernelError::Invalid(format!("recharted subdivision sheet failed native validation: {checked}")));

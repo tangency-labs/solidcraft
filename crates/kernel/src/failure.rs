@@ -90,10 +90,7 @@ pub(crate) fn remember(error: crate::KernelError, code: Option<ErrorCode>) -> cr
 }
 
 /// Preserve the code when an adapter replaces the original kernel message.
-pub(crate) fn translated(
-    source: solidcraft_smlib::Error,
-    map: impl FnOnce(solidcraft_smlib::Error) -> crate::KernelError,
-) -> crate::KernelError {
+pub(crate) fn translated(source: solidcraft_smlib::Error, map: impl FnOnce(solidcraft_smlib::Error) -> crate::KernelError) -> crate::KernelError {
     let code = code_in(&source.to_string());
     remember(map(source), code)
 }

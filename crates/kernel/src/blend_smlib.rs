@@ -130,8 +130,8 @@ mod imp {
     use solidcraft_geom::prelude::*;
     use std::collections::BTreeSet;
 
-    use solidcraft_smlib::{Blend, Brep, ChamferSecond, CheckLevel, Error as SmError, Turn};
     use solidcore_record::Vec3;
+    use solidcraft_smlib::{Blend, Brep, ChamferSecond, CheckLevel, Error as SmError, Turn};
 
     use super::Kind;
     use crate::blend_variable::RadiusSpline;
