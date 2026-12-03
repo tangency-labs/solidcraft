@@ -263,6 +263,67 @@ fn a_refused_round_beside_the_pins_seam_refuses_as_its_twin_and_leaves_the_body(
     );
 }
 
+/// A cylinder r 10, h 20 about +Z, its seam the line at +X (y = 0), with a blind radial hole r 2
+/// from its wall in to 6 from the axis at z = 10: the hole's axis turned `turn` degrees about +Z
+/// from +X and `off` to its left. At `turn` 0 and `off` 2 + 1e-5 the hole's wall passes 1e-5
+/// from the seam (solidcore#3474); the same hole a quarter turn round is the same solid, its
+/// seam far from the hole.
+fn radial_hole(turn: f64, off: f64) -> Body {
+    let (s, c) = turn.to_radians().sin_cos();
+    let body = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let hole = make_cylinder([0.0; 3], 2.0, 8.0).unwrap();
+    // z to the hole's axis (c, s, 0), y to its left (-s, c, 0), x to -z: a rotation
+    hole.transform(&[
+        [0.0, 0.0, -1.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [c, s, 0.0, 0.0],
+        [6.0 * c - off * s, 6.0 * s + off * c, 10.0, 1.0],
+    ])
+    .unwrap();
+    boolean(body, hole, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The top of the mouth of [`radial_hole`]'s hole, where its wall at z 12 meets the cylinder.
+fn mouth_top(turn: f64, off: f64) -> [f64; 3] {
+    let (s, c) = turn.to_radians().sin_cos();
+    let x = (100.0 - off * off).sqrt();
+    [x * c - off * s, x * s + off * c, 12.0]
+}
+
+/// A round or chamfer of 0.3 on the mouth of a blind radial hole whose wall passes 1e-5 from the
+/// cylinder's seam builds the solid its twin a quarter turn round builds (solidcore#3474: both
+/// were refused as `NoRoom`): the same volume and face count, a valid body.
+#[test]
+fn a_blend_on_a_hole_s_mouth_a_hair_off_the_seam_equals_its_twin() {
+    all_fixes();
+    let off = 2.0 + 1e-5;
+    let mut failed = Vec::new();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let twin = radial_hole(90.0, off);
+        let reference = blended_edge(
+            &twin,
+            kind,
+            0.3,
+            edge_within(&twin, mouth_top(90.0, off), 1e-5),
+        )
+        .unwrap_or_else(|e| panic!("{kind:?} on the twin a quarter turn round: {e}"));
+        let body = radial_hole(0.0, off);
+        match blended_edge(
+            &body,
+            kind,
+            0.3,
+            edge_within(&body, mouth_top(0.0, off), 1e-5),
+        ) {
+            Ok(got) if rel(got.0, reference.0) < 1e-7 && got.1 == reference.1 => {}
+            Ok(got) => failed.push(format!(
+                "{kind:?}: {got:?} against the twin's {reference:?}"
+            )),
+            Err(e) => failed.push(format!("{kind:?}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A sweep of the seam through the band beside the opening: every placement builds the blend of
 /// the placement `twin`, far from it. The failures, listed.
 fn sweep(build: &dyn Fn(f64) -> Body, at: [f64; 3], size: f64, seams: &[f64], twin: f64) {
