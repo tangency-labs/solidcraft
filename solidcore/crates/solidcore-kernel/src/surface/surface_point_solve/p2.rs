@@ -1332,6 +1332,13 @@ impl SurfPtGlobalSolver<'_> {
     /// minimum. Among them the nearest wins, however little nearer than the next: only
     /// `found` is held to the loose tolerance. A start that fails is skipped and `found`
     /// stands. `None` when none is nearer.
+    ///
+    /// A `found` on the surface itself (in its natural domain) is replaced only by a minimum on
+    /// it too: past that domain the solve runs on an extension (a fillet's offset extension,
+    /// #24997), not the face, and an extension carried on past a closed surface's seam can
+    /// curve back into the material nearer the point than the face is. A `found` already on
+    /// an extension, or a surface whose natural domain cannot be read, takes any nearer minimum
+    /// in `domains`, as before.
     fn nearer_net_minimum<O: SolutionObject>(
         &mut self,
         k: &Kernel,
@@ -1347,6 +1354,21 @@ impl SurfPtGlobalSolver<'_> {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => return Ok(None),
         };
+        let on_face = match self.base.surface().natural_uv_domain_with_nurb(k) {
+            Ok(natural) => {
+                let at = |sol: &Solution<O>| -> Option<Point2> {
+                    Some(Point2::new(
+                        sol.start.param(0).ok()?,
+                        sol.start.param(1).ok()?,
+                    ))
+                };
+                at(found)
+                    .is_some_and(|uv| natural.contains_point(uv, EFF_ZERO_SQRT))
+                    .then_some((natural, at))
+            }
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        };
         let mut nearer = None;
         for guess in guesses
             .into_iter()
@@ -1358,7 +1380,12 @@ impl SurfPtGlobalSolver<'_> {
                     continue;
                 }
                 match self.net_start(k, surface_obj, domain, guess, found, loose_tol) {
-                    Ok(Some(sol)) if sol.start.solution_value < best => {
+                    Ok(Some(sol))
+                        if sol.start.solution_value < best
+                            && on_face.as_ref().is_none_or(|(natural, at)| {
+                                at(&sol).is_some_and(|uv| natural.contains_point(uv, EFF_ZERO_SQRT))
+                            }) =>
+                    {
                         best = sol.start.solution_value;
                         nearer = Some(sol);
                     }
