@@ -170,6 +170,9 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     };
     let numbered = wanted.len() != name.len();
     let Some((_, cands)) = best else {
+        if let Some(hit) = recover_numbered_sphere_edge(b, &faces, wanted, near) {
+            return hit;
+        }
         if loose {
             return resuffixed_edge(b, &m, &faces, wanted, near, !numbered)
                 .map(resuffixed)
@@ -737,7 +740,11 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
         if fs.is_empty() {
             continue;
         }
-        let Some(level) = vertex_match(&faces, fs, &wanted_parsed) else { continue };
+        let Some(level) =
+            vertex_match(fs, &wanted_parsed, |face, (part, parsed)| crate::history_names::matches_read(&faces, face, part, parsed.clone()))
+        else {
+            continue;
+        };
         if exactly(level) {
             keep_best(&mut best, level, v);
         } else {
@@ -749,6 +756,20 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
         Some(VertexHit { vertex: v, point, verified: false, on_point: true })
     };
     let Some((_, cands)) = best else {
+        if name.contains(":face:")
+            && let Some(parts) = numbered_sphere_parts(&faces, &wanted)
+        {
+            let gone = || format!("vertex `{name}` no longer exists at its saved point");
+            if !near.is_finite() || b.body.face_count() > MAX_PROJECTION_RECOVERY_FACES {
+                return Err(gone());
+            }
+            let tolerance = saved_point_tolerance(b);
+            let mut on = incident.iter().enumerate().filter(|(v, fs)| {
+                pos(*v).is_some_and(|p| p.dist(near) <= tolerance)
+                    && vertex_match(fs, &parts, |f, candidates| candidates.contains(&f).then_some(Match::Exact)).is_some()
+            });
+            return on.next().filter(|_| on.next().is_none()).and_then(|(v, _)| at_pick(v)).ok_or_else(gone);
+        }
         let picked = if loose {
             resuffixed_vertex(&b.body, incident, &faces, &wanted_parsed, reach, near)
         } else {
@@ -826,20 +847,21 @@ fn split_top_level_bars(s: &str) -> Vec<&str> {
     parts
 }
 
+const MAX_VERTEX_INCIDENT: usize = 64;
+
 /// Best 1-to-1 bottleneck match between a vertex's incident faces `fs` and the wanted face list
 /// `wanted`, maximizing the weakest individual face match.
-fn vertex_match(faces: &Names, fs: &[u32], wanted: &[(String, Option<crate::persistent_name::FaceName>)]) -> Option<Match> {
-    const MAX_INCIDENT: usize = 64;
+fn vertex_match<T>(fs: &[u32], wanted: &[T], level: impl Fn(usize, &T) -> Option<Match>) -> Option<Match> {
     let k = wanted.len();
-    if k == 0 || fs.len() != k || k > MAX_INCIDENT {
+    if k == 0 || fs.len() != k || k > MAX_VERTEX_INCIDENT {
         return None;
     }
     let mut rows: Vec<Vec<(usize, Match)>> = Vec::with_capacity(k);
     let mut col_hit = vec![false; k];
-    for (w_str, w_parsed) in wanted {
+    for part in wanted {
         let mut opts = Vec::new();
         for (ci, f) in fs.iter().enumerate() {
-            if let Some(m) = crate::history_names::matches_read(faces, *f as usize, w_str, w_parsed.clone()) {
+            if let Some(m) = level(*f as usize, part) {
                 col_hit[ci] = true;
                 opts.push((ci, m));
             }
@@ -904,7 +926,7 @@ fn resuffixed_vertex(
     };
     let mut on = incident.iter().enumerate().filter_map(|(v, fs)| {
         let pt = body.vertex_point(v)?;
-        if !pt.is_finite() || pt.dist(near) > reach || fs.len() != wanted.len() || fs.len() > 64 {
+        if !pt.is_finite() || pt.dist(near) > reach || fs.len() != wanted.len() || fs.len() > MAX_VERTEX_INCIDENT {
             return None;
         }
         let mut rows: Vec<Vec<(usize, bool)>> = Vec::with_capacity(wanted.len());
@@ -1625,6 +1647,79 @@ fn numbered_face_feature(name: &str) -> Option<u64> {
     numbered_face_name(name)?.strip_prefix('F')?.parse().ok()
 }
 
+/// Before a sphere's tool carried face history, its face in a boolean was numbered among
+/// the result's faces. Only a side of that same sphere under the saved pick can stand for it.
+fn numbered_sphere_faces(names: &Names, fid: u64) -> Vec<usize> {
+    let side = format!("F{fid}:side");
+    let sphere = format!("F{fid}:sphere");
+    // Only a sphere supplies the second role. A standalone sphere also carries its real
+    // numbered synonym, and never needs its face identified by a former boolean result index.
+    names
+        .faces
+        .iter()
+        .zip(&names.info)
+        .enumerate()
+        .filter_map(|(face, (own, info))| {
+            (strip_piece(own) == side && info.synonyms.contains(&sphere) && !info.synonyms.iter().any(|s| numbered_face_feature(s) == Some(fid)))
+                .then_some(face)
+        })
+        .collect()
+}
+
+fn recover_numbered_sphere_face<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)>, name: &str, pick: Option<Vec3>) -> Result<FaceHit, Miss> {
+    let fid = numbered_face_feature(name).ok_or(Miss::Gone)?;
+    let p = pick.filter(|p| p.is_finite()).ok_or(Miss::Gone)?;
+    let mut found = None;
+    for (bi, b) in bodies.filter(|(_, b)| !b.body.is_mesh() && b.body.face_count() <= MAX_PROJECTION_RECOVERY_FACES) {
+        let names = naming::names(b);
+        for face in numbered_sphere_faces(&names, fid) {
+            if let Some(point) = b.body.point_lies_on_face(face, p, saved_point_tolerance(b)).map_err(|_| Miss::Several)? {
+                if found.is_some() {
+                    return Err(Miss::Several);
+                }
+                found = Some(FaceHit { body: bi, face, point, verified: false, on_point: true });
+            }
+        }
+    }
+    found.ok_or(Miss::Gone)
+}
+
+/// An edge touching a sphere face saved by its old boolean result index. If the name has such
+/// a side, both sides and the saved point must match; a different edge of the other face is unsafe.
+fn recover_numbered_sphere_edge(b: &ModelBody, names: &Names, wanted: &str, near: Vec3) -> Option<Result<EdgeHit, String>> {
+    if !wanted.contains(":face:") {
+        return None;
+    }
+    let parts = split_top_level_bars(wanted);
+    let candidates = numbered_sphere_parts(names, &parts)?;
+    let [a, other] = candidates.as_slice() else { return None };
+    let gone = || format!("edge `{wanted}` no longer exists at its saved point");
+    if !near.is_finite() || b.body.is_mesh() || b.body.face_count() > MAX_PROJECTION_RECOVERY_FACES {
+        return Some(Err(gone()));
+    }
+    let hit = edge_at_saved_pick(b, a, other, near, saved_point_tolerance(b));
+    Some(hit.ok_or_else(gone))
+}
+
+/// Incident faces of an edge or vertex with a former sphere result ordinal in its name.
+/// Every other incident face must still answer to its own name.
+fn numbered_sphere_parts(names: &Names, parts: &[impl AsRef<str>]) -> Option<Vec<Vec<usize>>> {
+    if parts.len() > MAX_VERTEX_INCIDENT {
+        return None;
+    }
+    let mut candidates: Vec<_> =
+        parts.iter().map(|part| numbered_face_feature(part.as_ref()).map(|fid| numbered_sphere_faces(names, fid)).unwrap_or_default()).collect();
+    if candidates.iter().all(Vec::is_empty) {
+        return None;
+    }
+    for (part, faces) in parts.iter().zip(&mut candidates) {
+        if faces.is_empty() {
+            faces.extend((0..names.faces.len()).filter(|&face| crate::history_names::matches(names, face, part.as_ref()).is_some_and(exactly)));
+        }
+    }
+    Some(candidates)
+}
+
 /// The faces of body `b` (named `names`) that rib `fid` made: the ones named after it.
 fn rib_faces<'a>(names: &'a Names, fid: u64) -> impl Iterator<Item = usize> + 'a {
     let stem = format!("F{fid}:");
@@ -1694,7 +1789,11 @@ fn recover_numbered_rib_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Ed
         }
     };
     let (sa, sb) = (side(fa), side(fb));
-    let reach = pick_reach(b);
+    edge_at_saved_pick(b, &sa, &sb, near, pick_reach(b))
+}
+
+/// The one B-rep edge between the two sets of faces whose curve passes through the saved pick.
+fn edge_at_saved_pick(b: &ModelBody, sa: &[usize], sb: &[usize], near: Vec3, reach: f64) -> Option<EdgeHit> {
     let topology = b.body.topology();
     let mut on = (0..topology.edge_count()).filter(|&i| {
         let Some([p, q]) = topology.edge_face_pair(i) else { return false };
@@ -2249,14 +2348,14 @@ impl Drop for PlainFaceNames {
 }
 
 /// [`locate_face`] among `bodies` (with their indices): the one face the name finds there.
-fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)>, name: &str, pick: Option<Vec3>) -> Result<FaceHit, Miss> {
+fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, name: &str, pick: Option<Vec3>) -> Result<FaceHit, Miss> {
     if legacy_name(name).is_some() {
         return Err(Miss::Gone);
     }
     let p = pick.unwrap_or(Vec3::ZERO);
     let mut best: Option<(Match, Vec<(usize, &ModelBody, usize)>)> = None;
     let mut stem: Vec<(usize, &ModelBody, usize)> = Vec::new();
-    for (bi, b) in bodies {
+    for (bi, b) in bodies.clone() {
         let names = naming::names(b);
         for face in 0..names.faces.len() {
             match crate::history_names::matches(&names, face, name) {
@@ -2271,7 +2370,7 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)>, name: &st
         Some(FaceHit { body, face, point, verified: naming::names(b).verified(face), on_point: distance <= (b.body.size() * 1e-3).max(1e-3) })
     };
     let Some((level, faces)) = best else {
-        return resuffixed_face(&stem, name, pick, found).ok_or(Miss::Gone);
+        return resuffixed_face(&stem, name, pick, found).map_or_else(|| recover_numbered_sphere_face(bodies, name, pick), Ok);
     };
     if let [one] = faces.as_slice() {
         return found(*one).ok_or(Miss::Gone);
@@ -2613,7 +2712,7 @@ pub fn locate_one(st: &ModelState, body: Option<&str>, name: &str) -> Result<Fac
     if bodies.len() > 1 && legacy_name(name).is_none() {
         naming::warm_names(bodies.iter().map(|(_, b)| *b));
     }
-    locate_in(bodies.into_iter(), name, None).map_err(|miss| match miss {
+    locate_in(bodies.iter().copied(), name, None).map_err(|miss| match miss {
         Miss::Gone => format!("no face is named `{name}` (`model.faces` lists the names)"),
         Miss::Several => {
             format!("`{name}` names more than one face (pieces of a split face, or faces of several bodies): give `body`, or the name of one piece")
@@ -2625,6 +2724,91 @@ pub fn locate_one(st: &ModelState, body: Option<&str>, name: &str) -> Result<Fac
 mod tests {
     use super::*;
     use crate::naming::{NameCell, edge_name_index, vertex_name_index};
+
+    #[test]
+    fn old_sphere_numbers_require_their_saved_face_edge_or_vertex_picks() {
+        use crate::{Document, Model, point_expr};
+        let mut doc = Document::default();
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(45., -30., 120.)),
+                length: "330".into(),
+                width: "30".into(),
+                height: "280".into(),
+                centred: false,
+                turn: None,
+                operation: Operation::NewBody,
+            },
+            None,
+        )
+        .unwrap();
+        let center = point_expr(Vec3::new(210., 1400., 260.));
+        let sphere = FeatureKind::Sphere { center, radius: "1428".into(), operation: Operation::Intersect };
+        doc.add_feature(sphere, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let reopened = Model::adopt(&doc, &model.saved(&doc).unwrap()).unwrap().state();
+        assert!(reopened.bodies[0].names.origin.is_none());
+        for st in [model.state(), reopened] {
+            let body = &st.bodies[0];
+            // 0.53.0 saved the spherical patch as result face 4, and its right edge by both faces.
+            let face = "F2:face:4";
+            let pick = Vec3::new(210., -28., 260.);
+            let hit = locate_face(&st, face, pick).unwrap();
+            assert_eq!(naming::face_names(body)[hit.face], "F2:side");
+            assert!(hit.on_point && !hit.verified);
+            assert!(locate_face(&st, face, Vec3::new(210., 0., 260.)).is_none());
+            assert!(locate_one(&st, None, face).is_err());
+            assert!(matches!(locate_in([(0, body), (1, body)].into_iter(), face, Some(pick)), Err(Miss::Several)));
+
+            let edge = "F1:+x|F2:face:4";
+            // Intersect x = 375 and z = 260 with the sphere, on the near side of the box.
+            let edge_pick = Vec3::new(375., 1400. - (1428_f64.powi(2) - 165_f64.powi(2)).sqrt(), 260.);
+            let hit = locate_edge(body, edge, edge_pick).unwrap();
+            assert_eq!(edge_name_index(body).names[hit.edge], "F1:+x|F2:side");
+            assert!(hit.on_point && !hit.verified);
+            // On the right face's opposite edge, which does not touch the sphere.
+            assert!(locate_projected_edge(body, edge, Vec3::new(375., 0., 260.)).is_err());
+            // The left rim crosses the sphere seam here. Two arcs touch the saved point.
+            let shared = Vec3::new(45., edge_pick.y, 260.);
+            assert!(locate_projected_edge(body, "F1:-x|F2:face:4~1", shared).is_err());
+
+            let vertex = "F1:+x|F1:+z|F2:face:4";
+            let corner = Vec3::new(375., 1400. - (1428_f64.powi(2) - 165_f64.powi(2) - 140_f64.powi(2)).sqrt(), 400.);
+            let hit = locate_projected_vertex(body, vertex, corner).unwrap();
+            assert_eq!(vertex_name_index(body).names[hit.vertex], "F1:+x|F1:+z|F2:side");
+            assert!(hit.on_point && !hit.verified);
+            assert!(locate_projected_vertex(body, vertex, Vec3::new(375., 0., 400.)).is_err());
+            assert!(locate_projected_vertex(body, "F1:-x|F1:+z|F2:face:4", corner).is_err());
+        }
+    }
+
+    #[test]
+    fn old_standalone_join_sphere_face_keeps_its_exact_synonym() {
+        let mut doc = crate::Document::default();
+        doc.add_feature(FeatureKind::Sphere { center: crate::point_expr(Vec3::ZERO), radius: "5".into(), operation: Operation::Join }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::Cylinder {
+                base: crate::point_expr(Vec3::new(20., 0., 0.)),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "5".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let hit = locate_one(&st, None, "F1:face:0").unwrap();
+        assert!(hit.verified);
+        assert_eq!(naming::face_names(&st.bodies[hit.body])[hit.face], "F1:side");
+        assert!(locate_face(&st, "F1:face:4", Vec3::new(5., 0., 0.)).is_none());
+        // A cylinder also calls its wall "side", but it did not use sphere result ordinals.
+        assert!(locate_face(&st, "F2:face:4", Vec3::new(25., 0., 5.)).is_none());
+    }
 
     fn blend_named_box(old_form_on_body: bool) -> ModelBody {
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
