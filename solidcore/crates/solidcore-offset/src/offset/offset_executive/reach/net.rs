@@ -3169,7 +3169,7 @@ mod tests {
         )
         .unwrap();
         let base = Surface::from(BSplineSurface::from_gw_nurb(&patch));
-        let off = Surface::from(OffsetSurface::new(base, 3.0));
+        let off = Surface::from(OffsetSurface::new(&k, 3.0, base, true, 0).unwrap());
         let n = Net::of(&k, &off, 1e-5).unwrap().unwrap();
         let q = Implicit::Cone {
             origin: Vec3::ZERO,
