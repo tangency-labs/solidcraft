@@ -15,10 +15,10 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
-    extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
-    planar_faces_on, planar_regions_boolean, plane_section_regions, prism_equivalent,
-    prism_section, region_area, region_place, regions_overlap, Contour, FillFailure, FillOptions,
-    FillSide, PrismSection, RegionPlace,
+    extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_distance,
+    loop_holds, planar_faces_on, planar_regions_boolean, plane_section_regions, prism_equivalent,
+    prism_section, region_area, region_place, regions_overlap, segment_crossings, Contour,
+    FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -3369,4 +3369,42 @@ fn a_box_is_read_by_the_plane_through_its_top_and_a_plane_through_it() {
         regions_overlap(&a, &rectangle(v(4.0, 0.0), v(8.0, 4.0)), 1e-9),
         Some(false)
     );
+}
+
+#[test]
+fn segment_crossings_are_where_the_lines_or_circles_meet() {
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let x = segment_crossings(
+        &line(v(0.0, 0.0), v(2.0, 2.0)),
+        &line(v(0.0, 2.0), v(2.0, 0.0)),
+    );
+    assert_eq!(x.len(), 1);
+    assert!(dist(x[0], v(1.0, 1.0)) < 1e-12, "{x:?}");
+    assert!(segment_crossings(
+        &line(v(0.0, 0.0), v(1.0, 0.0)),
+        &line(v(0.0, 1.0), v(1.0, 1.0))
+    )
+    .is_empty());
+    let circle = Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 1.0,
+        start: 0.0,
+        sweep: TAU,
+    };
+    let mut x = segment_crossings(&circle, &line(v(-2.0, 0.0), v(2.0, 0.0)));
+    x.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert_eq!(x.len(), 2);
+    assert!(
+        dist(x[0], v(-1.0, 0.0)) < 1e-12 && dist(x[1], v(1.0, 0.0)) < 1e-12,
+        "{x:?}"
+    );
+}
+
+#[test]
+fn loop_distance_is_the_gap_between_loops_and_zero_where_they_touch() {
+    let square = |x: f64| Loop2::polygon(&[v(x, 0.0), v(x + 1.0, 0.0), v(x + 1.0, 1.0), v(x, 1.0)]);
+    let gap = loop_distance(&square(0.0), &square(3.0), 1e-9).unwrap();
+    assert!((gap - 2.0).abs() < 1e-9, "{gap}");
+    assert_eq!(loop_distance(&square(0.0), &square(1.0), 1e-9), Some(0.0));
+    assert_eq!(loop_distance(&square(0.0), &square(3.0), f64::NAN), None);
 }

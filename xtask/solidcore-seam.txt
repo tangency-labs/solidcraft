@@ -3,5 +3,3 @@
 # that removes it>`. `cargo xtask layers` (xtask/src/layers.rs, seam_check) fails on a use this
 # list does not name, and on a listed use that is gone: remove its line in the same pull request.
 # Never add a line: call solidcore-ops or solidcore-tess (solidcore docs/layers.md).
-crates/feature-fabrication -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/feature-fabrication -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
