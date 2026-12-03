@@ -2185,6 +2185,37 @@ mod native {
     }
 
     #[test]
+    fn a_fixed_budget_entry_that_runs_out_of_fuel_does_not_advise_the_preference() {
+        // A listener and a workspace hook each have a fuel budget of 1,000,000 that no preference or
+        // install approval raises, so the message must not send the user to Max plugin fuel.
+        let fixed = |text: &str, what: &str| {
+            assert!(text.contains("1,000,000"), "{what}: {text}");
+            assert!(text.contains("fixed budget"), "{what}: {text}");
+            assert!(!text.contains("Preferences"), "{what}: {text}");
+            assert!(!text.contains("Max plugin fuel"), "{what}: {text}");
+            assert!(!text.contains("when you install it"), "{what}: {text}");
+        };
+        let f = workspace_fixture_running("document.inspect", "{}", "(loop $forever br $forever)");
+        let mut session = Session::default();
+        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+        fixed(&error.to_string(), "workspace hook");
+
+        let f = Fixture::new("(loop $forever br $forever)");
+        let mut m = manifest();
+        m["capabilities"] = json!(["commands@0.2", "design@0.1"]);
+        m["runtime"]["commands"] = json!([]);
+        m["runtime"]["limits"] = json!({"fuel":200_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
+        m["runtime"]["entries"] = json!([{"name":"refresh","effect":"read","input_schema":{"type":"object"}}]);
+        m["runtime"]["listeners"] = json!([{"entry":"refresh","on":["design.changed"]}]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let mut s = Session::default();
+        f.install(&mut s, json!({}));
+        let token = s.design_token();
+        design_changed(&mut s, Some(token));
+        fixed(&s.plugin_state.listener_failures["sample"], "listener");
+    }
+
+    #[test]
     fn workspace_hooks_stop_at_the_fuel_and_memory_caps() {
         for (code, diagnostic) in [("(loop $forever br $forever)", "1,000,000 fuel"), ("i32.const 10000 memory.grow drop", "32 MiB")] {
             let f = workspace_fixture_running("document.inspect", "{}", code);
