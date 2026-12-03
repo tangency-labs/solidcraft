@@ -2366,6 +2366,12 @@ pub struct Cache {
     context: Option<(Arc<Drawing>, Arc<SketchContext>)>,
     /// The shown set of the world state views were last drawn from, worked out once for it.
     shown: Option<(Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>)>,
+    /// The bodies the views out of date have prepared for their exact lines, and the meshes they
+    /// drew the others from, lent from each view's job to the next while views wait, so a sheet's
+    /// views prepare each body once (#25781). Once no view waits the meshes go
+    /// ([`PreparedBodies::rest`]); the rest serves a view drawn again from the same model state, at
+    /// another scale or in another style, until the model changes.
+    prepared: Option<Box<PreparedBodies>>,
     last: Option<Assembled>,
     /// The world state a deferred drawing may draw from: its last [`update`].
     updated: Option<Arc<ModelState>>,
@@ -3363,6 +3369,10 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
     if let Some((id, view, _)) = on.iter().find(|(id, view, _)| !s.drawing_scenes.fresh(*id, state, view)) {
         return Some(Next::View(*id, view));
     }
+    // No view left to draw: the meshes go, and what a view drawn again can still use stays.
+    if let Some(prepared) = &mut s.drawing_scenes.prepared {
+        prepared.rest();
+    }
     let stale = s.drawing_scenes.stale_dimensions(d, on, state, &Lettering::of(s, d), s.revision);
     if !stale.is_empty() {
         return Some(Next::Dimensions(stale));
@@ -3434,6 +3444,10 @@ struct ViewJob {
     ticket: Ticket,
     /// The cache's shown set, reused when it is for the copy's world state.
     shown: Option<ShownFor>,
+    /// The bodies earlier views of that world state prepared for their exact lines, when the view
+    /// draws the design as it places its parts; else none, and its own aren't kept. Boxed: a job
+    /// moves between threads.
+    prepared: Box<PreparedBodies>,
 }
 
 /// What a job was asked from: its request, the view as it resolved, and the session's world state,
@@ -3460,12 +3474,14 @@ struct ViewDone {
     marks: Vec<Mark>,
     /// The shown set of the design as it places its parts, for the cache; none from another state.
     shown: Option<ShownFor>,
+    /// The bodies prepared for exact lines, this view's too, for the cache; none from another state.
+    prepared: Option<Box<PreparedBodies>>,
 }
 
 impl ViewJob {
     /// Works the view's lines, dimensions and notes out: the one long piece of work, on any thread.
     fn run(self) -> ViewDone {
-        let ViewJob { copy, refused, later, placed, drawing, ticket, shown } = self;
+        let ViewJob { copy, refused, later, placed, drawing, ticket, shown, mut prepared } = self;
         // A view of another configuration: its copy, made here ([`copy_for`]). A panic while it is made
         // fails the view, as `Session::execute` fails a command, and the view is then up to date: its
         // job isn't asked for again until the design changes.
@@ -3493,8 +3509,8 @@ impl ViewJob {
             (None, Some((was, shown))) if Arc::ptr_eq(&was, &state) => shown,
             _ => crate::drawing_view::shown(&copy),
         };
-        // One view a job, so nothing it prepares is lent to another.
-        let mut drawn = draw(&copy, &failing, &shown, &mut PreparedBodies::default(), ticket.view, &ticket.resolved);
+        // What the sheet's earlier views prepared is lent to this one, and what it prepares to the next.
+        let mut drawn = draw(&copy, &failing, &shown, &mut prepared, ticket.view, &ticket.resolved);
         if panicked {
             drawn.status = Status::Failed(COPY_PANICKED.into());
         }
@@ -3512,7 +3528,8 @@ impl ViewJob {
             marks::unframed(&drawing, ticket.view, &drawn.status)
         };
         let shown = placed.then_some((state, shown));
-        ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown }
+        let prepared = placed.then_some(prepared);
+        ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared }
     }
 }
 
@@ -3582,8 +3599,13 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
             Err(why) => (designed(s), Some(why), None, None),
         }
     };
+    // What was prepared of another world state serves this one as far as its bodies are the same
+    // ([`PreparedBodies::carry`]). A view of another state of the design borrows none, and leaves
+    // them for the next view that can.
+    let mut prepared = if placed { s.drawing_scenes.prepared.take() } else { None }.unwrap_or_default();
+    prepared.carry(&state);
     let ticket = Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, lettering };
-    ViewJob { copy, refused, later, placed, drawing: d.clone(), ticket, shown }
+    ViewJob { copy, refused, later, placed, drawing: d.clone(), ticket, shown, prepared }
 }
 
 /// Takes a job's work into the cache when it is for its latest request and nothing it was asked from
@@ -3616,7 +3638,7 @@ pub fn finish(s: &mut Session, done: Done) -> bool {
 /// [`finish`] for a view's lines: nothing they were asked from has changed, the drawing, the model
 /// and the view as it resolves.
 fn finish_view(s: &mut Session, done: ViewDone) -> bool {
-    let ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown } = done;
+    let ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared } = done;
     if s.drawing_scenes.requested != Some(ticket.request) {
         return false;
     }
@@ -3632,6 +3654,9 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let cache = &mut s.drawing_scenes;
     if shown.is_some() {
         cache.shown = shown;
+    }
+    if prepared.is_some() {
+        cache.prepared = prepared;
     }
     cache.serial = cache.serial.wrapping_add(1);
     let serial = cache.serial;

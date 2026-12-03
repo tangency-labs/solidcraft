@@ -264,8 +264,8 @@ struct Made {
     /// Draw its Home picture once it is open (off the UI thread: a large design takes a while).
     thumbnail: bool,
 }
-/// Keep a plugin's deliberate refusal alongside the worker's localised error text until it
-/// reaches the window. All other failures retain their existing status-line behaviour.
+/// Keep a plugin's failure alongside the worker's localised error text until it reaches the
+/// window, so an interactive import can show why it failed instead of only the status line.
 #[derive(Debug)]
 struct LoadFailure {
     text: String,
@@ -288,14 +288,7 @@ impl From<solidcraft_engine::EngineError> for LoadFailure {
     fn from(error: solidcraft_engine::EngineError) -> Self {
         // Format here, within the worker's language scope, as before.
         let text = error.to_string();
-        let refusal = match error {
-            solidcraft_engine::EngineError::PluginFailed(failure)
-                if matches!(failure.error, solidcraft_engine::plugin::HostError::Unsupported { .. }) =>
-            {
-                Some(failure)
-            }
-            _ => None,
-        };
+        let refusal = if let solidcraft_engine::EngineError::PluginFailed(failure) = error { Some(failure) } else { None };
         Self { text, refusal }
     }
 }
@@ -428,7 +421,7 @@ pub struct FileLoad {
     import_question: Option<solidcraft_engine::plugin::import_consent::Question>,
     /// Home was showing when Open started; read by the next request that begins.
     pub(crate) home_at_start: bool,
-    /// Interactive importer refusals, each kept until the person acknowledges it.
+    /// Interactive importer failures, each kept until the person acknowledges it.
     refusals: VecDeque<solidcraft_engine::plugin::PluginFailure>,
     queued: VecDeque<Request>,
     running: Option<Running>,
@@ -1836,15 +1829,19 @@ pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
     show_import_question(app, ctx);
 
     let Some(refusal) = app.file_load.refusals.front().cloned() else { return };
-    let solidcraft_engine::plugin::HostError::Unsupported { reason } = &refusal.error else { return };
-    let (closed, action) =
-        crate::ui_kit::Confirm::new(egui::Id::unique("sc_import_refusal"), "status_warning", tr!(app, "plugin_import.refused_title"))
-            .tone(crate::ui_kit::Tone::Warning)
-            .actions(tr!(app, "ui.heading_ok"), "", None)
-            .show(ctx, true, |ui| {
-                crate::ui_kit::text(ui, &refusal.plugin, crate::ui_kit::Text::Report("plugin", false));
-                crate::ui_kit::text(ui, reason, crate::ui_kit::Text::Report("message", false));
-            });
+    let title = if matches!(refusal.error, solidcraft_engine::plugin::HostError::Unsupported { .. }) {
+        tr!(app, "plugin_import.refused_title")
+    } else {
+        tr!(app, "plugin_import.failed_title")
+    };
+    let reason = refusal.reason();
+    let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique("sc_import_refusal"), "status_warning", title)
+        .tone(crate::ui_kit::Tone::Warning)
+        .actions(tr!(app, "ui.heading_ok"), "", None)
+        .show(ctx, true, |ui| {
+            crate::ui_kit::text(ui, &refusal.plugin, crate::ui_kit::Text::Report("plugin", false));
+            crate::ui_kit::text(ui, &reason, crate::ui_kit::Text::Report("message", false));
+        });
     app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
     if closed || action != crate::ui_kit::Action::None {
         app.file_load.refusals.pop_front();
@@ -2273,11 +2270,11 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
             }
             Err(failure) => {
                 request.answer_failure(&failure);
-                if request.from_home && failure.refusal.is_some() {
+                if request.from_home && failure.refusal.is_some() && running.matches(&app.session) {
                     app.home.open = true;
                 }
-                // Only an interactive Open asks for acknowledgement. Programs get the error;
-                // traps, invalid input and host failures keep the status-line path.
+                // Only an interactive Open asks for acknowledgement. Programs get the error, and
+                // the status line still says it while the dialog waits.
                 if request.kind == Kind::Open
                     && request.reply.is_none()
                     && let Some(refusal) = failure.refusal
@@ -2539,6 +2536,29 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plugin answering `invalid_input` for the file is refusing it, as an importer built
+    /// against the first plugin API had to: its reason reaches the window like an `unsupported`
+    /// refusal's.
+    #[test]
+    fn an_importer_invalid_input_refusal_keeps_its_reason_for_the_window() {
+        let failure = solidcraft_engine::plugin::PluginFailure {
+            plugin: "Sample Importer".into(),
+            file: Some("placed_cubes.sldasm".into()),
+            exporting: false,
+            error: solidcraft_engine::plugin::HostError::InvalidInput {
+                field: "file".into(),
+                reason: "none of the assembly's parts could be found or read".into(),
+            },
+            requested_limits: None,
+        };
+        let failure = LoadFailure::from(solidcraft_engine::EngineError::PluginFailed(Box::new(failure)));
+        let refusal = failure.refusal.expect("the refusal keeps the plugin's message for the window");
+        assert!(matches!(
+            refusal.error,
+            solidcraft_engine::plugin::HostError::InvalidInput { ref field, .. } if field == "file"
+        ));
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

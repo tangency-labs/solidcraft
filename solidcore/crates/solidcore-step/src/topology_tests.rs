@@ -557,6 +557,185 @@ fn a_cylinder_has_a_seam_used_twice_by_its_side() {
     );
 }
 
+/// A kernel making the pcurves a use has no closed form for as solidcore's pcurve of a spline on
+/// a cylinder or cone ([`solidcore_ops::pcurve::folded_pcurve`]), on the face's NURBS form.
+struct FoldedTrims;
+
+impl Trims for FoldedTrims {
+    fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        face.loops
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .map(|u| match &u.pcurve {
+                        Some(pc) => Ok(pc.clone()),
+                        None => {
+                            let e = &face.edges[u.edge as usize];
+                            solidcore_ops::pcurve::folded_pcurve(face.surface, face.nurbs, e.nurbs.unwrap_or(e.curve), e.interval)
+                                .ok_or_else(|| format!("no pcurve for edge {}", u.edge))
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// A quarter of a rod of radius `R_Q` and height `H_Q` (x >= 0, y >= 0), its wall on the cylinder
+/// about z and four plane faces, in a file of uncertainty `TOL_Q`; the edges in `curveless`
+/// written with no curve (`$`), as some exporters write an edge between two faces:
+/// `"wall line"` (where the wall meets the plane y = 0, the line x = R_Q, y = 0) and `"top arc"`
+/// (where it meets the top, the quarter circle of radius R_Q at z = H_Q). `alone` writes the
+/// wall without the plane y = 0 (an open sheet of four faces, the wall line used once).
+const R_Q: f64 = 5.0;
+const H_Q: f64 = 10.0;
+const TOL_Q: f64 = 1e-6;
+fn quarter_rod(curveless: &[&str], alone: bool) -> p21::Exchange {
+    let (r, h) = (R_Q, H_Q);
+    let mut w = W::default();
+    let pts = [[0.0, 0.0, 0.0], [r, 0.0, 0.0], [0.0, r, 0.0], [0.0, 0.0, h], [r, 0.0, h], [0.0, r, h]];
+    let v: Vec<(u64, V)> = pts.iter().map(|&p| (w.vertex(p), p)).collect();
+    let (o0, a0, b0, o1, a1, b1) = (v[0], v[1], v[2], v[3], v[4], v[5]);
+    let arc = |w: &mut W, (va, _): (u64, V), (vb, _): (u64, V), z: f64, name: &str| {
+        if curveless.contains(&name) {
+            w.add(format!("EDGE_CURVE('',#{va},#{vb},$,.T.)"))
+        } else {
+            let k = w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+            w.add(format!("EDGE_CURVE('',#{va},#{vb},#{k},.T.)"))
+        }
+    };
+    let a_bot = arc(&mut w, a0, b0, 0.0, "bottom arc");
+    let a_top = arc(&mut w, a1, b1, h, "top arc");
+    let line = |w: &mut W, a: (u64, V), b: (u64, V), name: &str| {
+        if curveless.contains(&name) { w.add(format!("EDGE_CURVE('',#{},#{},$,.T.)", a.0, b.0)) } else { w.line_edge(a, b, true, 1.0) }
+    };
+    let (oa0, ob0, oa1, ob1) = (line(&mut w, o0, a0, ""), line(&mut w, o0, b0, ""), line(&mut w, o1, a1, ""), line(&mut w, o1, b1, ""));
+    let (oo, aa, bb) = (line(&mut w, o0, o1, ""), line(&mut w, a0, a1, "wall line"), line(&mut w, b0, b1, ""));
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, true)
+    };
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cyl = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    let wall = face(&mut w, &[(a_bot, true), (bb, true), (a_top, false), (aa, false)], cyl);
+    let p = w.plane([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let bottom = face(&mut w, &[(ob0, true), (a_bot, false), (oa0, false)], p);
+    let p = w.plane([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let top = face(&mut w, &[(oa1, true), (a_top, true), (ob1, false)], p);
+    let p = w.plane([0.0; 3], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let flat_x = face(&mut w, &[(oo, true), (ob1, true), (bb, false), (ob0, false)], p);
+    let item = if alone {
+        let shell = w.add(format!("OPEN_SHELL('',({}))", list(&[wall, bottom, top, flat_x])));
+        w.add(format!("SHELL_BASED_SURFACE_MODEL('quarter rod',(#{shell}))"))
+    } else {
+        let p = w.plane([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let flat_y = face(&mut w, &[(oa0, true), (aa, true), (oa1, false), (oo, false)], p);
+        let shell = closed_shell(&mut w, &[wall, bottom, top, flat_y, flat_x]);
+        w.add(format!("MANIFOLD_SOLID_BREP('quarter rod',#{shell})"))
+    };
+    w.file_with_uncertainty(&[item], TOL_Q)
+}
+
+/// The edge of `b` between the points `p` and `q`, and the largest distance from its curve, at
+/// 65 points along it, to the curve `on` gives the distance to.
+fn edge_off(b: &Brep, p: V, q: V, on: impl Fn(V) -> f64) -> (f64, f64) {
+    let at = |v: u32| b.vertices[v as usize].point;
+    let close = |a: V, c: V| len3(sub3(a, c)) < 1e-6;
+    let e = b
+        .edges
+        .iter()
+        .find(|e| (close(at(e.vertices[0]), p) && close(at(e.vertices[1]), q)) || (close(at(e.vertices[0]), q) && close(at(e.vertices[1]), p)))
+        .expect("the edge");
+    let eval = CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).unwrap();
+    let [t0, t1] = e.interval;
+    let worst = (0..=64).map(|i| eval.point(t0 + (t1 - t0) * f64::from(i) / 64.0).unwrap()).map(|p| on([p.x, p.y, p.z])).fold(0.0, f64::max);
+    (worst, e.tolerance)
+}
+
+/// Some exporters write an edge between two faces with no curve (`EDGE_CURVE('', #a, #b, $,
+/// .T.)`). Reading it as a reference refused the face ("edge geometry: expected a reference")
+/// and the body came in open. Its curve is where its two faces' surfaces meet: on a quarter rod,
+/// the line where the wall meets the plane y = 0, and the quarter circle where it meets the top,
+/// each traced from its faces. The rod reads closed, a note counts the edges rebuilt, and each lies
+/// on its exact curve within its own tolerance `d`. Its volume is pi R^2 H / 4 to within what
+/// those edges move: a trim moved by `d` along `L` mm changes each of its two faces' areas by at
+/// most `d L`, and their terms of the volume (p . n / 3, at most H / 3 on the top, R / 3 on the
+/// wall and 0 on the plane through the axis) by at most (H + R) / 3 d L; plus 1e-8 of it, the
+/// accuracy the mass properties are asked for.
+#[test]
+fn an_edge_with_no_curve_is_where_its_two_faces_meet() {
+    let volume = PI * R_Q * R_Q * H_Q / 4.0;
+    for curveless in [&["wall line"][..], &["top arc"], &["wall line", "top arc"]] {
+        let read = read_solids_with(&quarter_rod(curveless, false), &FoldedTrims);
+        assert!(read.failures.is_empty(), "{curveless:?}: {:?}", read.failures);
+        let s = &read.solids[0];
+        assert!(!s.sheet, "{curveless:?}");
+        let note = format!("{} edges with no curve rebuilt from their faces' intersection", curveless.len());
+        assert!(s.notes.iter().any(|n| n == &note), "{curveless:?}: {:?}", s.notes);
+        assert_eq!(counts(&s.brep), [2, 1, 5, 9, 6], "{curveless:?}");
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        assert!(body.is_manifold_solid().unwrap(), "{curveless:?}");
+        let mut moved = 0.0;
+        if curveless.contains(&"wall line") {
+            let (off, tol) = edge_off(&s.brep, [R_Q, 0.0, 0.0], [R_Q, 0.0, H_Q], |p| det::hypot(p[0] - R_Q, p[1]));
+            assert!(off <= tol, "{curveless:?}: the wall line lies {off:e} off x = R, y = 0 (tolerance {tol:e})");
+            moved += (H_Q + R_Q) / 3.0 * tol * H_Q;
+        }
+        if curveless.contains(&"top arc") {
+            let (off, tol) = edge_off(&s.brep, [R_Q, 0.0, H_Q], [0.0, R_Q, H_Q], |p| det::hypot(det::hypot(p[0], p[1]) - R_Q, p[2] - H_Q));
+            assert!(off <= tol, "{curveless:?}: the top arc lies {off:e} off its circle (tolerance {tol:e})");
+            moved += (H_Q + R_Q) / 3.0 * tol * (PI * R_Q / 2.0);
+        }
+        let mass = body.mass_properties(1e-8).unwrap();
+        assert!((mass.volume - volume).abs() <= moved + 1e-8 * volume, "{curveless:?}: {} vs {volume} (within {moved:e})", mass.volume);
+    }
+}
+
+/// An edge with no curve whose two faces do not meet along it cannot be rebuilt: its face is
+/// refused with that cause, not as an unreadable reference. Here the wall line runs between the
+/// wall and a plane y = 0 moved to y = -1, which the wall's cylinder meets only at x = sqrt(24);
+/// and an edge with no curve that one face alone uses has no second face to be found from.
+#[test]
+fn an_edge_with_no_curve_whose_faces_do_not_meet_is_refused_with_its_cause() {
+    let mut w = W::default();
+    let (r, h) = (R_Q, H_Q);
+    // A plane face y = -1 and the wall, sharing a curveless edge between (r, 0, 0) and (r, 0, h):
+    // the plane misses both vertices by 1 mm and the curve where they meet lies at x = sqrt(24).
+    let (va, vb) = (w.vertex([r, 0.0, 0.0]), w.vertex([r, 0.0, h]));
+    let (vc, vd) = (w.vertex([0.0, r, 0.0]), w.vertex([0.0, r, h]));
+    let shared = w.add(format!("EDGE_CURVE('',#{va},#{vb},$,.T.)"));
+    let k0 = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+    let bottom = w.add(format!("EDGE_CURVE('',#{va},#{vc},#{k0},.T.)"));
+    let k1 = w.circle([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+    let top = w.add(format!("EDGE_CURVE('',#{vb},#{vd},#{k1},.T.)"));
+    let side = w.line_edge((vc, [0.0, r, 0.0]), (vd, [0.0, r, h]), true, 1.0);
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cyl = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    let uses = [w.oe(bottom, true), w.oe(side, true), w.oe(top, false), w.oe(shared, false)];
+    let bound = w.bound(&uses, true, true);
+    let wall = w.face(&[bound], cyl, true);
+    let (ve, vf) = (w.vertex([0.0, 0.0, 0.0]), w.vertex([0.0, 0.0, h]));
+    let lo = w.line_edge((ve, [0.0; 3]), (va, [r, 0.0, 0.0]), true, 1.0);
+    let hi = w.line_edge((vf, [0.0, 0.0, h]), (vb, [r, 0.0, h]), true, 1.0);
+    let axis = w.line_edge((ve, [0.0; 3]), (vf, [0.0, 0.0, h]), true, 1.0);
+    let uses = [w.oe(lo, true), w.oe(shared, true), w.oe(hi, false), w.oe(axis, false)];
+    let bound = w.bound(&uses, true, true);
+    let plane = w.plane([0.0, -1.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+    let flat = w.face(&[bound], plane, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{wall},#{flat}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('apart',(#{shell}))"));
+    let read = read_solids_with(&w.file_with_uncertainty(&[model], TOL_Q), &FoldedTrims);
+    let why = read.failures.first().map(|f| f.message.clone()).unwrap_or_default();
+    assert!(why.contains("an edge with no curve whose faces do not meet along it"), "{:?}", read.failures);
+    assert!(!why.contains("expected a reference"), "{why}");
+
+    let read = read_solids_with(&quarter_rod(&["wall line"], true), &FoldedTrims);
+    let why = read.failures.first().map(|f| f.message.clone()).unwrap_or_default();
+    assert!(why.contains("an edge with no curve that only one face uses"), "{:?}", read.failures);
+}
+
 /// A disc of radius 30 from z -5 to 20 with a flat at y = 19.719 (solidcore#3256): its side is
 /// a trimmed cylindrical face whose arcs run from the flat's corners round through -y. The
 /// tight box of the body read from the file is the disc's: x and z from the arcs and the caps,
@@ -1634,7 +1813,19 @@ fn a_band_on_a_spline_closed_in_both_parameters_keeps_its_face() {
         minor_radius: 5.0,
         tube_start: 0.0,
     };
-    let (form, _) = crate::kernel::form::surface_within(&torus, [[0.0, TAU]; 2], 0.0).unwrap();
+    let (mut form, _) = crate::kernel::form::surface_within(&torus, [[0.0, TAU]; 2], 0.0).unwrap();
+    // Modulate the tube height around the ring (1.0 at the seam u = 0, rising smoothly to 1.4 at
+    // u = pi) while leaving z = 0 rims untouched so the surface stays a genuinely non-revolved
+    // spline closed in both parameters rather than being recognised as a torus.
+    if let BSurface::RationalSpline { homogeneous, .. } = &mut form {
+        const SCALE: [f64; 9] = [1.0, 1.0, 1.2, 1.4, 1.4, 1.4, 1.2, 1.0, 1.0];
+        assert_eq!(homogeneous.len(), SCALE.len());
+        for (row, s) in homogeneous.iter_mut().zip(SCALE) {
+            for pt in row {
+                pt[2] *= s;
+            }
+        }
+    }
     let (surface, _) = crate::write::topology::surface(&form).unwrap();
     let mut writer = Writer::new();
     let id = GeomWriter::new(&mut writer).surface(&surface);
@@ -1642,6 +1833,7 @@ fn a_band_on_a_spline_closed_in_both_parameters_keeps_its_face() {
     let solid = one_solid(&capped_torus_band(w, id));
     assert!(!solid.sheet);
     assert_eq!(counts(&solid.brep), [2, 1, 2, 3, 2]);
+    assert!(matches!(solid.brep.faces[0].surface, BSurface::RationalSpline { .. }));
     // Both halves of the torus have these rims. The seam belongs to the upper half.
     let seam = solid.brep.edges.iter().find(|e| e.vertices[0] != e.vertices[1]).unwrap();
     let [a, b] = seam.interval;
@@ -2927,6 +3119,26 @@ fn closed_spline_seam_mapping_preserves_sense_and_geometry() {
         }
         assert!(open_or_closed(curve.clone(), array(lo), array(lo), true, false, 1e-7).is_err());
     }
+}
+
+/// A vertex on a helix-like spline whose turns lie closer together than its samples (#22991):
+/// the nearest sample is on the next turn, yet the edge ends at the vertex, on its own turn.
+#[test]
+fn an_edge_on_a_tightly_wound_spline_ends_on_its_vertexs_own_turn() {
+    let points = (0..30)
+        .map(|i| {
+            let a = f64::from(i) * 100f64.to_radians();
+            [10.0 * det::cos(a), 10.0 * det::sin(a), 0.5 * a / TAU]
+        })
+        .collect();
+    let knots = [vec![0.0; 3], (1..28).map(f64::from).collect(), vec![28.0; 3]].concat();
+    let curve = BCurve::Spline { knots, points };
+    let eval = CurveEval::new(&curve).unwrap();
+    let array = |p: Vec3| [p.x, p.y, p.z];
+    let (ps, pe) = (array(eval.point(0.0).unwrap()), array(eval.point(14.07).unwrap()));
+    let m = open_or_closed(curve, ps, pe, true, false, 1e-7).unwrap();
+    assert!(m.with_step);
+    assert!(m.interval[0] == 0.0 && (m.interval[1] - 14.07).abs() < 1e-9, "{:?}", m.interval);
 }
 
 /// An edge with one vertex runs round its curve the way its `same_sense` says, wherever on a
@@ -4593,8 +4805,12 @@ fn a_torus_face_running_a_hair_past_the_quarter_line_its_form_ends_on_keeps_its_
 /// corner's trims. The corner's point on the face is the one on the trims' side: the trims
 /// closed onto it at the corner (the 1e-4 mm gap there) stay in the face's domain
 /// (`SmBrep::ValidatePointers` tests 70 to 72, "Edge endpoints within face domain"), the corner
-/// classifies on the face (`SmFace` test 12), and the kernel's check of the healed body finds
-/// only the corner's gap off the cylinder.
+/// classifies on the face (`SmFace` test 12), and the kernel's check of the healed body reports
+/// the sliver beside the seam once and otherwise at most the corner's gap off the cylinder. The
+/// side edge runs from the seam at the bottom to the corner, 10.008 sin(1e-4) = 1.0008e-3 mm
+/// across it at the top: its line provably leaves the seam check's strip of
+/// `1000 * EFF_ZERO` = 1e-9 mm, so the corner's tolerance is no relief, and the cylinder (the
+/// one closed face) reports a near miss of its seam (`SmFace` test 36).
 #[test]
 fn a_corner_off_a_face_where_it_ends_on_its_seam_is_on_the_face_and_its_trims_in_its_domain() {
     let (r, h): (f64, f64) = (10.0, 5.0);
@@ -4640,8 +4856,11 @@ fn a_corner_off_a_face_where_it_ends_on_its_seam_is_on_the_face_and_its_trims_in
     assert_eq!(counts(b), [2, 1, 5, 9, 6]);
     let (body, _) = solidcore_ops::body::Body::from_record(b, false).unwrap();
     let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    const NEAR_MISS: &str = "Face Near missing Seam";
+    let near_misses = report.text.lines().filter(|line| line.contains(NEAR_MISS)).count();
+    assert_eq!(near_misses, 1, "{report}");
     for line in report.text.lines() {
-        assert!(line.contains("Bad Gap: Vertex/Face gap"), "{report}");
+        assert!(line.contains("Bad Gap: Vertex/Face gap") || line.contains(NEAR_MISS), "{report}");
     }
     body.check_solid().unwrap();
 }
@@ -6862,4 +7081,411 @@ fn an_inside_out_outer_shell_is_read_facing_out() {
     let s = one_solid(&w.file(&[solid]));
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
     assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
+}
+
+/// #25511: a closed solid whose wall is a surface of revolution written as two 180-degree
+/// rational B-spline halves is recognised as its exact surface: a cylinder when the profile is
+/// straight, a torus when the profile is a circular arc, and a canonicalised `PlacedRevolution`
+/// when the profile is a general curve (a parabolic barrel), with valid solids and exact volumes.
+#[test]
+fn rational_bspline_revolution_halves_recognise_cylinder_torus_and_barrel() {
+    let build_halves = |profile: [([f64; 2], f64); 3], meridian_circle: Option<(f64, f64, f64)>| -> p21::Exchange {
+        let mut w = W::default();
+        let s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let ([r0, z0], w0) = profile[0];
+        let ([r1, z1], w1) = profile[1];
+        let ([r2, z2], w2) = profile[2];
+        let va = w.vertex([r0, 0.0, z0]);
+        let vb = w.vertex([-r0, 0.0, z0]);
+        let vc = w.vertex([r2, 0.0, z2]);
+        let vd = w.vertex([-r2, 0.0, z2]);
+        let c_bot = w.circle([0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r0);
+        let c_top = w.circle([0.0, 0.0, z2], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r2);
+        let e1 = w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c_bot},.T.)"));
+        let e2 = w.add(format!("EDGE_CURVE('',#{vb},#{va},#{c_bot},.T.)"));
+        let e3 = w.add(format!("EDGE_CURVE('',#{vc},#{vd},#{c_top},.T.)"));
+        let e4 = w.add(format!("EDGE_CURVE('',#{vd},#{vc},#{c_top},.T.)"));
+        let meridian_curve = |w: &mut W, sign: f64| {
+            if let Some((rc, zc, rad)) = meridian_circle {
+                // Circle in the xz-plane centred at (sign * rc, 0, zc), sweeping from z0 to z2.
+                return w.circle([sign * rc, 0.0, zc], [0.0, -sign, 0.0], [sign, 0.0, 0.0], rad);
+            }
+            let p0 = w.pt([sign * r0, 0.0, z0]);
+            let p1 = w.pt([sign * r1, 0.0, z1]);
+            let p2 = w.pt([sign * r2, 0.0, z2]);
+            if (w1 - 1.0).abs() < 1e-12 {
+                w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)"))
+            } else {
+                w.add(format!(
+                    "(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({},{},{}))REPRESENTATION_ITEM(''))",
+                    real(w0),
+                    real(w1),
+                    real(w2)
+                ))
+            }
+        };
+        let sc0 = meridian_curve(&mut w, 1.0);
+        let sc1 = meridian_curve(&mut w, -1.0);
+        let s0 = w.add(format!("EDGE_CURVE('',#{va},#{vc},#{sc0},.T.)"));
+        let s1 = w.add(format!("EDGE_CURVE('',#{vb},#{vd},#{sc1},.T.)"));
+
+        let half_surface = |w: &mut W, sign: f64| {
+            let dir_xy = [(1.0, 0.0, 1.0), (1.0, 1.0, s2), (0.0, 1.0, 1.0), (-1.0, 1.0, s2), (-1.0, 0.0, 1.0)];
+            let mut rows = Vec::new();
+            let mut wrows = Vec::new();
+            for (ux, uy, wu) in dir_xy {
+                let mut rpts = Vec::new();
+                let mut rwts = Vec::new();
+                for ([r, z], wv) in profile {
+                    let pid = w.pt([sign * ux * r, sign * uy * r, z]);
+                    rpts.push(format!("#{pid}"));
+                    rwts.push(real(wu * wv));
+                }
+                rows.push(format!("({})", rpts.join(",")));
+                wrows.push(format!("({})", rwts.join(",")));
+            }
+            w.add(format!(
+                "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,3),(3,3),(0.,0.5,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+                rows.join(","),
+                wrows.join(",")
+            ))
+        };
+        let sf0 = half_surface(&mut w, 1.0);
+        let sf1 = half_surface(&mut w, -1.0);
+        let b0_es = [w.oe(e1, true), w.oe(s1, true), w.oe(e3, false), w.oe(s0, false)];
+        let b1_es = [w.oe(e2, true), w.oe(s0, true), w.oe(e4, false), w.oe(s1, false)];
+        let b0 = w.bound(&b0_es, true, true);
+        let b1 = w.bound(&b1_es, true, true);
+        let f0 = w.face(&[b0], sf0, true);
+        let f1 = w.face(&[b1], sf1, true);
+        let p_bot = w.plane([0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let p_top = w.plane([0.0, 0.0, z2], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let b_bot_es = [w.oe(e2, false), w.oe(e1, false)];
+        let b_top_es = [w.oe(e3, true), w.oe(e4, true)];
+        let b_bot = w.bound(&b_bot_es, true, true);
+        let b_top = w.bound(&b_top_es, true, true);
+        let f_bot = w.face(&[b_bot], p_bot, false);
+        let f_top = w.face(&[b_top], p_top, true);
+        let shell = closed_shell(&mut w, &[f0, f1, f_bot, f_top]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('part',#{shell})"));
+        w.file(&[solid])
+    };
+
+    // 1. Straight-profile rational B-spline cylinder halves (R = 20, H = 30).
+    let cyl = one_solid(&build_halves([([20.0, 0.0], 1.0), ([20.0, 15.0], 1.0), ([20.0, 30.0], 1.0)], None));
+    let cyl_walls: Vec<_> =
+        cyl.brep.faces.iter().filter(|f| matches!(f.surface, BSurface::Cylinder { radius, .. } if (radius - 20.0).abs() < 1e-6)).collect();
+    assert_eq!(cyl_walls.len(), 2, "{:?}", cyl.brep.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
+    let (cyl_body, _) = solidcore_ops::body::Body::from_record(&cyl.brep, false).unwrap();
+    assert!(cyl_body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+    let cyl_vol = cyl_body.mass_properties(1e-6).unwrap().volume;
+    assert!((cyl_vol - PI * 400.0 * 30.0).abs() < 1e-3, "cyl volume {cyl_vol}");
+
+    // 2. Tapered-profile rational B-spline cone frustum halves (r = 20 -> 10, H = 30).
+    let cone = one_solid(&build_halves([([20.0, 0.0], 1.0), ([15.0, 15.0], 1.0), ([10.0, 30.0], 1.0)], None));
+    let expected_half = det::atan(10.0_f64 / 30.0_f64);
+    let cone_walls: Vec<_> = cone
+        .brep
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, BSurface::Cone { half_angle, .. } if (half_angle - expected_half).abs() < 1e-6))
+        .collect();
+    assert_eq!(cone_walls.len(), 2, "{:?}", cone.brep.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
+    let (cone_body, _) = solidcore_ops::body::Body::from_record(&cone.brep, false).unwrap();
+    assert!(cone_body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+
+    // 3. Spherical-belt rational B-spline halves (R = 20, -45°..+45° about z = 20).
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let sphere = one_solid(&build_halves(
+        [([20.0 * s2, 20.0 - 20.0 * s2], 1.0), ([20.0 * std::f64::consts::SQRT_2, 20.0], s2), ([20.0 * s2, 20.0 + 20.0 * s2], 1.0)],
+        Some((0.0, 20.0, 20.0)),
+    ));
+    let sphere_walls: Vec<_> =
+        sphere.brep.faces.iter().filter(|f| matches!(f.surface, BSurface::Sphere { radius, .. } if (radius - 20.0).abs() < 1e-6)).collect();
+    assert_eq!(sphere_walls.len(), 2, "{:?}", sphere.brep.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
+    let (sphere_body, _) = solidcore_ops::body::Body::from_record(&sphere.brep, false).unwrap();
+    assert!(sphere_body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+
+    // 4. Circular-arc rational B-spline torus halves (R_maj = 20, r_min = 10, 90° outer belt).
+    let torus = one_solid(&build_halves(
+        [
+            ([20.0 + 10.0 * s2, 10.0 - 10.0 * s2], 1.0),
+            ([20.0 + 10.0 * std::f64::consts::SQRT_2, 10.0], s2),
+            ([20.0 + 10.0 * s2, 10.0 + 10.0 * s2], 1.0),
+        ],
+        Some((20.0, 10.0, 10.0)),
+    ));
+    let torus_walls: Vec<_> = torus
+        .brep
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, BSurface::Torus { major_radius, minor_radius, .. } if (major_radius - 20.0).abs() < 1e-6 && (minor_radius - 10.0).abs() < 1e-6))
+        .collect();
+    assert_eq!(torus_walls.len(), 2, "{:?}", torus.brep.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
+    let (torus_body, _) = solidcore_ops::body::Body::from_record(&torus.brep, false).unwrap();
+    assert!(torus_body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+
+    // 5. Parabolic barrel rational B-spline halves (R = 20, bulge 4, H = 30).
+    let barrel = one_solid(&build_halves([([20.0, 0.0], 1.0), ([24.0, 15.0], 1.0), ([20.0, 30.0], 1.0)], None));
+    let barrel_walls: Vec<_> = barrel.brep.faces.iter().filter(|f| matches!(f.surface, BSurface::PlacedRevolution { .. })).collect();
+    assert_eq!(barrel_walls.len(), 2, "{:?}", barrel.brep.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
+    let (barrel_body, _) = solidcore_ops::body::Body::from_record(&barrel.brep, false).unwrap();
+    assert!(barrel_body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+
+    // 6. OFFSET_SURFACE of a rational B-spline barrel must still succeed at both distance 0
+    // (returning the recognised PlacedRevolution) and non-zero distance (offsetting the basis
+    // spline instead of refusing PlacedRevolution).
+    let mut w = W::default();
+    let dir_xy = [(1.0, 0.0, 1.0), (1.0, 1.0, s2), (0.0, 1.0, 1.0), (-1.0, 1.0, s2), (-1.0, 0.0, 1.0)];
+    let prof = [([20.0, 0.0], 1.0), ([24.0, 15.0], 1.0), ([20.0, 30.0], 1.0)];
+    let mut rows = Vec::new();
+    let mut wrows = Vec::new();
+    for (ux, uy, wu) in dir_xy {
+        let mut rpts = Vec::new();
+        let mut rwts = Vec::new();
+        for ([r, z], wv) in prof {
+            let pid = w.pt([ux * r, uy * r, z]);
+            rpts.push(format!("#{pid}"));
+            rwts.push(real(wu * wv));
+        }
+        rows.push(format!("({})", rpts.join(",")));
+        wrows.push(format!("({})", rwts.join(",")));
+    }
+    let sf = w.add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,3),(3,3),(0.,0.5,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+        rows.join(","),
+        wrows.join(",")
+    ));
+    let off0 = w.add(format!("OFFSET_SURFACE('',#{sf},0.,.F.)"));
+    let off1 = w.add(format!("OFFSET_SURFACE('',#{sf},1.,.F.)"));
+    let ex = parse(&w.s);
+    let mut r = crate::read::Reader::new(&ex, crate::read::Units::default());
+    let s0 = r.surface(off0).unwrap();
+    let s1 = r.surface(off1).unwrap();
+    let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
+    let (m0, _) = swept::map_surface(&s0, &ext, 1e-3).unwrap();
+    assert!(matches!(m0, BSurface::PlacedRevolution { .. }), "{m0:?}");
+    let (m1, _) = swept::map_surface(&s1, &ext, 1e-3).unwrap();
+    assert!(matches!(m1, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "{m1:?}");
+}
+
+/// Clamped knot vector of `degree` over `count` control points: multiplicity `degree + 1` at each end.
+fn clamped_knots(count: usize, degree: usize) -> Vec<f64> {
+    let mut knots = Vec::with_capacity(count + degree + 1);
+    let end = (count - degree) as f64;
+    knots.extend(std::iter::repeat_n(0.0, degree + 1));
+    for i in 1..count - degree {
+        knots.push(i as f64);
+    }
+    knots.extend(std::iter::repeat_n(end, degree + 1));
+    knots
+}
+
+/// Distinct knots and multiplicities of a clamped degree-2 spline, as a STEP knot list writes them.
+fn degree2_step_knots(count: usize) -> (String, String) {
+    let distinct = count - 1;
+    let mut mults = String::new();
+    let mut knots = String::new();
+    for k in 0..distinct {
+        if k > 0 {
+            mults.push(',');
+            knots.push(',');
+        }
+        let m = if k == 0 || k + 1 == distinct { 3 } else { 1 };
+        let _ = write!(mults, "{m}");
+        let _ = write!(knots, "{k}");
+    }
+    (mults, knots)
+}
+
+/// One open degree-2 B-spline on the line from the origin along x, `count` control points a millimetre apart.
+/// An open line does not close a shell, so the curve is the file's only geometry item.
+fn step_degree2_line(count: usize) -> (p21::Exchange, u64) {
+    let mut w = W::default();
+    for i in 0..count {
+        w.pt([i as f64, 0.0, 0.0]);
+    }
+    let mut refs = String::new();
+    for i in 1..=count {
+        if i > 1 {
+            refs.push(',');
+        }
+        let _ = write!(refs, "#{i}");
+    }
+    let (mults, knots) = degree2_step_knots(count);
+    let curve = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,({refs}),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.)"));
+    (w.file(&[curve]), curve)
+}
+
+/// The record curve of [`step_degree2_line`]: the parsed B-spline, then the same knot expansion an edge uses.
+fn map_step_spline(count: usize) -> Result<BCurve, String> {
+    let (ex, id) = step_degree2_line(count);
+    let geom = crate::read::Reader::new(&ex, crate::read::Units { len: 1.0, ang: 1.0 }).curve(id)?;
+    let crate::geom::Curve::BSpline(b) = geom.as_ref() else {
+        return Err("parsed curve is not a B-spline".into());
+    };
+    if b.points.len() != count {
+        return Err(format!("parsed curve kept {} control points", b.points.len()));
+    }
+    let knots = super::full_knots(&b.knots, &b.multiplicities, b.points.len(), b.degree)?;
+    crate::assembly::spline_curve(b.degree, knots, &b.points, b.weights.as_deref())
+}
+
+fn spline_controls(curve: &BCurve) -> usize {
+    match curve {
+        BCurve::Spline { points, .. } => points.len(),
+        BCurve::RationalSpline { homogeneous, .. } => homogeneous.len(),
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_spline_at_the_record_cap_imports_and_one_past_it_is_refused() {
+    let at_cap = map_step_spline(131_072);
+    let past = map_step_spline(131_073);
+    let mut problems = String::new();
+    match at_cap.as_ref().map(spline_controls) {
+        Ok(131_072) => {}
+        Ok(n) => {
+            let _ = write!(problems, "at the cap kept {n} controls; ");
+        }
+        Err(e) => {
+            let _ = write!(problems, "at the cap: {e}; ");
+        }
+    }
+    match &past {
+        Err(e) if e.contains("131073") || e.contains("131_073") => {}
+        Err(e) => {
+            let _ = write!(problems, "one past: {e}");
+        }
+        Ok(c) => {
+            let _ = write!(problems, "one past imported {} controls", spline_controls(c));
+        }
+    }
+    assert!(problems.is_empty(), "{problems}");
+}
+
+/// A quadratic open strip, 10 mm wide: two long degree-2 edges, two short lines, one 5001 by 2 spline surface.
+fn quadratic_open_strip(count: usize) -> p21::Exchange {
+    let mut w = W::default();
+    let width = 10.0;
+    let mut low = Vec::with_capacity(count);
+    let mut high = Vec::with_capacity(count);
+    for i in 0..count {
+        let x = i as f64;
+        low.push(w.pt([x, 0.0, 0.0]));
+        high.push(w.pt([x, width, 0.0]));
+    }
+    let (mults, knots) = degree2_step_knots(count);
+    let curve = |w: &mut W, ids: &[u64]| {
+        w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,({}),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.)", list(ids)))
+    };
+    let (bottom_c, top_c) = (curve(&mut w, &low), curve(&mut w, &high));
+    let (x0, x1) = (0.0, (count - 1) as f64);
+    let (p00, p10, p11, p01) = ([x0, 0.0, 0.0], [x1, 0.0, 0.0], [x1, width, 0.0], [x0, width, 0.0]);
+    let (v00, v10, v11, v01) = (w.vertex(p00), w.vertex(p10), w.vertex(p11), w.vertex(p01));
+    let bottom = w.add(format!("EDGE_CURVE('',#{v00},#{v10},#{bottom_c},.T.)"));
+    let top = w.add(format!("EDGE_CURVE('',#{v01},#{v11},#{top_c},.T.)"));
+    let far = w.line_edge((v10, p10), (v11, p11), true, width);
+    let near = w.line_edge((v00, p00), (v01, p01), true, width);
+    let uses = [w.oe(bottom, true), w.oe(far, true), w.oe(top, false), w.oe(near, false)];
+    let bound = w.bound(&uses, true, true);
+    let rows = low.iter().zip(&high).map(|(a, b)| format!("(#{a},#{b})")).collect::<Vec<_>>().join(",");
+    let surface =
+        w.add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',2,1,({rows}),.UNSPECIFIED.,.F.,.F.,.F.,({mults}),(2,2),({knots}),(0.,1.),.UNSPECIFIED.)"));
+    let face = w.face(&[bound], surface, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('strip',(#{shell}))"));
+    w.file(&[model])
+}
+
+#[test]
+fn a_spline_strip_above_4096_control_points_imports_with_every_point() {
+    let count = 2 * 2500 + 1;
+    let s = one_solid(&quadratic_open_strip(count));
+    assert!(s.sheet);
+    assert_eq!(s.brep.faces.len(), 1);
+    let BSurface::Spline { points, .. } = &s.brep.faces[0].surface else { panic!("the face is not a spline surface") };
+    assert_eq!((points.len(), points[0].len()), (5001, 2));
+}
+
+#[test]
+fn a_spline_surface_of_520_by_520_control_points_is_refused() {
+    let n = 520;
+    let knots = clamped_knots(n, 1);
+    let net: Vec<Vec<[f64; 3]>> = (0..n).map(|i| (0..n).map(|j| [i as f64, j as f64, 0.0]).collect()).collect();
+    match crate::assembly::spline_surface([1, 1], [knots.clone(), knots], &net, None) {
+        Err(err) => assert!(err.contains("520") && err.contains("control points"), "{err}"),
+        Ok(_) => panic!("a 520 by 520 net was accepted"),
+    }
+}
+
+#[test]
+fn a_closed_spline_at_the_record_cap_refuses_a_knot_inserted_off_a_knot() {
+    let count = 131_072;
+    let degree = 2;
+    let mut points = Vec::with_capacity(count);
+    let turns = (count - 1) as f64;
+    for i in 0..count - 1 {
+        let t = std::f64::consts::TAU * (i as f64) / turns;
+        points.push([10.0 * det::cos(t), 10.0 * det::sin(t), 0.0]);
+    }
+    let first = points[0];
+    points.push(first);
+    let curve = BCurve::Spline { knots: clamped_knots(count, degree), points };
+    let err = crate::kernel::restart_curve(&curve, 0.500123456).unwrap_err();
+    assert!(err.contains("control points"), "{err}");
+}
+
+/// A closed clamped spline of `count` points (the first point repeated last) of `degree`.
+fn closed_clamped_circle(count: usize, degree: usize) -> BCurve {
+    let turns = (count - 1) as f64;
+    let mut points: Vec<[f64; 3]> = (0..count - 1)
+        .map(|i| {
+            let t = std::f64::consts::TAU * (i as f64) / turns;
+            [10.0 * det::cos(t), 10.0 * det::sin(t), 0.0]
+        })
+        .collect();
+    points.push(points[0]);
+    BCurve::Spline { knots: clamped_knots(count, degree), points }
+}
+
+/// Restarting off a knot cuts the curve at the seam into a tail over [start, end] and a head over
+/// [0, start]. With the knots 0, 1, 2, ... and the seam in the first span, the tail keeps all
+/// `count - degree - 1` interior knots and gains `degree + 1` at the seam, so it has `count`
+/// points; the head has no interior knot, so `degree + 1`; they share the seam point. The curve
+/// restarted has `count + degree` points. A record never holds one past the cap: the count is
+/// refused by the same message as an imported curve's, before any record is made.
+#[test]
+fn a_restart_that_grows_a_spline_past_the_record_cap_is_refused_with_its_count() {
+    for degree in [2, 3, 16] {
+        let grown = 131_072 + degree;
+        let curve = closed_clamped_circle(131_072, degree);
+        let err = crate::kernel::restart_curve(&curve, 0.500123456).unwrap_err();
+        assert_eq!(err, format!("a B-spline with {grown} control points"), "degree {degree}");
+    }
+    // One point short of that growth lands on the cap exactly, and is a record.
+    for degree in [2, 3] {
+        let curve = closed_clamped_circle(131_072 - degree, degree);
+        match crate::kernel::restart_curve(&curve, 0.500123456) {
+            Ok(BCurve::Spline { points, .. }) => assert_eq!(points.len(), 131_072, "degree {degree}"),
+            other => panic!("degree {degree}: {other:?}"),
+        }
+    }
+}
+
+/// Clamping an unclamped spline cuts it to [knots[degree], knots[count]], inserting a knot to full
+/// multiplicity at each end. The cut keeps the `count - degree - 1` knots between its ends at
+/// most, and adds `degree + 1`, so it never has more than `count` points: a spline within the cap
+/// stays within it, and one past the cap is refused with its count.
+#[test]
+fn clamping_never_grows_a_spline_past_the_record_cap() {
+    let degree = 2;
+    let uniform = |count: usize| (0..count + degree + 1).map(|i| i as f64).collect::<Vec<_>>();
+    let points = |count: usize| (0..count).map(|i| [i as f64, (i % 7) as f64, 0.0, 1.0]).collect::<Vec<_>>();
+    let (knots, controls) = crate::assembly::clamped(degree, uniform(131_072), points(131_072)).unwrap();
+    assert_eq!(controls.len(), 131_072);
+    assert_eq!(knots.len(), 131_072 + degree + 1);
+    let err = crate::assembly::clamped(degree, uniform(131_073), points(131_073)).unwrap_err();
+    assert!(err.contains("a B-spline with 131073 control points"), "{err}");
 }

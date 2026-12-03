@@ -389,7 +389,9 @@ pub(crate) fn refreshing_assembly(app: &SolveApp) -> Option<String> {
 }
 
 /// A refresh of the assembly at `assembly` that never finishes, for tests of what waits for it.
-#[cfg(test)]
+/// Only one test asks for it, and that test is `#[cfg(unix)]`, so on Windows nothing calls this
+/// and clippy denies the build.
+#[cfg(all(test, unix))]
 pub(crate) fn fake_refresh(app: &mut SolveApp, assembly: &str) {
     let (tx, done) = std::sync::mpsc::channel();
     std::mem::forget(tx);

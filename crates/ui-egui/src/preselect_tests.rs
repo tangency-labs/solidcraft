@@ -4367,6 +4367,142 @@ fn offset_plane_picks_a_3d_spline_tip_and_keeps_its_reference() {
 fn offset_plane_picks_a_3d_spline_interior_point_and_keeps_its_reference() {
     check_offset_plane_wire_point(1, Vec3::new(30., 25., 10.));
 }
+/// Plane at Angle from one sketch line (#17274): a quarter turn from upright lays the plane on the
+/// line's sketch, and Edit Feature reopens with the line in Axis.
+#[test]
+fn plane_at_angle_from_one_sketch_line_applies_and_reopens_with_the_line() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,0]],"ids":["hinge"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.start("construct.plane.at_angle");
+    h.frames(2);
+    let line = Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) };
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![line.clone()];
+    if let Kind::AnglePlane { angle, .. } = &mut d.kind {
+        *angle = "90 deg".into();
+    }
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let sent = json!({"axis": {"sketch": sketch, "curve": "hinge"}, "angle": "90 deg", "direction_only": false});
+    assert_eq!(commands.first().map(|c| c.1.clone()), Some(sent));
+    // The angle box stands beside the line and takes the keyboard when it appears; Enter from it
+    // applies, as from a picked plane's.
+    h.frames(2);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    h.frames(3);
+    let (id, _, pl) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().expect("the plane");
+    assert!(pl.normal().cross(Vec3::Z).len() < 1e-6 && pl.origin.z.abs() < 1e-6, "{pl:?}");
+    let reopened = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(reopened.inputs[0].items.is_empty(), "no plane was picked: {:?}", reopened.inputs[0].items);
+    assert_eq!(reopened.inputs[1].items, vec![line]);
+    let again = apply_commands(&h.app, &reopened).unwrap();
+    assert!(again.iter().any(|(_, p)| p.to_string().contains(r#""curve":"hinge""#)), "OK keeps the line: {again:?}");
+}
+
+/// Plane at Angle from one sketch line (#17274) has the handle and the angle box a picked plane
+/// gets (#17290): the handle turns the plane about the line, from where it stands square to the
+/// sketch at 0 degrees, the way the saved plane turns.
+#[test]
+fn plane_at_angle_from_one_sketch_line_turns_with_the_handle() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    // Drawn towards -X: the plane turns about the line pointing as a model edge does, +X.
+    h.app.run("sketch.line", json!({"points":[[30,0],[0,0]],"ids":["hinge"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.start("construct.plane.at_angle");
+    h.frames(2);
+    let line = Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) };
+    let pick = |h: &mut crate::scenario::Harness| {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items.clear();
+        d.inputs[1].items = vec![line.clone()];
+    };
+    pick(&mut h);
+    if let Kind::AnglePlane { angle, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *angle = "0 deg".into();
+    }
+    h.frames(4);
+    assert!(h.ctx.read_response(egui::Id::unique("sc_canvas_value")).is_some(), "the angle box stands beside the line");
+    // At 0 degrees the plane stands on the line square to XY, so the handle stands ten
+    // millimetres above the line's start, (30, 0, 0). Turning about +X carries it towards -Y:
+    // dropped at (30, -10, 10) it has turned 45 degrees.
+    let mut at = |q: serde_json::Value| {
+        let r = h.call("ui.at", q)["result"].clone();
+        egui::pos2(r[0].as_f64().unwrap() as f32, r[1].as_f64().unwrap() as f32)
+    };
+    let (handle, above) = (at(json!({"handle":"angle_plane"})), at(json!({"world":[30,0,10]})));
+    assert!(handle.distance(above) < 2.0, "the handle stands at {handle:?}, not above the line's start at {above:?}");
+    h.step(&json!({"drag":[{"handle":"angle_plane"},{"world":[30,-10,10]}]})).unwrap();
+    let Some(d) = h.app.dialog.as_ref() else { panic!("the dialog stays open") };
+    let Kind::AnglePlane { angle, .. } = &d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(angle, "45 deg", "the drag wrote the angle");
+    // The drag ends with the pointer released over the view, which the dialog reads as a pick:
+    // the line goes back in, as a user would put it.
+    pick(&mut h);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let (cmd, params) = commands.into_iter().next().unwrap();
+    assert_eq!(params["angle"], "45 deg", "the command takes the dragged angle");
+    h.app.dialog = None;
+    let id = h.app.run(&cmd, params).unwrap()["feature"].as_u64().unwrap();
+    let plane = solidcraft_engine::view::construction_planes(&h.app.session)
+        .into_iter()
+        .find(|(fid, _, _)| *fid == id)
+        .map(|(_, _, pl)| pl)
+        .expect("the plane");
+    // The plane holds the line and the way the handle was dropped, (0, -1, 1) from the line.
+    let n = plane.normal();
+    assert!(n.x.abs() < 1e-6 && (n.y - n.z).abs() < 1e-6 && n.y.abs() > 0.7 && plane.origin.dist(Vec3::new(30.0, 0.0, 0.0)) < 1e-6, "{plane:?}");
+}
+
+/// Plane at Angle from a body edge alone (#20233) puts its angle box beside the edge, as a picked
+/// plane does: the plane is measured from a face the engine finds, so there is no handle to drag.
+#[test]
+fn plane_at_angle_from_a_body_edge_shows_the_angle_box() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.start("construct.plane.at_angle");
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::new(20.0, 0.0, 20.0) }];
+    h.frames(4);
+    assert!(h.ctx.read_response(egui::Id::unique("sc_canvas_value")).is_some(), "the angle box stands beside the edge");
+}
+
+/// With Plane empty, Plane at Angle asks for a plane, as guidance, when the axis is no sketch line or
+/// body edge, or when Use axis direction only is on with a sketch line (#17274). The Plane tool
+/// keeps choosing Plane Along Path for one sketch line, as the engine's `construct.plane` does
+/// without an angle.
+#[test]
+fn plane_at_angle_with_no_plane_asks_for_one_and_the_plane_tool_keeps_along_path() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,40],[30,40]],"ids":["hinge"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.start("construct.plane.at_angle");
+    h.frames(2);
+    let hinge = Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) };
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
+    let refusal = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).err();
+    assert_eq!(refusal(&h).as_deref(), Some("select a plane first"));
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![hinge.clone()];
+    if let Kind::AnglePlane { direction_only, .. } = &mut d.kind {
+        *direction_only = true;
+    }
+    assert_eq!(refusal(&h).as_deref(), Some("pick a plane: Use axis direction only projects the axis onto it"));
+    crate::dialogs::cancel(&mut h.app);
+    h.app.session.selection = vec![hinge];
+    h.app.start("construct.plane");
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::PathPlane { .. }) && d.auto.is_some(), "{d:?}");
+}
 
 fn check_offset_plane_wire_point(index: usize, point: Vec3) {
     let mut h = crate::scenario::Harness::new();
@@ -5633,12 +5769,13 @@ fn a_pipe_is_hollow_when_its_window_says_so() {
     let Kind::Pipe { wall, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     wall.clear();
     assert!(apply_commands(&app, &d).is_err(), "a hollow pipe without a wall");
-    // A thickness the window holds is the pipe's wall, and it is never dropped.
+    // Solid ignores the inactive thickness and keeps the hollow draft.
     let Kind::Pipe { hollow, wall, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     *hollow = 0;
     *wall = "2 mm".into();
     let cmds = apply_commands(&app, &d).unwrap();
-    assert_eq!(cmds[0].1["wall"], "2 mm", "{:?}", cmds[0].1);
+    assert!(cmds[0].1.get("wall").is_none());
+    assert!(matches!(&d.kind, Kind::Pipe { wall, .. } if wall == "2 mm"));
 }
 
 #[test]
@@ -6455,44 +6592,62 @@ fn move_features_to_component_takes_the_selected_features() {
     assert_ne!(component_of(&app, cylinder), part, "an unselected one stays");
 }
 
-/// Vertex Chamfer started from the ribbon cuts the selected corners; with no vertex selected it
-/// says what to select instead of the command's "`vertices` must be a list of 1...1000 points"
-/// (#24590).
+/// #25827: Vertex Chamfer opens its panel with the selected corners and cuts nothing until OK,
+/// by the distance typed there; the finished feature opens in the same panel.
 #[test]
-fn vertex_chamfer_takes_the_selected_vertices() {
-    let mut app = app_with(json!([
-        {"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"V"}}
-    ]));
-    let count = |app: &crate::SolveApp| app.session.doc.features.len();
-    let features = count(&app);
+fn vertex_chamfer_asks_for_its_distance_before_cutting() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "V"})).unwrap();
+    let count = |h: &crate::scenario::Harness| h.app.session.doc.features.len();
+    let features = count(&h);
+    h.app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(10.0, 10.0, 10.0) }];
+    h.app.start("solid.vertex_chamfer");
+    h.frames(3);
+    assert_eq!(count(&h), features, "nothing is cut yet: {:?}", h.app.status);
+    let d = h.app.dialog.as_mut().expect("the panel is open");
+    assert_eq!(d.inputs[0].items.len(), 1, "with the selected corner");
+    let crate::dialogs::Kind::VertexChamfer { distance, .. } = &mut d.kind else { panic!("not its panel") };
+    *distance = "3 mm".into();
+    h.frames(2);
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    assert_eq!(count(&h), features + 1, "OK cuts the corner: {:?} {:?}", h.app.status, h.app.dialog.as_ref().map(|d| &d.error));
+    let feature = h.app.session.doc.features.last().unwrap();
+    let solidcraft_engine::doc::FeatureKind::VertexChamfer { distance, .. } = &feature.kind else { panic!("{:?}", feature.kind) };
+    assert_eq!(distance.to_string(), "3 mm");
 
-    app.session.selection.clear();
-    app.start("solid.vertex_chamfer");
-    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
-    assert!(error && status.contains("Select one or more corner vertices"), "{status}");
-    assert!(!status.contains("must be a list"), "{status}");
-    assert_eq!(count(&app), features, "nothing is added");
+    // Editing opens the same panel with the corner and the distance.
+    let (id, features) = (feature.id, count(&h));
+    h.app.edit_feature(id);
+    h.settle();
+    let d = h.app.dialog.as_ref().expect("the feature's panel");
+    let crate::dialogs::Kind::VertexChamfer { distance, distance2, .. } = &d.kind else { panic!("not its panel") };
+    assert_eq!((distance.as_str(), distance2.as_str(), d.inputs[0].items.len()), ("3 mm", "", 1));
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    assert_eq!(count(&h), features, "the edit adds no feature: {:?}", h.app.status);
+}
 
-    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(10.0, 10.0, 10.0) }];
-    app.start("solid.vertex_chamfer");
-    assert_eq!(count(&app), features + 1, "the selected corner is cut: {:?}", app.status);
-
-    // Cross-body vertex picks and >1000 selected vertices are refused upfront rather than
-    // silently filtering or truncating.
-    app.session.selection = vec![
-        Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) },
-        Sel::Vertex { body: "Other".into(), point: Vec3::new(20.0, 0.0, 0.0) },
-    ];
-    app.start("solid.vertex_chamfer");
-    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
-    assert!(error && status.contains("one body"), "{status}");
-    assert_eq!(count(&app), features + 1, "cross-body selection adds nothing");
-
-    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) }; 1001];
-    app.start("solid.vertex_chamfer");
-    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
-    assert!(error && status.contains("1000"), "{status}");
-    assert_eq!(count(&app), features + 1, ">1000 selection adds nothing");
+/// #25827: a bare number typed in an inch design is inches in all three distances.
+#[test]
+fn vertex_chamfer_distances_are_read_in_the_design_unit() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("solid.box", json!({"length": "1 in", "width": "1 in", "height": "1 in", "body_name": "V"})).unwrap();
+    h.app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(25.4, 25.4, 25.4) }];
+    h.app.start("solid.vertex_chamfer");
+    h.frames(3);
+    let d = h.app.dialog.as_mut().expect("the panel is open");
+    let crate::dialogs::Kind::VertexChamfer { distance, distance2, distance3 } = &mut d.kind else { panic!("not its panel") };
+    (*distance, *distance2, *distance3) = ("0.1".into(), "0.2".into(), "0.3".into());
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    let feature = h.app.session.doc.features.last().unwrap();
+    let solidcraft_engine::doc::FeatureKind::VertexChamfer { distance, distance2, distance3, .. } = &feature.kind else {
+        panic!("{:?} {:?}", feature.kind, h.app.status)
+    };
+    let typed = [Some(distance), distance2.as_ref(), distance3.as_ref()].map(|e| e.map(ToString::to_string));
+    assert_eq!(typed, ["0.1 in", "0.2 in", "0.3 in"].map(|s| Some(s.to_string())));
 }
 
 /// A finished sketch is drawn depth-tested, so a point or curve of one that a body hides is not

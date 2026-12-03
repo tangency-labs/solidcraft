@@ -1,42 +1,43 @@
-//! Developable surfaces laid flat ([`Developables`]): the map from a plane's, a cylinder's or a
-//! cone's parameters to the surface developed onto the plane ([`FlatMap`]), a region carried
-//! through it, and the cubic pieces that follow a curve carried into the flat, each proved
-//! within a tolerance of it. General to any kernel: what a sheet is made of, and where its
-//! neutral surface lies through the thickness, is the application's.
+//! Developable surfaces laid flat ([`Developables`]): a plane's, a cylinder's or a cone's chart
+//! (the map of its parameters onto the plane that keeps lengths) at a depth along its normal,
+//! curves of its parameters carried through it, and the cubic pieces that follow a curve
+//! carried into the flat, each proved within a tolerance of it. General to any kernel: what a
+//! sheet is made of, and where its neutral surface lies through the thickness, is the
+//! application's.
 
-use cad_values::{Region2, Seg2, Vec2, Vec3};
-use solidcore_record::brep::Curve;
+use cad_values::{Seg2, Vec2, Vec3};
+use solidcore_record::brep::{Curve, Curve2, Surface};
 
 use crate::Backend;
 
-/// From a developable surface's parameters to the surface laid flat.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum FlatMap {
-    /// A plane: its parameters are its own coordinates.
-    Same,
-    /// A cylinder of this radius: length along the axis stays, and the angle round it becomes
-    /// arc length.
-    Roll {
-        /// The radius of the surface that is laid flat.
-        radius: f64,
-    },
-    /// A cone: (distance from the apex along a ruling, angle round the axis) to polar
-    /// coordinates in the flat.
-    Cone {
-        /// How far the surface that is laid flat is moved along the rulings.
-        shift: f64,
-        /// The sine of the cone's half angle: what the angle round the axis is scaled by.
-        scale: f64,
-    },
+/// A curve of a surface's parameters laid flat ([`Developables::flatten_curves`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlatEdge {
+    /// A line or a circular arc, exact up to the rounding of its ends.
+    Seg(Seg2),
+    /// The curve's control points carried by a linear chart: the same kind of curve, exact up to
+    /// the rounding of its points.
+    Curve(Curve2),
+    /// Cubic spans in order, each proved within the target of the curve laid flat.
+    Spans(Vec<Seg2>),
 }
 
-/// Why a region is not laid flat ([`Developables::flat_region`]).
+/// Why a kernel does not lay a surface's parameters flat ([`Developables`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FlatRefusal {
-    /// A cone's region reaches its apex, where the map has no direction.
-    ConeApex,
-    /// A line across a cone's parameters needs more cubic pieces than the kernel follows it by.
-    ConeSpiral,
+pub enum DevelopRefused {
+    /// A cylinder's radius, or its radius at the depth, is not above 0.
+    Radius,
+    /// A cone's half angle is not strictly between 0 and a quarter turn.
+    HalfAngle,
+    /// A point on a cone's apex, or past it at the depth, where the chart has no direction.
+    Apex,
+    /// A curve no spans within the kernel's budget are proved to follow within the target.
+    NotCertified,
+    /// A number of the surface, the depth or a point that is not finite.
+    NotFinite,
+    /// A surface or curve the chart does not read: not a plane, a cylinder or a cone, or a curve
+    /// that is not a B-spline of its parameters.
+    Unreadable,
 }
 
 /// A kernel's developable surfaces ([`crate::OpKind::Developables`]).
@@ -46,19 +47,36 @@ pub trait Developables: Backend {
     /// The relative rounding a cubic piece's control points carry ([`Developables::hermite_cubic`]).
     const HERMITE_ROUNDING: f64;
 
-    /// Where the surface's point of parameters `p` lies in the flat.
-    fn flat_point(&self, map: &FlatMap, p: Vec2) -> Vec2;
-    /// The parameters of the flat's point `p`: [`Developables::flat_point`] undone. A cone's
-    /// angle is the one nearest `near` (radians round its axis).
-    fn flat_param(&self, map: &FlatMap, p: Vec2, near: f64) -> Vec2;
-    /// The parameter direction `v` at `p`, laid flat, as a unit vector: `None` for a direction
-    /// of no length.
-    fn flat_dir(&self, map: &FlatMap, p: Vec2, v: Vec2) -> Option<Vec2>;
-    /// The region laid flat, and for every segment of each of its loops the index of the
-    /// segment of the region's own loop it came from.
-    fn flat_region(&self, map: &FlatMap, region: &Region2) -> Result<(Region2, Vec<Vec<usize>>), FlatRefusal>;
-    /// The circular arc about `center` from angle `start` through `sweep` as exact conics.
-    fn arc_as_conics(&self, center: Vec2, radius: f64, start: f64, sweep: f64) -> Vec<Seg2>;
+    /// The flat point of `surface`'s parameters `uv`, the surface laid flat at `depth` along its
+    /// normal (its neutral surface).
+    ///
+    /// # Errors
+    ///
+    /// [`DevelopRefused`]: a chart the surface at that depth does not have, or a number that is
+    /// not finite.
+    fn chart_point(&self, surface: &Surface, depth: f64, uv: [f64; 2]) -> Result<[f64; 2], DevelopRefused>;
+    /// The parameters of the flat point `p`: [`Developables::chart_point`] undone. On a cone the
+    /// angle is in the turn nearest `near_u`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Developables::chart_point`].
+    fn chart_param(&self, surface: &Surface, depth: f64, p: [f64; 2], near_u: f64) -> Result<[f64; 2], DevelopRefused>;
+    /// The chart's partial derivatives at `uv`, `[∂/∂u, ∂/∂v]`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Developables::chart_point`].
+    fn chart_jacobian(&self, surface: &Surface, depth: f64, uv: [f64; 2]) -> Result<[[f64; 2]; 2], DevelopRefused>;
+    /// Each curve of `surface`'s parameters laid flat at `depth`, in order: exactly where the
+    /// chart keeps it a line, an arc or a Bézier of its kind, else by cubic spans each proved
+    /// within `target` of it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Developables::chart_point`]; [`DevelopRefused::NotCertified`] for a curve no spans
+    /// within the kernel's budget are proved to follow within `target`.
+    fn flatten_curves(&self, surface: &Surface, depth: f64, curves: &[Curve2], target: f64) -> Result<Vec<FlatEdge>, DevelopRefused>;
 
     /// The pieces of `curve` from parameter `span[0]` to `span[1]` over which it is smooth, in
     /// order, each with bounds on its first four derivatives. `None` for a curve whose pieces
