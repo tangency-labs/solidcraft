@@ -300,7 +300,8 @@ impl Document {
             }
         }
         if !switched.is_empty() {
-            self.restore_active_configuration_body_names();
+            let switched_ids: BTreeSet<u64> = switched.iter().map(|(id, _)| *id).collect();
+            self.restore_active_configuration_body_names(Some(&switched_ids));
         }
         switched
     }

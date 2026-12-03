@@ -1262,6 +1262,49 @@ mod tests {
         assert!(ruled.model.results.iter().all(|r| r.error.is_none()), "{:?}", ruled.model.results);
         assert!(ruled.model.state().body("peg").is_some());
         assert!((volume(&mut ruled) - 64.0).abs() < 1e-4, "rule-switched volume={}", volume(&mut ruled));
+
+        // An unrelated rule switch must not rename a coexisting feature whose peer was plainly suppressed.
+        let mut isolated = Session::default();
+        run(&mut isolated, "parameters.add", json!({"name": "hide_c", "expression": "0", "unit": ""}));
+        run(
+            &mut isolated,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_A"}),
+        );
+        run(
+            &mut isolated,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_B"}),
+        );
+        let extra = run(
+            &mut isolated,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "operation": "new", "body_name": "Extra", "name": "Extra"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        run(
+            &mut isolated,
+            "solid.cylinder",
+            json!({"name": "Bore", "diameter": 2, "height": 12, "base": [25, 5, -1], "axis": "Z", "operation": "cut", "targets": ["Body1"]}),
+        );
+        run(&mut isolated, "config.configure", json!({"params": ["hide_c"], "features": ["peg_A", "peg_B", "Extra"]}));
+        run(
+            &mut isolated,
+            "config.rule",
+            json!({"rule": {"id": "hide_extra", "name": "Hide Extra", "enabled": true,
+                "condition": {"type": "parameter", "parameter": "hide_c", "operator": "ge", "expression": "1"},
+                "effect": {"type": "drive_suppression", "feature": extra, "value": true}}}),
+        );
+        run(&mut isolated, "timeline.suppress", json!({"feature": "peg_A", "suppressed": true}));
+        assert_eq!(isolated.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names, vec!["Body1"]);
+        run(&mut isolated, "parameters.change", json!({"name": "hide_c", "expression": "1"}));
+        assert_eq!(
+            isolated.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names,
+            vec!["Body1"],
+            "unrelated rule switch must preserve Body1 pin for downstream Bore"
+        );
+        assert!(isolated.model.results.iter().all(|r| r.error.is_none()), "{:?}", isolated.model.results);
     }
 
     #[test]

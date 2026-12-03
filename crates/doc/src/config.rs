@@ -500,7 +500,7 @@ impl Document {
         }
         next.configs.active = Some(row.to_string());
         let trace = next.evaluate_configuration_rules()?;
-        next.restore_active_configuration_body_names();
+        next.restore_active_configuration_body_names(None);
         *self = next;
         Ok(trace)
     }
@@ -534,7 +534,9 @@ impl Document {
     /// Restore recorded `requested_body_names` onto active configuration-driven features whose
     /// configured peer holding or requesting the same name is suppressed in the active state.
     /// Features that still collide with an active body name keep their pinned fallback.
-    pub(crate) fn restore_active_configuration_body_names(&mut self) {
+    /// When `scope` is `Some(ids)`, only pairs where the active candidate or its suppressed peer
+    /// is in `ids` are restored (so an unrelated rule switch never renames untouched features).
+    pub(crate) fn restore_active_configuration_body_names(&mut self, scope: Option<&BTreeSet<u64>>) {
         let driven = self.configuration_suppression_targets();
         if driven.len() < 2 {
             return;
@@ -550,6 +552,7 @@ impl Document {
             {
                 continue;
             }
+            let in_scope = scope.is_none_or(|ids| ids.contains(&feature.id));
             let mut names = feature.body_names.clone();
             if names.len() < feature.requested_body_names.len() {
                 names.resize(feature.requested_body_names.len(), String::new());
@@ -564,6 +567,7 @@ impl Document {
                     other.id != feature.id
                         && other.suppressed
                         && driven.contains(&other.id)
+                        && (in_scope || scope.is_some_and(|ids| ids.contains(&other.id)))
                         && (other.body_names.iter().any(|n| n == base) || other.requested_body_names.iter().any(|n| n == base))
                 });
                 if !has_suppressed_peer {
