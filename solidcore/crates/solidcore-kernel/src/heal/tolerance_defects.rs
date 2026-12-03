@@ -1465,13 +1465,9 @@ fn multiplicity_in(table: &[(usize, usize)], index: usize) -> (usize, usize) {
     table.get(index).copied().unwrap_or((0, index))
 }
 
-/// Euclidean point of a homogeneous control point (`w > 0`).
+/// Euclidean point of a homogeneous control point (`w > 0`), mapping 2D `z == NOZ` to `0.0`.
 fn cpoint_euclid(q: &CPoint) -> Point3 {
-    if q.w == NOW {
-        Point3::new(q.x, q.y, q.z)
-    } else {
-        Point3::new(q.x / q.w, q.y / q.w, q.z / q.w)
-    }
+    to_euclid(*q)
 }
 
 /// Maps `e` into surface-length coordinates using the first-fundamental-form factor `metric`
@@ -2962,6 +2958,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cpoint_euclid_maps_2d_noz_to_zero_and_keeps_bounds_finite() {
+        use super::{cpoint_euclid, piece_deviation_bound};
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+
+        let rat_2d = CPoint {
+            x: 1.5,
+            y: -0.5,
+            z: NOZ,
+            w: 0.5,
+        };
+        let p_rat = cpoint_euclid(&rat_2d);
+        assert!(p_rat.x.is_finite() && p_rat.y.is_finite());
+        assert_eq!(p_rat.z, 0.0);
+        assert!((p_rat.x - 3.0).abs() < 1e-12);
+        assert!((p_rat.y + 1.0).abs() < 1e-12);
+
+        let poly_2d = CPoint {
+            x: 2.0,
+            y: 4.0,
+            z: NOZ,
+            w: NOW,
+        };
+        let p_poly = cpoint_euclid(&poly_2d);
+        assert_eq!(p_poly.z, 0.0);
+
+        let piece = [
+            rat_2d,
+            CPoint {
+                x: 1.5 + 1e-8,
+                y: -0.5,
+                z: NOZ,
+                w: 0.5,
+            },
+        ];
+        let bound = piece_deviation_bound(&piece, p_rat, true).unwrap();
+        assert!(bound.is_finite() && bound >= 0.0);
     }
 
     /// A cluster joined as a chain (each vertex's parent the one before) is walked once: after
