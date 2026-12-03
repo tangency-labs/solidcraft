@@ -2516,6 +2516,33 @@ fn constraints_take_the_selection_from_their_own_specs() {
     assert!(fits(&s).is_empty(), "{:?}", fits(&s));
 }
 
+/// #25717: selecting a fit-point spline together with one of its own tangent handle lines (or the
+/// handle line alone) lets Horizontal/Vertical, Horizontal and Vertical constrain that handle.
+#[test]
+fn horizontal_vertical_preselection_takes_a_splines_own_tangent_handle() {
+    let mut s = new_sketch();
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 6], [20, 2]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.spline.handles", json!({"curve": spline}));
+    let other_line = run(&mut s, "sketch.line", json!({"points": [[0, -10], [10, -10]], "infer": false}))["curves"][0].as_str().unwrap().to_string();
+    let handle =
+        sketch(&s).curves.iter().find(|c| c.spline_handle_of.as_deref() == Some(spline.as_str())).expect("a stored tangent handle line").id.clone();
+    let curve = |id: &str| crate::Sel::SketchCurve { id: id.into(), sketch: None };
+
+    for sel in [vec![curve(&handle)], vec![curve(&spline), curve(&handle)], vec![curve(&handle), curve(&spline)]] {
+        s.selection = sel.clone();
+        for cmd in ["sketch.constraint.horizontal_vertical", "sketch.constraint.horizontal", "sketch.constraint.vertical"] {
+            let params = crate::find_command(cmd).and_then(|c| c.for_selection(&s));
+            assert_eq!(params, Some(json!({"line": handle})), "{cmd} for {sel:?}");
+        }
+    }
+
+    // An unrelated line selected with the spline is not accepted as the spline's handle.
+    s.selection = vec![curve(&spline), curve(&other_line)];
+    for cmd in ["sketch.constraint.horizontal_vertical", "sketch.constraint.horizontal", "sketch.constraint.vertical"] {
+        assert!(crate::find_command(cmd).and_then(|c| c.for_selection(&s)).is_none(), "{cmd} must refuse spline + unrelated line");
+    }
+}
+
 /// A point placed by a parameter expression (#16554): the inspection says why it is fixed,
 /// Unfix frees it as plain numbers, and moving it before that is refused with the expression.
 #[test]

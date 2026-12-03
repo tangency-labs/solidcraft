@@ -3781,6 +3781,14 @@ impl SolveApp {
                 }
                 return;
             }
+            if tools::is_constraint_pick_tool(&t)
+                && let Some(sid) = self.session.active_sketch
+            {
+                let state = crate::open_meshing::session_world(&self.session);
+                if let Some(ss) = state.sketch(sid) {
+                    t.spline_handles = crate::viewport::selected_spline_handle_parents(&ss.sketch, &self.session.selection);
+                }
+            }
             if id == "sketch.dimension" {
                 if tools::seed_dimension_preselection(self, &mut t) {
                     t.preselected = true;

@@ -59,6 +59,11 @@ fn params_with_axes(command: &str, selection: &[Sel], sketch: Option<&Sketch>, a
         ("sketch.constraint.equal", _) if selection.len() >= 3 => selected_ids(true, 3).map(|ids| json!({"curves":ids})),
         ("sketch.constraint.curvature", [SketchCurve { id: a, .. }, SketchCurve { id: b, .. }]) if a != b => Some(json!({"a":a,"b":b})),
         ("sketch.constraint.horizontal_vertical", [SketchCurve { id, .. }]) => Some(json!({"line":id})),
+        // A fit spline selected together with one of its own tangent handle lines (#25717):
+        // the spline cannot be horizontal or vertical itself, so constrain the handle line.
+        ("sketch.constraint.horizontal_vertical", [SketchCurve { .. }, SketchCurve { .. }]) => {
+            own_spline_handle_line(selection, sketch?).map(|id| json!({"line": id}))
+        }
         // A point and a straight line (a circle's centre and a square's edge, #617): align the
         // point with the line, in the mode the line's own axis suggests.
         ("sketch.constraint.horizontal_vertical", [SketchPoint { id }, SketchCurve { id: line, .. }])
@@ -280,6 +285,29 @@ takes! {
     symmetry => "sketch.constraint.symmetry",
     tangent => "sketch.constraint.tangent",
     vertical => "sketch.constraint.vertical",
+}
+
+/// When `selection` holds a fit-point spline together with one of its own tangent handle lines
+/// (in either order), return the handle line's id (#25717).
+fn own_spline_handle_line<'a>(selection: &'a [Sel], sketch: &Sketch) -> Option<&'a str> {
+    let [Sel::SketchCurve { id: a, .. }, Sel::SketchCurve { id: b, .. }] = selection else { return None };
+    if a == b {
+        return None;
+    }
+    let is_handle_of = |line_id: &str, spline_id: &str| {
+        let Some(line) = sketch.curve_index(line_id).and_then(|i| sketch.curves.get(i)) else { return false };
+        let Some(spline) = sketch.curve_index(spline_id).and_then(|i| sketch.curves.get(i)) else { return false };
+        matches!(line.kind, crate::sketch::CurveKind::Line { .. })
+            && line.spline_handle_of.as_deref() == Some(spline_id)
+            && matches!(spline.kind, crate::sketch::CurveKind::Spline { control: false, .. })
+    };
+    if is_handle_of(a, b) {
+        Some(a.as_str())
+    } else if is_handle_of(b, a) {
+        Some(b.as_str())
+    } else {
+        None
+    }
 }
 
 /// Two distinct point intents for the alignment command, without creating sketch points.
