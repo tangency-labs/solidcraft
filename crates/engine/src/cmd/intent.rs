@@ -789,9 +789,7 @@ fn move_from_hole(s: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .filter(|b| {
                 !b.body.is_mesh()
-                    && input.is_none_or(|r| {
-                        r.state.bodies.iter().find(|old| old.name == b.name).is_none_or(|old| !old.body.same_shape(&b.body))
-                    })
+                    && input.is_none_or(|r| r.state.bodies.iter().find(|old| old.name == b.name).is_none_or(|old| !old.body.same_shape(&b.body)))
             })
             .map(|b| b.definition_name().to_string())
             .collect();

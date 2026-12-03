@@ -978,7 +978,11 @@ fn migration_pair_plain(shaft_only: bool) -> Session {
     for (name, z, height) in [("Plate", 0, 10), ("Twin", if shaft_only { 6 } else { 0 }, if shaft_only { 4 } else { 10 })] {
         run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": height, "corner": [0, 0, z], "body_name": name}));
     }
-    run(&mut s, "solid.hole", json!({"position": [15, 15, 0], "direction": [0, 0, 1], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 15, 0], "direction": [0, 0, 1], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4}),
+    );
     run(&mut s, "intent.setup.add", json!({"name": "Plate only", "process": "fdm", "body": "Plate"}));
     s
 }
@@ -987,7 +991,9 @@ fn migration_pair(shaft_only: bool) -> Session {
     let s = migration_pair_plain(shaft_only);
     let mut v: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     for f in v["features"].as_array_mut().unwrap() {
-        if f["type"] == "hole" { f["hole"]["bridge"] = json!("0.2 mm"); }
+        if f["type"] == "hole" {
+            f["hole"]["bridge"] = json!("0.2 mm");
+        }
     }
     Session::new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap())
 }
