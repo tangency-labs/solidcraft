@@ -5880,6 +5880,70 @@ fn draft_accepts_slot_walls_from_near_semicircular_sketch_arcs() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+#[test]
+fn fillet_between_drafted_plane_and_drafted_cylinder() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 16, "base": [0, -8, 0], "axis": "Y", "body_name": "Part"}));
+    run(
+        &mut s,
+        "timeline.add",
+        json!({
+            "feature": {
+                "id": 10,
+                "name": "WebSketch",
+                "type": "sketch",
+                "plane": {"name": "XZ", "type": "origin"},
+                "sketch": {
+                    "curves": [
+                        {"id": "l1", "type": "line", "a": 1, "b": 2},
+                        {"id": "l2", "type": "line", "a": 2, "b": 3},
+                        {"id": "l3", "type": "line", "a": 3, "b": 4},
+                        {"id": "l4", "type": "line", "a": 4, "b": 1}
+                    ],
+                    "points": [
+                        {"fixed": true, "id": "origin", "pos": [0, 0]},
+                        {"id": "p1", "pos": [0, -30]},
+                        {"id": "p2", "pos": [30, -30]},
+                        {"id": "p3", "pos": [10, -100]},
+                        {"id": "p4", "pos": [0, -100]}
+                    ],
+                    "constraints": [],
+                    "counters": {"a": 0, "k": 0, "l": 4, "p": 4}
+                }
+            }
+        }),
+    );
+    run(
+        &mut s,
+        "timeline.add",
+        json!({
+            "feature": {
+                "id": 11,
+                "name": "Web",
+                "type": "extrude",
+                "sketch": 10,
+                "operation": "join",
+                "targets": ["Part"],
+                "profiles": {"type": "all"},
+                "extent": {"convention": "total_distance", "direction": "symmetric", "distance": "3.2"}
+            }
+        }),
+    );
+    run(
+        &mut s,
+        "solid.draft",
+        json!({
+            "faces": [[35.14, 1.92, 35.57], [26.02, 0.04, 43.93]],
+            "angle": "1.5 deg",
+            "neutral": {"origin": [0, -8, 0], "normal": [0, 1, 0]}
+        }),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[26.45, 0, 42.43]], "radius": 5}));
+    let state = s.model.state();
+    let b = &state.body("Part").unwrap().body;
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
 // ---- Emboss and deboss on any body whose target face is a cylinder or plane patch ----
 
 /// A cylinder r = 10, h = 20 named `Sleeve` with `n` 1 x 1 pockets (5 faces each) cut 3 mm into its top.
