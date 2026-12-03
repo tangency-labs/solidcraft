@@ -284,25 +284,40 @@ fn a_refused_round_beside_the_pins_seam_refuses_as_its_twin_and_leaves_the_body(
 /// from the seam (solidcore#3474); the same hole a quarter turn round is the same solid, its
 /// seam far from the hole.
 fn radial_hole(turn: f64, off: f64) -> Body {
-    let (s, c) = turn.to_radians().sin_cos();
     let body = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    boolean(body, hole_tool(turn, off, 10.0), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The tool [`radial_hole`] cuts: a cylinder r 2, 8 long, from 2 outside a cylinder r 10 about
+/// +Z in to 6 from its axis at height `z`, its axis turned `turn` degrees about +Z from +X and
+/// `off` to its left.
+fn hole_tool(turn: f64, off: f64, z: f64) -> Body {
+    let (s, c) = turn.to_radians().sin_cos();
     let hole = make_cylinder([0.0; 3], 2.0, 8.0).unwrap();
     // z to the hole's axis (c, s, 0), y to its left (-s, c, 0), x to -z: a rotation
     hole.transform(&[
         [0.0, 0.0, -1.0, 0.0],
         [-s, c, 0.0, 0.0],
         [c, s, 0.0, 0.0],
-        [6.0 * c - off * s, 6.0 * s + off * c, 10.0, 1.0],
+        [6.0 * c - off * s, 6.0 * s + off * c, z, 1.0],
     ])
     .unwrap();
-    boolean(body, hole, BooleanOp::Subtract).unwrap().unwrap()
+    hole
 }
 
 /// The top of the mouth of [`radial_hole`]'s hole, where its wall at z 12 meets the cylinder.
 fn mouth_top(turn: f64, off: f64) -> [f64; 3] {
+    mouth_top_at(turn, off, 10.0)
+}
+
+/// The top of the mouth of [`hole_tool`]'s hole at height `z`, where its wall at `z` + 2 meets
+/// the cylinder r 10.
+fn mouth_top_at(turn: f64, off: f64, z: f64) -> [f64; 3] {
     let (s, c) = turn.to_radians().sin_cos();
     let x = (100.0 - off * off).sqrt();
-    [x * c - off * s, x * s + off * c, 12.0]
+    [x * c - off * s, x * s + off * c, z + 2.0]
 }
 
 /// A round or chamfer of 0.3 on the mouth of a blind radial hole whose wall passes 1e-5 from the
@@ -338,6 +353,71 @@ fn a_blend_on_a_hole_s_mouth_a_hair_off_the_seam_equals_its_twin() {
                     "{kind:?} on {picks:?}: {got:?} against the twin's {reference:?}"
                 )),
                 Err(e) => failed.push(format!("{kind:?} on {picks:?}: {e}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Two of [`radial_hole`]'s holes at z 8 and z 22 of a cylinder r 10, h 30, both walls 1e-5
+/// from its seam, so that both mouths touch the seam (solidcore#3474). A round or chamfer on
+/// the first mouth at 0.3 and on the second mouth's two pieces at 0.3 and 0.5 is refused or
+/// keeps both sizes: its body is neither the one with the second mouth at 0.3 all round nor
+/// the one at 0.5. Turning the seam off the first mouth joins the pieces at every vertex the
+/// seam ended at, and an edge joined of two pieces takes one size.
+#[test]
+fn a_seam_turn_leaves_a_touching_mouth_s_pieces_of_two_sizes_apart() {
+    all_fixes();
+    let off = 2.0 + 1e-5;
+    let two = || {
+        let body = make_cylinder([0.0; 3], 10.0, 30.0).unwrap();
+        let one = boolean(body, hole_tool(0.0, off, 8.0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        boolean(one, hole_tool(0.0, off, 22.0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    // each mouth's pieces, by its top piece's tangent chain
+    let mouths = |b: &Body| {
+        [8.0, 22.0].map(|z| {
+            let top = edge_within(b, mouth_top_at(0.0, off, z), 1e-5);
+            solidcore_ops::tangent_chain(b, None, &[top], &[], 2f64.to_radians())
+                .unwrap()
+                .members
+        })
+    };
+    // `kind` on the first mouth at 0.3 and the second's pieces at `second`: volume and counts
+    let blended_at = |kind: Blend, second: [f64; 2]| -> Result<(f64, Vec<usize>), String> {
+        let b = two();
+        let [first, other] = mouths(&b);
+        assert_eq!(
+            (first.len(), other.len()),
+            (2, 2),
+            "each mouth in two pieces"
+        );
+        let mut sizes = vec![0.3; first.len()];
+        sizes.extend(second);
+        let edges: Vec<usize> = first.iter().chain(&other).copied().collect();
+        blend(&b, kind, &edges, &sizes, &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
+        b.check_solid().map_err(|e| format!("{e:?}"))?;
+        if !b.check(CheckLevel::All).unwrap().is_valid() {
+            return Err("invalid".into());
+        }
+        Ok((volume(&b), b.counts().unwrap().to_vec()))
+    };
+    let mut failed = Vec::new();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let Ok(mixed) = blended_at(kind, [0.3, 0.5]) else {
+            continue;
+        };
+        for one in [0.3, 0.5] {
+            if let Ok(all) = blended_at(kind, [one; 2]) {
+                if rel(mixed.0, all.0) < 1e-7 && mixed.1 == all.1 {
+                    failed.push(format!(
+                        "{kind:?}: the second mouth at 0.3 and 0.5 built {mixed:?}, as at {one} all round"
+                    ));
+                }
             }
         }
     }
