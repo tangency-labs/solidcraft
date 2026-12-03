@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::json;
 use solidcore_record::{Vec2, Vec3};
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::drawing_view::NamedView;
@@ -52,6 +52,7 @@ fn drawn_from(mut s: Session, named: NamedView) -> (Session, u64) {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -539,6 +540,71 @@ fn a_round_edge_seen_edge_on_reads_the_length_of_its_line() {
     let rim = json!({"view": ids::encode(view), "kind": {"length": {"edge": [20.0 + 3.0 * cos, 0.0, 15.0 + 3.0 * sin]}}});
     let e = refused(&mut s, rim);
     assert!(e.contains("isn't straight"), "{e}");
+}
+
+/// A round edge seen edge-on works as a line in two-pick dimensions too (#25581): an angle against
+/// a perpendicular or slanted straight edge, or against another edge-on round edge, reads its
+/// exact angle (not foreshortened) and survives the rim being split into pieces on one circle; two
+/// parallel edges are refused as parallel rather than "isn't straight"; and a face-on circle stays
+/// refused as not straight.
+#[test]
+fn a_round_edge_seen_edge_on_measures_angles_and_linear_distances() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 6, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 12, "height": 12, "base": [40, 25, 6], "operation": "join", "targets": ["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.5, "height": 10, "base": [80, 25, 3], "axis": "X", "operation": "join", "targets": ["Plate"]}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 25, 6]], "distance": 3, "body": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 1.5, "height": 52, "base": [15, -1, 3], "axis": "Y", "operation": "cut", "targets": ["Plate"]}));
+    let (mut s, view) = drawn_from(s, NamedView::Front);
+
+    let top_rim = json!([40, 13, 18]);
+    let side_rim = json!([90, 22.5, 3]);
+    let plate_bottom = json!([40, 0, 0]);
+    let plate_left = json!([0, 0, 1.5]);
+    let chamfer = json!([1.5, 0, 4.5]);
+
+    // Angle between edge-on boss top rim and vertical plate edge, chamfer edge, and side boss rim.
+    let perp = add(&mut s, view, json!({"angle": {"a": plate_left, "b": top_rim}}));
+    reads(&perp, 90.0, "90.00°");
+    assert_eq!(perp["foreshortened"], json!(false), "{perp}");
+
+    let slant = add(&mut s, view, json!({"angle": {"a": chamfer, "b": top_rim}}));
+    reads(&slant, 45.0, "45.00°");
+    assert_eq!(slant["foreshortened"], json!(false), "{slant}");
+
+    let obtuse = add(&mut s, view, json!({"angle": {"a": chamfer, "b": top_rim, "other_side": true}}));
+    reads(&obtuse, 135.0, "135.00°");
+
+    let two_rims = add(&mut s, view, json!({"angle": {"a": top_rim, "b": side_rim}}));
+    reads(&two_rims, 90.0, "90.00°");
+    assert_eq!(two_rims["foreshortened"], json!(false), "{two_rims}");
+
+    // Parallel edge-on rim + plate bottom edge is refused as parallel, not "isn't straight".
+    let par = refused(&mut s, json!({"view": ids::encode(view), "kind": {"angle": {"a": plate_bottom, "b": top_rim}}}));
+    assert!(par.contains("parallel"), "{par}");
+
+    // Face-on hole rim is still not a line and stays refused as "isn't straight".
+    let (sin, cos) = 45f64.to_radians().sin_cos();
+    let face_on = json!([15.0 + 1.5 * cos, 0.0, 3.0 + 1.5 * sin]);
+    let err = refused(&mut s, json!({"view": ids::encode(view), "kind": {"angle": {"a": plate_bottom, "b": face_on}}}));
+    assert!(err.contains("isn't straight"), "{err}");
+
+    // Linear height from plate bottom corner to boss top rim centre reads 18.00.
+    let height = add(&mut s, view, json!({"linear": {"a": [0, 0, 0], "b": {"centre": top_rim}, "direction": "vertical"}}));
+    reads(&height, 18.0, "18.00");
+
+    // Splitting the top rim into two arcs on one circle keeps both Angle and Linear measured.
+    let drawing = s.drawing("test").unwrap().id;
+    let slant_id = slant["dimension"].as_str().unwrap().to_string();
+    let height_id = height["dimension"].as_str().unwrap().to_string();
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 40, "height": 6, "corner": [38, 5, 14], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+
+    let slant_after = run(&mut s, INSPECT, json!({"dimension": slant_id}));
+    reads(&slant_after, 45.0, "45.00°");
+    let height_after = run(&mut s, INSPECT, json!({"dimension": height_id}));
+    reads(&height_after, 18.0, "18.00");
 }
 
 /// A linear dimension measures from the centre of a hole or an arc, each named by its edge: the
@@ -3180,6 +3246,43 @@ fn a_drag_keeps_its_place_when_the_view_moves() {
     assert!(box_centre(&read).dist(Vec2::new(227.0, 178.0)) < 1e-9, "{read}");
 }
 
+/// A drag on a turned view lands where it is dropped, and saves what the same drag saves on the view
+/// unturned (#13044): the offset and the text's place are kept on the view's own axes. The front view
+/// turned a quarter turn about its centre (200, 150): the top front edge then runs up at x 185, from
+/// y 110 to 190. Its line dragged through (160, 150), where the turn takes (200, 190), runs from
+/// (160, 110) to (160, 190) with offset 25; its text dragged to (165, 165), where the turn takes
+/// (215, 185), is centred there. Both are saved as the unturned drags save them.
+#[test]
+fn a_drag_on_a_turned_view_saves_what_it_saves_unturned() {
+    let drags = |turn: f64, line: [f64; 2], text: [f64; 2]| {
+        let (mut s, view) = front_view();
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": turn}}));
+        let added = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+        let (_, along) = drag_to(&mut s, &added, json!({"line_through_mm": line}));
+        let (_, read) = drag_to(&mut s, &added, json!({"text_to_mm": text}));
+        (along, read)
+    };
+    let (_, flat) = drags(0.0, [200.0, 190.0], [215.0, 185.0]);
+    let (along, turned) = drags(90.0, [160.0, 150.0], [165.0, 165.0]);
+    let lines = layout_lines(&along, "dimension_lines");
+    let ends = |line: &Vec<Vec2>| line.iter().all(|q| (q.x - 160.0).abs() < 1e-9) && line.iter().any(|q| (q.y - 110.0).abs() < 1e-9);
+    assert!(lines.len() == 1 && ends(&lines[0]) && lines[0].iter().any(|q| (q.y - 190.0).abs() < 1e-9), "{along}");
+    assert!(box_centre(&turned).dist(Vec2::new(165.0, 165.0)) < 1e-9, "{turned}");
+    fn close(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => (x.as_f64().unwrap() - y.as_f64().unwrap()).abs() < 1e-9,
+            (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| close(x, y)),
+            (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| close(v, w))),
+            _ => a == b,
+        }
+    }
+    for field in ["offset_mm", "text"] {
+        assert!(close(&turned["record"][field], &flat["record"][field]), "{field}: turned {turned}, unturned {flat}");
+    }
+    // The line drag alone saves the 25 mm on paper; the text drag then moves the line to the text, turned or not.
+    assert!((along["record"]["offset_mm"].as_f64().unwrap() - 25.0).abs() < 1e-9, "{along}");
+}
+
 /// A drag lands where an exploded view draws its dimension (#13048): from the bolt's top corner, lifted
 /// 50 by Apart, across to the plate's top corner, horizontal; its line dragged through (300, 200)
 /// runs through it there, not 25 higher, where the design's own bolt would put it.
@@ -3240,6 +3343,52 @@ fn a_drag_that_cant_place_is_refused_and_changes_nothing() {
     run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
     let lost = json!(ids::encode(dimension));
     refuses(&mut s, &[(&lost, json!({"line_through_mm": [200, 190]}), "what it measures has no place to draw on its view")]);
+}
+
+/// A dimension on a view turned 90° keeps reading the same value (#13044's acceptance): the box's 80
+/// mm width, measured horizontally on the view's own axes. Its line turns with the view, so it runs up
+/// the sheet, and its text reads along it, up. Turned 180°, its line is horizontal again on the other
+/// side of the view's centre, as the box turned, and its text still reads left to right, not upside
+/// down. Turned back, it lays out exactly as before.
+#[test]
+fn a_turned_views_dimension_reads_the_same_and_turns_with_it() {
+    let (mut s, view) = front_view();
+    let added = add(&mut s, view, json!({"linear": {"a": [0, 0, 0], "b": [80, 0, 0], "direction": "horizontal"}}));
+    let id = added["dimension"].clone();
+    let layout = |s: &mut Session| run(s, INSPECT, json!({"dimension": id}));
+    let line = |v: &Value| -> (Vec2, Vec2) {
+        let points = v["layout"]["dimension_lines"][0].as_array().unwrap();
+        let at = |p: &Value| Vec2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap());
+        (at(&points[0]), at(points.last().unwrap()))
+    };
+    let reads_along = |v: &Value| {
+        let corners = &v["layout"]["text_boxes"][0];
+        let at = |i: usize| Vec2::new(corners[i][0].as_f64().unwrap(), corners[i][1].as_f64().unwrap());
+        (at(1) - at(0)).normalized().unwrap()
+    };
+    let before = layout(&mut s);
+    let (a, b) = line(&before);
+    assert!((a.y - b.y).abs() < 1e-9 && a.y < 150.0, "horizontal, below the view's centre: {before}");
+    let turn = |s: &mut Session, degrees: f64| {
+        s.execute("drawing.view.edit", &json!({"view": ids::encode(view), "set": {"rotation": degrees}})).unwrap();
+    };
+
+    turn(&mut s, 90.0);
+    let upright = layout(&mut s);
+    reads(&upright, 80.0, "80.00");
+    let (a, b) = line(&upright);
+    assert!((a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() > 70.0, "it runs up the sheet: {upright}");
+    assert!((reads_along(&upright) - Vec2::new(0.0, 1.0)).len() < 1e-9, "its text reads up: {upright}");
+
+    turn(&mut s, 180.0);
+    let half = layout(&mut s);
+    reads(&half, 80.0, "80.00");
+    let (a, b) = line(&half);
+    assert!((a.y - b.y).abs() < 1e-9 && a.y > 150.0, "horizontal, above the view's centre: {half}");
+    assert!((reads_along(&half) - Vec2::X).len() < 1e-9, "its text reads left to right: {half}");
+
+    turn(&mut s, 0.0);
+    assert_eq!(layout(&mut s), before, "turned back, as before");
 }
 
 /// An edit of a set's targets is read where its view draws its parts, as add reads the set

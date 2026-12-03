@@ -59,6 +59,7 @@ mod system_quit;
 mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
+mod winit_pointers;
 
 use solidcraft_engine::{Session, io};
 use solidcraft_ui_egui::{Services, SolveApp};
@@ -143,6 +144,8 @@ struct App {
     native_menu: Option<native_menu::NativeMenu>,
     /// A device's own app moving the view (Preferences › Navigation, off by default).
     nav_bridge: nav_bridge::NavBridge,
+    /// The main window's pointer events with their source, for the app's raw input stream.
+    pointers: winit_pointers::WinitPointers,
     /// Where the next file dialog opens: it follows the open design (#7756).
     dialog_folder: DialogFolder,
     /// Settings go to `app.ron` in the frame they change (#8275).
@@ -404,6 +407,9 @@ impl eframe::App for App {
     /// eframe's answer, as does every event of another window (eframe asks about the main
     /// window's alone).
     fn repaint_on_window_event(&mut self, event: &winit::event::WindowEvent) -> Option<bool> {
+        // Every pointer event goes to the raw input stream first, source and all; the answer below
+        // is only about painting.
+        self.pointers.note(event, self.ctx.pixels_per_point());
         let winit::event::WindowEvent::CursorMoved { position, .. } = event else {
             return None;
         };
@@ -449,7 +455,7 @@ impl eframe::App for App {
             // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, space_mouse.buttons(), raw);
         }
-        self.solve.raw_input_hook(raw);
+        self.solve.raw_input_hook_with_pointers(raw, self.pointers.take());
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
@@ -1805,6 +1811,11 @@ fn main() -> eframe::Result {
     mark("main");
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    // Each design's work runs with its own "Certify geometry" (tests and the rig, which never
+    // ask, always certify).
+    solidcraft_engine::kernel::rigor::follow_designs();
+    // The kernel SOLIDCRAFT_KERNEL names, of those this build has (none in shipped builds).
+    solidcraft_cli::install_kernel();
     // A large importer plugin compiles once per version, not at the first file of every session.
     solidcraft_engine::plugin::configure_compile_cache();
     solidcraft_ui_egui::i18n::install();
@@ -2318,6 +2329,11 @@ fn main() -> eframe::Result {
         // The administrator's policy holds in safe mode too.
         app.policy = solidcraft_ui_egui::policy::load();
         solidcraft_ui_egui::policy::enforce(&mut app);
+        // A person with no saved settings gets the organization's settings profile, once. Safe
+        // mode keeps to the defaults, so it does not import the optional customization.
+        if stored_ui.is_none() && !safe_mode {
+            solidcraft_ui_egui::policy::apply_settings_profile(&mut app);
+        }
         #[cfg(feature = "usage-stats")]
         app.load_usage_stats(cc.storage.and_then(|s| s.get_string(solidcraft_ui_egui::usage_stats::STORAGE_KEY)).as_deref());
         if let Some(path) = &theme_file
@@ -2559,6 +2575,7 @@ fn main() -> eframe::Result {
             #[cfg(target_os = "macos")]
             native_menu: None,
             nav_bridge,
+            pointers: winit_pointers::WinitPointers::default(),
             dialog_folder,
             ctx: cc.egui_ctx.clone(),
             #[cfg(target_os = "windows")]

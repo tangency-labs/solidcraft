@@ -4,9 +4,9 @@
 //! (`from_data`), so every call is the one made before. Refusals keep the kernel's words whole.
 
 use solidcore_ops::Error;
-use solidcore_ops::{frame_gusset as gusset, frame_member as stock, frame_trim as trim};
 use solidcore_record::frame::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_features_frames::ops::{frame_gusset as gusset, frame_member as stock, frame_trim as trim};
 use solidcraft_kernel_api::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
 
 use super::Solidcore;

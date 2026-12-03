@@ -41,9 +41,8 @@ impl AppearanceHost for Plain {
     }
 }
 
-fn imported(name: &str, base: &str, accent: bool) -> ThemeFile {
-    crate::theme_files::from_value(&serde_json::json!({"format": "solidcraft-theme/1", "name": name, "base": base, "accepts_accent": accent}))
-        .unwrap()
+fn imported(name: &str, base: &str, _accent: bool) -> ThemeFile {
+    crate::theme_files::from_value(&serde_json::json!({"format": "solidcraft-theme/1", "name": name, "base": base})).unwrap()
 }
 
 fn frame(ctx: &egui::Context, host: &mut Plain, events: Vec<egui::Event>) {
@@ -103,14 +102,10 @@ fn modes_and_picks_keep_the_theme_in_use() {
 fn the_theme_in_use_and_its_accent_follow_the_rules() {
     let custom = vec![imported("Own accent", "dark", false), imported("Takes one", "light", true)];
     let (own, takes) = (custom[0].id.clone(), custom[1].id.clone());
-    let mut s = AppearanceSettings { theme: SYSTEM_THEME.into(), theme_day: takes.clone(), theme_night: own.clone(), ..Default::default() };
-    s.accent = "#22c55e".into();
+    let s = AppearanceSettings { theme: SYSTEM_THEME.into(), theme_day: takes.clone(), theme_night: own.clone(), ..Default::default() };
     assert_eq!(theme_file_in_effect(&s, &custom, None, false).map(|f| f.id.as_str()), Some(takes.as_str()));
     assert_eq!(theme_file_in_effect(&s, &custom, None, true).map(|f| f.id.as_str()), Some(own.as_str()));
     assert_eq!(theme_file_in_effect(&s, &custom, custom.get(1), true).map(|f| f.id.as_str()), Some(takes.as_str()), "a followed file wins");
-    assert!(accent_in_effect(&s, custom.first()).is_none(), "a theme that keeps its own accent");
-    assert_eq!(accent_in_effect(&s, custom.get(1)), s.accent_colour());
-    assert_eq!(accent_in_effect(&s, None), s.accent_colour(), "Light and Dark take one");
     assert!(theme_dark("dark", &custom) && !theme_dark("light", &custom) && !theme_dark("removed", &custom));
     assert!(theme_dark(&own, &custom) && !theme_dark(&takes, &custom));
 }
@@ -119,14 +114,14 @@ fn the_theme_in_use_and_its_accent_follow_the_rules() {
 fn apply_appearance_puts_the_theme_the_accent_and_colour_vision_into_effect() {
     let ctx = crate::test_support::context();
     let custom = vec![imported("Night file", "dark", false)];
-    let mut s = AppearanceSettings { theme: "light".into(), accent: "#22c55e".into(), color_vision: ColorVision::Deutan, ..Default::default() };
+    let mut s = AppearanceSettings { theme: "light".into(), color_vision: ColorVision::Deutan, ..Default::default() };
     let mut applied = None;
     crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
         applied = Some(apply_appearance(ui.ctx(), &s, &custom, None, false, |_| Default::default()));
     });
     assert_eq!(applied, Some(AppliedAppearance { dark: false, restyled: true }));
     assert!(!solidcraft_theme::is_dark() && solidcraft_theme::custom().is_none());
-    assert_eq!((solidcraft_theme::accent(), solidcraft_theme::vision()), (s.accent_colour(), ColorVision::Deutan));
+    assert_eq!(solidcraft_theme::vision(), ColorVision::Deutan);
     crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
         applied = Some(apply_appearance(ui.ctx(), &s, &custom, None, false, |_| Default::default()));
     });
@@ -137,9 +132,7 @@ fn apply_appearance_puts_the_theme_the_accent_and_colour_vision_into_effect() {
     });
     assert_eq!(applied, Some(AppliedAppearance { dark: true, restyled: true }));
     assert!(solidcraft_theme::is_dark() && solidcraft_theme::custom().is_some_and(|c| c.dark));
-    assert_eq!(solidcraft_theme::accent(), None, "the file keeps its own accent; the setting is kept");
     solidcraft_theme::set_custom(None);
-    solidcraft_theme::set_accent(None);
     solidcraft_theme::set_vision(ColorVision::Off);
 }
 
@@ -166,7 +159,6 @@ fn apply_appearance_leaves_the_window_to_follow_the_system() {
     assert_eq!(asked(&s, None), vec![egui::SystemTheme::Light]);
     assert_eq!(asked(&s, None), vec![]);
     solidcraft_theme::set_custom(None);
-    solidcraft_theme::set_accent(None);
     solidcraft_theme::set_vision(ColorVision::Off);
 }
 

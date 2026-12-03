@@ -488,7 +488,7 @@ impl solidcore::sweep::topology_sweep::store::SweepIdentities for WholeIdentitie
 
 /// The whole-B-rep record from the native layout, in a canonical order. Upstream
 /// takes the silhouette edges from a pointer hash (`SmHCR::GetSilhouetteEdges`,
-/// `plan/upstream-issues` ND-2), so the creation order of the swept topology is not
+/// ND-2), so the creation order of the swept topology is not
 /// reproducible; the record therefore compares, in `whole`, the status, the six
 /// counts and the number of edges without two vertices, and in `points` the vertex
 /// points sorted, then each edge's two end points (lesser first) sorted.
