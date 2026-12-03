@@ -4,9 +4,9 @@
 //! DOI 10.1016/0097-8493(78)90021-3. The union of excluded intervals is complemented.
 //! Coordinates are finite within ±100000; margins are finite within 0..=5000 paper units.
 
-use solidcore::error::{Result, SolidError};
-use solidcore::geom::vector2d::Vec2;
-use solidcore::geom::vector3d::Vec3;
+use solidcraft_kernel_api::{Vec2, Vec3};
+
+use crate::vec::PaperVec;
 
 const LIMIT: f64 = 100_000.0;
 const MAX_MARGIN: f64 = 5_000.0;
@@ -32,8 +32,20 @@ fn cross(a: Vec2, b: Vec2) -> f64 {
 fn valid(p: [f64; 2]) -> bool {
     p.into_iter().all(|x| x.is_finite() && x.abs() <= LIMIT)
 }
-fn bad() -> SolidError {
-    SolidError::InvalidInput { operation: "geom::paper_gaps::cut", reason: "invalid or excessive paper gap geometry" }
+/// Paper gap geometry refused: what was asked and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{operation}: {reason}")]
+pub struct Refused {
+    /// The refused operation.
+    pub operation: &'static str,
+    /// Why it was refused.
+    pub reason: &'static str,
+}
+
+type Result<T> = std::result::Result<T, Refused>;
+
+fn bad() -> Refused {
+    Refused { operation: "geom::paper_gaps::cut", reason: "invalid or excessive paper gap geometry" }
 }
 
 /// The length of the straight stroke from `a` to `b`.
@@ -171,7 +183,7 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
 /// # Errors
 /// Rejects non-finite input or output, an out-of-range `overshoot`, and ends that coincide.
 pub fn extend(a: [f64; 2], b: [f64; 2], overshoot: f64) -> Result<([f64; 2], [f64; 2])> {
-    let bad = || SolidError::InvalidInput { operation: "geom::paper_gaps::extend", reason: "non-finite or coincident paper stroke ends" };
+    let bad = || Refused { operation: "geom::paper_gaps::extend", reason: "non-finite or coincident paper stroke ends" };
     let finite = |p: [f64; 2]| p.into_iter().all(f64::is_finite);
     if !finite(a) || !finite(b) || !overshoot.is_finite() || !(0.0..=MAX_MARGIN).contains(&overshoot) {
         return Err(bad());
