@@ -1156,6 +1156,129 @@ fn a_face_read_by_its_edge_names_keeps_its_curves_through_any_order() {
     assert_eq!(old.constraints, plain.constraints);
 }
 
+/// #25219: a multi-loop face recorded with its persistent edge names (such as a thin-walled
+/// hollow profile whose outer corner fillet centres coincide with the inner hole corners) keeps
+/// every curve and point id across a large parameter jump where the inner loop's relative size
+/// shifts by more than 0.1. An outer rim and hole that swap nesting depths, or edges rewired
+/// across loops, are still refused, and an unnamed link still uses the conservative geometric bound.
+#[test]
+fn named_multi_loop_face_keeps_ids_across_large_relative_resize_and_refuses_depth_swap() {
+    let hollow = |half: f64, wall: f64| {
+        let out = half + wall;
+        let corners = [Vec2::new(-half, half), Vec2::new(-half, -half), Vec2::new(half, -half), Vec2::new(half, half)];
+        vec![
+            LinkGeom::Arc { c: corners[0], a: Vec2::new(-half, out), b: Vec2::new(-out, half) },
+            LinkGeom::Line(Vec2::new(-out, half), Vec2::new(-out, -half)),
+            LinkGeom::Arc { c: corners[1], a: Vec2::new(-out, -half), b: Vec2::new(-half, -out) },
+            LinkGeom::Line(Vec2::new(-half, out), Vec2::new(half, out)),
+            LinkGeom::Line(Vec2::new(-half, -out), Vec2::new(half, -out)),
+            LinkGeom::Arc { c: corners[3], a: Vec2::new(out, half), b: Vec2::new(half, out) },
+            LinkGeom::Arc { c: corners[2], a: Vec2::new(half, -out), b: Vec2::new(out, -half) },
+            LinkGeom::Line(Vec2::new(out, half), Vec2::new(out, -half)),
+            LinkGeom::Line(corners[0], corners[1]),
+            LinkGeom::Line(corners[0], corners[3]),
+            LinkGeom::Line(corners[1], corners[2]),
+            LinkGeom::Line(corners[3], corners[2]),
+        ]
+    };
+    let names: Vec<String> = (0..12).map(|i| format!("F2:side:l11|e{i}")).collect();
+    let mut sk = Sketch::new();
+    let initial = hollow(12.5, 2.0);
+    let link = sk.add_link(LinkKind::Project, face(), &initial).unwrap();
+    sk.set_link_curve_edges(&link, &initial, &names);
+    let ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
+    let corner = sk.link_points(&link).into_iter().find(|p| sk.points[*p].pos.dist(Vec2::new(12.5, 12.5)) < 1e-9).unwrap();
+    let free = sk.add_point(Vec2::new(12.5, 12.5), None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: free, q: corner }, None).unwrap();
+    let saved_unnamed = {
+        let mut s = sk.clone();
+        s.links.iter_mut().for_each(|l| l.curve_edges.clear());
+        s
+    };
+
+    // Jump 25 -> 60 and 60 -> 150 (and 25 -> 150 directly) with edges arriving in reversed order.
+    for half in [30.0, 75.0, 5.0, 75.0] {
+        let g = hollow(half, 2.0);
+        let fresh: Vec<LinkGeom> = g.iter().rev().cloned().collect();
+        let fresh_names: Vec<String> = names.iter().rev().cloned().collect();
+        assert_eq!(sk.update_link_named(&link, &fresh, &fresh_names).map_err(|e| e.to_string()), Ok(false), "half={half}");
+        assert!(!sk.link(&link).unwrap().lost, "half={half}");
+        assert_eq!(ids, sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect::<Vec<_>>(), "half={half}");
+        assert_eq!(sk.link(&link).unwrap().curve_edges, names, "half={half}");
+        assert!(sk.points[corner].pos.dist(Vec2::new(half, half)) < 1e-9, "half={half}");
+        assert!(solve(&mut sk).ok(), "half={half}");
+        assert!(sk.points[free].pos.dist(Vec2::new(half, half)) < 1e-7, "half={half}");
+    }
+
+    // Without edge names, the same 25 -> 60 jump (relative inner-size shift ~0.107 >= 0.1) is still refused.
+    let mut unnamed = saved_unnamed;
+    assert!(unnamed.update_link(&link, &hollow(30.0, 2.0)).is_err());
+    assert!(unnamed.link(&link).unwrap().lost);
+
+    // Named concentric ring: large inner resize succeeds, while swapping outer and inner depths is refused.
+    let ring_names: Vec<String> = (0..8).map(|i| format!("F1:face|e{i}")).collect();
+    let mut rsk = Sketch::new();
+    let r0 = ring(true, 10.0, 9.9);
+    let rlink = rsk.add_link(LinkKind::Project, face(), &r0).unwrap();
+    rsk.set_link_curve_edges(&rlink, &r0, &ring_names);
+    let rids: Vec<String> = rsk.link_curves(&rlink).iter().map(|c| rsk.curves[*c].id.clone()).collect();
+    // Reorder loops in the fresh reading while shrinking the inner hole from 9.9 to 2.0.
+    let r1 = ring(false, 10.0, 2.0);
+    let r1_names: Vec<String> = ring_names[4..8].iter().chain(&ring_names[0..4]).cloned().collect();
+    assert_eq!(rsk.update_link_named(&rlink, &r1, &r1_names).map_err(|e| e.to_string()), Ok(false));
+    assert_eq!(rids, rsk.link_curves(&rlink).iter().map(|c| rsk.curves[*c].id.clone()).collect::<Vec<_>>());
+    // Swapping outer and inner names on a changed ring (depth 0 becomes depth 1 and vice versa) must still be refused.
+    let swapped = rsk.clone();
+    assert!(rsk.update_link_named(&rlink, &ring(false, 12.0, 4.0), &ring_names).is_err());
+    assert!(rsk.link(&rlink).unwrap().lost);
+    assert_eq!(rsk.points, swapped.points);
+    assert_eq!(rsk.curves, swapped.curves);
+
+    // A 180-degree rotated + resized re-read of a named rectangular ring keeps each edge's own
+    // name and moves its points to the rotated coordinates instead of swapping opposite edges.
+    let rot180 = |g: Vec<LinkGeom>| -> Vec<LinkGeom> {
+        g.into_iter()
+            .map(|c| match c {
+                LinkGeom::Line(a, b) => LinkGeom::Line(a * -1.0, b * -1.0),
+                other => other,
+            })
+            .collect()
+    };
+    let mut rot_sk = Sketch::new();
+    let rot0 = ring(true, 10.0, 9.9);
+    let rot_link = rot_sk.add_link(LinkKind::Project, face(), &rot0).unwrap();
+    rot_sk.set_link_curve_edges(&rot_link, &rot0, &ring_names);
+    let rot_first = rot_sk.link_curves(&rot_link)[0];
+    let rot1 = rot180(ring(true, 12.0, 2.0));
+    assert_eq!(rot_sk.update_link_named(&rot_link, &rot1, &ring_names).map_err(|e| e.to_string()), Ok(false));
+    assert_eq!(rot_sk.link(&rot_link).unwrap().curve_edges, ring_names);
+    let CurveKind::Line { a: ra, b: rb } = rot_sk.curves[rot_first].kind else { panic!() };
+    let LinkGeom::Line(ea, eb) = rot1[0] else { panic!() };
+    assert!(rot_sk.points[ra].pos.dist(ea) < 1e-9 && rot_sk.points[rb].pos.dist(eb) < 1e-9);
+
+    // Two named sibling holes that rotate to new positions (ambiguous without names) keep their
+    // respective identities.
+    let hole_names: Vec<String> = ["o0", "o1", "o2", "o3", "h_left", "h_right"].map(String::from).to_vec();
+    let plate = |c1: Vec2, c2: Vec2| {
+        let mut g = square(10.0);
+        g.push(LinkGeom::Circle(c1, 1.0));
+        g.push(LinkGeom::Circle(c2, 1.0));
+        g
+    };
+    let mut hsk = Sketch::new();
+    let p0 = plate(Vec2::new(-3.0, 0.0), Vec2::new(3.0, 0.0));
+    let hlink = hsk.add_link(LinkKind::Project, face(), &p0).unwrap();
+    hsk.set_link_curve_edges(&hlink, &p0, &hole_names);
+    let left_curve = hsk.link_curves(&hlink)[4];
+    let right_curve = hsk.link_curves(&hlink)[5];
+    let p1 = plate(Vec2::new(0.0, -3.0), Vec2::new(0.0, 3.0));
+    assert_eq!(hsk.update_link_named(&hlink, &p1, &hole_names).map_err(|e| e.to_string()), Ok(false));
+    let CurveKind::Circle { c: lc, .. } = hsk.curves[left_curve].kind else { panic!() };
+    let CurveKind::Circle { c: rc, .. } = hsk.curves[right_curve].kind else { panic!() };
+    assert!(hsk.points[lc].pos.dist(Vec2::new(0.0, -3.0)) < 1e-9);
+    assert!(hsk.points[rc].pos.dist(Vec2::new(0.0, 3.0)) < 1e-9);
+}
+
 /// A square face with its corners cut (a chamfer added before the sketch's feature).
 fn chamfered(size: f64, cut: f64) -> Vec<LinkGeom> {
     let (s, c) = (size, size - cut);

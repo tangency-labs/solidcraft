@@ -2881,7 +2881,8 @@ fn kept_straight_edge_corner(
 /// other plane and two quadrics by the same three-equation certificate, on the plane at
 /// the vertex ([`quadric::meet`]); a plane and two parallel quadrics
 /// ([`parallel_quadrics`]) meet in no one point, and the edges' meetings stand; so do three
-/// quadrics every two of which are parallel. Where two
+/// quadrics two of which are parallel (#25355: one quadric in two faces beside a third, a
+/// pin's side in two faces where another pin touches it; or every two parallel). Where two
 /// quadrics are kept and share a straight edge at the vertex (a round drawn as two faces split along a ruling, or two surfaces
 /// crossing along a line), and the third's new surface a plane: faces that keep their
 /// surfaces keep their edges, so the three meet where that edge's line crosses the plane
@@ -3546,6 +3547,23 @@ fn every_two_parallel(quadrics: &[Implicit], tolerance: f64, p: Vec3) -> Option<
     Some(near)
 }
 
+/// (#25355) Whether two of `quadrics` are parallel ([`parallel_quadrics`], either way round):
+/// the balls the first such pair's near-parallel decisions hold in (each reaching the vertex
+/// `p`), `None` where no two are.
+fn two_parallel(quadrics: &[Implicit], tolerance: f64, p: Vec3) -> Option<Vec<Horizon>> {
+    for (n, a) in quadrics.iter().enumerate() {
+        for c in quadrics.iter().skip(n + 1) {
+            if let (Some((_, there)), Some((_, back))) = (
+                parallel_quadrics(a, c, tolerance, Some(p)),
+                parallel_quadrics(c, a, tolerance, Some(p)),
+            ) {
+                return Some(there.into_iter().chain(back).collect());
+            }
+        }
+    }
+    None
+}
+
 /// Whether `e` is the reach's refusal without a reason of its own
 /// ([`OffsetFailure::ReachUncertified`]).
 fn reach_uncertified(e: &SolidError) -> bool {
@@ -3731,7 +3749,7 @@ struct Corner {
 /// quadrics, on the radical plane of two
 /// cylinders on one axis direction or of a cone and a cylinder on one axis line
 /// ([`quadric::Radical`]), otherwise by [`quadric::meet`];
-/// three quadrics nowhere where every two are parallel;
+/// three quadrics nowhere where two are parallel;
 /// anything else, or a meeting with a net not proved, is `refuse`d), and each moved
 /// surface's distance from the vertex (a moved net's: the farthest meeting found on it
 /// there), are taken into `found`; the balls near-parallel quadrics' decisions hold in into
@@ -3904,6 +3922,22 @@ fn corner(
                             (&[_], [_, _], Some(near)) | (&[], [_, _, _], Some(near)) => {
                                 horizons.extend(near);
                                 None
+                            }
+                            // (#25355) three quadrics two of which are parallel meet in no one
+                            // point either: one quadric in two faces (a pin's side in two faces
+                            // that meet where another pin's side touches it, each its own copy
+                            // of the one cylinder) and the third share only the curve
+                            // where that quadric meets the third, and two apart share no point.
+                            // The edges' meetings stand, as for a net beside one quadric in
+                            // pieces
+                            (&[], [_, _, _], None) => {
+                                match two_parallel(&quadrics, at.tolerance, p) {
+                                    Some(near) => {
+                                        horizons.extend(near);
+                                        None
+                                    }
+                                    None => return Err(refuse()),
+                                }
                             }
                             (&[plane], [a, c], _) => {
                                 if let Some(radical) = quadric::Radical::of(a, c) {

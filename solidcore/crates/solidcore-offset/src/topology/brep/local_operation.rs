@@ -41,6 +41,10 @@
 //! supplied draft definition and source attributes are preserved, the face's on the drafted
 //! wall and each capped end's rim's on the wall's new rim there (`rims_by_end`), as the local
 //! operation carries an edge's attributes to the edge that replaces it.
+//! (not upstream) A face given an implicit offset surface (`S + d n` of a B-spline or an
+//! extrusion, as a face move gives it) is mitred on it and then gets the offset's certified
+//! net ([`OffsetExecutive::replace_implicit_offsets`]), as a shell's offset faces do, before
+//! the final gate: the gate proves the volume's sign on the faces' NURBS forms.
 //! (not upstream, #22804) Before the extended offset runs, a kept torus face beside a moved
 //! face whose tube direction is closed (`360°`) yet whose boundary leaves a gap around the
 //! tube gets its torus re-parameterised with its tube seam in the middle of that gap
@@ -932,6 +936,36 @@ fn local_operation_on(
             .retain_rekeyed(&|key| (!seeded.contains(&key)).then_some(key))?;
     }
     let mut new_brep = new_brep?;
+
+    // (not upstream) a face given a surface whose offset has no closed form (a face moved
+    // onto `S + d n` of a B-spline or an extrusion) was mitred on that implicit offset
+    // surface; it gets the offset's certified net within the input's tolerance, which keeps
+    // the offset as its definition, as a shell's offset faces do before its boolean. The
+    // final gate proves the volume's sign on the faces' NURBS forms, and an implicit offset
+    // has none. A body with no such face is left as the offset built it: the replacement
+    // first shrinks every surface and curve to what its faces and edges use, which the net
+    // needs (it is certified over the face's own part of a base extended far past it) and a
+    // body without one does not.
+    let mut implicit = false;
+    for f in bp1::faces(&new_brep, None)? {
+        implicit = implicit
+            || matches!(
+                new_brep.face(f)?.surface.as_ref().map(Surface::kind),
+                Some(SurfaceKind::OffsetSurface(_))
+            );
+    }
+    if implicit {
+        OffsetExecutive::replace_implicit_offsets(
+            k,
+            &mut new_brep,
+            b.tolerance(),
+            &mut NotificationStores {
+                records: &mut *notifications.records,
+                attributes: &mut *notifications.attributes,
+                key_of: notifications.result_key_of,
+            },
+        )?;
+    }
 
     // remove all faces from this Brep, then move all faces of the new Brep into it
     // (`CopyFaces` with a merge, which also grows this Brep's tolerance to the new one's);

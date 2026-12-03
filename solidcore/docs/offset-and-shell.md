@@ -116,13 +116,22 @@ round. A bound not reached is `SolidError::NotConverged`.
 An `OffsetSurface` face stays implicit through the plain offset (`offset_brep`,
 `offset_executive/p2.rs`). The shell replaces it with a net before its boolean
 (`OffsetExecutive::replace_implicit_offsets`, `offset_executive/p1.rs`): `certified_offset`
-within the shell's tolerance, in the base's parametrisation. It takes the base through
+within the shell's tolerance, in the base's parametrisation. The local operation does the same,
+only where the body it built has such a face (the replacement shrinks every surface to what its
+face uses, which a body without one does not need),
+to a face it was given an implicit offset for (a B-spline or extruded face moved along its
+normal, §6), within the input's tolerance, once the faces around it are mitred on the implicit
+offset and before its final gate (`local_operation_on`, `topology/brep/local_operation.rs`):
+the gate proves the sign of the body's volume on the faces' NURBS forms, and an implicit
+offset has none. The replacement takes the base through
 `with_nurb(..).gw_nurb()`, the base's net. For a B-spline face that is
 S. For a Gⁿ round, a radius law or a round on a B-spline support, it is B, so the shell's offset of
 such a round is the offset of its net. That breaks the one rule, and the ledger
-`crates/solidcore/tests/data/blend_definition_ledger/offset.md` lists it. The net also
-drops its bound: the face gets `BSplineSurface::from_nurb(made.surface, false)`, a bare net with no
-stored ε (`p1.rs`). Both are open (§9).
+`crates/solidcore/tests/data/blend_definition_ledger/offset.md` lists it, and it is open (§9).
+The face keeps what was proved: its surface is the net with the definition "the base's net
+offset by the distance" and the bound proved against it (`certified_offset_surface`, `p1.rs`;
+`surface/offset_definition.rs`). For such a round that bound is against the offset of B, not of
+S.
 
 The face's edges were built on the implicit offset and stay within their tolerances of the net,
 but a seam edge must lie on the net's own seam line: the check's seam test flags a vertex more
@@ -537,7 +546,16 @@ drop fails or there is no normal at the nearest point, as at a cone's apex).
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
 blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. "Moved no
-face" is decided by dropping nine points of each face onto the new surfaces, a sampled test.
+face" is decided face by face against the new surfaces. A new surface is bounded to the extent
+of the face it was offset from, and a face the move grew reaches past it. An analytic one is
+measured by its implicit equation at nine points of the face, and any other kind but an implicit
+offset by dropping those nine points onto it: sampled tests. An implicit offset is decided by a
+proof (`lies_on_offset`): the face's surface must be the net of an offset sheet of the same
+distance (the definition it keeps), and over the box its domain shares with the offset's base
+the net must be within the tolerance of `S + d n` at every parameter, by the certificate the
+sheet's stored bound is proved with (§3.1). The net stands on the base's exact extension, which
+keeps the base's parameters, so its part over the base's own domain is a net of the new surface
+itself; past that domain the new surface does not exist and nothing is compared.
 Where every moved face is a plane and a plane face beside one of them, bounded by lines, has each
 vertex on the moved plane or on one parallel plane short of the move, its edges on the moved plane
 edges of moved faces and its other edges not (a chamfer between a pocket's floor and its wall, the
@@ -713,6 +731,7 @@ local operation.
 | the reach | `offset/offset_executive/reach.rs` tests (`signed_reach_is_the_foot_of_the_offsets_meeting`, `an_unmoved_face_is_met_where_it_stands`) |
 | the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`) |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
+| a moved face whose offset is implicit | `crates/solidcore-ops/src/offset/tests.rs` (`a_spline_wall_between_planes_moves_onto_its_parallel`, `a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel`) |
 | the ops recipes | `crates/solidcore-ops/src/offset/tests.rs` |
 
 **Open work**, to be filed as issues before it is claimed:
@@ -720,7 +739,6 @@ local operation.
   extraction; then the executive's path is deleted.
 - The shell's offset of a Gⁿ round, a radius law or a round on a B-spline support from S, not B
   (§3.2; the ledger's one entry).
-- The certified net's bound stored with the face, as a definition with ε (§3.2).
 - The revolved B-spline or conic generator's offset certified (§3).
 - The named `largest` and collapse radius enclosed, not sampled (§4.2).
 - `SheetClass` used: an inverted analytic sheet refused by name (§4.2).

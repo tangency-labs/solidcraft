@@ -9085,7 +9085,7 @@ pub(crate) struct RebuiltPartnerEdge<O> {
 /// bounding `sup_t dist(cv(t), line(origin, direction)) <= eps_line` in outward-rounded [`Ivl`]
 /// arithmetic via NURBS convex-hull containment and convexity of Euclidean point-to-line
 /// distance. Curved conics and non-collinear B-splines return `None`.
-fn exact_collinear_line(cv: &Curve) -> Option<(Point3, Vec3, f64)> {
+pub(crate) fn exact_collinear_line(cv: &Curve) -> Option<(Point3, Vec3, f64)> {
     use crate::blend::fillet_section::series::{v_sub, V3};
 
     if cv.dim() != 3 {
