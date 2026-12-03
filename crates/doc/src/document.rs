@@ -384,23 +384,23 @@ pub enum CellGridMode {
 }
 
 /// The smallest cell size and web of a cell grid, in mm.
-pub const CELL_GRID_MIN_SIZE: f64 = solidcraft_feature_cell_grid::route::CELL_GRID_LIMITS.min_size;
+pub const CELL_GRID_MIN_SIZE: f64 = solidcraft_kernel::CELL_GRID_LIMITS.min_size;
 
 /// The most sides of a polygon cell.
-pub const CELL_GRID_MAX_SIDES: u32 = solidcraft_feature_cell_grid::route::CELL_GRID_LIMITS.max_sides;
+pub const CELL_GRID_MAX_SIDES: u32 = solidcraft_kernel::CELL_GRID_LIMITS.max_sides;
 /// The most lattice lines a snapped field edge may be moved in.
-pub const CELL_GRID_MAX_SNAP_INSET: u32 = solidcraft_feature_cell_grid::route::CELL_GRID_LIMITS.max_snap_inset;
+pub const CELL_GRID_MAX_SNAP_INSET: u32 = solidcraft_kernel::CELL_GRID_LIMITS.max_snap_inset;
 
-fn default_cell_shape() -> solidcraft_feature_cell_grid::data::CellShape {
-    solidcraft_feature_cell_grid::data::CellShape::Hexagon
+fn default_cell_shape() -> solidcore_record::cell_grid::CellShape {
+    solidcore_record::cell_grid::CellShape::Hexagon
 }
 
-fn default_cell_dot_grid() -> solidcraft_feature_cell_grid::data::DotGrid {
-    solidcraft_feature_cell_grid::data::DotGrid::Hexagonal
+fn default_cell_dot_grid() -> solidcore_record::cell_grid::DotGrid {
+    solidcore_record::cell_grid::DotGrid::Hexagonal
 }
 
-fn default_cell_clip() -> solidcraft_feature_cell_grid::data::Clip {
-    solidcraft_feature_cell_grid::data::Clip::Snap
+fn default_cell_clip() -> solidcore_record::cell_grid::Clip {
+    solidcore_record::cell_grid::Clip::Snap
 }
 
 /// A plate of a Tab and Slot feature: its body, and the point that picked it, when one did.
@@ -2357,7 +2357,7 @@ pub enum FeatureKind {
     /// outer loop is the field, a loop inside it a keep-out), cut from the targets `depth` deep
     /// (or through all) along the sketch normal, or with `mode: raised` standing `depth` high
     /// from the sketch plane and joined to the targets. The cells are planned by solidcore
-    /// (`solidcraft_feature_cell_grid::route::plan_cell_grid`) and cut in one boolean.
+    /// (`solidcraft_kernel::plan_cell_grid`) and cut in one boolean.
     CellGrid {
         /// Feature id of the sketch.
         sketch: SketchId,
@@ -2367,14 +2367,14 @@ pub enum FeatureKind {
         #[serde(default)]
         mode: CellGridMode,
         #[serde(default = "default_cell_shape")]
-        shape: solidcraft_feature_cell_grid::data::CellShape,
+        shape: solidcore_record::cell_grid::CellShape,
         /// Sides of a polygon cell.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(unitless = "Sides")]
         sides: Option<Expr>,
         /// The centres' grid for circles and polygons.
         #[serde(default = "default_cell_dot_grid")]
-        dot_grid: solidcraft_feature_cell_grid::data::DotGrid,
+        dot_grid: solidcore_record::cell_grid::DotGrid,
         /// A cell's inscribed diameter. Not used by a sketched cell (`cell_sketch`), which has
         /// its own outline and is laid out by `pitch_x` and `pitch_y`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2426,10 +2426,10 @@ pub enum FeatureKind {
         anchor: Option<PointExpr>,
         /// What happens to a cell the field's edge crosses.
         #[serde(default = "default_cell_clip")]
-        clip: solidcraft_feature_cell_grid::data::Clip,
+        clip: solidcore_record::cell_grid::Clip,
         /// What happens to a cell a keep-out's edge crosses (default: the same as `clip`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        keepout_clip: Option<solidcraft_feature_cell_grid::data::Clip>,
+        keepout_clip: Option<solidcore_record::cell_grid::Clip>,
         /// With `clip: snap`, how many lattice lines further in each straight field edge moves
         /// after it snaps (default 0).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2544,7 +2544,7 @@ pub enum FeatureKind {
     },
     /// A spline on a shaft, in a bore, or both (#17693): tooth spaces cut into the picked round faces, or, with
     /// no face picked, a new splined shaft and hub at the origin. The teeth come from the kernel's tooth outlines
-    /// (`solidcraft_feature_shaft_spline::route`), so every number here is one of their inputs and stays a parameter.
+    /// (`solidcraft_kernel::shaft_spline`), so every number here is one of their inputs and stays a parameter.
     ShaftSpline {
         /// A point on the outside of the shaft the tooth spaces are cut into.
         #[serde(default, skip_serializing_if = "Option::is_none")]

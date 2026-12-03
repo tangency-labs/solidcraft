@@ -1,6 +1,7 @@
 //! Healing a part's tolerance-scale defects, the ones SMLib's full check fails on an imported
 //! part (edges shorter than their tolerance, the sliver faces between two edges that lie
-//! within tolerance of each other, curve pieces of no length): solidcore-ops' heal, which
+//! within tolerance of each other, curve pieces of no length, or over-wide edge and vertex
+//! tolerances): solidcore-ops' heal, which
 //! decides every edit on a certified bound, grows no tolerance, and keeps its result only
 //! when the check of it fails fewer tests and no new kind ([`solidcore_ops::heal`]). Run when
 //! a STEP part is read and by Repair.
@@ -110,6 +111,10 @@ pub(crate) fn within_held<R>(held: Option<bool>, f: impl FnOnce() -> R) -> R {
 /// What [`heal_tolerance_defects`] did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToleranceHeal {
+    /// Edges whose tolerance tightened around their original curves.
+    pub tightened_edges: usize,
+    /// Vertices whose tolerance tightened around their original points.
+    pub tightened_vertices: usize,
     /// Edges squeezed into one of their vertices.
     pub squeezed_edges: usize,
     /// Edges re-ended at a vertex a squeeze kept.
@@ -135,6 +140,9 @@ impl ToleranceHeal {
     /// The heal in a line, for an import note or a repair report.
     pub fn summary(&self) -> String {
         let mut done = Vec::new();
+        if self.tightened_edges > 0 {
+            done.push(format!("tolerances tightened on {} edges and {} vertices", self.tightened_edges, self.tightened_vertices));
+        }
         if self.squeezed_edges > 0 {
             done.push(format!("{} edges shorter than their tolerance collapsed into their vertices", self.squeezed_edges));
         }
@@ -158,7 +166,7 @@ impl ToleranceHeal {
 /// stands as it was: a heal that did not finish says nothing about the body.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum HealFailure {
-    /// The token over this thread's work ([`solidcore_ops::isolated::stop`]) stopped it.
+    /// The token over this thread's work ([`solidcraft_smlib::stop`]) stopped it.
     #[error("the heal was stopped")]
     Stopped,
     /// The heal, or the check it runs, failed, and this is why.
@@ -172,7 +180,7 @@ pub enum HealFailure {
 /// body SMLib refuses, or whose SMLib check (module docs) fails as many tests as the check
 /// that decided the heal, or some kind of test more often.
 ///
-/// The heal runs under the token over this thread's work ([`solidcore_ops::isolated::stop::token`]),
+/// The heal runs under the token over this thread's work ([`solidcraft_smlib::stop::token`]),
 /// which solidcore-ops polls in its kernel's long loops, as SMLib's own calls do: work stopped
 /// part way stops in the heal too.
 ///
@@ -200,7 +208,7 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
     };
     let (ops, order) = &*form;
     let heal = || solidcore_ops::heal::heal_tolerance_defects(ops, order);
-    let healed = match solidcore_ops::isolated::stop::token() {
+    let healed = match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, heal),
         None => heal(),
     };
@@ -260,6 +268,8 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
         }
     }
     let heal = ToleranceHeal {
+        tightened_edges: report.tightened_edges,
+        tightened_vertices: report.tightened_vertices,
         squeezed_edges: report.squeezed_edges,
         re_ended_edges: report.re_ended_edges,
         collapsed_faces: report.collapsed_faces,
@@ -333,7 +343,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
     };
     let (ops, order) = &*form;
     let repair = || solidcore_ops::heal::repair_bad_gaps(ops, order, max_gap);
-    let repaired = match solidcore_ops::isolated::stop::token() {
+    let repaired = match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, repair),
         None => repair(),
     };
@@ -438,7 +448,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
 
 /// Whether the token over this thread's work is stopped.
 fn stopped() -> bool {
-    solidcore_ops::isolated::stop::current().is_some_and(|s| s.is_stopped())
+    solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 
 /// Why the check of the body kept (`after`, `None` when it passes) is not better than the

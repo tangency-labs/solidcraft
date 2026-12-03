@@ -29,7 +29,7 @@ use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::cutting_line::SectionKind;
 use solidcraft_doc::drawing::hatch::Pattern;
 use solidcraft_doc::drawing::view::Cut;
-use solidcraft_feature_drawing::ops::section_reach::{self as section, JogEdge as Drawn};
+use solidcraft_features_drawing::ops::section_reach::{self as section, JogEdge as Drawn};
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::prelude::*;
@@ -243,7 +243,7 @@ fn offset_hatch_origin(polygons: &[Region2], angle: f64, spacing_mm: f64) -> Vec
         let start = edge.start();
         [start.x, start.y]
     });
-    let [x, y] = solidcraft_feature_drawing::ops::section_reach::hatch_origin([normal.x, normal.y], starts, spacing_mm);
+    let [x, y] = solidcraft_features_drawing::ops::section_reach::hatch_origin([normal.x, normal.y], starts, spacing_mm);
     Vec2::new(x, y)
 }
 
