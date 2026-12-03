@@ -587,6 +587,23 @@ fn with_timings(mut reply: Value, timed: bool, rows: Vec<Value>, total_ms: f64) 
     reply
 }
 
+/// Fixed path-hiding refusal when a confined caller targets an active design saved outside its
+/// allowed folders (#26031).
+pub(crate) const OUTSIDE_ACTIVE_DESIGN_ERR: &str = "the active design is outside the folders this caller may use; use document.list and document.activate to switch to a design in your folders, or doc.open / file.new with new_tab: true";
+
+/// Whether `req` is confined to explicit caller folders (not an in-app assistant turn and without
+/// `allow_open_design: true`), returning its parsed caller scope for deferred TOCTOU checks
+/// (pending screenshots and queued file-load operations, #26031).
+pub(crate) fn confined_request_scope(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<vfs::PathScope> {
+    if req.chat_turn.is_some()
+        || !req.params.get("allow_paths").is_some_and(Value::is_array)
+        || req.params.get("allow_open_design").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    request_scope_for_control(session, req).ok().flatten()
+}
+
 /// Whether a scoped caller whose folders exclude the active design may still send this request:
 /// only methods and commands that neither read nor change the active design, letting the caller
 /// inspect open tabs, switch to an allowed tab, or open a new tab of its own (#26031).
@@ -661,10 +678,7 @@ pub(crate) fn request_scope_for_request(
         && scope.check(path).is_err()
         && !allows_outside_active_design(method, params)
     {
-        return Err(
-            "the active design is outside the folders this caller may use; use document.list and document.activate to switch to a design in your folders, or doc.open / file.new with new_tab: true"
-                .into(),
-        );
+        return Err(OUTSIDE_ACTIVE_DESIGN_ERR.into());
     }
     Ok(Some(scope))
 }
@@ -5575,6 +5589,47 @@ pub(crate) mod tests {
         let new_tab = call_as(&mut app, &dir_a, "engine.execute", json!({"command": "file.new", "params": {"new_tab": true}}));
         assert_eq!(new_tab["ok"], true, "new_tab from A must succeed: {new_tab}");
         assert_eq!(app.docs.count(), 3);
+
+        // Pending confined screenshot TOCTOU (#26031): accepted while A's design is active, then
+        // refused before capture/collection if B's design becomes active or A's tab is saved into B.
+        assert_eq!(call_as(&mut app, &dir_a, "engine.execute", json!({"command": "document.activate", "params": {"document_id": id_a}}))["ok"], true);
+        let shot_path = dir_a.join("toctou.png").to_string_lossy().to_string();
+        let (shot_req, shot_rx) = ControlRequest::new("ui.screenshot", json!({"path": shot_path, "allow_paths": [dir_a.to_string_lossy()]}));
+        app.run_control(&ctx, shot_req);
+        assert_eq!(app.shots.pending.len(), 1);
+        assert_eq!(call_as(&mut app, &dir_b, "engine.execute", json!({"command": "document.activate", "params": {"document_id": id_b}}))["ok"], true);
+        app.refuse_out_of_scope_shots();
+        let shot_reply = shot_rx.try_recv().expect("switched-tab screenshot must be refused");
+        assert_eq!(shot_reply["ok"], false, "{shot_reply}");
+        assert!(shot_reply["error"].as_str().is_some_and(|e| e.contains("outside the folders this caller may use")), "{shot_reply}");
+        assert!(app.shots.pending.is_empty() && app.shots.queued.is_empty());
+        assert!(!dir_a.join("toctou.png").exists());
+
+        // Queued `file_load` TOCTOU (#26031): a confined `drawing.export` queued while A's tab is
+        // active is refused in `file_load::start` if the active design moves under `dirB` before start.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(
+                call_as(&mut app, &dir_a, "engine.execute", json!({"command": "document.activate", "params": {"document_id": id_a}}))["ok"],
+                true
+            );
+            let export_path = dir_a.join("queued.pdf").to_string_lossy().to_string();
+            let (exp_tx, exp_rx) = std::sync::mpsc::channel();
+            let mut queued_req = crate::file_load::Request::new(&export_path, crate::file_load::Kind::ExportSheet);
+            queued_req.reply = Some(exp_tx);
+            queued_req.scope = Some(vfs::PathScope::new([dir_a.clone()]));
+            queued_req.confined_active_design = true;
+            app.file_load.queued.push_back(queued_req);
+            assert_eq!(
+                call_as(&mut app, &dir_b, "engine.execute", json!({"command": "document.activate", "params": {"document_id": id_b}}))["ok"],
+                true
+            );
+            crate::file_load::tick(&mut app, &ctx);
+            let exp_reply = exp_rx.try_recv().expect("queued out-of-scope export must be refused");
+            assert_eq!(exp_reply["ok"], false, "{exp_reply}");
+            assert!(exp_reply["error"].as_str().is_some_and(|e| e.contains("outside the folders this caller may use")), "{exp_reply}");
+            assert!(!dir_a.join("queued.pdf").exists());
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
