@@ -121,12 +121,8 @@ fn end_plate_hole_dimensions_to_the_plate_and_the_section() {
     assert!((px.value - 23.0).abs() < 1e-9, "{px:?}");
     // Its centre: from the centreline and the section's top.
     assert_eq!((dim(&p, &s, "hx").value, dim(&p, &s, "hy").value), (0.0, 12.0));
-    // Its edge would cross the top (80): refused, as any typed move past the Hole Edge Limit.
-    assert_eq!(apply_dim(&mut p, false, &py, 10.0, &none()), Err(tr!("error.end_plate_hole_limit").to_string()));
-    p["plate"]["y1"] = json!("90 mm");
     apply_dim(&mut p, false, &py, 10.0, &none()).unwrap();
     assert_eq!(xy(&p, 0), (json!("0 mm"), json!("79 mm")));
-    p["plate"]["y1"] = json!("80 mm");
     set(&mut p, &s, "hy", 2.0).unwrap();
     assert_eq!(p["holes"][0]["y"], "62 mm");
     set(&mut p, &s, "hx", -20.0).unwrap();
@@ -150,8 +146,6 @@ fn end_plate_hole_dimensions_to_the_plate_and_the_section() {
 #[test]
 fn end_plate_nearest_hole_dimensions_skip_holes_behind_the_section() {
     let mut p = params();
-    // A plate the holes are on (a typed move off it would be refused: Hole Edge Limit 0).
-    (p["plate"]["x0"], p["plate"]["x1"], p["plate"]["y0"], p["plate"]["y1"]) = (json!("-80 mm"), json!("80 mm"), json!("-120 mm"), json!("120 mm"));
     p["holes"] =
         json!([{"x": "-60 mm", "y": "-100 mm"}, {"x": "60 mm", "y": "-100 mm"}, {"x": "-60 mm", "y": "100 mm"}, {"x": "60 mm", "y": "100 mm"}]);
     // Hole 1: hole 2 is nearest, 120 centre to centre, 102 edge to edge, along the line between.
@@ -211,14 +205,8 @@ fn end_plate_drags_snap_to_the_grid_the_section_and_other_holes() {
     // The section's sides.
     hole(&mut p, [-29.0, 57.5], &Snap::new(&ibeam(), 1.0, Some(1.0)));
     assert_eq!(xy(&p, 0), (json!("-32 mm"), json!("60 mm")));
-    // An edge stops 10 mm short of the opposite one; here sooner, where the hole it pushes (from
-    // the plate before the drag) reaches the other side: its edge at -60, its centre at -51.
-    let stop = drag_to(&mut p, &base, false, (&Hit::Edge(Side::X1), [0.0; 2]), [-100.0, 0.0], &none(), &grid);
-    assert_eq!((p["plate"]["x1"].as_str(), p["holes"][0]["x"].as_str(), stop), (Some("-42 mm"), Some("-51 mm"), Some(stopped())));
-    let mut p = base.clone();
-    p["holes"] = json!([]);
-    let base_empty = p.clone();
-    drag_to(&mut p, &base_empty, false, (&Hit::Edge(Side::X1), [0.0; 2]), [-100.0, 0.0], &none(), &grid);
+    // An edge stops 10 mm short of the opposite one.
+    drag_to(&mut p, &base, false, (&Hit::Edge(Side::X1), [0.0; 2]), [-100.0, 0.0], &none(), &grid);
     assert_eq!(p["plate"]["x1"], "-50 mm");
     // The whole plate moves by grid steps from where it was grabbed, its holes with it.
     let mut p = base.clone();
@@ -363,6 +351,115 @@ fn end_plate_edges_push_holes_and_stop_where_they_cannot_fit() {
     let h = holes(&p, &none())[0].unwrap();
     // Its edge 10 from the chamfer's line x + y = 120.
     assert!(((120.0 - h.x - h.y) / std::f64::consts::SQRT_2 - 19.0).abs() < 1e-3, "{h:?}");
+}
+
+/// Hole Edge Limit 0 (or unset) is no rule at all: a hole drags past the plate's edge, an edge
+/// moves through a hole, a typed move off the plate is taken and Mirror skips nothing.
+#[test]
+fn end_plate_hole_edge_limit_0_sets_no_rule() {
+    let base = params();
+    let free = Snap::new(&[], 1.0, None);
+    let mut p = base.clone();
+    assert_eq!(drag_to(&mut p, &base, false, (&Hit::Hole(0), [0.0; 2]), [100.0, 90.0], &none(), &free), None);
+    assert_eq!(xy(&p, 0), (json!("100 mm"), json!("90 mm")));
+    assert_eq!(clamp_hole(&base, &none(), [100.0, 90.0], false), Some([100.0, 90.0]));
+    // The right edge in to -20, through the hole at x 0: the hole stays, the edge goes all the way.
+    let mut p = base.clone();
+    assert_eq!(drag_to(&mut p, &base, false, (&Hit::Edge(Side::X1), [0.0; 2]), [-20.0, 0.0], &none(), &free), None);
+    assert_eq!((p["plate"]["x1"].as_str(), xy(&p, 0)), (Some("-20 mm"), xy(&base, 0)));
+    let mut p = base.clone();
+    assert_eq!(set(&mut p, &[], "hx", 100.0), Ok(None));
+    assert_eq!(p["holes"][0]["x"], "100 mm");
+    let mut k = EndPlate { params: base.clone(), ..EndPlate::default() };
+    k.params["holes"] = json!([{"x": "70 mm", "y": "0 mm"}]);
+    mirror(&mut k, &none());
+    assert_eq!((k.params["holes"].as_array().map(Vec::len), k.canvas.note), (Some(2), None));
+}
+
+/// With Face Plate ticked, moving the plate (a drag, `off`, `top`, Centre Plate) moves both plates
+/// and the holes by the same delta, whichever plate is edited; a drag is one Undo step. An
+/// expression driving either plate's outline refuses the move, so they never come apart.
+#[test]
+fn end_plate_moving_the_plate_moves_both_plates() {
+    let mut base = params();
+    crate::dialogs_end_plate::set_face_plate(&mut base, true);
+    base["face_plate"]["x0"] = json!("-40 mm");
+    let outline = |p: &Value, key: &str| ["x0", "x1", "y0", "y1"].map(|f| p[key][f].as_str().unwrap_or("").to_string());
+    let grid = Snap::new(&[], 1.0, Some(5.0));
+    for face in [false, true] {
+        let mut k = EndPlate { params: base.clone(), face, ..EndPlate::default() };
+        let mut work = base.clone();
+        assert_eq!(drag_to(&mut work, &base, face, (&Hit::Plate, [5.0, 5.0]), [17.0, -2.0], &none(), &grid), None);
+        commit(&mut k, work, face);
+        assert_eq!(outline(&k.params, "plate"), ["-50 mm", "70 mm", "-85 mm", "75 mm"], "face {face}");
+        assert_eq!(outline(&k.params, "face_plate"), ["-30 mm", "70 mm", "-85 mm", "75 mm"], "face {face}");
+        assert_eq!(xy(&k.params, 0), (json!("10 mm"), json!("67 mm")));
+        assert!(step(&mut k, true));
+        assert_eq!(k.params, base, "one step back puts both plates and the holes back");
+    }
+    // Typed `off` and `top`, and Centre Plate, from the face plate.
+    let mut p = base.clone();
+    let of = |p: &Value, key: &str| dims(p, true, &[], &none(), None, 1.0).into_iter().find(|d| d.key == key).unwrap();
+    let off = of(&p, "off");
+    apply_dim(&mut p, true, &off, 20.0, &none()).unwrap();
+    assert_eq!((p["plate"]["x0"].as_str(), p["face_plate"]["x0"].as_str(), xy(&p, 0).0), (Some("-50 mm"), Some("-30 mm"), json!("10 mm")));
+    let top = of(&p, "top");
+    apply_dim(&mut p, true, &top, 90.0, &none()).unwrap();
+    assert_eq!((p["plate"]["y1"].as_str(), p["face_plate"]["y1"].as_str(), xy(&p, 0).1), (Some("90 mm"), Some("90 mm"), json!("82 mm")));
+    assert_eq!(centre_plate(&mut p, true, &none()), Ok(None));
+    assert_eq!((p["plate"]["x0"].as_str(), p["face_plate"]["x0"].as_str(), xy(&p, 0).0), (Some("-70 mm"), Some("-50 mm"), json!("-10 mm")));
+    // An expression drives the face plate's outline: the end plate's move is refused too.
+    let vals = Vals::from([("a".to_string(), solidcraft_engine::doc::expr::Value::length(40.0))]);
+    let mut p = base.clone();
+    p["face_plate"]["x1"] = json!("a + 20 mm");
+    assert!(drives_expression(&p, false, &Hit::Plate));
+    let before = p.clone();
+    let off = dim_of(&p, &[], None, "off");
+    assert_eq!(apply_dim(&mut p, false, &off, 20.0, &vals), Err(driven()));
+    assert_eq!(centre_plate(&mut p, true, &vals), Err(driven()));
+    assert_eq!(p, before);
+    // Edges and typed `w` still change only the plate edited.
+    set(&mut p, &[], "w", 100.0).unwrap();
+    assert_eq!((p["plate"]["x0"].as_str(), p["face_plate"]["x0"].as_str()), (Some("-50 mm"), Some("-40 mm")));
+}
+
+/// The other plate's holes are drawn dotted, each at that plate's own size, over this plate's
+/// filled holes: a round hole inside this plate's slot (or a slot no longer than it) still shows.
+#[test]
+fn end_plate_sketch_draws_the_other_plates_holes_over_this_plates() {
+    let mut p = params();
+    p["slot"] = json!("20 mm");
+    crate::dialogs_end_plate::set_face_plate(&mut p, true);
+    p["face_plate"]["slot"] = json!("0 mm");
+    let t = Tokens::get();
+    let view = View { scale: 1.0, pan: egui::vec2(200.0, 200.0) };
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+    // (this plate, the other's radius and slot): the end plate slotted 20, the face plate round.
+    for (face, r, slot) in [(false, 9.0, 0.0), (true, 9.0, 20.0)] {
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let drawn = Drawn { params: &p, face, vals: &none(), vertical: false, marks: false };
+            paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
+        });
+        let shapes: Vec<&Shape> = out.shapes.iter().map(|c| &c.shape).collect();
+        // This plate's hole, filled; the other's dots after it.
+        let filled = shapes.iter().rposition(|s| matches!(s, Shape::Path(q) if q.fill == t.control_fill));
+        let dots: Vec<(usize, [Pos2; 2])> = shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                Shape::LineSegment { points, stroke } if stroke.width == 1.2 && stroke.color == t.text_dim => Some((i, *points)),
+                _ => None,
+            })
+            .collect();
+        assert!(filled.is_some_and(|f| !dots.is_empty() && dots.iter().all(|(i, _)| *i > f)), "face {face}: {filled:?} {:?}", dots.first());
+        // On the other plate's own outline: round at (0, 72), or slotted 20 along x.
+        let h = Hole { x: 0.0, y: 72.0, vertical: false };
+        let [a, b] = slot_ends(&h, slot).map(|q| view.screen(q));
+        for q in dots.iter().flat_map(|(_, d)| *d) {
+            assert!((seg_dist(q, a, b) - r as f32).abs() < 0.5, "face {face}: {q:?} is off the other plate's hole");
+        }
+    }
 }
 
 #[test]

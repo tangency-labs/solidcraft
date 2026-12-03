@@ -5,8 +5,9 @@
 //! other plate's outline dashed and its holes dotted. The window's adds the centrelines and the
 //! dimensions ([`dims`]), each click-to-edit; the plate, its edges and its holes drag (snapped,
 //! [`Snap`]), the Hole tool places holes, R turns every slot, F switches plate, Delete removes the
-//! selected hole. The holes ride with the plate and keep its Hole Edge Limit from its edges. Its
-//! pan and zoom go through `navigation::handle`.
+//! selected hole. Moving the plate moves the other plate and the holes with it; a Hole Edge Limit
+//! above 0 keeps the holes that far from its edges. Its pan and zoom go through
+//! `navigation::handle`.
 //!
 //! A drag changes a copy of the parameters, drawn as it goes; the dialog's parameters change
 //! once, when the drag ends, as for a typed dimension, a new hole or a deleted one: the preview
@@ -198,7 +199,8 @@ fn drives_expression(params: &Value, face: bool, hit: &Hit) -> bool {
         Hit::Edge(Side::X1) => vec![format!("/{key}/x1")],
         Hit::Edge(Side::Y0) => vec![format!("/{key}/y0")],
         Hit::Edge(Side::Y1) => vec![format!("/{key}/y1")],
-        Hit::Plate => ["x0", "x1", "y0", "y1"].map(|f| format!("/{key}/{f}")).to_vec(),
+        // The whole plate moves the other one with it.
+        Hit::Plate => ["plate", "face_plate"].iter().flat_map(|key| ["x0", "x1", "y0", "y1"].map(|f| format!("/{key}/{f}"))).collect(),
         Hit::Dim(_) => Vec::new(),
     };
     fields.iter().any(|ptr| params.pointer(ptr).is_some_and(|v| !plain(v)))
@@ -207,10 +209,10 @@ fn drives_expression(params: &Value, face: bool, hit: &Hit) -> bool {
 /// Move what `drag` holds to `at` (plate mm), snapped: a hole to the centreline, the section's
 /// sides and the other holes' centrelines, else the grid, then kept inside the Hole Edge Limit;
 /// an edge likewise, keeping the plate [`MIN_SIDE`](crate::end_plate_geom::MIN_SIDE) wide and
-/// pushing in the holes it comes too near ([`resize`]); the whole plate and its holes by grid
-/// steps from where it was grabbed (`base` is the plate before the drag). An expression of
-/// parameters is never written over. What the sketch says: no room for the hole, the edge stopped
-/// short, or holes an expression places stayed.
+/// pushing in the holes it comes too near ([`resize`]); the whole plate, the other plate and the
+/// holes by grid steps from where it was grabbed (`base` is the plate before the drag). An
+/// expression of parameters is never written over. What the sketch says: no room for the hole, the
+/// edge stopped short, or holes an expression places stayed.
 fn drag_to(work: &mut Value, base: &Value, face: bool, drag: (&Hit, [f64; 2]), at: [f64; 2], vals: &Vals, snap: &Snap) -> Option<String> {
     if !at.iter().all(|v| v.is_finite() && v.abs() <= 1e6) {
         return None;
@@ -240,7 +242,7 @@ fn drag_to(work: &mut Value, base: &Value, face: bool, drag: (&Hit, [f64; 2]), a
         }
         (Hit::Plate, grab) => {
             let mut moved = base.clone();
-            let left = shift(&mut moved, face, snap.step(at[0] - grab[0]), snap.step(at[1] - grab[1]), vals)?;
+            let left = shift(&mut moved, snap.step(at[0] - grab[0]), snap.step(at[1] - grab[1]), vals)?;
             *work = moved;
             stayed(left)
         }
@@ -507,15 +509,10 @@ fn paint(
         painter.text(pos2(o.x + 4.0, rect.bottom() - 4.0), egui::Align2::LEFT_BOTTOM, "CL", micro.clone(), t.text_dim);
         painter.text(pos2(rect.right() - 4.0, o.y - 3.0), egui::Align2::RIGHT_BOTTOM, "CL", micro.clone(), t.text_dim);
     }
-    // The other plate under this one: its outline dashed, its holes dotted at its own size.
-    if params.get("face_plate").is_some()
-        && let Some(o) = plate(params, !face, vals)
-    {
-        painter.extend(Shape::dashed_line(&closed(screen(outline(&o))), Stroke::new(1.2, t.accent), 7.0, 4.0));
-        let (r, slot) = hole_size(params, !face, vals);
-        for h in all.iter().flatten() {
-            painter.extend(Shape::dashed_line(&closed(screen(slot_outline(h, r, slot))), Stroke::new(1.2, t.text_dim), 2.0, 3.0));
-        }
+    // The other plate under this one: its outline dashed.
+    let other = plate(params, !face, vals).filter(|_| params.get("face_plate").is_some());
+    if let Some(o) = &other {
+        painter.extend(Shape::dashed_line(&closed(screen(outline(o))), Stroke::new(1.2, t.accent), 7.0, 4.0));
     }
     let p = plate(params, face, vals).unwrap_or_default();
     let fill = t.accent.gamma_multiply(if face { 0.1 } else { 0.2 });
@@ -570,6 +567,14 @@ fn paint(
             painter.line_segment([c - vec2(0.0, e), c + vec2(0.0, e)], Stroke::new(0.8, t.text_dim));
         }
         painter.text(top_right, egui::Align2::LEFT_BOTTOM, (i + 1).to_string(), micro.clone(), t.text_dim);
+    }
+    // The other plate's holes dotted at its own size, over this plate's: drawn under them, this
+    // plate's filled holes hid any that were no larger.
+    if other.is_some() {
+        let (r, slot) = hole_size(params, !face, vals);
+        for h in all.iter().flatten() {
+            painter.extend(Shape::dashed_line(&closed(screen(slot_outline(h, r, slot))), Stroke::new(1.2, t.text_dim), 2.0, 3.0));
+        }
     }
     // Where the Hole tool puts the next hole.
     if let Some(g) = guide.filter(|g| g.hole.is_none()) {
