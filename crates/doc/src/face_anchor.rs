@@ -311,7 +311,8 @@ impl Document {
                 if renew(&mut anchor.target, &format!("feature {}", f.name))
                     && let Some(old) = old
                 {
-                    let Some(new) = doc.anchor_canonical_plane(anchor, f.component, after) else {
+                    let today = FaceAnchor { old_kernel_frame: false, ..anchor.clone() };
+                    let Some(new) = doc.anchor_canonical_plane(&today, f.component, after) else {
                         flat_lost.push(format!(
                             "feature {}: {} `{}` on `{}` no longer exists as a flat face",
                             f.name,
@@ -330,6 +331,7 @@ impl Document {
                         let along = new.to_local(new.origin + x);
                         anchor.coordinates = [at.x, at.y];
                         anchor.x_axis = [along.x, along.y];
+                        anchor.old_kernel_frame = false;
                     }
                 }
             }
@@ -674,8 +676,24 @@ impl Document {
     fn anchor_canonical_plane(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Option<Plane> {
         let body = self.anchored_body(state, &anchor.target)?;
         let (indices, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
-        let plane = self.anchor_face_plane(body, *indices.first()?, anchor.target.certificate.as_ref(), anchor.moved_frame)?;
-        map_plane(&anchor.source_to_author(self, author, body).ok()?, &plane).ok()
+        let first = *indices.first()?;
+        let plane = self.anchor_face_plane(body, first, anchor.target.certificate.as_ref(), anchor.moved_frame)?;
+        self.anchor_frame(anchor, author, body, first, &plane).ok()
+    }
+
+    /// The face plane `plane` of the anchor's face `first` in the author's frame, in the frame its
+    /// coordinates were saved in ([`FaceAnchor::old_kernel_frame`]).
+    fn anchor_frame(&self, anchor: &FaceAnchor, author: u64, body: &ModelBody, first: usize, plane: &Plane) -> Result<Plane> {
+        let canonical = map_plane(&anchor.source_to_author(self, author, body)?, plane)?;
+        if anchor.old_kernel_frame
+            && matches!(anchor.target.certificate, Some(crate::config::FaceCertificate::Imported { .. }))
+            && !body.body.face_forward(first)
+        {
+            // 0.30.1 read the reversed plane (u, v) as (v, u); today's reads it as (u, -v).
+            return Plane::new(canonical.origin, -canonical.y, canonical.x)
+                .ok_or_else(|| DocError::Invalid("attached sketch basis is degenerate".into()));
+        }
+        Ok(canonical)
     }
 
     pub fn resolve_face_anchor(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Result<Plane> {
@@ -750,12 +768,7 @@ impl Document {
                 return Err(DocError::Invalid("attached face pieces no longer share one oriented plane".into()));
             }
         }
-        let mut canonical = map_plane(&anchor.source_to_author(self, author, body)?, &plane)?;
-        if anchor.old_kernel_frame && matches!(certificate, Some(crate::config::FaceCertificate::Imported { .. })) && !body.body.face_forward(first) {
-            // 0.30.1 read the reversed plane (u, v) as (v, u); today's reads it as (u, -v).
-            canonical = Plane::new(canonical.origin, -canonical.y, canonical.x)
-                .ok_or_else(|| DocError::Invalid("attached sketch basis is degenerate".into()))?;
-        }
+        let canonical = self.anchor_frame(anchor, author, body, first, &plane)?;
         let origin = canonical.origin + canonical.x * anchor.coordinates[0] + canonical.y * anchor.coordinates[1];
         let x = canonical.x * anchor.x_axis[0] + canonical.y * anchor.x_axis[1];
         let plane =
