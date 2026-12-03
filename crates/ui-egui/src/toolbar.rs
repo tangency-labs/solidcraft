@@ -3755,7 +3755,7 @@ mod header_report_tests {
             count = "2",
             warning = "Pin: written as its mesh, without its name or colour"
         );
-        assert_eq!(line, expected + &skipped);
+        assert_eq!(line, expected + skipped.as_str());
         assert!(!error, "a warning, not a failure");
         let messages: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
         assert!(messages.iter().any(|m| m.contains("Pin: written as its mesh")), "{messages:?}");
@@ -3787,7 +3787,7 @@ mod header_report_tests {
         let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
         let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
         let expected = tr!(language, "ui.exported_with_warnings", path = &path, count = "1", warning = &stitch);
-        assert_eq!(line, expected + &skipped);
+        assert_eq!(line, expected + skipped.as_str());
     }
 
     /// New designs are saved as `.sc`. A design opened from a `.solidcraft` file is saved back to
