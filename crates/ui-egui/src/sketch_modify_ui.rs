@@ -424,9 +424,10 @@ pub(crate) fn pick_candidate(d: &Dialog, session: &solidcraft_engine::Session, h
 /// The selection a hit adds to the Entities list although another input is active: the commands
 /// whose first input is that shared list (Mirror, Move/Copy, Scale, Transform, the patterns) take
 /// a curve, point or region the active input refuses there, so one clicked after the window
-/// moved on to the mirror line, centre or direction joins the others instead of being dropped
-/// without a word (#11700).
-fn entities_candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) -> Option<Sel> {
+/// automatically moved on to the mirror line, centre or direction joins the others instead of
+/// being dropped without a word (#11700). Once the user explicitly activates that input
+/// (`d.awaiting_pick`), clicks stay with it instead of adding to Entities (#25647).
+pub(crate) fn entities_candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) -> Option<Sel> {
     let active = session.active_sketch?;
     let shared = matches!(
         &d.kind,
@@ -434,7 +435,7 @@ fn entities_candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hi
             Mod::Scale { .. } | Mod::Mirror | Mod::Move { .. } | Mod::Transform { .. } | Mod::PatternRect { .. } | Mod::PatternCirc { .. }
         )
     );
-    if !shared || d.active == 0 {
+    if !shared || d.active == 0 || d.awaiting_pick {
         return None;
     }
     if let Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } = hit

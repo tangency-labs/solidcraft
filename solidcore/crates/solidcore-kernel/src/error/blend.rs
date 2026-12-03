@@ -3417,6 +3417,12 @@ mod tests {
             (R::NotOneTangentChain, ErrorKind::NotARemovableFillet),
             (R::OppositeEdgeNotTangent, ErrorKind::NotARemovableFillet),
             (R::NoTangentEdge, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesAmbiguous, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesUndecided, ErrorKind::NotARemovableFillet),
+            (
+                R::ChamferNeighboursNotCoaxial,
+                ErrorKind::NotARemovableFillet,
+            ),
             (R::EdgeWithoutTwoVertices, ErrorKind::NotARemovableFillet),
             (R::EdgeNotBetweenTwoFaces, ErrorKind::NotARemovableFillet),
             (R::TangentFaceNotBSpline, ErrorKind::NotARemovableFillet),
@@ -5134,6 +5140,16 @@ mod tests {
             (
                 RemovalStop::SharpDropStopped,
                 ErrorKind::NotConverged,
+                SM_ERR,
+            ),
+            (
+                RemovalStop::SharpEdgeDropStopped,
+                ErrorKind::NotConverged,
+                SM_ERR,
+            ),
+            (
+                RemovalStop::SharpEdgeOffItsFaces,
+                ErrorKind::NotWithinTolerance,
                 SM_ERR,
             ),
             (RemovalStop::SideEdgeDropFailed, ErrorKind::Failed, SM_ERR),

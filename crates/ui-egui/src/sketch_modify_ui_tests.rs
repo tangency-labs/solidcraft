@@ -1652,3 +1652,86 @@ fn starting_a_drawing_tool_closes_the_open_sketch_window() {
     let (x, y) = (span(ends.iter().map(|p| p.x).collect()), span(ends.iter().map(|p| p.y).collect()));
     assert!((x - 20.0).abs() < 1e-6 && (y - 30.0).abs() < 1e-6, "typed 20 by 30, drawn {x} by {y}");
 }
+
+/// #25647: with Direction or Direction 2 active in Sketch Rectangular Pattern, clicking a
+/// straight sketch line (even near a point or adjacent arc) or an origin axis (even inside a
+/// closed profile) fills Direction / Direction 2 instead of adding to Entities, and an explicit
+/// Direction activation never silently diverts rejected clicks into Entities.
+#[test]
+fn rectangular_pattern_direction_picks_never_fall_into_entities() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    // Closed rectangle straddling the Y axis, with a straight line on y = 0 and a straight right
+    // edge at x = 15, plus an arc ending on that right edge and a circle on the left to pattern.
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [-15, 0], "p1": [15, 30]})).unwrap();
+    let arc = h.app.run("sketch.arc.three_point", json!({"start": [15, 25], "end": [15, 5], "through": [11, 15]})).unwrap()["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let circle = h.app.run("sketch.circle.center", json!({"center": [-28, 15], "radius": 4})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+    h.settle();
+    let sketch = h.app.session.active_sketch.unwrap();
+    let line_id = |h: &Harness, check: fn((f64, f64), (f64, f64)) -> bool| {
+        let st = h.app.session.model.state();
+        let sk = &st.sketch(sketch).unwrap().sketch;
+        sk.curves
+            .iter()
+            .find(|c| {
+                matches!(
+                    c.kind,
+                    solidcraft_engine::sketch::CurveKind::Line { a, b }
+                        if check((sk.points[a].pos.x, sk.points[a].pos.y), (sk.points[b].pos.x, sk.points[b].pos.y))
+                )
+            })
+            .unwrap()
+            .id
+            .clone()
+    };
+    let right_line = line_id(&h, |a, b| (a.0 - 15.0).abs() < 1e-6 && (b.0 - 15.0).abs() < 1e-6);
+    let bottom_line = line_id(&h, |a, b| a.1.abs() < 1e-6 && b.1.abs() < 1e-6);
+
+    h.step(&json!({"start": "sketch.pattern.rectangular"})).unwrap();
+    h.step(&json!({"click": {"sketch": [-32, 15]}})).unwrap();
+    let entity = Sel::SketchCurve { id: circle.clone(), sketch: None };
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![entity.clone()]);
+
+    // Explicitly click the Direction field.
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Direction"}})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 1);
+    assert!(h.app.dialog.as_ref().unwrap().awaiting_pick);
+
+    // While Direction explicitly awaits a pick, clicking a non-straight curve or profile must not
+    // silently add it to Entities.
+    h.step(&json!({"click": {"sketch": [11, 15]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![entity.clone()], "arc {arc} must not be added to Entities while awaiting Direction");
+    assert!(d.inputs[1].items.is_empty());
+    assert_eq!(d.active, 1);
+
+    // Clicking the right line right at the arc's endpoint (where a SketchPoint, the arc, and
+    // the straight line are all under the cursor) fills Direction with the straight line.
+    h.step(&json!({"click": {"sketch": [15, 5]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![entity.clone()], "Entities must remain unchanged");
+    assert_eq!(d.inputs[1].items, vec![Sel::SketchCurve { id: right_line, sketch: None }]);
+    assert_eq!(d.active, 2, "picking Direction advances to Direction 2");
+
+    // Direction 2 is now active (without awaiting_pick): clicking the Y origin axis inside the
+    // closed rectangle profile must pick the Y axis for Direction 2 instead of adding the profile
+    // to Entities.
+    h.step(&json!({"click": {"sketch": [0, 15]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![entity.clone()], "profile under origin axis must not be added to Entities");
+    assert_eq!(d.inputs[2].items, vec![Sel::Axis { name: "Y".into() }]);
+
+    // Explicitly activate Direction 2 and click the bottom sketch line right at the origin point:
+    // Direction 2 updates to that line and Entities stays untouched.
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Direction 2"}})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 2);
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![entity], "origin point on line must not be added to Entities");
+    assert_eq!(d.inputs[2].items, vec![Sel::SketchCurve { id: bottom_line, sketch: None }]);
+}

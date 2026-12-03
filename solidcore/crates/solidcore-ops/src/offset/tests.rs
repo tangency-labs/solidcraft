@@ -5551,9 +5551,10 @@ mod drafts {
     /// the round put back ran into the boss: refused ("no room", or a bare status), or built
     /// with the round stopping at the boss's wall, the material under the boss left on
     /// (SolidCraft's cylinder, boss at rho 15: 2.947 too much). The cylinder as
-    /// [`make_cylinder`] builds it is still refused, as with a boss the round never reaches
-    /// ([`a_boss_the_round_never_reaches_stays_on_the_top_as_before`]): the local operation's
-    /// boolean fails at its seam's vertex on the top's rim. The refusal now names the step.
+    /// [`make_cylinder`] builds it (its seams at +x) gives the same body too, as with a boss
+    /// the round never reaches ([`a_boss_the_round_never_reaches_stays_on_the_top_as_before`]):
+    /// it was refused while taking the round off failed at its seam's vertex on the top's rim,
+    /// and the round's removal now goes across that vertex.
     #[test]
     fn a_boss_the_round_reaches_only_once_the_sides_lean_in_stays_on_the_top() {
         all_fixes();
@@ -5623,12 +5624,6 @@ mod drafts {
             // (an older failure's detail is not this call's)
             drop(crate::session::take_failure_detail());
             let r = draft(&b, &o, &sides, [0.0; 3], Z, Z, THREE);
-            if part == "cylinder" {
-                if !matches!(r, Err(Error::BlendsNotFollowed { .. })) {
-                    wrong.push(format!("{part} {at:?}: {r:?}, want a named refusal"));
-                }
-                continue;
-            }
             if let Err(e) = r {
                 wrong.push(format!(
                     "{part} {at:?}: {e:?} ({:?})",
@@ -5655,9 +5650,9 @@ mod drafts {
     /// joined on, as when the boss is reached: [`ROUNDED_DRAFTED_BLOCK`] or
     /// [`ROUNDED_RIM_IN`], and pi 2.4^2 4.8, valid at every check level, as before #25310:
     /// the draft leaves such a boss where it is and never takes it off. The cylinder as
-    /// [`make_cylinder`] builds it (its seams at +x) is refused there, before and after: the
-    /// local operation's boolean fails at the seam's vertex on the top's rim once the round is
-    /// off. The refusal now names the step instead of the kernel's bare status.
+    /// [`make_cylinder`] builds it (its seams at +x) gives the same body, valid at every check
+    /// level: it was refused while taking the round off failed at the seam's vertex on the
+    /// top's rim, and the round's removal now goes across that vertex.
     #[test]
     fn a_boss_the_round_never_reaches_stays_on_the_top_as_before() {
         all_fixes();
@@ -5722,12 +5717,6 @@ mod drafts {
                     .collect()
             };
             let r = draft(&b, &o, &sides, [0.0; 3], Z, Z, THREE);
-            if part == "cylinder" {
-                if !matches!(r, Err(Error::BlendsNotFollowed { .. })) {
-                    wrong.push(format!("{part} {at:?}: {r:?}, want a named refusal"));
-                }
-                continue;
-            }
             if let Err(e) = r {
                 wrong.push(format!("{part} {at:?}: {e:?}"));
                 continue;
@@ -7718,6 +7707,90 @@ fn a_circle_to_rectangle_loft_shells_open_at_both_ends() {
     }
 }
 
+/// #25014: an ellipse (semi-axes 30 and 20, as a rational quadratic B-spline) extruded 25 along
+/// z, its side drafted `draft` inward (radians) about the bottom (the Draft, as the issue
+/// builds it), shelled closed at `wall`. A side drafted inward from the bottom is, at height z,
+/// the outline offset inward by z tan(draft), and its inward offset by the wall is the same
+/// family at z tan(draft) + wall / cos(draft) (the issue's derivation). For an inward offset d
+/// below the outline's least radius of curvature (20^2 / 30 = 13.3 here; d is at most 3.2) the
+/// area is Steiner's `A(d) = A0 - L d + pi d^2`, `A0 = 600 pi`, L the ellipse's length
+/// (quadrature). So the shell is
+/// `int_0^25 A(z t) dz - int_wall^(25 - wall) A(z t + wall / cos(draft)) dz`, both polynomials
+/// in z. The drafted side and its offset are certified B-spline approximations, so the shell's
+/// volume is held to 1e-6 relative (the undrafted spline of the issue built within 8e-8 of its
+/// closed form).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn drafted_ellipse_shell(draft: f64, wall: f64) -> f64 {
+    let (a, b, h) = (30.0_f64, 20.0_f64, 25.0_f64);
+    let length = integral(0.0, 2.0 * PI, |th| {
+        let (s, c) = det::sin_cos(th);
+        (a * a * s * s + b * b * c * c).sqrt()
+    });
+    let t = det::tan(draft);
+    // int A(t z + e) dz from z0 to z1
+    let area = |z0: f64, z1: f64, e: f64| {
+        let g = |z: f64| {
+            600.0 * PI * z - length * (t * z * z / 2.0 + e * z)
+                + PI * (t * t * z * z * z / 3.0 + t * e * z * z + e * e * z)
+        };
+        g(z1) - g(z0)
+    };
+    area(0.0, h, 0.0) - area(wall, h - wall, wall / det::cos(draft))
+}
+
+#[test]
+fn a_drafted_spline_extrusion_shells_closed_to_its_offset_family() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let (a, b) = (30.0, 20.0);
+    let ellipse = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [a, 0.0, 0.0, 1.0],
+            [a, b, 0.0, r],
+            [0.0, b, 0.0, 1.0],
+            [-a, b, 0.0, r],
+            [-a, 0.0, 0.0, 1.0],
+            [-a, -b, 0.0, r],
+            [0.0, -b, 0.0, 1.0],
+            [a, -b, 0.0, r],
+            [a, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ],
+    };
+    let z = [0.0, 0.0, 1.0];
+    // undrafted first: the same closed form at t = 0, against a body that builds today
+    for (draft, wall) in [(0.0, 1.9), (3.0 * PI / 180.0, 1.9), (3.0 * PI / 180.0, 1.0)] {
+        let part = extrude(
+            std::slice::from_ref(&ellipse),
+            z,
+            25.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        // as the issue builds it: the side (the face that is not flat in z) drafted about the
+        // bottom, pulled along z
+        if draft != 0.0 {
+            let o = part.own_order();
+            let side = face(&part, &o, |bx| bx.max().z - bx.min().z > 1.0);
+            crate::offset::draft(&part, &o, &[side], [0.0; 3], z, z, draft).unwrap();
+        }
+        let o = part.own_order();
+        shell(&part, &o, &[], -wall)
+            .unwrap_or_else(|e| panic!("draft {draft}, wall {wall}: {e:?}"));
+        let want = drafted_ellipse_shell(draft, wall);
+        let got = volume(&part);
+        assert!(
+            rel(got, want) < 1e-6,
+            "draft {draft}, wall {wall}: {got} vs {want}"
+        );
+    }
+}
+
 /// #25015: a 0.48 cube on a 1000 x 200 plate turned 45 degrees about its vertical axis, its +X
 /// corner 0.00001 past the plate's +X edge, shelled closed at 0.24, half the cube's width. The
 /// issue's part is a 1000 x 200 x 1 plate split at z = 0.5, the upper part shelled; the same
@@ -7936,5 +8009,36 @@ fn a_round_ended_plate_shells_past_its_opening_mitre() {
                 "opening {opening}, wall {t}: {got} vs {expected}"
             );
         }
+    }
+}
+
+/// #25577: rotating a rim notch cannot change the shell's volume. The expected
+/// value integrates disc sections less their circular lens, as derived in the issue.
+#[test]
+fn a_cut_sphere_notched_beside_its_meridian_shells_like_a_rotated_notch() {
+    crate::test_corpus::rig_fixes();
+    for base in [
+        [15.87516142891883, 1.9948056561399259, 0.0],
+        [14.041320990245964, 7.670808617667248, 0.0],
+    ] {
+        let sphere = make_sphere([0.0; 3], 20.0).unwrap();
+        let cutter = make_box([-30.0, -30.0, 12.0], [60.0, 60.0, 20.0]).unwrap();
+        let cut = crate::boolean::boolean(sphere, cutter, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let notch = make_cylinder(base, 2.0, 12.0).unwrap();
+        let body = crate::boolean::boolean(cut, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let top = face(&body, &o, |bx| {
+            (bx.min().z - 12.0).abs() < 1e-9 && (bx.max().z - 12.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -0.8).unwrap();
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+        assert!(body.is_manifold_solid().unwrap());
+        let got = volume(&body);
+        assert!((got - 3_235.719_686).abs() < 1e-5, "base {base:?}: {got}");
     }
 }
