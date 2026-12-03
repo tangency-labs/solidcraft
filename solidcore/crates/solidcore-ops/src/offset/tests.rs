@@ -7185,6 +7185,7 @@ fn a_boss_crossing_a_rounds_edge_on_the_open_face_is_refused_naming_the_tangent_
 /// So 16556.589842 at x = 13 (clear), 13.5999 and 13.59999 (0.0001 and 0.00001 inside the
 /// circle) and 13.6 (touching it).
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
     all_fixes();
     let part =

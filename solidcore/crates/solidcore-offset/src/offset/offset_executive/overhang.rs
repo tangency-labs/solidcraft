@@ -29,7 +29,7 @@
 use crate::error::Result;
 use crate::geom::tol::ANG_TOL_DEG;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
+use crate::math::{det, Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::face_normal_at_vertex;
 use crate::surface::surface::p2::SurfaceKind;
@@ -93,7 +93,7 @@ pub(super) fn overhang_on_opening(
     b: &mut Brep,
     open: &[FaceId],
 ) -> Result<Option<Point3>> {
-    let parallel = ANG_TOL_DEG.to_radians().cos();
+    let parallel = det::cos(ANG_TOL_DEG.to_radians());
     for &o in open {
         let Some((on_o, out_o)) = outward_plane(b, o)? else {
             continue;
