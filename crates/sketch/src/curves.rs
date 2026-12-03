@@ -5,7 +5,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
-use solidcraft_kernel::api::record::Vec2;
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 /// Polyline samples per spline span / conic / ellipse quarter.
 const SPAN_SAMPLES: usize = 24;
@@ -269,6 +269,26 @@ pub fn bezier_distance(b: &[Vec2; 4], q: Vec2) -> f64 {
         }
         prev_t = t;
         prev_s = s;
+    }
+    best
+}
+
+/// Distance from `q` to the cubic Bézier `b` in space, sampled finely.
+pub fn bezier_distance3(b: &[Vec3; 4], q: Vec3) -> f64 {
+    const STEPS: usize = 32;
+    let at = |t: f64| {
+        let s = 1.0 - t;
+        b[0] * (s * s * s) + b[1] * (3.0 * t * s * s) + b[2] * (3.0 * t * t * s) + b[3] * (t * t * t)
+    };
+    let mut best = f64::INFINITY;
+    let mut prev = at(0.0);
+    for i in 1..=STEPS {
+        let next = at(i as f64 / STEPS as f64);
+        let d = next - prev;
+        let l2 = d.len2();
+        let t = if l2 > 0.0 { ((q - prev).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        best = best.min(q.dist(prev + d * t));
+        prev = next;
     }
     best
 }

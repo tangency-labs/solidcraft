@@ -4,8 +4,8 @@
 
 use std::collections::BTreeMap;
 
+use solidcraft_feature_fabrication::tab_slot_body::{self as kernel_ts, Layout, Plane, TabSlotSpec};
 use solidcraft_kernel::Body;
-use solidcraft_kernel::tab_slot::{self as kernel_ts, Layout, Plane, TabSlotSpec};
 
 use super::{ModelState, append_warning, val};
 use crate::expr::{Kind, Value};
@@ -162,7 +162,7 @@ fn slot_relief(
     tab_roots: Option<bool>,
     diameter: impl Fn(&str) -> Result<f64>,
 ) -> Result<Option<kernel_ts::SlotRelief>> {
-    use solidcraft_kernel::dogbone as db;
+    use solidcraft_feature_fabrication::dogbone as db;
     let Some(relief) = relief else { return Ok(None) };
     let Some(d) = bit_diameter else {
         return Err(DocError::Invalid("the router bit's diameter is needed for slot reliefs".into()));
@@ -677,7 +677,7 @@ mod tests {
     /// relief without a bit diameter is refused, and the style, side and roots reach the spec.
     #[test]
     fn tab_slot_spec_of_takes_a_router_relief() {
-        use solidcraft_kernel::dogbone as db;
+        use solidcraft_feature_fabrication::dogbone as db;
         assert!(spec(serde_json::json!({"clearance": "0.1"})).unwrap().relief.is_none());
         assert!(spec(serde_json::json!({"clearance": "0.1", "bit_diameter": "3"})).unwrap().relief.is_none());
         let err = spec(serde_json::json!({"clearance": "0.1", "relief": "dogbone"})).unwrap_err().to_string();

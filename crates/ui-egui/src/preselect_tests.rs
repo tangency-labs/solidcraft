@@ -5633,12 +5633,13 @@ fn a_pipe_is_hollow_when_its_window_says_so() {
     let Kind::Pipe { wall, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     wall.clear();
     assert!(apply_commands(&app, &d).is_err(), "a hollow pipe without a wall");
-    // A thickness the window holds is the pipe's wall, and it is never dropped.
+    // Solid ignores the inactive thickness and keeps the hollow draft.
     let Kind::Pipe { hollow, wall, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     *hollow = 0;
     *wall = "2 mm".into();
     let cmds = apply_commands(&app, &d).unwrap();
-    assert_eq!(cmds[0].1["wall"], "2 mm", "{:?}", cmds[0].1);
+    assert!(cmds[0].1.get("wall").is_none());
+    assert!(matches!(&d.kind, Kind::Pipe { wall, .. } if wall == "2 mm"));
 }
 
 #[test]
@@ -6455,44 +6456,62 @@ fn move_features_to_component_takes_the_selected_features() {
     assert_ne!(component_of(&app, cylinder), part, "an unselected one stays");
 }
 
-/// Vertex Chamfer started from the ribbon cuts the selected corners; with no vertex selected it
-/// says what to select instead of the command's "`vertices` must be a list of 1...1000 points"
-/// (#24590).
+/// #25827: Vertex Chamfer opens its panel with the selected corners and cuts nothing until OK,
+/// by the distance typed there; the finished feature opens in the same panel.
 #[test]
-fn vertex_chamfer_takes_the_selected_vertices() {
-    let mut app = app_with(json!([
-        {"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"V"}}
-    ]));
-    let count = |app: &crate::SolveApp| app.session.doc.features.len();
-    let features = count(&app);
+fn vertex_chamfer_asks_for_its_distance_before_cutting() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "V"})).unwrap();
+    let count = |h: &crate::scenario::Harness| h.app.session.doc.features.len();
+    let features = count(&h);
+    h.app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(10.0, 10.0, 10.0) }];
+    h.app.start("solid.vertex_chamfer");
+    h.frames(3);
+    assert_eq!(count(&h), features, "nothing is cut yet: {:?}", h.app.status);
+    let d = h.app.dialog.as_mut().expect("the panel is open");
+    assert_eq!(d.inputs[0].items.len(), 1, "with the selected corner");
+    let crate::dialogs::Kind::VertexChamfer { distance, .. } = &mut d.kind else { panic!("not its panel") };
+    *distance = "3 mm".into();
+    h.frames(2);
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    assert_eq!(count(&h), features + 1, "OK cuts the corner: {:?} {:?}", h.app.status, h.app.dialog.as_ref().map(|d| &d.error));
+    let feature = h.app.session.doc.features.last().unwrap();
+    let solidcraft_engine::doc::FeatureKind::VertexChamfer { distance, .. } = &feature.kind else { panic!("{:?}", feature.kind) };
+    assert_eq!(distance.to_string(), "3 mm");
 
-    app.session.selection.clear();
-    app.start("solid.vertex_chamfer");
-    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
-    assert!(error && status.contains("Select one or more corner vertices"), "{status}");
-    assert!(!status.contains("must be a list"), "{status}");
-    assert_eq!(count(&app), features, "nothing is added");
+    // Editing opens the same panel with the corner and the distance.
+    let (id, features) = (feature.id, count(&h));
+    h.app.edit_feature(id);
+    h.settle();
+    let d = h.app.dialog.as_ref().expect("the feature's panel");
+    let crate::dialogs::Kind::VertexChamfer { distance, distance2, .. } = &d.kind else { panic!("not its panel") };
+    assert_eq!((distance.as_str(), distance2.as_str(), d.inputs[0].items.len()), ("3 mm", "", 1));
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    assert_eq!(count(&h), features, "the edit adds no feature: {:?}", h.app.status);
+}
 
-    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(10.0, 10.0, 10.0) }];
-    app.start("solid.vertex_chamfer");
-    assert_eq!(count(&app), features + 1, "the selected corner is cut: {:?}", app.status);
-
-    // Cross-body vertex picks and >1000 selected vertices are refused upfront rather than
-    // silently filtering or truncating.
-    app.session.selection = vec![
-        Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) },
-        Sel::Vertex { body: "Other".into(), point: Vec3::new(20.0, 0.0, 0.0) },
-    ];
-    app.start("solid.vertex_chamfer");
-    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
-    assert!(error && status.contains("one body"), "{status}");
-    assert_eq!(count(&app), features + 1, "cross-body selection adds nothing");
-
-    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) }; 1001];
-    app.start("solid.vertex_chamfer");
-    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
-    assert!(error && status.contains("1000"), "{status}");
-    assert_eq!(count(&app), features + 1, ">1000 selection adds nothing");
+/// #25827: a bare number typed in an inch design is inches in all three distances.
+#[test]
+fn vertex_chamfer_distances_are_read_in_the_design_unit() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("solid.box", json!({"length": "1 in", "width": "1 in", "height": "1 in", "body_name": "V"})).unwrap();
+    h.app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(25.4, 25.4, 25.4) }];
+    h.app.start("solid.vertex_chamfer");
+    h.frames(3);
+    let d = h.app.dialog.as_mut().expect("the panel is open");
+    let crate::dialogs::Kind::VertexChamfer { distance, distance2, distance3 } = &mut d.kind else { panic!("not its panel") };
+    (*distance, *distance2, *distance3) = ("0.1".into(), "0.2".into(), "0.3".into());
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    let feature = h.app.session.doc.features.last().unwrap();
+    let solidcraft_engine::doc::FeatureKind::VertexChamfer { distance, distance2, distance3, .. } = &feature.kind else {
+        panic!("{:?} {:?}", feature.kind, h.app.status)
+    };
+    let typed = [Some(distance), distance2.as_ref(), distance3.as_ref()].map(|e| e.map(ToString::to_string));
+    assert_eq!(typed, ["0.1 in", "0.2 in", "0.3 in"].map(|s| Some(s.to_string())));
 }
 
 /// A finished sketch is drawn depth-tested, so a point or curve of one that a body hides is not
