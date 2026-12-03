@@ -405,6 +405,7 @@ impl Harness {
             || crate::open_meshing::active(&self.app)
             || self.app.stand_up_later.is_some()
             || self.app.op_check.busy()
+            || crate::pattern_skip::busy(&self.app)
             || !crate::drawing_jobs::idle(&self.app))
             && began.elapsed() < std::time::Duration::from_secs(120)
         {
