@@ -20,6 +20,11 @@
 //!   setup. A plane square to a setup at the body's lowest level along it, the stock's
 //!   underside, is not one;
 //! - two opposite parallel planar faces closer than `min_wall_mm` make a `thin_wall` (warning);
+//! - two opposite parallel planar walls facing each other along a reachable setup with clear air
+//!   between them narrower than the smallest shop cutter (`tool_diameters_mm`, error) — or twice
+//!   `min_internal_radius_mm` when no cutters were given (warning) — make a `narrow_gap`, and
+//!   machinable gaps also ask for the largest shop cutter that fits their width in
+//!   `required_tools_mm` (#25862);
 //! - with `tool_diameters_mm`, a radius R takes the largest cutter of at most 2 R, and one under
 //!   the smallest cutter is a `no_matching_tool` (error). Rounds of one radius (to a thousandth
 //!   of a millimetre) are one group; the smallest cutter is *orphan* when two or more cutters
@@ -75,12 +80,12 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.machinability"
          which stage 1 uses to approximate a five-axis machine's reach); min_internal_radius_mm?: smallest inside radius, default 1.5 (only corners whose axis runs \
          along a setup count; a sharp inside corner is radius 0); max_ld_ratio?: largest depth / (2 × radius), default 5; min_wall_mm?: thinnest wall, default 1.5 \
          (only opposite parallel planar faces are judged); tool_diameters_mm?: [mm] the shop's cutters, each inside radius R takes the largest of at most 2 R \
-         → machine, setups_used, bodies_checked, issues: [{kind: sharp_internal_corner | small_internal_radius | high_ld_ratio | undercut | thin_wall | no_matching_tool, \
-         severity: error | warning, body, face?, edge?, location: [x,y,z], measured_mm?, ratio?, limit?, setup_index?, message}], \
+         → machine, setups_used, bodies_checked, issues: [{kind: sharp_internal_corner | small_internal_radius | high_ld_ratio | undercut | thin_wall | narrow_gap | no_matching_tool, \
+         severity: error | warning, body, face?, faces?, edge?, location: [x,y,z], measured_mm?, ratio?, limit?, setup_index?, message}], \
          internal_radii: [{radius_mm, count, max_depth_mm, max_ld_ratio, min_tool_diameter_mm (2 × radius), matched_tool_mm?, faces: [{body, face}]}], \
          tool_rationalization: {required_tools_mm, orphan_radii: [{radius_mm, count, forced_tool_mm, next_larger_tool_mm, suggested_radius_mm, faces}]} (the smallest \
          cutter, asked for by at most two rounds and fewer than each other cutter), summary: {total_issues, errors, warnings, sharp_internal_corners, small_radii, \
-         high_ld, undercuts, thin_walls, no_matching_tools, machinable_in_setups (no undercut)}, shadows_checked, thin_walls_checked. An inside corner or radius is reported only when no other \
+         high_ld, undercuts, thin_walls, narrow_gaps, no_matching_tools, machinable_in_setups (no undercut)}, shadows_checked, thin_walls_checked, narrow_gaps_checked. An inside corner or radius is reported only when no other \
          setup is proven to reach it: clearing by an extra setup needs the shadow test (shadows_checked true; it is false when a face is a blend round, torus or spline, \
          or the body has very many faces, and then every inside corner along a setup is reported). A face is an undercut when no setup reaches it (facing the \
          cutter, and for planes and cylinders not shaded). Rounds kept as blend definitions (curved-edge rounds) are not seen",
@@ -164,24 +169,29 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
 
     let mut issues: Vec<Issue> = Vec::new();
     let mut groups: BTreeMap<i64, Group> = BTreeMap::new();
+    let mut gap_tools: Vec<f64> = Vec::new();
     let mut used: Vec<[f64; 3]> = Vec::new();
     let mut checked: Vec<String> = Vec::new();
     let mut shadows_checked = true;
     let mut thin_walls_checked = true;
+    let mut narrow_gaps_checked = true;
     let smallest_tool = tools.first().copied();
+    let max_gap = if smallest_tool.is_some() { MAX_LIMIT } else { (2.0 * min_radius).min(MAX_LIMIT) };
     for b in picked {
-        let found = kernel::analyse(&b.body, &setups, min_wall).map_err(|e| bad(cmd, e.to_string()))?;
+        let found = kernel::analyse(&b.body, &setups, min_wall, max_gap).map_err(|e| bad(cmd, e.to_string()))?;
         if used.is_empty() {
             used = found.setups.clone();
         }
         checked.push(b.name.clone());
         shadows_checked &= found.shadows;
         thin_walls_checked &= found.thin_walls_checked;
+        narrow_gaps_checked &= found.gaps_checked;
         let issue = |kind, severity, at: [f64; 3], message: String| Issue {
             kind,
             severity,
             body: b.name.clone(),
             face: None,
+            faces: None,
             edge: None,
             location: at,
             measured_mm: None,
@@ -308,6 +318,60 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
                 )
             });
         }
+        for g in &found.gaps {
+            if let Some(smallest) = smallest_tool {
+                if g.width + FIT < smallest {
+                    issues.push(Issue {
+                        face: g.faces.first().copied(),
+                        faces: Some(g.faces),
+                        measured_mm: Some(g.width),
+                        limit: Some(smallest),
+                        setup_index: Some(g.setup),
+                        ..issue(
+                            IssueKind::NarrowGap,
+                            Severity::Error,
+                            g.at,
+                            format!(
+                                "the gap between faces {} and {} along setup {} is {} mm wide: it needs a cutter of {} mm or smaller, and the smallest in the shop is {} mm",
+                                g.faces[0],
+                                g.faces[1],
+                                g.setup,
+                                mm(g.width),
+                                mm(g.width),
+                                mm(smallest)
+                            ),
+                        )
+                    });
+                } else if let Some(matched) = tools.iter().copied().rfind(|t| *t <= g.width + FIT) {
+                    gap_tools.push(matched);
+                }
+            } else {
+                let gap_limit = 2.0 * min_radius;
+                if g.width + FIT < gap_limit {
+                    issues.push(Issue {
+                        face: g.faces.first().copied(),
+                        faces: Some(g.faces),
+                        measured_mm: Some(g.width),
+                        limit: Some(gap_limit),
+                        setup_index: Some(g.setup),
+                        ..issue(
+                            IssueKind::NarrowGap,
+                            Severity::Warning,
+                            g.at,
+                            format!(
+                                "the gap between faces {} and {} along setup {} is {} mm wide, under the {} mm limit (twice the minimum inside radius): it needs a cutter of {} mm or smaller",
+                                g.faces[0],
+                                g.faces[1],
+                                g.setup,
+                                mm(g.width),
+                                mm(gap_limit),
+                                mm(g.width)
+                            ),
+                        )
+                    });
+                }
+            }
+        }
     }
 
     // The inside radii by size, each with the largest cutter that fits.
@@ -327,14 +391,19 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let rounds_of = |tool: f64| -> usize { internal_radii.iter().filter(|g| g.matched_tool_mm == Some(tool)).map(|g| g.count).sum() };
-    let mut required: Vec<f64> = internal_radii.iter().filter_map(|g| g.matched_tool_mm).collect();
+    let gaps_of = |tool: f64| -> usize { gap_tools.iter().filter(|t| **t == tool).count() };
+    let mut required: Vec<f64> = internal_radii.iter().filter_map(|g| g.matched_tool_mm).chain(gap_tools.iter().copied()).collect();
     required.sort_by(f64::total_cmp);
     required.dedup();
     let mut orphan_radii: Vec<OrphanRadius> = Vec::new();
     if let [smallest, others @ ..] = required.as_slice() {
         let asked = rounds_of(*smallest);
         let next = tools.iter().copied().find(|t| *t > *smallest + FIT);
-        let orphaned = !others.is_empty() && asked <= ORPHAN_MOST && others.iter().all(|t| asked < rounds_of(*t));
+        let orphaned = !others.is_empty()
+            && gaps_of(*smallest) == 0
+            && asked > 0
+            && asked <= ORPHAN_MOST
+            && others.iter().all(|t| asked < rounds_of(*t) + gaps_of(*t));
         if let (true, Some(next)) = (orphaned, next) {
             for g in internal_radii.iter().filter(|g| g.matched_tool_mm == Some(*smallest)) {
                 orphan_radii.push(OrphanRadius {
@@ -360,6 +429,7 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         high_ld: count(IssueKind::HighLdRatio),
         undercuts: count(IssueKind::Undercut),
         thin_walls: count(IssueKind::ThinWall),
+        narrow_gaps: count(IssueKind::NarrowGap),
         no_matching_tools: count(IssueKind::NoMatchingTool),
         machinable_in_setups: count(IssueKind::Undercut) == 0,
     };
@@ -369,6 +439,7 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         bodies_checked: checked,
         shadows_checked,
         thin_walls_checked,
+        narrow_gaps_checked,
         issues,
         internal_radii,
         tool_rationalization: ToolRationalization { required_tools_mm: required, orphan_radii },
