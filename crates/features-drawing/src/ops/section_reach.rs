@@ -4,17 +4,12 @@
 //! ([`crate::section_reach`]); ops converts records' numbers and forwards.
 
 use crate::section_reach::{self as kernel, CutPlane};
-use solidcore::geom::vector3d::Vec3;
-use solidcore_record::{Plane, Region2, Seg2};
+use solidcraft_kernel_api::{Plane, Region2, Seg2, Vec3};
 
 pub use crate::section_reach::JogEdge;
 
-fn v3(p: solidcore_record::Vec3) -> Vec3 {
-    Vec3::new(p.x, p.y, p.z)
-}
-
 fn plane(p: &Plane) -> CutPlane {
-    CutPlane { origin: v3(p.origin), x: v3(p.x), y: v3(p.y) }
+    CutPlane { origin: p.origin, x: p.x, y: p.y }
 }
 
 /// How far a box with half sizes `half`, its sides along the axes, reaches along the direction
@@ -41,41 +36,41 @@ pub fn faces_out_of(cut: &Plane, face: &Plane, tol: f64) -> bool {
 /// The lowest height above the cutting plane `cut` of the box with centre `centre` and half
 /// sizes `half` ([`CutPlane::box_lowest`]).
 #[must_use]
-pub fn box_lowest(cut: &Plane, centre: solidcore_record::Vec3, half: [f64; 3]) -> f64 {
-    plane(cut).box_lowest(v3(centre), half)
+pub fn box_lowest(cut: &Plane, centre: Vec3, half: [f64; 3]) -> f64 {
+    plane(cut).box_lowest(centre, half)
 }
 
 /// The depths on the first cutting plane `first` that the box with centre `centre` and half
 /// sizes `half` spans ([`CutPlane::box_depths`]).
 #[must_use]
-pub fn box_depths(first: &Plane, centre: solidcore_record::Vec3, half: [f64; 3]) -> [f64; 2] {
-    plane(first).box_depths(v3(centre), half)
+pub fn box_depths(first: &Plane, centre: Vec3, half: [f64; 3]) -> [f64; 2] {
+    plane(first).box_depths(centre, half)
 }
 
 /// Whether `p` lies on the side of the jog `jog` that the leg starting at `next_leg` is on
 /// ([`CutPlane::past_middle`]).
 #[must_use]
-pub fn on_next_leg_side(jog: &Plane, next_leg: solidcore_record::Vec3, p: solidcore_record::Vec3) -> bool {
-    plane(jog).past_middle(v3(p), v3(next_leg))
+pub fn on_next_leg_side(jog: &Plane, next_leg: Vec3, p: Vec3) -> bool {
+    plane(jog).past_middle(p, next_leg)
 }
 
 /// The depths on `first` of an edge's ends `a` and `b`, in that order, or none for ends `tol`
 /// apart at most ([`kernel::depth_span`]).
 #[must_use]
-pub fn depth_span(first: &Plane, a: solidcore_record::Vec3, b: solidcore_record::Vec3, tol: f64) -> Option<[f64; 2]> {
-    kernel::depth_span(&plane(first), v3(a), v3(b), tol)
+pub fn depth_span(first: &Plane, a: Vec3, b: Vec3, tol: f64) -> Option<[f64; 2]> {
+    kernel::depth_span(&plane(first), a, b, tol)
 }
 
 /// The depth spans on `first` of the material a cut face on `face` reaches a jog with at `at`:
 /// the straight sides of `material` (in `face`'s coordinates) along the jog
 /// ([`kernel::spans_at_jog`]).
 #[must_use]
-pub fn spans_at_jog(face: &Plane, material: &[Region2], at: solidcore_record::Vec3, first: &Plane, tol: f64) -> Vec<[f64; 2]> {
+pub fn spans_at_jog(face: &Plane, material: &[Region2], at: Vec3, first: &Plane, tol: f64) -> Vec<[f64; 2]> {
     let sides = material.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).filter_map(|seg| match *seg {
         Seg2::Line { a, b } => Some([[a.x, a.y], [b.x, b.y]]),
         _ => None,
     });
-    kernel::spans_at_jog(&plane(face), sides, v3(at), &plane(first), tol)
+    kernel::spans_at_jog(&plane(face), sides, at, &plane(first), tol)
 }
 
 /// The material a cut leg puts against a jog's edge between the depths `ends`

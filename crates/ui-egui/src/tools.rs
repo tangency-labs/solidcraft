@@ -604,7 +604,18 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             }
         }
         Kind::Pick(n) => {
-            let hits = curve_operands(tool.cmd, pick(app, proj, pos));
+            let mut hits = curve_operands(tool.cmd, pick(app, proj, pos));
+            // Another sketch's point is not one of this sketch's, whatever its id: it is
+            // projected here when nothing of this sketch is picked (#25579).
+            let active = app.session.active_sketch;
+            let foreign = |h: &Hit| matches!(h, Hit::SketchPoint { sketch, .. } if Some(*sketch) != active);
+            let foreign_point = hits.iter().find(|h| foreign(h)).cloned();
+            hits.retain(|h| !foreign(h));
+            // The curve under that point is the other sketch's too: its id would be read here.
+            if foreign_point.is_some() {
+                // An origin axis under it gives way too, as an axis does to a point.
+                hits.retain(|h| !matches!(h, Hit::Axis { .. }) && !matches!(h, Hit::SketchCurve { sketch, .. } if Some(*sketch) != active));
+            }
             // The active sketch's own entity first, then an origin axis; anything else of
             // the model is projected before the command uses it. A foreign sketch's curve
             // never reaches the command as a bare id: ids repeat from one sketch to the
@@ -632,7 +643,10 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     })
                     .map(|r| r.to_string())
             };
-            if let Some(id) = entity.or_else(model).or_else(|| if projects { project_pick(app, &hits).map(|(id, _)| id) } else { None })
+            if let Some(id) = entity
+                .or_else(model)
+                .or_else(|| foreign_point.filter(|_| projects).and_then(|h| project_pick(app, &[h])).map(|(id, _)| id))
+                .or_else(|| if projects { project_pick(app, &hits).map(|(id, _)| id) } else { None })
                 && !tool.picks.contains(&id)
             {
                 tool.picks.push(id);
@@ -1328,6 +1342,7 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
         Hit::Vertex { body, point } => Some((json!({"vertex": [point.x, point.y, point.z], "body": body}), "vertex")),
         Hit::Edge { body, mid, .. } => Some((json!({"edge": [mid.x, mid.y, mid.z], "body": body}), "edge")),
         Hit::SketchCurve { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "curve": id}), "curve")),
+        Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "point": id}), "vertex")),
         _ => None,
     })?;
     let v = match app.run("sketch.project", json!({"refs": [r]})) {

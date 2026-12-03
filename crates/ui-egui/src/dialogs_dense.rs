@@ -1929,6 +1929,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         }
         _ => {}
     }
+    // Loft and Surface Loft: the first and the last section's angle and strength (#16528).
+    if crate::loft_handles::applies(d) {
+        enter |= crate::loft_handles::rows(app, ui, d);
+    }
     // A Cut with bodies in several components lists the ones it may cut (#20647).
     crate::cut_bodies::rows(app, d, ui);
     enter
@@ -2181,7 +2185,7 @@ mod tests {
                 let ctx = egui::Context::default();
                 crate::fonts::setup_bundled_fonts(&ctx);
                 for frame in 0..3 {
-                    let output = ctx.run_ui(
+                    let mut output = ctx.run_ui(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0))),
                             time: Some(frame as f64 / 60.0),
@@ -2189,6 +2193,8 @@ mod tests {
                         },
                         |ui| measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, &mut false, &mut None),
                     );
+                    // Nothing is painted: drop the frame's texture changes.
+                    output.textures_delta.clear();
                     if frame != 2 {
                         continue;
                     }
