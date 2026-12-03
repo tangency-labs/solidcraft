@@ -2759,6 +2759,44 @@ fn a_solid_with_a_void_and_a_face_left_out_keeps_its_cavity() {
     assert_eq!(s.brep.regions[1], Region { shells: vec![1], void: true });
 }
 
+/// A solid with a void of no volume: a square at z = 5 written as two triangles on each side,
+/// all four faces round the diagonal they share, as FreeCAD writes a mesh's flat cavity
+/// (#15018's part has 242 of them). Two faces on one side of an edge in one plane have no radial
+/// order, and the solid was refused ("tangent faces do not determine a radial order"); the void
+/// bounds no material, so it is left out and the solid reads as its outer shell, with a note.
+#[test]
+fn a_void_of_no_volume_is_left_out() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &outer);
+    let ps: [V; 4] = [[2.0, 2.0, 5.0], [8.0, 2.0, 5.0], [8.0, 8.0, 5.0], [2.0, 8.0, 5.0]];
+    let vs: Vec<(u64, V)> = ps.iter().map(|p| (w.vertex(*p), *p)).collect();
+    let e01 = w.line_edge(vs[0], vs[1], true, 1.0);
+    let e12 = w.line_edge(vs[1], vs[2], true, 1.0);
+    let e23 = w.line_edge(vs[2], vs[3], true, 1.0);
+    let e30 = w.line_edge(vs[3], vs[0], true, 1.0);
+    let e02 = w.line_edge(vs[0], vs[2], true, 1.0);
+    let triangle = |w: &mut W, uses: [(u64, bool); 3], z: V| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane([5.0, 5.0, 5.0], z, [1.0, 0.0, 0.0]);
+        w.face(&[bound], plane, true)
+    };
+    let (up, down) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]);
+    let faces = [
+        triangle(&mut w, [(e01, true), (e12, true), (e02, false)], up),
+        triangle(&mut w, [(e02, true), (e23, true), (e30, true)], up),
+        triangle(&mut w, [(e02, true), (e12, false), (e01, false)], down),
+        triangle(&mut w, [(e30, false), (e23, false), (e02, false)], down),
+    ];
+    let inner = closed_shell(&mut w, &faces);
+    let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"));
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+    assert!(s.notes.iter().any(|n| n.starts_with("1 voids of no volume left out")), "{:?}", s.notes);
+}
+
 #[test]
 fn a_solid_with_a_void() {
     let mut w = W::default();
@@ -6495,6 +6533,103 @@ fn whole_turn_cone_faces_close_on_their_seam_beside_a_quarter_line() {
         })
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A drafted cone wall round 285° of its axis, closed across the rest by a ruled patch: its
+/// side edge at one end of the turn bulges 3° into the gap mid-way down (each side edge a cubic
+/// spline on the cone). The file's frame puts the wall across five quarters, so its frame is
+/// turned to where the wall starts: the bulge, not a vertex. The seam there touched that edge,
+/// whose fitted pcurve ([`Fitted`], as SMLib fits it) reaches past it: the check failed the face
+/// (an edge near its seam; in SolidCraft the loop came out a turn past the form, 1371 mm³). The
+/// same file with its cone's frame in the gap needs no turn.
+#[test]
+fn a_cone_face_whose_turned_frame_starts_inside_an_edge_keeps_its_loop_on_its_form() {
+    let text = include_str!("../tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step");
+    let read = |angle: f64| {
+        let r = read_solids_with(&p21::parse(&cone_frames_turned(text, angle)).unwrap(), &Fitted);
+        assert!(r.failures.is_empty(), "frame turned {angle}: {:?}", r.failures);
+        assert_eq!(r.solids.len(), 1, "frame turned {angle}");
+        let s = &r.solids[0];
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "frame turned {angle}: {report}");
+        body.mass_properties(1e-6).unwrap().volume
+    };
+    let (turned, in_gap) = (read(0.0), read((-130f64).to_radians()));
+    assert!((turned - in_gap).abs() < 1e-5 * in_gap, "{turned} vs {in_gap}");
+    assert!((in_gap - 3114.0).abs() < 1.0, "{in_gap}");
+}
+
+/// The same wall without the bulge (it starts at its rim vertex), its file's tolerance 0.01 mm:
+/// its form is a whole closed turn, and the frame turn put the seam through that vertex, along
+/// the side edge leaving it to within the edges' tolerance for a stretch. SMLib's check failed
+/// the face (SmFace test 31, a seam within it that no edge marks). The turn now puts the seam in
+/// the middle of the gap, as the file's frame in the gap does.
+#[test]
+fn a_cone_face_starting_at_a_vertex_on_a_whole_turn_form_gets_its_seam_in_its_gap() {
+    let text = include_str!("../tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step");
+    let read = |angle: f64| {
+        let r = read_solids_with(&p21::parse(&cone_frames_turned(text, angle)).unwrap(), &Fitted);
+        assert!(r.failures.is_empty(), "frame turned {angle}: {:?}", r.failures);
+        assert_eq!(r.solids.len(), 1, "frame turned {angle}");
+        let s = &r.solids[0];
+        let cone = s.brep.faces.iter().find(|f| matches!(f.surface, BSurface::Cone { .. })).unwrap();
+        let [u0, u1] = cone.domain[0];
+        assert!(u0 > 0.2 && u1 < 3.8, "frame turned {angle}: the seam touches the face, domain u {u0}..{u1}");
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "frame turned {angle}: {report}");
+        body.mass_properties(1e-6).unwrap().volume
+    };
+    let (turned, in_gap) = (read(0.0), read((-130f64).to_radians()));
+    assert!((turned - in_gap).abs() < 1e-5 * in_gap, "{turned} vs {in_gap}");
+    assert!((in_gap - 3099.6).abs() < 1.0, "{in_gap}");
+}
+
+/// A kernel fitting each missing pcurve as SMLib does, through points of its edge projected onto
+/// the face's form one after another: a C1 cubic through 256 of them (Catmull-Rom), whose control
+/// points reach a little past the curve where it turns, as a fitted spline's do.
+struct Fitted;
+
+impl Trims for Fitted {
+    fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        const N: usize = 256;
+        let on = SurfaceEval::new(face.nurbs.unwrap_or(face.surface)).map_err(|m| m.to_string())?;
+        let mut out = Vec::new();
+        for l in &face.loops {
+            let mut pcs = Vec::new();
+            for u in l {
+                if let Some(pc) = &u.pcurve {
+                    pcs.push(pc.clone());
+                    continue;
+                }
+                let e = face.edges.get(u.edge as usize).ok_or("edge")?;
+                let eval = CurveEval::new(e.nurbs.unwrap_or(e.curve)).map_err(|m| m.to_string())?;
+                let [t0, t1] = e.interval;
+                let mut p: Vec<[f64; 2]> = Vec::with_capacity(N + 1);
+                for i in 0..=N {
+                    let q = eval.point(t0 + (t1 - t0) * i as f64 / N as f64).ok_or("a point")?;
+                    p.push(on.project(q, p.last().copied(), f64::INFINITY).ok_or("a projection")?);
+                }
+                // Each piece's inner control points along the chord between its ends' neighbours.
+                let mut points = vec![p[0]];
+                let mut knots = vec![t0; 4];
+                for i in 0..N {
+                    let (before, after) = (p[i.saturating_sub(1)], p[(i + 2).min(N)]);
+                    points.push(std::array::from_fn(|d| p[i][d] + (p[i + 1][d] - before[d]) / 6.0));
+                    points.push(std::array::from_fn(|d| p[i + 1][d] - (after[d] - p[i][d]) / 6.0));
+                    points.push(p[i + 1]);
+                    let t = t0 + (t1 - t0) * (i + 1) as f64 / N as f64;
+                    knots.extend(if i + 1 == N { [t1; 4].to_vec() } else { vec![t; 3] });
+                }
+                pcs.push(Curve2::Spline { knots, points });
+            }
+            out.push(pcs);
+        }
+        Ok(out)
+    }
 }
 
 #[test]

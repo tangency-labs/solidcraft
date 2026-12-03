@@ -1079,6 +1079,65 @@ fn numbered_edge_projection_recovers_the_edge_between_whole_faces() {
     assert!(lost_one(&error, numbered), "{error}");
 }
 
+#[test]
+fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
+    let doc = ring();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let mut sketch = Sketch::default();
+    let at = |radius, turn: f64| {
+        let angle = turn * std::f64::consts::TAU;
+        Vec2::new(angle.cos(), angle.sin()) * radius
+    };
+    let mut sources = Vec::new();
+    let mut outputs = Vec::new();
+    for piece in 0..3 {
+        let start = f64::from(piece) / 3.;
+        let end = f64::from(piece + 1) / 3.;
+        let point = at(20., (start + end) * 0.5);
+        let source = LinkSource::Edge { body: "Ring".into(), at: Vec3::new(point.x, point.y, 5.) };
+        let arc = LinkGeom::Arc { c: Vec2::ZERO, a: at(20., start), b: at(20., end) };
+        let id = sketch.add_link(LinkKind::Project, source, &[arc]).unwrap();
+        sketch.links.last_mut().unwrap().edge_name = Some(format!("F2:side:l2#{}|F2:side:l3", piece + 1));
+        sources.push((sketch.curves[sketch.link_curves(&id)[0]].id.clone(), true));
+        let output = sketch.add_arc(Vec2::ZERO, at(19.5, start), at(19.5, end), [None; 3], None).unwrap();
+        outputs.push(sketch.curves[output].id.clone());
+    }
+    sketch.offsets.push(solidcraft_sketch::OffsetChain {
+        sources: sources.clone(),
+        outputs: outputs.clone(),
+        distance: 0.5,
+        closed: true,
+        topology: None,
+    });
+    sketch.refresh_offsets().unwrap();
+    for _ in 0..2 {
+        assert!(crate::project::refresh_links(&doc, &BTreeMap::new(), &state, &Plane::XY, &mut sketch).unwrap().is_empty());
+        for (id, _) in &sources {
+            let curve = sketch.curve_link_geom(sketch.curve_index(id).unwrap()).unwrap();
+            assert!(matches!(curve, LinkGeom::Arc { c, a, .. } if (a.dist(c) - 20.).abs() < 1e-8), "{id}: {curve:?}");
+        }
+        sketch.refresh_offsets().unwrap();
+        for id in &outputs {
+            let curve = sketch.curve_link_geom(sketch.curve_index(id).unwrap()).unwrap();
+            assert!(matches!(curve, LinkGeom::Arc { c, a, .. } if (a.dist(c) - 19.5).abs() < 1e-8), "{id}: {curve:?}");
+        }
+    }
+
+    // A saved arc on a different carrier, or one that did not contain the pick, cannot trim it.
+    for (radius, start, end) in [(19., 0., 0.25), (20., 0.5, 0.75)] {
+        let mut other = Sketch::default();
+        let source = LinkSource::Edge { body: "Ring".into(), at: Vec3::new(0., 20., 5.) };
+        let arc = LinkGeom::Arc { c: Vec2::ZERO, a: at(radius, start), b: at(radius, end) };
+        let id = other.add_link(LinkKind::Project, source, &[arc]).unwrap();
+        other.links[0].edge_name = Some("F2:side:l2#1|F2:side:l3".into());
+        crate::project::refresh_links(&doc, &BTreeMap::new(), &state, &Plane::XY, &mut other).unwrap();
+        let curve = other.curve_link_geom(other.link_curves(&id)[0]).unwrap();
+        assert!(matches!(curve, LinkGeom::Circle(_, radius) if (radius - 20.).abs() < 1e-8), "{curve:?}");
+    }
+}
+
 /// #21739: a 360° revolve saved by 0.45 had its turned seam side faces named after the wrong
 /// profile line (e.g. `l7` instead of `l2`), qualified by adjacent faces (`F2:side:l7#[F2:side:l4,F2:side:l3]|F2:side:l3`).
 /// In 0.48, each side face is named cleanly after its true profile line (`l2`), but the stored 0.45
