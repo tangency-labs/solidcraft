@@ -705,6 +705,25 @@ fn panel_host() -> SolidCraftHost {
 }
 
 #[test]
+fn a_panel_declared_hidden_waits_for_show_panel() {
+    let mut manifest = panel_manifest();
+    manifest["runtime"]["ui"]["panels"][0]["initially_visible"] = json!(false);
+    let package = Package {
+        requested_limits: None,
+        manifest: parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap(),
+        approval: "approved".into(),
+        component: Vec::new(),
+    };
+    let mut session = Session::default();
+    panels::register_package(&mut session, &package).unwrap();
+    assert!(!session.plugin_panels()[0].visible);
+    assert!(panel_host().session.plugin_panels()[0].visible, "without the key a panel starts visible");
+    session.plugin_state.ui_caller = Some("sample".into());
+    panels::show_panel(Some(&mut session), "jobs", true).unwrap();
+    assert!(session.plugin_panels()[0].visible);
+}
+
+#[test]
 fn panel_updates_are_namespaced_transactional_and_merged_once_per_frame() {
     let mut host = panel_host();
     let updates = [
@@ -2476,14 +2495,14 @@ mod native {
                 code.push_str(&format!("i32.const {} i32.const {byte} i32.store8\n", base + i));
             }
         }
-        code + &format!("i32.const 2200 i32.const {} i32.const 2400 i32.const {} i32.const 2600 call $run\n", command.len(), args.len())
+        code + format!("i32.const 2200 i32.const {} i32.const 2400 i32.const {} i32.const 2600 call $run\n", command.len(), args.len()).as_str()
     }
 
     /// #22038: a dialog hook runs as a read entry. It can list the components and read its own
     /// data, and a write is still refused.
     #[test]
     fn a_dialog_hook_lists_components_and_reads_its_own_data() {
-        let code = hook_runs("component.list", r#"{"compact":true,"bodies":true}"#) + &hook_runs("storage.get", "{}");
+        let code = hook_runs("component.list", r#"{"compact":true,"bodies":true}"#) + hook_runs("storage.get", "{}").as_str();
         let f = dialog_fixture(&code);
         let path = f.0.join("sample/plugin.json");
         let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

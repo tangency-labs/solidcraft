@@ -7,8 +7,8 @@ use super::*;
 use crate::frame::{MemberRecord, Side, TrimEnd, TrimMemberRef, TrimTarget};
 use crate::frame_corners::EndCut;
 use kernel::Body;
-use solidcore_record::frame::{self as data, MemberData};
-use solidcraft_kernel::{MemberRefusal, TrimRefusal, TrimTarget as Target};
+use solidcraft_feature_frames::frame_data::{self as data, MemberData};
+use solidcraft_feature_frames::frames_api::{MemberRefusal, TrimRefusal, TrimTarget as Target};
 
 /// The members a `FrameMember` feature lays out, before they are built.
 pub(super) struct Layout {
@@ -36,7 +36,7 @@ impl Laid {
     /// The line through the middle of the section's bounding box, and where each end of `ends`
     /// crosses it (the kernel's).
     fn axis(&self, ends: &[Option<Plane>; 2]) -> Result<data::Axis> {
-        solidcraft_kernel::member_axis(&self.member, ends).map_err(|why| refused(&self.id, why))
+        solidcraft_feature_frames::frames_route::member_axis(&self.member, ends).map_err(|why| refused(&self.id, why))
     }
 }
 
@@ -47,7 +47,7 @@ fn refused(line: &str, why: MemberRefusal) -> DocError {
         R::Degenerate => format!("line `{line}` has no length"),
         R::RunsAlong => format!("the end of the member on line `{line}` runs along it"),
         R::WrongWay => format!("the member on line `{line}`: an end plane faces the wrong way"),
-        R::TooFar => format!("the member on line `{line}` would reach more than {} mm", solidcraft_kernel::FRAME_MAX_REACH),
+        R::TooFar => format!("the member on line `{line}` would reach more than {} mm", solidcraft_feature_frames::frames_route::FRAME_MAX_REACH),
         R::EndsCross => format!("trimming leaves nothing of the member on line `{line}` (its ends cross)"),
         R::FacesAway => format!("a side faces away from the member on line `{line}`"),
     })
@@ -105,7 +105,7 @@ fn laid_member(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: 
         lo = Vec2::new(lo.x.min(bounds.min.x), lo.y.min(bounds.min.y));
         hi = Vec2::new(hi.x.max(bounds.max.x), hi.y.max(bounds.max.y));
     }
-    let member = solidcraft_kernel::member_along(&plane, *a, *b, lo, hi).map_err(|why| refused(line, why))?;
+    let member = solidcraft_feature_frames::frames_route::member_along(&plane, *a, *b, lo, hi).map_err(|why| refused(line, why))?;
     Ok(Laid { id: line.to_string(), plane, region, member })
 }
 
@@ -134,7 +134,8 @@ pub(super) fn section(
 fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, bool)) -> Result<Traced> {
     // The extrusion range, and which ends are then cut at a slant (the kernel's: the ends must
     // leave the whole section between them).
-    let data::Extent { from, to, cut: [s_cut, e_cut] } = solidcraft_kernel::member_extent(&m.member, ends).map_err(|why| refused(&m.id, why))?;
+    let data::Extent { from, to, cut: [s_cut, e_cut] } =
+        solidcraft_feature_frames::frames_route::member_extent(&m.member, ends).map_err(|why| refused(&m.id, why))?;
     let mut bodies = kernel::extrude(&m.plane, std::slice::from_ref(&m.region), from, to)?;
     let body = match (bodies.pop(), bodies.is_empty()) {
         (Some(body), true) => body,
@@ -219,8 +220,10 @@ fn current_ends(st: &ModelState, rec: &MemberRecord, laid: &Laid) -> [Option<Pla
 
 /// `body`, a jointed member laid as `laid` with its ends now `current`, with its end `k` (0: the
 /// start, 1: the end) moved to `end` (normal out of the member), the rest of it as it is: cut in
-/// `end` where the member reaches past it, else the half nearer that end replaced by stock run out
-/// to it. ponytail: extending loses a notch in the half it replaces (where a tube overlaps it).
+/// `end` where the member reaches past it and the whole new end lies within it, else the half nearer
+/// that end replaced by stock run out to it (a slanted end may need both: the stock ends in it), the
+/// stock kept inside the other end's cut. ponytail: extending loses a notch in the half it replaces
+/// (where a tube overlaps it).
 fn recut(laid: &Laid, current: &[Option<Plane>; 2], end: Plane, k: usize, body: Traced, feature: (u64, bool), name: &str) -> Result<Traced> {
     let keep = |t: Traced, what: &str| -> Result<Traced> {
         if t.lineage.is_none() {
@@ -228,14 +231,6 @@ fn recut(laid: &Laid, current: &[Option<Plane>; 2], end: Plane, k: usize, body: 
         }
         Ok(t)
     };
-    // Whether it reaches past the end decides between cutting and extending: no boolean where its box or vertices
-    // tell.
-    if kernel::reaches_past_plane(&body.body, &end, 1e-6)? {
-        let (part, tool) = kernel::half_space(&body.body, &end, false)?;
-        let part = part.ok_or_else(|| DocError::Invalid(format!("trimming leaves nothing of `{name}`")))?;
-        let tool = crate::lineage::numbered_tool(tool);
-        return keep(Traced::step(part, &[&body, &tool]), "cut");
-    }
     let axis = laid.axis(current)?;
     let dir = laid.member.dir;
     let mid = axis.centre + dir * ((axis.t0 + axis.t1) / 2.0);
@@ -244,11 +239,47 @@ fn recut(laid: &Laid, current: &[Option<Plane>; 2], end: Plane, k: usize, body: 
     let degenerate = || DocError::Invalid("the member's middle plane is degenerate".into());
     let towards = Plane::from_normal(mid, out).ok_or_else(degenerate)?;
     let back = Plane::from_normal(mid, -out).ok_or_else(degenerate)?;
+    // The stock from the middle out to the new end, kept inside the other end's cut: on a member shorter than its
+    // section is wide, a mitre there reaches past the middle.
+    let halves = if k == 0 { [Some(end), Some(back)] } else { [Some(back), Some(end)] };
+    let make_stock = || -> Result<Traced> {
+        let stock = build(laid, &halves, feature)?;
+        Ok(match current.get(1 - k).copied().flatten() {
+            Some(other) => match kernel::half_space(&stock.body, &other, false)? {
+                (Some(part), tool) => Traced::step(part, &[&stock, &crate::lineage::numbered_tool(tool)]),
+                (None, _) => return Err(DocError::Invalid(format!("`{name}` has no length left between its ends"))),
+            },
+            None => stock,
+        })
+    };
+    // None where it can't be made, as where the new end lies short of the middle: there is no stock to add, only a
+    // cut (extending makes it again, to say why).
+    let stock = make_stock().ok();
+    // Cut where it reaches past the end and the new end lies wholly within it (the stock reaches nowhere past the
+    // end it has now); else extend. No boolean where boxes or vertices tell.
+    let now = match current.get(k).copied().flatten() {
+        Some(now) => now,
+        None => Plane::from_normal(axis.centre + dir * if k == 0 { axis.t0 } else { axis.t1 }, out).ok_or_else(degenerate)?,
+    };
+    let within = match &stock {
+        Some(stock) => !kernel::reaches_past_plane(&stock.body, &now, 1e-6)?,
+        None => true,
+    };
+    if within && kernel::reaches_past_plane(&body.body, &end, 1e-6)? {
+        let (part, tool) = kernel::half_space(&body.body, &end, false)?;
+        let part = part.ok_or_else(|| DocError::Invalid(format!("trimming leaves nothing of `{name}`")))?;
+        let tool = crate::lineage::numbered_tool(tool);
+        return keep(Traced::step(part, &[&body, &tool]), "cut");
+    }
     let (kept, tool) = kernel::half_space(&body.body, &towards, false)?;
     let kept = kept.ok_or_else(|| DocError::Invalid(format!("`{name}` has nothing at its middle")))?;
     let tool = crate::lineage::numbered_tool(tool);
     let kept = keep(Traced::step(kept, &[&body, &tool]), "kept half")?;
-    let stock = build(laid, &if k == 0 { [Some(end), Some(back)] } else { [Some(back), Some(end)] }, feature)?;
+    // Short of the middle and reaching nowhere past it: the build says why it can't be made.
+    let stock = match stock {
+        Some(stock) => stock,
+        None => make_stock()?,
+    };
     let joined = kernel::boolean(&kept.body, &stock.body, BoolOp::Union)?
         .filter(|b| b.lumps().is_ok_and(|l| l.len() == 1))
         .ok_or_else(|| DocError::Invalid(format!("extending `{name}` doesn't give one solid")))?;
@@ -404,27 +435,29 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         let cuts = if targets.is_empty() {
             [None, None]
         } else {
-            solidcraft_kernel::trim_member(&laid.member, &current, end_choice(*end), &targets, gap).map_err(|why| match why {
-                TrimRefusal::Member { target: None, why } => refused(&rec.line, why),
-                TrimRefusal::Member { target: Some(k), why } => match (tools.get(tool_of(k)), why) {
-                    (Some(Tool::Member { at, .. }), MemberRefusal::FacesAway) => {
-                        DocError::Invalid(format!("that side of `{}` faces away from the member trimmed to it", at.name))
-                    }
-                    (Some(Tool::Member { at, .. }), why) => refused(st.frame_members.get(at.record).map_or("", |r| r.line.as_str()), why),
-                    (Some(Tool::Line(..)), MemberRefusal::RunsAlong) => {
-                        DocError::Invalid(format!("the line runs along `{}`, so it gives no end: pick a line across it", m.name))
-                    }
-                    (_, why) => refused(&rec.line, why),
+            solidcraft_feature_frames::frames_route::trim_member(&laid.member, &current, end_choice(*end), &targets, gap).map_err(
+                |why| match why {
+                    TrimRefusal::Member { target: None, why } => refused(&rec.line, why),
+                    TrimRefusal::Member { target: Some(k), why } => match (tools.get(tool_of(k)), why) {
+                        (Some(Tool::Member { at, .. }), MemberRefusal::FacesAway) => {
+                            DocError::Invalid(format!("that side of `{}` faces away from the member trimmed to it", at.name))
+                        }
+                        (Some(Tool::Member { at, .. }), why) => refused(st.frame_members.get(at.record).map_or("", |r| r.line.as_str()), why),
+                        (Some(Tool::Line(..)), MemberRefusal::RunsAlong) => {
+                            DocError::Invalid(format!("the line runs along `{}`, so it gives no end: pick a line across it", m.name))
+                        }
+                        (_, why) => refused(&rec.line, why),
+                    },
+                    TrimRefusal::SameEnd { first, second, end } => DocError::Invalid(format!(
+                        "targets {} and {} both trim the {} of `{}` (trim them in separate features)",
+                        tool_of(first) + 1,
+                        tool_of(second) + 1,
+                        if end == 0 { "start" } else { "end" },
+                        m.name
+                    )),
+                    TrimRefusal::MeetsNone => DocError::Invalid(format!("`{}` meets none of the targets", m.name)),
                 },
-                TrimRefusal::SameEnd { first, second, end } => DocError::Invalid(format!(
-                    "targets {} and {} both trim the {} of `{}` (trim them in separate features)",
-                    tool_of(first) + 1,
-                    tool_of(second) + 1,
-                    if end == 0 { "start" } else { "end" },
-                    m.name
-                )),
-                TrimRefusal::MeetsNone => DocError::Invalid(format!("`{}` meets none of the targets", m.name)),
-            })?
+            )?
         };
         let mut moved = cuts.map(|c| c.is_some());
         let mut ends = current;
@@ -446,9 +479,15 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let b = c.body.exact_bounds()?;
             // The run-on reaches past the target grown by the gap.
             let grow = Vec3::new(gap, gap, gap);
-            let run =
-                solidcraft_kernel::member_run_on(&laid.member, &ends, end_choice(*end), b.min - grow, b.max + grow, laid.region.interior_point())
-                    .map_err(|why| refused(&rec.line, why))?;
+            let run = solidcraft_feature_frames::frames_route::member_run_on(
+                &laid.member,
+                &ends,
+                end_choice(*end),
+                b.min - grow,
+                b.max + grow,
+                laid.region.interior_point(),
+            )
+            .map_err(|why| refused(&rec.line, why))?;
             if std::mem::replace(moved.get_mut(run.which).ok_or_else(|| DocError::Invalid("member end".into()))?, true) {
                 return Err(DocError::Invalid(format!(
                     "two targets both trim the {} of `{}` (trim them in separate features)",
@@ -535,12 +574,12 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
             Ok(g) => Some(g),
             // A solid that can't be grown (a channel's root rounds) is cut again by copies of
             // itself moved out off its flat faces and the corners between them
-            // ([`solidcraft_kernel::cope_gap_moves`]): together the gap off every flat face,
+            // ([`solidcraft_feature_frames::frames_route::cope_gap_moves`]): together the gap off every flat face,
             // whichever way the member meets it.
             Err(_) if solid => {
                 let normals: Vec<[f64; 3]> =
                     (0..c.body.face_count()).filter_map(|f| c.body.face_plane_normal(f).ok().flatten().map(|n| n.value)).collect();
-                for [x, y, z] in solidcraft_kernel::cope_gap_moves(&normals, gap) {
+                for [x, y, z] in solidcraft_feature_frames::frames_route::cope_gap_moves(&normals, gap) {
                     also.push(kernel::transform(&c.body, Vec3::new(x, y, z), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0)?);
                 }
                 (!also.is_empty()).then(|| (c.body.clone(), None))

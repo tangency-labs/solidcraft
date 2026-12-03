@@ -1227,10 +1227,11 @@ pub enum BlendFailure {
         tolerance: f64,
     },
     /// The support face `face` at an end of a four-face bevel whose two side-edge rail
-    /// crossings both split is not planar: the split end is cut by the plane through the
-    /// corner, its side edge and the remaining rail's end, which stays on the support only
-    /// where the support is that plane. No other construction is built for the split end. A
-    /// refusal no size decides ([`ErrorKind::SplitEndNotPlanar`]); status `SM_ERR`.
+    /// crossings both split is curved, and an end of the side edge lies off it. A split end
+    /// on a planar support is cut by the plane through the corner, and one on a curved
+    /// support by that face's own surface, which holds the side curve only where both of
+    /// the edge's ends lie on the face. A refusal no size decides
+    /// ([`ErrorKind::SplitEndNotPlanar`]); status `SM_ERR`.
     SplitEndSupportNotPlanar {
         /// The body's support face at the split end.
         face: crate::topology::FaceId,
@@ -1388,7 +1389,7 @@ pub enum BlendFailure {
     /// caller's arguments ([`ErrorKind::InvalidInput`]); status `SM_ERR_NULL_POINTER`
     /// (upstream dereferences the list).
     VariableRadiusLawsNotGiven,
-    /// A weld bead the kernel does not build yet (#15129, `solidcraft_features_weld::weld_bead`), for
+    /// A weld bead the kernel does not build yet (#15129, `solidcore_blend::blend::weld_bead`), for
     /// the gap named: not a fact of the geometry and not a defect, so no size is named. Its
     /// class is [`ErrorKind::Unsupported`]. Not upstream.
     /// Status `SM_ERR`.
@@ -2651,7 +2652,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::SplitEndSupportNotPlanar { face } => write!(
                 f,
-                "{}: the support face {face:?} at the bevel's split end is not planar: the split end is cut by a plane, which stays on a planar support only",
+                "{}: the support face {face:?} at the bevel's split end is curved and an end of the side edge lies off it, so neither a plane nor that face's surface holds the split end's side curve",
                 self.class()
             ),
             Self::SplitFaceNotGiven => write!(
@@ -3416,6 +3417,12 @@ mod tests {
             (R::NotOneTangentChain, ErrorKind::NotARemovableFillet),
             (R::OppositeEdgeNotTangent, ErrorKind::NotARemovableFillet),
             (R::NoTangentEdge, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesAmbiguous, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesUndecided, ErrorKind::NotARemovableFillet),
+            (
+                R::ChamferNeighboursNotCoaxial,
+                ErrorKind::NotARemovableFillet,
+            ),
             (R::EdgeWithoutTwoVertices, ErrorKind::NotARemovableFillet),
             (R::EdgeNotBetweenTwoFaces, ErrorKind::NotARemovableFillet),
             (R::TangentFaceNotBSpline, ErrorKind::NotARemovableFillet),
@@ -5133,6 +5140,16 @@ mod tests {
             (
                 RemovalStop::SharpDropStopped,
                 ErrorKind::NotConverged,
+                SM_ERR,
+            ),
+            (
+                RemovalStop::SharpEdgeDropStopped,
+                ErrorKind::NotConverged,
+                SM_ERR,
+            ),
+            (
+                RemovalStop::SharpEdgeOffItsFaces,
+                ErrorKind::NotWithinTolerance,
                 SM_ERR,
             ),
             (RemovalStop::SideEdgeDropFailed, ErrorKind::Failed, SM_ERR),

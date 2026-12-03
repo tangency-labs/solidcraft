@@ -361,6 +361,26 @@ pub fn section_past_corner(
     Ok(None)
 }
 
+/// Whether the path of `segments` lies square to `up`, each to within `tol` (the sine of the
+/// angle): every line's direction across `up` (its cosine with `up` at most `tol`), every arc's
+/// axis along it, either way (the sine between them at most `tol`). Along such a path a section
+/// kept upright about `up` turns with the path about each arc's axis, as
+/// [`sweep_along_segments`] turns it, so [`section_past_corner`] applies to it as it is. False
+/// for an `up`, a line or an axis without a length, and for no segments.
+#[must_use]
+pub fn segments_square_to(segments: &[Segment], up: Vec3, tol: f64) -> bool {
+    let Some(up) = unit(up) else {
+        return false;
+    };
+    !segments.is_empty()
+        && segments.iter().all(|g| match *g {
+            Segment::Line { start, end } => {
+                unit(end - start).is_some_and(|d| d.dot(up).abs() <= tol)
+            }
+            Segment::Arc { axis, .. } => unit(axis).is_some_and(|a| a.cross(up).length() <= tol),
+        })
+}
+
 /// How far past the axis of an arc the section's furthest point is ([`furthest_past`]), with
 /// the arc's radius.
 struct Past {
@@ -836,5 +856,28 @@ mod tests {
         k.set_cancel_token(token);
         let got = section_past_corner(&k, &disc(2.5, Vec3::X), &segments, 1e-9);
         assert!(matches!(got, Err(SolidError::Cancelled { .. })), "{got:?}");
+    }
+
+    /// The bent path (in z = 0, its turn about +z) lies square to +z and to -z, not to +x or
+    /// to an up tilted 1e-6 off z (its sine 1e-6 > 1e-9); a line climbing out of z = 0 is not
+    /// square to +z; an up of no length and no segments are square to nothing.
+    #[test]
+    fn a_flat_path_is_square_to_its_normal() {
+        let segments = bent(FRAC_PI_2);
+        assert!(segments_square_to(&segments, Vec3::Z, 1e-9));
+        assert!(segments_square_to(&segments, -Vec3::Z, 1e-9));
+        assert!(!segments_square_to(&segments, Vec3::X, 1e-9));
+        assert!(!segments_square_to(
+            &segments,
+            Vec3::new(1e-6, 0.0, 1.0),
+            1e-9
+        ));
+        let climbing = [Segment::Line {
+            start: Point3::ZERO,
+            end: Point3::new(1.0, 0.0, 1.0),
+        }];
+        assert!(!segments_square_to(&climbing, Vec3::Z, 1e-9));
+        assert!(!segments_square_to(&segments, Vec3::ZERO, 1e-9));
+        assert!(!segments_square_to(&[], Vec3::Z, 1e-9));
     }
 }
