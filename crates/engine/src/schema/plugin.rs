@@ -134,9 +134,20 @@ pub enum PluginView {
 #[serde(deny_unknown_fields)]
 pub struct MeshParams {
     pub body: String,
-    /// Chord tolerance in mm. Default: 0.05; must be finite and positive.
+    /// Chord tolerance in mm. Default: 0.05; must be finite and positive. When `max_triangles` is
+    /// set, this is the finest tolerance attempted and is coarsened automatically if needed to fit.
     #[serde(default = "mesh_tolerance")]
     pub tolerance: f64,
+    /// Optional triangle budget (1…16384). When set and the mesh at `tolerance` exceeds this
+    /// budget (or the 8192-vertex transfer cap), `model.mesh` coarsens the chord tolerance to find
+    /// the finest mesh within the budget and reports the achieved `tolerance` in the reply.
+    #[serde(default)]
+    pub max_triangles: Option<usize>,
+    /// When `true`, return only `triangle_count`, `vertex_count`, and achieved `tolerance` (with
+    /// empty `positions` and `triangles`), without failing on the transfer budget unless
+    /// `max_triangles` is also set and cannot be met.
+    #[serde(default)]
+    pub count_only: bool,
 }
 fn mesh_tolerance() -> f64 {
     0.05
@@ -146,7 +157,16 @@ pub struct MeshResult {
     pub body: String,
     pub component: u64,
     pub frame: String,
+    /// The chord tolerance in mm actually used (equals requested `tolerance`, or a coarser value
+    /// when `max_triangles` coarsened the mesh).
+    pub tolerance: f64,
+    /// Distinct vertex count after sharing identical corners.
+    pub vertex_count: usize,
+    /// Triangle count.
+    pub triangle_count: usize,
+    /// Distinct vertex positions in `frame`; empty when `count_only` is `true`.
     pub positions: Vec<[f64; 3]>,
+    /// Triangle corner indices into `positions`; empty when `count_only` is `true`.
     pub triangles: Vec<[u32; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -19,7 +19,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("path, format?: installed importer plugin_id.entry (default: the one claiming the file's extension; see plugin.list importers), options?: the importer's declared options, named?: bool (refusals name the missing grant and how to approve it); opens the file as a new, unsaved design made by the importer plugin and returns its loss_report; never opens a dialog"),
     CommandSpec::new("model.mesh", "Read Body Mesh", checked!("model.mesh", mesh)).icon("inspect").noundo().read_only()
         .contract(&TypedContract::<MeshParams>::new()).output(output_schema_for::<MeshResult>)
-        .params("body, tolerance?: finite positive chord tolerance in mm (default 0.05); evaluated component-local mesh, corners at the same point shared, at most 8192 vertices and 16384 triangles; no files or model changes"),
+        .params("body, tolerance?: finite positive chord tolerance in mm (default 0.05), max_triangles?: 1…16384 (coarsen tolerance automatically to stay within budget), count_only?: bool (return counts and achieved tolerance without vertex/triangle arrays); evaluated component-local mesh, corners at the same point shared, at most 8192 vertices and 16384 triangles; no files or model changes"),
     CommandSpec::new("plugin.check", "Check Plugin", checked!("plugin.check", check)).icon("inspect").noundo().read_only().doc_only()
         .contract(&TypedContract::<CheckParams>::new()).output(output_schema_for::<crate::schema::plugin::CheckResult>)
         .params("path: plugin package folder or .zip; checks it as Install and a call would (manifest, size limits, permissions, the component's WIT world and version) and lists each problem with how to fix it; runs no plugin code and installs nothing"),
@@ -328,26 +328,165 @@ fn tools(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad("plugin.tools", e.to_string()))
 }
 
+/// Most doubling steps when bracketing a coarser tolerance for `max_triangles`.
+const MESH_BRACKET_STEPS: usize = 24;
+/// Geometric-mean bisection steps to refine the tolerance after bracketing.
+const MESH_REFINE_STEPS: usize = 6;
+/// Upper bound on automatic tolerance coarsening (mm).
+const MESH_MAX_SEARCH_TOLERANCE: f64 = 1.0e6;
+
 fn mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let p: MeshParams = serde_json::from_value(p.clone()).map_err(|e| bad("model.mesh", e.to_string()))?;
     if !p.tolerance.is_finite() || p.tolerance <= 0. {
         return Err(bad("model.mesh", "tolerance must be finite and positive"));
     }
+    if let Some(limit) = p.max_triangles
+        && !(1..=MESH_MAX_TRIANGLES).contains(&limit)
+    {
+        return Err(bad("model.mesh", format!("`max_triangles` must be between 1 and {MESH_MAX_TRIANGLES}")));
+    }
     let state = s.model.state();
     let body = state.body(&p.body).ok_or_else(|| bad("model.mesh", "unknown body"))?;
-    let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(p.tolerance))?;
-    // (sharing never changes the triangle count, so a body over that limit is refused before any
-    // array of its corners is built)
-    if mesh.triangles.len() > MESH_MAX_TRIANGLES {
-        return Err(bad(
-            "model.mesh",
-            format!("mesh exceeds the plugin transfer budget: {} triangles, at most {MESH_MAX_TRIANGLES}", mesh.triangles.len()),
-        ));
-    }
-    let (positions, triangles) = shared_corners(mesh.positions.iter().map(|v| [v.x, v.y, v.z]), &mesh.triangles)?;
     let component = body.component;
-    let result = MeshResult { body: p.body, component, frame: "component-local-mm".into(), positions, triangles, param_warnings: vec![] };
+
+    if p.count_only && p.max_triangles.is_none() {
+        let raw = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(p.tolerance))?;
+        let vertex_count = count_distinct_vertices(raw.positions.iter().map(|v| [v.x, v.y, v.z]), &raw.triangles)?;
+        let result = MeshResult {
+            body: p.body,
+            component,
+            frame: "component-local-mm".into(),
+            tolerance: p.tolerance,
+            vertex_count,
+            triangle_count: raw.triangles.len(),
+            positions: Vec::new(),
+            triangles: Vec::new(),
+            param_warnings: vec![],
+        };
+        return serde_json::to_value(result).map_err(|e| bad("model.mesh", e.to_string()));
+    }
+
+    let tessellate_within = |tolerance: f64, triangle_limit: usize| -> Result<(Vec<[f64; 3]>, Vec<[u32; 3]>)> {
+        let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tolerance))?;
+        // (sharing never changes the triangle count, so a body over that limit is refused before
+        // any array of its corners is built)
+        if mesh.triangles.len() > triangle_limit {
+            return Err(bad(
+                "model.mesh",
+                format!("mesh exceeds the plugin transfer budget: {} triangles, at most {triangle_limit}", mesh.triangles.len()),
+            ));
+        }
+        shared_corners(mesh.positions.iter().map(|v| [v.x, v.y, v.z]), &mesh.triangles)
+    };
+
+    let (tolerance, (positions, triangles)) = match p.max_triangles {
+        None => (p.tolerance, tessellate_within(p.tolerance, MESH_MAX_TRIANGLES)?),
+        Some(budget) => {
+            // Tessellation clamps chord tolerance to at least `body.size() * 1e-6`; start
+            // coarsening from at least that floor so sub-floor requests do not spend bracket steps
+            // below it.
+            let floor = body.body.size() * 1e-6;
+            search_tolerance_for_budget(p.tolerance, floor, body.body.is_mesh(), |tol| tessellate_within(tol, budget))?
+        }
+    };
+    let vertex_count = positions.len();
+    let triangle_count = triangles.len();
+    let (positions, triangles) = if p.count_only { (Vec::new(), Vec::new()) } else { (positions, triangles) };
+    let result = MeshResult {
+        body: p.body,
+        component,
+        frame: "component-local-mm".into(),
+        tolerance,
+        vertex_count,
+        triangle_count,
+        positions,
+        triangles,
+        param_warnings: vec![],
+    };
     serde_json::to_value(result).map_err(|e| bad("model.mesh", e.to_string()))
+}
+
+/// Find the finest chord tolerance `>= requested` for which `attempt` succeeds within budget (#25864).
+fn search_tolerance_for_budget<T>(requested: f64, floor: f64, fixed_mesh: bool, attempt: impl Fn(f64) -> Result<T>) -> Result<(f64, T)> {
+    let first_err = match attempt(requested) {
+        Ok(mesh) => return Ok((requested, mesh)),
+        Err(err) if fixed_mesh => return Err(err),
+        Err(err) => {
+            // A non-budget kernel failure should not be masked by tolerance retries.
+            if !matches!(&err, crate::EngineError::BadParams { msg, .. } if msg.contains("transfer budget")) {
+                return Err(err);
+            }
+            err
+        }
+    };
+    let start = if floor.is_finite() && floor > 0.0 { requested.max(floor) } else { requested };
+    let mut lo = start;
+    let mut hi = start;
+    let mut best: Option<(f64, T)> = None;
+    let mut last_err = first_err;
+    for _ in 0..MESH_BRACKET_STEPS {
+        let next = hi * 2.0;
+        if !next.is_finite() || next > MESH_MAX_SEARCH_TOLERANCE {
+            break;
+        }
+        hi = next;
+        match attempt(hi) {
+            Ok(mesh) => {
+                best = Some((hi, mesh));
+                break;
+            }
+            Err(err) => {
+                if !matches!(&err, crate::EngineError::BadParams { msg, .. } if msg.contains("transfer budget")) {
+                    return Err(err);
+                }
+                lo = hi;
+                last_err = err;
+            }
+        }
+    }
+    let Some((mut best_tol, mut best_val)) = best else {
+        return Err(last_err);
+    };
+    for _ in 0..MESH_REFINE_STEPS {
+        let mid = (lo * best_tol).sqrt();
+        if !mid.is_finite() || mid <= lo || mid >= best_tol {
+            break;
+        }
+        match attempt(mid) {
+            Ok(mesh) => {
+                best_tol = mid;
+                best_val = mesh;
+            }
+            Err(err) => {
+                if !matches!(&err, crate::EngineError::BadParams { msg, .. } if msg.contains("transfer budget")) {
+                    return Err(err);
+                }
+                lo = mid;
+            }
+        }
+    }
+    Ok((best_tol, best_val))
+}
+
+/// Count distinct vertices using the same exact finite-point sharing rule as [`shared_corners`],
+/// without capping at [`MESH_MAX_VERTICES`] (for `count_only: true`).
+fn count_distinct_vertices(positions: impl ExactSizeIterator<Item = [f64; 3]>, triangles: &[[u32; 3]]) -> Result<usize> {
+    let corners = positions.len();
+    if triangles.iter().flatten().any(|&i| usize::try_from(i).ok().is_none_or(|idx| idx >= corners)) {
+        return Err(bad("model.mesh", "mesh triangle names a vertex it does not have"));
+    }
+    let mut seen: std::collections::HashSet<[u64; 3]> = std::collections::HashSet::with_capacity(corners.min(MESH_MAX_VERTICES));
+    let mut count = 0usize;
+    for p in positions {
+        if p.iter().all(|c| c.is_finite()) {
+            if seen.insert(p.map(|c| (c + 0.).to_bits())) {
+                count += 1;
+            }
+        } else {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// The most distinct vertices `model.mesh` hands a plugin.

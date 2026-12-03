@@ -4351,6 +4351,94 @@ fn evaluated_mesh_transfer_past_the_vertex_budget_after_sharing_is_refused() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+fn keyed_shaft_session() -> Session {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"diameter": 16, "height": 60, "axis": "X", "body_name": "Shaft"})).unwrap();
+    s.execute("solid.chamfer", &json!({"edges": [[0, 0, 8]], "distance": 1})).unwrap();
+    s.execute("solid.chamfer", &json!({"edges": [[60, 0, 8]], "distance": 1})).unwrap();
+    s.execute("solid.box", &json!({"length": 30, "width": 5, "height": 10, "corner": [15, -2.5, 5], "operation": "cut"})).unwrap();
+    s
+}
+
+#[test]
+fn evaluated_mesh_count_only_and_max_triangles_coarsen_under_budget() {
+    // Repro from #25864: keyed shaft at 0.009 mm jumps past the 16,384-triangle transfer cap.
+    let mut s = keyed_shaft_session();
+    let before = s.doc.to_json();
+
+    // Without max_triangles or count_only, 0.009 mm still exceeds the transfer cap.
+    let err = s.execute("model.mesh", &json!({"body": "Shaft", "tolerance": 0.009})).unwrap_err().to_string();
+    assert!(err.contains("transfer budget"), "{err}");
+
+    // count_only reports the exact counts at 0.009 mm without failing on the transfer cap.
+    let counted = s.execute("model.mesh", &json!({"body": "Shaft", "tolerance": 0.009, "count_only": true})).unwrap();
+    assert_eq!(counted["tolerance"].as_f64().unwrap(), 0.009);
+    let raw_tris = counted["triangle_count"].as_u64().unwrap();
+    let raw_verts = counted["vertex_count"].as_u64().unwrap();
+    assert!(raw_tris > 16384, "expected > 16384 triangles at 0.009 mm, got {raw_tris}");
+    assert!(raw_verts > 8192, "expected > 8192 distinct vertices at 0.009 mm, got {raw_verts}");
+    assert!(counted["positions"].as_array().unwrap().is_empty());
+    assert!(counted["triangles"].as_array().unwrap().is_empty());
+
+    // max_triangles: 16384 coarsens tolerance automatically to fit within the transfer cap.
+    let capped = s.execute("model.mesh", &json!({"body": "Shaft", "tolerance": 0.009, "max_triangles": 16384})).unwrap();
+    let achieved_tol = capped["tolerance"].as_f64().unwrap();
+    let positions: Vec<[f64; 3]> = serde_json::from_value(capped["positions"].clone()).unwrap();
+    let triangles: Vec<[u32; 3]> = serde_json::from_value(capped["triangles"].clone()).unwrap();
+    assert!(achieved_tol > 0.009 && achieved_tol < 0.018, "bisection should refine below first doubling (0.018): {achieved_tol}");
+    assert!(!triangles.is_empty() && triangles.len() <= 16384, "triangles={}", triangles.len());
+    assert!(!positions.is_empty() && positions.len() <= 8192, "positions={}", positions.len());
+    assert_eq!(capped["triangle_count"].as_u64().unwrap() as usize, triangles.len());
+    assert_eq!(capped["vertex_count"].as_u64().unwrap() as usize, positions.len());
+    assert!(triangles.iter().flatten().all(|&i| (i as usize) < positions.len()));
+
+    // A tighter custom budget (4000 triangles) coarsens further and honors both counts and arrays.
+    let tighter = s.execute("model.mesh", &json!({"body": "Shaft", "tolerance": 0.009, "max_triangles": 4000})).unwrap();
+    let tighter_tol = tighter["tolerance"].as_f64().unwrap();
+    let tighter_tris = tighter["triangle_count"].as_u64().unwrap() as usize;
+    let tighter_verts = tighter["vertex_count"].as_u64().unwrap() as usize;
+    assert!(tighter_tol > achieved_tol, "tighter budget should use coarser tolerance: {tighter_tol} vs {achieved_tol}");
+    assert!(tighter_tris > 0 && tighter_tris <= 4000, "tighter_tris={tighter_tris}");
+    assert_eq!(tighter["triangles"].as_array().unwrap().len(), tighter_tris);
+    assert_eq!(tighter["positions"].as_array().unwrap().len(), tighter_verts);
+
+    // count_only combined with max_triangles finds the fitting tolerance and omits the arrays.
+    let probe = s.execute("model.mesh", &json!({"body": "Shaft", "tolerance": 0.009, "max_triangles": 4000, "count_only": true})).unwrap();
+    assert_eq!(probe["tolerance"], tighter["tolerance"]);
+    assert_eq!(probe["triangle_count"], tighter["triangle_count"]);
+    assert_eq!(probe["vertex_count"], tighter["vertex_count"]);
+    assert!(probe["positions"].as_array().unwrap().is_empty());
+    assert!(probe["triangles"].as_array().unwrap().is_empty());
+
+    // Sub-floor requested tolerance still brackets and succeeds under max_triangles.
+    let subfloor = s.execute("model.mesh", &json!({"body": "Shaft", "tolerance": 1e-12, "max_triangles": 4000, "count_only": true})).unwrap();
+    let subfloor_tris = subfloor["triangle_count"].as_u64().unwrap() as usize;
+    assert!(subfloor_tris > 0 && subfloor_tris <= 4000, "subfloor_tris={subfloor_tris}");
+    assert!(subfloor["tolerance"].as_f64().unwrap() > 0.009);
+
+    // Invalid max_triangles values are refused.
+    assert!(s.execute("model.mesh", &json!({"body": "Shaft", "max_triangles": 0})).is_err());
+    assert!(s.execute("model.mesh", &json!({"body": "Shaft", "max_triangles": 16385})).is_err());
+
+    // Read-only: design is unchanged.
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn evaluated_mesh_count_only_and_max_triangles_on_stored_mesh_body() {
+    // A stored mesh body cannot be re-tessellated: count_only still reports its exact shared
+    // counts, while max_triangles refuses immediately when the body exceeds the budget.
+    let mut s = strip_of_unshared_triangles(16385, 3000);
+    let counted = s.execute("model.mesh", &json!({"body": "Strip", "count_only": true})).unwrap();
+    assert_eq!(counted["triangle_count"], 16385);
+    assert_eq!(counted["vertex_count"], 3002);
+    assert!(counted["positions"].as_array().unwrap().is_empty());
+    assert!(counted["triangles"].as_array().unwrap().is_empty());
+
+    let err = s.execute("model.mesh", &json!({"body": "Strip", "max_triangles": 16384})).unwrap_err().to_string();
+    assert!(err.contains("transfer budget: 16385 triangles, at most 16384"), "{err}");
+}
+
 #[test]
 fn host_resource_policy_is_exact_user_state_and_never_design_data() {
     let defaults = HostLimits::default();
