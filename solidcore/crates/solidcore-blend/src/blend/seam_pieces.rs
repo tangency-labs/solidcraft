@@ -404,13 +404,11 @@ fn pieces(
                     if run_ons.is_none() {
                         run_ons = Some(runs_on_across_seams(k, b, edges, tol_deg)?);
                     }
-                    match run_ons.iter().flatten().find(|r| r.edge == n) {
-                        Some(r) => r.source,
-                        None => {
-                            apart.extend(touch);
-                            continue;
-                        }
-                    }
+                    let Some(r) = run_ons.iter().flatten().find(|r| r.edge == n) else {
+                        apart.extend(touch);
+                        continue;
+                    };
+                    r.source
                 }
                 None => continue,
             };
