@@ -5013,7 +5013,7 @@ fn cross_lines((p, u): (Vec2, Vec2), (q, w): (Vec2, Vec2)) -> Option<Vec2> {
 }
 
 /// Moves a bend's edge end `end` (0 or its length) to `at`, along its anchors.
-fn to_corner(a: &mut Anchor, b: &mut Anchor, bend: &mut Bend, at: f64, end: f64) {
+pub(crate) fn to_corner(a: &mut Anchor, b: &mut Anchor, bend: &mut Bend, at: f64, end: f64) {
     if end == 0.0 {
         a.origin += a.dir * at;
         b.origin += b.dir * at;
