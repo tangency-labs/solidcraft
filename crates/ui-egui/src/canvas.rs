@@ -201,6 +201,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
 /// is square to the first unless one is picked.
 fn pattern_dir2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     match &d.kind {
+        Kind::PatternRect { .. } if d.pattern_reference_input(1).is_some() => None,
         Kind::PatternRect { .. } => match d.inputs.get(2).and_then(|i| i.items.first()) {
             Some(x) => crate::dialogs::axis_of(app, x).map(|a| a.1),
             None => d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2])),
@@ -601,9 +602,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
-    // A cylinder's values are typed in its window; its distances from its reference edges
-    // (#6380) are shown and typed on the canvas, as a hole's, then its placement handles drawn.
-    if matches!(d.kind, Kind::Primitive { cmd: "solid.cylinder", .. }) {
+    // A cylinder's (or a cone's) values are typed in its window; its distances from its reference
+    // edges (#6380) are shown and typed on the canvas, as a hole's, then its placement handles drawn.
+    if matches!(d.kind, Kind::Primitive { cmd, .. } if crate::hole_refs::stands(cmd)) {
         let handles = crate::place_gizmo::value_box_obstacles(app, &d);
         let place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
         crate::hole_refs::canvas(app, ui, painter, proj, &mut d, place);

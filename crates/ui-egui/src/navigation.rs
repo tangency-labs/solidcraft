@@ -1621,6 +1621,16 @@ pub(crate) fn bridge_camera(
     let motion = BridgeMotion::default().plus(motion);
     let [mut px, mut py] = motion.pan;
     let [ox, oy] = motion.orbit;
+    if turn && motion.roll != 0.0 && !horizon_lock {
+        // About the line of sight, as the cap's twist does with the mouse's object mode; 0.008
+        // radians a point, as an orbit drag turns a free view. With the horizon kept level the
+        // view never rolls, so a device app's roll is dropped.
+        let keep = pivot.map(|p| (p, cam.frame_coords(p)));
+        cam.rotate_in_view(Vec3::new(0.0, 0.0, motion.roll * 0.008));
+        if let Some((p, coords)) = keep {
+            cam.place(p, coords);
+        }
+    }
     if turn {
         let keep = pivot.map(|p| (p, cam.frame_coords(p)));
         if horizon_lock {
@@ -5230,6 +5240,32 @@ mod tests {
         assert_eq!(turn(&app.cam), turn(&square_on));
     }
 
+    /// A device app's roll turns the view about the line of sight (clockwise on the screen for a
+    /// positive roll), keeps what it looks at, and does nothing with the horizon kept level.
+    #[test]
+    fn a_device_apps_roll_turns_the_view_about_the_line_of_sight() {
+        use crate::space_mouse::BridgeMotion;
+        use solidcraft_viewport::Camera;
+        let start = Camera { yaw: 0.6, pitch: 0.4, ..Camera::default() };
+        let (right, _, back) = start.basis();
+        let point = right * 10.0;
+        let roll = BridgeMotion { roll: 100.0, ..Default::default() };
+
+        let mut cam = start;
+        super::bridge_camera(&mut cam, roll, 600.0, true, false, false, false, None, None);
+        let (new_right, new_up, new_back) = cam.basis();
+        assert!(new_back.dot(back) > 0.999_999, "the line of sight stays");
+        assert!(point.dot(new_up) < -1.0, "a model point on the right moves down: clockwise");
+        assert!(new_right.dot(right) < 0.999, "the view did turn");
+
+        let mut level = start;
+        super::bridge_camera(&mut level, roll, 600.0, true, false, false, true, None, None);
+        assert_eq!(level.roll, start.roll, "the horizon lock keeps the view level");
+        let mut flat = start;
+        super::bridge_camera(&mut flat, roll, 600.0, false, false, false, false, None, None);
+        assert_eq!(flat, start, "a page that may not turn ignores roll");
+    }
+
     fn finger(id: u64, phase: egui::TouchPhase, x: f32, y: f32) -> egui::Event {
         egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: egui::pos2(x, y), force: None }
     }
@@ -5777,12 +5813,12 @@ mod tests {
         assert!(!prefs.touchscreen_navigation);
         assert!(!prefs.pencil_mode);
         let mut app = crate::SolveApp::new(Default::default(), Default::default());
-        crate::prefs::control(&mut app, &json!({"open":"Navigation", "touchscreen_navigation":true})).unwrap();
+        crate::prefs::control(&mut app, &json!({"open":"Pen & Touch", "touchscreen_navigation":true})).unwrap();
         crate::prefs::control(&mut app, &json!({"button":"apply"})).unwrap();
         let mut other = crate::SolveApp::new(Default::default(), Default::default());
         other.load_prefs(&app.prefs());
         assert!(other.preferences.touchscreen_navigation);
-        crate::prefs::control(&mut app, &json!({"open":"Navigation", "button":"defaults"})).unwrap();
+        crate::prefs::control(&mut app, &json!({"open":"Pen & Touch", "button":"defaults"})).unwrap();
         assert!(!app.preferences.touchscreen_navigation);
         crate::prefs::control(&mut app, &json!({"button":"cancel"})).unwrap();
         assert!(app.preferences.touchscreen_navigation);
