@@ -95,6 +95,9 @@ const NO_READ_BACK: &[&str] = &[];
 /// whole-turn cone faces that close on their seams beside a quarter line.
 /// `bent_strip_micrometre_cuts.step` is new (#22579): SolidCraft's export of a bent strip with two
 /// cuts, which the reader reads finer than the file states.
+/// `cone-wall-side-edge-bulging-into-its-gap.step` (#25655) and
+/// `cone-wall-starting-at-a-vertex-coarse-tolerance.step` (#25698) are new: a drafted cone wall
+/// whose whole-turn form's seam is turned into its face's gap.
 /// Entries whose export's bytes differ only on macOS's math functions, beside the pinned values
 /// above: the reader's seam split now lands on the edge's own knot, and the pcurves made beside it
 /// carry macOS libm's rounding for these fixtures (on Linux the split solves within the export's
@@ -138,6 +141,8 @@ fn with_macos_digests(expected: Vec<(String, String)>) -> Vec<(String, String)> 
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "2b7d457b87394f2c"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "f69c2c4bb066ee1f"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "299a413ead9e56dc"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "ca6fc53bccb81942"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "fc69a5154f525f58"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "48265d82ba693827"),
