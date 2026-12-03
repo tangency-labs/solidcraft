@@ -168,3 +168,92 @@ fn a_small_round_on_a_large_part_is_not_reported_as_a_chord() {
         assert!((length - std::f64::consts::FRAC_PI_2).abs() < 0.01, "{length}");
     }
 }
+
+#[test]
+fn short_arc_edges_report_exact_arc_length_and_midpoint() {
+    // #25739: short circular-arc edges on a larger body (both ~36.4° clipped-corner fillets and
+    // sub-DISPLAY_ANGLE 10° arcs) must report exact arc length r*theta and midpoint r*(1-cos(theta/2))
+    // off the chord, never the chord or a coarse display polyline.
+    use solidcraft_derive::json;
+
+    let pt = |v: &serde_json::Value| Vec3::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap(), v[2].as_f64().unwrap());
+
+    // Case 1: #25739 clip.json — 6 mm disk with a 3 mm half-size square hole clipped by a 3.7 mm
+    // circle and 0.1 mm corner fillet arcs (~36.4° each, 16 top+bottom short arc edges).
+    let mut s = crate::Session::default();
+    let r_fillet = 0.1_f64;
+    let x_line = 2.1330729007701543_f64;
+    let x_arc = 2.1923249257915476_f64;
+    let y_arc = 2.9805555555555556_f64;
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 6})).unwrap();
+    let cmds: Vec<(&str, serde_json::Value)> = vec![
+        ("sketch.line", json!({"points": [[-x_line, 3.0], [x_line, 3.0]]})),
+        ("sketch.arc.center_point", json!({"center": [x_line, 2.9], "start": [x_line, 3.0], "end": [x_arc, y_arc], "clockwise": true})),
+        ("sketch.arc.center_point", json!({"center": [0, 0], "start": [x_arc, y_arc], "end": [y_arc, x_arc], "clockwise": true})),
+        ("sketch.arc.center_point", json!({"center": [2.9, x_line], "start": [y_arc, x_arc], "end": [3.0, x_line], "clockwise": true})),
+        ("sketch.line", json!({"points": [[3.0, x_line], [3.0, -x_line]]})),
+        ("sketch.arc.center_point", json!({"center": [2.9, -x_line], "start": [3.0, -x_line], "end": [y_arc, -x_arc], "clockwise": true})),
+        ("sketch.arc.center_point", json!({"center": [0, 0], "start": [y_arc, -x_arc], "end": [x_arc, -y_arc], "clockwise": true})),
+        ("sketch.arc.center_point", json!({"center": [x_line, -2.9], "start": [x_arc, -y_arc], "end": [x_line, -3.0], "clockwise": true})),
+        ("sketch.line", json!({"points": [[x_line, -3.0], [-x_line, -3.0]]})),
+        ("sketch.arc.center_point", json!({"center": [-x_line, -2.9], "start": [-x_line, -3.0], "end": [-x_arc, -y_arc], "clockwise": true})),
+        ("sketch.arc.center_point", json!({"center": [0, 0], "start": [-x_arc, -y_arc], "end": [-y_arc, -x_arc], "clockwise": true})),
+        ("sketch.arc.center_point", json!({"center": [-2.9, -x_line], "start": [-y_arc, -x_arc], "end": [-3.0, -x_line], "clockwise": true})),
+        ("sketch.line", json!({"points": [[-3.0, -x_line], [-3.0, x_line]]})),
+        ("sketch.arc.center_point", json!({"center": [-2.9, x_line], "start": [-3.0, x_line], "end": [-y_arc, x_arc], "clockwise": true})),
+        ("sketch.arc.center_point", json!({"center": [0, 0], "start": [-y_arc, x_arc], "end": [-x_arc, y_arc], "clockwise": true})),
+        ("sketch.arc.center_point", json!({"center": [-x_line, 2.9], "start": [-x_arc, y_arc], "end": [-x_line, 3.0], "clockwise": true})),
+    ];
+    for (cmd, params) in cmds {
+        s.execute(cmd, &params).unwrap();
+    }
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"distance": 3, "body_name": "S"})).unwrap();
+    let edges = s.execute("model.edges", &json!({"body": "S"})).unwrap();
+    let short: Vec<_> = edges["edges"].as_array().unwrap().iter().filter(|e| e["length"].as_f64().unwrap() < 0.2).collect();
+    assert_eq!(short.len(), 16, "expected 16 short fillet arc edges (8 top + 8 bottom): {short:?}");
+    for e in short {
+        let start = pt(&e["start"]);
+        let end = pt(&e["end"]);
+        let mid = pt(&e["mid"]);
+        let chord = start.dist(end);
+        let theta = 2.0 * (chord / (2.0 * r_fillet)).asin();
+        let exact_len = r_fillet * theta;
+        let exact_sag = r_fillet * (1.0 - (theta * 0.5).cos());
+        let len = e["length"].as_f64().unwrap();
+        let sag = mid.dist(start.lerp(end, 0.5));
+        assert!((len - exact_len).abs() < 1e-6, "length {len} vs exact {exact_len} (chord {chord})");
+        assert!((sag - exact_sag).abs() < 1e-6, "mid off chord {sag} vs exact sagitta {exact_sag}");
+    }
+
+    // Case 2: a 10° arc (smaller than DISPLAY_ANGLE = 20°) of radius 0.2 mm on a 10 mm part —
+    // even when the display polyline is a single chord, model.edges must still report exact
+    // arc length and exact midpoint off the chord.
+    let mut s = crate::Session::default();
+    let r = 0.2_f64;
+    let theta = 10.0_f64.to_radians();
+    let a_start = [10.0 - r * (1.0 - theta.cos()), r * theta.sin()];
+    let a_end = [10.0, 0.0];
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[0.0, 0.0], [a_end[0], a_end[1]]]})).unwrap();
+    s.execute("sketch.arc.center_point", &json!({"center": [10.0 - r, 0.0], "start": a_end, "end": a_start, "clockwise": false})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[a_start[0], a_start[1]], [0.0, 10.0]]})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[0.0, 10.0], [0.0, 0.0]]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"distance": 2, "body_name": "Tiny"})).unwrap();
+    let edges = s.execute("model.edges", &json!({"body": "Tiny"})).unwrap();
+    let tiny: Vec<_> = edges["edges"].as_array().unwrap().iter().filter(|e| e["length"].as_f64().unwrap() < 0.2).collect();
+    assert_eq!(tiny.len(), 2, "expected 2 short 10-degree arc edges (top + bottom): {tiny:?}");
+    let exact_len = r * theta;
+    let exact_sag = r * (1.0 - (theta * 0.5).cos());
+    for e in tiny {
+        let start = pt(&e["start"]);
+        let end = pt(&e["end"]);
+        let mid = pt(&e["mid"]);
+        let len = e["length"].as_f64().unwrap();
+        let sag = mid.dist(start.lerp(end, 0.5));
+        assert!((len - exact_len).abs() < 1e-6, "10-deg arc length {len} vs exact {exact_len}");
+        assert!((sag - exact_sag).abs() < 1e-6, "10-deg arc sagitta {sag} vs exact {exact_sag}");
+    }
+}
