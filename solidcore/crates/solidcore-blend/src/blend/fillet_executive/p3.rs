@@ -4041,6 +4041,17 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         while let Some(solver) = self.solvers.get(index).copied() {
             k.check_cancelled(OP)?;
             if let Err(stage) = caught(access.rails_trim(k, solver, self))? {
+                // (not upstream, solidcraft#25137) the corners at the rail's ends cut it
+                // back past each other: no room, with the fit the access noted
+                if matches!(
+                    stage.blend_failure(),
+                    Some(BlendFailure::RailEndsCross { .. })
+                ) {
+                    return self.record_no_room(
+                        NoRoomReason::CornersTakeWholeEdge,
+                        "Fillet Error: the blend's corners take the whole of its edge: where they cut its rail back, the rail's ends pass each other (the blend is larger than its edge allows)",
+                    );
+                }
                 return self.record_solver_failure(
                     access.geometry_edge(solver)?,
                     7,

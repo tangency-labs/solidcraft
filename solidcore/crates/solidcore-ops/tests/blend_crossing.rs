@@ -1063,34 +1063,83 @@ fn rounds_either_side_of_a_notch_in_one_chamfered_edge_build() {
 
 /// SolidCraft #25137: the lower edge of the notch's -X side chamfer in [`chamfered_notch`]
 /// (gap 4.8, so the notch is 2.4 deep), at x = -2.4, z = 23, y from 17.6 to 20, rounded alone.
-/// The notch is shallower than the chamfer is wide, so the side chamfer is a triangle on that
-/// edge, and an R`r` round's rail on it runs across the triangle where it is
-/// 2.4 - 2 * 2 w_2 wide (`w_2 = 2 r / sqrt 5 - r (sqrt 5 - 1) / 2` the rail's height above
-/// the edge): 0.189 at R2, 0.079 at R2.1, 0.41 at R1.8 (which builds today, the control). The
-/// round takes off at most its section over the edge's whole length, 2.4 r^2 ((sqrt 5 - 1) /
-/// 2 - atan 2 / 2) (0.618812 at R2), and less once its ends are cut back by the faces at the
-/// notch's corners: the body is valid and between the chamfered body less that and the
-/// chamfered body.
+///
+/// At the notch's inner corner (y = 17.6) the top face's corner is reflex: the side and back
+/// chamfers meet on a diagonal mitre, so the side chamfer runs 2.4 along the edge at every
+/// height. The round ends there along the back chamfer's plane, y = 17.6 - 2 (z - 23), carried
+/// on below the edge across the wall; at the outer end along the outer chamfer, y = 20 - 2 (z -
+/// 23), above the edge and the block's side, y = 20, below it. In the section (`w = z - 23`,
+/// the ball's centre at depth `c = r (sqrt 5 - 1) / 2` below the edge, `r` in from the wall)
+/// the round keeps the edge's 2.4 at `w > 0`, and `2.4 - 2 |w|` at `w < 0`. So it takes off
+/// its section over 2.4, less `D = 2 int_0^c (c - s) (r - sqrt(r^2 - s^2)) ds` (`s = w + c`):
+/// `D = 2 (r c^2 / 2 - c (c q / 2 + r^2 asin(c / r) / 2) - (q^3 - r^3) / 3)`, `q = sqrt(r^2 -
+/// c^2)`. At R1.8 that is 0.4272955 (0.0739426 short of the full section), at R1 0.1420243,
+/// at R0.5 0.0370909.
+///
+/// The wall's rail keeps `2.4 - 2c` of the edge, none from r = 2.4 / (sqrt 5 - 1) = 1.9416408
+/// on: past that the corners take the whole edge, and R2 and R2.1 are refused by name
+/// (`RoomReason::CornersTakeWholeEdge`) with the largest radius that fits, just under 1.9416408
+/// (the fit margin off, 1000 times the edge's tolerance: 0.04 here), which builds. (They failed
+/// before with "Unable to Trim Rail Curve".)
 #[test]
-#[ignore = "#25137: R2 and R2.1 fail today ('Unable to Trim Rail Curve')"]
-#[allow(clippy::disallowed_methods)] // the test's bounds, not ops computing geometry
-fn a_round_on_a_notch_sides_chamfered_lower_edge_alone_builds() {
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_round_on_a_notch_sides_chamfered_lower_edge_alone_builds_or_names_the_largest_radius() {
     all_fixes();
     let part = chamfered_notch(4.8);
     let before = volume(&part);
     let edge = edge_at(&part, [-2.4, 18.8, 23.0]);
-    for r in [1.8, 2.0, 2.1] {
-        // the section a millimetre along the edge, as the helper computes it
+    let s5 = 5.0_f64.sqrt();
+    let takes = |r: f64| {
         let section = round_off_chamfer_lower_edge(r, 2.0) - round_off_chamfer_lower_edge(r, 1.0);
-        let most = 2.4 * section;
+        let c = r * (s5 - 1.0) / 2.0;
+        let q = (r * r - c * c).sqrt();
+        let d = 2.0
+            * (r * c * c / 2.0
+                - (c * (c * q / 2.0 + r * r * det::asin(c / r) / 2.0)
+                    + (det::powi(q, 3) - det::powi(r, 3)) / 3.0));
+        2.4 * section - d
+    };
+    assert!((takes(1.8) - 0.427_295_455).abs() < 1e-8, "{}", takes(1.8));
+    for r in [0.5, 1.0, 1.8] {
         let c = part.copy().unwrap();
         blend(&c, Blend::Round, &[edge], &[r], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("R{r}: {e:?}"));
         assert!(c.check(CheckLevel::All).unwrap().is_valid(), "R{r}");
         let took = before - volume(&c);
         assert!(
-            took > 0.0 && took < most,
-            "R{r}: took {took}, at most {most}"
+            (took - takes(r)).abs() < 1e-6,
+            "R{r}: took {took}, want {}",
+            takes(r)
+        );
+    }
+    let limit = 2.4 / (s5 - 1.0);
+    for r in [2.0, 2.1] {
+        let c = part.copy().unwrap();
+        let refused = blend(&c, Blend::Round, &[edge], &[r], &[], Corners::Filled);
+        let Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            why: Some(RoomReason::CornersTakeWholeEdge),
+            ..
+        }) = refused
+        else {
+            panic!("R{r}: {refused:?}");
+        };
+        assert!(
+            size < limit && size > limit - 0.05,
+            "R{r}: {size} vs {limit}"
+        );
+        assert!(rel(volume(&c), before) < 1e-12, "R{r}: the part changed");
+        // the size named builds
+        let fits = part.copy().unwrap();
+        blend(&fits, Blend::Round, &[edge], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("R{size}: {e:?}"));
+        assert!(fits.check(CheckLevel::All).unwrap().is_valid(), "R{size}");
+        let took = before - volume(&fits);
+        assert!(
+            (took - takes(size)).abs() < 1e-6,
+            "R{size}: took {took}, want {}",
+            takes(size)
         );
     }
 }
