@@ -15832,15 +15832,19 @@ fn feature_tools_with_constructor(
                     )
                 })
             });
-            // Only the cylinder section helper selects the picked side. Other analytic
-            // surfaces can intersect a profile ray twice; keep their level start and warn
-            // until the section helper can distinguish those intersections.
+            // The cylinder section helper selects the picked side. An axial ray meets
+            // the cone's single nappe once, so the standard cone split can section it.
+            // Other directions and surfaces still need a way to select the crossing.
             let curved_level_because = if curved_from.is_none() {
                 None
             } else if extent.from_curved_level {
                 Some("the design was saved before the start followed the curved face")
             } else if curved_from.is_some_and(|(bi, fi)| {
-                tst.bodies.get(bi).is_some_and(|target| !matches!(kernel::face_surface(&target.body, fi), Some(kernel::FaceSurface::Cylinder { .. })))
+                tst.bodies.get(bi).is_some_and(|target| match kernel::face_surface(&target.body, fi) {
+                    Some(kernel::FaceSurface::Cylinder { .. }) => false,
+                    Some(kernel::FaceSurface::Cone { axis, .. }) => axis.vec().dot(n).abs() <= 1.0 - 1e-12,
+                    _ => true,
+                })
             }) {
                 Some("picked-side sections are not supported for this curved surface")
             } else if tapered {

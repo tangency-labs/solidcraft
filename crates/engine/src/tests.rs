@@ -6422,6 +6422,31 @@ fn extrude_from_a_cylinder_sweeps_the_surface_at_both_ends() {
     assert!((lo - 11.0).abs() < 1e-6 && (hi - 16.0).abs() < 1e-6, "{lo} {hi}");
 }
 
+/// Every vertical ray through the 1 mm square meets the cone at z = -sqrt(x² + y²).
+/// Sweeping each point 3 mm up from there adds 3 mm³ to the cone.
+#[test]
+fn extrude_from_a_cone_along_its_axis_adds_the_full_sweep() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0,0,0], "x_dir": [1,0,0], "y_dir": [0,0,1]}, "name": "Meridian"}));
+    run(&mut s, "sketch.line", json!({"points": [[0,0], [8,-8], [0,-8], [0,0]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Meridian", "axis": {"origin": [0,0,0], "dir": [0,0,1]}, "angle": "360 deg", "body_name": "Cone"}));
+    let before = volume(&mut s);
+    assert!((before - PI * 8.0_f64.powi(3) / 3.0).abs() < 1e-6, "{before}");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3,1], "p1": [4,2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [3.5,1.5,-3.5_f64.hypot(1.5)], "distance": 3, "operation": "join"}));
+    let warning = s.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default().to_owned();
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1, "{measured}");
+    assert_eq!(bodies[0]["closed"], json!(true), "{measured}");
+    let added = bodies[0]["volume_mm3"].as_f64().unwrap() - before;
+    assert!((added - 3.0).abs() < 1e-6, "added {added} mm³, expected 3 mm³; {warning}");
+    assert!(!warning.contains("From Object starts on a plane"), "{warning}");
+}
+
 /// A profile that doesn't land wholly on the cylinder's side keeps the level start at z = 18 - 7 = 11,
 /// as 0.52.0 builds it: one wider than the cylinder (3 by 16, volume 240) and one hanging past the
 /// cylinder's end at x = 0 (9 by 4, volume 180), each swept by 5.
