@@ -1739,7 +1739,7 @@ fn a_fillet_just_past_a_side_names_the_largest_radius() {
         let err = s.execute("sketch.fillet", &params).expect_err("a radius past the side is not a success").to_string();
         let low = err.to_lowercase();
         assert!(err.contains("40 mm"), "{by_point}: {err}");
-        assert!(low.contains("larger") || low.contains("allows"), "{by_point}: {err}");
+        assert!(low.contains("too large"), "{by_point}: {err}");
     }
 }
 

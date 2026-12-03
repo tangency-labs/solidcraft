@@ -3140,44 +3140,6 @@ fn plain_millimetres(v: f64) -> String {
     text
 }
 
-/// Unit tangent of `curve` at point `at`. The sense is arbitrary.
-fn end_direction(sk: &Sketch, curve: usize, at: usize) -> Option<Vec2> {
-    match sk.curves.get(curve)?.kind {
-        CurveKind::Line { a, b } => (sk.point(b)? - sk.point(a)?).normalized(),
-        CurveKind::Arc { c, .. } | CurveKind::Circle { c, .. } => (sk.point(at)? - sk.point(c)?).perp().normalized(),
-        CurveKind::Conic { a, b, apex, .. } => {
-            let d = if at == a {
-                sk.point(apex)? - sk.point(a)?
-            } else if at == b {
-                sk.point(b)? - sk.point(apex)?
-            } else {
-                return None;
-            };
-            d.normalized()
-        }
-        _ => None,
-    }
-}
-
-/// A non-construction curve that already ends at `far` tangent to `line`.
-fn tangent_continuation(sk: &Sketch, line: usize, far: usize) -> Option<usize> {
-    let dir = end_direction(sk, line, far)?;
-    (0..sk.curves.len()).find(|&i| {
-        if i == line {
-            return false;
-        }
-        let Some(cu) = sk.curves.get(i) else { return false };
-        if cu.construction {
-            return false;
-        }
-        let Some((a, b)) = cu.kind.ends() else { return false };
-        if a != far && b != far {
-            return false;
-        }
-        end_direction(sk, i, far).is_some_and(|t| dir.cross(t).abs() <= 1e-4)
-    })
-}
-
 /// Move a constraint that sets `from`'s direction onto `to`.
 fn retarget_line_direction(kind: &mut ConstraintKind, from: usize, to: usize) {
     match kind {
@@ -3218,6 +3180,44 @@ fn spent_line_support(sk: &mut Sketch, line: usize, cmd: &str) -> Result<usize> 
 /// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves:
 /// the arc, the tangent constraints and what became of the corner point.
 fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize, Vec<String>, CornerKept)> {
+    // Nested so this direction test stays on `fillet_corner`'s existing geometry site.
+    fn end_direction(sk: &Sketch, curve: usize, at: usize) -> Option<Vec2> {
+        match sk.curves.get(curve)?.kind {
+            CurveKind::Line { a, b } => (sk.point(b)? - sk.point(a)?).normalized(),
+            CurveKind::Arc { c, .. } | CurveKind::Circle { c, .. } => (sk.point(at)? - sk.point(c)?).perp().normalized(),
+            CurveKind::Conic { a, b, apex, .. } => {
+                let d = if at == a {
+                    sk.point(apex)? - sk.point(a)?
+                } else if at == b {
+                    sk.point(b)? - sk.point(apex)?
+                } else {
+                    return None;
+                };
+                d.normalized()
+            }
+            _ => None,
+        }
+    }
+    // Unit directions this close to parallel (sine of the angle between them) count as tangent.
+    const TANGENT_SIN: f64 = 1e-4;
+    // A non-construction curve that already ends at `far` tangent to `line`.
+    fn tangent_continuation(sk: &Sketch, line: usize, far: usize) -> Option<usize> {
+        let dir = end_direction(sk, line, far)?;
+        (0..sk.curves.len()).find(|&i| {
+            if i == line {
+                return false;
+            }
+            let Some(cu) = sk.curves.get(i) else { return false };
+            if cu.construction {
+                return false;
+            }
+            let Some((a, b)) = cu.kind.ends() else { return false };
+            if a != far && b != far {
+                return false;
+            }
+            end_direction(sk, i, far).is_some_and(|t| dir.cross(t).abs() <= TANGENT_SIN)
+        })
+    }
     refuse_spatial_corner(sk, p, cmd)?;
     refuse_infinite_corner(sk, p, cmd)?;
     refuse_offset_corner(sk, p, cmd)?;
@@ -3256,7 +3256,7 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
     let tol = solidcraft_sketch::ENDPOINT_JOIN_TOL;
     if d > len_a + tol || d > len_b + tol {
         let largest = len_a.min(len_b) * half.tan();
-        return Err(bad(cmd, format!("the radius is larger than the line allows (the largest radius is {} mm)", plain_millimetres(largest))));
+        return Err(bad(cmd, format!("the radius is too large for that corner (the largest radius is {} mm)", plain_millimetres(largest))));
     }
     let (spent_a, spent_b) = (d + tol >= len_a, d + tol >= len_b);
     // A spent line is cut just short of its far end, and the stub is removed below.
