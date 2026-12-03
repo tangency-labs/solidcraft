@@ -232,6 +232,78 @@ fn pictures_show_the_section_and_its_cap() {
     }
 }
 
+/// #20870: a see-through body's cut is material, capped and hatched as a solid body's is: the
+/// cut face hides what lies inside the body behind it, shows in the cap colour as on the CPU
+/// rasterizer, and is striped (light and dark hatch pixels both, at the CPU's angle), while the
+/// top the section keeps stays see-through. It used to show no cap at all.
+#[test]
+fn a_see_through_body_shows_its_section_cap_and_hatch() {
+    let Some(c) = capturer() else { return };
+    let body = |opacity: f64| {
+        let mut s = session(&[
+            ("solid.box", json!({"length": 40, "width": 30, "height": 20})),
+            ("appearance.assign", json!({"bodies": ["Body1"], "color": [176, 186, 198], "opacity": opacity})),
+        ]);
+        // Cut away the front half (y < 15), so the iso camera looks into the cut.
+        s.execute("inspect.section", &json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}, "hatch": true})).unwrap();
+        s
+    };
+    let lum = |p: [u8; 4]| p[..3].iter().map(|c| u32::from(*c)).sum::<u32>();
+    let cap = |img: &[u8]| pixels(img).filter(|p| i32::from(p[0]) - i32::from(p[2]) > 20).count();
+    for opacity in [0.66, 0.3] {
+        let s = body(opacity);
+        for fov in [0.0, 0.6] {
+            let mut cam = view::home_camera(&s).unwrap();
+            cam.fov = fov;
+            let mut sc = view::scene(&s, &cam).unwrap();
+            assert!(sc.meshes.iter().all(|m| m.glass()), "opacity {opacity}: the body is drawn see-through");
+            // The cap in the cap colour: a part's hatch colour is the one its name picks (#8529).
+            sc.part_hatch = None;
+            // A marker inside the body, behind the cut face.
+            sc.lines.push(SceneLine {
+                points: vec![Vec3::new(5.0, 25.0, 10.0), Vec3::new(35.0, 25.0, 10.0)],
+                color: Rgb(255, 0, 0),
+                alpha: 1.0,
+                width: 3.0,
+                on_top: false,
+                motion_slot: 0,
+            });
+            let img = c.rgba(&sc, &cam, 300, 220).unwrap();
+            let marker = pixels(&img).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
+            assert_eq!(marker, 0, "opacity {opacity}, fov {fov}: the inside shows through the cut face");
+            let cpu = solidcraft_viewport::render(&sc, &cam, 300, 220).rgba;
+            let (gpu_cap, cpu_cap) = (cap(&img), cap(&cpu));
+            assert!(gpu_cap > 500, "opacity {opacity}, fov {fov}: cap pixels {gpu_cap}");
+            assert!(gpu_cap.abs_diff(cpu_cap) * 10 < cpu_cap, "opacity {opacity}, fov {fov}: GPU cap {gpu_cap} px, CPU {cpu_cap} px");
+            // The middle of the cut face: every pixel about it is the cap's, about a fifth of
+            // them in the hatch's dark stripes (2 of every 9 pixels across them).
+            let (x, y, _) = cam.to_screen(Vec3::new(20.0, 15.0, 10.0), 300.0, 220.0, sc.radius).unwrap();
+            let (x, y) = (x as usize, y as usize);
+            let picture = &img;
+            let window: Vec<[u8; 4]> = (y - 10..y + 10).flat_map(|y| (x - 10..x + 10).map(move |x| pixel_index(picture, 300, x, y))).collect();
+            assert!(window.iter().all(|p| warm(*p)), "opacity {opacity}, fov {fov}: the middle of the cut is not all cap");
+            let brightest = window.iter().map(|p| lum(*p)).max().unwrap_or(0);
+            let dark = window.iter().filter(|p| lum(**p) * 10 < brightest * 8).count();
+            assert!((40..=160).contains(&dark), "opacity {opacity}, fov {fov}: {dark} of 400 pixels in the hatch's dark stripes");
+            let (gpu_angle, cpu_angle) = (hatch_angle(&img, 300, (x, y), 10), hatch_angle(&cpu, 300, (x, y), 10));
+            assert!(angle_between(gpu_angle, cpu_angle) <= 3.0, "opacity {opacity}, fov {fov}: GPU hatch at {gpu_angle} degrees, CPU at {cpu_angle}");
+            // The top the section keeps, behind the cut: blended, so unlike the solid body's.
+            let solid = c.rgba(&view::scene(&body(1.0), &cam).unwrap(), &cam, 300, 220).unwrap();
+            let top = Vec3::new(20.0, 25.0, 20.0);
+            assert_ne!(
+                pixel_at(&img, &cam, (300, 220), sc.radius, top),
+                pixel_at(&solid, &cam, (300, 220), sc.radius, top),
+                "opacity {opacity}, fov {fov}: the kept top is see-through"
+            );
+        }
+    }
+}
+
+/// The pixel at (`x`, `y`) of a `w`-wide picture.
+fn pixel_index(img: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
+    img.get((y * w + x) * 4..(y * w + x) * 4 + 4).and_then(|p| p.try_into().ok()).unwrap_or([0; 4])
+}
+
 /// The screen angle (degrees from +x, counterclockwise, 0..180) the stripes of the
 /// `half`-pixel square about (`cx`, `cy`) of a `w`-wide picture run at: the direction along
 /// which the pixels keep their shade, at every step up to half the square.
