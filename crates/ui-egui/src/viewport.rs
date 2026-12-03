@@ -9300,7 +9300,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
         _ => {}
     }
     // The feature that made the face under the pointer: its faces' edges outlined, thin, in their
-    // own colour, also where the model hides them.
+    // own colour, also where the model hides them. A selected edge keeps its selection colour.
     if let Some(Hit::Face { body, index, .. }) = hover
         && !replaced(body)
         && let Some(b) = st.body(body).filter(|_| app.display_opacity(body) > 0.0)
@@ -9311,6 +9311,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
         let m = drawn(b);
         for e in m.edge_faces.iter().enumerate().filter(|(_, fs)| fs.iter().any(|f| faces.contains(&(*f as usize)))).map(|(e, _)| e) {
             if m.edge_pickable(e)
+                && !items.iter().any(|x| matches!(x, Sel::Edge { body: eb, index: ei, .. } if eb == body && *ei == e))
                 && let Some(p) = m.edges.get(e)
             {
                 edge_lines(&mut feedback, p, outline, 1.5, &[]);
@@ -20626,6 +20627,21 @@ mod tests {
         assert!(faces.contains(&blend) && !faces.contains(&other), "{faces:?}");
         let faces = hovered_feature_faces(&app, b, other).unwrap();
         assert!(faces.contains(&other) && !faces.contains(&blend), "{faces:?}");
+        // Selected edges keep their selection colour: with every outlined edge selected, the
+        // outline adds no line.
+        let mesh = b.mesh();
+        let faces = hovered_feature_faces(&app, b, blend).unwrap();
+        app.session.selection = (0..mesh.edges.len())
+            .filter(|&e| mesh.edge_faces[e].iter().any(|f| faces.contains(&(*f as usize))))
+            .map(|e| Sel::Edge { body: b.name.clone(), index: e, point: polyline_mid(&mesh.edges[e]) })
+            .collect();
+        assert!(!app.session.selection.is_empty());
+        let lines = |app: &SolveApp| build_highlight(app).merged().lines.len();
+        let with = lines(&app);
+        app.preferences.hover_feature_outline = false;
+        assert_eq!(with, lines(&app), "selected edges are not redrawn in the outline colour");
+        app.preferences.hover_feature_outline = true;
+        app.session.selection.clear();
         app.dialog = crate::dialogs::Dialog::for_command(&app, "solid.chamfer");
         assert!(app.dialog.is_some());
         assert!(!has(&app, t.hover_feature_edge), "a command running: only the face lights up");
