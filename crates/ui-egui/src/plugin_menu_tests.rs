@@ -3914,6 +3914,36 @@ mod native {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A number field keeps the keyboard while the preview error line above the fields comes
+    /// and goes: typing "8" on the way to "80" made the preview fail, the line appeared, every
+    /// field got a new id and the "0" went nowhere.
+    #[test]
+    fn a_number_field_keeps_the_keyboard_when_the_preview_error_appears() {
+        let root = view_package("preview-error-focus");
+        let mut h = crate::scenario::Harness::new();
+        h.app.plugin_menu.listed = list(&h.app, Some(&root));
+        h.app.plugin_menu.loaded = true;
+        let fit = h.app.plugin_menu.listed[0].entries.iter().position(|entry| entry.name == "fit").expect("fit");
+        open_entry(&mut h.app, 0, fit);
+        previewed(&mut h);
+        h.step(&json!({"click":{"handle":"plugin_dialog:field:length"}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":"8"})).unwrap();
+        previewed(&mut h);
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the field has the keyboard");
+        // The run for "8" failed: its error shows above the fields.
+        h.app.preview.error = Some("too short".into());
+        h.frames(2);
+        assert!(preview_error(&h.app, &h.app.plugin_menu.dialogs[0]).is_some());
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the field keeps the keyboard when the error appears");
+        h.step(&json!({"text":"0"})).unwrap();
+        h.frames(2);
+        let length = h.app.plugin_menu.dialogs[0].fields.as_ref().unwrap().iter().find(|(f, _)| f.key == "length").unwrap().1.clone();
+        assert_eq!(length, Input::Number(80.0), "the next key goes into the field");
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the field keeps the keyboard when the error goes away");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// A package with `home` (a box, then view.home), `edit` (a box and no view command),
     /// `fail`, `place` (a new component moved 100 mm along X), `move` (only the move), and
     /// `both` (move the existing component, then make another box), and `fit` (a box from the

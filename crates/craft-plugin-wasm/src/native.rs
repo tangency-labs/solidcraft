@@ -413,7 +413,8 @@ impl<H: PluginHost> commands::Host for State<H> {
     fn run(&mut self, command: String, args: String) -> std::result::Result<String, PluginError> {
         self.check()?;
         if args.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("command JSON size")));
+            let limit = format!("command JSON size ({MAX_JSON_BYTES} bytes): {command} sent {} bytes", args.len());
+            return Err(self.fail(HostError::LimitExceeded { limit }));
         }
         let Some(schema) = self.commands.get(&command) else {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("command {command} is not granted") }));
@@ -431,7 +432,10 @@ impl<H: PluginHost> commands::Host for State<H> {
         let result = self.host.run_command(&command, &args).map_err(|e| self.fail(e))?;
         let text = serde_json::to_string(&result).map_err(|e| self.fail(trap(e.to_string())))?;
         if text.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("command result size")));
+            // The refusal names the command and both sizes: the plugin author can only make the
+            // call they can see smaller, and the bare limit name never said which this was (#25866).
+            let limit = format!("command result size ({MAX_JSON_BYTES} bytes): {command} returned {} bytes", text.len());
+            return Err(self.fail(HostError::LimitExceeded { limit }));
         }
         Ok(text)
     }
