@@ -31,7 +31,7 @@ use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
 use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
 use super::{SectionEdges, ShownSet};
-use crate::mesh_lines::{self, Placed, Stage};
+use crate::mesh_lines::{self, Index, Placed, Scene, Stage};
 
 /// The edges the view draws of a body, in its record's order, and which of them are tangent edges.
 pub(super) type Edges<'a> = dyn Fn(&Placed) -> (Vec<bool>, Vec<bool>) + Sync + 'a;
@@ -100,12 +100,51 @@ pub struct PreparedBodies {
     /// Per body, by its index among the state's bodies and whether its views hide tangent edges: its
     /// index in `defs`, or why it can't be drawn exact whatever the view.
     bodies: BTreeMap<(usize, bool), std::result::Result<usize, Fallback>>,
+    /// The meshes the last view that drew bodies from the mesh drew them from, with what finds
+    /// their lines whatever the view: a view that asks for the same ones draws from them.
+    meshes: Option<(MeshesOf, Scene, Arc<Index>)>,
+}
+
+/// Which meshes a view's mesh projection draws from: the shown bodies, by their index among the
+/// state's bodies and in the shown set's order, at a chord (model millimetres, its bits), with the
+/// tangent edges drawn or not.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct MeshesOf {
+    pub bodies: Vec<usize>,
+    pub chord: u64,
+    pub tangent_edges: bool,
 }
 
 impl PreparedBodies {
     /// Whether these are, or can now become, the bodies of `state`.
     fn serves(&mut self, state: &Arc<ModelState>) -> bool {
         Arc::ptr_eq(self.state.get_or_insert_with(|| state.clone()), state)
+    }
+
+    /// The meshes `of` asks for and what finds their lines, as `make` makes them: the last view's
+    /// when it asked for the same ones of `state`, and kept for the next view. The meshing is the
+    /// same for every view of one scale, and on freeform bodies it is most of a view's work (#25781).
+    pub(super) fn meshes(
+        &mut self,
+        state: &Arc<ModelState>,
+        of: MeshesOf,
+        make: impl FnOnce() -> crate::Result<(Scene, Index)>,
+    ) -> crate::Result<(Scene, Arc<Index>)> {
+        let serves = self.serves(state);
+        if serves && let Some((_, scene, index)) = self.meshes.as_ref().filter(|(kept, ..)| *kept == of) {
+            return Ok((scene.clone(), index.clone()));
+        }
+        let (scene, index) = make()?;
+        let index = Arc::new(index);
+        if serves {
+            self.meshes = Some((of, scene.clone(), index.clone()));
+        }
+        Ok((scene, index))
+    }
+
+    /// Whether these are bodies of `state`, or none yet.
+    pub fn is_of(&self, state: &Arc<ModelState>) -> bool {
+        self.state.as_ref().is_none_or(|own| Arc::ptr_eq(own, state))
     }
 }
 
@@ -751,6 +790,31 @@ mod tests {
         let [Ok(group)] = groups.as_slice() else { panic!("{:?}", groups.iter().map(Result::is_ok).collect::<Vec<_>>()) };
         assert_eq!(group.tangent.iter().zip(&group.drawn).filter(|(t, d)| **t && !**d).count(), 2);
         assert_eq!((prepared.defs.len(), prepared.bodies.get(&(shown.bodies[0].index, true))), (1, Some(&Ok(0))));
+    }
+
+    /// A view's meshes are made once for the views of one state that ask for the same ones (#25781):
+    /// the next view draws from them, a view at another chord makes its own, which are then the
+    /// ones kept, and a view of another state makes its own and leaves the kept ones alone.
+    #[test]
+    fn views_asking_for_the_same_meshes_share_them() {
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            let scene = Scene { meshes: Vec::new(), placements: Vec::new(), triangles: 0, bytes: 0, sources: true, reference_hides_model: true };
+            let index = mesh_lines::index(&scene, &[]).map_err(|e| crate::EngineError::BadParams { cmd: "test".into(), msg: e.to_string() })?;
+            Ok((scene, index))
+        };
+        let of = |chord: f64| MeshesOf { bodies: vec![0, 2], chord: chord.to_bits(), tangent_edges: true };
+        let (state, other) = (Arc::new(ModelState::default()), Arc::new(ModelState::default()));
+        let mut prepared = PreparedBodies::default();
+        let first = prepared.meshes(&state, of(0.05), make).unwrap().1;
+        let again = prepared.meshes(&state, of(0.05), make).unwrap().1;
+        assert!(made.get() == 1 && Arc::ptr_eq(&first, &again));
+        prepared.meshes(&other, of(0.05), make).unwrap();
+        assert!(made.get() == 2 && Arc::ptr_eq(&first, &prepared.meshes(&state, of(0.05), make).unwrap().1));
+        prepared.meshes(&state, of(0.1), make).unwrap();
+        prepared.meshes(&state, of(0.05), make).unwrap();
+        assert_eq!(made.get(), 4);
     }
 
     /// Bodies are prepared side by side, each reporting as it finishes: a frame of many bodies

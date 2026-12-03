@@ -556,6 +556,14 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
+    let whole = numbered_edge_whole_faces(name)?;
+    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
+    // Each face it separates is whole: no other piece of it is left to be the one picked. The
+    // edge is verified by that name, so the faces it separates are the `whole` stems.
+    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+}
+
+pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
     // Each face of the name without its piece number (`F4:side:l6#2` is `F4:side:l6`).
     let mut numbered = false;
     let whole: Vec<&str> = name
@@ -574,13 +582,7 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
             _ => part,
         })
         .collect();
-    if !numbered {
-        return None;
-    }
-    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    // Each face it separates is whole: no other piece of it is left to be the one picked. The
-    // edge is verified by that name, so the faces it separates are the `whole` stems.
-    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+    numbered.then_some(whole)
 }
 
 /// The pieces of a saved whole closed edge that a later feature split by putting a vertex on it

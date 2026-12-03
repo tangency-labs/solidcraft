@@ -1175,22 +1175,26 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
+    use crate::i18n::LocaleNames as _;
+
     let listed = |key: &str| -> Vec<String> {
         result.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     };
     let warnings = listed("warnings");
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     for warning in &warnings {
-        let text = crate::i18n::tr_diagnostic(warning);
+        let text = language.diagnostic(warning);
         app.messages.push(&text, false, crate::now_ms());
     }
     let shown = crate::display_user_path(path);
-    let mut line = format!("Exported {shown}");
-    if let Some(first) = warnings.first() {
-        line.push_str(&format!(" with {} warning(s): {}", warnings.len(), crate::i18n::tr_diagnostic(first)));
-    }
+    let mut line = if let Some(first) = warnings.first() {
+        tr!(language, "ui.exported_with_warnings", path = &shown, count = &warnings.len().to_string(), warning = &language.diagnostic(first))
+    } else {
+        format!("Exported {shown}")
+    };
     let skipped = listed("skipped");
     if !skipped.is_empty() {
-        line.push_str(&format!(" (skipped {})", skipped.join(", ")));
+        line.push_str(&tr!(language, "ui.exported_skipped", items = &skipped.join(", ")));
     }
     app.set_localized_status(line, false);
 }
@@ -3126,6 +3130,43 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
         return;
     }
+    // The Browser search is a view filter, not a design editor. Undo and Redo
+    // must reach the design even while that field has the keyboard (#24744).
+    if !popup_owner
+        && !inline_editor
+        && !chat_owner
+        && app.dialog.is_none()
+        && !app.ui.palette_open
+        && !app.prefs_window.shell.open
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+        && design_shown(app)
+        && !crate::drawing_workspace::active(app)
+        && !crate::render_workspace::active(app)
+        && crate::browser_search::field_focused(ctx)
+    {
+        let presses = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect::<Vec<_>>());
+        let mut handled = Vec::new();
+        for press in presses {
+            // Leave ordinary typing and AltGr input in the filter.
+            if !press.raw.command || press.raw.alt {
+                continue;
+            }
+            let key = crate::keymap::key_name(press.key, press.raw);
+            let commands = crate::keymap::commands_for(app, &key);
+            if let Some(id) = ["edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
+                drop(app.run(id, json!({})));
+                handled.push((press.key, press.raw));
+            }
+        }
+        if !handled.is_empty() {
+            let keep = |event: &egui::Event| !matches!(event, egui::Event::Key {key, modifiers, ..} if handled.contains(&(*key, *modifiers)));
+            ctx.input_mut(|input| {
+                input.events.retain(keep);
+                input.raw.events.retain(keep);
+            });
+            return;
+        }
+    }
     if popup_owner
         || inline_editor
         || chat_owner
@@ -3742,7 +3783,16 @@ mod header_report_tests {
         });
         exported(&mut h.app, "part.3dm", &result);
         let (line, _, error) = h.app.status.clone().expect("a status line");
-        assert_eq!(line, "Exported part.3dm with 2 warning(s): Pin: written as its mesh, without its name or colour (skipped Hidden)");
+        let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+        let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
+        let expected = tr!(
+            language,
+            "ui.exported_with_warnings",
+            path = "part.3dm",
+            count = "2",
+            warning = "Pin: written as its mesh, without its name or colour"
+        );
+        assert_eq!(line, expected + skipped.as_str());
         assert!(!error, "a warning, not a failure");
         let messages: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
         assert!(messages.iter().any(|m| m.contains("Pin: written as its mesh")), "{messages:?}");
@@ -3771,7 +3821,10 @@ mod header_report_tests {
         assert_eq!(line, format!("Exported {path}"));
         exported(&mut h.app, &path, &json!({"path": path, "warnings": [sentence], "skipped": ["Hidden"]}));
         let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(line, format!("Exported {path} with 1 warning(s): {stitch} (skipped Hidden)"));
+        let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+        let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
+        let expected = tr!(language, "ui.exported_with_warnings", path = &path, count = "1", warning = &stitch);
+        assert_eq!(line, expected + skipped.as_str());
     }
 
     /// New designs are saved as `.sc`. A design opened from a `.solidcraft` file is saved back to
