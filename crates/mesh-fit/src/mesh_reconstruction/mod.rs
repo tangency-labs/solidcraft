@@ -64,7 +64,10 @@ fn mesh_size(positions: &[Vec3]) -> f64 {
 }
 
 /// Maximum input triangle count. A mesh may also carry up to three vertices per triangle of this limit.
-pub const MAX_TRIANGLES: usize = 50_000;
+pub const MAX_TRIANGLES: usize = 200_000;
+/// Fitting can compare source triangles with profile segments; keep its original
+/// budget independent of the larger, topology-based faceted conversion budget.
+const MAX_ANALYTIC_TRIANGLES: usize = 50_000;
 const MAX_BOUNDARY: usize = 8192;
 /// Nesting certification runs two planar booleans per pair of boundary loops,
 /// so the loop count (not the segment count) bounds its cost: 50 loops (an
@@ -139,6 +142,9 @@ pub fn reconstruct(k: &mut Kernel, positions: &[Vec3], triangles: &[[u32; 3]], t
     if edges.values().any(|&(count, balance)| count != 2 || balance != 0) {
         return Err(invalid("mesh must be closed and consistently oriented, with two triangles per edge"));
     }
+    if mesh.triangles.len() > MAX_ANALYTIC_TRIANGLES {
+        return Ok(MeshReconstruction { body: faceted::build(k, &mesh)?, kind: ReconstructionKind::Faceted });
+    }
     let mut axes: Vec<_> = axes.into_values().collect();
     axes.sort_by(|a, b| b.1.total_cmp(&a.1));
     for &(axis, _) in axes.iter().take(16) {
@@ -157,10 +163,10 @@ pub fn reconstruct(k: &mut Kernel, positions: &[Vec3], triangles: &[[u32; 3]], t
 
 fn check_budget(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<()> {
     if triangles.len() > MAX_TRIANGLES {
-        return Err(invalid("mesh exceeds the conversion limit of 50000 triangles"));
+        return Err(invalid("mesh exceeds the conversion limit of 200000 triangles"));
     }
     if positions.len() > MAX_TRIANGLES * 3 {
-        return Err(invalid("mesh exceeds the conversion limit of 150000 vertices"));
+        return Err(invalid("mesh exceeds the conversion limit of 600000 vertices"));
     }
     Ok(())
 }

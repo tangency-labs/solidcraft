@@ -89,9 +89,9 @@ mod tests {
         assert!(matches!(reconstruct_mesh(&positions, &[[0, 1, 2]], 0.05), Err(Error::Mesh(_))));
         assert!(matches!(reconstruct_mesh(&positions, &[[0, 1, u32::MAX]], 0.05), Err(Error::Mesh(_))));
         let triangles = reconstruct_mesh(&[], &vec![[0, 0, 0]; MAX_TRIANGLES + 1], 0.05).unwrap_err().to_string();
-        assert!(triangles.contains("50001 triangles") && triangles.contains("50000"), "{triangles}");
+        assert!(triangles.contains("200001 triangles") && triangles.contains("200000"), "{triangles}");
         let vertices = reconstruct_mesh(&vec![Vec3::ZERO; MAX_TRIANGLES * 3 + 1], &[], 0.05).unwrap_err().to_string();
-        assert!(vertices.contains("150001 vertices") && vertices.contains("150000"), "{vertices}");
+        assert!(vertices.contains("600001 vertices") && vertices.contains("600000"), "{vertices}");
         for tolerance in [f64::NAN, f64::INFINITY, 0., -1., 2.] {
             assert!(matches!(reconstruct_mesh(&positions, &[[0, 1, 2]], tolerance), Err(Error::Mesh(_))));
         }
