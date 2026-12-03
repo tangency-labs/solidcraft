@@ -733,6 +733,7 @@ crates/geom/src/fill_iso.rs:targets cross,dot
 crates/geom/src/fill_matched.rs:achieved dot
 crates/geom/src/fill_matched.rs:rows dot,normalized
 crates/geom/src/fill_matched.rs:solve solve
+crates/geom/src/inertia.rs:combine dot
 crates/geom/src/inertia.rs:nearest_in_plane dot,normalized
 crates/geom/src/inertia.rs:principal cross,normalized
 crates/geom/src/inertia.rs:shifted dot
@@ -838,7 +839,6 @@ crates/io/src/lib.rs:weld_for_3mf triangles
 crates/io/src/native_cad/design.rs:Builder::extrude dot
 crates/io/src/native_cad/design.rs:Builder::revolve cross,dot
 crates/io/src/native_cad/design.rs:Builder::sketch cross
-crates/io/src/native_cad/usd.rs:Reader::body_meshes triangles
 crates/io/src/obj.rs:read_obj normalized,triangles
 crates/io/src/paper/flatten.rs:seg normalized
 crates/io/src/paper/png.rs:Sheet::dash distance
@@ -852,7 +852,6 @@ crates/io/src/threemf.rs:parse_model triangles
 crates/io/src/threemf.rs:read_3mf triangles
 crates/io/src/threemf.rs:weld_tagged_lines dot
 crates/io/src/urdf.rs:append triangles
-crates/io/src/urdf.rs:inertial dot
 crates/io/src/urdf.rs:metres triangles
 crates/io/src/urdf.rs:parts triangles
 crates/io/src/urdf.rs:xyz_rpy atan2,hypot
