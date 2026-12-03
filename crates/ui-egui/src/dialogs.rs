@@ -237,6 +237,13 @@ crate::dialog_descriptor::dialog_descriptors! {
             factor_y: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[1].to_string()),
             factor_z: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[2].to_string()),
         } => if *per_axis { json!({"factors": [factor, factor_y, factor_z]}) } else { json!({"factor": factor}) };
+        // `distance2` and `distance3` empty: the same as `distance` (#25827).
+        VertexChamfer("solid.vertex_chamfer", "VERTEX CHAMFER", [("Vertices", selection::VERTICES, true)],
+            FeatureKind::VertexChamfer { distance, distance2, distance3, .. }) {
+            distance: String = "1 mm".into() => shown_expr(distance, ValueKind::Length),
+            distance2: String = String::new() => distance2.as_ref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
+            distance3: String = String::new() => distance3.as_ref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
+        } => json!({"distance": distance});
         OffsetFaces("solid.offset_face", "OFFSET FACE", [("Faces", FACES, true)],
             FeatureKind::OffsetFace { distance, .. }) {
             distance: String = "2 mm".into() => shown_expr(distance, ValueKind::Length),
@@ -1375,6 +1382,10 @@ impl Dialog {
             ),
             "solid.fillet" => Dialog::new(fillet_kind(&fillet_radius_default(app), false), vec![SelInput::new("Edges", EDGES | FACES, true)]),
             "solid.chamfer" => Dialog::new(fillet_kind(&length_default(s, "1"), true), vec![SelInput::new("Edges", EDGES | FACES, true)]),
+            "solid.vertex_chamfer" => {
+                let (kind, inputs) = Kind::simple_start(id)?;
+                Dialog::new(crate::length_input::defaults(&s.doc, kind), inputs)
+            }
             "solid.finger_joint" => Dialog::new(
                 Kind::FingerJoint { count: "3".into(), clearance: length_default(s, "0"), inverted: false, edge_offset: length_default(s, "0") },
                 vec![SelInput::new("ui.finger_joint_bodies", BODIES, true)],
@@ -2057,6 +2068,7 @@ impl Dialog {
                 | Kind::Fillet { .. }
                 | Kind::Shell { .. }
                 | Kind::Dome { .. }
+                | Kind::VertexChamfer { .. }
                 | Kind::Draft { .. }
                 | Kind::Mirror
                 | Kind::Split { .. }
@@ -2122,6 +2134,7 @@ impl Dialog {
             }
             Kind::Shell { thickness } => ("Thickness", ValueKind::Length, thickness),
             Kind::Dome { height, .. } => ("Height", ValueKind::Length, height),
+            Kind::VertexChamfer { distance, .. } => ("Distance", ValueKind::Length, distance),
             Kind::Draft { angle } => ("Angle", ValueKind::Angle, angle),
             Kind::Dogbone(c) => ("Diameter", ValueKind::Length, &mut c.diameter),
             Kind::Hole { diameter, opts, .. } => {
@@ -6583,6 +6596,7 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::Combine { .. }
             | Kind::Shell { .. }
             | Kind::Dome { .. }
+            | Kind::VertexChamfer { .. }
             | Kind::Draft { .. }
             | Kind::OffsetPlane { .. }
             | Kind::AnglePlane { .. }
@@ -8763,6 +8777,29 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             let [Sel::Face { body, .. }] = sels(d, 0) else { return Err("pick one planar face".into()) };
             let Some(point) = face_points(0).into_iter().next() else { return Err("pick one planar face".into()) };
             ("solid.dome", json!({"body": body, "face": point}))
+        }
+        Kind::VertexChamfer { distance2, distance3, .. } => {
+            let (mut body, mut vertices) = (None, Vec::new());
+            for pick in sels(d, 0) {
+                let Sel::Vertex { body: other, point } = pick else { continue };
+                if body.is_some_and(|body| body != other) {
+                    return Err("Select vertices from one body only for Vertex Chamfer.".into());
+                }
+                body = Some(other);
+                vertices.push(*point);
+            }
+            if vertices.is_empty() {
+                return Err(tr!("ui.vertex_chamfer_needs_vertices").to_string());
+            }
+            if vertices.len() > 1000 {
+                return Err(format!("Vertex Chamfer takes at most 1000 vertices ({} selected).", vertices.len()));
+            }
+            let mut p = json!({"vertices": vertices});
+            if let Some(body) = body.filter(|body| !body.is_empty()) {
+                p["body"] = json!(body);
+            }
+            put(&mut p, &[("distance2", distance2), ("distance3", distance3)]);
+            ("solid.vertex_chamfer", p)
         }
         Kind::Draft { .. } => {
             need(0, "faces")?;
@@ -11366,6 +11403,15 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                         })
                         .collect();
                 }
+            }
+            d
+        }
+        FeatureKind::VertexChamfer { vertices, body, .. } => {
+            let mut d = start("solid.vertex_chamfer")?;
+            d.kind = Kind::simple_restore(&f.kind)?;
+            if let Some(inp) = d.inputs.first_mut() {
+                let body = body.as_ref().map(ToString::to_string).unwrap_or_default();
+                inp.items = vertices.iter().map(|p| Sel::Vertex { body: body.clone(), point: p.0 }).collect();
             }
             d
         }
