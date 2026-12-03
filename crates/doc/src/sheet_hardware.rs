@@ -7,9 +7,8 @@
 //! cut-outs for an edge, and the boundary of a bend's zone, where the flat sheet ends and the bend
 //! starts, for a bend (docs/hardware-catalogue.md, "Near a bend").
 
-use solidcraft_kernel::api::record::{Loop2, Region2, Vec2, Vec3};
-use solidcraft_feature_sheet_metal::prelude::*;
 use solidcraft_kernel::affine::{loop_circle, loop_holds, same_circle, segment_distance};
+use solidcraft_kernel::api::record::{Loop2, Region2, Vec2, Vec3};
 
 use crate::hardware_catalog::{HOLE_TOLERANCE, HardwareSize, hardware_size};
 use crate::sheet::SheetHardware;

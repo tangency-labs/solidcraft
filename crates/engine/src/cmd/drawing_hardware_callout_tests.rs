@@ -1,7 +1,7 @@
 use serde_json::json;
-use solidcraft_kernel::api::record::Vec2;
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::ids;
+use solidcraft_kernel::api::record::Vec2;
 
 use super::*;
 use crate::drawing_scene::tests::{in_the_model, plate as sheet_plate, with_the_model};
