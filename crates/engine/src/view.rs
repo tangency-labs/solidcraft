@@ -16,7 +16,7 @@ pub use solidcraft_viewport::grid::{grid_ext, grid_step};
 
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
-use crate::{Result, SectionPlane, Sel, Session};
+use crate::{EngineError, Result, SectionPlane, Sel, Session};
 
 /// Colours (shared with the GPU viewport).
 pub mod colors {
@@ -113,6 +113,20 @@ impl Palette {
         hatch: solidcraft_viewport::SECTION_HATCH,
         isocurve: colors::ISOCURVE,
         analysis: AnalysisColors::DEFAULT,
+    };
+
+    /// Built-in dark theme viewport palette (matching `solidcraft_theme`'s dark viewport tokens).
+    pub const DARK: Palette = Palette {
+        background: (Rgb(46, 52, 64), Rgb(46, 52, 64)),
+        background_middle: None,
+        grid: Rgb(59, 65, 76),
+        grid_major: Rgb(73, 79, 90),
+        edge: Rgb(16, 16, 18),
+        body: Rgb(152, 156, 162),
+        sketch: Rgb(92, 150, 255),
+        sketch_fixed: Rgb(232, 234, 238),
+        sketch_locked: Rgb(96, 204, 116),
+        ..Palette::DEFAULT
     };
 }
 
@@ -750,7 +764,7 @@ fn sketch_lines_in(
         } else if c.centerline {
             p.sketch_centerline
         } else if c.construction {
-            p.sketch_construction
+            if active && determined.get(i).copied().unwrap_or(false) { p.sketch_fixed } else { p.sketch_construction }
         } else if !active {
             p.sketch_done
         } else if determined.get(i).copied().unwrap_or(false) {
@@ -916,10 +930,11 @@ pub fn component_color(s: &Session, component: u64) -> Option<[u8; 3]> {
 /// The scene for a headless render, cut by the session's section. A model that cannot be placed
 /// is the error.
 pub fn scene(s: &Session, cam: &Camera) -> Result<Scene> {
-    scene_with_section(s, cam, &s.section)
+    scene_with_section(s, cam, &s.section_cuts())
 }
 
-/// The scene for a headless render, cut by `section` (its planes) instead of the session's:
+/// The scene for a headless render, cut by `section` (its cuts, a slice as its two walls:
+/// [`crate::section_cuts`]) instead of the session's:
 /// the app passes the cut its viewport shows (an open Section Analysis dialog's preview, a
 /// sketch's Slice), so model renders match the window.
 pub fn scene_with_section(s: &Session, cam: &Camera, section: &[SectionPlane]) -> Result<Scene> {
@@ -966,7 +981,7 @@ pub fn scene_with_guides(s: &Session, cam: &Camera, section: &[SectionPlane], gu
 /// Callers can use the same pixel sampler as a GPU viewport without changing the
 /// body, grid, appearance, section or sketch styling policies of [`scene`].
 pub fn scene_with_sketch_sampler(s: &Session, cam: &Camera, sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>) -> Result<Scene> {
-    scene_with_section_and_sketch_sampler(s, cam, &s.section, sampler)
+    scene_with_section_and_sketch_sampler(s, cam, &s.section_cuts(), sampler)
 }
 
 /// A headless scene with an explicit section and supplied sketch display paths.
@@ -987,7 +1002,7 @@ pub fn scene_with_palette(
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Result<Scene> {
-    build_scene(s, cam, section, Guides::default(), sampler, p, false)
+    build_scene(s, cam, section, Guides::default(), sampler, p, false, None)
 }
 
 /// [`scene_with_palette`] with the ground grid and the origin's axes shown or left out.
@@ -999,7 +1014,7 @@ pub fn scene_with_palette_and_guides(
     p: &Palette,
     guides: Guides,
 ) -> Result<Scene> {
-    build_scene(s, cam, section, guides, sampler, p, false)
+    build_scene(s, cam, section, guides, sampler, p, false, None)
 }
 
 /// A picture of the view with cosmetic thread markings explicitly enabled or disabled.
@@ -1013,7 +1028,32 @@ pub fn scene_with_thread_markings(
     guides: Guides,
     cosmetic_threads: bool,
 ) -> crate::Result<Scene> {
-    build_scene(s, cam, section, guides, sampler, p, cosmetic_threads)
+    build_scene(s, cam, section, guides, sampler, p, cosmetic_threads, None)
+}
+
+/// An occurrence path tracked by a GPU motion-table slot during animation export.
+#[derive(Clone, Debug)]
+pub struct TrackedOccurrence {
+    pub slot: u32,
+    pub path: Vec<u64>,
+    pub inv_base: solidcraft_doc::Mat,
+}
+
+/// [`scene_with_palette_and_guides`] that also assigns a GPU motion-table slot (`1..`) to each
+/// visible occurrence placement so rigid animations can move bodies on the GPU without rebuilding
+/// the scene per frame. Returns `None` for the tracked list when the scene contains moving
+/// non-body features (e.g., component sketches, point clouds, or isocurves) or exceeds the GPU
+/// motion table capacity, signalling callers to fall back to per-frame scene rebuilds.
+pub fn scene_with_motion_slots(
+    s: &Session,
+    cam: &Camera,
+    section: &[SectionPlane],
+    p: &Palette,
+    guides: Guides,
+) -> Result<(Scene, Option<Vec<TrackedOccurrence>>)> {
+    let mut tracked = None;
+    let scene = build_scene(s, cam, section, guides, world_curve_parts, p, false, Some(&mut tracked))?;
+    Ok((scene, tracked))
 }
 
 fn build_scene(
@@ -1024,7 +1064,9 @@ fn build_scene(
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
     cosmetic_threads: bool,
+    tracked_out: Option<&mut Option<Vec<TrackedOccurrence>>>,
 ) -> Result<Scene> {
+    let track_motions = tracked_out.is_some();
     let st = s.world_state()?;
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
@@ -1087,6 +1129,7 @@ fn build_scene(
                             alpha: alpha * line.weight * share,
                             width,
                             on_top: false,
+                            motion_slot: 0,
                         });
                     }
                 }
@@ -1097,7 +1140,7 @@ fn build_scene(
     let axis = cam.half_height() * 0.25;
     for ((name, d), col) in [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().zip(p.axes) {
         if guides.axes && !s.visibility.hidden_origin.iter().any(|h| h == name) {
-            sc.lines.push(SceneLine { points: vec![Vec3::ZERO, d * axis], color: col, alpha: 1.0, width: 1.6, on_top: false });
+            sc.lines.push(SceneLine { points: vec![Vec3::ZERO, d * axis], color: col, alpha: 1.0, width: 1.6, on_top: false, motion_slot: 0 });
         }
     }
     let selected_occurrences: Vec<String> = s
@@ -1113,9 +1156,44 @@ fn build_scene(
     // Where the section cuts each closed solid body, by its mesh in `sc.meshes`: their hatches.
     let mut cuts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
     // A body at 0% display opacity (`browser.opacity`) is not drawn, so it is not meshed for it.
-    let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
+    let body_paths = track_motions.then(|| solidcraft_doc::world_body_paths(&s.doc, &s.model.state()));
+    let mut tracked_ok = track_motions
+        && section.is_empty()
+        && s.analysis.is_none()
+        && shown_point_clouds(s).next().is_none()
+        && body_paths.as_ref().is_some_and(|bp| bp.len() == st.bodies.len());
+    let mut slot_by_path: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
+    let mut tracked: Vec<TrackedOccurrence> = Vec::new();
+    let visible_with_idx: Vec<(usize, &solidcraft_doc::ModelBody)> =
+        st.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
+    let visible: Vec<&solidcraft_doc::ModelBody> = visible_with_idx.iter().map(|(_, b)| *b).collect();
     warm_visible_meshes(&visible);
-    for body in visible {
+    for (body_idx, body) in visible_with_idx {
+        let motion_slot = if tracked_ok
+            && let Some(path) = body_paths.as_ref().and_then(|bp| bp.get(body_idx))
+            && !path.is_empty()
+        {
+            if let Some(&slot) = slot_by_path.get(path) {
+                slot
+            } else {
+                // Motion table supports slots 1..65535 (`MAX_MOTIONS == 65536`).
+                let next = u32::try_from(tracked.len() + 1).ok().filter(|&n| n < 65_536);
+                let inv_base = s.occurrence_placement(path).ok().and_then(|o| solidcraft_doc::mat_inverse(&o.world));
+                match (next, inv_base) {
+                    (Some(slot), Some(inv_base)) => {
+                        slot_by_path.insert(path.clone(), slot);
+                        tracked.push(TrackedOccurrence { slot, path: path.clone(), inv_base });
+                        slot
+                    }
+                    _ => {
+                        tracked_ok = false;
+                        0
+                    }
+                }
+            }
+        } else {
+            0
+        };
         // How much of its opacity the body is shown with.
         let shown = s.display_opacity(&body.name) as f32;
         let selected = selected_occurrences.contains(&body.name) || s.selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
@@ -1133,21 +1211,40 @@ fn build_scene(
         let face_colors = if selected || s.colored_components.is_some() {
             Vec::new()
         } else {
-            s.doc.face_colors(body).into_iter().map(|(f, l)| (f as u32, Rgb(l.color[0], l.color[1], l.color[2]))).collect()
+            let mut out = Vec::new();
+            for (f, l) in s.doc.face_colors(body) {
+                // A face with a look of its own takes that look's finish; a see-through one is
+                // drawn as glass, without one.
+                let surface = l.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?;
+                let surface = if l.opacity * f64::from(shown) >= f64::from(solidcraft_viewport::SEE_THROUGH) { surface } else { None };
+                out.push((f as u32, Rgb(l.color[0], l.color[1], l.color[2]), surface));
+            }
+            out
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
         // body is drawn solid but for its display opacity, so the selection colour reads.
         let opacity = if selected { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
+        // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
+        // shades the body with it, as the modelling viewport does. A body drawn in another
+        // colour (a selection, a coloured component) or drawn see-through has none.
+        let finish = if selected || s.colored_components.is_some() || component_color(s, body.component).is_some() {
+            None
+        } else {
+            let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
+            if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
+        };
         let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
         sc.meshes.push(SceneMesh {
             mesh: Arc::clone(&mesh),
             color,
             face_colors,
+            finish,
             opacity,
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),
             values: None,
+            motion_slot,
         });
         let at = sc.meshes.len() - 1;
         if cosmetic_threads
@@ -1157,14 +1254,14 @@ fn build_scene(
             && s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999)
         {
             for (a, b) in crate::cosmetic_threads::segments_with_budget(body, &mesh, &st.threads, &mut thread_budget) {
-                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false });
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot });
             }
         }
         for (i, e) in mesh.edges.iter().enumerate() {
             if !mesh.shaded_edge_visible(i) {
                 continue;
             }
-            sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: shown, width: 1.2, on_top: false });
+            sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: shown, width: 1.2, on_top: false, motion_slot });
         }
         // The outline of the body where each section plane cuts what the section keeps, and
         // where two planes' cuts meet.
@@ -1173,7 +1270,7 @@ fn build_scene(
             let cut = section_segments(&mesh, c.origin, c.normal);
             let creases = if section.len() > 1 { section_creases(&cut, &section, i, section_nudge(&mesh)) } else { Vec::new() };
             for (a, b) in cut.into_iter().filter_map(|(a, b)| outline_part(a, b, &section, i)).chain(creases) {
-                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false });
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false, motion_slot: 0 });
                 segments.push((a, b));
             }
         }
@@ -1193,22 +1290,36 @@ fn build_scene(
     }
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
     for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
-        sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false });
+        tracked_ok = false;
+        sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
     }
     for ss in &st.sketches {
         let active = s.active_sketch == Some(ss.feature);
         if !sketch_shown(s, ss.feature) {
             continue;
         }
+        if tracked_ok && s.doc.feature(ss.feature).is_some_and(|f| f.component != 0) {
+            tracked_ok = false;
+        }
         for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, &mut sampler, p) {
-            sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active });
+            sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
         }
         for wire in &ss.sketch.wires {
             if let Some(diameter) = wire.ink_diameter {
                 let color = wire.ink_color.map_or(p.sketch, |[r, g, b]| Rgb(r, g, b));
-                sc.lines.push(SceneLine { points: wire.pts.clone(), color, alpha: 1.0, width: (diameter * 8.0).clamp(0.5, 1024.0), on_top: false });
+                sc.lines.push(SceneLine {
+                    points: wire.pts.clone(),
+                    color,
+                    alpha: 1.0,
+                    width: (diameter * 8.0).clamp(0.5, 1024.0),
+                    on_top: false,
+                    motion_slot: 0,
+                });
             }
         }
+    }
+    if let Some(out) = tracked_out {
+        *out = tracked_ok.then_some(tracked);
     }
     Ok(sc)
 }
@@ -1764,7 +1875,7 @@ mod tests {
         let cam = home_camera(&s).unwrap();
         let sc = scene(&s, &cam).unwrap();
         assert!(sc.meshes.iter().any(|m| m.color == Rgb(220, 60, 40)));
-        assert!(sc.meshes.iter().any(|m| m.face_colors.iter().any(|(_, c)| *c == Rgb(40, 170, 80))));
+        assert!(sc.meshes.iter().any(|m| m.face_colors.iter().any(|(_, c, _)| *c == Rgb(40, 170, 80))));
     }
 
     /// A headless picture draws each body's own display mesh, the allocation the model holds:
@@ -1965,6 +2076,7 @@ mod tests {
                 alpha: 1.0,
                 width: 3.0,
                 on_top: false,
+                motion_slot: 0,
             });
             let img = solidcraft_viewport::render(&sc, &cam, 300, 220);
             let px = || img.rgba.chunks(4);

@@ -142,6 +142,11 @@ impl SurfaceEval {
     pub(crate) fn pole_within(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2], String> {
         self.0.pole_within(uv, reach).map_err(|e| e.to_string())
     }
+    /// [`Self::pole_within`], a point off a spline's knot range not certified a pole read as no
+    /// pole ([`k::SurfaceEval::pole_if_certified`]), as the record check reads it.
+    pub(crate) fn pole_if_certified(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2], String> {
+        self.0.pole_if_certified(uv, reach).map_err(|e| e.to_string())
+    }
     /// Whether the piece of the iso-line along `d` through `uv` over the `d` parameters `range`
     /// lies within `reach` mm of `centre`, certified ([`k::SurfaceEval::iso_within`]); refused
     /// where that cannot be decided.
@@ -169,11 +174,15 @@ pub(crate) fn shell_volume_positive(record: &solidcore_record::brep::Brep, shell
     use solidcore::mass::enclosure::{VolumeSign, volume_sign};
     use solidcore_record::brep::Region;
 
+    let mut kernel = solidcore::kernel::Kernel::default();
+    if let Some(token) = solidcore_ops::cancel::current() {
+        token.check("STEP shell volume").map_err(|e| e.to_string())?;
+        kernel.set_cancel_token(token);
+    }
     let shell = u32::try_from(shell).map_err(|_| "too many shells".to_string())?;
     let mut single = record.clone();
     single.regions = vec![Region { shells: vec![shell], void: false }, Region { shells: vec![shell], void: false }];
     let single = single.canonical().map_err(|e| e.to_string())?.brep;
-    let mut kernel = solidcore::kernel::Kernel::default();
     let mut body = c::brep::to_kernel_body(&mut kernel, &single, true).map_err(|e| e.to_string())?;
     match volume_sign(&kernel, &mut body).map_err(|e| e.to_string())? {
         VolumeSign::Positive(_) => Ok(true),
@@ -206,7 +215,7 @@ pub(crate) mod form {
         let (form, d) = k::form::wound_surface(&surface_in(s)?, domain, tolerance)?;
         Some((surface_out(form)?, d))
     }
-    pub(crate) use solidcore::eval::form::{angle, param};
+    pub(crate) use solidcore::eval::form::{MAX_WOUND_QUARTERS, angle, param};
 
     pub(crate) fn frame_of(s: &Surface) -> Option<Frame> {
         k::form::frame_of(&surface_in(s)?).map(|f| c::record_frame(&f))

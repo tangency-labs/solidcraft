@@ -6,8 +6,8 @@ use solidcraft_engine::doc::{DocError, Document, expr};
 use std::collections::BTreeMap;
 
 use crate::dialogs::{Dialog, Kind};
-use crate::ui_kit::{self, Button, Text};
-use solidcraft_ui_text::tr;
+use crate::ui_kit::{self, BackingTooltipExt as _, Button, Text};
+use solidcraft_ui_text::tr_by_id;
 
 const MAX_PRESETS: usize = 64;
 const MAX_NAME: usize = 96;
@@ -178,7 +178,7 @@ impl Preset {
         let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &d.kind else {
             return Err("hole_presets.invalid_parameters");
         };
-        if opts.tapped && opts.custom_thread.as_ref().is_some_and(|draft| draft.error.is_some()) {
+        if opts.tapped && crate::dialogs_thread::hole_thread_error(opts).is_some() {
             return Err("hole_presets.invalid_parameters");
         }
         let (values, _) = doc.param_values();
@@ -302,12 +302,13 @@ impl Preset {
             || self.clearance.as_ref().and_then(|c| c.diameter.as_deref()).is_some_and(|text| !length(text))
             || (self.extent == Extent::Distance && !length(&self.depth))
             || (self.extent != Extent::All && (self.angled_bottom || self.style == Style::Drilled) && !angle(&self.tip_angle))
-            || (self.tapped && solidcraft_engine::doc::parse_tapped_thread(&self.thread).is_none())
+            || (self.tapped && crate::dialogs_thread::check_hole_thread(&self.thread).is_err())
             || self.thread_options.ease_out.as_deref().is_some_and(|text| !named_runout(text) && !length(text))
-            || self.thread_options.drill.as_deref().is_some_and(|text| {
-                !solidcraft_engine::doc::parse_tapped_thread(&self.thread)
-                    .is_some_and(|t| doc.eval(text, expr::Kind::Length).is_ok_and(|v| t.check_drill(v).is_ok()))
-            })
+            || self
+                .thread_options
+                .drill
+                .as_deref()
+                .is_some_and(|text| !doc.eval(text, expr::Kind::Length).is_ok_and(|v| crate::dialogs_thread::drill_accepted(&self.thread, v)))
             || (self.tapped && !self.thread_options.full_length && self.thread_options.depth.as_deref().is_none_or(|text| !length(text)))
         {
             return Err("hole_presets.invalid_parameters");
@@ -344,6 +345,8 @@ impl Preset {
         opts.tapped = self.tapped;
         opts.thread.clone_from(&self.thread);
         opts.custom_thread = None;
+        // A custom thread's rows are filled from its designation again.
+        opts.custom_rows = None;
         opts.clearance = self.clearance.is_some();
         opts.head = 0;
         opts.head_filled = None;
@@ -462,6 +465,69 @@ impl Library {
     }
 }
 
+/// The name the last hole's settings are kept under: a preset's row needs one, and it is never shown.
+const LAST_HOLE: &str = "Last hole";
+
+/// The settings of the last new Hole applied with Remember the last hole's settings on
+/// (`hole_remember`), kept in preferences as a preset is, without geometry references, so a new
+/// Hole opens with them after a restart too. A saved row this version can't read or check is
+/// dropped, never the other preferences.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct LastHole(Option<Preset>);
+
+impl<'de> Deserialize<'de> for LastHole {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let row = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self(serde_json::from_value::<Preset>(row).ok().filter(|preset| preset.validate().is_ok())))
+    }
+}
+
+/// After a new Hole is applied: with `hole_remember` on, its settings become the last hole's.
+/// A dialog whose settings can't be kept (no Hole, a value that no longer evaluates) leaves the
+/// last ones as they were, and so does Edit Holes on a folder, which edits holes already made.
+pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
+    if !app.preferences.hole_remember || d.editing.is_some() || crate::hole_folder::active(d) {
+        return;
+    }
+    if let Ok(preset) = Preset::capture(d, LAST_HOLE, &app.session.doc)
+        && preset.validate_active(&app.session.doc).is_ok()
+    {
+        app.preferences.hole_last = LastHole(Some(preset));
+    }
+}
+
+/// A new Hole dialog's Options: Remember the last hole's settings (`hole_remember`), a mode of
+/// the Hole tool kept for the next time. An edit, or Edit Holes on a folder, changes holes already
+/// made, so its dialog has no such option.
+pub(crate) fn options(app: &mut crate::SolveApp, ui: &mut egui::Ui, d: &Dialog) {
+    if !matches!(d.kind, Kind::Hole { .. }) || d.editing.is_some() {
+        return;
+    }
+    ui_kit::section(ui, "hole_options", "Options", true, |ui| {
+        ui_kit::checkbox(ui, tr!("hole.remember_last"), &mut app.preferences.hole_remember).backing_on_hover_text(tr!("hole.remember_last_tip"));
+    });
+}
+
+/// A new Hole dialog, with `hole_remember` on, starts from the last hole's settings: its picks
+/// stay, and the input to pick next stays the one it was (a To Object extent adds its input
+/// after the others, waiting for a pick). Settings that don't evaluate in this design (a
+/// parameter it lacks) are left out, so the dialog opens with its usual defaults.
+pub(crate) fn recall_last(app: &crate::SolveApp, d: &mut Dialog) {
+    let Some(preset) = app.preferences.hole_last.0.as_ref() else { return };
+    if !app.preferences.hole_remember
+        || d.editing.is_some()
+        || !matches!(d.kind, Kind::Hole { .. })
+        || preset.validate_active(&app.session.doc).is_err()
+    {
+        return;
+    }
+    let active = d.active;
+    if preset.recall(d).is_ok() {
+        d.active = active;
+    }
+}
+
 #[derive(Clone)]
 struct NamePrompt {
     name: String,
@@ -485,13 +551,13 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
     let id = egui::Id::unique("personal_hole_presets_panel");
     let mut state = if reset { PanelState::default() } else { ui.ctx().data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default() };
     ui_kit::section(ui, "personal_hole_presets", "hole_presets.title", false, |ui| {
-        ui.label(tr("hole_presets.scope"));
+        ui.label(tr!("hole_presets.scope"));
         crate::dialogs::form_row(ui, "hole_presets.preset", |ui| {
             let before = library.find(&state.selected).map_or(0, |index| index + 1);
             let mut selected = before;
             let dirty = library.modified(&state.selected, d, doc);
             let display = library.find(&state.selected).and_then(|index| library.0.get(index)).map_or_else(
-                || tr("hole_presets.select").to_string(),
+                || tr!("hole_presets.select").to_string(),
                 |preset| {
                     if dirty { format!("* {}", preset.name) } else { preset.name.clone() }
                 },
@@ -500,11 +566,11 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
             let width = (ui.available_width() - height - ui.spacing().item_spacing.x).max(1.0);
             ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let response = ui_kit::dropdown_menu(ui, "personal_hole_preset_choice", &display, |ui| {
-                    let placeholder = ui_kit::list_picker(ui, "hole_presets_select", tr("hole_presets.select"), selected == 0);
+                    let placeholder = ui_kit::list_picker(ui, "hole_presets_select", tr!("hole_presets.select"), selected == 0);
                     if placeholder.clicked() {
                         selected = 0;
                     }
-                    crate::scenario::publish_handle(&format!("dialog:hole_presets.preset:{}", tr("hole_presets.select")), placeholder.rect.center());
+                    crate::scenario::publish_handle(&format!("dialog:hole_presets.preset:{}", tr!("hole_presets.select")), placeholder.rect.center());
                     for (index, preset) in library.0.iter().enumerate() {
                         let option = ui_kit::list_picker(ui, &format!("hole_preset_{index}"), &preset.name, selected == index + 1);
                         if option.clicked() {
@@ -514,7 +580,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
                     }
                 });
                 response.widget_info(|| {
-                    let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), tr("hole_presets.preset"));
+                    let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), tr!("hole_presets.preset"));
                     info.current_text_value = Some(display.clone());
                     info
                 });
@@ -529,7 +595,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
             let modified = library.modified(&state.selected, d, doc);
             ui.add_enabled_ui(modified, |ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(height, height), egui::Sense::hover());
-                let save = ui_kit::icon_button_at(ui, rect, "save", tr("hole_presets.overwrite"));
+                let save = ui_kit::icon_button_at(ui, rect, "save", tr!("hole_presets.overwrite"));
                 crate::scenario::publish_target("dialog:hole_presets:overwrite", save.rect);
                 if save.clicked() {
                     state.error = library.overwrite(&state.selected, d, doc).err();
@@ -539,31 +605,31 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
         });
         let chosen = library.find(&state.selected);
         ui.horizontal_wrapped(|ui| {
-            if ui_kit::button(ui, tr("hole_presets.save"), Button::Normal).clicked() {
+            if ui_kit::button(ui, tr!("hole_presets.save"), Button::Normal).clicked() {
                 state.prompt = Some(NamePrompt { name: String::new(), renaming: false });
                 state.error = None;
                 state.confirming_delete = false;
             }
-            if ui_kit::button(ui, tr("hole_presets.rename"), ui_kit::Button::Enabled(chosen.is_some())).clicked() {
+            if ui_kit::button(ui, tr!("hole_presets.rename"), ui_kit::Button::Enabled(chosen.is_some())).clicked() {
                 state.prompt = Some(NamePrompt { name: state.selected.clone(), renaming: true });
                 state.error = None;
                 state.confirming_delete = false;
             }
-            if ui_kit::button(ui, tr("hole_presets.delete"), ui_kit::Button::Enabled(chosen.is_some())).clicked() {
+            if ui_kit::button(ui, tr!("hole_presets.delete"), ui_kit::Button::Enabled(chosen.is_some())).clicked() {
                 state.confirming_delete = true;
                 state.error = None;
             }
         });
         if state.confirming_delete {
-            ui.label(tr("hole_presets.delete_prompt"));
+            ui.label(tr!("hole_presets.delete_prompt"));
             ui.horizontal_wrapped(|ui| {
-                if ui_kit::button(ui, tr("hole_presets.confirm_delete"), Button::Normal).clicked() {
+                if ui_kit::button(ui, tr!("hole_presets.confirm_delete"), Button::Normal).clicked() {
                     if let Some(index) = library.find(&state.selected) {
                         library.0.remove(index);
                     }
                     state = PanelState::default();
                 }
-                if ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked() {
+                if ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked() {
                     state.confirming_delete = false;
                 }
             });
@@ -571,7 +637,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
         if state.prompt.is_none()
             && let Some(error) = state.error
         {
-            ui_kit::text(ui, tr(error), Text::Report("hole_presets_error", true));
+            ui_kit::text(ui, tr_by_id(error), Text::Report("hole_presets_error", true));
         }
     });
     ui.ctx().data_mut(|data| data.insert_temp(id, state));
@@ -595,18 +661,18 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
     let id = egui::Id::unique("personal_hole_presets_panel");
     let mut state = ctx.data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default();
     let Some(mut prompt) = state.prompt.take() else { return false };
-    let title = tr(if prompt.renaming { "hole_presets.rename" } else { "hole_presets.save" });
+    let title = tr_by_id(if prompt.renaming { "hole_presets.rename" } else { "hole_presets.save" });
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("personal_hole_preset_name"), "save", title)
-        .actions(if prompt.renaming { tr("hole_presets.rename") } else { solidcraft_ui_text::tr_label("Save") }, "Cancel", None)
+        .actions(if prompt.renaming { tr!("hole_presets.rename") } else { solidcraft_ui_text::tr_label("Save") }, "Cancel", None)
         .show(ctx, true, |ui| {
-            ui_kit::row(ui, "hole_presets.name", |ui| ui_kit::focused_text_field(ui, &mut prompt.name, tr("hole_presets.name_hint")));
+            ui_kit::row(ui, "hole_presets.name", |ui| ui_kit::focused_text_field(ui, &mut prompt.name, tr!("hole_presets.name_hint")));
             // Retain over-limit names for a clear validation error, but bound UI storage too.
             if prompt.name.len() > MAX_EXPRESSION {
                 let end = prompt.name.char_indices().map(|(index, _)| index).take_while(|index| *index <= MAX_EXPRESSION).last().unwrap_or(0);
                 prompt.name.truncate(end);
             }
             if let Some(error) = state.error {
-                ui_kit::text(ui, tr(error), Text::Report("hole_presets_name_error", true));
+                ui_kit::text(ui, tr_by_id(error), Text::Report("hole_presets_name_error", true));
             }
         });
     ctx.input_mut(|input| {
@@ -761,8 +827,10 @@ mod tests {
             opts.thread_depth = "8 mm".into();
             opts.modeled = modeled;
             opts.ease_out = ease.clone();
-            // An Rc 1/2 drilled 17.8 mm, inside its 17.6 to 18.48 mm.
-            opts.drill = (thread == "Rc 1/2").then(|| "17.8 mm".to_string());
+            // An Rc 1/2 drilled 18 mm, inside its 17.806 to 18.631 mm: from its minor diameter at
+            // its small end (ISO 7-1: 18.631 - 13.2/16 = 17.806 mm), its drill, to its minor
+            // diameter at the gauge plane (ISO 7-1: 18.631 mm).
+            opts.drill = (thread == "Rc 1/2").then(|| "18 mm".to_string());
             let captured = opts.clone();
             let preset = Preset::capture(&dialog, "Pipe", &doc).unwrap();
             let row = serde_json::to_value(&preset).unwrap();
@@ -791,6 +859,6 @@ mod tests {
         // A drill outside the size's range is no preset to recall.
         preset.thread_options.ease_out = None;
         preset.thread_options.drill = Some("7.5 mm".into());
-        assert!(preset.validate().is_ok() && preset.validate_active(&doc).is_err(), "M8 takes 6.647 to 7.14 mm");
+        assert!(preset.validate().is_ok() && preset.validate_active(&doc).is_err(), "M8 takes 6.647 to 6.8 mm");
     }
 }

@@ -1,8 +1,7 @@
 //! Spline function spaces and the linear operators surface construction is built from: a clamped
 //! B-spline space ([`Space`]), interpolation in it with derivative (Hermite) conditions
 //! ([`Interpolant`]), carrying a spline into a larger space that contains it ([`embed`]: Bézier
-//! degree elevation and Boehm knot insertion, exact), and a monotone piecewise cubic through
-//! increasing data ([`Monotone`], for reparameterising curves).
+//! degree elevation and Boehm knot insertion, exact).
 //!
 //! These are the pieces that make several splines *compatible* (one degree, one knot vector) so
 //! that their control points can be combined linearly: lofting, Coons and Gordon surfaces, and
@@ -11,13 +10,12 @@
 //! References: Piegl & Tiller, *The NURBS Book* (2nd ed.) — §2.2–2.3 (basis functions and
 //! their derivatives), §5.2 (knot insertion), §5.5 (degree elevation; the Bézier case), §9.2.1
 //! (global interpolation, knots by averaging the parameters) and §9.2.2 (interpolation with
-//! end derivatives); Fritsch & Carlson 1980, "Monotone piecewise cubic interpolation" (SIAM J.
-//! Numer. Anal. 17), with the weighted harmonic-mean slopes of Fritsch & Butland 1984.
+//! end derivatives).
 //!
 //! Input is hostile: constructors check sizes and finiteness and return [`SplineError`]; no
 //! function here panics.
 
-use crate::bspline::{HPoint, SplineError, SplineResult, invalid};
+use crate::bspline::{HPoint, SplineError, SplineResult};
 use solidcore_record::Vec3;
 
 /// Most basis functions a space used for interpolation may have (its systems are solved densely).
@@ -208,55 +206,6 @@ pub fn embed<T: Linear>(from: &Space, ctrl: &[T], to: &Space) -> SplineResult<Ve
     solidcraft_kernel_services::spline_space::embed(&from.0, &raw(ctrl), &to.0).map(|v| v.into_iter().map(value).collect()).map_err(failure)
 }
 
-/// A monotone piecewise cubic Hermite function through `(xₖ, yₖ)`, both strictly increasing
-/// (Fritsch & Carlson): slopes are the weighted harmonic means of the neighbouring secants
-/// (Fritsch & Butland), the secant at the ends. Its slope is positive everywhere, and through two
-/// points it is the straight line.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Monotone {
-    x: Vec<f64>,
-    y: Vec<f64>,
-    m: Vec<f64>,
-}
-
-impl Monotone {
-    pub fn new(x: Vec<f64>, y: Vec<f64>) -> SplineResult<Monotone> {
-        let n = x.len();
-        if n < 2 || y.len() != n {
-            return invalid("a monotone cubic needs two points or more");
-        }
-        let increasing = |v: &[f64]| v.iter().all(|t| t.is_finite()) && v.windows(2).all(|w| w[0] < w[1]);
-        if !increasing(&x) || !increasing(&y) {
-            return invalid("the points of a monotone cubic must increase");
-        }
-        let h: Vec<f64> = x.windows(2).map(|w| w[1] - w[0]).collect();
-        let d: Vec<f64> = y.windows(2).zip(&h).map(|(w, h)| (w[1] - w[0]) / h).collect();
-        let mut m = Vec::with_capacity(n);
-        m.push(d[0]);
-        for k in 1..n - 1 {
-            let (w1, w2) = (2.0 * h[k] + h[k - 1], h[k] + 2.0 * h[k - 1]);
-            m.push((w1 + w2) / (w1 / d[k - 1] + w2 / d[k]));
-        }
-        m.push(d[n - 2]);
-        Ok(Monotone { x, y, m })
-    }
-
-    /// The value and the first two derivatives at `t` (clamped to the points' range).
-    pub fn eval(&self, t: f64) -> [f64; 3] {
-        let n = self.x.len();
-        let t = t.clamp(self.x[0], self.x[n - 1]);
-        let k = self.x.partition_point(|x| *x <= t).saturating_sub(1).min(n - 2);
-        let (x0, x1, y0, y1, m0, m1) = (self.x[k], self.x[k + 1], self.y[k], self.y[k + 1], self.m[k], self.m[k + 1]);
-        let h = x1 - x0;
-        let s = (t - x0) / h;
-        let (s2, s3) = (s * s, s * s * s);
-        let value = (2.0 * s3 - 3.0 * s2 + 1.0) * y0 + (s3 - 2.0 * s2 + s) * h * m0 + (-2.0 * s3 + 3.0 * s2) * y1 + (s3 - s2) * h * m1;
-        let d1 = ((6.0 * s2 - 6.0 * s) * y0 + (3.0 * s2 - 4.0 * s + 1.0) * h * m0 + (-6.0 * s2 + 6.0 * s) * y1 + (3.0 * s2 - 2.0 * s) * h * m1) / h;
-        let d2 = ((12.0 * s - 6.0) * y0 + (6.0 * s - 4.0) * h * m0 + (-12.0 * s + 6.0) * y1 + (6.0 * s - 2.0) * h * m1) / (h * h);
-        [value, d1, d2]
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,23 +281,6 @@ mod tests {
         assert!(embed(&finer, &sout, &spline).is_err(), "a coarser space");
         assert!(embed(&spline, &sctrl, &Space::with_breaks(3, &[0.0, 0.4, 1.0]).unwrap()).is_err(), "a knot missing");
         assert!(embed(&spline, &sctrl, &Space::with_breaks(3, &[0.0, 0.5, 2.0]).unwrap()).is_err(), "another domain");
-    }
-
-    #[test]
-    fn monotone_cubic_is_monotone_and_straight_through_two_points() {
-        let m = Monotone::new(vec![0.0, 0.3, 0.5, 1.0], vec![0.0, 0.05, 0.9, 1.0]).unwrap();
-        let mut last = -1.0;
-        for k in 0..=200 {
-            let [y, d, _] = m.eval(k as f64 / 200.0);
-            assert!(y >= last && d >= 0.0, "{k}");
-            last = y;
-        }
-        assert!(close(m.eval(0.3)[0], 0.05) && close(m.eval(0.5)[0], 0.9));
-        let line = Monotone::new(vec![0.0, 1.0], vec![2.0, 4.0]).unwrap();
-        assert!(close(line.eval(0.25)[0], 2.5) && close(line.eval(0.7)[1], 2.0) && close(line.eval(0.7)[2], 0.0));
-        assert!(Monotone::new(vec![0.0, 0.0], vec![0.0, 1.0]).is_err());
-        assert!(Monotone::new(vec![0.0, 1.0], vec![1.0, 0.0]).is_err());
-        assert!(Monotone::new(vec![0.0, f64::NAN], vec![0.0, 1.0]).is_err());
     }
 
     #[test]

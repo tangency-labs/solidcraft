@@ -6,7 +6,6 @@ use std::{
 
 use egui::{Color32, Event, PointerButton, Pos2, Response, Shape, Stroke, Ui};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_engine::schema::sketch_3d::CopiedInk;
 use solidcraft_engine::sketch::MAX_FIT_POINTS;
 use solidcraft_engine::{
@@ -14,6 +13,7 @@ use solidcraft_engine::{
     doc::{IDENTITY, Mat, ModelState},
     sketch::Wire,
 };
+use solidcraft_kernel::api::record::{Plane, Vec3};
 use solidcraft_kernel::{affine, points};
 
 use crate::ui_kit::BackingTooltipExt;
@@ -156,7 +156,7 @@ fn width_label(mm: f64) -> String {
 }
 
 pub(crate) fn width_slider(ui: &mut Ui, width: &mut f64, range: RangeInclusive<f64>) -> bool {
-    ui.label(solidcraft_ui_text::tr("ui.width"));
+    ui.label(tr!("ui.width"));
     let response = crate::ui_kit::slider(ui, width, range, crate::ui_kit::Slider { format: width_label, logarithmic: true, ..Default::default() });
     crate::panel_runtime::register_content_focus(ui.ctx(), &response);
     response.changed()
@@ -184,7 +184,7 @@ pub(crate) fn palette(app: &mut SolveApp, ui: &mut Ui) {
 
 fn color_picker(ui: &mut Ui, shown: Option<[u8; 3]>, mode: Mode, show_eraser: bool) -> Option<PaletteChoice> {
     let mut choice = None;
-    ui.label(solidcraft_ui_text::tr("Colour"));
+    ui.label(solidcraft_ui_text::tr_by_id("Colour"));
     let t = solidcraft_theme::Tokens::get();
     let spacing = t.space_3;
     let columns = if show_eraser { 9.0 } else { 8.0 };
@@ -202,7 +202,7 @@ fn color_picker(ui: &mut Ui, shown: Option<[u8; 3]>, mode: Mode, show_eraser: bo
             ("color.green", [47, 175, 92]),
             ("color.blue", [59, 130, 246]),
         ] {
-            let name = solidcraft_ui_text::tr(id);
+            let name = solidcraft_ui_text::tr_by_id(id);
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
             let selected = mode == Mode::Draw && rgb == swatch;
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, name));
@@ -228,7 +228,7 @@ fn color_picker(ui: &mut Ui, shown: Option<[u8; 3]>, mode: Mode, show_eraser: bo
         }
 
         let (_, rect) = ui.allocate_space(size);
-        let tip = solidcraft_ui_text::tr("sketch.brush_3d.eyedropper");
+        let tip = tr!("sketch.brush_3d.eyedropper");
         let eyedropper = crate::ui_kit::icon_button_at(ui, rect, "render_pick_up", tip);
         crate::panel_runtime::register_content_focus(ui.ctx(), &eyedropper);
         if eyedropper.clicked() {
@@ -242,7 +242,7 @@ fn color_picker(ui: &mut Ui, shown: Option<[u8; 3]>, mode: Mode, show_eraser: bo
             ui.painter().rect_stroke(rect, t.control_radius, Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
         }
 
-        let tip = solidcraft_ui_text::tr("sketch.brush_3d.custom_color");
+        let tip = tr!("sketch.brush_3d.custom_color");
         let custom = crate::ui_kit::color_wheel_field(ui, size, &mut rgb, tip);
         crate::panel_runtime::register_content_focus(ui.ctx(), &custom);
         if custom.clicked() && mode == Mode::PickColor {
@@ -254,7 +254,7 @@ fn color_picker(ui: &mut Ui, shown: Option<[u8; 3]>, mode: Mode, show_eraser: bo
 
         if show_eraser {
             let (_, rect) = ui.allocate_space(size);
-            let label = solidcraft_ui_text::tr("cmd.sketch.erase_ink");
+            let label = tr!("cmd.sketch.erase_ink");
             let response = crate::ui_kit::icon_button_at(ui, rect, "eraser", label);
             let selected = mode == Mode::Erase;
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label));
@@ -397,7 +397,7 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
 fn commit_stroke(app: &mut SolveApp, mut stroke: Freehand) {
     if let Some(depth) = app.tool.as_mut().and_then(|tool| tool.brush.depth.take()) {
         let Some(origin) = depth.resolve(app) else {
-            app.set_status(solidcraft_ui_text::tr("sketch.brush_3d.depth_lost"), true);
+            app.set_status(tr!("sketch.brush_3d.depth_lost"), true);
             return;
         };
         stroke.plane.origin = origin;
@@ -1175,9 +1175,10 @@ mod tests {
 
     fn brush_frame(h: &mut Harness, proj: &Proj, events: Vec<Event>) {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(proj.rect), events, ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(proj.rect), events, ..Default::default() }, |ui| {
             input(&mut h.app, ui, proj, true, false);
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]

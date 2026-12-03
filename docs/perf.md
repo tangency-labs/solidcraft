@@ -35,6 +35,38 @@ reply carries its own profile while recording.
 
 # Design loading
 
+## STEP import: a solid with voids keeps the order its file declares (2026-12-02)
+
+SMLib takes a region's first shell as the one enclosing the others. A STEP solid with voids
+(`BREP_WITH_VOIDS`) names its outer shell and its voids, and the reader lists the outer shell
+first. SMLib was not told so: making its body of the record, it proved the order again
+(`put_enclosing_shells_first`), one containment test per void, each casting rays from the void
+through the faces of the outer shell. The work grows with the voids times the outer shell's faces:
+in an assembly from a user, one part with 10 voids and 1,700 faces spent 15 s there.
+
+The reader now says when the order is the file's and certain: a solid with voids whose outer
+shell was certified to face out and every void into its cavity
+(`solidcore_step::topology::Solid::enclosing_shell_first`). The import then makes SMLib's body
+with that order kept (`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
+test, and the body says its order is proven. A copy of the part moved to another place keeps it
+too. Whether each void really lies inside the outer shell is still the modelling check's to say,
+as for any body.
+
+`benchmark_declared_void_order` (`crates/kernel/src/step_in/tests.rs`) reads a solid with 100
+cavities (each a box) inside an outer shell of 200 extruded B-spline sides, then makes SMLib's body
+of it both ways, alternating, five runs each in one process (Windows 11, Intel Core i7-12700H,
+20 threads, `profiling` build):
+
+| SMLib's body made | Containment tests | Median | Range |
+|---|---:|---:|---:|
+| Proving the order | 100 | 1,706 ms | 1,689–1,851 ms |
+| Keeping the file's order | 0 | 21 ms | 19–22 ms |
+
+Both bodies are the same: `a_record_with_its_enclosing_shell_first_keeps_its_order_proven`
+(`crates/smlib`) compares their exports and volume and counts the containment tests, none when the
+order is kept. A file built the same way, opened with `solidcraft-cli bench-open`, took
+3.63 s to import before (3.61–3.90 s, three runs) and 1.76 s after (1.73–1.94 s).
+
 ## An imported SVG: one search, and a preview imported once (2026-11-25)
 
 A 55 mm emblem imported from a 52 KB SVG (5,256 straight segments in 70 outlines) took 70 ms to
@@ -1307,11 +1339,24 @@ explicitly supported local inputs. Session opening and refresh use this entry po
 reach, occurrence movement, scratch sessions and Undo/Redo share its decision. Joint solving,
 motion traces, view revision and world placement still follow the normal refresh path.
 
-Eligibility is computed during ordinary evaluation with its existing feature-owner index.
-The initial supported set is new-body boxes/cylinders/spheres/tori, embedded STEP/mesh imports,
-sketches on explicit local planes without links or 3D wires, and new-body extrudes of their own
-component's sketches without To Object, From Object or Through All. Other features, attachments,
-failed/skipped/stale results, primed evaluation and `no_cache` retain ordinary evaluation.
+Eligibility is computed during ordinary evaluation with its existing feature-owner index and
+per-feature before/after model states. The supported set covers component-local parametric
+features whose inputs and targets stay strictly inside their own component: boxes, cylinders
+(without reference edges), spheres, tori and cones (new-body and component-local join/cut/intersect),
+embedded STEP/mesh imports, sketches on explicit local planes without links or 3D wires,
+extrudes (without To/From Object or picked placements), revolves (without To Object or external
+axes), sweeps and lofts over own sketches/bodies, fillets, chamfers, shells, drafts (on local
+neutral planes), holes (without To Object or reference edges), threads (faces, target bodies and
+the bodies they mark or cut all their own; Up To a local plane), patterns and mirrors (without
+component patterns, picked placements, external axes or foreign sources), moves (without model
+rotation axes), scales (fixed origin or centre), splits (local plane, own sketch or own tool
+bodies), combines of own bodies, local sheet-metal features (`SheetBase`, `SheetContour`,
+`SheetFlange`, `SheetHem`, `SheetPerforate`, `SheetFold`, `SheetPath`, `SheetTab`, `SheetBead`,
+`SheetUnfold`; excluding world-placement conversions), and local frame features (`FrameMember`
+without cross-component pairs, `FrameMemberTurn`, `FrameTrim` on own members/local planes,
+`FrameCope` on own bodies). Any cross-component reference, external plane/face/axis, foreign
+boolean target, `CapturePosition`, unclassified feature, failed/skipped/stale result, primed
+evaluation, singular occurrence transform or `no_cache` conservatively retains ordinary evaluation.
 The borrowed-document `evaluate` invalidates the retained proof. A saved model establishes a
 shared-input proof on its first ordinary refresh; this does not change saved model formats.
 Renaming results and adopting solved sketches also invalidate it: result labels and

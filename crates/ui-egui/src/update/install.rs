@@ -15,7 +15,9 @@
 //!   install adds `ALLUSERS=2 MSIINSTALLPERUSER=1`, so the update stays in the user's own context.
 //! - Windows portable `.zip` / standalone `.exe`: the running `solidcraft.exe` is renamed to
 //!   `solidcraft.exe.old` (Windows allows renaming a running executable), the new one takes its
-//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start.
+//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start. A
+//!   standalone `.exe` takes the new `solidcraft.exe` out of the portable zip (a smaller
+//!   download), or the release's raw `.exe` when it has no zip; its CLI is not added beside it.
 //! - macOS: the `.dmg` is verified and opened; the user drags the app to Applications. The
 //!   bundle is never replaced in place from the background.
 //! - Flatpak, Snap, `.deb`, `.rpm`, `.tar.gz`: never replaced; the window shows the command.
@@ -55,7 +57,8 @@ pub enum Method {
     Msi { per_user: bool },
     /// Swap the running executable (at this path) for the portable zip's one.
     PortableZip(PathBuf),
-    /// Swap the running executable (at this path) for the downloaded `.exe`.
+    /// Swap the running executable (at this path) for the downloaded `.exe`, or for the
+    /// `solidcraft.exe` in the downloaded portable zip.
     Exe(PathBuf),
     /// Open the downloaded disk image.
     Dmg,
@@ -160,7 +163,7 @@ impl Progress {
     pub fn message(&self) -> String {
         let selected = self.selected.lock().unwrap_or_else(|e| e.into_inner());
         match selected.as_ref() {
-            None => solidcraft_ui_text::tr("update.refresh_checking").to_string(),
+            None => tr!("update.refresh_checking").to_string(),
             Some((release, fallback)) => solidcraft_ui_text::format(
                 if *fallback { "update.refresh_fallback" } else { "update.refresh_selected" },
                 &[("version", release.version())],
@@ -174,6 +177,8 @@ pub struct Net {
     pub get: super::HttpGet,
     pub download: HttpDownload,
     pub feed: Option<PathBuf>,
+    /// The organization's update feed (policy `UpdateFeedUrl`), the only place asked (GitHub is never asked while it is set).
+    pub feed_url: Option<String>,
 }
 
 /// GET `url` unless Cancel was pressed; check again after the response so a cancel during the
@@ -208,9 +213,23 @@ pub fn run(
     }
     // The release shown may be stale by now: install the newest one the feed names, or the one
     // shown when the feed can't be read.
-    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get)) {
+    // The organization's feed is authoritative when it answers: its release is installed when it
+    // is newer than this build (even if older than the one shown: the administrator may have
+    // rolled back). A release the feed offered is never swapped for one from GitHub, which the
+    // organization has not approved and the user has not seen. When a feed is set and fails, the
+    // install fails with a plain message and GitHub is never asked. Only a release GitHub offered
+    // is refreshed from GitHub.
+    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref()) {
+        Ok(latest) if latest.from_feed => {
+            if !super::is_newer(&latest.tag, super::current_version()) {
+                return Err(format!("the update feed now names {}, which is not newer than this version", latest.tag));
+            }
+            (latest, false)
+        }
+        Ok(_) if release.from_feed => (release.clone(), true),
         Ok(latest) if super::is_newer(&latest.tag, &release.tag) => (latest, false),
         Ok(_) => (release.clone(), false),
+        Err(e) if net.feed_url.is_some() && net.feed.is_none() => return Err(format!("the update feed failed ({e}); nothing was installed")),
         Err(_) => (release.clone(), true),
     };
     *progress.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some((release.clone(), fallback));
@@ -299,6 +318,17 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
             std::fs::rename(package, target).map_err(|e| format!("replacing {}: {e}", target.display()))?;
             Ok(Outcome::Restart(target.clone()))
         }
+        Method::Exe(exe) if is_zip(package) => {
+            let new = sibling(exe, ".new")?;
+            if !unzip_one(package, "solidcraft.exe", &new)? {
+                return Err("the portable zip has no solidcraft.exe".into());
+            }
+            let _ = std::fs::remove_file(package);
+            swap(exe, &new).inspect_err(|_| {
+                let _ = std::fs::remove_file(&new);
+            })?;
+            Ok(Outcome::Restart(exe.clone()))
+        }
         Method::Exe(exe) => {
             swap(exe, package)?;
             Ok(Outcome::Restart(exe.clone()))
@@ -367,6 +397,12 @@ pub fn swap(target: &Path, new: &Path) -> Result<(), String> {
     // Not running: no need to keep the old one (the running exe's `.old` goes at next start).
     let _ = std::fs::remove_file(&old);
     Ok(())
+}
+
+/// Whether `path` starts like a zip archive (an `.exe` starts with `MZ`).
+fn is_zip(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == *b"PK\x03\x04"
 }
 
 /// Copy the zip entry whose file name is `name` (in any folder) to `to`. False: no such entry.

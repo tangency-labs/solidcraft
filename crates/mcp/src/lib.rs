@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod batch_report;
 mod find;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;

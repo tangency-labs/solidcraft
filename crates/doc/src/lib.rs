@@ -71,6 +71,7 @@ pub use format_offsets::text_regions_selection_from_value;
 pub use format_offsets::whole_profile_selection_from_value;
 pub use inline_params::Defined;
 pub mod joints;
+pub mod json_budget;
 pub mod json_layout;
 mod lineage;
 pub mod metadata;
@@ -87,8 +88,6 @@ mod params;
 pub mod persistent_name;
 pub mod physical_material;
 mod piece_names;
-pub mod pipe_thread_catalog;
-pub mod pipe_thread_sizes;
 pub mod plugin_data;
 pub mod point_cloud;
 mod point_cloud_complex;
@@ -97,16 +96,12 @@ mod point_expr;
 mod points;
 mod profile_refs;
 pub mod progress;
-mod thread_catalog;
 pub mod worker_scope;
-pub use thread_catalog::DRILL_ALLOWANCE;
-pub use thread_catalog::TaperDrill;
-pub use thread_catalog::TappedThread;
-pub use thread_catalog::TappedThreadFamily;
-pub use thread_catalog::metric_tap_drill;
-pub use thread_catalog::parse_tapped_thread;
-pub use thread_catalog::tapped_thread_sizes;
-pub use thread_catalog::untabulated_taper_tap;
+pub use thread_forms::ScrewThread;
+pub use thread_forms::read_thread;
+pub use thread_forms::series_sizes;
+pub use thread_forms::tapped_thread;
+pub use thread_forms::thread_series;
 mod walk;
 pub mod weld;
 pub use profile_refs::WHOLE_PROFILE_TOO_MANY_CURVES;
@@ -115,6 +110,8 @@ pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
 pub use profile_refs::{capture_profile_selection, picked_sides};
 pub mod plastic;
+mod plugin_screen;
+pub use plugin_screen::PluginScreen;
 mod print_face;
 pub use print_face::PrintFace;
 pub mod project;
@@ -133,6 +130,7 @@ pub mod shaft_spline;
 pub mod sheet;
 mod sheet_hardware;
 pub mod sheet_library;
+mod sheet_plain_threads;
 mod sheet_surface;
 mod sheet_surface_bead;
 mod sheet_surface_convert;
@@ -143,6 +141,7 @@ mod sheet_surface_perforation;
 mod sheet_surface_shadow;
 mod sheet_surface_tab;
 pub mod sketch_equation;
+pub use sheet_plain_threads::plain_threaded_holes;
 pub use sheet_surface_bead::MAX_BEADS;
 pub use sheet_surface_bead::SurfaceBead;
 pub use sheet_surface_convert::ConvertRule;
@@ -165,13 +164,16 @@ pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
 pub mod weld_edge;
+pub mod weld_fillet_apart;
 pub mod weld_float;
 pub mod weld_fusion;
 pub mod weld_groove;
+pub mod weld_groove_bent;
 pub mod weld_groove_revolved;
 pub mod weld_joints;
 pub mod weld_passes;
 pub mod weld_plug;
+pub mod weld_process;
 pub mod weld_projection;
 pub mod weld_seam;
 pub mod weld_spot;
@@ -209,6 +211,7 @@ pub use assembly::mat_mul;
 pub use assembly::mat_volume_scale;
 pub use assembly::reframe_plane_placements;
 pub use assembly::rigid;
+pub use assembly::{ROTATION_TOLERANCE, check_box_turn, is_turn, nearest_rotation, normalise_box_turn, rotation_deviation};
 pub use document::*;
 pub use eval::EdgeRef;
 pub use eval::EvalCache;
@@ -254,14 +257,16 @@ pub use eval::hole_start;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
+pub use eval::loft_shape::{
+    LoftHandleAt, LoftHandleConnector, LoftHandleEnd, LoftHandleLabel, LoftHandlePoint, LoftHandleSection, LoftHandles, loft_handles,
+};
 pub use eval::map_wire;
-pub use eval::metric_thread_sizes;
 pub use eval::object_height;
-pub use eval::parse_metric_thread;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
+pub use eval::resolve_sketch_pattern_rows;
 pub use eval::revolve_extent;
 pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
@@ -282,11 +287,13 @@ pub use eval::tab_slot::TabSlotReport;
 pub use eval::tab_slot::offset_plate_text as tab_slot_offset_plate_text;
 pub use eval::tangent_face_chain;
 pub use eval::through_all_distance;
+pub use eval::through_all_kept_distance;
 pub use eval::through_all_side;
 pub use eval::to_end_is_flat;
 pub use eval::with_placed_copies;
 pub use eval::world_body_paths;
 pub use eval::world_state;
+pub use eval::world_state_as_designed;
 pub use eval::world_state_moved_reusing;
 pub use eval::world_state_reusing;
 pub use expr::Expr;
@@ -345,6 +352,12 @@ pub enum DocError {
     /// more: the sketch fails, naming them as the user sees them. `feature` as for `Reselect`.
     #[error("{}", lost_projections_message(feature, links))]
     LostProjections { feature: String, links: Vec<LostProjection> },
+    /// A loft connector's point on a section names a curve or an edge the section no longer has
+    /// (deleted, or no longer part of the section): the loft fails rather than drop the
+    /// connector, and the user moves or removes it (#16528). `connector` and `section` count from
+    /// 0; `what` is the curve or edge, as the user sees it.
+    #[error("loft connector {} has no point on section {}: {what} is not on the section any more; move the connector or remove it", .connector + 1, .section + 1)]
+    LoftConnectorLost { connector: usize, section: usize, what: String },
 }
 
 /// A projection of a sketch whose named face or edge is gone ([`DocError::LostProjections`]).
@@ -495,6 +508,15 @@ mod tab_slot_tests;
 mod tests;
 #[cfg(test)]
 mod tolerance_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod weld_motion_tests;
 
 mod anchor_frame;
 pub use anchor_frame::state_in_face_anchor_frame;
+
+/// Shared compile-time input: `crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png`.
+pub const SURF_027_BASE_COLOR: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-027/base_color.png");
+/// Path for file-based readers of `crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png`.
+pub const SURF_027_BASE_COLOR_PATH: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png");
