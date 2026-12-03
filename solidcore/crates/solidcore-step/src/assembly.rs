@@ -1463,7 +1463,7 @@ impl<'t> Assembly<'t> {
         if kind != Kind::Voids || shells.len() < 2 {
             return Ok(0);
         }
-        let mut flat = Vec::with_capacity(shells.len());
+        let mut flat = Vec::new();
         for (s, shell) in shells.iter().enumerate() {
             flat.push(s > 0 && self.is_flat_shell(shell)?);
         }
