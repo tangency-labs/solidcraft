@@ -294,6 +294,146 @@ fn a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_the_inner_wall() {
     }
 }
 
+/// A pin of radius 5 and height 10 with a ball end of radius 5 at z = 10, halved along y = 0
+/// (y >= 0 kept); `turned`, the ball turned a quarter of a right angle about the x axis first,
+/// so neither of its poles is on the cut or on the circle where it meets the pin.
+fn halved_ball_pin(turned: bool) -> Body {
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    let (s, c) = if turned {
+        det::sin_cos(PI / 4.0)
+    } else {
+        (0.0, 1.0)
+    };
+    ball.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, c, s, 0.0],
+        [0.0, -s, c, 0.0],
+        [0.0, 0.0, 10.0, 1.0],
+    ])
+    .unwrap();
+    let pin = crate::boolean::boolean(
+        make_cylinder([0.0; 3], 5.0, 10.0).unwrap(),
+        ball,
+        crate::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let half = make_box([-6.0, -6.0, -1.0], [12.0, 6.0, 17.0]).unwrap();
+    crate::boolean::boolean(pin, half, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// solidcore#3480: a ball-ended pin halved along its axis, its dome moved out 0.5 and its flat
+/// face drafted 3 degrees, poles on the cut or not. Both were refused with an uncertified
+/// reach: the ball meets the pin in a tangent circle, which Krawczyk's operator cannot prove.
+///
+/// The dome moved out is the sphere of radius R = 5.5 about (0, 0, 10); the pin's side, kept,
+/// runs on up to where it meets it, h = sqrt(R^2 - 25) = sqrt(5.25) above z = 10, and the cap
+/// above, of height c = R - h, is the dome. Halved:
+/// V = (25 pi (10 + h) + pi c^2 (3 R - c) / 3) / 2;
+/// A = 5 pi (10 + h) on the side + pi R c on the cap + 25 pi / 2 on the bottom + the flat face,
+/// the rectangle 10 (10 + h) and the circle's segment above z = 10 + h, R^2 acos(h / R) - 5 h.
+/// The move keeps every face, edge and vertex.
+///
+/// The flat face drafted 3 degrees about the neutral plane z = 0, along +z, leans into the body:
+/// the plane y = z tan 3. The body is the halved pin less the wedge between y = 0 and that plane,
+/// the same as the pin cut by a box turned 3 degrees about the x axis (both volumes integrated
+/// to 1e-8).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_ball_ended_pins_dome_moves_out_and_its_flat_face_drafts() {
+    all_fixes();
+    for turned in [false, true] {
+        let b = halved_ball_pin(turned);
+        assert!(
+            rel(volume(&b), 500.0 * PI / 3.0) < 1e-9,
+            "{turned}: {}",
+            volume(&b)
+        );
+        let counts = b.counts().unwrap();
+        let o = order(&b);
+        // the dome's top is 15 high, as the flat face's is, but it runs out to y = 5
+        let dome = face(&b, &o, |bx| {
+            (bx.max().z - 15.0).abs() < 1e-6 && bx.max().y > 1.0
+        });
+        if let Err(e) = offset_faces(&b, &o, &[dome], 0.5) {
+            panic!("{turned}: offset {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "{turned}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{turned}"
+        );
+        assert_eq!(
+            b.counts().unwrap(),
+            counts,
+            "{turned}: the faces, edges and vertices"
+        );
+        let (r, h) = (5.5_f64, 5.25_f64.sqrt());
+        let c = r - h;
+        let v = (25.0 * PI * (10.0 + h) + PI * c * c * (3.0 * r - c) / 3.0) / 2.0;
+        let a = 5.0 * PI * (10.0 + h)
+            + PI * r * c
+            + 12.5 * PI
+            + 10.0 * (10.0 + h)
+            + r * r * det::acos(h / r)
+            - 5.0 * h;
+        assert!(rel(volume(&b), v) < 1e-9, "{turned}: {} {v}", volume(&b));
+        let area = b.area(1e-8).unwrap();
+        assert!(rel(area, a) < 1e-9, "{turned}: {area} {a}");
+
+        let b = halved_ball_pin(turned);
+        let o = order(&b);
+        let flat = face(&b, &o, |bx| {
+            bx.min().y.abs() < 1e-9 && bx.max().y.abs() < 1e-9
+        });
+        let angle = 3.0_f64.to_radians();
+        if let Err(e) = super::draft(
+            &b,
+            &o,
+            &[flat],
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            angle,
+        ) {
+            panic!("{turned}: draft {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "{turned}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{turned}"
+        );
+        // the half space y <= z tan 3: a box below y' = 0 in the frame turned 3 degrees about x
+        let wedge = make_box([-10.0, -10.0, -5.0], [20.0, 10.0, 30.0]).unwrap();
+        let (s, c) = det::sin_cos(angle);
+        wedge
+            .transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, c, -s, 0.0],
+                [0.0, s, c, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        let expected =
+            crate::boolean::boolean(halved_ball_pin(turned), wedge, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        let v = volume(&expected);
+        assert!(rel(volume(&b), v) < 1e-8, "{turned}: {} {v}", volume(&b));
+        if turned {
+            assert_eq!(
+                b.counts().unwrap(),
+                counts,
+                "{turned}: the faces, edges and vertices"
+            );
+        }
+    }
+}
+
 fn drilled_half_torus(center: f64) -> Body {
     let torus = crate::make_torus([0.0; 3], 30.0, 8.0).unwrap();
     let upper = make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 16.0]).unwrap();
