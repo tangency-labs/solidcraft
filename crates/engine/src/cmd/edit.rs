@@ -2227,19 +2227,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
     keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref"), sets_path(set, "extent.from_ref")]);
-    let copy_sources_of = |kind: &FeatureKind| match kind {
-        FeatureKind::Pattern { bodies, components, occurrences, join, .. }
-            if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() && (!*join || bodies.len() == 1) =>
-        {
-            Some(solidcraft_doc::plain(bodies))
-        }
-        FeatureKind::Mirror { bodies, combine: false, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
-        FeatureKind::Move { bodies, copy: true, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
-        _ => None,
-    };
-    let copy_sources = copy_sources_of(&nf.kind);
+    let copy_sources = super::features::copy_sources_of(&nf.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
-        copy_sources_of(&f.kind)
+        super::features::copy_sources_of(&f.kind)
             .and_then(|old_sources| super::features::copy_pairs_for(s, id, &old_sources))
             .map(|pairs| pairs.into_iter().collect())
             .unwrap_or_default()
