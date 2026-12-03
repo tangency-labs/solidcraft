@@ -1500,6 +1500,11 @@ pub enum FeatureKind {
         height: Expr,
         #[serde(default)]
         operation: Operation,
+        /// Placed like a Cylinder (#24230): up to two straight edges of the face it stands on, or
+        /// one round edge whose centre it takes, as a Single hole's references; `base` keeps where
+        /// it was placed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        references: Vec<HoleReference>,
     },
     Combine {
         target: BodyName,

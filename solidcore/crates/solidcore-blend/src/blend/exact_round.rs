@@ -291,12 +291,21 @@ impl Round {
     /// `a` to `b` and the round's section at both.
     #[must_use]
     pub fn reach(&self, b: V3) -> Option<Bounds> {
+        bounds(&self.reach_points(b))
+    }
+
+    /// Points whose convex hull holds the material the round takes away or adds, whatever its
+    /// ends: the edge from `a` to `b` and the round's section at both (its arc lies in the
+    /// triangle of its contacts and the edge's point, where the tangents at the contacts
+    /// cross).
+    #[must_use]
+    pub fn reach_points(&self, b: V3) -> Vec<V3> {
         let mut points = vec![self.a, b];
         for at in [self.a, b] {
             points.push(add(at, self.centre));
             points.extend(self.contact.iter().map(|c| add(at, *c)));
         }
-        bounds(&points)
+        points
     }
 }
 
@@ -379,6 +388,19 @@ pub fn ridge(v: V3, faces: [(&Surface, bool); 4], radius: f64, margin: f64) -> O
         ends,
         forward: [forward(a.0)?, forward(c.0)?],
     })
+}
+
+/// Whether every one of `points` lies on one side of the plane `plane`, farther from it than
+/// `margin`: then nothing in the plane comes within `margin` of their convex hull. `false` for
+/// another surface, or no points.
+#[must_use]
+pub fn plane_clear_of(plane: &Surface, points: &[V3], margin: f64) -> bool {
+    let Some(plane) = Plane::of(plane) else {
+        return false;
+    };
+    let side = |p: &V3| dot(plane.normal, sub(*p, plane.origin));
+    !points.is_empty()
+        && (points.iter().all(|p| side(p) < -margin) || points.iter().all(|p| side(p) > margin))
 }
 
 /// Whether two points of a construction of `size` are one point.

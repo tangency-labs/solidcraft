@@ -298,9 +298,23 @@ pub struct OffsetExecutive {
     /// either end (the trim took the drop of both its vertices): where both edges of a
     /// face of two edges are such, the face's offset is empty (`eliminate_empty_lenses`).
     pub(super) unreached_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (#24625): the source uses whose mated offset had for its end at the
+    /// vertex only the vertex's drop (no neighbour's offset bounds it there), with the vertex.
+    pub(super) dropped_ends: BTreeSet<(EdgeuseId, VertexId)>,
     /// Not upstream: the original faces of two edges whose offset is empty, their
     /// neighbours' offsets mated across them (`eliminate_empty_lenses`).
     pub(super) eliminated_lenses: BTreeSet<FaceId>,
+    /// Not upstream (#24625): the ends of the edges where an open face's tangent step and
+    /// another neighbour part (`open_lens`): an edge of the open face's neighbours between two
+    /// of them runs on across the edge, its offset the whole of its closed curve.
+    pub(super) open_lens_vertices: BTreeSet<VertexId>,
+    /// Not upstream (#24625): each of those edges, with its open face and its two neighbours
+    /// (`rebuild_around_open_lenses`).
+    pub(super) open_lens_rings: Vec<(EdgeId, FaceId, [FaceId; 2])>,
+    /// Not upstream (#24625): the source use pairs of the open face's tangent edges beside
+    /// such an edge: their step is built with the stretch across it, once they are all known,
+    /// not piece by piece.
+    pub(super) open_lens_steps: Vec<(EdgeuseId, EdgeuseId)>,
     /// Not upstream (#24992): the vertices where a moved face's boundary touches itself that
     /// a local operation keeps whole, the walls of both sides meeting the face's new surface at
     /// one point (`split_moved_face_pinches`); each offset edge ends there at the vertex's drop.
@@ -377,6 +391,10 @@ impl OffsetExecutive {
             mated_edgeuses: BTreeSet::new(),
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),
+            dropped_ends: BTreeSet::new(),
+            open_lens_vertices: BTreeSet::new(),
+            open_lens_rings: Vec::new(),
+            open_lens_steps: Vec::new(),
             kept_pinches: BTreeSet::new(),
             local_faces: Vec::new(),
             local_surfaces: Vec::new(),
@@ -779,6 +797,11 @@ impl OffsetExecutive {
     }
 
     /// Temporarily lends ownership to another executive part, without copying topology.
+    /// The offset B-rep, to edit in place.
+    pub(super) fn offset_brep_mut(&mut self) -> Option<&mut Brep> {
+        self.offset_brep.as_mut()
+    }
+
     pub(super) fn take_offset_brep(&mut self) -> Option<Brep> {
         self.offset_brep.take()
     }
