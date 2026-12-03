@@ -94,7 +94,7 @@ use crate::intersect::point_class::{object_zone_tol_3d, ClassObject, PointClassT
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::math::gamma;
-use crate::surface::normal_cone::{may_have_normal_cones, seam_strip_width};
+use crate::surface::normal_cone::{intersection_reach, may_have_normal_cones, seam_strip_width};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::topology::face::p2 as face_p2;
@@ -505,12 +505,27 @@ pub(super) fn seam_strip_contacts<O: ClassObject + SolutionObject + Ord>(
         let (Some(s1), Some(s2)) = (face_p2::surface(b1, g1)?, face_p2::surface(b2, g2)?) else {
             continue;
         };
-        // each face's seam edges, the face's surface and the other's
+        // each face's seam edges, the face's surface and the other's, the band of both
+        // tolerances at the seam and the seam's box (`None` where its curve has no hull)
         let mut seams = Vec::new();
-        for (b, g, own, crossing) in [(b1, g1, s1, s2), (b2, g2, s2, s1)] {
+        for (side, (b, g, own, crossing)) in
+            [(b1, g1, s1, s2), (b2, g2, s2, s1)].into_iter().enumerate()
+        {
+            if !may_have_normal_cones(own, crossing) {
+                // (no strip is proved without both normal cones: `seam_strip_ends`)
+                continue;
+            }
             for e in face_edges(b, g)? {
                 if edge::face_on_both_sides(b, e, g)? {
-                    seams.push((b, e, own, crossing));
+                    let band = tol + edge::tolerance(b, e)?.min(b.tolerance());
+                    let seam_box = match edge::curve(b, e)? {
+                        Some(seam) => {
+                            let ivl = edge::interval(b, e)?;
+                            tube_box(seam.piece_tube(ivl.min(), ivl.max())?)
+                        }
+                        None => None,
+                    };
+                    seams.push((b, e, own, crossing, side, band, seam_box));
                 }
             }
         }
@@ -527,13 +542,79 @@ pub(super) fn seam_strip_contacts<O: ClassObject + SolutionObject + Ord>(
                 if !ordered {
                     continue;
                 }
-                for &(b, e, own, crossing) in &seams {
+                let curve_box = tube_box(curve.piece_tube(ivl.min(), ivl.max())?);
+                // the curve's reach for each side and band, read once (`intersection_reach`)
+                let mut reaches: Vec<(usize, u64, Option<f64>)> = Vec::new();
+                for &(b, e, own, crossing, side, band, seam_box) in &seams {
+                    // (#19680 review) a seam whose box lies farther from the curve's than the
+                    // strip's width can be is skipped: every contact pairs an end of the curve
+                    // with its foot on the seam no farther apart than that width, the curve's
+                    // reach at the band (`seam_strip_ends`). The width is at least the band
+                    // (the band over a sine), so a seam within the band of the curve's box is
+                    // never skipped, and one past it only once its reach is read and is less.
+                    if let (Some(cb), Some(sb)) = (curve_box, seam_box) {
+                        let gap = box_gap(&cb, &sb);
+                        if gap > band {
+                            let key = (side, band.to_bits());
+                            let reach = match reaches.iter().find(|r| (r.0, r.1) == key) {
+                                Some(r) => r.2,
+                                None => {
+                                    let r =
+                                        intersection_reach(k, curve, &ivl, own, crossing, band)?;
+                                    reaches.push((key.0, key.1, r));
+                                    r
+                                }
+                            };
+                            match reach {
+                                // no reach: no strip is proved (`seam_strip_width`)
+                                None => continue,
+                                Some(width) if gap > width => continue,
+                                Some(_) => {}
+                            }
+                        }
+                    }
                     contacts.extend(seam_strip_ends(k, b, e, curve, &ivl, [own, crossing], tol)?);
                 }
             }
         }
     }
     Ok(contacts)
+}
+
+/// The axis-aligned box `[lo, hi]` of a tube ([`Curve::piece_tube`]: a segment and a radius
+/// that enclose a piece of a curve), widened by its corners' rounding; `None` without a tube.
+fn tube_box(tube: Option<([Vec3; 2], f64)>) -> Option<[Vec3; 2]> {
+    let ([a, b], rho) = tube?;
+    let grow = rho + gamma(8) * (a.length() + b.length());
+    if !(grow.is_finite() && a.length().is_finite() && b.length().is_finite()) {
+        return None;
+    }
+    Some([
+        Vec3::new(
+            a.x.min(b.x) - grow,
+            a.y.min(b.y) - grow,
+            a.z.min(b.z) - grow,
+        ),
+        Vec3::new(
+            a.x.max(b.x) + grow,
+            a.y.max(b.y) + grow,
+            a.z.max(b.z) + grow,
+        ),
+    ])
+}
+
+/// A lower bound of the distance between any point of the box `a` and any point of `b`
+/// (0 where they meet), rounded down.
+fn box_gap(a: &[Vec3; 2], b: &[Vec3; 2]) -> f64 {
+    let [alo, ahi] = *a;
+    let [blo, bhi] = *b;
+    let axis = |lo1: f64, hi1: f64, lo2: f64, hi2: f64| (lo2 - hi1).max(lo1 - hi2).max(0.0);
+    let (x, y, z) = (
+        axis(alo.x, ahi.x, blo.x, bhi.x),
+        axis(alo.y, ahi.y, blo.y, bhi.y),
+        axis(alo.z, ahi.z, blo.z, bhi.z),
+    );
+    (x * x + y * y + z * z).sqrt() * (1.0 - gamma(4))
 }
 
 /// The two contacts [`seam_strip_contacts`] declares for the curve `curve` over `ivl`, the

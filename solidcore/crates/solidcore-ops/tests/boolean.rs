@@ -6995,10 +6995,7 @@ fn bezier_circle_crossings(b: &[Vec2; 4], c: [f64; 2], r: f64) -> Vec<f64> {
 /// took L1's ends, "One edge or two" kept L1 and the seam piece as two edges between them
 /// (the B-spline side has no proved reach, so the seam stands for L1 only within the band
 /// of both tolerances, 2e-5), and the check refused coincident edges (`SmFace` 33, 34, loop
-/// 2) from d = 5e-6 to 1.2e-5, and the merge an open loop at 1.5e-5 and 1.8e-5. A seam
-/// vertex now takes a curve's end only within the curve's reach of it, the reach at which
-/// "One edge or two" takes the seam for the curve (docs/booleans.md, "What a vertex stands
-/// for"), so L1 keeps its own two vertices.
+/// 2) from d = 5e-6 to 1.2e-5, and the merge an open loop at 1.5e-5 and 1.8e-5.
 ///
 /// Closed form: the profile's area A by Green's theorem over its eight cubic pieces
 /// (9.373966815733254 mm²), and the hole's cross-section, the disc less the lens of it
@@ -7019,39 +7016,8 @@ fn bezier_circle_crossings(b: &[Vec2; 4], c: [f64; 2], r: f64) -> Vec<f64> {
 #[allow(clippy::disallowed_methods)] // the test's own construction and closed form
 fn a_hole_whose_wall_passes_a_hair_from_an_extruded_splines_seam_leaves_one_valid_body() {
     all_fixes();
-    let (pieces, outline) = issue_19680_outline();
-    let area = bezier_loop_area(&pieces);
-    assert!((area - 9.373966815733254).abs() < 1e-12, "{area}");
-    let r = 0.145;
     for d in [5e-6, 1e-5, 1.5e-5] {
-        let c = [1.855 - d, 0.0];
-        let last = pieces.last().unwrap();
-        let roots = bezier_circle_crossings(last, c, r);
-        assert_eq!(roots.len(), 2, "{d}: {roots:?}");
-        let (t1, t2) = (roots[0], roots[1]);
-        let angle = |t: f64| {
-            let (p, _) = bezier_at(last, t);
-            det::atan2(p[1] - c[1], p[0] - c[0])
-        };
-        let (phi1, phi2) = (angle(t1), angle(t2));
-        // the curve from t1 to t2, then the arc from phi2 back to phi1
-        let along_curve = bezier_green(last, t1, t2);
-        let along_arc = 0.5
-            * (r * r * (phi1 - phi2)
-                + r * (c[0] * (det::sin(phi1) - det::sin(phi2))
-                    - c[1] * (det::cos(phi1) - det::cos(phi2))));
-        let lens = (along_curve + along_arc).abs();
-        let want = 2.0 * area - (PI * r * r - lens);
-        let part = extrude(
-            std::slice::from_ref(&outline),
-            [0.0, 0.0, 1.0],
-            2.0,
-            0.0,
-            DraftCorner::Curvature,
-            true,
-        )
-        .unwrap();
-        let hole = cylinder_with_seam([c[0], 0.0, 1.0], r, 1.0, 0.6131_f64.to_degrees());
+        let (part, hole, want, wall) = issue_19680_first_hole(d);
         let cut = boolean(part, hole, BooleanOp::Subtract);
         // at 1.5e-5 the cut is still refused, by name (the intersection loop left open across
         // the cut), never a body with a sliver
@@ -7067,9 +7033,88 @@ fn a_hole_whose_wall_passes_a_hair_from_an_extruded_splines_seam_leaves_one_vali
         let report = cut.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{d}: {}", report.text);
         assert_eq!(cut.solid_count().unwrap(), 1, "{d}");
-        // the thin wall: d thick at most, from the seam (2, 0) to L1, 1 mm high
-        let (l1, _) = bezier_at(last, t2);
-        let wall = d * det::hypot(2.0 - l1[0], l1[1]);
+        let v = cut.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= wall,
+            "{d}: volume {v}, closed form {want}, wall {wall}"
+        );
+    }
+}
+
+/// #19680's part and first hole at the offset `d` (see
+/// `a_hole_whose_wall_passes_a_hair_from_an_extruded_splines_seam_leaves_one_valid_body`): the
+/// 2 mm extrusion of the issue's outline, the hole (radius 0.145, axis at x = 1.855 - d, from
+/// z = 1 up through the top), the closed form of the part less the hole,
+/// V = 2 A - (π r² - lens), and the thin wall's bound on the volume, d times L1's distance from
+/// the seam over the 1 mm height.
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn issue_19680_first_hole(d: f64) -> (Body, Body, f64, f64) {
+    let (pieces, outline) = issue_19680_outline();
+    let area = bezier_loop_area(&pieces);
+    assert!((area - 9.373966815733254).abs() < 1e-12, "{area}");
+    let r = 0.145;
+    let c = [1.855 - d, 0.0];
+    let last = pieces.last().unwrap();
+    let roots = bezier_circle_crossings(last, c, r);
+    assert_eq!(roots.len(), 2, "{d}: {roots:?}");
+    let (t1, t2) = (roots[0], roots[1]);
+    let angle = |t: f64| {
+        let (p, _) = bezier_at(last, t);
+        det::atan2(p[1] - c[1], p[0] - c[0])
+    };
+    let (phi1, phi2) = (angle(t1), angle(t2));
+    // the curve from t1 to t2, then the arc from phi2 back to phi1
+    let along_curve = bezier_green(last, t1, t2);
+    let along_arc = 0.5
+        * (r * r * (phi1 - phi2)
+            + r * (c[0] * (det::sin(phi1) - det::sin(phi2))
+                - c[1] * (det::cos(phi1) - det::cos(phi2))));
+    let lens = (along_curve + along_arc).abs();
+    let want = 2.0 * area - (PI * r * r - lens);
+    let part = extrude(
+        std::slice::from_ref(&outline),
+        [0.0, 0.0, 1.0],
+        2.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let hole = cylinder_with_seam([c[0], 0.0, 1.0], r, 1.0, 0.6131_f64.to_degrees());
+    // the thin wall: d thick at most, from the seam (2, 0) to L1, 1 mm high
+    let (l1, _) = bezier_at(last, t2);
+    let wall = d * det::hypot(2.0 - l1[0], l1[1]);
+    (part, hole, want, wall)
+}
+
+/// #19680's whole script, at the offsets the check refused with `SmFace` tests 33 and 34
+/// ("Face has Coincident Edges", "partially Coincident Edges") and loop 2: d = 5e-6, and
+/// 1e-5 as the issue drills it. After the first hole, a second one of radius 0.12 is cut
+/// 0.8 deep at the outline's centre (0, 0), from z = 1.2 up through the top, 1.6 mm from the
+/// first and well inside the outline (it reaches y = 1.35 and -1.65). Both cuts give one valid
+/// solid. The second hole takes its whole cylinder, π 0.12² 0.8 = 0.0361911473: V = 2 A -
+/// (π 0.145² - lens) - π 0.12² 0.8, 18.645731922 mm³ at d = 1e-5, within the first hole's thin
+/// wall as before.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn issue_19680s_second_hole_is_cut_beside_the_first_holes_thin_wall() {
+    all_fixes();
+    for d in [5e-6, 1e-5] {
+        let (part, hole, first, wall) = issue_19680_first_hole(d);
+        let want = first - PI * 0.12 * 0.12 * 0.8;
+        if (d - 1e-5).abs() < 1e-12 {
+            assert!((want - 18.645731922).abs() < 1e-8, "{want}");
+        }
+        let cut = boolean(part, hole, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{d}: {e}"))
+            .unwrap();
+        let second = cylinder_with_seam([0.0, 0.0, 1.2], 0.12, 0.8, 0.0);
+        let cut = boolean(cut, second, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{d}, the second hole: {e}"))
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{d}");
         let v = cut.volume(1e-11).unwrap();
         assert!(
             (v - want).abs() <= wall,

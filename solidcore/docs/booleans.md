@@ -666,23 +666,27 @@ vertex lies at the lower one (1.2e-5 in the union), and the circle's two halves 
 (Level2 "Edge/Vertex gap", twice). The corner now has 2.0e-5 and the seam vertex 4.3e-5, 7.5e-5
 from its neighbours.
 
-A curve that runs beside a seam within the band can share both its vertices with the seam
-piece. #19680's part is a 2 mm extrusion of a closed spline that leans about 7° at its seam,
-cut by a hole of radius 0.145 whose wall passes 5e-6 to 1.5e-5 inside the seam. The hole's wall
-meets the spline wall in a line L1, 7.86e-5 from the seam at 1e-5. The hole's rims cross the
-spline's outline at the same 7°, so each crossing is known along its rim only to about
-2e-5 / sin 7° = 7.9e-5 ("One point or two"). That takes L1's end into the seam's corner
-vertex, at the top and at the bottom. L1 then runs between the same two vertices as the seam
-piece, 7.86e-5 from it, past the band of 2e-5 that the edge proof below holds the two to, and
-the face kept both as edges: a sliver between them ("Face has Coincident Edges"). The strip
-between L1 and the seam is proved where the seam piece lies within the band of the hole's wall
-and the two walls' normal cones prove them to cross along L1 (the spline wall's an extrusion's,
-from its generator's tangent cone: `surface/normal_cone.rs`). Its width is then the band over the
-sine of the least angle the cones allow (`seam_strip_width`). Its two ends are declared contacts,
-L1's end and its foot on the seam (`seam_strip_contacts`, `coincident_strip.rs`), and the edge
-proof takes the seam piece as L1's edge within that width (`find_edge_proved_along`,
-`geom/tools.rs`). No other seam widens. At 1.5e-5 the cut is still refused, by name: the
-intersection loop is left open across the cut (`LoopLeftOpen`).
+A curve that runs beside a seam within the band can share both its vertices with the seam piece.
+#19680's part is a 2 mm extrusion of a closed spline that leans about 7° at its seam, cut by a
+hole of radius 0.145 whose wall passes 5e-6 to 1.5e-5 inside the seam. The hole's wall meets the
+spline wall in a line L1, 7.86e-5 from the seam at 1e-5. The hole's rims cross the spline's
+outline at the same 7°, so each crossing is known along its rim only to about 2e-5 / sin 7° =
+7.9e-5 ("One point or two"). That takes L1's end into the seam's corner vertex, at the top and at
+the bottom. L1 then runs between the same two vertices as the seam piece, 7.86e-5 from it, past
+the band of 2e-5 that the edge proof below holds the two to, and the face kept both as edges: a
+sliver between them ("Face has Coincident Edges"). The strip between L1 and the seam is proved
+where the seam piece lies within the band of the hole's wall and the two walls' normal cones prove
+them to cross along L1 (the spline wall's an extrusion's, from its generator's tangent cone:
+`surface/normal_cone.rs`). Its width is then the band over the sine of the least angle the cones
+allow (`seam_strip_width`). Its two ends are declared contacts, L1's end and its foot on the seam
+(`seam_strip_contacts`, `coincident_strip.rs`), and the edge proof takes the seam piece as L1's
+edge within that width (`find_edge_proved_along`, `geom/tools.rs`). No other seam widens. The pass
+reads only the seams that can bound such a strip: a contact pairs an end of the curve with its
+foot on the seam within the strip's width, so a seam whose box lies farther from the curve's box
+than that width is skipped. The width is the band over a sine, never less than the band, so a seam
+within the band of the curve is always read, and one beyond it only once the curve's reach shows
+the width short of the gap; a skipped seam is one no contact could have joined. At 1.5e-5 the cut
+is still refused, by name: the intersection loop is left open across the cut (`LoopLeftOpen`).
 
 **One edge or two.** The same holds one dimension up. An intersection curve that runs between two
 vertices of a face which already has an edge between those two vertices is that edge when the two
