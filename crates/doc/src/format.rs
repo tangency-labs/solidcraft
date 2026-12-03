@@ -1328,6 +1328,8 @@ pub const MAX_REAL: f64 = 1e9;
 /// (ids, counters, indexes) stay integers and are never limited, so the field's type decides
 /// what is checked, not its name.
 fn check_typed_numbers(d: &Document) -> Result<()> {
+    // The save history's snapshots are whole designs, read by the design's own rules in the
+    // streaming validator ([`crate::format_stream::validate_raw_streaming`]); the walk skips them.
     crate::json_budget::check_typed_design_numbers(d)
 }
 

@@ -717,6 +717,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
     app.session.set_command_check(out.session.command_check());
     app.session.set_single_surface_analysis(app.preferences.single_surface_analysis);
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
+    app.session.revision_limits = out.session.revision_limits;
     // So do the plugin approvals, the plugins turned off and the plugin limits (#23499). The
     // incoming design's copy dates from when it was last shown, and after a control request the
     // app saves the shown design's approvals when they differ from the preferences. No files are

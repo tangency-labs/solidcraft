@@ -194,6 +194,11 @@ impl Writer {
         Ok(())
     }
 
+    /// Has a part of this name been written?
+    pub fn has_part(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
     /// Check the budget for a new part without changing the writer on refusal.
     fn expanded_with(&self, size: usize) -> Result<usize, FormatError> {
         let expanded = self.expanded.checked_add(size).ok_or_else(|| invalid("expanded size overflow"))?;

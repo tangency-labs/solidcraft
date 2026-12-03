@@ -33,6 +33,7 @@ pub mod display_opacity;
 pub mod display_quality;
 pub mod display_units;
 mod document;
+pub mod document_history;
 pub mod dogbone;
 pub mod drafting_profile;
 pub mod drawing;

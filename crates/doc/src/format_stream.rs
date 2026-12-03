@@ -31,67 +31,278 @@ fn skips_anchors(key: &str) -> bool {
 /// written back out) in a single streaming pass without building a whole-document
 /// `serde_json::Value`. The only design validator: add a design rule here and nowhere else.
 pub(crate) fn validate_raw_streaming(s: &str) -> Result<()> {
-    struct Root<'a> {
-        error: &'a mut Option<DocError>,
-    }
-    impl<'de> Visitor<'de> for Root<'_> {
-        type Value = ();
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a SolidCraft design JSON object")
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
-            let mut total_offset_roles = 0usize;
-            let mut anchor_visited = 1usize;
-            while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
-                match key.0.as_ref() {
-                    "metadata" | "drawings" => {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                    "components" => {
-                        map.next_value_seed(ComponentsSeed { error: self.error, anchor_visited: &mut anchor_visited })?;
-                    }
-                    "links" => {
-                        map.next_value_seed(LinksSeed { error: self.error, anchor_visited: &mut anchor_visited })?;
-                    }
-                    "user_materials" => {
-                        map.next_value_seed(UserMaterialsSeed { error: self.error, anchor_visited: &mut anchor_visited })?;
-                    }
-                    "configs" => {
-                        map.next_value_seed(ConfigsSeed { error: self.error })?;
-                    }
-                    "appearances" => {
-                        map.next_value_seed(AppearancesSeed { error: self.error })?;
-                    }
-                    "features" => {
-                        map.next_value_seed(FeaturesSeed {
-                            error: self.error,
-                            total_offset_roles: &mut total_offset_roles,
-                            anchor_visited: &mut anchor_visited,
-                        })?;
-                    }
-                    "materials" => {
-                        map.next_value_seed(NumberDepthSeed { noun: "design", depth: 1, error: self.error })?;
-                    }
-                    _ => {
-                        map.next_value_seed(NumberDepthAnchorSeed {
-                            depth: 1,
-                            check_anchors: true,
-                            anchor_visited: &mut anchor_visited,
-                            error: self.error,
-                        })?;
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
     let mut error = None;
+    let (mut total_offset_roles, mut anchor_visited) = (0usize, 1usize);
     let mut de = serde_json::Deserializer::from_str(s);
-    let res = de.deserialize_map(Root { error: &mut error }).and_then(|()| de.end());
+    let root = DesignRoot { error: &mut error, total_offset_roles: &mut total_offset_roles, anchor_visited: &mut anchor_visited, nested: false };
+    let res = de.deserialize_map(root).and_then(|()| de.end());
     if let Some(err) = error {
         return Err(err);
     }
     res.map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))
+}
+
+/// A design's root object: the file itself, or a revision snapshot in its `document_history`
+/// (`nested`: no history of its own). Snapshots share the file's budgets.
+struct DesignRoot<'a> {
+    error: &'a mut Option<DocError>,
+    total_offset_roles: &'a mut usize,
+    anchor_visited: &'a mut usize,
+    nested: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for DesignRoot<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DesignRoot<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a SolidCraft design JSON object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        let DesignRoot { error, total_offset_roles, anchor_visited, nested } = self;
+        while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+            match key.0.as_ref() {
+                "metadata" | "drawings" => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+                // The save history holds designs of its own: a snapshot is read by these rules too.
+                "document_history" if !nested => {
+                    map.next_value_seed(HistorySeed { error, total_offset_roles, anchor_visited })?;
+                }
+                "components" => {
+                    map.next_value_seed(ComponentsSeed { error, anchor_visited })?;
+                }
+                "links" => {
+                    map.next_value_seed(LinksSeed { error, anchor_visited })?;
+                }
+                "user_materials" => {
+                    map.next_value_seed(UserMaterialsSeed { error, anchor_visited })?;
+                }
+                "configs" => {
+                    map.next_value_seed(ConfigsSeed { error })?;
+                }
+                "appearances" => {
+                    map.next_value_seed(AppearancesSeed { error })?;
+                }
+                "features" => {
+                    map.next_value_seed(FeaturesSeed { error, total_offset_roles, anchor_visited })?;
+                }
+                "materials" => {
+                    map.next_value_seed(NumberDepthSeed { noun: "design", depth: 1, error })?;
+                }
+                _ => {
+                    map.next_value_seed(NumberDepthAnchorSeed { depth: 1, check_anchors: true, anchor_visited, error })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A design's `document_history`: each entry's `snapshot` is a design root, the rest plain numbers.
+struct HistorySeed<'a> {
+    error: &'a mut Option<DocError>,
+    total_offset_roles: &'a mut usize,
+    anchor_visited: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for HistorySeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for HistorySeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a design's save history")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        let HistorySeed { error, total_offset_roles, anchor_visited } = self;
+        while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+            if key.0.as_ref() == "entries" {
+                map.next_value_seed(EntriesSeed { error, total_offset_roles, anchor_visited })?;
+            } else {
+                map.next_value_seed(NumberDepthSeed { noun: "design", depth: 2, error })?;
+            }
+        }
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 1, error: self.error }.visit_seq(seq)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        NumberDepthSeed { noun: "design", depth: 1, error: self.error }.visit_f64(x)
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+}
+
+struct EntriesSeed<'a> {
+    error: &'a mut Option<DocError>,
+    total_offset_roles: &'a mut usize,
+    anchor_visited: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for EntriesSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for EntriesSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a list of saved revisions")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        let EntriesSeed { error, total_offset_roles, anchor_visited } = self;
+        while seq
+            .next_element_seed(EntrySeed { error: &mut *error, total_offset_roles: &mut *total_offset_roles, anchor_visited: &mut *anchor_visited })?
+            .is_some()
+        {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 2, error: self.error }.visit_map(map)
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        NumberDepthSeed { noun: "design", depth: 2, error: self.error }.visit_f64(x)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+}
+
+struct EntrySeed<'a> {
+    error: &'a mut Option<DocError>,
+    total_offset_roles: &'a mut usize,
+    anchor_visited: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for EntrySeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for EntrySeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a saved revision")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        let EntrySeed { error, total_offset_roles, anchor_visited } = self;
+        while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+            if key.0.as_ref() == "snapshot" {
+                map.next_value_seed(SnapshotSeed { error, total_offset_roles, anchor_visited })?;
+            } else {
+                map.next_value_seed(NumberDepthSeed { noun: "design", depth: 3, error })?;
+            }
+        }
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 2, error: self.error }.visit_seq(seq)
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        NumberDepthSeed { noun: "design", depth: 2, error: self.error }.visit_f64(x)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+}
+
+/// A revision's snapshot: a design root, with no history of its own. A snapshot that is not an
+/// object is read as plain numbers.
+struct SnapshotSeed<'a> {
+    error: &'a mut Option<DocError>,
+    total_offset_roles: &'a mut usize,
+    anchor_visited: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for SnapshotSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SnapshotSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a snapshot of a design")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+        DesignRoot { error: self.error, total_offset_roles: self.total_offset_roles, anchor_visited: self.anchor_visited, nested: true }
+            .visit_map(map)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 3, error: self.error }.visit_seq(seq)
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        NumberDepthSeed { noun: "design", depth: 3, error: self.error }.visit_f64(x)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
 }
 
 fn fail<E: de::Error>(slot: &mut Option<DocError>, err: DocError) -> E {

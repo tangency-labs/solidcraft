@@ -1344,6 +1344,7 @@ enum MapKeyTag {
     InheritedMetadata,
     UserMaterials,
     PhysicalCard,
+    History,
 }
 
 struct MapKeyProbe;
@@ -1367,6 +1368,7 @@ impl Serializer for MapKeyProbe {
             "inherited_metadata" => MapKeyTag::InheritedMetadata,
             "user_materials" => MapKeyTag::UserMaterials,
             "physical_card" => MapKeyTag::PhysicalCard,
+            "document_history" => MapKeyTag::History,
             _ => MapKeyTag::Normal,
         })
     }
@@ -1483,6 +1485,8 @@ impl MapCheck {
         match (self.mode, tag) {
             (CheckMode::Skip, _) => CheckMode::Skip,
             (CheckMode::Root, MapKeyTag::Metadata) => CheckMode::Skip,
+            // The save history is checked apart ([`crate::format`]): its snapshots are whole designs.
+            (CheckMode::Root, MapKeyTag::History) => CheckMode::Skip,
             (CheckMode::Root, MapKeyTag::Components) => CheckMode::Components,
             (CheckMode::Component, MapKeyTag::Metadata) => CheckMode::Skip,
             (CheckMode::Root, MapKeyTag::Links) => CheckMode::Links,
@@ -1532,6 +1536,7 @@ impl SerializeStruct for MapCheck {
             "inherited_metadata" => MapKeyTag::InheritedMetadata,
             "user_materials" => MapKeyTag::UserMaterials,
             "physical_card" => MapKeyTag::PhysicalCard,
+            "document_history" => MapKeyTag::History,
             _ => MapKeyTag::Normal,
         };
         let mode = self.child_mode(tag);

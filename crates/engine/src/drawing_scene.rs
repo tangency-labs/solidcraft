@@ -4063,7 +4063,7 @@ fn keep_closed_cache(kept: &mut KeptLines, drawing: u64, cache: Cache) {
 /// authored data and the focused command receiver are untouched.
 pub(crate) fn forget_closed(s: &mut Session) {
     let live = live_scene_drawings(s);
-    let mut current = std::mem::take(&mut s.drawing_scenes);
+    let mut current = *std::mem::take(&mut s.drawing_scenes);
     let mut parked = std::mem::take(&mut current.parked);
     let mut kept = std::mem::take(&mut current.kept);
     let retired: Vec<_> = parked.keys().copied().filter(|id| !live.contains(id) || s.doc.drawing(*id).is_none()).collect();
@@ -4091,7 +4091,7 @@ pub(crate) fn forget_closed(s: &mut Session) {
     kept.retain(|drawing| s.doc.drawings.iter().any(|record| record.id == drawing));
     current.parked = parked;
     current.kept = kept;
-    s.drawing_scenes = current;
+    s.drawing_scenes = Box::new(current);
 }
 
 #[cfg(test)]

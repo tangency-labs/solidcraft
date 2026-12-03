@@ -745,10 +745,12 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         rows.push(row("browser_files", tr!(app, "file_menu.browser_files"), "", "open", true));
     }
     rows.push(Item::sep());
-    rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown));
+    // A revision open read-only refuses Save; Save As still writes a copy.
+    rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown && app.session.revision_view.is_none()));
     let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
     rows.push(row("revert", tr!(app, "ui.revert_to_saved"), "", "open", shown && app.session.path.is_some()));
+    rows.push(row("doc.revisions", tr!(app, "home.revisions"), "", "restore", shown));
     // Package writes a new file on disk; the browser build has no folder to write it in.
     if !cfg!(target_arch = "wasm32") {
         rows.push(row("package", &format!("{}…", tr!(app, "cmd.file.package")), "", "save", shown));
@@ -934,6 +936,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "file.export_mjcf" => FileAction::Command("file.export_mjcf").run(app),
         "file.export_sdf" => FileAction::Command("file.export_sdf").run(app),
         "document.metadata" => FileAction::Command("document.metadata").run(app),
+        "doc.revisions" => FileAction::Command("doc.revisions").run(app),
         "drawing.export" | "drawing.print" => app.start(id),
         "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
         "save" => FileAction::Save.run(app),
@@ -4140,7 +4143,10 @@ mod header_report_tests {
         let saved = h.app.session.path.clone().unwrap();
         let bytes = std::fs::read(&saved).unwrap();
         assert!(!solidcraft_engine::io::is_design_container(&bytes));
-        assert_eq!(solidcraft_engine::io::read_design(&bytes).unwrap(), *h.app.session.doc);
+        // The file is the open design plus the save history the session keeps.
+        let mut file = solidcraft_engine::io::read_design(&bytes).unwrap();
+        assert_eq!(std::mem::take(&mut file.document_history), h.app.session.document_history);
+        assert_eq!(file, *h.app.session.doc);
         h.app.session.doc_mut().name = "Exported copy".into();
         let dir = h.dir.clone();
         h.app.services.pick_save = Some(Box::new(move |name, _| Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))));
@@ -7088,7 +7094,10 @@ mod app_bar_tests {
         h.step(&json!({"click":{"handle":"titlebar:save"}})).unwrap();
         wait_for_save(&mut h);
         assert_eq!(h.app.session.path.as_deref(), Some(path.as_str()));
-        let saved = solidcraft_engine::io::read_design(&std::fs::read(path).unwrap()).unwrap();
+        let mut saved = solidcraft_engine::io::read_design(&std::fs::read(path).unwrap()).unwrap();
+        // The file is the open design plus the save history the session keeps: two saves.
+        assert_eq!(std::mem::take(&mut saved.document_history), h.app.session.document_history);
+        assert_eq!(h.app.session.document_history.revision, 2);
         assert_eq!(saved, *h.app.session.doc);
     }
 
