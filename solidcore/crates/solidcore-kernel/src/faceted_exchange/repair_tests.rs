@@ -337,6 +337,24 @@ fn a_lone_sheet_is_not_closed_onto_its_own_back() {
         ),
         (4, 0, 2)
     );
+    // A flat square of two facets: its fill over the other diagonal would be a back of the same
+    // shape. It is not kept, and the hole is reported as a lone sheet's rim.
+    let square = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    let r = repaired(&square, &[[0, 1, 2], [0, 2, 3]]);
+    assert!(!r.report.closed());
+    assert_eq!(
+        (
+            r.report.holes_filled,
+            r.report.triangles_after,
+            r.report.sheets_left_open
+        ),
+        (0, 2, 1)
+    );
     // The same in a tilted plane, far from the origin: its corners are in the plane only up
     // to rounding, and it is still a sheet.
     let tilt = |[x, y, _]: [f64; 3]| {
@@ -349,7 +367,14 @@ fn a_lone_sheet_is_not_closed_onto_its_own_back() {
     };
     let r = repaired(&points.map(tilt), &[[0, 1, 2], [1, 3, 2]]);
     assert!(!r.report.closed());
-    assert_eq!((r.report.holes_filled, r.report.triangles_after), (0, 2));
+    assert_eq!(
+        (
+            r.report.holes_filled,
+            r.report.triangles_after,
+            r.report.sheets_left_open
+        ),
+        (0, 2, 1)
+    );
 }
 
 #[test]
@@ -799,6 +824,147 @@ fn the_weld_counts_toward_the_limit_on_how_far_a_corner_is_taken() {
     let r = repaired(&points, &triangles);
     assert!(r.report.closed(), "{:?}", r.report);
     assert_eq!(r.report.slivers_removed, 0, "{:?}", r.report);
+    // A point 0.9 µm out that no facet names moves no facet: the needle is still collapsed.
+    let (mut points, triangles) = cube_with_a_flat_facet(0.00095);
+    points.push([0.0104, 0.0, 10.0]);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+    assert_eq!(r.report.slivers_removed, 1, "{:?}", r.report);
+}
+
+#[test]
+fn a_facet_the_weld_leaves_without_area_is_counted_as_removed() {
+    // A closed cube and one more facet two of whose corners are 0.5 µm apart: the weld makes
+    // them one, and the facet goes.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let first = u32::try_from(points.len()).unwrap();
+    points.extend([[20.0, 0.0, 0.0], [20.0005, 0.0, 0.0], [20.0, 1.0, 0.0]]);
+    triangles.push([first, first + 1, first + 2]);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+    assert_eq!(
+        (
+            r.report.triangles_before,
+            r.report.triangles_after,
+            r.report.triangles_removed
+        ),
+        (13, 12, 1)
+    );
+    // A weld that only makes corners one, with every facet kept, removes nothing.
+    let (mut points, triangles) = cuboid([0.0; 3], [10.0; 3]);
+    points.push([10.0003, 10.0, 10.0]);
+    let r = repaired(&points, &triangles);
+    assert_eq!(r.report.triangles_removed, 0);
+}
+
+#[test]
+fn fills_of_holes_never_give_an_edge_more_than_two_facets() {
+    // Two flat square holes that share two opposite corners, 0 and 2, in planes at right
+    // angles: each fill may take the diagonal 0-2, but only one may, and no edge ends with
+    // more than two facets.
+    let points = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 1.0, -1.0],
+        [0.5, 0.5, -2.0],
+        [0.5, 0.5, 2.0],
+    ];
+    // The rims 0-1-2-3 and 0-4-2-5, each closed below or above by a fan to an apex.
+    let mut triangles = Vec::new();
+    for (rim, apex) in [([0, 1, 2, 3], 6), ([0, 4, 2, 5], 7)] {
+        for k in 0..4 {
+            triangles.push([rim[(k + 1) % 4], rim[k], apex]);
+        }
+    }
+    let mut work = 0;
+    let (fills, _) = fill_holes(&points, &triangles, &mut work, &|| Ok(())).unwrap();
+    let mut all = triangles.clone();
+    all.extend(fills.into_iter().flatten());
+    assert!(edge_uses(&all).values().all(|n| *n <= 2), "{all:?}");
+}
+
+#[test]
+fn a_flat_rim_whose_inner_diagonal_is_taken_is_left_open() {
+    // The rim (0,0), (1,1), (2,0), (1,3): its one inner diagonal, from corner 1 to corner 3, is
+    // an edge of two facets already, so the least-bending fill takes the outer one and lays a
+    // facet outside the rim. Ear clipping is used then, and finds no ear: the rim stays open.
+    let points = [
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [1.0, 3.0, 0.0],
+    ];
+    let hole = [0, 1, 2, 3];
+    let edges = HashMap::from([(key(1, 3), 2)]);
+    let mut work = 0;
+    let fill = least_bending(&points, &hole, &HashMap::new(), &edges, &mut work).unwrap();
+    assert!(folds_over_flat_rim(&points, &hole, &fill), "{fill:?}");
+    assert!(by_ears(&points, &hole, &edges, &mut work, &|| Ok(()))
+        .unwrap()
+        .is_empty());
+    // With the diagonal free, the fill takes it and lies inside the rim.
+    let fill = least_bending(&points, &hole, &HashMap::new(), &HashMap::new(), &mut work).unwrap();
+    assert_eq!(fill.len(), 2);
+    assert!(!folds_over_flat_rim(&points, &hole, &fill), "{fill:?}");
+}
+
+#[test]
+fn a_large_rim_far_from_the_origin_is_still_filled() {
+    // A 1 mm square rim, one side in 512 steps, 10⁸ mm along x and y.
+    let mut points = Vec::new();
+    for k in 0..=512 {
+        points.push([f64::from(k) / 512.0, 0.0, 0.0]);
+    }
+    points.extend([[1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]);
+    let points: Vec<V3> = points
+        .into_iter()
+        .map(|[x, y, z]| [x + 1e8, y + 1e8, z])
+        .collect();
+    let hole: Vec<u32> = (0..u32::try_from(points.len()).unwrap()).collect();
+    let mut work = 0;
+    let fill = by_ears(&points, &hole, &HashMap::new(), &mut work, &|| Ok(())).unwrap();
+    assert_eq!(fill.len(), hole.len() - 2);
+}
+
+#[test]
+fn many_small_sheets_are_kept_rather_than_all_taken_out() {
+    // 101 separate triangles: none can be filled (each fill would double it), and each is under
+    // 1% of the whole, but taking them all out would leave nothing: they are kept, open.
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    for k in 0..101u32 {
+        let x = f64::from(k) * 10.0;
+        points.extend([[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]]);
+        triangles.push([3 * k, 3 * k + 1, 3 * k + 2]);
+    }
+    let r = repaired(&points, &triangles);
+    assert!(!r.report.closed());
+    assert_eq!(
+        (r.report.triangles_after, r.report.pieces_removed),
+        (101, 0)
+    );
+}
+
+#[test]
+fn the_search_for_corners_on_open_edges_is_held_to_the_work_limit() {
+    // A cube with its top missing has open edges to search; with the limit already spent, the
+    // search refuses rather than going on.
+    let (points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    triangles.truncate(10);
+    let mut work = MOST_FILL_WORK;
+    assert_eq!(
+        split_at_corners(&points, &mut triangles, &mut work, &|| Ok(())),
+        Err(RepairError::Limit)
+    );
+    let mut work = 0;
+    assert_eq!(
+        split_at_corners(&points, &mut triangles, &mut work, &|| Ok(())),
+        Ok(0)
+    );
+    assert!(work > 0);
 }
 
 #[test]
@@ -856,24 +1022,24 @@ fn a_thin_tetrahedron_keeps_its_fill_and_only_a_flat_sheet_loses_it() {
             [from + wide, wide, high],
         ];
         let triangles = [[0, 3, 2], [0, 1, 3], [0, 2, 1]];
-        let mut whole = triangles.to_vec();
-        whole.push([1, 2, 3]);
-        if volume(&points, &whole) < 0.0 {
-            for t in &mut whole {
-                t.swap(1, 2);
-            }
-        }
         let r = repaired(&points, &triangles);
         assert!(r.report.closed(), "{:?}", r.report);
-        assert_eq!((r.report.holes_filled, r.report.triangles_after), (1, 4));
-        // Far from the origin, a volume summed over the corners is lost in rounding.
-        if from == 0.0 {
-            let exact = volume(&points, &whole).abs();
-            assert!(
-                (r.mesh.volume_mm3().abs() - exact).abs() <= exact * 1e-9,
-                "{wide} {high}"
-            );
-        }
+        assert_eq!(
+            (
+                r.report.holes_filled,
+                r.report.triangles_after,
+                r.report.sheets_left_open
+            ),
+            (1, 4, 0)
+        );
+        // Facing out, it holds exactly its volume (measured from its first corner, so far from
+        // the origin as well).
+        let exact = wide * wide * high / 6.0;
+        let measured = r.mesh.volume_mm3();
+        assert!(
+            (measured - exact).abs() <= exact * 1e-6,
+            "{from} {wide} {high}: {measured} against {exact}"
+        );
     }
 }
 

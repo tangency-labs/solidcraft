@@ -51,6 +51,9 @@ pub struct MeshRepaired {
     pub open_edges: usize,
     /// Edges still of more than two triangles.
     pub crowded_edges: usize,
+    /// Holes left open because their rim bounds a lone sheet, flat to within rounding, that
+    /// encloses nothing: filling it would make a "solid" of no volume.
+    pub sheets_left_open: usize,
 }
 
 impl MeshRepaired {

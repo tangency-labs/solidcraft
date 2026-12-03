@@ -36,6 +36,7 @@ impl Meshes for Solidcore {
             triangles_removed: r.triangles_removed,
             open_edges: r.open_edges,
             crowded_edges: r.crowded_edges,
+            sheets_left_open: r.sheets_left_open,
         })
     }
 }

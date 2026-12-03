@@ -23063,8 +23063,14 @@ fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<kernel::mes
         }
     })?;
     if !repaired.closed() {
+        // A lone sheet is said to be one: it is no damage the repair failed at.
+        let sheets = match repaired.sheets_left_open {
+            0 => String::new(),
+            1 => "; one of its holes is the rim of a flat sheet that encloses nothing, so it cannot become a solid".to_string(),
+            n => format!("; {n} of its holes are the rims of flat sheets that enclose nothing, so they cannot become a solid"),
+        };
         return Err(DocError::Invalid(format!(
-            "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left",
+            "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left{sheets}",
             repaired.open_edges, repaired.crowded_edges
         )));
     }
@@ -23092,6 +23098,16 @@ mod repair_mesh_tests {
         let (answer, stopped) = kernel::within_polls(1_000_000, || repair_mesh(&positions, &triangles));
         assert!(!stopped);
         assert!(answer.unwrap().closed());
+    }
+
+    #[test]
+    fn a_lone_flat_sheet_is_refused_as_one() {
+        // A flat square of two facets encloses nothing: the refusal says so.
+        let positions = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].map(|[x, y, z]| Vec3::new(x, y, z));
+        match repair_mesh(&positions, &[[0, 1, 2], [0, 2, 3]]) {
+            Err(DocError::Invalid(why)) => assert!(why.contains("flat sheet that encloses nothing"), "{why}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 }
 
