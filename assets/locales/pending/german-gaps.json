@@ -327,8 +327,6 @@
     "cmd.solid_dome": "Dome",
     "document.revert_changes": "Nicht gespeicherte Änderungen an {name} gehen verloren; der Entwurf wird neu aus der Datei gelesen.",
     "help.solid.dome": "Wölbt eine ebene Fläche eines Körpers zu einer Kuppel mit der eingestellten Höhe auf. Geeignet für Deckel, Kappen und gerundete Oberseiten.",
-    "prefs.accent": "Akzentfarbe",
-    "prefs.accent_theme": "Farbe des Designs",
     "prefs.dimension_rim": "Rand unter Maßen und festen Skizzenlinien",
     "prefs.history_last_stops_at_component": "„Zum Ende“ hält am Ende der Komponente",
     "prefs.history_last_stops_at_component_note": "Wenn der Verlauf komponentenweise vorrückt, halten „Zum Ende“ und „Vorwärts“ nach dem letzten Element der aktiven Komponente an; spätere Elemente anderer Komponenten bleiben zurückgesetzt.",
