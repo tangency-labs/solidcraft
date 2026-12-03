@@ -1090,10 +1090,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut all_points = d.extra.get("all_points").and_then(Value::as_bool).unwrap_or(false);
             let mut flip = d.extra.get("flip").and_then(Value::as_bool).unwrap_or(false);
             use crate::tool_form::Accessory::HoleChoices;
-            let mut fields = vec![Field::accessory(
-                "hole_ext",
-                HoleChoices { label: "Extents", selected: &mut extent, options: &["Distance", "To Object", "All"], preview: &extent_preview },
-            )];
+            let extent_help = app.tr(crate::msg!("help.solid.hole"));
+            let mut fields = vec![
+                Field::accessory(
+                    "hole_ext",
+                    HoleChoices { label: "Extents", selected: &mut extent, options: &["Distance", "To Object", "All"], preview: &extent_preview },
+                )
+                .with_help(extent_help),
+            ];
             if opts.multiple {
                 fields.extend([Field::toggle("all_points", "All Sketch Points", &mut all_points), Field::toggle("flip", "Flip", &mut flip)]);
             }

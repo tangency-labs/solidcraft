@@ -328,8 +328,9 @@ fn import(app: &mut SolveApp, path: &str) -> (String, bool) {
 
 fn export(app: &mut SolveApp, path: &str) -> (String, bool) {
     let (rules, left_out) = app.preferences.personal_sheet_rules.sheet_rules();
-    // A rule that unfolds from a 90° value goes in with the K-factor it works out to. One whose
-    // value reads a design's parameters has no K-factor outside that design: left out and named.
+    // A rule that unfolds from a 90° value keeps its `unfold_method` and `unfold_value` (with the
+    // K-factor it works out to). One whose value reads a design's parameters cannot be worked out
+    // outside that design: left out and named.
     let mut needs_design = Vec::new();
     let rows: Vec<PackRule> = rules
         .into_iter()

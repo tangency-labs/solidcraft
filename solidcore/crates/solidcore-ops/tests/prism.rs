@@ -15,8 +15,9 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
-    extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
-    planar_regions_boolean, prism_equivalent, prism_section, region_area, region_place, Contour,
+    extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_distance,
+    loop_holds, planar_faces_on, planar_regions_boolean, plane_section_regions, prism_equivalent,
+    prism_section, region_area, region_place, regions_overlap, segment_crossings, Contour,
     FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
@@ -3332,4 +3333,78 @@ fn region_place_tells_material_hole_outside_and_boundary() {
         region_place(&r, v(f64::NAN, 1.0)),
         Err(Error::Argument)
     ));
+}
+
+/// A box's top face is the one planar face on the plane through its top, facing up with the
+/// face's area; a mid-height plane sections it in its footprint; overlap tells apart squares that
+/// share area from squares that only touch.
+#[test]
+fn a_box_is_read_by_the_plane_through_its_top_and_a_plane_through_it() {
+    all_fixes();
+    let body = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 5.0]).unwrap();
+    let order = body.own_order();
+    let at = |z: f64| Plane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..Plane::XY
+    };
+    let top = planar_faces_on(&body, &order, &at(5.0), 1e-6).unwrap();
+    assert_eq!(top.len(), 1);
+    assert!((top[0].outward.z - 1.0).abs() < 1e-12 && top[0].outward.x.abs() < 1e-12);
+    assert!((top[0].regions.iter().map(area).sum::<f64>() - 200.0).abs() < 1e-9);
+    assert!(planar_faces_on(&body, &order, &at(2.0), 1e-6)
+        .unwrap()
+        .is_empty());
+    let cut = plane_section_regions(&body, &at(2.0), 1e-6).unwrap();
+    assert!((cut.iter().map(area).sum::<f64>() - 200.0).abs() < 1e-9);
+    assert!(matches!(
+        planar_faces_on(&body, &order, &at(5.0), 0.0),
+        Err(Error::Argument)
+    ));
+    let (a, b) = (
+        rectangle(v(0.0, 0.0), v(4.0, 4.0)),
+        rectangle(v(2.0, 2.0), v(6.0, 6.0)),
+    );
+    assert_eq!(regions_overlap(&a, &b, 1e-9), Some(true));
+    assert_eq!(
+        regions_overlap(&a, &rectangle(v(4.0, 0.0), v(8.0, 4.0)), 1e-9),
+        Some(false)
+    );
+}
+
+#[test]
+fn segment_crossings_are_where_the_lines_or_circles_meet() {
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let x = segment_crossings(
+        &line(v(0.0, 0.0), v(2.0, 2.0)),
+        &line(v(0.0, 2.0), v(2.0, 0.0)),
+    );
+    assert_eq!(x.len(), 1);
+    assert!(dist(x[0], v(1.0, 1.0)) < 1e-12, "{x:?}");
+    assert!(segment_crossings(
+        &line(v(0.0, 0.0), v(1.0, 0.0)),
+        &line(v(0.0, 1.0), v(1.0, 1.0))
+    )
+    .is_empty());
+    let circle = Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 1.0,
+        start: 0.0,
+        sweep: TAU,
+    };
+    let mut x = segment_crossings(&circle, &line(v(-2.0, 0.0), v(2.0, 0.0)));
+    x.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert_eq!(x.len(), 2);
+    assert!(
+        dist(x[0], v(-1.0, 0.0)) < 1e-12 && dist(x[1], v(1.0, 0.0)) < 1e-12,
+        "{x:?}"
+    );
+}
+
+#[test]
+fn loop_distance_is_the_gap_between_loops_and_zero_where_they_touch() {
+    let square = |x: f64| Loop2::polygon(&[v(x, 0.0), v(x + 1.0, 0.0), v(x + 1.0, 1.0), v(x, 1.0)]);
+    let gap = loop_distance(&square(0.0), &square(3.0), 1e-9).unwrap();
+    assert!((gap - 2.0).abs() < 1e-9, "{gap}");
+    assert_eq!(loop_distance(&square(0.0), &square(1.0), 1e-9), Some(0.0));
+    assert_eq!(loop_distance(&square(0.0), &square(3.0), f64::NAN), None);
 }
