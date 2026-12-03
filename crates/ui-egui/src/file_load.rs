@@ -2540,6 +2540,29 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
 
+    /// A plugin answering `invalid_input` for the file is refusing it, as an importer built
+    /// against the first plugin API had to: its reason reaches the window like an `unsupported`
+    /// refusal's.
+    #[test]
+    fn an_importer_invalid_input_refusal_keeps_its_reason_for_the_window() {
+        let failure = solidcraft_engine::plugin::PluginFailure {
+            plugin: "Sample Importer".into(),
+            file: Some("placed_cubes.sldasm".into()),
+            exporting: false,
+            error: solidcraft_engine::plugin::HostError::InvalidInput {
+                field: "file".into(),
+                reason: "none of the assembly's parts could be found or read".into(),
+            },
+            requested_limits: None,
+        };
+        let failure = LoadFailure::from(solidcraft_engine::EngineError::PluginFailed(Box::new(failure)));
+        let refusal = failure.refusal.expect("the refusal keeps the plugin's message for the window");
+        assert!(matches!(
+            refusal.error,
+            solidcraft_engine::plugin::HostError::InvalidInput { ref field, .. } if field == "file"
+        ));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn file_first_import_carries_the_chosen_folder_outside_its_json_options() {

@@ -1814,6 +1814,26 @@ fn queued_importer_refusals_each_wait_for_acknowledgement() {
     assert!(crate::scenario::handle_at("dialog:OK").is_none());
 }
 
+/// An importer built against the first plugin API reported a refusal as invalid input, and its
+/// reason is as useful as an unsupported refusal's: it stays on screen until acknowledged.
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn importer_invalid_input_refusal_keeps_the_plugins_reason_on_screen() {
+    let message = "could not open placed_cubes.sldasm: none of the assembly's parts could be found or read; if they are elsewhere, give the project folder that holds them";
+    let (mut h, path) = importer_window("invalid-input-refusal", b"I", message);
+    h.app.home.open = false;
+    h.app.open_path_async(&path);
+    finish_import(&mut h);
+    assert!(h.widget("Sample Importer").is_some(), "the failure names the plugin");
+    assert!(h.widget(message).is_some(), "the plugin's reason is readable, not only in the status line");
+    assert!(crate::scenario::handle_at("dialog:OK").is_some(), "the refusal stays open until acknowledged");
+    assert!(h.app.status.as_ref().is_some_and(|status| status.0.contains(message) && status.2), "the status line still says it too");
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget(message).is_none(), "OK dismisses the refusal");
+    assert!(crate::scenario::handle_at("dialog:OK").is_none());
+}
+
 #[test]
 #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn importer_traps_and_plain_failures_stay_in_the_status_line() {
