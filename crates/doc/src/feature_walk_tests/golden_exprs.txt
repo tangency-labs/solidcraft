@@ -139,6 +139,14 @@ cone
     Top radius = cone.top_radius (Length)
     Height = cone.height (Length)
   expressions: cone.radius, cone.top_radius, cone.height, cone.x, cone.y, cone.z, 0, 0, 1
+cone_references
+  inputs:
+    Radius = cone.radius (Length)
+    Top radius = cone.top_radius (Length)
+    Height = cone.height (Length)
+    Reference distance = cone.reference1 (Length)
+    Reference distance = cone.reference2 (Length)
+  expressions: cone.radius, cone.top_radius, cone.height, cone.reference1, cone.reference2, 0, 0, 0, 0, 0, 1
 combine
 finger_joint
   inputs:

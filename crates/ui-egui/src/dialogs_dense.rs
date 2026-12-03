@@ -1808,8 +1808,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 form_row(ui, "Position", |ui| {
                     ui.horizontal(|ui| {
                         ui.label(format!("{:.2}, {:.2}, {:.2}", p.x, p.y, p.z));
-                        // A cylinder's place is its Face pick, cleared there.
-                        if *cmd != "solid.cylinder"
+                        // A cylinder's (or a cone's) place is its Face pick, cleared there.
+                        if !crate::hole_refs::stands(cmd)
                             && ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr("Place at the origin instead")).clicked()
                         {
                             *at = None;
@@ -1900,6 +1900,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
         }
         Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
+            if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
+                ui_kit::text(ui, tr!("section.plane_copy_hint"), ui_kit::Text::Hint("section_plane_copy"));
+            }
             enter |= expr_row(ui, "Distance", offset);
             enter |= expr_row(ui, "X Angle", rx);
             enter |= expr_row(ui, "Y Angle", ry);
