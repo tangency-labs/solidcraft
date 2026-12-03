@@ -7,7 +7,7 @@
 //! The record reaches the kernel as plain data ([`Record`]): `solidcore-ops`' `query` copies an
 //! application's record into it through `solidcore-convert`.
 //!
-//! Not upstream: SolidCraft's record queries (`crates/develop/src/query.rs`, from
+//! Not upstream: SolidCraft's record queries (`crates/feature-sheet-metal/src/query.rs`, from
 //! `crates/geom/src/brep/query.rs`, MIT OR Apache-2.0), moved into the kernel with the sheet
 //! development so that the application computes no geometry (docs/layers.md §1). A pcurve's or
 //! edge's Bézier pieces come from the kernel's knot insertion (NLib's segment extraction and
@@ -48,8 +48,9 @@ const MAX_HALVINGS: u32 = 52;
 const MAX_PIECES: usize = 1 << 14;
 /// The highest degree of a spline whose pieces are read.
 const MAX_DEGREE: usize = super::spline::MAX_SPLINE_DEGREE;
-/// The most knots of a spline whose pieces are read, its clamping included.
-const MAX_KNOTS: usize = 1 << 14;
+/// The most knots of a spline whose pieces are read, its clamping included. A record spline of
+/// `131_072` controls has at most degree 16, so at most `131_089` knots; `262_144` covers that.
+const MAX_KNOTS: usize = 1 << 18;
 /// Furthest a control point may be from the origin along any axis (mm) for its spline's pieces
 /// to be read.
 const MAX_COORDINATE: f64 = 1e12;

@@ -542,6 +542,71 @@ fn a_round_edge_seen_edge_on_reads_the_length_of_its_line() {
     assert!(e.contains("isn't straight"), "{e}");
 }
 
+/// A round edge seen edge-on works as a line in two-pick dimensions too (#25581): an angle against
+/// a perpendicular or slanted straight edge, or against another edge-on round edge, reads its
+/// exact angle (not foreshortened) and survives the rim being split into pieces on one circle; two
+/// parallel edges are refused as parallel rather than "isn't straight"; and a face-on circle stays
+/// refused as not straight.
+#[test]
+fn a_round_edge_seen_edge_on_measures_angles_and_linear_distances() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 6, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 12, "height": 12, "base": [40, 25, 6], "operation": "join", "targets": ["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.5, "height": 10, "base": [80, 25, 3], "axis": "X", "operation": "join", "targets": ["Plate"]}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 25, 6]], "distance": 3, "body": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 1.5, "height": 52, "base": [15, -1, 3], "axis": "Y", "operation": "cut", "targets": ["Plate"]}));
+    let (mut s, view) = drawn_from(s, NamedView::Front);
+
+    let top_rim = json!([40, 13, 18]);
+    let side_rim = json!([90, 22.5, 3]);
+    let plate_bottom = json!([40, 0, 0]);
+    let plate_left = json!([0, 0, 1.5]);
+    let chamfer = json!([1.5, 0, 4.5]);
+
+    // Angle between edge-on boss top rim and vertical plate edge, chamfer edge, and side boss rim.
+    let perp = add(&mut s, view, json!({"angle": {"a": plate_left, "b": top_rim}}));
+    reads(&perp, 90.0, "90.00°");
+    assert_eq!(perp["foreshortened"], json!(false), "{perp}");
+
+    let slant = add(&mut s, view, json!({"angle": {"a": chamfer, "b": top_rim}}));
+    reads(&slant, 45.0, "45.00°");
+    assert_eq!(slant["foreshortened"], json!(false), "{slant}");
+
+    let obtuse = add(&mut s, view, json!({"angle": {"a": chamfer, "b": top_rim, "other_side": true}}));
+    reads(&obtuse, 135.0, "135.00°");
+
+    let two_rims = add(&mut s, view, json!({"angle": {"a": top_rim, "b": side_rim}}));
+    reads(&two_rims, 90.0, "90.00°");
+    assert_eq!(two_rims["foreshortened"], json!(false), "{two_rims}");
+
+    // Parallel edge-on rim + plate bottom edge is refused as parallel, not "isn't straight".
+    let par = refused(&mut s, json!({"view": ids::encode(view), "kind": {"angle": {"a": plate_bottom, "b": top_rim}}}));
+    assert!(par.contains("parallel"), "{par}");
+
+    // Face-on hole rim is still not a line and stays refused as "isn't straight".
+    let (sin, cos) = 45f64.to_radians().sin_cos();
+    let face_on = json!([15.0 + 1.5 * cos, 0.0, 3.0 + 1.5 * sin]);
+    let err = refused(&mut s, json!({"view": ids::encode(view), "kind": {"angle": {"a": plate_bottom, "b": face_on}}}));
+    assert!(err.contains("isn't straight"), "{err}");
+
+    // Linear height from plate bottom corner to boss top rim centre reads 18.00.
+    let height = add(&mut s, view, json!({"linear": {"a": [0, 0, 0], "b": {"centre": top_rim}, "direction": "vertical"}}));
+    reads(&height, 18.0, "18.00");
+
+    // Splitting the top rim into two arcs on one circle keeps both Angle and Linear measured.
+    let drawing = s.drawing("test").unwrap().id;
+    let slant_id = slant["dimension"].as_str().unwrap().to_string();
+    let height_id = height["dimension"].as_str().unwrap().to_string();
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 40, "height": 6, "corner": [38, 5, 14], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+
+    let slant_after = run(&mut s, INSPECT, json!({"dimension": slant_id}));
+    reads(&slant_after, 45.0, "45.00°");
+    let height_after = run(&mut s, INSPECT, json!({"dimension": height_id}));
+    reads(&height_after, 18.0, "18.00");
+}
+
 /// A linear dimension measures from the centre of a hole or an arc, each named by its edge: the
 /// hole through the box about (40, 15) on the front, and the fillet's quarter arc about (75, 25).
 /// A straight edge has no centre, and a centre's edge has no path of its own.
@@ -2859,17 +2924,16 @@ fn add_and_repair_answer_with_the_layout_inspect_gives() {
 }
 
 /// A layout follows the drawing's units in its text alone: the top front edge's length in an inch
-/// drawing reads "3.1496" (80 / 25.4; an inch length shows at least three decimals, four when the
-/// fourth counts, whatever the record's decimals: `display_units::length_precision`), with the lines
-/// and arrows it has in millimetres, and each box as wide as its own text measures over the same
-/// middle (x 200).
+/// drawing reads "3.15" (80 / 25.4 = 3.1496062992125986, and a new dimension's 2 decimals round
+/// that), with the lines and arrows it has in millimetres, and each box as wide as its own text
+/// measures over the same middle (x 200).
 #[test]
 fn a_layout_follows_the_drawings_units() {
     let (mut s, view) = front_view();
     let mm = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
     run(&mut s, "drawing.set", json!({"units": "in"}));
     let inches = run(&mut s, INSPECT, json!({"dimension": mm["dimension"]}));
-    assert_eq!(inches["text"], json!("3.1496"), "{inches}");
+    assert_eq!(inches["text"], json!("3.15"), "{inches}");
     for key in ["extension_lines", "dimension_lines"] {
         assert_eq!(layout_lines(&inches, key), layout_lines(&mm, key), "{key}");
     }
@@ -2879,10 +2943,31 @@ fn a_layout_follows_the_drawings_units() {
         let corners = &layout_boxes(reply)[0];
         (corners[1].x - corners[0].x, (corners[0].x + corners[1].x) * 0.5)
     };
-    for (reply, text) in [(&inches, "3.1496"), (&mm, "80.00")] {
+    for (reply, text) in [(&inches, "3.15"), (&mm, "80.00")] {
         let (width, middle) = across(reply);
         assert!((width - measured(text)).abs() < 1e-9 && (middle - 200.0).abs() < 1e-9, "{text}: {reply}");
     }
+}
+
+/// An inch drawing honours the decimals a dimension asks for (#25623). A box 38.1 mm long is 1.5 in
+/// (38.1 / 25.4 = 1.5000000000000002). With 0, 1, 2 and 3 decimals its length reads "2", "1.5",
+/// "1.50" and "1.500". The same length in millimetres reads "38" and "38.1" at 0 and 1 decimals.
+#[test]
+fn an_inch_dimension_shows_the_decimals_it_asks_for() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 38.1, "width": 10, "height": 10, "body_name": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    let view_id = ids::encode(view);
+    let kind = json!({"length": {"edge": [19.05, 0, 10]}});
+    for (decimals, text) in [(0, "2"), (1, "1.5"), (2, "1.50"), (3, "1.500")] {
+        let added = run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": decimals}));
+        reads(&added, 38.1, text);
+        assert_eq!(added["record"]["decimals"], json!(decimals), "{added}");
+    }
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    reads(&run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": 0})), 38.1, "38");
+    reads(&run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": 1})), 38.1, "38.1");
 }
 
 /// In a deferred drawing the layout reads the model as it is now, as `value` and `text` do, while the

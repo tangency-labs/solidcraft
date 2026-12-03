@@ -14,6 +14,15 @@ fn grid_samples_exceed_budget(roots: usize, width: usize) -> bool {
     roots.saturating_mul(width.saturating_mul(width)) > 500_000
 }
 
+fn fit_failure(detail: String, deviation: f64) -> super::SubdivisionError {
+    if !(0.0..=1.0).contains(&deviation) {
+        return super::SubdivisionError(detail);
+    }
+    // Round up at the displayed precision so entering the suggested value clears this check.
+    let retry = ((deviation.next_up() * 1_000_000.0).ceil() / 1_000_000.0).min(1.0);
+    super::SubdivisionError(format!("{detail}. Try a CAD fit tolerance of at least {retry:.6} mm"))
+}
+
 #[derive(Clone, Debug)]
 pub struct Fit {
     pub root_basis: Option<RootBasis>,
@@ -317,13 +326,16 @@ impl Cage {
         tiled
     }
     fn fit_tiled_patches(&self, tolerance: f64, levels: std::ops::RangeInclusive<usize>) -> Result<Fit> {
-        let mut last = f64::INFINITY;
+        let mut best = f64::INFINITY;
         for level in levels {
             let grids = self.patch_grids(level)?;
             let fine = match self.patch_grids(level + 1) {
                 Ok(g) => g,
                 Err(e) => {
-                    return Err(bad(&format!("CAD fit validation budget: {e}; best sampled deviation {last:.6} mm, requested {tolerance:.6} mm")));
+                    return Err(fit_failure(
+                        format!("CAD fit validation budget: {e}; best sampled deviation {best:.6} mm, requested {tolerance:.6} mm"),
+                        best,
+                    ));
                 }
             };
             let n = (1_usize << level) + 1;
@@ -366,9 +378,9 @@ impl Cage {
             if worst <= tolerance {
                 return Ok(Fit { root_basis: None, patches, patch_roots, charts, sampled_deviation: worst, subdivision_level: level });
             }
-            last = worst;
+            best = best.min(worst);
         }
-        Err(bad(&format!("sampled CAD fit deviation {last:.6} mm exceeds {tolerance:.6} mm at the supported refinement budget")))
+        Err(fit_failure(format!("sampled CAD fit deviation {best:.6} mm exceeds {tolerance:.6} mm at the supported refinement budget"), best))
     }
 }
 
@@ -506,6 +518,23 @@ pub(in crate::subdivision) fn edge_charts(
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
+
+    #[test]
+    fn a_form_fit_budget_error_names_a_tolerance_that_passes() {
+        for (kind, size, requested, reason) in
+            [("sphere", 50.0, 0.01, "CAD fit validation budget"), ("box", 2_000.0, 0.05, "supported refinement budget")]
+        {
+            let cage = super::super::primitives::Parameters { kind: kind.into(), dimensions: [size; 3], ..Default::default() }.build().unwrap();
+            let error = cage.fit_patches(requested).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            let (_, retry) = error.split_once("Try a CAD fit tolerance of at least ").unwrap_or_else(|| panic!("missing retry tolerance: {error}"));
+            let retry: f64 = retry.trim_end_matches(" mm").parse().unwrap();
+            assert!(retry > requested && retry <= 1.0, "{error}");
+            let fit = cage.fit_patches(retry).unwrap();
+            assert!(fit.sampled_deviation <= retry, "{fit:?}");
+        }
+    }
+
     #[test]
     fn fitted_tile_charts_and_hierarchical_edge_parameters_preserve_source_intervals() {
         let cage = super::super::primitive("box", 10.0, 1).unwrap();
