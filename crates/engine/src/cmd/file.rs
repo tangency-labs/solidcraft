@@ -155,6 +155,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path? (default: current file; a name that opens as another kind of file, such as .step, .stl or .dxf, is refused: file.export writes those); ",
             "format?: container|json (default: json for .json, otherwise container); ",
             "compression?: fast|compact (default: fast); ",
+            "cache_level?: 1..9 (how hard the saved model is compressed, for this save: 1 is fastest, 9 is smallest; default: the design's own level, the `cache_level` of document.metadata.set, else 6; a container only); ",
             "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; left out, without waiting, while an imported file's check of its parts still runs); ",
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
@@ -172,6 +173,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path (a design file name, .sc as a rule; one that opens as another kind of file, such as .step, .stl or .dxf, is refused: file.export writes those); ",
             "format?: container|json (default: json for .json, otherwise container); ",
             "compression?: fast|compact (default: fast); ",
+            "cache_level?: 1..9 (how hard the saved model is compressed, for this save: 1 is fastest, 9 is smallest; default: the design's own level, the `cache_level` of document.metadata.set, else 6; a container only); ",
             "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; left out, without waiting, while an imported file's check of its parts still runs); ",
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
@@ -427,6 +429,16 @@ pub(super) fn import_cache() -> Option<solidcraft_io::ImportCache> {
     }
     // The stable per-user data folder is adopted across app-id updates with the other data.
     crate::recovery::data_dir().map(|dir| solidcraft_io::ImportCache::new(dir.join("imports")))
+}
+
+/// Keep the STEP imports of the designs this process opens, once converted and checked, in its
+/// import cache ([`import_cache`], [`solidcraft_io::ImportCache::step_store`]): a design that holds
+/// a STEP file then opens without reading it again while its bytes, the import's settings, the
+/// kernel and the evaluation source are the same, even when the file kept no model cache. For the
+/// app and the CLI at start, after the kernel is chosen; `SOLIDCRAFT_NO_MODEL_CACHE` keeps none.
+pub fn use_step_import_store() {
+    let store = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none()).and_then(|cache| cache.step_store());
+    solidcraft_kernel::set_import_store(store);
 }
 
 fn clear_import_cache(_: &mut Session, _: &Value) -> Result<Value> {
@@ -2701,6 +2713,7 @@ fn write(
     path: &str,
     format: &str,
     compression: &str,
+    cache_level: Option<u8>,
     preview: bool,
     cache: bool,
     linked_bodies: Option<bool>,
@@ -2745,7 +2758,10 @@ fn write(
     // The design keeps the choice for its later saves; a save that fails leaves it as it was.
     let kept = s.linked_bodies;
     s.linked_bodies = linked_bodies.unwrap_or(kept);
-    let r = write_file(s, path, format, compression, preview, cache, sign, signing_key);
+    // The save's own level, else the design's, else the default; a level given here is this
+    // save's alone, and nothing is shown or asked about it (#19988).
+    let level = solidcraft_io::saved_model_level(cache_level, s.doc.metadata.cache_level(), None);
+    let r = solidcraft_io::with_saved_model_level(Some(level), || write_file(s, path, format, compression, preview, cache, sign, signing_key));
     if r.is_err() {
         s.linked_bodies = kept;
     }
@@ -3680,6 +3696,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         &path,
         str_(p, "format").unwrap_or(default_design_format(&path)),
         str_(p, "compression").unwrap_or("fast"),
+        cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
         bool_(p, "cache").unwrap_or(true),
         bool_(p, "linked_bodies"),
@@ -3687,6 +3704,21 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         bool_(p, "sign").unwrap_or(false),
         str_(p, "signing_key"),
     )
+}
+
+/// A save's `cache_level`: the Deflate level of the saved model, for that save. Left out, the
+/// save uses the design's own level, else the default. Like the other words of a save, the message names `file.save`.
+fn cache_level(p: &Value) -> Result<Option<u8>> {
+    let levels = solidcraft_io::SAVED_MODEL_LEVELS;
+    match p.get("cache_level") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|level| u8::try_from(level).ok())
+            .filter(|level| levels.contains(level))
+            .map(Some)
+            .ok_or_else(|| bad("file.save", format!("`cache_level` must be a whole number from {} to {}, not {v}", levels.start(), levels.end()))),
+    }
 }
 
 fn default_design_format(path: &str) -> &'static str {
@@ -3701,6 +3733,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         &path,
         str_(p, "format").unwrap_or(default_design_format(&path)),
         str_(p, "compression").unwrap_or("fast"),
+        cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
         bool_(p, "cache").unwrap_or(true),
         bool_(p, "linked_bodies"),
@@ -3745,7 +3778,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
     // the history. No links are left, so every imported body is in the file.
-    let saved = write(&mut package, cmd, &path, format, compression, false, false, Some(true), false, false, None)?;
+    let saved = write(&mut package, cmd, &path, format, compression, None, false, false, Some(true), false, false, None)?;
     let mut warnings = unlinked.warnings;
     warnings.extend(saved["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
     serde_json::to_value(PackageResult {
@@ -3880,12 +3913,20 @@ fn export_to(
 /// Writes the file and replies; `proof_notes` are the blends an exact export could not prove
 /// ([`prove_for_export`]), reported after what the exporter skipped.
 fn write_export_reply(path: &str, format: Format, bytes: &[u8], mut warnings: Vec<String>, proof_notes: Vec<String>) -> Result<Value> {
-    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_file(path, bytes)?;
     let skipped = skipped_from_warnings(&warnings);
     warnings.extend(proof_notes);
     let reply =
         ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), skipped, warnings, ..ExportResult::default() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
+fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
+    if solidcraft_doc::progress::cancelled() {
+        return Err(EngineError::Cancelled("export".into()));
+    }
+    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
 /// For a design with Certify Geometry on: proves the unchecked blend faces of the bodies an exact
@@ -3986,7 +4027,7 @@ fn write_laid(
     let (bytes, notes) =
         solidcraft_io::export_with_parts_noted(&state, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())?;
     laid.warnings.extend(notes);
-    solidcraft_io::vfs::write(path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_file(path, &bytes)?;
     Ok((bytes.len(), laid))
 }
 
@@ -7954,5 +7995,92 @@ Shape { geometry Box { size 2 2 2 } }",
         for o in formats::DESIGN_SAVE_OPTIONS {
             assert!(params_of("file.save_as").contains(o.param), "`{}` is not a documented parameter of file.save_as", o.param);
         }
+    }
+
+    /// A design holding a STEP file that kept no model cache (a report's copy, one saved while the
+    /// import's check still ran) opens from the import this build kept when it opened the file
+    /// before, instead of reading, healing and converting it again: the same bodies, number for
+    /// number, with the same names and face names. A design holding other STEP bytes reads them.
+    #[test]
+    fn a_design_holding_a_step_file_opens_from_the_kept_import_with_the_same_bodies() {
+        use sha2::Digest as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Kept {
+            entries: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+            hits: AtomicUsize,
+        }
+        impl solidcraft_kernel::ImportStore for Kept {
+            fn identity(&self) -> &str {
+                "engine tests"
+            }
+            fn read(&self, key: &str) -> Option<Vec<u8>> {
+                let found = self.entries.lock().unwrap().get(key).cloned();
+                if found.is_some() {
+                    self.hits.fetch_add(1, Ordering::SeqCst);
+                }
+                found
+            }
+            fn write(&self, key: &str, bytes: &[u8]) {
+                self.entries.lock().unwrap().insert(key.to_owned(), bytes.to_vec());
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("solidcraft-kept-step-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A design whose one feature imports a block `length` long and a post, saved without a model cache.
+        let design = |length: f64| {
+            let mut part = Session::default();
+            part.execute("solid.box", &json!({"length": length, "width": 20, "height": 5})).unwrap();
+            part.execute("solid.cylinder", &json!({"radius": 3, "height": 12, "base": [60, 0, 0], "operation": "new"})).unwrap();
+            let step = dir.join(format!("part-{length}.step"));
+            part.execute("file.export", &json!({"path": step})).unwrap();
+            let bytes = std::fs::read(&step).unwrap();
+            let mut doc = Document::new("Holder");
+            doc.add_feature(solidcraft_io::step_import_feature(&bytes, "part.step").unwrap().kind, None).unwrap();
+            let path = dir.join(format!("holder-{length}.solidcraft"));
+            std::fs::write(&path, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+            solidcraft_kernel::forget_recent_step_imports();
+            path
+        };
+        let store = std::sync::Arc::new(Kept::default());
+        let open = |path: &std::path::Path| {
+            let mut s = Session::default();
+            solidcraft_kernel::with_import_store(store.clone(), || s.execute("doc.open", &json!({"path": path}))).unwrap();
+            s
+        };
+        let bodies = |s: &Session| -> Vec<(String, String, Vec<String>)> {
+            let st = s.model.state();
+            st.bodies
+                .iter()
+                .map(|b| {
+                    let brep = format!("{:x}", sha2::Sha256::digest(solidcraft_kernel::encode_native_body(&b.body).unwrap()));
+                    (b.name.clone(), brep, solidcraft_doc::naming::face_names(b).to_vec())
+                })
+                .collect()
+        };
+        let holder = design(40.0);
+        let first = open(&holder);
+        assert!(first.model.results.iter().all(|r| r.error.is_none()));
+        let read = bodies(&first);
+        assert_eq!(read.len(), 2);
+        // Kept once the import's check has ended, on a thread of its own.
+        let start = std::time::Instant::now();
+        while store.entries.lock().unwrap().is_empty() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the checked import was not kept");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(first);
+        solidcraft_kernel::forget_recent_step_imports();
+        let again = open(&holder);
+        assert_eq!(store.hits.load(Ordering::SeqCst), 1, "opened from the kept import");
+        assert_eq!(bodies(&again), read, "the same bodies, names and face names");
+        assert!(!again.model.checking_imports(), "no check is left to run");
+        drop(again);
+        solidcraft_kernel::forget_recent_step_imports();
+        // Other STEP bytes (a longer block) are read, not found.
+        let longer = open(&design(41.0));
+        assert_eq!(store.hits.load(Ordering::SeqCst), 1, "changed bytes are imported again");
+        assert_ne!(bodies(&longer), read);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

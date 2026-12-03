@@ -110,6 +110,7 @@ pub use cmd::shown_scope_for;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
+pub use cmd::use_step_import_store;
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
 pub use edit_start::SketchDomain;
@@ -955,6 +956,8 @@ pub struct Session {
     /// Scratch-only owner provenance, independent of the bounded undo vector.
     /// Ordinary sessions keep None; adoption never installs a child's watch map.
     redo_watch: Option<RedoWatch>,
+    /// Only a constructor running inside timeline.redefine may retain the old pattern exclusions.
+    pattern_edit: Option<u64>,
     /// Sketch feature being edited (sketch mode).
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
@@ -1709,6 +1712,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: None,
+            pattern_edit: None,
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
@@ -3097,17 +3101,17 @@ impl Session {
 
     // Only a table that proves mutual exclusion may keep a requested name through overlap.
     fn configuration_alternatives(&self, first: u64, second: u64) -> bool {
-        use solidcraft_doc::config::{Column, RuleEffect, suppression_cell};
+        use solidcraft_doc::config::{Column, suppression_cell};
 
         let table = &self.doc.configs;
-        let driven = |id| {
-            table.columns.contains(&Column::Suppress(id))
-                || table.rules.iter().any(|rule| rule.enabled && matches!(rule.effect, RuleEffect::DriveSuppression { feature, .. } if feature == id))
-        };
-        if first == second || table.rows.is_empty() || !driven(first) || !driven(second) {
+        if first == second || table.rows.is_empty() {
             return false;
         }
-        if table.rules.is_empty() {
+        let driven = self.doc.configuration_suppression_targets();
+        if !driven.contains(&first) || !driven.contains(&second) {
+            return false;
+        }
+        if table.rules.is_empty() && !table.columns.iter().any(|column| matches!(column, Column::SuppressFolder(_))) {
             let column = |id| table.columns.iter().position(|column| *column == Column::Suppress(id));
             let (Some(a), Some(b)) = (column(first), column(second)) else { return false };
             return table.rows.iter().all(|row| {
@@ -3115,7 +3119,7 @@ impl Session {
                 matches!((suppressed(a), suppressed(b)), (Some(a), Some(b)) if a || b)
             });
         }
-        // Rules can override table cells; use the same effective suppression as activation.
+        // Rules and folders can override feature cells; use the same effective suppression as activation.
         table.rows.iter().all(|row| {
             let mut trial = self.doc.as_ref().clone();
             trial.apply_configuration(row.id).is_ok()
@@ -3186,6 +3190,7 @@ impl Session {
             // Results are in timeline order: the feature's own index first, the search only when not.
             let r = self.model.results.get(i).filter(|r| r.id == f.id).or_else(|| self.model.result(f.id));
             let Some(r) = r.filter(|r| r.error.is_none() && !r.skipped && !r.stale) else { continue };
+            let layout = r.state.pattern_body_layout(f.id);
             let made = match known.remove(&f.id).filter(|(state, _)| std::sync::Weak::as_ptr(state) == Arc::as_ptr(&r.state)) {
                 Some(entry) => made_bodies.entry(f.id).or_insert(entry),
                 None => made_bodies.entry(f.id).or_insert_with(|| {
@@ -3204,9 +3209,10 @@ impl Session {
             // mean the same copies read source by source. The copies of a source the pattern
             // left out keep the names stored for them, in their places.
             let left_out = r.state.pattern_left_out(f.id);
-            if f.pins_every_body_name() && (f.pattern_names_in_order || made.len() != f.body_names.len() || !left_out.is_empty()) {
+            if layout.is_some() || f.pins_every_body_name() && (f.pattern_names_in_order || made.len() != f.body_names.len() || !left_out.is_empty())
+            {
                 let made: Vec<String> = made.iter().map(|n| n.to_string()).collect();
-                let names = f.pattern_pins(&made, left_out).map_or(made, |(names, _)| names);
+                let names = f.pattern_pins(&made, left_out, layout).map_or(made, |(names, _)| names);
                 if f.pattern_names_in_order || names != f.body_names {
                     pins.push((f.id, names));
                 }
@@ -3877,7 +3883,10 @@ impl Session {
         // the design goes back as it was (solidcore#3247). Opening, starting or recovering a
         // design (which replaces the session) keeps its own Cancel: the features not yet built
         // are skipped and what is built so far is shown (#10577).
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements {
+        // A successful Save As Mesh already published the file. Keep its reply if Cancel came
+        // in during that write.
+        let mesh_written = spec.id == "file.save_mesh" && params.get("slicer").is_none_or(Value::is_null) && r.is_ok();
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r
@@ -4390,6 +4399,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: Some(redo_watch),
+            pattern_edit: None,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             view_context: self.view_context.clone(),

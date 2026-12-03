@@ -654,3 +654,151 @@ fn a_point_released_over_a_panel_does_not_snap_to_hidden_geometry() {
     assert!(point(&h, "moved.end").dist(hidden) < 0.5, "it followed the pointer: {:?}, {hidden:?}", point(&h, "moved.end"));
     assert_eq!(constraints(&h), before, "no snap to the hidden line: (points, constraints)");
 }
+
+/// #25717: Horizontal/Vertical accepts a fit-point spline's tangent handle whether picked after
+/// activating the tool (on stored or preview-only handles) or pre-selected alone or with Shift.
+#[test]
+fn horizontal_vertical_accepts_spline_tangent_handles_from_viewport_and_preselection() {
+    use solidcraft_engine::sketch::{ConstraintKind, CurveKind};
+
+    let click = |h: &mut Harness, at: egui::Pos2| {
+        h.app.synthetic.push(egui::Event::PointerMoved(at));
+        h.app.synthetic.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.app.synthetic.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        play(h);
+    };
+
+    // 1. Stored handles: activating Horizontal/Vertical clears the spline selection, yet the
+    //    tangent handle stays pickable and clicking its line constrains it horizontal.
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    run(&mut h, "sketch.create", json!({"plane": "XY"}));
+    run(&mut h, "sketch.spline.fit_point", json!({"points": [[-40, 0], [-15, 12], [15, -6], [40, 8]]}));
+    run(&mut h, "sketch.spline.handles", json!({"curve": "s1"}));
+    run(&mut h, "sketch.options", json!({"snap": false, "show_dimensions": false, "show_constraints": false}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    let sid = h.app.session.active_sketch.expect("sketch mode");
+    let (handle_id, fit_pos, handle_pos) = {
+        let sk = h.app.session.doc.sketch(sid).expect("sketch");
+        let spline = sk.curve_index("s1").expect("spline");
+        let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("fit spline") };
+        let (fit, handle) = (pts[0], handles[0]);
+        let line = sk
+            .curves
+            .iter()
+            .find(|c| {
+                c.spline_handle_of.as_deref() == Some("s1")
+                    && matches!(c.kind, CurveKind::Line { a, b } if (a == fit && b == handle) || (a == handle && b == fit))
+            })
+            .expect("endpoint tangent handle line");
+        (line.id.clone(), sk.point(fit).unwrap(), sk.point(handle).unwrap())
+    };
+    // Make the endpoint handle tilted slightly off horizontal (roughly horizontal, as in #25717).
+    let tilted = fit_pos + Vec2::new(12.0, 2.5);
+    let handle_pt_id = {
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        let CurveKind::Spline { handles, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!() };
+        sk.points[handles[0]].id.clone()
+    };
+    run(&mut h, "sketch.move_points", json!({"moves": [{"point": handle_pt_id, "to": [tilted.x, tilted.y]}]}));
+    h.app.session.selection = vec![Sel::SketchCurve { id: "s1".into(), sketch: None }];
+    h.settle();
+    h.app.start("sketch.constraint.horizontal_vertical");
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.horizontal_vertical"));
+    h.settle();
+    // Click on the mirrored arm of the tangent handle line (well away from endpoints).
+    let click_world = fit_pos - (tilted - fit_pos) * 0.6;
+    let at = screen(&mut h, click_world.x, click_world.y);
+    click(&mut h, at);
+    {
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        let ci = sk.curve_index(&handle_id).unwrap();
+        assert!(
+            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Horizontal { l } if l == ci)),
+            "clicking the handle line must add a Horizontal constraint, got {:?}",
+            sk.constraints
+        );
+        let CurveKind::Line { a, b } = sk.curves[ci].kind else { panic!() };
+        let (pa, pb) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+        assert!((pa.y - pb.y).abs() < 1e-6, "handle must solve horizontal: {pa:?} -> {pb:?} (was {handle_pos:?})");
+    }
+
+    // 2. Pre-selecting [spline, handle] (Shift-click) or [handle] alone and running Horizontal/Vertical.
+    for preselect_spline in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        run(&mut h, "sketch.create", json!({"plane": "XY"}));
+        run(&mut h, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 4], [40, 2]]}));
+        run(&mut h, "sketch.spline.handles", json!({"curve": "s1"}));
+        let sid = h.app.session.active_sketch.unwrap();
+        let line_id = h.app.session.doc.sketch(sid).unwrap().curves.iter().find(|c| c.spline_handle_of.as_deref() == Some("s1")).unwrap().id.clone();
+        h.app.session.selection = if preselect_spline {
+            vec![Sel::SketchCurve { id: "s1".into(), sketch: None }, Sel::SketchCurve { id: line_id.clone(), sketch: None }]
+        } else {
+            vec![Sel::SketchCurve { id: line_id.clone(), sketch: None }]
+        };
+        h.app.start("sketch.constraint.horizontal_vertical");
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        let ci = sk.curve_index(&line_id).unwrap();
+        assert!(
+            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Horizontal { l } | ConstraintKind::Vertical { l } if l == ci)),
+            "preselection (with spline={preselect_spline}) must constrain handle {line_id}: {:?}",
+            sk.constraints
+        );
+    }
+
+    // 3. Preview-only handles (not yet dragged/stored): select spline, start Horizontal/Vertical,
+    //    and click the preview handle line — stores handles and constrains in one undo step.
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    run(&mut h, "sketch.create", json!({"plane": "XY"}));
+    run(&mut h, "sketch.spline.fit_point", json!({"points": [[-40, 0], [-15, 8], [15, -4], [40, 6]]}));
+    run(&mut h, "sketch.options", json!({"snap": false, "show_dimensions": false, "show_constraints": false}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    let sid = h.app.session.active_sketch.unwrap();
+    let preview = {
+        let st = h.app.session.world_state().unwrap();
+        let sk = &st.sketch(sid).unwrap().sketch;
+        solidcraft_engine::view::spline_tangent_guides(sk, sk.curve_index("s1").unwrap())
+    };
+    assert!(preview[0].point.is_none(), "preview-only handle before click");
+    h.app.session.selection = vec![Sel::SketchCurve { id: "s1".into(), sketch: None }];
+    h.settle();
+    let undo_before = h.app.session.undo.len();
+    h.app.start("sketch.constraint.horizontal_vertical");
+    h.settle();
+    let mid_mirror = preview[0].fit + (preview[0].mirror - preview[0].fit) * 0.6;
+    let at = screen(&mut h, mid_mirror.x, mid_mirror.y);
+    click(&mut h, at);
+    {
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        let handles: Vec<usize> =
+            sk.curves.iter().enumerate().filter_map(|(i, c)| (c.spline_handle_of.as_deref() == Some("s1")).then_some(i)).collect();
+        assert!(!handles.is_empty(), "clicking a preview handle line must store handles");
+        assert!(
+            sk.constraints
+                .iter()
+                .any(|c| matches!(c.kind, ConstraintKind::Horizontal { l } | ConstraintKind::Vertical { l } if handles.contains(&l))),
+            "clicking a preview handle line must constrain it: {:?}",
+            sk.constraints
+        );
+    }
+    assert_eq!(h.app.session.undo.len(), undo_before + 1, "storing handles + constraint is one undo step");
+    run(&mut h, "edit.undo", json!({}));
+    {
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert!(sk.curves.iter().all(|c| c.spline_handle_of.is_none()), "undo restores preview-only spline");
+    }
+}

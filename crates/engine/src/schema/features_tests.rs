@@ -481,6 +481,33 @@ fn combine_check_takes_what_the_schema_allows() {
     }
 }
 
+/// #17274: Plane at Angle's contract takes a call with no `base` and one line (a straight edge or a
+/// sketch line), as well as the two-pick forms it took before: each call's check finds no issue
+/// exactly when the call matches the schema. Whether the line bounds a flat face, or a sketch
+/// reference names a line, is the handler's to check.
+#[test]
+fn plane_at_angle_check_takes_one_line_without_a_base() {
+    let schema = input_schema_for::<PlaneAtAngleParams>();
+    let schema = schema.as_value();
+    for (p, takes) in [
+        (json!({"axis": {"sketch": 1, "curve": "l1"}, "angle": 30}), true),
+        (json!({"base": null, "axis": {"sketch": "Sketch1", "curve": "l1"}, "angle": "30 deg", "name": "P"}), true),
+        (json!({"axis": {"type": "sketch_curve", "sketch": 1, "curve": "l1"}, "angle": 30}), true),
+        (json!({"axis": {"edge": [1, 2, 3]}, "angle": 30}), true),
+        (json!({"base": "XY", "axis": "X", "angle": 30}), true),
+        (json!({"base": "XY", "axis": {"sketch": 1, "curve": "l1"}, "angle": 30}), true),
+        (json!({"axis": {"sketch": 1}, "angle": 30}), false),
+        (json!({"axis": {"sketch": 1, "point": "p1"}, "angle": 30}), false),
+        (json!({"axis": {"sketch": true, "curve": "l1"}, "angle": 30}), false),
+        (json!({"axis": {"sketch": 1, "curve": "l1"}}), false),
+        (json!({"angle": 30}), false),
+    ] {
+        let issues = crate::schema::issues("construct.plane.at_angle", &p);
+        assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");
+        assert_eq!(conforms(schema, schema, &p), takes, "{p}");
+    }
+}
+
 /// #12917: Combine replies with `CombineResult`, with the keys it gave before, in each of its
 /// forms: a join, a cut keeping its tool, an intersect, a join into one body, and a join into a
 /// new component (which adds the component's id). In Warn, without warnings, so its contract
@@ -945,6 +972,7 @@ fn feature_result_serializes_like_the_old_reply() {
             ms,
             param_warnings: vec![],
             notice: None,
+            note: None,
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }
@@ -1391,8 +1419,11 @@ fn circular_pattern_schema_and_the_key_check_agree() {
             "features",
             "join",
             "name",
+            "occurrences",
             "participants",
             "reversed",
+            "skip",
+            "skip_members",
         ],
     );
 }
@@ -1419,6 +1450,7 @@ fn circular_pattern_contract_keeps_the_handlers_errors() {
         ring_with("alignment", json!(null)),
         ring_with("reversed", json!("yes")),
         ring_with("reversed", json!(null)),
+        ring_with("skip_members", json!([[0, 1, 0]])),
     ];
     for p in &cases {
         let error = |level| ring_rig(level).execute("solid.pattern.circular", p).err().map(|e| e.to_string());
@@ -1444,6 +1476,7 @@ fn circular_pattern_replies_match_the_output_schema() {
         ring_with("angle", json!("180 deg")),
         ring_with("alignment", json!("center")),
         ring_with("reversed", json!(true)),
+        ring_with("skip_members", json!([[2, "Post", 0]])),
         json!({"components": ["Part"], "axis": "Z", "count": 3}),
     ];
     for p in &calls {
@@ -1534,9 +1567,16 @@ fn pattern_schemas_and_the_key_check_agree() {
             "features",
             "join",
             "name",
+            "occurrences",
+            "offset1",
+            "offset2",
             "participants",
+            "reference1",
+            "reference2",
             "reversed",
             "reversed2",
+            "skip",
+            "skip_members",
             "spacing1",
             "spacing2",
             "spacing_list1",
@@ -1557,6 +1597,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "features",
             "flip",
             "name",
+            "occurrences",
             "orientation",
             "participants",
             "path",
@@ -1564,6 +1605,8 @@ fn pattern_schemas_and_the_key_check_agree() {
             "path_edges",
             "path_sketch",
             "sketch",
+            "skip",
+            "skip_members",
             "spacing",
             "start",
             "start_fraction",
@@ -1616,6 +1659,7 @@ fn rectangular_pattern_contract_keeps_the_handlers_errors() {
             with(without(row(), "spacing1"), json!({"distance1": "spacing_extent", "extent1": 80})),
             with(row(), json!({"distance1": "spacing_extent", "spacing1": 90, "extent1": 80})),
             with(row(), json!({"distance1": "spacing_extent", "spacing1": -15, "extent1": 80})),
+            with(row(), json!({"skip": [1]})),
             with(row(), json!({"distance1": "count_list"})),
             with(row(), json!({"distance1": "count_list", "spacing_list1": []})),
             with(row(), json!({"distance1": "count_list", "spacing_list1": 10})),
@@ -1688,6 +1732,10 @@ fn the_pattern_checks_take_what_the_schemas_allow() {
     let rect = rect.as_value();
     for (p, takes) in [
         (row(), true),
+        (with(without(row(), "spacing1"), json!({"reference1": {"face": [100, 0, 0]}, "offset1": "10 mm"})), true),
+        (with(without(row(), "spacing1"), json!({"reference1": {"plane": "YZ"}})), true),
+        (with(row(), json!({"reference2": true})), false),
+        (with(row(), json!({"offset2": null})), false),
         (with(row(), json!({"dir1": {"x": 1, "y": 0, "z": 0}, "count1": "n + 1", "spacing1": "10 mm"})), true),
         (with(row(), json!({"dir2": [0, 1, 0], "count2": 2, "spacing2": 8, "alignment2": "center", "reversed2": true})), true),
         (with(row(), json!({"dir2": null, "count2": null, "spacing2": null})), true),

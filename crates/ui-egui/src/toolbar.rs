@@ -1175,22 +1175,26 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
+    use crate::i18n::LocaleNames as _;
+
     let listed = |key: &str| -> Vec<String> {
         result.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     };
     let warnings = listed("warnings");
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     for warning in &warnings {
-        let text = crate::i18n::tr_diagnostic(warning);
+        let text = language.diagnostic(warning);
         app.messages.push(&text, false, crate::now_ms());
     }
     let shown = crate::display_user_path(path);
-    let mut line = format!("Exported {shown}");
-    if let Some(first) = warnings.first() {
-        line.push_str(&format!(" with {} warning(s): {}", warnings.len(), crate::i18n::tr_diagnostic(first)));
-    }
+    let mut line = if let Some(first) = warnings.first() {
+        tr!(language, "ui.exported_with_warnings", path = &shown, count = &warnings.len().to_string(), warning = &language.diagnostic(first))
+    } else {
+        format!("Exported {shown}")
+    };
     let skipped = listed("skipped");
     if !skipped.is_empty() {
-        line.push_str(&format!(" (skipped {})", skipped.join(", ")));
+        line.push_str(&tr!(language, "ui.exported_skipped", items = &skipped.join(", ")));
     }
     app.set_localized_status(line, false);
 }
@@ -3096,8 +3100,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         || ui_kit::Menu::any_open(ctx)
         || crate::dialogs_save_mesh::popup_open(ctx)
         || crate::opacity_menu::asking(app)
-        || crate::hole_presets::name_prompt_open(ctx, app.dialog.as_ref())
-        || crate::personal_sheet_rules::name_prompt_open(ctx, app.dialog.as_ref());
+        || crate::hole_presets::name_prompt_open(app.dialog.as_ref())
+        || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref());
     let inline_editor = crate::dim_view::editing();
     if !popup_owner
         && app.viewport_status.open_key.is_some()
@@ -3779,7 +3783,16 @@ mod header_report_tests {
         });
         exported(&mut h.app, "part.3dm", &result);
         let (line, _, error) = h.app.status.clone().expect("a status line");
-        assert_eq!(line, "Exported part.3dm with 2 warning(s): Pin: written as its mesh, without its name or colour (skipped Hidden)");
+        let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+        let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
+        let expected = tr!(
+            language,
+            "ui.exported_with_warnings",
+            path = "part.3dm",
+            count = "2",
+            warning = "Pin: written as its mesh, without its name or colour"
+        );
+        assert_eq!(line, expected + skipped.as_str());
         assert!(!error, "a warning, not a failure");
         let messages: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
         assert!(messages.iter().any(|m| m.contains("Pin: written as its mesh")), "{messages:?}");
@@ -3808,7 +3821,10 @@ mod header_report_tests {
         assert_eq!(line, format!("Exported {path}"));
         exported(&mut h.app, &path, &json!({"path": path, "warnings": [sentence], "skipped": ["Hidden"]}));
         let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(line, format!("Exported {path} with 1 warning(s): {stitch} (skipped Hidden)"));
+        let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+        let skipped = tr!(language, "ui.exported_skipped", items = "Hidden");
+        let expected = tr!(language, "ui.exported_with_warnings", path = &path, count = "1", warning = &stitch);
+        assert_eq!(line, expected + skipped.as_str());
     }
 
     /// New designs are saved as `.sc`. A design opened from a `.solidcraft` file is saved back to

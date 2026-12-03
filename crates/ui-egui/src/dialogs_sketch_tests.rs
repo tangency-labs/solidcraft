@@ -3,6 +3,32 @@ use super::*;
 use crate::scenario::{self, Harness};
 use crate::sketch_modify_ui::Mod;
 
+#[test]
+fn equation_forms_keep_their_own_formulas_when_switching_back() {
+    let mut h = fixture();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    let Some(Kind::SketchModify(Mod::Equation { y, end, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no equation window") };
+    *y = "2 * t".into();
+    *end = "90".into();
+    for (option, expected, limit) in [("Explicit", "5 * sin(x)", "360"), ("Parametric", "2 * t", "90"), ("Explicit", "x * x", "12 mm")] {
+        h.step(&json!({"click": {"handle": "dialog:Form"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:Form:{option}")}})).unwrap();
+        h.settle();
+        let dialog = h.app.dialog.as_ref().unwrap();
+        let cmds = apply_commands(&h.app, dialog).unwrap();
+        assert_eq!(cmds[0].1["y"], expected);
+        assert_eq!(cmds[0].1["end"], limit);
+        if option == "Explicit" {
+            let Some(Kind::SketchModify(Mod::Equation { explicit_y, explicit_range, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+                panic!("no equation window")
+            };
+            *explicit_y = "x * x".into();
+            explicit_range[1] = "12 mm".into();
+        }
+    }
+}
+
 fn fixture() -> Harness {
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -140,9 +166,11 @@ fn equation_curve_window_draws_and_reopens_on_its_formulas() {
     let mut h = fixture();
     h.app.start("sketch.equation_curve");
     h.settle();
-    let Some(Kind::SketchModify(Mod::Equation { form, y, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no equation window") };
+    let Some(Kind::SketchModify(Mod::Equation { form, explicit_y, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+        panic!("no equation window")
+    };
     *form = 1;
-    *y = "sin(90)".into();
+    *explicit_y = "sin(90)".into();
     h.settle();
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     h.settle();
@@ -155,10 +183,11 @@ fn equation_curve_window_draws_and_reopens_on_its_formulas() {
     assert!(crate::sketch_modify_ui::selected_equation(&h.app).is_some());
     assert!(crate::sketch_modify_ui::edit_equation(&mut h.app, &eq.curve));
     h.settle();
-    let Some(Kind::SketchModify(Mod::Equation { form, y, end, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+    let Some(Kind::SketchModify(Mod::Equation { form, explicit_y, explicit_range: [_, end], .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind)
+    else {
         panic!("no equation window")
     };
-    assert_eq!((*form, y.as_str()), (1, "sin(90)"));
+    assert_eq!((*form, explicit_y.as_str()), (1, "sin(90)"));
     *end = "20".into();
     let curves = sk.curves.len();
     h.settle();
@@ -251,6 +280,7 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
     h.step(&json!({"click":{"handle":"dialog:Selection Filter"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:Selection Filter:Bodies"}})).unwrap();
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, super::BODIES);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Body { name: "Post".into() }]);
     h.step(&json!({"click":{"handle":"dialog:Projection Link"}})).unwrap();
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::SketchIntersect { projection_link: false, .. }));
 
@@ -1276,6 +1306,58 @@ fn project_link_tools_are_a_session_option_in_the_project_panel() {
     assert_eq!(h.app.session.doc.to_json(), before);
 }
 
+/// A 3D sketch's equation window takes z(t) (#12662): OK draws a 3D curve, and the window
+/// reopens on its formulas.
+#[test]
+fn equation_curve_window_lifts_the_curve_with_z_in_a_3d_sketch() {
+    let mut h = fixture();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    let Some(Kind::SketchModify(Mod::Equation { x, y, z, end, three_d, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+        panic!("no equation window")
+    };
+    assert!(*three_d, "the window knows the sketch is a 3D one");
+    *x = "10 * cos(t)".into();
+    *y = "10 * sin(t)".into();
+    *z = "t".into();
+    *end = "6".into();
+    h.settle();
+    assert!(scenario::rect_of("dialog:row:z(t)").is_some(), "a 3D sketch offers z(t)");
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "the curve is made");
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.doc.sketch(sid).unwrap().clone();
+    let eq = sk.equations.first().cloned().expect("an equation curve");
+    assert_eq!(eq.z.as_deref(), Some("t"));
+    assert!(sk.wire_index(&eq.curve).is_some(), "a 3D curve");
+    assert!(crate::sketch_modify_ui::edit_equation(&mut h.app, &eq.curve));
+    h.settle();
+    let Some(Kind::SketchModify(Mod::Equation { z, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no equation window") };
+    assert_eq!(z.as_str(), "t", "reopens on its z(t)");
+    // Clearing the row and pressing OK takes the formula away: the curve is a plane curve again.
+    z.clear();
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    let sk = h.app.session.doc.sketch(sid).unwrap().clone();
+    assert!(sk.equations.iter().all(|e| e.z.is_none()), "z(t) is gone");
+    assert!(sk.wire_index(&eq.curve).is_none(), "the 3D curve is gone");
+    assert_eq!(sk.equations.len(), 1, "one curve, one equation");
+}
+
+/// A plane sketch's window offers no z(t): its curves stay on the plane.
+#[test]
+fn a_plane_sketchs_equation_window_offers_no_z() {
+    let mut h = fixture();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    assert!(scenario::rect_of("dialog:row:z(t)").is_none(), "no z(t) on the plane");
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.settle();
+}
+
 /// The Project dialog provides a Construction option to project references as construction geometry.
 #[test]
 fn project_dialog_has_construction_option_to_project_as_construction() {
@@ -1403,24 +1485,20 @@ fn project_tangent_chain_projects_the_smooth_outline() {
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, Some(false), "Geometry offers the switch, off");
     let pick = Sel::Edge { body: "B".into(), index, point: solidcore_record::Vec3::new(20.0, 0.0, 10.0) };
-    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick.clone());
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick);
     h.frames(2);
     h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
     h.frames(2);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 8, "{:?}", h.app.dialog.as_ref().unwrap().inputs[0].items);
-    // Bodies: no switch; back to Geometry: the switch again, unticked and empty.
+    // Each filter keeps its own selection. Returning to Geometry restores its chain and all eight edges.
     h.step(&json!({"click":{"handle":"dialog:Selection Filter"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:Selection Filter:Bodies"}})).unwrap();
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, None);
     h.step(&json!({"click":{"handle":"dialog:Selection Filter"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:Selection Filter:Geometry"}})).unwrap();
-    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, Some(false));
-    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
-    // Ticked again, one pick, OK: the sketch gets the whole outline.
-    h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
-    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick);
-    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, Some(true));
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 8);
+    // Confirm with the restored edges.
     h.app.status = None;
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     h.settle();

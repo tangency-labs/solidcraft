@@ -655,7 +655,11 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
     let mut outgoing_navigation = ViewLook::from_ui(&app.ui);
     outgoing_navigation.motion.swap(app);
     app.docs.navigation.insert(outgoing_view, outgoing_navigation);
-    // Tile slots are local to the shown design. Re-upload after another design used them.
+    // Tile slots are local to the shown design. Drop cached CPU scenes on both the outgoing and
+    // incoming tabs so background tabs do not retain stale `GpuScene` copies (#23914).
+    for look in app.docs.navigation.values_mut() {
+        look.scenes = Default::default();
+    }
     for look in slot.navigation.values_mut() {
         look.scenes = Default::default();
     }
@@ -2480,12 +2484,14 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
 
 /// The active design as its file holds it (`document.export`): what a host that keeps the files
 /// itself writes (#8517). `text` is the design's JSON, the same a `.json` design file holds, and
-/// `revision` is the one `document.revision` names this state by.
+/// `revision` is the one `document.revision` names this state by, and `document_id` the id it
+/// gives for this design.
 pub fn export(app: &mut SolveApp) -> Result<Value, String> {
     let revision = app.session.design_revision();
     let design = app.session.design();
     let text = String::from_utf8(solidcraft_engine::io::write_design(&design).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok(json!({"name": design.name, "revision": revision, "dirty": app.session.is_dirty(), "format": "json", "text": text}))
+    let id = &app.session.document_id;
+    Ok(json!({"document_id": id, "name": design.name, "revision": revision, "dirty": app.session.is_dirty(), "format": "json", "text": text}))
 }
 
 /// Replace the active design with one a host kept (`document.import {text, name?}`): the text of
@@ -5310,6 +5316,29 @@ mod tests {
         let background = app.docs.slots.iter().flatten().find(|slot| slot.tab == tab).unwrap();
         for (before, after) in before.iter().zip(background.navigation[&native].scenes.upload_slots_for_test()) {
             assert!(Arc::ptr_eq(before, &after));
+        }
+    }
+
+    /// Switching tabs drops the cached scenes of the outgoing design's other views, so a background
+    /// tab does not keep their CPU copies (#23914); the views keep their place in the design.
+    #[test]
+    fn switching_tabs_drops_the_outgoing_designs_parked_view_scenes() {
+        use std::sync::Arc;
+        let mut app = app();
+        let tab = app.docs.active_tab();
+        let root = app.docs.views.active().id;
+        let other = view_duplicate(&mut app, root).unwrap();
+        let parked = if app.docs.views.active().id == other { root } else { other };
+        let mut look = ViewLook::from_ui(&app.ui);
+        let uploads = look.scenes.mark_uploaded_for_test(91);
+        app.docs.navigation.insert(parked, look);
+        open_tab(&mut app, Session::default()).unwrap();
+        assert_ne!(app.docs.active_tab(), tab, "the new tab is shown");
+        let background = app.docs.slots.iter().flatten().find(|slot| slot.tab == tab).unwrap();
+        assert!(background.views.get(parked).is_some(), "the view stays in the background design");
+        let after = background.navigation[&parked].scenes.upload_slots_for_test();
+        for (before, after) in uploads.iter().zip(&after) {
+            assert!(!Arc::ptr_eq(before, after), "the background design keeps no scene of its parked view");
         }
     }
 
