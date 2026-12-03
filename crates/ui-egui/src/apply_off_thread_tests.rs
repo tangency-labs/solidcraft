@@ -104,6 +104,61 @@ fn cancel_while_computing_applies_nothing() {
 }
 
 #[test]
+fn applying_a_rectangular_hole_pattern_after_skipping_a_copy_finishes_on_the_worker() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":90,"width":60,"height":8,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.hole", json!({"position":[10,10,8],"diameter":8,"depth":8,"name":"Seed hole"})).unwrap();
+    h.app
+        .run(
+            "solid.pattern.rectangular",
+            json!({"features":["Seed hole"],"dir1":[1,0,0],"count1":3,"spacing1":20,"dir2":[0,1,0],"count2":2,"spacing2":20,"name":"Grid"}),
+        )
+        .unwrap();
+    h.call("ui.editFeature", json!({"feature":"Grid"}));
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.camera", json!({"target":[49,30,0],"distance":185}));
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:section:Direction 2"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.pattern_skip"}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"handle":"pattern:instance:3"}})).unwrap();
+    let skips = crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap());
+    assert_eq!(skips, [3]);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none());
+    let faces = h.app.run("model.faces", json!({"body":"Plate"})).unwrap();
+    let bores = faces["faces"].as_array().unwrap().iter().filter(|face| face.get("cylinder").is_some_and(|c| !c.is_null())).count();
+    assert_eq!(bores, 5);
+}
+
+#[test]
+fn a_pattern_marker_cannot_change_the_copies_after_ok() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Seed"})).unwrap();
+    h.app
+        .run("solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Copies", "skip": [3]}))
+        .unwrap();
+    h.call("ui.editFeature", json!({"feature": "Copies"}));
+    h.settle();
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert!(dialog.pattern_skip_active());
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, dialog), [3]);
+
+    let _finish = hold_result(&mut h, false);
+    crate::pattern_skip::apply_picks(&mut h.app, [2].into_iter(), true);
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [3]);
+
+    h.app.applying = None;
+    crate::pattern_skip::apply_picks(&mut h.app, [2].into_iter(), true);
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [2, 3]);
+}
+
+#[test]
 fn removing_the_edited_feature_discards_its_pending_result() {
     let mut h = Harness::new();
     h.app.home.open = false;
