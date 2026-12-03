@@ -1,15 +1,32 @@
 //! solidcore's exact record queries ([`Queries`]): ops' `Query` itself, each method the call
 //! this crate's callers made before the interface existed.
 
+use solidcore_ops::face_surface::FaceSurface;
 use solidcore_ops::query::Query;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
-use solidcraft_kernel_api::query::{OutlineStretch, Queries, QueryRefused};
+use solidcraft_kernel_api::query::{OutlineStretch, Queries, QueryRefused, SurfacePoint};
 
 use super::Solidcore;
 
 impl Queries for Solidcore {
     type Query<'a> = Query<'a>;
+    type FaceSurface = FaceSurface;
+
+    fn face_surface(&self, record: &Brep, face: usize) -> Result<FaceSurface, QueryRefused> {
+        FaceSurface::of(record, face).map_err(|e| QueryRefused(e.to_string()))
+    }
+
+    fn face_surface_domain(&self, surface: &FaceSurface) -> [[f64; 2]; 2] {
+        surface.domain()
+    }
+
+    fn face_surface_closest(&self, surface: &FaceSurface, p: [f64; 3], guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused> {
+        surface
+            .closest_point(p, guess)
+            .map(|c| SurfacePoint { uv: c.uv, point: c.point, distance: c.distance })
+            .map_err(|e| QueryRefused(e.to_string()))
+    }
 
     fn query<'a>(&self, record: &'a Brep) -> Query<'a> {
         Query::new(record)
@@ -62,7 +79,15 @@ impl Queries for Solidcore {
         query.faces_against(normal, samples, accept)
     }
 
-    fn query_ray(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
-        query.ray(o, d, accept)
+    fn query_ray(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+        query.ray(o, d, accept, reach)
+    }
+
+    fn face_form_turns(&self, face: &solidcore_record::brep::Face) -> Option<bool> {
+        solidcore_ops::label::form_turns(face)
+    }
+
+    fn query_ray_known(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        query.ray_known(o, d, accept, reach)
     }
 }

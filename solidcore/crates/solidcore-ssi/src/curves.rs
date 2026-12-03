@@ -31,9 +31,10 @@ use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::surface::surface::p2::{SurfaceIntersection, TsectCurveType};
 use solidcore::surface::surface::Surface;
-use ssi::{CurvePoint, Intersection, Patch};
+use solidcore_ssi_core::{CurvePoint, Intersection, Patch};
 
 use crate::Error;
+use solidcore::math::det;
 
 /// Below this sine of the angle between the normals the surfaces are tangent at a
 /// point: the 3D tangent comes from the neighboring points, not the normals.
@@ -595,7 +596,12 @@ fn seam_step(
 /// collapsed edge on the curve. A closed curve split somewhere is one run from a split
 /// round to it; a closed curve split nowhere is one run ending where it starts. Runs
 /// pass through the crossings and meetings `ssi` reports, as the corpus's branches do.
-fn runs(pair: &Pair<'_>, curve: &ssi::Curve, domains: &Domains, tol: f64) -> Vec<Vec<Node>> {
+fn runs(
+    pair: &Pair<'_>,
+    curve: &solidcore_ssi_core::Curve,
+    domains: &Domains,
+    tol: f64,
+) -> Vec<Vec<Node>> {
     // an open curve ends on a boundary, so an end within the tolerance of a pole ends at
     // it; a point inside a curve may pass that close to a pole without meeting it (a
     // loop 1e-7 about a sphere's pole, ssi-corpus c7_tiny_loop_sphere_1e-7)
@@ -837,7 +843,7 @@ fn dedup(run: Vec<Node>, link: f64) -> Vec<Node> {
 
 /// The run split at its corners: nodes where the curve turns by more than [`CORNER`].
 fn at_corners(run: &[Node]) -> Vec<Vec<Node>> {
-    let cos = CORNER.cos();
+    let cos = det::cos(CORNER);
     let mut out = Vec::new();
     let mut piece: Vec<Node> = Vec::new();
     for (i, &node) in run.iter().enumerate() {

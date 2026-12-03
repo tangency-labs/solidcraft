@@ -43,16 +43,15 @@ pub fn title() -> &'static str {
 
 pub fn rows(ui: &mut egui::Ui, a: &mut Airfoil) {
     let name = std::path::Path::new(&a.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| a.path.clone());
-    form_row(ui, solidcraft_ui_text::tr("ui.file"), |ui| {
+    form_row(ui, tr!("ui.file"), |ui| {
         ui.label(name).backing_on_hover_text(&a.path);
     });
-    form_row(ui, solidcraft_ui_text::tr("insert_airfoil.chord"), |ui| {
+    form_row(ui, tr!("insert_airfoil.chord"), |ui| {
         let r = crate::ui_kit::number_field(ui, &mut a.chord, 0.001..=MAX_CHORD, 1.0, " mm");
         crate::scenario::publish_handle("dialog:insert_airfoil:chord", r.rect.center());
     });
-    form_row(ui, solidcraft_ui_text::tr("insert_airfoil.pivot"), |ui| {
-        let r = crate::ui_kit::number_field(ui, &mut a.pivot, -10.0..=10.0, 0.01, "")
-            .backing_on_hover_text(solidcraft_ui_text::tr("insert_airfoil.pivot_help"));
+    form_row(ui, tr!("insert_airfoil.pivot"), |ui| {
+        let r = crate::ui_kit::number_field(ui, &mut a.pivot, -10.0..=10.0, 0.01, "").backing_on_hover_text(tr!("insert_airfoil.pivot_help"));
         crate::scenario::publish_handle("dialog:insert_airfoil:pivot", r.rect.center());
     });
     for (label, v, handle) in [("X", &mut a.x, "dialog:insert_airfoil:x"), ("Y", &mut a.y, "dialog:insert_airfoil:y")] {
@@ -61,12 +60,12 @@ pub fn rows(ui: &mut egui::Ui, a: &mut Airfoil) {
             crate::scenario::publish_handle(handle, r.rect.center());
         });
     }
-    form_row(ui, solidcraft_ui_text::tr("ui.angle"), |ui| {
+    form_row(ui, tr!("ui.angle"), |ui| {
         let r = crate::ui_kit::number_field(ui, &mut a.angle, -360.0..=360.0, 1.0, "\u{b0}");
         crate::scenario::publish_handle("dialog:insert_airfoil:angle", r.rect.center());
     });
     form_row(ui, "", |ui| {
-        let r = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("ui.flip"), &mut a.flip);
+        let r = crate::ui_kit::checkbox(ui, tr!("ui.flip"), &mut a.flip);
         crate::scenario::publish_handle("dialog:insert_airfoil:flip", r.rect.center());
     });
 }
@@ -105,7 +104,7 @@ mod tests {
         path.to_string_lossy().to_string()
     }
 
-    fn points(h: &Harness) -> Vec<solidcore_record::Vec2> {
+    fn points(h: &Harness) -> Vec<solidcraft_kernel::api::record::Vec2> {
         let st = h.app.session.world_state().unwrap();
         let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         sk.points.iter().map(|p| p.pos).collect()
@@ -117,7 +116,7 @@ mod tests {
         st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.len()
     }
 
-    fn has(pts: &[solidcore_record::Vec2], x: f64, y: f64) -> bool {
+    fn has(pts: &[solidcraft_kernel::api::record::Vec2], x: f64, y: f64) -> bool {
         pts.iter().any(|p| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9)
     }
 

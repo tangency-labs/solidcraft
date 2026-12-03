@@ -11,8 +11,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::drawing::dimension::{
-    Candidate, Dimension, DimensionKind, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, SetKind, Silhouette, Status, TextPlace,
-    check_chain_length, check_set_targets,
+    Candidate, DEFAULT_DECIMALS, Dimension, DimensionKind, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, SetKind, Silhouette, Status,
+    TextPlace, check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::line_maths::LineCoords;
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading};
@@ -51,8 +51,6 @@ const DEFAULT_OFFSET_MM: f64 = 10.0;
 const LOOK_PAST_MM: f64 = 0.5;
 /// How near the middle of a view's model box, in model mm, a line's middle is on it.
 const ON_CENTRE_MM: f64 = 1e-6;
-/// How many decimals a new dimension shows unless told.
-const DEFAULT_DECIMALS: u8 = 2;
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(ADD, "Add Drawing Dimension", crate::checked!("drawing.dimension.add", add)).begins_edit()
@@ -284,7 +282,7 @@ pub(crate) fn placed(
     cmd: &str,
     new: NewDimension,
 ) -> Result<std::result::Result<(Dimension, Option<Resolved>), Refused>> {
-    if let Err(e) = check_drawn(record, new.view, new.kind.paths(), cmd) {
+    if let Err(e) = check_drawn(s, record, new.view, new.kind.references(), cmd) {
         return Ok(Err(Refused::NotDrawn(e)));
     }
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
@@ -498,7 +496,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         change(&mut staged, id, set, targets.clone(), None)?;
         if targets.is_some() {
             let dimension = staged.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
-            check_drawn(&staged, dimension.view, dimension.kind.paths(), EDIT)?;
+            check_drawn(s, &staged, dimension.view, dimension.kind.references(), EDIT)?;
             let read = crate::drawing_view::ViewSessions::new(s)
                 .read_on(&staged, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
                 .map_err(|e| bad(EDIT, e.to_string()))?;
@@ -541,7 +539,7 @@ fn drag_on_sheet(s: &Session, d: &Drawing, id: u64, drag: Drag, cmd: &str) -> Re
     let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
     let on = crate::drawing_view::dimension_view_on_sheet(s, d, dimension, cmd).map_err(|why| bad(cmd, why))?;
     let lettering = PaperFonts::new(&d.font, &d.language, false);
-    dragged(dimension, &r, &on.frame, &lettering, drag.seen_from(on.centre)).map_err(|why| {
+    dragged(dimension, &r, &on.frame, on.rotation, &lettering, drag.seen_from(on.centre)).map_err(|why| {
         let words = match why {
             NotDragged::NoPlace => NO_PLACE,
             NotDragged::ChainText => "a chain's texts sit on its members: drag its line",
@@ -571,7 +569,11 @@ fn diameter_by_default(points: &[Vec3]) -> bool {
 /// view's model box; on that middle (a centre line, a symmetric pair) the fixed rule is +1, above
 /// or to the left ([`LineCoords::forward`]).
 fn side_by_default(s: &Session, drawing: &Drawing, view: u64, direction: LinearDirection, points: &[Vec3]) -> f64 {
-    let (Ok(resolved), Ok(shown)) = (drawing.resolve_view(view), crate::drawing_view::shown(s)) else { return 1.0 };
+    let copy = (!s.pending_moves.is_empty()).then(|| crate::drawing_scene::designed(s));
+    let s = copy.as_ref().unwrap_or(s);
+    let Ok(resolved) = crate::drawing_view::drawn_view(s, drawing, view) else { return 1.0 };
+    let all = crate::drawing_view::shown_by(&mut crate::drawing_view::ViewSessions::new(s), &resolved);
+    let Ok((shown, extents)) = crate::drawing_view::measured(&all, &resolved) else { return 1.0 };
     let basis = resolved.basis;
     let (Some(first), Some(last)) = (points.first(), points.last()) else { return 1.0 };
     let (a, b) = (basis.to_local(*first), basis.to_local(*last));
@@ -588,7 +590,7 @@ fn side_by_default(s: &Session, drawing: &Drawing, view: u64, direction: LinearD
         (true, false) => -1.0,
         (false, true) => 1.0,
         _ => {
-            let from_centre = crate::drawing_view::measure(&shown, &basis).map_or(0.0, |e| (middle - e.model.center()).dot(n));
+            let from_centre = (middle - extents.model.center()).dot(n);
             if from_centre < -ON_CENTRE_MM { -1.0 } else { 1.0 }
         }
     }
@@ -763,7 +765,7 @@ fn answer(s: &mut Session, cmd: &str, id: u64) -> Result<Value> {
     };
     // Before `status_words` takes the status: the layout reads the whole reading.
     let (layout, layout_why) = layout_on_sheet(s, &d, dimension, &r);
-    let mut warnings = drawn_warning(&d, dimension.view, dimension.kind.paths());
+    let mut warnings = drawn_warning(s, &d, dimension.view, dimension.kind.references());
     warnings.extend(short_edge_warning(s, &d, dimension, &r));
     let (status, why, candidates) = status_words(r.status);
     let angle = dimension.kind.is_angle();
@@ -868,7 +870,7 @@ fn alone_on_sheet(
     let on = crate::drawing_view::dimension_view_on_sheet(s, d, dimension, INSPECT).map_err(|why| Some(why.to_string()))?;
     let centre = on.centre;
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-    let Some(paper) = paper_group(dimension, r, &on.frame, on.line_group, &PaperFonts::new(&d.font, &d.language, false)) else {
+    let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.line_group, &PaperFonts::new(&d.font, &d.language, false)) else {
         return Err((!r.points.is_empty()).then(|| NO_PLACE.to_string()));
     };
     // No layout at all until the font is found: a short span's lines depend on its text's width.

@@ -8,7 +8,7 @@
 //! the result whose volume is the flush union (the two volumes added) is kept. The overlap sits
 //! inside the target, so the outer shape is the flush join.
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 
 use crate::{DocError, Result};
@@ -74,8 +74,8 @@ fn volumes_agree(target: &Body, tool: &Body, joined: &Body) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
-    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
     use solidcraft_geom::Loop2Geom;
+    use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Vec2, Vec3};
     use solidcraft_kernel::{self as kernel, BoolOp};
 
     use super::*;
