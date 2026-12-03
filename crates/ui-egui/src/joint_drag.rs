@@ -7,10 +7,11 @@
 //! With contact sets on, a drag stops where two parts of a set touch (#14682). Only `joint.reach`
 //! itself checks that, so such a drag runs the command on the design at each frame, as every drag
 //! did before: its first frame that moves adds the undo step, the later frames keep that one, and
-//! Escape ends it where it is, as letting go does. So does a drag begun while moves are shown but not captured (a free
-//! move, or an exploded view that leaves the grabbed part in place), whose shown frames would
-//! start from where the design has the parts, one in a design with more joints than the release's
-//! `from` takes, and one with the assembly's Move handles open or a component active in its place.
+//! Escape ends it where it is, as letting go does. So does a drag begun while moves are shown but
+//! not captured (a free move, or an exploded view that leaves the grabbed part in place), whose
+//! shown frames would start from where the design has the parts, one in a design with more joints
+//! than the release's `from` takes, and one with the assembly's Move handles open or a component
+//! active in its place.
 //! A press on a part that a shown exploded view moves starts no drag at all (#25873): it is held
 //! until the release or Escape, and nothing moves.
 //!
@@ -171,8 +172,8 @@ fn shown_apart(app: &SolveApp, path: &[u64]) -> bool {
     path.iter().any(|id| s.exploded.get(id).is_some_and(|m| s.pending_moves.get(id) == Some(m) && moved(id, m)))
 }
 
-/// Hold the press on a part shown apart until the release: no part moves, and no box selection or
-/// Press Pull starts under it.
+/// Hold the press on a part shown apart until the release or Escape: no part moves, and no box
+/// selection or Press Pull starts under it.
 fn hold(app: &mut SolveApp, occurrence: u64, path: Vec<u64>, at: Vec3, normal: Vec3) -> bool {
     app.viewport.hover = None;
     app.viewport.joint_drag = Some(Drag { occurrence, path, local: at, origin: at, normal, pivot: None, pointer: at, frames: Frames::Held });
@@ -1238,9 +1239,9 @@ mod tests {
     }
 
     /// While the view shows a move not captured yet (`occurrence.move` with `capture: false`, an
-    /// exploded view), shown frames would solve from where the design has the parts, not where
-    /// the view shows them. A drag begun then runs its frames on the design, as it did before
-    /// #6325, and the move shown stays.
+    /// exploded view that leaves the dragged part in place), shown frames would solve from where
+    /// the design has the parts, not where the view shows them. A drag begun then runs its frames
+    /// on the design, as it did before #6325, and the move shown stays.
     #[test]
     fn a_drag_over_a_move_not_captured_runs_its_frames_on_the_design() {
         let (mut h, end, a, b) = blocked_arm();
