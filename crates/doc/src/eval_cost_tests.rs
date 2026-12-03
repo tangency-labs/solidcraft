@@ -11237,6 +11237,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
         let fillet = doc
             .add_feature(
                 FeatureKind::Fillet {
+                    faces: Vec::new(),
                     edges: vec![Position(Vec3::new(100.0, -105.0, 55.0))],
                     radius: "1.5".into(),
                     body: Some(BodyName("Arm".into())),
