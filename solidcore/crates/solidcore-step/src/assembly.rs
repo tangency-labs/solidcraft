@@ -930,13 +930,6 @@ impl<'t> Assembly<'t> {
         if hairpins > 0 {
             notes.push(format!("{hairpins} walls no wider than {} mm left out (an outline running out and back along itself)", self.tol));
         }
-        let lenses = self.collapse_coincident_pairs(&mut shells)?;
-        if lenses > 0 {
-            notes.push(format!(
-                "{lenses} faces between two edges that lie within {} mm of each other left out, the two edges made one (SMLib's check fails such a face)",
-                self.tol
-            ));
-        }
         let twins = self.merge_twin_edges()?;
         if twins > 0 {
             notes.push(format!("{twins} edges the file writes twice (two edges on the same vertices and one curve, each used by one face) made one"));
@@ -1030,6 +1023,15 @@ impl<'t> Assembly<'t> {
             let (label, interval, form) = crate::kernel::form::edge_on(&edge.curve, edge.interval, fr, tr, self.tol)
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
+        }
+        // A face between two edges that run alongside each other within the tolerance is left
+        // out, where the read's own pcurves take it so, decided before it is made.
+        let lenses = self.collapse_coincident_pairs(&mut shells)?;
+        if lenses > 0 {
+            notes.push(format!(
+                "{lenses} faces between two edges that lie within {} mm of each other left out, the two edges made one (SMLib's check fails such a face)",
+                self.tol
+            ));
         }
         // Each face's pcurves; a face whose loops disagree with its same_sense is turned over.
         let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(self.faces.len());
