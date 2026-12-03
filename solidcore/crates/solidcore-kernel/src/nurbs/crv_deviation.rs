@@ -499,13 +499,24 @@ fn pieces(
     let (Some(&lo), Some(&hi)) = (c.knots().first(), c.knots().last()) else {
         return Err(SolidError::invalid_input(op, "a curve without knots"));
     };
-    // the breakpoints of `other` and the `ends` that `c` lacks, once each, in order
+    // the breakpoints of `other` and the `ends` that `c` lacks, once each, in order; `c`'s knots
+    // searched by halves when they are in order (a valid curve's are), so two long curves cost
+    // the sum of their lengths times a logarithm, not the product
+    let own = c.knots();
+    let sorted = own.windows(2).all(|w| w.first() <= w.get(1));
+    let holds = |u: f64| {
+        if sorted {
+            own.get(own.partition_point(|k| *k < u)) == Some(&u)
+        } else {
+            own.contains(&u)
+        }
+    };
     let mut missing: Vec<f64> = other
         .knots()
         .iter()
         .chain(ends)
         .copied()
-        .filter(|&u| u > lo && u < hi && !c.knots().contains(&u))
+        .filter(|&u| u > lo && u < hi && !holds(u))
         .collect();
     missing.sort_by(f64::total_cmp);
     missing.dedup();
