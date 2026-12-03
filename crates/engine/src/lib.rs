@@ -3101,17 +3101,17 @@ impl Session {
 
     // Only a table that proves mutual exclusion may keep a requested name through overlap.
     fn configuration_alternatives(&self, first: u64, second: u64) -> bool {
-        use solidcraft_doc::config::{Column, RuleEffect, suppression_cell};
+        use solidcraft_doc::config::{Column, suppression_cell};
 
         let table = &self.doc.configs;
-        let driven = |id| {
-            table.columns.contains(&Column::Suppress(id))
-                || table.rules.iter().any(|rule| rule.enabled && matches!(rule.effect, RuleEffect::DriveSuppression { feature, .. } if feature == id))
-        };
-        if first == second || table.rows.is_empty() || !driven(first) || !driven(second) {
+        if first == second || table.rows.is_empty() {
             return false;
         }
-        if table.rules.is_empty() {
+        let driven = self.doc.configuration_suppression_targets();
+        if !driven.contains(&first) || !driven.contains(&second) {
+            return false;
+        }
+        if table.rules.is_empty() && !table.columns.iter().any(|column| matches!(column, Column::SuppressFolder(_))) {
             let column = |id| table.columns.iter().position(|column| *column == Column::Suppress(id));
             let (Some(a), Some(b)) = (column(first), column(second)) else { return false };
             return table.rows.iter().all(|row| {
@@ -3119,7 +3119,7 @@ impl Session {
                 matches!((suppressed(a), suppressed(b)), (Some(a), Some(b)) if a || b)
             });
         }
-        // Rules can override table cells; use the same effective suppression as activation.
+        // Rules and folders can override feature cells; use the same effective suppression as activation.
         table.rows.iter().all(|row| {
             let mut trial = self.doc.as_ref().clone();
             trial.apply_configuration(row.id).is_ok()
@@ -3883,7 +3883,10 @@ impl Session {
         // the design goes back as it was (solidcore#3247). Opening, starting or recovering a
         // design (which replaces the session) keeps its own Cancel: the features not yet built
         // are skipped and what is built so far is shown (#10577).
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements {
+        // A successful Save As Mesh already published the file. Keep its reply if Cancel came
+        // in during that write.
+        let mesh_written = spec.id == "file.save_mesh" && params.get("slicer").is_none_or(Value::is_null) && r.is_ok();
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r

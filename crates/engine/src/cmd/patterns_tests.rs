@@ -4551,6 +4551,56 @@ fn pattern_of_a_combine_whose_tools_are_suppressed_changes_nothing() {
     }
 }
 
+/// A root mirror of a root Combine whose tool and target are both in part B follows B moved
+/// later, though the Combine, whose tool stays where it was on its target, is not built again:
+/// the mirror across x = 5 is made in B's frame, which moved. With B 4 further along x, Peg's
+/// pocket is at x 5..11 and its image at x -1..5, one 12 x 5 pocket; kept from before the move,
+/// the image went with B to x 7..13.
+#[test]
+fn a_mirrored_combine_follows_the_part_of_its_tool_and_target_moved_later() {
+    let mut s = placed_parts(180.0, 20.0);
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 5, "name": "MirrorPlane"}));
+    run(&mut s, "solid.box", json!({"corner": [1, 5, 25], "length": 6, "width": 5, "height": 10, "operation": "new", "body_name": "Peg"}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Peg"], "component": "B"}));
+    run(&mut s, "solid.combine", json!({"target": "BoxB", "tools": ["Peg"], "operation": "cut", "keep_tools": true, "name": "PegCut"}));
+    let (one, _, _) = pockets(&mut s, "BoxB");
+    assert!(rel(one, 16000.0 - 150.0) < 1e-9, "the Combine alone leaves {one}");
+    let r = run(&mut s, "solid.mirror", json!({"features": ["PegCut"], "plane": "MirrorPlane"}));
+    assert!(r["error"].is_null() && r["warning"].is_null(), "{r}");
+    let (v, _, got) = pockets(&mut s, "BoxB");
+    assert!(rel(v, 15800.0) < 1e-9 && got.len() == 1 && near(got[0].1, [5.0, 7.5, 25.0]), "before the move: {v} {got:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [4, 0, 0]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let (v, _, got) = pockets(&mut s, "BoxB");
+    let case = format!("{v} {got:?}");
+    assert!(rel(v, 15700.0) < 1e-9, "{case}");
+    assert!(got.len() == 1 && rel(got[0].0, 60.0) < 1e-9 && near(got[0].1, [5.0, 7.5, 25.0]), "{case}");
+}
+
+/// A pattern of a Combine saved before #2247, whose tools are `Posts` and the piece a cut used to
+/// split off it, `Posts (1)` (in `Posts` now), copies `Posts` and skips the piece, as the Combine
+/// does, instead of failing on an unknown body. Two 10 x 10 posts cut 10 deep through an 80 x 20 x
+/// 10 slab; their copies 5 along x widen each hole to 15.
+#[test]
+fn pattern_of_a_combine_with_a_piece_a_cut_used_to_split_off_copies_its_body() {
+    let mut s = Session::default();
+    let post = |name: &str, x: f64| json!({"length": 10, "width": 10, "height": 30, "center": [x, 0, 25], "operation": "new", "body_name": name});
+    run(&mut s, "solid.box", post("Posts", -20.0));
+    run(&mut s, "solid.box", post("Post2", 20.0));
+    run(&mut s, "solid.combine", json!({"target": "Posts", "tools": ["Post2"], "operation": "join"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 20, "height": 10, "center": [0, 0, 25], "operation": "new", "body_name": "Slab"}));
+    run(
+        &mut s,
+        "solid.combine",
+        json!({"target": "Slab", "tools": ["Posts", "Posts (1)"], "operation": "cut", "keep_tools": true, "name": "SlabCut"}),
+    );
+    let slab = |s: &Session| s.model.state().body("Slab").map_or(f64::NAN, |b| b.measure().unwrap().volume);
+    assert!(rel(slab(&s), 16000.0 - 2000.0) < 1e-9, "the Combine alone: {}", slab(&s));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["SlabCut"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 5}));
+    assert!(r["error"].is_null(), "{r}");
+    assert!(rel(slab(&s), 16000.0 - 3000.0) < 1e-9, "{}", slab(&s));
+}
+
 /// #18048: a pattern of a Draft drafts the copied face where the draft finds it now. The pad's
 /// side at x = 30 is drafted 5 deg about its bottom edge and the pad and draft are patterned
 /// 50 apart; making the pad 30 long moves that side to x = 40, so the copy's side is at x = 90,
