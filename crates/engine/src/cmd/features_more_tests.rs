@@ -4406,7 +4406,6 @@ fn coil_cuts_from_end_face_sectors_make_helical_flutes() {
 /// Four turns at pitch 8 directed into the shaft remove area π·25/4 times height 32 = 200π.
 #[test]
 fn coil_quarter_disk_on_the_top_end_with_a_picked_rim_cuts_and_reopens() {
-    use std::f64::consts::PI;
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 100, "body_name": "Shaft"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 100, "name": "Quarter"}));
