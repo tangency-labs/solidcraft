@@ -465,6 +465,40 @@ fn boundary_stays_on(
     Ok(true)
 }
 
+/// The vertices of `source` (the cut of `old`) that are a vertex of a `consumed` face of `old`:
+/// within the two vertices' tolerances of one, which the cut left where the protrusion met a
+/// surviving face's loop.
+///
+/// # Errors
+///
+/// Those of the topology walks.
+fn freed_vertices(
+    old: &Brep,
+    consumed: &BTreeSet<FaceId>,
+    source: &Brep,
+) -> Result<Vec<crate::topology::VertexId>> {
+    let mut corners: Vec<(Point3, f64)> = Vec::new();
+    for &f in consumed {
+        for e in face4::edges(old, f, None, false, None)? {
+            for v in edge::vertices(old, e, None)?.into_iter().flatten() {
+                let r = old.vertex(v)?;
+                corners.push((r.point, r.tolerance));
+            }
+        }
+    }
+    let mut freed = Vec::new();
+    for v in bp1::vertices(source, None)? {
+        let r = source.vertex(v)?;
+        if corners
+            .iter()
+            .any(|&(p, t)| p.distance(r.point) <= t + r.tolerance)
+        {
+            freed.push(v);
+        }
+    }
+    Ok(freed)
+}
+
 /// Simplify the inner source, retaining the original shell operand and remapping
 /// selected planar openings by their unique supporting plane.
 pub(super) fn regularize(
@@ -535,6 +569,14 @@ pub(super) fn regularize(
             // offset of the original solid still builds what it always built.
             return Ok(None);
         }
+        // A vertex the consumed faces shared with a surviving face's loop (a protrusion
+        // whose corner touches its support's edge) is left by the cut splitting one edge
+        // between the same two faces. The source is the body without the protrusion, which
+        // has no vertex there: it is joined out, as no tolerance grows
+        // (`remove_topological_joins`; one that would grow keeps it).
+        let freed = freed_vertices(&old, &consumed, &source)?;
+        crate::topology::brep::p5::remove_topological_joins(k, &mut source, &[], &freed)?;
+        source.refresh_cached_topology();
         for f in persistent {
             // A support wall can itself belong to another proven consumed rib.
             // Only walls retained by the union need a containment certificate.

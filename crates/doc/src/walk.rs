@@ -88,9 +88,9 @@ impl Walk for crate::document::PatternDistance {}
 // A sheet pick names a sheet metal joint, not a body, sketch or feature, and holds no expression.
 impl Walk for crate::document::SheetPick {}
 impl Walk for crate::document::CellGridMode {}
-impl Walk for solidcore_record::cell_grid::CellShape {}
-impl Walk for solidcore_record::cell_grid::DotGrid {}
-impl Walk for solidcore_record::cell_grid::Clip {}
+impl Walk for solidcraft_feature_cell_grid::data::CellShape {}
+impl Walk for solidcraft_feature_cell_grid::data::DotGrid {}
+impl Walk for solidcraft_feature_cell_grid::data::Clip {}
 impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}
@@ -100,6 +100,9 @@ impl Walk for crate::document::TabSlotRelief {}
 impl Walk for crate::document::MeshData {}
 impl Walk for crate::document::RevolveConvention {}
 impl Walk for crate::document::LoftTip {}
+// A loft connector names the sections' own curves and edges, and holds no expression.
+impl Walk for crate::document::LoftConnector {}
+impl Walk for crate::document::LoftEndLeave {}
 impl Walk for crate::document::RailFit {}
 impl Walk for crate::document::DomeShape {}
 impl Walk for crate::document::CoilSection {}

@@ -22,8 +22,15 @@
 //! what the definition keeps along the edge. Edges of one size on a tangent chain are one
 //! chamfer, so one pair of offsets, and their rails meet where the edges run on into each
 //! other: its wedge is that of its edges between planes, on which the sizes then hold all
-//! along. Without one it is the narrowest at its edges' middles, whose offsets are the
-//! smallest, so a setback is nowhere much past its size; unequal sizes can fold at it, so it
+//! along. Without one it is the narrowest of its edges' wedges, whose offsets are the
+//! smallest. On a closed chain each edge's wedge is taken where it is narrowest along the
+//! edge, found by the same enclosures (`blend::chamfer_side::narrowest_wedge_station`, to
+//! within its search's gap; the middle where the faces cannot be enclosed), not at its
+//! middle, which its vertices place, and a closed face's seam places those (#25530): a
+//! setback is then nowhere much past its size. An open chain's edges are still measured at
+//! their middles, as before #25530 (its narrowest is a separate change), so a setback can
+//! run well past its size where the wedge narrows (about 4 times on the tangent bore of
+//! `fillets/14283-chamfer-tangent-bore-edges`). Unequal sizes can fold at it, so it
 //! moves up to the least wedge at which the smallest setback keeps a thousand edge tolerances
 //! at the chain's widest wedge, bounded from above by enclosures of the faces' normals along
 //! each edge (`blend::chamfer_side::widest_wedge_bound`), not by samples. The sizes drift. A rim whose wedge runs from 63.4 to

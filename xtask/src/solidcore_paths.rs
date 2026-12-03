@@ -378,14 +378,14 @@ mod tests {
 
     #[test]
     fn ratchet_passes_at_baseline() {
-        assert!(check(&counts_of(&[("crates/smlib", 370), ("crates/geom", 6)]), "# x\ncrates/smlib 370\ncrates/geom 6\n").is_empty());
+        assert!(check(&counts_of(&[("crates/kernel", 370), ("crates/geom", 6)]), "# x\ncrates/kernel 370\ncrates/geom 6\n").is_empty());
     }
 
     #[test]
     fn ratchet_fails_when_a_count_goes_up() {
-        let e = check(&counts_of(&[("crates/smlib", 371), ("crates/geom", 6)]), "crates/smlib 370\ncrates/geom 6\n");
+        let e = check(&counts_of(&[("crates/kernel", 371), ("crates/geom", 6)]), "crates/kernel 370\ncrates/geom 6\n");
         assert_eq!(e.len(), 1);
-        assert!(e[0].contains("crates/smlib names 371") && e[0].contains("1 more"), "{e:?}");
+        assert!(e[0].contains("crates/kernel names 371") && e[0].contains("1 more"), "{e:?}");
         // a crate with no line at all is allowed none
         let e = check(&counts_of(&[("crates/kernel", 1)]), "");
         assert_eq!(e.len(), 1, "{e:?}");
@@ -393,18 +393,18 @@ mod tests {
 
     #[test]
     fn ratchet_fails_until_a_lower_count_is_written_down() {
-        let e = check(&counts_of(&[("crates/smlib", 360)]), "crates/smlib 370\ncrates/geom 6\n");
+        let e = check(&counts_of(&[("crates/kernel", 360)]), "crates/kernel 370\ncrates/geom 6\n");
         assert_eq!(e.len(), 2, "{e:?}");
-        assert!(e.iter().any(|m| m.contains("`crates/smlib 360`")));
+        assert!(e.iter().any(|m| m.contains("`crates/kernel 360`")));
         assert!(e.iter().any(|m| m.contains("crates/geom no longer") && m.contains("remove its line")));
     }
 
     #[test]
     fn baseline_lines_are_checked() {
-        let e = check(&BTreeMap::new(), "crates/smlib\ncrates/geom 1 2\ncrates/a 1\ncrates/a 1\n");
+        let e = check(&BTreeMap::new(), "crates/kernel\ncrates/geom 1 2\ncrates/a 1\ncrates/a 1\n");
         // three malformed or doubled lines, and crates/a (1) no longer names any path
         assert_eq!(e.len(), 4, "{e:?}");
-        let e = check(&BTreeMap::new(), "crates/smlib 0\n");
+        let e = check(&BTreeMap::new(), "crates/kernel 0\n");
         assert_eq!(e.len(), 1, "{e:?}");
         assert!(e[0].contains("count of 0"), "{e:?}");
     }
