@@ -7149,6 +7149,94 @@ fn a_boss_crossing_a_rounds_edge_on_the_open_face_is_refused_naming_the_tangent_
     assert!(rel(volume(&b), before) < 1e-12);
 }
 
+/// #25732: a 40 diameter, 60 tall cylinder, its top edge rounded 4 (the round's tangent edge on
+/// the top is the circle of radius 16), with a 4.8 diameter, 4.8 tall boss standing on the top at
+/// x = `x`, shelled 2 inward open at the top. The shell takes the cavity up to the top's plane
+/// under a boss standing on it, so a boss clear of the round is left a lump of its own above the
+/// opening. One whose side crosses the tangent circle (x + 2.4 > 16) overhangs the round: its
+/// underside past the circle faces down over the round, which falls away, and meets it at a
+/// cusp, so the lump would touch the walls only along that curve. That is refused by name,
+/// before anything is offset (`offset_executive/overhang.rs`); it was refused as an end of the
+/// tangent step off its edge. x = 17.5999 is stress corpus S9698's (its side 0.0001 inside the
+/// original rim). A boss over the circle by 0.00001 (x = 13.60001) is not this shape: the union
+/// takes an overhang within the tolerance as touching and leaves no underside face, so the
+/// part has the touching boss's six faces.
+///
+/// The bosses on the opening build as before, to the same closed form at each x:
+/// - the part: the cylinder, pi 400 60, less the round's corner swept about the axis,
+///   2 pi (288 - 64 pi - 64/3) (the integral of r (4 - sqrt(16 - (r - 16)^2)) over 16..20), plus
+///   the boss, pi 2.4^2 4.8;
+/// - less the main cavity, the cylinder of radius 18 from z = 2 to the open top, pi 324 58, less
+///   its inset round's corner, 2 pi (136 - 16 pi - 8/3);
+/// - less the boss's cavity, the column of radius 0.4 from the open top to 2 under the boss's top,
+///   pi 0.4^2 2.8.
+///
+/// So 16556.589842 at x = 13 (clear), 13.5999 and 13.59999 (0.0001 and 0.00001 inside the
+/// circle) and 13.6 (touching it).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
+    all_fixes();
+    let part =
+        PI * 400.0 * 60.0 - 2.0 * PI * (288.0 - 64.0 * PI - 64.0 / 3.0) + PI * 2.4 * 2.4 * 4.8;
+    let main = PI * 324.0 * 58.0 - 2.0 * PI * (136.0 - 16.0 * PI - 8.0 / 3.0);
+    let column = PI * 0.4 * 0.4 * 2.8;
+    let shelled = part - main - column;
+    for (x, builds) in [
+        (13.0, true),
+        (13.5999, true),
+        (13.59999, true),
+        (13.6, true),
+        (14.0, false),
+        (15.0, false),
+        (17.5999, false),
+    ] {
+        let b = turned_cylinder([0.0, 0.0, 0.0], 20.0, 60.0);
+        let edge = edge_at(&b, [0.0, -20.0, 60.0]);
+        blend(&b, Blend::Round, &[edge], &[4.0], &[], Corners::Filled).unwrap();
+        let boss = turned_cylinder([x, 0.0, 60.0], 2.4, 4.8);
+        let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - 60.0).abs() < 1e-9
+                && (bx.max().z - 60.0).abs() < 1e-9
+                && bx.min().x < -10.0
+        });
+        let r = shell(&b, &o, &[top], -2.0);
+        if builds {
+            r.unwrap_or_else(|e| panic!("boss at x = {x}: {e:?}"));
+            let got = volume(&b);
+            assert!(
+                rel(got, shelled) < 1e-9,
+                "boss at x = {x}: {got} vs {shelled}"
+            );
+        } else {
+            let e = r.unwrap_err();
+            let Error::OffsetRefused {
+                why: crate::OffsetRefusal::FeatureOverhangsOpening { at },
+                ..
+            } = e
+            else {
+                panic!("boss at x = {x}: {e:?}");
+            };
+            // on the tangent circle, on the top's plane
+            let radius = (at[0] * at[0] + at[1] * at[1]).sqrt();
+            assert!(
+                (radius - 16.0).abs() < 1e-6 && (at[2] - 60.0).abs() < 1e-6,
+                "{at:?}"
+            );
+            assert!(e.to_string().contains("overhangs a round"), "{e}");
+            assert!(
+                rel(volume(&b), before) < 1e-12,
+                "boss at x = {x}: the part is left as it was"
+            );
+        }
+    }
+}
+
 /// solidcraft#17882 (seed 12's shape): the box 0 <= x <= 24, |y| <= 7, 0 <= z <= 11, its top edge
 /// at y = 7 rounded 3, joined to the boss of radius 4 about x = 6, y = 0 from z = 10.5 to 19.5,
 /// which touches the round's tangent edge y = 4 on the top at one point, shelled 1 inward open at
