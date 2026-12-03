@@ -2314,7 +2314,10 @@ impl OffsetFacesExecutive {
             for rail in round.rails.iter().flatten() {
                 rolls_on.push(face_across(b, *rail, f)?);
             }
-            if rolls_on.iter().all(|s| s.is_some_and(|s| faces.contains(&s))) {
+            if rolls_on
+                .iter()
+                .all(|s| s.is_some_and(|s| faces.contains(&s)))
+            {
                 others.push(f);
                 continue;
             }
