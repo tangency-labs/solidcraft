@@ -785,7 +785,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || placing_balloon || placing_image || placing_centre_mark || placing_tag || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing = placing
+        || placing_note
+        || placing_dimension
+        || placing_balloon
+        || placing_image
+        || placing_centre_mark
+        || placing_tag
+        || (owns_tools && crate::drawing_workspace::placing_detail(app));
     view_tools::Canvas {
         interactive: owns_tools,
         at,

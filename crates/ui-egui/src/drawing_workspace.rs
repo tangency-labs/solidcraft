@@ -12,14 +12,14 @@ use crate::ui_kit::{self, Container, Edge, Surface};
 use solidcraft_theme::Tokens;
 
 pub(crate) mod balloon;
-pub(crate) mod centre_mark;
 pub(crate) mod browser;
+pub(crate) mod centre_mark;
 pub(crate) mod detail;
 pub(crate) mod dimension;
 pub(crate) mod edge_pick;
-pub(crate) mod insert_image;
 pub(crate) mod export;
 mod first_sheet;
+pub(crate) mod insert_image;
 pub(crate) mod note;
 mod panels;
 pub(crate) mod placement;

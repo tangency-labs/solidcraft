@@ -94,7 +94,6 @@ pub(crate) fn set_overall(app: &mut SolveApp, on: bool) -> bool {
     })
 }
 
-
 /// The dimension the picks make with the pointer at `at`, drawn as it will be placed.
 struct Preview {
     at: Vec2,
@@ -104,7 +103,6 @@ struct Preview {
     /// click, where the preview would otherwise just be missing.
     refused: Option<String>,
 }
-
 
 /// A linear dimension's direction as `drawing.dimension.add` takes it, square to a line running
 /// along `dir`: horizontal or vertical when that is one, else along it.
@@ -143,7 +141,6 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
     let d0 = if cross >= 0.0 { from_a } else { from_b };
     Some((vertex, d0, cross.abs().atan2(from_a.dot(from_b))))
 }
-
 
 /// The `kind` of `drawing.dimension.add` the picks make with the pointer at `at`, as the sketch's
 /// Dimension tool reads the same picks: one line its length, one circle or arc its size, two lines
@@ -238,7 +235,6 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension.take().is_some_and(|draft| !draft.picks.is_empty())
 }
 
-
 /// The overall size of the body of a lone straight edge, when the draft asks for it: along the edge,
 /// as the view shows it, so the end edge of a plate with rounded corners gives the plate's width. An
 /// edge that is neither across nor up the sheet (slanted) has none.
@@ -315,7 +311,6 @@ pub(crate) fn place_preview(app: &mut SolveApp) -> bool {
     }
     true
 }
-
 
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicks: Clicks) {
     let Clicks { clicked, .. } = clicks;
@@ -402,8 +397,6 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     }
     app.drawing_workspace.dimension = draft;
 }
-
-
 
 /// The picks so far, for tests: their shapes on paper.
 #[cfg(test)]

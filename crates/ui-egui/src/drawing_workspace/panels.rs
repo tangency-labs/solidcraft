@@ -46,7 +46,12 @@ impl Tool {
     pub(super) fn object(self) -> Option<u64> {
         match self {
             Self::Base | Self::Projected | Self::CentreMark | Self::Image | Self::Export | Self::Detail => None,
-            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::PartsList(object) | Self::Balloon(object) | Self::RevisionTag(object) => object,
+            Self::Edit(object)
+            | Self::Dimension(object)
+            | Self::Note(object)
+            | Self::PartsList(object)
+            | Self::Balloon(object)
+            | Self::RevisionTag(object) => object,
         }
     }
 
