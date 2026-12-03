@@ -119,8 +119,19 @@ pub(crate) fn rebuild_degenerate_trims_on_valid_edges(
             continue;
         };
         let tol_before = edge::tolerance(b, e)?;
+        let (sv, ev) = edge::start_end_vertices(b, e)?;
+        let sv_tol_before = sv.map(|v| vertex::tolerance(b, v)).transpose()?;
+        let ev_tol_before = ev.map(|v| vertex::tolerance(b, v)).transpose()?;
         let eus = edge::edgeuses(b, e, None, None)?;
+        let mut saved_trims: Vec<(EdgeuseId, Option<Curve>)> = Vec::new();
+        for &eu in &eus {
+            let (trim, holder) = eu1::uv_trim_curve(b, eu)?;
+            if holder == Some(eu) {
+                saved_trims.push((eu, trim.cloned()));
+            }
+        }
         let mut ok = true;
+        let mut rebuilt_for_domains: Vec<(FaceId, Curve)> = Vec::new();
         for &eu in &eus {
             eu1::delete_uv_trim_curve(b, eu)?;
         }
@@ -131,22 +142,64 @@ pub(crate) fn rebuild_degenerate_trims_on_valid_edges(
             let Some(f) = eu1::face(b, eu)? else {
                 continue;
             };
-            eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, false)?.status?;
+            match eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, false) {
+                Ok(res) if res.status.is_ok() => {}
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Ok(_) | Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
             if let Some(trim) = eu1::uv_trim_curve(b, eu)?.0.cloned() {
                 if trim_is_zero_length(&trim)? {
                     ok = false;
+                    break;
                 }
-                grow_plane_domain_for_trim(b, f, &trim)?;
+                rebuilt_for_domains.push((f, trim));
             }
         }
-        if edge::tolerance(b, e)? > tol_before {
+        let edge_tol_now = edge::tolerance(b, e)?;
+        if edge_tol_now > tol_before || edge_tol_now.is_nan() {
             ok = false;
+        }
+        for (v_opt, old_opt) in [(sv, sv_tol_before), (ev, ev_tol_before)] {
+            if let (Some(v), Some(old)) = (v_opt, old_opt) {
+                let now_v = vertex::tolerance(b, v)?;
+                if now_v > old || now_v.is_nan() {
+                    ok = false;
+                }
+            }
         }
         let _ = env;
         if ok {
+            for (f, trim) in rebuilt_for_domains {
+                grow_plane_domain_for_trim(b, f, &trim)?;
+            }
             let _ = gaps;
             healed.rebuilt_trims.push(e);
             any = true;
+        } else {
+            for &eu in &eus {
+                eu1::delete_uv_trim_curve(b, eu)?;
+            }
+            for (eu, trim_opt) in saved_trims {
+                if let Some(trim) = trim_opt {
+                    eu1::set_uv_trim_curve(
+                        b,
+                        eu,
+                        eu1::UvTrimCurveArg::New(Box::new(trim)),
+                        0.0,
+                        true,
+                        None,
+                    )?;
+                }
+            }
+            edge::set_tolerance(b, e, tol_before, false, false)?;
+            for (v_opt, old_opt) in [(sv, sv_tol_before), (ev, ev_tol_before)] {
+                if let (Some(v), Some(old)) = (v_opt, old_opt) {
+                    vertex::set_tolerance(b, v, old, false, false)?;
+                }
+            }
         }
     }
     Ok(any)
