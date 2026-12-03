@@ -1,6 +1,5 @@
 //! A decoded model's bodies as an import kept as B-rep records: each body read through
-//! `solidcore-cadir` (by way of [`solidcraft_kernel::read_cadir`] until the kernel interface drops
-//! CADIR), placed in the file's product structure ([`crate::assembly`]), with the file's colours
+//! `solidcore-cadir`, placed in the file's product structure ([`crate::assembly`]), with the file's colours
 //! and hidden layers, and each body that could not be read named with the reason.
 
 use cadmpeg_ir::document::CadIr;
@@ -63,7 +62,7 @@ pub(crate) fn records_of(
 }
 
 /// `ir`'s bodies as an import kept as records, written by `system`: each body region assembled
-/// into a record by [`solidcraft_kernel::read_cadir`], its pcurves without a closed form made as a STEP import's
+/// into a record by [`solidcore_cadir::read_bodies`], its pcurves without a closed form made as a STEP import's
 /// are ([`solidcraft_kernel::import_trims`]). Nothing passes through STEP text. CADIR's bodies
 /// come with their own names, visibility and rigid placements, which the records keep. Where the
 /// file has a product structure (occurrences), the tree is that structure and each body is placed
@@ -83,7 +82,7 @@ pub(crate) fn traced_records(
 ) -> (solidcraft_kernel::ImportRecords, Vec<Origin>, Vec<Refused>) {
     use solidcraft_kernel::{ImportRecords, RecordBody, StepNode};
     let _span = solidcraft_profile::span("import", "cadir.records");
-    let read = solidcraft_kernel::read_cadir(ir);
+    let read = solidcore_cadir::read_bodies(ir, Some(solidcraft_kernel::import_trims()));
     let by_id: std::collections::HashMap<&str, &cadmpeg_ir::topology::Body> = ir.model.bodies.iter().map(|b| (b.id.as_str(), b)).collect();
     let label = |id: &str| by_id.get(id).and_then(|b| b.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| id.to_string());
     let mut warnings = Vec::new();
@@ -106,8 +105,8 @@ pub(crate) fn traced_records(
             continue;
         }
         let body = by_id.get(r.body.as_str());
-        let (color, paint) = looks.as_ref().map_or((None, None), |l| l.paint_of(ir, &r.body, &r.face_origin));
-        warnings.extend(r.notes.iter().map(|n| format!("{}: {n}", label(&r.body))));
+        let (color, paint) = looks.as_ref().map_or((None, None), |l| l.paint_of(ir, &r.body, &r.solid.face_origin));
+        warnings.extend(r.solid.notes.iter().map(|n| format!("{}: {n}", label(&r.body))));
         let record = RecordBody {
             name: body.and_then(|b| b.name.as_deref()).map(str::trim).unwrap_or_default().to_string(),
             path: vec![product.to_string()],
@@ -118,9 +117,9 @@ pub(crate) fn traced_records(
             paint,
             hidden: body.is_some_and(|b| b.visible == Some(false)) || layers.bodies.contains(r.body.as_str()),
             placement: r.placement,
-            brep: Some(r.brep),
-            face_origin: r.face_origin,
-            sheet: r.sheet,
+            brep: Some(r.solid.brep),
+            face_origin: r.solid.face_origin,
+            sheet: r.solid.sheet,
             copy_of: None,
             mesh: None,
         };

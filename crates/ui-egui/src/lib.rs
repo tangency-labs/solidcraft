@@ -79,6 +79,7 @@ pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
+pub mod dialogs_generator;
 pub mod dialogs_gusset;
 mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
@@ -302,6 +303,7 @@ pub mod panel_runtime;
 pub mod params_dialog;
 pub mod parts_library;
 pub(crate) mod pattern_components;
+mod pattern_skip;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -398,6 +400,8 @@ mod sketch_drag_ui_tests;
 #[cfg(test)]
 mod sketch_edit_tests;
 mod sketch_families;
+mod sketch_group_canvas;
+mod sketch_group_tree;
 #[cfg(test)]
 mod sketch_guidance_ui_tests;
 pub(crate) mod sketch_line_arc;
@@ -2345,7 +2349,15 @@ impl SolveApp {
                 // as other imports' warnings do (#16190).
                 "sketch.insert_svg" | "sketch.insert_dxf" => {
                     if let Some(w) = v.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty()) {
-                        self.set_status(format!("imported with {} warning(s): {}", w.len(), w.first().and_then(Value::as_str).unwrap_or("")), false);
+                        use i18n::LocaleNames as _;
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        let status = tr!(
+                            language,
+                            "ui.import_warning_status",
+                            count = &w.len().to_string(),
+                            warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))
+                        );
+                        self.set_status(status, false);
                     }
                 }
                 // A linked design that couldn't be read keeps its bodies without history: say which and why.
@@ -3291,8 +3303,12 @@ impl SolveApp {
         // The ribbon moves to the command's tab; a command that starts nothing puts it back, so
         // a refusal is answered on the tab the user started from, as a disabled command above
         // already is (#10540).
-        self.command_tab_before_start = Some(self.ui.tab.clone());
-        workspace::select_command_tab(self, id);
+        // Measure only reads the model, so it opens where the user is, the Sketch tab in a sketch
+        // included, and leaves the ribbon there (#25368).
+        if id != "inspect.measure" {
+            self.command_tab_before_start = Some(self.ui.tab.clone());
+            workspace::select_command_tab(self, id);
+        }
         if id == "occurrence.move" {
             joint_handles::start(self);
             return;
@@ -3850,46 +3866,6 @@ impl SolveApp {
                 self.set_status(hint, true);
                 self.restore_command_tab();
             } else if self.run(id, json!({ "features": features })).is_err() {
-                self.restore_command_tab();
-            }
-            return;
-        }
-        // Vertex Chamfer cuts the corners selected in the viewport, by the distance Chamfer opens
-        // with; started with none selected, it says so instead of the command's "`vertices` must
-        // be a list of 1...1000 points" (#24590). The corners are kept as points, as picked.
-        if id == "solid.vertex_chamfer" {
-            let mut bodies: Vec<&str> = Vec::new();
-            let mut vertices = Vec::new();
-            for s in &self.session.selection {
-                if let solidcraft_engine::Sel::Vertex { body, point } = s {
-                    if !bodies.contains(&body.as_str()) {
-                        bodies.push(body.as_str());
-                    }
-                    vertices.push(*point);
-                }
-            }
-            if vertices.is_empty() {
-                let hint = tr!(self, "ui.vertex_chamfer_needs_vertices").to_owned();
-                self.set_status(hint, true);
-                self.restore_command_tab();
-                return;
-            }
-            if bodies.len() > 1 {
-                self.set_status("Select vertices from one body only for Vertex Chamfer.", true);
-                self.restore_command_tab();
-                return;
-            }
-            if vertices.len() > 1000 {
-                self.set_status(format!("Vertex Chamfer takes at most 1000 vertices ({} selected).", vertices.len()), true);
-                self.restore_command_tab();
-                return;
-            }
-            let body = bodies.first().copied().unwrap_or_default();
-            let mut params = json!({ "vertices": vertices, "distance": dialogs::length_default(&self.session, "1") });
-            if !body.is_empty() {
-                params["body"] = json!(body);
-            }
-            if self.run(id, params).is_err() {
                 self.restore_command_tab();
             }
             return;
@@ -4459,6 +4435,13 @@ impl SolveApp {
     /// #2581).
     pub fn picking_project_geometry(&self) -> bool {
         self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchProject { .. }))
+    }
+
+    /// Does the open dialog take origin planes without bringing hidden ones back? Project
+    /// (#10778), and Measure, which can measure to a plane picked in the browser but is often
+    /// started mid-sketch, where the planes only get in the way (#25368).
+    pub fn keeps_hidden_origin_planes(&self) -> bool {
+        self.picking_project_geometry() || self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::Measure { .. }))
     }
 
     /// The field of view the view is drawn with: the `perspective_fov` preference while the view is
@@ -5253,6 +5236,7 @@ impl SolveApp {
     /// Per-frame logic before layout.
     pub fn logic(&mut self, ctx: &egui::Context) {
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
+        pattern_skip::update(self, ctx);
         params_dialog::install_expressions(ctx);
         ui_kit::set_viewport_half_height(ctx, self.cam.half_height());
         // The orbit's wrap setting covers label drags too; a synthetic drag (control channel,
@@ -6249,7 +6233,6 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "select.mode",
     "sketch.toggle_diameter",
     "sketch.toggle_driven",
-    "solid.vertex_chamfer",
     "tab.view.move_to_window",
     "view.ambient_occlusion",
     "view.angle_readout",

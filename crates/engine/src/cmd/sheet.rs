@@ -182,7 +182,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              body that is sheet metal already as one sheet); or, with face?: [x,y,z] on a face or its name from model.faces, \
              and faces?: [more faces], those faces and every face a bend joins to them. No face is fixed. A cylinder or cone \
              is a roll at its own radius, and a bend modelled with its radius is a bend (pick it on its roll); every sharp \
-             edge between two faces of the sheet is cut open with the rule's gap but the `bends`; a ring of bends is refused; \
+             edge between two faces of the sheet is cut open with the rule's gap but the `bends`; a ring of bends that doesn't \
+             close (a tube's walls) is refused, one that does (strips bent alike, side by side between two panels) is not; \
              the faces' holes become cut-outs, but engrave?: [the walls and floor of a recess in a face] makes that recess a \
              pocket of the face's panel, as deep as its floor lies; panels whose material would overlap are refused, naming \
              them; direction?: inside (default) | outside (the side of the faces the material lies on). The body becomes the \
@@ -1754,10 +1755,11 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
     }
     // Press-in hardware: what each mounting hole is for, where it is in the flat (as read).
     let hardware: Vec<FlatHardware> = sk
-        .hardware_holes()
+        .hardware_copies()
         .into_iter()
-        .map(|h| FlatHardware {
+        .map(|(h, copy)| FlatHardware {
             feature: h.feature,
+            copy,
             kind: kind_param(h.kind),
             thread: h.thread.clone(),
             length: h.length,

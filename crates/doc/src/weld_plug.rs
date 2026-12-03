@@ -484,14 +484,14 @@ fn above(fill: &Body, up: [f64; 3], at: [f64; 3], depth: f64) -> Result<Body> {
 /// face is a circle (the dome itself says when it is not) and elliptical otherwise.
 fn domed(body: &Body, face: usize, height: f64, shape: Option<DomeShape>) -> Result<Body> {
     let Some(shape) = shape else {
-        return match solidcraft_features_plastic::dome_guard::dome(body, face, height, DomeShape::Spherical, false) {
+        return match solidcraft_kernel::dome(body, face, height, DomeShape::Spherical, false) {
             Err(KernelError::Dome(DomeRefusal::SphericalNeedsCircle)) => {
-                Ok(solidcraft_features_plastic::dome_guard::dome(body, face, height, DomeShape::Elliptical, false)?)
+                Ok(solidcraft_kernel::dome(body, face, height, DomeShape::Elliptical, false)?)
             }
             r => Ok(r?),
         };
     };
-    Ok(solidcraft_features_plastic::dome_guard::dome(body, face, height, shape, false)?)
+    Ok(solidcraft_kernel::dome(body, face, height, shape, false)?)
 }
 
 /// The face of `body` square to `up` at `level` above `at`.
