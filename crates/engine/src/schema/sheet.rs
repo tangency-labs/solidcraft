@@ -1821,6 +1821,9 @@ pub enum FlatPerforationPattern {
 pub struct FlatHardware {
     /// The hole feature's id (a pattern's or mirror's, for a copy).
     pub feature: u64,
+    /// Which of the feature's holes it is, from 0, as cut: a later cut that removes another of them
+    /// doesn't change it (`drawing.hardware_callout.add` names a hole by it).
+    pub copy: u32,
     /// The kind of hardware.
     pub kind: HardwareKindParam,
     /// The thread (`M3`).
@@ -1899,6 +1902,17 @@ pub struct FlatBead {
     pub end_length: f64,
 }
 
+/// How a flat pattern's own blank axes were chosen (`sheet.flat_pattern`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BlankAxes {
+    /// Aligned to the flat's bend lines.
+    Bends,
+    /// Minimum-area enclosing rectangle around the flat's outer contours (used when there are no
+    /// bend lines).
+    MinArea,
+}
+
 /// What `sheet.flat_pattern` returns: the sheet's flat pattern in flat coordinates (mm, in the
 /// sheet's flat: the plane its surface is laid out in, where the feature that made the sheet put
 /// it, its sketch's plane or the converted face's). The `json` form of `sheet.export_bend_table`
@@ -1915,6 +1929,15 @@ pub struct FlatPatternResult {
     pub k_factor: f64,
     /// The flat pattern's width and height (its bounding box) and its thickness, in mm.
     pub flat_size_mm: [f64; 3],
+    /// The blank's own length and width along its own axes (`[length, width]`, `length >= width`),
+    /// in mm.
+    pub blank_size_mm: [f64; 2],
+    /// The counter-clockwise turn in degrees `[0, 360)`, kept to 0.01°, that brings the blank's
+    /// length horizontal.
+    pub blank_angle_deg: f64,
+    /// How the blank's own axes were chosen: `"bends"` when aligned to bend lines, or `"min_area"`
+    /// when taken from the minimum-area enclosing rectangle around the outline.
+    pub blank_axes: BlankAxes,
     /// The outer contours, one per piece, as points within 0.001 mm (omitted in a summary).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outline: Option<Vec<Vec<FlatPoint>>>,

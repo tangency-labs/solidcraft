@@ -175,6 +175,12 @@ fn with_limits(error: HostError, deadline_ms: u64) -> HostError {
         error => error,
     }
 }
+/// Fuel ran out between epoch ticks. If the wall deadline had already passed, the time limit
+/// stopped the plugin; the fuel trap was only the first chance to notice. A stopped test clock
+/// keeps the deadline from passing, so fuel still means the guest used its instruction budget.
+fn deadline_instead_of_late_fuel(error: HostError, expired: bool) -> HostError {
+    if expired && matches!(error, HostError::Exhausted { ref limit, .. } if limit == "fuel") { deadline() } else { error }
+}
 fn trap(reason: impl Into<String>) -> HostError {
     HostError::Trap { reason: reason.into() }
 }
@@ -407,7 +413,8 @@ impl<H: PluginHost> commands::Host for State<H> {
     fn run(&mut self, command: String, args: String) -> std::result::Result<String, PluginError> {
         self.check()?;
         if args.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("command JSON size")));
+            let limit = format!("command JSON size ({MAX_JSON_BYTES} bytes): {command} sent {} bytes", args.len());
+            return Err(self.fail(HostError::LimitExceeded { limit }));
         }
         let Some(schema) = self.commands.get(&command) else {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("command {command} is not granted") }));
@@ -425,7 +432,10 @@ impl<H: PluginHost> commands::Host for State<H> {
         let result = self.host.run_command(&command, &args).map_err(|e| self.fail(e))?;
         let text = serde_json::to_string(&result).map_err(|e| self.fail(trap(e.to_string())))?;
         if text.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("command result size")));
+            // The refusal names the command and both sizes: the plugin author can only make the
+            // call they can see smaller, and the bare limit name never said which this was (#25866).
+            let limit = format!("command result size ({MAX_JSON_BYTES} bytes): {command} returned {} bytes", text.len());
+            return Err(self.fail(HostError::LimitExceeded { limit }));
         }
         Ok(text)
     }
@@ -1360,8 +1370,11 @@ fn execute<H: PluginHost + 'static>(
     })();
     // Fuel can run out between epoch ticks. If a hook has also crossed its deadline, report
     // the typed timeout even when the fuel trap was the first opportunity to stop it.
-    let expired = dialog && store.data().deadline.expired(store.data().now());
-    (store.into_data(), outcome.map_err(|error| with_limits(if expired { deadline() } else { error }, deadline_ms)))
+    let expired = store.data().deadline.expired(store.data().now());
+    (
+        store.into_data(),
+        outcome.map_err(|error| with_limits(if dialog && expired { deadline() } else { deadline_instead_of_late_fuel(error, expired) }, deadline_ms)),
+    )
 }
 
 fn store_limits(limits: &Limits, table_elements: usize) -> StoreLimits {
@@ -1401,14 +1414,41 @@ fn prepare_store<H: PluginHost + 'static>(store: &mut Store<State<H>>, limits: &
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_EPOCH_HOLD: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// Tests only: delay the first epoch tick of plugin calls on this thread. The interrupt thread
+/// still wakes as soon as the call ends. Production builds have no hold.
+#[cfg(test)]
+fn set_epoch_hold_for_test(hold: Duration) {
+    TEST_EPOCH_HOLD.with(|cell| cell.set(hold));
+}
+
+fn epoch_hold_for_this_call() -> Duration {
+    #[cfg(test)]
+    {
+        TEST_EPOCH_HOLD.with(|cell| cell.get())
+    }
+    #[cfg(not(test))]
+    {
+        Duration::ZERO
+    }
+}
+
 /// Runs `call` while a worker ticks the engine's epoch, so a loop that never calls the host still
 /// meets the deadline and Cancel.
 fn with_interrupts<T>(engine: &Engine, call: impl FnOnce() -> wasmtime::Result<T>) -> Result<wasmtime::Result<T>> {
     let (stop, stopped) = mpsc::channel::<()>();
     let timer_engine = engine.clone();
+    let hold = epoch_hold_for_this_call();
     let clock = std::thread::Builder::new()
         .name("plugin-interrupt".into())
         .spawn(move || {
+            if !hold.is_zero() && stopped.recv_timeout(hold).is_ok() {
+                return;
+            }
             while matches!(stopped.recv_timeout(EPOCH_POLL), Err(mpsc::RecvTimeoutError::Timeout)) {
                 timer_engine.increment_epoch();
             }
@@ -1677,6 +1717,13 @@ fn compile_reporting(bytes: &[u8], stack_bytes: usize, preparing: impl FnOnce())
     if let Some(tier) = FORCED_TIER.with(std::cell::Cell::get) {
         preparing();
         return compile_with(bytes, stack_bytes, tier);
+    }
+    // A held epoch tick must not share the process-wide engine: another test's interrupt thread
+    // would increment it. A zero hold leaves the cache exactly as it is.
+    #[cfg(test)]
+    if !epoch_hold_for_this_call().is_zero() {
+        preparing();
+        return compile_with(bytes, stack_bytes, Tier::Optimized);
     }
     let cache = cache();
     if let Ok(compiled) = cache.compiled.lock()
@@ -2206,6 +2253,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         }
         Ok(ImportOutput::Design(Imported { design, report }))
     })();
+    let expired = store.data().deadline.expired(store.data().now());
     let mut state = store.into_data();
     state.close_evaluation();
     // The app accepts and validates the design before committing the pending preferences.
@@ -2215,7 +2263,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         Ok(output) if dialog && user_storage => state.host.rollback_transaction().map(|()| output),
         outcome => outcome,
     };
-    (state.host, outcome.map_err(|error| with_limits(error, limits.deadline_ms)))
+    (state.host, outcome.map_err(|error| with_limits(deadline_instead_of_late_fuel(error, expired), limits.deadline_ms)))
 }
 
 /// The budget of an import the user started: opening a file they chose is never stopped by an
@@ -2334,11 +2382,12 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         }
         Ok(file)
     })();
+    let expired = store.data().deadline.expired(store.data().now());
     let mut state = store.into_data();
     // An export never changes the app: what its commands did is always thrown away.
     let rolled_back = state.host.rollback_transaction();
     let outcome = rolled_back.and(outcome);
-    (state.host, outcome.map_err(|error| with_limits(error, limits.deadline_ms)))
+    (state.host, outcome.map_err(|error| with_limits(deadline_instead_of_late_fuel(error, expired), limits.deadline_ms)))
 }
 
 pub(crate) mod screen;

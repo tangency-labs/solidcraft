@@ -391,6 +391,46 @@ fn offset_an_annular_end_near_either_circular_rim() {
     }
 }
 
+/// #21721's ring: circles of 100 and 50 mm, extruded `h`.
+fn thin_ring(h: f64) -> Body {
+    let region = Region2 { outer: Loop2::circle(Vec2::ZERO, 50.0), holes: vec![Loop2::circle(Vec2::ZERO, 25.0)] };
+    extrude(&Plane::XY, &[region], 0.0, h).unwrap().pop().unwrap()
+}
+
+#[test]
+fn offsetting_the_outer_wall_of_a_thin_ring_moves_the_wall_and_not_the_bottom() {
+    let (pi, d) = (std::f64::consts::PI, 0.45);
+    for h in [0.1, 0.2, 1.0] {
+        let ring = thin_ring(h);
+        let (outer, bore) = (Vec3::new(50.0, 0.0, h / 2.0), Vec3::new(-25.0, 0.0, h / 2.0));
+        let r = crate::offset_faces(&ring, &[outer], d).unwrap();
+        let want = pi * ((50.0 + d).powi(2) - 25.0f64.powi(2)) * h;
+        assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}: {} vs {want}", volume(&r));
+        assert!(r.face_at_point(Vec3::new(50.0 + d, 0.0, h / 2.0)).unwrap().is_some(), "h {h}: the outer wall did not move");
+        let r = crate::offset_faces(&ring, &[outer, bore], d).unwrap();
+        let want = pi * ((50.0 + d).powi(2) - (25.0 - d).powi(2)) * h;
+        assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}, both walls: {} vs {want}", volume(&r));
+    }
+}
+
+#[test]
+fn shell_and_draft_on_a_thin_ring_take_the_outer_wall_and_not_the_bottom() {
+    let (pi, h) = (std::f64::consts::PI, 0.1);
+    let ring = thin_ring(h);
+    let outer = Vec3::new(50.0, 0.0, h / 2.0);
+    // Open at the outer wall, the skins of the top, bottom and bore are left, joined at the bore.
+    let t = 0.02;
+    let r = crate::shell(&ring, &[outer], t).unwrap();
+    let want = pi * (50.0f64.powi(2) - 25.0f64.powi(2)) * h - pi * (50.0f64.powi(2) - (25.0 + t).powi(2)) * (h - 2.0 * t);
+    assert!((volume(&r) - want).abs() < want * 1e-6, "shell: {} vs {want}", volume(&r));
+    // The outer wall leans in to radius 50 - h tan 5 deg at the top: a frustum less the bore.
+    let a = 5f64.to_radians();
+    let r = crate::draft(&ring, &[outer], &Plane::XY, Vec3::Z, a).unwrap();
+    let top = 50.0 - h * a.tan();
+    let want = pi * h * (2500.0 + 50.0 * top + top * top) / 3.0 - pi * 625.0 * h;
+    assert!((volume(&r) - want).abs() < want * 1e-6, "draft: {} vs {want}", volume(&r));
+}
+
 #[test]
 fn split_a_face() {
     let b = cube();
@@ -495,8 +535,14 @@ fn thicken_offsets_the_surface() {
     let m = both.mesh(&crate::MeshTolerance::chord(TOL)).unwrap();
     let (lo, hi) = m.positions.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)));
     assert!((lo + 1.0).abs() < 1e-9 && (hi - 1.0).abs() < 1e-9, "z {lo}..{hi}");
-    let h = verified(&both, &s, reach(1.0));
-    assert_eq!(with(h, &[FaceOrigin::Offset { operand: 0, face: 0 }]).len(), 2, "{h:?}");
+    // Half each way: the skin in front is the face's offset, the one behind the face itself,
+    // moved half the thickness, so the two skins have names of their own (#16784).
+    let h = checked(&both, &[&s], Reach { made: 1.0, moved: 1.0 + 1e-6 }, &|_| false);
+    assert_eq!(with(h, &[FaceOrigin::Offset { operand: 0, face: 0 }]).len(), 1, "{h:?}");
+    assert_eq!(with(h, &[face(0)]).len(), 1, "{h:?}");
+    let front = h.faces.iter().position(|f| f.origins[..] == [FaceOrigin::Offset { operand: 0, face: 0 }]).unwrap();
+    let front_z = m.triangles.iter().zip(&m.tri_face).find(|(_, f)| **f as usize == front).and_then(|(t, _)| m.tri(t)).map(|[a, ..]| a.z).unwrap();
+    assert!((front_z - 1.0).abs() < 1e-9, "the offset skin is the one along the normal: {front_z}");
     assert_eq!(blends(h).len(), 4, "{h:?}");
     let against = crate::thicken(&s, -2.0, false).unwrap();
     assert!((volume(&against) - 200.0).abs() < 1e-6);
@@ -626,6 +672,21 @@ mod smlib {
         // The measure is a mesh volume (within 1e-5 of the true one on this round hole).
         assert!((volume(&r) - want).abs() < want * 1e-5, "{} vs {want}", volume(&r));
         verified(&r, &plate, reach(2.5 * 1.5));
+    }
+
+    #[test]
+    fn a_notched_half_torus_shell_opens_at_the_picked_plane() {
+        let ring = crate::torus(Vec3::ZERO, 500.0, 0.5).unwrap();
+        let lower_half = box_solid(Vec3::new(-501.5, -501.5, -1.5), Vec3::new(501.5, 501.5, 0.0)).unwrap();
+        let half_ring = boolean(&ring, &lower_half, BoolOp::Cut).unwrap().unwrap();
+        let notch = cylinder(Vec3::new(0.0, 500.5, 0.0), Vec3::Z, 0.06, 0.25).unwrap();
+        let part = boolean(&half_ring, &notch, BoolOp::Cut).unwrap().unwrap();
+        let shell = crate::shell(&part, &[Vec3::new(500.0, 0.0, 0.0)], 0.05).unwrap();
+
+        // Opposite the notch, the curved wall occupies tube radii 0.45 to 0.5.
+        // The opening has no material just above the removed flat face.
+        assert_eq!(shell.classify_point(Vec3::new(0.0, -500.0, 0.475)).unwrap(), crate::PointClass::Inside);
+        assert_eq!(shell.classify_point(Vec3::new(0.0, -500.0, 0.025)).unwrap(), crate::PointClass::Outside);
     }
 
     /// A 40 x 40 x 10 plate with an r2 hole 3 from its side, shelled 1.5 open at the top: the

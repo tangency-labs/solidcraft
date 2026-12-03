@@ -6,7 +6,8 @@
 
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
@@ -104,6 +105,17 @@ fn a_rail_turns_a_loft_into_its_solid_of_revolution_and_stretching_is_an_edit() 
     let elliptic = 10.0 * PI * (40.0 * C + root_integral());
     assert!((stretched.volume - elliptic).abs() < 2e-3 * elliptic, "stretched {} vs {elliptic}", stretched.volume);
     assert!((stretched.bbox.max.y - 10.0).abs() < 1e-3, "{:?}", stretched.bbox);
+}
+
+/// A loft that follows a rail takes no end angle or strength (#16528): it is refused with the
+/// sentence that says what to change, and nothing is built.
+#[test]
+fn a_railed_loft_refuses_an_end_angle() {
+    let mut s = setup();
+    let rail = json!([{"sketch": "Rail", "curves": ["arc"]}]);
+    let e = loft(&mut s, "Vase", json!({"rails": rail, "leave": [{"angle": 10}, null]})).unwrap_err();
+    assert!(e.contains("takes no end angle or strength: remove the rails"), "{e}");
+    assert!(s.model.state().bodies.is_empty());
 }
 
 /// A sheet lofted between the two lines with the arc rail from one end: the lines between grow
@@ -487,4 +499,60 @@ fn a_rail_of_pieces_that_do_not_meet_is_refused() {
         assert!(loft(&mut s, "Bad", json!({"rails": rails})).is_err(), "{curves}");
     }
     assert_eq!(s.doc.features.len(), before);
+}
+
+/// The reporter's 10 m hull half (#17014): three sections, one spline each (the bow a control
+/// point spline, the middle and the stern fit point splines), along two rails, as the design was
+/// saved. The app tells the kernel which spans come from one sketch curve, and the surface loft
+/// is one face; it was three, meeting at 10.5° and 16.7°.
+#[test]
+fn a_hull_through_one_spline_a_section_is_one_face() {
+    let script: Value = serde_json::from_str(include_str!("../../../../tests/loft/hull-loft.json")).unwrap();
+    let mut s = Session::default();
+    s.run_script(&script).unwrap();
+    assert_eq!(s.world_state().unwrap().body("Body1").unwrap().body.face_count(), 1);
+}
+
+/// Three ellipses along a straight rail and a spline rail, the third on a plane tilted 25° about
+/// the straight rail's end (the shape of T-3530's surface loft): from the second section to the
+/// third the straight rail runs only 4 mm, and through runs of one curve (#17014) its stations
+/// there "turned back". Such a loft is built piece by piece, as it was before, as a sheet and as
+/// a solid. Both pass through every section: from x = 0 (the straight rail, the ellipses' near
+/// ends) out to the tilted ellipse's far end, and from z = 0 up to that end.
+#[test]
+fn a_loft_to_a_tilted_ellipse_along_two_rails_builds() {
+    let mut s = Session::default();
+    let (c, sn) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+    for (name, z, x_dir, half, minor) in
+        [("E1", 0.0, [1.0, 0.0, 0.0], 35.0, 25.0), ("E2", 200.0, [1.0, 0.0, 0.0], 45.0, 55.0), ("E3", 204.0, [c, 0.0, sn], 50.0, 54.0)]
+    {
+        let major = 2.0 * half;
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0.0, 0.0, z], "x_dir": x_dir, "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.ellipse", json!({"center": [half, 0.0], "major": [major, 0.0], "minor_radius": minor}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // Seen from −Y, x along X and y up Z: the spline through the ellipses' far ends, the line
+    // through their near ends.
+    let far = [100.0 * c, 204.0 + 100.0 * sn];
+    run(&mut s, "sketch.create", json!({"name": "Rails", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[70.0, 0.0], [74.9, 55.7], [90.0, 200.0], far]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 204]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let p = |body: &str| {
+        json!({
+            "sections": [{"sketch": "E1"}, {"sketch": "E2"}, {"sketch": "E3"}],
+            "rails": [{"sketch": "Rails", "curves": ["s1"]}, {"sketch": "Rails", "curves": ["l1"]}],
+            "body_name": body,
+        })
+    };
+    run(&mut s, "surface.loft", p("Sheet"));
+    let mut solid = p("Solid");
+    solid.as_object_mut().unwrap().insert("operation".into(), json!("new"));
+    run(&mut s, "solid.loft", solid);
+    for body in ["Sheet", "Solid"] {
+        let m = measure(&s, body);
+        assert!(m.bbox.min.x.abs() < 0.05 && m.bbox.min.z.abs() < 0.05, "{body}: {:?}", m.bbox);
+        assert!(m.bbox.max.x > far[0] - 0.05 && m.bbox.max.z > far[1] - 0.05, "{body}: {:?}", m.bbox);
+    }
+    assert!(measure(&s, "Solid").volume > 0.0);
 }

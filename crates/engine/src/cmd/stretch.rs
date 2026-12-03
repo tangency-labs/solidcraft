@@ -1,5 +1,5 @@
 //! Stretch (#20512): a solid made longer or shorter along one of its component's axes, its
-//! details keeping their size. The geometry is `kernel::stretch`; the feature is
+//! details keeping their size. The geometry is `solidcraft_feature_stretch`; the feature is
 //! `FeatureKind::Stretch`.
 
 use serde_json::{Value, json};
@@ -77,7 +77,7 @@ fn stretch(s: &mut Session, p: &Value) -> Result<Value> {
             None if from.is_some() => "0 mm".into(),
             None => {
                 // Where the body keeps one section longest, as the canvas proposes it.
-                let at = solidcraft_kernel::stretch_proposal(&source.body, direction.vector(), None).map_err(|e| bad(cmd, e.to_string()))?;
+                let at = solidcraft_feature_stretch::stretch_proposal(&source.body, direction.vector(), None).map_err(|e| bad(cmd, e.to_string()))?;
                 let shown = format!("{at:.6}");
                 format!("{} mm", shown.trim_end_matches('0').trim_end_matches('.')).into()
             }
@@ -126,8 +126,8 @@ fn edit_sketch(s: &mut Session, body: &str, stretches: &[AxisStretch]) -> std::r
         let at = s.doc.eval(&one.at, Kind::Length).map_err(|e| e.to_string())?;
         let distance = s.doc.eval(&one.distance, Kind::Length).map_err(|e| e.to_string())?;
         let n = one.direction.vector();
-        let cut = solidcraft_kernel::stretch_cut(&expected, n, one.from.as_ref().map(|face| face.0), at).map_err(|e| e.to_string())?;
-        expected = solidcraft_kernel::stretch(&expected, cut, n, distance).map_err(|e| e.to_string())?;
+        let cut = solidcraft_feature_stretch::stretch_cut(&expected, n, one.from.as_ref().map(|face| face.0), at).map_err(|e| e.to_string())?;
+        expected = solidcraft_feature_stretch::stretch(&expected, cut, n, distance).map_err(|e| e.to_string())?;
         planned.push(stretch_sketch::Planned { direction: one.direction, cut: cut.into(), distance });
     }
     let (edited, changes) = stretch_sketch::changes(s, &state, body, &planned)?;

@@ -167,3 +167,76 @@ fn script_export_warns_about_omitted_print_faces_on_stderr() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `script` refuses what it would otherwise leave out without a word: a second file, an option it
+/// doesn't take (`--oot` printed the script instead of writing it) and `--out` with no file.
+#[test]
+fn script_refuses_a_second_file_and_options_it_does_not_take() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-script-arguments-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = dir.join("block.sc");
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
+    s.execute("file.save", &json!({"path": saved})).unwrap();
+    let written = dir.join("block.json");
+    for (extra, says) in [
+        (&["second.sc"][..], "script takes one design or script, and `second.sc` is a second one"),
+        (&["--oot", "block.json"][..], "script doesn't take --oot"),
+        (&["--out"][..], "script: --out needs a value"),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+            .arg("script")
+            .arg(&saved)
+            .args(extra)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{extra:?}: {stderr}");
+        assert!(stderr.contains(says), "{extra:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{extra:?}: nothing is printed");
+        assert!(!written.exists(), "{extra:?}: nothing is written");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// #6562: a design holding an imported STEP part could not be written as a command script ("not
+/// supported yet: a command script of a design with components"). The report's four commands:
+/// a 10 x 20 x 5 box run and exported as STEP, the STEP opened into a design (a component with
+/// its import inside) and saved, and that design's script exported. Each succeeds, and the script
+/// replays into the imported box: 10 * 20 * 5 = 1000 mm³.
+#[test]
+fn a_design_with_an_imported_step_part_replays_from_its_script() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-imported-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cli = |args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).current_dir(&dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let script = dir.join("box.json");
+    std::fs::write(
+        &script,
+        json!({"commands": [{"command": "solid.box", "params": {"length": 10, "width": 20, "height": 5, "body_name": "Box"}}]}).to_string(),
+    )
+    .unwrap();
+    let (native, step, imported, exported) =
+        (dir.join("native.solidcraft"), dir.join("box.step"), dir.join("imported.solidcraft"), dir.join("imported-replay.json"));
+    cli(&["run".as_ref(), script.as_ref(), "--save".as_ref(), native.as_ref(), "--out".as_ref(), step.as_ref()]);
+    cli(&["script".as_ref(), native.as_ref(), "--out".as_ref(), dir.join("native-replay.json").as_ref()]);
+    cli(&["run".as_ref(), "--in".as_ref(), step.as_ref(), "--save".as_ref(), imported.as_ref()]);
+    cli(&["script".as_ref(), imported.as_ref(), "--out".as_ref(), exported.as_ref()]);
+    let replay: Value = serde_json::from_str(&std::fs::read_to_string(&exported).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::default();
+    s.run_script(&replay).unwrap_or_else(|e| panic!("{e}: {replay:#}"));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", errors(&s));
+    let world = s.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 1, "the imported box");
+    let volume = solidcraft_engine::kernel::measure(&world.bodies[0].body).unwrap().volume;
+    assert!((volume - 1000.0).abs() < 1e-6, "{volume}");
+}

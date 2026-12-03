@@ -24,6 +24,7 @@ fn marked() -> (Drawing, u64) {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     let id = d.allocate_id(&mut ids).unwrap();
     d.add_centre_marks([Arc::new(CentreMark {

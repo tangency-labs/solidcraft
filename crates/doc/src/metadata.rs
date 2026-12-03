@@ -129,6 +129,19 @@ pub const VIRTUAL: &str = "virtual";
 /// Properties dialog doesn't list them and `document.metadata.set` refuses them.
 pub const PART_ONLY: [&str; 3] = [BOM_TYPE, BOM_QUANTITY, VIRTUAL];
 
+/// How hard a save compresses this design's saved model (#19988): a whole number in
+/// [`CACHE_LEVELS`], the Deflate level every save of the design uses unless the save names its own
+/// (`file.save`'s `cache_level`). Without it a save uses the default. It is a property of the
+/// design only, not a row of [`KEYS`]: a component refuses it.
+pub const CACHE_LEVEL: &str = "cache_level";
+
+/// The levels [`CACHE_LEVEL`] takes: Deflate's, from fastest to smallest.
+pub const CACHE_LEVELS: std::ops::RangeInclusive<u8> = 1..=9;
+
+/// The properties only a design holds, none of them a row of [`KEYS`]:
+/// `component.metadata.set` refuses them.
+pub const DESIGN_ONLY: [&str; 1] = [CACHE_LEVEL];
+
 /// Longest key, in bytes.
 pub const MAX_KEY_BYTES: usize = 128;
 /// Longest well-known text value, in bytes.
@@ -157,10 +170,12 @@ pub fn keys(owner: Owner) -> impl Iterator<Item = &'static Key> {
     KEYS.iter().filter(move |k| k.scope.covers(owner))
 }
 
-/// The names of [`keys`]`(owner)`, and a component's [`PART_ONLY`] keys, as refusals list them.
+/// The names of [`keys`]`(owner)`, and a component's [`PART_ONLY`] or a design's [`DESIGN_ONLY`]
+/// keys, as refusals list them.
 pub fn key_list(owner: Owner) -> String {
     let part_only = PART_ONLY.iter().copied().filter(|_| owner == Owner::Component);
-    keys(owner).map(|k| k.name).chain(part_only).collect::<Vec<_>>().join(", ")
+    let design_only = DESIGN_ONLY.iter().copied().filter(|_| owner == Owner::Design);
+    keys(owner).map(|k| k.name).chain(part_only).chain(design_only).collect::<Vec<_>>().join(", ")
 }
 
 /// One of SolidCraft's keys, by name.
@@ -170,7 +185,7 @@ pub fn key(name: &str) -> Option<&'static Key> {
 
 /// A key SolidCraft reads as a design or part property.
 pub fn is_well_known(name: &str) -> bool {
-    key(name).is_some() || PART_ONLY.contains(&name)
+    key(name).is_some() || PART_ONLY.contains(&name) || DESIGN_ONLY.contains(&name)
 }
 
 /// A reverse-DNS key another tool keeps its data under: two or more dot-separated labels of
@@ -217,6 +232,18 @@ fn bom_type(value: Value) -> Result<Option<Value>> {
         return Err(invalid(format!("`{BOM_TYPE}` is one of {}, not `{shown}`", words.join(", "))));
     }
     Ok(Some(word))
+}
+
+/// The saved model level's check: a whole number in [`CACHE_LEVELS`]; `null` removes it, so the
+/// design saves at the default again.
+fn cache_level(value: Value) -> Result<Option<Value>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    match value.as_u64().and_then(|level| u8::try_from(level).ok()).filter(|level| CACHE_LEVELS.contains(level)) {
+        Some(level) => Ok(Some(Value::from(level))),
+        None => Err(invalid(format!("`{CACHE_LEVEL}` is a whole number from {} to {}", CACHE_LEVELS.start(), CACHE_LEVELS.end()))),
+    }
 }
 
 fn depth(v: &Value) -> usize {
@@ -302,6 +329,12 @@ impl Metadata {
         self.0.get(VIRTUAL) == Some(&Value::Bool(true))
     }
 
+    /// The design's own saved model level: `None` when the key is missing or holds anything but
+    /// a whole number in [`CACHE_LEVELS`] (kept as it is, and the design saves at the default).
+    pub fn cache_level(&self) -> Option<u8> {
+        self.0.get(CACHE_LEVEL)?.as_u64().and_then(|level| u8::try_from(level).ok()).filter(|level| CACHE_LEVELS.contains(level))
+    }
+
     /// The keys SolidCraft doesn't read (other tools' data, or keys a newer SolidCraft added),
     /// kept as they are.
     pub fn others(&self) -> impl Iterator<Item = (&String, &Value)> {
@@ -351,6 +384,9 @@ fn check(owner: Owner, key: &str, value: Value) -> Result<Option<Value>> {
             BOM_QUANTITY => return text(key, value),
             _ => {}
         }
+    }
+    if owner == Owner::Design && key == CACHE_LEVEL {
+        return cache_level(value);
     }
     if let Some(k) = self::key(key).filter(|k| k.scope.covers(owner)) {
         return (k.check)(key, value);
@@ -534,6 +570,36 @@ mod tests {
         assert!(!keys(Design).any(|k| k.name == VIRTUAL || k.name == BOM_QUANTITY), "the Design Properties dialog lists neither");
     }
 
+    /// #19988: a design holds its own saved model level, a whole number from 1 to 9; a component
+    /// doesn't, and anything else in a file reads as no level and is kept.
+    #[test]
+    fn a_design_takes_a_saved_model_level_from_1_to_9() {
+        let mut m = Metadata::default();
+        assert_eq!(m.cache_level(), None);
+        for level in CACHE_LEVELS {
+            assert!(m.set(Design, CACHE_LEVEL, json!(level)).unwrap(), "{level}");
+            assert_eq!((m.cache_level(), m.get(CACHE_LEVEL)), (Some(level), Some(&json!(level))));
+        }
+        assert!(!m.set(Design, CACHE_LEVEL, json!(9)).unwrap(), "the same level is no change");
+        for bad in
+            [json!(0), json!(10), json!(-1), json!(6.5), json!("6"), json!("balanced"), json!(true), json!([6]), json!({"level": 6}), json!(u64::MAX)]
+        {
+            let refusal = m.set(Design, CACHE_LEVEL, bad.clone()).unwrap_err().to_string();
+            assert_eq!(refusal, "`cache_level` is a whole number from 1 to 9", "{bad}");
+        }
+        assert_eq!(m.cache_level(), Some(9), "a refused value leaves the old one");
+        assert!(m.others().next().is_none() && is_well_known(CACHE_LEVEL), "SolidCraft reads it");
+        assert!(!keys(Design).any(|k| k.name == CACHE_LEVEL), "not a text row of the dialog");
+        assert!(m.set(Design, CACHE_LEVEL, Value::Null).unwrap(), "null removes it");
+        assert!(m.is_empty() && !m.set(Design, CACHE_LEVEL, Value::Null).unwrap());
+        assert!(Metadata::default().set(Component, CACHE_LEVEL, json!(6)).is_err(), "a component has no file of its own");
+        // What another tool or a newer version wrote is kept and reads as no level.
+        for odd in [json!(0), json!(12), json!("9"), json!(2.5), json!(null), json!([])] {
+            let other: Metadata = serde_json::from_value(json!({ "cache_level": odd })).unwrap();
+            assert_eq!((other.cache_level(), other.get(CACHE_LEVEL)), (None, Some(&odd)), "{odd}");
+        }
+    }
+
     #[test]
     fn the_limits_refuse_growth_but_let_an_oversized_file_shrink() {
         let mut m = Metadata::default();
@@ -572,10 +638,11 @@ mod tests {
             assert!(!is_well_known(name), "{name:?}");
         }
         // Every key SolidCraft took on the design and on a component before the table still is.
-        assert_eq!(key_list(Design), "project, part_number, revision, author, organization, description, material, finish, license");
+        let rows = "project, part_number, revision, author, organization, description, material, finish, license";
+        assert_eq!(key_list(Design), format!("{rows}, {CACHE_LEVEL}"), "a design also takes its saved model level");
         assert_eq!(
             key_list(Component),
-            format!("{}, {BOM_TYPE}, {BOM_QUANTITY}, {VIRTUAL}", key_list(Design)),
+            format!("{rows}, {BOM_TYPE}, {BOM_QUANTITY}, {VIRTUAL}"),
             "a component also takes its bill of materials type, quantity and virtual flag (material and finish are keys of both)"
         );
     }
@@ -603,8 +670,9 @@ mod tests {
         assert_eq!(
             refusal(Design, "colour"),
             "`colour` is not a design property: SolidCraft's are project, part_number, revision, author, organization, \
-             description, material, finish, license; another tool's data goes under a reverse-DNS key such as `com.example.tool`",
-            "the design's wording is as it was"
+             description, material, finish, license, cache_level; another tool's data goes under a reverse-DNS key such as \
+             `com.example.tool`",
+            "the design's wording, with its saved model level"
         );
         assert_eq!(
             refusal(Component, "colour"),

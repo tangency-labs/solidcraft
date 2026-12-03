@@ -35,6 +35,10 @@ struct App {
     real_clock: bool,
     /// Cancel pressed at this moment, as the progress card's Cancel does while a call runs.
     cancel_at: Option<Instant>,
+    /// A command reply of this many bytes (more than the 11 bytes of JSON around it); 0 keeps the
+    /// small default every other test uses. A reply over the host's JSON limit is refused, and the
+    /// refusal has to say which call it refused and how large the reply was (#25866).
+    reply_bytes: usize,
 }
 impl PluginHost for App {
     fn time_limit_clock_stopped(&self) -> bool {
@@ -83,6 +87,10 @@ impl PluginHost for App {
         ]
     }
     fn run_command(&mut self, name: &str, _: &Value) -> Result<Value> {
+        if self.reply_bytes > 0 {
+            // The JSON around the text is 11 bytes, so the reply comes to exactly `reply_bytes`.
+            return Ok(json!({"blob": "x".repeat(self.reply_bytes - 11)}));
+        }
         if name == "document.inspect" {
             return Ok(json!({"name":"Bracket","bodies":1}));
         }
@@ -381,6 +389,44 @@ fn panel_entries_reach_user_storage_only_with_the_granted_capability() {
     assert!(result.is_err());
     assert!(app.user_data.is_empty());
 }
+/// #25305: a plugin with panels may import `folders` as a plugin without panels does. Its entries
+/// and its panel declarations used to fail before the plugin's code ran: the panel path linked no
+/// `folders`, so the component's import found nothing to bind to.
+#[test]
+fn panel_plugins_can_import_folders() {
+    let (package, version) = API.split_once('@').unwrap();
+    let ui_import = "(import \"__PACKAGE__/ui@__VERSION__\" (instance $ui (type $ui-import)))";
+    let source = include_str!("../ui_fixture.wat");
+    assert!(source.contains(ui_import), "ui fixture changed");
+    let folders_import = "(type $folders-type (instance\n\
+         (alias outer 1 $plugin-error (type $error))\n\
+         (export \"plugin-error\" (type (eq $error)))\n\
+         (type $read-result (result (list u8) (error $error)))\n\
+         (type $read-type (func (param \"grant\" string) (param \"path\" string) (param \"offset\" u64) (param \"len\" u32) (result $read-result)))\n\
+         (export \"read\" (func (type $read-type)))))\n\
+         (import \"__PACKAGE__/folders@__VERSION__\" (instance $folders (type $folders-type)))";
+    let component = wat::parse_str(
+        source
+            .replace(ui_import, &format!("{ui_import}\n{folders_import}"))
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("__COMMAND__", "app.write")
+            .replace("__COMMAND_LEN__", "9")
+            .replace("__ARGS__", "{}")
+            .replace("__ARGS_LEN__", "2"),
+    )
+    .unwrap();
+    let mut manifest = panel_manifest();
+    manifest.capabilities.push("folders@0.1".into());
+    check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+    let (app, declarations) = crate::describe_ui(App::default(), &manifest, &component);
+    assert_eq!(declarations.unwrap(), manifest.runtime.as_ref().unwrap().ui.clone().unwrap());
+    let (mut app, result) = crate::run(app, &manifest, &component, "make", &json!({}));
+    result.unwrap();
+    app.panel_data.merge_frame();
+    assert_eq!(app.panel_data.get("/jobs/0/state"), Some(&craft_plugin::ui::UiValue::Text("ready".into())));
+}
+
 #[test]
 fn panel_imports_require_the_declared_ui_capability() {
     let (app, result) = crate::run(App::default(), &manifest(), &panel_component(), "make", &json!({}));
@@ -876,6 +922,20 @@ fn raised_host_call_budget_commits_three_hundred_calls_and_exhaustion_rolls_back
         run(&mut app, &request, &bytes, "make", &json!({})).unwrap();
         assert_eq!((app.value, app.commits, app.rollbacks), (307, 1, 1));
     }
+}
+
+#[test]
+fn an_over_large_command_reply_names_the_command_and_both_sizes() {
+    // #25866: a plugin's run ended with "plugin limit exceeded: command result size", which named no
+    // command and no size, so its author could not tell which call to make smaller.
+    let reply = MAX_JSON_BYTES + 1;
+    let mut app = App { reply_bytes: reply, ..App::default() };
+    let failure = run(&mut app, &manifest(), &component("call $box"), "make", &json!({})).unwrap_err();
+    let HostError::LimitExceeded { limit } = failure else { panic!("not the size refusal: {failure:?}") };
+    assert!(limit.contains("command result size") && limit.contains("app.write"), "{limit}");
+    // Both numbers exactly: the limit the host holds, and the reply's own serialized size above it.
+    let sizes: Vec<u64> = limit.split(|c: char| !c.is_ascii_digit()).filter_map(|part| part.parse().ok()).collect();
+    assert_eq!(sizes, vec![MAX_JSON_BYTES as u64, reply as u64], "the two sizes are not in it: {limit}");
 }
 
 #[test]
@@ -2325,6 +2385,60 @@ fn a_component_winch_refuses_is_compiled_with_cranelift_and_runs() {
     run(&mut App::default(), &manifest(), &bytes, "make", &json!({})).unwrap();
     assert_eq!(cached_tier(&bytes), Some(Tier::Optimized));
     crate::check_component(&manifest(), &bytes).unwrap();
+}
+/// The hold reproduces a late interrupt thread. 50_000_000 fuel is more than 1 ms of work, so a
+/// running clock must report the deadline even when no epoch tick happened.
+#[test]
+fn fuel_exhausted_before_the_epoch_tick_reports_the_time_limit_not_fuel() {
+    struct ResetHold;
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            super::set_epoch_hold_for_test(Duration::ZERO);
+        }
+    }
+    let _reset = ResetHold;
+    super::set_epoch_hold_for_test(Duration::from_secs(30));
+    // An import the user starts has no limits, so the endless guest runs in an exporter, which keeps them.
+    let mut manifest = exporter_manifest();
+    let limits = &mut manifest.runtime.as_mut().unwrap().limits;
+    limits.fuel = 50_000_000;
+    limits.deadline_ms = 1;
+    let component = exporter_component();
+    let running = App { real_clock: true, ..Default::default() };
+    let failure = crate::run_export(running, &manifest, &component, "loop", &json!({})).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
+    let failure = crate::run_export(App::default(), &manifest, &component, "loop", &json!({})).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 50_000_000 });
+}
+/// The same late interrupt thread as above, for the panel declarations a plugin makes on load.
+#[test]
+fn panel_declarations_out_of_fuel_after_the_deadline_report_the_time_limit_not_fuel() {
+    struct ResetHold;
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            super::set_epoch_hold_for_test(Duration::ZERO);
+        }
+    }
+    let _reset = ResetHold;
+    super::set_epoch_hold_for_test(Duration::from_secs(30));
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../ui_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2");
+    let looping = wat::parse_str(source.replace("(result i32) i32.const 3000)", "(result i32) (loop $forever br $forever) i32.const 3000)")).unwrap();
+    let mut manifest = panel_manifest();
+    let limits = &mut manifest.runtime.as_mut().unwrap().limits;
+    limits.fuel = 50_000_000;
+    limits.deadline_ms = 1;
+    let running = App { real_clock: true, ..Default::default() };
+    let failure = crate::describe_ui(running, &manifest, &looping).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
+    let failure = crate::describe_ui(App::default(), &manifest, &looping).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 50_000_000 });
 }
 #[test]
 fn an_importer_says_a_valid_file_is_not_supported() {

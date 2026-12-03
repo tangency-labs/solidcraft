@@ -9,8 +9,8 @@ use std::collections::HashSet;
 
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{Document, FeatureKind, ModelState, StretchDirection};
+use solidcraft_feature_stretch::{StretchLies as Lies, StretchSketchPlane as SketchPlane};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::{StretchLies as Lies, StretchSketchPlane as SketchPlane};
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use crate::Session;
@@ -52,7 +52,7 @@ pub(super) fn changes(s: &Session, state: &ModelState, body: &str, planned: &[Pl
     for p in planned {
         let n: [f64; 3] = p.direction.vector().into();
         let cut = p.cut;
-        let lies = solidcraft_kernel::stretch_plane_lies(normal, p.direction.vector());
+        let lies = solidcraft_feature_stretch::stretch_plane_lies(normal, p.direction.vector());
         match lies {
             // Along the Extrude: its depth grows, when the side that moves is the far cap.
             Lies::Along(with_normal) => {
@@ -77,8 +77,15 @@ pub(super) fn changes(s: &Session, state: &ModelState, body: &str, planned: &[Pl
             if f.id > made_by && related.contains(&f.id) && !matches!(f.kind, FeatureKind::Sketch { .. }) {
                 for point in f.kind.face_points_mut() {
                     // A picked point is an axis of no length: beyond the cut it moves with the part.
-                    let (moved, ..) =
-                        solidcraft_kernel::stretch_axis(*point, p.direction.vector(), 0.0, 0.0, p.cut.into(), p.direction.vector(), p.distance);
+                    let (moved, ..) = solidcraft_feature_stretch::stretch_axis(
+                        *point,
+                        p.direction.vector(),
+                        0.0,
+                        0.0,
+                        p.cut.into(),
+                        p.direction.vector(),
+                        p.distance,
+                    );
                     *point = moved;
                 }
             }
@@ -88,7 +95,7 @@ pub(super) fn changes(s: &Session, state: &ModelState, body: &str, planned: &[Pl
             let FeatureKind::Sketch { sketch, .. } = &mut f.kind else { continue };
             let Some(solved) = state.sketch(f.id) else { continue };
             let plane = solved.plane;
-            if solidcraft_kernel::stretch_plane_lies(plane.normal(), p.direction.vector()) != Lies::InPlane {
+            if solidcraft_feature_stretch::stretch_plane_lies(plane.normal(), p.direction.vector()) != Lies::InPlane {
                 continue;
             }
             let on = SketchPlane { origin: plane.origin.into(), x_axis: plane.x.into(), y_axis: plane.y.into() };
@@ -226,7 +233,7 @@ fn spanning_dimensions(sketch: &Sketch, on: &SketchPlane, cut: [f64; 3], n: [f64
 /// Does `body` in `state` have the box and volume `expected` has (within a millionth of its
 /// size)? The check that the edited sketch made the part the stretch makes.
 pub(super) fn same_part(state: &ModelState, body: &str, expected: &solidcraft_kernel::Body) -> bool {
-    state.body(body).is_some_and(|b| solidcraft_kernel::same_stretched_part(&b.body, expected))
+    state.body(body).is_some_and(|b| solidcraft_feature_stretch::same_stretched_part(&b.body, expected))
 }
 
 #[cfg(test)]
