@@ -4593,8 +4593,12 @@ fn a_torus_face_running_a_hair_past_the_quarter_line_its_form_ends_on_keeps_its_
 /// corner's trims. The corner's point on the face is the one on the trims' side: the trims
 /// closed onto it at the corner (the 1e-4 mm gap there) stay in the face's domain
 /// (`SmBrep::ValidatePointers` tests 70 to 72, "Edge endpoints within face domain"), the corner
-/// classifies on the face (`SmFace` test 12), and the kernel's check of the healed body finds
-/// only the corner's gap off the cylinder.
+/// classifies on the face (`SmFace` test 12), and the kernel's check of the healed body reports
+/// the sliver beside the seam once and otherwise at most the corner's gap off the cylinder. The
+/// side edge runs from the seam at the bottom to the corner, 10.008 sin(1e-4) = 1.0008e-3 mm
+/// across it at the top: its line provably leaves the seam check's strip of
+/// `1000 * EFF_ZERO` = 1e-9 mm, so the corner's tolerance is no relief, and the cylinder (the
+/// one closed face) reports a near miss of its seam (`SmFace` test 36).
 #[test]
 fn a_corner_off_a_face_where_it_ends_on_its_seam_is_on_the_face_and_its_trims_in_its_domain() {
     let (r, h): (f64, f64) = (10.0, 5.0);
@@ -4640,8 +4644,11 @@ fn a_corner_off_a_face_where_it_ends_on_its_seam_is_on_the_face_and_its_trims_in
     assert_eq!(counts(b), [2, 1, 5, 9, 6]);
     let (body, _) = solidcore_ops::body::Body::from_record(b, false).unwrap();
     let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    const NEAR_MISS: &str = "Face Near missing Seam";
+    let near_misses = report.text.lines().filter(|line| line.contains(NEAR_MISS)).count();
+    assert_eq!(near_misses, 1, "{report}");
     for line in report.text.lines() {
-        assert!(line.contains("Bad Gap: Vertex/Face gap"), "{report}");
+        assert!(line.contains("Bad Gap: Vertex/Face gap") || line.contains(NEAR_MISS), "{report}");
     }
     body.check_solid().unwrap();
 }
