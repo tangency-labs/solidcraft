@@ -1,7 +1,7 @@
 //! Bounded intersections for a paper stroke and its dimension obstacles.
 
 /// A visible part and its distance from the original start, in paper units.
-pub use crate::paper_gaps::Piece;
+pub use crate::paper_gaps::{Piece, Refused};
 
 /// The length of a straight paper stroke.
 pub fn straight_length(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -9,7 +9,7 @@ pub fn straight_length(a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 /// Whether a line's endpoints project to distinct points in the given view plane.
-pub fn projected_endpoints_are_distinct(basis: solidcore_record::Plane, ends: [solidcore_record::Vec3; 2]) -> bool {
+pub fn projected_endpoints_are_distinct(basis: solidcraft_kernel_api::Plane, ends: [solidcraft_kernel_api::Vec3; 2]) -> bool {
     crate::paper_gaps::projected_endpoints_are_distinct(basis.origin.into(), [basis.x.into(), basis.y.into()], ends.map(Into::into))
 }
 
@@ -22,8 +22,8 @@ pub fn centre_cross(centre: [f64; 2], radius: f64, overshoot: f64) -> Option<[[[
 ///
 /// # Errors
 /// Returns an error for non-finite, out-of-range, degenerate or excessive input.
-pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[f64; 2]; 4]], margin: f64) -> solidcore_ops::Result<Vec<Piece>> {
-    crate::paper_gaps::cut(a, b, lines, boxes, margin).map_err(|_| solidcore_ops::Error::Argument)
+pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[f64; 2]; 4]], margin: f64) -> Result<Vec<Piece>, Refused> {
+    crate::paper_gaps::cut(a, b, lines, boxes, margin)
 }
 
 /// Lengthen a straight paper stroke by `overshoot` past each end, along its own direction; with
@@ -32,6 +32,6 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
 /// # Errors
 /// Returns an error for non-finite input or output, an out-of-range `overshoot`, or ends that
 /// coincide.
-pub fn extend(a: [f64; 2], b: [f64; 2], overshoot: f64) -> solidcore_ops::Result<([f64; 2], [f64; 2])> {
-    crate::paper_gaps::extend(a, b, overshoot).map_err(|_| solidcore_ops::Error::Argument)
+pub fn extend(a: [f64; 2], b: [f64; 2], overshoot: f64) -> Result<([f64; 2], [f64; 2]), Refused> {
+    crate::paper_gaps::extend(a, b, overshoot)
 }

@@ -176,6 +176,24 @@ pub fn tear_slit(from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outli
         .map(|s| s.map(record_vec2))
 }
 
+/// The slit that parts two flanges at an inside corner of a panel ([`crate::flat::inside_corner_slit`]):
+/// where two straight edges of `region` meet at `corner`, running to `a` and to `b`, and the
+/// panel's material does not fill the angle between them. Its four corners, in turn round it;
+/// `None` where there is no inside corner.
+#[must_use]
+pub fn inside_corner_slit(region: &Region2, corner: Vec2, a: Vec2, b: Vec2, gap: f64, spread: f64, depth: f64) -> Option<[Vec2; 4]> {
+    let r = region2(region);
+    k::inside_corner_slit(&r.outer, &r.holes, vec2(corner), vec2(a), vec2(b), gap, spread, depth).map(|s| s.map(record_vec2))
+}
+
+/// The straight stretch of `region`'s outline or holes that the edge from `a` to `b` is part of
+/// once a slit has shortened it ([`crate::flat::stretch_through`]), running `a`'s way to `b`'s.
+#[must_use]
+pub fn stretch_through(region: &Region2, a: Vec2, b: Vec2) -> Option<[Vec2; 2]> {
+    let r = region2(region);
+    k::stretch_through(&r.outer, &r.holes, vec2(a), vec2(b)).map(|s| s.map(record_vec2))
+}
+
 /// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
 /// bend in space, and the tabs the cuts left of the zone, each with the panel it lies flat with.
 #[derive(Clone, Debug, PartialEq)]

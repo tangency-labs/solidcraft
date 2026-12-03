@@ -19,6 +19,7 @@ mod foot_blend;
 mod frames;
 mod hatch;
 mod hole_stacks;
+mod lines;
 mod mesh;
 mod modelling;
 #[cfg(feature = "backend-occt")]
@@ -105,6 +106,7 @@ impl From<KernelError> for BackendError {
             KernelError::Heal(h) => BackendError::Failed(h.to_string()),
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
             KernelError::WallFolds { op, largest } => BackendError::Invalid(crate::fold_words(&op, &largest)),
+            KernelError::Datum(r) => BackendError::Invalid(r.to_string()),
         }
     }
 }
