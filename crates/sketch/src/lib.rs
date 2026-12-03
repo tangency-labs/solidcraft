@@ -52,6 +52,7 @@ mod union_find;
 mod wire;
 mod wire_blend;
 mod wire_fillet;
+mod wire_modify;
 mod wire_solve;
 
 pub use curves::MAX_SPLINE_POINTS;
@@ -279,6 +280,10 @@ pub use wire::control_polyline;
 pub use wire::fit_polyline;
 pub use wire_blend::WireEnd;
 pub use wire_fillet::DrawnFillet;
+pub use wire_modify::WireExtendOutcome;
+pub use wire_modify::WireFrame;
+pub use wire_modify::WirePick;
+pub use wire_modify::WireTrimOutcome;
 pub use wire_solve::Axis;
 pub use wire_solve::MAX_WIRE_LENGTH;
 pub use wire_solve::MAX_WIRE_ROWS;

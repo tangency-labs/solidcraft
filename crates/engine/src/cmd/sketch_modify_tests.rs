@@ -7534,3 +7534,169 @@ fn a_bad_translate_is_named_as_a_move_not_a_point() {
         assert!(e.contains("`translate` must be a move [x, y]"), "{cmd}: {e}");
     }
 }
+
+/// 3D sketch Trim on drawn 3D lines (#25678): shortens end pieces, splits middle pieces, trims
+/// vertical struts with 3D picks, cuts against 2D planar base curves, deletes uncrossed wires,
+/// and refuses 3D splines cleanly.
+#[test]
+fn trim_shortens_and_splits_3d_lines_against_3d_wires_and_planar_curves() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+
+    // 1. Cross two 3D lines at (50, 0, 20) and trim the overhanging end using a 2D [x, y] pick.
+    let beam = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 20], [100, 0, 20]]}))["curves"])[0].clone();
+    let _cross_a = ids(&run(&mut s, "sketch.line3d", json!({"points": [[50, -30, 20], [50, 30, 20]]}))["curves"])[0].clone();
+    let res = run(&mut s, "sketch.trim", json!({"curve": beam, "at": [80, 0]}));
+    assert_eq!(res["result"]["trimmed"], beam, "{res}");
+    assert_eq!(wire_fit(&s, &beam), vec![[0.0, 0.0, 20.0], [50.0, 0.0, 20.0]]);
+
+    // 2. Split a 3D line by trimming its middle piece between two crossing 3D lines.
+    let span = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, 50, 10], [90, 50, 10]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{span}.end")}));
+    let _cut1 = ids(&run(&mut s, "sketch.line3d", json!({"points": [[30, 30, 10], [30, 70, 10]]}))["curves"])[0].clone();
+    let _cut2 = ids(&run(&mut s, "sketch.line3d", json!({"points": [[60, 30, 10], [60, 70, 10]]}))["curves"])[0].clone();
+    let split = run(&mut s, "sketch.trim", json!({"curve": span, "at": [45, 50, 10]}));
+    assert_eq!(split["result"]["trimmed"], span, "{split}");
+    let created = ids(&split["created"]["wires"]);
+    assert_eq!(created.len(), 1, "{split}");
+    assert_eq!(wire_fit(&s, &span), vec![[0.0, 50.0, 10.0], [30.0, 50.0, 10.0]]);
+    assert_eq!(wire_fit(&s, &created[0]), vec![[60.0, 50.0, 10.0], [90.0, 50.0, 10.0]]);
+    // Fix on the original end moved to the created second piece.
+    assert!(
+        sketch(&s)
+            .wire_constraints
+            .iter()
+            .any(|c| matches!(&c.kind, solidcraft_sketch::WireConstraintKind::Fix { p, .. } if p.wire == created[0] && p.index == 1)),
+        "{:?}",
+        sketch(&s).wire_constraints
+    );
+
+    // 3. Dead-vertical 3D strut trimmed at its upper half using a 3D [x, y, z] pick.
+    let strut = ids(&run(&mut s, "sketch.line3d", json!({"points": [[-40, 0, 0], [-40, 0, 60]]}))["curves"])[0].clone();
+    let _brace = ids(&run(&mut s, "sketch.line3d", json!({"points": [[-60, 0, 30], [-20, 0, 30]]}))["curves"])[0].clone();
+    let trimmed_strut = run(&mut s, "sketch.trim", json!({"curve": strut, "at": [-40, 0, 50]}));
+    assert_eq!(trimmed_strut["result"]["trimmed"], strut, "{trimmed_strut}");
+    assert_eq!(wire_fit(&s, &strut), vec![[-40.0, 0.0, 0.0], [-40.0, 0.0, 30.0]]);
+
+    // 4. Hybrid skeleton: a 3D diagonal crossing a 2D base line on the XY plane is trimmed at it.
+    let _planar = ids(&run(&mut s, "sketch.line", json!({"points": [[-10, -40], [10, -40]], "infer": false}))["curves"])[0].clone();
+    let diag = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, -40, -20], [0, -40, 20]]}))["curves"])[0].clone();
+    let trimmed_diag = run(&mut s, "sketch.trim", json!({"curve": diag, "at": [0, -40, -10]}));
+    assert_eq!(trimmed_diag["result"]["trimmed"], diag, "{trimmed_diag}");
+    assert_eq!(wire_fit(&s, &diag), vec![[0.0, -40.0, 0.0], [0.0, -40.0, 20.0]]);
+
+    // 5. Uncrossed 3D line is deleted whole.
+    let lone = ids(&run(&mut s, "sketch.line3d", json!({"points": [[200, 0, 0], [220, 0, 10]]}))["curves"])[0].clone();
+    let del = run(&mut s, "sketch.trim", json!({"curve": lone, "at": [210, 0, 5]}));
+    assert_eq!(del["result"]["deleted"], lone, "{del}");
+    assert!(sketch(&s).wire_index(&lone).is_none());
+
+    // 6. 3D splines are refused cleanly.
+    let spline = ids(&run(&mut s, "sketch.spline3d", json!({"points": [[0, 100, 0], [20, 110, 10], [40, 100, 0]]}))["curves"])[0].clone();
+    let err = s.execute("sketch.trim", &json!({"curve": spline, "at": [20, 110, 10]})).unwrap_err().to_string();
+    assert!(err.contains("drawn 3D lines and arcs"), "{err}");
+}
+
+/// 3D sketch Trim on a drawn 3D arc keeps its exact circle and trims at a crossing 3D line (#25678).
+#[test]
+fn trim_trims_3d_arc_against_3d_line() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let arc = ids(&run(&mut s, "sketch.arc3d", json!({"start": [50, 0, 0], "through": [0, 0, 50], "end": [-50, 0, 0]}))["curves"])[0].clone();
+    let _cutter = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, -20, 50], [0, 20, 50]]}))["curves"])[0].clone();
+    let res = run(&mut s, "sketch.trim", json!({"curve": arc, "at": [-35, 0, 35]}));
+    assert_eq!(res["result"]["trimmed"], arc, "{res}");
+    let sk = sketch(&s);
+    let w = sk.wires.iter().find(|w| w.id == arc).unwrap();
+    let a = w.arc.expect("trimmed 3D arc stays an exact arc");
+    assert!((a.radius - 50.0).abs() < 1e-9 && a.center.len() < 1e-9, "{a:?}");
+    assert_eq!(wire_fit(&s, &arc)[0], [50.0, 0.0, 0.0]);
+    assert_eq!(wire_fit(&s, &arc)[2], [0.0, 0.0, 50.0]);
+}
+
+/// 3D sketch Extend on drawn 3D lines and arcs (#25678): single-curve extend to another 3D wire,
+/// to a 2D planar curve, to the default 50 mm reach, adding a segment from a joined end,
+/// two-curve 3D extend to a 3D intersection (refusing skew lines), and extending a 3D arc.
+#[test]
+fn extend_grows_3d_lines_and_arcs_to_3d_wires_and_planar_curves() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+
+    // 1. Free 3D line extends to meet a 3D wall line and joins there.
+    let stub = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 25], [30, 0, 25]]}))["curves"])[0].clone();
+    let _wall = ids(&run(&mut s, "sketch.line3d", json!({"points": [[80, -20, 25], [80, 20, 25]]}))["curves"])[0].clone();
+    let ext = run(&mut s, "sketch.extend", json!({"curve": stub, "at": [28, 0]}));
+    assert_eq!(ext["moved"], format!("{stub}.end"), "{ext}");
+    assert_eq!(wire_fit(&s, &stub), vec![[0.0, 0.0, 25.0], [80.0, 0.0, 25.0]]);
+
+    // 2. Vertical 3D line extends down to meet a 2D planar base line on the XY plane.
+    let _base = ids(&run(&mut s, "sketch.line", json!({"points": [[-20, 40], [20, 40]], "infer": false}))["curves"])[0].clone();
+    let drop = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, 40, 50], [0, 40, 15]]}))["curves"])[0].clone();
+    let ext2 = run(&mut s, "sketch.extend", json!({"curve": drop, "at": [0, 40, 16]}));
+    assert_eq!(ext2["moved"], format!("{drop}.end"), "{ext2}");
+    assert_eq!(wire_fit(&s, &drop), vec![[0.0, 40.0, 50.0], [0.0, 40.0, 0.0]]);
+
+    // 3. Extending a joined end leaves the corner in place and adds a new 3D line segment.
+    let corner_a = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, -50, 10], [20, -50, 10]]}))["curves"])[0].clone();
+    let _corner_b = ids(&run(&mut s, "sketch.line3d", json!({"points": [[20, -50, 10], [20, -30, 10]]}))["curves"])[0].clone();
+    let _stop = ids(&run(&mut s, "sketch.line3d", json!({"points": [[50, -60, 10], [50, -40, 10]]}))["curves"])[0].clone();
+    let ext3 = run(&mut s, "sketch.extend", json!({"curve": corner_a, "at": [19, -50, 10]}));
+    let added = ext3["moved"].as_str().unwrap().to_string();
+    assert_ne!(added, format!("{corner_a}.end"));
+    assert_eq!(wire_fit(&s, &corner_a), vec![[0.0, -50.0, 10.0], [20.0, -50.0, 10.0]]);
+    assert_eq!(wire_fit(&s, &added), vec![[20.0, -50.0, 10.0], [50.0, -50.0, 10.0]]);
+
+    // 4. Unobstructed 3D line grows by 50 mm along its direction.
+    let free = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, 100, 100], [10, 100, 100]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.extend", json!({"curve": free, "at": [9, 100, 100]}));
+    assert_eq!(wire_fit(&s, &free), vec![[0.0, 100.0, 100.0], [60.0, 100.0, 100.0]]);
+
+    // 5. Two-curve 3D extend grows both lines to their 3D meeting point and joins them.
+    let p_a = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 80], [20, 0, 80]]}))["curves"])[0].clone();
+    let p_b = ids(&run(&mut s, "sketch.line3d", json!({"points": [[40, -30, 80], [40, -10, 80]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.extend", json!({"curves": [p_a, p_b]}));
+    assert_eq!(wire_fit(&s, &p_a), vec![[0.0, 0.0, 80.0], [40.0, 0.0, 80.0]]);
+    assert_eq!(wire_fit(&s, &p_b), vec![[40.0, -30.0, 80.0], [40.0, 0.0, 80.0]]);
+
+    // 6. Two skew 3D lines that do not meet in 3D are refused cleanly.
+    let skew_a = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 200], [10, 0, 200]]}))["curves"])[0].clone();
+    let skew_b = ids(&run(&mut s, "sketch.line3d", json!({"points": [[30, 0, 210], [30, 10, 210]]}))["curves"])[0].clone();
+    let err = s.execute("sketch.extend", &json!({"curves": [skew_a, skew_b]})).unwrap_err().to_string();
+    assert!(err.contains("do not meet in 3D"), "{err}");
+
+    // 7. A 3D arc extends along its circle to meet a crossing 3D line.
+    let arc = ids(
+        &run(&mut s, "sketch.arc3d", json!({"start": [50, 200, 0], "through": [35.3553390593, 200, 35.3553390593], "end": [0, 200, 50]}))["curves"]
+    )[0]
+    .clone();
+    let _arc_stop = ids(&run(&mut s, "sketch.line3d", json!({"points": [[-50, 190, 0], [-50, 210, 0]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.extend", json!({"curve": arc, "at": [0, 200, 50]}));
+    assert_eq!(wire_fit(&s, &arc)[2], [-50.0, 200.0, 0.0]);
+}
+
+/// 3D Trim and Extend preview helpers return world polylines matching what the commands do (#25678).
+#[test]
+fn trim_and_extend_3d_previews_match_execution() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let sid = s.active_sketch.unwrap();
+    let line = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 40], [100, 0, 40]]}))["curves"])[0].clone();
+    let _cutter = ids(&run(&mut s, "sketch.line3d", json!({"points": [[60, -20, 40], [60, 20, 40]]}))["curves"])[0].clone();
+    let _stop = ids(&run(&mut s, "sketch.line3d", json!({"points": [[130, -20, 40], [130, 20, 40]]}))["curves"])[0].clone();
+
+    let trim_pv =
+        crate::cmd::trim_wire_piece(&s, sid, &line, solidcraft_sketch::WirePick::World(solidcraft_kernel::api::record::Vec3::new(80.0, 0.0, 40.0)))
+            .expect("trim preview for 3D wire");
+    assert_eq!(trim_pv.first().copied(), Some(solidcraft_kernel::api::record::Vec3::new(60.0, 0.0, 40.0)));
+    assert_eq!(trim_pv.last().copied(), Some(solidcraft_kernel::api::record::Vec3::new(100.0, 0.0, 40.0)));
+
+    let ext_pv = crate::cmd::extend_wire_preview(
+        &s,
+        sid,
+        &line,
+        solidcraft_sketch::WirePick::World(solidcraft_kernel::api::record::Vec3::new(95.0, 0.0, 40.0)),
+    )
+    .expect("extend preview for 3D wire");
+    assert_eq!(ext_pv.first().copied(), Some(solidcraft_kernel::api::record::Vec3::new(100.0, 0.0, 40.0)));
+    assert_eq!(ext_pv.last().copied(), Some(solidcraft_kernel::api::record::Vec3::new(130.0, 0.0, 40.0)));
+}

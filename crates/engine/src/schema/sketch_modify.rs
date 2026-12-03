@@ -37,13 +37,14 @@ use serde_json::{Value, json};
 use solidcore_record::Vec2;
 use solidcraft_doc::Expr;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_sketch::PatternAlignment;
 
 use super::check::whole;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
 use super::sketch_shapes::Created;
-use super::types::{Direction2, LengthExpr, Move2, Point2, StringList};
+use super::types::{Direction2, LengthExpr, Move2, Point2, Point3, StringList};
 use crate::params::{self, expr, num, str_};
 
 /// The most copies a pattern makes, as `sketch.pattern.*` and the handlers' limits have it.
@@ -293,6 +294,43 @@ fn corner_forms(schema: &mut Schema) {
 // ---------------------------------------------------------------------------------------------
 // Trim, break, extend
 
+/// A point in mm: `[x, y]` on the sketch plane, or `[x, y, z]` in world space (for 3D sketch
+/// curves).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PickPoint {
+    /// On the sketch plane, `[x, y]` in mm.
+    Plane(Vec2),
+    /// In world space, `[x, y, z]` in mm.
+    World(Vec3),
+}
+
+impl PickPoint {
+    fn read_value(v: &Value) -> Option<Self> {
+        params::vec3(v).map(Self::World).or_else(|| params::vec2(v).map(Self::Plane))
+    }
+
+    fn read(p: &Value, key: &str, msg: &str) -> Read<Option<Self>> {
+        match p.get(key) {
+            None => Ok(None),
+            Some(v) => Self::read_value(v).map(Some).ok_or_else(|| msg.to_string()),
+        }
+    }
+}
+
+impl JsonSchema for PickPoint {
+    fn schema_name() -> Cow<'static, str> {
+        "SketchPickPoint".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let p2 = generator.subschema_for::<Point2>();
+        let p3 = generator.subschema_for::<Point3>();
+        json_schema!({
+            "description": "A point in mm: [x, y] on the sketch plane, or [x, y, z] in world space for a 3D sketch curve.",
+            "anyOf": [p2, p3]
+        })
+    }
+}
+
 /// Remove the piece between the nearest boundaries around the pick. Crossings with other curves
 /// and points constrained onto the curve are boundaries. With no boundaries the whole curve goes.
 /// Trimming a curve that has offsets, or a piece of an offset's copy, releases the offset into
@@ -304,10 +342,11 @@ pub struct TrimParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub curve: Option<String>,
-    /// A point on the piece to remove, in mm.
+    /// A point on the piece to remove, in mm (`[x, y]` on the sketch plane, or `[x, y, z]` in
+    /// world space for a 3D sketch curve).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point2")]
-    pub at: Option<Vec2>,
+    #[schemars(with = "PickPoint")]
+    pub at: Option<PickPoint>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -319,7 +358,7 @@ fn trim_required(schema: &mut Schema) {
 
 impl TrimParams {
     fn read(p: &Value) -> Read<Self> {
-        let at = point(p, "at", "`at` must be a point [x, y]")?;
+        let at = PickPoint::read(p, "at", "`at` must be a point [x, y]")?;
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
         Ok(TrimParams { curve, at, sketch })
@@ -416,9 +455,9 @@ impl BreakParams {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtendAt {
     /// One curve: a point near the end to extend.
-    End(Vec2),
+    End(PickPoint),
     /// Two curves: one point per curve, naming the end of it to grow.
-    Ends([Vec2; 2]),
+    Ends([PickPoint; 2]),
 }
 
 impl JsonSchema for ExtendAt {
@@ -426,9 +465,9 @@ impl JsonSchema for ExtendAt {
         "ExtendAt".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let at = generator.subschema_for::<Point2>();
+        let at = generator.subschema_for::<PickPoint>();
         json_schema!({
-            "description": "With `curve`: a point near the end to extend, [x, y] in mm. With `curves`: one point per curve, [[x, y], [x, y]].",
+            "description": "With `curve`: a point near the end to extend, [x, y] or [x, y, z] in mm. With `curves`: one point per curve.",
             "anyOf": [at, {"type": "array", "items": at, "minItems": 2, "maxItems": 2}]
         })
     }
@@ -479,8 +518,9 @@ impl ExtendParams {
             let at = match p.get("at") {
                 None => None,
                 Some(v) => {
-                    let ends = v.as_array().filter(|a| a.len() == 2).and_then(|a| a.iter().map(params::vec2).collect::<Option<Vec<Vec2>>>());
-                    match ends.map(<[Vec2; 2]>::try_from) {
+                    let ends =
+                        v.as_array().filter(|a| a.len() == 2).and_then(|a| a.iter().map(PickPoint::read_value).collect::<Option<Vec<PickPoint>>>());
+                    match ends.map(<[PickPoint; 2]>::try_from) {
                         Some(Ok(two)) => Some(ExtendAt::Ends(two)),
                         _ => return Err("with `curves`, `at` is one point per curve: [[x,y],[x,y]]".to_string()),
                     }
@@ -489,7 +529,7 @@ impl ExtendParams {
             let sketch = sketch_of(p)?;
             return Ok(ExtendParams { curve: None, curves: Some(ids), at, sketch });
         }
-        let at = point(p, "at", "`at` must be a point [x, y]")?.map(ExtendAt::End);
+        let at = PickPoint::read(p, "at", "`at` must be a point [x, y]")?.map(ExtendAt::End);
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
         Ok(ExtendParams { curve, curves: None, at, sketch })
