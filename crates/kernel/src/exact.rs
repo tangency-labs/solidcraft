@@ -5,10 +5,12 @@
 //! Out, a body's record is given as it is: its vertices, edges and faces in the record's order,
 //! each on its labelled curve or surface, with its pcurves where they are in that surface's own
 //! (u, v). A round face on its NURBS form is given as the analytic surface it is, without
-//! pcurves (they are on the form), and an edge on a circle's or ellipse's form without its
-//! interval (its vertices say where it runs), as the STEP writer writes them. A face whose record
-//! (u, v) are a net's (a ball patch, a blend by its definition, a torus whose tube reaches its
-//! axis) is given as that net with its pcurves, and its label is lost.
+//! pcurves (they are on the form), on the side and with its bounds about that surface's own
+//! natural normal (the record's are about the form's, which may point the other way), and an
+//! edge on a circle's or ellipse's form without its interval (its vertices say where it runs), as
+//! the STEP writer writes them. A face whose record (u, v) are a net's (a ball patch, a blend by
+//! its definition, a torus whose tube reaches its axis), or whose surface's normal can't be told
+//! against its form's, is given as that net with its pcurves, and its label is lost.
 //!
 //! In, an exact body is assembled by solidcore's assembly stage (`solidcore_step::assembly`),
 //! the code every body read from a file goes through: seams, NURBS forms, tolerances measured
@@ -73,7 +75,14 @@ pub fn exact_of(record: &Brep) -> Result<ExactBody> {
     }
     let mut faces = Vec::with_capacity(record.faces.len());
     for (i, f) in record.faces.iter().enumerate() {
-        let on_net = solidcore_step::write::topology::as_form(f, record.tolerance);
+        // A shell's side and the loops are about the face's form; a label given in its place is
+        // used on the side its own natural normal is, the form's turned where the form turns it
+        // over, and its bounds run about that normal. A label whose normal can't be told against
+        // the form's (a revolution) is given as the form's net.
+        let net = solidcore_step::write::topology::as_form(f, record.tolerance);
+        let turns = if f.nurbs.is_some() && !net { solidcore_ops::label::form_turns(f) } else { Some(false) };
+        let on_net = net || turns.is_none();
+        let turned = turns.unwrap_or(false);
         let surface = match (&f.surface, &f.nurbs) {
             (_, Some(net)) if on_net => net.clone(),
             // The rest of the faces on a form of their own are given as what they are; a
@@ -86,21 +95,25 @@ pub fn exact_of(record: &Brep) -> Result<ExactBody> {
             .loops
             .iter()
             .map(|l| match l {
-                Loop::Edges { edges } => ExactBound::Edges {
-                    uses: edges
+                Loop::Edges { edges } => {
+                    let mut uses: Vec<ExactUse> = edges
                         .iter()
                         .map(|u| ExactUse {
                             edge: u.edge,
-                            forward: u.forward,
+                            forward: u.forward != turned,
                             // A pcurve over an edge's NURBS form is not one over its curve.
                             pcurve: (pcurves && record.edges.get(u.edge as usize).is_some_and(|e| e.nurbs.is_none())).then(|| u.pcurve.clone()),
                         })
-                        .collect(),
-                },
+                        .collect();
+                    if turned {
+                        uses.reverse();
+                    }
+                    ExactBound::Edges { uses }
+                }
                 Loop::Vertex { vertex } => ExactBound::Vertex { vertex: *vertex },
             })
             .collect();
-        let forward = side.get(i).copied().flatten().ok_or_else(|| refused("a face no shell uses"))?;
+        let forward = side.get(i).copied().flatten().ok_or_else(|| refused("a face no shell uses"))? != turned;
         faces.push(ExactFace { id: i as u64, surface, forward, bounds, outer: None });
     }
     Ok(ExactBody {
@@ -127,7 +140,7 @@ fn kind_of(record: &Brep) -> ExactKind {
 
 /// The record an exact body assembles into, and where each of its faces and edges came from.
 pub fn assemble(exact: &ExactBody) -> Result<(Brep, ExactAssembled)> {
-    let trims = solidcraft_smlib::pcurves::SmlibImportTrims;
+    let trims = solidcore_ops::isolated::pcurves::SmlibImportTrims;
     let mut asm = Assembly::new(exact.tolerance, Some(&trims));
     for p in &exact.vertices {
         asm.add_vertex(*p).map_err(refused)?;

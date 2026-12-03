@@ -3,8 +3,9 @@
 //! are kept (and reported as redundant) or not added at all; only constraints that conflict
 //! with the sketch are refused.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -313,8 +314,87 @@ fn a_radius_dimension_on_an_exact_half_circle_is_driving_not_redundant() {
     assert!(centre.y.abs() < 1e-9, "the centre left the chord: {centre:?}");
 }
 
+/// #21119: the radius of an exact half circle and the arc's own geometry already put its centre
+/// on the chord: the radius says how far the centre is from the ends, and the ends are the
+/// line's, so the centre is on the chord. A constraint that says so again is redundant, and it
+/// says what determines it.
+#[test]
+fn a_centre_on_the_chord_of_an_exact_half_circle_is_redundant() {
+    let mut s = half_circle([10.0, 10.0]);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius"}));
+    assert_ne!(r["redundant"], true, "{r}");
+    let before = report(&s);
+    assert_eq!(before.dof, 0, "{before:?}");
+    // The centre on the chord of the line.
+    let c = run(&mut s, "sketch.constraint.coincident", json!({"a": "l1", "b": "a1.center"}));
+    assert_eq!(c["redundant"], true, "{c}");
+    assert!(!c["determined_by"].as_array().is_none_or(Vec::is_empty), "{c}");
+    // The constraint removes no degree of freedom: the sketch is as constrained as it was, and
+    // the sketch's report names the constraint as the redundant one it is.
+    let rep = report(&s);
+    assert_eq!(rep.dof, before.dof, "{rep:?}");
+    assert_eq!(rep.redundant, vec![c["constraint"].as_str().unwrap().to_string()], "{rep:?}");
+}
+
+/// #21119: two half circles that share a centre, each with a driving radius dimension. The
+/// centre lies on the chord of both, so both radii are at a turning point; the analysis lifts
+/// the centre off the chords to read their rows, and the lift of a centre is the sum of the
+/// lifts of the arcs that use it. The second radius dimension drives as well.
+#[test]
+fn a_radius_dimension_on_each_of_two_arcs_that_share_a_centre_is_driving() {
+    let mut s = new_sketch();
+    // A line, and the half circle over it.
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [10, 0], "start": [20, 0], "end": [0, 0]}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 20}));
+    // A line across it, and the half circle over that line, with the same centre.
+    run(&mut s, "sketch.line", json!({"points": [[10, -10], [10, 10]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": "a1.center", "start": [10, 10], "end": [10, -10]}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l2", "mode": "vertical"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 20}));
+    // The second arc's radius first: both arcs are on their chord then, and the lift the
+    // analysis makes is the one of both.
+    run(&mut s, "sketch.dimension", json!({"entities": ["a2"], "type": "radius"}));
+    let r1 = run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius"}));
+    assert_ne!(r1["redundant"], true, "{r1}");
+    assert_ne!(r1["driven"], true, "{r1}");
+    let rep = report(&s);
+    assert!(rep.ok(), "{rep:?}");
+    assert!(rep.redundant.is_empty(), "{rep:?}");
+}
+
+/// #21119: two half circles that share a centre, with chords that are not perpendicular. The
+/// lifts of the arcs that use the centre add up, and the sum can be parallel to one of the
+/// chords: the centre would stay on that chord, where the radius of the arc over it is at a
+/// turning point again, and the radius dimension on it would be called redundant. The centre
+/// leaves every chord it lies on, and the radius dimension on the first arc drives.
+#[test]
+fn a_radius_dimension_on_an_arc_whose_shared_centre_lifts_onto_its_chord_is_driving() {
+    let mut s = new_sketch();
+    // The line of the first chord, and the half circle over it: the centre at the origin, the
+    // radius 8.
+    run(&mut s, "sketch.line", json!({"points": [[-8, 0], [8, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [8, 0], "end": [-8, 0]}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 16}));
+    // The half circle over the line from (-8, 6) to (8, -6), with the same centre: its radius
+    // is 10 and its chord is not perpendicular to the first one.
+    run(&mut s, "sketch.arc.center_point", json!({"center": "a1.center", "start": [-8, 6], "end": [8, -6]}));
+    // The second arc's radius first: both arcs are on their chord then, and the lift the
+    // analysis makes is the one of both.
+    run(&mut s, "sketch.dimension", json!({"entities": ["a2"], "type": "radius"}));
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius"}));
+    assert_ne!(r["redundant"], true, "{r}");
+    assert_ne!(r["driven"], true, "{r}");
+    let rep = report(&s);
+    assert!(rep.ok(), "{rep:?}");
+    assert!(rep.redundant.is_empty(), "{rep:?}");
+}
+
 /// The same arc a hair off its chord: the radius dimension was a driving one there already, and
-/// it stays one (#21119).
+/// it stays one (#21119). The arc measures 10.000125 mm and its centre is 0.05 mm off the
+/// chord.
 #[test]
 fn a_radius_dimension_on_a_near_half_circle_stays_driving() {
     let mut s = half_circle([9.0, 10.0]);
@@ -325,10 +405,14 @@ fn a_radius_dimension_on_a_near_half_circle_stays_driving() {
     assert!(rep.ok(), "{rep:?}");
     assert_eq!(rep.dof, 0, "{rep:?}");
     assert!((r["measured"].as_f64().unwrap_or(0.0) - 10.000125).abs() < 1e-9, "{r}");
+    let (centre, radius) = arc_centre_radius(&sketch(&s), "a1");
+    assert!((radius - 10.000125).abs() < 1e-7, "the radius moved: {radius}");
+    assert!((centre.y.abs() - 0.05).abs() < 1e-6, "the centre moved off its chord: {centre:?}");
 }
 
 /// A value typed for the radius of an exact half circle is accepted: the centre moves off the
-/// chord and the arc keeps the line's two ends (#21119).
+/// chord and the arc keeps the line's two ends (#21119). The centre leaves the chord by
+/// sqrt(12² − 10²) = 6.63325 mm, the height of the arc's triangle.
 #[test]
 fn a_radius_value_on_an_exact_half_circle_moves_the_centre_off_the_chord() {
     let mut s = half_circle([10.0, 10.0]);
@@ -338,7 +422,7 @@ fn a_radius_value_on_an_exact_half_circle_moves_the_centre_off_the_chord() {
     assert_eq!(rep.dof, 0, "{rep:?}");
     let (centre, radius) = arc_centre_radius(&sketch(&s), "a1");
     assert!((radius - 12.0).abs() < 1e-7, "the radius did not take: {radius}");
-    assert!(centre.y.abs() > 1e-6, "the centre stayed on the chord: {centre:?}");
+    assert!((centre.y.abs() - 44.0_f64.sqrt()).abs() < 1e-6, "the centre is not 6.63325 off the chord: {centre:?}");
     let (start, end) = arc_ends(&sketch(&s), "a1");
     assert!((start.x - 20.0).abs() < 1e-7 && (start.y).abs() < 1e-7, "the start left the line: {start:?}");
     assert!(end.x.abs() < 1e-7 && end.y.abs() < 1e-7, "the end left the line: {end:?}");

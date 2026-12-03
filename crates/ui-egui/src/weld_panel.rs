@@ -340,7 +340,7 @@ pub enum WeldPanelEvent {
 }
 
 pub(super) fn tr(id: &str) -> &str {
-    solidcraft_ui_text::tr(id)
+    solidcraft_ui_text::tr_by_id(id)
 }
 
 #[cfg(test)]

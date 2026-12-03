@@ -91,7 +91,7 @@ pub(crate) fn paint_size_figure(ui: &mut egui::Ui, tokens: &Tokens, figure: Size
     // The caller supplies layout points; reject invalid sizes before allocating or painting.
     let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
     let (rect, response) = ui.allocate_exact_size(vec2(width, width * 120.0 / 176.0), Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, ui.is_enabled(), solidcraft_ui_text::tr("ui.weld.size.sketch")));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, ui.is_enabled(), tr!("ui.weld.size.sketch")));
     if width == 0.0 || !ui.is_rect_visible(rect) {
         return FigureResponse { response, focus: None };
     }
@@ -205,7 +205,7 @@ impl Drawing<'_> {
         let font_size = self.tokens.font_body.max(self.tokens.font_body * self.scale);
         let mut job = egui::text::LayoutJob::default();
         job.append(
-            solidcraft_ui_text::tr(&format!("ui.weld.dim.{text}")),
+            solidcraft_ui_text::tr_by_id(&format!("ui.weld.dim.{text}")),
             0.0,
             TextFormat { font_id: FontId::monospace(font_size), color: self.tokens.text, italics: true, ..Default::default() },
         );

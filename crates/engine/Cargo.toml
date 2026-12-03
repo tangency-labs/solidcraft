@@ -1,4 +1,6 @@
 [package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
 name = "solidcraft-engine"
 description = "SolidCraft engine: the session, the command registry (everything is a command), undo/redo and selection"
 version.workspace = true
@@ -23,6 +25,9 @@ param-audit = []
 # (docs/privacy.md, `src/usage.rs`). Off: nothing is counted.
 usage-stats = []
 solver-profiling = ["solidcraft-sketch/solver-profiling"]
+# Lets a test stop the clock its plugin calls' time limits read (`plugin::AppState::set_time_limit_clock_stopped`).
+# Enable it only as a dev-dependency.
+test-support = ["craft-plugin/test-support", "craft-plugin-wasm?/test-support"]
 # Compile the profiler in (solidcraft-profile/enabled): every app turns it on by default, so any
 # build can be profiled; it records only once switched on (SOLIDCRAFT_PROFILE=1, the CLI's
 # --profile, the app's preference, diagnostics.profile).
@@ -41,6 +46,15 @@ name = "sketch_target_bench"
 required-features = ["solver-profiling"]
 
 [dependencies]
+solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-fabrication = { workspace = true }
+solidcraft-feature-frames = { workspace = true }
+solidcraft-feature-holes = { workspace = true }
+solidcraft-feature-shaft-spline = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
+solidcraft-feature-mesh-fit = { workspace = true }
+solidcraft-feature-plastic = { workspace = true }
+solidcraft-feature-drawing = { workspace = true }
 craft-plugin = { workspace = true }
 solidcraft-viewport = { workspace = true }
 # The printed look of an inserted circuit board (src/cmd/board_layers.rs): its layers drawn
@@ -56,6 +70,7 @@ solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
+solidcraft-feature-cam = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-dynamics = { workspace = true }
 solidcraft-io = { workspace = true }
@@ -75,19 +90,25 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 toml_edit = "0.25"
 schemars = { workspace = true }
+semver = { workspace = true }
 serde_path_to_error = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+# The tests' `json!`: the value serde_json::json! gives, compiled to far less code (the tests
+# hold over 60,000 of them; crates/derive/src/json.rs).
+solidcraft-derive = { workspace = true }
+# The engine's own tests may stop a plugin call's time-limit clock.
+craft-plugin = { workspace = true, features = ["test-support"] }
 solidcraft-profile = { workspace = true, features = ["enabled"] }
 # Model-cache tests also run in a source tarball build (no git commit).
 solidcraft-io = { workspace = true, features = ["dxf-legacy-baseline-tests", "trust-unknown-source"] }
 # Normal CI exercises profiling assertions without enabling the production feature.
 solidcraft-sketch = { workspace = true, features = ["solver-profiling", "test-font-gate"] }
 # Sheet metal tests read the joints of a sheet made from surfaces.
-solidcraft-develop = { workspace = true }
+solidcraft-feature-sheet-metal = { workspace = true }
 # Render-job tests that check exact native RAM-ledger totals own their ledger.
 solidcraft-render = { workspace = true, features = ["test-support"] }
 # Sheet PDF tests inflate the pages' content to read them back.
@@ -110,6 +131,20 @@ required-features = ["raytrace-cpu"]
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 # Component-model sandbox; no WASI, cache deserialization, network or process imports.
 craft-plugin-wasm = { workspace = true, optional = true }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+# Every shipped app ships stripped and carries a symbol index for its crash reports instead
+# (src/crash_symbols.rs, docs/crash-reports.md): capture the frames' addresses, read the index, and
+# demangle the names it holds.
+backtrace = "0.3"
+flate2 = "1"
+rustc-demangle = "0.1"
+# Shared GitHub fetches for plugin installation and desktop updates.
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
+craft-plugin-wasm = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 wat = "1"
