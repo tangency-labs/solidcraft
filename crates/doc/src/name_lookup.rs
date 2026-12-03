@@ -649,11 +649,15 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     }
     // The reference's own point names one piece only: at a vertex two pieces share it, and every
     // piece then takes its own middle, so the blend receives each piece as its own pick.
+    // A free end also touches edges outside the chain. Keep the saved point only when
+    // it is clear of both ends, regardless of whether the body's bounds changed.
     let on: Vec<bool> = pieces.iter().map(|&i| on_curve(i)).collect();
     let named_by_pick = on.iter().filter(|on| **on).count() == 1;
     let mut hits = Vec::new();
     for (&i, on_curve_it) in pieces.iter().zip(&on) {
-        let on_point = *on_curve_it && named_by_pick;
+        let clear_of_ends =
+            topology.edge_vertices(i).is_some_and(|ends| ends.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(|p| p.dist(near) > reach)));
+        let on_point = *on_curve_it && named_by_pick && clear_of_ends;
         let point = if on_point { near } else { solidcraft_kernel::edge_middle(&b.body, i).ok().flatten()? };
         hits.push(EdgeHit { edge: i, point, verified: false, on_point });
     }
@@ -2726,6 +2730,22 @@ mod tests {
             assert_ne!(hits[0].edge, hits[1].edge);
             for hit in hits {
                 assert!(solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).unwrap().unwrap() < 1e-6);
+            }
+        }
+        // At either free end only one chain piece is in reach, but unrelated box
+        // edges also meet there. Each returned pick must select its own piece alone.
+        for pick in [Vec3::new(10., 0., 4.), Vec3::new(0., 6., 4.)] {
+            let hits = recover_split_edge(&body, name, pick).expect("the whole connected chain");
+            assert_eq!(hits.len(), 2);
+            for hit in hits {
+                assert!(!hit.on_point);
+                assert_ne!(hit.point, pick);
+                assert!(solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).unwrap().unwrap() < 1e-6);
+                for other in 0..body.body.topology().edge_count() {
+                    if other != hit.edge {
+                        assert!(solidcraft_kernel::edge_distance(&body.body, other, hit.point).unwrap().unwrap() > pick_reach(&body));
+                    }
+                }
             }
         }
         assert!(recover_split_edge(&body, name, Vec3::new(f64::NAN, 0., 0.)).is_none());
