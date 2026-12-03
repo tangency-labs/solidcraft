@@ -726,6 +726,69 @@ fn text_parameter_commands_accept_mixed_case_units() {
     assert_eq!(r["text"], "TAG-C");
 }
 
+/// #26038: a text parameter typed as a words expression that reads a count (`"STRIP-" + k`) keeps
+/// the expression and follows the count. `parameters.add`, `parameters.change`, `parameters.list`
+/// and `expr.evaluate` show what it comes to now; a rename follows into it, deleting the count is
+/// refused, and it saves, exports and imports as an expression. A name it can't read is refused
+/// and adds nothing, and other text stays as typed.
+#[test]
+fn a_text_parameter_built_from_a_count_follows_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+    let r = run(&mut s, "parameters.add", json!({"name": "code", "expression": "\"STRIP-\" + k", "unit": "text"}));
+    assert_eq!((r["unit"].as_str(), r["text"].as_str()), (Some("text"), Some("STRIP-4")), "{r}");
+    let r = run(&mut s, "parameters.add", json!({"name": "padded", "expression": "'STRIP-' + number(k, 1)", "unit": "text"}));
+    assert_eq!(r["text"], "STRIP-4.0", "{r}");
+
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "5"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    let code = row(&list, "code");
+    assert_eq!((code["expression"].as_str(), code["text"].as_str()), (Some("\"STRIP-\" + k"), Some("STRIP-5")), "{code}");
+    assert_eq!(code["uses"], json!(["k"]), "{code}");
+    assert!(code.get("error").is_none_or(Value::is_null), "{code}");
+    assert_eq!(row(&list, "padded")["text"], "STRIP-5.0", "{list}");
+    let k_users = row(&list, "k")["used_by"].clone();
+    assert!(k_users.as_array().is_some_and(|u| u.iter().any(|n| n == "code") && u.iter().any(|n| n == "padded")), "{k_users}");
+
+    // Changing the text parameter itself replies with what it comes to; if() and the
+    // comparisons work inside number().
+    let r = run(&mut s, "parameters.change", json!({"name": "code", "expression": "'STRIP-' + number(if(gt(k, 3), k * 2, k), 0)"}));
+    assert_eq!(r["text"], "STRIP-10", "{r}");
+    let r = run(&mut s, "expr.evaluate", json!({"unit": "text", "expression": "'STRIP-' + number(k + 1, 0)"}));
+    assert_eq!((r["ok"].as_bool(), r["kind"].as_str(), r["text"].as_str()), (Some(true), Some("text"), Some("STRIP-6")), "{r}");
+    assert_eq!(r["references"], json!(["k"]), "{r}");
+    let r = run(&mut s, "expr.evaluate", json!({"unit": "text", "expression": "'STRIP-' + nope"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("nope")), "{r}");
+
+    // A rename follows into the expression; deleting the count is refused while texts read it.
+    run(&mut s, "parameters.rename", json!({"name": "k", "new_name": "n"}));
+    assert_eq!(s.doc.text_param("code").unwrap().text, "'STRIP-' + number(if(gt(n, 3), n * 2, n), 0)");
+    let e = err(&mut s, "parameters.delete", json!({"name": "n"}));
+    assert!(e.contains("parameter code") && e.contains("parameter padded"), "{e}");
+
+    // A name it can't read is refused and adds nothing.
+    let e = err(&mut s, "parameters.add", json!({"name": "bad", "expression": "'STRIP-' + nope", "unit": "text"}));
+    assert!(e.contains("nope"), "{e}");
+    assert!(s.doc.text_param("bad").is_none());
+    // Text that is not such an expression stays as typed, as before.
+    for (name, typed) in [("t1", "STRIP-4"), ("t2", "n"), ("t3", "concat(\"STRIP-\", n)"), ("t4", "'n + 1'")] {
+        let r = run(&mut s, "parameters.add", json!({"name": name, "expression": typed, "unit": "text"}));
+        assert_eq!(r["text"], solidcraft_doc::text_params::unquote(typed), "{typed}: {r}");
+        assert!(!s.doc.text_param(name).unwrap().built, "{typed}");
+    }
+
+    // Saved and reopened, or exported and imported, it is still built from the count.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let r = row(&run(&mut reopened, "parameters.list", json!({})), "code").clone();
+    assert_eq!(r["text"], "STRIP-10", "{r}");
+    let csv = run(&mut s, "parameters.export", json!({"format": "csv"}))["text"].as_str().unwrap_or_default().to_string();
+    let mut fresh = Session::default();
+    run(&mut fresh, "parameters.import", json!({"text": csv}));
+    run(&mut fresh, "parameters.change", json!({"name": "n", "expression": "2"}));
+    assert_eq!(row(&run(&mut fresh, "parameters.list", json!({})), "code")["text"], "STRIP-2");
+}
+
 /// Two triangles joined by three links (a b c, d e f; links a–d, b–e, c–f), a on the origin,
 /// a–b horizontal, every distance a dimension: the construction leaves it to the iteration.
 /// Returns the session, the sketch feature and the nine dimensions' parameters.
