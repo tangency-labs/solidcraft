@@ -1138,6 +1138,69 @@ fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
     }
 }
 
+#[test]
+fn old_extruded_rim_projections_keep_their_arcs_and_offsets() {
+    let mut doc = Document::default();
+    let mut section = Sketch::new();
+    for (id, radius) in [("c1", 6.), ("c2", 9.), ("c3", 15.)] {
+        section.add_circle(Vec2::ZERO, radius, Some(0), Some(id)).unwrap();
+    }
+    let sketch = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: section }, None).unwrap();
+    let extrude = |loops, distance, operation| {
+        serde_json::from_value(serde_json::json!({
+            "type": "extrude", "sketch": sketch, "profiles": {"type": "curves", "loops": loops},
+            "extent": {"distance": distance}, "operation": operation
+        }))
+        .unwrap()
+    };
+    let plate = doc.add_feature(extrude(vec![["c3"], ["c2"], ["c1"]], "4", "new_body"), None).unwrap();
+    let wall = doc.add_feature(extrude(vec![["c2"]], "11", "join"), None).unwrap();
+    let mut lug = Sketch::new();
+    for (y, z, sign, cap) in [(9., 11., 1., format!("F{wall}:top")), (-9., 4., -1., format!("F{plate}:top#[F{plate}:side:c3]"))] {
+        // The old wall name used the inner circle's ID for both halves of the outer wall.
+        let source = LinkSource::Edge { body: "Body1".into(), at: Vec3::new(0., y, z) };
+        let arc = LinkGeom::Arc { c: Vec2::ZERO, a: Vec2::new(sign * 9., 0.), b: Vec2::new(-sign * 9., 0.) };
+        let link = lug.add_link(LinkKind::Project, source, &[arc]).unwrap();
+        lug.links.last_mut().unwrap().edge_name = Some(format!("{cap}|F{wall}:side:c1#2"));
+        let source_id = lug.curves[lug.link_curves(&link)[0]].id.clone();
+        let offset = lug.add_arc(Vec2::ZERO, Vec2::new(sign * 10., 0.), Vec2::new(-sign * 10., 0.), [None; 3], None).unwrap();
+        lug.offsets.push(solidcraft_sketch::OffsetChain {
+            sources: vec![(source_id, true)],
+            outputs: vec![lug.curves[offset].id.clone()],
+            distance: -1.0,
+            closed: false,
+            topology: None,
+        });
+    }
+    let lug = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: lug }, None).unwrap();
+    let reopened = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&reopened);
+    assert!(model.result(lug).unwrap().error.is_none(), "{:?}", model.result(lug));
+    let state = model.state();
+    let solved = state.sketches.iter().find(|s| s.feature == lug).expect("the projected sketch should rebuild");
+    assert_eq!(solved.sketch.offsets.len(), 2);
+    for offset in &solved.sketch.offsets {
+        for (id, radius) in [(&offset.sources[0].0, 9.), (&offset.outputs[0], 10.)] {
+            let geom = solved.sketch.curve_link_geom(solved.sketch.curve_index(id).unwrap()).unwrap();
+            assert!(
+                matches!(geom, LinkGeom::Arc { c, a, b } if (a.dist(c) - radius).abs() < 1e-8 && (b.dist(c) - radius).abs() < 1e-8),
+                "{id}: {geom:?}"
+            );
+        }
+    }
+
+    // A point off the rim still projects to the same place in XY. It cannot confirm the edge.
+    let mut moved = reopened;
+    let crate::FeatureKind::Sketch { sketch, .. } = &mut moved.feature_mut(lug).unwrap().kind else { panic!("a sketch") };
+    let LinkSource::Edge { at, .. } = &mut sketch.links[0].source else { panic!("an edge") };
+    at.z += 0.01;
+    let mut model = crate::Model::new();
+    model.evaluate(&moved);
+    let result = model.result(lug).unwrap();
+    assert!(result.lost_projections.as_ref().is_some_and(|links| links.iter().any(|link| link.curves.iter().any(|id| id == "a1"))), "{result:?}");
+}
+
 /// #21739: a 360° revolve saved by 0.45 had its turned seam side faces named after the wrong
 /// profile line (e.g. `l7` instead of `l2`), qualified by adjacent faces (`F2:side:l7#[F2:side:l4,F2:side:l3]|F2:side:l3`).
 /// In 0.48, each side face is named cleanly after its true profile line (`l2`), but the stored 0.45
