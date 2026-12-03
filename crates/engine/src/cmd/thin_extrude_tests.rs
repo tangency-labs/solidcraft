@@ -451,28 +451,92 @@ fn rod_with_slanted_groove(s: &mut Session, rod: f64, depth: f64) {
     run(s, "solid.extrude", cut);
 }
 
+/// The length of the island-side floor loop of [`rod_with_slanted_groove`]'s groove cut to the
+/// floor r `floor`, integrated from the curves' own equations: the island's edge in the sketch is
+/// the track pulled in by the half width 0.5 (its arcs about the same centres, radii 0.5 and
+/// 1.5), and a point (u, v) of it lies on the floor at (sqrt(floor^2 - v^2), v, -u), so its
+/// length is the integral of sqrt(du^2 + dv^2 floor^2 / (floor^2 - v^2)). Composite Simpson's
+/// rule on each line and arc, fine enough for 1e-12.
+fn island_floor_loop_length(floor: f64) -> f64 {
+    let corners = [([10.0, -3.0], 1.0), ([40.0, -3.0], 2.0), ([46.0, 3.0], 1.0), ([16.0, 3.0], 2.0)];
+    let unit = |a: [f64; 2], b: [f64; 2]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = dx.hypot(dy);
+        [dx / l, dy / l]
+    };
+    let speed = |du: f64, dv: f64, v: f64| (du * du + dv * dv * floor * floor / (floor * floor - v * v)).sqrt();
+    let simpson = |f: &dyn Fn(f64) -> f64, b: f64| {
+        let n = 4000;
+        let h = b / f64::from(n);
+        let inner: f64 = (1..n).map(|k| f(f64::from(k) * h) * if k % 2 == 1 { 4.0 } else { 2.0 }).sum();
+        h / 3.0 * (f(0.0) + f(b) + inner)
+    };
+    // each corner's island arc: its centre, radius, start angle and turn; and its ends
+    let arcs: Vec<([f64; 2], f64, f64, f64)> = (0..4)
+        .map(|i| {
+            let (p, r) = corners[i];
+            let (din, dout) = (unit(corners[(i + 3) % 4].0, p), unit(p, corners[(i + 1) % 4].0));
+            let turn = (dout[1].atan2(dout[0]) - din[1].atan2(din[0])).rem_euclid(std::f64::consts::TAU);
+            let t = r * (turn / 2.0).tan();
+            let start = [p[0] - din[0] * t, p[1] - din[1] * t];
+            let centre = [start[0] - din[1] * r, start[1] + din[0] * r];
+            (centre, r - 0.5, (start[1] - centre[1]).atan2(start[0] - centre[0]), turn)
+        })
+        .collect();
+    let at = |(c, r, a, _): ([f64; 2], f64, f64, f64), t: f64| [c[0] + r * (a + t).cos(), c[1] + r * (a + t).sin()];
+    let mut length = 0.0;
+    for i in 0..4 {
+        let arc = arcs[i];
+        let (c, r, a, turn) = arc;
+        length += simpson(&|t: f64| speed(-r * (a + t).sin(), r * (a + t).cos(), c[1] + r * (a + t).sin()), turn);
+        let (from, to) = (at(arc, turn), at(arcs[(i + 1) % 4], 0.0));
+        let (du, dv) = (to[0] - from[0], to[1] - from[1]);
+        length += simpson(&|t: f64| speed(du, dv, from[1] + dv * t), 1.0);
+    }
+    length
+}
+
 /// The groove of [`rod_with_slanted_groove`] in a rod r 20, 0.25 deep, its island floor loop
 /// chamfered 0.3 (tangent chain): the chamfer stands proud of the rod past the walls' rims and
-/// is clipped there (#2695), the corners' spline walls recognised as the cylinders they are. What
-/// it adds is the same chamfer on the same groove in a rod r 21 (1.25 deep, to the same floor),
-/// where the walls rise past it and the kernel builds it as asked, cut back to the rod r 20.
+/// is clipped there (#2695), the corners' spline walls recognised as the cylinders they are; the
+/// plain chamfer refuses it. What it adds is the same chamfer on the same groove in a rod r 21
+/// (1.25 deep, to the same floor), where the walls rise past it and the plain chamfer builds it
+/// (checked: the feature's result is the plain chamfer's), cut back to the rod r 20.
+///
+/// Bounded by hand as well: across each edge the chamfer is the triangle from the edge to its
+/// feet d along each face, at most d^2 / 2 (its faces meet at some angle a, area
+/// d^2 sin(a) / 2), less what lies past the rod and what the convex floor takes. Along the
+/// straights and around the corners, which all turn about the island (2 pi in all), the triangle
+/// lies within d of the edge, so a corner adds at most d^2 / 2 x d per radian more than its
+/// length. So 0 < added < d^2 / 2 x (L + 2 pi d), with L the loop's length
+/// ([`island_floor_loop_length`]).
 #[test]
 fn a_thin_groove_with_spline_corner_walls_chamfers_past_its_rim() {
+    let d = 0.3;
+    let v: f64 = -2.5;
+    let pick = solidcraft_kernel::api::record::Vec3::new((19.75_f64 * 19.75 - v * v).sqrt(), v, -25.0);
     let chamfer = |s: &mut Session| {
-        let v: f64 = -2.5;
-        let floor = (19.75_f64 * 19.75 - v * v).sqrt();
-        run(s, "solid.chamfer", json!({"edges": [[floor, v, -25]], "distance": 0.3, "tangent_chain": true}));
+        run(s, "solid.chamfer", json!({"edges": [[pick.x, pick.y, pick.z]], "distance": d, "tangent_chain": true}));
+    };
+    let plain = |s: &Session| {
+        let body = &s.model.state().bodies[0].body;
+        solidcraft_kernel::tangent_chain(body, &[pick]).and_then(|chain| solidcraft_kernel::chamfer(body, &chain, d))
     };
     let mut s = Session::default();
     rod_with_slanted_groove(&mut s, 20.0, 0.25);
     let before = volume(&mut s);
+    assert!(plain(&s).is_err());
     chamfer(&mut s);
     let added = volume(&mut s) - before;
     assert_eq!(body_count(&mut s), 1);
     let mut deep = Session::default();
     rod_with_slanted_groove(&mut deep, 21.0, 1.25);
+    let by_plain = solidcraft_kernel::measure(&plain(&deep).unwrap()).unwrap().volume;
     chamfer(&mut deep);
+    close(volume(&mut deep), by_plain);
     run(&mut deep, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, -55], "operation": "intersect", "targets": ["Main"]}));
     let want = volume(&mut deep) - before;
     assert!(added > 0.0 && (added - want).abs() <= 1e-9 * want, "added {added}, want {want}");
+    let bound = d * d / 2.0 * (island_floor_loop_length(19.75) + std::f64::consts::TAU * d);
+    assert!(added < bound, "added {added}, bound {bound}");
 }
