@@ -195,6 +195,11 @@ const REFIT_SHARE: f64 = 1e-3;
 /// adds less than 1% to the raise keeps its first fit.
 const REFIT_GAIN: f64 = 0.99;
 
+/// Not upstream: the edge tolerance above which a trim that would raise its edge is fitted
+/// again outside a cover test ([`refit_raising_trim`]), ten times the zone tolerance
+/// ([`crate::geom::tol::ZONE_TOL_3D`]): an imported part's loose edges, not the kernel's own.
+const LOOSE_EDGE: f64 = 1e-4;
+
 /// What `SmSurface::DropCurve` produced.
 #[derive(Debug)]
 struct DropCurveOut {
@@ -2140,8 +2145,9 @@ pub fn get_or_create_uv_trim_curve(
             return Ok(out);
         }
     };
-    // Not upstream (tangency-labs/solidcore#3399): in a cover test that grows no tolerance, a
-    // trim that would raise its edge is fitted again, tighter ([`refit_raising_trim`]).
+    // Not upstream (tangency-labs/solidcore#3399): in a cover test that grows no tolerance, or
+    // on a loose edge, a trim that would raise its edge is fitted again, tighter
+    // ([`refit_raising_trim`]).
     let created = refit_raising_trim(k, b, eu, want_deviation, created)?;
 
     // Save max edge to projected TrimCurve distances. If one is Null and the other is
@@ -2193,19 +2199,32 @@ pub fn get_or_create_uv_trim_curve(
     Ok(out)
 }
 
-/// Not upstream (tangency-labs/solidcore#3399): while a boolean's cleanup tests two faces for
-/// a cover that grows no tolerance (`Caches::refit_raising_trims`), `created`, the new trim of
-/// `eu`, or the same trim fitted again at [`REFIT_SHARE`] of the fit tolerance where the raise
-/// it gives its edge ([`trim_raise_distance`]) is within [`REFIT_GAIN`] of `created`'s, when
-/// `created` lies far enough from the edge to raise its tolerance (`SetUVTrimCurve` raises a
-/// tolerance below twice the distance). The drop's fit error (up to the fit tolerance, the
-/// edge's own) is part of that distance, and the edge is raised to cover the trim, not the
-/// curve it was fitted from: a line dropped onto a cylinder at 4e-5 gave a trim 2.7e-5 from
-/// the line where the line is 2.5e-5 from the cylinder, and raised the edge and its two
-/// vertices to 5.4e-5 instead of 5.0e-5. A validate-only pass raises nothing
-/// (`Kernel::with_held_trim_raise`, `bValidateOnly`), so it fits once. The refit leaves the
-/// edge and its vertices at the tolerances they had (a drop at a larger tolerance raises
-/// them); the caller raises them for the trim kept.
+/// Not upstream (tangency-labs/solidcore#3399): `created`, the new trim of `eu`, or the same
+/// trim fitted again at [`REFIT_SHARE`] of the fit tolerance where the raise it gives its edge
+/// ([`trim_raise_distance`]) is within [`REFIT_GAIN`] of `created`'s, when `created` lies far
+/// enough from the edge to raise its tolerance (`SetUVTrimCurve` raises a tolerance below
+/// twice the distance). The drop's fit error (up to the fit tolerance, the edge's own) is part
+/// of that distance, and the edge is raised to cover the trim, not the curve it was fitted
+/// from: a line dropped onto a cylinder at 4e-5 gave a trim 2.7e-5 from the line where the
+/// line is 2.5e-5 from the cylinder, and raised the edge and its two vertices to 5.4e-5
+/// instead of 5.0e-5.
+///
+/// It runs while a boolean's cleanup tests two faces for a cover that grows no tolerance
+/// (`Caches::refit_raising_trims`), and on an edge whose tolerance is above [`LOOSE_EDGE`].
+/// Fitted at the edge's own tolerance, a trim lies up to that tolerance from the edge, and
+/// `SetUVTrimCurve` raises the edge to twice its distance: each further trim of a loose edge,
+/// fitted at the raised tolerance, raised it again. In a union over a 5.6e-3 wide rounding of
+/// an imported part the edge along the rounding went from 2.1e-3 to 1.14e-2 in three refits,
+/// the rounding's two long edges then within tolerance of each other, and the check refused
+/// the result (`SmFace` test 34). Refit tighter, the edge is raised once, to cover what the
+/// curve needs. An edge at about the zone tolerance keeps its first fit, as before: refit
+/// there too, a fillet corner on a sphere's rim and a round's end cap failed to build.
+///
+/// A validate-only pass raises nothing (`Kernel::with_held_trim_raise`, `bValidateOnly`), so
+/// it fits once. The refit leaves the edge and its vertices at the tolerances they had (a drop
+/// at a larger tolerance raises them); the caller raises them for the trim kept. A refit that
+/// trims the edge (its drop does not take the edge's start, as on a 0.08 loose edge starting
+/// past its patch's side) is refused and the edge's interval put back.
 ///
 /// # Errors
 ///
@@ -2218,12 +2237,15 @@ fn refit_raising_trim(
     want_deviation: bool,
     created: CreatedUvTrimCurve,
 ) -> Result<CreatedUvTrimCurve> {
-    if !k.caches.refit_raising_trims.get() || k.caches.hold_trim_raise.get() || b.validate_only() {
+    if k.caches.hold_trim_raise.get() || b.validate_only() {
         return Ok(created);
     }
     let Some(e) = edge(b, eu)? else {
         return Ok(created);
     };
+    if !k.caches.refit_raising_trims.get() && b.edge(e)?.tolerance <= LOOSE_EDGE {
+        return Ok(created);
+    }
     if b.edge(e)?.tolerance >= 2.0 * created.max_dist_to_surf {
         return Ok(created);
     }
@@ -2234,6 +2256,7 @@ fn refit_raising_trim(
         held.push((v, b.vertex(v)?.tolerance));
     }
     let edge_tol = b.edge(e)?.tolerance;
+    let interval = crate::topology::edge::interval(b, e)?;
     let tight = ignored(create_uv_trim_curve_fitted(
         k,
         b,
@@ -2245,6 +2268,12 @@ fn refit_raising_trim(
     crate::topology::edge::set_tolerance(b, e, edge_tol, false, false)?;
     for (v, t) in held {
         crate::topology::vertex::set_tolerance(b, v, t, false, false)?;
+    }
+    // (a drop that does not take the edge's start trims the edge to the pieces it takes:
+    // `created` is for the whole edge, so the refit's trim is refused and the edge kept whole)
+    if crate::topology::edge::interval(b, e)? != interval {
+        crate::topology::edge::set_interval(b, e, &interval)?;
+        return Ok(created);
     }
     let Some(tight) = tight else {
         return Ok(created);
