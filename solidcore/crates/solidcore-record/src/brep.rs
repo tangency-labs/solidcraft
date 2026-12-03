@@ -65,6 +65,8 @@ pub fn approximation_tolerance(face_tolerance: f64, body_tolerance: f64) -> f64 
 pub const MAX_DEPTH: usize = 16;
 /// The highest spline degree a record may carry.
 pub const MAX_SPLINE_DEGREE: usize = 16;
+/// Most control points one spline direction may carry.
+pub const MAX_SPLINE_CONTROLS: usize = 131_072;
 const TAU: f64 = std::f64::consts::TAU;
 
 /// The item cap for a file of `file_bytes`: `file_bytes / `[`ITEM_BYTES`], but never under
@@ -454,7 +456,9 @@ fn knots(values: &[f64], count: usize, budget: &mut Budget) -> Result<()> {
         .checked_sub(count.saturating_add(1))
         .ok_or(Invalid("spline degree"))?;
     require(
-        (2..=4096).contains(&count) && (1..=MAX_SPLINE_DEGREE).contains(&degree) && degree < count,
+        (2..=MAX_SPLINE_CONTROLS).contains(&count)
+            && (1..=MAX_SPLINE_DEGREE).contains(&degree)
+            && degree < count,
         "spline degree or size",
     )?;
     require(

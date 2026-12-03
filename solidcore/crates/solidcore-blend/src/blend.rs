@@ -42,3 +42,4 @@ pub use solidcore_kernel::blend::round_room;
 pub mod run_out;
 pub mod seam_pieces;
 pub mod straight_wedge;
+pub mod weld_bead;
