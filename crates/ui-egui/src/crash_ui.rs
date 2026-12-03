@@ -85,11 +85,12 @@ impl CrashUi {
 }
 
 fn kind_label(kind: &str) -> &'static str {
-    solidcraft_ui_text::tr(match kind {
+    solidcraft_ui_text::tr_by_id(match kind {
         "command_panic" => "crash.kind_command",
         "kernel_panic_recovered" => "crash.kind_kernel",
         "unclean_exit" => "crash.kind_unclean",
         "device_lost" => "crash.kind_device_lost",
+        "device_lost_recovered" => "crash.kind_device_lost_recovered",
         _ => "crash.kind_internal",
     })
 }
@@ -97,7 +98,7 @@ fn kind_label(kind: &str) -> &'static str {
 fn report_time(r: &Summary) -> String {
     let time = r.time.replace('T', " ");
     let time = time.trim_end_matches('Z');
-    if r.kind == "unclean_exit" { solidcraft_ui_text::format("crash.detected_time", &[("time", time)]) } else { format!("{time} UTC") }
+    if r.kind == "unclean_exit" { tr!("crash.detected_time", time = time) } else { format!("{time} UTC") }
 }
 
 fn report_heading(r: &Summary) -> String {
@@ -124,7 +125,7 @@ fn command_name(report: &Summary) -> Option<&str> {
 
 fn card_title(report: &Summary, message: &str) -> String {
     if report.kind == "unclean_exit" {
-        return solidcraft_ui_text::tr("ui.crash_card.closed").to_owned();
+        return tr!("ui.crash_card.closed").to_owned();
     }
     match command_name(report) {
         Some(command) => solidcraft_ui_text::format(
@@ -138,16 +139,16 @@ fn card_title(report: &Summary, message: &str) -> String {
 fn card_subtitle(report: &Summary) -> String {
     let mut parts = vec![short_time(&report.time)];
     if report.count > 1 {
-        parts.push(solidcraft_ui_text::format("ui.crash_card.times", &[("count", &report.count.to_string())]));
+        parts.push(tr!("ui.crash_card.times", count = &report.count.to_string()));
     }
-    if report.kind == "kernel_panic_recovered" {
-        parts.push(solidcraft_ui_text::tr("ui.crash_card.nothing_lost").to_owned());
+    if report.kind == "kernel_panic_recovered" || report.kind == "device_lost_recovered" {
+        parts.push(tr!("ui.crash_card.nothing_lost").to_owned());
     } else if report.kind == "unclean_exit" {
         if let Some(command) = command_name(report) {
-            parts.push(solidcraft_ui_text::format("ui.crash_card.running", &[("command", command)]));
+            parts.push(tr!("ui.crash_card.running", command = command));
         }
     } else if report.replayable {
-        parts.push(solidcraft_ui_text::tr("crash.replayable").to_owned());
+        parts.push(tr!("crash.replayable").to_owned());
     }
     parts.join(" · ")
 }
@@ -155,7 +156,7 @@ fn card_subtitle(report: &Summary) -> String {
 /// The host found these new reports at startup: tell the user about real crashes (recovered
 /// kernel errors stay quiet; they are listed in the window).
 pub fn announce(app: &mut SolveApp, fresh: &[Summary]) {
-    let crashes = fresh.iter().filter(|r| r.kind != "kernel_panic_recovered").count();
+    let crashes = fresh.iter().filter(|r| r.kind != "kernel_panic_recovered" && r.kind != "device_lost_recovered").count();
     if crashes == 0 {
         return;
     }
@@ -166,7 +167,7 @@ pub fn announce(app: &mut SolveApp, fresh: &[Summary]) {
     app.crashes.open = true;
     app.crashes.refresh();
     let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-    app.set_status(locale.text("crash.previous_session"), true);
+    app.set_status(tr!(locale, "crash.previous_session"), true);
 }
 
 /// The graphics API to offer after the graphics failed in a run these new reports are about: the
@@ -190,9 +191,9 @@ fn retry_offer(app: &mut SolveApp, ui: &mut egui::Ui) {
         return;
     }
     let name = crate::prefs::graphics_backend_label(api);
-    let note = solidcraft_ui_text::format("crash.graphics_retry_note", &[("api", &name)]);
+    let note = tr!("crash.graphics_retry_note", api = &name);
     ui_kit::text(ui, &note, ui_kit::Text::Note("graphics_retry"));
-    let label = solidcraft_ui_text::format("crash.graphics_retry", &[("api", &name)]);
+    let label = tr!("crash.graphics_retry", api = &name);
     let response = ui_kit::icon_label_button(ui, &label, "refresh", true, false);
     crate::scenario::publish_target("crash:graphics_retry", response.rect);
     if response.clicked() {
@@ -212,16 +213,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut delete: Option<Option<String>> = None;
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_crash_reports"), "bug_report", solidcraft_ui_text::tr_label("Crash Reports"))
         .cards(2.0)
-        .actions("", solidcraft_ui_text::tr("ui.close"), None)
+        .actions("", tr!("ui.close"), None)
         .show(ctx, true, |ui| {
             ui.spacing_mut().item_spacing.y = solidcraft_theme::Tokens::get().space_10;
-            let intro = ui_kit::text(ui, solidcraft_ui_text::tr("crash.intro"), ui_kit::Text::Hint("intro"));
+            let intro = ui_kit::text(ui, tr!("crash.intro"), ui_kit::Text::Hint("intro"));
             crate::scenario::publish_rect("dialog:note:intro", intro.rect);
             retry_offer(app, ui);
             if let Some(d) = app.crashes.dir.clone() {
                 // A long path is cut short (hover shows it all): it must not widen the card.
                 ui_kit::path_chip(ui, &d, |ui| {
-                    if ui_kit::icon_label_button(ui, solidcraft_ui_text::tr("crash.copy_folder"), "copy", true, false).clicked() {
+                    if ui_kit::icon_label_button(ui, tr!("crash.copy_folder"), "copy", true, false).clicked() {
                         ctx.copy_text(d.clone());
                     }
                 });
@@ -249,9 +250,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                             let title = card_title(r, &details.message);
                             let subtitle = card_subtitle(r);
                             let fields = [
-                                ("version", solidcraft_ui_text::tr("app_bar.version"), details.version.as_str()),
+                                ("version", tr!("app_bar.version"), details.version.as_str()),
                                 ("command", solidcraft_ui_text::tr_label("Command"), r.command.as_deref().unwrap_or_default()),
-                                ("system", solidcraft_ui_text::tr("ui.system"), details.system.as_str()),
+                                ("system", tr!("ui.system"), details.system.as_str()),
                             ];
                             let code = if r.kind != "unclean_exit" && !details.location.is_empty() {
                                 format!("{}\n{}", details.message, details.location)
@@ -270,12 +271,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                 ui_kit::ReportCardSummary { title: &title, subtitle: &subtitle, icon, ink },
                                 ui_kit::ReportCardDetails { fields: &fields, code: &code },
                                 &mut expanded,
-                                solidcraft_ui_text::tr("crash.copy_path"),
+                                tr!("crash.copy_path"),
                                 |action, button| {
                                     let (name, label) = match action {
-                                        ui_kit::ReportCardAction::Delete => ("delete", solidcraft_ui_text::tr("ui.delete")),
-                                        ui_kit::ReportCardAction::CopyPath => ("copy", solidcraft_ui_text::tr("crash.copy_path")),
-                                        ui_kit::ReportCardAction::Report => ("report", solidcraft_ui_text::tr("crash.report")),
+                                        ui_kit::ReportCardAction::Delete => ("delete", tr!("ui.delete")),
+                                        ui_kit::ReportCardAction::CopyPath => ("copy", tr!("crash.copy_path")),
+                                        ui_kit::ReportCardAction::Report => ("report", tr!("crash.report")),
                                     };
                                     crate::scenario::publish_target(&format!("dialog:button::{label}"), button.rect);
                                     crate::scenario::publish_target(&format!("crash:{}:{name}", r.id), button.rect);
@@ -339,7 +340,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && let Some(dir) = app.crashes.dir_path()
     {
         let n = crash::clear(&dir, which.as_deref());
-        app.crashes.note = solidcraft_ui_text::format("crash.deleted", &[("count", &n.to_string())]);
+        app.crashes.note = tr!("crash.deleted", count = &n.to_string());
         app.crashes.refresh();
     }
 }
@@ -417,7 +418,7 @@ mod tests {
         assert!(h.widget("Fillet stopped unexpectedly").is_some());
         assert!(h.widget("12 Oct, 16:23 · happened 2 times · replayable").is_some());
         assert!(crate::scenario::handle_at("dialog:cell:2026-10-12 16:23:41 UTC  Internal error in a command  ×2").is_some());
-        assert!(h.widget(solidcraft_ui_text::tr("crash.unclean_explanation")).is_none());
+        assert!(h.widget(tr!("crash.unclean_explanation")).is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -619,7 +620,7 @@ mod tests {
                     .unwrap()
                     .nodes
                     .iter()
-                    .filter(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some(h.app.tr("prefs.crash_reports")))
+                    .filter(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some(h.app.tr_by_id("prefs.crash_reports")))
                     .collect();
                 assert_eq!(buttons.len(), 1);
                 assert!(!buttons[0].1.is_disabled(), "opening reports stays available even at zero");

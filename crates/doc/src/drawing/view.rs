@@ -9,8 +9,8 @@
 //! ([`Drawing::move_view`]), or beside it on another ([`Drawing::places_beside`]).
 //!
 //! A **pictorial view** sits on one of its parent's four diagonals ([`Diagonal`]) and looks at it
-//! isometric from that corner, or from the opposite one in first angle ([`pictorial_basis`]); it is
-//! placed at a point, never lined up. Where a view made from a parent sits by it, of the eight, is a
+//! from that corner, or from the opposite one in first angle: isometric, dimetric or at three scales
+//! of its own ([`Axonometry`], [`pictorial_basis`]). It is placed at a point, never lined up. Where a view made from a parent sits by it, of the eight, is a
 //! [`Beside`], and [`Beside::of_offset`] says which a point that far from the parent's centre gives.
 //! An **auxiliary view** is folded from its parent toward a side of its own, `toward`, a direction
 //! on the parent's paper, so it looks square to an edge or a face the parent shows as a line, or
@@ -30,8 +30,10 @@
 //! view is placed at a point; an auxiliary view's side is a direction of about unit length; a view
 //! lined up with its parent is on the parent's sheet; a section view is placed at a point, and its
 //! cutting line keeps [`CuttingLine::new`]'s rules; a view's place is on paper
-//! ([`is_paper_coordinate`]); a view's occurrence paths keep [`check_occurrence_paths`], and its hidden bodies [`check_hidden_bodies`]; at most
-//! [`MAX_VIEWS`] views, listed by id ([`Drawing::add_views`]).
+//! ([`is_paper_coordinate`]); a view's occurrence paths keep [`check_occurrence_paths`], and its hidden
+//! bodies [`check_hidden_bodies`]; a view's turn is 0 up to 360 degrees in steps of 0.01° ([`kept_turn`]), a
+//! turned view is placed at a point, no view lines up with a turned view, and no section or auxiliary view
+//! is made from one yet; at most [`MAX_VIEWS`] views, listed by id ([`Drawing::add_views`]).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -41,14 +43,14 @@ use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::cell::{Projection, check_label};
 use solidcraft_geom::drawing_detail::Boundary;
 use solidcraft_geom::drawing_sheet::view_letter;
-use solidcraft_geom::drawing_view::{ProjectedSide, Scale, is_paper_coordinate, projected_basis};
+use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale, is_paper_coordinate, projected_basis};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_render::VisualStyle;
 
 use super::cutting_line::CuttingLine;
 use super::dimension::{ModelEdge, check_edge};
-use super::fold::{auxiliary_basis, pictorial_basis};
+use super::fold::{Axonometry, auxiliary_basis, pictorial_basis};
 use super::{Drawing, add_by_id, in_id_order, require};
 use crate::drawing_view::{
     Exploded, HiddenBodies, HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, MAX_POSE_VALUE, MAX_REFERENCE_SHOWN_PERCENT, OccurrencePaths, Pose, Shows,
@@ -95,6 +97,12 @@ pub struct View {
     /// ([`Drawing::give_letter`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<ViewLabel>,
+    /// How far it is turned on its sheet about its centre, in degrees anticlockwise, 0 up to 360
+    /// ([`kept_turn`], #13044): its picture and what is placed on it turn, the way it looks doesn't, and
+    /// the views made from it don't ([`ResolvedView::drawn`]). Its notes and balloons keep their places
+    /// as paper offsets from its centre, so an edit of its turn turns those offsets with it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation: f64,
 }
 
 /// Automatic centre marks on a view. Only the rule and exclusions are saved; the marks are derived.
@@ -234,11 +242,14 @@ pub enum ViewKind {
         parent: u64,
         line: CuttingLine,
     },
-    /// An isometric view of `parent` from `diagonal` of it, at its scale and settings, placed apart.
+    /// A view of `parent` from `diagonal` of it in `axonometry` (isometric unless written), at its
+    /// scale and settings, placed apart ([`pictorial_basis`]).
     Pictorial {
         #[serde(with = "crate::ids")]
         parent: u64,
         diagonal: Diagonal,
+        #[serde(default, skip_serializing_if = "Axonometry::is_isometric")]
+        axonometry: Axonometry,
     },
     /// A view of `parent` folded toward the side `toward` of it (a unit along the parent's paper x
     /// and y), at its scale and settings, placed apart ([`auxiliary_basis`]).
@@ -377,12 +388,13 @@ impl Beside {
         })
     }
 
-    /// The basis of the view made here of a view whose basis is `parent`, in `projection`: the one
-    /// rule for a child's basis ([`projected_basis`], [`pictorial_basis`]).
-    pub fn basis(self, parent: &Plane, projection: Projection) -> Result<Plane> {
+    /// The basis of the view made here of a view whose basis is `parent`, in `projection`, a
+    /// diagonal's pictorial view in `axonometry` (a side's view has none): the one rule for a child's
+    /// basis ([`projected_basis`], [`pictorial_basis`]).
+    pub fn basis(self, parent: &Plane, projection: Projection, axonometry: Axonometry) -> Result<Plane> {
         match self {
             Beside::Side(side) => projected_basis(parent, side, projection).map_err(|e| DocError::Invalid(e.to_string())),
-            Beside::Diagonal(diagonal) => pictorial_basis(parent, diagonal.signs(), projection),
+            Beside::Diagonal(diagonal) => pictorial_basis(parent, diagonal.signs(), projection, axonometry),
         }
     }
 }
@@ -524,6 +536,44 @@ pub struct ResolvedView {
     pub flat: Option<FlatOf>,
     /// A detail view's region of its parent, on the parent's plane: none for any other view.
     pub detail: Option<Boundary>,
+    /// How far the view itself is turned on its sheet, in degrees anticlockwise: never inherited.
+    pub rotation: f64,
+}
+
+impl ResolvedView {
+    /// Its basis turned anticlockwise on paper by its rotation, about the basis's normal: what its
+    /// picture, its box and its place on paper are drawn through. `basis` stays the model's: its
+    /// dimensions measure on it and the views made from it fold from it. Unturned, `basis` itself; a
+    /// quarter turn, exact axes, as [`QuarterTurn::basis`] gives.
+    pub fn drawn(&self) -> Plane {
+        if self.rotation == 0.0 {
+            return self.basis;
+        }
+        let (sin, cos) = turn_sin_cos(self.rotation);
+        // A point's paper coordinates turn anticlockwise, so the axes they are read along turn back.
+        let Plane { origin, x, y } = self.basis;
+        Plane { origin, x: x * cos - y * sin, y: x * sin + y * cos }
+    }
+}
+
+/// The sine and cosine of a view's turn of `degrees`: exact at the quarter turns, so a view turned
+/// so draws on exact axes. The one rule its picture and what is placed on it turn by.
+pub fn turn_sin_cos(degrees: f64) -> (f64, f64) {
+    match degrees {
+        0.0 => (0.0, 1.0),
+        90.0 => (1.0, 0.0),
+        180.0 => (0.0, -1.0),
+        270.0 => (-1.0, 0.0),
+        d => d.to_radians().sin_cos(),
+    }
+}
+
+/// A turn of `degrees` as a view keeps it: 0 up to 360, to 0.01° as its label prints it, so a view
+/// drawn turned never reads 0° or 360°; one that rounds to a whole turn isn't turned, nor is one that
+/// isn't a number. The one rule the edit keeps a turn by and a saved drawing is checked against.
+pub fn kept_turn(degrees: f64) -> f64 {
+    let kept = (degrees.rem_euclid(360.0) * 100.0).round() / 100.0;
+    if kept < 360.0 { kept } else { 0.0 }
 }
 
 /// A detail view's region of its parent, in the parent's plane coordinates (model millimetres
@@ -559,12 +609,20 @@ impl View {
     /// needs one (ISO 128-30). A pictorial view needs none either: no arrow or cutting line points at
     /// it, so nothing names it by its letter. An auxiliary view needs one: it is placed at a point,
     /// apart from any of the four projection places. Each later kind of view placed apart (detail)
-    /// adds its arm here.
+    /// adds its arm here. A turned view needs one ([`Self::shows_turn`]): its label is where its angle is read.
     pub fn needs_letter(&self) -> bool {
-        matches!(
-            (&self.kind, self.place),
-            (ViewKind::Projected { .. }, ViewPlace::At(_)) | (ViewKind::Section { .. } | ViewKind::Auxiliary { .. } | ViewKind::Detail { .. }, _)
-        )
+        self.shows_turn()
+            || matches!(
+                (&self.kind, self.place),
+                (ViewKind::Projected { .. }, ViewPlace::At(_)) | (ViewKind::Section { .. } | ViewKind::Auxiliary { .. } | ViewKind::Detail { .. }, _)
+            )
+    }
+
+    /// Whether its label gives its turn: when it is turned, unless it is a flat pattern view. A blank
+    /// has no natural orientation, so its angle on the sheet says nothing, and a turned flat pattern
+    /// view reads as an unturned one (#23254).
+    pub fn shows_turn(&self) -> bool {
+        self.rotation != 0.0 && !matches!(self.kind, ViewKind::Flat { .. })
     }
 }
 
@@ -735,6 +793,10 @@ impl Drawing {
             ViewPlace::Aligned(along) => is_paper_coordinate(along),
         };
         require(place, || format!("its place is at most {MAX_SIDE_MM} mm from the sheet's origin"))?;
+        // Refused, not rounded, as a turn out of range is: every turn the edit keeps passes as saved.
+        require(view.rotation == kept_turn(view.rotation), || "its rotation is 0 up to 360 degrees, kept to 0.01°".into())?;
+        let apart = view.rotation == 0.0 || matches!(view.place, ViewPlace::At(_));
+        require(apart, || "a turned view is placed at a point: it no longer lines up with its parent".into())?;
         check_occurrence_paths(view.settings.occurrences.as_deref().unwrap_or_default(), view.settings.hide.as_deref().unwrap_or_default())?;
         check_hidden_bodies(view.settings.hide_bodies.as_deref().unwrap_or_default())?;
         view.settings.pose.as_ref().map_or(Ok(()), check_pose)?;
@@ -759,23 +821,32 @@ impl Drawing {
             ViewKind::Projected { parent, .. } => {
                 self.chain_of(view.id)?;
                 self.can_project_from(*parent)?;
-                let parent_sheet = self.view(*parent).map(|p| p.sheet);
+                let parent = self.view(*parent);
                 let lined_up = matches!(view.place, ViewPlace::Aligned(_));
-                require(!lined_up || parent_sheet == Some(view.sheet), || "a view lined up with its parent is on its parent's sheet".into())
+                require(!lined_up || parent.map(|p| p.sheet) == Some(view.sheet), || {
+                    "a view lined up with its parent is on its parent's sheet".into()
+                })?;
+                // Lined up, both draw the model's box middle on one line: a turned box's isn't.
+                require(!lined_up || parent.is_some_and(|p| p.rotation == 0.0), || "a view lined up with its parent: its parent isn't turned".into())
             }
             ViewKind::Section { parent, .. } => {
                 self.chain_of(view.id)?;
                 self.can_project_from(*parent)?;
+                self.drawn_on_unturned(*parent)?;
                 require(matches!(view.place, ViewPlace::At(_)), || "a section view is placed at a point: it has no side to line up on".into())
             }
-            ViewKind::Pictorial { parent, .. } => {
+            ViewKind::Pictorial { parent, axonometry, .. } => {
                 self.chain_of(view.id)?;
                 self.can_project_from(*parent)?;
+                // The rule the view resolves with. Whether its corner has a horizontal depends only on
+                // the axonometry, not on the parent or the diagonal, so one unit frame decides it.
+                pictorial_basis(&NamedView::Front.basis(), (1.0, 1.0), self.projection, *axonometry)?;
                 require(matches!(view.place, ViewPlace::At(_)), || "a pictorial view is placed at a point: it isn't lined up with its parent".into())
             }
             ViewKind::Auxiliary { parent, toward } => {
                 self.chain_of(view.id)?;
                 self.can_project_from(*parent)?;
+                self.drawn_on_unturned(*parent)?;
                 // A unit, as the command makes it, or near one: never so short that no fold is found.
                 let unit = toward.iter().all(|c| c.is_finite() && c.abs() <= 1.0) && toward.iter().any(|c| c.abs() >= 0.5);
                 require(unit, || {
@@ -786,6 +857,9 @@ impl Drawing {
             ViewKind::Detail { parent, boundary } => {
                 self.chain_of(view.id)?;
                 self.can_detail(*parent)?;
+                self.drawn_on_unturned(*parent)?;
+                // Its region is saved on its parent's unturned plane, so it draws on unturned axes.
+                require(view.rotation == 0.0, || "not supported yet: a turned detail view".into())?;
                 boundary.geometry()?;
                 require(view.settings.scale.is_some(), || "a detail view has a scale of its own".into())?;
                 require(matches!(view.place, ViewPlace::At(_)), || "a detail view is placed at a point: it isn't lined up with its parent".into())
@@ -814,6 +888,14 @@ impl Drawing {
         self.can_project_from(parent)?;
         let section = matches!(self.view(parent).map(|view| &view.kind), Some(ViewKind::Section { .. }));
         require(!section, || "not supported yet: a detail of a section view".into())
+    }
+
+    /// Whether a section, auxiliary or detail view can be made from view `parent`: its cutting line,
+    /// its side or its region is drawn on the parent's paper, which a turned parent turns, so not from a
+    /// turned view yet.
+    fn drawn_on_unturned(&self, parent: u64) -> Result<()> {
+        let turned = self.view(parent).is_some_and(|p| p.rotation != 0.0);
+        require(!turned, || "not supported yet: a section, auxiliary or detail view of a turned view".into())
     }
 
     /// The rules of a view that ends a chain, a base or flat pattern view: it draws one of the
@@ -845,8 +927,10 @@ impl Drawing {
                 ViewKind::Base { .. } | ViewKind::Flat { .. } => {}
                 // The parent's basis: only the view itself shows the region.
                 ViewKind::Detail { boundary, .. } => detail = (view.id == id).then(|| boundary.geometry()).transpose()?,
-                ViewKind::Projected { side, .. } => basis = Beside::Side(*side).basis(&basis, self.projection)?,
-                ViewKind::Pictorial { diagonal, .. } => basis = Beside::Diagonal(*diagonal).basis(&basis, self.projection)?,
+                ViewKind::Projected { side, .. } => basis = Beside::Side(*side).basis(&basis, self.projection, Axonometry::Isometric)?,
+                ViewKind::Pictorial { diagonal, axonometry, .. } => {
+                    basis = Beside::Diagonal(*diagonal).basis(&basis, self.projection, *axonometry)?
+                }
                 ViewKind::Section { line, .. } => {
                     let parent = basis;
                     basis = line.basis(&parent)?;
@@ -883,6 +967,8 @@ impl Drawing {
             configuration: or_default(&chain, |s| s.configuration, ViewConfiguration::Active),
             flat,
             detail,
+            // The view's own, as its cut is: the views made from it aren't turned.
+            rotation: chain.first().map_or(0.0, |view| view.rotation),
         })
     }
 
@@ -986,17 +1072,23 @@ impl Drawing {
         }
     }
 
-    /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`), its
-    /// name, then its scale when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the
-    /// sheet's scale field writes it (`SCALE 2:1`). None when it draws no label: it has none, doesn't
-    /// need one, is hidden, or shows no part.
+    /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`) and
+    /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name, then its scale
+    /// when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the sheet's scale field writes
+    /// it (`SCALE 2:1`). None when it draws no label: it has none, doesn't need one, is hidden, or
+    /// shows no part.
     pub fn label_text(&self, id: u64) -> Option<String> {
         let view = self.view(id).filter(|view| view.needs_letter())?;
         let label = view.label.as_ref().filter(|label| label.shown)?;
         let after = |words: &str, what: String| if words.is_empty() { what } else { format!("{words} {what}") };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
+        let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
+        let letter = label.show_letter.then(|| after(&label.words, label.letter.clone()));
         let lines: Vec<String> = [
-            label.show_letter.then(|| after(&label.words, label.letter.clone())),
+            match (letter, turn) {
+                (Some(letter), Some(turn)) => Some(format!("{letter} {turn}")),
+                (letter, turn) => letter.or(turn),
+            },
             Some(label.name.clone()).filter(|name| !name.is_empty()),
             scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, scale.to_string())),
         ]

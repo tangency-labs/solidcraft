@@ -125,6 +125,14 @@ pub fn reason_id(why: &db::Why) -> &'static str {
     }
 }
 
+/// The kernel's T-bone side for a record's `side` (Dogbone's and Tab and Slot's `relief_side`).
+pub(crate) fn side_of(side: DogboneSide) -> db::Side {
+    match side {
+        DogboneSide::Longer => db::Side::Longer,
+        DogboneSide::Shorter => db::Side::Shorter,
+    }
+}
+
 /// How many skipped edges a feature's warning names before "and N more".
 const NAMED_SKIPS: usize = 6;
 
@@ -150,12 +158,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
             }
             db::Style::Minimal { gap: g }
         }
-        DogboneStyle::TBone => db::Style::TBone {
-            side: match side {
-                DogboneSide::Longer => db::Side::Longer,
-                DogboneSide::Shorter => db::Side::Shorter,
-            },
-        },
+        DogboneStyle::TBone => db::Style::TBone { side: side_of(*side) },
     };
     let largest = match max_angle {
         Some(e) => crate::eval::val(vals, e, Kind::Angle)?,
@@ -183,7 +186,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         Vec::new()
     } else {
         let all: Vec<usize> = (0..edges.len()).collect();
-        let placed = crate::eval::bodies_placed_before(doc, f);
+        let placed = crate::eval::bodies_placed_before(doc, f, &mb);
         let sole_solid = st.bodies.iter().filter(|b| !b.body.is_mesh()).count() == 1;
         let res = crate::eval::blend_edges_on(doc, &mb, f, edges, &all, placed, sole_solid)?;
         notes.extend(res.warning);

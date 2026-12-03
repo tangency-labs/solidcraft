@@ -7,9 +7,9 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
-use solidcore_record::{Loop2, Plane, Vec2, Vec3};
 use solidcraft_geom::Ring;
 use solidcraft_kernel::CylinderFace;
+use solidcraft_kernel::api::record::{Loop2, Plane, Vec2, Vec3};
 
 use super::{FacePick, Snap, XRef, component_bodies};
 use crate::history_names::Match;
@@ -172,17 +172,16 @@ pub(super) fn outline_centre(body: &solidcraft_kernel::Body, face: usize, centro
         return None;
     }
     let plane = Plane::from_normal(centroid, n)?;
-    let rec = body.record();
-    let f = rec.faces.get(face)?;
-    if f.loops.len() < 2 {
+    // A face's edge loops: one with no hole has one, whatever loops of one vertex it has.
+    let face_loops = body.topology().face_edge_loops(face)?;
+    if face_loops.len() < 2 {
         return None;
     }
     let mut loops: Vec<Ring<Vec2>> = Vec::new();
-    for lp in &f.loops {
-        let solidcore_record::brep::Loop::Edges { edges } = lp else { continue };
+    for edges in &face_loops {
         let mut ring = Vec::new();
-        for u in edges {
-            let edge = rec.edges.get(u.edge as usize)?;
+        for &(e, forward) in edges {
+            let edge = body.edge_exact(e as usize)?;
             let eval = solidcraft_geom::brep::eval::CurveEval::new(edge.parameters()).ok()?;
             let [t0, t1] = edge.interval;
             let n_samples = match &eval {
@@ -191,7 +190,7 @@ pub(super) fn outline_centre(body: &solidcraft_kernel::Body, face: usize, centro
             };
             for k in 0..n_samples {
                 let frac = k as f64 / n_samples as f64;
-                let t = if u.forward { t0 + (t1 - t0) * frac } else { t1 - (t1 - t0) * frac };
+                let t = if forward { t0 + (t1 - t0) * frac } else { t1 - (t1 - t0) * frac };
                 let p = eval.point(t)?;
                 ring.push(plane.to_local(p));
             }
@@ -696,7 +695,8 @@ pub(super) fn alignment_direction(doc: &Document, st: &ModelState, reference: &s
             }
             let ends = solidcraft_kernel::face_edge_indices(&body.body, end);
             let mut shared = solidcraft_kernel::face_edge_indices(&body.body, face).into_iter().filter(|e| {
-                ends.contains(e) && body.body.record().edges.get(*e).is_some_and(|e| matches!(e.curve, solidcore_record::brep::Curve::Circle { .. }))
+                ends.contains(e)
+                    && body.body.record().edges.get(*e).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. }))
             });
             let edge = shared.next().ok_or_else(|| bad("alignment circle rim no longer exists"))?;
             if shared.next().is_some() {
@@ -709,8 +709,8 @@ pub(super) fn alignment_direction(doc: &Document, st: &ModelState, reference: &s
         AlignmentRef::Edge { name } => {
             let (body, edge) = alignment_edge(doc, st, component, name)?;
             let direction = match body.body.record().edges.get(edge).map(|e| &e.curve) {
-                Some(solidcore_record::brep::Curve::Line { start, end }) => Vec3::from(*end) - Vec3::from(*start),
-                Some(solidcore_record::brep::Curve::Circle { .. }) => {
+                Some(solidcraft_kernel::api::record::brep::Curve::Line { start, end }) => Vec3::from(*end) - Vec3::from(*start),
+                Some(solidcraft_kernel::api::record::brep::Curve::Circle { .. }) => {
                     let c = solidcraft_kernel::edge_circle(&body.body, edge).ok_or_else(|| bad("alignment circle is unavailable"))?;
                     *c.axis
                 }

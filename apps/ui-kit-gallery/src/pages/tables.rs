@@ -51,12 +51,20 @@ ui_kit::table_custom(ui, "params", &columns, "No parameters yet", |ui, table| {
         "Don't delete a row without a bin in the row itself.",
     ],
     demo: |ui, d| {
-        state(ui, solidcraft_ui_text::tr("prefs.navigation"), |ui| {
+        state(ui, solidcraft_ui_text::tr_by_id("prefs.navigation"), |ui| {
             // These three bindings are shared by the app's default mouse presets.
             let bindings =
                 [("prefs.wheel", "prefs.zoom_toward_cursor"), ("prefs.left_click", "prefs.select"), ("prefs.right_click", "prefs.context_menu")]
-                    .map(|(input, action)| (vec![solidcraft_ui_text::tr(input).to_owned()], solidcraft_ui_text::tr(action).to_owned()));
+                    .map(|(input, action)| (vec![solidcraft_ui_text::tr_by_id(input).to_owned()], solidcraft_ui_text::tr_by_id(action).to_owned()));
             ui_kit::settings_mouse_mapping(ui, &bindings, |_| {});
+        });
+        ui_kit::table_custom(ui, "gallery_card", &[ui_kit::Column::new("Name", 1.0).flex()], "Empty", |ui, card| {
+            card.headers(ui, |_, _| false);
+            for name in ["Width", "Height"] {
+                card.row(ui, name, name == "Height", |row| {
+                    row.cell(|ui| ui_kit::text(ui, name, ui_kit::Text::Cell));
+                });
+            }
         });
         state(ui, "Editable, sortable (click Name)", |ui| {
             let columns =
@@ -105,7 +113,7 @@ ui_kit::table_custom(ui, "params", &columns, "No parameters yet", |ui, table| {
         ] {
             // The gallery build includes pending messages. Keep the fallback for hosts that
             // draw this page with only the folded English catalogue installed.
-            let translated = solidcraft_ui_text::tr(label);
+            let translated = solidcraft_ui_text::tr_by_id(label);
             state(ui, if translated == label { fallback } else { translated }, |ui| {
                 let state_id = ui.make_persistent_id((id, "selection"));
                 let mut selection = ui.data_mut(|data| data.get_temp::<ui_kit::CellSelection>(state_id)).unwrap_or_else(|| ui_kit::CellSelection {
@@ -410,7 +418,7 @@ ui_kit::empty_box(ui, "none", "No crash reports.");
                     ui_kit::ReportCardSummary { title, subtitle, icon, ink },
                     ui_kit::ReportCardDetails { fields: &fields, code },
                     &mut expanded,
-                    solidcraft_ui_text::tr("crash.copy_path"),
+                    solidcraft_ui_text::tr_by_id("crash.copy_path"),
                     |_, _| {},
                 );
                 ui.data_mut(|data| data.insert_temp(id, expanded));
