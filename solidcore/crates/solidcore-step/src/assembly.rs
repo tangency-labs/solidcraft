@@ -333,6 +333,8 @@ pub struct Assembly<'t> {
     pub(crate) sense_mismatches: usize,
     /// Line edges whose vertices lie off their line, read as the segment between the vertices.
     pub(crate) lines_between_vertices: usize,
+    /// Edges the file gives no curve, their curve traced where their two faces' surfaces meet.
+    pub(crate) curves_rebuilt: usize,
     /// Inner loops written running the way the outer loop runs, run the other way.
     pub(crate) inner_loops_turned: usize,
     /// Loops that touched another loop of their face at one vertex, made one loop with it
@@ -378,6 +380,7 @@ impl<'t> Assembly<'t> {
             faces: Vec::new(),
             sense_mismatches: 0,
             lines_between_vertices: 0,
+            curves_rebuilt: 0,
             inner_loops_turned: 0,
             loops_joined: 0,
             loops_left_touching: Vec::new(),
@@ -1061,6 +1064,9 @@ impl<'t> Assembly<'t> {
                 "{} sides of spline surfaces that close to a point within {} mm made exact poles (their control points made one)",
                 self.poles_made_exact, self.tol
             ));
+        }
+        if self.curves_rebuilt > 0 {
+            notes.push(format!("{} edges with no curve rebuilt from their faces' intersection", self.curves_rebuilt));
         }
         if self.lines_between_vertices > 0 {
             notes.push(format!("{} line edges whose vertices lie off their LINE read as the segment between them", self.lines_between_vertices));

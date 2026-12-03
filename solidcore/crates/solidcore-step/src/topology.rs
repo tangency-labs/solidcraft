@@ -652,6 +652,9 @@ struct Builder<'b, 'a> {
     /// The other ends of the file's EDGE_CURVEs at each VERTEX_POINT (an edge's own two ends
     /// are never joined), read at the first join.
     edge_partners: Option<HashMap<u64, Vec<u64>>>,
+    /// The faces that use each EDGE_CURVE the file gives no curve, read at the first such edge
+    /// ([`Builder::faces_using`]).
+    curveless_edge_faces: Option<HashMap<u64, Vec<u64>>>,
 }
 
 impl<'b, 'a> Builder<'b, 'a> {
@@ -669,6 +672,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             vertex_members: HashMap::new(),
             vertex_step: HashMap::new(),
             edge_partners: None,
+            curveless_edge_faces: None,
         }
     }
 
@@ -708,14 +712,23 @@ impl<'b, 'a> Builder<'b, 'a> {
             ve = vs;
         }
         let same_sense = flag(p.get(4), "edge same_sense")?;
-        let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
         let (ps, pe) = (self.asm.point(vs)?, self.asm.point(ve)?);
         let closed = vs == ve;
         // A full turn when the edge has one vertex, or two at one point. Two vertices apart bound
         // the arc between them, however short: a 20.4 um arc between vertices a 20.5 um uncertainty
         // does not tell apart is that arc, not a turn around its face.
         let full = closed || ps == pe;
-        let mut mapped = map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?;
+        let mut mapped = if matches!(p.get(3), Some(Param::Null)) {
+            // Some exporters leave an edge between two faces without its curve (`$`): it is
+            // where the two faces' surfaces meet.
+            if full {
+                return Err(format!("edge #{id}: an edge with no curve that closes on one vertex"));
+            }
+            self.curve_from_faces(id, vs, ve)?
+        } else {
+            let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
+            map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?
+        };
         // A control polygon that turns back on itself within the tolerance is a wiggle of the
         // file's, taken out before anything is measured on the curve.
         if let Some((unfolded, moved)) = unfolded_curve(&mapped.curve, self.asm.tol) {
@@ -760,6 +773,103 @@ impl<'b, 'a> Builder<'b, 'a> {
         });
         self.edge_ids.insert(id, (i, mapped.with_step));
         Ok((i, mapped.with_step))
+    }
+
+    /// The curve of EDGE_CURVE `id`, which the file gives none (`$`), from vertex `vs` to `ve`:
+    /// the intersection of the surfaces of the two faces whose loops use it, traced by the kernel
+    /// from one vertex to the other ([`crate::kernel::intersection_between`], at the solid's
+    /// tolerance; the vertices may lie off the surfaces by their own tolerance and by the
+    /// file's). Refused, with the cause, where other than two faces use the edge, where a face
+    /// has no surface, and where the two surfaces do not meet along the way within the tolerance.
+    fn curve_from_faces(&mut self, id: u64, vs: u32, ve: u32) -> R<Mapped> {
+        let faces = self.faces_using(id);
+        let [fa, fb] = faces.as_slice() else {
+            return Err(match faces.len() {
+                0 => format!("edge #{id}: an edge with no curve that no face uses"),
+                1 => format!("edge #{id}: an edge with no curve that only one face uses, so no curve can be found from its faces"),
+                n => format!("edge #{id}: an edge with no curve that {n} faces use"),
+            });
+        };
+        let (ps, pe) = (self.asm.point(vs)?, self.asm.point(ve)?);
+        let extent = swept::Extent { points: vec![v3(ps), v3(pe)], ..Default::default() };
+        let mut surfaces = Vec::new();
+        for &f in [fa, fb] {
+            let e = entity(self.ex, f)?;
+            if !matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE") {
+                return Err(format!("edge #{id}: an edge with no curve on face #{f}, which has no surface to find it from"));
+            }
+            let s = self.reader.surface(rid(e.params().get(2), "face geometry")?).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
+            let (surface, _) = swept::map_surface(&s, &extent, self.asm.tol).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
+            surfaces.push(surface);
+        }
+        let [sa, sb] = surfaces.as_slice() else { return Err(format!("edge #{id}: its faces' surfaces")) };
+        let tol = self.asm.tol;
+        let reach = self.asm.stated.max(tol).max(self.vertex_tolerance(vs)?).max(self.vertex_tolerance(ve)?);
+        let traced = crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), tol, reach).map_err(|m| format!("edge #{id}: {m}"))?;
+        let (curve, interval) =
+            traced.map_err(|why| format!("edge #{id}: an edge with no curve whose faces do not meet along it (faces #{fa} and #{fb}: {why})"))?;
+        let eval = CurveEval::new(&curve).map_err(|m| format!("edge #{id}: {m}"))?;
+        let start = eval.point(interval[0]).ok_or_else(|| format!("edge #{id}: no point at {}", interval[0]))?;
+        // The traced curve runs from the edge's start or from its end.
+        let with_step = start.dist(v3(ps)) <= start.dist(v3(pe));
+        self.asm.curves_rebuilt += 1;
+        Ok(Mapped { curve, interval, with_step, sense_mismatch: false })
+    }
+
+    /// Vertex `v`'s tolerance as read so far.
+    fn vertex_tolerance(&self, v: u32) -> R<f64> {
+        Ok(self.asm.vertices.get(v as usize).ok_or("vertex reference")?.tolerance)
+    }
+
+    /// The ADVANCED_FACEs and FACE_SURFACEs whose loops use EDGE_CURVE `id` (through their
+    /// bounds, EDGE_LOOPs and ORIENTED_EDGEs), each once, in id order. The file's faces are
+    /// indexed at the first call, for the edges the file gives no curve.
+    fn faces_using(&mut self, id: u64) -> Vec<u64> {
+        if self.curveless_edge_faces.is_none() {
+            let ex = self.ex;
+            let curveless: HashSet<u64> = ex
+                .entities
+                .iter()
+                .filter(|(_, e)| e.name() == "EDGE_CURVE" && matches!(e.params().get(3), Some(Param::Null)))
+                .map(|(id, _)| *id)
+                .collect();
+            let mut index: HashMap<u64, Vec<u64>> = HashMap::new();
+            for (&face, e) in &ex.entities {
+                if !matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE") {
+                    continue;
+                }
+                let bounds = e.params().get(1).and_then(Param::as_list).unwrap_or_default();
+                for bound in bounds.iter().filter_map(Param::as_ref_id) {
+                    let Some(lp) = ex.get(bound).and_then(|b| b.params().get(1)).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else { continue };
+                    if lp.name() != "EDGE_LOOP" {
+                        continue;
+                    }
+                    let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
+                    for u in uses.iter().filter_map(Param::as_ref_id) {
+                        // Through nested ORIENTED_EDGEs to the EDGE_CURVE.
+                        let mut edge = u;
+                        for _ in 0..=MAX_NESTING {
+                            match ex.get(edge) {
+                                Some(o) if matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE") => match o.params().get(3).and_then(Param::as_ref_id) {
+                                    Some(inner) => edge = inner,
+                                    None => break,
+                                },
+                                _ => break,
+                            }
+                        }
+                        if curveless.contains(&edge) {
+                            index.entry(edge).or_default().push(face);
+                        }
+                    }
+                }
+            }
+            for faces in index.values_mut() {
+                faces.sort_unstable();
+                faces.dedup();
+            }
+            self.curveless_edge_faces = Some(index);
+        }
+        self.curveless_edge_faces.as_ref().and_then(|m| m.get(&id)).cloned().unwrap_or_default()
     }
 
     /// An edge's curve: SURFACE_CURVE and its subtypes by their 3D curve, TRIMMED_CURVE by its

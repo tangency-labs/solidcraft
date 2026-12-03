@@ -557,6 +557,185 @@ fn a_cylinder_has_a_seam_used_twice_by_its_side() {
     );
 }
 
+/// A kernel making the pcurves a use has no closed form for as solidcore's pcurve of a spline on
+/// a cylinder or cone ([`solidcore_ops::pcurve::folded_pcurve`]), on the face's NURBS form.
+struct FoldedTrims;
+
+impl Trims for FoldedTrims {
+    fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        face.loops
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .map(|u| match &u.pcurve {
+                        Some(pc) => Ok(pc.clone()),
+                        None => {
+                            let e = &face.edges[u.edge as usize];
+                            solidcore_ops::pcurve::folded_pcurve(face.surface, face.nurbs, e.nurbs.unwrap_or(e.curve), e.interval)
+                                .ok_or_else(|| format!("no pcurve for edge {}", u.edge))
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// A quarter of a rod of radius `R_Q` and height `H_Q` (x >= 0, y >= 0), its wall on the cylinder
+/// about z and four plane faces, in a file of uncertainty `TOL_Q`; the edges in `curveless`
+/// written with no curve (`$`), as some exporters write an edge between two faces:
+/// `"wall line"` (where the wall meets the plane y = 0, the line x = R_Q, y = 0) and `"top arc"`
+/// (where it meets the top, the quarter circle of radius R_Q at z = H_Q). `alone` writes the
+/// wall without the plane y = 0 (an open sheet of four faces, the wall line used once).
+const R_Q: f64 = 5.0;
+const H_Q: f64 = 10.0;
+const TOL_Q: f64 = 1e-6;
+fn quarter_rod(curveless: &[&str], alone: bool) -> p21::Exchange {
+    let (r, h) = (R_Q, H_Q);
+    let mut w = W::default();
+    let pts = [[0.0, 0.0, 0.0], [r, 0.0, 0.0], [0.0, r, 0.0], [0.0, 0.0, h], [r, 0.0, h], [0.0, r, h]];
+    let v: Vec<(u64, V)> = pts.iter().map(|&p| (w.vertex(p), p)).collect();
+    let (o0, a0, b0, o1, a1, b1) = (v[0], v[1], v[2], v[3], v[4], v[5]);
+    let arc = |w: &mut W, (va, _): (u64, V), (vb, _): (u64, V), z: f64, name: &str| {
+        if curveless.contains(&name) {
+            w.add(format!("EDGE_CURVE('',#{va},#{vb},$,.T.)"))
+        } else {
+            let k = w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+            w.add(format!("EDGE_CURVE('',#{va},#{vb},#{k},.T.)"))
+        }
+    };
+    let a_bot = arc(&mut w, a0, b0, 0.0, "bottom arc");
+    let a_top = arc(&mut w, a1, b1, h, "top arc");
+    let line = |w: &mut W, a: (u64, V), b: (u64, V), name: &str| {
+        if curveless.contains(&name) { w.add(format!("EDGE_CURVE('',#{},#{},$,.T.)", a.0, b.0)) } else { w.line_edge(a, b, true, 1.0) }
+    };
+    let (oa0, ob0, oa1, ob1) = (line(&mut w, o0, a0, ""), line(&mut w, o0, b0, ""), line(&mut w, o1, a1, ""), line(&mut w, o1, b1, ""));
+    let (oo, aa, bb) = (line(&mut w, o0, o1, ""), line(&mut w, a0, a1, "wall line"), line(&mut w, b0, b1, ""));
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, true)
+    };
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cyl = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    let wall = face(&mut w, &[(a_bot, true), (bb, true), (a_top, false), (aa, false)], cyl);
+    let p = w.plane([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let bottom = face(&mut w, &[(ob0, true), (a_bot, false), (oa0, false)], p);
+    let p = w.plane([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let top = face(&mut w, &[(oa1, true), (a_top, true), (ob1, false)], p);
+    let p = w.plane([0.0; 3], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let flat_x = face(&mut w, &[(oo, true), (ob1, true), (bb, false), (ob0, false)], p);
+    let item = if alone {
+        let shell = w.add(format!("OPEN_SHELL('',({}))", list(&[wall, bottom, top, flat_x])));
+        w.add(format!("SHELL_BASED_SURFACE_MODEL('quarter rod',(#{shell}))"))
+    } else {
+        let p = w.plane([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let flat_y = face(&mut w, &[(oa0, true), (aa, true), (oa1, false), (oo, false)], p);
+        let shell = closed_shell(&mut w, &[wall, bottom, top, flat_y, flat_x]);
+        w.add(format!("MANIFOLD_SOLID_BREP('quarter rod',#{shell})"))
+    };
+    w.file_with_uncertainty(&[item], TOL_Q)
+}
+
+/// The edge of `b` between the points `p` and `q`, and the largest distance from its curve, at
+/// 65 points along it, to the curve `on` gives the distance to.
+fn edge_off(b: &Brep, p: V, q: V, on: impl Fn(V) -> f64) -> (f64, f64) {
+    let at = |v: u32| b.vertices[v as usize].point;
+    let close = |a: V, c: V| len3(sub3(a, c)) < 1e-6;
+    let e = b
+        .edges
+        .iter()
+        .find(|e| (close(at(e.vertices[0]), p) && close(at(e.vertices[1]), q)) || (close(at(e.vertices[0]), q) && close(at(e.vertices[1]), p)))
+        .expect("the edge");
+    let eval = CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).unwrap();
+    let [t0, t1] = e.interval;
+    let worst = (0..=64).map(|i| eval.point(t0 + (t1 - t0) * f64::from(i) / 64.0).unwrap()).map(|p| on([p.x, p.y, p.z])).fold(0.0, f64::max);
+    (worst, e.tolerance)
+}
+
+/// Some exporters write an edge between two faces with no curve (`EDGE_CURVE('', #a, #b, $,
+/// .T.)`). Reading it as a reference refused the face ("edge geometry: expected a reference")
+/// and the body came in open. Its curve is where its two faces' surfaces meet: on a quarter rod,
+/// the line where the wall meets the plane y = 0, and the quarter circle where it meets the top,
+/// each traced from its faces. The rod reads closed, a note counts the edges rebuilt, and each lies
+/// on its exact curve within its own tolerance `d`. Its volume is pi R^2 H / 4 to within what
+/// those edges move: a trim moved by `d` along `L` mm changes each of its two faces' areas by at
+/// most `d L`, and their terms of the volume (p . n / 3, at most H / 3 on the top, R / 3 on the
+/// wall and 0 on the plane through the axis) by at most (H + R) / 3 d L; plus 1e-8 of it, the
+/// accuracy the mass properties are asked for.
+#[test]
+fn an_edge_with_no_curve_is_where_its_two_faces_meet() {
+    let volume = PI * R_Q * R_Q * H_Q / 4.0;
+    for curveless in [&["wall line"][..], &["top arc"], &["wall line", "top arc"]] {
+        let read = read_solids_with(&quarter_rod(curveless, false), &FoldedTrims);
+        assert!(read.failures.is_empty(), "{curveless:?}: {:?}", read.failures);
+        let s = &read.solids[0];
+        assert!(!s.sheet, "{curveless:?}");
+        let note = format!("{} edges with no curve rebuilt from their faces' intersection", curveless.len());
+        assert!(s.notes.iter().any(|n| n == &note), "{curveless:?}: {:?}", s.notes);
+        assert_eq!(counts(&s.brep), [2, 1, 5, 9, 6], "{curveless:?}");
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        assert!(body.is_manifold_solid().unwrap(), "{curveless:?}");
+        let mut moved = 0.0;
+        if curveless.contains(&"wall line") {
+            let (off, tol) = edge_off(&s.brep, [R_Q, 0.0, 0.0], [R_Q, 0.0, H_Q], |p| det::hypot(p[0] - R_Q, p[1]));
+            assert!(off <= tol, "{curveless:?}: the wall line lies {off:e} off x = R, y = 0 (tolerance {tol:e})");
+            moved += (H_Q + R_Q) / 3.0 * tol * H_Q;
+        }
+        if curveless.contains(&"top arc") {
+            let (off, tol) = edge_off(&s.brep, [R_Q, 0.0, H_Q], [0.0, R_Q, H_Q], |p| det::hypot(det::hypot(p[0], p[1]) - R_Q, p[2] - H_Q));
+            assert!(off <= tol, "{curveless:?}: the top arc lies {off:e} off its circle (tolerance {tol:e})");
+            moved += (H_Q + R_Q) / 3.0 * tol * (PI * R_Q / 2.0);
+        }
+        let mass = body.mass_properties(1e-8).unwrap();
+        assert!((mass.volume - volume).abs() <= moved + 1e-8 * volume, "{curveless:?}: {} vs {volume} (within {moved:e})", mass.volume);
+    }
+}
+
+/// An edge with no curve whose two faces do not meet along it cannot be rebuilt: its face is
+/// refused with that cause, not as an unreadable reference. Here the wall line runs between the
+/// wall and a plane y = 0 moved to y = -1, which the wall's cylinder meets only at x = sqrt(24);
+/// and an edge with no curve that one face alone uses has no second face to be found from.
+#[test]
+fn an_edge_with_no_curve_whose_faces_do_not_meet_is_refused_with_its_cause() {
+    let mut w = W::default();
+    let (r, h) = (R_Q, H_Q);
+    // A plane face y = -1 and the wall, sharing a curveless edge between (r, 0, 0) and (r, 0, h):
+    // the plane misses both vertices by 1 mm and the curve where they meet lies at x = sqrt(24).
+    let (va, vb) = (w.vertex([r, 0.0, 0.0]), w.vertex([r, 0.0, h]));
+    let (vc, vd) = (w.vertex([0.0, r, 0.0]), w.vertex([0.0, r, h]));
+    let shared = w.add(format!("EDGE_CURVE('',#{va},#{vb},$,.T.)"));
+    let k0 = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+    let bottom = w.add(format!("EDGE_CURVE('',#{va},#{vc},#{k0},.T.)"));
+    let k1 = w.circle([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+    let top = w.add(format!("EDGE_CURVE('',#{vb},#{vd},#{k1},.T.)"));
+    let side = w.line_edge((vc, [0.0, r, 0.0]), (vd, [0.0, r, h]), true, 1.0);
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cyl = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    let uses = [w.oe(bottom, true), w.oe(side, true), w.oe(top, false), w.oe(shared, false)];
+    let bound = w.bound(&uses, true, true);
+    let wall = w.face(&[bound], cyl, true);
+    let (ve, vf) = (w.vertex([0.0, 0.0, 0.0]), w.vertex([0.0, 0.0, h]));
+    let lo = w.line_edge((ve, [0.0; 3]), (va, [r, 0.0, 0.0]), true, 1.0);
+    let hi = w.line_edge((vf, [0.0, 0.0, h]), (vb, [r, 0.0, h]), true, 1.0);
+    let axis = w.line_edge((ve, [0.0; 3]), (vf, [0.0, 0.0, h]), true, 1.0);
+    let uses = [w.oe(lo, true), w.oe(shared, true), w.oe(hi, false), w.oe(axis, false)];
+    let bound = w.bound(&uses, true, true);
+    let plane = w.plane([0.0, -1.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+    let flat = w.face(&[bound], plane, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{wall},#{flat}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('apart',(#{shell}))"));
+    let read = read_solids_with(&w.file_with_uncertainty(&[model], TOL_Q), &FoldedTrims);
+    let why = read.failures.first().map(|f| f.message.clone()).unwrap_or_default();
+    assert!(why.contains("an edge with no curve whose faces do not meet along it"), "{:?}", read.failures);
+    assert!(!why.contains("expected a reference"), "{why}");
+
+    let read = read_solids_with(&quarter_rod(&["wall line"], true), &FoldedTrims);
+    let why = read.failures.first().map(|f| f.message.clone()).unwrap_or_default();
+    assert!(why.contains("an edge with no curve that only one face uses"), "{:?}", read.failures);
+}
+
 /// A disc of radius 30 from z -5 to 20 with a flat at y = 19.719 (solidcore#3256): its side is
 /// a trimmed cylindrical face whose arcs run from the flat's corners round through -y. The
 /// tight box of the body read from the file is the disc's: x and z from the arcs and the caps,

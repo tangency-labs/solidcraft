@@ -4496,6 +4496,33 @@ fn a_tube_whose_closed_patch_is_shorter_than_its_face_keeps_its_wall() {
     assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
 }
 
+/// `block_bore_rim_edge_without_curve` (tests/step-regressions): a 30 x 30 x 10 block with a bore
+/// of radius 5 through it, in a file stating 1 µm, whose bore's top rim is three arcs of 120°, the
+/// middle one an EDGE_CURVE with no curve (`$`), as one exporter writes some edges between two
+/// faces. Read as a reference, the edge refused its faces ("edge geometry: expected a
+/// reference") and the block came in open. Its curve is traced where the bore's cylinder meets
+/// the top plane, and the block reads closed with 7 faces and the volume 30² · 10 − π 5² · 10.
+/// Moving the rim's 10.47 mm (2π · 5 / 3) by up to its tolerance moves the top face's and the
+/// wall's areas by at most that times its length, their volume terms (p · n / 3: 10 / 3 and 5 / 3)
+/// by 5 times it: under 1e-7 of the volume for any tolerance below 1.5e-5 mm.
+#[test]
+fn a_block_whose_bore_rim_edge_has_no_curve_reads_closed() {
+    let text = include_str!("../../../../tests/step-regressions/block_bore_rim_edge_without_curve.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        !imp.warnings.iter().any(|w| w.contains("expected a reference") || w.contains("left out") || w.contains("as surfaces")),
+        "{:?}",
+        imp.warnings
+    );
+    assert!(imp.warnings.iter().any(|w| w.contains("edges with no curve rebuilt from their faces' intersection")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_surface(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 7);
+    let volume = 9000.0 - std::f64::consts::PI * 250.0;
+    assert!(rel(m.volume, volume) < 1e-7, "volume {} vs {volume}", m.volume);
+}
+
 /// A cylinder of radius 5 and height 4 as a general placement writes one (#18779): its wall an
 /// exact rational spline closed round u whose knots start at angle `start`, bounded by the
 /// file's own seam (a line at angle 0) and by rims that are rational spline circles starting at

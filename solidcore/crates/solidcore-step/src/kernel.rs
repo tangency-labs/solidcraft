@@ -168,6 +168,164 @@ impl SurfaceEval {
     }
 }
 
+/// The curve where surfaces `a` and `b` meet, from `from` to `to` (two points within `reach` of
+/// both): the kernel's intersection traced through those two points
+/// ([`solidcore::surface::surface::Surface::point_based_surface_intersect`], at `tol`, from
+/// `from` towards `to`), as a record curve and its interval. Each surface is made over a box of
+/// its parameters round the two points' ([`trace_box`]), so the trace has room to reach `to`.
+///
+/// `Ok(Err(why))` where the surfaces do not meet along the way: a point farther than `reach`
+/// from a surface, a trace that fails, stops or strays (its ends more than `reach` from the two
+/// points), or a curve farther than `tol` from either surface by the kernel's own measure. The
+/// curve may run from `to` to `from`: the caller reads its ends.
+pub(crate) fn intersection_between(
+    a: &Surface,
+    b: &Surface,
+    from: Vec3,
+    to: Vec3,
+    tol: f64,
+    reach: f64,
+) -> Result<Result<(Curve, [f64; 2]), String>, Error> {
+    use solidcore::surface::face_evaluation::{face_domain, nearest};
+    use solidcore::surface::face_surface::face_surface;
+    let kernel = solidcore::kernel::Kernel::default();
+    let (p, q) = (c::vec3(from), c::vec3(to));
+    let mut faces = Vec::new();
+    let mut ends = Vec::new();
+    for s in [a, b] {
+        let record = c::surface(s).map_err(|e| e.to_string())?;
+        let eval = k::SurfaceEval::new(&record).map_err(|e| e.to_string())?;
+        let (Some(uv_p), Some(mut uv_q)) = (eval.project(p, None, reach), eval.project(q, None, reach)) else {
+            return Ok(Err(format!("a vertex lies more than {reach:e} mm off a face's surface")));
+        };
+        // `uv_q` on the period nearest `uv_p`, so the box between them is the short way round.
+        for (i, t) in eval.domain().period.into_iter().enumerate() {
+            if let (Some(t), Some(a), Some(b)) = (t.filter(|t| *t > 0.0), uv_p.get(i).copied(), uv_q.get_mut(i)) {
+                *b -= t * ((*b - a) / t).round();
+            }
+        }
+        let Some(domain) = trace_box(s, &eval, uv_p, uv_q, p.distance(q)) else {
+            return Ok(Err("a face's surface has no parameter box round the vertices".into()));
+        };
+        let face = face_surface(&kernel, &record, None, domain, &[]).map_err(|e| e.to_string())?;
+        // The face's own parameters run over its box as the record's run over `domain` (a
+        // cylinder's height from the box's foot, a plane's along its axes made unit): each
+        // point's record parameters, carried across, seed its nearest point on the face.
+        let own = face_domain(&face);
+        let carry = |uv: [f64; 2]| -> [f64; 2] {
+            let mut out = uv;
+            for ((o, [d0, d1]), [f0, f1]) in out.iter_mut().zip(domain).zip(own) {
+                *o = f0 + (*o - d0) * ((f1 - f0) / (d1 - d0));
+            }
+            out
+        };
+        let mut uvs = [solidcore::Point2::new(0.0, 0.0); 2];
+        for (uv, (point, guess)) in uvs.iter_mut().zip([(p, carry(uv_p)), (q, carry(uv_q))]) {
+            let n = match nearest(&kernel, &face, point, guess) {
+                Ok(n) => n,
+                Err(e) => return Ok(Err(format!("a vertex's nearest point on a face's surface: {e}"))),
+            };
+            if !(n.distance <= reach) {
+                return Ok(Err(format!("a vertex lies {:e} mm off a face's surface", n.distance)));
+            }
+            *uv = solidcore::Point2::new(face.scale[0] * n.uv[0], face.scale[1] * n.uv[1]);
+        }
+        faces.push(face);
+        ends.push(uvs);
+    }
+    let ([fa, fb], [ea, eb]) = (faces.as_slice(), ends.as_slice()) else { return Err("two surfaces".into()) };
+    let traced = fa.surface.point_based_surface_intersect(
+        &kernel,
+        &fa.uv_domain,
+        &fb.surface,
+        &fb.uv_domain,
+        ea,
+        eb,
+        [false, false],
+        [Some(q - p), None],
+        Some(tol),
+        None,
+    );
+    let traced = match traced {
+        Ok(t) => t,
+        Err(e) => return Ok(Err(format!("the trace: {e}"))),
+    };
+    let (Some(curve), Some(deviation)) = (traced.curve_3d, traced.deviation) else {
+        return Ok(Err("the trace found no single curve".into()));
+    };
+    if !(deviation <= tol) {
+        return Ok(Err(format!("the traced curve lies {deviation:e} mm off the surfaces")));
+    }
+    let interval = curve.natural_interval();
+    let (Ok(start), Ok(end)) = (curve.evaluate_point(&kernel, interval.min()), curve.evaluate_point(&kernel, interval.max())) else {
+        return Ok(Err("the traced curve's ends".into()));
+    };
+    let along = start.distance(p) <= reach && end.distance(q) <= reach;
+    let against = start.distance(q) <= reach && end.distance(p) <= reach;
+    if !(along || against) {
+        return Ok(Err(format!("the trace ends {:e} mm from the far vertex", end.distance(q).min(start.distance(q)))));
+    }
+    let held = solidcore::curve::from_parameters::record_of(&kernel, &curve, &interval).map_err(|e| e.to_string())?;
+    // A traced curve is a spline: its record is that spline (a conic's would be its NURBS form).
+    let record = c::record_curve(held.nurbs.unwrap_or(held.curve)).map_err(|e| e.to_string())?;
+    Ok(Ok((record, held.interval)))
+}
+
+/// The box of a surface's parameters a trace from `uv_p` to `uv_q` (points `chord` apart, on one
+/// period) is made over: a spline's knot box; else the two points' box widened on each side by
+/// twice the chord in parameter (the chord over the surface's speed along that parameter at
+/// `uv_p`), held to the surface's range, to one period, and for a cone to its side of the apex.
+/// `None` where the speed is zero or not finite (a pole) and the range is open.
+fn trace_box(s: &Surface, eval: &k::SurfaceEval, uv_p: [f64; 2], uv_q: [f64; 2], chord: f64) -> Option<[[f64; 2]; 2]> {
+    let domain = eval.domain();
+    if matches!(s, Surface::Spline { .. } | Surface::RationalSpline { .. }) {
+        let [Some((u0, u1)), Some((v0, v1))] = domain.range else { return None };
+        return Some([[u0, u1], [v0, v1]]);
+    }
+    let (_, su, sv) = eval.derivs(uv_p[0], uv_p[1])?;
+    let speeds = [su.length(), sv.length()];
+    let mut out = [[0.0; 2]; 2];
+    for i in 0..2 {
+        let (a, b) = (*uv_p.get(i)?, *uv_q.get(i)?);
+        let period = domain.period.get(i).copied().flatten();
+        let speed = *speeds.get(i)?;
+        let pad = 2.0 * chord / speed;
+        let range = domain.range.get(i).copied().flatten();
+        let (mut lo, mut hi) = match (pad.is_finite(), range) {
+            (true, _) => (a.min(b) - pad, a.max(b) + pad),
+            (false, Some(r)) => r,
+            (false, None) => return None,
+        };
+        if let (Some(t), None) = (period, range) {
+            let mid = 0.5 * (lo + hi);
+            if hi - lo > t {
+                (lo, hi) = (mid - 0.5 * t, mid + 0.5 * t);
+            }
+        } else if let Some((r0, r1)) = range {
+            if period.is_some() && hi - lo > r1 - r0 {
+                let mid = 0.5 * (a + b);
+                (lo, hi) = (mid - 0.5 * (r1 - r0), mid + 0.5 * (r1 - r0));
+            } else if period.is_none() {
+                (lo, hi) = (lo.max(r0), hi.min(r1));
+            }
+        }
+        *out.get_mut(i)? = [lo, hi];
+    }
+    // A cone's box stays on the points' side of its apex: the kernel's cone is one nappe.
+    if let Surface::Cone { radius_at_origin, half_angle, .. } = s {
+        let apex = -radius_at_origin / half_angle.tan();
+        let [lo, hi] = out.get_mut(1)?;
+        if uv_p[1].min(uv_q[1]) >= apex {
+            *lo = lo.max(apex);
+        } else if uv_p[1].max(uv_q[1]) <= apex {
+            *hi = hi.min(apex);
+        } else {
+            return None;
+        }
+    }
+    (out.iter().all(|[lo, hi]| lo.is_finite() && hi.is_finite() && lo < hi)).then_some(out)
+}
+
 /// The sign of one closed shell, certified by the kernel's volume enclosure.
 /// No numerical estimate decides a repaired shell's absolute direction.
 pub(crate) fn shell_volume_positive(record: &solidcore_record::brep::Brep, shell: usize) -> Result<bool, Error> {
