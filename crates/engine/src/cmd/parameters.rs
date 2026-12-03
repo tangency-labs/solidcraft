@@ -340,6 +340,9 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let (unit, comment) = (str_(p, "unit"), str_(p, "comment"));
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
+    if e.is_some() {
+        super::sketch_group::refuse_held_parameters(&s.doc, &[name.as_str()], cmd)?;
+    }
     match &e {
         Some(e) => s.doc_mut().change_param(&name, e, unit, comment)?,
         None => {
@@ -355,6 +358,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().set_favorite(&name, f)?;
     }
     let switched = switch_by_rules(s, &before);
+    s.doc.check_edit_limits()?;
     if let Some(expr) = e.as_deref()
         && let Some(flipped) = normalize_negative_dimension(s, &name, expr)
     {
@@ -575,10 +579,13 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
         }
         list.push((name.trim().to_string(), e));
     }
+    let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
+    super::sketch_group::refuse_held_parameters(&s.doc, &names, cmd)?;
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     s.doc_mut().change_params_atomic(&list)?;
     let switched = switch_by_rules(s, &before);
+    s.doc.check_edit_limits()?;
     for (name, expr) in &list {
         normalize_negative_dimension(s, name, expr);
         keep_dimension_start(s, name);

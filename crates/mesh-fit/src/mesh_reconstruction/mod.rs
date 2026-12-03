@@ -4,7 +4,7 @@
 //! Deviations: no upstream counterpart. No recursion.
 
 use solidcore::math::det;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use solidcore::kernel::Kernel;
 use solidcore::math::{Vec2, Vec3};
@@ -257,6 +257,9 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
 }
 
 /// Resolve the source's collinear slivers without inventing surface or losing edge subdivisions.
+/// A sliver splits the one kept triangle on its long side. Where that side is instead a short side
+/// of another sliver, no kept triangle runs it until the other has split its own neighbour, so the
+/// sliver waits on the side and is taken again when a split makes it, whatever order they came in.
 fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Result<()> {
     let edge = |a: u32, b: u32| (a.min(b), a.max(b));
     let sides = |[a, b, c]: [u32; 3]| [(a, b, c), (b, c, a), (c, a, b)];
@@ -266,8 +269,11 @@ fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Res
             users.entry(edge(a, b)).or_default().push(i);
         }
     }
-    for &(u, v, middle) in slivers {
+    let mut ready: VecDeque<_> = slivers.iter().copied().collect();
+    let mut waiting = BTreeMap::<(u32, u32), Vec<(u32, u32, u32)>>::new();
+    while let Some((u, v, middle)) = ready.pop_front() {
         let Some(&[i]) = users.get(&edge(u, v)).map(Vec::as_slice) else {
+            waiting.entry(edge(u, v)).or_default().push((u, v, middle));
             continue;
         };
         let t = kept.get(i).copied().ok_or_else(|| invalid("missing sliver neighbour"))?;
@@ -288,6 +294,10 @@ fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Res
             for (a, b, _) in sides(tri) {
                 users.entry(edge(a, b)).or_default().push(index);
             }
+        }
+        // The split's two halves of the long side are the only sides it newly makes for others.
+        for side in [edge(x, middle), edge(middle, y)] {
+            ready.extend(waiting.remove(&side).into_iter().flatten());
         }
     }
     Ok(())
@@ -435,7 +445,7 @@ fn prism(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, sides: Side
         if graph.len() > MAX_BOUNDARY || graph.values().any(|v| v.len() != 2) {
             return None;
         }
-        let mut pending: std::collections::VecDeque<_> = graph.keys().copied().collect();
+        let mut pending: VecDeque<_> = graph.keys().copied().collect();
         while let Some(key) = pending.pop_front() {
             let Some(neighbours) = graph.get(&key) else {
                 continue;
