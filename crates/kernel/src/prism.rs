@@ -57,42 +57,6 @@ pub fn region_place(region: &Region2, p: Vec2) -> Result<solidcraft_kernel_api::
     })
 }
 
-/// Every planar face of `body` lying in `plane` within `tolerance`, with its outward unit normal
-/// and its regions in the plane's coordinates, in the record's face order. solidcore's
-/// ([`solidcore_ops::prism::planar_faces_on`]); the face index is the body's own.
-pub fn planar_faces_on(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<solidcore_ops::prism::PlanarFaceOn>> {
-    let form = body.ops_body_result("planar faces on a plane", || KernelError::Invalid("planar faces on a plane need an exact body".into()))?;
-    let (ops, order) = &*form;
-    crate::guard("planar faces on a plane", || {
-        solidcore_ops::prism::planar_faces_on(ops, order, plane, tolerance).map_err(|e| plane_read_error("planar faces on a plane", e))
-    })
-}
-
-/// `body`'s section by `plane` as closed regions in the plane's coordinates, loops joined within
-/// `tolerance`. solidcore's ([`solidcore_ops::prism::plane_section_regions`]).
-pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>> {
-    let form = body.ops_body_result("plane section", || KernelError::Invalid("a plane section needs an exact body".into()))?;
-    let (ops, _) = &*form;
-    crate::guard("plane section", || {
-        solidcore_ops::prism::plane_section_regions(ops, plane, tolerance).map_err(|e| plane_read_error("plane section", e))
-    })
-}
-
-/// Whether `a` and `b` share area, by `eps`; `None` where that is not decided. solidcore's
-/// ([`solidcore_ops::prism::regions_overlap`]).
-#[must_use]
-pub fn regions_overlap(a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
-    solidcore_ops::prism::regions_overlap(a, b, eps)
-}
-
-fn plane_read_error(what: &str, e: solidcore_ops::Error) -> KernelError {
-    match e {
-        solidcore_ops::Error::Argument => KernelError::Invalid(format!("{what}: a tolerance that is not positive and finite")),
-        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("{what}: {why}")),
-        e => KernelError::Failed(format!("{what}: {e}")),
-    }
-}
-
 fn planar_operation(op: BoolOp) -> solidcore_ops::BooleanOp {
     match op {
         BoolOp::Union => solidcore_ops::BooleanOp::Union,
@@ -239,11 +203,11 @@ struct Regions {
 }
 
 mod sheets {
-    use solidcore_ops::isolated::{BooleanOp, Brep};
     use solidcore_record::Loop2;
     use solidcore_record::Vec3;
     use solidcore_record::brep::Loop;
     use solidcore_record::brep::Surface;
+    use solidcraft_smlib::{BooleanOp, Brep};
 
     use super::*;
     use crate::prism_curve::{Run, projected};
