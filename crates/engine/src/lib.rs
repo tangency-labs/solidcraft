@@ -3768,7 +3768,7 @@ impl Session {
         // A disabled command must not evaluate a stale model merely because it was tried from a
         // drawing. Shared sheet tools read only drawing data.
         if self.open_drawing.is_some() {
-            spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
+            spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         }
         let reads_model = spec.reads_model
             && !(self.sheet_sketching() && spec.part == cmd::Part::Sketch)
@@ -3790,7 +3790,7 @@ impl Session {
                 self.background_checks = background;
             }
         }
-        spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
+        spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         // The normal refresh below evaluates both suppression and a restored sketch marker.
         // A sketch edit can rebuild later features in place, so compare to when the sketch opened.
         let working_before = match spec.id {

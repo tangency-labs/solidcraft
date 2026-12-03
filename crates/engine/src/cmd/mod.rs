@@ -618,6 +618,21 @@ impl CommandSpec {
             _ => (self.enabled)(s),
         }
     }
+    /// [`CommandSpec::allowed`] for one call: a model sketch tool whose `sketch` parameter names
+    /// a sketch works on that sketch with none open, and leaves the editing state as it was
+    /// (#25959). Listing the command, with no call, still asks for an open sketch.
+    pub fn allowed_for(&self, s: &Session, p: &Value) -> std::result::Result<(), String> {
+        let names_sketch = p.get("sketch").is_some_and(|v| !v.is_null());
+        if names_sketch
+            && self.part != Part::Drawing
+            && !s.sheet_sketching()
+            && std::ptr::fn_addr_eq(self.enabled, in_sketch as Enabled)
+            && self.contract.is_some_and(|c| c.allowed_keys().contains("sketch"))
+        {
+            return Ok(());
+        }
+        self.allowed(s)
+    }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
     /// undo step and the evaluation).
     pub(crate) fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
