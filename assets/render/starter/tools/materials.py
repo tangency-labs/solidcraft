@@ -27,7 +27,14 @@ MANIFEST = PACK / "materials/manifest.json"
 KINDS = {"brushed", "cross_brushed", "grain", "galvanized", "milled",
          "turned", "powder", "hammered", "polymer", "rubber", "grip",
          "wood", "plywood", "fibre", "weave", "weave_twill", "pcb", "fdm", "fdm_top",
-         "foil", "regolith", "cork"}
+         "foil", "regolith", "cork",
+         "knurl", "chequer", "leather", "sand_cast", "concrete", "canvas", "osb", "particles",
+         "flat_sawn", "flat_sawn_ring_porous"}
+# Kinds that place one jittered feature point per grid cell need five distinct cells per axis
+# for the 5 x 5 neighbourhood search to see each point once.
+CELL_KINDS = {"leather", "sand_cast", "concrete"}
+# Strand kinds draw rectangles of tile/cycles_v by tile/cycles_u millimetres on the torus.
+STRAND_KINDS = {"osb", "particles"}
 ROLES = {"base_color": ("RGB", 8, "srgb"),
          "normal_open_gl": ("RGB", 8, "linear_data"),
          "roughness": ("L", 8, "linear_data"),
@@ -91,8 +98,8 @@ def validate_source(data):
     if type(size) is not int or size not in (256, 512, 1024, 2048):
         raise ValueError("resolution must be an admitted power of two (256..2048)")
     items = data.get("items")
-    if not isinstance(items, list) or not 1 <= len(items) <= 64:
-        raise ValueError("expected 1..64 surface recipes")
+    if not isinstance(items, list) or not 1 <= len(items) <= 128:
+        raise ValueError("expected 1..128 surface recipes")
     ids = set()
     catalog = {x["id"] for x in load_json(ROOT / "docs/render-materials/materials.json")["items"]}
     for item in items:
@@ -130,6 +137,17 @@ def validate_source(data):
                 raise ValueError(f"{rid}: weave cycles must be even for a periodic crossing")
             if item["pattern"] == "weave_twill" and value % 4:
                 raise ValueError(f"{rid}: 2/2 twill cycles must be multiples of four")
+            if item["pattern"] in ("chequer", "canvas") and value % 2:
+                raise ValueError(f"{rid}: {item['pattern']} cycles must be even for a periodic alternation")
+            if item["pattern"] in CELL_KINDS and value < 5:
+                raise ValueError(f"{rid}: cell patterns need at least five cells per axis")
+        kind = item["pattern"]
+        if kind == "chequer" and not math.isclose(item["tile_mm"][0] / item["cycles_u"],
+                                                  item["tile_mm"][1] / item["cycles_v"], rel_tol=1e-12):
+            raise ValueError(f"{rid}: chequer cells must be square in millimetres")
+        if kind in STRAND_KINDS and not (2 <= item["cycles_v"] <= item["cycles_u"]
+                                         and item["cycles_u"] * item["cycles_v"] <= 512):
+            raise ValueError(f"{rid}: strands need 2 <= cycles_v <= cycles_u and cycles_u * cycles_v <= 512")
         for key in ("domains", "limitations"):
             values = item.get(key)
             if not isinstance(values, list) or not values or any(not isinstance(v, str) or not v.strip() for v in values):
@@ -153,6 +171,99 @@ def noise(u, v, seed, frequency=1):
                 (a * u + b * v) * frequency * 2**octave + phase))
             total += weight
     return result / total
+
+
+def triangle(x):
+    """Unit-period triangle wave: 0 at integers, 1 at half-integers, slope +-2."""
+    return 1 - 2 * np.abs(x - np.floor(x) - 0.5)
+
+
+def smooth01(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3 - 2 * x)
+
+
+def cells(u, v, n, seed, values=1):
+    """Periodic jittered-grid Voronoi on the unit torus with n x n cells, one point per cell.
+
+    Returns the distances to the nearest and second-nearest points (F1, F2, in tile units) and
+    the nearest point's `values` uniform random numbers. The nearest point lies within sqrt(2)/n
+    (the point of the sample's own cell) and the second within 1.81/n, while every point outside
+    the 5 x 5 block of cells around the sample is at least 2/n away, so the search is exact.
+    """
+    u, v = np.broadcast_arrays(np.asarray(u, dtype=np.float64), np.asarray(v, dtype=np.float64))
+    rng = np.random.Generator(np.random.PCG64(seed))
+    table = rng.random((n, n, 2 + values))
+    x, y = u * n, v * n
+    ix, iy = np.floor(x), np.floor(y)
+    fx, fy = x - ix, y - iy
+    ix, iy = ix.astype(np.int64), iy.astype(np.int64)
+    first = np.full(u.shape, np.inf)
+    second = first.copy()
+    nearest = np.zeros(u.shape + (values,))
+    for dj in range(-2, 3):
+        for di in range(-2, 3):
+            point = table[(ix + di) % n, (iy + dj) % n]
+            d = (di + point[..., 0] - fx) ** 2 + (dj + point[..., 1] - fy) ** 2
+            closer = d < first
+            second = np.where(closer, first, np.minimum(second, d))
+            nearest = np.where(closer[..., None], point[..., 2:], nearest)
+            first = np.minimum(first, d)
+    return np.sqrt(first) / n, np.sqrt(second) / n, nearest
+
+
+def strand_layout(item):
+    """Deterministic strand rectangles for the strand kinds: centres (u, v), angles, shades,
+    lifts and size factors (length, width).
+
+    A strand is on average tile_v/cycles_v long and tile_u/cycles_u wide in millimetres, each
+    dimension scaled by a factor in [0.7, 1.3), so one layer of cycles_u * cycles_v strands has
+    about the tile's area; three layers are drawn so that few gaps stay open. OSB strands lie along V within +-20 degrees (face layers are oriented); particles and
+    chopped strands take every direction.
+    """
+    rng = np.random.Generator(np.random.PCG64(item["seed"] + 7))
+    count = 3 * item["cycles_u"] * item["cycles_v"]
+    centres = rng.random((count, 2))
+    if item["pattern"] == "osb":
+        angles = np.radians(20.0) * (2 * rng.random(count) - 1)
+    else:
+        angles = np.pi * rng.random(count)
+    return centres, angles, rng.random(count), rng.random(count), 0.7 + 0.6 * rng.random((count, 2))
+
+
+def strands(item, u, v, fine):
+    """Painter's-order strands with half-pixel soft edges; continuous on the torus."""
+    u, v = np.broadcast_arrays(np.asarray(u, dtype=np.float64), np.asarray(v, dtype=np.float64))
+    tu, tv = item["tile_mm"]
+    half_width = tu / item["cycles_u"] / 2
+    half_length = tv / item["cycles_v"] / 2
+    soft = 0.5 * max(tu, tv) / 512
+    centres, angles, tones, lifts, sizes = strand_layout(item)
+    height = np.full(u.shape, 0.15)
+    tone = np.full(u.shape, 0.2)
+    for (cu_, cv_), angle, shade, lift, (grow_l, grow_w) in zip(centres, angles, tones, lifts, sizes):
+        dx = ((u - cu_ + 0.5) % 1 - 0.5) * tu
+        dy = ((v - cv_ + 0.5) % 1 - 0.5) * tv
+        along = dx * np.sin(angle) + dy * np.cos(angle)
+        across = dx * np.cos(angle) - dy * np.sin(angle)
+        # Strands are torn, not sawn: the width wavers along the strand and each end is ragged,
+        # the fibres ending up to 30 % of the half-length short.
+        half_w = grow_w * half_width * (1 + 0.12 * np.sin(along / 7.0 + 6 * shade))
+        half_l = grow_l * half_length * (1 - 0.15 * (1 + np.sin(across / 0.9 + 6 * lift)
+                                                    * np.sin(across / 2.3 + 3 * shade)))
+        weight = (np.clip((half_w - np.abs(across)) / soft + 0.5, 0, 1) *
+                  np.clip((half_l - np.abs(along)) / soft + 0.5, 0, 1))
+        if not weight.any():
+            continue
+        # Wood fibre inside the strand runs along it in two incommensurate widths (about 0.7 and
+        # 1.9 mm), slowly varying along the strand, so it reads as grain rather than ruling.
+        fibre = (0.6 * np.sin(2 * np.pi * (across / 0.7 + 0.05 * np.sin(along / 9.0) + shade))
+                 + 0.4 * np.sin(2 * np.pi * (across / 1.9 + lift)))
+        # The cut edge sits proud of the strand below it and catches glue: darker within 1 mm.
+        edge = np.clip((half_w - np.abs(across)) / 1.0, 0, 1)
+        height += weight * (0.55 + 0.25 * lift + 0.08 * fibre - height)
+        tone += weight * ((0.55 + 0.40 * shade + 0.12 * fibre) * (0.82 + 0.18 * edge) - tone)
+    return height + 0.04 * fine, tone + 0.04 * fine
 
 
 def fields(item, u, v):
@@ -251,6 +362,97 @@ def fields(item, u, v):
     elif kind == "regolith":
         h = 0.5 + 0.23 * coarse + 0.23 * fine
         tone = 0.5 + 0.28 * coarse + 0.18 * fine
+    elif kind == "knurl":
+        # Diamond knurl, points raised: two crossed sets of V grooves. Each set has cycles_u
+        # crests along U and cycles_v along V, so its crest lines repeat exactly on the torus;
+        # the recipe's tile and cycles set the normal pitch and the helix angle. The raised
+        # points are where both sets are high.
+        a = triangle(cu * u + cv * v)
+        b = triangle(cu * u - cv * v)
+        h = np.minimum(a, b)
+        tone = 0.55 + 0.35 * (h - 0.5) + 0.05 * fine
+    elif kind == "chequer":
+        # Chequer (lozenge) plate: one raised lozenge per square cell, alternately at +45 and
+        # -45 degrees. Lozenge length equals the cell pitch and width a third of it (27 x 9 mm
+        # on 27 mm centres in the cited supplier pattern); flanks 1.2 mm wide, rounded top.
+        x, y = cu * u, cv * v
+        ix, iy = np.floor(x), np.floor(y)
+        sign = np.where((ix + iy) % 2 == 0, 1.0, -1.0)
+        pitch = item["tile_mm"][0] / cu
+        lx, ly = (x - ix - 0.5) * pitch, (y - iy - 0.5) * pitch
+        along = (lx + sign * ly) / math.sqrt(2)
+        across = (sign * lx - ly) / math.sqrt(2)
+        s = np.clip(np.abs(along) / (pitch / 2), 0, 1)
+        inside = (1 - s * s) * (pitch / 6) - np.abs(across)
+        rise = np.clip(inside / 1.2, 0, 1)
+        h = 0.08 + 0.84 * rise * (2 - rise) + 0.03 * fine
+        tone = 0.5 + 0.12 * coarse + 0.08 * fine + 0.10 * rise
+    elif kind == "leather":
+        # Pebble grain: domed cells parted by narrow creases, plus fine pore noise. A periodic
+        # warp of half a cell bends the straight Voronoi edges into rounded pebbles.
+        warp_u = u + 0.5 / cu * noise(u, v, seed + 11, cu // 4 or 1)
+        warp_v = v + 0.5 / cu * noise(u, v, seed + 12, cu // 4 or 1)
+        first, second, value = cells(warp_u, warp_v, cu, seed + 5)
+        crease = smooth01((second - first) * cu / 0.18)
+        dome = 1 - 0.5 * np.clip(first * cu, 0, 1) ** 2
+        h = 0.18 + 0.62 * crease * dome + 0.12 * fine + 0.05 * coarse
+        tone = 0.5 + 0.12 * coarse + 0.12 * (crease - 0.5) + 0.10 * (value[..., 0] - 0.5) + 0.06 * fine
+    elif kind == "sand_cast":
+        # A casting copies its mould: each sand grain leaves a shallow spherical dimple.
+        first, _second, value = cells(u, v, cu, seed + 5)
+        radius = (0.55 + 0.25 * value[..., 0]) / cu
+        cap = np.sqrt(np.clip(1 - (first / radius) ** 2, 0, 1))
+        h = 0.62 - 0.30 * cap + 0.16 * coarse + 0.06 * fine
+        tone = 0.5 + 0.18 * coarse + 0.10 * (value[..., 0] - 0.5) - 0.08 * cap + 0.06 * fine
+    elif kind == "concrete":
+        # Formed concrete: paste undulation, mottled tone, faint aggregate cells (cycles_u per
+        # tile) and surface voids from trapped air (one candidate per cell of a cycles_v grid,
+        # a quarter of them open, up to 0.4 cell radius).
+        _f, _s, stone = cells(u, v, cu, seed + 5)
+        first, _second, void = cells(u, v, cv, seed + 6, values=2)
+        radius = (0.12 + 0.28 * void[..., 1]) / cv
+        bowl = np.where(void[..., 0] < 1 / 4, np.clip(1 - (first / radius) ** 2, 0, 1), 0.0)
+        h = 0.62 + 0.14 * coarse + 0.08 * fine - 0.45 * bowl
+        tone = (0.55 + 0.16 * coarse + 0.07 * fine + 0.10 * (stone[..., 0] - 0.5)
+                - 0.30 * bowl)
+    elif kind == "canvas":
+        # Plain weave of plied yarns; each yarn gets its own shade and slub along its length.
+        warp = 0.5 + 0.5 * np.cos(2 * np.pi * cu * u)
+        weft = 0.5 + 0.5 * np.cos(2 * np.pi * cv * v)
+        crossing = np.sin(np.pi * cu * u) * np.sin(np.pi * cv * v)
+        weight = 0.5 + 0.5 * np.tanh(8 * crossing)
+        slub = noise(u, v, seed + 9, 4)
+        envelope = weight * warp * (1 + 0.12 * slub) + (1 - weight) * weft * (1 - 0.12 * slub)
+        h = 0.12 + 0.70 * np.clip(envelope, 0, 1.1) / 1.1 + 0.06 * fine
+        shade = (weight * np.cos(2 * np.pi * (np.floor(cu * u + 0.5) % cu) * 0.381966) +
+                 (1 - weight) * np.cos(2 * np.pi * (np.floor(cv * v + 0.5) % cv) * 0.618034))
+        tone = 0.45 + 0.28 * envelope + 0.06 * shade + 0.06 * fine
+    elif kind in STRAND_KINDS:
+        h, tone = strands(item, u, v, fine)
+    elif kind in ("flat_sawn", "flat_sawn_ring_porous"):
+        # Flat-sawn side grain, growth rings running along V: cycles_u rings across the tile on
+        # average. The cos(2 pi u) term is 1.3 times as steep as the rings, so the ring count turns
+        # back once per tile, and near the turn the rings form the nested arches of a flat-sawn
+        # face. The phase also climbs cycles_v rings along the length and never falls (the sine's
+        # slope is at most 0.2 pi cycles_v, and the irregular term depends on U only), so the
+        # arches advance along V and never close into loops or cross at saddles; cycles_v is the
+        # number of arch tips per tile length.
+        # Within a ring the latewood is the outer third: it darkens over a quarter of the ring and
+        # ends sharply at the next ring's earlywood. Ring-porous woods (oak, ash) open large pores
+        # in the earlywood band; fibre streaks of two widths run along V.
+        offset = np.random.Generator(np.random.PCG64(seed + 13)).random(2)
+        phase = (cu * u + 1.3 * cu / (2 * np.pi) * np.cos(2 * np.pi * (u + offset[0]))
+                 + cv * v + 0.1 * cv * np.sin(2 * np.pi * (v + offset[1]))
+                 + 0.3 * noise(u, 0.0 * v, seed + 17, 1))
+        ring = phase - np.floor(phase)
+        late = smooth01((ring - 0.68) / 0.25) * smooth01((1.0 - ring) / 0.04)
+        streak = (noise(u, 0.0 * v, seed + 14, 16) + noise(u, 0.0 * v, seed + 16, 96)) / 2
+        h = 0.62 - 0.05 * late + 0.03 * streak + 0.02 * fine
+        tone = 0.80 - 0.42 * late + 0.12 * streak + 0.04 * fine
+        if kind == "flat_sawn_ring_porous":
+            pores = smooth01((noise(u, v, seed + 15, 24) - 0.15) / 0.25) * smooth01((0.22 - ring) / 0.08)
+            h = h - 0.20 * pores
+            tone = tone - 0.16 * pores
     rough = np.clip(item["roughness"] + item["roughness_variation"] * (2 * h - 1),
                     0.02, 1.0)
     return np.clip(h, 0, 1), np.clip(tone, 0, 1), rough
