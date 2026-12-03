@@ -521,18 +521,30 @@ fn end_plate_keys_wait_for_a_drag_and_closing_the_window_drops_its_drag() {
 
 /// A tube post with the editor open on its top, preview done.
 fn editor() -> crate::scenario::Harness {
+    editor_on(1)
+}
+
+/// [`editor`] on `posts` 300 mm posts 100 apart (`Post`, `Post2`, …), the first post's top picked.
+fn editor_on(posts: usize) -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
-    for (c, p) in [
-        ("sketch.create", json!({"plane": "XY", "name": "Post path"})),
-        ("sketch.options", json!({"sketch_3d": true})),
-        ("sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 300]]})),
-        ("sketch.finish", json!({})),
-        ("frame.member", json!({"sketch": "Post path", "body_name": "Post", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}})),
-        ("select.set", json!({"items": [{"type": "face", "body": "Post", "point": [18.5, 0, 300]}]})),
-    ] {
-        let r = h.call("engine.execute", json!({"command": c, "params": p}));
-        assert_eq!(r["ok"], true, "{c}: {r}");
+    for i in 0..posts {
+        let (body, path) =
+            if i == 0 { ("Post".to_string(), "Post path".to_string()) } else { (format!("Post{}", i + 1), format!("Post path {}", i + 1)) };
+        let x = 100 * i;
+        for (c, p) in [
+            ("sketch.create", json!({"plane": "XY", "name": path})),
+            ("sketch.options", json!({"sketch_3d": true})),
+            ("sketch.line3d", json!({"points": [[x, 0, 0], [x, 0, 300]]})),
+            ("sketch.finish", json!({})),
+            ("frame.member", json!({"sketch": path, "body_name": body, "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}})),
+        ] {
+            let r = h.call("engine.execute", json!({"command": c, "params": p}));
+            assert_eq!(r["ok"], true, "{c}: {r}");
+        }
     }
+    let r =
+        h.call("engine.execute", json!({"command": "select.set", "params": {"items": [{"type": "face", "body": "Post", "point": [18.5, 0, 300]}]}}));
+    assert_eq!(r["ok"], true, "{r}");
     let r = h.call("ui.start", json!({"command": "frame.end_plate"}));
     assert!(h.app.dialog.is_some(), "{r}");
     h.frames_after_preview(30);
@@ -794,4 +806,51 @@ fn end_plate_preview_ignores_drags_and_the_wheel() {
     h.step(&json!({"click": [over.x, over.y]})).unwrap();
     h.frames(3);
     assert!(canvas(&h, "click").1.window);
+}
+
+/// The Member Ends' picks, and whether the button labelled `label` is there and enabled.
+fn ends_and_button(h: &crate::scenario::Harness, label: &str) -> (Vec<Sel>, Option<bool>) {
+    let items = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap_or_default();
+    let tree = h.output.accesskit_update.as_ref().unwrap();
+    let button = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| (node.role() == egui::accesskit::Role::Button && node.label() == Some(label)).then(|| !node.is_disabled()));
+    (items, button)
+}
+
+/// Apply to N adds every lit end to Member Ends in one go (one Undo step); Remove from N takes
+/// out all but the first. Each is disabled at 0.
+#[test]
+fn end_plate_apply_to_the_lit_ends_and_remove_from_all_but_the_first() {
+    let mut h = editor_on(3);
+    let first = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
+    assert_eq!(first.len(), 1);
+    // The first post's foot and both ends of the other two light.
+    assert_eq!(crate::dialogs_end_plate::lit_ends(&h.app).len(), 5);
+    assert_eq!(ends_and_button(&h, "Apply to 5").1, Some(true), "Apply to 5 is offered");
+    assert_eq!(ends_and_button(&h, "Remove from 0").1, Some(false), "nothing to remove");
+    let at = h.widget("Apply to 5").unwrap();
+    h.step(&json!({"click": at})).unwrap();
+    h.frames_after_preview(30);
+    let (items, apply) = ends_and_button(&h, "Apply to 0");
+    assert_eq!(items.len(), 6, "{items:?}");
+    assert_eq!(items[0], first[0], "the first end stays first");
+    assert_eq!(apply, Some(false), "nothing left to apply");
+    assert!(crate::dialogs_end_plate::lit_ends(&h.app).is_empty());
+    assert_eq!(ends_and_button(&h, "Remove from 5").1, Some(true));
+    // One Undo step takes the five back, Redo puts them in again.
+    h.step(&json!({"key": "Z", "ctrl": true})).unwrap();
+    h.frames_after_preview(30);
+    assert_eq!(ends_and_button(&h, "Apply to 5").0, first, "Undo takes the five back at once");
+    h.step(&json!({"key": "Y", "ctrl": true})).unwrap();
+    h.frames_after_preview(30);
+    assert_eq!(ends_and_button(&h, "Remove from 5").0.len(), 6, "Redo applies them again");
+    let at = h.widget("Remove from 5").unwrap();
+    h.step(&json!({"click": at})).unwrap();
+    h.frames_after_preview(30);
+    let (items, remove) = ends_and_button(&h, "Remove from 0");
+    assert_eq!(items, first, "only the first end is left");
+    assert_eq!(remove, Some(false));
+    assert_eq!(ends_and_button(&h, "Apply to 5").1, Some(true), "the five light again");
 }

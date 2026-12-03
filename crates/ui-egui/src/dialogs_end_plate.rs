@@ -6,10 +6,12 @@ use crate::{
     SolveApp,
     dialogs::{Kind, check},
     selection::{PLANAR_FACES, SelInput},
-    ui_kit::{StatusTone, choice_row, expr_row, row, section_heading, segmented, status_line, value_row},
+    ui_kit::{Button, StatusTone, choice_row, expr_row, row, section_heading, segmented, status_line, value_row},
 };
+use egui::{FontId, Rect, Sense, pos2, vec2};
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{Sel, doc::FeatureKind};
+use solidcraft_theme::Tokens;
 
 #[derive(Clone, Debug)]
 pub struct EndPlate {
@@ -288,7 +290,78 @@ pub(crate) fn lit_ends(app: &SolveApp) -> Vec<LitEnd> {
     }
 }
 
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[SelInput], extra: &mut Map<String, Value>) -> bool {
+/// The face of `body` through `point` on the design as it is: the lit ends are numbered as the
+/// preview built the design, which rebuilds a member whose other end has a plate (as
+/// `viewport::build_highlight` finds them again).
+fn design_face(app: &SolveApp, body: &str, index: usize, point: solidcore_record::Vec3) -> Option<usize> {
+    use solidcraft_engine::geom::prelude::*;
+    let st = app.session.model.state();
+    let b = st.body(body)?;
+    let on = |i: usize| b.body.planar_face(i).is_some_and(|pl| (point - pl.origin).dot(pl.normal()).abs() < 1e-6);
+    if on(index) { Some(index) } else { (0..b.body.face_count()).find(|&i| on(i)) }
+}
+
+/// Apply to N | Remove from N, side by side and as large as the dialog's other buttons: Apply puts
+/// every lit end into Member Ends, as picks one by one would (one Undo step); Remove takes out all
+/// but the first end, the one that set the type. Each is disabled with nothing to do.
+fn ends_buttons(app: &SolveApp, ui: &mut egui::Ui, k: &EndPlate, inputs: &mut [SelInput], undo: &mut crate::dialog_drag_undo::DragUndo) {
+    let picked = crate::selection::items(inputs, 0);
+    let room = solidcraft_engine::doc::end_plate::MAX_ENDS.saturating_sub(picked.len());
+    let lit: Vec<Sel> = k
+        .inspect
+        .as_ref()
+        .map(|i| fitting_faces(i, picked))
+        .unwrap_or_default()
+        .into_iter()
+        .take(room)
+        .filter_map(|(body, index, [x, y, z])| {
+            let point = solidcore_record::Vec3::new(x, y, z);
+            Some(Sel::Face { index: design_face(app, &body, index, point)?, body, point })
+        })
+        .collect();
+    let counts = [lit.len(), picked.len().saturating_sub(1)];
+    let labels = [
+        tr!(app, "ui.end_plate.apply_to", n = &counts[0].to_string()).to_string(),
+        tr!(app, "ui.end_plate.remove_from", n = &counts[1].to_string()).to_string(),
+    ];
+    let t = Tokens::get();
+    let text = |l: &String| ui.painter().layout_no_wrap(l.clone(), FontId::proportional(t.font_label), t.text).size().x;
+    let full = ui.available_width();
+    let w = (text(&labels[0]).max(text(&labels[1])) + 2.0 * t.space_12).min((full - t.space_8) / 2.0);
+    let (row, _) = ui.allocate_exact_size(vec2(full, t.form_button_height), Sense::hover());
+    let left = row.center().x - w - t.space_8 / 2.0;
+    let mut clicked = [false; 2];
+    for (i, id) in ["end_plate_apply", "end_plate_remove"].into_iter().enumerate() {
+        let rect = Rect::from_min_size(pos2(left + i as f32 * (w + t.space_8), row.top()), vec2(w, row.height()));
+        let label = egui::RichText::new(&labels[i]).size(t.font_label);
+        clicked[i] = ui.add_enabled_ui(counts[i] > 0, |ui| crate::ui_kit::button_at(ui, id, rect, label, Button::Normal).clicked()).inner;
+    }
+    if clicked[0] {
+        for sel in lit {
+            if refused_end(&app.session, k, inputs, &sel).is_none()
+                && let Some(input) = inputs.first_mut()
+            {
+                input.toggle(crate::viewport::picked_selection(&app.session, &sel));
+            }
+        }
+        undo.picked();
+    }
+    if clicked[1]
+        && let Some(input) = inputs.first_mut()
+    {
+        input.items.truncate(1);
+        undo.picked();
+    }
+}
+
+pub(crate) fn rows(
+    app: &mut SolveApp,
+    ui: &mut egui::Ui,
+    k: &mut EndPlate,
+    inputs: &mut [SelInput],
+    extra: &mut Map<String, Value>,
+    undo: &mut crate::dialog_drag_undo::DragUndo,
+) -> bool {
     let mut enter = crate::dialogs::feature_name_row(ui, extra);
     // The preview's reply: the last good one stays while the next computes.
     if let Some(report) = app.preview.report.as_ref().filter(|r| r.get("mark").is_some()) {
@@ -305,6 +378,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[S
         fill_plate(&mut k.params, report);
         k.inspect = Some(report.clone());
     }
+    ends_buttons(app, ui, k, inputs, undo);
     if !k.unresolved.is_empty() && crate::selection::items(inputs, 0).is_empty() {
         crate::ui_kit::text(ui, &unresolved(app, k), crate::ui_kit::Text::Hint("end_plate_unresolved"));
     }

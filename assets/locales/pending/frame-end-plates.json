@@ -60,7 +60,9 @@
     "error.end_plate_hole_room": "The hole doesn't fit on the plate inside the Hole Edge Limit",
     "error.end_plate_holes_stop": "The holes can't move further in (Hole Edge Limit): the edge stops here",
     "error.end_plate_holes_stay": "Holes placed by expressions stay where they are ({n})",
-    "error.end_plate_mirror_skipped": "Mirror images that would break the Hole Edge Limit are left out ({n})"
+    "error.end_plate_mirror_skipped": "Mirror images that would break the Hole Edge Limit are left out ({n})",
+    "ui.end_plate.apply_to": "Apply to {n}",
+    "ui.end_plate.remove_from": "Remove from {n}"
   },
   "ja": {
     "cmd.frame.end_plate": "エンドプレート接合",
@@ -123,7 +125,9 @@
     "error.end_plate_hole_room": "穴縁距離の下限の内側に穴が収まりません",
     "error.end_plate_holes_stop": "穴をこれ以上内側へ動かせません（穴縁距離の下限）。縁はここで止まります",
     "error.end_plate_holes_stay": "式で位置が決まる穴はそのままです（{n}）",
-    "error.end_plate_mirror_skipped": "穴縁距離の下限を破るミラーの穴は追加しません（{n}）"
+    "error.end_plate_mirror_skipped": "穴縁距離の下限を破るミラーの穴は追加しません（{n}）",
+    "ui.end_plate.apply_to": "{n} 箇所に適用",
+    "ui.end_plate.remove_from": "{n} 箇所から削除"
   },
   "zh": {
     "cmd.frame.end_plate": "端板连接",
@@ -186,7 +190,9 @@
     "error.end_plate_hole_room": "在孔边距下限以内，板上放不下该孔",
     "error.end_plate_holes_stop": "孔无法再向内移动（孔边距下限）：边缘停在此处",
     "error.end_plate_holes_stay": "由表达式定位的孔保持不动（{n}）",
-    "error.end_plate_mirror_skipped": "会违反孔边距下限的镜像孔未添加（{n}）"
+    "error.end_plate_mirror_skipped": "会违反孔边距下限的镜像孔未添加（{n}）",
+    "ui.end_plate.apply_to": "应用到 {n} 处",
+    "ui.end_plate.remove_from": "从 {n} 处移除"
   },
   "de": {
     "cmd.frame.end_plate": "Kopfplattenanschluss",
@@ -249,7 +255,9 @@
     "error.end_plate_hole_room": "Die Bohrung passt innerhalb des Mindest-Randabstands nicht auf die Platte",
     "error.end_plate_holes_stop": "Die Bohrungen können nicht weiter nach innen (Mindest-Randabstand): Die Kante bleibt hier stehen",
     "error.end_plate_holes_stay": "Bohrungen, die Ausdrücke platzieren, bleiben, wo sie sind ({n})",
-    "error.end_plate_mirror_skipped": "Spiegelbilder, die den Mindest-Randabstand verletzen, werden ausgelassen ({n})"
+    "error.end_plate_mirror_skipped": "Spiegelbilder, die den Mindest-Randabstand verletzen, werden ausgelassen ({n})",
+    "ui.end_plate.apply_to": "Auf {n} anwenden",
+    "ui.end_plate.remove_from": "Von {n} entfernen"
   },
   "ko": {
     "cmd.frame.end_plate": "엔드 플레이트 연결",
@@ -312,7 +320,9 @@
     "error.end_plate_hole_room": "구멍 가장자리 최소 거리 안쪽에 구멍이 들어가지 않습니다",
     "error.end_plate_holes_stop": "구멍을 더 안쪽으로 옮길 수 없습니다(구멍 가장자리 최소 거리). 가장자리가 여기서 멈춥니다",
     "error.end_plate_holes_stay": "식으로 위치가 정해진 구멍은 그대로 둡니다({n})",
-    "error.end_plate_mirror_skipped": "구멍 가장자리 최소 거리를 어기는 대칭 구멍은 넣지 않습니다({n})"
+    "error.end_plate_mirror_skipped": "구멍 가장자리 최소 거리를 어기는 대칭 구멍은 넣지 않습니다({n})",
+    "ui.end_plate.apply_to": "{n}곳에 적용",
+    "ui.end_plate.remove_from": "{n}곳에서 제거"
   },
   "ar": {
     "cmd.frame.end_plate": "وصلة صفيحة طرفية",
@@ -375,7 +385,9 @@
     "error.end_plate_hole_room": "لا يتسع اللوح للثقب داخل الحد الأدنى لبعد الثقب عن الحافة",
     "error.end_plate_holes_stop": "لا يمكن تحريك الثقوب إلى الداخل أكثر (الحد الأدنى لبعد الثقب عن الحافة): تتوقف الحافة هنا",
     "error.end_plate_holes_stay": "تبقى الثقوب التي تحدد التعابير مواضعها في أماكنها ({n})",
-    "error.end_plate_mirror_skipped": "حُذفت الصور المعكوسة التي تخالف الحد الأدنى لبعد الثقب عن الحافة ({n})"
+    "error.end_plate_mirror_skipped": "حُذفت الصور المعكوسة التي تخالف الحد الأدنى لبعد الثقب عن الحافة ({n})",
+    "ui.end_plate.apply_to": "تطبيق على {n}",
+    "ui.end_plate.remove_from": "إزالة من {n}"
   },
   "he": {
     "cmd.frame.end_plate": "חיבור לוח קצה",
@@ -438,7 +450,9 @@
     "error.end_plate_hole_room": "החור לא נכנס בלוח בתוך המרחק המינימלי של חור מהקצה",
     "error.end_plate_holes_stop": "אי אפשר להזיז את החורים פנימה יותר (מרחק מינימלי של חור מהקצה): הקצה נעצר כאן",
     "error.end_plate_holes_stay": "חורים שביטויים קובעים את מיקומם נשארים במקומם ({n})",
-    "error.end_plate_mirror_skipped": "תמונות ראי שמפרות את המרחק המינימלי של חור מהקצה הושמטו ({n})"
+    "error.end_plate_mirror_skipped": "תמונות ראי שמפרות את המרחק המינימלי של חור מהקצה הושמטו ({n})",
+    "ui.end_plate.apply_to": "החל על {n}",
+    "ui.end_plate.remove_from": "הסר מ-{n}"
   },
   "vi": {
     "cmd.frame.end_plate": "Liên kết tấm đầu",
@@ -501,6 +515,8 @@
     "error.end_plate_hole_room": "Lỗ không vừa trên tấm bên trong Giới hạn mép lỗ",
     "error.end_plate_holes_stop": "Không thể đẩy các lỗ vào trong thêm (Giới hạn mép lỗ): mép dừng ở đây",
     "error.end_plate_holes_stay": "Các lỗ do biểu thức định vị giữ nguyên chỗ ({n})",
-    "error.end_plate_mirror_skipped": "Các lỗ đối xứng vi phạm Giới hạn mép lỗ bị bỏ qua ({n})"
+    "error.end_plate_mirror_skipped": "Các lỗ đối xứng vi phạm Giới hạn mép lỗ bị bỏ qua ({n})",
+    "ui.end_plate.apply_to": "Áp dụng cho {n}",
+    "ui.end_plate.remove_from": "Xóa khỏi {n}"
   }
 }
