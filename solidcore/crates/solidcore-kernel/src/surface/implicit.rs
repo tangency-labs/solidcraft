@@ -2119,6 +2119,15 @@ impl AnalyticSupport {
         if implicit_ok && self.reads_about_axis() {
             match self.on_form(k, &form, Reading::AboutAxis) {
                 Ok(about) if evaluates_as(k, &about, &form)? => return Ok(about),
+                Ok(mut about) => {
+                    if let SurfaceKind::Cone(c) = about.kind_mut() {
+                        match exact_form_converter(c, &form) {
+                            Ok(true) if evaluates_as(k, &about, &form)? => return Ok(about),
+                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                            _ => {}
+                        }
+                    }
+                }
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 _ => {}
             }
@@ -2465,6 +2474,77 @@ fn own_converter(k: &Kernel, c: &mut Cone, form: &BSplineSurface) -> Result<()> 
     c.rev.polar_curve = own.rev.polar_curve;
     c.rev.base = form.copy();
     Ok(())
+}
+
+/// Not upstream (#25712): keep `own_converter`'s exact canonical polar circle (its control
+/// points, weights, frame, angles and exact-conversion flags imposed from the support's
+/// placement), updating only its knot vector (both the polar circle's NURB and
+/// `polar.natural_knots`) to the retained form's clamped double-knot sweep vector when the
+/// form has the same span structure with unequal interior knot spacing (for instance, a
+/// near-semicircular cylinder wall built by `reparam_mult_knots` and then leaned into a cone
+/// by draft).
+///
+/// Because every control point, weight and span angle stays `own_converter`'s, both a turned
+/// support frame (#2588) and a Moebius reparametrisation of a span are still refused by
+/// [`evaluates_as`].
+///
+/// # Errors
+///
+/// Those of reading the form's sweep knots or constructing the reknotted polar curve.
+fn exact_form_converter(c: &mut Cone, form: &BSplineSurface) -> Result<bool> {
+    use crate::curve::curve::CurveKind;
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    if !c.rev.polar.is_polar_conversion_possible()
+        || c.rev.polar.exact_conversion.is_empty()
+        || !c.rev.polar.exact_conversion.iter().all(|&exact| exact)
+    {
+        return Ok(false);
+    }
+    let sweep_param = if c.rev.swap_uv {
+        SurfParamType::V
+    } else {
+        SurfParamType::U
+    };
+    let (knots, mults) = form.knots(sweep_param, None)?;
+    if knots.len() != c.rev.polar.natural_knots.len()
+        || knots == c.rev.polar.natural_knots
+        || mults.first().copied() != Some(3)
+        || mults.last().copied() != Some(3)
+        || !mults
+            .iter()
+            .take(mults.len().saturating_sub(1))
+            .skip(1)
+            .all(|&m| m == 2)
+    {
+        return Ok(false);
+    }
+    let Some(form_nurb) = form.gw_nurb() else {
+        return Ok(false);
+    };
+    let form_full_knots = if c.rev.swap_uv {
+        form_nurb.v_knots()
+    } else {
+        form_nurb.u_knots()
+    };
+    let Some(CurveKind::Ellipse(circle)) = c
+        .rev
+        .polar_curve
+        .as_mut()
+        .map(crate::curve::curve::Curve::kind_mut)
+    else {
+        return Ok(false);
+    };
+    let Some(polar_nurb) = circle.base.nurb.as_ref() else {
+        return Ok(false);
+    };
+    if polar_nurb.degree() != 2 || polar_nurb.knots().len() != form_full_knots.len() {
+        return Ok(false);
+    }
+    let reknotted = NurbCurve::new(polar_nurb.cpts().to_vec(), 2, form_full_knots.to_vec())?;
+    circle.base.nurb = Some(reknotted);
+    c.rev.polar.natural_knots = knots;
+    Ok(true)
 }
 
 /// Not upstream (#3383): the sweep interval, in degrees, that a cone or cylinder's `form`
@@ -4432,5 +4512,107 @@ mod tests {
             }
         }
         assert_eq!(worst, 96, "the deepest chain, at (10, 10)");
+    }
+
+    /// #25712: a near-semicircular cylinder whose `reparam_mult_knots` placed unequal interior
+    /// double knots builds as a drafted cone via `exact_form_converter`, round-trips its label,
+    /// and both a turned support frame (#2588) and a Moebius-reparametrised span are still
+    /// refused.
+    #[test]
+    fn drafted_near_semicircle_cone_builds_and_refuses_moebius() {
+        use crate::kernel::KernelOptions;
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::new(&KernelOptions::default());
+        let placement = Axis2Placement::IDENTITY;
+        let radius = 5.0_f64;
+        let height = 8.0_f64;
+        let angle_rad = 1.0_f64.to_radians();
+        let slope = -det::tan(angle_rad);
+
+        for eps in [2.834e-12_f64, -4.006e-12_f64] {
+            let sweep_deg = (PI + eps).to_degrees();
+            let mut cyl = Cone::new_cylinder_bounded(
+                placement.origin(),
+                placement.x_axis(),
+                placement.y_axis(),
+                radius,
+                0.0,
+                sweep_deg,
+                height,
+                false,
+                false,
+                false,
+            );
+            cyl.make_nurb(&k).unwrap();
+            let leaned = cyl.lean_cylinder(&k, slope, 0.0).unwrap();
+            let form = leaned.rev.base().copy();
+            let support = AnalyticSupport::Cone {
+                placement,
+                base_radius: radius,
+                semi_angle_deg: -1.0,
+            };
+            let built = support.build(&k, form.copy()).unwrap();
+            assert_eq!(AnalyticSupport::of(&built), Some(support));
+            // Check interior evaluation at both spans.
+            let dom = form.natural_uv_domain();
+            for fu in [0.15, 0.37, 0.63, 0.85] {
+                for fv in [0.2, 0.8] {
+                    let uv = dom.evaluate(fu, fv);
+                    let got = built.evaluate_point(&k, uv).unwrap();
+                    let want = form.evaluate_point(uv).unwrap();
+                    let off = (got - want).length();
+                    assert!(
+                        off <= 64.0 * f64::EPSILON * 10.0,
+                        "eps={eps:e}: off={off:e}"
+                    );
+                }
+            }
+            // Turning the support frame by 1e-6 rad about its axis must still be refused (#2588).
+            let (ct, st) = (det::cos(1e-6_f64), det::sin(1e-6_f64));
+            let turned_support = AnalyticSupport::Cone {
+                placement: Axis2Placement::new(
+                    placement.origin(),
+                    placement.x_axis() * ct + placement.y_axis() * st,
+                    -placement.x_axis() * st + placement.y_axis() * ct,
+                ),
+                base_radius: radius,
+                semi_angle_deg: -1.0,
+            };
+            assert!(
+                turned_support.build(&k, form).is_err(),
+                "eps={eps:e}: turned support frame must be refused"
+            );
+        }
+
+        // A Moebius reparametrisation of the sweep span must still be refused.
+        for c in [2.0_f64, 1.0 + 1e-6] {
+            let w = core::f64::consts::FRAC_1_SQRT_2 * c;
+            let arc = [(2.0, 0.0, 1.0), (2.0, 2.0, w), (0.0, 2.0, c * c)];
+            let rows: Vec<Vec<CPoint>> = [0.0, 5.0]
+                .iter()
+                .map(|&z| {
+                    arc.iter()
+                        .map(|&(x, y, wt)| CPoint::new(x * wt, y * wt, z * wt, wt))
+                        .collect()
+                })
+                .collect();
+            let nurb = crate::nurbs::srf_basic::Surface::new(
+                rows,
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let moved = BSplineSurface::from_nurb(nurb, true);
+            let support = AnalyticSupport::Cylinder {
+                placement,
+                radius: 2.0,
+            };
+            assert!(
+                support.build(&k, moved).is_err(),
+                "Moebius reparametrisation c={c} must be refused"
+            );
+        }
     }
 }
