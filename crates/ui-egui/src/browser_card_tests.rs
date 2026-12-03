@@ -2640,3 +2640,34 @@ fn activating_a_component_folds_the_others_when_the_preference_is_on() {
     h.frames(3);
     assert!(fold_open(&h.app, &a_key, true) && fold_open(&h.app, &b_key, true));
 }
+
+/// Named Views must offer the origin supports even with the Origin hidden (#23316).
+#[test]
+fn named_view_rows_pick_hidden_origin_planes_for_create_sketch() {
+    use solidcraft_engine::doc::{FeatureKind, PlaneRef};
+
+    for (label, plane) in [("Top", "XY"), ("Front", "XZ"), ("Right", "YZ")] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.set_origin_shown(false);
+        h.app.tree.expanded.insert("namedviews".into());
+        h.app.start("sketch.create");
+        h.frames(4);
+        // Home is a camera, not a plane.
+        h.step(&json!({"click":{"handle":"row:Home"}})).unwrap();
+        assert!(h.app.session.active_sketch.is_none());
+        assert!(h.app.dialog.is_some());
+        h.step(&json!({"click":{"handle":format!("row:{label}")}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{label}: the plane pick starts the sketch");
+        let sketch = h.app.session.active_sketch.expect("the Browser pick creates a sketch");
+        let FeatureKind::Sketch { plane: support, .. } = &h.app.session.doc.feature(sketch).unwrap().kind else {
+            panic!("not a sketch");
+        };
+        let support = match support {
+            PlaneRef::Flipped { base, .. } => base.as_ref(),
+            support => support,
+        };
+        assert_eq!(support, &PlaneRef::Origin { name: plane.into() }, "{label}: uses its origin plane");
+    }
+}
