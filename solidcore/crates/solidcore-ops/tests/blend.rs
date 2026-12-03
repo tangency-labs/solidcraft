@@ -9042,6 +9042,66 @@ fn a_chamfer_of_a_rim_through_a_spheres_poles_is_measured_along_the_sphere() {
     }
 }
 
+/// A chamfer of an edge whose two faces turn tangent at its ends: two pipes r 10 crossing at
+/// right angles (about z and about x, 40 long, joined) meet along the ellipses in the planes
+/// z = x and z = -x, which cross at (0, +/-10, 0), where both pipes' normal is +/-y. The
+/// concave edge through (7.07, 7.07, 7.07) ends there, its wedge closing to nothing. The two
+/// pipes share no turn or slide, so its chamfer is measured on the straight section, as before;
+/// its ends are still evaluated, and that must not refuse it. Chamfers 0.5, 1 and 2 each build
+/// one valid solid that adds material, and the added volumes stand as 1 : 4 : 16: with
+/// constant offsets the two pipes' offset surfaces meet in the ellipse grown by (r + rho) / r,
+/// both feet of each of its points lie at the same y, and the section at height y is the right
+/// isosceles triangle of legs rho sqrt(r^2 - y^2) / r, so what it adds is exactly
+/// (2 / 3) r rho^2 for each half ellipse, with rho in proportion to the size. (rho itself, the
+/// offset of the edge's middle wedge, is the kernel's, so the volumes are compared with each
+/// other, not with a number.)
+#[test]
+fn a_chamfer_whose_faces_turn_tangent_at_its_ends_builds() {
+    all_fixes();
+    let r = 10.0;
+    let mut added = Vec::new();
+    for d in [0.5, 1.0, 2.0] {
+        let z_pipe = make_cylinder([0.0, 0.0, -20.0], r, 40.0).unwrap();
+        let x_pipe = make_cylinder([0.0, 0.0, -20.0], r, 40.0).unwrap();
+        x_pipe.transform(&turn_about(1, 90.0)).unwrap();
+        let b = solidcore_ops::boolean::boolean(z_pipe, x_pipe, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let at = r * std::f64::consts::FRAC_1_SQRT_2;
+        let edge = {
+            let (k, brep) = kernel_copy(&b);
+            let q = Vec3::new(at, at, at);
+            brep.edge_list()
+                .iter()
+                .position(|&e| {
+                    edge_closest_point(&k, &brep, e, q)
+                        .unwrap()
+                        .closest
+                        .distance
+                        < 1e-9 * r
+                })
+                .unwrap()
+        };
+        let before = b.volume(RIM_VOLUME_ACCURACY).unwrap();
+        blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("chamfer {d}: it does not build: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "chamfer {d}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "chamfer {d}: {report}");
+        let after = b.volume(RIM_VOLUME_ACCURACY).unwrap();
+        assert!(after > before, "chamfer {d}: it adds nothing");
+        added.push((d, after - before));
+    }
+    let (d0, v0) = added[0];
+    for &(d, v) in &added[1..] {
+        let want = v0 * (d / d0) * (d / d0);
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "chamfer {d} adds {v}, not {want} ({d0} adds {v0})"
+        );
+    }
+}
+
 /// tangency-labs/solidcraft#21941: one edge of a sphere's rim rounded alone, where the sphere
 /// is centred on a plate's face square to x or y, as a nub or a socket. The rim is split at the
 /// poles and where it crosses the sphere's seam, so each edge is a quarter or a half of it, and
