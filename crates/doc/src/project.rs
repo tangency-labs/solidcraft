@@ -2797,10 +2797,16 @@ pub(crate) fn refresh_sketch_links_with(
                 }
             }
         };
-        let resolved = if matches!(source, LinkSource::Text { .. }) {
-            // A text needs nothing outside its sketch; one on a path follows a curve of it. One
-            // whose font this computer lacks is set in another, and the sketch says so (#19230).
-            sk.saved_text_source_geometry(&source).map_err(DocError::from).and_then(|(geom, note)| {
+        let resolved = if let LinkSource::Text { font, style, exprs, .. } = &source {
+            let outlines = sk.saved_text_source_geometry(&source);
+            // Keep the curve ids a downstream feature picked from a saved static text. A
+            // substitute font can have different outlines and break those references (#23843).
+            if matches!(&outlines, Ok((_, Some(_)))) && style.path.is_none() && exprs.is_empty() && !l.lost && !sk.link_curves(&l.id).is_empty() {
+                let family = font.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or("the built-in font");
+                warn.push(format!("{}: kept saved outlines because `{family}` or its style is unavailable", source.describe()));
+                continue;
+            }
+            outlines.map_err(DocError::from).and_then(|(geom, note)| {
                 if geom.is_empty() {
                     return Err(DocError::Invalid(format!("the {} makes no outline", source.describe())));
                 }
