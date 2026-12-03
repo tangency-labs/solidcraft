@@ -368,7 +368,10 @@ fn natural_past_a_full_turn_of_a_circle_band_is_refused_naming_the_arc_to_it() {
         else {
             panic!("{side:?}: {err:?}");
         };
-        assert!((named - room).abs() <= 1e-9 * room, "{side:?}: {named} vs {room}");
+        assert!(
+            (named - room).abs() <= 1e-9 * room,
+            "{side:?}: {named} vs {room}"
+        );
         let e = s
             .extended_by_distance(&k(), &dom(&s), side, Continuity::Natural, named)
             .unwrap()
