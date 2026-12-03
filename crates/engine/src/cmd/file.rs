@@ -234,7 +234,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); face_names?: {body: {persistent_face_name: export_name}}; for an assembly, list the placed bodies for flat export → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); with named faces, a design with components and several bodies lists the placed bodies for flat export → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -4161,19 +4161,39 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
     let path = path_arg(p, cmd)?;
     let bodies = string_list(cmd, p, "bodies")?;
-    if let Some(value) = p.get("face_names").filter(|value| !value.is_null()) {
-        let names: solidcraft_io::StepFaceNames = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?;
-        if !names.is_empty() {
-            if bodies.is_empty() && !s.doc.occurrences.is_empty() {
-                return Err(bad(cmd, "supply bodies to export named faces in a flat STEP file for an assembly"));
-            }
-            let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
-            let proof_notes = prove_for_export(s, &bodies)?;
-            let (bytes, warnings) = solidcraft_io::export_named_step(&s.doc.painted(&*s.world_state()?), &bodies, &names, &name, &s.doc.metadata)?;
-            return write_export_reply(path, Format::Step, &bytes, warnings, proof_notes);
-        }
+    let names: solidcraft_io::StepFaceNames = match p.get("face_names").filter(|value| !value.is_null()) {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?,
+        None => solidcraft_io::StepFaceNames::new(),
+    };
+    let persistent = match p.get("persistent_face_names") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`persistent_face_names` must be true or false")),
+    };
+    if names.is_empty() && !persistent {
+        return export_to(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default(), true);
     }
-    export_to(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default(), true)
+    // Named faces are written in a flat file. A design with components otherwise exports as an
+    // assembly, so with several bodies the caller says which placed bodies the flat file holds;
+    // a design of one body, built or imported, is the same file either way.
+    let state = s.doc.painted(&*s.world_state()?);
+    if bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
+        const LISTED: usize = 8;
+        let mut listed = state.bodies.iter().take(LISTED).map(|b| format!("`{}`", b.name)).collect::<Vec<_>>().join(", ");
+        if state.bodies.len() > LISTED {
+            listed.push_str(&format!(" and {} more", state.bodies.len() - LISTED));
+        }
+        return Err(bad(
+            cmd,
+            format!(
+                "this design's components export as a STEP assembly, which keeps no face names: list the placed bodies to write as one flat file with named faces in `bodies` (it has {listed})"
+            ),
+        ));
+    }
+    let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+    let proof_notes = prove_for_export(s, &bodies)?;
+    let (bytes, warnings) = solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata)?;
+    write_export_reply(path, Format::Step, &bytes, warnings, proof_notes)
 }
 
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5377,6 +5397,84 @@ Shape { geometry Box { size 2 2 2 } }",
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// `persistent_face_names` names every face of a STEP export by its persistent name, the one
+    /// `model.faces` lists, and a name `face_names` gives a face wins on that face (#25618). A box
+    /// with one rounded edge has 6 + 1 faces, so the file holds 7 faces, each named once.
+    #[test]
+    fn step_export_names_every_face_by_its_persistent_name_and_a_given_name_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rounded.step");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Air"})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[0, 0, 15]], "radius": 2})).unwrap();
+        let faces = s.execute("model.faces", &json!({"body": "Air"})).unwrap();
+        let names: Vec<String> = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names.len(), 7, "{names:?}");
+        assert_eq!(names.iter().collect::<std::collections::BTreeSet<_>>().len(), 7, "each face has its own name: {names:?}");
+        let named = |text: &str, name: &str| text.matches(&format!("ADVANCED_FACE('{name}',")).count();
+
+        s.execute("file.export_step", &json!({"path": path, "persistent_face_names": true})).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE(").count(), 7);
+        for name in &names {
+            assert_eq!(named(&text, name), 1, "{name}");
+        }
+
+        let inlet = &names[0];
+        s.execute("file.export_step", &json!({"path": path, "persistent_face_names": true, "face_names": {"Air": {(inlet.as_str()): "inlet"}}}))
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE(").count(), 7);
+        assert_eq!(named(&text, "inlet"), 1);
+        assert_eq!(named(&text, inlet), 0);
+        for name in &names[1..] {
+            assert_eq!(named(&text, name), 1, "{name}");
+        }
+    }
+
+    /// A design whose one body came from a STEP file holds it in a component, yet exports its
+    /// named faces without `bodies`, as a built body does (#25618). With two such bodies the
+    /// export would be an assembly: the refusal says to list the placed bodies, and names them.
+    #[test]
+    fn step_export_names_the_faces_of_one_imported_body_without_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("part.step");
+        let out = dir.path().join("named.step");
+        let mut maker = Session::default();
+        maker.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Part"})).unwrap();
+        maker.execute("file.export_step", &json!({"path": part})).unwrap();
+
+        let mut s = Session::default();
+        s.execute("file.insert_step", &json!({"path": part})).unwrap();
+        assert!(!s.doc.occurrences.is_empty(), "the import is a component");
+        let body = s.model.state().bodies[0].name.clone();
+        let faces = s.execute("model.faces", &json!({"body": body})).unwrap();
+        let names: Vec<String> = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names.len(), 6, "{names:?}");
+        s.execute("file.export_step", &json!({"path": out, "persistent_face_names": true})).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE(").count(), 6);
+        for name in &names {
+            assert_eq!(text.matches(&format!("ADVANCED_FACE('{name}',")).count(), 1, "{name}");
+        }
+        std::fs::remove_file(&out).unwrap();
+        s.execute("file.export_step", &json!({"path": out, "face_names": {(body.as_str()): {(names[0].as_str()): "outer"}}})).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
+
+        std::fs::remove_file(&out).unwrap();
+        s.execute("file.insert_step", &json!({"path": part})).unwrap();
+        let placed: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(placed.len(), 2, "{placed:?}");
+        let error = s.execute("file.export_step", &json!({"path": out, "persistent_face_names": true})).unwrap_err().to_string();
+        assert!(error.contains("list the placed bodies"), "{error}");
+        for name in &placed {
+            assert!(error.contains(&format!("`{name}`")), "{error}");
+        }
+        assert!(!out.exists(), "nothing is written");
+        s.execute("file.export_step", &json!({"path": out, "persistent_face_names": true, "bodies": placed})).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap().matches("ADVANCED_FACE(").count(), 12);
     }
 
     /// `solids: face` writes one named ASCII STL solid per B-rep face, named by the face's

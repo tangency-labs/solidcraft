@@ -15,4 +15,13 @@ Read the persistent face names of a body with `model.faces`. Supply the faces yo
 
 Each selected face keeps its geometry and receives its own `ADVANCED_FACE` record with the name `outer`. Other faces keep their empty STEP names. An unknown reference or a label containing a control character stops the export before the destination is written. Mesh bodies without face labels are skipped with a warning.
 
-For Netgen, list the placed bodies of an assembly in `bodies` to create a flat STEP file. Netgen 6.2.2607 preserved names in flat exports but dropped them in a hierarchical assembly. The names are supplied for this export. Save the command in a modeling script to reuse the same selection after changing dimensions.
+To name every face, add `"persistent_face_names": true`: each exported face that `face_names` leaves out is named by its persistent name, the one `model.faces` lists, so a mesher or a solver finds the same face again after the part is edited and exported once more. Where `face_names` names a face, its name wins, so `{"Air": {"F2:top": "inlet"}}` with `persistent_face_names` writes `inlet` on that face and the persistent name on every other.
+
+```json
+{
+  "command": "file.export_step",
+  "params": {"path": "air.step", "persistent_face_names": true}
+}
+```
+
+A design with a single body, built in SolidCraft or imported, exports its named faces without `bodies`. For Netgen, list the placed bodies of an assembly in `bodies` to create a flat STEP file. Netgen 6.2.2607 preserved names in flat exports but dropped them in a hierarchical assembly. The names are supplied for this export. Save the command in a modeling script to reuse the same selection after changing dimensions.

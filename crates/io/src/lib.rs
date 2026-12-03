@@ -1647,28 +1647,32 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
 /// Names for flat STEP export by placed body name and persistent face reference.
 pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
-/// Resolve face references on the exported bodies before writing anything.
+/// Resolve face references on the exported bodies before writing anything. With `persistent`,
+/// every face that `names` leaves out is named by its persistent name
+/// ([`solidcraft_doc::naming::face_names`], what `model.faces` lists); `names` wins where it
+/// names a face.
 pub fn export_named_step(
     state: &ModelState,
     bodies: &[String],
     names: &StepFaceNames,
+    persistent: bool,
     name: &str,
     meta: &Metadata,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_step_bodies(&selected(state, bodies)?, name, meta, Some(names))
+    export_step_bodies(&selected(state, bodies)?, name, meta, Some((names, persistent)))
 }
 
 fn export_step_bodies(
     selected: &[&solidcraft_doc::ModelBody],
     name: &str,
     meta: &Metadata,
-    names: Option<&StepFaceNames>,
+    names: Option<(&StepFaceNames, bool)>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
     let header = step_header(format!("{name}.step"), meta);
     let exported: Vec<_> =
         bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
-    let Some(names) = names else {
+    let Some((names, persistent)) = names else {
         return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes));
     };
     let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
@@ -1690,8 +1694,10 @@ fn export_step_bodies(
             return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
         }
     }
-    let out = solidcraft_kernel::step_export_bodies_with_face_names(&exported, &header, |body, face| {
-        resolved.get(&(body, face)).copied().unwrap_or_default().to_owned()
+    let refs: Vec<_> = if persistent { bodies.iter().map(|b| solidcraft_doc::naming::face_names(b)).collect() } else { Vec::new() };
+    let out = solidcraft_kernel::step_export_bodies_with_face_names(&exported, &header, |body, face| match resolved.get(&(body, face)) {
+        Some(label) => (*label).to_owned(),
+        None => refs.get(body).and_then(|names| names.get(face)).cloned().unwrap_or_default(),
     })?;
     for ((body, face), label) in resolved {
         if out.face_ids.get(body).and_then(|ids| ids.get(face)).copied().unwrap_or(0) == 0 {
@@ -3086,11 +3092,11 @@ mod tests {
         let solid_body = st.bodies.iter().find(|b| b.name == solid).unwrap();
         let face = solidcraft_doc::naming::face_names(solid_body)[0].clone();
         let names = [(solid.clone(), [(face.clone(), "outer".to_string())].into())].into();
-        let (bytes, notes) = export_named_step(&st, &[], &names, "t", &Metadata::default()).unwrap();
+        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default()).unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
         assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
         let names = [(mesh, [(face, "outer".to_string())].into())].into();
-        assert!(export_named_step(&st, &[], &names, "t", &Metadata::default()).is_err());
+        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default()).is_err());
     }
 
     #[test]
