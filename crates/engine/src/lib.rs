@@ -23,6 +23,7 @@ pub mod crash;
 mod crash_symbols;
 pub mod drawing_balloon_paper;
 pub mod drawing_dimension_paper;
+pub mod drawing_hardware_callout;
 pub mod drawing_note_paper;
 pub mod drawing_picture;
 pub mod drawing_pictures;
@@ -36,6 +37,7 @@ mod failure_codes;
 pub mod forms_prototype;
 pub mod frames;
 pub mod fuzz;
+pub mod generator;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
 pub mod licences;
@@ -108,6 +110,7 @@ pub use cmd::shown_scope_for;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
+pub use cmd::use_step_import_store;
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
 pub use edit_start::SketchDomain;
@@ -953,6 +956,8 @@ pub struct Session {
     /// Scratch-only owner provenance, independent of the bounded undo vector.
     /// Ordinary sessions keep None; adoption never installs a child's watch map.
     redo_watch: Option<RedoWatch>,
+    /// Only a constructor running inside timeline.redefine may retain the old pattern exclusions.
+    pattern_edit: Option<u64>,
     /// Sketch feature being edited (sketch mode).
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
@@ -1707,6 +1712,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: None,
+            pattern_edit: None,
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
@@ -3095,17 +3101,17 @@ impl Session {
 
     // Only a table that proves mutual exclusion may keep a requested name through overlap.
     fn configuration_alternatives(&self, first: u64, second: u64) -> bool {
-        use solidcraft_doc::config::{Column, RuleEffect, suppression_cell};
+        use solidcraft_doc::config::{Column, suppression_cell};
 
         let table = &self.doc.configs;
-        let driven = |id| {
-            table.columns.contains(&Column::Suppress(id))
-                || table.rules.iter().any(|rule| rule.enabled && matches!(rule.effect, RuleEffect::DriveSuppression { feature, .. } if feature == id))
-        };
-        if first == second || table.rows.is_empty() || !driven(first) || !driven(second) {
+        if first == second || table.rows.is_empty() {
             return false;
         }
-        if table.rules.is_empty() {
+        let driven = self.doc.configuration_suppression_targets();
+        if !driven.contains(&first) || !driven.contains(&second) {
+            return false;
+        }
+        if table.rules.is_empty() && !table.columns.iter().any(|column| matches!(column, Column::SuppressFolder(_))) {
             let column = |id| table.columns.iter().position(|column| *column == Column::Suppress(id));
             let (Some(a), Some(b)) = (column(first), column(second)) else { return false };
             return table.rows.iter().all(|row| {
@@ -3113,7 +3119,7 @@ impl Session {
                 matches!((suppressed(a), suppressed(b)), (Some(a), Some(b)) if a || b)
             });
         }
-        // Rules can override table cells; use the same effective suppression as activation.
+        // Rules and folders can override feature cells; use the same effective suppression as activation.
         table.rows.iter().all(|row| {
             let mut trial = self.doc.as_ref().clone();
             trial.apply_configuration(row.id).is_ok()
@@ -3184,6 +3190,7 @@ impl Session {
             // Results are in timeline order: the feature's own index first, the search only when not.
             let r = self.model.results.get(i).filter(|r| r.id == f.id).or_else(|| self.model.result(f.id));
             let Some(r) = r.filter(|r| r.error.is_none() && !r.skipped && !r.stale) else { continue };
+            let layout = r.state.pattern_body_layout(f.id);
             let made = match known.remove(&f.id).filter(|(state, _)| std::sync::Weak::as_ptr(state) == Arc::as_ptr(&r.state)) {
                 Some(entry) => made_bodies.entry(f.id).or_insert(entry),
                 None => made_bodies.entry(f.id).or_insert_with(|| {
@@ -3202,9 +3209,10 @@ impl Session {
             // mean the same copies read source by source. The copies of a source the pattern
             // left out keep the names stored for them, in their places.
             let left_out = r.state.pattern_left_out(f.id);
-            if f.pins_every_body_name() && (f.pattern_names_in_order || made.len() != f.body_names.len() || !left_out.is_empty()) {
+            if layout.is_some() || f.pins_every_body_name() && (f.pattern_names_in_order || made.len() != f.body_names.len() || !left_out.is_empty())
+            {
                 let made: Vec<String> = made.iter().map(|n| n.to_string()).collect();
-                let names = f.pattern_pins(&made, left_out).map_or(made, |(names, _)| names);
+                let names = f.pattern_pins(&made, left_out, layout).map_or(made, |(names, _)| names);
                 if f.pattern_names_in_order || names != f.body_names {
                     pins.push((f.id, names));
                 }
@@ -3478,6 +3486,7 @@ impl Session {
 
     /// Variant of [`Session::settle_value_edit`] that returns the joint solver report from the refresh.
     pub(crate) fn settle_value_edit_with_joints(&mut self, solved_before: &SketchValues) -> Result<Option<solidcraft_doc::joints::Solution>> {
+        let before = self.active_sketch.zip(self.doc.marker).map(|_| self.model.state());
         // The solved geometry each sketch had before the edit, for the shrink/fling checks
         // after the refresh below (the same checks `settle` runs on an edit's own solve).
         let solved_geometry: std::collections::BTreeMap<u64, solidcraft_sketch::Sketch> =
@@ -3592,7 +3601,50 @@ impl Session {
             self.forget_dirty_answer();
             self.model.adopt_solved_sketches(Arc::make_mut(&mut self.doc));
         }
+        if let Some(before) = before {
+            self.keep_legacy_extrude_profiles(&before);
+        }
         Ok(solved)
+    }
+
+    /// A dimension edit can renumber the regions of the open sketch. Preserve old Extrude
+    /// selections when the sides of their curves identify the same picks in both solves.
+    /// Only update extrudes after the marker, which will evaluate when the sketch closes.
+    fn keep_legacy_extrude_profiles(&mut self, before: &ModelState) {
+        use solidcraft_doc::{FeatureKind, ProfileSel, capture_profile_selection, profile_selection_indices};
+
+        let Some((sketch, marker)) = self.active_sketch.zip(self.doc.marker) else { return };
+        let after = self.model.state();
+        let (Some(before), Some(after)) = (before.sketch(sketch), after.sketch(sketch)) else { return };
+        if !before.report.keeps_orientation() || !after.report.keeps_orientation() || own_values(&before.sketch) == own_values(&after.sketch) {
+            return;
+        }
+        let picks: Vec<_> = self
+            .doc
+            .features
+            .iter()
+            .skip(marker)
+            .filter_map(|feature| {
+                let FeatureKind::Extrude { sketch: source, profiles: ProfileSel::Indices { indices }, .. } = &feature.kind else { return None };
+                // The reported regression covers multiple picks. Single picks can also renumber and need separate coverage.
+                if source.0 != sketch || indices.len() < 2 || feature.suppressed {
+                    return None;
+                }
+                let selection = capture_profile_selection(before, indices).ok()?;
+                if !matches!(selection, ProfileSel::SidedCurves { .. }) {
+                    return None;
+                }
+                let new_indices = profile_selection_indices(after, &selection).ok()?;
+                (new_indices.len() == indices.len() && new_indices.as_slice() != indices.as_slice()).then_some((feature.id, selection))
+            })
+            .collect();
+        for (id, selection) in picks {
+            if let Some(feature) = self.doc_mut().feature_mut(id)
+                && let FeatureKind::Extrude { profiles, .. } = &mut feature.kind
+            {
+                *profiles = selection;
+            }
+        }
     }
 
     /// Install the host's validated live view registry without orphaning the current edit.
@@ -3797,14 +3849,7 @@ impl Session {
         if outermost {
             frames::reset_inner_undoable();
         }
-        let mut mapped = if outermost {
-            frames::forget_picks();
-            // A pick a feature would keep must be on a body that stands as its design has it.
-            frames::refuse_posed_picks(self, spec.id, params)?;
-            frames::to_local(self, spec.id, params)?
-        } else {
-            None
-        };
+        let mut mapped = if outermost { frames::prepare_world_picks(self, spec.id, params)? } else { None };
         let _copy_context = outermost.then(|| frames::copy_context(spec.id, mapped.as_mut()));
         let params = mapped.as_ref().unwrap_or(params);
         let journal_form = outermost && self.crash_journal && crash::enabled();
@@ -3838,7 +3883,10 @@ impl Session {
         // the design goes back as it was (solidcore#3247). Opening, starting or recovering a
         // design (which replaces the session) keeps its own Cancel: the features not yet built
         // are skipped and what is built so far is shown (#10577).
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements {
+        // A successful Save As Mesh already published the file. Keep its reply if Cancel came
+        // in during that write.
+        let mesh_written = spec.id == "file.save_mesh" && params.get("slicer").is_none_or(Value::is_null) && r.is_ok();
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r
@@ -3851,6 +3899,10 @@ impl Session {
             }
             e => e,
         });
+        // A sketch nobody edits keeps no group open, however its edit ended: in the same step.
+        if outermost && r.is_ok() && self.replacements == replacements {
+            cmd::close_unedited(self);
+        }
         // A value typed as `name = expression` defines the user parameter `name` (#4071), in the
         // same undo step; a refused definition fails the command, which leaves the design as it was.
         let r = match r {
@@ -4304,6 +4356,8 @@ impl Session {
         }
         self.clear_selection();
         self.prune_sheet_sketch_edit();
+        // A sketch nobody edits now keeps no group open.
+        cmd::close_unedited(self);
         if self.render_only_change(&before) {
             self.refresh_render(&before.doc);
         } else if self.visibility_only_change(&before) {
@@ -4345,6 +4399,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: Some(redo_watch),
+            pattern_edit: None,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             view_context: self.view_context.clone(),

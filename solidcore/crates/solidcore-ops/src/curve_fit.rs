@@ -30,6 +30,18 @@ use crate::session::{read_body, run, Answer};
 use crate::sweep::{coord_ok, CURVE_MAX_POINTS};
 use crate::{Error, Result};
 
+/// Refine a circle fitted on one knot span with a wider fit certified over the trimmed arc.
+#[must_use]
+pub fn refine_circle(
+    knots: &[f64],
+    homogeneous: &[[f64; 4]],
+    single: [f64; 2],
+    trim: [f64; 2],
+    fit: Option<([f64; 3], f64, [f64; 3])>,
+) -> Option<([f64; 3], f64, [f64; 3])> {
+    solidcore::eval::sphere::refine_circle(knots, homogeneous, single, trim, fit)
+}
+
 /// The clamped B-spline of `degree` through `points` in order, on `[0, 1]`, each point at its
 /// share of the polygon's length (chord-length parameters) and the knots their averages (The
 /// NURBS Book, eq. 9.8), and the kernel's certified bound of how far the curve misses a point
