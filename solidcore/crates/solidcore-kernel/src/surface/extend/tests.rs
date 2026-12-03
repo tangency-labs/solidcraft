@@ -437,8 +437,10 @@ fn natural_on_a_closing_ellipse_band_is_refused_at_its_turn_wherever_it_lies() {
     let named = turn_named(&band_of(350.0, 10.0, 1.0, 2000.0), BoxSide::UMax, 3.0).unwrap();
     assert!((named - room).abs() <= 1e-6 * room, "{named} vs {room}");
     let room = 10.0 * 160f64.to_radians();
+    // the named distance is its measured enclosure's lower bound: within its rounding part,
+    // at most 1e-6 of it, of the arc (the extension here is long, its enclosure wider)
     let named = turn_named(&band_of(200.0, 10.0, 0.5, 0.0), BoxSide::UMax, 40.0).unwrap();
-    assert!((named - room).abs() <= 1e-9 * room, "{named} vs {room}");
+    assert!((named - room).abs() <= 1e-6 * room, "{named} vs {room}");
     assert_eq!(turn_named(&band(360.0), BoxSide::UMax, 1.0), None);
 }
 
