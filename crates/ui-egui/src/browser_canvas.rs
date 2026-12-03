@@ -6,9 +6,9 @@
 
 use egui::{Pos2, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::Plane;
 use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::Plane;
 
 use crate::SolveApp;
 use crate::ui_kit;
