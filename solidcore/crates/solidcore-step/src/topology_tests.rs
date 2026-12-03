@@ -7083,6 +7083,289 @@ fn an_inside_out_outer_shell_is_read_facing_out() {
     assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
 }
 
+/// The stepped block of #25731, written at an uncertainty of 1e-5 mm: the section (0,0) (10,0)
+/// (10,2) (5,2) (5,1) (0,1) in (y, z), extruded from x = 0 to 10, so 15 mm² × 10 = 150 mm³. With
+/// `lens` the radius of a circular arc: the step face (y = 5) meets the lower top face (z = 1)
+/// along an edge that, between x = 4.9999 and 5, is two edges between the same two vertices, a
+/// line the top face uses and that arc (in y = 5, bulging up by its sagitta) the step face uses,
+/// and a face of the plane y = 5 between them. Without, one plain edge.
+fn stepped_block(lens: Option<f64>) -> p21::Exchange {
+    let mut w = W::default();
+    let section = [("A", 0.0, 0.0), ("B", 10.0, 0.0), ("C", 10.0, 2.0), ("D", 5.0, 2.0), ("E", 5.0, 1.0), ("F", 0.0, 1.0)];
+    let mut verts: HashMap<String, (u64, V)> = HashMap::new();
+    for (x, tag) in [(0.0, "0"), (10.0, "1")] {
+        for (n, y, z) in section {
+            let p = [x, y, z];
+            verts.insert(format!("{n}{tag}"), (w.vertex(p), p));
+        }
+    }
+    let (x1, x2) = (4.9999, 5.0);
+    if lens.is_some() {
+        for (n, x) in [("V1", x1), ("V2", x2)] {
+            let p = [x, 5.0, 1.0];
+            verts.insert(n.to_string(), (w.vertex(p), p));
+        }
+    }
+    let v = |n: &str| verts[n];
+    let key = |a: &str, b: &str| if a < b { format!("{a}-{b}") } else { format!("{b}-{a}") };
+    // Each edge by its key: the vertex it starts at, and its entity.
+    let mut edges: HashMap<String, (String, u64)> = HashMap::new();
+    let mut line = |w: &mut W, a: &str, b: &str, k: String| {
+        let e = w.line_edge(v(a), v(b), true, 1.0);
+        edges.insert(k, (a.to_string(), e));
+    };
+    for i in 0..6 {
+        let (n, m) = (section[i].0, section[(i + 1) % 6].0);
+        for t in ["0", "1"] {
+            let (a, b) = (format!("{n}{t}"), format!("{m}{t}"));
+            line(&mut w, &a, &b, key(&a, &b));
+        }
+    }
+    for (n, ..) in section {
+        if n == "E" && lens.is_some() {
+            continue;
+        }
+        let (a, b) = (format!("{n}0"), format!("{n}1"));
+        line(&mut w, &a, &b, key(&a, &b));
+    }
+    if let Some(r) = lens {
+        line(&mut w, "E0", "V1", key("E0", "V1"));
+        line(&mut w, "V2", "E1", key("V2", "E1"));
+        line(&mut w, "V1", "V2", "lens-line".into());
+        // The circle in y = 5 through V1 and V2, centred below them, run over the top from V1
+        // to V2 (about +y, from +z towards +x).
+        let half = 0.5 * (x2 - x1);
+        let centre = [0.5 * (x1 + x2), 5.0, 1.0 - (r * r - half * half).sqrt()];
+        let circle = w.circle(centre, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], r);
+        let (va, vb) = (v("V1").0, v("V2").0);
+        let e = w.add(format!("EDGE_CURVE('',#{va},#{vb},#{circle},.T.)"));
+        edges.insert("lens-arc".into(), ("V1".into(), e));
+    }
+    let mut faces = Vec::new();
+    // A planar face through the named vertices, `outward` its normal; `special` names the edge
+    // between V1 and V2 where the face uses one.
+    let face = |w: &mut W, names: &[String], outward: V, origin: V, special: Option<&str>| {
+        let pts: Vec<V> = names.iter().map(|n| v(n).1).collect();
+        let mut nw = [0.0; 3];
+        for (i, p) in pts.iter().enumerate() {
+            let q = pts[(i + 1) % pts.len()];
+            nw[0] += (p[1] - q[1]) * (p[2] + q[2]);
+            nw[1] += (p[2] - q[2]) * (p[0] + q[0]);
+            nw[2] += (p[0] - q[0]) * (p[1] + q[1]);
+        }
+        let mut names = names.to_vec();
+        if nw[0] * outward[0] + nw[1] * outward[1] + nw[2] * outward[2] < 0.0 {
+            names.reverse();
+        }
+        let mut oes = Vec::new();
+        for (i, a) in names.iter().enumerate() {
+            let b = &names[(i + 1) % names.len()];
+            let k = match special {
+                Some(s) if key(a, b) == key("V1", "V2") => s.to_string(),
+                _ => key(a, b),
+            };
+            let (start, e) = edges[&k].clone();
+            oes.push(w.oe(e, &start == a));
+        }
+        let bound = w.bound(&oes, true, true);
+        let reference = if outward[0].abs() < 0.5 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let plane = w.plane(origin, outward, reference);
+        w.face(&[bound], plane, true)
+    };
+    let names = |ns: &[&str]| ns.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let side = |a: &str, b: &str, extra: &[&str]| {
+        let mut ns = vec![format!("{a}0")];
+        ns.extend(extra.iter().map(|n| n.to_string()));
+        ns.extend([format!("{a}1"), format!("{b}1"), format!("{b}0")]);
+        ns
+    };
+    faces.push(face(&mut w, &section.iter().map(|s| format!("{}0", s.0)).collect::<Vec<_>>(), [-1.0, 0.0, 0.0], [0.0; 3], None));
+    faces.push(face(&mut w, &section.iter().map(|s| format!("{}1", s.0)).collect::<Vec<_>>(), [1.0, 0.0, 0.0], [10.0, 0.0, 0.0], None));
+    faces.push(face(&mut w, &side("A", "B", &[]), [0.0, 0.0, -1.0], [0.0; 3], None));
+    faces.push(face(&mut w, &side("B", "C", &[]), [0.0, 1.0, 0.0], [0.0, 10.0, 0.0], None));
+    faces.push(face(&mut w, &side("C", "D", &[]), [0.0, 0.0, 1.0], [0.0, 10.0, 2.0], None));
+    if lens.is_some() {
+        faces.push(face(&mut w, &names(&["D0", "E0", "V1", "V2", "E1", "D1"]), [0.0, -1.0, 0.0], [0.0, 5.0, 2.0], Some("lens-arc")));
+        faces.push(face(&mut w, &names(&["E0", "F0", "F1", "E1", "V2", "V1"]), [0.0, 0.0, 1.0], [0.0, 5.0, 1.0], Some("lens-line")));
+        // Line V1 to V2, arc back.
+        let (l, a) = (edges["lens-line"].1, edges["lens-arc"].1);
+        let oes = [w.oe(l, true), w.oe(a, false)];
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane([x1, 5.0, 1.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        faces.push(w.face(&[bound], plane, true));
+    } else {
+        faces.push(face(&mut w, &side("D", "E", &[]), [0.0, -1.0, 0.0], [0.0, 5.0, 2.0], None));
+        faces.push(face(&mut w, &side("E", "F", &[]), [0.0, 0.0, 1.0], [0.0, 5.0, 1.0], None));
+    }
+    faces.push(face(&mut w, &side("F", "A", &[]), [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], None));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('Lens',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-5)
+}
+
+/// The arc radius whose sagitta over the lens's chord of 1e-4 mm is `s`: R = (h² + s²) / (2s),
+/// h the half chord.
+fn lens_radius(s: f64) -> f64 {
+    let h = 5e-5;
+    (h * h + s * s) / (2.0 * s)
+}
+
+/// A record's volume and SMLib's full check of it, as the kernel reads it.
+fn volume_and_check(s: &Solid) -> (f64, solidcore_ops::check::CheckReport) {
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    (body.mass_properties(1e-9).unwrap().volume, body.check(solidcore_ops::check::CheckLevel::All).unwrap())
+}
+
+/// #25731: a face between two edges on the same two vertices that lie within the tolerance of
+/// each other is left out as it is read, its two edges made one, whether or not the read would
+/// have taken it: kept, the body fails SMLib's check (Face tests #33, #34) and every operation
+/// after it. The lens's arc bulges R − √(R² − h²) off its line (h = 5e-5): 1.54e-9 mm at the
+/// file's R = 0.8128, and 5e-6 (half the tolerance) at R = 2.525e-4. Either reads as the plain
+/// block, 8 faces, 150 mm³, and passes the check; the edge of the step face the arc was part of
+/// is the line now, so the record has 20 edges and 14 vertices (V1 and V2 stay on it). An arc
+/// bulging past the tolerance, 1.05e-5 or 2e-5, bounds a face the check takes: it is kept.
+#[test]
+fn a_face_between_two_edges_within_the_tolerance_is_left_out_as_read() {
+    let plain = one_solid(&stepped_block(None));
+    assert_eq!((plain.brep.faces.len(), plain.brep.edges.len(), plain.brep.vertices.len()), (8, 18, 12));
+    let (volume, check) = volume_and_check(&plain);
+    assert!((volume - 150.0).abs() < 1e-9 && check.is_valid(), "{volume} {check}");
+    for (what, r) in [("as written", 0.8128), ("half the tolerance", lens_radius(5e-6))] {
+        let s = one_solid(&stepped_block(Some(r)));
+        assert_eq!((s.brep.faces.len(), s.brep.edges.len(), s.brep.vertices.len()), (8, 20, 14), "{what}: {:?}", s.notes);
+        assert!(s.notes.iter().any(|n| n.starts_with("1 faces between two edges")), "{what}: {:?}", s.notes);
+        for e in &s.brep.edges {
+            assert_eq!(e.uses.len(), 2, "{what}: every edge bounds two faces");
+        }
+        let (volume, check) = volume_and_check(&s);
+        assert!((volume - 150.0).abs() < 1e-9, "{what}: {volume}");
+        assert!(check.is_valid(), "{what}: {check}");
+    }
+    for s in [1.05e-5, 2e-5] {
+        let kept = one_solid(&stepped_block(Some(lens_radius(s))));
+        assert_eq!(kept.brep.faces.len(), 9, "{s}: {:?}", kept.notes);
+        assert!(!kept.notes.iter().any(|n| n.contains("faces between two edges")), "{s}: {:?}", kept.notes);
+        let (volume, check) = volume_and_check(&kept);
+        assert!((volume - 150.0).abs() < 1e-9, "{s}: {volume}");
+        assert!(check.is_valid(), "{s}: {check}");
+    }
+}
+
+/// #25731: on a sphere a loop of two edges bounds either what lies between them or all the rest
+/// of the sphere, so a face of two coincident edges there is never taken for one to leave out.
+/// The sphere of radius 10 is three faces here: a lens between V1 = 10 (cos δ, −sin δ, 0) and
+/// V2 = 10 (cos δ, sin δ, 0) (δ = 1e-3, a chord of 0.02) split in two by a middle arc C, and the
+/// rest of the sphere round it, bounded by the lens's two outer arcs A and B. The three arcs are
+/// minor arcs of circles through V1 and V2 in planes turned −0.3, 0 and 0.3 rad about the chord
+/// from the equator's, so they lie within 3.1e-6 of each other (their sagittas, 5e-6 and 5.23e-6,
+/// turned 0.3 rad apart): the rest's two edges are each used
+/// by one other face, a different one, as a lens's are; so is each half of the lens. All three
+/// faces are kept (what the reader then makes of the rest, its seams and side, is as before).
+#[test]
+fn the_rest_of_a_sphere_round_a_lens_is_not_left_out() {
+    let (rho, delta) = (10.0_f64, 1e-3_f64);
+    let mut w = W::default();
+    let p1 = [rho * det::cos(delta), -rho * det::sin(delta), 0.0];
+    let p2 = [rho * det::cos(delta), rho * det::sin(delta), 0.0];
+    let (v1, v2) = (w.vertex(p1), w.vertex(p2));
+    // The arc from V1 to V2 on the circle in the plane through the chord whose normal is
+    // (cos φ, 0, sin φ), φ = π/2 + tilt: its centre d n, d = n · V1, its frame's x towards the
+    // chord's midpoint, so its parameter runs from V1 to V2 over the short way.
+    let arc = |w: &mut W, tilt: f64| {
+        let phi = std::f64::consts::FRAC_PI_2 + tilt;
+        let n = [det::cos(phi), 0.0, det::sin(phi)];
+        let d = n[0] * p1[0] + n[2] * p1[2];
+        let centre = [d * n[0], 0.0, d * n[2]];
+        let to_mid = sub3([rho * det::cos(delta), 0.0, 0.0], centre);
+        let x = to_mid.map(|c| c / len3(to_mid));
+        let circle = w.circle(centre, n, x, (rho * rho - d * d).sqrt());
+        w.add(format!("EDGE_CURVE('',#{v1},#{v2},#{circle},.T.)"))
+    };
+    let (a, c, b) = (arc(&mut w, -0.3), arc(&mut w, 0.0), arc(&mut w, 0.3));
+    let frame = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{frame},{})", real(rho)));
+    // Seen from outside the lens runs A out along its lower side (z < 0), back along its upper.
+    let face = |w: &mut W, out: u64, back: u64| {
+        let oes = [w.oe(out, true), w.oe(back, false)];
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], sphere, true)
+    };
+    // The rest first, so it is the first face the new pass would look at.
+    let faces = [face(&mut w, b, a), face(&mut w, a, c), face(&mut w, c, b)];
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+    let r = read_solids(&w.file_with_uncertainty(&[solid], 1e-5));
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    let [s] = r.solids.as_slice() else { panic!("{} solids", r.solids.len()) };
+    assert!(!s.notes.iter().any(|n| n.contains("faces between two edges")), "{:?}", s.notes);
+    let mut kept = s.face_origin.clone();
+    kept.sort_unstable();
+    assert_eq!(kept, faces.to_vec(), "{:?}", s.notes);
+}
+
+/// #25731: a blind hole of radius 0.4 mm, 5 mm deep, in a 10 mm cube, in a file of 1 mm
+/// uncertainty, its wall written as two half cylinders and its floor as a disc bounded by the
+/// two halves of its rim. The two halves lie within the uncertainty of each other as sets (no
+/// point of either is farther than the diameter, 0.8 mm, from the other, which the kernel
+/// proves), and each is longer than it (πr = 1.26 mm), but they run opposite ways round the
+/// floor, not alongside each other: the floor is no sliver, and is kept (nor does a wall take
+/// the other half of the rim). 9 faces: the cube's 6, the two half walls and the floor; the
+/// cube less the hole, 1000 − 5πr² = 1000 − 0.8π mm³.
+#[test]
+fn the_floor_of_a_hole_narrower_than_the_tolerance_is_kept() {
+    let (r, c, top, floor) = (0.4_f64, [5.0, 5.0], 10.0, 5.0);
+    let mut w = W::default();
+    let p = |theta: f64, h: f64| [c[0] + r * det::cos(theta), c[1] + r * det::sin(theta), h];
+    let pi = std::f64::consts::PI;
+    // At angle 0 (P1, Q1) and π (P0, Q0), on the rim (P) and the floor (Q).
+    let (p1, p0, q1, q0) = (p(0.0, top), p(pi, top), p(0.0, floor), p(pi, floor));
+    let (vp1, vp0, vq1, vq0) = (w.vertex(p1), w.vertex(p0), w.vertex(q1), w.vertex(q0));
+    // Each half of a circle about +z from angle 0 (the back, y > 5, from 0 to π) or from π
+    // (the front, from π to 2π).
+    let half = |w: &mut W, h: f64, from: u64, to: u64| {
+        let k = w.circle([c[0], c[1], h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{k},.T.)"))
+    };
+    let (top_back, top_front) = (half(&mut w, top, vp1, vp0), half(&mut w, top, vp0, vp1));
+    let (floor_back, floor_front) = (half(&mut w, floor, vq1, vq0), half(&mut w, floor, vq0, vq1));
+    // The seams, floor to rim.
+    let s0 = w.line_edge((vq0, q0), (vp0, p0), true, 1.0);
+    let s1 = w.line_edge((vq1, q1), (vp1, p1), true, 1.0);
+    let mut inner = |w: &mut W, up: f64| {
+        if up < 0.0 {
+            return Vec::new();
+        }
+        // Clockwise about the top's normal: the angle falling.
+        let oes = [w.oe(top_front, false), w.oe(top_back, false)];
+        vec![w.bound(&oes, false, true)]
+    };
+    let mut faces = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut inner);
+    let a = w.axis([c[0], c[1], 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    // Each half wall faces the axis (out of the material): its ring counter-clockwise in
+    // (angle, height) about the cylinder's own normal, run the other way.
+    for ring in [[(floor_back, true), (s0, true), (top_back, false), (s1, false)], [(floor_front, true), (s1, true), (top_front, false), (s0, false)]]
+    {
+        let oes: Vec<u64> = ring.iter().rev().map(|&(e, o)| w.oe(e, !o)).collect();
+        let bound = w.bound(&oes, true, true);
+        faces.push(w.face(&[bound], cylinder, false));
+    }
+    // The floor faces up, into the hole: the angle rising.
+    let oes = [w.oe(floor_back, true), w.oe(floor_front, true)];
+    let bound = w.bound(&oes, true, true);
+    let plane = w.plane([c[0], c[1], floor], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    faces.push(w.face(&[bound], plane, true));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('block',#{shell})"));
+    let s = one_solid(&w.file_with_uncertainty(&[solid], 1.0));
+    assert!(!s.notes.iter().any(|n| n.contains("faces between two edges")), "{:?}", s.notes);
+    assert_eq!(s.brep.faces.len(), 9, "{:?}", s.notes);
+    let (volume, check) = volume_and_check(&s);
+    let expected = 1000.0 - 0.8 * pi;
+    assert!((volume - expected).abs() < 1e-9 * expected, "{volume} vs {expected}");
+    assert!(check.is_valid(), "{check}");
+}
+
 /// #25511: a closed solid whose wall is a surface of revolution written as two 180-degree
 /// rational B-spline halves is recognised as its exact surface: a cylinder when the profile is
 /// straight, a torus when the profile is a circular arc, and a canonicalised `PlacedRevolution`
