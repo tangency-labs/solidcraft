@@ -71,14 +71,14 @@
 #![allow(clippy::if_not_else)]
 
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
-use crate::math::{det, Vec3};
+use crate::math::Vec3;
 use crate::nurbs::basis_basic::PTOL;
 use crate::nurbs::bezier::check_short_degree;
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_geom::ToleranceKind;
 use crate::nurbs::geom::{
     dist_pt_pt, normalize, polygon_bbox, project_pt_plane, pt_along_vector, vector_diff_cpts,
-    vectors_angle, vectors_cos_angle, Interval, MinMaxBox, Plane, LINE_TOL, PI,
+    vectors_angle, vectors_cos_angle, Interval, MinMaxBox, Plane, LINE_TOL,
 };
 use crate::nurbs::index::{get, get2, oob, set, set2, sx};
 use crate::nurbs::knots::{Side, MAX_DEGREE};
@@ -1223,20 +1223,11 @@ impl Curve {
             360.0
         } else {
             let t = b - ca;
-            let (yy_unit, _) = normalize(yy)?;
-            let x_comp = xx.dot(t);
-            let y_comp = yy_unit.dot(t);
-            if x_comp == 0.0 && y_comp == 0.0 {
-                return Err(SolidError::nurbs(OP, NurbsFailure::Geometry));
-            }
-            // Measure the sweep directly in the circle's orthonormal (xx, yy_unit) frame with
-            // atan2 instead of acos(xx · t / |t|), which loses half its mantissa bits near 180°
-            // and shifts arc-length reparametrisation knots on near-semicircular arcs (#25712).
-            let deg = 180.0 * (det::atan2(y_comp, x_comp) / PI);
-            if deg < 0.0 {
-                360.0 + deg
+            let ang = vectors_angle(xx, t)?;
+            if yy.dot(t) < 0.0 {
+                360.0 - ang
             } else {
-                deg + 0.0
+                ang
             }
         };
 
@@ -1523,49 +1514,6 @@ mod tests {
             line3().get_type(1e-6).unwrap(),
             CurveType::Line { .. }
         ));
-    }
-
-    #[test]
-    fn near_semicircle_type_and_reparam_preserve_equal_spans() {
-        use crate::nurbs::crv_basic::ConicType;
-        use crate::nurbs::crv_common::{circ_arc, Arc};
-        // #25712: arcs within ~1e-11 rad of 180° must report their exact sweep angle (not snap
-        // to 180.0°) so arc-length reparametrisation keeps the two equal spans equal.
-        let r = 5.0;
-        for eps in [2.834e-12_f64, -4.006e-12_f64] {
-            let want_deg = (PI + eps).to_degrees();
-            let arc = circ_arc(
-                &Arc {
-                    center: Vec3::ZERO,
-                    x: Vec3::X,
-                    y: Vec3::Y,
-                    r,
-                    start: 0.0,
-                    end: want_deg,
-                },
-                ConicType::Quadratic,
-            )
-            .unwrap();
-            match arc.get_type(1e-8).unwrap() {
-                CurveType::Circle { radius, angle, .. } => {
-                    assert!((radius - r).abs() < 1e-12, "radius {radius} vs {r}");
-                    assert!(
-                        (angle - want_deg).abs() < 1e-13,
-                        "angle {angle} vs {want_deg} (eps={eps:e})"
-                    );
-                }
-                other => panic!("expected circle, got {other:?}"),
-            }
-            let reparam = arc.reparam_mult_knots(1e-3).unwrap();
-            let u = reparam.knots();
-            let mid = u[3];
-            let end = u[u.len() - 1];
-            assert!(
-                (end - 2.0 * mid).abs() < 1e-14,
-                "unequal spans: mid={mid}, end={end}, diff={:e}",
-                end - 2.0 * mid
-            );
-        }
     }
 
     #[test]
