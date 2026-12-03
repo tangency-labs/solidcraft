@@ -38,8 +38,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MetadataSetResult>)
         .params(
             "key and value, or values: {key: value, …} (all or nothing, one undo step). SolidCraft's keys, the ones document.metadata's \
-             properties lists, take text (\"\" or null removes); another tool's data goes under its reverse-DNS key such as \
-             com.example.tool (an object; null removes) → metadata, changed: [keys]",
+             properties lists, take text (\"\" or null removes); cache_level takes 1..9, how hard every save of this design \
+             compresses its saved model (1 fastest, 9 smallest; null: the default); another tool's data goes under its reverse-DNS \
+             key such as com.example.tool (an object; null removes) → metadata, changed: [keys]",
         ),
     CommandSpec::new("document.metadata.remove", "Remove Design Property", crate::checked!("document.metadata.remove", remove))
         .icon("delete")
@@ -221,6 +222,55 @@ mod tests {
         }
         run(&mut s, "document.metadata.set", json!({"values": {"finish": "\u{7814}\u{78e8} #4 \u{1f527}", "material": null}}));
         assert_eq!((s.doc.metadata.text("finish"), s.doc.metadata.text("material")), (Some("\u{7814}\u{78e8} #4 \u{1f527}"), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #19988: the design's saved model level is a property of the design: set, undone, refused
+    /// and removed like the others, and every save uses it unless the save names its own.
+    #[test]
+    fn a_design_keeps_its_saved_model_level_and_its_saves_use_it() {
+        let mut s = Session::default();
+        for i in 0..12 {
+            run(&mut s, "solid.box", json!({"length": 10 + i, "width": 20, "height": 5, "corner": [40 * i, 0, 0], "operation": "new"}));
+        }
+        let dir = scratch("cache-level");
+        let saved = |s: &mut Session, name: &str, extra: Value| {
+            let path = dir.join(name);
+            let mut p = json!({"path": path, "format": "container"});
+            if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(extra.clone());
+            }
+            let reply = run(s, "file.save_as", p);
+            assert!(!reply.to_string().to_lowercase().contains("compress"), "a save says nothing about it: {reply}");
+            let file = std::fs::File::open(&path).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            archive.by_name("cache/bodies.bin").unwrap().compressed_size()
+        };
+        let default = saved(&mut s, "default.sc", json!({}));
+        assert_eq!(saved(&mut s, "six.sc", json!({"cache_level": 6})), default, "the default is level 6");
+        let fastest = saved(&mut s, "one.sc", json!({"cache_level": 1}));
+        assert!(fastest > default, "{fastest} against {default}");
+
+        let undo = s.undo.len();
+        let r = run(&mut s, "document.metadata.set", json!({"key": "cache_level", "value": 1}));
+        assert_eq!((&r["changed"], &r["metadata"]["cache_level"]), (&json!(["cache_level"]), &json!(1)), "{r}");
+        assert_eq!((s.undo.len(), s.doc.metadata.cache_level()), (undo + 1, Some(1)), "one undo step");
+        assert_eq!(saved(&mut s, "own.sc", json!({})), fastest, "every save uses the design's level");
+        assert_eq!(saved(&mut s, "asked.sc", json!({"cache_level": 6})), default, "a level given to the save wins");
+        assert_eq!(s.doc.metadata.cache_level(), Some(1), "and is that save's alone");
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path": dir.join("own.sc")}));
+        assert_eq!(back.doc.metadata.cache_level(), Some(1), "the file carries it");
+        assert_eq!(saved(&mut back, "again.sc", json!({})), fastest, "and its later saves use it");
+
+        for hostile in [json!(0), json!(10), json!(-3), json!(1.5), json!("9"), json!("smallest"), json!(true), json!([1]), json!({})] {
+            let refusal = s.execute("document.metadata.set", &json!({"key": "cache_level", "value": hostile})).unwrap_err().to_string();
+            assert!(refusal.contains("`cache_level` is a whole number from 1 to 9"), "{hostile}: {refusal}");
+        }
+        assert_eq!(s.doc.metadata.cache_level(), Some(1), "a refused level leaves the old one");
+        run(&mut s, "document.metadata.set", json!({"key": "cache_level", "value": null}));
+        assert_eq!(s.doc.metadata.cache_level(), None);
+        assert_eq!(saved(&mut s, "cleared.sc", json!({})), default, "without a level the design saves at the default");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
