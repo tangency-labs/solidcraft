@@ -1825,6 +1825,7 @@ fn importer_invalid_input_refusal_keeps_the_plugins_reason_on_screen() {
     h.app.open_path_async(&path);
     finish_import(&mut h);
     assert!(h.widget("Sample Importer").is_some(), "the failure names the plugin");
+    assert!(h.widget("Import failed").is_some(), "the dialog is titled for a failed import");
     assert!(h.widget(message).is_some(), "the plugin's reason is readable, not only in the status line");
     assert!(crate::scenario::handle_at("dialog:OK").is_some(), "the refusal stays open until acknowledged");
     assert!(h.app.status.as_ref().is_some_and(|status| status.0.contains(message) && status.2), "the status line still says it too");
@@ -1834,19 +1835,24 @@ fn importer_invalid_input_refusal_keeps_the_plugins_reason_on_screen() {
     assert!(crate::scenario::handle_at("dialog:OK").is_none());
 }
 
+/// A trap is not a refusal, but an interactive import that failed still keeps the plugin's
+/// explanation on screen, not only in the status line, until the person acknowledges it.
 #[test]
 #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn importer_traps_and_plain_failures_stay_in_the_status_line() {
-    for (tag, input, message) in [("trap", b"T", "it stopped on an error inside the plugin"), ("plain", b"I", "the model has no solids")] {
-        let (mut h, path) = importer_window(tag, input, "the model has no solids");
-        h.app.open_path_async(&path);
-        finish_import(&mut h);
-        let status = h.app.status.as_ref().unwrap();
-        assert!(status.0.contains("Sample Importer could not open refused.smp"), "{status:?}");
-        assert!(status.0.contains(message), "{status:?}");
-        assert!(status.2);
-        assert!(crate::scenario::handle_at("dialog:OK").is_none());
-    }
+fn importer_trap_keeps_its_reason_on_screen() {
+    let (mut h, path) = importer_window("trap", b"T", "the model has no solids");
+    h.app.open_path_async(&path);
+    finish_import(&mut h);
+    let status = h.app.status.as_ref().expect("the status line still says it").clone();
+    assert!(status.0.contains("it stopped on an error inside the plugin"), "{}", status.0);
+    assert!(status.2);
+    let reason = status.0.split_once("refused.smp: ").expect("the status names the file and its reason").1.to_string();
+    assert!(h.widget("Sample Importer").is_some(), "the dialog names the plugin");
+    assert!(h.widget(&reason).is_some(), "the dialog shows the whole reason: {reason:?}");
+    assert!(crate::scenario::handle_at("dialog:OK").is_some());
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&reason).is_none(), "OK dismisses it");
 }
 
 #[test]
