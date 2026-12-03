@@ -4343,6 +4343,54 @@ fn step_conformance_parts_read_back_their_exact_shape() {
     }
 }
 
+/// Synthetic parts (`tests/synthetic-step`, written entity by entity from formulas by
+/// `tools/synthetic-step/generate.py`): shafts and washers of planes, cones, cylinders and tori
+/// (their rims as circles or as rational splines), plates with through holes, blocks with a flat or
+/// a bulged spline top, and one file of nine bodies, among them a box with a void and an open
+/// sheet. Each body reads back under its generated name with the generator's closed-form values in
+/// `truth.json`: whether it is closed, its face count, its exact box and, where the formulas give
+/// one, its volume, all to 1e-6.
+#[test]
+fn synthetic_parts_read_back_their_formula_truth() {
+    let truth: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/synthetic-step/truth.json")).unwrap();
+    #[rustfmt::skip]
+    let files: [(&str, &str); 10] = [
+        ("cr_mix_0054", include_str!("../../../../tests/synthetic-step/step/cr_mix_0054.step")),
+        ("cr_mix_0076", include_str!("../../../../tests/synthetic-step/step/cr_mix_0076.step")),
+        ("cr_plate_0012", include_str!("../../../../tests/synthetic-step/step/cr_plate_0012.step")),
+        ("cr_plate_0014", include_str!("../../../../tests/synthetic-step/step/cr_plate_0014.step")),
+        ("cr_shaft_0000", include_str!("../../../../tests/synthetic-step/step/cr_shaft_0000.step")),
+        ("cr_shaft_0002", include_str!("../../../../tests/synthetic-step/step/cr_shaft_0002.step")),
+        ("cr_spline_block_0020", include_str!("../../../../tests/synthetic-step/step/cr_spline_block_0020.step")),
+        ("cr_spline_block_0022", include_str!("../../../../tests/synthetic-step/step/cr_spline_block_0022.step")),
+        ("cr_washer_0006", include_str!("../../../../tests/synthetic-step/step/cr_washer_0006.step")),
+        ("cr_washer_0008", include_str!("../../../../tests/synthetic-step/step/cr_washer_0008.step")),
+    ];
+    assert_eq!(truth.as_object().map(serde_json::Map::len), Some(files.len()), "truth.json lists the files below");
+    for (name, text) in files {
+        let imp = step_import(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported")), "{name}: {:?}", imp.warnings);
+        let bodies = truth[name]["bodies"].as_array().unwrap();
+        assert_eq!(imp.bodies.len(), bodies.len(), "{name}");
+        for t in bodies {
+            let label = t["name"].as_str().unwrap();
+            let body = imp.bodies.iter().find(|b| b.name == label).unwrap_or_else(|| panic!("{name}: no body {label}"));
+            assert_eq!(body.closed, !t["open"].as_bool().unwrap_or(false), "{label}: closed");
+            let m = measure(&body.body).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(t["faces"], serde_json::json!(m.faces), "{label}: faces");
+            let bbox: Vec<f64> = t["bbox_mm"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            let (lo, hi) = (Vec3::new(bbox[0], bbox[1], bbox[2]), Vec3::new(bbox[3], bbox[4], bbox[5]));
+            let size = hi.dist(lo);
+            for (got, want) in [(m.bbox.min, lo), (m.bbox.max, hi)] {
+                assert!(got.dist(want) <= size * 1e-6, "{label}: box corner {got:?} vs {want:?}");
+            }
+            if let Some(volume) = t["volume_mm3"].as_f64() {
+                assert!(rel(m.volume, volume) < 1e-6, "{label}: volume {} vs {volume}", m.volume);
+            }
+        }
+    }
+}
+
 /// `tiny_rounds_coarse_tolerance` (tests/step-regressions): a pin's quarter round, a corner ball
 /// and a rim's quarter torus, each of radius 0.05 mm, in a file of 0.1 mm uncertainty. Every
 /// face comes in with its exact area (a quarter turn of the round 1 mm long, an eighth of the
