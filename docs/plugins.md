@@ -1607,7 +1607,11 @@ past the open design are grouped (`file`, `doc`, `app`, `plugin`) and refused un
 manifest asks for the group in `permissions.command_groups` and the user grants it.
 File access requires approved folder grants. The reserved `net` permission is
 refused with a typed error. Traps, missing permissions, failed commands, limits
-and invalid manifest fields return structured errors (see Errors below). Phase 2 adds importers
+and invalid manifest fields return structured errors (see Errors below). A command's own error
+(`command-failed`: a body that is not there, a shell too thick for its part) comes back from
+`commands.run` and the run goes on, so a plugin can try something and do something else when it
+is refused. A missing permission (a path outside the granted folders included), a limit or a
+cancel ends the run, even when the plugin handles the error. Phase 2 adds importers
 and exporters (below) and the author tools (`plugin check` and `plugin test`, below); browser
 execution follows.
 

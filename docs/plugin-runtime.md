@@ -43,9 +43,13 @@ supplies an owned scratch session and adopts its edits only after a successful c
    `doc` command sees only the granted folders; see below).
    Explicit paths and implicit reads during feature evaluation cannot inherit the caller's broader
    file access. Results are bounded JSON. Refused calls poison the transaction, even if guest code
-   catches the error and returns success. A feature that fails to compute is not a refusal: the
-   command's reply carries the feature and its `error`, as it does from a script, and the run goes
-   on. The plugin can delete the feature or change it until it computes.
+   catches the error and returns success: a command not granted, a missing permission (a path
+   outside the granted folders included), a limit, a cancel. A command's own error is not a
+   refusal: `command_failed` (a body that is not there, a shell too thick for its part, a mesh over
+   the transfer budget) comes back to the plugin as it does to a script, the design stays as it
+   was before that command, and the run goes on. A feature that fails to compute is not a refusal
+   either: the command's reply carries the feature and its `error`, and the run goes on. The plugin
+   can delete the feature or change it until it computes.
 6. The result must be valid JSON, every feature the run added or changed must evaluate (unless it
    is suppressed), no feature may fail that did not fail the same way before the run, and the call
    must remain within its budget. Only then are the native results accepted as one undo step.

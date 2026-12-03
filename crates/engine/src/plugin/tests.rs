@@ -1046,7 +1046,7 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
     assert!(inserted.is_ok(), "read-only insert should work: {inserted:?}");
     let output = read.join("forbidden.sc");
     let write = host.run_command("file.save_as", &json!({"path":output}));
-    assert!(matches!(&write, Err(HostError::CommandFailed { .. })), "the same grant cannot save files: {write:?}");
+    assert!(matches!(&write, Err(HostError::PermissionDenied { .. })), "the same grant cannot save files: {write:?}");
     assert!(!output.exists(), "no file was written under a read-only grant");
     let output = read.join("forbidden.stl");
     assert!(host.run_command("file.export_stl", &json!({"path":output})).is_err(), "export also requires write authority");
@@ -1101,7 +1101,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         for path in ["grant:outbox/nul.step", "grant:outbox/part.step:stream"] {
             let refused = host.run_command("file.export_step", &json!({"path": path}));
             assert!(
-                matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("not allowed for this agent")),
+                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("not allowed for this agent")),
                 "{path}: {refused:?}"
             );
         }
@@ -1156,7 +1156,7 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
     assert_eq!(relinked["path"], json!(lib.join("other.sc").to_string_lossy()), "{relinked}");
 
     let outside = host.run_command("component.relink", &json!({"component":"Part","path":root.join("outside.sc")}));
-    assert!(matches!(&outside, Err(HostError::CommandFailed { .. })), "a design outside the folders is refused: {outside:?}");
+    assert!(matches!(&outside, Err(HostError::PermissionDenied { .. })), "a design outside the folders is refused: {outside:?}");
     let links = host.run_command("component.links", &json!({})).unwrap();
     assert_eq!(links["links"][0]["file"], json!(lib.join("other.sc").to_string_lossy()), "the refused relink changed nothing: {links}");
 
@@ -1208,7 +1208,7 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
     save(&mut host, &granted.join("a.sc")).unwrap();
     assert!(granted.join("a.sc").is_file());
     let outside = save(&mut host, &root.join("outside.sc")).unwrap_err();
-    assert!(matches!(outside, HostError::CommandFailed { .. }), "{outside}");
+    assert!(matches!(outside, HostError::PermissionDenied { .. }), "{outside}");
     assert!(!root.join("outside.sc").exists());
     std::fs::remove_dir_all(&root).unwrap();
 }

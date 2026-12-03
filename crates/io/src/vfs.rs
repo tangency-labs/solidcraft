@@ -585,6 +585,15 @@ impl PathScope {
     }
 
     fn check_path(&self, path: &str, new: bool) -> Result<()> {
+        let judged = self.judge_path(path, new);
+        // A missing folder inside the scope is an answer about the disk, not a refusal.
+        if judged.as_ref().is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) {
+            REFUSED_PATHS.with(|c| c.set(c.get().saturating_add(1)));
+        }
+        judged
+    }
+
+    fn judge_path(&self, path: &str, new: bool) -> Result<()> {
         let refused = || {
             let roots: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| r.display().to_string()).collect();
             // A rejected folder is named by its supplied spelling and by its absolute one, so
@@ -817,6 +826,13 @@ static NETWORK: std::sync::RwLock<NetworkPolicy> = std::sync::RwLock::new(Networ
 thread_local! {
     static ONCE_HOSTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REFUSED_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many paths an agent's scope ([`PathScope`]) has refused on this thread so far. A caller
+/// compares the count before and after a call to tell a refused path from the call's own error.
+pub fn refused_paths() -> usize {
+    REFUSED_PATHS.with(|c| c.get())
 }
 
 /// The hosts allowed for every design (the app's preferences).

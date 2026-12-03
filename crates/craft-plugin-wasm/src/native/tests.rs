@@ -35,6 +35,8 @@ struct App {
     real_clock: bool,
     /// Cancel pressed at this moment, as the progress card's Cancel does while a call runs.
     cancel_at: Option<Instant>,
+    /// The error the next `app.write` returns instead of running.
+    refuse_next: Option<HostError>,
 }
 impl PluginHost for App {
     fn time_limit_clock_stopped(&self) -> bool {
@@ -85,6 +87,9 @@ impl PluginHost for App {
     fn run_command(&mut self, name: &str, _: &Value) -> Result<Value> {
         if name == "document.inspect" {
             return Ok(json!({"name":"Bracket","bodies":1}));
+        }
+        if let Some(error) = self.refuse_next.take() {
+            return Err(error);
         }
         self.value += 1;
         Ok(json!({"value":self.value}))
@@ -1012,6 +1017,26 @@ fn traps_runaway_loops_memory_and_swallowed_failures_rollback() {
         let failure = run(&mut app, &manifest(), &component(code), "make", &json!({})).unwrap_err();
         assert!(failure.to_string().contains(diagnostic), "{code}: {failure}");
         assert_eq!((app.value, app.begins, app.commits, app.rollbacks), (7, 1, 0, 1));
+    }
+}
+/// A command's own error comes back to the guest and its run goes on and commits (#25682);
+/// a refused permission, a limit or a cancel from the host still ends the run.
+#[test]
+fn a_commands_own_error_comes_back_and_only_host_refusals_end_the_run() {
+    let failed = HostError::CommandFailed { command: "app.write".into(), reason: "no body `Nope`".into() };
+    let mut app = App { value: 7, refuse_next: Some(failed), ..Default::default() };
+    let result = run(&mut app, &manifest(), &component("call $box call $box"), "make", &json!({})).unwrap();
+    assert_eq!(result, json!({"value":8}), "the second call ran after the first was refused");
+    assert_eq!((app.value, app.commits, app.rollbacks), (8, 1, 0));
+    for refusal in [
+        HostError::PermissionDenied { permission: "command app.write: outside the folders this agent may use".into() },
+        HostError::LimitExceeded { limit: "command JSON size".into() },
+        HostError::Cancelled,
+    ] {
+        let mut app = App { value: 7, refuse_next: Some(refusal.clone()), ..Default::default() };
+        let failure = run(&mut app, &manifest(), &component("call $box call $box"), "make", &json!({})).unwrap_err();
+        assert_eq!(failure, refusal);
+        assert_eq!((app.value, app.commits, app.rollbacks), (7, 0, 1), "{refusal}");
     }
 }
 #[test]
