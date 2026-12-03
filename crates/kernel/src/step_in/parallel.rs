@@ -313,7 +313,7 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
                         surface_part(ex, *item, *units, refused)
                     })
                 };
-                let (part, read) = match solidcraft_smlib::stop::token() {
+                let (part, read) = match solidcore_ops::isolated::stop::token() {
                     Some(token) => solidcore_ops::cancel::within(&token, read),
                     None => read(),
                 }?;
@@ -402,7 +402,7 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     let proven = body.smlib.get().is_some_and(|b| b.enclosing_shell_order_proven());
     if proven && moved.record().regions.iter().any(|r| r.shells.len() > 1) {
         let _span = solidcraft_profile::span("import", "step.place_form");
-        if let Ok(form) = solidcraft_smlib::Brep::from_record_enclosing_first(moved.record(), true) {
+        if let Ok(form) = solidcore_ops::isolated::Brep::from_record_enclosing_first(moved.record(), true) {
             moved.smlib.keep(form, moved.smlib.releases());
         }
     }
@@ -414,7 +414,7 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
 /// refuses fails with the reason ([`surface_part`] then imports what it can of it).
 pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.read_solid").arg("item", format_args!("#{item}"));
-    let solid = solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims)
+    let solid = solidcore_step::topology::read_solid_with(ex, item, units, &solidcore_ops::isolated::pcurves::SmlibImportTrims)
         .map_err(|msg| Failure { read: true, msg })?;
     drop(_span);
     let part = solid_part(&solid)?;
@@ -599,7 +599,7 @@ const MAX_LEFT_OUT_ROUNDS: usize = 8;
 /// with the reason it was: a B-rep SMLib refuses is never kept as a mesh of its faces.
 fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.refused_surfaces").arg("item", format_args!("#{item}"));
-    let trims = &solidcraft_smlib::pcurves::SmlibImportTrims;
+    let trims = &solidcore_ops::isolated::pcurves::SmlibImportTrims;
     let Ok(faces) = solidcore_step::topology::read_faces_with(ex, item, units, trims) else { return Err(refused) };
     let of_solid: std::collections::HashSet<u64> = faces.iter().map(|f| f.face).collect();
     // The faces left out, each with the refusal that names it, in the order they were found.
@@ -837,7 +837,7 @@ impl Queue {
         // `workers` heaviest parts from anywhere in the assembly so slow tail parts start right
         // away without exceeding the two-window memory bound (#25383).
         if !self.seeded {
-            let parent_stop = solidcraft_smlib::stop::current();
+            let parent_stop = solidcore_ops::isolated::stop::current();
             let mut heavy: Vec<(usize, u64, u64)> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for (idx, p) in reader.plan.iter().enumerate().skip(self.next) {
@@ -918,9 +918,9 @@ fn guarded_prepare(ex: &Exchange, job: &Job) -> Prepared {
 pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl FnOnce(Option<&mut Queue>)) {
     let shared = Arc::new((Mutex::new(SharedQueue::default()), Condvar::new()));
     let validation = crate::validation::current();
-    let traced = solidcraft_smlib::trace::current();
-    let parent = solidcraft_smlib::stop::current();
-    let stop = solidcraft_smlib::stop::Stop::new();
+    let traced = solidcore_ops::isolated::trace::current();
+    let parent = solidcore_ops::isolated::stop::current();
+    let stop = solidcore_ops::isolated::stop::Stop::new();
     let watch = crate::watch::current();
     #[cfg(test)]
     let dispatched = Arc::new(Mutex::new(Vec::new()));
@@ -958,15 +958,15 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
     };
     let work = || {
         crate::watch::scoped(watch.clone(), || {
-            solidcraft_smlib::trace::scoped(traced.clone(), || {
-                solidcraft_smlib::stop::scoped(parent.clone(), || stop.within(|| crate::validation::within(validation.clone(), run_jobs)))
+            solidcore_ops::isolated::trace::scoped(traced.clone(), || {
+                solidcore_ops::isolated::stop::scoped(parent.clone(), || stop.within(|| crate::validation::within(validation.clone(), run_jobs)))
             })
         })
     };
     std::thread::scope(|scope| {
         struct ShutdownGuard<'a> {
             shared: &'a (Mutex<SharedQueue>, Condvar),
-            stop: &'a solidcraft_smlib::stop::Stop,
+            stop: &'a solidcore_ops::isolated::stop::Stop,
         }
         impl Drop for ShutdownGuard<'_> {
             fn drop(&mut self) {

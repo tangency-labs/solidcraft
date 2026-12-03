@@ -386,7 +386,7 @@ fn largest_tolerance(r: &Brep) -> f64 {
 /// Whether SMLib takes face `f` of `r` on its own; `Err` with SMLib's reason when it does not.
 fn alone(r: &Brep, f: usize) -> Result<std::result::Result<(), String>> {
     let one = crate::surfaces::Parts::of(r, &[(f, false)])?.canonical()?;
-    Ok(solidcraft_smlib::Brep::from_record(&one.brep, true).map(|_| ()).map_err(|e| e.to_string()))
+    Ok(solidcore_ops::isolated::Brep::from_record(&one.brep, true).map(|_| ()).map_err(|e| e.to_string()))
 }
 
 /// Every face of `record` SMLib refuses on its own, rebuilt where its surface allows (into
@@ -497,7 +497,7 @@ fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
         loops,
         tolerance: r.tolerance,
     };
-    let pcurves = solidcraft_smlib::pcurves::SmlibTrims.trims(&trim).map_err(KernelError::Failed)?;
+    let pcurves = solidcore_ops::isolated::pcurves::SmlibTrims.trims(&trim).map_err(KernelError::Failed)?;
     let mut out = face.clone();
     out.nurbs = Some(form);
     out.domain = domain;
@@ -788,7 +788,7 @@ mod tests {
         assert!(bad.smlib_refusal().is_none(), "SMLib takes the part");
         assert!(bad.record().edges.iter().all(|e| e.uses.len() == 2), "it is closed");
         assert_eq!((bad.face_count(), bad.edge_count(), bad.vertex_count()), (6, 12, 8), "a box's topology");
-        let check = bad.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        let check = bad.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
         let failure = crate::validation::CheckFailure::of(&check).expect("the check fails it");
         let err = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap_err();
         let refused = match &err {

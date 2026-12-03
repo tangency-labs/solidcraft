@@ -471,11 +471,11 @@ mod tests {
                     }
                 }
             }
-            let native = solidcraft_smlib::Brep::from_record(r, true).unwrap();
-            assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
+            let native = solidcore_ops::isolated::Brep::from_record(r, true).unwrap();
+            assert!(native.check(solidcore_ops::isolated::CheckLevel::All).unwrap().is_valid());
             let (sewn, closed) = native.stitch(1e-7).unwrap();
             assert!(!closed);
-            assert!(sewn.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
+            assert!(sewn.check(solidcore_ops::isolated::CheckLevel::All).unwrap().is_valid());
         }
     }
 
@@ -554,8 +554,8 @@ mod tests {
                 let (sheet, deviation) = super::fitted_nurbs_sheet(patch, 0.05 - fit.sampled_deviation).unwrap();
                 assert!(fit.sampled_deviation + deviation <= 0.05);
                 assert_eq!(deviation, 0.0, "exact pole charts must retain the original fitting error");
-                let native = solidcraft_smlib::Brep::from_record(sheet.record(), true).unwrap();
-                assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
+                let native = solidcore_ops::isolated::Brep::from_record(sheet.record(), true).unwrap();
+                assert!(native.check(solidcore_ops::isolated::CheckLevel::All).unwrap().is_valid());
                 // Every original rim point remains on an exact output edge;
                 // the alternative chart changes only the surface's interior fit.
                 let old = crate::face_geometry(&exact, 0).unwrap();
@@ -587,8 +587,8 @@ mod tests {
             assert!(sewn.is_surface());
             assert_eq!(sewn.face_count(), 20);
             assert_eq!(sewn.edge_count(), 44);
-            let native = solidcraft_smlib::Brep::from_record(sewn.record(), true).unwrap();
-            assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
+            let native = solidcore_ops::isolated::Brep::from_record(sewn.record(), true).unwrap();
+            assert!(native.check(solidcore_ops::isolated::CheckLevel::All).unwrap().is_valid());
         }
     }
 
@@ -606,8 +606,8 @@ mod tests {
             let (sheet, additional_error) = super::fitted_nurbs_sheet(patch, 0.05 - fit.sampled_deviation).unwrap();
             assert_eq!(additional_error, 0.0, "pole composition must preserve the source exactly");
             let record = sheet.record();
-            let native = solidcraft_smlib::Brep::from_record(record, true).unwrap();
-            assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
+            let native = solidcore_ops::isolated::Brep::from_record(record, true).unwrap();
+            assert!(native.check(solidcore_ops::isolated::CheckLevel::All).unwrap().is_valid());
             for face in &record.faces {
                 let support = SurfaceEval::new(face.parameters()).unwrap();
                 for boundary in &face.loops {
@@ -629,8 +629,8 @@ mod tests {
         assert!(!sewn.is_surface());
         assert!(sewn.validity().is_empty());
         assert_eq!(sewn.face_count(), 38);
-        let native = solidcraft_smlib::Brep::from_record(sewn.record(), true).unwrap();
-        assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
+        let native = solidcore_ops::isolated::Brep::from_record(sewn.record(), true).unwrap();
+        assert!(native.check(solidcore_ops::isolated::CheckLevel::All).unwrap().is_valid());
     }
 
     #[test]
@@ -686,8 +686,8 @@ mod tests {
                     }
                 }
             }
-            let native = solidcraft_smlib::Brep::from_record(record, true).unwrap();
-            assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
+            let native = solidcore_ops::isolated::Brep::from_record(record, true).unwrap();
+            assert!(native.check(solidcore_ops::isolated::CheckLevel::All).unwrap().is_valid());
         }
     }
 
@@ -704,8 +704,8 @@ mod tests {
         let solid = crate::stitch(&sheets.iter().collect::<Vec<_>>(), 1e-7).unwrap();
         assert!(!solid.is_surface());
         assert!(solid.validity().is_empty());
-        let native = solidcraft_smlib::Brep::from_record(solid.record(), true).unwrap();
-        assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
+        let native = solidcore_ops::isolated::Brep::from_record(solid.record(), true).unwrap();
+        assert!(native.check(solidcore_ops::isolated::CheckLevel::All).unwrap().is_valid());
         let (lo, hi) = native.bounds().unwrap();
         assert!(lo[2].abs() < 1e-10 && (hi[2] - 2.0).abs() < 1e-10);
     }

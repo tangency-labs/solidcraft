@@ -1,7 +1,7 @@
 # The kernel boundary
 
 `crates/kernel` is SolidCraft's B-rep kernel boundary. The modelling kernel behind it is
-`solidcore`, the vendored Rust port of NVIDIA's SMLib (`solidcore/`): `crates/smlib` wraps it in a
+`solidcore`, the vendored Rust port of NVIDIA's SMLib (`solidcore/`): `solidcore_ops::isolated` wraps it in a
 safe API, and `crates/kernel` turns that into the operations the app uses. Callers get SolidCraft types (`Body`, face and edge indices, meshes,
 measures) and a `KernelError` instead of kernel types and panics.
 
