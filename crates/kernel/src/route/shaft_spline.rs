@@ -299,7 +299,7 @@ pub fn end_carried(end: &End, from: f64, to: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_ops::{round_face as rf, shaft_spline as ops};
+    use solidcraft_features_shaft_spline::ops::{round_face as rf, shaft_spline as ops};
 
     #[test]
     fn routed_shaft_splines_are_solidcores() {

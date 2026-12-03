@@ -10,10 +10,10 @@
 //!   and cross on a long dash. Its dot is one line width long: under the round caps
 //!   ([`solidcraft_geom::paper::Dashes::under_round_caps`]) a round dot one width across.
 
-use solidcore_record::{Loop2, Seg2, Vec2};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::paper::{Dashes, Group, Item};
 use solidcraft_geom::title_block::TitleBlockLayout;
+use solidcraft_kernel::api::record::{Loop2, Seg2, Vec2};
 
 /// The block as one paper group of `object` (its sheet): its lines ([`TitleBlockLayout::paper`]),
 /// then the projection symbol in `projection` centred in each cell that holds it. Every title block

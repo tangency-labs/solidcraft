@@ -10,6 +10,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-mesh-fit = { workspace = true }
+solidcraft-features-shaft-spline = { workspace = true }
+solidcraft-features-holes = { workspace = true }
+solidcraft-features-frames = { workspace = true }
+solidcraft-features-fabrication = { workspace = true }
+solidcraft-features-drawing = { workspace = true }
+solidcraft-features-cell-grid = { workspace = true }
 solidcraft-kernel-services = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-ops = { workspace = true }

@@ -3177,3 +3177,22 @@ fn a_dimension_whose_second_pick_lost_its_line_to_undo_measures_the_first_line()
     assert!(matches!(dims.as_slice(), [ConstraintKind::Length { l, .. }] if sk.curves[*l].id == "l1"), "{dims:?}");
     crate::dim_view::cancel();
 }
+
+/// #25276: hovering a sketch dimension shows its parameter's name and expression beside it, and
+/// moving off it hides the tip.
+#[test]
+fn hovering_a_dimension_names_its_parameter() {
+    let mut h = line([20., 0.]);
+    h.app.run("parameters.add", json!({"name":"width","expression":"20","unit":"mm"})).unwrap();
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"width","text_at":[10,8]})).unwrap();
+    let param = r["param"].as_str().expect("the dimension's parameter").to_owned();
+    let id = r["created"]["dimensions"][0].as_str().expect("the dimension's id").to_owned();
+    h.settle();
+    h.step(&json!({"move":{"dimension":id}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::hover_tip().as_deref(), Some(format!("Parameter {param} = width").as_str()));
+    assert!(crate::scenario::rect_of("sketch:dimension_tip").is_some(), "the tip is drawn");
+    h.step(&json!({"move":{"world":[0,-30,0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::hover_tip(), None, "off the dimension the tip is gone");
+}

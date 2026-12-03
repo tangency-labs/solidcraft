@@ -973,7 +973,7 @@ impl Body {
     /// structure (references, loops, regions, canonical order; a record from a file is checked
     /// against the file budgets where it is read). Its faces face as the
     /// record says.
-    pub(crate) fn from_record(record: Brep) -> Result<Body> {
+    pub fn from_record(record: Brep) -> Result<Body> {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
     }
 
@@ -1060,6 +1060,15 @@ impl Body {
             Some(numbering) => numbering.faces.get(&u64::try_from(id).ok()?).map(|&i| i as usize),
             None => Some(id),
         }
+    }
+
+    /// The ids its kernel gives faces `faces` (canonical indices) by, when another kernel holds
+    /// the body and gives a topology to find them by; `None` otherwise, or for a face past the
+    /// body's faces.
+    pub(crate) fn held_face_ids(&self, faces: &[usize]) -> Option<Vec<u64>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        faces.iter().map(|&f| numbering.face_id(f)).collect()
     }
 
     /// The held body's triangles at `t`, as a mesh, when its kernel gives them: checked as
@@ -1842,7 +1851,7 @@ impl Body {
     /// query tries again: a call from inside a kernel call or from solidcore-ops' failure
     /// callback ([`solidcore_ops::Error::Reentered`]), a cancelled one, or one that ran out of
     /// the fuel its caller gave it. None for a mesh body.
-    pub(crate) fn ops_body(&self) -> Option<OpsForm> {
+    pub fn ops_body(&self) -> Option<OpsForm> {
         self.ops_body_result("", || KernelError::Invalid(String::new())).ok()
     }
 
@@ -2249,7 +2258,7 @@ impl Body {
 
     /// Error for operations that need a B-rep.
     #[track_caller]
-    pub(crate) fn require_brep(&self, what: &str) -> Result<()> {
+    pub fn require_brep(&self, what: &str) -> Result<()> {
         if let Some(own) = self.own() {
             return own.require_brep(what);
         }
@@ -3040,6 +3049,14 @@ impl Body {
             mesh.seams = crate::topo::seam_flags(self, mesh);
             (mesh.smooth_edges, mesh.sharp_edges) = crate::smooth_edges::flags(self, mesh);
         }
+    }
+
+    /// Per edge of `mesh` (this body's, as [`Body::flag_mesh_edges`] takes it): whether its faces
+    /// meet with one tangent plane all along it and it is not an authored split: a drawing view's
+    /// tangent edge, a fillet's boundary included, wider than the smooth joins the shaded view
+    /// leaves out. Empty for a mesh body or where the geometry can't be measured.
+    pub fn tangent_joins(&self, mesh: &Mesh) -> Vec<bool> {
+        if self.is_mesh() { Vec::new() } else { crate::smooth_edges::tangent_joins(self, mesh) }
     }
 
     /// Edges with polylines (index = the record's edge index).
@@ -4418,14 +4435,21 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     if let Curve::Line { .. } = e.curve {
         return Ok(vec![at(t0)?, at(t1)?]);
     }
-    // Halve until every chord's midpoint is within `chord` of the curve.
+    // Halve until every chord's midpoint is within `chord` of the curve, and no segment spans more
+    // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
+    // round on a large part would be left as one straight segment. Below a micron, only `chord`.
+    let half_turn = (DISPLAY_ANGLE * 0.5).cos();
     let mut ts = vec![t0, t1];
     let mut k = 0;
     while k + 1 < ts.len() && ts.len() < MAX_POINTS {
         let (a, b) = (ts[k], ts[k + 1]);
         let m = 0.5 * (a + b);
         let (pa, pb, pm) = (at(a)?, at(b)?, at(m)?);
-        if pm.dist(pa.lerp(pb, 0.5)) > chord {
+        let (first, second) = (pa.dist(pm), pm.dist(pb));
+        // The turn between the two half chords, by the law of cosines: half the segment's own.
+        let across = pa.dist(pb);
+        let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
             ts.insert(k + 1, m);
         } else {
             k += 1;

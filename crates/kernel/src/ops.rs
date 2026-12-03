@@ -52,9 +52,8 @@ pub fn union_all(bodies: &[&Body]) -> Result<Body> {
         if bodies.is_empty() {
             return Err(KernelError::Invalid("a union of no bodies".into()));
         }
-        guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?
-            .inherit_split_lines(bodies)
-            .with_preserved_union_planar_sources(bodies)
+        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?.inherit_split_lines(bodies);
+        carry_imported_sources(body, bodies, |_| true).with_preserved_union_planar_sources(bodies)
     })
 }
 
@@ -77,17 +76,71 @@ pub fn apart(a: &Body, b: &Body) -> Result<bool> {
 }
 
 /// A boolean's result with what its operands' faces stood for carried over: regularization
-/// protection, the lines they were split along on purpose, and the planar construction and shell roles on supports it kept.
+/// protection, the lines they were split along on purpose, exact imported face identities carried
+/// through [`Body::history`], and the planar construction and shell roles on supports it kept.
 fn with_operand_roles(a: &Body, b: &Body, op: BoolOp, r: Result<Option<Body>>) -> Result<Option<Body>> {
     let r = r
         .map(|result| result.map(|body| body.inherit_regularization_protection(a).inherit_regularization_protection(b).inherit_split_lines(&[a, b])));
     match op {
-        BoolOp::Cut => r.and_then(|result| result.map(|body| body.with_preserved_boolean_planar_sources(a, b, true)).transpose()),
-        BoolOp::Union => r.and_then(|result| result.map(|body| body.with_preserved_union_planar_sources(&[a, b])).transpose()),
+        BoolOp::Cut => r.and_then(|result| {
+            result
+                .map(|body| carry_imported_sources(body, &[a, b], |operand| operand == 0).with_preserved_boolean_planar_sources(a, b, true))
+                .transpose()
+        }),
+        BoolOp::Union => r.and_then(|result| {
+            result.map(|body| carry_imported_sources(body, &[a, b], |_| true).with_preserved_union_planar_sources(&[a, b])).transpose()
+        }),
         // Every face of an intersection lies on one operand's face, as a union's does: the same
         // roles carry over (#565).
-        BoolOp::Intersect => r.and_then(|result| result.map(|body| body.with_preserved_union_planar_sources(&[a, b])).transpose()),
+        BoolOp::Intersect => r.and_then(|result| {
+            result.map(|body| carry_imported_sources(body, &[a, b], |_| true).with_preserved_union_planar_sources(&[a, b])).transpose()
+        }),
     }
+}
+
+/// Carry [`crate::FaceSource::Imported`] identities from allowed operands onto `body` through its
+/// exact B-rep [`Body::history`]: kept, modified or split faces keep their imported identity;
+/// generated faces, faces from disallowed operands (such as a `Cut` tool) and faces merged from
+/// differing sources stay `None`.
+fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize) -> bool) -> Body {
+    let has_imported = operands.iter().enumerate().any(|(k, b)| {
+        allowed(k) && b.face_sources().is_some_and(|sources| sources.iter().flatten().any(|s| matches!(s, crate::FaceSource::Imported { .. })))
+    });
+    if !has_imported {
+        return body;
+    }
+    let Some(history) = body.history() else {
+        return body;
+    };
+    if history.faces.len() != body.face_count() {
+        return body;
+    }
+    let origin_source = |origin: &crate::history::FaceOrigin| match *origin {
+        crate::history::FaceOrigin::Face { operand, face } if allowed(operand) => operands
+            .get(operand)
+            .and_then(|b| b.face_sources())
+            .and_then(|sources| sources.get(face))
+            .and_then(Option::as_ref)
+            .filter(|s| matches!(s, crate::FaceSource::Imported { .. }))
+            .cloned(),
+        _ => None,
+    };
+    let mapped: Vec<Option<crate::FaceSource>> = history
+        .faces
+        .iter()
+        .map(|f| {
+            if f.change == crate::history::Change::Generated {
+                return None;
+            }
+            let mut sources = f.origins.iter().map(&origin_source);
+            let first = sources.next().flatten()?;
+            sources.all(|s| s.as_ref() == Some(&first)).then_some(first)
+        })
+        .collect();
+    if mapped.iter().all(Option::is_none) {
+        return body;
+    }
+    body.with_face_sources(Some(std::sync::Arc::new(mapped)))
 }
 
 /// The union of bodies when no two of them meet or touch, as one body of several pieces (see
@@ -232,7 +285,7 @@ pub fn join_apart(bodies: &[Body]) -> Result<Option<Body>> {
 }
 
 /// Bodies (apart from each other) as one body of several pieces, their face sources carried.
-pub(crate) fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
+pub fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
     match pieces.len() {
         0 => Ok(None),
         1 => Ok(pieces.into_iter().next()),
@@ -387,7 +440,14 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
     let tool = half_box(body, plane, positive)?.with_face_sources(None);
     // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
     if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
-        return Ok((on_kept_side.then(|| body.clone()), tool));
+        if !on_kept_side {
+            return Ok((None, tool));
+        }
+        // Its history is the intersection's, over the body and the box: every face and edge the body's own, kept,
+        // and none of the box's (its own history describes the step that built it, not this one).
+        let mut kept = <crate::history::History as crate::history::BodyHistory>::identity(body);
+        kept.operands = 2;
+        return Ok((Some(body.clone().with_history(kept, &[body, &tool])?), tool));
     }
     // Through the router, so a second kernel in the build makes the cut too (solidcore's own
     // boolean otherwise, as before).

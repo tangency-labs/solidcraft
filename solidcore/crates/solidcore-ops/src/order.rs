@@ -8,7 +8,7 @@ pub use solidcore_convert::brep::Order;
 use crate::{Error, Result};
 
 /// Record face `i`'s kernel face; [`Error::Argument`] for an index past the faces.
-pub(crate) fn face(order: &Order, i: usize) -> Result<FaceId> {
+pub fn face(order: &Order, i: usize) -> Result<FaceId> {
     order.faces.get(i).copied().ok_or(Error::Argument)
 }
 

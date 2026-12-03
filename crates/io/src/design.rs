@@ -1229,6 +1229,8 @@ pub fn read_design_with_model(bytes: &[u8]) -> Result<(Document, Option<solidcra
 /// one reading of the file.
 pub struct DesignFile {
     pub doc: Document,
+    /// The native file this design came from, for checking external changes before a save.
+    pub disk: Option<crate::design_lock::FileStamp>,
     /// The model the file keeps; `None` for a signed file, which is evaluated from its timeline
     /// (its signature does not cover the cache).
     pub model: Option<solidcraft_doc::SavedModel>,
@@ -1303,12 +1305,24 @@ pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
 pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool) -> Result<DesignFile> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let disk = crate::design_lock::FileStamp::from_file(&source);
+    #[cfg(target_arch = "wasm32")]
+    let disk: Option<crate::design_lock::FileStamp> = None;
     if !is_container_source(&mut source)? {
         let mut bytes = Vec::new();
         source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
-        return Ok(DesignFile { doc: crate::read_design(&bytes)?, model: None, signed: false, chain: None, report: None, stale: None });
+        return Ok(DesignFile {
+            doc: crate::read_design(&bytes)?,
+            disk: disk.map(|stamp| stamp.with_bytes(&bytes)),
+            model: None,
+            signed: false,
+            chain: None,
+            report: None,
+            stale: None,
+        });
     }
-    let mut reader = DesignContainerReader::new(source)?;
+    let mut reader = DesignContainerReader::new(&mut source)?;
     let signed = reader.has_provenance();
     let (model, stale) = match if signed { None } else { reader.cache_before_document() } {
         Some((model, CacheStanding::Current)) => (Some(model), None),
@@ -1323,7 +1337,12 @@ pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPrevie
     }
     let chain = reader.provenance_chain();
     let report = if verify { reader.provenance() } else { None };
-    Ok(DesignFile { doc: reader.read_document()?, model, signed, chain, report, stale })
+    let doc = reader.read_document()?;
+    // Read the same open file, after notifying the caller of its preview. The container
+    // reader seeks between entries, so the bytes it visits need not cover the whole file.
+    #[cfg(not(target_arch = "wasm32"))]
+    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
+    Ok(DesignFile { doc, disk, model, signed, chain, report, stale })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5902,7 +5921,7 @@ mod tests {
         use solidcraft_kernel::api::record::Vec3;
         let mut doc = Document::new("Sections");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
-        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false };
+        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false, slice: None };
         doc.saved_sections.push(solidcraft_doc::SavedSection { name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
         doc.saved_sections.push(solidcraft_doc::SavedSection {
             name: "Hidden".into(),

@@ -432,6 +432,39 @@ fn project_dialog_takes_a_point_of_another_sketch_13246() {
     );
 }
 
+/// #25300: a sketch on a face projects the face's edges, so a click on one of those edges in
+/// Project landed on the sketch's own projected line, and so did a pre-selected line. Project
+/// can't take the sketch's own geometry, so OK sent nothing. Now the pre-selected line is left
+/// out and the click falls through to the body's edge under the line.
+#[test]
+fn project_takes_the_body_edge_under_the_sketchs_own_projected_line_25300() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Body1"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":{"face":[20,15,20]},"project_edges":true})).unwrap();
+    h.app.run("view.home", json!({})).unwrap();
+    h.settle();
+    let sketch = h.app.session.active_sketch.expect("the sketch is open");
+    let own = {
+        let state = crate::open_meshing::session_world(&h.app.session);
+        state.sketch(sketch).and_then(|ss| ss.sketch.curves.first().map(|c| c.id.clone())).expect("the face's edges are projected")
+    };
+    h.app.session.selection = vec![Sel::SketchCurve { id: own, sketch: None }];
+    h.app.start("sketch.project");
+    h.settle();
+    let d = h.app.dialog.as_ref().expect("Project opens its dialog");
+    assert!(d.inputs[0].items.is_empty(), "the sketch's own line is not taken: {:?}", d.inputs[0].items);
+    // The middle of the top face's front edge, where the projected line lies on it.
+    h.step(&json!({"click":{"world":[20,0,20]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(
+        matches!(d.inputs[0].items.as_slice(), [Sel::Edge { body, .. }] if body == "Body1"),
+        "the body's edge is picked: {:?}",
+        d.inputs[0].items
+    );
+    let cmds = apply_commands(&h.app, d).expect("OK has a command to send");
+    assert_eq!(cmds[0].0, "sketch.project");
+}
+
 /// Project's Geometry field takes a named construction point and makes a linked point of it
 /// (#12075).
 #[test]
@@ -1485,4 +1518,55 @@ fn project_in_centerline_mode_makes_centerlines() {
     assert!(!sk.curves.is_empty(), "projected curves exist");
     assert!(sk.curves.iter().all(|c| c.centerline), "Centerline mode makes the projected lines centerlines: {:?}", sk.curves);
     crate::sketch_palette::set_mode(&mut h.app, 0);
+}
+
+/// With Include 3D Geometry active, points of another visible sketch are pickable and clicking one
+/// includes it as a 3D reference point at its true 3D position rather than projecting it onto the
+/// active sketch plane (#25287).
+#[test]
+fn include_3d_picks_and_includes_other_sketch_points_in_3d() {
+    use solidcraft_kernel::api::Vec3;
+    let mut h = Harness::new();
+    let src = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let pt_id = h.app.run("sketch.point", json!({"point": [25, 15]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.app.run("sketch.finish", json!({})).unwrap();
+
+    let dst = h.app.run("sketch.create", json!({"plane": "XY", "offset": 60})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.cam.yaw = 0.6;
+    h.app.cam.pitch = 0.5;
+    h.app.cam.target = Vec3::new(25.0, 15.0, 30.0);
+    h.app.cam.distance = 180.0;
+    h.app.start("sketch.include_3d");
+    h.frames(2);
+
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let world = Vec3::new(25.0, 15.0, 0.0);
+    let screen = proj.to_screen(world).expect("source sketch point is on screen");
+    let hits = crate::viewport::pick(&h.app, &proj, screen);
+    assert!(
+        hits.iter().any(|hit| matches!(hit, crate::viewport::Hit::SketchPoint { sketch, id, .. } if *sketch == src && *id == pt_id)),
+        "Include 3D Geometry must pick points on other sketches: {hits:?}"
+    );
+
+    let mut tool = h.app.tool.take().expect("Include 3D Geometry tool is active");
+    crate::sketch_tools::on_click(&mut h.app, &mut tool, &proj, screen);
+    h.app.tool = Some(tool);
+    h.frames(2);
+
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(dst).unwrap().sketch;
+    assert_eq!(sk.wires.len(), 1, "expected 1 included 3D point wire: {:?}", sk.wires);
+    let wire_id = sk.wires[0].id.clone();
+    assert_eq!(sk.wires[0].pts.len(), 1);
+    assert!(sk.wires[0].pts[0].dist(world) < 1e-6, "included point should stay at {world:?}, got {:?}", sk.wires[0].pts[0]);
+    assert_eq!(sk.points.len(), 1, "active sketch should not flatten the point onto its plane: {:?}", sk.points);
+
+    // The included 1-point wire is also pickable with default preferences (`select_3d_curve_points` off).
+    assert!(!h.app.preferences.select_3d_curve_points);
+    let hits_after = crate::viewport::pick(&h.app, &proj, screen);
+    let want_3d = format!("{wire_id}:0");
+    assert!(
+        hits_after.iter().any(|hit| matches!(hit, crate::viewport::Hit::SketchPoint3d { sketch, id, .. } if *sketch == dst && *id == want_3d)),
+        "included 3D point wire must be pickable under default preferences: {hits_after:?}"
+    );
 }
