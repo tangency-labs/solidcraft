@@ -1184,14 +1184,12 @@ fn pass(
     // a sphere turned for a round ending on it: kept only where the result is as sound as the
     // body it was given; otherwise the first pass's refusal stands, the body as it was
     let (given, note) = (stopped.clone(), crate::session::note());
-    match pass_turning_seams_sound(k, b, p, stopped, spheres)? {
-        Ok(made) => Ok(Ok(made)),
-        Err(_) => {
-            *stopped = given;
-            crate::session::note_back(note);
-            Ok(Err(Refused::Error(failed)))
-        }
+    if let Ok(made) = pass_turning_seams_sound(k, b, p, stopped, spheres)? {
+        return Ok(Ok(made));
     }
+    *stopped = given;
+    crate::session::note_back(note);
+    Ok(Err(Refused::Error(failed)))
 }
 
 /// (solidcraft#25576) [`pass_turning_seams`] with the spheres `turns` (a round ending on one
