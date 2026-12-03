@@ -7751,7 +7751,7 @@ fn a_small_hole_into_a_rim_round_off_its_seam_follows_the_top_up() {
 /// rim cross. The result is the part modelled 0.8 taller: the rounded frustum 3.8 high less
 /// the hole's column from z 2 up through it, slice by slice: A(z) = pi R(z)^2 - lens(R(z)),
 /// R the section's radius (the cone's 2 - z/3 up to where the round leaves it, then the round's
-/// circle about its centre rho_c = 2 - 3.7/3 - 0.1 sqrt(10)/3), the lens the hole's part of
+/// circle about its centre, at radius 2 - 3.7/3 - 0.1 sqrt(10)/3), the lens the hole's part of
 /// that disc. Each row's closed form agrees with the same integral taken at 30 digits (mpmath)
 /// to 1e-12. At c = 0.50 the hole stays clear of the round and the move builds as before.
 #[test]
