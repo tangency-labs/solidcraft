@@ -5174,3 +5174,258 @@ fn spline_variants_round_trip_after_deleting_guides_and_points() {
         }
     }
 }
+
+/// Sketches for the suppression tests: each has dimensions, geometric constraints and, in some,
+/// a redundant, an unneeded or a conflicting constraint. Unsolved, as drawn.
+fn suppression_fixtures() -> Vec<(&'static str, Sketch)> {
+    use ConstraintKind::*;
+    let mut out = Vec::new();
+
+    let mut rectangle = Sketch::new();
+    let l = rect(&mut rectangle, [v(0.3, -0.2), v(38.0, 1.0), v(41.0, 29.0), v(-1.0, 31.0)]);
+    rectangle.add_constraint(Horizontal { l: l[0] }, None).unwrap();
+    rectangle.add_constraint(Horizontal { l: l[2] }, None).unwrap();
+    rectangle.add_constraint(Vertical { l: l[1] }, None).unwrap();
+    rectangle.add_constraint(Vertical { l: l[3] }, None).unwrap();
+    let CurveKind::Line { a, .. } = rectangle.curves[l[0]].kind else { panic!() };
+    rectangle.add_constraint(Coincident { p: a, q: 0 }, None).unwrap();
+    rectangle.add_constraint(Length { l: l[0], value: 40.0 }, Some("d1".into())).unwrap();
+    rectangle.add_constraint(Length { l: l[1], value: 30.0 }, Some("d2".into())).unwrap();
+    out.push(("rectangle", rectangle));
+
+    let mut slot = Sketch::new();
+    let start = slot.add_point(v(0.0, 0.0), None).unwrap();
+    let a = slot.add_line(v(0.0, 0.0), v(400.0, 0.0), Some(start), None, None).unwrap();
+    let b = slot.add_line(v(0.0, 10.0), v(400.0, 10.5), None, None, None).unwrap();
+    let c = slot.add_circle(v(100.0, 5.0), 4.8, None, None).unwrap();
+    let d = slot.add_circle(v(300.0, 5.3), 4.5, None, None).unwrap();
+    slot.add_constraint(Fix { p: start }, None).unwrap();
+    slot.add_constraint(Parallel { a, b }, None).unwrap();
+    for circle in [c, d] {
+        for line in [a, b] {
+            slot.add_constraint(Tangent { a: circle, b: line }, None).unwrap();
+        }
+    }
+    slot.add_constraint(Equal { a: c, b: d }, None).unwrap();
+    slot.add_constraint(Radius { c, value: 5.0 }, Some("r".into())).unwrap();
+    out.push(("slot with tangents and a redundant equal", slot));
+
+    let mut profile = Sketch::new();
+    group_profile(&mut profile);
+    out.push(("rectangle with a hole", profile));
+
+    let mut loose = Sketch::new();
+    let l = loose.add_line(v(0.0, 0.0), v(10.0, 1.0), None, None, None).unwrap();
+    loose.add_constraint(Horizontal { l }, None).unwrap();
+    loose.add_constraint(Length { l, value: 12.0 }, None).unwrap();
+    out.push(("under-constrained line", loose));
+
+    let mut conflict = Sketch::new();
+    let l = conflict.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    conflict.add_constraint(Horizontal { l }, None).unwrap();
+    conflict.add_constraint(Vertical { l }, None).unwrap();
+    conflict.add_constraint(Length { l, value: 10.0 }, None).unwrap();
+    out.push(("conflicting line", conflict));
+
+    out
+}
+
+/// What a solve of a sketch says, for comparing two solves: everything but the work it took.
+fn outcome(sk: &Sketch, r: &SolveReport) -> (SolveStatus, usize, Vec<String>, Vec<String>, Vec<bool>, Vec<bool>, Vec<Vec2>) {
+    (
+        r.status,
+        r.dof,
+        r.failing.clone(),
+        r.redundant.clone(),
+        r.point_determined.clone(),
+        r.curve_determined.clone(),
+        sk.points.iter().map(|p| p.pos).collect(),
+    )
+}
+
+/// Constraint `index` of `sk` suppressed solves exactly as `sk` without it does.
+fn assert_suppressed_equals_deleted(what: &str, sk: &Sketch, index: usize) {
+    let id = sk.constraints[index].id.clone();
+    let mut suppressed = sk.clone();
+    suppressed.constraints[index].suppressed = true;
+    let mut deleted = sk.clone();
+    deleted.constraints.remove(index);
+    let (rs, rd) = (solve(&mut suppressed), solve(&mut deleted));
+    assert_eq!(outcome(&suppressed, &rs), outcome(&deleted, &rd), "{what}: suppressing {id} is not deleting it");
+    assert!(!rs.failing.contains(&id) && !rs.redundant.contains(&id) && !rs.folded.contains(&id), "{what}: {id} in {rs:?}");
+    let kept: Vec<&str> = suppressed.constraints.iter().map(|c| c.id.as_str()).collect();
+    let original: Vec<&str> = sk.constraints.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(kept, original, "{what}: the solve changed the constraint list");
+    assert!(suppressed.constraints[index].suppressed, "{what}: {id} lost its flag");
+}
+
+#[test]
+fn a_suppressed_constraint_solves_as_if_deleted() {
+    let (_, sk) = suppression_fixtures().into_iter().next().unwrap();
+    let before = solve(&mut sk.clone());
+    assert!(before.ok() && before.dof == 0, "{before:?}");
+    // d2, the last constraint: suppressed, the rectangle can grow taller, one freedom more.
+    let last = sk.constraints.len() - 1;
+    assert_suppressed_equals_deleted("rectangle", &sk, last);
+    let mut open = sk.clone();
+    open.constraints[last].suppressed = true;
+    let report = solve(&mut open);
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(report.dof, 1, "{report:?}");
+    // With nothing suppressed the flag changes nothing: same report as a sketch that never had it.
+    assert!(sk.constraints.iter().all(|c| !c.suppressed && c.drives()));
+}
+
+/// The guard against a reader that forgot the flag: every constraint of every fixture, suppressed
+/// or deleted, gives the same solve.
+#[test]
+fn suppressing_equals_deleting_for_every_constraint() {
+    for (what, sk) in suppression_fixtures() {
+        assert!(!sk.constraints.is_empty(), "{what}");
+        for index in 0..sk.constraints.len() {
+            assert_suppressed_equals_deleted(what, &sk, index);
+        }
+        // Solved first, then suppressed: the geometry stays where it was solved.
+        let mut solved = sk.clone();
+        let first = solve(&mut solved);
+        if first.ok() {
+            for index in 0..solved.constraints.len() {
+                assert_suppressed_equals_deleted(what, &solved, index);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_suppressed_dimension_keeps_its_value_and_frees_its_geometry() {
+    let (_, mut sk) = suppression_fixtures().into_iter().next().unwrap();
+    assert!(solve(&mut sk).ok());
+    let d1 = sk.constraints.iter().position(|c| c.param.as_deref() == Some("d1")).unwrap();
+    let right = sk.points.iter().map(|p| p.pos).collect::<Vec<_>>();
+    sk.constraints[d1].suppressed = true;
+    let report = solve(&mut sk);
+    assert!(report.ok() && report.dof == 1, "{report:?}");
+    assert_eq!(sk.points.iter().map(|p| p.pos).collect::<Vec<_>>(), right, "freeing a dimension moves nothing");
+    assert_eq!(sk.constraints[d1].kind.value(), Some(40.0));
+    assert_eq!(sk.constraints[d1].param.as_deref(), Some("d1"));
+    // The stored value can change while suppressed; it moves nothing until it drives again.
+    sk.constraints[d1].kind.set_value(55.0);
+    assert!(solve(&mut sk).ok());
+    assert_eq!(sk.points.iter().map(|p| p.pos).collect::<Vec<_>>(), right);
+    sk.constraints[d1].suppressed = false;
+    let report = solve(&mut sk);
+    assert!(report.ok() && report.dof == 0, "{report:?}");
+    let CurveKind::Line { a, b } = sk.curves[0].kind else { panic!() };
+    assert!((sk.points[a].pos.dist(sk.points[b].pos) - 55.0).abs() < 1e-7);
+}
+
+#[test]
+fn a_suppressed_fix_frees_its_point() {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let p = sk.add_point(v(3.0, 4.0), None).unwrap();
+    let fix = sk.add_constraint(Fix { p }, None).unwrap();
+    assert!(sk.point_locked(p) && sk.fixed_points()[p]);
+    assert_eq!(solve(&mut sk).dof, 0);
+    let index = sk.constraints.iter().position(|c| c.id == fix).unwrap();
+    sk.constraints[index].suppressed = true;
+    assert!(!sk.point_locked(p), "a suppressed Fix holds nothing");
+    assert!(!sk.fixed_points()[p]);
+    assert!(!sk.locked_points()[p]);
+    let report = solve(&mut sk);
+    assert_eq!(report.dof, 2, "{report:?}");
+    assert!(!report.point_determined[p]);
+    assert_eq!(sk.points[p].pos, v(3.0, 4.0));
+}
+
+#[test]
+fn a_suppressed_conflicting_constraint_is_not_failing() {
+    let (_, sk) = suppression_fixtures().into_iter().last().unwrap();
+    assert_eq!(solve(&mut sk.clone()).status, SolveStatus::Failed);
+    let vertical = sk.constraints.iter().position(|c| matches!(c.kind, ConstraintKind::Vertical { .. })).unwrap();
+    let mut sk = sk;
+    sk.constraints[vertical].suppressed = true;
+    let report = solve(&mut sk);
+    assert!(report.ok(), "{report:?}");
+    assert!(report.failing.is_empty() && report.redundant.is_empty(), "{report:?}");
+    assert_eq!(report.dof, 3, "a horizontal length-10 line has its place free: {report:?}");
+}
+
+/// A solve drops the relations of a pattern that lost a curve. The suppressed constraints, which
+/// the solve sets aside, come back in the order they had among the ones that stayed.
+#[test]
+fn suppressed_constraints_keep_their_order_after_a_pattern_prune() {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let a = sk.add_point(v(1.0, 0.0), None).unwrap();
+    let b = sk.add_point(v(5.0, 2.0), None).unwrap();
+    let line = sk.add_line_pts(a, b, None).unwrap();
+    let mk = |id: &str, kind: ConstraintKind, suppressed: bool| Constraint {
+        id: id.into(),
+        kind,
+        param: None,
+        driven: false,
+        driven_param: None,
+        suppressed,
+        text: None,
+    };
+    sk.constraints.extend([
+        mk("s0", Horizontal { l: line }, true),
+        mk("g1", Fix { p: 0 }, false),
+        mk("s1", Length { l: line, value: 3.0 }, true),
+        mk("pat", Fix { p: 0 }, false),
+        mk("s2", Fix { p: b }, true),
+        mk("s3", Fix { p: a }, true),
+        mk("g2", Length { l: line, value: 4.0 }, false),
+    ]);
+    sk.patterns.push(SketchPattern {
+        id: "p1".into(),
+        entities: vec!["gone".into()],
+        kind: SketchPatternKind::Rectangular {
+            dir: v(1.0, 0.0),
+            dir2: None,
+            direction: None,
+            direction2: None,
+            count: 2,
+            spacing: 1.0,
+            count2: 1,
+            spacing2: 1.0,
+            alignment: PatternAlignment::Right,
+            alignment2: PatternAlignment::Right,
+            reversed: false,
+            reversed2: false,
+            row: Default::default(),
+            row2: Default::default(),
+        },
+        count_expression: None,
+        instances: vec![PatternInstance { index: [1, 0], curves: vec![], points: vec![], constraints: vec!["pat".into()] }],
+        expressions: Default::default(),
+    });
+    let report = solve(&mut sk);
+    assert!(report.ok(), "{report:?}");
+    let ids: Vec<&str> = sk.constraints.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["s0", "g1", "s1", "s2", "s3", "g2"], "the pattern's relation is gone, the rest keep their places");
+    assert!(sk.constraints.iter().filter(|c| c.id.starts_with('s')).all(|c| c.suppressed));
+}
+
+#[test]
+fn a_constraint_without_suppressed_loads_driving_and_saves_unchanged() {
+    // A design written before the flag existed: no field, and none appears when it is saved.
+    let old = r#"{"id":"k1","type":"length","l":0,"value":40.0,"param":"d1"}"#;
+    let c: Constraint = serde_json::from_str(old).unwrap();
+    assert!(!c.suppressed && c.drives());
+    assert_eq!(serde_json::to_string(&c).unwrap(), old);
+    for (what, sk) in suppression_fixtures() {
+        let saved = serde_json::to_string(&sk).unwrap();
+        assert!(!saved.contains("suppressed"), "{what}");
+        let back: Sketch = serde_json::from_str(&saved).unwrap();
+        assert_eq!(serde_json::to_string(&back).unwrap(), saved, "{what}");
+    }
+    // Set, it is written, and read back.
+    let mut set = c.clone();
+    set.suppressed = true;
+    assert!(!set.drives());
+    let json = serde_json::to_string(&set).unwrap();
+    assert!(json.contains(r#""suppressed":true"#), "{json}");
+    assert_eq!(serde_json::from_str::<Constraint>(&json).unwrap(), set);
+}

@@ -182,3 +182,65 @@ fn dense_reference(j: &Mat, owner: &[usize], block_count: usize, support: Option
     }
     (dependent, by)
 }
+
+/// Two circles tangent to two parallel lines, then made equal (an Equal that removes nothing).
+fn equal_circles_between_lines() -> crate::Sketch {
+    use crate::ConstraintKind::*;
+    let v = crate::tests::v;
+    let mut sk = crate::Sketch::new();
+    let start = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let a = sk.add_line(v(0.0, 0.0), v(40.0, 0.0), Some(start), None, None).unwrap();
+    let b = sk.add_line(v(0.0, 10.0), v(40.0, 10.5), None, None, None).unwrap();
+    let c = sk.add_circle(v(10.0, 5.0), 4.8, None, None).unwrap();
+    let d = sk.add_circle(v(30.0, 5.3), 4.5, None, None).unwrap();
+    sk.add_constraint(Fix { p: start }, None).unwrap();
+    sk.add_constraint(Parallel { a, b }, None).unwrap();
+    for circle in [c, d] {
+        for line in [a, b] {
+            sk.add_constraint(Tangent { a: circle, b: line }, None).unwrap();
+        }
+    }
+    sk.add_constraint(Equal { a: c, b: d }, None).unwrap();
+    sk
+}
+
+/// A suppressed constraint is out of the redundancy count in both directions: it is not named
+/// redundant, it does not explain another constraint, its own residual and explanation are empty,
+/// and the other constraints are numbered and explained as in a sketch without it.
+#[test]
+fn a_suppressed_constraint_is_never_redundant_nor_determines_another() {
+    let mut sk = equal_circles_between_lines();
+    let report = crate::solve(&mut sk);
+    assert!(report.ok() && report.redundant.len() == 1, "{report:?}");
+    let equal = sk.constraints.len() - 1;
+    assert_eq!(determined_by(&sk, equal), vec![1, 2, 3, 4, 5]);
+    // The Equal suppressed: nothing is redundant, and it is explained by nothing.
+    let mut off = sk.clone();
+    off.constraints[equal].suppressed = true;
+    let report = crate::solve(&mut off);
+    assert!(report.redundant.is_empty(), "{report:?}");
+    assert!(determined_by(&off, equal).is_empty());
+    assert_eq!(constraint_residual(&off, equal), None);
+    // A constraint in the explanation suppressed (the first tangent): the Equal now removes a
+    // freedom, and is explained by nothing, as in a sketch without that tangent.
+    let mut gone = sk.clone();
+    gone.constraints.remove(2);
+    let expected = crate::solve(&mut gone);
+    let mut tangent = sk.clone();
+    tangent.constraints[2].suppressed = true;
+    let report = crate::solve(&mut tangent);
+    assert_eq!(report.redundant, expected.redundant);
+    assert_eq!(report.dof, expected.dof);
+    // The indices stay those of the stored list: the Equal is still the last one.
+    assert_eq!(determined_by(&tangent, equal), determined_by(&gone, equal - 1).iter().map(|i| if *i >= 2 { i + 1 } else { *i }).collect::<Vec<_>>());
+    assert_eq!(constraint_residual(&tangent, 2), None);
+    assert!(constraint_residual(&tangent, equal).is_some());
+    // A suppressed constraint that does not hold where the sketch is (a length it is not) has
+    // no residual to report.
+    let mut line = crate::Sketch::new();
+    let l = line.add_line(crate::tests::v(0.0, 0.0), crate::tests::v(10.0, 0.0), None, None, None).unwrap();
+    line.add_constraint(crate::ConstraintKind::Length { l, value: 20.0 }, None).unwrap();
+    assert!(constraint_residual(&line, 0).is_some_and(|r| r > 1.0));
+    line.constraints[0].suppressed = true;
+    assert_eq!(constraint_residual(&line, 0), None);
+}
