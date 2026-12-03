@@ -116,9 +116,8 @@ fn show_pad(ctx: &egui::Context, field: Rect) -> (Option<PadKey>, Rect) {
 
 /// The keys a pad key stands for.
 fn pad_events(key: PadKey) -> Vec<Event> {
-    let press = |key: Key, modifiers: Modifiers| {
-        [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers })
-    };
+    let press =
+        |key: Key, modifiers: Modifiers| [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
     match key {
         PadKey::Insert(text) => vec![Event::Text(text.to_owned())],
         PadKey::Backspace => press(Key::Backspace, Modifiers::NONE).to_vec(),
