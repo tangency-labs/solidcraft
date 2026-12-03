@@ -1813,6 +1813,35 @@ fn draft_of_a_round_ended_pocket() {
     assert!(rel(v, 80.0 * 60.0 * 25.0 - pocket) < 1e-4, "{v} vs {}", 80.0 * 60.0 * 25.0 - pocket);
 }
 
+/// #25714: rounding an edge where a drafted plane meets a drafted cylinder (now a cone of the
+/// same draft angle, so the offset intersection is a shallow-cone parabola) must build and
+/// certify under both `Rigor::Certified` and `Rigor::Fast` across radii.
+#[test]
+fn fillet_drafted_plane_meets_drafted_cylinder() {
+    use solidcore_record::Seg2;
+    let disk = cylinder(Vec3::new(0.0, -8.0, 0.0), Vec3::Y, 50.0, 16.0).unwrap();
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: -Vec3::Z };
+    let pts = [Vec2::new(0.0, -30.0), Vec2::new(30.0, -30.0), Vec2::new(10.0, -100.0), Vec2::new(0.0, -100.0)];
+    let segs = (0..4).map(|i| Seg2::Line { a: pts[i], b: pts[(i + 1) % 4] }).collect();
+    let web = extrude(&xz, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], -1.6, 1.6).unwrap().pop().unwrap();
+    let part = boolean(&disk, &web, BoolOp::Union).unwrap().unwrap();
+    let neutral = Plane { origin: Vec3::new(0.0, -8.0, 0.0), x: Vec3::X, y: -Vec3::Z };
+    let drafted = draft(&part, &[Vec3::new(35.14, 1.92, 35.57), Vec3::new(26.02, 0.04, 43.93)], &neutral, Vec3::Y, 1.5_f64.to_radians()).unwrap();
+    let base_vol = measure(&drafted).unwrap().volume;
+    let edge = [Vec3::new(26.45, 0.0, 42.43)];
+    let mut prev_vol = base_vol;
+    for r in [2.0, 5.0, 10.0, 19.05] {
+        let b = fillet(&drafted, &edge, r).unwrap_or_else(|e| panic!("R={r} failed: {e}"));
+        assert!(b.validity().is_empty(), "R={r}: {:?}", b.validity());
+        let v = measure(&b).unwrap().volume;
+        assert!(v > prev_vol, "concave fillet R={r} must add volume: {v} <= {prev_vol}");
+        prev_vol = v;
+    }
+    let fast = crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || fillet(&drafted, &edge, 5.0)).unwrap();
+    let certified = fillet(&drafted, &edge, 5.0).unwrap();
+    assert!((measure(&fast).unwrap().volume - measure(&certified).unwrap().volume).abs() < 1e-6);
+}
+
 /// Rounded edges elsewhere on the body don't stop a draft: only the faces round the drafted
 /// walls' corners must be walls or caps, the rest keep their surfaces and edges.
 #[test]
