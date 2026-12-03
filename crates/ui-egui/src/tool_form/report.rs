@@ -3,6 +3,14 @@
 use super::{Content, Report};
 use crate::ui_kit;
 
+const FILTER_ESCAPE: &str = "tool_form_filter_escape";
+
+pub(crate) fn filter_claimed_escape(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    let key = egui::Id::unique(FILTER_ESCAPE).with(ctx.viewport_id());
+    ctx.data(|data| data.get_temp::<u64>(key) == Some(frame))
+}
+
 fn report(ui: &mut egui::Ui, line: &Report) {
     match line {
         Report::Line(id, text) => {
@@ -66,6 +74,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, host_id: egui::Id, control: Cont
                 ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     ui.memory_mut(|memory| memory.surrender_focus(editor_id));
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    let key = egui::Id::unique(FILTER_ESCAPE).with(ui.ctx().viewport_id());
+                    ui.ctx().data_mut(|data| data.insert_temp(key, frame));
                 }
             }
             *control_rect =

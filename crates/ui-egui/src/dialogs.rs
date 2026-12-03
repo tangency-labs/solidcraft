@@ -6237,7 +6237,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // Keyboard: Enter applies (from a value field, or with nothing focused), Esc cancels.
     let enter_free = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-    let esc = escape_pressed;
+    let esc = escape_pressed && !crate::tool_form::filter_claimed_escape(ctx);
     let nothing_focused = ctx.memory(|m| m.focused().is_none());
     let canvas_enter = enter_free
         && ctx

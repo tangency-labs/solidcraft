@@ -1974,7 +1974,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             // Picks that make no joint say why, under them, and offer the way out (#1239).
             if let Some((why, bodies)) = problem {
                 let mut from_bodies = false;
-                host.show([Field::hint("joint_problem", &why)]);
+                host.show([Field::warning("joint_problem", &why)]);
                 if !bodies.is_empty() {
                     host.show([Field::action("from_bodies", tr!("cmd.component_from_bodies"), true, &mut from_bodies)
                         .with_help(tr!("joint.from_bodies_hint"))]);
