@@ -6,11 +6,12 @@ use solidcraft_kernel::osd::export;
 use solidcraft_kernel::{Body, FaceSurface};
 
 pub(super) fn verified_planar_mesh(body: &Body, chord: f64) -> Option<Mesh> {
-    if body.is_mesh() || !export::is_polygonal(body.record()) {
+    let record = body.record();
+    if body.is_mesh() || record.faces.is_empty() || !export::is_polygonal(record) {
         return None;
     }
     let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).ok()?;
-    export::covers_planar_faces(&mesh, body.face_count(), |id| body.face_area(id).ok().flatten()).then_some(mesh)
+    export::covers_planar_faces(&mesh, record.faces.len(), |id| body.face_area(id).ok().flatten()).then_some(mesh)
 }
 
 struct Stream {
