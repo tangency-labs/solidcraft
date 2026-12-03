@@ -207,6 +207,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/torus_ring_nurbs.step", "c25cd0c7ff01c91b"),
     ("tests/step-conformance/washer.step", "490ba83889e1002f"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "7455340237d821cc"),
+    ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "b3e07c1bd01d2acd"),
     ("tests/step-regressions/block_edge_off_its_face.step", "8e25cc9a701de87d"),
     ("tests/step-regressions/cylinder_rim_off_its_wall.step", "87df449c1ae0a37d"),
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "8f0205848faca50c"),
