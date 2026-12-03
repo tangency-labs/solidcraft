@@ -976,7 +976,8 @@ pub enum BlendFailure {
     /// the whole of the rail, so the blend is larger than its edge allows. The executive refuses
     /// it as no room (`NoRoomReason::CornersTakeWholeEdge`), with the largest size that fits
     /// where that follows from the corners. ([`ErrorKind::CornersTakeWholeEdge`]); status
-    /// `SM_ERR`, in place of the negative interval upstream's trim would make.
+    /// `SM_ERR_INVALID_INPUT`, the status of the negative interval upstream's trim makes there
+    /// (`SetMinMax`), so the goldens read the status upstream returns.
     RailEndsCross {
         /// How far the ends pass each other, along the rail.
         overlap: f64,
@@ -1556,7 +1557,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => SM_ERR,
             Self::RailEndMissesSideEdge { .. } => SM_ERR,
             Self::RailEndNotDropped => SM_ERR,
-            Self::RailEndsCross { .. } => SM_ERR,
+            Self::RailEndsCross { .. } => SM_ERR_INVALID_INPUT,
             Self::RailMissesEndSurface { .. } => SM_ERR,
             Self::RailNotBlending { .. } => SM_ERR,
             Self::RationalRoundOutOfTolerance { .. } => SM_ERR,
