@@ -8,6 +8,8 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
   sketch of lines and circular arcs, or an edge flange from a part edge. A contour flange along an ellipse, a conic or a
   spline is not supported yet ([#15743](https://github.com/tangency-labs/solidcraft/issues/15743)): the free-form panel it
   would make has no closed-form flat, so the flange is refused, naming the curve.
+- **Tab** (`sheet.tab`) adds a flat piece of material to a sheet from a closed sketch on one of
+  its flat faces.
 - [**Hem**](../reference/commands.md#command-sheet.hem) returns a sheet edge back toward the sheet; no new sketch is required.
 - **Fold** (`sheet.fold`) bends the sheet along a sketch line.
 - **Unfold / Refold** (`sheet.unfold`, `sheet.refold`) for working on the flat part.
@@ -39,6 +41,39 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
 
 Bends follow the rule's K-factor, so flat lengths match what a press brake will make. Tests
 check flat lengths against hand-computed bend allowances.
+
+### Unfolding from a press brake chart
+
+Many shops have a chart that gives the bend deduction or the bend allowance for each thickness
+and bend radius, not a K-factor. A rule can take that value instead: in Sheet Metal Rules, set
+**Unfold** to **Bend Deduction** or **Bend Allowance**, and type the chart's value for a 90° bend
+in the row that replaces K Factor. With a command, `unfold_method` is `k_factor` (the default),
+`deduction` or `allowance`, and `unfold_value` is the 90° value, a length or an expression:
+
+```json
+{"command":"sheet.manage_rules","params":{"name":"Steel 2 mm","thickness":"2 mm",
+ "bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"3.5 mm"}}
+```
+
+The rule works the K-factor out from the 90° value, and every bend of the rule unfolds from that
+K-factor, at any angle. At 90°, the bend allowance is BA = π/2 · (R + K·T), and the bend
+deduction is BD = 2·(R + T) − BA, for bend radius R and thickness T. So K = (2·BA/π − R)/T. The
+example above gives BA = 8 − 3.5 = 4.5 mm and K = 0.4324. `sheet.rules` lists the K-factor each
+rule works out to. A value that would make K less than 0 or more than 1 is refused, and the
+message gives the range the value must be in for that thickness and radius. The chart's value
+is for one thickness and radius, so make one rule for each line of the chart you use.
+
+Changing **Unfold** in the dialog keeps the part as it is. Going to Bend Deduction or Bend
+Allowance fills the 90° row with the value the rule's K-factor gives, for you to type the chart's
+value over. Going between the two converts the value. Going back to K Factor puts the K-factor
+the 90° value works out to in the K Factor row.
+
+Picking a material and gauge from the standard library gives the rule a new thickness, so the
+rule goes back to **K Factor**, with the pick's K-factor. Set **Unfold** again and type the
+chart's value for the new thickness. A rule pack holds K-factors only: a rule that unfolds from
+a 90° value is exported with the K-factor it works out to, so the pack gives the same flat
+pattern. A rule whose thickness, radius or 90° value is a design's parameter has no K-factor
+outside that design: the export leaves it out and names it.
 
 ## Step by step
 
@@ -89,10 +124,11 @@ A rule is saved in its design, and a new design starts with only the default ste
 the same rules in every design, keep them as **personal rules**, saved in your profile: open
 **Personal rules** at the top of Sheet Metal Rules.
 
-- **Save new** keeps the rule the manager shows under a name: its thickness, K factor, bend
-  radius, reliefs, gaps, corner relief shape and angle display. A bare number is saved with the
-  design's unit, so the rule makes the same sheet in a millimetre or an inch design. `Thickness`
-  and other expressions are kept as typed, and are worked out in the design the rule is used in.
+- **Save new** keeps the rule the manager shows under a name: its thickness, K factor (or its
+  unfold choice and 90° value), bend radius, reliefs, gaps, corner relief shape and angle
+  display. A bare number is saved with the design's unit, so the rule makes the same sheet in a
+  millimetre or an inch design. `Thickness` and other expressions are kept as typed, and are
+  worked out in the design the rule is used in.
 - Picking a personal rule fills the manager with it: the design's own rule of that name, or else
   a new rule. **OK** adds it to the design (or updates that rule); picking alone changes nothing.
 - The save icon beside the box saves the manager's values over the picked personal rule.
@@ -144,15 +180,48 @@ leans on out past it.
 {"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"angle":"120 deg","position":"tangent"}}
 ```
 
+An edge flange's `offset` (Bend Offset under Advanced in the Flange dialog) moves its bend that
+much further out than its position starts it, and the base grows by the strip between: with
+`outside` and an offset of 3 mm the bend starts 3 mm past the edge, the base is 3 mm longer and
+so is the flat. A negative offset moves the bend in. The offset is a length expression, so a
+parameter can drive it, and the further bends of `then` take the first one's offset.
+
+```json
+{"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside","offset":"3 mm"}}
+```
+
 An edge flange takes its setback off its own edge only. Where that edge ends at an inside
 corner of the base (the base runs on past it, like the leg of an L), the rest of the base
 stays, and the rule's **bend relief** (`relief_width` and `relief_depth`; Relief Width and
 Relief Depth in Sheet Metal Rules) is cut into it beside the bend's end: a slot the relief
 width wide, from the relief depth before the bend line to the relief width past the flange's
 far edge in the flat pattern. The bend and the flange are then free of the base, folded and
-flat. A relief that can't be cut (a width under 0.01 mm, one as wide as the base beside the
-bend, or a slot that would cut the base apart) is left out, and the flange feature reports a
-warning saying where.
+flat. Where the base runs on past the bend's end by less than the relief width, no slot is
+cut: the base is cut back to the bend's tangent line there instead, so that none of it lies
+against the bend's end. A relief that can't be
+cut (a width under 0.01 mm, or a slot that would cut the base apart) is left out, and the
+flange feature reports a warning saying where.
+
+An edge flange can also stand short of its edge's ends, or run past them. `start_setback` and
+`end_setback` (Start Set-back and End Set-back under Advanced in the Flange dialog) stop the
+flange, its bend with it, that far short of each end of its edge. The base keeps its edge
+beyond, and the bend relief above is cut beside each end that stops short where the base runs on
+past it. `start_extension` and `end_extension` carry the flange's flat on past its bend's ends,
+from the bend's tangent line out, and the bend stays as long as its edge: a wall extended by
+R + T reaches past a neighbouring wall's outside. The start is the end you reach first walking
+along the edge with the sheet on your left, seen from the sheet's top face. All four are length
+expressions and apply at each end of an edge that no other edge of the feature meets: where two
+of its edges meet, the corner closes as it would without them, so a set-back on a U of three
+edges stops its two free ends short and leaves its corners alone. They never apply at the
+junctions between an edge's segments, and are left off the further bends of `then`. They are
+zero or more.
+
+```json
+{"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
+ "start_setback":"2 mm","end_setback":"2 mm"}}
+{"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
+ "start_extension":"4 mm","end_extension":"4 mm"}}
+```
 
 Where a cut-out has taken part of an edge away (a corner cut off the plate, a notch in the
 middle of an edge), an edge flange picked on that edge runs along the stretch the cut-outs
@@ -324,6 +393,30 @@ refused, and so is a line too short for its bend. Arcs are not supported yet.
 {"command":"sheet.path_flange","params":{"edge":[1,0,20],"sketch":"Path","curves":["p1","p2"]}}
 ```
 
+**Tab** (`sheet.tab`) adds a flat piece of material to a sheet in its own plane: a mounting ear,
+a tongue that goes through a slot in another part, more room round a hole, or a lug added after
+the walls are folded. Sketch a closed profile on a flat face of the sheet (either side, or in a
+plane level with one) so that it touches or overlaps the face's outline, and pick it in the Tab
+dialog (SHEET METAL → CREATE). The profile's area joins that panel through the sheet's thickness,
+as part of its outline: no second body and no seam, and where the profile overlaps the sheet it
+simply merges. The thickness is always the body's rule's. The tab unfolds with its panel, so the
+flat pattern and its DXF carry it, and later flanges, hems and folds use its edges like any other
+edge of the sheet. A tab on a wall that is already folded works the same way, sketched on that
+wall's face.
+
+A tab is refused, with a message saying why, when its profile does not meet the face's outline
+(touching it at a corner only does not count), adds nothing to it, reaches into a bend zone, or
+would overlap another panel of the sheet once folded or in the flat pattern, would join more
+than one panel (two faces side by side in one plane, both touched by the profile), and while the
+sheet is unfolded. Flange on a sketch on the sheet's face still makes a new sheet body of its own.
+
+```json
+{"command":"sheet.tab","params":{"sketch":"Ear"}}
+```
+
+(A 100 x 60 sheet with `Ear` a 40 x 40 rectangle on its top face, 10 mm on the sheet and 30 mm past its long edge:
+one body with a 40 x 30 tab out of that edge, and a flat pattern in one piece.)
+
 A flange can also stand on the far edge of another flange: a return, such as a lip turned in
 along the top of a tray's walls. It runs along that edge from end to end, so it follows the
 closed end of the flange it stands on, slanted or not. Two returns of one feature whose flanges
@@ -452,9 +545,24 @@ consume an undo step.
 {"command":"sheet.export_dxf","params":{"path":"bracket-flat.dxf"}}
 ```
 
-The DXF is an AutoCAD 2000 (`AC1015`) drawing in millimetres, made for a laser-cutting shop's
+The DXF is an AutoCAD 2000 (`AC1015`) drawing, made for a laser-cutting shop's
 nesting or CAM software: each kind of line is on a layer of its own, with a colour (AutoCAD's
 index) and, for the bends, a linetype that the file defines.
+
+`"units"` is `mm` (the default) or `inches`: in `inches` every coordinate, radius and text height
+is written in inches, the header is `$INSUNITS 1` and `$MEASUREMENT 0` (instead of `$INSUNITS 4`
+and `$MEASUREMENT 1`), the `DASHED` pattern is in half and quarter inches, the bend notes' radii
+are in inches and the pocket layers name their depths in inches (`POCKET_…_Z…_TO_…_IN`). The
+drawing is the same part, only its units are different; the bend table's CSV stays in millimetres.
+
+```json
+{"command":"sheet.export_dxf","params":{"path":"bracket-flat-in.dxf","units":"inches"}}
+```
+
+`"bend_lines"` (default `true`) and `"markings"` (default `true`) keep or leave out the bend
+centre lines and the letters' contours with the bend notes — for a cutter that would cut or etch
+them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
+or the Sheet Metal ribbon. The choices apply to that export only.
 
 | Layer | Colour | Line | Holds |
 |---|---|---|---|
@@ -466,6 +574,7 @@ index) and, for the bends, a linetype that the file defines.
 | `BEND_NOTES` | 8 grey | continuous | the note beside each bend line, only with `"bend_notes": true` |
 | `POCKET_…` | 3 green | continuous | pockets, a layer for each depth (see below) |
 | `PERFORATION` | 3 green | continuous | the holes of a perforation field |
+| `HARDWARE` | 8 grey | continuous | the note beside each press-in hardware hole, `M3 nut` or `M4 stud 10 mm`, as high as `note_height`; only with `"hardware_notes": true`, and not with `"layers": "single"` |
 
 `OUTLINE`, `CUT`, `BEND_UP` and `BEND_DOWN` are always in the layer table, the others when the
 sheet has something for them. The inner contours (`CUT`, `TEXT`) are written before the outline,
@@ -493,6 +602,11 @@ parallel to it and readable from below or from the right. A bend that cut-outs s
 for each piece. Notes are off by default, because a program that cuts or marks every layer would
 mark them.
 
+The file for a shop is the sheet and its mounting holes: press-in hardware is not in it, and the
+holes are plain circles. `"hardware_notes": true` adds a note beside each hardware hole on
+`HARDWARE` (`M3 nut`), as high as `note_height`; in the app, the flat pattern window has a Hardware
+notes tickbox for it when the sheet has hardware. Like the bend notes it is off by default.
+
 For a program that cuts every line it is given, `"bend_lines": false` leaves the bend lines out
 (`BEND_UP` and `BEND_DOWN` are then empty), and `"layers": "single"` writes every entity on layer
 `0` instead of a layer for each role.
@@ -501,8 +615,14 @@ A cutter's software often expects its own layer names and colours. A **DXF profi
 file a shop writes once for its machine: for each role (the outline, the cut-outs, cut text,
 etched text, bends up, bends down, bend notes, pockets, perforation, roll lines) it gives the
 layer's name, its colour and its linetype (continuous, dashed or hidden), or turns the role off
-so that it is not in the file at all. Pass it as `"profile"`, either the file's path or the
-profile itself:
+so that it is not in the file at all.
+
+In the app, open **Create Flat Pattern** and click **Choose profile…** to pick the file. The panel
+lists each role the profile writes otherwise than the standard layers, or says why the file cannot
+be used, and **Export DXF…** then writes the file with it. **Use standard layers** drops the
+profile again. The ribbon's **Export DXF** button always writes the standard layers.
+
+From a script, pass it as `"profile"`, either the file's path or the profile itself:
 
 ```json
 {"command":"sheet.export_dxf","params":{"path":"bracket-flat.dxf","profile":"example-laser.json"}}
@@ -570,17 +690,18 @@ extrude of its footprint: through the sheet it is a cut-out (a cylinder a round 
 part way it is a pocket. A primitive cut at any other angle, or across a folded bend, is refused.
 
 Hole machines the sheet the same way from a flat face of any panel, on either side, folded or
-unfolded: square to that panel, a through hole (plain or tapped) is a round cut-out of the flat
-pattern and a `CIRCLE` in the DXF, and a counterbore or a blind flat-bottomed hole is a round
-pocket. A hole slanted to its panel or drilled into the edge of
-the sheet, a countersink and a drill point are refused.
+unfolded: square to that panel, a through hole (plain, countersunk or tapped) is a round cut-out
+of the flat pattern and a `CIRCLE` in the DXF, a countersink keeps its conical bevel on the sheet
+through Unfold / Refold, and a counterbore or a blind flat-bottomed hole is a round pocket. A hole
+slanted to its panel, a countersink across a bend and a drill point are refused.
 
 Parallel, untapered extrude cuts also preserve shallow pockets through Unfold / Refold.
 The pocket floor and side walls remain solid geometry; overlapping cuts from opposite sides
 become a through hole wherever they remove the whole thickness. Flat-pattern JSON lists
 `pockets` with their side, depth and bottom/top thickness coordinates in millimetres.
 DXF pocket boundaries use `POCKET_BOTTOM_Z…_TO_…_MM`, `POCKET_TOP_Z…_TO_…_MM`, or
-`POCKET_INTERNAL_Z…_TO_…_MM` layers. These are machining operations, so do not treat every
+`POCKET_INTERNAL_Z…_TO_…_MM` layers (named in `_IN` with their depths in inches in an inches
+drawing, `"units": "inches"`). These are machining operations, so do not treat every
 pocket layer as a through-cut contour when importing the drawing into a CAM tool. (Text
 machined to a depth is a marking, on `ETCH`.)
 
@@ -599,9 +720,15 @@ but a pocket crossing a bend zone cannot yet be refolded. Machining folded bend 
 tapered sheet cuts and other unsupported 3D sheet Cut/Intersect operations report an error before changing
 the design; they cannot silently restore removed material during a later sheet rebuild.
 
-Other features that change a sheet body's material without the sheet knowing it (a fillet or
-chamfer on a corner, an extrude joined onto it, a Mirror or Combine joined into it) are not in
-the flat pattern yet. Such a feature warns, and while the body carries its change the flat
+A fillet or chamfer on a corner through the thickness (an edge from one face of the sheet to the
+other) is read back onto the sheet like a cut: an arc or a straight cut of the flat's outline,
+kept through Unfold / Refold and in the DXF. A fillet or chamfer on an edge of the sheet's outline
+across the thickness (where a face meets the edge of the sheet) can't be kept in sheet metal yet
+and is refused, and the sheet stays as it was: round the corner through the thickness instead.
+
+Other features that change a sheet body's material without the sheet knowing it (an extrude
+joined onto it, a Mirror or Combine joined into it) are not in the flat pattern yet. Such a
+feature warns, and while the body carries its change the flat
 pattern, the DXF and the bend table are refused with an error that names it, rather than writing
 a part that does not match the body. A later sheet metal feature rebuilds the body from its sheet
 features and says that the change is not kept. Moving the body, splitting its faces and cosmetic

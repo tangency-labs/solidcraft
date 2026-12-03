@@ -3,32 +3,43 @@ use super::CommandSpec;
 use crate::{
     EngineError, Result, Session,
     params::{bad, str_},
+    schema::file_library::{FileTransferParams, FileTransferResult, FileTrashParams, FileTrashResult},
+    schema::{TypedContract, output_schema_for},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 
+const TRANSFER_CONTRACT: TypedContract<FileTransferParams> = TypedContract::new();
+const TRASH_CONTRACT: TypedContract<FileTrashParams> = TypedContract::new();
+
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("file.copy", "Copy Design File", copy)
+    CommandSpec::new("file.copy", "Copy Design File", crate::checked!("file.copy", copy))
         .icon("copy")
         .noundo()
         .doc_only()
-        .params("path, destination; copies the saved design without replacing an existing file; rebases linked designs"),
-    CommandSpec::new("file.move", "Move Design File", move_file)
+        .contract(&TRANSFER_CONTRACT)
+        .output(output_schema_for::<FileTransferResult>)
+        .params("path, destination; copies the saved design without replacing an existing file; rebases linked designs → {path, destination, warnings?}: warnings reports an incomplete link check"),
+    CommandSpec::new("file.move", "Move Design File", crate::checked!("file.move", move_file))
         .icon("move")
         .noundo()
         .doc_only()
-        .params("path, destination; also renames; refuses the current design or its linked files; never replaces an existing file"),
-    CommandSpec::new("file.trash", "Move Design File to Trash", trash)
+        .contract(&TRANSFER_CONTRACT)
+        .output(output_schema_for::<FileTransferResult>)
+        .params("path, destination; also renames; refuses the current design or its linked files; never replaces an existing file → {path, destination, warnings?}: warnings reports an incomplete link check"),
+    CommandSpec::new("file.trash", "Move Design File to Trash", crate::checked!("file.trash", trash))
         .icon("delete")
         .noundo()
         .doc_only()
+        .contract(&TRASH_CONTRACT)
+        .output(output_schema_for::<FileTrashResult>)
         .params("path; refuses the current design or its linked files; system Trash only, never permanent deletion"),
 ];
 
+/// One of the two path parameters. The command is not named here: the engine names the one that
+/// ran (`Session::execute`, #6651), which is also what the contract check uses.
 fn arg<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
-    str_(p, key)
-        .filter(|s| !s.trim().is_empty() && s.len() < 4096 && !s.contains('\0'))
-        .ok_or_else(|| bad("file", format!("A valid {key} is required")))
+    str_(p, key).filter(|s| !s.trim().is_empty() && s.len() < 4096 && !s.contains('\0')).ok_or_else(|| bad("", format!("A valid {key} is required")))
 }
 
 pub(crate) fn same_file(a: &str, b: &str) -> bool {
@@ -78,8 +89,9 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
     }
     if !solidcraft_io::is_design_path(path) || !solidcraft_io::is_design_path(destination) {
         let extensions = solidcraft_io::DESIGN_EXTS.iter().copied().chain(["json"]).map(|ext| format!(".{ext}")).collect::<Vec<_>>().join(", ");
-        return Err(bad("file", format!("Keep a supported design extension ({extensions})")));
+        return Err(bad("", format!("Keep a supported design extension ({extensions})")));
     }
+    solidcraft_io::vfs::check(destination).map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
     let original = solidcraft_io::vfs::read(path, solidcraft_io::MAX_DESIGN_BYTES).map_err(|e| EngineError::Other(e.to_string()))?;
     // Validate before a filesystem mutation, and keep external component links pointing
     // to the same originals when moving a saved assembly to another folder.
@@ -87,6 +99,8 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
     let doc = solidcraft_io::read_design(&original)?;
     let mut moved = std::borrow::Cow::Borrowed(&doc);
     super::design_link::filed(&mut moved, Some(path), destination);
+    let paths = moved.links.values().map(|link| link.path.clone()).collect();
+    let complete = super::design_link::check_written_component_cycles(destination, paths, moving.then_some(path))?;
     let contents = if let std::borrow::Cow::Owned(doc) = moved {
         if destination.to_lowercase().ends_with(".json") { solidcraft_io::write_design(&doc)? } else { solidcraft_io::write_design_container(&doc)? }
     } else {
@@ -94,7 +108,14 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
     };
     solidcraft_io::library_files::transfer(path, destination, &original, &contents, moving)
         .map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
-    Ok(json!({"path":path, "destination":destination}))
+    let warnings = if complete {
+        Vec::new()
+    } else {
+        let name = Path::new(destination).file_name().and_then(|name| name.to_str()).unwrap_or(destination);
+        vec![solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", name)])]
+    };
+    let reply = FileTransferResult { path: path.into(), destination: destination.into(), warnings, param_warnings: Vec::new() };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     transfer(s, p, false)
@@ -109,13 +130,15 @@ fn trash(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.trash", "Choose a design file"));
     }
     solidcraft_io::library_files::trash(path).map_err(|e| EngineError::Other(e.to_string()))?;
-    Ok(json!({"path":path,"trashed":true}))
+    let reply = FileTrashResult { path: path.into(), trashed: true, param_warnings: Vec::new() };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
     static NEXT_FIXTURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     struct Fixture(std::path::PathBuf);
     impl Fixture {

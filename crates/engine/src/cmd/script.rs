@@ -51,22 +51,17 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         .get("feature")
         .and_then(Value::as_object)
         .ok_or_else(|| bad(cmd, "`feature` must be a feature object, as a design file or timeline.inspect has it"))?;
-    let mut raw = raw.clone();
-    if let Some(Value::Object(def)) = raw.remove("definition") {
-        for (k, v) in def {
-            raw.entry(k).or_insert(v);
-        }
-    }
-    for meta in ["omitted", "inputs", "error", "warning", "boolean_diagnostics", "rolled_back", "type_name"] {
-        raw.remove(meta);
-    }
-    if let Some(kind_str) = raw.get("type").and_then(Value::as_str)
-        && let Some(canonical) = FeatureKind::type_name_to_kind_key(kind_str)
-    {
-        raw.insert("type".into(), json!(canonical));
-    }
-    resolve_legacy_names(&mut raw, &s.doc);
-    let feature = recorded_feature(cmd, &raw)?;
+    // A `timeline.inspect` result holds the feature's fields under `definition`. A Form holds its
+    // cage in a field of its own named `definition`, beside its other fields, as the design file and
+    // the exported script have it (#24962). Unwrapping that field loses the cage, so a feature that
+    // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
+    let feature = match recorded_feature(cmd, &step_feature(raw, true, &s.doc)) {
+        Ok(f) => f,
+        Err(e) => match recorded_feature(cmd, &step_feature(raw, false, &s.doc)) {
+            Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f).is_ok_and(|v| v.get("definition").is_some()) => f,
+            _ => return Err(e),
+        },
+    };
     let params = step_params(cmd, p.get("params"))?;
     let id = s.doc_mut().insert_feature(feature, params)?;
     s.refresh();
@@ -80,6 +75,28 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// A `timeline.add` step's feature, with what `timeline.inspect` reports beside it dropped, its type
+/// as the design file names it, and legacy name references resolved. With `unwrap`, the fields of
+/// a `definition` object join the feature's own; a field the feature already has keeps its value.
+fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document) -> Map<String, Value> {
+    let mut raw = raw.clone();
+    if unwrap && let Some(Value::Object(def)) = raw.remove("definition") {
+        for (k, v) in def {
+            raw.entry(k).or_insert(v);
+        }
+    }
+    for meta in ["omitted", "inputs", "error", "warning", "boolean_diagnostics", "rolled_back", "type_name"] {
+        raw.remove(meta);
+    }
+    if let Some(kind_str) = raw.get("type").and_then(Value::as_str)
+        && let Some(canonical) = FeatureKind::type_name_to_kind_key(kind_str)
+    {
+        raw.insert("type".into(), json!(canonical));
+    }
+    resolve_legacy_names(&mut raw, doc);
+    raw
 }
 
 /// timeline.add keeps accepting legacy name-keyed pattern and mirror seeds and construction
@@ -247,9 +264,11 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         (doc.point_clouds.is_empty(), "point clouds"),
         (doc.print_faces.is_empty(), "print-face assignments (body.print_face)"),
         (doc.named_views.is_empty(), "named views"),
+        (doc.home_view.is_none(), "the Home view"),
+        (doc.saved_sections.is_empty(), "saved section analyses"),
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
-        (doc.visibility.is_empty(), "hidden items"),
+        (doc.visibility.is_empty(), "hidden items and display opacity"),
     ] {
         if !empty {
             omitted.push(what.to_string());
@@ -259,6 +278,9 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
     let mut out = Vec::new();
     if doc.units != "mm" {
         out.push(step("document.units", json!({"units": doc.units})));
+    }
+    if doc.certify_geometry {
+        out.push(step("document.certify_geometry", json!({"on": true})));
     }
     // Design properties, in one step. Keys `document.metadata.set` would refuse (a well-known
     // key holding something other than text, a key another tool wrote outside the rules) are
@@ -626,6 +648,24 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         // The offset and the rest angle travel as they are stored, zero
         // included: a value left out would be re-inferred at creation from
         // wherever the parts sit (`least_turn_angle`), not restored.
+        match (&j.exprs.offset_x, j.offset_xy[0]) {
+            (Some(e), _) => {
+                o.insert("offset_x".into(), json!(e));
+            }
+            (None, v) if v.abs() > 1e-12 => {
+                o.insert("offset_x".into(), json!(v));
+            }
+            _ => {}
+        }
+        match (&j.exprs.offset_y, j.offset_xy[1]) {
+            (Some(e), _) => {
+                o.insert("offset_y".into(), json!(e));
+            }
+            (None, v) if v.abs() > 1e-12 => {
+                o.insert("offset_y".into(), json!(v));
+            }
+            _ => {}
+        }
         match (&j.exprs.offset, j.offset) {
             (Some(e), _) => {
                 o.insert("offset".into(), json!(e));
@@ -794,6 +834,15 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
                 let name = doc.feature(*id).map(|f| f.name.as_str()).filter(|n| doc.find_feature(n).is_some_and(|f| f.id == *id));
                 json!({"feature": name.ok_or("a suppression column whose feature a name does not pick out")?})
             }
+            Column::SuppressJoint(id) => {
+                let name = doc.joint(*id).map(|j| j.name.as_str()).filter(|n| {
+                    !n.is_empty() && n.parse::<u64>().is_err() && {
+                        let mut matches = doc.assembly.joints.iter().filter(|j| j.id.to_string() == *n || j.name == *n);
+                        matches.next().is_some_and(|j| j.id == *id) && matches.next().is_none()
+                    }
+                });
+                json!({"joint": name.ok_or("a joint suppression column whose joint a name does not pick out")?})
+            }
             // `config.column` finds the body in the design as the replay has built it by then. A
             // body that is not there now (its feature is suppressed) is not there then either.
             Column::Material(body) | Column::Appearance(body) if !has_body(body) => {
@@ -803,6 +852,7 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
             Column::Material(body) => json!({"material": body}),
             Column::Appearance(body) => json!({"appearance": body}),
             Column::ComponentAppearance(_) | Column::FaceAppearance(_) => return Err("component or face appearance columns".into()),
+            Column::SuppressFolder(_) => return Err("timeline folder suppression columns".into()),
         };
         out.push(step("config.column", params));
     }
@@ -960,6 +1010,8 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
             XRef::Dir(d) => json!(dir(*d)),
             XRef::Face { face, pick: None } => json!(face),
             XRef::Face { pick: Some(p), .. } => json!({"face": world(*p)}),
+            XRef::Reference { reference, reverse } => json!({"reference":reference,"reverse":reverse}),
+            XRef::Planar { planar_face, reverse } => json!({"planar_face":planar_face,"reverse":reverse}),
         }
     };
     match &origin.snap {
@@ -994,6 +1046,26 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
             arg.insert("face".into(), json!(world(*pick)));
             if let Some(x) = x {
                 arg.insert("x".into(), xref(x));
+            }
+        }
+        Snap::SketchPoint { sketch, point, x } => {
+            arg.insert("sketch".into(), json!(sketch));
+            arg.insert("point".into(), json!(point));
+            if let Some(x) = x {
+                arg.insert("x".into(), xref(x));
+            }
+        }
+        Snap::BetweenFaces { a, b, snap } => {
+            arg.insert("faces".into(), json!([world(a.pick), world(b.pick)]));
+            if let Some(inner) = snap {
+                let inner_origin = solidcraft_doc::joints::JointOrigin::new(origin.occurrence, inner.as_ref().clone());
+                let Some(mut inner_arg) = joint_origin_arg(&inner_origin, doc)? else {
+                    return Ok(None);
+                };
+                if let Some(m) = inner_arg.as_object_mut() {
+                    m.remove("occurrence");
+                }
+                arg.insert("snap".into(), inner_arg);
             }
         }
         _ => return Ok(None),
@@ -1078,7 +1150,7 @@ fn rebuilt_part(doc: &Document, comp: u64, part: &solidcraft_doc::StandardPart, 
     Ok(fresh)
 }
 
-/// A component's part properties and free-text properties as one
+/// A component's part properties, free-text properties and name split rule as one
 /// `component.metadata.set` step (the constructors seed defaults the design
 /// may have edited), with the keys the command would refuse listed out. The
 /// well-known keys the constructors seed and the design dropped are cleared.
@@ -1099,7 +1171,7 @@ fn component_metadata_step(c: &solidcraft_doc::Component) -> Result<(Option<Valu
             values.insert((*key).to_string(), Value::Null);
         }
     }
-    if values.is_empty() && c.properties.is_empty() {
+    if values.is_empty() && c.properties.is_empty() && c.name_split.is_none() {
         return Ok((None, odd));
     }
     let mut params = Map::new();
@@ -1107,6 +1179,9 @@ fn component_metadata_step(c: &solidcraft_doc::Component) -> Result<(Option<Valu
     params.insert("values".into(), Value::Object(values));
     if !c.properties.is_empty() {
         params.insert("properties".into(), json!(c.properties));
+    }
+    if let Some(rule) = &c.name_split {
+        params.insert("name_split".into(), json!(rule));
     }
     Ok((Some(step("component.metadata.set", Value::Object(params))), odd))
 }

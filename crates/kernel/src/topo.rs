@@ -12,14 +12,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Edge, Loop};
+use solidcore_record::brep::{Brep, Loop};
 use solidcraft_geom::{Mesh, UnitVec3};
+use solidcraft_kernel_api::{EdgeExact, FaceExact};
 
 use crate::Result;
 use crate::body::Body;
 use crate::heal::{edge_points, find, on_split_line};
-use crate::history::{edge_faces, faces_of};
-use crate::offset::{Surf, surf_of};
+use crate::history::faces_of;
+use crate::offset::{Surf, surf_from, surf_of};
+use crate::topology::{BodyTopology, TopoLoop, Topology};
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct TopoCounts {
@@ -40,21 +42,183 @@ fn name(s: Option<&Surf>) -> &'static str {
     }
 }
 
-/// The faces of a record with their surfaces, for telling which lie on one surface. Each face's
+/// What the queries here read of a body ([`Faces::of`]): the record of a body solidcore holds;
+/// for a body another kernel holds, what its kernel gives (its topology, each face's exact
+/// surface and side, each edge's exact curve, its vertices' points), so no record is made. The
+/// same numbers either way: a kernel's exact surfaces and curves are the ones its record holds.
+enum Shape<'a> {
+    Record(&'a Brep),
+    Held(Held<'a>),
+}
+
+/// A body another kernel holds, as [`Shape`] reads it: each item asked of its kernel once.
+struct Held<'a> {
+    body: &'a Body,
+    topology: &'a Topology,
+    exact: Vec<OnceCell<Option<FaceExact>>>,
+    curves: Vec<OnceCell<Option<EdgeExact>>>,
+    points: Vec<OnceCell<Option<Vec3>>>,
+}
+
+impl Held<'_> {
+    fn exact(&self, f: usize) -> Option<&FaceExact> {
+        self.exact.get(f)?.get_or_init(|| self.body.face_exact(f)).as_ref()
+    }
+
+    fn curve(&self, e: usize) -> Option<&EdgeExact> {
+        self.curves.get(e)?.get_or_init(|| self.body.edge_exact(e)).as_ref()
+    }
+}
+
+/// The faces of a body with their surfaces, for telling which lie on one surface. Each face's
 /// surface is read the first time it is asked for.
 struct Faces<'a> {
-    record: &'a Brep,
+    shape: Shape<'a>,
     surfs: Vec<OnceCell<Option<Surf>>>,
     tol: f64,
 }
 
 impl<'a> Faces<'a> {
     fn new(record: &'a Brep, tol: f64) -> Faces<'a> {
-        Faces { record, surfs: (0..record.faces.len()).map(|_| OnceCell::new()).collect(), tol }
+        Faces { shape: Shape::Record(record), surfs: (0..record.faces.len()).map(|_| OnceCell::new()).collect(), tol }
+    }
+
+    /// Body `b`'s faces: its record's for a body solidcore holds (or another kernel's that gives
+    /// no topology: that read is counted), else what its kernel gives.
+    #[track_caller]
+    fn of(b: &'a Body, tol: f64) -> Faces<'a> {
+        if b.held_body().is_none() {
+            return Faces::new(b.record(), tol);
+        }
+        match b.topology() {
+            BodyTopology::Record(record) => Faces::new(record, tol),
+            BodyTopology::Held(topology) => {
+                let cells = |n: usize| (0..n).map(|_| OnceCell::new()).collect::<Vec<_>>();
+                let held = Held {
+                    body: b,
+                    topology,
+                    exact: (0..topology.faces.len()).map(|_| OnceCell::new()).collect(),
+                    curves: (0..topology.edges.len()).map(|_| OnceCell::new()).collect(),
+                    points: (0..topology.vertices).map(|_| OnceCell::new()).collect(),
+                };
+                Faces { shape: Shape::Held(held), surfs: cells(topology.faces.len()), tol }
+            }
+        }
+    }
+
+    fn face_count(&self) -> usize {
+        match &self.shape {
+            Shape::Record(r) => r.faces.len(),
+            Shape::Held(h) => h.topology.faces.len(),
+        }
+    }
+
+    fn edge_count(&self) -> usize {
+        match &self.shape {
+            Shape::Record(r) => r.edges.len(),
+            Shape::Held(h) => h.topology.edges.len(),
+        }
+    }
+
+    fn vertex_count(&self) -> usize {
+        match &self.shape {
+            Shape::Record(r) => r.vertices.len(),
+            Shape::Held(h) => h.topology.vertices,
+        }
+    }
+
+    /// Edge `e`'s start and end vertices.
+    fn edge_vertices(&self, e: usize) -> Option<[u32; 2]> {
+        match &self.shape {
+            Shape::Record(r) => r.edges.get(e).map(|e| e.vertices),
+            Shape::Held(h) => h.topology.edges.get(e).map(|e| e.vertices),
+        }
+    }
+
+    /// How many times loops use edge `e`.
+    fn edge_use_count(&self, e: usize) -> usize {
+        match &self.shape {
+            Shape::Record(r) => r.edges.get(e).map_or(0, |e| e.uses.len()),
+            Shape::Held(h) => h.topology.edges.get(e).map_or(0, |e| e.uses.len()),
+        }
+    }
+
+    /// The faces edge `e` separates ([`faces_of`]).
+    fn edge_faces(&self, e: usize) -> Vec<usize> {
+        match &self.shape {
+            Shape::Record(r) => r.edges.get(e).map(faces_of).unwrap_or_default(),
+            Shape::Held(h) => {
+                let mut faces: Vec<usize> = Vec::with_capacity(2);
+                for u in h.topology.edges.get(e).map(|e| e.uses.as_slice()).unwrap_or_default() {
+                    if !faces.contains(&(u.face as usize)) {
+                        faces.push(u.face as usize);
+                    }
+                }
+                faces
+            }
+        }
+    }
+
+    /// Vertex `v`'s point.
+    fn point(&self, v: u32) -> Option<Vec3> {
+        match &self.shape {
+            Shape::Record(r) => r.vertices.get(v as usize).map(|v| Vec3::from(v.point)),
+            Shape::Held(h) => *h.points.get(v as usize)?.get_or_init(|| h.body.vertex_point(v as usize)),
+        }
+    }
+
+    /// Face `f`'s loops in stored order.
+    fn loops(&self, f: usize) -> Vec<TopoLoop> {
+        match &self.shape {
+            Shape::Record(r) => r
+                .faces
+                .get(f)
+                .map(|face| {
+                    face.loops
+                        .iter()
+                        .map(|l| match l {
+                            Loop::Edges { edges } => TopoLoop::Edges(edges.iter().map(|u| (u.edge, u.forward)).collect()),
+                            Loop::Vertex { vertex } => TopoLoop::Vertex(*vertex),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Shape::Held(h) => h.topology.faces.get(f).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Points along edge `e` ([`edge_points`]).
+    fn edge_points(&self, e: usize) -> Vec<Vec3> {
+        match &self.shape {
+            Shape::Record(r) => u32::try_from(e).map(|e| edge_points(r, e)).unwrap_or_default(),
+            Shape::Held(h) => h.curve(e).map(|c| crate::heal::curve_points(c.parameters(), c.interval)).unwrap_or_default(),
+        }
+    }
+
+    /// The unit direction edge `e` leaves its end vertex `v` in ([`crate::blend::leaving`]).
+    fn leaving(&self, e: usize, v: u32) -> Option<Vec3> {
+        match &self.shape {
+            Shape::Record(r) => crate::blend::leaving(r, e, v),
+            Shape::Held(h) => {
+                let c = h.curve(e)?;
+                crate::blend::leaving_on(h.topology.edges.get(e)?.vertices, c.parameters(), c.interval, v)
+            }
+        }
     }
 
     fn surf(&self, f: usize) -> Option<&Surf> {
-        self.surfs.get(f)?.get_or_init(|| surf_of(self.record, f)).as_ref()
+        self.surfs
+            .get(f)?
+            .get_or_init(|| match &self.shape {
+                Shape::Record(r) => surf_of(r, f),
+                Shape::Held(h) => {
+                    // A free-form face is none, whichever way it faces: its side is not asked.
+                    let surface = &h.exact(f)?.surface;
+                    surf_from(surface, true)?;
+                    surf_from(surface, h.body.face_sense(f)?)
+                }
+            })
+            .as_ref()
     }
 
     fn planar(&self, f: usize) -> bool {
@@ -66,24 +230,29 @@ impl<'a> Faces<'a> {
     fn same(&self, a: usize, b: usize) -> bool {
         match (self.surf(a), self.surf(b)) {
             (Some(x), Some(y)) => x.same(y, self.tol),
-            (None, None) => match (self.record.faces.get(a), self.record.faces.get(b)) {
-                (Some(x), Some(y)) => x.surface == y.surface,
-                _ => false,
+            (None, None) => match &self.shape {
+                Shape::Record(r) => match (r.faces.get(a), r.faces.get(b)) {
+                    (Some(x), Some(y)) => x.surface == y.surface,
+                    _ => false,
+                },
+                Shape::Held(h) => match (h.exact(a), h.exact(b)) {
+                    (Some(x), Some(y)) => x.surface == y.surface,
+                    _ => false,
+                },
             },
             _ => false,
         }
     }
 
-    /// The record vertices on face `f`'s loops.
+    /// The vertices on face `f`'s loops.
     fn vertices(&self, f: usize) -> Vec<Vec3> {
-        let Some(face) = self.record.faces.get(f) else { return Vec::new() };
-        face.loops
+        self.loops(f)
             .iter()
             .flat_map(|l| match l {
-                Loop::Edges { edges } => edges.iter().filter_map(|u| self.record.edges.get(u.edge as usize)).flat_map(|e| e.vertices).collect(),
-                Loop::Vertex { vertex } => vec![*vertex],
+                TopoLoop::Edges(edges) => edges.iter().filter_map(|&(e, _)| self.edge_vertices(e as usize)).flatten().collect(),
+                TopoLoop::Vertex(vertex) => vec![*vertex],
             })
-            .filter_map(|v| self.record.vertices.get(v as usize).map(|v| Vec3::from(v.point)))
+            .filter_map(|v| self.point(v))
             .collect()
     }
 }
@@ -96,10 +265,10 @@ fn surface_tol(b: &Body) -> f64 {
 
 /// Is edge `e` (separating `fs`, [`faces_of`]) a seam of a curved surface: between two pieces of
 /// it, or where one face of it meets itself (a whole turn of a cylinder, its seam used twice)?
-fn is_seam(faces: &Faces, e: &Edge, fs: &[usize]) -> bool {
+fn is_seam(faces: &Faces, e: usize, fs: &[usize]) -> bool {
     match *fs {
         [x, y] => !faces.planar(x) && faces.same(x, y),
-        [x] => e.uses.len() == 2 && !faces.planar(x),
+        [x] => faces.edge_use_count(e) == 2 && !faces.planar(x),
         _ => false,
     }
 }
@@ -108,9 +277,8 @@ fn is_seam(faces: &Faces, e: &Edge, fs: &[usize]) -> bool {
 /// or where one face of it meets itself (a whole turn of a cylinder, its seam used twice)?
 /// `mesh` is the body's tessellation, whose edges are the record's.
 pub fn seam_flags(b: &Body, _mesh: &Mesh) -> Vec<bool> {
-    let record = b.record();
-    let faces = Faces::new(record, surface_tol(b));
-    record.edges.iter().zip(edge_faces(record)).map(|(e, fs)| is_seam(&faces, e, &fs)).collect()
+    let faces = Faces::of(b, surface_tol(b));
+    (0..faces.edge_count()).map(|e| is_seam(&faces, e, &faces.edge_faces(e))).collect()
 }
 
 /// Most record edges [`whole_edge`] gathers into one edge.
@@ -126,25 +294,28 @@ const MAX_PIECES: usize = 4096;
 /// of one line. A real corner, two tangent arcs of different radii and an authored split (a
 /// line Split Face made, even across a curved face) leave a non-seam edge or a turn at the
 /// vertex, so they stay apart. Just `edge` for a seam, an index out of range or a mesh body.
-/// Reads the record only, never a mesh; each step scans the record's edges once.
+/// Reads exact geometry only (the record, or what the kernel holding the body gives), never a
+/// mesh; each step scans the body's edges once.
 pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
-    let record = b.record();
-    let Some(e) = record.edges.get(edge) else { return vec![edge] };
-    let faces = Faces::new(record, surface_tol(b));
+    let faces = Faces::of(b, surface_tol(b));
+    if edge >= faces.edge_count() {
+        return vec![edge];
+    }
     let keep = b.split_keep();
-    if !is_piece(&faces, e, &faces_of(e)) || (!keep.is_empty() && on_split_line(&edge_points(record, edge as u32), keep)) {
+    if !gathers(&faces, keep, edge) {
         return vec![edge];
     }
     let mut out = vec![edge];
     let mut k = 0;
     while let Some(&a) = out.get(k) {
         k += 1;
-        let Some(ea) = record.edges.get(a) else { continue };
-        for v in ea.vertices {
+        let Some(ends) = faces.edge_vertices(a) else { continue };
+        for v in ends {
             if out.len() >= MAX_PIECES {
                 break;
             }
-            if let Some(next) = runs_on(&faces, keep, a, v)
+            let at_v = (0..faces.edge_count()).filter(|&i| faces.edge_vertices(i).is_some_and(|vs| vs.contains(&v)));
+            if let Some(next) = runs_on(&faces, keep, a, v, at_v)
                 && !out.contains(&next)
             {
                 out.push(next);
@@ -155,28 +326,86 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
     out
 }
 
+/// The record vertices, sorted, where one piece of an edge runs on into the next as
+/// [`whole_edge`] joins them: inside the one edge the user sees, no corner of it, as where a
+/// ball's seam ends on a slot's arc (#18508). Picks, vertex markers and an edge's snap points
+/// leave them out ([`RunningOn`]), so a point is a vertex everywhere or nowhere. Reads exact
+/// geometry only; each vertex is asked about the edges that end on it.
+pub fn running_on_vertices(b: &Body) -> Vec<u32> {
+    let faces = Faces::of(b, surface_tol(b));
+    let keep = b.split_keep();
+    let mut at: Vec<Vec<usize>> = vec![Vec::new(); faces.vertex_count()];
+    for i in 0..faces.edge_count() {
+        for v in faces.edge_vertices(i).unwrap_or_default() {
+            if let Some(edges) = at.get_mut(v as usize)
+                && !edges.contains(&i)
+            {
+                edges.push(i);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (v, edges) in (0u32..).zip(&at) {
+        let joins = |a: usize| gathers(&faces, keep, a) && runs_on(&faces, keep, a, v, edges.iter().copied()).is_some();
+        if edges.len() >= 2 && edges.iter().any(|&a| joins(a)) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Per record edge, which of its ends (`[start, end]`, as `Edge::vertices`) are
+/// [`running_on_vertices`]: where a pick or a vertex marker finds no vertex, though two pieces
+/// of one edge end there. A display edge is the record's edge of its index, its polyline from
+/// start to end.
+#[derive(Clone, Debug, Default)]
+pub struct RunningOn(Vec<[bool; 2]>);
+
+impl RunningOn {
+    /// Body `b`'s.
+    pub fn of(b: &Body) -> Self {
+        let inside = running_on_vertices(b);
+        let topology = b.topology();
+        let ends = (0..topology.edge_count()).map(|e| topology.edge_vertices(e).unwrap_or_default());
+        Self(ends.map(|vs| vs.map(|v| inside.binary_search(&v).is_ok())).collect())
+    }
+
+    /// Does edge `edge` run on into another piece of one edge at its start (`end` 0, its
+    /// polyline's first point) or its end (1, the last)? No for an edge the body does not have.
+    pub fn at(&self, edge: usize, end: usize) -> bool {
+        self.0.get(edge).and_then(|ends| ends.get(end)).copied().unwrap_or(false)
+    }
+}
+
+/// Does [`whole_edge`] gather edge `a` with other pieces: a piece of a longer edge
+/// ([`is_piece`]), not on a line a face was split along on purpose? No past the edges.
+fn gathers(faces: &Faces, keep: &[Vec<Vec3>], a: usize) -> bool {
+    a < faces.edge_count() && is_piece(faces, a, &faces.edge_faces(a)) && (keep.is_empty() || !on_split_line(&faces.edge_points(a), keep))
+}
+
 /// Can edge `e` (separating `fs`) be a piece of a longer edge: between two faces, not a seam?
-fn is_piece(faces: &Faces, e: &Edge, fs: &[usize]) -> bool {
-    fs.len() == 2 && e.vertices[0] != e.vertices[1] && !is_seam(faces, e, fs)
+fn is_piece(faces: &Faces, e: usize, fs: &[usize]) -> bool {
+    fs.len() == 2 && faces.edge_vertices(e).is_some_and(|[s, t]| s != t) && !is_seam(faces, e, fs)
 }
 
 /// The edge that edge `a` runs on into through its end vertex `v`, as [`whole_edge`] joins them.
 /// `keep` holds the lines faces were split along on purpose ([`Body::split_keep`]): an edge on
-/// one is authored, never a seam.
-fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32) -> Option<usize> {
-    let record = faces.record;
-    let fa = faces_of(record.edges.get(a)?);
+/// one is authored, never a seam. `at_v` holds the edges that end on `v` (more do no harm).
+fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoIterator<Item = usize>) -> Option<usize> {
+    faces.edge_vertices(a)?;
+    let fa = faces.edge_faces(a);
     let mut next: Option<(usize, Vec<usize>)> = None;
-    for (i, other) in record.edges.iter().enumerate() {
-        if i == a || !other.vertices.contains(&v) {
+    for i in at_v {
+        let Some(ends) = faces.edge_vertices(i) else { continue };
+        if i == a || !ends.contains(&v) {
             continue;
         }
-        let fo = faces_of(other);
-        if is_seam(faces, other, &fo) && (keep.is_empty() || !on_split_line(&edge_points(record, i as u32), keep)) {
+        let fo = faces.edge_faces(i);
+        if is_seam(faces, i, &fo) && (keep.is_empty() || !on_split_line(&faces.edge_points(i), keep)) {
             continue;
         }
         // A second edge that is not a seam: a corner, a branch or an authored split.
-        if next.is_some() || !is_piece(faces, other, &fo) {
+        if next.is_some() || !is_piece(faces, i, &fo) {
             return None;
         }
         next = Some((i, fo));
@@ -191,7 +420,7 @@ fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32) -> Option<usize>
     // Defensive too: two smooth surfaces crossing each other meet along a smooth curve, so a turn
     // between two pieces of one face pair needs the surfaces to touch there (or a record whose
     // curves leave their surfaces); no body the kernel builds reaches it.
-    let (da, db) = (crate::blend::leaving(record, a, v)?, crate::blend::leaving(record, b, v)?);
+    let (da, db) = (faces.leaving(a, v)?, faces.leaving(b, v)?);
     (da.dot(db) <= -crate::smooth_edges::ANGLE.cos()).then_some(b)
 }
 
@@ -211,20 +440,17 @@ fn face_area_exact(b: &Body, f: usize) -> f64 {
     b.ops_body().and_then(|form| form.0.face_area(&form.1, f, 1e-2).ok()).unwrap_or(f64::INFINITY)
 }
 
-/// The area of the polygon through face `f`'s record vertices: cheap, and a face whose corners
-/// span an area is no zero-area face, so only the others need [`face_area_exact`].
-fn polygon_area(b: &Body, f: usize) -> f64 {
-    let rec = b.record();
-    let Some(face) = rec.faces.get(f) else { return 0.0 };
+/// The area of the polygon through face `f`'s vertices: cheap, and a face whose corners span
+/// an area is no zero-area face, so only the others need [`face_area_exact`].
+fn polygon_area(faces: &Faces, f: usize) -> f64 {
     let mut total = 0.0;
-    for lp in &face.loops {
-        let Loop::Edges { edges } = lp else { continue };
+    for lp in faces.loops(f) {
+        let TopoLoop::Edges(edges) = lp else { continue };
         let mut pts: Vec<Vec3> = Vec::new();
-        for u in edges {
-            let Some(edge) = rec.edges.get(u.edge as usize) else { continue };
-            let Some(&v_idx) = (if u.forward { edge.vertices.first() } else { edge.vertices.get(1) }) else { continue };
-            if let Some(v) = rec.vertices.get(v_idx as usize) {
-                pts.push(Vec3::from(v.point));
+        for (e, forward) in edges {
+            let Some([start, end]) = faces.edge_vertices(e as usize) else { continue };
+            if let Some(p) = faces.point(if forward { start } else { end }) {
+                pts.push(p);
             }
         }
         if let Some(&p0) = pts.first() {
@@ -240,12 +466,11 @@ fn polygon_area(b: &Body, f: usize) -> f64 {
 
 /// Merged face/edge/vertex counts (see module docs). Faces of zero area don't count.
 pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
-    let record = b.record();
-    let nf = record.faces.len();
     let tol = (b.size() * 1e-4).max(1e-6);
-    let faces = Faces::new(record, tol * 10.0);
+    let faces = Faces::of(b, tol * 10.0);
+    let nf = faces.face_count();
     let tiny = (b.size() * 1e-6).powi(2);
-    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(b, f) < tiny && face_area_exact(b, f) < tiny).collect();
+    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && face_area_exact(b, f) < tiny).collect();
     let is_deg = |f: usize| degenerate.get(f).copied().unwrap_or(false);
 
     // Edge → faces, edge → vertices. Vertices and edges lying on each other count once (two
@@ -255,25 +480,27 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     let cell = |p: Vec3| ((p.x / q).round() as i64, (p.y / q).round() as i64, (p.z / q).round() as i64);
     let mut weld_v: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut vix = |v: u32| -> Option<usize> {
-        let p = Vec3::from(record.vertices.get(v as usize)?.point);
+        let p = faces.point(v)?;
         let n = weld_v.len();
         Some(*weld_v.entry(cell(p)).or_insert(n))
     };
     let mut weld_e: HashMap<(usize, usize, (i64, i64, i64)), usize> = HashMap::new();
     let mut welded_faces: Vec<Vec<usize>> = Vec::new();
     let mut welded_ends: Vec<(usize, usize)> = Vec::new();
-    // A record edge standing for each welded edge (for its points).
-    let mut rep: Vec<u32> = Vec::new();
-    for (ei, (e, between)) in record.edges.iter().zip(edge_faces(record)).enumerate() {
-        let (Some(a), Some(z)) = (vix(e.vertices[0]), vix(e.vertices[1])) else { continue };
-        let pts = edge_points(record, ei as u32);
+    // An edge standing for each welded edge (for its points).
+    let mut rep: Vec<usize> = Vec::new();
+    for ei in 0..faces.edge_count() {
+        let between = faces.edge_faces(ei);
+        let Some([start, end]) = faces.edge_vertices(ei) else { continue };
+        let (Some(a), Some(z)) = (vix(start), vix(end)) else { continue };
+        let pts = faces.edge_points(ei);
         let mid = pts.get(2).copied().unwrap_or(Vec3::ZERO);
         let n = weld_e.len();
         let we = *weld_e.entry((a.min(z), a.max(z), cell(mid))).or_insert(n);
         if we == welded_faces.len() {
             welded_faces.push(Vec::new());
             welded_ends.push((a, z));
-            rep.push(ei as u32);
+            rep.push(ei);
         }
         if let Some(fs) = welded_faces.get_mut(we) {
             for f in between {
@@ -283,7 +510,7 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
             }
         }
     }
-    let points = |we: usize| rep.get(we).map(|e| edge_points(record, *e)).unwrap_or_default();
+    let points = |we: usize| rep.get(we).map(|e| faces.edge_points(*e)).unwrap_or_default();
     // Pieces of a face split on purpose count apart.
     let keep = b.split_keep();
     let split = |we: usize| !keep.is_empty() && on_split_line(&points(we), keep);
@@ -424,9 +651,19 @@ fn cylinder_of(faces: &Faces, face: usize) -> Option<(UnitVec3, Vec3, f64, bool)
     Some((a, *o, *r, !*convex))
 }
 
+/// Face `face` of a body another kernel holds as a cylinder, as [`cylinder_of`] reads a record's
+/// (the same axis direction): the cylinder its kernel gives, its extent and side read from
+/// `mesh`. `None` when the face is not a cylinder.
+fn held_cylinder(b: &Body, mesh: &Mesh, face: u32) -> Option<CylinderFace> {
+    let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face as usize)? else { return None };
+    let a = axis.vec();
+    let axis = if a.x + a.y * 1e-3 + a.z * 1e-6 < 0.0 { (-a).unit()? } else { axis };
+    Some(cylinder_extent(mesh, face, axis, origin, radius))
+}
+
 /// The cylinder at an indexed face bounded by circular rims normal to its axis.
 pub fn cylinder_between_rims(b: &Body, face: usize) -> Option<CylinderFace> {
-    let Surf::Cylinder { o, a, r, convex } = surf_of(b.record(), face)? else { return None };
+    let Surf::Cylinder { o, a, r, convex } = *Faces::of(b, 0.0).surf(face)? else { return None };
     let axis = a.unit()?;
     let (mut start, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
     for rim in crate::face_edge_indices(b, face).into_iter().filter_map(|edge| crate::edge_circle(b, edge)) {
@@ -442,7 +679,7 @@ pub fn cylinder_between_rims(b: &Body, face: usize) -> Option<CylinderFace> {
 pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let size = b.size();
     let tol = (size * 1e-3).max(1e-3);
-    let mesh = b.mesh(&crate::MeshTolerance::chord(tol)).ok()?;
+    let mesh = b.mesh(&crate::display_tolerance(size)).ok()?;
     // Each face's distance from the point (its nearest triangle).
     let mut near: HashMap<u32, f64> = HashMap::new();
     for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
@@ -454,25 +691,32 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     if nearest > size * 0.05 {
         return None;
     }
-    let faces = Faces::new(b.record(), (size * 1e-4).max(1e-6) * 10.0);
+    // A body another kernel holds: each face's cylinder as its kernel gives it, its side read
+    // from the mesh's normals (`cylinder_extent`), reading no record.
+    let held = b.held_body().is_some();
+    let faces = (!held).then(|| Faces::new(b.record(), (size * 1e-4).max(1e-6) * 10.0));
     // The facets of a curved face lie off it by up to the mesh's tolerance, so the triangle
     // nearest a point on a hole's wall can be one of the face round its rim (they share the
     // rim's points; in a thin plate the wall is a few long facets). Of the faces within that
     // tolerance of the nearest, the point lies on the one whose own surface it is nearest (a
-    // cylinder: within its extent).
+    // cylinder: within its extent; a planar face's triangles are already exact, so never score it
+    // against its unbounded infinite plane).
     let mut candidates: Vec<(u32, f64)> = near.into_iter().filter(|(_, d)| *d <= nearest + tol).collect();
     candidates.sort_by_key(|(f, _)| *f);
+    let eps = (size * 1e-12).max(1e-12);
     let mut best: Option<(f64, Option<CylinderFace>)> = None;
     for (face, d) in candidates {
-        let (off, cyl) = match (faces.surf(face as usize), cylinder_of(&faces, face as usize)) {
-            (_, Some((axis, o, r, internal))) => {
-                let c = CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) };
-                (d.min(c.off(p)), Some(c))
+        let cylinder = match &faces {
+            Some(faces) => {
+                cylinder_of(faces, face as usize).map(|(axis, o, r, internal)| CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) })
             }
-            (Some(Surf::Plane { n, d: k }), None) => (d.min((n.dot(p) - k).abs()), None),
-            _ => (d, None),
+            None => held_cylinder(b, &mesh, face),
         };
-        if best.as_ref().is_none_or(|(bo, _)| off < *bo) {
+        let (off, cyl) = match cylinder {
+            Some(c) => (d.min(c.off(p)), Some(c)),
+            None => (d, None),
+        };
+        if best.as_ref().is_none_or(|(bo, best_cyl)| off < *bo - eps || ((off - *bo).abs() <= eps && best_cyl.is_none() && cyl.is_some())) {
             best = Some((off, cyl));
         }
     }
@@ -486,6 +730,77 @@ pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace>
     let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
     let c = cylinder_extent(mesh, u32::try_from(face).ok()?, axis, origin, radius);
     (c.start.is_finite() && c.end.is_finite()).then_some(c)
+}
+
+/// Face `face` of a body as a cone from exact B-rep topology: its apex (`axis_point`), unit axis
+/// into the cone (`axis`), extent along the axis (`start`, `end`), larger-end radius (`radius`),
+/// side (`internal`), and half-angle in radians. `None` when the face is not a cone, is a mesh
+/// body, has a degenerate angle, or has no boundary points.
+pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
+    if b.is_mesh() {
+        return None;
+    }
+    let record = b.record();
+    let Surf::Cone { v: apex, a, half: half_angle, convex } = surf_of(record, face)? else { return None };
+    if !(half_angle.is_finite() && half_angle > 1e-6 && half_angle < std::f64::consts::FRAC_PI_2 - 1e-6) {
+        return None;
+    }
+    let axis = a.unit()?;
+    let cos_h = half_angle.cos();
+    let tol = (b.size() * 1e-4).max(1e-3);
+    let (mut start, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut note = |s: f64| {
+        if s.is_finite() {
+            start = start.min(s);
+            end = end.max(s);
+        }
+    };
+    for edge in crate::face_edge_indices(b, face) {
+        if let Some(ec) = crate::edge_circle(b, edge) {
+            let s = ec.center.dist(apex);
+            if (apex + axis * s).dist(ec.center) <= tol {
+                note(s);
+                continue;
+            }
+        }
+        if let Some(e) = record.edges.get(edge)
+            && let Ok(eval) = solidcraft_geom::brep::eval::CurveEval::new(e.parameters())
+        {
+            let [t0, t1] = e.interval;
+            for k in 0..=4 {
+                let t = t0 + (t1 - t0) * (f64::from(k) / 4.0);
+                if let Some(p) = eval.point(t) {
+                    note(p.dist(apex) * cos_h);
+                }
+            }
+        }
+    }
+    if let Some(f) = record.faces.get(face) {
+        for lp in &f.loops {
+            match lp {
+                Loop::Vertex { vertex } => {
+                    if let Some(v) = record.vertices.get(*vertex as usize) {
+                        note(Vec3::from(v.point).dist(apex) * cos_h);
+                    }
+                }
+                Loop::Edges { edges } => {
+                    for u in edges {
+                        let Some(e) = record.edges.get(u.edge as usize) else { continue };
+                        for v in e.vertices {
+                            if let Some(v) = record.vertices.get(v as usize) {
+                                note(Vec3::from(v.point).dist(apex) * cos_h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !(start.is_finite() && end.is_finite() && end > 1e-9) {
+        return None;
+    }
+    let radius = end * half_angle.tan();
+    (radius.is_finite() && radius > 1e-9).then_some((CylinderFace { axis_point: apex, axis, radius, start, end, internal: !convex }, half_angle))
 }
 
 impl CylinderFace {
@@ -524,9 +839,9 @@ pub fn cylinder_end_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let size = b.size();
     let tol = (size * 1e-3).max(1e-3);
     let mesh = b.mesh(&crate::MeshTolerance::chord(tol)).ok()?;
-    let faces = Faces::new(b.record(), (size * 1e-4).max(1e-6) * 10.0);
+    let faces = Faces::of(b, (size * 1e-4).max(1e-6) * 10.0);
     let mut best: Option<(f64, CylinderFace)> = None;
-    for face in 0..b.record().faces.len() {
+    for face in 0..faces.face_count() {
         let Some((axis, o, r, internal)) = cylinder_of(&faces, face) else { continue };
         let c = CylinderFace { internal, ..cylinder_extent(&mesh, u32::try_from(face).ok()?, axis, o, r) };
         let v = p - c.axis_point;

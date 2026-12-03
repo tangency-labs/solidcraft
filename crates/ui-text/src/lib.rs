@@ -14,6 +14,9 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 pub mod bidi;
+pub mod numbered;
+
+pub use numbered::{Filled, Msg};
 
 /// A catalog's messages: stable id → text.
 pub type Messages = BTreeMap<String, String>;
@@ -25,28 +28,139 @@ const ENGLISH_ID: &str = "en";
 /// A shared crate's tests read it to check that the ids the crate names are in it.
 pub const SHARED_ENGLISH: &str = include_str!("../locales/en.json");
 
+/// Every shared catalogue as JSON, `(language id, {"id": "text", …})`, sorted by language id: the
+/// messages the shared crates own (the words of the kit's Preferences window and pages), one entry
+/// per file of `locales/`. A host merges each into its own catalogue for that language, so it has
+/// the kit's words in every language the kit has them without reading files at build time. An id
+/// is in a host's catalogue or here, never both. Only what a host names is linked into it.
+pub const SHARED: &[(&str, &str)] = &[
+    ("ar", include_str!("../locales/ar.json")),
+    ("bg", include_str!("../locales/bg.json")),
+    ("bs", include_str!("../locales/bs.json")),
+    ("ca", include_str!("../locales/ca.json")),
+    ("cs", include_str!("../locales/cs.json")),
+    ("da", include_str!("../locales/da.json")),
+    ("de", include_str!("../locales/de.json")),
+    ("en", SHARED_ENGLISH),
+    ("en-GB", include_str!("../locales/en-GB.json")),
+    ("es", include_str!("../locales/es.json")),
+    ("fi", include_str!("../locales/fi.json")),
+    ("fr", include_str!("../locales/fr.json")),
+    ("gl", include_str!("../locales/gl.json")),
+    ("he", include_str!("../locales/he.json")),
+    ("hr", include_str!("../locales/hr.json")),
+    ("hu", include_str!("../locales/hu.json")),
+    ("id", include_str!("../locales/id.json")),
+    ("it", include_str!("../locales/it.json")),
+    ("ja", include_str!("../locales/ja.json")),
+    ("ka", include_str!("../locales/ka.json")),
+    ("ko", include_str!("../locales/ko.json")),
+    ("lo", include_str!("../locales/lo.json")),
+    ("lv", include_str!("../locales/lv.json")),
+    ("ms", include_str!("../locales/ms.json")),
+    ("nb", include_str!("../locales/nb.json")),
+    ("nl", include_str!("../locales/nl.json")),
+    ("pl", include_str!("../locales/pl.json")),
+    ("pt-BR", include_str!("../locales/pt-BR.json")),
+    ("pt-PT", include_str!("../locales/pt-PT.json")),
+    ("ro", include_str!("../locales/ro.json")),
+    ("ru", include_str!("../locales/ru.json")),
+    ("sr", include_str!("../locales/sr.json")),
+    ("sv", include_str!("../locales/sv.json")),
+    ("tr", include_str!("../locales/tr.json")),
+    ("uk", include_str!("../locales/uk.json")),
+    ("vi", include_str!("../locales/vi.json")),
+    ("zh", include_str!("../locales/zh.json")),
+    ("zh-TW", include_str!("../locales/zh-TW.json")),
+];
+
+/// The shared catalogue for `language` as JSON (see [`SHARED`]), or `None` when the shared crates
+/// have no messages in that language.
+pub fn shared_catalogue(language: &str) -> Option<&'static str> {
+    SHARED.iter().find(|(id, _)| *id == language).map(|(_, json)| *json)
+}
+
+/// The shared messages for `language` merged into `messages`, which keeps its own text for an id
+/// it already has. Returns the ids both had: a host's catalogue and the shared one should hold
+/// each id once, so a host's test can check the list is empty. An invalid shared catalogue (which
+/// this crate's tests rule out) adds nothing.
+pub fn merge_shared(language: &str, messages: &mut Messages) -> Vec<String> {
+    let shared: Messages = shared_catalogue(language).and_then(|json| serde_json::from_str(json).ok()).unwrap_or_default();
+    let mut both = Vec::new();
+    for (id, text) in shared {
+        match messages.entry(id) {
+            std::collections::btree_map::Entry::Occupied(kept) => both.push(kept.key().clone()),
+            std::collections::btree_map::Entry::Vacant(free) => {
+                free.insert(text);
+            }
+        }
+    }
+    both
+}
+
 /// One language's messages, parsed from JSON (`{"id": "text", …}`) the first time they are read.
 pub struct Catalog {
     pub id: &'static str,
     pub name: &'static str,
-    /// The catalog as JSON.
+    /// The catalog as JSON. May be empty for one with a table ([`Catalog::numbered`]).
     pub source: &'static str,
+    /// The catalog's table of numbered texts ([`numbered`]) deflated (zlib), or empty when the
+    /// host has none.
+    packed_table: &'static [u8],
+    /// [`Self::packed_table`] inflated, the first time it is read.
+    table: OnceLock<Vec<u8>>,
     messages: OnceLock<Messages>,
     /// The messages in display order, for a catalog with right-to-left text (see [`bidi`]).
     shown: OnceLock<Option<Messages>>,
     /// English text → the ids with that text, for resolving a source label (see [`Locale::label`]).
     label_ids: OnceLock<BTreeMap<&'static str, Vec<&'static str>>>,
+    /// The ids, sorted: a message's place among them is its number in a table ([`numbered`]).
+    ids: OnceLock<Vec<&'static str>>,
+    /// The [`numbered::fingerprint`] of [`Self::ids`].
+    ids_fingerprint: OnceLock<u32>,
 }
 
 impl Catalog {
     pub const fn new(id: &'static str, name: &'static str, source: &'static str) -> Self {
-        Self { id, name, source, messages: OnceLock::new(), shown: OnceLock::new(), label_ids: OnceLock::new() }
+        Self {
+            id,
+            name,
+            source,
+            packed_table: &[],
+            table: OnceLock::new(),
+            messages: OnceLock::new(),
+            shown: OnceLock::new(),
+            label_ids: OnceLock::new(),
+            ids: OnceLock::new(),
+            ids_fingerprint: OnceLock::new(),
+        }
+    }
+
+    /// [`Catalog::new`] with the catalog's table of numbered texts ([`numbered::encode`], made by
+    /// a build script of the same messages), deflated (zlib). A catalog with a table is read from
+    /// it, by id as by number, so only the English one needs its JSON too (for the ids, and for
+    /// the labels that are found by their English text): the others may give an empty `source`.
+    /// The table is inflated when the catalog is first read, so a program that embeds many
+    /// languages carries each at a fraction of its size and unpacks only the ones it shows.
+    pub const fn numbered(id: &'static str, name: &'static str, source: &'static str, packed_table: &'static [u8]) -> Self {
+        Self {
+            id,
+            name,
+            source,
+            packed_table,
+            table: OnceLock::new(),
+            messages: OnceLock::new(),
+            shown: OnceLock::new(),
+            label_ids: OnceLock::new(),
+            ids: OnceLock::new(),
+            ids_fingerprint: OnceLock::new(),
+        }
     }
 
     /// The messages in reading order, as the catalog holds them. An invalid catalog is logged and
     /// reads as empty.
     pub fn messages(&'static self) -> &'static Messages {
-        self.messages.get_or_init(|| match serde_json::from_str(self.source) {
+        self.messages.get_or_init(|| match serde_json::from_str(if self.source.is_empty() { "{}" } else { self.source }) {
             Ok(messages) => messages,
             Err(error) => {
                 log::error!("invalid embedded {} message catalog: {error}", self.id);
@@ -72,15 +186,52 @@ impl Catalog {
         }
     }
 
-    /// Each message text without a placeholder → the ids that have it, in id order.
+    /// Each message text without a placeholder → the ids that have it, in id order. Ids
+    /// under [`READ_BY_ID_ONLY`] are left out.
     fn label_ids(&'static self) -> &'static BTreeMap<&'static str, Vec<&'static str>> {
         self.label_ids.get_or_init(|| {
             let mut ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
-            for (id, text) in self.messages().iter().filter(|(_, text)| !text.contains('{')) {
+            let labels =
+                self.messages().iter().filter(|(id, text)| !text.contains('{') && !READ_BY_ID_ONLY.iter().any(|prefix| id.starts_with(prefix)));
+            for (id, text) in labels {
                 ids.entry(text.as_str()).or_default().push(id.as_str());
             }
             ids
         })
+    }
+
+    /// The ids, sorted by their bytes.
+    pub(crate) fn ids(&'static self) -> &'static [&'static str] {
+        self.ids.get_or_init(|| self.messages().keys().map(String::as_str).collect())
+    }
+
+    /// The [`numbered::fingerprint`] of the ids.
+    pub(crate) fn ids_fingerprint(&'static self) -> u32 {
+        *self.ids_fingerprint.get_or_init(|| numbered::fingerprint(self.ids().iter().copied()))
+    }
+
+    /// The table of numbered texts, inflated the first time it is read; empty when the catalog has
+    /// none. A table that does not inflate is logged and reads as empty, so its messages fall back
+    /// to English.
+    fn table(&'static self) -> &'static [u8] {
+        self.table.get_or_init(|| {
+            if self.packed_table.is_empty() {
+                return Vec::new();
+            }
+            let mut table = Vec::new();
+            match std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(self.packed_table), &mut table) {
+                Ok(_) => table,
+                Err(error) => {
+                    log::error!("invalid packed {} message table: {error}", self.id);
+                    Vec::new()
+                }
+            }
+        })
+    }
+
+    /// The id of `msg`, when it was numbered among this catalog's ids.
+    fn id_of(&'static self, msg: Msg) -> Option<&'static str> {
+        self.ids().get(msg.place_in(self.ids_fingerprint())?).copied()
     }
 
     /// The language's own name as the language list draws it.
@@ -88,6 +239,13 @@ impl Catalog {
         bidi::visual(self.name)
     }
 }
+
+/// Id prefixes of messages the interface reads only by id, never by their English text.
+///
+/// Their words have a narrower meaning than the same English label elsewhere: the weld
+/// panel's "Fillet" is a fillet weld, its "Arc" a welding arc. As label candidates they
+/// sort after `ui.fillet` and `ui.arc` and took their place (#24054).
+const READ_BY_ID_ONLY: &[&str] = &["ui.weld."];
 
 /// The installed catalogs, and the English one among them.
 struct Installed {
@@ -133,7 +291,7 @@ fn english() -> &'static Catalog {
 }
 
 pub fn is_supported(id: &str) -> bool {
-    let id = normalize_legacy_id(id.trim());
+    let id = normalize_legacy_id(id.trim()).replace('_', "-");
     locales().iter().any(|catalog| catalog.id.eq_ignore_ascii_case(&id))
 }
 
@@ -155,18 +313,23 @@ fn normalize_legacy_id(tag: &str) -> Cow<'_, str> {
 /// resolves through [`system_language`] wherever a catalog is needed.
 pub const SYSTEM: &str = "system";
 
+/// Catalogs that are only used when chosen in the preferences, never from the system's language:
+/// Serbian in Latin script, so a system set to `sr-Latn-RS` keeps the Cyrillic `sr` it always had.
+const CHOSEN_BY_HAND: &[&str] = &["sr-Latn"];
+
 /// Match the system's preferred locale tags against the catalogs: the exact tag first
 /// (`zh-TW`, `pt-BR`, `en-GB`), then the tag's base language (`zh-CN` → `zh`, `de-AT` → `de`),
 /// then English. Legacy `iw` tags resolve as Hebrew (`he`), and a Chinese tag goes by its script
 /// or region instead ([`chinese_catalog`]). Tags come in the system's order of preference; the
 /// first one that matches wins.
+/// A catalog in [`CHOSEN_BY_HAND`] is never picked from the system's tags.
 pub fn match_system_tags(tags: &[String]) -> &'static str {
     for tag in tags {
         let tag = normalize_legacy_id(tag.trim()).replace('_', "-");
         if let Some(catalog) = chinese_catalog(&tag) {
             return catalog;
         }
-        if let Some(catalog) = locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(&tag)) {
+        if let Some(catalog) = locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(&tag) && !CHOSEN_BY_HAND.contains(&catalog.id)) {
             return catalog.id;
         }
         let base = tag.split('-').next().unwrap_or(&tag);
@@ -251,9 +414,31 @@ impl Locale {
         self.0.display_name()
     }
 
-    /// Stable message ID → translation → English → ID, in display order (see [`bidi`]).
+    /// This catalog's own text for `id`, as it is shown: from its table when it has one, else from
+    /// its JSON. No fall back to English.
+    fn own(self, id: &str) -> Option<&'static str> {
+        if self.0.packed_table.is_empty() {
+            return self.0.shown().get(id).map(String::as_str);
+        }
+        numbered::lookup(self.0.table(), Msg::of(id)?)
+    }
+
+    /// The message with the id `id` in reading order, as the catalog holds it, in this language
+    /// only: `None` when the language lacks it. What a design stores, where [`Self::text`] is what
+    /// egui draws (right-to-left lines in display order). A catalog that embeds its JSON reads it;
+    /// one that left it out (a release build) reads its table, which holds reading order for every
+    /// language but a right-to-left one, so those must embed their JSON.
+    pub fn reading(self, id: &str) -> Option<&'static str> {
+        if !self.0.source.is_empty() {
+            return self.0.messages().get(id).map(String::as_str);
+        }
+        numbered::lookup(self.0.table(), Msg::of(id)?)
+    }
+
+    /// The message with the id `id`: in this language, then in English, then the id itself. For
+    /// an id built at run time; one written in the code is `tr!("id")`, which checks it.
     pub fn text(self, id: &str) -> &str {
-        self.0.shown().get(id).or_else(|| english().messages().get(id)).map_or(id, String::as_str)
+        self.own(id).or_else(|| english().messages().get(id).map(String::as_str)).unwrap_or(id)
     }
 
     /// Translate source labels from engine/UI tables, preserving unknown labels.
@@ -262,13 +447,13 @@ impl Locale {
         let english = english();
         // Stable IDs are authoritative. An untranslated legacy ID identical to its
         // English caption can still use another translated ID for that source label.
-        if english.messages().get(label).is_some_and(|text| text != label || self.0.messages().contains_key(label)) {
+        if english.messages().get(label).is_some_and(|text| text != label || self.own(label).is_some()) {
             return self.text(label);
         }
         if let Some(candidates) = english.label_ids().get(label) {
             // Preserve the old last-ID preference among available translations. A new
             // English-only alias must not hide a translation that already exists here.
-            if let Some(text) = candidates.iter().rev().find_map(|id| self.0.shown().get(*id)) {
+            if let Some(text) = candidates.iter().rev().find_map(|id| self.own(id)) {
                 return text;
             }
             if let Some(id) = candidates.last() {
@@ -278,14 +463,62 @@ impl Locale {
         self.text(label)
     }
 
+    /// A command's label in this language, from the command's own entry: `cmd.<id>`, or
+    /// `cmd.<id with its dots as underscores>` as most entries are named. Several entries
+    /// can share one English text ("Export" is the Export command, the start page's button
+    /// and two of Preferences'), and [`Self::label`] cannot tell which is meant.
+    ///
+    /// `label` is the English text the caller has for the command. The own entry is taken
+    /// only where its English text is that label: a label a command shows in place of its
+    /// own, an id that is no command's and a language without the own entry are translated
+    /// as any label is ([`Self::label`]).
+    pub fn command<'a>(self, id: &str, label: &'a str) -> &'a str {
+        let english = english().messages();
+        for key in [format!("cmd.{id}"), format!("cmd.{}", id.replace('.', "_"))] {
+            if english.get(&key).is_some_and(|text| text == label) {
+                if let Some(text) = self.own(&key) {
+                    return text;
+                }
+                break;
+            }
+        }
+        self.label(label)
+    }
+
     pub fn format(self, id: &str, args: &[(&str, &str)]) -> String {
         interpolate(self.text(id), args)
+    }
+
+    /// The message `msg` in this language: what `tr!(locale, "id")` calls.
+    pub fn tr(self, msg: Msg) -> &'static str {
+        self.message(msg)
+    }
+
+    /// A message with its placeholders' values (`msg!("id", name = value)`), in this language.
+    pub fn fill<const N: usize>(self, filled: Filled<'_, N>) -> String {
+        filled.fill_in(self)
+    }
+
+    /// The message `msg` in this language, then in English, then its id, as [`Self::text`] gives.
+    ///
+    /// A catalog with a table is read from it. One without (`Catalog::new`, another host's) is
+    /// read by the id, which the English catalog's ids give back from the place; so is a message
+    /// no table has, which reads as its id. A message numbered among other ids than the installed
+    /// English catalog's, or read before any is installed, reads as the id the macro kept.
+    pub fn message(self, msg: Msg) -> &'static str {
+        if let Some(text) = numbered::lookup(self.0.table(), msg).or_else(|| numbered::lookup(english().table(), msg)) {
+            return text;
+        }
+        match english().id_of(msg) {
+            Some(id) => self.text(id),
+            None => msg.unread(),
+        }
     }
 }
 
 /// One-pass substitution: argument values are literal, even when they contain braces.
 /// Missing arguments remain visible rather than crashing or silently removing text.
-fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
+pub(crate) fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
     let mut output = String::with_capacity(template.len());
     let mut remaining = template;
     while let Some((before, after)) = remaining.split_once('{') {
@@ -372,12 +605,58 @@ pub fn language() -> &'static str {
     locale().0.id
 }
 
-pub fn tr(id: &str) -> &str {
+/// The message `msg` (from `msg!`; `tr!("id")` says both) in this thread's language.
+///
+/// It also still takes an id as a string, `tr("ui.x")`, as it did before `tr!`, so a branch
+/// written then keeps compiling once it takes in `main`; see [`Key`]. New code writes `tr!`
+/// (`cargo xtask ui-text-ids` fails a pull request that adds a string-key call).
+pub fn tr<'a>(msg: impl Key<'a>) -> &'a str {
+    msg.read(locale())
+}
+
+/// What [`tr`] and the app's `tr` take: a checked [`Msg`], or, for code written before `tr!`, an
+/// id as a string, read as [`tr_by_id`] reads it (this language, then English, then the id), so
+/// both find the same text in every build, a release's table-only catalogs included.
+///
+/// Only for branches started before `tr!`: new code writes `tr!("id")`, or `tr_by_id` for an id
+/// built at run time, and `cargo xtask ui-text-ids` fails a pull request that adds a string-key
+/// call. Not `#[deprecated]`, since `clippy -D warnings` would make that the same build error.
+#[doc(hidden)]
+pub trait Key<'a> {
+    fn read(self, locale: Locale) -> &'a str;
+}
+
+impl<'a> Key<'a> for Msg {
+    fn read(self, locale: Locale) -> &'a str {
+        locale.message(self)
+    }
+}
+
+impl<'a> Key<'a> for &'a str {
+    fn read(self, locale: Locale) -> &'a str {
+        locale.text(self)
+    }
+}
+
+impl<'a> Key<'a> for &'a String {
+    fn read(self, locale: Locale) -> &'a str {
+        locale.text(self)
+    }
+}
+
+/// The message with the id `id` in this thread's language, for an id built at run time. An id
+/// written in the code is `tr!("id")`, which checks it against the English catalog.
+pub fn tr_by_id(id: &str) -> &str {
     locale().text(id)
 }
 
 pub fn tr_label(label: &str) -> &str {
     if RESOLVED_LABELS.with(Cell::get) { label } else { locale().label(label) }
+}
+
+/// The label of the command `id` in this thread's language ([`Locale::command`]).
+pub fn tr_command<'a>(id: &str, label: &'a str) -> &'a str {
+    if RESOLVED_LABELS.with(Cell::get) { label } else { locale().command(id, label) }
 }
 
 /// Every English catalog entry `(id, text)`, for Preferences search to match a translation
@@ -390,6 +669,14 @@ pub fn each_english_message(mut f: impl FnMut(&str, &str)) {
 
 pub fn format(id: &str, args: &[(&str, &str)]) -> String {
     locale().format(id, args)
+}
+
+/// Format a shared message in the current language, with embedded English for headless hosts.
+pub fn format_with_shared_english(id: &str, args: &[(&str, &str)]) -> String {
+    static SHARED: Catalog = Catalog::new(ENGLISH_ID, "English", SHARED_ENGLISH);
+    let text = tr_by_id(id);
+    let template = if text == id { SHARED.messages().get(id).map_or(id, String::as_str) } else { text };
+    interpolate(template, args)
 }
 
 #[cfg(test)]
@@ -414,6 +701,45 @@ mod tests {
         install(LOCALES);
     }
 
+    fn deflated(bytes: &[u8]) -> &'static [u8] {
+        let mut packer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut packer, bytes).unwrap();
+        Box::leak(packer.finish().unwrap().into_boxed_slice())
+    }
+
+    /// A catalog with only a deflated table, as the app embeds all but English, reads its texts
+    /// from it by id and by number, and English where the table lacks one.
+    #[test]
+    fn a_catalog_reads_its_deflated_table() {
+        installed();
+        let ja = |id: &str| match id {
+            "ui.cancel" => Some("キャンセル"),
+            "dialog.selected_count" => Some("{count} 件を選択"),
+            _ => None,
+        };
+        let table = numbered::encode(ENGLISH.ids(), ja).unwrap();
+        let catalog: &'static Catalog = Box::leak(Box::new(Catalog::numbered("ja", "日本語", "", deflated(&table))));
+        let ja = Locale::new(catalog);
+        assert_eq!(ja.text("ui.cancel"), "キャンセル");
+        assert_eq!(ja.tr(Msg::of("ui.cancel").unwrap()), "キャンセル");
+        assert_eq!(ja.fill(Filled::checked(Msg::of("dialog.selected_count").unwrap(), [("count", "2")])), "2 件を選択");
+        assert_eq!(ja.text("ui.open"), "Open");
+    }
+
+    /// Bytes that are no zlib stream, or one cut short, read as no table: English, never a panic.
+    #[test]
+    fn a_broken_deflated_table_reads_as_english() {
+        installed();
+        let table = numbered::encode(ENGLISH.ids(), |id| (id == "ui.cancel").then_some("Abbrechen")).unwrap();
+        let whole = deflated(&table);
+        for broken in [&b"not a zlib stream"[..], &whole[..whole.len() / 2], &[0xff; 4]] {
+            let catalog: &'static Catalog = Box::leak(Box::new(Catalog::numbered("de", "Deutsch", "", broken)));
+            let de = Locale::new(catalog);
+            assert_eq!(de.text("ui.cancel"), "Cancel");
+            assert_eq!(de.tr(Msg::of("ui.cancel").unwrap()), "Cancel");
+        }
+    }
+
     #[test]
     fn installed_catalogs_are_looked_up_by_id() {
         installed();
@@ -432,6 +758,17 @@ mod tests {
     }
 
     #[test]
+    fn catalog_validation_accepts_the_same_regional_ids_as_lookup() {
+        installed();
+        for id in ["zh-TW", "zh_TW", " ZH_tw "] {
+            assert_eq!(Locale::for_language(id).catalog().id, "zh-TW", "{id}");
+            assert!(is_supported(id), "{id}");
+        }
+        assert!(!is_supported("zh_XX"));
+        assert!(!is_supported(SYSTEM));
+    }
+
+    #[test]
     fn a_missing_translation_falls_back_to_english_and_an_unknown_language_reads_english() {
         installed();
         assert_eq!(Locale::for_language("de").text("ui.open"), "Open");
@@ -444,7 +781,23 @@ mod tests {
         installed();
         assert_eq!(Locale::for_language("de").text("ui.no_such_message"), "ui.no_such_message");
         assert_eq!(Locale::for_language("de").label("original unknown caption"), "original unknown caption");
-        assert_eq!(tr("ui.no_such_message"), "ui.no_such_message");
+        assert_eq!(tr_by_id("ui.no_such_message"), "ui.no_such_message");
+    }
+
+    /// Catalogs without tables (another host's, made with `Catalog::new`) answer a numbered
+    /// message as they answer its id.
+    #[test]
+    fn a_numbered_message_reads_from_catalogs_without_tables() {
+        installed();
+        let de = Locale::for_language("de");
+        let msg = |id| Msg::of(id).unwrap();
+        assert_eq!(de.tr(msg("ui.cancel")), "Abbrechen");
+        assert_eq!(de.tr(msg("ui.only_english")), "Only in English");
+        assert_eq!(de.fill(Filled::checked(msg("dialog.selected_count"), [("count", "2")])), "2 ausgewählt");
+        assert!(Msg::of("ui.no_such_message").is_none());
+        // Numbered among other ids: nothing says which message it is but the id the build kept.
+        assert_eq!(de.tr(Msg::checked(0, 1, "ui.kept")), "ui.kept");
+        assert_eq!(de.tr(Msg::checked(0, 1, "")), "");
     }
 
     #[test]
@@ -479,12 +832,12 @@ mod tests {
         {
             let _de = scope("de");
             assert_eq!(language(), "de");
-            assert_eq!(tr("ui.cancel"), "Abbrechen");
+            assert_eq!(tr_by_id("ui.cancel"), "Abbrechen");
             assert_eq!(tr_label("Profile"), "Profil");
             {
                 let _labels = resolved_labels();
                 assert_eq!(tr_label("Profile"), "Profile");
-                assert_eq!(tr("ui.cancel"), "Abbrechen", "stable catalog messages remain translated");
+                assert_eq!(tr_by_id("ui.cancel"), "Abbrechen", "stable catalog messages remain translated");
             }
             assert_eq!(tr_label("Profile"), "Profil");
             {
@@ -495,7 +848,7 @@ mod tests {
             assert_eq!(format("dialog.selected_count", &[("count", "3")]), "3 ausgewählt");
         }
         assert_eq!(language(), "en");
-        assert_eq!(tr("ui.cancel"), "Cancel");
+        assert_eq!(tr_by_id("ui.cancel"), "Cancel");
     }
 
     #[test]
@@ -530,5 +883,43 @@ mod tests {
         each_english_message(|id, _| ids.push(id.to_string()));
         assert!(ids.iter().any(|id| id == "ui.cancel"));
         assert_eq!(ids.len(), ENGLISH.messages().len());
+    }
+
+    /// `SHARED` lists every file of `locales/` once, sorted, each a catalogue of texts, so a host
+    /// merging it misses no language the shared crates have.
+    #[test]
+    fn shared_lists_every_shared_catalogue() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.path().file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).map(str::to_owned))
+            .collect();
+        files.sort();
+        let listed: Vec<String> = SHARED.iter().map(|(id, _)| (*id).to_owned()).collect();
+        let mut sorted = listed.clone();
+        sorted.sort();
+        assert_eq!(listed, sorted, "SHARED is sorted by language id");
+        assert_eq!(listed, files, "SHARED lists every file of locales/ and only those");
+        for (id, json) in SHARED {
+            let messages: Messages = serde_json::from_str(json).unwrap_or_else(|e| panic!("locales/{id}.json: {e}"));
+            assert!(!messages.is_empty(), "locales/{id}.json has messages");
+            assert_eq!(std::fs::read_to_string(dir.join(format!("{id}.json"))).unwrap().replace("\r\n", "\n"), json.replace("\r\n", "\n"));
+        }
+        assert_eq!(shared_catalogue("en"), Some(SHARED_ENGLISH));
+        assert_eq!(shared_catalogue("xx"), None);
+    }
+
+    /// Merging keeps the host's own text for an id both have, and names it.
+    #[test]
+    fn merge_shared_adds_the_shared_messages_and_names_the_repeats() {
+        let english: Messages = serde_json::from_str(SHARED_ENGLISH).unwrap();
+        let (repeated, _) = english.iter().next().unwrap();
+        let mut host = Messages::from([(repeated.clone(), "the host's".to_owned()), ("host.own".to_owned(), "Own".to_owned())]);
+        assert_eq!(merge_shared("en", &mut host), vec![repeated.clone()]);
+        assert_eq!(host[repeated], "the host's");
+        assert_eq!(host.len(), english.len() + 1);
+        let mut none = Messages::new();
+        assert!(merge_shared("xx", &mut none).is_empty() && none.is_empty());
     }
 }
