@@ -446,6 +446,113 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
     Ok(GapRepairOutcome::Healed(Box::new(out), gap_repair))
 }
 
+/// What [`repair_seam_defects`] did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeamDefectHeal {
+    /// Multi-turn wound faces whose unused domain end was extended off coincidence.
+    pub extended_wound_faces: usize,
+    /// Periodic faces whose seam was rotated into an uncovered boundary gap.
+    pub rotated_faces: usize,
+    /// Full-period or blocked faces split cleanly along a seam.
+    pub split_faces: usize,
+    /// Failed tests before and after the seam heal.
+    pub failed: [usize; 2],
+    /// For each face of the healed part, the source face index before the edit.
+    pub face_source: Vec<usize>,
+    /// SMLib's check of the healed body (`None` when it passes).
+    pub check: Option<CheckFailure>,
+}
+
+/// Result of attempting periodic/multi-turn seam repair on a `Body`.
+pub(crate) enum SeamRepairOutcome {
+    Healed(Box<Body>, SeamDefectHeal),
+    Unchanged,
+}
+
+/// Repairs periodic seam crossings, missing seam edges, near-miss seams, and coincident
+/// multi-turn wound surface boundaries on `body` with zero tolerance growth.
+pub(crate) fn repair_seam_defects(body: &Body, own: Option<&CheckFailure>) -> Result<SeamRepairOutcome> {
+    let Some(form) = body.ops_body() else {
+        return Ok(SeamRepairOutcome::Unchanged);
+    };
+    let (ops, order) = &*form;
+    let heal = || solidcore_ops::heal::heal_seam_defects(ops, order);
+    let healed = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, heal),
+        None => heal(),
+    };
+    let (healed, report) = healed.map_err(|e| match e {
+        solidcore_ops::Error::Cancelled => KernelError::Heal(HealFailure::Stopped),
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("seam heal: {m}")),
+        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
+    })?;
+    let Some(healed) = healed else {
+        log::debug!(
+            target: "repair",
+            "seam heal not kept: {:?} ({} refused: {:?})",
+            report.why_not,
+            report.refused.len(),
+            report.refused,
+        );
+        return Ok(SeamRepairOutcome::Unchanged);
+    };
+    let Some(before) = report.before.as_ref() else {
+        log::debug!(target: "repair", "seam heal not kept: no check of the body decided it");
+        return Ok(SeamRepairOutcome::Unchanged);
+    };
+    let out = Body::from_record(healed.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    if let Some(refused) = out.smlib_refusal() {
+        log::debug!(target: "repair", "seam heal not kept: SMLib refuses the healed body: {}", refused.why);
+        return Ok(SeamRepairOutcome::Unchanged);
+    }
+    let check = crate::validation::failing_check(&out).map_err(|e| match e {
+        e @ KernelError::Internal(_) => e,
+        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the seam-healed body: {e}"))),
+    })?;
+    if let Some(why) = worse(before, check.as_ref()) {
+        log::debug!(target: "repair", "seam heal not kept: {why}");
+        return Ok(SeamRepairOutcome::Unchanged);
+    }
+    let checked;
+    let own = if check.is_some() || before.failures == 0 {
+        match own {
+            Some(own) => Some(own),
+            None => {
+                checked = crate::validation::failing_check(body).map_err(|e| match e {
+                    e @ KernelError::Internal(_) => e,
+                    _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+                    e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
+                })?;
+                checked.as_ref()
+            }
+        }
+    } else {
+        None
+    };
+    if before.failures == 0 && own.is_none() {
+        log::debug!(target: "repair", "seam heal not kept: SMLib's check passes the body");
+        return Ok(SeamRepairOutcome::Unchanged);
+    }
+    if check.is_some()
+        && let Some(why) = own.map_or(Some("SMLib's check passes the body".to_string()), |own| worse_than(own, check.as_ref()))
+    {
+        log::debug!(target: "repair", "seam heal not kept: {why}");
+        return Ok(SeamRepairOutcome::Unchanged);
+    }
+    let before_failures = if before.failures > 0 { before.failures } else { own.map_or(0, |o| o.failures) };
+    let seam_heal = SeamDefectHeal {
+        extended_wound_faces: report.extended_wound_faces,
+        rotated_faces: report.rotated_faces,
+        split_faces: report.split_faces,
+        failed: [before_failures, check.as_ref().map_or(0, |c| c.failures)],
+        face_source: healed.face_source,
+        check,
+    };
+    Ok(SeamRepairOutcome::Healed(Box::new(out), seam_heal))
+}
+
 /// Whether the token over this thread's work is stopped.
 fn stopped() -> bool {
     solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
@@ -561,5 +668,154 @@ mod tests {
         assert!(worse_than(&own, Some(&failed(&[("SmLoop::Test #2 Bad Loop Orient", 1)]))).is_some_and(|w| w.contains("SmLoop::Test #2")));
         assert!(worse_than(&own, Some(&failed(&[("SmFace::Test #34 Face has", 2)]))).is_some_and(|w| w.contains("SmFace::Test #34")));
         assert!(worse_than(&own, Some(&failed(&[("SmEdge::Test #7 Bad Edge Length", 3)]))).is_some_and(|w| w.contains("SmEdge::Test #7")));
+    }
+
+    #[test]
+    fn repair_seam_defects_clears_near_miss_periodic_seam_on_repair() {
+        use solidcore_record::brep::{
+            Brep as Record, Curve, Curve2, Edge, EdgeUseRef, Face, Frame, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface, Vertex,
+        };
+        use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, SQRT_2, TAU};
+
+        let tol = 1e-4;
+        let r = 4.0;
+        let h = 5.0;
+        let seam_angle = -1e-5_f64;
+        let p_at = |a: f64, z: f64| [r * a.cos(), r * a.sin(), z];
+        let (sa, ca) = seam_angle.sin_cos();
+        let cyl_frame = Frame { origin: [0.0, 0.0, 0.0], x_axis: [ca, sa, 0.0], y_axis: [-sa, ca, 0.0] };
+        let z_axis = [0.0, 0.0, 1.0];
+        let ring = [
+            ([r, 0.0], 1.0),
+            ([r, r], FRAC_1_SQRT_2),
+            ([0.0, r], 1.0),
+            ([-r, r], FRAC_1_SQRT_2),
+            ([-r, 0.0], 1.0),
+            ([-r, -r], FRAC_1_SQRT_2),
+            ([0.0, -r], 1.0),
+            ([r, -r], FRAC_1_SQRT_2),
+            ([r, 0.0], 1.0),
+        ];
+        let pt = |lx: f64, ly: f64, lz: f64, w: f64| -> [f64; 4] { [(lx * ca - ly * sa) * w, (lx * sa + ly * ca) * w, lz * w, w] };
+        let _ = z_axis;
+        let cyl_nurbs = Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            v_knots: vec![0.0, 0.0, h, h],
+            homogeneous: ring.into_iter().map(|([lx, ly], w)| vec![pt(lx, ly, 0.0, w), pt(lx, ly, h, w)]).collect(),
+        };
+        let quarter_u = |delta: f64| -> f64 {
+            let wrapped = delta.rem_euclid(TAU);
+            let q = (wrapped / FRAC_PI_2).floor().min(3.0);
+            let phi = wrapped - q * FRAC_PI_2;
+            if phi < 1e-12 {
+                return q;
+            }
+            if (FRAC_PI_2 - phi) < 1e-12 {
+                return q + 1.0;
+            }
+            let tan_phi = phi.tan();
+            let b = SQRT_2 * (1.0 - tan_phi);
+            let s = 0.5 * (-b + (b * b + 4.0 * tan_phi).sqrt());
+            q + s / (1.0 + s)
+        };
+        let arc_nurbs = |z: f64| -> Curve {
+            let half = 0.5 * FRAC_PI_2;
+            let w1 = half.cos();
+            let mid_r = r / w1;
+            let mid_x = mid_r * half.cos();
+            let mid_y = mid_r * half.sin();
+            Curve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, FRAC_PI_2, FRAC_PI_2, FRAC_PI_2],
+                homogeneous: vec![[r, 0.0, z, 1.0], [mid_x * w1, mid_y * w1, z * w1, w1], [0.0, r, z, 1.0]],
+            }
+        };
+        let n_pc = 16usize;
+        let arc_pcurve = |z: f64| -> Curve2 {
+            let mut knots = vec![0.0, 0.0];
+            for i in 1..n_pc {
+                knots.push(FRAC_PI_2 * (i as f64 / n_pc as f64));
+            }
+            knots.extend([FRAC_PI_2, FRAC_PI_2]);
+            let points = (0..=n_pc)
+                .map(|i| {
+                    let a = FRAC_PI_2 * (i as f64 / n_pc as f64);
+                    [quarter_u(a - seam_angle), z]
+                })
+                .collect();
+            Curve2::Spline { knots, points }
+        };
+        let u0 = quarter_u(0.0 - seam_angle);
+        let u1 = quarter_u(FRAC_PI_2 - seam_angle);
+        let line_pc = |p: [f64; 2], q: [f64; 2]| Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![p, q] };
+        let rec = Record {
+            version: solidcore_record::brep::VERSION,
+            tolerance: tol,
+            vertices: vec![
+                Vertex { point: p_at(0.0, 0.0), tolerance: tol },
+                Vertex { point: p_at(FRAC_PI_2, 0.0), tolerance: tol },
+                Vertex { point: p_at(FRAC_PI_2, h), tolerance: tol },
+                Vertex { point: p_at(0.0, h), tolerance: tol },
+            ],
+            edges: vec![
+                Edge {
+                    vertices: [0, 1],
+                    interval: [0.0, FRAC_PI_2],
+                    tolerance: tol,
+                    curve: Curve::Circle { frame: Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r },
+                    nurbs: Some(arc_nurbs(0.0)),
+                    uses: vec![EdgeUseRef { face: 0, r#loop: 0, position: 0, upper: false }],
+                },
+                Edge {
+                    vertices: [1, 2],
+                    interval: [0.0, 1.0],
+                    tolerance: tol,
+                    curve: Curve::Line { start: p_at(FRAC_PI_2, 0.0), end: p_at(FRAC_PI_2, h) },
+                    nurbs: None,
+                    uses: vec![EdgeUseRef { face: 0, r#loop: 0, position: 1, upper: false }],
+                },
+                Edge {
+                    vertices: [3, 2],
+                    interval: [0.0, FRAC_PI_2],
+                    tolerance: tol,
+                    curve: Curve::Circle { frame: Frame { origin: [0.0, 0.0, h], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r },
+                    nurbs: Some(arc_nurbs(h)),
+                    uses: vec![EdgeUseRef { face: 0, r#loop: 0, position: 2, upper: true }],
+                },
+                Edge {
+                    vertices: [0, 3],
+                    interval: [0.0, 1.0],
+                    tolerance: tol,
+                    curve: Curve::Line { start: p_at(0.0, 0.0), end: p_at(0.0, h) },
+                    nurbs: None,
+                    uses: vec![EdgeUseRef { face: 0, r#loop: 0, position: 3, upper: true }],
+                },
+            ],
+            faces: vec![Face {
+                surface: Surface::Cylinder { frame: cyl_frame, radius: r },
+                nurbs: Some(cyl_nurbs),
+                domain: [[0.0, 4.0], [0.0, h]],
+                loops: vec![Loop::Edges {
+                    edges: vec![
+                        OrientedEdge { edge: 0, forward: true, pcurve: arc_pcurve(0.0) },
+                        OrientedEdge { edge: 1, forward: true, pcurve: line_pc([u1, 0.0], [u1, h]) },
+                        OrientedEdge { edge: 2, forward: false, pcurve: arc_pcurve(h) },
+                        OrientedEdge { edge: 3, forward: false, pcurve: line_pc([u0, 0.0], [u0, h]) },
+                    ],
+                }],
+            }],
+            shells: vec![Shell::Faces { faces: vec![OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+            regions: vec![Region { shells: vec![0], void: false }],
+        };
+        let body = Body::from_record(rec).unwrap();
+        let before = crate::validation::failing_check(&body).unwrap().expect("expected seam failure");
+        assert!(before.tests.iter().any(|t| t.name.contains("Test #36")));
+
+        let outcome = repair_seam_defects(&body, Some(&before)).unwrap();
+        let SeamRepairOutcome::Healed(repaired, seam_heal) = outcome else {
+            panic!("expected seam defects repaired");
+        };
+        assert_eq!(seam_heal.rotated_faces, 1);
+        assert_eq!(seam_heal.failed[1], 0);
+        assert_eq!(crate::validation::failing_check(&repaired).unwrap(), None);
     }
 }

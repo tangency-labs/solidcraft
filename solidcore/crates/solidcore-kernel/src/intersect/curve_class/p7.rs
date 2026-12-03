@@ -3959,9 +3959,25 @@ fn ruling_frame(
     if !(length > 0.0 && length.is_finite()) {
         return Ok(None);
     }
-    let direction = line / length;
+    // Short intervals at large coordinates lose digits in `(p2 - p0) / length`; take the unit
+    // direction from the analytic derivative at the midpoint (which cancels the surface origin
+    // before subtracting) when available, and check collinearity against it.
+    let direction = match ignored(seam.evaluate(k, domain.mid(), 1, false, false))?
+        .and_then(|d| d.get(1).copied())
+        .and_then(|t| t.unitize().ok())
+    {
+        Some(t) => {
+            if t.dot(line) >= 0.0 {
+                t
+            } else {
+                -t
+            }
+        }
+        None => line / length,
+    };
     let scale = 1.0 + length;
-    let straight = (p1 - p0).cross(direction).length() <= MARGIN * scale;
+    let straight = (p1 - p0).cross(direction).length() <= MARGIN * scale
+        && line.cross(direction).length() <= MARGIN * scale;
     let same_normal = (n1 - n0).length() <= MARGIN && (n2 - n0).length() <= MARGIN;
     let normal_length = n0.length();
     if !(straight
@@ -4976,6 +4992,44 @@ mod tests {
         let uv = seam.uv_curve().clone();
         let domain = seam.natural_interval();
         assert!(ruling_frame(&k, &Curve::from(seam), &uv, &surface, domain)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn short_cone_seam_at_large_offset_gets_ruling_frame() {
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let origin = Point3::new(10.0, 20.0, 30.0);
+        let mut cone = Cone::new_bounded(
+            origin,
+            Vec3::X,
+            Vec3::Y,
+            1.5,
+            2.5,
+            0.0,
+            360.0,
+            4.0,
+            false,
+            false,
+            false,
+        );
+        cone.make_nurb(&k).unwrap();
+        let surface = Surface::from(cone);
+        let seam = surface
+            .create_seam_curve(&k, SurfParamType::U, true)
+            .unwrap()
+            .unwrap();
+        let uv = seam.uv_curve().clone();
+        let full = seam.natural_interval();
+        let curve = Curve::from(seam);
+        // Short 4e-3 sub-interval on the cone seam at offset coordinates: chord (p2 - p0)
+        // loses origin precision, while analytic derivative direction preserves orthogonality.
+        let mid = full.mid();
+        let domain = Extent1d::from_min_max(mid, mid + 0.004);
+        assert!(ruling_frame(&k, &curve, &uv, &surface, domain)
             .unwrap()
             .is_some());
     }
