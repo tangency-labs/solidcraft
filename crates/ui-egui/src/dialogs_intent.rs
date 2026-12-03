@@ -28,7 +28,8 @@ use crate::{
     SolveApp,
     dialogs::Kind,
     selection::{EDGES, FACES, SelInput},
-    ui_kit::choice_row,
+    dialogs::tool_body::ToolBody,
+    tool_form::Field,
     viewport::Proj,
 };
 
@@ -54,24 +55,22 @@ pub fn title() -> &'static str {
     "ui.intent_title"
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Intent) -> bool {
-    choice_row(
-        ui,
-        tr!(app, "ui.intent.pick_sets"),
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, c: &mut Intent) -> bool {
+    host.show([Field::choice(
         "intent_state",
+        tr!(app, "ui.intent.pick_sets"),
         &mut c.state,
         &[tr!(app, "ui.intent.next"), tr!(app, "ui.intent.auto"), tr!(app, "ui.intent.on"), tr!(app, "ui.intent.off")],
-    );
+    )]);
     let mode = app.session.doc.fabrication_mode();
     // A print bridge's style is a value of the FDM process.
     if mode == solidcraft_engine::doc::FabricationMode::Fdm {
-        choice_row(
-            ui,
-            tr!(app, "ui.intent.item_style"),
+        host.show([Field::choice(
             "intent_style",
+            tr!(app, "ui.intent.item_style"),
             &mut c.style,
             &[tr!(app, "ui.intent.style_keep"), tr!(app, "ui.intent.style_criss_cross"), tr!(app, "ui.intent.style_floor")],
-        );
+        )]);
     }
     let shown_now = computed(app);
     let overlays = &shown_now.overlays;
@@ -82,7 +81,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Intent) -> bool {
     } else {
         tr!(app, "ui.intent.found", found = &overlays.found.to_string(), active = &overlays.active.to_string())
     };
-    crate::ui_kit::text(ui, &message, crate::ui_kit::Text::Hint("intent_found"));
+    host.show([Field::hint("intent_found", &message)]);
     false
 }
 
