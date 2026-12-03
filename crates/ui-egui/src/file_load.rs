@@ -1075,6 +1075,10 @@ fn start(app: &mut SolveApp) {
     } else {
         Session::default()
     };
+    // Save the positions shown by a motion preview, as the direct export does.
+    if request.kind == Kind::ExportMesh {
+        scratch.pending_poses.clone_from(&app.session.pending_poses);
+    }
     // A view DXF without planes of its own is cut by the Section Analysis on show (#22913).
     if request.kind == Kind::ExportDxf {
         scratch.set_section_state(app.session.section_state());
