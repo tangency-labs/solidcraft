@@ -733,7 +733,7 @@ mod tests {
     #[test]
     fn a_3d_curve_follows_its_formulas_within_the_tolerance() {
         let vals = BTreeMap::new();
-        let e = eq3("10 * cos(t)", "10 * sin(t)", "t / 2", "0", "4 * pi");
+        let e = with_radians(eq3("10 * cos(t)", "10 * sin(t)", "t / 2", "0", "4 * pi"));
         let fit = fit3(&vals, &e).unwrap();
         assert!(!fit.closed);
         assert!(fit.deviation <= DEFAULT_TOLERANCE, "{}", fit.deviation);
@@ -750,7 +750,7 @@ mod tests {
     #[test]
     fn a_3d_curve_that_ends_where_it_starts_closes() {
         let vals = BTreeMap::new();
-        let fit = fit3(&vals, &eq3("12 * cos(t)", "12 * sin(t)", "5", "0", "2 * pi")).unwrap();
+        let fit = fit3(&vals, &with_radians(eq3("12 * cos(t)", "12 * sin(t)", "5", "0", "2 * pi"))).unwrap();
         assert!(fit.closed);
         assert_eq!(fit.points.first(), fit.points.last());
         assert!(fit.deviation <= DEFAULT_TOLERANCE);

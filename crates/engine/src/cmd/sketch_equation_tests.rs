@@ -518,14 +518,14 @@ fn giving_z_makes_a_3d_curve_and_the_explicit_form_turns_it_back() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.options", json!({"sketch_3d": true}));
-    let r = run(&mut s, "sketch.equation_curve", json!({"x": "10 * cos(t)", "y": "10 * sin(t)", "start": 0, "end": "2 * pi"}));
+    let r = run(&mut s, "sketch.equation_curve", json!({"x": "10 * cos(360 * t)", "y": "10 * sin(360 * t)", "start": 0, "end": 1}));
     assert_eq!(r["closed"], true, "{r}");
     let plane = r["curve"].as_str().unwrap().to_string();
     // Giving z makes a 3D curve: a new id, and the plane curve and its points go.
     let r = run(
         &mut s,
         "sketch.equation_curve.edit",
-        json!({"curve": plane, "x": "10 * cos(t)", "y": "10 * sin(t)", "z": "5", "start": 0, "end": "2 * pi"}),
+        json!({"curve": plane, "x": "10 * cos(360 * t)", "y": "10 * sin(360 * t)", "z": "5", "start": 0, "end": 1}),
     );
     let wire = r["curve"].as_str().unwrap().to_string();
     assert_ne!(wire, plane, "{r}");
@@ -553,11 +553,11 @@ fn clearing_z_in_the_window_makes_the_curve_a_plane_one_again() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.options", json!({"sketch_3d": true}));
-    let r = run(&mut s, "sketch.equation_curve", json!({"x": "10 * cos(t)", "y": "10 * sin(t)", "z": "5", "start": 0, "end": "2 * pi"}));
+    let r = run(&mut s, "sketch.equation_curve", json!({"x": "10 * cos(360 * t)", "y": "10 * sin(360 * t)", "z": "5", "start": 0, "end": 1}));
     let wire = r["curve"].as_str().unwrap().to_string();
     let f = s.doc.find_feature("S").unwrap().id;
     // Leaving z out keeps it: the same curve, still a 3D one.
-    let r = run(&mut s, "sketch.equation_curve.edit", json!({"curve": wire, "end": "2 * pi"}));
+    let r = run(&mut s, "sketch.equation_curve.edit", json!({"curve": wire, "end": 1}));
     assert_eq!(r["curve"].as_str(), Some(wire.as_str()), "{r}");
     assert!(s.doc.sketch(f).unwrap().wire_index(&wire).is_some());
     // An empty z row removes it: a new plane curve, and the 3D one is gone.
