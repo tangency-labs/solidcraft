@@ -863,6 +863,15 @@ fn end_plate_dialog_and_window_keep_clear_of_history() {
     open_window(&mut h);
     let window = canvas(&h, "window").1.window_rect.unwrap();
     assert!(window.bottom() <= history.top(), "the window {window:?} ends above History {history:?}");
+    // While the window is open the button says Close Edit Plate…, keeps its size and closes it.
+    let open = crate::scenario::rect_of("end_plate:edit_plate").expect("Close Edit Plate…");
+    assert!(h.widget("Close Edit Plate…").is_some(), "the button says Close Edit Plate…");
+    assert_eq!(open.size(), button.size(), "the button keeps its size");
+    h.step(&json!({"click": [open.center().x, open.center().y]})).unwrap();
+    h.frames(2);
+    assert!(!canvas(&h, "closed").1.window, "Close Edit Plate… closes the window");
+    assert!(h.widget("Edit Plate…").is_some(), "and says Edit Plate… again");
+    open_window(&mut h);
     assert_eq!(canvas(&h, "snap").1.snap, Grid::Coarse);
     let at = h.widget("1 mm").expect("the Snap switch");
     h.step(&json!({"click": at})).unwrap();

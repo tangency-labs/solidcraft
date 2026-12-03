@@ -778,12 +778,15 @@ fn hole_label(k: &EndPlate, vals: &Vals) -> Option<String> {
     (n > 0).then(|| if slot > 0.0 { format!("{round} · {} {}", tr!("ui.end_plate.slot"), fmt(slot)) } else { round })
 }
 
-/// Edit Plate…, centred across `width`, as large as the dialog's OK and Cancel: whether it was
-/// clicked.
-fn edit_plate_button(app: &SolveApp, ui: &mut egui::Ui, width: f32) -> bool {
+/// Edit Plate…, or Close Edit Plate… while the window is `open`, centred across `width`, as high as
+/// the dialog's OK and Cancel and as wide as the longer label, so it keeps its width when the label
+/// changes: whether it was clicked.
+fn edit_plate_button(app: &SolveApp, ui: &mut egui::Ui, width: f32, open: bool) -> bool {
     let t = Tokens::get();
-    let label = tr!(app, "ui.end_plate.edit_plate");
-    let text = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(t.font_label), t.text).size().x;
+    let (edit, close) = (tr!(app, "ui.end_plate.edit_plate"), tr!(app, "ui.end_plate.close_edit_plate"));
+    let wide = |s: &str| ui.painter().layout_no_wrap(s.to_string(), FontId::proportional(t.font_label), t.text).size().x;
+    let text = wide(edit).max(wide(close));
+    let label = if open { close } else { edit };
     let size = vec2((text + 2.0 * t.space_12).min(width), t.form_button_height);
     let (row, _) = ui.allocate_exact_size(vec2(width, size.y), Sense::hover());
     let rect = Rect::from_center_size(row.center(), size);
@@ -800,7 +803,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     let section = section(k.inspect.as_ref());
     let vals = app.session.doc.evaluation_values();
     let width = ui.available_width();
-    let edit = edit_plate_button(app, ui, width);
+    let edit = edit_plate_button(app, ui, width, k.canvas.window);
     let (rect, response) = ui.allocate_exact_size(vec2(width, width.clamp(240.0, 420.0)), Sense::click());
     k.canvas.preview = Some(rect);
     let view = View::of(&fitted(rect, &k.params, &section, &vals), rect);
@@ -814,7 +817,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
         let at = rect.left_top() + vec2(t.space_8, t.space_8);
         painter.text(at, egui::Align2::LEFT_TOP, label, FontId::monospace(t.font_small), t.dimension);
     }
-    if response.on_hover_cursor(CursorIcon::PointingHand).clicked() || edit {
+    if edit && k.canvas.window {
+        close_window(&mut k.canvas);
+    } else if response.on_hover_cursor(CursorIcon::PointingHand).clicked() || edit {
         k.canvas.window = true;
     }
 }
