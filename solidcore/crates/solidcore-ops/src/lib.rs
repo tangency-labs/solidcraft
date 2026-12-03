@@ -73,7 +73,6 @@ pub mod eval_curve;
 pub mod extend;
 pub mod extended_levels;
 pub mod face_pair;
-pub mod face_rise;
 pub mod face_surface;
 pub mod faceted;
 pub mod faceted_exchange;
@@ -131,7 +130,6 @@ pub use solidcore::eval::ray_spline;
 #[doc(hidden)]
 pub use solidcore::eval::ray_tensor;
 pub mod record_check;
-pub mod region_bound;
 pub mod ruled_strip;
 pub mod section_corners;
 pub mod session;

@@ -3,7 +3,7 @@
 
 use solidcore_ops::{affine as ops, prism};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, LoopArea, LoopPlacement, Matrix, OffsetQuad};
+use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea};
 
 use super::Solidcore;
 
@@ -125,14 +125,6 @@ impl Affine for Solidcore {
         ops::distance_along(origin, direction, point)
     }
 
-    fn region_inward_bound(&self, region: &Region2, at: Vec2, dx: f64, dy: f64) -> Result<f64, AffineRefused> {
-        solidcore_ops::region_bound::region_inward_bound(region, at, dx, dy).map_err(refused)
-    }
-
-    fn region_inward_bound_dotted(&self, region: &Region2, at: Vec2, x: [f64; 3], y: [f64; 3], radial: [f64; 3]) -> Result<f64, AffineRefused> {
-        solidcore_ops::region_bound::region_inward_bound_dotted(region, at, x, y, radial).map_err(refused)
-    }
-
     fn span_along(&self, min: [f64; 3], max: [f64; 3], origin: [f64; 3], direction: [f64; 3]) -> Result<[f64; 2], AffineRefused> {
         ops::span_along(min, max, origin, direction).map_err(refused)
     }
@@ -210,8 +202,12 @@ impl Affine for Solidcore {
         prism::region_extent_along(region, d, eps)
     }
 
-    fn loop_signed_area(&self, lp: &Loop2) -> Result<LoopArea, AffineRefused> {
-        prism::loop_area(lp).map(|a| LoopArea { value: a.value, bound: a.bound }).map_err(AffineRefused)
+    fn loop_signed_area(&self, lp: &Loop2) -> Result<SignedArea, AffineRefused> {
+        prism::loop_area(lp).map(|a| SignedArea { value: a.value, bound: a.bound }).map_err(AffineRefused)
+    }
+
+    fn segment_point(&self, seg: &Seg2, t: f64) -> Vec2 {
+        prism::segment_point(seg, t)
     }
 
     fn loop_crosses_itself(&self, lp: &Loop2, tol: f64) -> Option<bool> {
