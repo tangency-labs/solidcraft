@@ -56,7 +56,10 @@ const TURN: f64 = 2.0 * PI;
 ///    ([`face3::create_uv_trim_curves_notified`]).
 ///
 /// The face keeps its id and its attributes. The caller answers for `turned` being `f`'s
-/// surface turned. A face with no seam edge is given the surface and its seam all the same.
+/// surface turned, or, for a sphere, the same sphere placed about another axis through its
+/// centre and facing the same way (the local operation's `clear_sphere_poles`, which moves
+/// the poles off a moved plane's rim): the same point set either way. A face with no seam
+/// edge is given the surface and its seam all the same.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a face without a surface; those of the steps. On an error

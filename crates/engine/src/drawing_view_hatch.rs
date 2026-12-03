@@ -29,7 +29,7 @@ use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::cutting_line::SectionKind;
 use solidcraft_doc::drawing::hatch::Pattern;
 use solidcraft_doc::drawing::view::Cut;
-use solidcraft_features_drawing::ops::section_reach::{self as section, JogEdge as Drawn};
+use solidcraft_feature_drawing::ops::section_reach::{self as section, JogEdge as Drawn};
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::prelude::*;
@@ -243,7 +243,7 @@ fn offset_hatch_origin(polygons: &[Region2], angle: f64, spacing_mm: f64) -> Vec
         let start = edge.start();
         [start.x, start.y]
     });
-    let [x, y] = solidcraft_features_drawing::ops::section_reach::hatch_origin([normal.x, normal.y], starts, spacing_mm);
+    let [x, y] = solidcraft_feature_drawing::ops::section_reach::hatch_origin([normal.x, normal.y], starts, spacing_mm);
     Vec2::new(x, y)
 }
 
@@ -477,6 +477,8 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
     let tol = body.planar_edges_tolerance();
     let history = traced(body).filter(|_| matches!(telling, CutFaces::Traced | CutFaces::Coplanar(_)));
     let mut out = Vec::new();
+    // One budget for the big spline nets of every face of the body: its faces share edges and curves.
+    let mut nets = solidcraft_kernel::projection::NET_WORK;
     for index in 0..body.face_count() {
         if let CutFaces::Coplanar(parts) = telling
             && let Some(part) = parts.get(&index)
@@ -493,7 +495,7 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
             continue;
         }
         out.push(
-            face_region(body, index, basis, false)
+            face_region(body, index, basis, false, &mut nets)
                 .ok_or_else(|| format!("a cut face's outline does not lie on its plane to within this part's precision ({tol:.3e} mm)"))?,
         );
     }
@@ -502,7 +504,7 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
 
 /// Read the trimmed face in plane coordinates. Exact curves are required before a Boolean;
 /// a spline sampled for the display hatcher cannot define the material on a jog.
-fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool) -> Option<Region2> {
+fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool, nets: &mut usize) -> Option<Region2> {
     let record = body.record();
     let face = record.faces.get(index)?;
     let loops: Vec<&[solidcore_record::brep::OrientedEdge]> = face
@@ -514,7 +516,7 @@ fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool) -> Option<
         })
         .collect();
     let edges: Vec<usize> = loops.iter().flat_map(|l| l.iter().map(|e| e.edge as usize)).collect();
-    let read: BTreeMap<usize, Option<Vec<PlanarPiece>>> = edges.iter().copied().zip(body.planar_edges(basis, &edges)).collect();
+    let read: BTreeMap<usize, Option<Vec<PlanarPiece>>> = edges.iter().copied().zip(body.planar_edges_within(basis, &edges, nets)).collect();
     let rings: Option<Vec<Loop2>> = loops
         .iter()
         .map(|l| {
@@ -539,6 +541,8 @@ fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool) -> Option<
 fn coplanar_faces(uncut: &Body, section: &Body, planes: &[Plane], history: &History) -> Result<BTreeMap<usize, CoplanarFace>, String> {
     let tol = uncut.planar_edges_tolerance();
     let mut parts = BTreeMap::new();
+    // One budget for each body's big spline nets, over all the faces read.
+    let (mut section_nets, mut uncut_nets) = (solidcraft_kernel::projection::NET_WORK, solidcraft_kernel::projection::NET_WORK);
     for (index, face) in history.faces.iter().enumerate() {
         // A face inherited solely from the body contains no newly cut material. A
         // cutter-only face needs no trimming. Only mixed provenance requires a Boolean.
@@ -560,11 +564,11 @@ fn coplanar_faces(uncut: &Body, section: &Body, planes: &[Plane], history: &Hist
         if own.is_empty() {
             continue;
         }
-        let read = |body: &Body, face| {
-            face_region(body, face, plane, true).ok_or_else(|| "a coplanar section face has an outline that cannot be read exactly".to_owned())
+        let read = |body: &Body, face, nets: &mut usize| {
+            face_region(body, face, plane, true, nets).ok_or_else(|| "a coplanar section face has an outline that cannot be read exactly".to_owned())
         };
-        let cap = read(section, index)?;
-        let walls = own.into_iter().map(|face| read(uncut, face)).collect::<Result<Vec<_>, _>>()?;
+        let cap = read(section, index, &mut section_nets)?;
+        let walls = own.into_iter().map(|face| read(uncut, face, &mut uncut_nets)).collect::<Result<Vec<_>, _>>()?;
         let material =
             solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(&cap), &walls, solidcraft_kernel::BoolOp::Cut, tol.clamp(1e-9, 1.0))
                 .map_err(|e| format!("the original wall could not be separated from the cut face: {e}"))?;

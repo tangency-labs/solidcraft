@@ -1,6 +1,7 @@
 //! The session's refusals on its edges, typed ([`BlendRefusal`] in
 //! [`SolidError::BlendRefused`]): an edge with no blend (from every preparation), a round
 //! too small to change the part or to build (constant circular rounds, before preparation), a
+//! variable round of a closed edge whose law ends at another radius (before preparation), a
 //! round that cannot end where its edge runs on tangentially and a setback asked for too short
 //! or too long (from `DoFilleting`).
 //!
@@ -9,11 +10,12 @@
 //! ([`SolidError::sm_status`]) and the error info noted. No recursion.
 
 use super::{FilletBody, FilletObject, FilletSession};
-use crate::blend::blend_refusal::{continuation_at, round_too_small, BlendRefusal};
+use crate::blend::blend_refusal::{continuation_at, law_ends_apart, round_too_small, BlendRefusal};
 use crate::blend::fillet_executive::p1::SmoothSequenceAccess;
 use crate::blend::fillet_executive::NoRoomReason;
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+use crate::blend::fillet_standard_solver::p1::FilletLaw;
 use crate::error::{SM_ERR, SM_ERR_INVALID_INPUT};
 use crate::topology::{edge, EdgeId, EdgeuseId};
 use crate::{EntityRef, Kernel, Result};
@@ -113,6 +115,30 @@ impl FilletSession<'_> {
             Some(refusal) => Err(refusal.error(OP, SM_ERR)),
             None => Ok(()),
         }
+    }
+
+    /// The first variable round of `edges` (edge i by `laws[i]`, or `laws[0]` for every edge)
+    /// on a closed edge whose law ends at another radius than it starts at, by more than the
+    /// body's intersection tolerance ([`law_ends_apart`]), refused as
+    /// [`BlendRefusal::LawEndsApart`] with status `SM_ERR` before the edges are prepared.
+    ///
+    /// # Errors
+    /// The refusal; those of [`law_ends_apart`].
+    pub(super) fn refuse_law_ends_apart(
+        &self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        laws: &[FilletLaw],
+    ) -> Result<()> {
+        for (i, &e) in edges.iter().enumerate() {
+            let Some(law) = laws.get(i).or_else(|| laws.first()) else {
+                continue; // no law: the preparation refuses it
+            };
+            if let Some(refusal) = law_ends_apart(k, self.objects.target, e, law)? {
+                return Err(refusal.error(OP, SM_ERR));
+            }
+        }
+        Ok(())
     }
 
     /// `DoFilleting`'s result with its refusal typed, its status unchanged: a Setback's

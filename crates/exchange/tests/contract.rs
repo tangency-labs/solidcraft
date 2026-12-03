@@ -102,6 +102,7 @@ fn a_torus_and_a_cone_are_their_analytic_surfaces() {
             top_radius: "5".into(),
             height: "10".into(),
             operation: Operation::NewBody,
+            references: Vec::new(),
         },
         None,
     )
