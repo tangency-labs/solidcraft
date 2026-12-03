@@ -1512,7 +1512,7 @@ pub fn vertex_ball_reaches(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool
 
 /// How many pairs of boxes a tube clearance proof may ask for, per entity, before it gives up
 /// (and the tube counts as reaching).
-const TUBE_PAIRS: usize = 2048;
+const TUBE_PAIRS: usize = 4096;
 
 /// A piece of an entity that a box can bound: a surface cell or a curve interval.
 #[derive(Clone, Copy)]
@@ -4209,6 +4209,82 @@ mod issue_891_tests {
         assert!(
             edge_tube_reaches_trimmed(&k, &mut b, e_cross).unwrap(),
             "crossing wire edge must reach bottom face"
+        );
+    }
+
+    #[test]
+    fn tube_clears_long_aspect_ratio_bspline_surface() {
+        use crate::curve::line::Line;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        // 100 mm in U x 0.2 mm in V, tilted in Z so the whole-surface bounding box overlaps z = 1.0,
+        // while a local edge at x in [5, 15], z = 1.0 sits 0.7 mm clear of the surface.
+        let net = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.0, 0.2, 0.0, NOW),
+            ],
+            vec![
+                CPoint::new(100.0, 0.0, 2.0, NOW),
+                CPoint::new(100.0, 0.2, 2.0, NOW),
+            ],
+        ];
+        let nurb = NurbSurface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let obstacle = Obstacle::Face {
+            surface: &surface,
+            domain,
+            zone: 1e-4,
+        };
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let clear_line = Line::create_line_segment(
+            3,
+            Vec3::new(5.0, 0.1, 1.0),
+            Vec3::new(15.0, 0.1, 1.0),
+            Some(&interval),
+        )
+        .unwrap();
+        assert!(
+            tube_clears_with(
+                &k,
+                &Curve::from(clear_line),
+                &interval,
+                &obstacle,
+                0.005,
+                true
+            )
+            .unwrap(),
+            "binary splitting along the long 3D axis must clear well within the pair budget"
+        );
+        let touching_line = Line::create_line_segment(
+            3,
+            Vec3::new(5.0, 0.1, 0.2),
+            Vec3::new(15.0, 0.1, 0.2),
+            Some(&interval),
+        )
+        .unwrap();
+        assert!(
+            !tube_clears_with(
+                &k,
+                &Curve::from(touching_line),
+                &interval,
+                &obstacle,
+                0.005,
+                true
+            )
+            .unwrap(),
+            "crossing line must still report intersection"
         );
     }
 }

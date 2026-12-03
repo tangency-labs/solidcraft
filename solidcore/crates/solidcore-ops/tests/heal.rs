@@ -2652,3 +2652,111 @@ fn repair_bad_gaps_rejects_invalid_face_order() {
         Err(solidcore_ops::Error::Argument)
     ));
 }
+
+#[test]
+fn repair_bad_gaps_and_heal_tolerance_defects_unskip_assert_valid_and_fold_hairpin() {
+    // 7-vertex extruded L-block whose bottom-corner edge folds back 5e-5 mm at 1e-7 mm
+    // offset, producing SmFace::Test #34 on top and bottom planar faces, plus a 3e-4 mm
+    // displaced vertex that causes ValidatePointers to skip AssertValid initially.
+    let footprint: [[f64; 2]; 7] = [
+        [-2.0, -2.0],
+        [5.0e-5, -2.0],
+        [5.0e-5, -1.0e-7],
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 10.0],
+        [-2.0, 10.0],
+    ];
+    let mut corners = Vec::with_capacity(14);
+    for &[x, y] in &footprint {
+        corners.push([x, y, 0.0]);
+    }
+    for &[x, y] in &footprint {
+        corners.push([x, y, 10.0]);
+    }
+    let bottom: Vec<usize> = (0..7).rev().collect();
+    let top: Vec<usize> = (7..14).collect();
+    let walls: Vec<[usize; 4]> = (0..7)
+        .map(|i| {
+            let j = (i + 1) % 7;
+            [i, j, 7 + j, 7 + i]
+        })
+        .collect();
+    let mut cycles: Vec<&[usize]> = Vec::with_capacity(9);
+    cycles.push(&bottom);
+    cycles.push(&top);
+    for w in &walls {
+        cycles.push(w);
+    }
+    let mut rec = polyhedron(
+        &corners,
+        &cycles,
+        Tols {
+            body: 1.0e-6,
+            edge: 1.0e-5,
+            vertex: 1.0e-5,
+        },
+    );
+    // Displace a corner far from the hairpin so ValidatePointers fails and skips AssertValid.
+    let v_far = rec
+        .vertices
+        .iter()
+        .position(|v| {
+            (v.point[0] - 10.0).abs() < 1e-9
+                && (v.point[1] - 10.0).abs() < 1e-9
+                && (v.point[2] - 10.0).abs() < 1e-9
+        })
+        .unwrap();
+    rec.vertices[v_far].point[2] += 3.0e-4;
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let skipped = body.check(CheckLevel::All).unwrap();
+    let unskipped = body.check_unskipped(CheckLevel::All).unwrap();
+    assert!(
+        skipped.text.contains("AssertValid skipped"),
+        "{}",
+        skipped.text
+    );
+    assert!(
+        unskipped.failures > skipped.failures,
+        "unskipped check should expose the hidden SmFace::Test #34 failures: skipped={} unskipped={}",
+        skipped.failures,
+        unskipped.failures
+    );
+
+    // Stage 0b clears the pointer defects while exposing the pre-existing #34 failures; comparing
+    // against check_unskipped keeps the repair instead of falsely rejecting it.
+    let (g_opt, g_rep) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2).unwrap();
+    assert!(
+        g_rep.kept,
+        "bad-gap repair should keep when unskipped before had more failures: {g_rep:?}"
+    );
+    let after_gap = g_opt.unwrap();
+    let mid_chk = after_gap.body.check(CheckLevel::All).unwrap();
+    assert!(
+        !mid_chk.text.contains("AssertValid skipped"),
+        "{}",
+        mid_chk.text
+    );
+    assert_eq!(
+        mid_chk.failures, 2,
+        "only the two #34 hairpin faces should remain: {}",
+        mid_chk.text
+    );
+
+    // Stage 0b-post folds both planar hairpins to 0 failures.
+    let order2 = Body::from_record(&after_gap.record, true).unwrap().1;
+    let (h_opt, h_rep) =
+        solidcore_ops::heal::heal_tolerance_defects(&after_gap.body, &order2).unwrap();
+    assert!(
+        h_rep.kept,
+        "tolerance heal should fold the planar hairpins: {h_rep:?}"
+    );
+    let healed = h_opt.unwrap();
+    let final_chk = healed.body.check(CheckLevel::All).unwrap();
+    assert_eq!(
+        final_chk.failures, 0,
+        "expected 0 failures after hairpin fold: {}",
+        final_chk.text
+    );
+}
