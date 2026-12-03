@@ -1082,6 +1082,55 @@ impl StandUpUnknown {
     }
 }
 
+/// How hard a save compresses the saved model, the part of a design file that lets it open
+/// without rebuilding (Preferences, General, Files: "Saved model compression", #19988). Only the
+/// file's size and the time a save takes change; every choice opens the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedModelCompression {
+    /// Deflate level 1: the quickest save and the largest file.
+    Fastest,
+    /// Deflate level 9: the smallest file and the slowest save.
+    Smallest,
+    /// Deflate level 6 (the default). A saved value this version doesn't know reads as this, so
+    /// it is the last variant; [`Self::ALL`] has the order the dropdown shows.
+    #[default]
+    #[serde(other)]
+    Balanced,
+}
+
+impl SavedModelCompression {
+    pub const ALL: [Self; 3] = [Self::Fastest, Self::Balanced, Self::Smallest];
+
+    /// The choice as `ui.prefs`, the saved preferences and the `SavedModelCompression` policy
+    /// spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Fastest => "fastest",
+            Self::Balanced => "balanced",
+            Self::Smallest => "smallest",
+        }
+    }
+
+    /// The message id of the choice's label.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::Fastest => "prefs.saved_model_compression.fastest",
+            Self::Balanced => "prefs.saved_model_compression.balanced",
+            Self::Smallest => "prefs.saved_model_compression.smallest",
+        }
+    }
+
+    /// The level `file.save` takes as `cache_level`.
+    pub fn level(self) -> u8 {
+        match self {
+            Self::Fastest => 1,
+            Self::Balanced => 6,
+            Self::Smallest => 9,
+        }
+    }
+}
+
 /// Where a new Extrude dialog starts its distance (Preferences, Tools: "New extrude distance").
 /// Editing an extrude always keeps its own distance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -4633,6 +4682,11 @@ fn prepare_preferences(
     {
         return Err("`stand_up_unknown` must be ask, note or off".into());
     }
+    if let Some(v) = p.get("saved_model_compression")
+        && !SavedModelCompression::ALL.iter().any(|c| v.as_str() == Some(c.id()))
+    {
+        return Err("`saved_model_compression` must be fastest, balanced or smallest".into());
+    }
     if let Some(v) = p.get("extrude_start")
         && !ExtrudeStart::ALL.iter().any(|c| v.as_str() == Some(c.id()))
     {
@@ -7652,6 +7706,39 @@ mod tests {
             assert_eq!(h.app.preferences, applied);
             assert_eq!(h.app.session.doc.to_json(), doc);
         }
+    }
+
+    /// #19988: "Saved model compression" is a row of General, Files, Balanced by default; the
+    /// dropdown and `ui.prefs` set it, a word that is none of the three is refused, and
+    /// Restore Defaults on the page puts Balanced back.
+    #[test]
+    fn saved_model_compression_is_a_files_preference_balanced_by_default() {
+        use super::SavedModelCompression as Compression;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert_eq!(Compression::ALL.map(Compression::level), [1, 6, 9]);
+        h.call("ui.prefs", json!({"language":"en","open":"General"}));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Balanced);
+        h.app.prefs_window.shell.filter = "Saved model compression".into();
+        h.frames(5);
+        super::reveal_preference(&mut h, "prefs:saved_model_compression");
+        h.step(&json!({"click":{"handle":"prefs:saved_model_compression"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:list:prefs.saved_model_compression.smallest"}})).unwrap();
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Smallest);
+        assert_eq!(h.call("ui.prefs", json!({}))["result"]["saved_model_compression"], json!("smallest"));
+        assert_eq!(h.call("ui.prefs", json!({"saved_model_compression": "fastest"}))["ok"], json!(true));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Fastest);
+        for refused in [json!("best"), json!(9), json!(null)] {
+            let reply = h.call("ui.prefs", json!({"saved_model_compression": refused}));
+            assert_eq!(reply["ok"], json!(false), "{reply}");
+            assert!(reply["error"].as_str().unwrap_or_default().contains("fastest, balanced or smallest"), "{reply}");
+        }
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Fastest);
+        // A value a newer version saved reads as the default instead of losing the preferences.
+        assert_eq!(super::lenient(&json!({"saved_model_compression": "extreme"})).saved_model_compression, Compression::Balanced);
+        super::reset_preferences(&mut h.app.preferences, super::PAGE_GENERAL);
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Balanced);
     }
 
     #[test]
