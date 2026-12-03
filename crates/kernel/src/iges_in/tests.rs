@@ -702,3 +702,38 @@ fn iges_max_bytes_follows_set_max_bytes() {
     assert_eq!(max_bytes(), MAX_IGES_BYTES);
     set_max_bytes(initial);
 }
+
+/// An open sheet of `n` × `n` trimmed bilinear patches, 10 mm square in plan, lifted onto a
+/// shallow bowl so no patch is flat, sewn into one open body on import.
+pub(crate) fn patch_grid_sheet(n: usize) -> Body {
+    let corner = |i: usize, j: usize| -> [f64; 3] {
+        let (x, y) = (i as f64 * 10.0, j as f64 * 10.0);
+        [x, y, 0.002 * (x - 5.0 * n as f64).powi(2) + 0.001 * (y - 3.0 * n as f64).powi(2) + 0.0001 * x * y]
+    };
+    let mut ents: Vec<(i64, i64, String)> = Vec::new();
+    let mut faces = Vec::new();
+    let fmt = |p: [f64; 3]| format!("{:?},{:?},{:?}", p[0], p[1], p[2]);
+    for i in 0..n {
+        for j in 0..n {
+            let (a, b, c, d) = (corner(i, j), corner(i + 1, j), corner(i + 1, j + 1), corner(i, j + 1));
+            ents.push(bilinear_patch(a, b, c, d));
+            let s_de = 2 * ents.len() - 1;
+            let mut lines = Vec::new();
+            for (p0, p1) in [(a, b), (b, c), (c, d), (d, a)] {
+                ents.push((110, 0, format!("{},{}", fmt(p0), fmt(p1))));
+                lines.push(2 * ents.len() - 1);
+            }
+            ents.push((102, 0, format!("4,{}", lines.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))));
+            let comp = 2 * ents.len() - 1;
+            ents.push((142, 0, format!("0,{s_de},0,{comp},2")));
+            let cos = 2 * ents.len() - 1;
+            ents.push((144, 0, format!("{s_de},1,0,{cos}")));
+            faces.push(2 * ents.len() - 1);
+        }
+    }
+    let members = faces.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",");
+    ents.push((308, 0, format!("0,5HSheet,{},{members}", faces.len())));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    imp.bodies.into_iter().next().unwrap().body
+}
