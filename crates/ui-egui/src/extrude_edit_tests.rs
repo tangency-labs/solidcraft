@@ -2313,3 +2313,78 @@ fn editing_a_revolve_can_rename_it_with_the_edit() {
     assert!(h.app.session.doc.find_feature("Collar").is_some());
     assert!(h.app.session.doc.find_feature("Turned").is_none());
 }
+
+/// #18668: a feature can be named in its window as it is made, not only by Extrude.
+#[test]
+fn other_feature_windows_take_a_name_as_the_feature_is_made() {
+    use solidcraft_engine::geom::prelude::*;
+    let top = json!({"faces": [[20, 15, 20]]});
+    let body = json!({"bodies": ["Body1"]});
+    for (command, pick) in [
+        ("solid.fillet", &top),
+        ("solid.chamfer", &top),
+        ("solid.shell", &top),
+        ("solid.offset_face", &top),
+        ("solid.hole", &top),
+        ("solid.mirror", &body),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.run("select.set", pick.clone()).unwrap();
+        // Fillet and chamfer pick an edge of the box: the one along the front of its top.
+        if command == "solid.fillet" || command == "solid.chamfer" {
+            h.frames(2);
+            let at = solidcore_record::Vec3::new(20.0, 0.0, 20.0);
+            let st = h.app.session.world_state().unwrap();
+            let edges = &st.body("Body1").unwrap().mesh().edges;
+            let index = edges.iter().position(|e| e.windows(2).any(|w| at.dist_to_segment(w[0], w[1]) < 1e-9)).expect("an edge there");
+            h.app.session.selection = vec![solidcraft_engine::Sel::Edge { body: "Body1".into(), index, point: at }];
+        }
+        // The face tools take the top of the box.
+        if matches!(command, "solid.shell" | "solid.offset_face" | "solid.hole") {
+            h.frames(2);
+            let st = h.app.session.model.state();
+            let faces = st.body("Body1").unwrap().body.faces(0.01).unwrap();
+            let index = faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.5)).expect("a top face").index;
+            drop(st);
+            let point = solidcore_record::Vec3::new(20.0, 15.0, 20.0);
+            h.app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Body1".into(), index, point }];
+        }
+        h.app.start(command);
+        h.frames(8);
+        let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
+        if command == "solid.mirror" {
+            d.inputs[0].items = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
+            d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
+        }
+        d.extra.insert("feature_edit_name".into(), json!("  Mine "));
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(
+            h.app.dialog.is_none(),
+            "{command}: {:?}",
+            h.app.dialog.as_ref().map(|d| (
+                d.error.clone(),
+                d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>(),
+                crate::dialogs::apply_commands(&h.app, d),
+                h.app.preview.error.clone()
+            ))
+        );
+        assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Mine"), "{command}");
+    }
+}
+
+/// #18668: a name another feature has is refused as the feature is made, and nothing is made.
+#[test]
+fn a_taken_name_is_refused_for_a_new_hole() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let taken = h.app.session.doc.features[0].name.clone();
+    h.app.start("solid.hole");
+    h.frames(4);
+    let d = h.app.dialog.as_mut().expect("the hole window");
+    d.extra.insert("feature_edit_name".into(), json!(taken));
+    let said = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(said.starts_with("another feature is called"), "{said}");
+    assert_eq!(h.app.session.doc.features.len(), 1);
+}

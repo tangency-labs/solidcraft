@@ -1280,16 +1280,20 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
 }
 
 pub(super) fn edit_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
-    if d.editing.is_some()
-        && !matches!(d.kind, Kind::Extrude { .. })
-        && let Some(name) = d.extra.get("feature_edit_name").and_then(Value::as_str)
-    {
-        let mut name = name.to_string();
+    // Editing, the row holds the feature's name. Making one of `names_when_new`, it starts empty.
+    let name = d.extra.get("feature_edit_name").and_then(Value::as_str);
+    if !matches!(d.kind, Kind::Extrude { .. }) && (d.editing.is_some() && name.is_some() || d.editing.is_none() && names_when_new(&d.kind)) {
+        let mut name = name.unwrap_or_default().to_string();
         let enter = render(host, [Field::text("name", "Name", &mut name, "")]);
         d.extra.insert("feature_edit_name".into(), json!(name));
         return enter;
     }
     false
+}
+
+/// The windows besides Extrude whose Name row is shown while the feature is made (#18668).
+pub(super) fn names_when_new(kind: &Kind) -> bool {
+    matches!(kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror { .. } | Kind::OffsetFaces { .. } | Kind::Hole { .. })
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body): empty names it as the
