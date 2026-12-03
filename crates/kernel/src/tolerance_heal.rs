@@ -158,7 +158,7 @@ impl ToleranceHeal {
 /// stands as it was: a heal that did not finish says nothing about the body.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum HealFailure {
-    /// The token over this thread's work ([`solidcore_ops::isolated::stop`]) stopped it.
+    /// The token over this thread's work ([`solidcraft_smlib::stop`]) stopped it.
     #[error("the heal was stopped")]
     Stopped,
     /// The heal, or the check it runs, failed, and this is why.
@@ -172,7 +172,7 @@ pub enum HealFailure {
 /// body SMLib refuses, or whose SMLib check (module docs) fails as many tests as the check
 /// that decided the heal, or some kind of test more often.
 ///
-/// The heal runs under the token over this thread's work ([`solidcore_ops::isolated::stop::token`]),
+/// The heal runs under the token over this thread's work ([`solidcraft_smlib::stop::token`]),
 /// which solidcore-ops polls in its kernel's long loops, as SMLib's own calls do: work stopped
 /// part way stops in the heal too.
 ///
@@ -200,7 +200,7 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
     };
     let (ops, order) = &*form;
     let heal = || solidcore_ops::heal::heal_tolerance_defects(ops, order);
-    let healed = match solidcore_ops::isolated::stop::token() {
+    let healed = match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, heal),
         None => heal(),
     };
@@ -333,7 +333,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
     };
     let (ops, order) = &*form;
     let repair = || solidcore_ops::heal::repair_bad_gaps(ops, order, max_gap);
-    let repaired = match solidcore_ops::isolated::stop::token() {
+    let repaired = match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, repair),
         None => repair(),
     };
@@ -438,7 +438,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
 
 /// Whether the token over this thread's work is stopped.
 fn stopped() -> bool {
-    solidcore_ops::isolated::stop::current().is_some_and(|s| s.is_stopped())
+    solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 
 /// Why the check of the body kept (`after`, `None` when it passes) is not better than the

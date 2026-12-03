@@ -564,7 +564,7 @@ fn a_dot_is_a_dash_one_nanometre_long() {
 
 #[test]
 fn weld_identification_keeps_the_shared_svg_dash_pattern() {
-    use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine, Kind, Style, Weld, WeldSide};
+    use solidcraft_geom::weld::{Convention, IdentificationLine, Kind, Style, Weld, WeldSide};
     let weld = Weld {
         arrow_side: Some(WeldSide { kind: Kind::Fillet, size: None, length_mm: None, intermittent: None, contour: None }),
         other_side: None,

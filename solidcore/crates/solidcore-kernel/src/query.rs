@@ -30,7 +30,6 @@ pub mod edge_turn;
 pub mod exact;
 pub mod face;
 pub mod face_normal_angle;
-pub mod face_rise;
 mod face_surface;
 pub mod faces_continue;
 pub mod flush_contact;
