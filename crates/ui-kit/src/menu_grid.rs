@@ -5,7 +5,7 @@
 use super::popup::record_presentation;
 use super::{Item, Menu, MenuAnchor, MenuOutput, place};
 use crate::{BackingTooltipExt as _, Container, Surface};
-use egui::{Context, Id, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Context, Id, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
 /// A grid cell: the icon twice the size of a list row's, with room around it.
@@ -81,13 +81,13 @@ fn entries(items: &[Item]) -> Vec<Entry<'_>> {
 }
 
 /// Where a grid puts things, relative to its top left: each entry's icon with its (row, column)
-/// for the arrow keys, each group heading (where, how wide, its text), the lines between groups
+/// for the arrow keys, each group heading (where, its size, its text), the lines between groups
 /// side by side (their x), the rules between stacked groups a separator sets apart (their y), and
 /// the whole size.
 #[derive(Debug)]
 pub(crate) struct GridLayout<'a> {
     pub cells: Vec<(Rect, (usize, usize))>,
-    pub headings: Vec<(Pos2, f32, &'a str)>,
+    pub headings: Vec<(Pos2, Vec2, &'a str)>,
     pub separators: Vec<f32>,
     pub rules: Vec<f32>,
     pub size: egui::Vec2,
@@ -95,13 +95,22 @@ pub(crate) struct GridLayout<'a> {
 
 /// Lay out a grid, at most [`GRID_ROWS`] high, growing to the right. `grouped` is each entry's
 /// heading (on the entry that starts its group) and whether a separator stands right before it;
-/// either starts a group. `heading_width` measures a heading as drawn, with its inset. A menu of
+/// either starts a group. `heading_size` measures a heading as drawn, inset and padding included,
+/// wrapped to a width (one line for [`f32::INFINITY`]). A menu of
 /// two or more headed groups puts the groups side by side, each heading over a column of its
 /// icons, [`GROUP_COLUMNS`] across (more for a group too big for three rows or under a wider
 /// heading), when that fits in `room`. Any other menu, or one too wide for the window, fills rows:
 /// [`GRID_COLUMNS`] across, more when that would take over three rows or a heading is wider, fewer
 /// when the window is narrower; a heading starts a new row, and a separator a new row under a rule.
-pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_width: impl Fn(&str) -> f32, room: f32) -> GridLayout<'a> {
+/// A heading wider than even the window allows wraps onto more lines, its row growing to fit.
+/// A group heading as the rows write it, wrapped to `width` (one line when that is infinite).
+fn heading_job_within(heading: &str, width: f32) -> egui::text::LayoutJob {
+    let mut job = Menu::heading_job(heading);
+    job.wrap.max_width = width.max(1.0);
+    job
+}
+
+pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_size: impl Fn(&str, f32) -> Vec2, room: f32) -> GridLayout<'a> {
     let mut groups: Vec<(Option<&'a str>, Vec<usize>)> = Vec::new();
     for (i, (heading, after_separator)) in grouped.iter().enumerate() {
         if heading.is_some() || groups.is_empty() || *after_separator {
@@ -112,7 +121,7 @@ pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_width
         }
     }
     // The columns a heading needs to be read whole: at least two icons' width.
-    let heading_columns = |heading: &str| ((heading_width(heading) / GRID_CELL).ceil() as usize).max(GROUP_COLUMNS);
+    let heading_columns = |heading: &str| ((heading_size(heading, f32::INFINITY).x / GRID_CELL).ceil() as usize).max(GROUP_COLUMNS);
     // Commands under no heading take only as many columns as they fill.
     let group_columns = |heading: Option<&str>, n: usize| n.div_ceil(GRID_ROWS).max(heading.map_or(1, heading_columns));
     let headed = groups.iter().filter(|(h, _)| h.is_some()).count();
@@ -132,7 +141,7 @@ pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_width
                 separators.push(x);
             }
             if let Some(h) = heading {
-                headings.push((pos2(x, 0.0), columns as f32 * GRID_CELL, *h));
+                headings.push((pos2(x, 0.0), vec2(columns as f32 * GRID_CELL, GRID_HEADING), *h));
             }
             for (k, i) in items.iter().enumerate() {
                 let (row, column) = (k / columns, k % columns);
@@ -157,8 +166,10 @@ pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_width
                 y += SEPARATOR_GAP;
             }
             if let Some(h) = heading {
-                headings.push((pos2(0.0, y), columns as f32 * GRID_CELL, *h));
-                y += GRID_HEADING;
+                let w = columns as f32 * GRID_CELL;
+                let height = heading_size(h, w).y.max(GRID_HEADING);
+                headings.push((pos2(0.0, y), vec2(w, height), *h));
+                y += height;
             }
             for (k, i) in items.iter().enumerate() {
                 let (row, column) = (k / columns, k % columns);
@@ -288,8 +299,11 @@ impl Menu {
         let room = (screen.width() - margin.x - 24.0).max(GRID_CELL);
         let grouped: Vec<(Option<&str>, bool)> = entries.iter().map(|e| (e.heading.as_deref(), e.after_separator)).collect();
         let heading_inset = 2.0 * Tokens::get().space_8;
-        let heading_width = |heading: &str| ctx.fonts_mut(|fonts| fonts.layout_job(Menu::heading_job(heading))).size().x + heading_inset;
-        let layout = grid_layout(&grouped, heading_width, room);
+        let heading_size = |heading: &str, width: f32| {
+            let galley = ctx.fonts_mut(|fonts| fonts.layout_job(heading_job_within(heading, width - heading_inset)));
+            galley.size() + vec2(heading_inset, GRID_HEADING - galley.rows.first().map_or(0.0, |row| row.height()))
+        };
+        let layout = grid_layout(&grouped, heading_size, room);
         let width = layout.size.x.max(200.0);
         // Like the rows, the grid scrolls when it would run past the window's bottom (#874).
         let height = layout.size.y.min((screen.height() - margin.y - 16.0).max(GRID_CELL * 2.0));
@@ -321,16 +335,16 @@ impl Menu {
                         let (all, _) = ui.allocate_exact_size(vec2(width, layout.size.y), Sense::hover());
                         let origin = all.left_top() + vec2(inset, 0.0);
                         // Headings as the rows write them, centred over their group's icons. One wider
-                        // than even the window allows starts at its group's left instead, so that it
-                        // reads from its first letter.
-                        for (at, w, heading) in &layout.headings {
-                            let clip = ui.clip_rect().intersect(Rect::from_min_size(origin + at.to_vec2(), vec2(*w, GRID_HEADING)));
-                            let galley = ui.painter().layout_job(Menu::heading_job(heading));
-                            let y = origin.y + at.y + (GRID_HEADING - galley.size().y) / 2.0;
-                            let x = if galley.size().x + 2.0 * t.space_8 > *w {
-                                origin.x + at.x + t.space_8
+                        // than even the window allows wraps onto more lines from its group's left, so
+                        // the whole of it can be read.
+                        for (at, size, heading) in &layout.headings {
+                            let clip = ui.clip_rect().intersect(Rect::from_min_size(origin + at.to_vec2(), *size));
+                            let galley = ui.painter().layout_job(heading_job_within(heading, size.x - heading_inset));
+                            let y = origin.y + at.y + (size.y - galley.size().y) / 2.0;
+                            let x = if galley.size().x + heading_inset > size.x {
+                                origin.x + at.x + heading_inset / 2.0
                             } else {
-                                origin.x + at.x + (w - galley.size().x) / 2.0
+                                origin.x + at.x + (size.x - galley.size().x) / 2.0
                             };
                             ui.painter().with_clip_rect(clip).galley(pos2(x, y), galley, t.form_dim);
                         }
@@ -529,13 +543,23 @@ fn grid_cell(ui: &mut egui::Ui, item: &Item, rect: Rect, id: Id, pin: &GridPin, 
 mod tests {
     use super::*;
 
+    /// A line of a test heading: as tall as the heading row's text.
+    const LINE: f32 = 14.0;
+
     /// A heading as wide as eight points a letter, with its inset.
     fn heading_width(heading: &str) -> f32 {
         heading.len() as f32 * 8.0 + 16.0
     }
 
+    /// A test heading wrapped to `width`, as many lines as its letters need, padded like one line.
+    fn heading_size(heading: &str, width: f32) -> Vec2 {
+        let per_line = (((width - 16.0) / 8.0).floor() as usize).max(1);
+        let lines = heading.len().div_ceil(per_line).max(1);
+        vec2(heading_width(heading).min(width), lines as f32 * LINE + GRID_HEADING - LINE)
+    }
+
     fn layout(grouped: &[(Option<&'static str>, bool)], room: f32) -> GridLayout<'static> {
-        grid_layout(grouped, heading_width, room)
+        grid_layout(grouped, heading_size, room)
     }
 
     fn rows(layout: &GridLayout) -> usize {
@@ -591,14 +615,22 @@ mod tests {
         let long = "Konstruktionslinie";
         let grouped = [(Some(long), false), (None, false), (Some("Arc"), false), (None, false)];
         let side = layout(&grouped, 1000.0);
-        let width = |l: &GridLayout, h: &str| l.headings.iter().find(|(_, _, t)| *t == h).map_or(0.0, |(_, w, _)| *w);
+        let size = |l: &GridLayout, h: &str| l.headings.iter().find(|(_, _, t)| *t == h).map_or(Vec2::ZERO, |(_, s, _)| *s);
+        let width = |l: &GridLayout, h: &str| size(l, h).x;
         assert!(width(&side, long) >= heading_width(long), "{} < {}", width(&side, long), heading_width(long));
         assert_eq!(width(&side, "Arc"), GROUP_COLUMNS as f32 * GRID_CELL, "a short heading keeps two icons' width");
         let stacked = layout(&grouped, 4.0 * GRID_CELL);
         assert!(stacked.separators.is_empty());
         assert!(width(&stacked, long) >= heading_width(long) && stacked.size.x <= 4.0 * GRID_CELL);
+        assert_eq!(size(&stacked, long).y, GRID_HEADING, "a heading that fits keeps one line");
         let narrow = layout(&grouped, 2.0 * GRID_CELL);
         assert_eq!(narrow.size.x, 2.0 * GRID_CELL, "never wider than the window");
+        // Too wide even for the window: the heading wraps, and its row grows to show every line.
+        let wrapped = size(&narrow, long);
+        assert!(wrapped.y > GRID_HEADING, "{wrapped:?}");
+        let (at, _, _) = narrow.headings.iter().find(|(_, _, t)| *t == long).copied().unwrap_or((Pos2::ZERO, Vec2::ZERO, ""));
+        let first_icon = narrow.cells.first().map_or(0.0, |(rect, _)| rect.top());
+        assert!(first_icon >= at.y + wrapped.y, "the icons start below the wrapped heading");
     }
 
     /// A big menu grows to the right rather than past three rows, unless the window is too narrow.
