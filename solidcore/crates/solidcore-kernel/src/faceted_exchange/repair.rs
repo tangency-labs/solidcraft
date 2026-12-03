@@ -1320,9 +1320,10 @@ fn measure(points: &[V3], tris: &[Tri], piece: &[usize]) -> BTreeMap<usize, Piec
 
 /// Which triangles are in a piece that encloses nothing: a sheet doubled onto its own back.
 /// Such a piece is flat: its fill's corners are the sheet's own, so every corner lies in the
-/// plane of its largest facet up to the rounding of the coordinates ([`ROUNDING`] of its
-/// distance from that facet). A solid, however thin, has a corner off that plane by more, and
-/// keeps its fill: there is no thickness below which a solid is taken for a sheet.
+/// plane of its largest facet up to the rounding of the coordinates themselves ([`ROUNDING`]
+/// units in the last place of the largest coordinate in play). A solid, however thin and wide,
+/// that a double can tell from flat keeps its fill: there is no thickness, and no ratio of
+/// thickness to width, below which a solid is taken for a sheet.
 fn flat_pieces(points: &[V3], tris: &[Tri]) -> Vec<bool> {
     let piece = pieces(tris);
     // Each piece's largest facet: its plane (a corner and the unit normal) and its area.
@@ -1345,7 +1346,11 @@ fn flat_pieces(points: &[V3], tris: &[Tri]) -> Vec<bool> {
         if t.iter().any(|c| {
             points.get(*c as usize).is_none_or(|p| {
                 let d = sub(*p, origin);
-                dot(d, n).abs() > ROUNDING * dot(d, d).sqrt()
+                let size = p
+                    .iter()
+                    .chain(&origin)
+                    .fold(dot(d, d).sqrt(), |m, x| m.max(x.abs()));
+                dot(d, n).abs() > ROUNDING * f64::EPSILON * size
             })
         }) {
             off.insert(*of);
@@ -1357,9 +1362,10 @@ fn flat_pieces(points: &[V3], tris: &[Tri]) -> Vec<bool> {
         .collect()
 }
 
-/// How far a corner of a flat piece may lie off its plane, per unit of distance along it: a
-/// million times a double's rounding, and a millionth of the least tilt any repair keeps.
-const ROUNDING: f64 = 1e-9;
+/// How far a corner of a flat piece may lie off its plane, in units in the last place of the
+/// largest coordinate in play: what rounding the corners, the plane's normal and the distance
+/// to it can add up to, with room to spare.
+const ROUNDING: f64 = 1024.0;
 
 /// Facets thinner than this (mm: their least height) are slivers: no printer or mill makes them,
 /// and a solid built over them fails its checks, as their plane is lost in rounding (#25209).
