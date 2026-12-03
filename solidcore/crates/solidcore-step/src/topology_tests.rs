@@ -6817,7 +6817,8 @@ fn the_rest_of_a_sphere_round_a_lens_is_not_left_out() {
         let bound = w.bound(&oes, true, true);
         w.face(&[bound], sphere, true)
     };
-    let faces = [face(&mut w, a, c), face(&mut w, c, b), face(&mut w, b, a)];
+    // The rest first, so it is the first face the new pass would look at.
+    let faces = [face(&mut w, b, a), face(&mut w, a, c), face(&mut w, c, b)];
     let shell = closed_shell(&mut w, &faces);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
     let r = read_solids(&w.file_with_uncertainty(&[solid], 1e-5));
