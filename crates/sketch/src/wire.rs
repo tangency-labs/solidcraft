@@ -3,14 +3,17 @@
 //! They are reference geometry: drawn and usable as paths, not part of profiles or the solver.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use crate::link::{Link, LinkGeom, LinkKind, LinkSource};
 use crate::model::{Result, Sketch, SketchError, in_range3, radius_in_range};
+use crate::wire_solve::{WireConstraintKind, WirePoint};
 
 /// Most points one wire may have.
 pub const MAX_WIRE_POINTS: usize = 100_000;
+/// The default brush diameter in millimetres.
+pub const DEFAULT_INK_DIAMETER: f64 = 1.0;
 
 /// Coordinate meaning of a stored wire and its editable fit points.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,8 +30,10 @@ impl WireSpace {
     /// Coordinate semantics of a retained legacy producer, including a currently lost link.
     pub fn from_legacy_link(link: &Link) -> Self {
         match (&link.kind, &link.source) {
-            (LinkKind::Include, LinkSource::Edge { .. } | LinkSource::SketchCurve { .. })
-            | (_, LinkSource::OnSurface { .. } | LinkSource::Intersection { .. } | LinkSource::Iso { .. }) => Self::Component,
+            (LinkKind::Include, _)
+            | (_, LinkSource::OnSurface { .. } | LinkSource::Intersection { .. } | LinkSource::Iso { .. } | LinkSource::FaceOffset { .. }) => {
+                Self::Component
+            }
             _ => Self::World,
         }
     }
@@ -46,6 +51,16 @@ pub struct WireArc {
     pub end: Vec3,
 }
 
+/// A control point spline drawn in 3D space: the clamped uniform B-spline of `degree` over the
+/// wire's `fit` points, which are its control points. The curve touches only the first and the
+/// last of them; the others pull it towards them. Fewer control points than `degree + 1` lower
+/// the degree to one less than their count, as for a control spline on the sketch plane
+/// ([`crate::curves::bspline_beziers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireControl {
+    pub degree: u8,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Wire {
     pub id: String,
@@ -59,10 +74,20 @@ pub struct Wire {
     /// line; more: a smooth spline). `pts` is made from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fit: Vec<Vec3>,
+    /// Brush stroke diameter in millimetres. Absent on ordinary sketch curves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink_diameter: Option<f64>,
+    /// Custom brush stroke sRGB color. The theme supplies the color when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink_color: Option<[u8; 3]>,
     /// Drawn in a 3D sketch as an exact circular arc: the analytic curve, whose `fit` points
     /// are its three defining points (start, through, end) and whose `pts` are its samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arc: Option<WireArc>,
+    /// Drawn in a 3D sketch as a control point spline: its `fit` points are its control points
+    /// (the curve passes through the first and the last only) and its `pts` are its samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<WireControl>,
     /// A linked curve's exact geometry where its source has one (an included edge or sketch
     /// curve, an intersection curve): record curves end to end along `pts`, in `space`
     /// coordinates. Empty for a curve known only as its points (projected onto a face, iso
@@ -74,7 +99,7 @@ pub struct Wire {
 /// One exact piece of a 3D sketch curve ([`Wire::exact`]): a record curve on its interval.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WireCurve {
-    pub curve: solidcore_record::brep::Curve,
+    pub curve: solidcraft_kernel::api::record::brep::Curve,
     pub interval: [f64; 2],
 }
 
@@ -82,7 +107,7 @@ impl WireCurve {
     /// The piece carried by the rigid motion `point` of points and `vector` of directions (a
     /// placement). `None` for an intersection curve, whose surfaces are not carried here.
     pub fn mapped(&self, point: &impl Fn(Vec3) -> Vec3, vector: &impl Fn(Vec3) -> Vec3) -> Option<WireCurve> {
-        use solidcore_record::brep::{Curve, Frame};
+        use solidcraft_kernel::api::record::brep::{Curve, Frame};
         let a = |q: [f64; 3]| Vec3::new(q[0], q[1], q[2]);
         let b = |v: Vec3| [v.x, v.y, v.z];
         let p = |q: [f64; 3]| b(point(a(q)));
@@ -127,6 +152,20 @@ impl Wire {
         }
         self.exact = self.exact.iter().map(|c| c.mapped(&point, &vector)).collect::<Option<_>>().unwrap_or_default();
     }
+
+    /// A drawn control point spline's exact curve ([`control_curve`]); `None` for any other wire.
+    pub fn control_curve(&self) -> Option<WireCurve> {
+        control_curve(&self.fit, self.control?.degree)
+    }
+
+    /// The samples this drawn spline or line has when its points are `fit`: over them for a
+    /// control point spline, through them otherwise.
+    pub(crate) fn samples_of(&self, fit: &[Vec3]) -> Result<Vec<Vec3>> {
+        match self.control {
+            Some(control) => drawn_control(fit, control.degree),
+            None => drawn_polyline(fit),
+        }
+    }
 }
 
 /// Most fit points of a drawn 3D curve.
@@ -139,8 +178,72 @@ pub fn fit_polyline(fit: &[Vec3]) -> Vec<Vec3> {
     solidcraft_geom::catmull_rom::samples(fit)
 }
 
+/// Fewest control points of a 3D control point spline: two would make a line.
+pub const MIN_CONTROL_POINTS: usize = 3;
+
+/// Polyline samples per knot span of a 3D control point spline.
+const CONTROL_SPAN_SAMPLES: usize = 24;
+
+/// The degree of the control point spline of `degree` over `n` control points.
+fn control_degree(n: usize, degree: u8) -> usize {
+    usize::from(degree).min(n.saturating_sub(1)).max(1)
+}
+
+/// The knots of the clamped uniform B-spline of degree `k` over `n` control points, on [0, 1]:
+/// each end `k + 1` times, and the `n - k` spans between them of equal length.
+fn control_knots(n: usize, k: usize) -> Vec<f64> {
+    let spans = n.saturating_sub(k).max(1);
+    let mut knots = vec![0.0; k + 1];
+    knots.extend((1..spans).map(|i| i as f64 / spans as f64));
+    knots.extend(std::iter::repeat_n(1.0, k + 1));
+    knots
+}
+
+/// The control point spline of `degree` over `ctrl` as its exact curve, on [0, 1]: the clamped
+/// uniform B-spline ([`WireControl`]). `None` for fewer than two control points or degree 0.
+pub fn control_curve(ctrl: &[Vec3], degree: u8) -> Option<WireCurve> {
+    if ctrl.len() < 2 || degree == 0 {
+        return None;
+    }
+    let knots = control_knots(ctrl.len(), control_degree(ctrl.len(), degree));
+    let points = ctrl.iter().map(|p| [p.x, p.y, p.z]).collect();
+    Some(WireCurve { curve: solidcraft_kernel::api::record::brep::Curve::Spline { knots, points }, interval: [0.0, 1.0] })
+}
+
+/// The polyline of the control point spline of `degree` over `ctrl`: each knot span as its
+/// Bézier piece ([`solidcraft_geom::bspline::segment`], the pieces a sweep follows), sampled
+/// evenly, from the first control point to the last. Empty when the spline does not evaluate.
+pub fn control_polyline(ctrl: &[Vec3], degree: u8) -> Vec<Vec3> {
+    control_samples(ctrl, degree).unwrap_or_default()
+}
+
+fn control_samples(ctrl: &[Vec3], degree: u8) -> Option<Vec<Vec3>> {
+    use solidcraft_geom::bspline::{HPoint, bezier_point, segment};
+    let (first, last) = (*ctrl.first()?, *ctrl.last()?);
+    if ctrl.len() < 2 || degree == 0 {
+        return None;
+    }
+    let k = control_degree(ctrl.len(), degree);
+    let knots = control_knots(ctrl.len(), k);
+    let h: Vec<HPoint> = ctrl.iter().map(|p| HPoint::weighted(*p, 1.0)).collect();
+    let mut breaks = knots.clone();
+    breaks.dedup();
+    let mut out = Vec::with_capacity(breaks.len() * CONTROL_SPAN_SAMPLES + 1);
+    out.push(first);
+    for span in breaks.windows(2) {
+        let (a, b) = (*span.first()?, *span.get(1)?);
+        let (_, piece) = segment(k, &knots, &h, a, b).ok()?;
+        for i in 1..=CONTROL_SPAN_SAMPLES {
+            out.push(bezier_point(&piece, i as f64 / CONTROL_SPAN_SAMPLES as f64).project()?);
+        }
+    }
+    // The curve ends on its last control point: the same point, not one rounded beside it.
+    *out.last_mut()? = last;
+    Some(out)
+}
+
 /// Chord-height tolerance (mm) when sampling a drawn 3D arc into `pts`.
-const ARC_TOL: f64 = 1e-3;
+pub(crate) const ARC_TOL: f64 = 1e-3;
 
 /// The circular arc through `start`, `through` and `end` — the three points uniquely define
 /// it — running counter-clockwise about the plane normal from `start` through `through` to
@@ -207,9 +310,22 @@ fn arc_ok(arc: &WireArc, fit: &[Vec3]) -> bool {
         && on_circle(arc.end)
 }
 
+/// Is a saved control point spline consistent: a drawn curve that is nothing else, with a
+/// degree and a count of control points the spline can have?
+fn control_ok(control: &WireControl, w: &Wire) -> bool {
+    control_degree_ok(control.degree)
+        && (MIN_CONTROL_POINTS..=MAX_FIT_POINTS).contains(&w.fit.len())
+        && w.link.is_none()
+        && w.arc.is_none()
+        && w.exact.is_empty()
+}
+
 fn clean(w: &[Vec3]) -> Option<Vec<Vec3>> {
-    if w.len() > MAX_WIRE_POINTS {
+    if w.is_empty() || w.len() > MAX_WIRE_POINTS {
         return None;
+    }
+    if let [p] = w {
+        return in_range3(*p).then(|| vec![*p]);
     }
     let mut out: Vec<Vec3> = Vec::new();
     for p in w {
@@ -247,6 +363,31 @@ pub(crate) fn drawn_polyline(fit: &[Vec3]) -> Result<Vec<Vec3>> {
     Ok(pts)
 }
 
+/// Whether a 3D control point spline may have this degree.
+fn control_degree_ok(degree: u8) -> bool {
+    (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).contains(&usize::from(degree))
+}
+
+/// The samples of a 3D control point spline of `degree` over `ctrl`, the control points checked
+/// first.
+pub(crate) fn drawn_control(ctrl: &[Vec3], degree: u8) -> Result<Vec<Vec3>> {
+    if !(MIN_CONTROL_POINTS..=MAX_FIT_POINTS).contains(&ctrl.len()) {
+        return Err(SketchError::Invalid(format!("a 3D control point spline needs {MIN_CONTROL_POINTS} to {MAX_FIT_POINTS} control points")));
+    }
+    if !control_degree_ok(degree) {
+        return Err(SketchError::Invalid(format!("a 3D control point spline has degree 1 to {}", solidcraft_kernel::api::record::MAX_BEZIER_DEGREE)));
+    }
+    if ctrl.iter().any(|p| !in_range3(*p)) {
+        return Err(SketchError::Invalid("3D point out of range".into()));
+    }
+    if ctrl.windows(2).any(|w| w[0].dist(w[1]) < 1e-9) {
+        return Err(SketchError::Invalid("neighbouring control points of a 3D curve must differ".into()));
+    }
+    control_samples(ctrl, degree)
+        .filter(|pts| pts.iter().all(|p| in_range3(*p)))
+        .ok_or_else(|| SketchError::Invalid("3D spline samples out of range".into()))
+}
+
 impl Sketch {
     fn wire_budget(&self, replacing: Option<&str>, new_count: usize, new_points: usize) -> Result<()> {
         let mut count = new_count;
@@ -278,9 +419,11 @@ impl Sketch {
                 || w.pts.is_empty()
                 || w.pts.len() > MAX_WIRE_POINTS
                 || w.fit.len() > MAX_FIT_POINTS
-                || (w.pts.len() == 1 && w.fit.len() != 1)
+                || w.ink_diameter.is_some_and(|w| !(1e-9..=1e9).contains(&w))
+                || (w.pts.len() == 1 && w.fit.len() != 1 && !(w.fit.is_empty() && w.link.is_some()))
                 || w.pts.iter().chain(&w.fit).any(|p| !in_range3(*p))
                 || w.arc.as_ref().is_some_and(|a| !arc_ok(a, &w.fit))
+                || w.control.as_ref().is_some_and(|c| !control_ok(c, w))
             {
                 return Err(SketchError::Invalid("3D curve arrays, ids or point bounds are invalid".into()));
             }
@@ -319,20 +462,7 @@ impl Sketch {
         }
         let id = if geom.is_empty() {
             let id = self.fresh("j")?;
-            self.links.push(Link {
-                sketch_placements: Vec::new(),
-                id: id.clone(),
-                kind,
-                source,
-                face_name: None,
-                edge_name: None,
-                vertex_name: None,
-                curve_edges: Vec::new(),
-                profile_boundary: Vec::new(),
-                auto_face: false,
-                lost: false,
-                name_dropped: false,
-            });
+            self.links.push(Link::new(id.clone(), kind, source));
             id
         } else {
             self.add_link(kind, source, geom)?
@@ -353,7 +483,7 @@ impl Sketch {
         for (k, pts) in ws.into_iter().enumerate() {
             let wid = match old.get(k) {
                 Some(o) => o.clone(),
-                None => self.fresh("w")?,
+                None => self.fresh(if pts.len() == 1 { "q" } else { "w" })?,
             };
             self.wires.push(Wire {
                 id: wid,
@@ -361,7 +491,10 @@ impl Sketch {
                 space: WireSpace::Component,
                 link: Some(id.to_string()),
                 fit: Vec::new(),
+                ink_diameter: None,
+                ink_color: None,
                 arc: None,
+                control: None,
                 exact: Vec::new(),
             });
         }
@@ -393,7 +526,18 @@ impl Sketch {
         let pts = drawn_polyline(fit)?;
         self.wire_budget(None, 1, pts.len() + fit.len())?;
         let id = self.fresh(if fit.len() == 1 { "q" } else { "w" })?;
-        self.wires.push(Wire { id: id.clone(), pts, space, link: None, fit: fit.to_vec(), arc: None, exact: Vec::new() });
+        self.wires.push(Wire {
+            id: id.clone(),
+            pts,
+            space,
+            link: None,
+            fit: fit.to_vec(),
+            ink_diameter: None,
+            ink_color: None,
+            arc: None,
+            control: None,
+            exact: Vec::new(),
+        });
         Ok(id)
     }
 
@@ -413,7 +557,39 @@ impl Sketch {
         let pts = arc_polyline(&arc, ARC_TOL);
         self.wire_budget(None, 1, pts.len() + fit.len())?;
         let id = self.fresh("w")?;
-        self.wires.push(Wire { id: id.clone(), pts, space, link: None, fit: fit.to_vec(), arc: Some(arc), exact: Vec::new() });
+        self.wires.push(Wire {
+            id: id.clone(),
+            pts,
+            space,
+            link: None,
+            fit: fit.to_vec(),
+            ink_diameter: None,
+            ink_color: None,
+            arc: Some(arc),
+            control: None,
+            exact: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    /// Add a control point spline drawn in a 3D sketch: `ctrl` is its control points in `space`
+    /// (three or more); the wire keeps them, its degree and its samples ([`WireControl`]).
+    pub fn add_drawn_control_in(&mut self, ctrl: &[Vec3], degree: u8, space: WireSpace) -> Result<String> {
+        let pts = drawn_control(ctrl, degree)?;
+        self.wire_budget(None, 1, pts.len() + ctrl.len())?;
+        let id = self.fresh("w")?;
+        self.wires.push(Wire {
+            id: id.clone(),
+            pts,
+            space,
+            link: None,
+            fit: ctrl.to_vec(),
+            ink_diameter: None,
+            ink_color: None,
+            arc: None,
+            control: Some(WireControl { degree }),
+            exact: Vec::new(),
+        });
         Ok(id)
     }
 
@@ -458,7 +634,8 @@ impl Sketch {
             }
             if changed {
                 // An exact arc keeps its analytic form: re-derive it from its three defining
-                // points; a spline keeps its fit-point polyline. Both before any change lands.
+                // points; a spline keeps its polyline, through its fit points or over its
+                // control points. All before any change lands.
                 let (arc, pts) = match w.arc {
                     Some(_) => {
                         let [start, through, end] = fit.as_slice() else {
@@ -468,7 +645,7 @@ impl Sketch {
                             .ok_or_else(|| SketchError::Invalid("a 3D arc's points must differ and not be collinear".into()))?;
                         (Some(arc), arc_polyline(&arc, ARC_TOL))
                     }
-                    None => (None, drawn_polyline(&fit)?),
+                    None => (None, w.samples_of(&fit)?),
                 };
                 changes.push((index, fit, arc, pts));
             }
@@ -489,10 +666,284 @@ impl Sketch {
         self.prune_wire_constraints();
         self.prune_links();
     }
+
+    /// [`Self::break_drawn_wire`] at the points of the curve over `at`, places on `plane`: each
+    /// the nearest point of the curve seen along the plane's normal, on the exact arc for an arc.
+    /// A place over the line past the curve's start or end is refused, as on the sketch plane.
+    pub fn break_drawn_wire_over(&mut self, id: &str, plane: &Plane, at: &[Vec2]) -> Result<Vec<String>> {
+        let w = self.wire_index(id).and_then(|i| self.wires.get(i)).ok_or_else(|| SketchError::Unknown(id.to_string()))?;
+        let mut places = Vec::with_capacity(at.len());
+        for q in at {
+            // An arc's place past an end is judged on its circle, by break_drawn_wire, not on
+            // the chords of its samples: a pick just inside the start can lie behind the first.
+            let near =
+                over_plane_point(&w.pts, plane, *q, w.arc.is_none()).ok_or_else(|| SketchError::Invalid("nothing to break at there".into()))?;
+            places.push(match &w.arc {
+                Some(arc) => over_plane_arc_point(arc, plane, *q, near, &w.pts),
+                None => near,
+            });
+        }
+        self.break_drawn_wire(id, &places)
+    }
+
+    /// Split the drawn 3D line or arc `id` at the points `at` (in its space, each taken to the
+    /// nearest place on the curve), keeping every piece (#23110). The curve keeps its id as the
+    /// first piece, and each later piece gets a new id; the ids come back in order along the
+    /// curve. The pieces lie exactly on the old curve: a line's are lines, an arc's are arcs of
+    /// its circle. A 3D constraint on the curve's start stays on the first piece, one on its end
+    /// moves to the last piece, and one on the whole curve (its direction, its circle) stays on
+    /// the first piece. Refused for a linked curve, a 3D spline or point, a place off the curve
+    /// or on an end, and a constraint whose meaning the split would change: an arc's middle
+    /// point held, or a line made equal in length to another.
+    pub fn break_drawn_wire(&mut self, id: &str, at: &[Vec3]) -> Result<Vec<String>> {
+        let wi = self.wire_index(id).ok_or_else(|| SketchError::Unknown(id.to_string()))?;
+        let w = self.wires.get(wi).cloned().ok_or_else(|| SketchError::Unknown(id.to_string()))?;
+        if w.link.is_some() {
+            return Err(SketchError::Invalid(format!("`{id}` follows the geometry it was made from: break its link first")));
+        }
+        enum Shape {
+            Line(Vec3, Vec3),
+            Arc(WireArc, f64),
+        }
+        let shape = match (w.arc, w.control, w.fit.as_slice()) {
+            (Some(arc), _, _) => Shape::Arc(arc, arc_sweep(&arc)),
+            (None, None, [a, b]) => Shape::Line(*a, *b),
+            _ => return Err(SketchError::Invalid(format!("Break splits 3D lines and arcs; `{id}` is a 3D spline or point"))),
+        };
+        // Each place as its fraction along the curve; `None` for a place off it.
+        let fraction = |p: Vec3| -> Option<f64> {
+            let f = match &shape {
+                Shape::Line(a, b) => {
+                    let d = *b - *a;
+                    (p - *a).dot(d) / d.len2()
+                }
+                Shape::Arc(arc, sweep) => {
+                    let (u, v) = (arc.start - arc.center, p - arc.center);
+                    let mut angle = u.cross(v).dot(arc.normal).atan2(u.dot(v));
+                    if angle < 0.0 {
+                        angle += std::f64::consts::TAU;
+                    }
+                    // Past the end: the nearer end, so a place just before the start is at 0.
+                    if angle > *sweep && std::f64::consts::TAU - angle < angle - sweep {
+                        angle -= std::f64::consts::TAU;
+                    }
+                    angle / sweep
+                }
+            };
+            f.is_finite().then_some(f)
+        };
+        let point = |f: f64| -> Vec3 {
+            match &shape {
+                Shape::Line(a, b) => *a + (*b - *a) * f,
+                Shape::Arc(arc, sweep) => {
+                    let u = arc.start - arc.center;
+                    let e = arc.normal.cross(u);
+                    let t = sweep * f;
+                    arc.center + u * t.cos() + e * t.sin()
+                }
+            }
+        };
+        let (start, end) = (point(0.0), point(1.0));
+        let mut cuts: Vec<f64> = Vec::new();
+        for p in at {
+            if !in_range3(*p) {
+                return Err(SketchError::Invalid("3D point out of range".into()));
+            }
+            let f = fraction(*p).ok_or_else(|| SketchError::Invalid("nothing to break at there".into()))?;
+            let q = point(f.clamp(0.0, 1.0));
+            if (f < 0.0 && q.dist(point(f)) >= BREAK_GAP) || (f > 1.0 && q.dist(point(f)) >= BREAK_GAP) {
+                return Err(SketchError::Invalid("nothing to break at there".into()));
+            }
+            let f = f.clamp(0.0, 1.0);
+            let q = point(f);
+            if q.dist(start) >= BREAK_GAP && q.dist(end) >= BREAK_GAP && cuts.iter().all(|c| point(*c).dist(q) >= BREAK_GAP) {
+                cuts.push(f);
+            }
+        }
+        if at.is_empty() {
+            return Err(SketchError::Invalid("nothing to break at there".into()));
+        }
+        if cuts.is_empty() {
+            return Err(SketchError::Invalid("the curve is already broken there".into()));
+        }
+        cuts.sort_by(f64::total_cmp);
+        let mut bounds = vec![0.0];
+        bounds.extend(&cuts);
+        bounds.push(1.0);
+        // The pieces' fit points, arcs and samples, all before anything changes.
+        let mut pieces: Vec<(Vec<Vec3>, Option<WireArc>, Vec<Vec3>)> = Vec::new();
+        for (k, span) in bounds.windows(2).enumerate() {
+            let (f0, f1) = (span[0], span[1]);
+            // The old curve's own ends, not ones evaluated beside them.
+            let a = if k == 0 { start } else { point(f0) };
+            let b = if k + 2 == bounds.len() { end } else { point(f1) };
+            pieces.push(match &shape {
+                Shape::Line(..) => {
+                    let fit = vec![a, b];
+                    let pts = drawn_polyline(&fit)?;
+                    (fit, None, pts)
+                }
+                // On the old circle itself: a piece a hair long would not refit from three
+                // points that round to one line.
+                Shape::Arc(old, _) => {
+                    let through = point(0.5 * (f0 + f1));
+                    let arc = WireArc { start: a, end: b, ..*old };
+                    (vec![a, through, b], Some(arc), arc_polyline(&arc, ARC_TOL))
+                }
+            });
+        }
+        let last_index = w.fit.len() - 1;
+        let is_arc = matches!(shape, Shape::Arc(..));
+        // The constraints as they will be: those on the curve's end move to the last piece.
+        let mut ids = vec![id.to_string()];
+        for _ in 1..pieces.len() {
+            ids.push(self.fresh("w")?);
+        }
+        let last = ids.last().cloned().unwrap_or_else(|| id.to_string());
+        let mut constraints = self.wire_constraints.clone();
+        for c in &mut constraints {
+            if !c.kind.wires().contains(&id) {
+                continue;
+            }
+            if let WireConstraintKind::Equal { a, b, arcs: false } = &c.kind
+                && (a == id || b == id)
+            {
+                return Err(SketchError::Invalid(format!(
+                    "3D constraint {} makes `{id}` as long as another line: delete it to break the line",
+                    c.id
+                )));
+            }
+            let remap = |p: &mut WirePoint| -> Result<()> {
+                if p.wire != id {
+                    return Ok(());
+                }
+                if p.index == last_index {
+                    p.wire.clone_from(&last);
+                } else if p.index != 0 {
+                    return Err(SketchError::Invalid(format!("a 3D constraint holds the middle point of `{id}`: delete it to break the arc")));
+                }
+                Ok(())
+            };
+            match &mut c.kind {
+                WireConstraintKind::Coincident { a, b }
+                | WireConstraintKind::Distance { a, b, .. }
+                | WireConstraintKind::AxisDistance { a, b, .. } => {
+                    remap(a)?;
+                    remap(b)?;
+                }
+                WireConstraintKind::PointOnLine { p, .. }
+                | WireConstraintKind::Fix { p, .. }
+                | WireConstraintKind::OnPlane { p, .. }
+                | WireConstraintKind::PlaneDistance { p, .. }
+                | WireConstraintKind::PointOnCurve { p, .. } => remap(p)?,
+                WireConstraintKind::Tangent { line, arc, line_end, arc_end } => {
+                    if line == id && *line_end == last_index {
+                        line.clone_from(&last);
+                    }
+                    if arc == id && is_arc && *arc_end == last_index {
+                        arc.clone_from(&last);
+                    }
+                }
+                // On the whole curve: true of every piece, held on the first.
+                _ => {}
+            }
+        }
+        let mut new_wires = Vec::with_capacity(pieces.len());
+        for (pid, (fit, arc, pts)) in ids.iter().zip(pieces) {
+            let mut piece = w.clone();
+            piece.id.clone_from(pid);
+            piece.fit = fit;
+            piece.arc = arc;
+            piece.pts = pts;
+            new_wires.push(piece);
+        }
+        // The budget of the result: the old curve gone, every piece (the first too) in.
+        let size = |w: &Wire| w.pts.len().saturating_add(w.fit.len());
+        let kept = self.wires.iter().enumerate().filter(|(i, _)| *i != wi);
+        let count = kept.clone().count().saturating_add(new_wires.len());
+        let points = kept.map(|(_, w)| size(w)).chain(new_wires.iter().map(size)).fold(0usize, usize::saturating_add);
+        if count > crate::link::MAX_LINK_ENTITIES || points > 1_000_000 {
+            return Err(SketchError::Invalid("3D curves exceed the stored geometry budget".into()));
+        }
+        self.wires.splice(wi..=wi, new_wires);
+        self.wire_constraints = constraints;
+        self.validate_wire_constraints()?;
+        Ok(ids)
+    }
+}
+
+/// Places closer than this to a curve's end or to each other are one place (mm), as for Break on
+/// the sketch plane.
+pub(crate) const BREAK_GAP: f64 = 1e-6;
+
+/// The point of the polyline `pts` that lies over `q` on `plane`: the nearest to `q` once both
+/// are seen along the plane's normal. An affine projection keeps a segment's parameter, so the
+/// point is found on the segment in 3D at the parameter found on its shadow. With `refuse_past`,
+/// a place over the line past the first or last segment's outer end is `None`.
+pub(crate) fn over_plane_point(pts: &[Vec3], plane: &Plane, q: Vec2, refuse_past: bool) -> Option<Vec3> {
+    if let [only] = pts {
+        return Some(*only);
+    }
+    let last = pts.len().saturating_sub(2);
+    let mut best: Option<(f64, Vec3, bool)> = None;
+    for (i, seg) in pts.windows(2).enumerate() {
+        let (a, b) = (*seg.first()?, *seg.get(1)?);
+        let (a2, b2) = (plane.to_local(a), plane.to_local(b));
+        let d = b2 - a2;
+        let raw = if d.len2() > 1e-24 { (q - a2).dot(d) / d.len2() } else { 0.0 };
+        // Over the line past the curve's start or end, as Break on the sketch plane refuses.
+        let past = refuse_past && ((i == 0 && raw < -1e-9) || (i == last && raw > 1.0 + 1e-9));
+        let t = raw.clamp(0.0, 1.0);
+        let gap = (a2 + d * t).dist(q);
+        if best.is_none_or(|(g, _, _)| gap < g) {
+            best = Some((gap, a + (b - a) * t, past));
+        }
+    }
+    best.and_then(|(_, p, past)| (!past).then_some(p))
+}
+
+/// The point of the exact arc that lies over `q` on `plane`, found near `near`, the point over
+/// it on the arc's samples `pts`: the cut is made on the circle, not on a chord of it. The search
+/// may leave the arc's ends by up to a sample spacing, so a place over the circle past an end
+/// comes back past it, for [`Sketch::break_drawn_wire`] to refuse or take to the end.
+pub(crate) fn over_plane_arc_point(arc: &WireArc, plane: &Plane, q: Vec2, near: Vec3, pts: &[Vec3]) -> Vec3 {
+    use std::f64::consts::TAU;
+    let u = arc.start - arc.center;
+    let e = arc.normal.cross(u);
+    let angle = |p: Vec3| {
+        let v = p - arc.center;
+        let a = u.cross(v).dot(arc.normal).atan2(u.dot(v));
+        if a < 0.0 { a + TAU } else { a }
+    };
+    let at = |t: f64| arc.center + u * t.cos() + e * t.sin();
+    let sweep = angle(arc.end);
+    let guess = angle(near).min(sweep);
+    // The true point is within a sample spacing of the one on the samples.
+    let step = pts.windows(2).filter_map(|s| Some(s.first()?.dist(*s.get(1)?))).fold(0.0, f64::max);
+    let reach = if arc.radius > 1e-12 { (2.0 * step / arc.radius).min(std::f64::consts::PI) } else { 0.0 };
+    // Within half a turn of the arc's middle, so an angle past an end stays on that side.
+    let (mut lo, mut hi) = ((guess - reach).max(sweep / 2.0 - std::f64::consts::PI), (guess + reach).min(sweep / 2.0 + std::f64::consts::PI));
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return near;
+    }
+    let gap = |t: f64| plane.to_local(at(t)).dist(q);
+    let g = (5f64.sqrt() - 1.0) / 2.0;
+    for _ in 0..80 {
+        let (m1, m2) = (hi - (hi - lo) * g, lo + (hi - lo) * g);
+        if gap(m1) < gap(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let t = (lo + hi) / 2.0;
+    if gap(t) <= gap(guess) { at(t) } else { near }
 }
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_kernel::api::record::Vec2;
+
     use super::*;
 
     #[test]
@@ -631,6 +1082,136 @@ mod tests {
         let arc = w.arc.unwrap();
         assert!(w.pts.iter().all(|p| (arc.center.dist(*p) - arc.radius).abs() < 1e-6));
         sk.validate_wires().unwrap();
+    }
+
+    /// Five control points off any one plane, for the control point spline tests.
+    fn five() -> [Vec3; 5] {
+        [Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 5.0), Vec3::new(30.0, 25.0, -10.0), Vec3::new(50.0, 0.0, 15.0), Vec3::new(60.0, -20.0, 40.0)]
+    }
+
+    #[test]
+    fn a_control_spline_touches_only_its_end_control_points() {
+        // Four control points of a cubic are one Bézier: its middle is (P0 + 3 P1 + 3 P2 + P3) / 8.
+        let c = five();
+        let pts = control_polyline(&c[..4], 3);
+        assert_eq!(pts.len(), CONTROL_SPAN_SAMPLES + 1);
+        assert_eq!((pts.first(), pts.last()), (c.first(), c.get(3)));
+        let mid = (c[0] + c[1] * 3.0 + c[2] * 3.0 + c[3]) * 0.125;
+        assert!(pts[CONTROL_SPAN_SAMPLES / 2].dist(mid) < 1e-12, "{:?} is not {mid:?}", pts[CONTROL_SPAN_SAMPLES / 2]);
+        // The inner control points pull the curve; it does not pass through them.
+        assert!(pts.iter().all(|p| p.dist(c[1]) > 1.0 && p.dist(c[2]) > 1.0));
+        // Three control points of a cubic are a quadratic Bézier: its middle is (P0 + 2 P1 + P2) / 4.
+        let quadratic = control_polyline(&c[..3], 3);
+        assert_eq!(quadratic.len(), CONTROL_SPAN_SAMPLES + 1);
+        assert!(quadratic[CONTROL_SPAN_SAMPLES / 2].dist((c[0] + c[1] * 2.0 + c[2]) * 0.25) < 1e-12);
+    }
+
+    #[test]
+    fn a_control_spline_of_two_spans_joins_them_where_the_knot_says() {
+        // Five control points of a cubic: knots 0 0 0 0 ½ 1 1 1 1. Inserting ½ twice more (or
+        // the blossom f(½, ½, ½)) puts the joint of the two spans at (P1 + 2 P2 + P3) / 4.
+        let c = five();
+        let pts = control_polyline(&c, 3);
+        assert_eq!(pts.len(), 2 * CONTROL_SPAN_SAMPLES + 1);
+        assert_eq!((pts.first(), pts.last()), (c.first(), c.last()));
+        let joint = (c[1] + c[2] * 2.0 + c[3]) * 0.25;
+        assert!(pts[CONTROL_SPAN_SAMPLES].dist(joint) < 1e-12, "{:?} is not {joint:?}", pts[CONTROL_SPAN_SAMPLES]);
+        let Some(WireCurve { curve: solidcraft_kernel::api::record::brep::Curve::Spline { knots, points }, interval }) = control_curve(&c, 3) else {
+            panic!("a control spline is a record spline")
+        };
+        assert_eq!(knots, vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(points, c.map(|p| [p.x, p.y, p.z]).to_vec());
+        assert_eq!(interval, [0.0, 1.0]);
+    }
+
+    #[test]
+    fn a_control_spline_in_a_plane_is_the_planar_control_spline() {
+        // The same control points on the sketch plane, by the planar spline's own evaluation.
+        let flat: Vec<Vec2> = (0..9).map(|i| Vec2::new(10.0 * f64::from(i), [0.0, 12.0, -7.0, 20.0, 3.0][i as usize % 5])).collect();
+        let lifted: Vec<Vec3> = flat.iter().map(|p| Vec3::new(p.x, p.y, 4.0)).collect();
+        for degree in [1u8, 2, 3, 5] {
+            let pts = control_polyline(&lifted, degree);
+            let planar = crate::curves::spline_polyline(&flat, true, degree);
+            assert_eq!(pts.len(), planar.len(), "degree {degree}");
+            for (p, q) in pts.iter().zip(&planar) {
+                assert!(p.dist(Vec3::new(q.x, q.y, 4.0)) < 1e-11, "degree {degree}: {p:?} is not {q:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_wire_keeps_its_control_points_through_a_move_and_a_round_trip() {
+        let mut sk = Sketch::new();
+        let c = five();
+        let id = sk.add_drawn_control_in(&c, 3, WireSpace::Component).unwrap();
+        let w = sk.wires.iter().find(|w| w.id == id).unwrap().clone();
+        assert_eq!(w.fit, c.to_vec());
+        assert_eq!(w.control, Some(WireControl { degree: 3 }));
+        assert_eq!(w.pts, control_polyline(&c, 3));
+        assert!(w.arc.is_none() && w.control_curve().is_some());
+        sk.validate_wires().unwrap();
+        let raw = serde_json::to_value(&w).unwrap();
+        assert_eq!(raw["control"], serde_json::json!({"degree": 3}));
+        assert_eq!(serde_json::from_value::<Wire>(raw).unwrap(), w);
+        // A fit-point curve saves no such field, and a design from before it reads as one.
+        let fit = sk.add_drawn_wire_in(&c, WireSpace::Component).unwrap();
+        let mut raw = serde_json::to_value(sk.wires.iter().find(|w| w.id == fit).unwrap()).unwrap();
+        assert!(raw.get("control").is_none());
+        raw.as_object_mut().unwrap().remove("arc");
+        assert_eq!(serde_json::from_value::<Wire>(raw).unwrap().control, None);
+        // Dragging a control point: the curve is still the spline over the control points, and
+        // the fit-point curve that shares the place moves with it (curves drawn end to end).
+        let to = Vec3::new(30.0, 40.0, 0.0);
+        assert_eq!(sk.move_drawn_point(&id, 2, to).unwrap(), 2);
+        let moved = sk.wires.iter().find(|w| w.id == id).unwrap();
+        let mut want = c;
+        want[2] = to;
+        assert_eq!(moved.fit, want.to_vec());
+        assert_eq!(moved.pts, control_polyline(&want, 3));
+        assert_ne!(moved.pts, fit_polyline(&want));
+        assert_eq!(moved.control, Some(WireControl { degree: 3 }));
+        sk.validate_wires().unwrap();
+    }
+
+    #[test]
+    fn a_control_spline_refuses_hostile_points_and_leaves_the_sketch_alone() {
+        let mut sk = Sketch::new();
+        let c = five();
+        let before = sk.clone();
+        // Two control points are a line; a degree of 0 or above the exact pieces' is no spline.
+        assert!(sk.add_drawn_control_in(&c[..2], 3, WireSpace::World).is_err());
+        assert!(sk.add_drawn_control_in(&c, 0, WireSpace::World).is_err());
+        assert!(sk.add_drawn_control_in(&c, 10, WireSpace::World).is_err());
+        assert!(sk.add_drawn_control_in(&[Vec3::X; 3], 3, WireSpace::World).is_err());
+        assert!(sk.add_drawn_control_in(&[c[0], Vec3::new(f64::NAN, 0.0, 0.0), c[2]], 3, WireSpace::World).is_err());
+        assert!(sk.add_drawn_control_in(&[c[0], Vec3::new(1e100, 0.0, 0.0), c[2]], 3, WireSpace::World).is_err());
+        let many: Vec<Vec3> = (0..=MAX_FIT_POINTS).map(|i| Vec3::new(i as f64, 0.0, 0.0)).collect();
+        assert!(sk.add_drawn_control_in(&many, 3, WireSpace::World).is_err());
+        assert_eq!(sk, before);
+        assert!(control_polyline(&[], 3).is_empty() && control_curve(&c[..1], 3).is_none() && control_curve(&c, 0).is_none());
+        // A control point dragged onto its neighbour is refused, and nothing changed.
+        let id = sk.add_drawn_control_in(&c, 3, WireSpace::World).unwrap();
+        let before = sk.clone();
+        assert!(sk.move_drawn_point(&id, 1, c[2]).is_err());
+        assert_eq!(sk, before);
+    }
+
+    #[test]
+    fn a_saved_control_spline_that_cannot_be_one_is_refused() {
+        let mut sk = Sketch::new();
+        sk.add_drawn_control_in(&five(), 3, WireSpace::World).unwrap();
+        sk.validate_wires().unwrap();
+        let broken = |change: &dyn Fn(&mut Wire)| {
+            let mut bad = sk.clone();
+            change(&mut bad.wires[0]);
+            bad.validate_wires().is_err()
+        };
+        assert!(broken(&|w| w.control = Some(WireControl { degree: 0 })));
+        assert!(broken(&|w| w.control = Some(WireControl { degree: 10 })));
+        assert!(broken(&|w| w.fit.truncate(2)));
+        assert!(broken(&|w| w.link = Some("j1".into())));
+        assert!(broken(&|w| w.arc = arc_from_3_points(Vec3::X, Vec3::Y, Vec3::Z)));
+        assert!(broken(&|w| w.exact = w.control_curve().into_iter().collect()));
     }
 
     #[test]

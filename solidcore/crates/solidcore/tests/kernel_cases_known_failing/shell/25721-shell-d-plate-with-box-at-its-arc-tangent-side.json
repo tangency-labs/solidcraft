@@ -1,0 +1,4 @@
+{
+  "issue": "tangency-labs/solidcraft#25721",
+  "reason": "fails with a bare status 1001: the shell's merge of the offset walls relates an edge near (-11.5, 12.5, 11.5), where the box's inner wall x = -11.5 touches the half cylinder's inset (r 11.5) along y = 12.5, to an edge already related to a nearly equal one (3e-8 apart; BooleanFailure::RelateConflict in boolean::topology_intersector::p1::relate), and ops types that as Status(1001). Only the 1 mm wall fails: 0.99 and 1.01 mm build and match the derivation"
+}

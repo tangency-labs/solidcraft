@@ -13,6 +13,7 @@ struct Job {
     uid: u64,
     notification: Notification,
     link_snapshot: Arc<BTreeMap<u64, LinkChange>>,
+    panels: BTreeMap<String, solidcraft_engine::plugin::PanelPackage>,
     done: mpsc::Receiver<AppState>,
 }
 
@@ -94,16 +95,16 @@ impl State {
 
 pub(crate) fn observe(app: &mut SolveApp) {
     let token = app.session.design_token();
-    if app.plugin_events.observed_uid != Some(app.session.uid) {
+    if app.plugins.events.observed_uid != Some(app.session.uid) {
         app.session.plugin_state.listener_data = Default::default();
-        app.plugin_events.observed_uid = Some(app.session.uid);
-        app.plugin_events.pending = None;
-        app.plugin_events.observed_links = Default::default();
-        app.plugin_events.invalidate(Some(token), app.now);
+        app.plugins.events.observed_uid = Some(app.session.uid);
+        app.plugins.events.pending = None;
+        app.plugins.events.observed_links = Default::default();
+        app.plugins.events.invalidate(Some(token), app.now);
     } else {
-        app.plugin_events.observe(Some(token), app.now);
+        app.plugins.events.observe(Some(token), app.now);
     }
-    app.plugin_events.observe_links(app.session.plugin_state.link_changes.clone(), app.now);
+    app.plugins.events.observe_links(app.session.plugin_state.link_changes.clone(), app.now);
 }
 
 pub(crate) fn command_completed(app: &mut SolveApp, id: &str, succeeded: bool) {
@@ -111,13 +112,33 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str, succeeded: bool) {
     // Undo and redo also restore display-only history. Those successful host actions
     // invalidate listeners even when they restore the same modelling token.
     if succeeded && solidcraft_engine::find_command(id).is_some_and(|spec| matches!(spec.id, "edit.undo" | "edit.redo")) {
-        app.plugin_events.invalidate(Some(app.session.design_token()), app.now);
+        app.plugins.events.invalidate(Some(app.session.design_token()), app.now);
     }
 }
 
 /// An integration point for the plugin panel host. Listener output is transient host data.
 fn panel_data(app: &mut SolveApp, data: Arc<BTreeMap<String, serde_json::Value>>) {
     app.session.plugin_state.listener_data = data;
+}
+
+/// A closed dock must not keep a plugin listener running in the background.
+fn open_plugins(app: &SolveApp) -> std::collections::BTreeSet<String> {
+    let mut open = std::collections::BTreeSet::new();
+    if let Some(plugin) = crate::plugin_workspaces::active_plugin(app) {
+        open.insert(plugin.to_owned());
+    }
+    if let Some(integration) = &app.panel_runtime {
+        for panel in app.session.plugin_panels() {
+            if crate::plugin_workspaces::panel_allowed(app, &panel.plugin, &panel.panel.id)
+                && crate::panel_runtime::plugin_instance(&panel.plugin, &panel.panel)
+                    .ok()
+                    .is_some_and(|id| integration.runtime().layout().layout().instance(&id).is_ok_and(|instance| instance.requested_open))
+            {
+                open.insert(panel.plugin);
+            }
+        }
+    }
+    open
 }
 
 fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
@@ -131,15 +152,28 @@ fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
         observe(app);
         let mut notification = job.notification;
         notification.token = token;
-        app.plugin_events.retry(notification, app.now);
+        app.plugins.events.retry(notification, app.now);
         return;
     }
     // A disk check can supersede the worker without changing the modelling token. Preserve
     // any whole-design invalidation too, so rejecting this output cannot lose its delivery.
     if job.link_snapshot != app.session.plugin_state.link_changes {
-        app.plugin_events.retry(job.notification, app.now);
+        app.plugins.events.retry(job.notification, app.now);
         return;
     }
+    // A panel action can change transient data without changing the design token.
+    // Re-run against that state rather than overwrite it or exceed the worker's
+    // retained-data budget by combining independently checked snapshots.
+    if job.panels != app.session.plugin_state.panels {
+        app.plugins.events.retry(job.notification, app.now);
+        return;
+    }
+    let open = open_plugins(app);
+    let Some(candidate) = panel_candidate(app, &state, &open) else {
+        app.plugins.events.retry(job.notification, app.now);
+        return;
+    };
+    app.session.plugin_state.panels = candidate.plugin_state.panels;
     let ids: std::collections::BTreeSet<_> =
         app.session.plugin_state.listener_failures.keys().chain(state.listener_failures.keys()).cloned().collect();
     for id in ids {
@@ -158,21 +192,38 @@ fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
             }
         }
     }
-    if job.notification.token == Some(app.session.design_token()) {
-        Arc::make_mut(&mut state.listener_data).retain(|key, _| {
-            key.split_once('.').is_some_and(|(id, _)| {
-                app.preferences.plugin_grants.get(id).is_some_and(|grant| grant.package_hash.is_some())
-                    && app.preferences.plugin_grants.get(id) == state.grants.get(id)
-                    && !app.preferences.disabled_plugins.contains(id)
-            })
-        });
-        panel_data(app, state.listener_data);
+    panel_data(app, candidate.plugin_state.listener_data);
+}
+
+/// Validate the exact combination that will be published, including closed panels' live data.
+pub(crate) fn panel_candidate(app: &SolveApp, state: &AppState, open: &std::collections::BTreeSet<String>) -> Option<solidcraft_engine::Session> {
+    let mut candidate = app.session.scratch();
+    for (id, package) in &state.panels {
+        if open.contains(id)
+            && !app.preferences.disabled_plugins.contains(id)
+            && app.preferences.plugin_grants.get(id) == state.grants.get(id)
+            && app.preferences.plugin_grants.get(id).and_then(|grant| grant.package_hash.as_deref()) == Some(package.approval.as_str())
+            && let Some(live) = candidate.plugin_state.panels.get_mut(id).filter(|live| live.approval == package.approval)
+        {
+            // Adopt data only: a listener cannot change placement or declarations.
+            live.data.clone_from(&package.data);
+        }
     }
+    candidate.plugin_state.listener_data = state.listener_data.clone();
+    Arc::make_mut(&mut candidate.plugin_state.listener_data).retain(|key, _| {
+        key.split_once('.').is_some_and(|(id, _)| {
+            app.preferences.plugin_grants.get(id).is_some_and(|grant| grant.package_hash.is_some())
+                && app.preferences.plugin_grants.get(id) == state.grants.get(id)
+                && !app.preferences.disabled_plugins.contains(id)
+        })
+    });
+    solidcraft_engine::plugin::check_retained_data(&candidate).ok()?;
+    Some(candidate)
 }
 
 #[cfg(test)]
 pub(crate) fn drain(app: &mut SolveApp) -> Result<(), String> {
-    if let Some(job) = app.plugin_events.job.take() {
+    if let Some(job) = app.plugins.events.job.take() {
         let state = job.done.recv().map_err(|error| error.to_string())?;
         completed(app, job, state);
     }
@@ -212,14 +263,14 @@ fn tick_with_spawner(
     {
         crate::plugins::sync_policy(app);
     }
-    if let Some(job) = app.plugin_events.job.take() {
+    if let Some(job) = app.plugins.events.job.take() {
         match job.done.try_recv() {
             Ok(state) => completed(app, job, state),
-            Err(mpsc::TryRecvError::Empty) => app.plugin_events.job = Some(job),
+            Err(mpsc::TryRecvError::Empty) => app.plugins.events.job = Some(job),
             Err(mpsc::TryRecvError::Disconnected) => {
                 log::error!("design-changed command worker disconnected");
                 if job.uid == app.session.uid {
-                    app.plugin_events.retry(job.notification, app.now);
+                    app.plugins.events.retry(job.notification, app.now);
                 }
             }
         }
@@ -228,22 +279,28 @@ fn tick_with_spawner(
     // are not committed changes; their latest invalidation waits for the finished action.
     if app.applying.is_none() && app.deferred.is_none() && app.control_job.is_none() && !app.file_load.busy() {
         observe(app);
-        if app.plugin_events.job.is_none()
-            && let Some(notification) = app.plugin_events.take_notification(app.now)
+        if app.plugins.events.job.is_none()
+            && let Some(notification) = app.plugins.events.take_notification(app.now)
         {
             // The worker replaces outputs only for invoked listeners and prunes caches of
             // packages without current approval. Other event subscriptions keep their data.
-            let scratch = app.session.scratch();
+            let mut scratch = app.session.scratch();
+            scratch.plugin_state.listener_open_plugins = Some(open_plugins(app));
             let retry = notification.clone();
             if let Some(done) = spawn(scratch, notification) {
-                app.plugin_events.job =
-                    Some(Job { uid: app.session.uid, notification: retry, link_snapshot: app.session.plugin_state.link_changes.clone(), done });
+                app.plugins.events.job = Some(Job {
+                    uid: app.session.uid,
+                    notification: retry,
+                    link_snapshot: app.session.plugin_state.link_changes.clone(),
+                    panels: app.session.plugin_state.panels.clone(),
+                    done,
+                });
             } else {
-                app.plugin_events.retry(retry, app.now);
+                app.plugins.events.retry(retry, app.now);
             }
         }
     }
-    if app.plugin_events.pending.is_some() || app.plugin_events.job.is_some() {
+    if app.plugins.events.pending.is_some() || app.plugins.events.job.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 }

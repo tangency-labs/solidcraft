@@ -7,7 +7,7 @@ use crate::viewport::{Hit, pick, pick_all, projection};
 
 #[test]
 fn only_an_outline_pick_builds_the_display_outline_index() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let mesh = std::sync::Arc::new(solidcraft_engine::geom::Mesh {
         positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
         triangles: vec![[0, 1, 2]],
@@ -26,6 +26,31 @@ fn only_an_outline_pick_builds_the_display_outline_index() {
     assert_eq!(super::segments_near(Some(&outlines), &mesh, o, -Vec3::Z, (0.3, 0.0)), vec![(0, 0)]);
     assert_eq!(indexes.len(), 2);
     assert!(std::sync::Arc::ptr_eq(&outlines, &indexes.for_edges(&mesh).unwrap()));
+}
+
+/// The index of a mesh a hover may meet is made on the worker: nothing over [`super::AT_ONCE`]
+/// is built in the frame that first asks for it, while a near-trivial mesh still answers at
+/// once. Hovering a part on grid100 used to pay 0.4–9.5 ms a mesh, on the window thread.
+#[test]
+fn a_large_mesh_is_indexed_on_the_worker_and_a_small_one_in_the_frame() {
+    use solidcraft_kernel::api::record::Vec3;
+    let positions = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+    let small = std::sync::Arc::new(solidcraft_engine::geom::Mesh { positions: positions.clone(), triangles: vec![[0, 1, 2]], ..Default::default() });
+    let large =
+        std::sync::Arc::new(solidcraft_engine::geom::Mesh { positions, triangles: vec![[0, 1, 2]; 4 * super::AT_ONCE], ..Default::default() });
+    let indexes = super::PickIndexes::default();
+    assert!(indexes.of(&small).is_some(), "a small mesh is indexed in the frame that asks");
+    let gate = indexes.gate();
+    gate.set_closed(true);
+    assert!(indexes.of(&large).is_none(), "the large mesh's index is made on the worker, not here");
+    assert_eq!(indexes.pending(), 1, "one index is being made");
+    gate.set_closed(false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while indexes.of(&large).is_none() {
+        assert!(std::time::Instant::now() < deadline, "the worker's index arrived");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(indexes.pending(), 0);
 }
 
 /// Overlapping bodies with flat and curved faces, filleted edges and seams.
@@ -51,7 +76,7 @@ fn indexed_picks_match_the_full_scan() {
         app.ui.perspective = perspective;
         app.cam.yaw = yaw;
         app.cam.pitch = pitch;
-        app.cam.target = solidcore_record::Vec3::new(20.0, 15.0, 12.0);
+        app.cam.target = solidcraft_kernel::api::record::Vec3::new(20.0, 15.0, 12.0);
         app.cam.distance = 110.0;
         let proj = projection(&app, rect);
         for j in 0..48 {
@@ -77,8 +102,8 @@ fn indexed_picks_match_the_full_scan() {
 // face under the cursor. The gate makes both decisions happen before the index is ready.
 #[test]
 fn hover_yields_to_the_worker_but_a_click_can_pick_a_large_scan() {
-    use solidcore_record::Vec3;
     use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    use solidcraft_kernel::api::record::Vec3;
     let mut doc = Document::new("Large mesh");
     let mesh = MeshData {
         name: "Scan".into(),
@@ -110,9 +135,9 @@ fn hover_yields_to_the_worker_but_a_click_can_pick_a_large_scan() {
 fn indexes_follow_the_model_state() {
     let mut app = assembly();
     let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
-    app.cam.target = solidcore_record::Vec3::new(20.0, 15.0, 12.0);
+    app.cam.target = solidcraft_kernel::api::record::Vec3::new(20.0, 15.0, 12.0);
     let proj = projection(&app, rect);
-    let centre = proj.to_screen(solidcore_record::Vec3::new(20.0, 15.0, 10.0)).unwrap();
+    let centre = proj.to_screen(solidcraft_kernel::api::record::Vec3::new(20.0, 15.0, 10.0)).unwrap();
     pick(&app, &proj, centre);
     assert!(app.viewport.pick_index.len() >= 1);
     app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [-20, -20, 0], "operation": "new_body"})).unwrap();
@@ -240,7 +265,7 @@ fn sketch_hover_timing() {
         began.elapsed().as_secs_f64()
     );
     // Points on the lines (where Trim and Extend show something), then a grid over the sketch.
-    let mut at: Vec<(String, solidcore_record::Vec2)> = Vec::new();
+    let mut at: Vec<(String, solidcraft_kernel::api::record::Vec2)> = Vec::new();
     for c in &ss.sketch.curves {
         if let solidcraft_engine::sketch::CurveKind::Line { a, b } = c.kind
             && at.len() < 60
@@ -255,7 +280,7 @@ fn sketch_hover_timing() {
     for j in 0..6 {
         for i in 0..10 {
             let size = bounds.max - bounds.min;
-            let r = solidcore_record::Vec2::new(size.x * (f64::from(i) + 0.5) / 10.0, size.y * (f64::from(j) + 0.5) / 6.0);
+            let r = solidcraft_kernel::api::record::Vec2::new(size.x * (f64::from(i) + 0.5) / 10.0, size.y * (f64::from(j) + 0.5) / 6.0);
             at.push((String::new(), bounds.min + r));
         }
     }

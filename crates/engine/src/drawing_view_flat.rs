@@ -7,14 +7,14 @@
 
 use serde_json::Value;
 use solidcore_record::{Seg2, Vec2};
-use solidcraft_doc::drawing::view::{FlatOf, QuarterTurn};
+use solidcraft_doc::drawing::view::{FlatOf, QuarterTurn, turn_sin_cos};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
-use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
+use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 
-use super::lines::drawable;
+use super::lines::{chain_dashes_mm, chain_line, drawable};
 use crate::params::bad;
 use crate::{Result, Session};
 
@@ -27,18 +27,30 @@ pub struct Flat {
     bends: Vec<(Vec2, Vec2, bool)>,
     /// The box round its outlines.
     pub model: Aabb2,
+    /// Each press-in hardware hole's feature, copy and centre (#20112), in the order the reply lists them.
+    hardware: Vec<(u64, u32, Vec2)>,
 }
 
-/// The flat of `of`'s body in `s`'s design, turned as `of` is; refused in `sheet.flat_pattern`'s
-/// words when the body is no sheet metal, or its flat doesn't match it.
-pub fn flat(s: &Session, of: &FlatOf, cmd: &str) -> Result<Flat> {
-    flat_from(&crate::cmd::flat_reply(s, Some(&of.body), cmd)?, of.turn, cmd)
+impl Flat {
+    /// The centre, on the view's plane, of hole `copy` (from 0) of press-in hardware feature `feature`: none
+    /// when the flat has no such hole, which a hardware callout reads as lost.
+    pub fn hardware_at(&self, feature: u64, copy: u32) -> Option<Vec2> {
+        self.hardware.iter().find(|(f, c, _)| *f == feature && *c == copy).map(|(_, _, at)| *at)
+    }
 }
 
-/// The flat `reply` (`sheet.flat_pattern`'s) reports, turned `turn`.
-pub fn flat_from(reply: &Value, turn: QuarterTurn, cmd: &str) -> Result<Flat> {
+/// The flat of `of`'s body in `s`'s design, turned as `of` is, then by its view's `rotation`; refused
+/// in `sheet.flat_pattern`'s words when the body is no sheet metal, or its flat doesn't match it.
+pub fn flat(s: &Session, of: &FlatOf, rotation: f64, cmd: &str) -> Result<Flat> {
+    flat_from(&crate::cmd::flat_reply(s, Some(&of.body), cmd)?, of.turn, rotation, cmd)
+}
+
+/// The flat `reply` (`sheet.flat_pattern`'s) reports, turned `turn`, then `rotation` degrees
+/// anticlockwise, its view's turn on its sheet. A flat is already 2D on its plane, so the view's
+/// turned basis (`ResolvedView::drawn`) never reaches it: it turns here.
+pub fn flat_from(reply: &Value, turn: QuarterTurn, rotation: f64, cmd: &str) -> Result<Flat> {
     let unread = |key: &str| bad(cmd, format!("the flat pattern's `{key}` can't be read"));
-    let turn = Turn::new(turn);
+    let turn = Turn::new(turn, rotation);
     let outlines = list(reply, "outline").ok_or_else(|| unread("outline"))?;
     let outlines = outlines.iter().map(|ring| points(ring, &turn).map(|ring| closed(&ring))).collect::<Option<Vec<_>>>();
     let outlines = outlines.ok_or_else(|| unread("outline"))?;
@@ -47,11 +59,21 @@ pub fn flat_from(reply: &Value, turn: QuarterTurn, cmd: &str) -> Result<Flat> {
     let cut_outs = cut_outs.iter().map(|shape| shape_segs(shape, &turn)).collect::<Option<Vec<_>>>().ok_or_else(|| unread("cutout_shapes"))?;
     let bend = |b: &Value| Some((point(b.get("start")?, &turn)?, point(b.get("end")?, &turn)?, b.get("direction")? == "up"));
     let bends = list(reply, "bends").ok_or_else(|| unread("bends"))?.iter().map(bend).collect::<Option<Vec<_>>>().ok_or_else(|| unread("bends"))?;
-    Ok(Flat { loops: outlines.into_iter().chain(cut_outs).collect(), bends, model })
+    // Absent when the part has no press-in hardware.
+    let hardware = list(reply, "hardware").map_or_else(Vec::new, |all| {
+        all.iter()
+            .filter_map(|h| {
+                let copy = u32::try_from(h.get("copy")?.as_u64()?).ok()?;
+                Some((h.get("feature")?.as_u64()?, copy, point(h.get("position")?, &turn)?))
+            })
+            .collect()
+    });
+    Ok(Flat { loops: outlines.into_iter().chain(cut_outs).collect(), bends, model, hardware })
 }
 
-/// A [`QuarterTurn`] on the flat's own plane: each point through the turn's basis, whose axes are
-/// signed unit axes, so it maps exactly; an arc's angles turn by its degrees.
+/// A [`QuarterTurn`] on the flat's own plane, then its view's turn: each point through the turn's
+/// basis, whose axes are signed unit axes, so it maps exactly, then turned by the view's turn
+/// ([`turn_sin_cos`], exact at the quarter turns too); an arc's angles turn by both.
 struct Turn {
     x: Vec2,
     y: Vec2,
@@ -59,9 +81,13 @@ struct Turn {
 }
 
 impl Turn {
-    fn new(turn: QuarterTurn) -> Turn {
+    fn new(turn: QuarterTurn, rotation: f64) -> Turn {
         let basis = turn.basis();
-        Turn { x: Vec2::new(basis.x.x, basis.x.y), y: Vec2::new(basis.y.x, basis.y.y), angle: f64::from(u16::from(turn)).to_radians() }
+        let (x, y) = (Vec2::new(basis.x.x, basis.x.y), Vec2::new(basis.y.x, basis.y.y));
+        // A point's coordinates turn anticlockwise, so the axes they are read along turn back.
+        let (sin, cos) = turn_sin_cos(rotation);
+        let angle = (f64::from(u16::from(turn)) + rotation).to_radians();
+        Turn { x: x * cos - y * sin, y: x * sin + y * cos, angle }
     }
 
     fn apply(&self, p: Vec2) -> Vec2 {
@@ -136,26 +162,19 @@ pub fn flat_group(flat: &Flat, frame: &ViewFrame, object: u64, group: LineGroup)
     let map = frame.paper_map();
     let bends = flat.bends.iter().filter_map(|&(a, b, up)| {
         let path = vec![drawable(Seg2::Line { a: map.apply(a), b: map.apply(b) })?];
-        let pattern = Some(centred(bend_dashes_mm(up, group), path.iter().map(Seg2::length).sum()));
+        let pattern = Some(chain_line(bend_dots(up), group, path.iter().map(Seg2::length).sum()));
         Some(Item::Stroke { path, closed: false, width_mm: LineKind::Thin.width_mm(group), pattern })
     });
     Group { object, kind: ObjectKind::View, items: loops.chain(bends).collect() }
 }
 
 /// A bend line's dashes in line `group`: bent up, ISO 128's chain line (type 04: long dash, dot);
-/// bent down, its double-chain line (type 05: long dash, two dots). Dashes are 20 line widths, gaps
-/// 3 and dots 1, of the narrow line.
+/// bent down, its double-chain line (type 05: long dash, two dots) (`chain_dashes_mm`).
 pub fn bend_dashes_mm(up: bool, group: LineGroup) -> Vec<f64> {
-    let widths: &[f64] = if up { &[20.0, 3.0, 1.0, 3.0] } else { &[20.0, 3.0, 1.0, 3.0, 1.0, 3.0] };
-    let d = LineKind::Thin.width_mm(group);
-    widths.iter().map(|w| w * d).collect()
+    chain_dashes_mm(bend_dots(up), group)
 }
 
-/// `lengths_mm` started where a line `length_mm` long has its first, long dash at its middle.
-fn centred(lengths_mm: Vec<f64>, length_mm: f64) -> Dashes {
-    let period: f64 = lengths_mm.iter().sum();
-    let long = lengths_mm.first().copied().unwrap_or_default();
-    let phase = (long / 2.0 - length_mm / 2.0).rem_euclid(period);
-    // Rounding can land on the period itself, which a pattern's phase stays below.
-    Dashes { lengths_mm, phase_mm: if phase < period { phase } else { 0.0 } }
+/// A bend line's dots: one bent up, two bent down.
+fn bend_dots(up: bool) -> usize {
+    if up { 1 } else { 2 }
 }

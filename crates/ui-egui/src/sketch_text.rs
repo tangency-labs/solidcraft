@@ -26,8 +26,6 @@ const KINDS: [ValueKind; FIELDS] =
 const FIELDS: usize = 6;
 /// The field shown in degrees, and the one without a unit.
 const ANGLE: usize = 3;
-/// The fields before this one (X, Y, Height, Angle) can hold an expression of parameters.
-const ANGLE_END: usize = 4;
 const LINE_SPACING: usize = 5;
 
 /// Starts the words' expression in the Text field (`='W' + number(Width)`, #9281).
@@ -128,28 +126,29 @@ pub(crate) fn one_letter() -> bool {
 }
 
 /// A text is picked whole: the profiles of its letters when profile `index` of `sketch` is a
-/// letter of one text, or the counter of one (none when it is bounded by other geometry alone,
-/// or by two texts). A letter that other geometry crosses (a face's projected edge the text runs
-/// over) is cut into pieces bounded by both: each piece inside the letter is picked, so the
-/// letter is picked whole. The letters' counters (the inside of an O) are left out; inside one,
-/// a letter is a letter again. The picked profile comes first when it is a letter.
+/// letter of one text (none when it is bounded by other geometry alone, or by two texts). A
+/// letter that other geometry crosses (a face's projected edge the text runs over) is cut into
+/// pieces bounded by both: each piece inside the letter is picked, so the letter is picked
+/// whole. The letters' counters (the inside of an O) are left out, and a click inside one picks
+/// that counter alone (#4753); inside one, a letter is a letter again. The picked profile comes
+/// first.
 pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> Option<Vec<usize>> {
     let state = crate::open_meshing::session_world(s);
     let ss = state.sketch(sketch)?;
-    // The text bounding a profile, with or without other curves; whether only it bounds it.
-    let text_of = |profile: &solidcraft_engine::sketch::Profile| -> Option<(String, bool)> {
-        let (mut link, mut alone): (Option<&str>, bool) = (None, true);
+    // The one text bounding a profile, with or without other curves.
+    let text_of = |profile: &solidcraft_engine::sketch::Profile| -> Option<String> {
+        let mut link: Option<&str> = None;
         for id in profile.curve_ids() {
             let curve = ss.sketch.curves.iter().find(|curve| curve.id == id)?;
             match curve.link.as_deref().and_then(|l| ss.sketch.link(l)).filter(|source| source.kind == LinkKind::Text) {
                 Some(source) if link.is_some_and(|old| old != source.id.as_str()) => return None,
                 Some(source) => link = Some(source.id.as_str()),
-                None => alone = false,
+                None => {}
             }
         }
-        link.map(|l| (l.to_owned(), alone))
+        link.map(str::to_owned)
     };
-    let (link, alone) = text_of(ss.profiles.get(index)?)?;
+    let link = text_of(ss.profiles.get(index)?)?;
     // The text's own outlines, the other curves left out: a point is in a letter when an odd
     // number of them surround it (an O's ring is in one, its counter in two).
     let mut own = ss.sketch.clone();
@@ -165,13 +164,14 @@ pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: 
             outlines.iter().filter(|o| o.region.outer.contains(at)).count() % 2 == 1
         })
     };
-    // A piece the text shares with other geometry is the text's only inside a letter: the region
-    // round the letters (a face's, bounded by its edges and the letters crossing them) is not.
-    if !alone && !in_letter(index) {
+    // Only a piece inside a letter picks the text: the region round the letters (a face's,
+    // bounded by its edges and the letters crossing them) does not, and neither does a counter
+    // (the inside of an e or the circles of a %), which is picked alone (#4753, #12196).
+    if !in_letter(index) {
         return None;
     }
     let mut letters: Vec<usize> =
-        (0..ss.profiles.len()).filter(|&i| ss.profiles.get(i).and_then(text_of).is_some_and(|(l, _)| l == link) && in_letter(i)).collect();
+        (0..ss.profiles.len()).filter(|&i| ss.profiles.get(i).and_then(text_of).is_some_and(|l| l == link) && in_letter(i)).collect();
     letters.sort_by_key(|&i| i != index);
     (!letters.is_empty()).then_some(letters)
 }
@@ -231,7 +231,8 @@ fn source(app: &SolveApp, sketch: u64, link: &str) -> Option<Source> {
     let LinkSource::Text { text, at, height, angle, font, style, exprs } = &source.source else { return None };
     let values = [at.x, at.y, *height, *angle, style.letter_spacing, style.line_spacing];
     let text = exprs.text.as_ref().map_or_else(|| text.clone(), |e| format!("{FORMULA}{e}"));
-    let exprs = [exprs.x.clone(), exprs.y.clone(), exprs.height.clone(), exprs.angle.clone(), None, None];
+    let exprs =
+        [exprs.x.clone(), exprs.y.clone(), exprs.height.clone(), exprs.angle.clone(), exprs.letter_spacing.clone(), exprs.line_spacing.clone()];
     Some((text, font.clone().unwrap_or_default(), values, style.clone(), exprs))
 }
 
@@ -347,7 +348,7 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
 /// The Text tool's click: put a placeholder text down at `at` (sketch coordinates) and open
 /// Edit Text on it, its text selected so that typing replaces it. Cancel takes it away again;
 /// OK keeps it as one undo step.
-pub(crate) fn place(app: &mut SolveApp, at: solidcore_record::Vec2, height: f64) {
+pub(crate) fn place(app: &mut SolveApp, at: solidcraft_kernel::api::record::Vec2, height: f64) {
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
     let placed = app.run("sketch.text", json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height}));
     let curve = placed.as_ref().ok().and_then(|v| v["curves"].get(0)?.as_str().map(str::to_owned));
@@ -510,8 +511,17 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
     if ui.memory(|m| m.has_focus(id)) {
         enter |= ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     }
-    let response = ui_kit::multiline_text_field(ui, "Text", id, &mut k.text).backing_on_hover_text(solidcraft_ui_text::tr("sketch_text.formula"));
+    let response = ui_kit::multiline_text_field(ui, "Text", id, &mut k.text).backing_on_hover_text(tr!("sketch_text.formula"));
     crate::scenario::publish_handle("dialog:Text", response.rect.center());
+    // Say how to type several lines: Enter finishes the text, so it is not found by trying (#16738).
+    // The words are only there while the Text box has focus, as #17121's review asked; the line keeps
+    // its height either way, so the rows under it do not move when the Text box loses focus.
+    let new_line_hint = tr!("sketch_text.new_line_hint");
+    if ui.memory(|m| m.has_focus(id)) {
+        ui_kit::text(ui, new_line_hint, ui_kit::Text::Hint("sketch_text_new_line"));
+    } else {
+        ui_kit::hint_space(ui, new_line_hint);
+    }
     if k.focus {
         response.request_focus();
         let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -525,11 +535,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
         k.style.bold = false;
     }
     ui_kit::row(ui, "Font", |ui| font_row(ui, k));
-    let emphasis = ui_kit::EmphasisLabels {
-        bold: solidcraft_ui_text::tr("sketch_text.bold"),
-        italic: solidcraft_ui_text::tr("sketch_text.italic"),
-        no_bold: solidcraft_ui_text::tr("sketch_text.no_bold"),
-    };
+    let emphasis = ui_kit::EmphasisLabels { bold: tr!("sketch_text.bold"), italic: tr!("sketch_text.italic"), no_bold: tr!("sketch_text.no_bold") };
     ui_kit::row(ui, "Style", |ui| ui_kit::text_emphasis(ui, &mut k.style.bold, &mut k.style.italic, font_has_bold, &emphasis));
     ui_kit::row(ui, "Alignment", |ui| {
         let mut selected = match k.style.align {
@@ -537,7 +543,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
             TextAlign::Center => 1,
             TextAlign::Right => 2,
         };
-        let labels = ["sketch_text.align_left", "sketch_text.align_center", "sketch_text.align_right"].map(solidcraft_ui_text::tr);
+        let labels = ["sketch_text.align_left", "sketch_text.align_center", "sketch_text.align_right"].map(solidcraft_ui_text::tr_by_id);
         ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { compact: true, glyphs: Some(&paragraph_glyph), ..Default::default() });
         k.style.align = match selected {
             1 => TextAlign::Center,
@@ -555,7 +561,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
             [TextVerticalAlign::Baseline, TextVerticalAlign::Top, TextVerticalAlign::Middle, TextVerticalAlign::Bottom];
         let mut selected = ORDER.iter().position(|v| *v == k.style.vertical_align).unwrap_or(0);
         let labels = ["sketch_text.valign_baseline", "sketch_text.valign_top", "sketch_text.valign_middle", "sketch_text.valign_bottom"]
-            .map(solidcraft_ui_text::tr);
+            .map(solidcraft_ui_text::tr_by_id);
         // Four worded segments do not fit the dialog's width: each shows "Ag" with a line where the anchor is.
         let glyph = |p: &egui::Painter, r: egui::Rect, i: usize, ink: egui::Color32| {
             vertical_glyph(p, r, ORDER.get(i).copied().unwrap_or_default(), ink);
@@ -577,7 +583,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
         let response = ui.add_enabled_ui(!on_path, |ui| ui_kit::value_pair(ui, "Position", [x, y], ["X", "Y"], None));
         enter |= response.inner;
         if on_path {
-            response.response.backing_on_disabled_hover_text(solidcraft_ui_text::tr("sketch_text.on_path"));
+            response.response.backing_on_disabled_hover_text(tr!("sketch_text.on_path"));
         }
     }
     for (i, (label, value)) in LABELS.iter().skip(2).zip(rest).enumerate() {
@@ -585,7 +591,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
         let response = ui.add_enabled_ui(!(on_path && index == ANGLE), |ui| ui_kit::row(ui, label, |ui| ui_kit::field(ui, value)));
         enter |= response.inner;
         if on_path && index == ANGLE {
-            response.response.backing_on_disabled_hover_text(solidcraft_ui_text::tr("sketch_text.on_path"));
+            response.response.backing_on_disabled_hover_text(tr!("sketch_text.on_path"));
         }
     }
     path_row(ui, k, inputs, active);
@@ -597,10 +603,9 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
 fn path_row(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], active: &mut usize) {
     ui_kit::row(ui, "Path", |ui| {
         let on = k.style.path.is_some();
-        let text =
-            if on { solidcraft_ui_text::format("dialog.selected_count", &[("count", "1")]) } else { solidcraft_ui_text::tr("dialog.select").into() };
+        let text = if on { tr!("dialog.selected_count", count = "1") } else { tr!("dialog.select").into() };
         let chip = ui_kit::selection_field(ui, &text, ui_kit::Selection { active: k.picking, filled: on })
-            .backing_on_hover_text(solidcraft_ui_text::tr("sketch_text.path_hint"));
+            .backing_on_hover_text(tr!("sketch_text.path_hint"));
         let chip_rect = chip.rect;
         crate::scenario::publish_handle("dialog:Path", chip.rect.center());
         if chip.clicked() {
@@ -701,14 +706,14 @@ fn vertical_glyph(p: &egui::Painter, r: egui::Rect, align: TextVerticalAlign, in
 }
 
 fn font_row(ui: &mut egui::Ui, k: &mut Tx) {
-    let builtin = solidcraft_ui_text::format("sketch_text.builtin_font", &[("family", solidcraft_engine::sketch::DEFAULT_FONT_FAMILY)]);
+    let builtin = tr!("sketch_text.builtin_font", family = solidcraft_engine::sketch::DEFAULT_FONT_FAMILY);
     let current = if k.font.trim().is_empty() { builtin.clone() } else { k.font.clone() };
     let families = families(ui.ctx());
     let mut options = vec![ui_kit::SearchOption { value: "", label: &builtin, handle: Some("dialog:Font built-in") }];
     if let Some(list) = &families {
         options.extend(list.iter().map(|family| ui_kit::SearchOption { value: family, label: family, handle: None }));
     }
-    let custom = is_font_file(&k.font_filter).then(|| solidcraft_ui_text::format("sketch_text.use_font_file", &[("path", k.font_filter.trim())]));
+    let custom = is_font_file(&k.font_filter).then(|| tr!("sketch_text.use_font_file", path = k.font_filter.trim()));
     if let Some(font) = ui_kit::searchable_dropdown(
         ui,
         "sketch_text_font",
@@ -716,7 +721,7 @@ fn font_row(ui: &mut egui::Ui, k: &mut Tx) {
         &mut k.font_filter,
         &options,
         custom.as_deref(),
-        families.is_none().then(|| solidcraft_ui_text::tr("sketch_text.loading_fonts")),
+        families.is_none().then(|| tr!("sketch_text.loading_fonts")),
     ) {
         k.font = font;
         k.font_filter.clear();
@@ -729,21 +734,20 @@ pub(crate) fn commands(app: &SolveApp, k: &Tx) -> Result<Vec<(String, Value)>, S
     Ok(vec![("sketch.edit_text".into(), edit_params(app, k)?)])
 }
 
-/// `sketch.edit_text`'s parameters for the fields as they are. X, Y, Height and Angle go as
-/// numbers, or as their expressions when these name parameters (the text then follows them): an
-/// untouched field that holds one keeps it.
+/// `sketch.edit_text`'s parameters for the fields as they are. Each field goes as a number, or as
+/// its expression when this names parameters (the text then follows them): an untouched field
+/// that holds one keeps it.
 fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
     let doc = &app.session.doc;
-    let mut out = [0.0; FIELDS];
     let mut sent: [Value; FIELDS] = std::array::from_fn(|_| Value::Null);
-    for (i, slot) in out.iter_mut().enumerate() {
+    for (i, out) in sent.iter_mut().enumerate() {
         let (Some(value), Some(initial), Some(original), Some(kind), Some(label)) =
             (k.values.get(i), k.initial.get(i), k.original.get(i), KINDS.get(i), LABELS.get(i))
         else {
             return Err("missing value".into());
         };
         let given = k.exprs.get(i).and_then(Option::as_ref).filter(|_| value == initial);
-        *slot = if value == initial {
+        let number = if value == initial {
             *original
         } else {
             let typed = crate::length_input::expression(doc, value, *kind);
@@ -754,16 +758,15 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
             v
         };
         // A field that names parameters, or names its value (`h = 10`, #4071), goes as typed.
-        let names_parameters = i < ANGLE_END
-            && (!solidcraft_engine::doc::expr::references(value).is_empty() || solidcraft_engine::doc::expr::definition(value).is_some());
-        sent[i] = match given {
+        let names_parameters =
+            !solidcraft_engine::doc::expr::references(value).is_empty() || solidcraft_engine::doc::expr::definition(value).is_some();
+        *out = match given {
             Some(e) => json!(e),
             None if value != initial && names_parameters => json!(value.trim()),
-            None => json!(if i == ANGLE { slot.to_degrees() } else { *slot }),
+            None => json!(if i == ANGLE { number.to_degrees() } else { number }),
         };
     }
-    let [_, _, _, _, letter_spacing, line_spacing] = out;
-    let [sent_x, sent_y, sent_height, sent_angle, ..] = sent;
+    let [sent_x, sent_y, sent_height, sent_angle, letter_spacing, line_spacing] = sent;
     let align = match k.style.align {
         TextAlign::Left => "left",
         TextAlign::Center => "center",
@@ -967,7 +970,7 @@ mod tests {
         let sk = h.app.session.doc.sketch(sid).unwrap();
         let expected = LinkSource::Text {
             text: "O".into(),
-            at: solidcore_record::Vec2::new(25.0, 12.0),
+            at: solidcraft_kernel::api::record::Vec2::new(25.0, 12.0),
             height: 20.0,
             angle: std::f64::consts::FRAC_PI_2,
             font: None,
@@ -1024,7 +1027,7 @@ mod tests {
     fn the_font_row_sets_keeps_and_clears_the_font_of_a_text() {
         // The repository's second font, BIZ UDPGothic: its "I" is 17.6385 mm² at a capital height of 10 mm, the built-in
         // font's 13.5557 mm².
-        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
+        let font = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
         let (mut h, link, _) = setup();
         // The dialog closes with the selection; the text's first outline is selected again to open it.
         let reopen = |h: &mut Harness| {
@@ -1196,7 +1199,7 @@ mod tests {
     fn exprs_of(h: &Harness, link: &str) -> solidcraft_engine::sketch::TextExprs {
         let sid = h.app.session.active_sketch.unwrap();
         let LinkSource::Text { exprs, .. } = h.app.session.doc.sketch(sid).unwrap().link(link).unwrap().source.clone() else { panic!("text source") };
-        exprs
+        *exprs
     }
 
     #[test]
@@ -1265,6 +1268,47 @@ mod tests {
         h.frames(2);
         ok(&mut h);
         assert!(editing(&h.app), "the dialog stays open on a field that cannot be used");
+    }
+
+    /// #21814: Letter Spacing and Line Spacing take parameters like Height: OK keeps the
+    /// expressions, reopened the fields show them, and the spacing follows the parameters.
+    #[test]
+    fn spacing_fields_that_name_parameters_stay_expressions() {
+        let (mut h, link, _) = setup();
+        h.app.run("parameters.add", json!({"name":"gap","expression":"1 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name":"lines","expression":"1.5","unit":""})).unwrap();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Letter Spacing", "gap * 2");
+        replace(&mut h, "dialog:Line Spacing", "lines");
+        ok(&mut h);
+        assert!(!editing(&h.app), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        let exprs = exprs_of(&h, &link);
+        assert_eq!((exprs.letter_spacing.as_deref(), exprs.line_spacing.as_deref()), (Some("gap * 2"), Some("lines")));
+        let style = style_of(&h, &link);
+        assert_eq!((style.letter_spacing, style.line_spacing), (2.0, 1.5));
+
+        // Reopened, the fields show the expressions; an untouched OK keeps them, and the numbers
+        // follow a changed parameter.
+        h.app.run("parameters.change", json!({"name":"lines","expression":"2"})).unwrap();
+        select_text(&mut h, &link);
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        assert_eq!((tx(&h.app).values[4].as_str(), tx(&h.app).values[5].as_str()), ("gap * 2", "lines"));
+        ok(&mut h);
+        let exprs = exprs_of(&h, &link);
+        assert_eq!((exprs.letter_spacing.as_deref(), exprs.line_spacing.as_deref()), (Some("gap * 2"), Some("lines")));
+        assert_eq!(style_of(&h, &link).line_spacing, 2.0);
+
+        // A number typed over an expression replaces it.
+        select_text(&mut h, &link);
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Line Spacing", "1.2");
+        ok(&mut h);
+        let exprs = exprs_of(&h, &link);
+        assert_eq!((exprs.letter_spacing.as_deref(), exprs.line_spacing), (Some("gap * 2"), None));
+        assert_eq!(style_of(&h, &link).line_spacing, 1.2);
     }
 
     fn words_of(h: &Harness, link: &str) -> String {
@@ -1388,7 +1432,7 @@ mod tests {
         // A placeholder is down at once, Edit Text is open on it with the text selected, and the tool has ended.
         assert!(editing(&h.app));
         assert!(h.app.tool.is_none());
-        let at = solidcore_record::Vec2::new(5.0, 5.0);
+        let at = solidcraft_kernel::api::record::Vec2::new(5.0, 5.0);
         assert!(matches!(texts(&h).as_slice(), [LinkSource::Text { text, at: a, .. }] if text == PLACEHOLDER && a.dist(at) < 1e-9));
         // Typing replaces it, and the canvas follows every key.
         h.step(&json!({"text":"Hi"})).unwrap();
@@ -1455,6 +1499,8 @@ mod tests {
         let (mut h, link, _) = setup();
         h.app.start("sketch.edit_text");
         h.frames(3);
+        // The dialog says how (#16738).
+        assert!(h.widget(tr!("sketch_text.new_line_hint")).is_some(), "the new-line hint under the Text box");
         h.step(&json!({"text":"A"})).unwrap();
         h.step(&json!({"key":"Enter","shift":true})).unwrap();
         h.step(&json!({"text":"B"})).unwrap();
@@ -1466,6 +1512,23 @@ mod tests {
         assert!(!editing(&h.app));
         let sid = h.app.session.active_sketch.unwrap();
         assert!(matches!(&h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source, LinkSource::Text { text, .. } if text == "A\nB"));
+    }
+
+    /// The hint is there while the Text box is being typed in, and gone once the focus is elsewhere
+    /// (#17121 review). The rest of the dialog stays where it is when it goes.
+    #[test]
+    fn the_new_line_hint_shows_only_while_the_text_box_has_focus() {
+        let (mut h, _, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        let hint = tr!("sketch_text.new_line_hint");
+        assert!(h.widget(hint).is_some(), "the new-line hint under the Text box");
+        let footer = h.widget("OK").expect("the dialog's OK button");
+        let focused = h.ctx.memory(|memory| memory.focused());
+        h.ctx.memory_mut(|memory| focused.into_iter().for_each(|id| memory.surrender_focus(id)));
+        h.frames(2);
+        assert!(h.widget(hint).is_none(), "no new-line hint while the Text box is not focused");
+        assert_eq!(h.widget("OK"), Some(footer), "the fields under the hint do not move when it goes away");
     }
 
     /// "IO" (10 mm) seen from the top: the profile of the I, and those of the O's ring and its counter.
@@ -1500,8 +1563,8 @@ mod tests {
         let mut want = vec![i, ring];
         want.sort();
         assert_eq!(whole, want);
-        // Inside the O's counter, the text is picked too (its letters).
-        assert_eq!(text_profiles(&h.app.session, sid, counter).map(|v| v.len()), Some(2));
+        // Inside the O's counter, no text is picked: the counter is picked alone (#4753).
+        assert!(text_profiles(&h.app.session, sid, counter).is_none());
         assert!(text_profiles(&h.app.session, sid, 99).is_none());
     }
 
@@ -1519,7 +1582,7 @@ mod tests {
         };
         let whole = area(&h, &text_profiles(&h.app.session, sid, i).unwrap());
         // The I's stem, below where the rectangle's top will cross it.
-        let stem = solidcore_record::Vec2::new(h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[i].centroid.x, 2.0);
+        let stem = solidcraft_kernel::api::record::Vec2::new(h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[i].centroid.x, 2.0);
         h.app.run("sketch.rectangle.two_point", json!({"p0":[-5,-5],"p1":[40,8]})).unwrap();
         let state = h.app.session.world_state().unwrap();
         let profiles = &state.sketch(sid).unwrap().profiles;
@@ -1528,7 +1591,7 @@ mod tests {
         assert_eq!(picked[0], below);
         assert!(picked.len() > 2, "the letters are cut in pieces: {picked:?}");
         assert!((area(&h, &picked) - whole).abs() < 1e-5 * whole, "{} {whole}", area(&h, &picked));
-        let round = solidcraft_engine::sketch::profile_at_point(profiles, solidcore_record::Vec2::new(-3.0, -3.0)).unwrap();
+        let round = solidcraft_engine::sketch::profile_at_point(profiles, solidcraft_kernel::api::record::Vec2::new(-3.0, -3.0)).unwrap();
         assert!(text_profiles(&h.app.session, sid, round).is_none());
     }
 
@@ -1558,6 +1621,26 @@ mod tests {
         let picked = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
         assert_eq!(picked.len(), 1, "{picked:?}");
         assert!(has(&picked, ring));
+    }
+
+    /// #4753, #12196: a click inside a letter's counter (the O's here), in the sketch and in the
+    /// Extrude dialog, picks that counter alone, not the letters round it.
+    #[test]
+    fn clicking_inside_a_counter_selects_the_counter_alone() {
+        let (mut h, sid, _, _, counter) = letters();
+        let at = h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[counter].centroid;
+        h.step(&json!({"click":{"sketch":[at.x,at.y]}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.selection, vec![Sel::Profile { sketch: sid, index: counter }]);
+        h.app.session.selection.clear();
+        h.app.finish_sketch();
+        h.frames(3);
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"world":[at.x,at.y,0.0]}})).unwrap();
+        h.frames(2);
+        let picked = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+        assert_eq!(picked, vec![Sel::Profile { sketch: sid, index: counter }]);
     }
 
     #[test]

@@ -3,15 +3,51 @@
 use crate::ui_kit::BackingTooltipExt as _;
 use egui::RichText;
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::face_anchor::plane_face_anchor;
 use solidcraft_engine::doc::{EmbossFace, FaceAttachmentStatus, FeatureKind, PlaneRef, mat_inverse};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::{Plane, Vec3};
 
 use crate::SolveApp;
 use crate::ui_kit;
 use solidcraft_theme::Tokens;
+
+/// Which way the sketch is turned on its new plane: `sketch.redefine`'s `flip` (#25157). On the
+/// XZ plane a sketch's y axis runs along -Z, so a sketch moved there from XY stands upside down
+/// unless the user turns it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Flip {
+    /// The command decides: it turns the sketch only when the new plane faces the other way.
+    #[default]
+    Auto,
+    /// Turned about the sketch's x axis, so its y axis runs the other way.
+    Vertical,
+    /// Turned about the sketch's y axis, so its x axis runs the other way.
+    Horizontal,
+    /// The new plane's own side, not turned.
+    Off,
+}
+
+impl Flip {
+    pub const ALL: [Flip; 4] = [Flip::Auto, Flip::Vertical, Flip::Horizontal, Flip::Off];
+
+    /// The `flip` parameter for `sketch.redefine`; `None` leaves the choice to the command.
+    pub fn param(self) -> Option<Value> {
+        match self {
+            Flip::Auto => None,
+            Flip::Vertical => Some(json!("x")),
+            Flip::Horizontal => Some(json!("y")),
+            Flip::Off => Some(json!(false)),
+        }
+    }
+}
+
+/// Whether a `sketch.redefine` plane is a picked face. A face already faces outward, so the
+/// command refuses a `flip` on it.
+fn is_face(plane: &Value) -> bool {
+    plane.get("face").is_some()
+}
 
 #[derive(Clone, Debug)]
 pub struct Draft {
@@ -20,6 +56,7 @@ pub struct Draft {
     pub label: String,
     pub error: Option<String>,
     pub author_path: Option<Vec<u64>>,
+    pub flip: Flip,
     /// The plane or face picked in the view that the Plane field last took (#12540): a new pick
     /// fills the field, one that was already selected when the panel opened does not.
     taken: Option<Sel>,
@@ -34,7 +71,7 @@ impl Draft {
             _ if feature.component == app.session.active_component => app.session.active_occurrence_path.clone(),
             _ => None,
         });
-        Self { sketch, candidate: None, label: String::new(), error: None, author_path, taken: picked_plane(app) }
+        Self { sketch, candidate: None, label: String::new(), error: None, author_path, flip: Flip::Auto, taken: picked_plane(app) }
     }
 
     fn choose(&mut self, plane: Value, label: String) {
@@ -44,9 +81,15 @@ impl Draft {
     }
 
     pub fn commands(&self) -> Option<Vec<(String, Value)>> {
-        let mut params = json!({"sketch":self.sketch,"plane":self.candidate.as_ref()?});
+        let plane = self.candidate.as_ref()?;
+        let mut params = json!({"sketch":self.sketch,"plane":plane});
         if let Some(path) = &self.author_path {
             params["author_path"] = json!(path);
+        }
+        if !is_face(plane)
+            && let Some(flip) = self.flip.param()
+        {
+            params["flip"] = flip;
         }
         Some(vec![("sketch.redefine".into(), params)])
     }
@@ -140,23 +183,28 @@ pub fn face_plane(app: &SolveApp, selection: &Sel) -> Option<Value> {
 /// name, or the plane it's offset from, turned from or flipped from (#5103).
 pub(crate) fn plane_description(doc: &solidcraft_engine::doc::Document, plane: &PlaneRef) -> String {
     fn describe(doc: &solidcraft_engine::doc::Document, plane: &PlaneRef, depth: usize) -> String {
-        let base = |b: &PlaneRef| if depth < 8 { describe(doc, b, depth + 1) } else { solidcraft_ui_text::tr("sketch_panel.plane_fixed").to_owned() };
+        let base = |b: &PlaneRef| if depth < 8 { describe(doc, b, depth + 1) } else { tr!("sketch_panel.plane_fixed").to_owned() };
         match plane {
-            PlaneRef::Origin { name } => solidcraft_ui_text::format("sketch_panel.plane_origin", &[("plane", name)]),
+            PlaneRef::Origin { name } => tr!("sketch_panel.plane_origin", plane = name),
             PlaneRef::Construction { feature, .. } => {
-                doc.feature(feature.0).map(|f| f.name.clone()).unwrap_or_else(|| solidcraft_ui_text::tr("sketch_panel.plane_fixed").to_owned())
+                doc.feature(feature.0).map(|f| f.name.clone()).unwrap_or_else(|| tr!("sketch_panel.plane_fixed").to_owned())
             }
-            PlaneRef::Offset { base: b, distance } => {
-                solidcraft_ui_text::format("sketch_panel.plane_offset", &[("plane", &base(b)), ("distance", distance)])
-            }
-            PlaneRef::AtAngle { base: b, angle, .. } => {
-                solidcraft_ui_text::format("sketch_panel.plane_angle", &[("plane", &base(b)), ("angle", angle)])
-            }
-            PlaneRef::Flipped { base: b, .. } => solidcraft_ui_text::format("sketch_panel.plane_flipped", &[("plane", &base(b))]),
-            _ => solidcraft_ui_text::tr("sketch_panel.plane_fixed").to_owned(),
+            PlaneRef::Offset { base: b, distance } => tr!("sketch_panel.plane_offset", plane = &base(b), distance = distance),
+            PlaneRef::AtAngle { base: b, angle, .. } => tr!("sketch_panel.plane_angle", plane = &base(b), angle = angle),
+            PlaneRef::Flipped { base: b, .. } => tr!("sketch_panel.plane_flipped", plane = &base(b)),
+            _ => tr!("sketch_panel.plane_fixed").to_owned(),
         }
     }
     describe(doc, plane, 0)
+}
+
+/// The name of the construction plane `candidate` names when it comes after `sketch` in the
+/// timeline: Redefine then moves the sketch to just after it (#14675).
+pub(crate) fn later_plane(doc: &solidcraft_engine::doc::Document, sketch: u64, candidate: Option<&Value>) -> Option<String> {
+    let name = candidate?.as_str()?;
+    let here = doc.feature_index(sketch)?;
+    let at = doc.features.iter().position(|f| f.name == name && matches!(f.kind, FeatureKind::ConstructionPlane { .. }))?;
+    (at > here).then(|| name.to_string())
 }
 
 fn face_label(app: &SolveApp, selection: &Sel) -> String {
@@ -216,8 +264,8 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let frame = ui_kit::Panel::feature_frame(ctx, app.ui.layout, side);
     let spec = solidcraft_engine::find_command("sketch.redefine");
-    let command = spec.as_ref().map_or("", |s| solidcraft_ui_text::tr_label(s.label));
-    let title = solidcraft_ui_text::format("sketch_panel.redefine_title", &[("command", command), ("name", name)]);
+    let command = spec.as_ref().map_or("", |s| solidcraft_ui_text::tr_command(s.id, s.label));
+    let title = tr!("sketch_panel.redefine_title", command = command, name = name);
     let panel = ui_kit::Panel::new(&title, egui::Id::unique("sc_redefine"), anchor, drag_bounds, side, frame);
     let mut painted = false;
     let response = panel.window(ctx).show(ctx, |ui| {
@@ -245,8 +293,7 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 );
                 let saved_plane = match &status {
                     FaceAttachmentStatus::Healthy { plane, target, path } => {
-                        let attached =
-                            solidcraft_ui_text::format("sketch_panel.attached", &[("body", &target.body), ("path", &path_label(app, path))]);
+                        let attached = tr!("sketch_panel.attached", body = &target.body, path = &path_label(app, path));
                         ui_kit::value_row(ui, "Attachment", &attached);
                         Some(*plane)
                     }
@@ -293,11 +340,11 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                         draft.error = None;
                     }
                     if available && let Some(path) = &draft.author_path {
-                        ui.label(solidcraft_ui_text::format("sketch_panel.author", &[("path", &path_label(app, path))]));
+                        ui.label(tr!("sketch_panel.author", path = &path_label(app, path)));
                     }
                 }
                 ui_kit::row(ui, "Plane", |ui| {
-                    let text = if draft.candidate.is_some() { draft.label.as_str() } else { solidcraft_ui_text::tr("dialog.select") };
+                    let text = if draft.candidate.is_some() { draft.label.as_str() } else { tr!("dialog.select") };
                     let response = ui_kit::selection_field(ui, text, ui_kit::Selection { active: true, filled: draft.candidate.is_some() });
                     if response
                         .backing_on_hover_text(solidcraft_ui_text::tr_label(
@@ -313,9 +360,7 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     // The command takes the plane's id; the button and the choice show its name.
                     for plane in crate::prefs::OriginPlaneNames::PLANES {
                         let label = app.preferences.origin_plane_names.label(plane);
-                        if ui_kit::button(ui, solidcraft_ui_text::format("sketch_panel.use_plane", &[("plane", label)]), ui_kit::Button::Normal)
-                            .clicked()
-                        {
+                        if ui_kit::button(ui, tr!("sketch_panel.use_plane", plane = label), ui_kit::Button::Normal).clicked() {
                             draft.choose(json!(plane), label.into());
                         }
                     }
@@ -326,6 +371,32 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     {
                         draft.choose(json!(feature.name), feature.name.clone());
                     }
+                }
+                // Which way the sketch faces on its new plane (#25157), right under the plane
+                // choices so it is in view at 1280x720. A dropdown, not segments: four segments
+                // don't fit the panel with their labels whole in most languages, and the panel
+                // should look the same in every language. The row is there from the start, so
+                // choosing a plane doesn't push the buttons under it down, and a choice made
+                // first applies to the plane chosen next. A face already faces outward, so the
+                // choice stays visible but unavailable there, and the hint says why.
+                {
+                    let on_face = draft.candidate.as_ref().is_some_and(is_face);
+                    let options = [
+                        tr!("sketch_panel.flip_auto"),
+                        tr!("sketch_panel.flip_vertical"),
+                        tr!("sketch_panel.flip_horizontal"),
+                        tr!("sketch_panel.flip_off"),
+                    ];
+                    let mut chosen = Flip::ALL.iter().position(|flip| *flip == draft.flip).unwrap_or(0);
+                    let changed = ui_kit::row(ui, tr!("sketch_panel.flip"), |ui| {
+                        ui.add_enabled_ui(!on_face, |ui| ui_kit::dropdown(ui, "redefine_flip", &mut chosen, &options).changed()).inner
+                    });
+                    if changed && let Some(flip) = Flip::ALL.get(chosen) {
+                        draft.flip = *flip;
+                        draft.error = None;
+                    }
+                    let hint = if on_face { tr!("sketch_panel.flip_on_face") } else { tr!("sketch_panel.flip_hint") };
+                    ui_kit::text(ui, hint, ui_kit::Text::Hint("flip"));
                 }
                 if ui
                     .add_enabled_ui(selected.is_some(), |ui| {
@@ -367,6 +438,14 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::row(ui, "Preview", |ui| {
                         ui.label(solidcraft_ui_text::tr_label(&draft.label));
                     });
+                    // A construction plane made after the sketch: the sketch moves after it (#14675).
+                    if let Some(plane) = later_plane(&app.session.doc, sketch, draft.candidate.as_ref()) {
+                        ui_kit::text(
+                            ui,
+                            &tr!("sketch_panel.redefine_moves_sketch", sketch = name, plane = &plane),
+                            ui_kit::Text::Hint("moves_sketch"),
+                        );
+                    }
                 }
                 if let Some(error) = draft.error.as_ref().or(app.preview.error.as_ref()) {
                     ui.label(RichText::new(error).color(t.error));

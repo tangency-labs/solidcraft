@@ -4,8 +4,8 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::kernel::SurfaceKind;
-use solidcraft_engine::doc::{FeatureKind, ModelState, PlaneRef};
+use solidcraft_engine::doc::kernel::{IssueKind, SurfaceKind};
+use solidcraft_engine::doc::{FeatureKind, Model, ModelBody, ModelState, PlaneRef, import_defects};
 
 use crate::SolveApp;
 
@@ -19,6 +19,24 @@ pub(crate) struct RefusedPart {
     /// The face the kernel refuses (in the body's face order), when it found one.
     pub face: Option<usize>,
     pub surface: Option<SurfaceKind>,
+}
+
+/// Whether `body` is flagged as needing repair: either the modelling kernel refused it when sent
+/// there, or its import report recorded [`IssueKind::NeedsRepair`].
+pub(crate) fn needs_repair(model: &Model, body: &ModelBody) -> bool {
+    body.body.smlib_refused().is_some()
+        || (!body.body.is_mesh() && import_defects::body_import_issues(model, body).iter().any(|i| i.kind == IssueKind::NeedsRepair))
+}
+
+/// The first of `bodies` (names) flagged as needing repair in `st`, falling back to
+/// `model.state()` for any name absent from `st` (e.g. when placement fails and
+/// `session_world` is empty).
+pub(crate) fn needs_repair_among<'a>(model: &Model, st: &ModelState, bodies: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut fallback = None;
+    bodies.into_iter().find_map(|name| {
+        let b = st.body(name).or_else(|| fallback.get_or_insert_with(|| model.state()).body(name))?;
+        needs_repair(model, b).then(|| name.to_string())
+    })
 }
 
 /// The first of `bodies` (names) the kernel refused when it was last sent there, in `st`.
@@ -72,7 +90,7 @@ pub(crate) fn message(part: &RefusedPart, operation: Option<&str>) -> String {
         Some("intersect") => "refused.intersect",
         _ => "refused.change",
     };
-    format!("{} {}", solidcraft_ui_text::format(what, &[("body", &part.body)]), solidcraft_ui_text::tr(why_key(part)))
+    format!("{} {}", solidcraft_ui_text::format(what, &[("body", &part.body)]), solidcraft_ui_text::tr_by_id(why_key(part)))
 }
 
 /// What is wrong with the part, as a sentence id.
@@ -134,12 +152,12 @@ mod tests {
         crate::i18n::install();
         let _english = solidcraft_ui_text::scope("en");
         let rounded = RefusedPart { body: "VALVE_COVER_01".into(), face: Some(412), surface: Some(SurfaceKind::Torus) };
-        assert_eq!(message(&rounded, Some("join")), "Couldn't join to VALVE_COVER_01. One of its rounded faces can't be used for modelling.");
+        assert_eq!(message(&rounded, Some("join")), "Couldn't join to VALVE_COVER_01. One of its rounded faces can't be used for modeling.");
         let apart = RefusedPart { body: "Bracket".into(), face: None, surface: None };
-        assert_eq!(message(&apart, Some("cut")), "Couldn't cut Bracket. Its faces don't meet closely enough to be used for modelling.");
+        assert_eq!(message(&apart, Some("cut")), "Couldn't cut Bracket. Its faces don't meet closely enough to be used for modeling.");
         let flat = RefusedPart { body: "Plate".into(), face: Some(0), surface: Some(SurfaceKind::Plane) };
         let text = message(&flat, None);
-        assert_eq!(text, "Couldn't change Plate. One of its flat faces can't be used for modelling.");
+        assert_eq!(text, "Couldn't change Plate. One of its flat faces can't be used for modeling.");
         assert!(!text.contains("SMLib") && !text.contains("SM_ERR"), "{text}");
     }
 }

@@ -177,7 +177,7 @@ fn case(name: &str) -> Case {
         }
         // A 20 mm cube with a hole of radius 5 along z whose wall touches the face y = 0 along
         // x = 10 (#1390): a 3 mm chamfer of the hole's top rim runs out of that face where the
-        // rim meets it tangentially, a vertex no blend corner handles. The tangent chain the app
+        // rim meets it tangentially: the top face narrows to a point at (10, 0, 20). The tangent chain the app
         // blends is picked: the rim at 135° and 315° round the hole (away from the cylinder's
         // seam at 0° and the face at 270°), and the two pieces of the top's front edge, which the
         // rim runs on tangentially into at (10, 0, 20).
@@ -190,7 +190,7 @@ fn case(name: &str) -> Case {
                     vec![[10.0 - d, 5.0 + d, 20.0], [10.0 + d, 5.0 - d, 20.0], [5.0, 0.0, 20.0], [15.0, 0.0, 20.0]],
                     3.0,
                 ),
-                Expect::Fails(Error::CornerUnsupported { why: None, at: None }),
+                Expect::Fails(Error::FaceClosesToPoint { at: Some([10.0, 0.0, 20.0]) }),
             )
         }
         // √3 from all three edges at the corner (0, 0, 10).
@@ -911,10 +911,9 @@ fn a_setback_corner_left_open_returns_its_hole() {
 /// does, r² (cot(α/2) - (π - α)/2) per unit length on a wedge α (solidcore#2261): on a 40 x 30 x 20
 /// box with its top back edge chamfered 5, r 2 along the chamfer's top edge (α 135°) takes
 /// 0.0860579227 per mm, along the bottom front edge (α 90°) 0.8584073464. Both in one call are
-/// refused: every edge takes the first one's thumbweight, so the other would take 17% too little
-/// or 21% too much (solidcore#2250's comment 6563419897), whichever order they come in.
+/// built, each with its own in either order and G2 to its faces (#13930); this corner is refused.
 #[test]
-fn a_curvature_round_takes_its_wedges_equal_area_and_mixed_wedges_are_refused() {
+fn a_curvature_round_takes_each_wedges_equal_area_in_one_call() {
     let r = 2.0;
     let cut = |alpha: f64| r * r * (1.0 / (alpha / 2.0).tan() - (PI - alpha) / 2.0);
     let chamfered =
@@ -930,11 +929,28 @@ fn a_curvature_round_takes_its_wedges_equal_area_and_mixed_wedges_are_refused() 
         let removed = v0 - volume(&round, 1e-8).unwrap();
         assert!(rel(removed, 40.0 * cut(alpha)) < 1e-6, "{removed} vs {}", 40.0 * cut(alpha));
     }
+    let want = 40.0 * cut(0.75 * PI) + 40.0 * cut(0.5 * PI);
     for both in [[a, b], [b, a]] {
-        let refused = blend(&chamfered, Blend::Curvature, &both, &[r], TOL, &[], &[], Corners::Filled).err();
-        assert_eq!(refused, Some(Error::Unported(super::blend::CURVATURE_MIXED_WEDGES)));
-        assert!(refused.is_some_and(|e| e.to_string().contains("issuecomment-6563419897")));
+        let round = blend(&chamfered, Blend::Curvature, &both, &[r], TOL, &[], &[], Corners::Filled).unwrap();
+        let (rec, _) = native(&to_arrays(&round).unwrap()).unwrap();
+        solidcore_ops::record_check::validate(&rec).unwrap();
+        let removed = v0 - volume(&round, 1e-8).unwrap();
+        assert!(rel(removed, want) < 1e-6, "{both:?}: {removed} vs {want}");
+        let (_, order) = round.to_record().unwrap();
+        let tol = solidcore_ops::continuity::ContinuityTolerances {
+            gap_mm: 1e-3,
+            angle_rad: PI / 180.0,
+            curvature_per_mm: 1e-2,
+            curvature_change_per_mm2: 1e-3,
+            curvature_change_rate_per_mm3: 1e-4,
+        };
+        let report = round.continuity_report(&order, &[], 9, tol).unwrap();
+        let rails: Vec<_> = report.seams.iter().filter(|s| s.order_at_stations >= Some(1)).map(|s| s.order_at_stations).collect();
+        assert_eq!(rails.len(), 4, "{both:?}: {rails:?}");
+        assert!(rails.iter().all(|o| *o >= Some(2)), "{both:?}: every rail G2: {rails:?}");
     }
+    let corner = [a, [40.0, 27.5, 17.5]];
+    assert!(blend(&chamfered, Blend::Curvature, &corner, &[r], TOL, &[], &[], Corners::Filled).is_err());
     // Edges of one wedge go together.
     let two = blend(&chamfered, Blend::Curvature, &[b, [20.0, 0.0, 20.0]], &[r], TOL, &[], &[], Corners::Filled).unwrap();
     assert!(rel(v0 - volume(&two, 1e-8).unwrap(), 80.0 * cut(0.5 * PI)) < 1e-6);

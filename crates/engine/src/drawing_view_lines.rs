@@ -11,13 +11,13 @@ use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_doc::Mat;
 use solidcraft_doc::drawing::thread_lines::ThreadStroke;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::hlr::{self, Source, Visibility};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{Dashes, Group, Item, MAX_RECORDS, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
 use solidcraft_kernel::PlanarPiece;
+use solidcraft_kernel::hlr::{self, Source, Visibility};
 
 use super::ShownSet;
 use super::exact::{self, Fallback, PreparedBodies};
@@ -161,9 +161,10 @@ fn lines_with(
         return Err(bad(cmd, ONE_NAME));
     }
     // The edges a view draws are the display mesh's, the same rule the mesh projection follows.
-    let ask = Ask { tangent_edges: request.tangent_edges, sources: true };
-    let drawn = exact::lines(&placed, shown, frame, request, opts, &|item| mesh_lines::drawn_edges(&item.body.mesh(), ask), prepared)
-        .ok_or_else(|| bad(cmd, refused(Refused::Cancelled)))?;
+    let ask = Ask { tangent_edges: request.tangent_edges, sources: true, tangent_joins: true };
+    let drawn =
+        exact::lines(&placed, shown, frame, request, opts, &|item| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask), prepared)
+            .ok_or_else(|| bad(cmd, refused(Refused::Cancelled)))?;
     let mut made = Made { uncertain: drawn.uncertain, split_edges: drawn.split.len(), ..Made::default() };
     let split: BTreeSet<(usize, usize)> = drawn.split.into_iter().collect();
     let mut stats = Stats {
@@ -215,7 +216,7 @@ fn lines_with(
     let threads = threads(shown, frame, &out, model_chord_mm);
     let pieces = out.iter().map(|line| line.pieces.len()).chain(threads.iter().map(|thread| thread.pieces.len()));
     if pieces.fold(0usize, usize::saturating_add) > MAX_RECORDS {
-        return Err(bad(cmd, format!("the view has more than {MAX_RECORDS} line pieces: raise chord_mm, or choose a smaller view")));
+        return Err(bad(cmd, format!("the view has more than {MAX_RECORDS} line pieces: {SIMPLIFY_VIEW}")));
     }
     Ok(Lines { lines: out, threads, covered, model_chord_mm, stats, made })
 }
@@ -235,7 +236,8 @@ fn meshed(
     let LineRequest { shows, hidden, reference_hidden, reference_hides_model, tangent_edges, .. } = *request;
     let started = web_time::Instant::now();
     let names: BTreeSet<&str> = shown.bodies.iter().filter_map(|b| shown.body(b)).map(|b| b.name.as_str()).collect();
-    let mut scene = mesh_lines::prepare(s, cmd, model_chord_mm, Ask { tangent_edges, sources: true }, |b| names.contains(b.name.as_str()), refused)?;
+    let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
+    let mut scene = mesh_lines::prepare_placed(&placed, cmd, model_chord_mm, Ask { tangent_edges, sources: true, tangent_joins: true }, refused)?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
     if scene.placements.len() != shown.bodies.len() {
         return Err(bad(cmd, ONE_NAME));
@@ -243,6 +245,21 @@ fn meshed(
     // The scene places the shown bodies in the shown set's order, one placement each.
     for (placement, body) in scene.placements.iter_mut().zip(&shown.bodies) {
         placement.reference = body.reference;
+        if let Some(omit) = shown.section_edges.get(&body.index) {
+            omit.show_wall_edges(&mut placement.visibility, &mut placement.tangent);
+            for edge in &omit.omitted {
+                if let Some(slot) = placement.visibility.get_mut(*edge) {
+                    *slot = false;
+                }
+            }
+            placement.edge_clips.clone_from(&omit.partial);
+            placement.silhouette_clips.clone_from(&omit.silhouettes);
+            // Treat the suppressed joins as accounted for so the mesh cannot draw them again
+            // as silhouettes where a face of the cut is seen edge-on.
+            placement.joins.extend(&omit.faces);
+            placement.joins.sort_unstable();
+            placement.joins.dedup();
+        }
     }
     scene.reference_hides_model = reference_hides_model;
     let has_model = shown.bodies.iter().any(|b| !b.reference);
@@ -266,7 +283,7 @@ fn meshed(
     let join = 2.0 * drawing.eps;
     let runs: Vec<(Owner, Vec<(bool, Vec<Vec2>)>)> = by_owner.into_iter().map(|(owner, stretches)| (owner, chain(&stretches, join))).collect();
     let arcs = exact_arcs(shown, &scene, &frame.basis(), &runs);
-    let sampled = frame.accuracy_on_paper(CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 });
+    let sampled = hlr::accuracy_on_paper(frame, CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 });
     let near = |radius: f64| near(model_chord_mm, radius);
     let mut out = Vec::with_capacity(runs.len());
     for (owner, runs) in runs {
@@ -335,6 +352,9 @@ pub fn paper_group(lines: &Lines, object: u64, group: LineGroup) -> Group {
 pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<usize>>) {
     let stroke = |piece: &Piece, width_mm: f64| {
         let path: Vec<Seg2> = piece.path.iter().copied().filter_map(drawable).collect();
+        if omit_short_stroke(&piece.path, &path) {
+            return None;
+        }
         let ends_meet = path.first().zip(path.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= EPS);
         // One straight line never closes on itself, however short.
         let closed = ends_meet && !matches!(path.as_slice(), [Seg2::Line { .. }]);
@@ -364,6 +384,52 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
     let visible = painted(true, Visibility::Visible, thin_mm).chain(painted(false, Visibility::Visible, LineKind::Visible.width_mm(group)));
     let (items, drew) = hidden.chain(visible).unzip();
     (Group { object, kind: ObjectKind::View, items }, drew)
+}
+
+/// ISO 128-20's narrow long-dashed dotted lines in line `group`, with its Table 3 lengths: a long dash
+/// of 24 widths of the narrow line, then `dots` dots of half a width, each after a gap of 3, and a gap
+/// of 3 to end. One dot is ISO 128 type 04; two, type 05.
+pub(super) fn chain_dashes_mm(dots: usize, group: LineGroup) -> Vec<f64> {
+    let d = LineKind::Thin.width_mm(group);
+    let mut lengths = vec![24.0 * d, 3.0 * d];
+    for _ in 0..dots {
+        lengths.extend([0.5 * d, 3.0 * d]);
+    }
+    lengths
+}
+
+/// A chain line `length_mm` long with `dots` dots in line `group` ([`chain_dashes_mm`]), its pattern
+/// started so the first long dash is centred on the line's middle.
+pub(super) fn chain_line(dots: usize, group: LineGroup, length_mm: f64) -> Dashes {
+    centred(chain_dashes_mm(dots, group), length_mm)
+}
+
+/// Paper length below which a whole stroke is a crossing spur, not an edge. The spurs seen are
+/// single lines of about 1e-6 mm; ISO 128's thinnest line is 0.13 mm wide.
+const MIN_PAPER_STROKE_MM: f64 = 1e-4;
+
+/// Whether a stroke is under [`MIN_PAPER_STROKE_MM`] long and so left out. Segments of a longer path
+/// stay. An arc too short to sweep is still its chord, which the line tests keep.
+fn omit_short_stroke(raw: &[Seg2], path: &[Seg2]) -> bool {
+    let len: f64 = path.iter().map(Seg2::length).sum();
+    if len.is_finite() && len >= MIN_PAPER_STROKE_MM {
+        return false;
+    }
+    !matches!(
+        raw,
+        [Seg2::Arc { radius, sweep, .. }] if radius.is_finite() && sweep.is_finite() && (radius.abs() < EPS || sweep.abs() < EPS)
+    )
+}
+
+/// `lengths_mm` started where a line `length_mm` long has its first, long dash at its middle. A
+/// length that isn't a finite number of 0 or more is taken as a line with no length.
+fn centred(lengths_mm: Vec<f64>, length_mm: f64) -> Dashes {
+    let period: f64 = lengths_mm.iter().sum();
+    let long = lengths_mm.first().copied().unwrap_or_default();
+    let length = if length_mm.is_finite() { length_mm.max(0.0) } else { 0.0 };
+    let phase = (long / 2.0 - length / 2.0).rem_euclid(period);
+    // Rounding can land on the period itself, which a pattern's phase stays below.
+    Dashes { lengths_mm, phase_mm: if phase < period { phase } else { 0.0 } }
 }
 
 /// `seg`, or nothing where it has no length to draw: a line whose ends are one point. An arc too
@@ -433,17 +499,48 @@ fn one_arc(pieces: &[PlanarPiece]) -> Option<Seg2> {
         if !continues((center, radius, start, sweep), next) {
             return None;
         }
-        sweep += next.3;
+        sweep = joined_sweep(sweep, next.3)?;
     }
     Some(Seg2::Arc { center, radius, start, sweep })
 }
 
-/// Whether the arc `next` goes on along the circle of the arc `last` from where it ends, each
-/// `(center, radius, start, sweep)`: centre and radius to 1e-9 of the radius, the start to 1e-9.
-pub(super) fn continues((center, radius, start, sweep): (Vec2, f64, f64, f64), (c, r, s, _): (Vec2, f64, f64, f64)) -> bool {
+/// Whether the arc `next` goes on along the circle of the arc `last` from where it ends, in the same
+/// sweep direction. Each is `(center, radius, start, sweep)`: centre and radius to 1e-9 of the
+/// radius, the start to 1e-9. Both sweeps are finite and `sweep * turn > 0`; a product, not `signum`:
+/// `0.0_f64.signum()` is `1.0`, so a zero sweep would look positive. Opposite signs, zero, NaN or
+/// infinity do not continue.
+pub(super) fn continues((center, radius, start, sweep): (Vec2, f64, f64, f64), (c, r, s, turn): (Vec2, f64, f64, f64)) -> bool {
     let on_from_last = (start + sweep - s).rem_euclid(std::f64::consts::TAU);
     let on_from_last = on_from_last.min(std::f64::consts::TAU - on_from_last);
-    c.dist(center) <= radius * 1e-9 && (r - radius).abs() <= radius * 1e-9 && on_from_last <= 1e-9
+    sweep.is_finite()
+        && turn.is_finite()
+        && sweep * turn > 0.0
+        && c.dist(center) <= radius * 1e-9
+        && (r - radius).abs() <= radius * 1e-9
+        && on_from_last <= 1e-9
+}
+
+/// The sweep of an arc of `sweep` and the arc of `turn` that [`continues`] it, joined. `None` when
+/// either sweep is not finite, they oppose or either is zero (`sweep * turn <= 0`), the sum is not
+/// finite, or it is past a whole turn. Each joint is only within 1e-9 of the last arc's end, so the
+/// rounded sum of the pieces' sweeps can fall either side of a whole turn when they close the circle;
+/// a sum within 1e-9 of one is the whole turn, exactly ±2π, as a circle's own sweep is (#212).
+/// `(2π ± 1e-9) - 2π` rounds just past 1e-9, so the window allows one ulp of 2π.
+pub(super) fn joined_sweep(sweep: f64, turn: f64) -> Option<f64> {
+    if !(sweep.is_finite() && turn.is_finite() && sweep * turn > 0.0) {
+        return None;
+    }
+    let full = std::f64::consts::TAU;
+    let sum = sweep + turn;
+    if !sum.is_finite() {
+        return None;
+    }
+    // `(full ± 1e-9) - full` is 1e-9 plus about 8e-17; one ulp of a full turn covers it, 1e-8 does not.
+    let near_full = 1e-9 + (full.next_up() - full);
+    if (sum.abs() - full).abs() <= near_full {
+        return Some(full.copysign(sum));
+    }
+    (sum.abs() < full).then_some(sum)
 }
 
 /// A placement's turn: its matrix's rotation, bit for bit.
@@ -542,11 +639,15 @@ fn chain(stretches: &[(Vec2, Vec2, bool)], join: f64) -> Vec<(bool, Vec<Vec2>)> 
     runs
 }
 
+const SIMPLIFY_VIEW: &str = "show fewer parts in the view or use a simpler model";
+
 /// What a refusal of a view's lines says on a drawing, with what to do about it there.
 fn refused(e: Refused) -> String {
     match e {
         Refused::Cancelled => "drawing the view was cancelled".into(),
-        Refused::Work | Refused::Memory => format!("{e}: raise chord_mm, or choose a smaller scale"),
+        Refused::Work | Refused::MeshBuffers(_) | Refused::MeshTriangles(_) | Refused::ViewNodes(_) | Refused::SketchPoints(_) => {
+            format!("{e}: {SIMPLIFY_VIEW}")
+        }
         Refused::EyePlane | Refused::Invalid(_) => e.to_string(),
     }
 }
@@ -558,11 +659,18 @@ mod tests {
     /// A view's lines refused say what happened and what to do on a drawing, never in a DXF's terms.
     #[test]
     fn a_views_refused_lines_say_what_to_do_on_a_drawing() {
-        for e in [Refused::Cancelled, Refused::Work, Refused::Memory, Refused::EyePlane, Refused::Invalid("the model contains invalid coordinates")] {
-            let says = refused(e);
-            assert!(!["DXF", "export", "tolerance", "zoom", "bodies"].iter().any(|word| says.contains(word)), "{says}");
+        for (error, reason) in [
+            (Refused::Work, "the lines take more work than the limit allows"),
+            (Refused::MeshBuffers(512), "the mesh buffers exceed the 512 MiB limit"),
+            (Refused::MeshTriangles(2_000_000), "the meshes contain more than 2000000 triangles before placement"),
+            (Refused::ViewNodes(256), "the projected mesh index exceeds the 256 MiB limit"),
+        ] {
+            assert_eq!(refused(error), format!("{reason}: show fewer parts in the view or use a simpler model"));
         }
-        assert_eq!(refused(Refused::Memory), "the meshes take more memory than the limit allows: raise chord_mm, or choose a smaller scale");
+        assert_eq!(refused(Refused::Cancelled), "drawing the view was cancelled");
+        assert_eq!(refused(Refused::EyePlane), Refused::EyePlane.to_string());
+        let invalid = Refused::Invalid("the model contains invalid coordinates");
+        assert_eq!(refused(invalid), invalid.to_string());
     }
 
     fn lines_of(pieces: Vec<Piece>) -> Lines {
@@ -908,7 +1016,14 @@ mod tests {
     fn a_view_without_a_parts_first_copy_prepares_the_next() {
         let (s, _) = crate::drawing_scene::tests::two_cubes();
         let (both, frame, request) = asked(&s, solidcraft_geom::drawing_view::NamedView::Front, false);
-        let second = ShownSet { state: both.state.clone(), bodies: both.bodies[1..].to_vec(), uncut: None, cut: Default::default() };
+        let second = ShownSet {
+            state: both.state.clone(),
+            bodies: both.bodies[1..].to_vec(),
+            uncut: None,
+            closed: None,
+            cut: Default::default(),
+            section_edges: Default::default(),
+        };
         let mut prepared = PreparedBodies::default();
         let drawn = |set: &ShownSet, prepared: &mut PreparedBodies| lines(&s, set, &frame, &request, prepared, "test").unwrap();
         let all = drawn(&both, &mut prepared);
@@ -942,7 +1057,7 @@ mod tests {
     /// view treats tangent edges: a block in iso, a plate with a hole from the top (its upright edges
     /// seen end on), a box with a rounded edge and a cylinder in iso, a block whose front face is
     /// split, and a prism whose front bends by 0.2°, a join too smooth to show in the shading that
-    /// `hlr` still draws. Each is drawn exact. The same edges are seen; an edge only hidden is one the
+    /// `hlr` still draws. The round's edges and the bend are tangent edges, the split is not. Each is drawn exact. The same edges are seen; an edge only hidden is one the
     /// mesh draws too (the mesh also keeps a hidden stretch under a visible one, which `hlr` leaves
     /// out as covered).
     #[test]
@@ -985,8 +1100,14 @@ mod tests {
                 assert!(edges(&exact, None).is_subset(&edges(&mesh, None)), "{name}, tangent edges {tangent_edges}");
                 drawn.push(edges(&exact, None).len());
             }
-            // The crease is the one edge the view draws only with tangent edges.
-            assert_eq!(drawn[1] - drawn[0], usize::from(name == "creased"), "{name}: {drawn:?}");
+            // The view draws only with tangent edges the crease, too slight to see, and the round's
+            // two edges, where it meets the top and the side tangentially (#24560).
+            let tangent = match name {
+                "creased" => 1,
+                "rounded" => 2,
+                _ => 0,
+            };
+            assert_eq!(drawn[1] - drawn[0], tangent, "{name}: {drawn:?}");
         }
     }
 
@@ -1010,5 +1131,32 @@ mod tests {
         let long = &runs[2].1;
         let ends = [long[0], long[3]];
         assert!(ends.contains(&p(0.0, 0.0)) && ends.contains(&p(3.0, 1.0)), "{long:?}");
+    }
+
+    /// A chain line's pattern is Table 3's lengths, started so its first long dash is centred on the
+    /// line however long it is: shorter than the dash, one dash, a whole number of periods. A length
+    /// that isn't a finite number of 0 or more is taken as a line with no length.
+    #[test]
+    fn a_chain_line_centres_its_long_dash_on_the_line() {
+        for group in [LineGroup::DEFAULT, LineGroup::Mm0_25] {
+            for dots in [1, 2] {
+                let lengths = chain_dashes_mm(dots, group);
+                let (long, period) = (lengths[0], lengths.iter().sum::<f64>());
+                for length in [0.0, 0.5 * long, long, 100.0, 7.0 * period, -3.0, f64::NAN] {
+                    let dashes = chain_line(dots, group, length);
+                    let case = format!("{group:?}, {dots} dots, {length} mm: {dashes:?}");
+                    assert_eq!(dashes.lengths_mm, lengths, "{case}");
+                    assert!((0.0..period).contains(&dashes.phase_mm), "{case}");
+                    // At the line's middle the pattern is halfway along its long dash.
+                    let drawn = if length.is_finite() { length.max(0.0) } else { 0.0 };
+                    let off = ((dashes.phase_mm + drawn / 2.0).rem_euclid(period) - long / 2.0).abs();
+                    assert!(off.min(period - off) < 1e-9, "{case}");
+                    let path = vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(100.0, 0.0) }];
+                    let stroke = Item::Stroke { path, closed: false, width_mm: LineKind::Thin.width_mm(group), pattern: Some(dashes) };
+                    let group = Group { object: 1, kind: ObjectKind::View, items: vec![stroke] };
+                    solidcraft_geom::paper::Scene::new(Vec2::new(420.0, 297.0), vec![group]).validate().unwrap_or_else(|e| panic!("{case}: {e}"));
+                }
+            }
+        }
     }
 }

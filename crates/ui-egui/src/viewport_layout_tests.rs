@@ -126,6 +126,29 @@ fn navigator_layout_fixture(measured: bool, render: bool) -> Harness {
 }
 
 #[test]
+fn a_floating_dialog_over_the_corner_covers_the_view_controls_instead_of_moving_them() {
+    // A dialog such as Parameters dragged over the axis view sits on top of it (#24928).
+    let mut h = navigator_layout_fixture(true, false);
+    let ctx = h.ctx.clone();
+    h.app.viewport.host_windows = Some(Vec::new());
+    crate::viewport::refresh_layout(&mut h.app, &ctx);
+    let clear = h.app.viewport.layout.clone().unwrap();
+    assert!(clear.axis_view.is_positive(), "the axis view is shown");
+    let view = h.app.viewport.rect.unwrap();
+    let dialog = Rect::from_min_max(pos2(view.right() - 320.0, view.top()), pos2(view.right(), view.top() + 360.0));
+    assert!(dialog.intersects(clear.axis_view), "the dialog covers the corner");
+    h.app.viewport.host_windows = Some(vec![dialog]);
+    crate::viewport::refresh_layout(&mut h.app, &ctx);
+    let covered = h.app.viewport.layout.clone().unwrap();
+    assert_eq!(covered.axis_view, clear.axis_view, "the axis view keeps its place under the dialog");
+    assert_eq!(covered.navigation, clear.navigation, "the navigation bar keeps its place");
+    assert_eq!(covered.confirm, clear.confirm);
+    let usable = covered.usable.unwrap();
+    assert!(usable.obstacles.contains(&crate::panel_runtime::logical_rect(dialog)), "fitting still avoids the dialog");
+    assert!(!covered.drawable.intersect(dialog).is_positive(), "the room for the model is beside the dialog: {:?}", covered.drawable);
+}
+
+#[test]
 fn navigator_front_probe_shares_zoom_in_measured_and_unmeasured_hosts() {
     for measured in [false, true] {
         let mut h = navigator_layout_fixture(measured, false);
@@ -851,6 +874,143 @@ fn measured_navigator_targets_home_and_drag_work_beside_the_palette_at_hidpi() {
 }
 
 #[test]
+fn turn_around_button_reverses_the_view_and_can_restore_the_old_navigator() {
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        for (width, height, scale) in [(1280, 720, 1.0), (720, 480, 1.0), (1000, 720, 1.5)] {
+            let mut h = Harness::new();
+            h.call("ui.set", json!({"layout":mode}));
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.call("ui.prefs", json!({"navigator_style":"axes","navigator_fit":false,"look_at_anim":false,"ui_scale":scale}));
+            let before = Camera { yaw: 0.8, pitch: 0.6, roll: 0.4, distance: 123.0, target: Vec3::new(4.0, 5.0, 6.0), ..Default::default() };
+            h.app.cam = before;
+            h.frames(2);
+            let document = h.app.session.doc.to_json();
+            let undo = h.app.session.undo.len();
+            let turn = crate::scenario::rect_of("axis_view:turn_around").unwrap();
+            let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
+            let home = crate::scenario::rect_of("axis_view:home").unwrap();
+            assert!(outer.contains_rect(turn) && !turn.intersects(home));
+            h.call("ui.move", json!({"x":turn.center().x,"y":turn.center().y}));
+            assert_eq!(h.output.cursor_icon, egui::CursorIcon::PointingHand);
+            h.call("ui.click", json!({"x":turn.center().x,"y":turn.center().y}));
+            assert!(h.app.cam.back().dist(-before.back()) < 1e-9);
+            assert!(h.app.cam.basis().1.dist(before.basis().1) < 1e-9);
+            assert_eq!((h.app.cam.target, h.app.cam.distance, h.app.cam.fov), (before.target, before.distance, before.fov));
+            h.call("ui.click", json!({"x":turn.center().x,"y":turn.center().y}));
+            assert!(h.app.cam.back().dist(before.back()) < 1e-9 && h.app.cam.basis().0.dist(before.basis().0) < 1e-9);
+            assert_eq!(h.app.session.doc.to_json(), document);
+            assert_eq!(h.app.session.undo.len(), undo);
+            assert!(h.app.session.selection.is_empty());
+            h.call("ui.prefs", json!({"navigator_turn_around":false}));
+            assert!(crate::scenario::rect_of("axis_view:turn_around").is_none());
+            assert_eq!(crate::scenario::rect_of("axis_view:home"), Some(home), "hiding the new button restores the old layout");
+        }
+    }
+}
+
+#[test]
+fn turn_around_clicks_compose_with_the_animation_target_and_keep_fitting_and_locks() {
+    let mut h = Harness::new();
+    h.call("ui.prefs", json!({"navigator_fit":false,"look_at_anim":true}));
+    let before = Camera { yaw: 0.8, pitch: 0.6, roll: 0.4, distance: 123.0, ..Default::default() };
+    h.app.cam = before;
+    h.frames(2);
+    let at = crate::scenario::handle_at("axis_view:turn_around").unwrap();
+    let tap = |h: &mut Harness| {
+        for pressed in [true, false] {
+            h.frame_with(crate::test_support::pointer(at, pressed));
+        }
+    };
+    tap(&mut h);
+    let first = h.app.cam_anim.unwrap();
+    assert!(first.is_screen_up_turn() && first.to.back().dist(-before.back()) < 1e-9);
+    tap(&mut h);
+    let second = h.app.cam_anim.unwrap();
+    assert!(second.is_screen_up_turn() && second.to.back().dist(before.back()) < 1e-9, "a second quick click reverses the pending view");
+    h.settle();
+    assert!(h.app.cam.back().dist(before.back()) < 1e-9);
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.preferences.navigator_fit = true;
+    h.app.run("view.navigate", json!({"camera":before,"action":"turn_around","fit":true})).unwrap();
+    assert!(h.app.pending_fit.is_some());
+    h.frame();
+    assert!(h.app.pending_fit.is_none());
+    assert!(h.app.cam_anim.unwrap().is_screen_up_turn(), "the measured fit retains the turn's interpolation");
+    h.settle();
+    assert_navigator_shared_zoom(&h.app, h.app.cam);
+    h.app.ui.view_angles_lock_yaw = true;
+    h.app.ui.view_angles_lock_pitch = true;
+    h.app.ui.view_angles_lock_roll = true;
+    let locked = h.app.cam;
+    h.app.run("view.navigate", json!({"camera":locked,"action":"turn_around"})).unwrap();
+    h.settle();
+    assert!(h.app.cam.back().dist(locked.back()) < 1e-9 && h.app.cam.basis().1.dist(locked.basis().1) < 1e-9);
+}
+
+#[test]
+fn turn_around_is_only_offered_to_the_focused_tiled_view() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":1600,"height":1100}));
+    h.call("ui.prefs", json!({"navigator_style":"axes","navigator_turn_around":true,"navigator_fit":false,"look_at_anim":true}));
+    let first = h.app.docs.views.active().id;
+    assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+    let other = h.app.docs.views.tiles().unwrap().views().into_iter().find(|id| *id != first).unwrap();
+    for focused in [first, other] {
+        if h.app.docs.views.active().id != focused {
+            assert!(crate::documents::focus_view(&mut h.app, focused));
+        }
+        h.frames(2);
+        assert_eq!(h.app.viewport.cards.len(), 1);
+        assert_eq!(crate::scenario::handles("axis_view:home").len(), 2, "both views draw their compass");
+        let chips = crate::scenario::handles("axis_view:turn_around");
+        assert_eq!(chips.len(), 1, "only the focused view offers the animated turn");
+        let at = chips[0].1;
+        assert!(h.app.viewport.rect.unwrap().contains(at));
+        assert!(h.app.viewport.cards.iter().all(|(_, rect)| !rect.contains(at)));
+        let unfocused = if focused == first { other } else { first };
+        let untouched = h.app.docs.views.get(unfocused).unwrap().spec.unwrap().camera;
+        let before = h.app.cam;
+        for pressed in [true, false] {
+            h.frame_with(crate::test_support::pointer(at, pressed));
+        }
+        let animation = h.app.cam_anim.expect("the focused view retains its turn animation");
+        assert!(animation.is_screen_up_turn());
+        assert!(animation.to.back().dist(-before.back()) < 1e-9);
+        h.settle();
+        assert!(h.app.cam.back().dist(-before.back()) < 1e-9);
+        assert!(h.app.cam.basis().1.dist(before.basis().1) < 1e-9);
+        assert_eq!(h.app.docs.views.get(unfocused).unwrap().spec.unwrap().camera, untouched);
+    }
+}
+
+#[test]
+fn screen_up_policy_leaves_other_view_animations_unchanged() {
+    use crate::SolveApp;
+    use solidcraft_viewport::{CameraAnim, ease_in_out};
+    let from = Camera { roll: 0.4, ..Default::default() };
+    let mut to = from;
+    to.rotate_in_view(Vec3::new(0.0, 0.8, 0.0));
+    let generic = CameraAnim::new(from, to, 0.0);
+    assert!(!generic.is_screen_up_turn());
+    for fraction in [0.0, 0.2, 0.5, 0.8] {
+        assert_eq!(generic.sample(generic.duration * fraction).0, Camera::interpolate(&from, &to, ease_in_out(fraction)));
+    }
+    for to in [Camera { up: solidcraft_viewport::UpAxis::Y, ..to }, Camera { roll: to.roll + 0.3, ..to }, Camera { yaw: f64::NAN, ..to }] {
+        let fallback = SolveApp::screen_up_turn(CameraAnim::new(from, to, 0.0));
+        assert!(!fallback.is_screen_up_turn(), "different or invalid screen-up directions keep the ordinary path");
+        if to.is_valid() {
+            // Compared with the same animation left alone, sampled at the same moment: both take
+            // the same arithmetic, so they match exactly. Against `Camera::interpolate` at the
+            // fraction itself, the time round trip can change the last digits (#23130).
+            let reference = CameraAnim::new(from, to, 0.0);
+            let now = reference.duration * 0.4;
+            assert_eq!(fallback.sample(now), reference.sample(now), "the fallback is the ordinary animation");
+        }
+    }
+}
+
+#[test]
 fn immediate_standard_view_cancels_fit_before_the_measured_frame() {
     for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
         let mut h = Harness::new();
@@ -1113,6 +1273,100 @@ fn escape_ends_navigation_before_cancelling_a_dialog() {
     assert!(h.app.dialog.is_some(), "ending navigation keeps the dialog open");
     h.step(&json!({"key":"Escape"})).unwrap();
     assert!(h.app.dialog.is_none(), "Escape without navigation still cancels the dialog");
+}
+
+/// #22918: moving the view from empty space keeps an open Extrude as it was, and its preview
+/// stays shown while the view moves. This holds for every drag a mouse preset binds and for
+/// Ctrl+left orbit, which every preset has, though Ctrl is also the key that hides the preview
+/// to pick what it covers. OpenSCAD's left drag orbits here as it does with no window open.
+#[test]
+fn moving_the_view_keeps_an_open_extrude_and_its_preview() {
+    use crate::prefs::{NAV_PRESETS, NavButton};
+    use egui::{Event, Modifiers, PointerButton};
+    let mut failed = Vec::new();
+    for preset in NAV_PRESETS {
+        let mut drags: Vec<(PointerButton, Modifiers)> = preset
+            .bindings
+            .iter()
+            .filter_map(|b| {
+                let button = match b.button {
+                    NavButton::Left => PointerButton::Primary,
+                    NavButton::Middle => PointerButton::Middle,
+                    NavButton::Right => PointerButton::Secondary,
+                    _ => return None,
+                };
+                let ctrl = b.keys.ctrl;
+                Some((button, Modifiers { shift: b.keys.shift, alt: b.keys.alt, ctrl, command: ctrl, mac_cmd: false }))
+            })
+            .collect();
+        drags.push((PointerButton::Primary, Modifiers { ctrl: true, command: true, ..Modifiers::NONE }));
+        for (button, modifiers) in drags {
+            let case = format!("{}: {button:?} drag with {modifiers:?}", preset.id);
+            let (mut h, from) = extrude_open_with_preview(preset.id, &case);
+            let picked = h.app.dialog.as_ref().map(|d| d.items());
+            let before = h.app.cam;
+            let shown = |h: &Harness| h.app.preview.active && !h.app.preview.rolled_back;
+            h.app.synthetic.extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button, pressed: true, modifiers }]);
+            h.app.synthetic.extend((1..=6).map(|k| Event::PointerMoved(from + egui::vec2(6.0, 4.0) * k as f32)));
+            h.frames_after_preview(8);
+            let shown_while_moving = shown(&h);
+            let to = from + egui::vec2(36.0, 24.0);
+            h.app.synthetic.push(Event::PointerButton { pos: to, button, pressed: false, modifiers });
+            h.frames_after_preview(4);
+            // Ctrl still held with the button let go hides the preview to pick what it covers, as before.
+            let held_after = shown(&h);
+            h.app.synthetic.extend([Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(to)]);
+            h.frames_after_preview(4);
+            for (ok, what) in [
+                (shown_while_moving, "the preview hides while the view moves"),
+                (h.app.cam != before, "the drag does not move the view"),
+                (h.app.dialog.as_ref().map(|d| d.items()) == picked, "Extrude loses its profile"),
+                (held_after != modifiers.ctrl, "Ctrl held after the drag does not hide the preview for picking"),
+                (shown(&h), "the preview is gone after the drag"),
+            ] {
+                if !ok {
+                    failed.push(format!("{case}: {what}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A harness with the navigation preset `nav` and Extrude open on a 10 x 10 mm rectangle, its
+/// preview shown, and a point of empty space in the view.
+fn extrude_open_with_preview(nav: &str, case: &str) -> (Harness, egui::Pos2) {
+    let mut h = Harness::new();
+    h.app.preferences.nav = nav.into();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0, 0],"p1":[10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.model.state().sketches[0].feature;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    h.frames_after_preview(5);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| !d.items().is_empty()), "{case}: Extrude opens with the profile");
+    assert!(h.app.preview.active && !h.app.preview.rolled_back, "{case}: the preview shows");
+    let rect = h.app.viewport.layout.as_ref().unwrap().drawable;
+    let empty = rect.center() + egui::vec2(-rect.width() * 0.3, rect.height() * 0.25);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert!(crate::viewport::pick(&h.app, &proj, empty).is_empty() && !crate::shell::covered(&h.app, empty), "{case}: empty space");
+    (h, empty)
+}
+
+/// #22918: the key that hides the preview to pick what it covers still hides it while no button
+/// is down, also where that key moves the view without a button (Touchpad: Alt orbits).
+#[test]
+fn the_preview_reselect_key_without_a_button_still_hides_the_preview() {
+    use egui::{Event, Modifiers};
+    let (mut h, p) = extrude_open_with_preview(crate::prefs::TOUCHPAD_NAV, "touchpad");
+    h.app.preferences.preview_reselect_modifier = crate::tool_modifiers::PreviewModifier::Alt;
+    h.app.synthetic.extend([Event::ModifiersChanged(Modifiers::ALT), Event::PointerMoved(p), Event::PointerMoved(p + egui::vec2(4.0, 0.0))]);
+    h.frames_after_preview(4);
+    assert!(h.app.preview.rolled_back, "Alt held with no button hides the preview for picking");
+    h.app.synthetic.extend([Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(p)]);
+    h.frames_after_preview(4);
+    assert!(h.app.preview.active && !h.app.preview.rolled_back, "letting Alt go shows the preview again");
 }
 
 #[test]
