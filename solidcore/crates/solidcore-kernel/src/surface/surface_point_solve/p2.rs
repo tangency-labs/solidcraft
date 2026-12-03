@@ -1338,7 +1338,8 @@ impl SurfPtGlobalSolver<'_> {
     /// #24997), not the face, and an extension carried on past a closed surface's seam can
     /// curve back into the material nearer the point than the face is. A `found` already on
     /// an extension, or a surface whose natural domain cannot be read, takes any nearer minimum
-    /// in `domains`, as before.
+    /// in `domains`, as before. Without starts (a surface without B-spline net) the domain is
+    /// not read.
     fn nearer_net_minimum<O: SolutionObject>(
         &mut self,
         k: &Kernel,
@@ -1354,7 +1355,12 @@ impl SurfPtGlobalSolver<'_> {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => return Ok(None),
         };
-        let on_face = match self.base.surface().natural_uv_domain_with_nurb(k) {
+        if guesses.iter().all(|g| *g == rough) {
+            return Ok(None);
+        }
+        // (read without keeping a NURB made for it on a lazy analytic surface: a seed net
+        // gives guesses on one, and a solver built later tests whether it has a NURB)
+        let on_face = match self.base.surface().stand_in_key_domain(k) {
             Ok(natural) => {
                 let at = |sol: &Solution<O>| -> Option<Point2> {
                     Some(Point2::new(
@@ -3050,5 +3056,50 @@ mod tests {
             "foot {uv:?} off the face, {d} away"
         );
         assert!((d - 0.740_083_445).abs() < 1e-6, "foot {uv:?}: {d}");
+    }
+
+    /// A minimise that ends off a lazy analytic surface (a cylinder without its NURB) has no
+    /// net to start from, so its check for a nearer net minimum must not make and keep the
+    /// surface's NURB to read its natural domain: a solver built later tests whether the
+    /// surface has one ([`Surface::stand_in_key_domain`]), and would take another path.
+    #[test]
+    fn an_off_surface_minimum_on_a_lazy_cylinder_keeps_it_lazy() {
+        use crate::geom::vector3d::Vec3;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let s = Surface::from(Cone::new_cylinder_bounded(
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            2.0,
+            0.0,
+            360.0,
+            3.0,
+            false,
+            false,
+            false,
+        ));
+        let lazy = |s: &Surface| match s.kind() {
+            SurfaceKind::Cone(c) => c.rev().base().gw_nurb().is_none(),
+            _ => unreachable!(),
+        };
+        assert!(lazy(&s));
+        let domain = s.step_uv_domain();
+        let mut g = SurfPtGlobalSolver::new(
+            &k,
+            &s,
+            &domain,
+            SolverOperation::Minimize,
+            Point3::new(5.0, 0.3, 1.0),
+            1e-6,
+            None,
+            SolutionRequested::Single,
+        )
+        .unwrap();
+        let solved = g.solve(&k, Some(Srf)).unwrap();
+        assert_eq!(solved.len(), 1);
+        assert!(solved.get(0).unwrap().start.solution_value > 1.0);
+        assert!(lazy(&s), "the solve kept a NURB on the cylinder");
     }
 }
