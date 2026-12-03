@@ -230,7 +230,7 @@ pub struct Body {
     pub(crate) placing: std::sync::Arc<Placing>,
     /// The body in SMLib, built from `record` on first use and shared by clones because they
     /// share the record ([`FormCell`]).
-    pub(crate) smlib: std::sync::Arc<FormCell<solidcraft_smlib::Brep, Refusal>>,
+    pub(crate) smlib: std::sync::Arc<FormCell<solidcore_ops::isolated::Brep, Refusal>>,
     /// The record as solidcore-ops' body, for the kernel's answers about its faces
     /// ([`Body::flat_spline_face`]): made on first use, shared by clones as `smlib` is.
     pub(crate) ops: std::sync::Arc<FormCell<(solidcore_ops::Body, solidcore_ops::Order), OpsRefusal>>,
@@ -296,7 +296,7 @@ pub struct Body {
 }
 
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
-pub(crate) type OpsForm = std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>;
+pub type OpsForm = std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>;
 
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
 /// [`Body::kernel_forms_snapshot`] and consumed by [`Body::release_kernel_forms_since`].
@@ -331,7 +331,7 @@ impl OpsRefusal {
 /// body is only kept somewhere to find its result again. It keeps neither the body nor its forms.
 #[derive(Clone, Debug)]
 pub struct KernelForms {
-    smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
+    smlib: std::sync::Weak<FormCell<solidcore_ops::isolated::Brep, Refusal>>,
     ops: std::sync::Weak<FormCell<(solidcore_ops::Body, solidcore_ops::Order), OpsRefusal>>,
 }
 
@@ -823,11 +823,11 @@ pub enum PointClass {
 }
 
 /// SMLib's class of a point as the kernel's.
-fn point_class(c: solidcraft_smlib::PointClass) -> PointClass {
+fn point_class(c: solidcore_ops::isolated::PointClass) -> PointClass {
     match c {
-        solidcraft_smlib::PointClass::Inside => PointClass::Inside,
-        solidcraft_smlib::PointClass::Outside => PointClass::Outside,
-        solidcraft_smlib::PointClass::OnBoundary => PointClass::OnBoundary,
+        solidcore_ops::isolated::PointClass::Inside => PointClass::Inside,
+        solidcore_ops::isolated::PointClass::Outside => PointClass::Outside,
+        solidcore_ops::isolated::PointClass::OnBoundary => PointClass::OnBoundary,
     }
 }
 
@@ -857,16 +857,16 @@ const MAX_REFUSAL_PROBES: usize = 20_000;
 
 impl Refusal {
     /// The refusal of `record` for `error`, with the face SMLib refuses on its own.
-    pub(crate) fn of(record: &Brep, error: &solidcraft_smlib::Error) -> Refusal {
-        if let solidcraft_smlib::Error::Internal(why) = error {
+    pub(crate) fn of(record: &Brep, error: &solidcore_ops::isolated::Error) -> Refusal {
+        if let solidcore_ops::isolated::Error::Internal(why) = error {
             return Refusal { face: None, surface: None, why: why.clone(), internal: true };
         }
         let _span = solidcraft_profile::span("kernel", "smlib_refusal_face");
         // It is kept with the body for every later reader: a stopped job's probes must not decide it.
-        let face = solidcraft_smlib::stop::unstoppable(|| {
+        let face = solidcore_ops::isolated::stop::unstoppable(|| {
             let alone = |f: usize| crate::surfaces::Parts::of(record, &[(f, false)]).and_then(|p| p.canonical()).map(|c| c.brep);
             (record.faces.len() <= MAX_REFUSAL_PROBES)
-                .then(|| (0..record.faces.len()).find(|&f| alone(f).is_ok_and(|r| solidcraft_smlib::Brep::from_record(&r, true).is_err())))
+                .then(|| (0..record.faces.len()).find(|&f| alone(f).is_ok_and(|r| solidcore_ops::isolated::Brep::from_record(&r, true).is_err())))
                 .flatten()
         });
         let surface = face.and_then(|f| record.faces.get(f)).map(|f| SurfaceKind::of(&f.surface));
@@ -973,7 +973,7 @@ impl Body {
     /// structure (references, loops, regions, canonical order; a record from a file is checked
     /// against the file budgets where it is read). Its faces face as the
     /// record says.
-    pub(crate) fn from_record(record: Brep) -> Result<Body> {
+    pub fn from_record(record: Brep) -> Result<Body> {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
     }
 
@@ -1479,11 +1479,12 @@ impl Body {
     /// The body in SMLib, built from its record the first time it is asked for. The record is
     /// SMLib's own form (`SmBrepData`), imported as given: a record SMLib refuses is an error that
     /// names why, never repaired here.
-    pub fn smlib(&self) -> Result<std::sync::Arc<solidcraft_smlib::Brep>> {
+    pub fn smlib(&self) -> Result<std::sync::Arc<solidcore_ops::isolated::Brep>> {
         if let Some(own) = self.own() {
             return own.smlib();
         }
         self.require_brep("an SMLib operation")?;
+        crate::profile::kernel_calls_are_spans();
         let refused = |r: &Refusal| {
             if r.internal { KernelError::Internal(format!("SMLib: {}", r.why)) } else { KernelError::Failed(format!("SMLib: {}", r.why)) }
         };
@@ -1501,7 +1502,7 @@ impl Body {
             return answer;
         }
         let releases = self.smlib.releases();
-        match solidcraft_smlib::stop::unstoppable(|| self.smlib_import()) {
+        match solidcore_ops::isolated::stop::unstoppable(|| self.smlib_import()) {
             Ok(b) => Ok(self.smlib.keep(b, releases)),
             Err(e) => {
                 let why = Refusal::of(&self.record, &e);
@@ -1520,15 +1521,16 @@ impl Body {
     /// keeps one, else one made from the record now and not kept, so that the operation may take
     /// it over rather than copy it. Made as [`Body::smlib`] makes it, so it is the same form; a
     /// record SMLib refuses is refused, and kept refused, as there.
-    pub(crate) fn smlib_to_consume(&self) -> Result<std::sync::Arc<solidcraft_smlib::Brep>> {
+    pub(crate) fn smlib_to_consume(&self) -> Result<std::sync::Arc<solidcore_ops::isolated::Brep>> {
         if let Some(own) = self.own() {
             return own.smlib_to_consume();
         }
         self.require_brep("an SMLib operation")?;
+        crate::profile::kernel_calls_are_spans();
         if self.smlib.refusal().is_some() || self.smlib.get().is_some() {
             return self.smlib();
         }
-        match solidcraft_smlib::stop::unstoppable(|| self.smlib_import()) {
+        match solidcore_ops::isolated::stop::unstoppable(|| self.smlib_import()) {
             Ok(b) => Ok(std::sync::Arc::new(b)),
             // the refusal as [`Body::smlib`] gives it, and keeps it
             Err(_) => self.smlib(),
@@ -1851,7 +1853,7 @@ impl Body {
     /// query tries again: a call from inside a kernel call or from solidcore-ops' failure
     /// callback ([`solidcore_ops::Error::Reentered`]), a cancelled one, or one that ran out of
     /// the fuel its caller gave it. None for a mesh body.
-    pub(crate) fn ops_body(&self) -> Option<OpsForm> {
+    pub fn ops_body(&self) -> Option<OpsForm> {
         self.ops_body_result("", || KernelError::Invalid(String::new())).ok()
     }
 
@@ -1873,11 +1875,12 @@ impl Body {
         }
         let releases = self.ops.releases();
         // solidcore-ops' calls on this body run with the kernel's fix set.
-        solidcraft_smlib::start();
+        solidcore_ops::isolated::start();
+        crate::profile::kernel_calls_are_spans();
         // Converted outside the cell, and without taking the turn to make it: a failure callback
         // that asked about this body again would otherwise wait for the form it is part of making.
         let fast = self.unchecked_faces();
-        match solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)) {
+        match solidcore_ops::isolated::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)) {
             Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
                 Err(ops_failure(what, e))
             }
@@ -2258,7 +2261,7 @@ impl Body {
 
     /// Error for operations that need a B-rep.
     #[track_caller]
-    pub(crate) fn require_brep(&self, what: &str) -> Result<()> {
+    pub fn require_brep(&self, what: &str) -> Result<()> {
         if let Some(own) = self.own() {
             return own.require_brep(what);
         }
@@ -3049,6 +3052,14 @@ impl Body {
             mesh.seams = crate::topo::seam_flags(self, mesh);
             (mesh.smooth_edges, mesh.sharp_edges) = crate::smooth_edges::flags(self, mesh);
         }
+    }
+
+    /// Per edge of `mesh` (this body's, as [`Body::flag_mesh_edges`] takes it): whether its faces
+    /// meet with one tangent plane all along it and it is not an authored split: a drawing view's
+    /// tangent edge, a fillet's boundary included, wider than the smooth joins the shaded view
+    /// leaves out. Empty for a mesh body or where the geometry can't be measured.
+    pub fn tangent_joins(&self, mesh: &Mesh) -> Vec<bool> {
+        if self.is_mesh() { Vec::new() } else { crate::smooth_edges::tangent_joins(self, mesh) }
     }
 
     /// Edges with polylines (index = the record's edge index).
@@ -4427,14 +4438,21 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     if let Curve::Line { .. } = e.curve {
         return Ok(vec![at(t0)?, at(t1)?]);
     }
-    // Halve until every chord's midpoint is within `chord` of the curve.
+    // Halve until every chord's midpoint is within `chord` of the curve, and no segment spans more
+    // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
+    // round on a large part would be left as one straight segment. Below a micron, only `chord`.
+    let half_turn = (DISPLAY_ANGLE * 0.5).cos();
     let mut ts = vec![t0, t1];
     let mut k = 0;
     while k + 1 < ts.len() && ts.len() < MAX_POINTS {
         let (a, b) = (ts[k], ts[k + 1]);
         let m = 0.5 * (a + b);
         let (pa, pb, pm) = (at(a)?, at(b)?, at(m)?);
-        if pm.dist(pa.lerp(pb, 0.5)) > chord {
+        let (first, second) = (pa.dist(pm), pm.dist(pb));
+        // The turn between the two half chords, by the law of cosines: half the segment's own.
+        let across = pa.dist(pb);
+        let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
             ts.insert(k + 1, m);
         } else {
             k += 1;

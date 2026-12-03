@@ -12,21 +12,23 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-mod assemble;
-mod backend;
+mod dome;
+pub mod lip_refusal;
+pub use lip_refusal::LipRefusal;
+pub mod assemble;
+pub mod backend;
 mod blend;
 mod blend_corner;
 mod blend_smlib;
 mod blend_variable;
 #[cfg(test)]
 mod blend_wrong_way_tests;
-mod body;
+pub mod body;
 mod boolean_record;
 mod boundary;
 mod boundary_network;
 mod bridge;
-mod build;
-pub mod cam;
+pub mod build;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -37,12 +39,8 @@ mod corner_g2;
 mod curvature_comb;
 mod delete_face;
 mod distance;
-pub mod dogbone;
-mod dome;
 mod draft_corners;
-pub mod drawing_centre_mark;
-mod emboss;
-pub mod entry_rise;
+pub use solidcore_ops::endpoint_incidence;
 mod eval_geometry;
 pub mod exact;
 mod face_flux;
@@ -53,7 +51,6 @@ mod fair;
 mod fill;
 #[cfg(test)]
 mod fillet_setback_tests;
-pub mod finger_joint;
 mod form_cell;
 pub mod rigor;
 pub use solidcore_ops::form_curves;
@@ -97,7 +94,6 @@ mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
-mod lip;
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]
@@ -107,9 +103,9 @@ mod loft_rails;
 mod loft_rails_tests;
 #[cfg(test)]
 mod loft_region_tests;
+mod loft_shape;
 #[cfg(feature = "backend-loopback")]
 pub mod loopback;
-pub mod machinability;
 mod matchsurf;
 mod measure;
 mod memory;
@@ -117,14 +113,14 @@ mod mesh_cache;
 mod meshbody;
 #[cfg(test)]
 mod modify_history_tests;
-mod native;
-mod numbered;
-mod offset;
+pub mod native;
+pub mod numbered;
+pub mod offset;
 mod offset_backend;
 mod offset_curve;
 #[cfg(test)]
 mod offset_curve_tests;
-mod ops;
+pub mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
@@ -140,13 +136,14 @@ pub use par::map_on_threads;
 pub use par::map_with_local_pools;
 #[cfg(test)]
 mod display_plan_tests;
+mod foot_blend;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
 #[cfg(test)]
 mod planar_faces_tests;
 mod plane_fit;
-mod point_path;
+pub mod point_path;
 mod polybool;
 mod polyhedron;
 mod prism;
@@ -155,12 +152,11 @@ mod prism_measure;
 pub mod profile;
 pub mod provenance;
 mod ray_pick;
-mod record;
+pub mod record;
 #[cfg(test)]
 mod record_eval_tests;
 mod repair;
-mod round_face;
-mod route;
+pub mod route;
 #[cfg(test)]
 mod seam_faces_tests;
 pub mod services;
@@ -174,7 +170,7 @@ mod smooth_edges;
 mod sphere_area_tests;
 #[cfg(test)]
 mod sphere_lens_tests;
-mod splitface;
+pub mod splitface;
 mod step;
 mod step_in;
 mod step_out;
@@ -188,12 +184,12 @@ mod surface_ruled;
 mod surface_second_derivative_tests;
 mod surface_trim;
 mod surface_untrim;
-mod surfaces;
+pub mod surfaces;
 mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
-pub mod tab_slot;
+pub use foot_blend::foot_blend_body;
 mod tangent_edge;
 mod text;
 #[cfg(test)]
@@ -361,13 +357,6 @@ pub use draft_corners::CornerRefusal;
 pub use draft_corners::CornerReport;
 pub use draft_corners::DraftCorner;
 pub use draft_corners::draft_corners;
-pub use emboss::cylinder_emboss_anchor;
-pub use emboss::emboss_anchor;
-pub use emboss::emboss_cylinder;
-pub use emboss::emboss_cylinder_at;
-pub use emboss::emboss_project_face;
-pub use emboss::has_cylinder_emboss_wall;
-pub use emboss::infer_cylinder_emboss;
 pub use eval_geometry::BoundaryEdge;
 pub use eval_geometry::CurveGeometry;
 pub use eval_geometry::FaceGeometry;
@@ -421,11 +410,12 @@ pub use iso::IsoLine;
 pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
 pub use iso::iso_grid;
-pub use lip::LipRefusal;
-pub use lip::raise_band;
-pub use lip::rim_band;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
+pub use loft_shape::{
+    LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
+    loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
+};
 pub use matchsurf::match_surface;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
@@ -487,7 +477,10 @@ pub use prism::PLANAR_FIT_TOL;
 pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
-pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history};
+pub use prism::{
+    BoundaryLoop, InputBoundary, RegionWithHistory, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
+    plane_section_regions, region_place, regions_overlap,
+};
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
 pub use prism_curve::PlanarSpline;
@@ -504,30 +497,17 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-pub use round_face::round_face_beside_clear;
-pub use round_face::round_face_extent;
-pub use round_face::round_face_grow_block;
-pub use round_face::round_face_past_end;
-pub use round_face::round_face_stands_over;
-pub use round_face::round_face_whole_band;
-pub use route::CELL_GRID_LIMITS;
-pub use route::FRAME_MAX_REACH;
-pub use route::FRAME_VERTICAL_TOLERANCE;
 pub use route::Which;
 pub use route::affine;
 pub use route::boolean;
 pub use route::box_solid;
-pub use route::cell_regions;
 pub use route::chamfer;
 pub use route::chamfer_carrying_face;
 pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
-pub use route::check_bend_clearance;
-pub use route::cope_gap_moves;
 pub use route::curves;
 pub use route::cylinder;
-pub use route::default_cell_grid;
-pub use route::develop;
+pub use route::developables;
 pub use route::draft;
 pub use route::dxf;
 pub use route::extrude;
@@ -539,55 +519,38 @@ pub use route::fillet;
 pub use route::fillet_each;
 pub use route::fillet_removing;
 pub use route::fillet_setback;
-pub use route::gusset_prepare;
-pub use route::gusset_support;
-pub use route::gusset_support_pick;
-pub use route::gusset_support_plane;
 pub use route::hatch;
 pub use route::held_kernel;
-pub use route::hole_stacks;
 pub use route::loft;
+pub use route::loft_end_frames;
 pub use route::loft_regions;
 pub use route::loft_regions_joined;
+pub use route::loft_regions_shaped;
+pub use route::loft_sheet_end_frames;
+pub use route::loft_shown;
 pub use route::loft_to_point;
 pub use route::loft_to_point_tangent;
 pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
-pub use route::member_along;
-pub use route::member_axes;
-pub use route::member_axis;
-pub use route::member_extent;
-pub use route::member_run_on;
+pub use route::loft_with_rails_shaped;
 pub use route::mesh;
 pub use route::offset_faces;
-pub use route::orient_stock;
-pub use route::plan_cell_grid;
-pub use route::plan_sketch_cell_grid;
 pub use route::planar;
 pub use route::points;
 pub use route::profiles;
 pub use route::projection;
 pub use route::query;
-pub use route::read_cadir;
 pub use route::revolve;
 pub use route::revolve_joining_arcs;
 pub use route::revolve_whole;
 pub use route::revolve_whole_sides;
 pub use route::runtime;
 pub use route::sections;
-pub use route::shaft_spline;
 pub use route::shell;
 pub use route::sphere;
 pub use route::step_brep_with_forms;
 pub use route::step_string;
-pub use route::stock_line;
-pub use route::stock_line_length;
-pub use route::stock_planar;
-pub use route::stock_retained_line;
-pub use route::stock_section_plane;
-pub use route::stock_spatial_arc;
-pub use route::stock_terminal_planes;
 pub use route::sweep;
 pub use route::sweep_helix;
 pub use route::sweep_helix_radial;
@@ -598,11 +561,7 @@ pub use route::thicken;
 pub use route::threads;
 pub use route::torus;
 pub use route::transform_face;
-pub use route::trim_member;
-pub use route::tube_cope;
 pub use route::which;
-pub use route::write_cadir;
-pub use route::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWritten};
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;
@@ -612,9 +571,14 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
-pub use solidcore_ops::dome::DomeRefusal;
-pub use solidcore_ops::dome::DomeShape;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
+pub use solidcore_ops::error::{DomeRefusal, DomeShape};
+pub use solidcore_ops::isolated::hold_a_kernel;
+pub use solidcore_ops::isolated::start;
+pub use solidcore_ops::isolated::stop::Stop;
+/// A limit on the kernel work of a call, in the kernel's checks for a stop (a count of work, the
+/// same on every machine): for work that may go nowhere, stopped rather than left to run.
+pub use solidcore_ops::isolated::stop::within_polls;
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
 pub use solidcore_ops::measure::coaxial_overlap;
@@ -625,8 +589,6 @@ pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
 pub use solidcore_ops::measure::turn_to_parallel;
 pub use solidcore_ops::measure::{Straight, StraightBy};
-pub use solidcore_ops::section_reach as section;
-pub use solidcore_ops::section_reach::{box_reach, hatch_origin};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;
@@ -635,20 +597,13 @@ pub use solidcore_tess::GuidedMesh;
 pub use solidcraft_kernel_api as api;
 pub use solidcraft_kernel_api::EdgeExact;
 pub use solidcraft_kernel_api::FaceExact;
-pub use solidcraft_kernel_api::{GussetFailure, MemberRefusal, PathFailure, PathRefusal, TrimRefusal, TrimTarget};
-pub use solidcraft_smlib::hold_a_kernel;
-pub use solidcraft_smlib::start;
-pub use solidcraft_smlib::stop::Stop;
-/// A limit on the kernel work of a call, in the kernel's checks for a stop (a count of work, the
-/// same on every machine): for work that may go nowhere, stopped rather than left to run.
-pub use solidcraft_smlib::stop::within_polls;
 
 pub use route::runtime::stop_token;
-pub use solidcraft_smlib::trace as smlib_trace;
+pub use solidcore_ops::isolated::trace as smlib_trace;
 /// Solidcore's own profiler, written as JSON Lines (feature `solidcore-profile`): the kernel's
 /// scopes and counted work of the calls this process made.
 #[cfg(feature = "solidcore-profile")]
-pub use solidcraft_smlib::write_kernel_profiles;
+pub use solidcore_ops::isolated::write_kernel_profiles;
 
 pub use rigor::with_rigor;
 pub use route::split_body;
@@ -657,10 +612,10 @@ pub use route::split_body_by_sheet_where_it_cuts;
 pub use route::split_faces;
 pub use route::split_faces_with_map;
 pub use route::trim_keep;
-/// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
+/// [`solidcore_ops::isolated::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
-pub use solidcraft_smlib::profiled;
+pub use solidcore_ops::isolated::profiled;
 pub use splitface::face_split_extended;
 pub use splitface::face_split_if_on_face;
 pub use splitface::has_cap_at;
@@ -737,7 +692,6 @@ pub use surface_kind::FaceLabel;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
 pub use surface_kind::axial_face_section;
-pub use surface_kind::bore_copies;
 pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
@@ -781,6 +735,7 @@ pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::loft_section_closed;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
+pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_with_rails;
 pub use surfaces::loft_sheet_space_with_rails_joined;
 pub use surfaces::loft_sheet_space_with_rails_legacy_sides;
@@ -860,6 +815,13 @@ pub enum KernelError {
     CoordinateCeiling,
     #[error("the operation failed: {0}")]
     Failed(String),
+    /// A call of the solidcore wrapper that failed, with the wrapper's error kept whole: `call`
+    /// names the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note`
+    /// is what a caller said after it (the tangent chain a blend cannot end at, a hint), empty
+    /// where none did. The same words as [`KernelError::Failed`] of `{call}: {error}{note}`, so
+    /// a caller reads the cause from `error` and never from the words.
+    #[error("the operation failed: {}", wrapper_words(.call, .error, .note))]
+    Wrapper { call: String, error: Box<solidcore_ops::isolated::Error>, note: String },
     /// A blend or other size too large for the geometry around it (a smaller size may work);
     /// shown like any feature that isn't supported yet.
     #[error("the operation failed: not supported yet: {0}")]
@@ -894,6 +856,11 @@ pub(crate) fn fold_words(op: &str, largest: &Option<f64>) -> String {
     format!("{op}: the wall is thicker than a face curves, so the face's offset would fold{largest}")
 }
 
+/// The words of [`KernelError::Wrapper`] after "the operation failed: ".
+pub(crate) fn wrapper_words(call: &str, error: &solidcore_ops::isolated::Error, note: &str) -> String {
+    format!("{call}: {error}{note}")
+}
+
 pub type Result<T> = std::result::Result<T, KernelError>;
 
 const BREP_COORDINATE_CEILING: &str = "non-finite or excessive coordinate";
@@ -915,27 +882,36 @@ impl From<solidcore_tess::TessError> for KernelError {
 }
 
 /// Why a kernel step failed: a message, or an error of the solidcore wrapper, which may be a
-/// panic the wrapper caught ([`solidcraft_smlib::Error::Internal`]).
+/// panic the wrapper caught ([`solidcore_ops::isolated::Error::Internal`]).
 pub(crate) trait Cause: std::fmt::Display {
     /// The panic's message, when the cause is one.
     fn panic(&self) -> Option<&str> {
         None
     }
+
+    /// The wrapper's error, when the cause is one: [`KernelError::smlib`] keeps it whole.
+    fn wrapper(&self) -> Option<&solidcore_ops::isolated::Error> {
+        None
+    }
 }
 
-impl Cause for solidcraft_smlib::Error {
+impl Cause for solidcore_ops::isolated::Error {
     fn panic(&self) -> Option<&str> {
         match self {
-            solidcraft_smlib::Error::Internal(m) => Some(m),
+            solidcore_ops::isolated::Error::Internal(m) => Some(m),
             _ => None,
         }
+    }
+
+    fn wrapper(&self) -> Option<&solidcore_ops::isolated::Error> {
+        Some(self)
     }
 }
 
 impl Cause for str {}
 impl Cause for String {}
-impl Cause for solidcraft_smlib::CheckReport {}
-impl Cause for solidcraft_smlib::export::ExportError {}
+impl Cause for solidcore_ops::isolated::CheckReport {}
+impl Cause for solidcore_ops::isolated::export::ExportError {}
 impl Cause for solidcore_record::brep::history::Failed {}
 impl Cause for solidcore_ops::pcurve::Error {}
 impl Cause for solidcraft_geom::brep::eval::Error {}
@@ -943,16 +919,61 @@ impl<T: Cause + ?Sized> Cause for &T {
     fn panic(&self) -> Option<&str> {
         (**self).panic()
     }
+
+    fn wrapper(&self) -> Option<&solidcore_ops::isolated::Error> {
+        (**self).wrapper()
+    }
 }
 
 impl KernelError {
     /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
     /// (its kernel replaced by a fresh one) stays an internal error ([`KernelError::Internal`]),
-    /// so the engine reports it as one; any other cause is the operation's failure.
+    /// so the engine reports it as one; any other error of the wrapper is the operation's failure
+    /// with that error kept whole ([`KernelError::Wrapper`]), and any other cause the operation's
+    /// failure in its words.
     pub(crate) fn smlib(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
-        match e.panic() {
-            Some(m) => KernelError::Internal(format!("{context}: {m}")),
-            None => KernelError::Failed(format!("{context}: {e}")),
+        match (e.panic(), e.wrapper()) {
+            (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
+            (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: Box::new(error.clone()), note: String::new() },
+            (None, None) => KernelError::Failed(format!("{context}: {e}")),
+        }
+    }
+
+    /// The words after "the operation failed: " of the operation's failure:
+    /// [`KernelError::Failed`]'s, or a failed call of the solidcore wrapper's
+    /// ([`KernelError::Wrapper`]). `None` for any other error.
+    pub fn failed_words(&self) -> Option<String> {
+        match self {
+            KernelError::Failed(m) => Some(m.clone()),
+            KernelError::Wrapper { call, error, note } => Some(wrapper_words(call, error, note)),
+            _ => None,
+        }
+    }
+
+    /// The operation's failure ([`KernelError::Failed`], [`KernelError::Wrapper`]) with `words`
+    /// said after its own; a failed wrapper call keeps its error whole. Any other error as it is.
+    #[must_use]
+    pub fn failed_and(self, words: &str) -> KernelError {
+        match self {
+            KernelError::Failed(m) => KernelError::Failed(m + words),
+            KernelError::Wrapper { call, error, note } => KernelError::Wrapper { call, error, note: note + words },
+            e => e,
+        }
+    }
+
+    /// The status a failed call of the solidcore wrapper ([`KernelError::Wrapper`]) stands for,
+    /// read from its error's fields: SMLib's own ([`solidcore_ops::isolated::Error::Status`]), or
+    /// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
+    /// carries. `None` for a wrapper error that names none, and for every other error.
+    pub fn wrapper_status(&self) -> Option<i32> {
+        use solidcore_ops::Error as Ops;
+        use solidcore_ops::isolated::Error as SmError;
+        let KernelError::Wrapper { error, .. } = self else { return None };
+        match &**error {
+            SmError::Status(s)
+            | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
+            | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
+            _ => None,
         }
     }
 
@@ -975,7 +996,7 @@ impl KernelError {
 
 /// The native kernel call running right now (SMLib), for crash reports.
 pub fn native_call_in_flight() -> Option<String> {
-    solidcraft_smlib::current_call()
+    solidcore_ops::isolated::current_call()
 }
 
 thread_local! {
@@ -985,13 +1006,13 @@ thread_local! {
 /// Is this thread inside [`guard`], an SMLib call or the mesher's own guard? (A panic now will be
 /// caught and turned into an error; the engine's crash reports mark it recovered.)
 pub fn guarded() -> bool {
-    GUARDED.with(std::cell::Cell::get) > 0 || solidcraft_smlib::in_call() || solidcore_tess::guarded()
+    GUARDED.with(std::cell::Cell::get) > 0 || solidcore_ops::isolated::in_call() || solidcore_tess::guarded()
 }
 
 /// A panic inside a solidcore call, caught there and reported as the kernel's internal error
 /// ([`KernelError::Internal`]): the crash-report check (`diagnostics.crash_test`'s kernel mode).
 pub fn crash_test() -> Result<()> {
-    solidcraft_smlib::crash_test().map_err(|e| KernelError::smlib("crash test", e))
+    solidcore_ops::isolated::crash_test().map_err(|e| KernelError::smlib("crash test", e))
 }
 
 /// Is this thread a Rayon pool thread?

@@ -15,7 +15,7 @@ Scale features, as it did when it was saved.
 ## One model: the thread service
 
 Every thread in a design is read by one service: the kernel's thread catalogue (solidcore's
-`threads` module, `solidcore/crates/solidcore/src/threads/`, which the app reaches as
+`threads` module, `solidcore/crates/solidcore-kernel/src/threads/`, which the app reaches as
 `solidcraft_kernel::threads`). A thread is its **series** and its **designation** as the service
 reads it. There is no other table of sizes, drills, classes or profiles in the app, and no rule of
 its own: every size, drill, tolerance class, limit of size and groove is the service's, worked out
