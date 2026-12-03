@@ -45,7 +45,9 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // key and the twist's roll (roll_key, trackpad_twist_rolls, #22691) are two more portable
     // Navigation preferences; 113 -> 115 because show_discord_button and show_donate_button ride
     // along so a profile can deploy the common setup (#25189); 115 -> 117 because
-    // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences.
+    // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences; 117 ->
+    // 116 because four of the mouse mapping's settings became the Custom mapping's three,
+    // nav_bindings, nav_custom and nav_custom_base; 116 -> 117 for the orbit snap key (orbit_snap_key).
     assert_eq!(
         keys.len(),
         117,
@@ -53,7 +55,6 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     );
     for key in [
         "nav",
-        "maya_horizontal_zoom",
         "mouse_gestures",
         "radial_context_menu",
         "zoom_reverse",
@@ -66,6 +67,8 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
         "navigator_turn_around",
         "nav_bridge_enabled",
         "nav_bridge_port",
+        "nav_custom",
+        "nav_custom_base",
         "language",
         "suppress_sketch_snap",
         "browser_scroll_wheel",
@@ -853,19 +856,21 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "look_at_anim",
         "look_at_speed",
         "manipulator_free_alt",
-        "maya_horizontal_zoom",
         "middle_double_click",
         "mouse_gestures",
         "nav",
+        "nav_bindings",
         "nav_bridge_enabled",
         "nav_bridge_port",
-        "nav_button_map",
+        "nav_custom",
+        "nav_custom_base",
         "navigation_bar",
         "navigator_fit",
         "navigator_style",
         "navigator_turn_around",
         "orbit_around",
         "orbit_reverse",
+        "orbit_snap_key",
         "origin_plane_names",
         "pan_reverse_x",
         "pan_reverse_y",
@@ -883,8 +888,6 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "ribbon_reveal",
         "ribbon_small_icons",
         "ribbon_tabs_only",
-        "right_drag_orbits",
-        "roll_key",
         "select_other_hidden",
         "selection_shift_add_only",
         "shortcut_again_ends_tool",
@@ -946,6 +949,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, keyboard_profile (the keyboard profile your keys sit on, #15302).
     // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
     // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
+    // Test change: four of the mouse mapping's settings became the Custom mapping's three, and
+    // one more for the orbit snap key.
     assert_eq!(expected.len(), 117);
     assert_eq!(actual, expected);
 }

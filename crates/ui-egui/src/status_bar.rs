@@ -106,7 +106,11 @@ pub(crate) fn contents(app: &SolveApp) -> Contents {
         editing: edited.map(|name| tr!("status.editing", name = &crate::i18n::tr_name(&name))),
         sketch: sketch.map(SketchState::of),
         units: app.session.doc.units.clone(),
-        navigation: crate::prefs::nav_preset(&app.preferences.nav).translated_label().to_string(),
+        navigation: if app.preferences.nav_custom {
+            solidcraft_ui_text::tr_label("Custom").to_string()
+        } else {
+            crate::prefs::nav_preset(&app.preferences.nav).translated_label().to_string()
+        },
     }
 }
 

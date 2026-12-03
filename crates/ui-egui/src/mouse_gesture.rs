@@ -1416,16 +1416,14 @@ mod tests {
         let none = egui::Modifiers::NONE;
         let mut app = app();
         app.preferences.nav = MOUSE_MODE.into();
+        // A SolidWorks mapping saved before choosing it freed the right button still orbits with it.
+        crate::nav_bindings::set_legacy(&mut app.preferences, "right_drag_orbits", serde_json::json!(true));
         assert!(nav_mode(&app, NavButton::Right, none).is_some(), "gestures off: the right button orbits as before");
         app.preferences.mouse_gestures.enabled = true;
         assert_eq!(nav_mode(&app, NavButton::Right, none), None, "gestures on: it opens the ring");
         assert_eq!(nav_mode(&app, NavButton::Middle, none), nav_mode(&gesture_app_off(), NavButton::Middle, none), "the other buttons are untouched");
         app.preferences.nav = "fusion".into();
-        assert_eq!(
-            nav_mode(&app, NavButton::Right, none),
-            crate::prefs::nav_preset("fusion").mode(NavButton::Right, none),
-            "other mouse modes keep theirs"
-        );
+        assert_eq!(nav_mode(&app, NavButton::Right, none), Some(crate::viewport::NavMode::Orbit), "other mouse modes keep theirs");
     }
 
     fn gesture_app_off() -> SolveApp {

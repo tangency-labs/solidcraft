@@ -1,8 +1,10 @@
 //! Navigation preferences, composed from indexed shared controls and canonical figures.
 use super::*;
+use crate::nav_bindings::{self as nb, Binding, Gesture, NavAction, Trigger, WheelAxis, ZoomAxis};
 
-/// The Navigation page of Preferences: the preset, mouse buttons, Orbit around, orbit style, wheel
-/// and trackpad settings (the two-finger twist among them) and the view settings.
+/// The Navigation page of Preferences: the mouse mapping and what each action is bound to, Orbit
+/// around, orbit style, wheel and trackpad settings (the two-finger twist among them) and the view
+/// settings.
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
     ui_kit::settings_page(ui, |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -19,118 +21,127 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
     });
 }
 
-/// The legend follows the runtime preset, ring ownership, wheel anchor and right-orbit switch.
-pub(crate) fn mapping_rows(app: &SolveApp) -> Vec<(Vec<String>, String)> {
-    let chosen = |button: NavButton| nav_choice(&app.preferences, button);
-    let row = |button: NavButton, keys: NavKeys, mode: NavMode| {
-        let button = button_label(button);
-        let mut names = Vec::new();
-        if keys.shift {
-            names.push(tr!("prefs.shift"));
+/// The bindings editor's own state: the binding being changed or added, a binding waiting for
+/// "Use anyway", the last message, and a change waiting to replace the Custom mapping.
+#[derive(Clone, Default)]
+struct Editor {
+    /// The action, the binding being changed (none: a new one being added) and its changed copy.
+    editing: Option<(NavAction, Option<Binding>, Binding)>,
+    /// A binding another action has: the action, what it replaces, the binding.
+    pending: Option<(NavAction, Option<Binding>, Binding)>,
+    message: Option<String>,
+    /// A change made on a mapping while a Custom one exists, waiting for "Overwrite Custom".
+    replace: Option<Change>,
+    /// The mapping in use when the editor was last shown (`nav`, Custom in use): choosing
+    /// another one, here or in the status bar, closes the editor.
+    mapping: Option<(String, bool)>,
+}
+
+/// A change to the bindings, as the editor makes it.
+#[derive(Clone, Copy)]
+enum Change {
+    /// The action, the binding it replaces, the binding, and whether to take it from another action.
+    Set(NavAction, Option<Binding>, Binding, bool),
+    Remove(NavAction, Binding),
+}
+
+fn editor_id() -> egui::Id {
+    egui::Id::unique("prefs_nav_bindings_editor")
+}
+
+/// A button's name.
+fn button_name(button: NavButton) -> String {
+    match button {
+        NavButton::Left => tr!("nav.button.left").to_owned(),
+        NavButton::Middle => tr!("nav.button.middle").to_owned(),
+        NavButton::Right => tr!("nav.button.right").to_owned(),
+        NavButton::Extra1 => tr!("nav.button.back").to_owned(),
+        NavButton::Extra2 => tr!("nav.button.forward").to_owned(),
+        NavButton::Numbered(n) => tr!("nav.button.numbered", number = &n.to_string()),
+    }
+}
+
+/// The keys of `keys` as keycap parts, as this platform names them (Cmd and Option on macOS).
+fn key_parts(keys: nb::Keys) -> Vec<String> {
+    let mut parts = Vec::new();
+    if keys.shift {
+        parts.push(tr!("prefs.shift").to_owned());
+    }
+    if keys.ctrl {
+        parts.push("Ctrl/Cmd".to_owned());
+    }
+    if keys.alt {
+        parts.push("Alt/Option".to_owned());
+    }
+    if let Some(key) = keys.key {
+        parts.push(key.name().to_owned());
+    }
+    parts
+}
+
+/// A binding as its keycaps show it: the keys, then what is done (`Ctrl+Right drag`), then its
+/// options.
+pub(crate) fn binding_label(b: &Binding) -> String {
+    let what = match b.trigger {
+        Trigger::Buttons(set, gesture) => {
+            let buttons: Vec<String> = set.buttons().map(button_name).collect();
+            let (rest, last) = match buttons.split_last() {
+                Some((last, rest)) => (rest.to_vec(), last.clone()),
+                None => (Vec::new(), String::new()),
+            };
+            let done = match gesture {
+                Gesture::Drag => tr!("nav.binding.drag", button = &last),
+                Gesture::Click => tr!("nav.binding.click", button = &last),
+            };
+            // Several buttons dragged together are one keycap: "Middle + Right drag".
+            let mut parts = rest;
+            parts.push(done);
+            parts.join(" + ")
         }
-        if keys.ctrl {
-            names.push("Ctrl/Cmd");
-        }
-        if keys.alt {
-            names.push("Alt/Option");
-        }
-        names.push(button.as_str());
-        let action = match mode {
-            NavMode::Orbit => "prefs.gesture_orbit",
-            NavMode::Pan => "prefs.gesture_pan",
-            NavMode::Zoom => "prefs.gesture_zoom",
-        };
-        (names.into_iter().map(str::to_owned).collect::<Vec<_>>(), solidcraft_ui_text::tr_by_id(action).to_string())
+        Trigger::Wheel(WheelAxis::Vertical) => tr!("nav.binding.wheel").to_owned(),
+        Trigger::Wheel(WheelAxis::Side) => tr!("nav.binding.side_wheel").to_owned(),
+        Trigger::Move => tr!("nav.binding.move").to_owned(),
     };
-    let mut gestures: Vec<_> = nav_preset(&app.preferences.nav)
-        .bindings
-        .iter()
-        .filter(|binding| chosen(binding.button).is_none())
-        .filter(|binding| !(crate::mouse_gesture::active(app) && binding.button == NavButton::Right))
-        .filter(|binding| app.preferences.right_drag_orbits || !(binding.button == NavButton::Right && binding.mode == NavMode::Orbit))
-        .map(|binding| row(binding.button, binding.keys, binding.mode))
-        .collect();
-    // The preset's two-button drags (NX: middle + right pans, middle + left zooms, #22063).
-    if chosen(NavButton::Middle).is_none() {
-        gestures.extend(nav_preset(&app.preferences.nav).chords.iter().map(|(other, mode)| {
-            let (mut names, action) = row(NavButton::Middle, NavKeys::default(), *mode);
-            names.push(button_label(*other));
-            (names, action)
-        }));
+    // The zoom direction is the editor's to show, not the keycap's.
+    let mut parts = key_parts(b.keys);
+    parts.push(what);
+    parts.join("+")
+}
+
+fn action_name(action: NavAction) -> &'static str {
+    match action {
+        NavAction::Select => tr!("prefs.select"),
+        NavAction::ContextMenu => tr!("prefs.context_menu"),
+        NavAction::Orbit => tr!("prefs.gesture_orbit"),
+        NavAction::Pan => tr!("prefs.gesture_pan"),
+        NavAction::Zoom => tr!("prefs.gesture_zoom"),
+        NavAction::Roll => tr!("nav.action.roll"),
     }
-    gestures.extend(NavButton::ALL.into_iter().chain(NavButton::mapped_numbered(&app.preferences)).filter_map(|button| {
-        let choice = chosen(button)?;
-        Some(row(button, choice.keys, choice.mode?))
-    }));
-    gestures.extend([
-        (
-            vec![tr!(app, "prefs.wheel").to_owned()],
-            (if app.preferences.zoom_to_cursor { tr!(app, "prefs.zoom_toward_cursor") } else { tr!(app, "prefs.gesture_zoom") }).to_owned(),
-        ),
-        (vec![tr!(app, "prefs.left_click").to_owned()], tr!(app, "prefs.select").to_owned()),
-        (
-            vec![tr!(app, "prefs.right_click").to_owned()],
-            app.tr_by_id(if app.preferences.mouse_gestures.enabled && app.preferences.nav == crate::mouse_gesture::MOUSE_MODE {
-                "prefs.context_menu_ring"
-            } else {
-                "prefs.context_menu"
-            })
-            .to_owned(),
-        ),
-    ]);
-    if app.preferences.nav == TOUCHPAD_NAV {
-        gestures.extend([
-            (vec![tr!(app, "prefs.shift").to_owned()], tr!(app, "prefs.gesture_pan").to_owned()),
-            (vec!["Alt/Option".to_owned()], tr!(app, "prefs.gesture_orbit").to_owned()),
-        ]);
+}
+
+fn action_help(action: NavAction) -> &'static str {
+    match action {
+        NavAction::Select => tr!("nav.action.select.help"),
+        NavAction::ContextMenu => tr!("nav.action.context_menu.help"),
+        NavAction::Orbit => tr!("nav.action.orbit.help"),
+        NavAction::Pan => tr!("nav.action.pan.help"),
+        NavAction::Zoom => tr!("nav.action.zoom.help"),
+        NavAction::Roll => tr!("nav.action.roll.help"),
     }
-    gestures
 }
 
 fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
     ui_kit::settings_section(ui, "mouse", tr!(app, "prefs.mouse_heading"), |ui| {
-        let help = if app.preferences.nav == TOUCHPAD_NAV {
-            tr!(app, "nav.touchpad.help").to_owned()
-        } else if !app.preferences.free_orbit && app.preferences.nav != OPENSCAD_NAV {
-            format!("{} {}", tr!(app, "prefs.extra_navigation"), tr!(app, "prefs.orbit_snap"))
-        } else {
-            tr!(app, "prefs.extra_navigation").to_owned()
-        };
-        let gestures = mapping_rows(app);
-        ui_kit::settings_mouse_mapping(ui, &gestures, |ui| {
-            let width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.mouse_mapping")) + t.space_16 + t.space_4;
-            ui_kit::settings_form(ui, width, |ui| {
-                ui_kit::settings_row_help(ui, tr!(app, "prefs.mouse_mapping"), &help, |ui| {
-                    let width = NAV_PRESETS
-                        .iter()
-                        .map(|preset| ui_kit::ContentWidth::dropdown(ui, &[preset.translated_label()]))
-                        .fold(t.space_24 * 9.0 + t.space_4, f32::max);
-                    ui_kit::settings_control_width(ui, width, |ui| {
-                        let response = ui_kit::dropdown_menu(ui, "pref_nav", nav_preset(&app.preferences.nav).translated_label(), |ui| {
-                            for preset in NAV_PRESETS {
-                                if ui_kit::list_picker(ui, preset.id, preset.translated_label(), app.preferences.nav == preset.id)
-                                    .backing_on_hover_text(preset.translated_help())
-                                    .clicked()
-                                {
-                                    choose_nav_preset(&mut app.preferences, preset);
-                                }
-                            }
-                        });
-                        crate::scenario::publish_target("dialog:Pan, zoom, orbit", response.rect);
-                        crate::scenario::publish_target("prefs:nav", response.rect);
-                        response.backing_on_hover_text(nav_preset(&app.preferences.nav).translated_help());
-                    });
-                });
-            });
-        });
-        if app.preferences.nav == "maya" {
-            let axis = setting::maya_horizontal_zoom(app, ui).backing_on_hover_text(tr!(app, "nav.maya_horizontal_zoom.help"));
-            crate::scenario::publish_target("prefs:maya_horizontal_zoom", axis.rect);
+        let mut ed: Editor = ui.data(|d| d.get_temp(editor_id())).unwrap_or_default();
+        preset_row(app, ui, t);
+        let mapping = || Some((app.preferences.nav.clone(), app.preferences.nav_custom));
+        if ed.mapping != mapping() {
+            ed = Editor::default();
         }
-        if nav_preset(&app.preferences.nav).bindings.iter().any(|b| b.button == NavButton::Right && b.mode == NavMode::Orbit) {
-            let response = setting::right_drag_orbits(app, ui).backing_on_hover_text(tr!("nav.right_drag_orbits.disabled_help"));
-            crate::scenario::publish_target("prefs:right_drag_orbits", response.rect);
-        }
+        binding_rows(app, ui, t, &mut ed);
+        // The editor's own changes (starting the Custom mapping) keep it open.
+        ed.mapping = Some((app.preferences.nav.clone(), app.preferences.nav_custom));
+        ui.data_mut(|d| d.insert_temp(editor_id(), ed));
         let keeps = setting::nav_drag_keeps_mode(app, ui).backing_on_hover_text(tr!("nav.drag_keeps_mode.help"));
         crate::scenario::publish_target("prefs:nav_drag_keeps_mode", keeps.rect);
         let rotate = setting::prefer_option_drag_rotation(app, ui).backing_on_hover_text(tr!(app, "nav.prefer_option_drag_rotation.help"));
@@ -163,8 +174,365 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                 });
             });
         });
-        button_rows(app, ui);
         crate::mouse_gesture::nav_rows(app, ui, t);
+    });
+}
+
+/// The mouse mapping: the presets and the Custom one. Switching asks nothing: the Custom mapping
+/// stays, to be chosen again.
+fn preset_row(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
+    // The bindings below say what each mapping does; only the Touchpad has more to tell.
+    let help = (app.preferences.nav == TOUCHPAD_NAV).then(|| tr!(app, "nav.touchpad.help").to_owned());
+    let custom = solidcraft_ui_text::tr_label("Custom");
+    let width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.mouse_mapping")) + t.space_16 + t.space_4;
+    ui_kit::settings_form(ui, width, |ui| {
+        let label = tr!(app, "prefs.mouse_mapping");
+        let control = |ui: &mut egui::Ui| {
+            // As wide as the longest mapping name.
+            let width = NAV_PRESETS
+                .iter()
+                .map(|preset| preset.translated_label())
+                .chain([custom])
+                .map(|label| ui_kit::ContentWidth::dropdown(ui, &[label]))
+                .fold(t.space_24 * 9.0 + t.space_4, f32::max);
+            ui_kit::settings_control_width(ui, width, |ui| {
+                let using_custom = app.preferences.nav_custom;
+                let current = nav_preset(&app.preferences.nav);
+                let custom_help = tr!("nav.bindings.custom_help", preset = nav_preset(nb::custom_base(&app.preferences)).translated_label());
+                let shown = if using_custom { custom } else { current.translated_label() };
+                let response = ui_kit::dropdown_menu(ui, "pref_nav", shown, |ui| {
+                    for preset in NAV_PRESETS {
+                        if ui_kit::list_picker(ui, preset.id, preset.translated_label(), !using_custom && app.preferences.nav == preset.id)
+                            .backing_on_hover_text(preset.translated_help())
+                            .clicked()
+                        {
+                            choose_nav_preset(&mut app.preferences, preset);
+                        }
+                    }
+                    // Always offered: before there is one it starts with no bindings to add to.
+                    let pick_help = if nb::custom_exists(&app.preferences) { custom_help.clone() } else { tr!(app, "nav.bindings.custom_new_help").to_owned() };
+                    if ui_kit::list_picker(ui, nb::CUSTOM, custom, using_custom).backing_on_hover_text(&pick_help).clicked() {
+                        nb::choose_custom(&mut app.preferences);
+                    }
+                });
+                crate::scenario::publish_target("dialog:Pan, zoom, orbit", response.rect);
+                crate::scenario::publish_target("prefs:nav", response.rect);
+                response.backing_on_hover_text(if using_custom { custom_help.as_str() } else { current.translated_help() });
+            });
+        };
+        match &help {
+            Some(help) => ui_kit::settings_row_help(ui, label, help, control),
+            None => ui_kit::row(ui, label, control),
+        }
+    });
+}
+
+/// One row per action with its bindings as keycaps (the Keyboard Shortcuts page's rows): ＋ adds
+/// a binding and opens it to choose its buttons and keys, a keycap opens it for changing.
+fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Editor) {
+    let filtering = crate::ui_kit::settings_search::querying(ui);
+    let gestures = crate::mouse_gesture::active(app);
+    for action in NavAction::ALL {
+        let table = nb::table(&app.preferences);
+        let bindings: Vec<Binding> = table.of(action).map(|e| e.binding).collect();
+        let editable = !action.locked();
+        let mut slots: Vec<ui_kit::BindingSlot> = bindings.iter().map(|b| ui_kit::BindingSlot { text: binding_label(b), empty: false }).collect();
+        if slots.is_empty() || (editable && bindings.len() < nb::MAX_PER_ACTION) {
+            slots.push(ui_kit::BindingSlot { text: String::new(), empty: true });
+        }
+        // The binding open in the editor is marked; a new one shows on the add cap.
+        let open = ed.editing.filter(|(a, _, _)| *a == action).map(|(_, original, _)| original.and_then(|o| bindings.iter().position(|b| *b == o)).unwrap_or(bindings.len()));
+        let adding = open.filter(|i| *i == bindings.len());
+        let note = if !editable {
+            Some(tr!(app, "nav.bindings.locked").to_owned())
+        } else if gestures && bindings.iter().any(|b| matches!(b.trigger, Trigger::Buttons(set, _) if set.contains(NavButton::Right))) {
+            Some(tr!(app, "nav.bindings.gestures_have_right").to_owned())
+        } else {
+            None
+        };
+        let label = action_name(action);
+        let search_label = format!("{label} · {}", slots.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(", "));
+        // A settings search shows only the rows it finds, by the action or its bindings.
+        if filtering && !crate::ui_kit::settings_search::matches_text(&crate::ui_kit::settings_search::query(ui), &[label, &search_label]) {
+            continue;
+        }
+        if let Some(slot) = adding.and_then(|i| slots.get_mut(i)) {
+            slot.text = tr!(app, "nav.bindings.new").to_owned();
+        }
+        let row = ui_kit::BindingRow {
+            id: action.id(),
+            label,
+            note,
+            hover: action_help(action),
+            slots,
+            editing: editable,
+            recording: adding,
+            selected: open.filter(|i| Some(*i) != adding),
+            unassigned: tr!("prefs.shortcuts_not_assigned"),
+            cap_hint: tr!("nav.bindings.cap_hint"),
+            actions: Vec::new(),
+            prefix: "nav_binding",
+            handle: "nav_binding",
+            search_label: &search_label,
+            filtering,
+        };
+        // As wide as the page shows, so a long binding wraps or scrolls in its row instead of
+        // widening the page.
+        let shown = (ui.clip_rect().right() - ui.cursor().left()).clamp(0.0, ui.available_width());
+        let event = ui.scope(|ui| {
+            ui.set_max_width(shown);
+            ui_kit::binding_row(ui, &row)
+        });
+        match event.inner {
+            // The open binding's keycap closes the editor again.
+            Some(ui_kit::BindingEvent::Slot(slot)) if open == Some(slot) => *ed = Editor { mapping: ed.mapping.take(), ..Editor::default() },
+            Some(ui_kit::BindingEvent::Slot(slot)) => {
+                ed.message = None;
+                ed.pending = None;
+                ed.replace = None;
+                ed.editing = Some(match bindings.get(slot) {
+                    Some(b) => (action, Some(*b), *b),
+                    None => (action, None, nb::new_binding()),
+                });
+            }
+            Some(ui_kit::BindingEvent::Action(_)) | None => {}
+        }
+        if ed.editing.is_some_and(|(a, _, _)| a == action) {
+            edit_panel(app, ui, t, ed, action);
+        }
+    }
+}
+
+/// Makes `change`, in the Custom mapping. On a preset while a Custom mapping exists, it waits for
+/// "Overwrite Custom" (`confirmed`). Whether it was made.
+fn apply_change(app: &mut SolveApp, ed: &mut Editor, change: Change, confirmed: bool) -> bool {
+    if !app.preferences.nav_custom && nb::custom_exists(&app.preferences) {
+        if !confirmed {
+            ed.replace = Some(change);
+            return false;
+        }
+        nb::start_custom(&mut app.preferences);
+    }
+    ed.replace = None;
+    match change {
+        Change::Remove(action, binding) => {
+            nb::remove(&mut app.preferences, action, binding);
+            true
+        }
+        Change::Set(action, replacing, binding, force) => commit(app, ed, action, replacing, binding, force),
+    }
+}
+
+/// Sets what the editor gave, or explains why not; a binding another action has waits for "Use
+/// anyway".
+fn commit(app: &mut SolveApp, ed: &mut Editor, action: NavAction, replacing: Option<Binding>, binding: Binding, force: bool) -> bool {
+    match nb::set(&mut app.preferences, action, replacing, binding, force) {
+        Ok(()) => {
+            ed.pending = None;
+            true
+        }
+        Err(nb::Refusal::Taken(other)) => {
+            ed.message = Some(tr!("nav.bindings.used_by", binding = &binding_label(&binding), action = action_name(other)));
+            ed.pending = Some((action, replacing, binding));
+            false
+        }
+        Err(nb::Refusal::Unfit(why)) => {
+            ed.message = Some(solidcraft_ui_text::tr_by_id(why).to_owned());
+            false
+        }
+        Err(nb::Refusal::Full) => {
+            ed.message = Some(tr!("nav.bindings.full", count = &nb::MAX_PER_ACTION.to_string()));
+            false
+        }
+    }
+}
+
+/// The binding being added or changed: its buttons and keys, for Zoom the wheels too, and its
+/// options.
+fn edit_panel(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Editor, action: NavAction) {
+    let Some((_, original, mut draft)) = ed.editing else { return };
+    let name = |control: &str| format!("prefs:nav_binding_editor:{control}");
+    ui_kit::settings_card(ui, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(t.space_8, t.space_4);
+        // Zoom and Roll also take the wheels.
+        if matches!(action, NavAction::Zoom | NavAction::Roll) {
+            let buttons = match draft.trigger {
+                Trigger::Buttons(set, _) => set,
+                // A drag of no button yet: nothing chosen until a button is.
+                _ => nb::ButtonSet::EMPTY,
+            };
+            let gestures = [
+                (tr!("nav.bindings.edit.drag"), Trigger::Buttons(buttons, Gesture::Drag)),
+                (tr!("nav.binding.wheel"), Trigger::Wheel(WheelAxis::Vertical)),
+                (tr!("nav.binding.side_wheel"), Trigger::Wheel(WheelAxis::Side)),
+            ];
+            let labels: Vec<&str> = gestures.iter().map(|(l, _)| *l).collect();
+            let same_kind = |a: Trigger, b: Trigger| matches!((a, b), (Trigger::Buttons(..), Trigger::Buttons(..))) || a == b;
+            let mut selected = gestures.iter().position(|(_, g)| same_kind(*g, draft.trigger)).unwrap_or(0);
+            ui_kit::row(ui, tr!(app, "nav.bindings.edit.using"), |ui| {
+                if ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { intrinsic: true, ..Default::default() })
+                    && let Some((_, g)) = gestures.get(selected)
+                {
+                    draft.trigger = *g;
+                }
+            });
+        }
+        // The buttons dragged; two or more are a chord.
+        if let Trigger::Buttons(set, gesture) = draft.trigger {
+            ui.horizontal_wrapped(|ui| {
+                ui_kit::text(ui, tr!(app, "nav.bindings.edit.buttons"), ui_kit::Text::Cell);
+                for button in [NavButton::Left, NavButton::Middle, NavButton::Right, NavButton::Extra2, NavButton::Extra1] {
+                    let mut on = set.contains(button);
+                    let response = ui_kit::checkbox(ui, &button_name(button), &mut on);
+                    crate::scenario::publish_target(&name(button.id()), response.rect);
+                    if response.changed() {
+                        let set = if on { set.with(button) } else { set.without(button) };
+                        if !set.is_empty() {
+                            draft.trigger = Trigger::Buttons(set, gesture);
+                        }
+                    }
+                }
+            });
+        }
+        // The keys held.
+        ui.horizontal_wrapped(|ui| {
+            ui_kit::text(ui, tr!(app, "nav.bindings.edit.keys"), ui_kit::Text::Cell);
+            // Named for every platform: the same keys are Cmd and Option on macOS.
+            for (label, field) in [(tr!("prefs.shift"), 0), ("Ctrl/Cmd", 1), ("Alt/Option", 2)] {
+                let mut on = [draft.keys.shift, draft.keys.ctrl, draft.keys.alt][field];
+                let response = ui_kit::checkbox(ui, label, &mut on);
+                crate::scenario::publish_target(&name(["shift", "ctrl", "alt"][field]), response.rect);
+                if response.changed() {
+                    match field {
+                        0 => draft.keys.shift = on,
+                        1 => draft.keys.ctrl = on,
+                        _ => draft.keys.alt = on,
+                    }
+                }
+            }
+        });
+        // A drag from empty space only; a plain left one must be.
+        if matches!(draft.trigger, Trigger::Buttons(_, Gesture::Drag)) {
+            let forced = matches!(draft.trigger, Trigger::Buttons(set, _) if set == nb::ButtonSet::one(NavButton::Left)) && draft.keys.is_empty();
+            if forced {
+                draft.empty_only = true;
+            }
+            ui.add_enabled_ui(!forced, |ui| {
+                let response = ui_kit::checkbox(ui, tr!(app, "nav.bindings.edit.empty"), &mut draft.empty_only).backing_on_hover_text(tr!(app, "nav.bindings.edit.empty_help"));
+                crate::scenario::publish_target(&name("empty"), response.rect);
+            });
+        } else {
+            draft.empty_only = false;
+        }
+        if action == NavAction::Zoom && matches!(draft.trigger, Trigger::Buttons(_, Gesture::Drag)) {
+            let labels = [tr!("nav.bindings.edit.vertical"), tr!("nav.bindings.edit.horizontal"), tr!("nav.bindings.edit.both")];
+            let axes = [ZoomAxis::Vertical, ZoomAxis::Horizontal, ZoomAxis::Either];
+            let mut selected = axes.iter().position(|a| *a == draft.zoom_axis).unwrap_or(0);
+            ui_kit::row(ui, tr!(app, "nav.bindings.edit.direction"), |ui| {
+                if ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { intrinsic: true, ..Default::default() }) {
+                    draft.zoom_axis = axes.get(selected).copied().unwrap_or_default();
+                }
+            });
+        } else {
+            draft.zoom_axis = ZoomAxis::Vertical;
+        }
+        // Each change applies at once; one that can't waits in the editor with its message (or
+        // for "Use anyway" / "Overwrite Custom") while the binding stays as it was.
+        let changed = ed.editing.is_some_and(|(_, _, shown)| shown != draft);
+        if let Some(editing) = ed.editing.as_mut() {
+            editing.2 = draft;
+        }
+        if changed {
+            ed.message = None;
+            ed.pending = None;
+            ed.replace = None;
+            // A new binding is made once its input is chosen, not before.
+            if Some(draft) != original && nb::chosen(&draft) {
+                let change = Change::Set(action, original, draft, false);
+                if apply_change(app, ed, change, false) {
+                    applied(ed, change);
+                }
+            }
+        }
+        // Remove, and beside it what the last change met: a message, "Use binding here anyway",
+        // "Overwrite Custom", where the binding being changed is in view.
+        ui.horizontal_wrapped(|ui| {
+            if let Some(old) = original {
+                let remove = ui_kit::button(ui, tr!(app, "nav.bindings.edit.remove"), ui_kit::Button::Normal);
+                crate::scenario::publish_target(&name("remove"), remove.rect);
+                if remove.clicked() {
+                    ed.message = None;
+                    ed.pending = None;
+                    let change = Change::Remove(action, old);
+                    if apply_change(app, ed, change, false) {
+                        applied(ed, change);
+                    }
+                }
+            }
+            outcome(app, ui, ed);
+        });
+    });
+}
+
+/// After `change` was made: a set binding stays open in the editor as the one now in the table,
+/// a removed one closes it.
+fn applied(ed: &mut Editor, change: Change) {
+    ed.message = None;
+    ed.pending = None;
+    ed.replace = None;
+    match change {
+        Change::Set(action, _, binding, _) => ed.editing = Some((action, Some(binding), binding)),
+        Change::Remove(..) => ed.editing = None,
+    }
+}
+
+/// Puts the editor back to the binding as it is in the table (a new one not yet added closes).
+fn revert(ed: &mut Editor) {
+    ed.message = None;
+    ed.pending = None;
+    ed.replace = None;
+    ed.editing = match ed.editing {
+        Some((action, Some(original), _)) => Some((action, Some(original), original)),
+        _ => None,
+    };
+}
+
+/// The last change's message, and for a binding another action has, Use anyway and Cancel.
+fn outcome(app: &mut SolveApp, ui: &mut egui::Ui, ed: &mut Editor) {
+    if let Some(m) = &ed.message {
+        ui_kit::text(ui, m, ui_kit::Text::Report("nav_binding_message", true));
+    }
+    if let Some(change) = ed.replace {
+        ui_kit::text(ui, tr!(app, "nav.bindings.replace_prompt"), ui_kit::Text::Report("nav_replace_prompt", true));
+        ui.horizontal_wrapped(|ui| {
+            let cancel = ui_kit::button(ui, app.tr_label("Cancel"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("prefs:nav_binding_replace_cancel", cancel.rect);
+            let replace = ui_kit::button(ui, tr!(app, "nav.bindings.replace"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("prefs:nav_binding_replace", replace.rect);
+            if replace.clicked() {
+                if apply_change(app, ed, change, true) {
+                    applied(ed, change);
+                }
+            } else if cancel.clicked() {
+                revert(ed);
+            }
+        });
+    }
+    let Some((action, replacing, binding)) = ed.pending else { return };
+    ui.horizontal_wrapped(|ui| {
+        let anyway = ui_kit::button(ui, tr!(app, "nav.bindings.use_anyway"), ui_kit::Button::Normal);
+        crate::scenario::publish_target("prefs:nav_binding_use_anyway", anyway.rect);
+        let cancel = ui_kit::button(ui, app.tr_label("Cancel"), ui_kit::Button::Normal);
+        crate::scenario::publish_target("prefs:nav_binding_cancel", cancel.rect);
+        if anyway.clicked() {
+            ed.message = None;
+            let change = Change::Set(action, replacing, binding, true);
+            if apply_change(app, ed, change, true) {
+                applied(ed, change);
+            }
+        } else if cancel.clicked() {
+            revert(ed);
+        }
     });
 }
 
@@ -203,7 +571,7 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     ui_kit::settings_section(ui, "orbit_style", tr!(app, "prefs.navigation.orbit_style"), |ui| {
         let label = tr!(app, "ui.orbit");
-        let help = tr!(app, "nav.free_orbit.snap_help");
+        let help = tr!(app, "nav.free_orbit.poles_help");
         let width = ui_kit::ContentWidth::label(ui, label) + t.space_16 + t.space_4;
         ui_kit::settings_form(ui, width, |ui| {
             ui_kit::settings_row_help(ui, label, help, |ui| {
@@ -235,61 +603,41 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             let response = setting::free_orbit_upright(app, ui).backing_on_hover_text(tr!("nav.free_orbit_upright.help"));
             crate::scenario::publish_target("prefs:free_orbit_upright", response.rect);
         });
-        let label = tr!(app, "nav.free_orbit_key.label");
-        let width = ui_kit::ContentWidth::label(ui, label) + t.space_16 + t.space_4;
+        // The keys held during an orbit drag: one turns it into the other style, one snaps it; the
+        // two never share a key.
+        let free_label = tr!(app, "nav.orbit_style_key.label");
+        let snap_label = tr!(app, "nav.orbit_snap_key.label");
+        let width = ui_kit::ContentWidth::label(ui, free_label).max(ui_kit::ContentWidth::label(ui, snap_label)) + t.space_16 + t.space_4;
         ui_kit::settings_form(ui, width, |ui| {
-            ui_kit::settings_row_help(ui, label, tr!(app, "nav.free_orbit_key.help"), |ui| {
-                let current = FreeOrbitKey::of(app);
-                let name = |key: FreeOrbitKey| match key {
-                    FreeOrbitKey::Off => tr!("nav.buttons.no_key"),
-                    FreeOrbitKey::Alt => "Alt/Option",
-                    FreeOrbitKey::Ctrl => "Ctrl/Cmd",
-                };
-                ui_kit::settings_control_width(ui, t.space_24 * 4.0, |ui| {
-                    let taken = FreeOrbitKey::roll_of(app);
-                    let response = ui_kit::dropdown_menu(ui, "pref_free_orbit_key", name(current), |ui| {
-                        for &(key, id) in FreeOrbitKey::ALL {
-                            let free = key == FreeOrbitKey::Off || key != taken;
-                            if ui.add_enabled_ui(free, |ui| ui_kit::list_picker(ui, id, name(key), current == key)).inner.clicked() {
-                                app.preferences.free_orbit_key = id.into();
-                            }
-                        }
-                    });
-                    crate::scenario::publish_target("prefs:free_orbit_key", response.rect);
-                });
-            });
+            let (free, snap) = (OrbitKey::free(&app.preferences), OrbitKey::snap(&app.preferences));
+            if let Some(id) = orbit_key_row(ui, t, free_label, tr!(app, "nav.free_orbit_key.help"), "free_orbit_key", free, snap) {
+                app.preferences.free_orbit_key = id.into();
+            }
+            if let Some(id) = orbit_key_row(ui, t, snap_label, tr!(app, "nav.orbit_snap_key.help"), "orbit_snap_key", snap, free) {
+                app.preferences.orbit_snap_key = id.into();
+            }
         });
-        roll_key_row(app, ui, t);
     });
 }
 
-/// The Roll key (#22691): held as a mouse orbit drag starts, the drag rolls the view like a dial.
-/// The free-orbit key's choices, less the key that one already uses.
-fn roll_key_row(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
-    let label = tr!(app, "nav.roll_key.label");
-    let width = ui_kit::ContentWidth::label(ui, label) + t.space_16 + t.space_4;
-    ui_kit::settings_form(ui, width, |ui| {
-        ui_kit::settings_row_help(ui, label, tr!(app, "nav.roll_key.help"), |ui| {
-            let current = FreeOrbitKey::roll_of(app);
-            let taken = FreeOrbitKey::of(app);
-            let name = |key: FreeOrbitKey| match key {
-                FreeOrbitKey::Off => tr!("nav.buttons.no_key"),
-                FreeOrbitKey::Alt => "Alt/Option",
-                FreeOrbitKey::Ctrl => "Ctrl/Cmd",
-            };
-            ui_kit::settings_control_width(ui, t.space_24 * 4.0, |ui| {
-                let response = ui_kit::dropdown_menu(ui, "pref_roll_key", name(current), |ui| {
-                    for &(key, id) in FreeOrbitKey::ALL {
-                        let free = key == FreeOrbitKey::Off || key != taken;
-                        if ui.add_enabled_ui(free, |ui| ui_kit::list_picker(ui, id, name(key), current == key)).inner.clicked() {
-                            app.preferences.roll_key = id.into();
-                        }
+/// One orbit key row: a dropdown of the keys, `current` chosen and the one `taken` by the other
+/// row unavailable (no key always is). The id of the key picked.
+fn orbit_key_row(ui: &mut egui::Ui, t: &Tokens, label: &str, help: &str, target: &str, current: OrbitKey, taken: OrbitKey) -> Option<&'static str> {
+    let mut picked = None;
+    ui_kit::settings_row_help(ui, label, help, |ui| {
+        ui_kit::settings_control_width(ui, t.space_24 * 4.0, |ui| {
+            let response = ui_kit::dropdown_menu(ui, format!("pref_{target}"), current.label(), |ui| {
+                for &(key, id) in OrbitKey::ALL {
+                    let free = key == OrbitKey::Off || key != taken;
+                    if ui.add_enabled_ui(free, |ui| ui_kit::list_picker(ui, id, key.label(), current == key)).inner.clicked() {
+                        picked = Some(id);
                     }
-                });
-                crate::scenario::publish_target("prefs:roll_key", response.rect);
+                }
             });
+            crate::scenario::publish_target(&format!("prefs:{target}"), response.rect);
         });
     });
+    picked
 }
 
 fn wheel(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
@@ -460,157 +808,4 @@ fn view(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
         crate::scenario::publish_target("prefs:invert_curved_roll_arrows", response.rect);
         setting::browser_arrow_keys(app, ui);
     });
-}
-
-/// One row per mouse button: what dragging it does, with an optional key held. The side buttons
-/// are here too; a plain click on one still goes Back.
-fn button_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
-    ui_kit::settings_inline_note(ui, tr!(app, "nav.buttons.help"));
-    // The further buttons (6 and up) of a mouse with many have a row once they are mapped.
-    let buttons: Vec<NavButton> = NavButton::ALL.into_iter().chain(NavButton::mapped_numbered(&app.preferences)).collect();
-    let actions = [
-        msg!("nav.buttons.as_preset"),
-        msg!("nav.buttons.nothing"),
-        msg!("prefs.gesture_orbit"),
-        msg!("prefs.gesture_pan"),
-        msg!("prefs.gesture_zoom"),
-    ]
-    .map(solidcraft_ui_text::tr);
-    let keys = [tr!("nav.buttons.no_key"), tr!("prefs.shift"), "Ctrl/Cmd", "Alt/Option"];
-    let columns = [
-        ui_kit::Column::new(tr!("ui.3d_mouse_buttons"), 1.0)
-            .flex()
-            .min_content_width(buttons.iter().map(|b| ui_kit::ContentWidth::label(ui, &button_label(*b))).fold(0.0, f32::max)),
-        ui_kit::Column::new(solidcraft_ui_text::tr_label("Actions"), 1.5).flex().min_content_width(ui_kit::ContentWidth::dropdown(ui, &actions)),
-        ui_kit::Column::new(tr!("prefs.navigation.held_key"), 1.0).flex().min_content_width(ui_kit::ContentWidth::dropdown(ui, &keys)),
-    ];
-    let mut shown = Vec::new();
-    ui_kit::table_custom(ui, "nav_buttons", &columns, "", |ui, table| {
-        if !ui_kit::settings_search::suppress_chrome(ui) {
-            table.headers(ui, |_, _| false);
-        }
-        for button in buttons {
-            let name = button_label(button);
-            ui_kit::settings_search::set_control(ui, &name);
-            let show = ui_kit::settings_search::visible(ui, &[&name]);
-            let draw = |ui: &mut egui::Ui| {
-                table.row(ui, button.id(), false, |row| {
-                    row.cell(|ui| ui_kit::text(ui, &name, ui_kit::Text::Cell));
-                    let side = button.is_side();
-                    let current = nav_choice(&app.preferences, button);
-                    let action_text = match current {
-                        None => {
-                            if side {
-                                tr!("nav.buttons.nothing")
-                            } else {
-                                tr!("nav.buttons.as_preset")
-                            }
-                        }
-                        Some(NavChoice { mode: Some(NavMode::Orbit), .. }) => tr!("prefs.gesture_orbit"),
-                        Some(NavChoice { mode: Some(NavMode::Pan), .. }) => tr!("prefs.gesture_pan"),
-                        Some(NavChoice { mode: Some(NavMode::Zoom), .. }) => tr!("prefs.gesture_zoom"),
-                        Some(NavChoice { mode: None, .. }) => tr!("nav.buttons.nothing"),
-                    };
-                    let keys = current.map_or(NavKeys::NONE, |c| c.keys);
-                    let mut next: Option<Option<NavChoice>> = None;
-                    row.cell(|ui| {
-                        ui_kit::named_control(ui, &name, |ui| {
-                            let response = ui_kit::dropdown_menu(ui, ("pref_nav_button", button.id()), action_text, |ui| {
-                                let options: [(Option<Option<NavMode>>, &str); 5] = [
-                                    (None, if side { "nav.buttons.nothing" } else { "nav.buttons.as_preset" }),
-                                    (Some(Some(NavMode::Orbit)), "prefs.gesture_orbit"),
-                                    (Some(Some(NavMode::Pan)), "prefs.gesture_pan"),
-                                    (Some(Some(NavMode::Zoom)), "prefs.gesture_zoom"),
-                                    (Some(None), "nav.buttons.nothing"),
-                                ];
-                                for (pick, label) in options {
-                                    if side && pick == Some(None) {
-                                        continue;
-                                    }
-                                    let on = current.map(|c| c.mode) == pick;
-                                    if ui_kit::list_picker(ui, label, solidcraft_ui_text::tr_by_id(label), on).clicked() {
-                                        next = Some(pick.map(|mode| NavChoice { keys, mode }));
-                                    }
-                                }
-                            });
-                            crate::scenario::publish_target(&format!("prefs:nav_button:{}", button.id()), response.rect);
-                        })
-                    });
-                    row.cell(|ui| {
-                        ui_kit::named_control(ui, &name, |ui| {
-                            if current.is_some_and(|c| c.mode.is_some()) {
-                                let key_text = key_label(keys);
-                                let response = ui_kit::dropdown_menu(ui, ("pref_nav_button_keys", button.id()), &key_text, |ui| {
-                                    for (pick, label) in [
-                                        (NavKeys::NONE, tr!("nav.buttons.no_key")),
-                                        (NavKeys { shift: true, ctrl: false, alt: false }, tr!("prefs.shift")),
-                                        (NavKeys { shift: false, ctrl: true, alt: false }, "Ctrl/Cmd"),
-                                        (NavKeys { shift: false, ctrl: false, alt: true }, "Alt/Option"),
-                                    ] {
-                                        if ui_kit::list_picker(ui, label, label, keys == pick).clicked() {
-                                            next = current.map(|c| Some(NavChoice { keys: pick, ..c }));
-                                        }
-                                    }
-                                });
-                                crate::scenario::publish_target(&format!("prefs:nav_button_keys:{}", button.id()), response.rect);
-                            }
-                        })
-                    });
-                    if let Some(choice) = next {
-                        match choice {
-                            Some(choice) => app.preferences.nav_button_map.insert(button.id().to_owned(), choice.text()),
-                            None => app.preferences.nav_button_map.remove(button.id()),
-                        };
-                    }
-                })
-            };
-            if show {
-                ui_kit::settings_search::push_passthrough(ui);
-                let response = ui_kit::named_control(ui, &name, draw);
-                ui_kit::settings_search::pop_passthrough(ui);
-                shown.push((name, response.rect));
-            } else {
-                ui_kit::settings_search::run_hidden(ui, &name, draw);
-                ui_kit::settings_search::recheck(ui, &[&name]);
-            }
-        }
-    });
-    // Search reveals belong to the enclosing vertical scroller, outside the table's viewport.
-    for (name, rect) in shown {
-        ui_kit::settings_search::remember(ui, &name, rect);
-        ui_kit::settings_search::follow(ui, &name, rect);
-        crate::scenario::publish_target(&format!("dialog:row:{name}"), rect);
-    }
-    let reset = ui_kit::button(ui, tr!(app, "nav.buttons.reset"), ui_kit::Button::Enabled(!app.preferences.nav_button_map.is_empty()));
-    crate::scenario::publish_target("prefs:nav_button_reset", reset.rect);
-    if reset.clicked() && !app.preferences.nav_button_map.is_empty() {
-        app.preferences.nav_button_map.clear();
-    }
-}
-
-pub(super) fn button_label(button: NavButton) -> String {
-    let id = match button {
-        NavButton::Left => "prefs.button_left",
-        NavButton::Middle => "prefs.button_middle",
-        NavButton::Right => "prefs.button_right",
-        NavButton::Extra1 => "nav.buttons.extra1",
-        NavButton::Extra2 => "nav.buttons.extra2",
-        NavButton::Numbered(n) => return tr!("nav.buttons.numbered", number = &n.to_string()),
-    };
-    solidcraft_ui_text::tr_by_id(id).to_owned()
-}
-
-/// The held keys a choice needs, as the second drop-down shows them.
-fn key_label(keys: NavKeys) -> String {
-    let mut parts = Vec::new();
-    if keys.shift {
-        parts.push(tr!("prefs.shift"));
-    }
-    if keys.ctrl {
-        parts.push("Ctrl/Cmd");
-    }
-    if keys.alt {
-        parts.push("Alt/Option");
-    }
-    if parts.is_empty() { tr!("nav.buttons.no_key").to_owned() } else { parts.join("+") }
 }

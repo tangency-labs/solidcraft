@@ -11,12 +11,33 @@ use solidcraft_engine::kernel::Continuity;
 use solidcraft_theme::Tokens;
 
 const APP_ELEMENTS: &[Element] = &[
-    element!("navigation_mapping", |ui, _| {
+    element!("navigation_bindings", |ui, _| {
         let app = crate::test_support::sample_app();
-        let rows = crate::prefs::navigation::mapping_rows(&app);
-        settings_mouse_mapping(ui, &rows, |_| {});
-    }),
-    element!("history_icons", |ui, _| history_example(ui, false)),
+        let table = crate::nav_bindings::table(&app.preferences);
+        let slots = table
+            .of(crate::nav_bindings::NavAction::Orbit)
+            .map(|e| BindingSlot { text: crate::prefs::navigation::binding_label(&e.binding), empty: false })
+            .chain(std::iter::once(BindingSlot { text: String::new(), empty: true }))
+            .collect();
+        let row = BindingRow {
+            id: "orbit",
+            label: "Orbit",
+            note: Some("Changed by you".into()),
+            hover: "Turns the view around the Orbit around point.",
+            slots,
+            editing: true,
+            recording: None,
+            selected: None,
+            unassigned: "Not assigned",
+            cap_hint: "Click to change or remove",
+            actions: vec![("reset", "undo", true, "Reset")],
+            prefix: "nav_binding",
+            handle: "nav_binding",
+            search_label: "Orbit",
+            filtering: false,
+        };
+        binding_row(ui, &row);
+    }),    element!("history_icons", |ui, _| history_example(ui, false)),
     element!("history_names", |ui, _| history_example(ui, true)),
     element!("radial_menu", |ui, _| {
         let (r, _) = ui.allocate_exact_size(vec2(360.0, 360.0), egui::Sense::hover());
@@ -63,19 +84,11 @@ const APP_ELEMENTS: &[Element] = &[
 ];
 
 #[test]
-fn navigation_mapping_fixture_uses_the_real_default_rows_and_headerless_columns() {
-    let fixture = APP_ELEMENTS.iter().find(|element| element.name == "navigation_mapping").unwrap();
+fn navigation_bindings_fixture_lays_out_the_real_default_orbit_row() {
+    let fixture = APP_ELEMENTS.iter().find(|element| element.name == "navigation_bindings").unwrap();
     check_elements(std::slice::from_ref(fixture), crate::fonts::test_context);
-    let app = crate::test_support::sample_app();
-    let rows = crate::prefs::navigation::mapping_rows(&app);
-    assert!(rows.len() >= 3);
-    for index in 0..rows.len() {
-        assert!(crate::scenario::rect_of(&format!("dialog:table:mouse_mapping:{index}")).is_some());
-    }
-    for column in ["input", "action"] {
-        assert!(crate::scenario::rect_of(&format!("dialog:column:mouse_mapping:{column}")).is_none());
-        assert!(crate::scenario::rect_of(&format!("dialog:table:mouse_mapping:0:cell:{column}")).is_some());
-    }
+    assert!(crate::scenario::rect_of("nav_binding:bindings:orbit").is_some());
+    assert!(crate::scenario::rect_of("nav_binding:reset:orbit").is_some());
 }
 
 #[test]

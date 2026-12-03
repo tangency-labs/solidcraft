@@ -7,10 +7,8 @@ its own page." Tag: In profile. Source today: Navigation page (`prefs/navigation
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| Mouse mapping | Dropdown (220 wide, "Fusion style") | `Prefs.nav` (preset id) with `Prefs.mouse_gestures` | `"fusion"` | none | `mouse-mapping` | The mouse figure (96x120) sits at the left of the list. Presets set `right_drag_orbits` and friends (`prefs.rs` preset block). |
-| Middle drag: Pan; Shift + Middle drag: Orbit; Right drag: Orbit; Wheel: Zoom; Left click: Select; Right click: Menu | Key-cap table (gesture, then action) | the mapping's gestures (`Prefs.mouse_gestures`) | the mapping | none | `mouse-mapping` | Rows follow the chosen mapping; the board shows the Fusion style as the example. |
-| Right drag orbits | Checkbox | `Prefs.right_drag_orbits` | `true` | "Shown where the mapping orbits on a right drag." | none | |
-| Mouse button drags | One row per button (Left, Middle, Right, Side back, Side forward): action dropdown (Preset, Orbit, Pan, Zoom, Nothing) and a key dropdown (No key, Shift, Ctrl/Cmd, Alt/Option), then "Reset to the preset" | `Prefs.nav_button_map` | `{}` (follow the mouse mapping; side buttons do nothing but go Back on a click) | "What dragging each mouse button does, with an optional key held. A side button still goes Back when you click it." | none | Shown after the Middle double-click row. |
+| Mouse mapping | Dropdown (220 wide, "Fusion style"), with "Custom" always last | `Prefs.nav` (preset id), `Prefs.nav_custom` (Custom in use; `nav` is then its starting preset) with `Prefs.mouse_gestures` | `"fusion"` | the mapping's help (the row's own note only for the Touchpad); Custom: "Your own bindings. The wheel direction and other settings follow …" (before there is one: "Your own bindings: starts with none, for you to add.") | `mouse-mapping` | Switching never asks: Custom stays, to be chosen again. Choosing Custom before there is one starts it from the mapping in use with no bindings but Select and Context menu. |
+| Select, Context menu, Orbit, Pan, Zoom, Roll | One row per action, like a Keyboard Shortcuts row: the action's name, its bindings as keycaps ("Ctrl+Right drag", "Middle + Right drag" as one keycap, "Wheel"), and a ＋ cap | `Prefs.nav_bindings` (the Custom mapping's changes to `Prefs.nav_custom_base`; `nav_bindings.rs`) | `{}` | the action's help | none | The page has no note above the rows. ＋ opens a new binding under the row with nothing chosen (for Zoom and Roll, Using on Drag); it is made once a button or wheel is chosen; a keycap opens its binding, outlined, its text unchanged. The editor: Using (Drag / Wheel / Side wheel, for Zoom and Roll), Buttons (Left, Middle, Right, Forward, Back; two or more drag together), Keys (Shift, Ctrl/Cmd, Alt/Option; keycaps name them the same way), Only on empty space (forced for a plain left drag), for a zoom drag Direction (Vertical / Horizontal / Both); Remove, with the last change's message and its buttons beside it. Each change applies at once (a binding another action has, or one that waits for "Overwrite Custom", stays as it was until answered; Cancel there puts the editor back); the open keycap closes the editor, and so does choosing another mapping. The first change makes the Custom mapping from the one in use; a change on a preset while a Custom one exists shows, in red beside Remove, "Custom preset will be overwritten" with Cancel and "Overwrite Custom" (not the accent button) first. A binding another action has asks "Use binding here anyway". Select and Context menu are shown but can't change, noted "Non-editable". Keycaps don't show a zoom drag's direction. |
 | Radial context menu | Checkbox | `Prefs.radial_context_menu` | `false` | "Hold or flick the right button for a ring of tools." | none | |
 | Middle double-click | Dropdown (220 wide, "Home view") | `Prefs.middle_double_click` | `"home"` | none | none | |
 
@@ -24,9 +22,10 @@ its own page." Tag: In profile. Source today: Navigation page (`prefs/navigation
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| Orbit: Turntable / Free | Segmented | `Prefs.free_orbit` (Free = `true`) | Turntable (`false`) | "Free turns through both poles, with roll and no Shift axis snap." | none | |
+| Orbit: Turntable / Free | Segmented | `Prefs.free_orbit` (Free = `true`) | Turntable (`false`) | "Mouse and 3D mouse rotate through both poles and preserve roll." | none | |
 | Turn about the world's up axis | Checkbox | `Prefs.free_orbit_upright` | `false` | "With Free." | none | Dimmed unless Free is chosen. |
-| Free orbit while holding | Dropdown (No key, Alt/Option, Ctrl/Cmd) | `Prefs.free_orbit_key` (`FreeOrbitKey`) | `"none"` | "Hold this key when an orbit drag starts to orbit the other way for that drag (while \"A drag keeps the navigation it started with\" is on)." | none | Mouse drags only. A key the mapping already needs for the orbit does nothing. |
+| Switch orbit style while holding | Dropdown (No key, Shift, Alt/Option, Ctrl/Cmd; the snap key's greyed) | `Prefs.free_orbit_key` (`OrbitKey`) | `"none"` | "Hold this key when an orbit drag starts to orbit the other way for that drag (while \"A drag keeps the navigation it started with\" is on)." | none | Mouse drags only. A key the mapping already needs for the orbit does nothing. |
+| Snap while holding | Dropdown (No key, Shift, Alt/Option, Ctrl/Cmd; the orbit style key's greyed) | `Prefs.orbit_snap_key` (`OrbitKey`) | `"shift"` | "Hold this key during an orbit drag to snap the view direction and roll. …" | none | Mouse drags only. A key the mapping already needs for the orbit does nothing; OpenSCAD's Shift is box select's. |
 
 ## Wheel and trackpad
 
@@ -56,4 +55,4 @@ its own page." Tag: In profile. Source today: Navigation page (`prefs/navigation
 ## Mismatches
 
 * "Direct interaction" and "tool at cursor" move to Tools; all 3D mouse settings move to 3D mouse.
-* The mouse mapping table is as drawn for Fusion only; rows must follow the chosen preset.
+* The board's key-cap table is replaced by the per-action binding rows, which follow the chosen mapping and the user's changes.

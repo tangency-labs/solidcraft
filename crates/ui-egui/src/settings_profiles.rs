@@ -81,19 +81,21 @@ const PROFILE_KEYS: &[&str] = &[
     "look_at_anim",
     "look_at_speed",
     "manipulator_free_alt",
-    "maya_horizontal_zoom",
     "middle_double_click",
     "mouse_gestures",
     "nav",
+    "nav_bindings",
     "nav_bridge_enabled",
-    "nav_button_map",
     "nav_bridge_port",
+    "nav_custom",
+    "nav_custom_base",
     "navigation_bar",
     "navigator_fit",
     "navigator_style",
     "navigator_turn_around",
     "orbit_around",
     "orbit_reverse",
+    "orbit_snap_key",
     "origin_plane_names",
     "pan_reverse_x",
     "pan_reverse_y",
@@ -111,8 +113,6 @@ const PROFILE_KEYS: &[&str] = &[
     "ribbon_reveal",
     "ribbon_small_icons",
     "ribbon_tabs_only",
-    "right_drag_orbits",
-    "roll_key",
     "select_other_hidden",
     "selection_shift_add_only",
     "shortcut_again_ends_tool",
@@ -319,7 +319,9 @@ pub fn sanitize(v: &Value) -> Result<Value, String> {
     if let Some(src) = o.get("preferences") {
         let src = src.as_object().ok_or("`preferences` must be an object")?;
         let defaults = serde_json::to_value(prefs::Prefs::default()).map_err(|e| e.to_string())?;
-        for key in keys() {
+        // The mouse mapping's settings before `nav_bindings`, as older profiles hold them, are
+        // read too: applying the profile folds them in.
+        for key in keys().chain(crate::nav_bindings::Legacy::KEYS) {
             let Some(value) = src.get(key) else { continue };
             let mut probe = defaults.clone();
             if let Some(p) = probe.as_object_mut() {

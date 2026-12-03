@@ -69,8 +69,15 @@ pub(crate) mod joint_motions;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ButtonNav {
     pub button: crate::prefs::NavButton,
-    pub mode: Option<NavMode>,
+    /// The binding the drag started with (none: the button does nothing with these keys).
+    pub entry: Option<crate::nav_bindings::Entry>,
     pub focused: bool,
+}
+
+impl ButtonNav {
+    pub fn mode(&self) -> Option<NavMode> {
+        self.entry.and_then(|e| e.action.mode())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,6 +433,9 @@ pub struct ViewportState {
     /// The preset's navigation for the left-button drag under way (Alias: Shift+Alt), taken
     /// when the button went down, so the drag neither selects nor moves sketch geometry.
     pub primary_nav: Option<NavMode>,
+    /// The binding that gave `primary_nav`: whether the orbit rolls or turns the other style, and
+    /// which way a zoom drag zooms.
+    pub(crate) primary_entry: Option<crate::nav_bindings::Entry>,
     /// A Shift press on Form geometry belongs to the Form through release.
     pub(crate) form_shift_press: bool,
     /// A primary press that started with the Zoom shortcut owns the pointer until release.
@@ -11221,7 +11231,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // clicked.
         // A right click while the middle button is held is the preset's middle + right chord (NX's
         // pan, #22063), not a click of its own.
-        let chord = ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some();
+        let chord = ui.input(|i| i.pointer.middle_down())
+            && crate::nav_bindings::chord_with(&app.preferences, crate::prefs::NavButton::Middle, crate::prefs::NavButton::Right);
         // egui makes a finger held still a right-click; a held finger is Select Other's or a box's.
         let finger_hold = crate::select_other::holding(app);
         if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {

@@ -21,7 +21,8 @@ macro_rules! navigation_preferences {
             free_orbit: bool = false, PAGE_NAVIGATION;
             /// A key that, held when a mouse orbit drag starts, makes that drag the other orbit style:
             /// free where the orbit is turntable, turntable where `free_orbit` is on (#20917). `none`
-            /// (default), `alt` or `ctrl`. A key the mouse mapping already needs for that orbit does nothing.
+            /// (default), `shift`, `alt` or `ctrl`; never `orbit_snap_key`'s key. A key the mouse mapping
+            /// already needs for that orbit does nothing.
             free_orbit_key: String = "none".into(), PAGE_NAVIGATION;
             /// With free orbit, mouse drags turn sideways about the world's up axis (a turntable without
             /// the pole limit) instead of the screen's.
@@ -47,18 +48,22 @@ macro_rules! navigation_preferences {
             /// a faint ball marks that point, as it does for the 3D mouse (#17474); false draws nothing,
             /// as before.
             mark_orbit_point: bool = true, PAGE_NAVIGATION => check_tr("nav.mark_orbit_point.label");
-            /// Maya Alt+right drag uses horizontal motion; off restores the former vertical zoom.
-            maya_horizontal_zoom: bool = true, PAGE_NAVIGATION => check_id("nav.zoom_drag_horizontal.label");
             /// What a middle-button double-click in the view does: `home`, `fit` or `off`.
             middle_double_click: String = "home".into(), PAGE_NAVIGATION;
             /// Mouse gestures: a ring of tools on the right button.
             mouse_gestures: crate::mouse_gesture::Config = Default::default(), PAGE_NAVIGATION;
-            /// Mouse mapping: `fusion`, `solidworks` or `inventor`.
+            /// Mouse mapping: an id of `NAV_PRESETS` (`fusion`, `solidworks`, `nx`, …).
             nav: String = "fusion".into(), PAGE_NAVIGATION;
-            /// What dragging a mouse button does when the user has chosen it, by button (`left`, `middle`,
-            /// `right`, `extra1`, `extra2`): `orbit`, `pan`, `zoom` or `none`, after any keys (`shift+`,
-            /// `ctrl+`, `alt+`). A button that is absent follows the mouse mapping. Empty by default.
-            nav_button_map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new(), PAGE_NAVIGATION;
+            /// The Custom mouse mapping: its changes to the bindings of the mapping it started from
+            /// (`nav_custom_base`), by action (`orbit`, `pan`, `zoom`, `roll`): `ctrl+right:drag`
+            /// adds a binding (taking it from any other action), `-right:drag` takes the mapping's
+            /// away (`nav_bindings`). Empty by default.
+            nav_bindings: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new(), PAGE_NAVIGATION;
+            /// The Custom mouse mapping is the one in use (`nav` is then the mapping it started from).
+            /// Off by default: the mapping `nav` as it is.
+            nav_custom: bool = false, PAGE_NAVIGATION;
+            /// The mapping the Custom mouse mapping started from; empty while there is no Custom one.
+            nav_custom_base: String = String::new(), PAGE_NAVIGATION;
             /// A middle or right drag keeps the mode it started with until its button is released, as a
             /// left drag with the mapping's keys does: letting go of Shift partway through a Shift+middle
             /// orbit doesn't turn it into a pan (#9557). Off: the keys held decide on every frame, as before.
@@ -90,6 +95,10 @@ macro_rules! navigation_preferences {
             /// Shift with two-finger trackpad scrolling orbits the view the other way, both ways at once,
             /// as natural scrolling turns it (#8410).
             orbit_reverse: bool = false, PAGE_NAVIGATION => check("ui.reverse_trackpad_orbit_direction", "Shift with two-finger scrolling orbits the other way");
+            /// The key that, held during a mouse orbit drag, snaps the view direction and roll: `shift`
+            /// (default), `ctrl`, `alt` or `none`; never `free_orbit_key`'s key. A key the mouse mapping
+            /// already needs for that orbit does nothing.
+            orbit_snap_key: String = "shift".into(), PAGE_NAVIGATION;
             /// Horizontal trackpad and thumb-wheel scrolling pans the view the other way (#2007).
             pan_reverse_x: bool = false, PAGE_NAVIGATION => check("ui.reverse_horizontal_pan_direction", "Horizontal two-finger scrolling and the thumb wheel pan the other way");
             /// Vertical trackpad scrolling pans the view the other way (#5240).
@@ -102,14 +111,6 @@ macro_rules! navigation_preferences {
             quick_menu_after_selection: bool = false, PAGE_NAVIGATION => check_tr("prefs.quick_menu_after_selection");
             /// Show the radial ring and enable hold/flick gestures for viewport context menus.
             radial_context_menu: bool = false, PAGE_NAVIGATION => check("Radial context menu");
-            /// Off: a right drag that the mouse mapping would orbit leaves the camera alone (#6492).
-            right_drag_orbits: bool = true, PAGE_NAVIGATION => check_tr("nav.right_drag_orbits.label");
-            /// A key that, held when a mouse orbit drag starts, makes that drag roll the view about
-            /// the line of sight through the orbit point instead, as far as the pointer goes around
-            /// that point, like a dial (#22691). `none` (default), `alt` or `ctrl`; while it is the same
-            /// key as `free_orbit_key`, that one wins and this does nothing. A key the mouse mapping
-            /// already needs for that orbit does nothing.
-            roll_key: String = "none".into(), PAGE_NAVIGATION;
             /// Spread discrete wheel input across frames (off: apply each event immediately).
             smooth_wheel_zoom: bool = true, PAGE_NAVIGATION => check("Smooth wheel zoom", "Turn off to apply each wheel event immediately, without a smoothing tail");
             /// Two-finger trackpad scroll pans (off: it zooms like the wheel); pinch always zooms.

@@ -289,6 +289,7 @@ mod fillet_spline_handle_tests;
 pub(crate) mod import_report;
 pub mod mouse_gesture;
 use solidcraft_ui_kit::nav_bar;
+pub(crate) mod nav_bindings;
 pub(crate) mod navigation;
 pub use solidcraft_ui_kit::navigation_bar;
 #[cfg(test)]

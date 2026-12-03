@@ -806,8 +806,13 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .iter()
             .map(|preset| {
                 let item = act("ui.navPreset", preset.translated_label(), "").with(json!({ "preset": preset.id }));
-                if app.preferences.nav == preset.id { item.key("current") } else { item }
+                if !app.preferences.nav_custom && app.preferences.nav == preset.id { item.key("current") } else { item }
             })
+            // The user's own mapping (empty until they add to it).
+            .chain(std::iter::once({
+                let item = act("ui.navPreset", solidcraft_ui_text::tr_label("Custom"), "").with(json!({ "preset": crate::nav_bindings::CUSTOM }));
+                if app.preferences.nav_custom { item.key("current") } else { item }
+            }))
             .collect(),
         Target::NamedView { name } => crate::browser::view_items(app, name),
         Target::NamedSelection { name } => crate::browser::named_selection_items(app, name),
@@ -3190,7 +3195,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.navPreset" => {
             // Picked here, a preset sets what Preferences › Navigation sets for it.
-            if let Some(preset) = crate::prefs::NAV_PRESETS.iter().find(|preset| p.get("preset").and_then(Value::as_str) == Some(preset.id)) {
+            if p.get("preset").and_then(Value::as_str) == Some(crate::nav_bindings::CUSTOM) {
+                crate::nav_bindings::choose_custom(&mut app.preferences);
+            } else if let Some(preset) = crate::prefs::NAV_PRESETS.iter().find(|preset| p.get("preset").and_then(Value::as_str) == Some(preset.id)) {
                 crate::prefs::choose_nav_preset(&mut app.preferences, preset);
             }
         }
