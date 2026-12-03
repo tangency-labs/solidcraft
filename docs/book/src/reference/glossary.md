@@ -871,15 +871,16 @@ design's parameters.
 
 ### reference edge
 
-A straight edge of a flat face that a Single hole's centre or a cylinder's base centre keeps a
-set distance from, measured in that face's plane.
+A straight edge of a flat face that a Single hole's centre, or a cylinder's or cone's base
+centre, keeps a set distance from, measured in that face's plane.
 
-Up to two reference edges place one hole or cylinder. Each distance is a parameter, and the
-feature follows its edges when the part changes.
+Up to two reference edges place one hole, cylinder or cone. Each distance is a parameter, and
+the feature follows its edges when the part changes.
 
-- **In SolidCraft:** the `references` parameter of `solid.hole` and `solid.cylinder` (each
-  `{edge, distance}`); the windows' Reference 1, Reference 2 and Distance 1, Distance 2 rows; the
-  "Reference distance" input (`ui.reference_1`, `ui.reference_2`, `ui.reference_distance`).
+- **In SolidCraft:** the `references` parameter of `solid.hole`, `solid.cylinder` and
+  `solid.cone` (each `{edge, distance}`); the windows' Reference 1, Reference 2 and Distance 1,
+  Distance 2 rows; the "Reference distance" input (`ui.reference_1`, `ui.reference_2`,
+  `ui.reference_distance`).
 - **Don't use:** datum edge, anchor edge.
 - **Elsewhere:** reference edge, edge offset, distance from edge.
 - **For translators:** an edge of a body, not a construction axis or a reference plane; the
@@ -1285,7 +1286,7 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | a component with a row of its own in a bill of materials | normal (bill of materials type) | `bom_type` |
 | Quantity | the number of pattern instances | count | the pattern dialogs' Quantity rows, `ui.quantity` |
 | | what the motion plot shows: value, velocity or acceleration | plotted quantity | the motion study's Quantity row, `motion.plot_quantity` |
-| Reference | an edge a hole or cylinder keeps its distance from | *reference edge* | `references` of `solid.hole` and `solid.cylinder`, `ui.reference_1` |
+| Reference | an edge a hole, cylinder or cone keeps its distance from | *reference edge* | `references` of `solid.hole`, `solid.cylinder` and `solid.cone`, `ui.reference_1` |
 | | the measured values a material is checked against | reference (material) | `material.editor.reference` |
 | | the distance a light's intensity is given for | reference distance (light) | `render.cpu_light_reference` |
 

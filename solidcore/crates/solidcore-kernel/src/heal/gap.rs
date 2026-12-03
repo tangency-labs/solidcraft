@@ -2755,6 +2755,7 @@ impl<'a> GapFunction<'a> {
 mod tests {
     use super::*;
     use crate::curve::line::Line;
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::math::CPoint;
@@ -3582,5 +3583,63 @@ mod tests {
         assert!(empty_target.is_empty());
         assert_eq!(empty_target.max_gap_index(), None);
         assert_eq!(empty_target.max_gap_length(), 0.0);
+    }
+
+    /// A helical band (#22991): a quadratic rail of radius 10, 100 degrees and 0.5 / 3.6 mm of
+    /// rise a control point, and the rail moved 0.125 along the axis; its turns lie closer
+    /// together than its control net's cells are wide.
+    fn helical_band() -> Surface {
+        let rail: Vec<Point3> = (0..36)
+            .map(|i| {
+                let a = f64::from(i) * 100f64.to_radians();
+                Point3::new(
+                    10.0 * det::cos(a),
+                    10.0 * det::sin(a),
+                    0.5 * a / std::f64::consts::TAU,
+                )
+            })
+            .collect();
+        let rows: Vec<Vec<CPoint>> = [0.0, 0.125]
+            .into_iter()
+            .map(|w| {
+                rail.iter()
+                    .map(|p| CPoint::from_point(Point3::new(p.x, p.y, p.z + w)))
+                    .collect()
+            })
+            .collect();
+        let v: Vec<f64> = [
+            vec![0.0; 3],
+            (1..34).map(f64::from).collect(),
+            vec![34.0; 3],
+        ]
+        .concat();
+        Surface::from(
+            BSplineSurface::from_data(
+                1,
+                35,
+                1,
+                2,
+                3,
+                v.len() - 1,
+                &rows,
+                &[0.0, 0.0, 1.0, 1.0],
+                &v,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_ruling_of_a_helical_band_has_no_gap_to_it() {
+        let k = Kernel::default();
+        let s = helical_band();
+        for v in [15.0, 16.0, 16.5, 17.3] {
+            let a = s.evaluate_point(&k, Point2::new(0.0, v)).unwrap();
+            let b = s.evaluate_point(&k, Point2::new(1.0, v)).unwrap();
+            let line = Curve::from(Line::from_points(a, b, 3));
+            let mut f = GapFunction::crv_srf(1e-5, &line, &line.natural_interval(), &s, 20);
+            let gap = f.max_gap_sample(&k, false).unwrap().length();
+            assert!(gap < 1e-9, "v {v}: {gap}");
+        }
     }
 }

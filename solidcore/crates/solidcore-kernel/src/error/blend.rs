@@ -1389,7 +1389,7 @@ pub enum BlendFailure {
     /// caller's arguments ([`ErrorKind::InvalidInput`]); status `SM_ERR_NULL_POINTER`
     /// (upstream dereferences the list).
     VariableRadiusLawsNotGiven,
-    /// A weld bead the kernel does not build yet (#15129, `solidcraft_features_weld::weld_bead`), for
+    /// A weld bead the kernel does not build yet (#15129, `solidcore_blend::blend::weld_bead`), for
     /// the gap named: not a fact of the geometry and not a defect, so no size is named. Its
     /// class is [`ErrorKind::Unsupported`]. Not upstream.
     /// Status `SM_ERR`.
@@ -3463,8 +3463,8 @@ mod tests {
         let shapes = [
             (S::MoreThanFourEdges, SM_ERR),
             (S::BlendedEdgeOffRing, SM_ERR),
-            (S::AdjacentBlendedEdges, SM_ERR),
             (S::RingEdgesShareNoFace, SM_ERR_NULL_POINTER),
+            (S::RingFaceRepeated, SM_ERR),
             (S::BevelNotOfThreeEdges, SM_ERR),
             (S::NoConvexSideEdge, SM_ERR_NULL_POINTER),
             (S::RingEdgeOffClosedBlendFaces, SM_ERR),
@@ -4507,6 +4507,35 @@ mod tests {
             (
                 CornerStep::CommonFaceNotPlanar,
                 ErrorKind::NotWithinTolerance,
+            ),
+            (
+                CornerStep::EndFaceMitreCreaseEndNotFound,
+                ErrorKind::NotFound,
+            ),
+            (
+                CornerStep::EndFaceMitreCreaseEndOffEndFace,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreCreaseLeavesRound,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreEdgesTurnBack,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreRailMissesSideEdge,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreRailsDoNotCrossAhead,
+                ErrorKind::Unsupported,
+            ),
+            (CornerStep::EndFaceMitreRailsRunOn, ErrorKind::Unsupported),
+            (
+                CornerStep::EndFaceMitreSideEdgeOtherConvexity,
+                ErrorKind::Unsupported,
             ),
             (CornerStep::OpenSetbackRailsParallel, ErrorKind::Degenerate),
             (CornerStep::RailSquareToEdge, ErrorKind::Degenerate),

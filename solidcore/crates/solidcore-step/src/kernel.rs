@@ -111,6 +111,16 @@ pub(crate) fn restart_curve(curve: &Curve, start: f64) -> Result<Curve, Error> {
         | solidcore::SolidError::PortInvariant { reason, .. } => reason.to_string(),
         other => other.to_string(),
     })?;
+    // Knot insertion can add control points. Count them on the kernel curve, before the record
+    // conversion, which would only report the degree or the size.
+    let count = match &restarted {
+        k::Curve::Spline { points, .. } => points.len(),
+        k::Curve::RationalSpline { homogeneous, .. } => homogeneous.len(),
+        _ => 0,
+    };
+    if count > crate::assembly::MAX_SPLINE_POINTS {
+        return Err(format!("a B-spline with {count} control points"));
+    }
     c::record_curve(restarted).map_err(|e| e.to_string())
 }
 
