@@ -3055,6 +3055,64 @@ fn a_variable_round_of_a_closed_rim_builds() {
     }
 }
 
+/// A variable round of a closed edge whose law ends at another radius than it starts at is
+/// refused by name, and the body is left as it was: the edge's two ends are one vertex, where
+/// the round would need both radii at once. Both ways round, on a cup's concave floor circle
+/// (r 450 with an r 360 pocket, 1.6 to 0.8: status 1001, solidcore#3452) and on a cylinder's
+/// convex top rim. On the same floor circle a law that comes back to its start radius, or ends
+/// within the body's intersection tolerance of it, builds one valid body: the cup's 5 faces and
+/// the round, its volume the closed form's of a constant round of 1.6.
+#[test]
+fn a_variable_round_of_a_closed_edge_ending_at_another_radius_is_refused() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let cup = || {
+        let pocket = make_cylinder([0.0, 0.0, 120.0], 360.0, 400.0).unwrap();
+        let cup = make_cylinder([0.0; 3], 450.0, 500.0).unwrap();
+        boolean(cup, pocket, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let rim = || make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let (floor, top) = ([0.0, -360.0, 120.0], [0.0, -20.0, 60.0]);
+    let knots = [0.0, 0.0, 1.0, 1.0];
+    for (b, at) in [(cup(), floor), (rim(), top)] {
+        let e = edge_at(&b, at);
+        let before = b.to_record().unwrap().0;
+        for radii in [[1.6, 0.8], [0.8, 1.6]] {
+            assert_eq!(
+                fillet_variable_from(&b, e, at, 1, &knots, &radii),
+                Err(Error::Unsupported(
+                    "a radius law that ends at another radius than it starts at, on a closed edge \
+                     (give both ends one radius)"
+                )),
+                "{at:?} {radii:?}"
+            );
+            assert_eq!(b.to_record().unwrap().0, before, "{at:?} {radii:?}");
+        }
+    }
+    // ends one ball within the body's intersection tolerance build: equal ones, and ones a
+    // rounding apart (1e-12, far below the tolerance). Pappus: the cup, plus the concave
+    // round's corner of area r^2 (1 - pi/4) at its centroid's radius 360 - c r, c =
+    // (10 - 3 pi) / (3 (4 - pi)), turned once round the axis
+    let pi = PI;
+    let cupped = pi * (450.0 * 450.0 * 500.0 - 360.0 * 360.0 * 380.0);
+    let c = (10.0 - 3.0 * pi) / (3.0 * (4.0 - pi));
+    let want = cupped + 2.0 * pi * (360.0 - c * 1.6) * 1.6 * 1.6 * (1.0 - pi / 4.0);
+    for radii in [[1.6, 1.6], [1.6, 1.6 + 1e-12]] {
+        let b = cup();
+        fillet_variable_from(&b, edge_at(&b, floor), floor, 1, &knots, &radii).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{radii:?}");
+        let v = volume(&b);
+        assert!(rel(v, want) < 1e-9, "{radii:?}: {v} against {want}");
+        let (_, made) = kernel_copy(&b);
+        let faces = made.face_list();
+        let rounds = faces.iter().filter(|&&f| {
+            let s = made.face(f).unwrap().surface.as_ref().unwrap();
+            s.procedural_blend().is_some()
+        });
+        assert_eq!((faces.len(), rounds.count()), (6, 1), "{radii:?}");
+    }
+}
+
 #[test]
 fn chamfers_by_sides_take_the_face_asked() {
     all_fixes();

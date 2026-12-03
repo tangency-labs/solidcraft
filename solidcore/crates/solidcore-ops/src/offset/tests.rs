@@ -7111,42 +7111,176 @@ fn a_box_rounded_to_its_hole_s_edge_shells_open_at_its_top_to_its_closed_form() 
     }
 }
 
-/// solidcraft#17882, seed 12's assembly: the box 11.2 <= x <= 35.1, |y| <= 7.15, 0 <= z <= 11,
-/// its top edge at y = 7.15 rounded 3.3 (its tangent edge on the top at y = 3.85), joined to the
-/// boss of radius 4.3 about x = 16.5, y = 0 from z = 10.5 to 19.8, which crosses that edge,
-/// shelled 1.1 inward open at the top. Inset by 1.1 the boss's wall (radius 3.2) no longer meets
-/// the inner round, so the edge between them has no offset, and the step wall's end there is
-/// found 0.93 off the round's tangent line: refused by name
-/// (`OffsetRefusal::TangentGapUncertified`, not a bare status), the part left as it was. Building
-/// it is #17882's open part.
+/// #24625 (solidcraft#17882, seed 12's assembly): the box 11.2 <= x <= 35.1, |y| <= 7.15,
+/// 0 <= z <= 11, its top edge at y = 7.15 rounded `big` (its tangent edge on the top at
+/// y = 7.15 - big), joined to the boss of radius `r` about x = 16.5, y = 0 from z = 10.5 to 19.8,
+/// shelled 1.1 inward open at the top. At R 3.3 the boss of r 3.7 is clear of the tangent edge,
+/// r 3.85 touches it and r 4.3 (the seed) crosses it, its wall meeting the round along an edge;
+/// R 3 with r 4 (clear) and r 4.5 (crossing), and R 2 with r 5.1 (clear), are the issue's other
+/// sizes. Where the boss crosses, inset by 1.1 the boss's wall and the round's inset no longer
+/// meet, so the edge between them has no offset: the step down from the top to the round's inset
+/// runs on past it, and the top's edge with the boss closes on itself round the boss's inner
+/// wall (`offset_executive/open_lens.rs`). The crossing sizes were refused ("an end of the step
+/// between them falls off its edge"); the others built, and are the control.
+///
+/// Closed form:
+/// - the part: the box, 23.9 * 14.3 * 11, less the round's corner, 23.9 (1 - pi/4) R^2, plus
+///   the boss, pi r^2 9.3, less the boss inside the box, from z = 10.5 to 11 the boss's disc cut
+///   at `y <= y_max(z)`, where the round is: `y_max = (7.15 - R) + sqrt(R^2 - (z - (11 - R))^2)`, by
+///   quadrature (the disc's segment above y = c is r^2 acos(c/r) - c sqrt(r^2 - c^2)). Checked
+///   against the built part.
+/// - the main cavity: the box's inset section, 12.1 wide and 9.9 tall (z = 1.1 up to the open
+///   top), less the corner the round's inset (radius R - 1.1 about the round's axis) leaves
+///   under the top, (R - 1.1) R - pi/4 (R - 1.1)^2, along the inset length 21.7; the step at
+///   the tangent edge runs straight up from the inset round to the top.
+/// - the boss's cavity: the column of radius r - 1.1 from the open top to 1.1 under the boss's
+///   top, pi (r - 1.1)^2 (18.7 - 11), open into the main cavity: it stays inside the tangent
+///   edge and clear of the box's inset walls at every size here.
 #[test]
-fn a_boss_crossing_a_rounds_edge_on_the_open_face_is_refused_naming_the_tangent_step() {
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_boss_crossing_a_rounds_edge_on_the_open_face_shells_to_its_closed_form() {
     all_fixes();
-    let b = make_box([11.2, -7.15, 0.0], [23.9, 14.3, 11.0]).unwrap();
-    let edge = edge_at(&b, [23.15, 7.15, 11.0]);
-    blend(&b, Blend::Round, &[edge], &[3.3], &[], Corners::Filled).unwrap();
-    let boss = turned_cylinder([16.5, 0.0, 10.5], 4.3, 9.3);
-    let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
-        .unwrap()
-        .unwrap();
-    let before = volume(&b);
-    let o = order(&b);
-    let top = face(&b, &o, |bx| {
-        (bx.min().z - 11.0).abs() < 1e-9 && (bx.max().z - 11.0).abs() < 1e-9
-    });
-    let e = shell(&b, &o, &[top], -1.1).unwrap_err();
-    assert!(
-        matches!(
-            e,
-            Error::OffsetRefused {
-                why: crate::OffsetRefusal::TangentGapUncertified,
-                ..
+    for (big, r) in [
+        (3.3_f64, 3.7_f64),
+        (3.3, 3.85),
+        (3.3, 4.3),
+        (3.0, 4.0),
+        (3.0, 4.5),
+        (2.0, 5.1),
+    ] {
+        let b = make_box([11.2, -7.15, 0.0], [23.9, 14.3, 11.0]).unwrap();
+        let edge = edge_at(&b, [23.15, 7.15, 11.0]);
+        blend(&b, Blend::Round, &[edge], &[big], &[], Corners::Filled).unwrap();
+        let boss = turned_cylinder([16.5, 0.0, 10.5], r, 9.3);
+        let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let segment = |c: f64| {
+            if c >= r {
+                0.0
+            } else {
+                r * r * (c / r).acos() - c * (r * r - c * c).sqrt()
             }
-        ),
-        "{e:?}"
-    );
-    assert!(e.to_string().contains("tangent to an open face"), "{e}");
-    assert!(rel(volume(&b), before) < 1e-12);
+        };
+        let inside = integral(10.5, 11.0, |z| {
+            let dz = z - (11.0 - big);
+            let y_max = if dz <= 0.0 {
+                7.15
+            } else {
+                (7.15 - big) + (big * big - dz * dz).max(0.0).sqrt()
+            };
+            PI * r * r - segment(y_max)
+        });
+        let part =
+            23.9 * 14.3 * 11.0 - 23.9 * (1.0 - PI / 4.0) * big * big + PI * r * r * 9.3 - inside;
+        assert!(
+            rel(volume(&b), part) < 1e-9,
+            "R {big} r {r}: part {}",
+            volume(&b)
+        );
+        let w = big - 1.1;
+        let main = 21.7 * (12.1 * 9.9 - (w * big - PI / 4.0 * w * w));
+        let column = PI * (r - 1.1) * (r - 1.1) * (18.7 - 11.0);
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - 11.0).abs() < 1e-9 && (bx.max().z - 11.0).abs() < 1e-9
+        });
+        shell(&b, &o, &[top], -1.1).unwrap_or_else(|e| panic!("R {big} r {r}: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "R {big} r {r}: {}", report.text);
+        assert!(b.is_manifold_solid().unwrap(), "R {big} r {r}");
+        let got = volume(&b);
+        let want = part - main - column;
+        assert!(rel(got, want) < 1e-9, "R {big} r {r}: {got} vs {want}");
+    }
+}
+
+/// #25732: a 40 diameter, 60 tall cylinder, its top edge rounded 4 (the round's tangent edge on
+/// the top is the circle of radius 16), with a 4.8 diameter, 4.8 tall boss standing on the top at
+/// x = `x`, shelled 2 inward open at the top. The shell takes the cavity up to the top's plane
+/// under a boss standing on it, so a boss clear of the round is left a lump of its own above the
+/// opening. One whose side crosses the tangent circle (x + 2.4 > 16) overhangs the round: its
+/// underside past the circle faces down over the round, which falls away, and meets it at a
+/// cusp, so the lump would touch the walls only along that curve. That is refused by name,
+/// before anything is offset (`offset_executive/overhang.rs`); it was refused as an end of the
+/// tangent step off its edge. x = 17.5999 is stress corpus S9698's (its side 0.0001 inside the
+/// original rim). A boss over the circle by 0.00001 (x = 13.60001) is not this shape: the union
+/// takes an overhang within the tolerance as touching and leaves no underside face, so the
+/// part has the touching boss's six faces.
+///
+/// The bosses on the opening build as before, to the same closed form at each x:
+/// - the part: the cylinder, pi 400 60, less the round's corner swept about the axis,
+///   2 pi (288 - 64 pi - 64/3) (the integral of r (4 - sqrt(16 - (r - 16)^2)) over 16..20), plus
+///   the boss, pi 2.4^2 4.8;
+/// - less the main cavity, the cylinder of radius 18 from z = 2 to the open top, pi 324 58, less
+///   its inset round's corner, 2 pi (136 - 16 pi - 8/3);
+/// - less the boss's cavity, the column of radius 0.4 from the open top to 2 under the boss's top,
+///   pi 0.4^2 2.8.
+///
+/// So 16556.589842 at x = 13 (clear), 13.5999 and 13.59999 (0.0001 and 0.00001 inside the
+/// circle) and 13.6 (touching it).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
+    all_fixes();
+    let part =
+        PI * 400.0 * 60.0 - 2.0 * PI * (288.0 - 64.0 * PI - 64.0 / 3.0) + PI * 2.4 * 2.4 * 4.8;
+    let main = PI * 324.0 * 58.0 - 2.0 * PI * (136.0 - 16.0 * PI - 8.0 / 3.0);
+    let column = PI * 0.4 * 0.4 * 2.8;
+    let shelled = part - main - column;
+    for (x, builds) in [
+        (13.0, true),
+        (13.5999, true),
+        (13.59999, true),
+        (13.6, true),
+        (14.0, false),
+        (15.0, false),
+        (17.5999, false),
+    ] {
+        let b = turned_cylinder([0.0, 0.0, 0.0], 20.0, 60.0);
+        let edge = edge_at(&b, [0.0, -20.0, 60.0]);
+        blend(&b, Blend::Round, &[edge], &[4.0], &[], Corners::Filled).unwrap();
+        let boss = turned_cylinder([x, 0.0, 60.0], 2.4, 4.8);
+        let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - 60.0).abs() < 1e-9
+                && (bx.max().z - 60.0).abs() < 1e-9
+                && bx.min().x < -10.0
+        });
+        let r = shell(&b, &o, &[top], -2.0);
+        if builds {
+            r.unwrap_or_else(|e| panic!("boss at x = {x}: {e:?}"));
+            let got = volume(&b);
+            assert!(
+                rel(got, shelled) < 1e-9,
+                "boss at x = {x}: {got} vs {shelled}"
+            );
+        } else {
+            let e = r.unwrap_err();
+            let Error::OffsetRefused {
+                why: crate::OffsetRefusal::FeatureOverhangsOpening { at },
+                ..
+            } = e
+            else {
+                panic!("boss at x = {x}: {e:?}");
+            };
+            // on the tangent circle, on the top's plane
+            let radius = (at[0] * at[0] + at[1] * at[1]).sqrt();
+            assert!(
+                (radius - 16.0).abs() < 1e-6 && (at[2] - 60.0).abs() < 1e-6,
+                "{at:?}"
+            );
+            assert!(e.to_string().contains("overhangs a round"), "{e}");
+            assert!(
+                rel(volume(&b), before) < 1e-12,
+                "boss at x = {x}: the part is left as it was"
+            );
+        }
+    }
 }
 
 /// solidcraft#17882 (seed 12's shape): the box 0 <= x <= 24, |y| <= 7, 0 <= z <= 11, its top edge
@@ -8014,6 +8148,37 @@ fn a_round_ended_plate_shells_past_its_opening_mitre() {
                 "opening {opening}, wall {t}: {got} vs {expected}"
             );
         }
+    }
+}
+
+/// #25577: rotating a rim notch cannot change the shell's volume. The expected
+/// value integrates disc sections less their circular lens, as derived in the issue.
+#[test]
+fn a_cut_sphere_notched_beside_its_meridian_shells_like_a_rotated_notch() {
+    crate::test_corpus::rig_fixes();
+    for base in [
+        [15.87516142891883, 1.9948056561399259, 0.0],
+        [14.041320990245964, 7.670808617667248, 0.0],
+    ] {
+        let sphere = make_sphere([0.0; 3], 20.0).unwrap();
+        let cutter = make_box([-30.0, -30.0, 12.0], [60.0, 60.0, 20.0]).unwrap();
+        let cut = crate::boolean::boolean(sphere, cutter, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let notch = make_cylinder(base, 2.0, 12.0).unwrap();
+        let body = crate::boolean::boolean(cut, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let top = face(&body, &o, |bx| {
+            (bx.min().z - 12.0).abs() < 1e-9 && (bx.max().z - 12.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -0.8).unwrap();
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+        assert!(body.is_manifold_solid().unwrap());
+        let got = volume(&body);
+        assert!((got - 3_235.719_686).abs() < 1e-5, "base {base:?}: {got}");
     }
 }
 

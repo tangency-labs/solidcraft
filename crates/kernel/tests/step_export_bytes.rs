@@ -103,6 +103,15 @@ const NO_READ_BACK: &[&str] = &[];
 /// `tube_patch_shorter_than_its_face.step` 0.015000000000002345 -> 0.03000000000000469.
 /// `rounded-cube-conic-corners.step` keeps #431's digest: on top of #431's remeasured edges and
 /// vertices, solidcore#3508 leaves its export byte-identical.
+/// A reversed trim now crosses SMLib's flat arrays as t -> -t, and a trim whose knots already span
+/// its edge is not mapped onto it again (#11615): the remap rounded interior knots. Imported curves
+/// keep their knots as the body carries them, by at most 2.7e-15 from what main wrote; on the
+/// current base this moves four Linux rows: three cubic curves of the fillet,
+/// `ruled-spline-patch-reparametrised.step` and `net_steps_back_within_tolerance.step` (one curve
+/// each) and the assembly's pin circle (one knot, pi, one ulp); `thread_crest_band.step` matches
+/// main. Degrees, multiplicities, end knots and control points are unchanged, and
+/// every export reads back as before. The Windows fixed records' exports are unchanged; the macOS
+/// rows were not measured again.
 /// Rational B-spline surfaces of revolution are now recognised on STEP import as exact analytic
 /// surfaces (`CYLINDRICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`) instead of remaining
 /// raw B-spline surfaces (#25511): `cylinder_nurbs.step` and `1721-closed-bspline-tube-face`
@@ -159,7 +168,7 @@ const DIGESTS: &[(&str, &str)] = &[
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bc5058ffbe75374e"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "d933f881bf7cd710"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "5289d02cb6b82e50"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "580fd86750a6eb21"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "fdd65baea04385f7"),
     ("tests/kernel-cases/import/2043-outer-bound-opposing-surface-sense/input.step", "d8c5f6b3ce4ea3cf"),
@@ -198,7 +207,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "8f0205848faca50c"),
     ("tests/step-regressions/cylinder_spline_rims.step", "ed34ee7908eddf1d"),
     ("tests/step-regressions/hole_round_revolved.step", "260e07ac4dec005d"),
-    ("tests/step-regressions/net_steps_back_within_tolerance.step", "8e2dc148e8c3557e"),
+    ("tests/step-regressions/net_steps_back_within_tolerance.step", "f05af8eafaea1448"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "9a0a7306662bdff7"),
     ("tests/step-regressions/rod_doubled_edge.step", "fc69a5154f525f58"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "5dda1e626a95d58c"),
@@ -210,7 +219,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/torus_ring_flat_one_loop.step", "ded747bda316bbb6"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "fb3871bc4126a806"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1f1c703470962d5e"),
-    ("(assembly)", "45b6ef6cf64529e2"),
+    ("(assembly)", "a5c1a20692d65f3e"),
 ];
 
 /// Each body's (face count, volume) as read.

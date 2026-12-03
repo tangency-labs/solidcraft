@@ -809,6 +809,16 @@ pub enum OffsetRefusal {
     /// boss) moves an end there, and that end, found where the open face and the round's offset
     /// meet tangentially, lies off the edge's curve.
     TangentGapUncertified,
+    /// A shell opens a face that a feature stands on, and the feature overhangs a face tangent
+    /// to the open face (a boss on a top whose edge is rounded, crossing the round's tangent edge
+    /// onto the round). The shell takes the cavity up to the open face under the feature, which
+    /// would then touch the walls only along the curve where its underside meets the tangent
+    /// face: this shell does not build that. `at` is where the underside, the open face and the
+    /// tangent face meet.
+    FeatureOverhangsOpening {
+        /// Where the feature's underside, the open face and the tangent face meet.
+        at: [f64; 3],
+    },
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
@@ -932,6 +942,13 @@ impl std::fmt::Display for OffsetRefusal {
                 f,
                 "where it is tangent to an open face, an end of its offset edge lies off the edge's \
                  curve by more than tolerance"
+            ),
+            OffsetRefusal::FeatureOverhangsOpening { at: [x, y, z] } => write!(
+                f,
+                "a feature standing on the open face overhangs a round tangent to it (at ({}, {},                  {})): this shell takes the hollow up to the open face under the feature, so the                  feature would be held only along the curve where its underside meets the round,                  and that is not built",
+                down_to_4_places(*x),
+                down_to_4_places(*y),
+                down_to_4_places(*z)
             ),
             OffsetRefusal::EdgeVanishes => write!(
                 f,

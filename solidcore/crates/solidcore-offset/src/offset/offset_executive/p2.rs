@@ -1443,6 +1443,18 @@ impl OffsetExecutive {
             } else {
                 None
             };
+            // (not upstream, #25732) a feature standing on an opened face that overhangs a face
+            // tangent to it would be held only along a curve: refused by name, before the offset
+            if options.offset.distance < 0.0 && !faces.is_empty() {
+                if let Some(at) = super::overhang::overhang_on_opening(kernel, original, faces)? {
+                    return Err(failed(
+                        OP_SHELL,
+                        OffsetFailure::ShellFeatureOverhangsRound {
+                            at: [at.x, at.y, at.z],
+                        },
+                    ));
+                }
+            }
             let source = match unpinched.as_mut() {
                 Some(copy) => copy,
                 None => &mut *original,
@@ -2023,6 +2035,8 @@ impl OffsetExecutive {
             }
 
             let mut deferred_shell_tangents = Vec::new();
+            let open_lenses = self.open_lens_candidates(original)?;
+            let mut after_open_lenses = Vec::new();
             let mut opening_tubes = Vec::new();
             for &edgeuse in &mapped {
                 kernel.check_cancelled(OP_EXTENDED)?;
@@ -2051,6 +2065,14 @@ impl OffsetExecutive {
                     deferred_shell_tangents.push((edgeuse, radial));
                     continue;
                 }
+                let mut spans = false;
+                for lens in &open_lenses {
+                    spans = spans || lens.spans(original, edge)?;
+                }
+                if spans {
+                    after_open_lenses.push((edgeuse, radial));
+                    continue;
+                }
                 self.mapped_edge_prefix(
                     kernel,
                     original,
@@ -2062,8 +2084,27 @@ impl OffsetExecutive {
                 )?;
             }
 
+            // (not upstream, #24625) an edge where an open face's tangent step and another
+            // neighbour part: the edges between its ends run on past it, trimmed once it is
+            self.note_open_lenses(original, &open_lenses)?;
+            for (edgeuse, radial) in after_open_lenses {
+                kernel.check_cancelled(OP_EXTENDED)?;
+                self.mapped_edge_prefix(
+                    kernel,
+                    original,
+                    edgeuse,
+                    radial,
+                    mark_type,
+                    &marked,
+                    notifications,
+                )?;
+            }
             for (edgeuse, radial) in deferred_shell_tangents {
                 kernel.check_cancelled(OP_EXTENDED)?;
+                if self.around_open_lens(original, edgeuse, radial)? {
+                    self.open_lens_steps.push((edgeuse, radial));
+                    continue;
+                }
                 self.mapped_edge_prefix(
                     kernel,
                     original,
@@ -2124,6 +2165,9 @@ impl OffsetExecutive {
             // (not upstream) a face of two edges whose offset is empty is taken out, its
             // neighbours' offsets mated across it (the offset eliminates it)
             self.eliminate_empty_lenses(kernel, original, mark_type, &marked, notifications)?;
+            // (not upstream, #24625) past an edge where an open face's tangent step and
+            // another neighbour part, the offsets rebuilt with the step carried on
+            self.rebuild_around_open_lenses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
