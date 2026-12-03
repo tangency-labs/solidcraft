@@ -6401,6 +6401,7 @@ dependencies = [
  "solidcraft-features-cam",
  "solidcraft-features-drawing",
  "solidcraft-features-plastic",
+ "solidcraft-features-route",
  "solidcraft-geom",
  "solidcraft-icon-svg",
  "solidcraft-io",
@@ -6507,6 +6508,10 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-kernel",
 ]
+
+[[package]]
+name = "solidcraft-features-route"
+version = "0.54.0"
 
 [[package]]
 name = "solidcraft-features-shaft-spline"

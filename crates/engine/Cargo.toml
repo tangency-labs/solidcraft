@@ -48,6 +48,7 @@ required-features = ["solver-profiling"]
 [dependencies]
 solidcraft-mesh-fit = { workspace = true }
 solidcraft-features-plastic = { workspace = true }
+solidcraft-features-route = { workspace = true }
 solidcraft-features-drawing = { workspace = true }
 craft-plugin = { workspace = true }
 solidcraft-viewport = { workspace = true }

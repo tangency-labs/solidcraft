@@ -68,6 +68,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("features-fabrication", Class::Layer(1)),
     ("features-frames", Class::Layer(1)),
     ("features-holes", Class::Layer(1)),
+    ("features-route", Class::Layer(1)),
     ("features-shaft-spline", Class::Layer(1)),
     ("mesh-fit", Class::Layer(1)),
     // emboss, lip and dome: built through the kernel adapter, so above it in the same layer

@@ -6,9 +6,8 @@
 //! arc length and reach at the radius the anchor allows, the slack loop a fixed cut length
 //! leaves, and the tube around the route's clearance to chosen parts (part of #24253).
 
-use solidcraft_geom::prelude::*;
-
 use serde_json::{Value, json};
+use solidcraft_features_route::tube;
 use solidcraft_geom::mesh_distance::TriangleSet;
 use solidcraft_kernel::api::record::Vec3;
 
@@ -55,55 +54,6 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 fn norm(a: [f64; 3]) -> f64 {
     dot(a, a).sqrt()
-}
-
-/// The route's tube as triangle buffers in world coordinates: a prism along each span, with
-/// caps over the anchors. The cross-section polygon sits inside the cable's round surface by
-/// its chord, which the clearance takes off again; a bend's outside is chorded across, short of
-/// the cable's real reach at a bend — the turn's `bulge_mm` gives the scale of that. Winding is
-/// not read: distance queries do not see it.
-fn tube(route: &[[f64; 3]], radius: f64) -> (Vec<Vec3>, Vec<[u32; 3]>) {
-    let mut positions: Vec<Vec3> = Vec::new();
-    let mut triangles: Vec<[u32; 3]> = Vec::new();
-    let at = |centre: Vec3, u: Vec3, v: Vec3, k: usize| {
-        let angle = 2.0 * std::f64::consts::PI * k as f64 / TUBE_SIDES as f64;
-        let (across, along) = (radius * angle.cos(), radius * angle.sin());
-        Vec3::new(centre.x + u.x * across + v.x * along, centre.y + u.y * across + v.y * along, centre.z + u.z * across + v.z * along)
-    };
-    for pair in route.windows(2) {
-        let (a, b) = (Vec3::new(pair[0][0], pair[0][1], pair[0][2]), Vec3::new(pair[1][0], pair[1][1], pair[1][2]));
-        // A span of no length adds nothing; the caps of its neighbours cover the anchor.
-        let Some(axis) = (b - a).normalized() else { continue };
-        let across = if axis.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
-        let Some(u) = axis.cross(across).normalized() else { continue };
-        let v = axis.cross(u);
-        let ring = |centre: Vec3, positions: &mut Vec<Vec3>| {
-            for k in 0..TUBE_SIDES {
-                positions.push(at(centre, u, v, k));
-            }
-        };
-        let base = positions.len() as u32;
-        ring(a, &mut positions);
-        ring(b, &mut positions);
-        for k in 0..TUBE_SIDES {
-            let next = (k + 1) % TUBE_SIDES;
-            let (ra, rb) = (base + k as u32, base + TUBE_SIDES as u32 + k as u32);
-            let (na, nb) = (base + next as u32, base + TUBE_SIDES as u32 + next as u32);
-            triangles.push([ra, rb, nb]);
-            triangles.push([ra, nb, na]);
-        }
-        positions.push(a);
-        let cap = positions.len() as u32 - 1;
-        for k in 0..TUBE_SIDES {
-            triangles.push([cap, base + k as u32, base + ((k + 1) % TUBE_SIDES) as u32]);
-        }
-        positions.push(b);
-        let cap = positions.len() as u32 - 1;
-        for k in 0..TUBE_SIDES {
-            triangles.push([cap, base + TUBE_SIDES as u32 + ((k + 1) % TUBE_SIDES) as u32, base + TUBE_SIDES as u32 + k as u32]);
-        }
-    }
-    (positions, triangles)
 }
 
 /// How far a span of chord `d` bulges when its cable is `length` long (a circular arc): a slack
@@ -233,7 +183,8 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             if clearance_work > MAX_PLACED || clearance.deadline.is_some_and(|d| web_time::Instant::now() >= d) {
                 clearance_stop = Some(k);
             } else {
-                let (verts, tris) = tube(&at, clearance.radius);
+                let (positions, tris) = tube(&at, clearance.radius, TUBE_SIDES).map_err(|e| bad(cmd, e))?;
+                let verts: Vec<Vec3> = positions.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
                 for (body, set) in clearance.bodies.iter().zip(&clearance.sets) {
                     let frame = super::contact_sweep::path_frame(&t.doc, &body.path, &body.offset)?;
                     let Some(inverse) = solidcraft_doc::mat_inverse(&frame) else {

@@ -26,6 +26,7 @@ solidcraft-develop = { path = "crates/develop" }
 solidcraft-features-drawing = { path = "crates/features-drawing" }
 solidcraft-features-holes = { path = "crates/features-holes" }
 solidcraft-features-frames = { path = "crates/features-frames" }
+solidcraft-features-route = { path = "crates/features-route" }
 solidcraft-features-cell-grid = { path = "crates/features-cell-grid" }
 solidcraft-mesh-fit = { path = "crates/mesh-fit" }
 solidcraft-features-fabrication = { path = "crates/features-fabrication" }
