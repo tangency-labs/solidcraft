@@ -7495,7 +7495,7 @@ fn grown_napkin_ring(distance: f64) -> (Body, [usize; 3], crate::Result<()>) {
             merge_results: true,
         };
         match offset_brep_simple(k, b, options) {
-            Ok(made) => super::replace(k, b, made, expect),
+            Ok(made) => Ok(crate::body::finish(k, made, expect)?.map(|r| *b = r)),
             Err(e) => Ok(Err(super::status(e, &super::in_list(b)))),
         }
     })
