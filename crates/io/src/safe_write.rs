@@ -1846,7 +1846,7 @@ mod tests {
             let mount = Path::new(mount);
             let grant = mount.join("abc123");
             assert!(is_document_portal_grant_parent(&grant));
-            assert!(!is_document_portal_grant_parent(&mount));
+            assert!(!is_document_portal_grant_parent(mount));
             assert!(!is_document_portal_grant_parent(&grant.join("selected-folder")));
         }
         assert!(!is_document_portal_grant_parent(Path::new("/run/user/alice/doc/abc123")));
