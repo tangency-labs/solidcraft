@@ -607,6 +607,33 @@ pub fn as_b_spline<'a>(k: &Kernel, s: &'a Surface) -> Result<Option<Cow<'a, BSpl
 /// computed feet, which bounds the stations' error ([`super::recertify::precision_floor`]).
 pub const STATION_STEP: f64 = 1.0e-12;
 
+/// The station solve's other stop (#25627): a step that moves each foot, to first order, by no
+/// more than `STATION_ROUNDING_ULPS` units in the last place of the feet's coordinates
+/// (`STATION_ROUNDING_ULPS * EPSILON * max(1, |P|)`, with the residual within the tolerance).
+/// The feet are computed from their surfaces' points, each known only to the rounding of
+/// its coordinates: far from the origin that rounding moves the computed feet, and so the
+/// Newton step, by more than [`STATION_STEP`] of their parameters, and the solve could not
+/// stop although the residual was at its rounding (a round 10000 from the origin: steps of
+/// 1.2e-12 of the parameters, residual 8.1e-13, its tolerance 1e-5). Near the origin this
+/// floor is far below [`STATION_STEP`]'s in space, which stops first, as before. The feet's
+/// error it leaves is bounded in [`super::recertify::precision_floor`].
+pub const STATION_ROUNDING_ULPS: f64 = 64.0;
+
+/// How far, to first order, a step `du`, `dv` of its parameters moves the foot whose partials
+/// are `p`, and how far that foot lies from the origin.
+fn foot_move(p: &Partials<f64>, du: f64, dv: f64) -> (f64, f64) {
+    let (at, pu, pv) = (p.at(0, 0), p.at(1, 0), p.at(0, 1));
+    let (x, y, z) = (
+        pu.x * du + pv.x * dv,
+        pu.y * du + pv.y * dv,
+        pu.z * du + pv.z * dv,
+    );
+    (
+        (x * x + y * y + z * z).sqrt(),
+        (at.x * at.x + at.y * at.y + at.z * at.z).sqrt(),
+    )
+}
+
 /// `sm_SurfacePartials`: the partials of a face's surface at `uv` up to total order `lk`:
 /// a NURBS (every analytic surface is one, evaluated in its net's parameters) by its net,
 /// continued past its knots; any other surface, and a blend by its definition (whose net
@@ -2665,13 +2692,19 @@ fn solve_station_body(
             res = smax(res, bi.abs());
         }
         let dx = solve4(&jac, &b)?;
+        // (each foot's move in space and its distance from the origin, before the step)
+        let [d0, d1, d2, d3] = dx;
+        let (move0, far0) = foot_move(p0, d0, d1);
+        let (move1, far1) = foot_move(p1, d2, d3);
+        let rounding = STATION_ROUNDING_ULPS * f64::EPSILON * smax(1.0, smax(far0, far1));
         let mut step = 0.0_f64;
         for (xq, &dq) in x.iter_mut().zip(&dx) {
             *xq += dq;
             step = smax(step, dq.abs() / (1.0 + xq.abs()));
         }
-        // converged: the residual within the tolerance and the step at rounding
-        if res <= tol && step <= STATION_STEP {
+        // converged: the residual within the tolerance and the step at rounding: of the
+        // parameters, or of the feet's coordinates (#25627)
+        if res <= tol && (step <= STATION_STEP || smax(move0, move1) <= rounding) {
             converged = true;
         }
         last = Some((res, step));

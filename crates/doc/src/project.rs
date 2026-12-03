@@ -1498,6 +1498,27 @@ fn saved_spline_copies(sk: &Sketch, id: &str, geom: Vec<LinkGeom>) -> Vec<LinkGe
         .collect()
 }
 
+/// The part of an unchanged circular edge that an older design projected as one numbered arc.
+/// Keeping its span lets downstream offsets and profiles keep their original curve IDs.
+fn saved_numbered_arc(st: &ModelState, plane: &Plane, sk: &Sketch, link: &Link, pick: Vec3, fresh: &Resolved) -> Option<LinkGeom> {
+    let [LinkGeom::Circle(center, radius)] = fresh.geom.as_slice() else { return None };
+    let [index] = sk.link_curves(&link.id)[..] else { return None };
+    let LinkGeom::Arc { c, a, b } = sk.curve_link_geom(index)? else { return None };
+    let whole = crate::name_lookup::numbered_edge_whole_faces(link.edge_name.as_deref()?)?.join("|");
+    let current = resolved_edge_name(st, fresh)?;
+    if !crate::persistent_name::same_edge(&whole, &current) {
+        return None;
+    }
+    let pick = plane.to_local(pick);
+    let tol = 1e-8 * (1.0 + radius);
+    if radius.is_finite() && c.dist(*center) <= tol && [a, b, pick].iter().all(|p| (p.dist(c) - radius).abs() <= tol) {
+        let start = (a - c).angle();
+        let turn = |p: Vec2| ((p - c).angle() - start).rem_euclid(std::f64::consts::TAU);
+        return (a.dist(b) > tol && (turn(pick) <= turn(b) || a.dist(pick) <= tol)).then_some(LinkGeom::Arc { c, a, b });
+    }
+    None
+}
+
 /// How far (times 1 + the spline's size) a held spline may lie from a fresh reading and still be
 /// it with more knot copies: a removed copy moves the curve by at most 1e-12 (1 + size) (solidcore's
 /// `EFF_ZERO`, certified), and a rim has hundreds; an edge an edit moved lies well outside.
@@ -2765,7 +2786,7 @@ pub(crate) fn refresh_sketch_links_with(
                 continue;
             };
             warn.extend(hit.note(name).map(|note| format!("projected {note}")));
-            named_edge = Some((body, hit.edge, *at));
+            named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
         }
         // A vertex the link keeps by name is that vertex of its body, wherever it went. When no
         // vertex has the name any more no other vertex is taken for it: the sketch fails.
@@ -2841,8 +2862,8 @@ pub(crate) fn refresh_sketch_links_with(
                 })
         } else if let Some((body, index, at)) = named_face {
             resolve_named_face(st, plane, l.kind, &body, index, at, &skip)
-        } else if let Some((body, index, at)) = named_edge {
-            resolve_named_edge(st, plane, l.kind, &body, index, at)
+        } else if let Some((body, index, at, _)) = &named_edge {
+            resolve_named_edge(st, plane, l.kind, body, *index, *at)
         } else if let Some((body, index, at)) = named_vertex {
             resolve_named_vertex(plane, l.kind, &body, index, at)
         } else {
@@ -2862,11 +2883,18 @@ pub(crate) fn refresh_sketch_links_with(
                 {
                     link.vertex_name = Some(name);
                 }
-                sk.set_link_source(&l.id, r.source);
+                let saved_arc = match &named_edge {
+                    Some((_, _, at, true)) if relative.is_none() && l.kind == LinkKind::Project => saved_numbered_arc(st, plane, sk, l, *at, &r),
+                    _ => None,
+                };
+                // Retain the arc's saved pick. The resolved point is on the display polyline.
+                if saved_arc.is_none() {
+                    sk.set_link_source(&l.id, r.source);
+                }
                 if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
                     warn.push(format!("projected {}: {e}", l.source.describe()));
                 }
-                let mut geom = r.geom.clone();
+                let mut geom = saved_arc.map_or_else(|| r.geom.clone(), |arc| vec![arc]);
                 // A source that turned or moved within the sketch plane since the link was read
                 // is matched where it was, then moved: its curves keep their ids.
                 let motion = relative.as_ref().and_then(|now| {
