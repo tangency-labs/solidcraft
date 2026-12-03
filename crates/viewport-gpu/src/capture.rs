@@ -1110,6 +1110,89 @@ mod tests {
         assert_eq!(renderer.uploads().geometry, 0, "the renderer released the model scene after readback");
     }
 
+    #[test]
+    fn overhang_colors_only_the_part_above_the_plate_and_past_the_limit() {
+        use solidcraft_viewport::{SceneAnalysis, StandardView};
+
+        let capturer = match Capturer::headless_single_sample(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error @ GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("{error}"),
+        };
+        const SIDE: u32 = 192;
+        const RADIUS: f64 = 4.0;
+        let picture = |mesh, cam: &Camera, level| {
+            let scene = Scene {
+                meshes: vec![SceneMesh::sheet(Arc::new(mesh), Rgb(45, 85, 180))],
+                radius: RADIUS,
+                analysis: Some(SceneAnalysis {
+                    mode: AnalysisMode::Overhang { direction: Vec3::Z, angle: 45.0, plate_level: Some(level) },
+                    colors: solidcraft_color::AnalysisColors::DEFAULT,
+                }),
+                ..Default::default()
+            };
+            capturer.rgba(&scene, cam, SIDE, SIDE).unwrap()
+        };
+        let sample = |rgba: &[u8], cam: &Camera, point| {
+            let (x, y, _) = cam.to_screen(point, f64::from(SIDE), f64::from(SIDE), RADIUS).unwrap();
+            let i = ((y.floor() as u32 * SIDE + x.floor() as u32) * 4) as usize;
+            <[u8; 4]>::try_from(&rgba[i..i + 4]).unwrap()
+        };
+        let warning = |[r, g, _, _]: [u8; 4]| r > g.saturating_add(45);
+        let unchanged = |[r, _, b, _]: [u8; 4]| b > r.saturating_add(45);
+
+        // A planar seat at exactly 45°, to the left of an underside that curves from 0° to 80°.
+        let root = std::f64::consts::FRAC_1_SQRT_2;
+        let mut mesh = Mesh {
+            positions: vec![Vec3::new(-3.0, 1.0, -1.0), Vec3::new(-1.0, 1.0, -1.0), Vec3::new(-1.0, -1.0, 1.0), Vec3::new(-3.0, -1.0, 1.0)],
+            normals: vec![Vec3::new(0.0, -root, -root); 4],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+            tri_face: vec![0, 0],
+            ..Default::default()
+        };
+        let underside = |angle: f64| {
+            let (sine, cosine) = angle.to_radians().sin_cos();
+            Vec3::new(0.0, -cosine, -sine)
+        };
+        for angle in (0..=80_u32).step_by(2) {
+            let normal = underside(f64::from(angle));
+            let at = mesh.positions.len() as u32;
+            mesh.positions.extend([normal + Vec3::X, normal + Vec3::new(3.0, 0.0, 0.0)]);
+            mesh.normals.extend([normal; 2]);
+            if angle > 0 {
+                mesh.triangles.extend([[at - 2, at, at + 1], [at - 2, at + 1, at - 1]]);
+                mesh.tri_face.extend([1, 1]);
+            }
+        }
+        let mut cam = Camera { distance: 11.0, ..Default::default() };
+        cam.set_view(StandardView::Front);
+        let rgba = picture(mesh, &cam, -1.0);
+        let seat = sample(&rgba, &cam, Vec3::new(-2.0, 0.0, 0.0));
+        let curve_at = |angle| sample(&rgba, &cam, underside(angle) + Vec3::new(2.0, 0.0, 0.0));
+        let (shallower, steeper) = (curve_at(30.0), curve_at(59.0));
+        assert!(unchanged(seat), "45° at the limit: {seat:?}");
+        assert!(unchanged(shallower), "the 30° part of the curve: {shallower:?}");
+        assert!(warning(steeper), "the 59° part of the same curve: {steeper:?}");
+
+        // Look up at the same downward face on the bed and lifted above it. At a large
+        // offset, position and plate level both round to f32 for display.
+        cam.set_view(StandardView::Bottom);
+        for level in [0.0, 100_000.003] {
+            cam.target.z = level;
+            let face = Mesh {
+                positions: vec![Vec3::new(-1.0, -1.0, level), Vec3::new(-1.0, 1.0, level), Vec3::new(1.0, 1.0, level), Vec3::new(1.0, -1.0, level)],
+                normals: vec![-Vec3::Z; 4],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+                tri_face: vec![0, 0],
+                ..Default::default()
+            };
+            let resting = sample(&picture(face.clone(), &cam, level), &cam, cam.target);
+            let lifted = sample(&picture(face, &cam, level - 0.25), &cam, cam.target);
+            assert!(unchanged(resting), "the face at bed height {level}: {resting:?}");
+            assert!(warning(lifted), "the face 0.25 mm above bed height {level}: {lifted:?}");
+        }
+    }
+
     /// A closed capturer has dropped its device and everything it drew with, and a picture asked
     /// of it afterwards fails and says so. A host closes the shared capturer before it exits
     /// ([`close_shared_before_exit`]).

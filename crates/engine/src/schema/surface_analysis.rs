@@ -14,8 +14,8 @@ fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error
     }
 }
 
-/// Say which view analysis is on (zebra, draft, curvature map, environment map, accessibility,
-/// continuity, isocurves or curvature combs: one at a time), or turn it off.
+/// Say which view analysis is on (zebra, draft, overhang, curvature map, environment map,
+/// accessibility, continuity, isocurves or curvature combs: one at a time), or turn it off.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AnalysisParams {
@@ -47,6 +47,19 @@ pub struct DraftParams {
     pub pull: Option<AxisDir>,
     /// Threshold in degrees, 0 inclusive to 90 exclusive. Default 1.
     pub angle: Option<f64>,
+    pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct OverhangParams {
+    /// Build axis or nonzero build direction. Default +Z.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxisDir")]
+    pub direction: Option<AxisDir>,
+    /// Overhang limit in degrees from vertical, 0…90 inclusive. Default 45.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle: Option<f64>,
+    /// Turn Overhang Analysis off.
     pub clear: Option<bool>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -120,6 +133,7 @@ pub struct ContinuityParams {
 pub enum Analysis {
     Zebra { stripes: f64 },
     Draft { pull: [f64; 3], angle: f64 },
+    Overhang { direction: [f64; 3], angle: f64 },
     Curvature { radius: f64 },
     Environment,
     Access { dir: [f64; 3] },

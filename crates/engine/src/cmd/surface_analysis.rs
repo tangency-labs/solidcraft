@@ -1,4 +1,4 @@
-//! Surface analyses: zebra stripes, draft angle and curvature map shading of the model's faces.
+//! Surface analyses: zebra stripes, draft, overhang and curvature map shading of the model's faces.
 //! View state only: no geometry changes and no undo step. The view analyses (these shadings,
 //! continuity seams, isocurves and curvature combs) are one group: one at a time is on, and
 //! `inspect.analysis` says which or turns it off.
@@ -14,6 +14,7 @@ use crate::{ContinuitySeam, Result, Session, SurfaceAnalysis, kernel};
 
 const ZEBRA: TypedContract<contract::ZebraParams> = TypedContract::new();
 const DRAFT: TypedContract<contract::DraftParams> = TypedContract::new();
+const OVERHANG: TypedContract<contract::OverhangParams> = TypedContract::new();
 const ENVIRONMENT: TypedContract<contract::EnvironmentParams> = TypedContract::new();
 const ACCESSIBILITY: TypedContract<contract::AccessibilityParams> = TypedContract::new();
 const CURVATURE: TypedContract<contract::CurvatureParams> = TypedContract::new();
@@ -37,6 +38,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("draft_analysis")
         .noundo()
         .params("pull?: [x,y,z] direction (default Z); angle?: degrees (default 1); clear?: true turns the analysis off"),
+    CommandSpec::new("inspect.overhang", "Overhang Analysis", crate::checked!("inspect.overhang", overhang))
+        .contract(&OVERHANG)
+        .output(output_schema_for::<contract::AnalysisResult>)
+        .at("SKETCH", "INSPECT")
+        .icon("draft_analysis")
+        .noundo()
+        .params(
+            "direction?: X, Y, Z or [x,y,z] build direction (default +Z); angle?: limit in degrees from vertical, 0…90 (default 45); \
+             clear?: true turns the analysis off",
+        ),
     CommandSpec::new("inspect.environment_map", "Environment Map Analysis", crate::checked!("inspect.environment_map", environment))
         .contract(&ENVIRONMENT)
         .output(output_schema_for::<contract::AnalysisResult>)
@@ -66,7 +77,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::surface_analysis::AnalysisState>)
         .params(
             "off?: true turns the view analysis on now off. → active: the command id of the view analysis on (inspect.zebra, \
-             inspect.draft, inspect.curvature_map, inspect.environment_map, inspect.accessibility, inspect.continuity, \
+             inspect.draft, inspect.overhang, inspect.curvature_map, inspect.environment_map, inspect.accessibility, inspect.continuity, \
              inspect.isocurve or inspect.curvature_comb), or null. One is on at a time: turning one on turns the one on before \
              off. Read-only without `off`",
         ),
@@ -141,6 +152,7 @@ impl SurfaceAnalysis {
         match self {
             SurfaceAnalysis::Zebra { .. } => "inspect.zebra",
             SurfaceAnalysis::Draft { .. } => "inspect.draft",
+            SurfaceAnalysis::Overhang { .. } => "inspect.overhang",
             SurfaceAnalysis::Curvature { .. } => "inspect.curvature_map",
             SurfaceAnalysis::Environment => "inspect.environment_map",
             SurfaceAnalysis::Access { .. } => "inspect.accessibility",
@@ -179,6 +191,7 @@ fn set(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Result<Value> {
     let analysis = s.analysis.map(|a| match a {
         SurfaceAnalysis::Zebra { stripes } => contract::Analysis::Zebra { stripes },
         SurfaceAnalysis::Draft { pull, angle } => contract::Analysis::Draft { pull: vector(pull), angle },
+        SurfaceAnalysis::Overhang { direction, angle } => contract::Analysis::Overhang { direction: vector(direction), angle },
         SurfaceAnalysis::Curvature { radius } => contract::Analysis::Curvature { radius },
         SurfaceAnalysis::Environment => contract::Analysis::Environment,
         SurfaceAnalysis::Access { dir } => contract::Analysis::Access { dir: vector(dir) },
@@ -205,6 +218,17 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`angle` must be 0…90 degrees"));
     }
     set(s, p, SurfaceAnalysis::Draft { pull, angle })
+}
+
+fn overhang(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.overhang";
+    let request: contract::OverhangParams = crate::schema::read(cmd, p)?;
+    let direction = request.direction.map_or(Vec3::Z, |d| d.0);
+    let angle = request.angle.unwrap_or(45.0);
+    if !(0.0..=90.0).contains(&angle) {
+        return Err(bad(cmd, "`angle` must be 0…90 degrees from vertical"));
+    }
+    set(s, p, SurfaceAnalysis::Overhang { direction, angle })
 }
 
 fn accessibility(s: &mut Session, p: &Value) -> Result<Value> {

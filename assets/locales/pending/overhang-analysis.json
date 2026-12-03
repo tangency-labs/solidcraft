@@ -1,0 +1,62 @@
+{
+  "ar": {
+    "cmd.inspect_overhang": "تحليل البروزات المعلّقة",
+    "help.inspect.overhang": "يُبرز الأجزاء المعلّقة التي تتجاوز حد الزاوية لاتجاه الطباعة المختار. استخدمه لفحص القطعة قبل الطباعة ثلاثية الأبعاد.",
+    "ui.details_build_direction": "اتجاه الطباعة",
+    "ui.details_overhang_caption": "تُقاس الزوايا من الاتجاه الرأسي. تُستثنى الأوجه الملامسة لمنصة الطباعة.",
+    "ui.details_overhang_limit": "حد الزاوية",
+    "ui.overhang_legend_direction": "اتجاه الطباعة {direction}",
+    "ui.overhang_legend_limit": "أكثر من {angle}°",
+    "ui.ribbon_overhang": "البروزات المعلّقة"
+  },
+  "en": {
+    "cmd.inspect_overhang": "Overhang Analysis",
+    "help.inspect.overhang": "Highlights overhangs that exceed the angle limit for the chosen build direction. Use it to check a part before 3D printing.",
+    "ui.details_build_direction": "Build direction",
+    "ui.details_overhang_caption": "Angles are measured from vertical. Faces touching the build plate are excluded.",
+    "ui.details_overhang_limit": "Angle limit",
+    "ui.overhang_legend_direction": "Build direction {direction}",
+    "ui.overhang_legend_limit": "Over {angle}°",
+    "ui.ribbon_overhang": "Overhang"
+  },
+  "he": {
+    "cmd.inspect_overhang": "ניתוח בליטות תלויות",
+    "help.inspect.overhang": "מדגיש בליטות תלויות שחורגות מסף הזווית בכיוון ההדפסה שנבחר. מתאים לבדיקת חלק לפני הדפסה בתלת־ממד.",
+    "ui.details_build_direction": "כיוון הדפסה",
+    "ui.details_overhang_caption": "הזוויות נמדדות מהאנך. פאות שנוגעות במשטח ההדפסה אינן נכללות.",
+    "ui.details_overhang_limit": "סף זווית",
+    "ui.overhang_legend_direction": "כיוון ההדפסה {direction}",
+    "ui.overhang_legend_limit": "מעל {angle}°",
+    "ui.ribbon_overhang": "בליטות תלויות"
+  },
+  "ja": {
+    "cmd.inspect_overhang": "オーバーハング解析",
+    "help.inspect.overhang": "指定した造形方向で角度の上限を超えるオーバーハングを強調します。3Dプリント前の部品の確認に使います。",
+    "ui.details_build_direction": "造形方向",
+    "ui.details_overhang_caption": "角度は鉛直から測ります。造形プレートに接する面は除外します。",
+    "ui.details_overhang_limit": "角度の上限",
+    "ui.overhang_legend_direction": "造形方向 {direction}",
+    "ui.overhang_legend_limit": "{angle}° 超",
+    "ui.ribbon_overhang": "オーバーハング"
+  },
+  "vi": {
+    "cmd.inspect_overhang": "Phân tích phần nhô",
+    "help.inspect.overhang": "Làm nổi bật các phần nhô vượt quá giới hạn góc theo hướng in đã chọn. Dùng để kiểm tra chi tiết trước khi in 3D.",
+    "ui.details_build_direction": "Hướng in",
+    "ui.details_overhang_caption": "Góc được đo từ phương thẳng đứng. Các mặt tiếp xúc với bàn in được loại trừ.",
+    "ui.details_overhang_limit": "Giới hạn góc",
+    "ui.overhang_legend_direction": "Hướng in {direction}",
+    "ui.overhang_legend_limit": "Trên {angle}°",
+    "ui.ribbon_overhang": "Phần nhô"
+  },
+  "zh": {
+    "cmd.inspect_overhang": "悬垂分析",
+    "help.inspect.overhang": "高亮显示在所选打印方向上超过角度上限的悬垂区域。用于在 3D 打印前检查零件。",
+    "ui.details_build_direction": "打印方向",
+    "ui.details_overhang_caption": "角度以竖直方向为基准。与打印平台接触的面不纳入分析。",
+    "ui.details_overhang_limit": "角度上限",
+    "ui.overhang_legend_direction": "打印方向 {direction}",
+    "ui.overhang_legend_limit": "超过 {angle}°",
+    "ui.ribbon_overhang": "悬垂"
+  }
+}
