@@ -248,10 +248,12 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   to at most 1.6 times that width and never exceed half the row.
 - A command dialog's pick boxes stand at the top of its form, except one a control shows
   (an Extent Type's To Object, an option's Pivot): that box opens right under the control.
-  The control adds it with `set_object_accepting`, which marks it `follows_control`, and draws
-  it there with `PickSlots::draw` (`crates/ui-egui/src/dialogs.rs`); a box in a closed section
-  stays hidden with `PickSlots::hide`. A box no control drew is counted as
-  `dialog:unplaced_picks`, which the form checks require to be 0.
+  The control adds the box with `set_object_accepting` (or `ModeDrafts::pick`), which marks it
+  `follows_control`, and names it on its own field with `Field::reveals`. The host presents it
+  right after that field, in a section too, so a closed section hides it. A control that keeps
+  its box out of sight for now says so with `ToolBody::hide_picks`. A box that stops showing
+  stops being the active pick. A box no field revealed is presented at the end of the form and
+  counted as `dialog:unplaced_picks`, which the form checks require to be 0.
 - `expr_row`, `hint_row`, `text_row` and `choice_row` compose `row` with the existing
   expression, hinted expression, plain text and dropdown controls. They preserve row order,
   labels, focus IDs and completion; callers keep Enter/change ownership and explicit dropdown IDs.

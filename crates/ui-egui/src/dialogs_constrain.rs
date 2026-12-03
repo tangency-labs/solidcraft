@@ -6,6 +6,8 @@
 //! it (through `assembly.constraint.edit`), suppressed or deleted. Center adds a face pair
 //! in place of a single reference. A line says how free the moving part is with the previewed rule.
 
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::{Control, Field};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
@@ -15,7 +17,6 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_assembly::{Asm, Hover, SNAPS, SnapKind, SnapPt, between_face_picks, picked_snap, side_pick, snap_in};
 use crate::selection::{PLANAR_FACES, SelInput, same_item};
-use crate::ui_kit::{StatusTone, choice_row, expr_row, status_line};
 
 #[derive(Clone, Debug, Default)]
 pub struct ConstrainForm {
@@ -26,6 +27,8 @@ pub struct ConstrainForm {
     pub center: bool,
     /// Pick the moving reference from two faces, rather than a plane or axis.
     center_pair: bool,
+    /// References retained separately for ordinary, center-by-snap, and center-by-face modes.
+    mode_inputs: [Option<Vec<SelInput>>; 3],
     /// A mate's or flush's gap, a distance (a length or an expression).
     pub offset: String,
     /// An angle rule's angle.
@@ -210,8 +213,6 @@ const WALL_LABELS: [&str; 2] = ["constrain.center_wall_1", "constrain.center_wal
 const PART_FACE_1: &str = "constrain.center_part_face_1";
 const PART_FACE_2: &str = "constrain.center_part_face_2";
 const PART: &str = "constrain.center_part";
-/// The picks of the part Center places: one snap, or a pair of faces.
-const CENTER_PART_PICKS: [&str; 3] = [PART, PART_FACE_1, PART_FACE_2];
 
 /// Center uses two planar wall inputs and either one joint snap or two planar part inputs.
 fn sync_inputs(app: &SolveApp, f: &ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize) {
@@ -248,10 +249,27 @@ fn sync_inputs(app: &SolveApp, f: &ConstrainForm, inputs: &mut Vec<SelInput>, ac
     *active = next.min(inputs.len().saturating_sub(1));
 }
 
+fn switch_inputs(app: &SolveApp, form: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize, before: (bool, bool)) {
+    let slot = |(center, pair)| if center { 1 + usize::from(pair) } else { 0 };
+    let next = slot((form.center, form.center_pair));
+    let before = slot(before);
+    if before == next {
+        return;
+    }
+    let previous = form.mode_inputs[next].take();
+    if let Some(previous) = previous {
+        form.mode_inputs[before] = Some(std::mem::replace(inputs, previous));
+    } else {
+        form.mode_inputs[before] = Some(inputs.clone());
+    }
+    sync_inputs(app, form, inputs, active);
+}
+
 /// Load the stored origins as picks for highlighting; keep the saved references when unchanged.
 fn load(app: &SolveApp, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize, id: u64) {
     let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { return };
     f.rule = j.constraint;
+    f.mode_inputs = Default::default();
     f.center = j.constraint == Some(Constraint::Center);
     f.center_pair = false;
     let sides = if f.center {
@@ -287,14 +305,7 @@ fn editing(f: &ConstrainForm, inputs: &[SelInput]) -> Option<u64> {
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
-pub(crate) fn rows(
-    app: &mut SolveApp,
-    ui: &mut egui::Ui,
-    f: &mut ConstrainForm,
-    inputs: &mut Vec<SelInput>,
-    active: &mut usize,
-    slots: &mut crate::dialogs::PickSlots,
-) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut enter = false;
     let was = (f.center, f.center_pair);
     let now = (!f.center).then(|| refs(app, f, inputs)).flatten();
@@ -302,46 +313,36 @@ pub(crate) fn rows(
     if !fit.is_empty() {
         let mut pos = f.rule.and_then(|r| fit.iter().position(|c| *c == r)).unwrap_or(0);
         let labels: Vec<&str> = fit.iter().map(|c| label(*c)).collect();
-        choice_row(ui, tr!("constrain.type"), "constrain_type", &mut pos, &labels);
+        host.show([Field::choice("constrain_type", tr!("constrain.type"), &mut pos, &labels)]);
         f.rule = fit.get(pos).copied();
         match f.rule {
-            Some(Constraint::Angle) => enter |= expr_row(ui, tr!("constrain.angle"), &mut f.angle),
+            Some(Constraint::Angle) => enter |= host.show([Field::expr("f_angle", tr!("constrain.angle"), &mut f.angle, "")]),
             Some(Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent) => {
-                enter |= expr_row(ui, tr!("constrain.offset"), &mut f.offset)
+                enter |= host.show([Field::expr("f_offset", tr!("constrain.offset"), &mut f.offset, "")])
             }
             _ => {}
         }
     }
-    crate::ui_kit::section(ui, "constrain_options", "Options", true, |ui| {
-        let r = crate::ui_kit::checkbox(ui, tr!("constrain.center"), &mut f.center);
-        crate::scenario::publish_handle("dialog:center_mode", r.rect.center());
-        if f.center {
-            let r = crate::ui_kit::checkbox(ui, tr!("constrain.center_pair"), &mut f.center_pair);
-            crate::scenario::publish_handle("dialog:center_pair", r.rect.center());
-        } else if !fit.is_empty() {
-            crate::ui_kit::checkbox(ui, tr!("constrain.flip"), &mut f.flip);
-        }
-        if was != (f.center, f.center_pair) {
-            sync_inputs(app, f, inputs, active);
-            f.editing = None;
-            f.error = None;
-        }
-        // The part's picks Center asks for, right under it.
-        for label in CENTER_PART_PICKS {
-            slots.draw(ui, inputs, *active, label);
-        }
-    });
-    // A closed section keeps them out of sight with it.
-    for label in CENTER_PART_PICKS {
-        slots.hide(label);
+    let center = f.center;
+    let mut options = vec![Field::toggle("center", "constrain.center", &mut f.center).target("dialog:center_mode").reveals(&[PART, PART_FACE_1])];
+    if center {
+        options.push(Field::toggle("center_pair", "constrain.center_pair", &mut f.center_pair).target("dialog:center_pair").reveals(&[PART_FACE_2]));
+    } else if !fit.is_empty() {
+        options.push(Field::toggle("flip", "constrain.flip", &mut f.flip));
+    }
+    host.show([Field::section("constrain_options", "Options", true, options)]);
+    if was != (f.center, f.center_pair) {
+        switch_inputs(app, f, inputs, active, was);
+        f.editing = None;
+        f.error = None;
     }
     let (cmds, parts) = command_and_parts(app, f, inputs);
     match cmds {
         Ok(cmds) => {
             let apply_label = if editing(f, inputs).is_some() { tr!("constrain.change") } else { tr!("constrain.apply") };
-            let r = crate::ui_kit::button(ui, apply_label, crate::ui_kit::Button::Normal);
-            crate::scenario::publish_handle("dialog:Apply", r.rect.center());
-            if r.clicked() {
+            let mut apply = false;
+            host.show([Field::action("apply", apply_label, true, &mut apply).target("dialog:Apply")]);
+            if apply {
                 let (id, params) = cmds;
                 f.error = app.run(&id, params).err();
                 if f.error.is_none() {
@@ -359,41 +360,43 @@ pub(crate) fn rows(
             let waiting = ["constrain.pick_hint", "constrain.center_hint", "constrain.center_part_hint"]
                 .into_iter()
                 .any(|id| message == solidcraft_ui_text::tr_by_id(id));
-            status_line(ui, &message, if waiting { StatusTone::Dim } else { StatusTone::Error });
+            host.show([if waiting { Field::hint("waiting", &message) } else { Field::error_status("problem", &message) }]);
         }
     }
     // The rules already between the two parts, and how free the moving one is.
     if let Some((a, b)) = parts.or(f.pair) {
         let rules = between(&app.session.doc, (a, b));
         if !rules.is_empty() {
-            ui.label(egui::RichText::new(tr!("constrain.between")).strong());
+            host.show([Field::hint("between", tr!("constrain.between"))]);
         }
         let mut load_id = None;
         for (id, name, rule, suppressed) in rules {
             // The name on its own line, its buttons under it: a long name keeps them in the panel.
             let text = format!("{name} ({})", label(rule));
-            ui.label(if suppressed { egui::RichText::new(text).weak() } else { egui::RichText::new(text) });
-            ui.horizontal(|ui| {
-                let edit = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Edit"), crate::ui_kit::Button::Normal);
-                crate::scenario::publish_handle(&format!("dialog:edit:{name}"), edit.rect.center());
-                if edit.clicked() {
-                    load_id = Some(id);
-                }
-                let s = crate::ui_kit::button(
-                    ui,
-                    solidcraft_ui_text::tr_label(if suppressed { "Unsuppress" } else { "Suppress" }),
-                    crate::ui_kit::Button::Normal,
-                );
-                crate::scenario::publish_handle(&format!("dialog:suppress:{name}"), s.rect.center());
-                if s.clicked() {
-                    f.error = app.run("assembly.constraint.edit", json!({"constraint": id, "suppressed": !suppressed})).err();
-                }
-                let d = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Delete"), crate::ui_kit::Button::Normal);
-                crate::scenario::publish_handle(&format!("dialog:delete:{name}"), d.rect.center());
-                if d.clicked() {
-                    f.error = app.run("joint.delete", json!({"joint": id})).err();
-                }
-            });
+            let (mut edit, mut toggle, mut delete) = (false, false, false);
+            let targets = ["edit", "suppress", "delete"].map(|action| format!("dialog:{action}:{name}"));
+            host.show([
+                Field::hint(&format!("constraint_{id}_label"), &text),
+                Field::control(
+                    &format!("constraint_{id}_actions"),
+                    Control::Actions {
+                        buttons: vec![
+                            (&targets[0], solidcraft_ui_text::tr_label("Edit"), true, &mut edit),
+                            (&targets[1], solidcraft_ui_text::tr_label(if suppressed { "Unsuppress" } else { "Suppress" }), true, &mut toggle),
+                            (&targets[2], solidcraft_ui_text::tr_label("Delete"), true, &mut delete),
+                        ],
+                    },
+                ),
+            ]);
+            if edit {
+                load_id = Some(id);
+            }
+            if toggle {
+                f.error = app.run("assembly.constraint.edit", json!({"constraint":id,"suppressed":!suppressed})).err();
+            }
+            if delete {
+                f.error = app.run("joint.delete", json!({"joint":id})).err();
+            }
         }
         if let Some(id) = load_id {
             load(app, f, inputs, active, id);
@@ -404,11 +407,10 @@ pub(crate) fn rows(
             Some(reply) => freedom(&app.session.doc, reply, moving),
             None => saved_freedom(app, f, moving),
         };
-        let r = status_line(ui, &text, if warn { StatusTone::Warning } else { StatusTone::Dim });
-        crate::scenario::publish_handle("dialog:constrain_status", r.rect.center());
+        host.show([if warn { Field::error_status("freedom", &text) } else { Field::hint("freedom", &text) }.target("dialog:constrain_status")]);
     }
     if let Some(e) = &f.error {
-        status_line(ui, e, StatusTone::Error);
+        host.show([Field::error_status("constraint_error", e)]);
     }
     enter
 }
