@@ -1713,6 +1713,358 @@ fn a_hole_drilled_from_a_sketch_on_a_turned_plane_cuts_through() {
     assert_eq!(faces.len(), 5, "expected 5 faces, got {}", faces.len());
 }
 
+#[test]
+fn a_position_hole_reports_how_far_it_moved_to_the_first_face() {
+    for (height, snapped) in [(16, true), (10, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+        let hole =
+            run(&mut s, "solid.hole", json!({"position": [20, 20, height], "direction": [0, 0, -2], "diameter": 4, "depth": 3, "name": "Hole"}));
+        let timeline = run(&mut s, "timeline.inspect", json!({"feature": "Hole"}));
+        for result in [hole, timeline] {
+            if snapped {
+                let note = result["note"].as_str().expect("the snap distance is reported");
+                assert!(note.contains("6 mm") && note.contains("first face"), "{note}");
+            } else {
+                assert!(result["note"].is_null(), "{result}");
+            }
+        }
+        // Either position cuts a radius-2 bore 3 mm deep from the plate top.
+        exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    }
+}
+
+#[test]
+fn a_hole_from_its_position_cuts_a_stepped_cylinder_and_survives_reopen_and_parameter_edits() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 17, "width": 40, "height": 10, "corner": [23, 0, 10], "operation": "join"}));
+    run(&mut s, "parameters.add", json!({"name": "drill_depth", "expression": "11 mm"}));
+    let hole = run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [20, 20, 16], "direction": [0, 0, -1], "from_position": true,
+            "diameter": 4, "depth": "drill_depth", "type": "counterbore", "cb_diameter": 10, "cb_depth": 3, "name": "Hole"
+        }),
+    );
+    assert!(hole["note"].is_null(), "{hole}");
+
+    // The wide step intersects only the rib, from z = 16 to z = 13. The wall is 3 mm from the
+    // axis, so the radius-5 segment is a sector less a triangle with half-chord 4 mm.
+    let segment = 5.0_f64.powi(2) * (3.0_f64 / 5.0).acos() - 3.0 * 4.0;
+    // The narrow bore misses the rib and cuts from z = 10 to z = 5 in the plate.
+    let plate_and_rib = 40.0 * 40.0 * 10.0 + 17.0 * 40.0 * 10.0;
+    let expected = 3.0 * segment + pi() * 2.0_f64.powi(2) * 5.0;
+    let check = |s: &mut Session, removed: f64| {
+        let got = plate_and_rib - volume(s);
+        assert!((got - removed).abs() < 1e-3, "removed {got} mm³, expected {removed} mm³");
+        assert!(solid_at(s, 24.0, 20.0, 17.0), "material above the counterbore stays");
+        assert!(!solid_at(s, 24.0, 20.0, 15.0), "the counterbore clears the rib");
+        assert!(solid_at(s, 24.0, 20.0, 12.0), "the counterbore ends before the plate");
+    };
+    check(&mut s, expected);
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    check(&mut reopened, expected);
+    change(&mut reopened, "drill_depth", "13 mm");
+    check(&mut reopened, expected + pi() * 2.0_f64.powi(2) * 2.0);
+}
+
+#[test]
+fn a_hole_from_its_position_refuses_an_on_face_start_to_extent_and_hostile_values() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+    let params = |position: Value, direction: Value| json!({"position": position, "direction": direction, "diameter": 4, "from_position": true, "name": "Hole"});
+    let down = json!([0, 0, -1]);
+    let error = s.execute("solid.hole", &params(json!([20, 20, 10]), down.clone())).unwrap_err().to_string();
+    assert!(error.contains("already on a face"), "{error}");
+
+    let mut to = params(json!([20, 20, 16]), down.clone());
+    to["to"] = json!([20, 20, 0]);
+    let error = s.execute("solid.hole", &to).unwrap_err().to_string();
+    assert!(error.contains("from_position") && error.contains("`to`"), "{error}");
+
+    for p in [params(json!(["NaN", 20, 16]), down.clone()), params(json!([20, 20, 1e100]), down), params(json!([20, 20, 16]), json!([0, 0, 0]))] {
+        assert!(s.execute("solid.hole", &p).is_err(), "{p}");
+    }
+    assert!(s.doc.find_feature("Hole").is_none());
+}
+
+#[test]
+fn a_position_hole_reports_the_distance_when_its_named_face_moves() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "height", "expression": "16 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": "height", "corner": [0, 0, 0]}));
+    let reply = run(&mut s, "solid.hole", json!({"position": [20, 20, 16], "direction": [0, 0, -1], "diameter": 4, "depth": 3, "name": "Hole"}));
+    assert!(reply["note"].is_null(), "{reply}");
+
+    change(&mut s, "height", "10 mm");
+    let timeline = run(&mut s, "timeline.inspect", json!({"feature": "Hole"}));
+    let note = timeline["note"].as_str().expect("the snap distance is reported after the face moves");
+    assert!(note.contains("6 mm") && note.contains("first face"), "{note}");
+    // Following the face still places the radius-2 bore between z = 10 and z = 7.
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    assert!(!solid_at(&s, 20.0, 20.0, 8.0) && solid_at(&s, 20.0, 20.0, 6.0));
+}
+
+fn snap_plate(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "name": "Plate"}));
+}
+
+fn snap_drill(position: Value, depth: Value) -> Value {
+    json!({"position": position, "direction": [0, 0, -1], "depth": depth, "diameter": 4, "name": "H"})
+}
+
+#[test]
+fn editing_a_hole_to_a_start_inside_the_body_stays_and_warns_where_creating_it_is_refused() {
+    let mut s = Session::default();
+    snap_plate(&mut s);
+    let inside = s.execute("solid.hole", &snap_drill(json!([20, 20, 5]), json!(11))).unwrap_err().to_string();
+    assert!(inside.contains("is not on a face of a body"), "{inside}");
+    run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(11)));
+    // Edited inside the part, the start stays at z = 5 (a 5 mm bore down to the bottom) and the
+    // feature says it is inside, as the failed creation above says.
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [20, 20, 5]}}));
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 5.0);
+    assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}", said(&s, "H"));
+    // Edited beside the part, where the axis reaches no face, it stays there, cuts nothing and says so.
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [60, 20, 16]}}));
+    exactly(16_000.0 - volume(&mut s), 0.0);
+    assert!(said(&s, "H").contains("meets no face"), "{}", said(&s, "H"));
+}
+
+#[test]
+fn a_parameter_change_that_covers_a_hole_placed_in_the_air_never_moves_it_silently() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": "h", "name": "Plate"}));
+    run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(11)));
+    change(&mut s, "h", "20 mm");
+    // The start stays at z = 16, so the bore spans z 5..16 and z 17..19 is solid.
+    assert!(solid_at(&s, 20.0, 20.0, 18.0), "the start moved to the new top face");
+    assert!(!solid_at(&s, 20.0, 20.0, 10.0));
+    assert!(said(&s, "H").contains("inside"), "{}", said(&s, "H"));
+}
+
+#[test]
+fn a_hole_a_hair_past_the_edge_is_not_reported_as_a_move_to_a_face_along_its_axis() {
+    let mut s = Session::default();
+    snap_plate(&mut s);
+    // The axis passes 1e-6 mm outside the plate's side: it meets no face, so it is refused, not moved.
+    let e = s.execute("solid.hole", &snap_drill(json!([40.000001, 20, 16]), json!(11))).unwrap_err().to_string();
+    assert!(e.contains("is not on a face of a body"), "{e}");
+}
+
+#[test]
+fn a_hole_whose_axis_only_touches_a_cylinder_is_not_a_snap_to_a_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "name": "Cyl"}));
+    let p = json!({"position": [30, -10, 10], "direction": [-1, 0, 0], "depth": 5, "diameter": 2, "name": "H"});
+    // The axis y = -10 touches the radius-10 cylinder along its side line only: no entry, so refused.
+    let e = s.execute("solid.hole", &p).unwrap_err().to_string();
+    assert!(e.contains("is not on a face of a body"), "{e}");
+}
+
+/// Whether the axis enters a body at its first hit is decided on that body, not on a
+/// probe scaled by the largest body of the model: a 0.5 mm sheet snaps to its top face and loses
+/// pi * 2^2 * 0.3 = 3.7699 mm^3 whether or not a 200 m body lies elsewhere in the design.
+#[test]
+fn a_thin_sheet_beside_a_huge_body_still_takes_a_start_in_the_air() {
+    for far in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 0.5, "corner": [0, 0, 0], "body_name": "Sheet"}));
+        if far {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 200000, "width": 10, "height": 10, "corner": [1000, 0, 0], "body_name": "Big", "operation": "new_body"}),
+            );
+        }
+        let before = body_volume(&mut s, "Sheet");
+        let r = run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "depth": 0.3, "diameter": 4, "name": "H"}));
+        let note = r["note"].as_str().unwrap_or_default();
+        assert!(note.contains("9.5 mm") && note.contains("first face"), "far={far}: {r}");
+        exactly(before - body_volume(&mut s, "Sheet"), pi() * 2.0_f64.powi(2) * 0.3);
+        assert!(!said(&s, "H").contains("not on a face"), "far={far}: {}", said(&s, "H"));
+    }
+}
+
+/// `from_position` with a start inside the material cuts a sealed void; it says so, with
+/// the words the `position_in_component` path uses, and still cuts pi * 2^2 * 3 = 37.699 mm^3.
+#[test]
+fn a_hole_from_its_position_inside_the_material_warns_of_the_sealed_void() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [20, 20, 5], "direction": [0, 0, -1], "depth": 3, "diameter": 4, "from_position": true, "name": "H"}),
+    );
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}: {r}", said(&s, "H"));
+    // From the air it is silent: the start is where it was asked to be.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [20, 20, 16], "direction": [0, 0, -1], "depth": 11, "diameter": 4, "from_position": true, "name": "H"}),
+    );
+    assert_eq!(said(&s, "H"), "");
+}
+
+/// A place on a curved face's display facet (0.02 mm inside the Ø40 cylinder, within the fixed
+/// 0.025 mm band) is corrected onto the exact face, and the note says how far it moved, on
+/// creation and in the timeline: never a silent move.
+#[test]
+fn a_hole_placed_on_a_display_facet_says_how_far_it_moved_onto_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"}));
+    let r = run(&mut s, "solid.hole", json!({"position": [19.98, 0, 20], "direction": [-1, 0, 0], "diameter": 6, "depth": 8, "name": "Hole"}));
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("Start moved 0.02 mm")), "{r}");
+    let t = run(&mut s, "timeline.inspect", json!({"feature": "Hole"}));
+    assert!(t["note"].as_str().is_some_and(|n| n.contains("Start moved 0.02 mm")), "{t}");
+    assert_eq!(said(&s, "Hole"), "");
+}
+
+#[test]
+fn a_snapped_hole_that_removes_nothing_warns() {
+    let mut s = Session::default();
+    snap_plate(&mut s);
+    run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(1e-12)));
+    assert!(said(&s, "H").contains("the hole removes no material"), "{}", said(&s, "H"));
+}
+
+/// A depth the hole cannot read (a number past the range of numeric parameters) is refused, on the
+/// face and off the body, never taken as "no depth" (through all), and one that reads but is far
+/// past the part is refused by the kernel, not drilled.
+#[test]
+fn a_depth_that_cannot_be_read_is_refused_never_taken_as_through_all() {
+    let mut s = Session::default();
+    snap_plate(&mut s);
+    for depth in [json!(1e9), json!(1e308), json!(-1e308)] {
+        for z in [10, 16] {
+            let e = s.execute("solid.hole", &snap_drill(json!([20, 20, z]), depth.clone())).unwrap_err().to_string();
+            assert!(e.contains("`depth`"), "z={z} depth={depth}: {e}");
+        }
+    }
+    for depth in [json!(1e8), json!("1e9 mm")] {
+        for z in [10, 16] {
+            assert!(s.execute("solid.hole", &snap_drill(json!([20, 20, z]), depth.clone())).is_err(), "z={z} depth={depth}");
+        }
+    }
+}
+
+/// A volume to the measure's own accuracy: a hole that cuts a few micrometres too far (0.07 mm^3
+/// for a radius-2 bore) fails here, where [`near`] passes it.
+fn exactly(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+}
+
+/// Whether a start is on a face, in the air or inside is decided on the exact faces, not within a
+/// tolerance scaled by the part: a start 6 mm over the top of a 2 m plate is in the air, as it is
+/// over a 40 mm one. Covered by a taller plate, it then stays at z = 16 and says so, a sealed bore
+/// to z = 13 (pi * 2^2 * 3 = 37.699112 mm^3), never moving 4 mm up to the new top.
+#[test]
+fn a_covered_air_start_in_a_long_plate_stays_and_warns_like_in_a_short_one() {
+    for len in [40.0, 2000.0] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+        run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": "h", "corner": [0, 0, 0], "body_name": "Plate"}));
+        let r = run(&mut s, "solid.hole", json!({"position": [20, 20, 16], "direction": [0, 0, -1], "depth": 3, "diameter": 4, "name": "H"}));
+        assert!(r["note"].as_str().is_some_and(|n| n.contains("6 mm")), "len={len}: {r}");
+        let plate = len * 40.0 * 20.0;
+        change(&mut s, "h", "20 mm");
+        assert!(said(&s, "H").contains("the hole's start is inside the body"), "len={len}: {}", said(&s, "H"));
+        exactly(plate - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+        assert!(solid_at(&s, 20.0, 20.0, 17.0), "len={len}: material over the start stays");
+        assert!(!solid_at(&s, 20.0, 20.0, 15.9) && !solid_at(&s, 20.0, 20.0, 13.1), "len={len}: the bore runs from z = 16");
+        assert!(solid_at(&s, 20.0, 20.0, 12.9), "len={len}: the bore ends at z = 13");
+    }
+    // Half a millimetre over a 40 mm plate is in the air too: the start moves 0.5 mm to the top.
+    let mut s = Session::default();
+    snap_plate(&mut s);
+    let r = run(&mut s, "solid.hole", snap_drill(json!([20, 20, 10.5]), json!(3)));
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("0.5 mm")), "{r}");
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+}
+
+/// The same on a 20 m plate with a radius-1 rod joined along its top: the axis x = 101 only
+/// touches the rod, so the start 10 mm over the plate moves to the plate's top, as on a 200 mm
+/// plate, and drills pi * 1^2 * 3 = 9.424778 mm^3 from there, not from the rod's tangent line.
+#[test]
+fn an_axis_touching_a_rod_on_a_long_plate_starts_on_the_plate_like_on_a_short_one() {
+    for len in [200.0, 20000.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 1, "height": 40, "base": [100, 0, 10.5], "axis": "Y", "operation": "join"}));
+        let before = volume(&mut s);
+        let r = run(&mut s, "solid.hole", json!({"position": [101, 20, 20], "direction": [0, 0, -1], "depth": 3, "diameter": 2, "name": "H"}));
+        assert!(r["note"].as_str().is_some_and(|n| n.contains("10 mm")), "len={len}: {r}");
+        exactly(before - volume(&mut s), pi() * 3.0);
+        assert!(!solid_at(&s, 101.0, 20.0, 7.1) && solid_at(&s, 101.0, 20.0, 6.9), "len={len}: the bore ends at z = 7");
+    }
+}
+
+/// A free start inside the body stays where it was put, and the bore starts there: no run-on
+/// above it cuts the material over it. From z = 5, 3 deep: pi * 2^2 * 3 = 37.699112 mm^3.
+#[test]
+fn a_free_start_inside_the_body_has_no_run_on() {
+    let mut s = Session::default();
+    snap_plate(&mut s);
+    run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(3)));
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [20, 20, 5]}}));
+    assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}", said(&s, "H"));
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    assert!(solid_at(&s, 20.0, 20.0, 5.000_1), "material just above the start stays");
+    assert!(!solid_at(&s, 20.0, 20.0, 4.999_9), "the bore starts at the start");
+}
+
+/// Whether a hole is too shallow to cut is judged on the hole, not on the largest body its axis
+/// meets: 0.01 deep in a 20 m plate removes pi * 2^2 * 0.01 = 0.125664 mm^3, and 0.1 deep in a
+/// 200 m one 1.256637 mm^3, and neither says it removes nothing.
+#[test]
+fn a_shallow_hole_in_a_long_plate_does_not_say_it_removes_nothing() {
+    for (len, depth) in [(20000.0, 0.01), (200000.0, 0.1)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "depth": depth, "diameter": 4, "name": "H"}));
+        let removed = before - volume(&mut s);
+        assert!((removed - pi() * 4.0 * depth).abs() < 1e-4, "len={len}: {removed}");
+        assert!(!said(&s, "H").contains("removes no material"), "len={len}: {}", said(&s, "H"));
+    }
+}
+
+/// An axis that meets an edge without running along it is not said to run along that edge. Down
+/// the plate's side x = 40, square across its top edge, it runs on in the side face: it only
+/// touches the body. Through the corner (40, 40, 10) from outside to outside it meets the body at
+/// that one point. Along the top edge x = 40, z = 10 it does run along an edge. Into the plate
+/// across that edge, (-1, 0, -1) from (50, 20, 20), it enters there: the start moves the
+/// 10 * sqrt(2) = 14.142136 mm to the edge, as a pick on that point starts.
+#[test]
+fn an_axis_crossing_an_edge_is_not_said_to_run_along_it() {
+    let mut s = Session::default();
+    snap_plate(&mut s);
+    run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(3)));
+    let edit = |s: &mut Session, position: Value, direction: Value| {
+        run(s, "timeline.edit", json!({"feature": "H", "set": {"position": position, "direction": direction}}));
+        said(s, "H")
+    };
+    let down_the_side = edit(&mut s, json!([40, 20, 16]), json!([0, 0, -1]));
+    assert!(down_the_side.contains("only touches the body's surface") && !down_the_side.contains("edge"), "{down_the_side}");
+    let corner = edit(&mut s, json!([50, 30, 20]), json!([-1, 1, -1]));
+    assert!(corner.contains("meets the body only at one point") && !corner.contains("runs along"), "{corner}");
+    let along = edit(&mut s, json!([40, 50, 10]), json!([0, -1, 0]));
+    assert!(along.contains("runs along an edge"), "{along}");
+    let into = edit(&mut s, json!([50, 20, 20]), json!([-1, 0, -1]));
+    assert!(!into.contains("edge") && !into.contains("removes no material"), "{into}");
+    let note = run(&mut s, "timeline.inspect", json!({"feature": "H"}))["note"].as_str().unwrap_or_default().to_owned();
+    assert!(note.contains("14.142136 mm"), "{note}");
+}
+
 /// #20424: a hole drilled from a tube's axis out through its wall starts on the bore itself, not
 /// on the bore's display mesh, whose facets lie inside it by their chord: drilled there, the tool
 /// left the material between the facets and the bore. Two Ø4 through holes opposite each other,
@@ -2111,6 +2463,321 @@ fn countersunk_hole_on_plane_tangent_to_cylinder_with_flip_succeeds_across_toler
     }
 }
 
+/// A start 1.5 mm in the air beside a cylinder's side is in the air whatever the cylinder's size:
+/// beside one of radius 10 and one of radius 1000 alike, the start moves the 1.5 mm along the
+/// radial axis (-1, 0, 0) to the side, and the bore of radius 2, 3 deep from there, ends on the
+/// plane x = r - 3. Beside the radius-10 one its volume is the integral over its disc of the
+/// side's height over that plane, 2 sqrt(4 - y^2) (sqrt(r^2 - y^2) - (r - 3)) over y in -2..2
+/// (y = 2 sin t). Grown by 4.5 mm, the side covers the start, which stays 3 mm inside and says
+/// so: the hole was placed in the air.
+#[test]
+fn a_start_in_the_air_beside_a_large_cylinder_moves_to_it_like_beside_a_small_one() {
+    for r in [10.0_f64, 1000.0] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "r", "expression": format!("{r} mm")}));
+        run(&mut s, "solid.cylinder", json!({"radius": "r", "height": 2.0 * r, "body_name": "C"}));
+        let before = volume(&mut s);
+        let reply = run(&mut s, "solid.hole", json!({"position": [r + 1.5, 0, r], "direction": [-1, 0, 0], "depth": 3, "diameter": 4, "name": "H"}));
+        let note = reply["note"].as_str().unwrap_or_default();
+        assert!(note.contains("Start moved 1.5 mm") && note.contains("first face"), "r={r}: {reply}");
+        if r < 100.0 {
+            let n = 20_000;
+            let step = std::f64::consts::PI / n as f64;
+            let expected: f64 = (0..n)
+                .map(|i| {
+                    let t = -std::f64::consts::FRAC_PI_2 + (i as f64 + 0.5) * step;
+                    let y = 2.0 * t.sin();
+                    2.0 * 2.0 * t.cos() * ((r * r - y * y).sqrt() - (r - 3.0)) * 2.0 * t.cos() * step
+                })
+                .sum();
+            let removed = before - volume(&mut s);
+            assert!((removed - expected).abs() < 1e-3, "r={r}: removed {removed} mm^3, expected {expected}");
+        }
+        assert!(!solid_at(&s, r - 2.99, 0.0, r) && solid_at(&s, r - 3.01, 0.0, r), "r={r}: the bore ends at x = r - 3");
+        change(&mut s, "r", &format!("{} mm", r + 4.5));
+        assert!(said(&s, "H").contains("the hole's start is inside the body"), "r={r}: {}", said(&s, "H"));
+    }
+}
+
+/// An axis entering a 0.1 mm sheet at its top edge enters it there however long the sheet is:
+/// down (-1, 0, -1) from 9.5 mm out and 9.5 mm over the edge x = len, z = t, the start moves the
+/// 9.5 sqrt(2) = 13.435029 mm to the edge, on a sheet 40, 400 and (0.5 mm thick) 2000 long. On the
+/// axis 0.03 mm past the edge, inside the sheet, the hole has taken the material.
+#[test]
+fn an_axis_entering_a_thin_sheet_at_an_edge_moves_to_it_on_a_long_sheet_too() {
+    for (len, t, depth) in [(40.0_f64, 0.1_f64, 0.06), (400.0, 0.1, 0.06), (2000.0, 0.5, 0.3)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": t, "corner": [0, 0, 0], "body_name": "S"}));
+        let reply = s.execute(
+            "solid.hole",
+            &json!({"position": [len + 9.5, 20, t + 9.5], "direction": [-1, 0, -1], "depth": depth, "diameter": 4, "name": "H"}),
+        );
+        let note = reply.as_ref().map(|r| r["note"].as_str().unwrap_or_default().to_owned()).map_err(|e| e.to_string());
+        assert!(note.as_ref().is_ok_and(|n| n.contains("Start moved 13.435029 mm")), "len={len}: {note:?}");
+        assert_eq!(said(&s, "H"), "", "len={len}");
+        let past = 0.03 / 2.0_f64.sqrt();
+        assert!(!solid_at(&s, len - past, 20.0, t - past), "len={len}: the hole cuts the sheet past the edge");
+    }
+}
+
+/// A start over a sphere's pole, on the axis through it: the axis enters the sphere straight on at
+/// the pole (0, 0, 20), as 1e-9 mm off it. From z = 25 the start moves 5 mm, from z = 20.5 0.5 mm.
+/// The radius-1 bore, 2 deep from the pole, removes the cap over z = 18 within radius 1: the
+/// integral of 2 pi rho (sqrt(400 - rho^2) - 18) over rho in 0..1,
+/// 2 pi / 3 (8000 - 399^1.5) - 18 pi = 6.2439 mm^3.
+#[test]
+fn an_axis_through_a_spheres_pole_moves_to_the_pole() {
+    let expected = 2.0 * pi() / 3.0 * (8000.0 - 399.0_f64.powf(1.5)) - 18.0 * pi();
+    for (x, z, moved) in [(0.0, 25.0, "Start moved 5 mm"), (0.0, 20.5, "Start moved 0.5 mm"), (1e-9, 25.0, "Start moved 5 mm")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "S"}));
+        let before = volume(&mut s);
+        let reply = s.execute("solid.hole", &json!({"position": [x, 0, z], "direction": [0, 0, -1], "depth": 2, "diameter": 2, "name": "H"}));
+        let note = reply.as_ref().map(|r| r["note"].as_str().unwrap_or_default().to_owned()).map_err(|e| e.to_string());
+        assert!(note.as_ref().is_ok_and(|n| n.contains(moved)), "({x}, {z}): {note:?}");
+        let removed = before - volume(&mut s);
+        assert!((removed - expected).abs() < 1e-3, "({x}, {z}): removed {removed} mm^3, expected {expected}");
+    }
+}
+
+/// A start in the plane of an L-shaped top face, in its notch: the face's outline does not hold it
+/// (the hull of its corners does), so it is on no face. Without a direction it is refused; down
+/// the axis through the notch meets no face, so it is refused too. Over the mouth of a through
+/// bore (radius 2, pi 4 10 = 125.66 mm^3) in the same face a start still counts as on the face,
+/// and a wider hole there cuts.
+#[test]
+fn a_start_in_the_notch_of_an_l_shaped_face_is_not_on_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "L"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [20, 20, -5], "operation": "cut"}));
+    let v0 = volume(&mut s);
+    exactly(v0, 40.0 * 40.0 * 10.0 - 20.0 * 20.0 * 10.0);
+    for p in [json!({"position": [30, 30, 10], "diameter": 4}), json!({"position": [30, 30, 10], "direction": [0, 0, -1], "depth": 3, "diameter": 4})]
+    {
+        let e = s.execute("solid.hole", &p).map(|r| r.to_string()).map_err(|e| e.to_string());
+        assert!(e.as_ref().is_err_and(|e| e.contains("is not on a face of a body")), "{p}: {e:?}");
+    }
+    exactly(volume(&mut s), v0);
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": 4}));
+    let v1 = volume(&mut s);
+    exactly(v0 - v1, pi() * 4.0 * 10.0);
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": 8, "depth": 2}));
+    assert!(volume(&mut s) < v1, "the wider hole cuts round the bore");
+}
+
+/// Whether a start is on a face is decided where the bodies are placed, not where their
+/// component's definition puts them. Part's 40 x 40 x 10 Plate, moved 100 mm along x: with the
+/// design active, (20, 20, 10), where the Plate's top would be unmoved, is in the air, so a hole
+/// there is refused and nothing is cut, and (120, 20, 10) on the moved top drills pi 2^2 3. With
+/// Part active and a 20 mm Tall block of the design at the origin, (120, 20, 20) is 10 mm over the
+/// moved Plate, in the air: it is refused, though in Part's frame it is (20, 20, 20), the top of
+/// the Tall block in the design's.
+#[test]
+fn a_start_is_on_a_face_where_a_moved_components_body_is_placed() {
+    for tall in [false, true] {
+        let mut s = Session::default();
+        if tall {
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Tall"}));
+        }
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+        if !tall {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let v0 = volume(&mut s);
+        let air = if tall { json!([120, 20, 20]) } else { json!([20, 20, 10]) };
+        let e = s.execute("solid.hole", &json!({"position": air, "diameter": 4, "depth": 3})).map(|r| r.to_string()).map_err(|e| e.to_string());
+        assert!(e.as_ref().is_err_and(|e| e.contains("is not on a face of a body")), "tall={tall}: {e:?}");
+        exactly(volume(&mut s), v0);
+        if !tall {
+            run(&mut s, "solid.hole", json!({"position": [120, 20, 10], "diameter": 4, "depth": 3}));
+            exactly(v0 - volume(&mut s), pi() * 4.0 * 3.0);
+        }
+    }
+}
+
+/// Whether a start is on a face is decided on the exact surface by fixed lengths, the same for
+/// every part size: swept over parts 10 to 5000 across, a plate's top, a cylinder's side, a
+/// cone's side and a sphere, each drilled square into the face by a Ø4 × 3 hole from a start `d`
+/// off the face:
+/// - 1e-7 off either way is within the model's tolerance, on the face: it starts there silently;
+/// - inside a convex curved face by 1e-4 or 1e-2 mm (within the 0.025 mm band a pick on its
+///   display facets lies in) it starts on the exact surface and its note says it moved `d`;
+///   inside the plate by as little it is in the material and refused, and so it is beside a
+///   face that bends away from the material, whose facet chords lie in the air: a bore of R5 or
+///   R20 in a block, and the inner side of a torus (a saddle), while the torus's outer side,
+///   convex, takes the band;
+/// - inside by 0.5 or 3 mm it is in the material and refused, whatever the size or the face;
+/// - in the air by 1e-3 or 3 mm it is not taken by the band: it moves along the axis to the face
+///   and its note says how far.
+///
+/// Every hole that is made starts on the exact surface and its bore ends 3 deep from there.
+#[test]
+fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
+    let (c25, s25) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+    // (kind, the commands that make the solid, a point on the face, the unit direction square
+    // into the material there, whether the face is convex towards the material there)
+    let mut cases: Vec<(String, Vec<Value>, Vec3, Vec3, bool)> = Vec::new();
+    for size in [10.0_f64, 200.0, 1000.0, 5000.0] {
+        let half = size / 2.0;
+        let kinds: [(&str, Value, Vec3, Vec3); 4] = [
+            (
+                "plane",
+                json!({"cmd": "solid.box", "length": size, "width": size, "height": size, "corner": [0, 0, 0]}),
+                Vec3::new(half, half, size),
+                Vec3::new(0.0, 0.0, -1.0),
+            ),
+            ("cylinder", json!({"cmd": "solid.cylinder", "radius": half, "height": size}), Vec3::new(half, 0.0, half), Vec3::new(-1.0, 0.0, 0.0)),
+            // Radius size/2 at z = 0 to size/4 at z = size: radius 3 size/8 at mid-height. The
+            // axis is square to the cone's axis, so a start `d` along it from the side is `d`
+            // from where the axis meets the side.
+            (
+                "cone",
+                json!({"cmd": "solid.cone", "radius": half, "top_radius": size / 4.0, "height": size}),
+                Vec3::new(3.0 * size / 8.0, 0.0, half),
+                Vec3::new(-1.0, 0.0, 0.0),
+            ),
+            (
+                "sphere",
+                json!({"cmd": "solid.sphere", "radius": half, "center": [0, 0, 0]}),
+                Vec3::new(c25, 0.0, s25) * half,
+                Vec3::new(-c25, 0.0, -s25),
+            ),
+        ];
+        for (kind, solid, face, dir) in kinds {
+            cases.push((format!("{kind} {size} across"), vec![solid], face, dir, kind != "plane"));
+        }
+    }
+    // A bore in a block 100 x 100 x 40: the block with a cylinder 60 tall cut from it.
+    for r in [5.0_f64, 20.0] {
+        let block = json!({"cmd": "solid.box", "length": 100, "width": 100, "height": 40, "corner": [-50, -50, 0], "body_name": "Block"});
+        let tool = json!({"cmd": "solid.cylinder", "radius": r, "height": 60, "base": [0, 0, -10], "body_name": "Tool"});
+        let cut = json!({"cmd": "solid.combine", "target": "Block", "tools": ["Tool"], "operation": "cut"});
+        cases.push((format!("bore R{r}"), vec![block, tool, cut], Vec3::new(r, 0.0, 20.0), Vec3::new(1.0, 0.0, 0.0), false));
+    }
+    // A torus R20 r5 about z: its inner side bends away from the material round the ring (a
+    // saddle), its outer side round the material both ways.
+    let torus = json!({"cmd": "solid.torus", "major": 20, "minor": 5});
+    cases.push(("torus inner side".into(), vec![torus.clone()], Vec3::new(15.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), false));
+    cases.push(("torus outer side".into(), vec![torus], Vec3::new(25.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), true));
+    for (kind, solids, face, dir, convex) in &cases {
+        for (off, expect) in [
+            (1e-7, "on"),
+            (-1e-7, "on"),
+            (1e-4, if *convex { "moved" } else { "in" }),
+            (1e-2, if *convex { "moved" } else { "in" }),
+            (0.5, "in"),
+            (3.0, "in"),
+            (-1e-3, "moved"),
+            (-3.0, "moved"),
+        ] {
+            let what = format!("{kind}, start {off} mm inside");
+            let mut s = Session::default();
+            for solid in solids {
+                let mut solid = solid.clone();
+                let cmd = solid.as_object_mut().and_then(|o| o.remove("cmd")).unwrap();
+                run(&mut s, cmd.as_str().unwrap(), solid);
+            }
+            let start = *face + *dir * off;
+            let hole = json!({"position": [start.x, start.y, start.z], "direction": [dir.x, dir.y, dir.z], "diameter": 4, "depth": 3, "name": "H"});
+            match s.execute("solid.hole", &hole) {
+                Err(e) => {
+                    assert_eq!(expect, "in", "{what}: refused: {e}");
+                    assert!(e.to_string().contains("is not on a face of a body"), "{what}: {e}");
+                }
+                Ok(reply) => {
+                    assert_ne!(expect, "in", "{what}: accepted ({reply}), so a start in the material was taken onto the face");
+                    assert_eq!(said(&s, "H"), "", "{what}");
+                    let note = reply["note"].as_str().unwrap_or_default();
+                    if expect == "on" {
+                        assert!(note.is_empty(), "{what}: {reply}");
+                    } else {
+                        assert!(note.contains(&format!("Start moved {} mm", off.abs())), "{what}: {reply}");
+                    }
+                    let (empty, solid) = (*face + *dir * 2.99, *face + *dir * 3.01);
+                    assert!(!solid_at(&s, empty.x, empty.y, empty.z) && solid_at(&s, solid.x, solid.y, solid.z), "{what}: the bore ends 3 deep");
+                    run(&mut s, "timeline.suppress", json!({"feature": "H"}));
+                    let f = s.doc.find_feature("H").unwrap().clone();
+                    let at = solidcraft_doc::hole_start(&s.model.state(), &f, start, *dir);
+                    assert!(at.dist(*face) < 1e-6, "{what}: the hole starts at {at:?}, not on the face at {face:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A pocket 4 x 4 x 2 cut from the top (z = 0) of a 10 x 10 x 10 block (z -10..0), then a drilled
+/// hole d1.5, depth 2.3, tip 118 degrees at (0, 0, z0) pointing down; the volume it removes.
+fn pocket_hole_removed(z0: f64, extra: Value) -> (f64, Value) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, -10], "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "pk"}));
+    run(&mut s, "sketch.line", json!({"points": [[-2, -2], [2, -2], [2, 2], [-2, 2], [-2, -2]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "pk", "operation": "cut", "distance": 2, "direction": "negative", "name": "pocket"}));
+    let before = volume(&mut s);
+    let mut params = json!({"position": [0, 0, z0], "direction": [0, 0, -1], "diameter": 1.5, "type": "drilled", "depth": 2.3, "tip_angle": "118 deg", "name": "h"});
+    if let (Some(p), Some(e)) = (params.as_object_mut(), extra.as_object()) {
+        p.extend(e.clone());
+    }
+    let reply = run(&mut s, "solid.hole", params);
+    (before - volume(&mut s), reply)
+}
+
+/// The case from the hole-start-over-an-opening report, with default options: a start in the
+/// plane of the top face, over the pocket's mouth, starts there, not on the floor. From z = 0 the
+/// drill passes 2 mm of air to the floor, then cuts 0.3 mm of the d1.5 bore and the 118 degree
+/// tip: pi r^2 0.3 + pi r^2 (r / tan 59 degrees) / 3 with r = 0.75 (0.795595850 mm3). Before the
+/// fix it started on the floor and removed pi r^2 2.3 + tip (4.329887586 mm3).
+#[test]
+fn a_hole_over_a_pockets_mouth_starts_in_the_plane_of_the_face_not_on_the_floor() {
+    let r = 0.75_f64;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let from_position = pi() * r * r * 0.3 + tip;
+    let (removed, reply) = pocket_hole_removed(0.0, json!({}));
+    assert!((removed - from_position).abs() < 1e-6, "removed {removed}, expected {from_position}");
+    assert!(reply["note"].is_null(), "{reply}");
+}
+
+/// `from_position` gives the same hole over the mouth, and a hole on the floor is the full one.
+#[test]
+fn a_hole_from_its_position_over_a_pockets_mouth_and_one_on_the_floor_are_unchanged() {
+    let r = 0.75_f64;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let (removed, _) = pocket_hole_removed(0.0, json!({"from_position": true}));
+    assert!((removed - (pi() * r * r * 0.3 + tip)).abs() < 1e-6, "{removed}");
+    let (removed, _) = pocket_hole_removed(-2.0, json!({}));
+    assert!((removed - (pi() * r * r * 2.3 + tip)).abs() < 1e-6, "{removed}");
+}
+
+/// A start truly in the air above the top face (z = 1) still moves down along the axis to the
+/// first face it meets: over the mouth that is the floor at z = -2, 3 mm below, and it says so.
+#[test]
+fn a_hole_in_the_air_above_a_pockets_mouth_still_snaps_to_the_first_face() {
+    let r = 0.75_f64;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let (removed, reply) = pocket_hole_removed(1.0, json!({}));
+    assert!((removed - (pi() * r * r * 2.3 + tip)).abs() < 1e-6, "{removed}");
+    let note = reply["note"].as_str().expect("the snap is reported");
+    assert!(note.contains("3 mm") && note.contains("first face"), "{note}");
+}
+
+/// A start in the plane of the top face but outside its outer loop (past the block's edge) keeps
+/// today's behaviour: it is not on a face, and it is refused.
+#[test]
+fn a_hole_in_the_plane_of_a_face_but_outside_its_outline_is_not_on_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, -10], "body_name": "B"}));
+    let params = json!({"position": [8, 0, 0], "direction": [0, 0, -1], "diameter": 1.5, "type": "drilled", "depth": 2.3, "name": "h"});
+    let before = volume(&mut s);
+    let outcome = s.execute("solid.hole", &params);
+    match outcome {
+        Err(e) => assert!(e.to_string().contains("not on a face"), "{e}"),
+        Ok(v) => assert!(v["note"].is_null() && (before - volume(&mut s)).abs() < 1e-9, "{v}"),
+    }
+}
+
 /// A 20 x 20 x 10 plate (top face at z = 10) with a Ø4 hole at (10, 10) drilled straight down,
 /// `extra` set over its parameters: the plate and the hole's feature (#21556).
 fn plate_with_hole(extra: Value) -> Session {
@@ -2180,10 +2847,11 @@ fn a_counterbore_measured_from_its_position_counts_its_depth_from_there() {
     assert!((removed_by(&mut s) - expected).abs() < 0.05, "{} against {expected}", removed_by(&mut s));
 }
 
-/// A depth that ends at or above the face the hole enters drills nothing, and says why; a position
-/// off the face is refused unless the depth is measured from it; `measure_from` takes two values.
+/// A depth that ends at or above the face the hole enters drills nothing, and says why; a start in
+/// the air above the face, measured from the entry face, moves 3 mm down the axis to the face and
+/// says so; `measure_from` takes two values.
 #[test]
-fn a_hole_measured_from_its_position_is_refused_where_it_would_not_enter() {
+fn an_air_start_snaps_to_the_entry_face_and_a_position_depth_ending_above_it_is_refused() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Plate"}));
     let high = json!({"position": [10, 10, 15], "direction": [0, 0, -1], "diameter": 4, "depth": 4, "measure_from": "position", "name": "Hole"});
@@ -2195,7 +2863,11 @@ fn a_hole_measured_from_its_position_is_refused_where_it_would_not_enter() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Plate"}));
     let off_face = json!({"position": [10, 10, 13], "direction": [0, 0, -1], "diameter": 4, "depth": 5});
-    assert!(s.execute("solid.hole", &off_face).is_err(), "off the face, measured from the entry face");
+    // The start at z = 13 is 3 mm over the plate's top (z = 10): it moves 3 mm to the face, the
+    // note says so, and the Ø4 bore, 5 deep from the face, removes pi * 2^2 * 5 = 62.831853 mm^3.
+    let reply = run(&mut s, "solid.hole", off_face);
+    assert!(reply["note"].as_str().is_some_and(|n| n.contains("Start moved 3 mm")), "{reply}");
+    assert!((removed_by(&mut s) - std::f64::consts::PI * 4.0 * 5.0).abs() < 1e-5, "{}", removed_by(&mut s));
     let wrong = json!({"position": [10, 10, 10], "diameter": 4, "depth": 5, "measure_from": "face"});
     let e = s.execute("solid.hole", &wrong).unwrap_err().to_string();
     assert!(e.contains("measure_from"), "{e}");
@@ -2893,4 +3565,89 @@ fn opposite_bore_wall_sharing_entry_region_stays_uncut() {
     assert!(!solid_at(&s, 3.0, 4.2, 300.0) && !solid_at(&s, 3.0, -4.2, 300.0), "entry lips must be open");
     assert!(!solid_at(&s, 7.0, 0.0, 300.0), "hole bore must be drilled into entry wall");
     assert!(solid_at(&s, -5.5, 0.0, 300.0), "opposite bore wall must stay uncut");
+}
+
+// A start in the air within a hair of the face behind an axis that points away from it starts on
+// that face (the part is 20 x 20 x 10, top at z = 10; a Ø4 hole, radius 2, depth 5, at (10, 10)).
+
+fn plate_with_cap() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part", "body_name": "Part"}));
+    // The cap spans z = 12 to 17 over x, y = 5 to 15: a face 2 above the plate, in the axis's way.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "center": [10, 10, 14.5], "operation": "new", "body_name": "Cap"}));
+    s
+}
+
+/// 0.02 above the top face, the axis pointing up: the start moves down onto the face, 0.02 mm, and
+/// says so; the hole keeps its direction and removes nothing from the plate. Tilted 0.3 from the
+/// axis it removes only the wedge under its start, 2/3 r^3 tan = 2/3 * 8 * 0.3 = 1.6 mm³, which is
+/// the value of a start exactly on the face, so the start did move onto it.
+#[test]
+fn an_air_start_within_the_band_behind_a_face_snaps_onto_it_and_says_so() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
+    let hole = |dir: [f64; 3], name: &str| json!({"position": [10, 10, 10.02], "direction": dir, "diameter": 4, "depth": 5, "name": name});
+    let reply = run(&mut s, "solid.hole", hole([0.0, 0.0, 1.0], "Up"));
+    assert!(reply["note"].as_str().unwrap_or_default().contains("Start moved 0.02 mm"), "{reply}");
+    assert!(said(&s, "Up").contains("no material"), "{}", said(&s, "Up"));
+    assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "removed {}", BOX_VOLUME - volume(&mut s));
+    run(&mut s, "timeline.suppress", json!({"feature": "Up"}));
+    run(&mut s, "solid.hole", hole([0.3, 0.0, 1.0], "Tilted"));
+    let wedge = 2.0 / 3.0 * 8.0 * 0.3;
+    assert!((BOX_VOLUME - volume(&mut s) - wedge).abs() < 0.02, "removed {}", BOX_VOLUME - volume(&mut s));
+}
+
+/// The face behind the start, within the band, is the one the hole starts on, not a nearer-looking
+/// face further ahead: with a cap 2 above the plate, the bore starts on the plate at z = 10, runs
+/// through the air to the cap's underside at z = 12 and cuts it 3 deep (z = 12 to 15):
+/// pi * 2^2 * 3 = 37.70 mm³, the plate keeps all of its volume. Past the band (0.1 above, so the
+/// start is in the air by intent) it starts on the first face its axis enters, the cap's underside
+/// 1.9 further, and cuts it the full 5: pi * 2^2 * 5 = 62.83 mm³.
+#[test]
+fn a_face_behind_within_the_band_wins_over_a_face_ahead_and_past_it_does_not() {
+    let whole = 4000.0 + 500.0;
+    let mut near = plate_with_cap();
+    run(&mut near, "solid.hole", json!({"position": [10, 10, 10.02], "direction": [0, 0, 1], "diameter": 4, "depth": 5, "name": "Hole"}));
+    let taken = whole - volume(&mut near);
+    assert!((taken - pi() * 4.0 * 3.0).abs() < 0.05, "within the band removed {taken}");
+    assert!(solid_at(&near, 10.0, 10.0, 9.0), "the plate is not drilled");
+    let mut far = plate_with_cap();
+    let reply = run(&mut far, "solid.hole", json!({"position": [10, 10, 10.1], "direction": [0, 0, 1], "diameter": 4, "depth": 5, "name": "Hole"}));
+    let taken = whole - volume(&mut far);
+    assert!((taken - pi() * 4.0 * 5.0).abs() < 0.05, "past the band removed {taken}");
+    assert!(reply["note"].as_str().unwrap_or_default().contains("Start moved 1.9 mm"), "{reply}");
+}
+
+/// A hole saved before a direction was kept (`mirror_outward`) whose start is in the air mirrors
+/// the direction into the face behind it, and builds without an error or a warning, as it did:
+/// down from the plate's top, pi * 2^2 * 5 = 62.83 mm³ out of the plate, the cap above untouched.
+#[test]
+fn a_saved_hole_with_an_air_start_mirrors_into_the_face_behind_it_and_builds_silently() {
+    let mut now = plate_with_cap();
+    run(&mut now, "solid.hole", json!({"position": [10, 10, 10.01], "direction": [0, 0, 1], "diameter": 4, "depth": 5, "name": "Hole"}));
+    let made_now: Value = serde_json::from_str(&now.doc.to_json()).unwrap();
+    let mut old = saved_as(&made_now, LAST_FORMAT_WITHOUT_THE_CHANGE);
+    assert_eq!(said(&old, "Hole"), "");
+    let taken = 4000.0 + 500.0 - volume(&mut old);
+    assert!((taken - pi() * 4.0 * 5.0).abs() < 0.05, "removed {taken}");
+    assert!(!solid_at(&old, 10.0, 10.0, 7.5), "the bore is in the plate");
+    assert!(solid_at(&old, 10.0, 10.0, 14.5), "the cap above is whole");
+}
+
+/// An edit that names no direction keeps the one a saved (`mirror_outward`) hole stores: it stays
+/// as drilled, pi * 3^2 * 5 = 141.37 mm³ at the new Ø6, flag kept. A hole made now has no such
+/// flag and no old drilling to keep: an edit that names no direction is a new hole with the
+/// default direction, which from a start in the air is refused as creating it is, and the hole
+/// stays as it was.
+#[test]
+fn an_edit_naming_no_direction_keeps_the_stored_one_only_for_a_saved_hole() {
+    let params = json!({"position": [10, 10, 10.01], "diameter": 6, "depth": 5, "name": "Hole"});
+    let mut saved = saved_away_hole();
+    run(&mut saved, "timeline.redefine", json!({"feature": "Hole", "command": "solid.hole", "params": params.clone()}));
+    assert!((BOX_VOLUME - volume(&mut saved) - pi() * 9.0 * 5.0).abs() < 0.05, "removed {}", BOX_VOLUME - volume(&mut saved));
+    assert!(saved.doc.to_json().contains("mirror_outward"));
+    let mut now = box_with_hole_going([0.0, 0.0, 1.0]);
+    let e = now.execute("timeline.redefine", &json!({"feature": "Hole", "command": "solid.hole", "params": params})).unwrap_err().to_string();
+    assert!(e.contains("is not on a face of a body"), "{e}");
+    assert!((volume(&mut now) - BOX_VOLUME).abs() < 1e-6, "the refused edit changed the hole");
 }

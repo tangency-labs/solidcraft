@@ -504,9 +504,6 @@ impl State<'_> {
             _ => self.round(c).1,
         }
     }
-    fn ends(&self, c: usize) -> Option<(usize, usize)> {
-        self.sk.curves.get(c)?.kind.ends()
-    }
     /// Length along an arc (counter-clockwise from its start).
     fn arc_length(&self, c: usize) -> f64 {
         match self.sk.curves.get(c).map(|c| &c.kind) {
@@ -917,19 +914,15 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             out.push(wrap_angle(ang - target) * scale.max(1e-6));
         }
         Smooth { a, b } => {
-            let shared = match (s.ends(a), s.ends(b)) {
-                (Some((a0, a1)), Some((b0, b1))) => [a0, a1].into_iter().find(|x| *x == b0 || *x == b1),
-                _ => None,
-            };
-            let Some(p) = shared else {
+            let Some((pa, pb)) = s.sk.smooth_ends(a, b) else {
                 out.extend([0.0, 0.0, 0.0]);
                 return;
             };
-            match (s.tangent_at(a, p), s.tangent_at(b, p)) {
+            match (s.tangent_at(a, pa), s.tangent_at(b, pb)) {
                 (Some(u), Some(v)) => out.push(u.cross(v) * 10.0),
                 _ => out.push(0.0),
             }
-            let k = s.curvature_at(a, p) - s.curvature_at(b, p);
+            let k = s.curvature_at(a, pa) - s.curvature_at(b, pb);
             out.extend([k.x * 100.0, k.y * 100.0]);
         }
         ArcLength { c, value } => out.push(s.arc_length(c) - value),
