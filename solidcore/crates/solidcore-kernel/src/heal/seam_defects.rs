@@ -252,7 +252,12 @@ pub fn heal_seam_defects(k: &mut Kernel, b: &mut Brep) -> Result<SeamDefectHeale
 
         match try_heal_periodic_face(k, b, f, defect)? {
             Ok(applied) => match applied {
-                AppliedEdit::Rotated => out.rotated_faces.push(f),
+                AppliedEdit::Extended => {
+                    out.extended_wound_faces.push(f);
+                }
+                AppliedEdit::Rotated => {
+                    out.rotated_faces.push(f);
+                }
                 AppliedEdit::Split(created) => {
                     for &nf in &created {
                         out.created_faces.push((nf, f));
@@ -260,7 +265,9 @@ pub fn heal_seam_defects(k: &mut Kernel, b: &mut Brep) -> Result<SeamDefectHeale
                     out.split_faces.push((f, created));
                 }
             },
-            Err(refusal) => out.refused_faces.push((f, refusal)),
+            Err(refusal) => {
+                out.refused_faces.push((f, refusal));
+            }
         }
     }
 
@@ -287,6 +294,7 @@ impl FaceDefect {
 }
 
 enum AppliedEdit {
+    Extended,
     Rotated,
     Split(Vec<FaceId>),
 }
@@ -566,6 +574,14 @@ fn try_heal_periodic_face(
         .clone();
     let dirs = periodic_dirs_for(k, &surface)?;
     if dirs.is_empty() {
+        if defect.vertex_missing {
+            if let Some(res) = try_heal_non_periodic_near_closed_face(k, b, f, &surface, &snap)? {
+                return Ok(match res {
+                    Ok(()) => Ok(AppliedEdit::Extended),
+                    Err(why) => Err(SeamDefectRefusal::ValidationFailed(why)),
+                });
+            }
+        }
         return Ok(Err(SeamDefectRefusal::UnsupportedSurface));
     }
 
@@ -584,20 +600,25 @@ fn try_heal_periodic_face(
             };
             match try_commit_replace(k, b, f, rotated, &snap)? {
                 Ok(()) => return Ok(Ok(AppliedEdit::Rotated)),
-                Err(why) => last_failure = Some(why),
+                Err(why) => {
+                    last_failure = Some(why);
+                }
             }
         }
     }
 
     // 2. If rotation did not resolve the defect (for example a full 360° band missing a seam
-    // edge or crossing a seam), try splitting cleanly at the seam.
+    // edge, crossing a seam, or carrying a near-miss seam edge), try splitting cleanly at the seam.
     if defect.seam.crossed != SurfParamType::Neither
         || defect.seam.missing != SurfParamType::Neither
+        || defect.seam.near_miss != SurfParamType::Neither
         || defect.vertex_missing
     {
         match try_commit_split(k, b, f, &snap)? {
             Ok(created) => return Ok(Ok(AppliedEdit::Split(created))),
-            Err(why) => last_failure = Some(why),
+            Err(why) => {
+                last_failure = Some(why);
+            }
         }
         // Try rotating away from boundary vertices first, then splitting at the seam.
         for &dir in &dirs {
@@ -608,7 +629,9 @@ fn try_heal_periodic_face(
                 };
                 match try_commit_replace_and_split(k, b, f, rotated, &snap)? {
                     Ok(created) => return Ok(Ok(AppliedEdit::Split(created))),
-                    Err(why) => last_failure = Some(why),
+                    Err(why) => {
+                        last_failure = Some(why);
+                    }
                 }
             }
         }
@@ -629,6 +652,103 @@ fn periodic_dirs_for(k: &Kernel, surface: &Surface) -> Result<Vec<SurfParamType>
         }
     }
     Ok(dirs)
+}
+
+fn try_heal_non_periodic_near_closed_face(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    surface: &Surface,
+    snap: &ToleranceSnapshot,
+) -> Result<Option<std::result::Result<(), String>>> {
+    let SurfaceKind::BSpline(bs) = surface.kind() else {
+        return Ok(None);
+    };
+    let nat = surface.natural_uv_domain_with_nurb(k)?;
+    let (mut missing_u, mut missing_v) = (false, false);
+    for l in fp2::loops(b, f, false, None)? {
+        let Some(lu) = b.loop_(l)?.loopuse else {
+            continue;
+        };
+        for vu in lu1::vertexuses(b, lu, None)?.into_iter().flatten() {
+            let m = vertexuse::is_sector_missing_seam(k, b, vu, true)?;
+            missing_u |= m.u;
+            missing_v |= m.v;
+        }
+    }
+    let mut expand_dirs = Vec::new();
+    for (dir, flagged) in [(SurfParamType::U, missing_u), (SurfParamType::V, missing_v)] {
+        if flagged
+            && !surface.is_closed(k, &nat, dir, None, false)?.0
+            && !surface.is_periodic(k, &nat, dir)?
+        {
+            expand_dirs.push(dir);
+        }
+    }
+    if expand_dirs.is_empty() {
+        return Ok(None);
+    }
+    let old_uv = b.face(f)?.uv_domain;
+    let face_tol = fp2::tolerance(b, f)?;
+    let tol_3d = face_tol.max(crate::surface::surface::p1::zone_tol_3d(k, surface)?);
+    let mut expanded = bs.clone();
+    for dir in expand_dirs {
+        let ivl = if dir == SurfParamType::U {
+            nat.u_interval()
+        } else {
+            nat.v_interval()
+        };
+        let span = ivl.length();
+        if !(span > 0.0 && span.is_finite()) {
+            return Ok(None);
+        }
+        let dir_vec = if dir == SurfParamType::U {
+            crate::geom::vector2d::Vec2::new(1.0, 0.0)
+        } else {
+            crate::geom::vector2d::Vec2::new(0.0, 1.0)
+        };
+        let mid_v = old_uv.v_interval().evaluate(0.5);
+        let mid_u = old_uv.u_interval().evaluate(0.5);
+        let mut max_tol_2d = 0.0_f64;
+        for sample_u in [ivl.min(), mid_u, ivl.max()] {
+            for sample_v in [old_uv.v_interval().min(), mid_v, old_uv.v_interval().max()] {
+                let uv = Point2::new(sample_u, sample_v);
+                if let Ok(t2d) =
+                    crate::surface::surface::p1::map_to_2d_dir(k, tol_3d, uv, dir_vec, surface)
+                {
+                    if t2d.is_finite() {
+                        max_tol_2d = max_tol_2d.max(t2d);
+                    }
+                }
+            }
+        }
+        let pad = (2.0 * max_tol_2d).max(0.5 * span).min(100.0 * span);
+        if expanded
+            .expand_boundary_span_ruled(ivl.min() - pad, dir)
+            .is_err()
+            || expanded
+                .expand_boundary_span_ruled(ivl.max() + pad, dir)
+                .is_err()
+        {
+            return Ok(None);
+        }
+    }
+    let new_surface = Surface::from(expanded);
+    for iu in 0..=4 {
+        let u = old_uv.u_interval().evaluate(f64::from(iu) / 4.0);
+        for iv in 0..=4 {
+            let v = old_uv.v_interval().evaluate(f64::from(iv) / 4.0);
+            let uv = Point2::new(u, v);
+            let p_old = surface.evaluate_point(k, uv)?;
+            let p_new = new_surface.evaluate_point(k, uv)?;
+            if p_old.distance(p_new) > 1e-6 {
+                return Ok(Some(Err(
+                    "extended surface drifted on trimmed domain".into()
+                )));
+            }
+        }
+    }
+    Ok(Some(try_commit_replace(k, b, f, new_surface, snap)?))
 }
 
 fn try_commit_replace(
@@ -804,6 +924,13 @@ fn split_face_cleanly(
                 None,
                 &|o: HealLoopHandle| o.as_topology(),
             )?;
+            let mut seams = Vec::new();
+            for &e in &split.edges {
+                if b.edge(e).is_ok() {
+                    fp1::store_imported_seam_curve(k, b, e, env)?;
+                    seams.push(e);
+                }
+            }
             if face_missing_any_trim(b, f)? {
                 fp3::create_uv_trim_curves_notified(k, b, f, false, None, Some(env))?;
             }
@@ -812,6 +939,13 @@ fn split_face_cleanly(
                     fp3::create_uv_trim_curves_notified(k, b, nf, false, None, Some(env))?;
                 }
             }
+            let mut all_faces = vec![f];
+            for &nf in &split.faces {
+                if b.face(nf).is_ok() && !all_faces.contains(&nf) {
+                    all_faces.push(nf);
+                }
+            }
+            fp1::normalize_split_seam_trims(k, b, &all_faces, &mut seams, false)?;
             Ok(split.faces)
         })();
         k.caches.refit_raising_trims.set(prev_refit);
@@ -841,7 +975,7 @@ fn candidate_gap_midpoints(
     dir: SurfParamType,
 ) -> Result<Vec<f64>> {
     let Some(frame) = analytic_frame(surface, dir) else {
-        return Ok(Vec::new());
+        return bspline_gap_midpoints(k, b, f, surface, dir);
     };
     let face_tol = fp2::tolerance(b, f)?;
     let mut spans = Vec::new();
@@ -889,15 +1023,156 @@ fn candidate_gap_midpoints(
     Ok(gaps.into_iter().map(|(_, mid)| mid).collect())
 }
 
+fn param_coord(uv: Point3, dir: SurfParamType) -> f64 {
+    if dir == SurfParamType::U {
+        uv.x
+    } else {
+        uv.y
+    }
+}
+
+fn param_deriv_len(k: &Kernel, surface: &Surface, uv: Point2, dir: SurfParamType) -> Result<f64> {
+    let (_, du, dv) = surface.evaluate_1st_derivatives(k, uv, true, true)?;
+    Ok(if dir == SurfParamType::U {
+        du.length()
+    } else {
+        dv.length()
+    })
+}
+
+fn bspline_gap_midpoints(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    surface: &Surface,
+    dir: SurfParamType,
+) -> Result<Vec<f64>> {
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+        return Ok(Vec::new());
+    }
+    let nat = surface.natural_uv_domain_with_nurb(k)?;
+    if !surface.is_closed(k, &nat, dir, None, false)?.0 {
+        return Ok(Vec::new());
+    }
+    let ivl = if dir == SurfParamType::U {
+        nat.u_interval()
+    } else {
+        nat.v_interval()
+    };
+    let (a, b_dom) = (ivl.min(), ivl.max());
+    let period = b_dom - a;
+    if !(period > 0.0 && period.is_finite()) {
+        return Ok(Vec::new());
+    }
+    let face_tol = fp2::tolerance(b, f)?;
+    let mut spans = Vec::new();
+    for l in fp2::loops(b, f, false, None)? {
+        let Some(lu) = b.loop_(l)?.loopuse else {
+            continue;
+        };
+        for eu in lu1::edgeuses(b, lu, None, None)? {
+            let Some(e) = eu1::edge(b, eu)? else {
+                continue;
+            };
+            let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+                return Ok(Vec::new());
+            };
+            let pad_tol = b.edge(e)?.tolerance.max(face_tol);
+            let tiv = trim.natural_interval();
+            let mut last: Option<f64> = None;
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for s in 0..=MIN_EDGE_SAMPLES {
+                let t = tiv.min() + tiv.length() * (s as f64 / MIN_EDGE_SAMPLES as f64);
+                let uv = trim.evaluate_point(k, t)?;
+                let param = param_coord(uv, dir);
+                let deriv = param_deriv_len(k, surface, Point2::new(uv.x, uv.y), dir)?;
+                let pad = if deriv > 1e-9 {
+                    (pad_tol / deriv).min(0.25 * period)
+                } else {
+                    0.0
+                };
+                let unwrapped = match last {
+                    Some(prev) => prev + wrap_by(param - prev, period),
+                    None => param,
+                };
+                lo = lo.min(unwrapped - pad);
+                hi = hi.max(unwrapped + pad);
+                last = Some(unwrapped);
+            }
+            if lo.is_finite() && hi.is_finite() && lo <= hi {
+                spans.push([lo, hi]);
+            }
+        }
+    }
+    let gaps = gaps_in_period(&spans, a, b_dom);
+    Ok(gaps.into_iter().map(|(_, mid)| mid).collect())
+}
+
+fn bspline_vertex_clear_midpoints(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    surface: &Surface,
+    dir: SurfParamType,
+) -> Result<Vec<f64>> {
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+        return Ok(Vec::new());
+    }
+    let nat = surface.natural_uv_domain_with_nurb(k)?;
+    if !surface.is_closed(k, &nat, dir, None, false)?.0 {
+        return Ok(Vec::new());
+    }
+    let ivl = if dir == SurfParamType::U {
+        nat.u_interval()
+    } else {
+        nat.v_interval()
+    };
+    let (a, b_dom) = (ivl.min(), ivl.max());
+    let period = b_dom - a;
+    if !(period > 0.0 && period.is_finite()) {
+        return Ok(Vec::new());
+    }
+    let face_tol = fp2::tolerance(b, f)?;
+    let mut spans = vec![[a - 1e-3 * period, a + 1e-3 * period]];
+    for l in fp2::loops(b, f, false, None)? {
+        let Some(lu) = b.loop_(l)?.loopuse else {
+            continue;
+        };
+        for eu in lu1::edgeuses(b, lu, None, None)? {
+            let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+                continue;
+            };
+            let v_tol = eu1::vertexuse(b, eu)?
+                .and_then(|vu| b.vertexuse(vu).ok()?.vertex)
+                .and_then(|vid| b.vertex(vid).ok())
+                .map_or(face_tol, |v| v.tolerance.max(face_tol));
+            let tiv = trim.natural_interval();
+            for t in [tiv.min(), tiv.max()] {
+                let uv = trim.evaluate_point(k, t)?;
+                let param = param_coord(uv, dir);
+                let deriv = param_deriv_len(k, surface, Point2::new(uv.x, uv.y), dir)?;
+                let pad = if deriv > 1e-9 {
+                    (v_tol / deriv).max(1e-3 * period).min(0.25 * period)
+                } else {
+                    1e-2 * period
+                };
+                spans.push([param - pad, param + pad]);
+            }
+        }
+    }
+    let gaps = gaps_in_period(&spans, a, b_dom);
+    Ok(gaps.into_iter().map(|(_, mid)| mid).collect())
+}
+
 fn candidate_vertex_clear_midpoints(
-    _k: &Kernel,
+    k: &Kernel,
     b: &Brep,
     f: FaceId,
     surface: &Surface,
     dir: SurfParamType,
 ) -> Result<Vec<f64>> {
     let Some(frame) = analytic_frame(surface, dir) else {
-        return Ok(Vec::new());
+        return bspline_vertex_clear_midpoints(k, b, f, surface, dir);
     };
     let face_tol = fp2::tolerance(b, f)?;
     let mut spans = Vec::new();
@@ -1194,6 +1469,55 @@ fn reframe_analytic_to(
                 )?
             };
             Some(Surface::from(next))
+        }
+        SurfaceKind::BSpline(bs) => {
+            let nat = surface.natural_uv_domain_with_nurb(k)?;
+            if !surface.is_closed(k, &nat, dir, None, false)?.0 {
+                return Ok(None);
+            }
+            let ivl = if dir == SurfParamType::U {
+                nat.u_interval()
+            } else {
+                nat.v_interval()
+            };
+            let (a, b_dom) = (ivl.min(), ivl.max());
+            let period = b_dom - a;
+            if !(period > 0.0 && period.is_finite()) {
+                return Ok(None);
+            }
+            let split_p = a + (at - a).rem_euclid(period);
+            if (split_p - a).abs() <= 1e-6 * period || (b_dom - split_p).abs() <= 1e-6 * period {
+                return Ok(None);
+            }
+            let (mut left, mut right) = bs.split_at(split_p, dir)?;
+            let mut joined = right.join_surface(&mut left, dir, EFF_ZERO)?;
+            joined.reparameterize(&nat)?;
+            let candidate = Surface::from(joined);
+            let u_ivl = nat.u_interval();
+            let v_ivl = nat.v_interval();
+            let shift = split_p - a;
+            for iu in 0..=4 {
+                let u = u_ivl.min() + u_ivl.length() * (f64::from(iu) / 4.0);
+                for iv in 0..=2 {
+                    let v = v_ivl.min() + v_ivl.length() * (f64::from(iv) / 2.0);
+                    let uv_old = Point2::new(u, v);
+                    let uv_new = if dir == SurfParamType::U {
+                        Point2::new(a + (u - a - shift).rem_euclid(period), v)
+                    } else {
+                        Point2::new(u, a + (v - a - shift).rem_euclid(period))
+                    };
+                    let (Some(p_old), Some(p_new)) = (
+                        surface.evaluate_point_written(k, uv_old)?,
+                        candidate.evaluate_point_written(k, uv_new)?,
+                    ) else {
+                        return Ok(None);
+                    };
+                    if p_old.distance(p_new) > EFF_ZERO * 1000.0 * (1.0 + p_old.max_dimension()) {
+                        return Ok(None);
+                    }
+                }
+            }
+            Some(candidate)
         }
         _ => None,
     };
@@ -1514,5 +1838,120 @@ mod tests {
         .unwrap();
         let healed = assert_heals_seam_cleanly(&mut k, &mut b);
         assert_eq!(healed.split_faces.len(), 1);
+    }
+
+    #[test]
+    fn full_torus_crossing_seam_splits_cleanly() {
+        let mut k = Kernel::default();
+        let mut b = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+        move_periodic_seam(&mut k, &mut b, SurfParamType::U, 0.05, 0.02);
+        let faces: Vec<FaceId> = b.face_list().to_vec();
+        let defects: Vec<_> = faces
+            .iter()
+            .filter_map(|&f| inspect_face_defect(&mut k, &mut b, f).unwrap())
+            .collect();
+        assert!(
+            defects
+                .iter()
+                .any(|d| d.seam.crossed != SurfParamType::Neither),
+            "expected crossing seam defect on shifted full torus, got {defects:?}"
+        );
+        let snap = ToleranceSnapshot::capture(&b).unwrap();
+        let healed = heal_seam_defects(&mut k, &mut b).unwrap();
+        assert!(
+            healed.refused_faces.is_empty(),
+            "refused={:?}",
+            healed.refused_faces
+        );
+        assert!(!healed.split_faces.is_empty());
+        for f in b.face_list().to_vec() {
+            assert!(face_is_seam_clean(&mut k, &mut b, f).unwrap());
+        }
+        for &(fid, prev) in &snap.faces {
+            if let Ok(rec) = b.face(fid) {
+                assert!(rec.tolerance <= prev);
+            }
+        }
+        for &(eid, prev) in &snap.edges {
+            if let Ok(rec) = b.edge(eid) {
+                assert!(rec.tolerance <= prev);
+            }
+        }
+        for &(vid, prev) in &snap.vertices {
+            if let Ok(rec) = b.vertex(vid) {
+                assert!(rec.tolerance <= prev);
+            }
+        }
+    }
+
+    #[test]
+    fn non_periodic_near_closed_bspline_missing_seam_vertex_extends_cleanly() {
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbsSrf;
+        use crate::primitive::api_trim_ops::trim_surface_with_3d_curves;
+
+        let mut k = Kernel::default();
+        // Open cubic BSpline patch: pole at v=0, 0.004 mm (< 0.01 tol) U span at v=1, 0.08 mm tall.
+        let mut net = Vec::with_capacity(4);
+        for iu in 0..4 {
+            let u = f64::from(iu) / 3.0;
+            let angle = u * FRAC_PI_2;
+            let mut col = Vec::with_capacity(4);
+            for iv in 0..4 {
+                let v = f64::from(iv) / 3.0;
+                let r = 0.004 * v;
+                let p = Point3::new(r * det::cos(angle), r * det::sin(angle), 0.08 * v);
+                col.push(CPoint::new(p.x, p.y, p.z, 1.0));
+            }
+            net.push(col);
+        }
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let nurb = NurbsSrf::new(net, 3, 3, knots.clone(), knots).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let p_mid = Point3::new(
+            0.002 * det::cos(0.5 * FRAC_PI_2),
+            0.002 * det::sin(0.5 * FRAC_PI_2),
+            0.04,
+        );
+        let p_u0 = Point3::new(0.004, 0.0, 0.08);
+        let p_u1 = Point3::new(0.0, 0.004, 0.08);
+        let c0 = Curve::from(Line::from_points(p_u0, p_mid, 3));
+        let c1 = Curve::from(Line::from_points(p_mid, p_u1, 3));
+        let mut b = trim_surface_with_3d_curves(&mut k, surface, &[2], vec![c0, c1]).unwrap();
+        let faces: Vec<FaceId> = b.face_list().to_vec();
+        assert_eq!(faces.len(), 1);
+        let f = faces[0];
+        assert!(
+            face_has_missing_seam_vertex(&mut k, &mut b, f).unwrap(),
+            "expected missing-seam vertex sector on near-closed non-periodic BSpline"
+        );
+        let snap = ToleranceSnapshot::capture(&b).unwrap();
+        let healed = heal_seam_defects(&mut k, &mut b).unwrap();
+        assert!(
+            healed.refused_faces.is_empty(),
+            "refused={:?}",
+            healed.refused_faces
+        );
+        assert_eq!(healed.extended_wound_faces, vec![f]);
+        assert!(!face_has_missing_seam_vertex(&mut k, &mut b, f).unwrap());
+        assert!(face_is_seam_clean(&mut k, &mut b, f).unwrap());
+        for &(fid, prev) in &snap.faces {
+            if let Ok(rec) = b.face(fid) {
+                assert!(rec.tolerance <= prev);
+            }
+        }
+        for &(eid, prev) in &snap.edges {
+            if let Ok(rec) = b.edge(eid) {
+                assert!(rec.tolerance <= prev);
+            }
+        }
+        for &(vid, prev) in &snap.vertices {
+            if let Ok(rec) = b.vertex(vid) {
+                assert!(rec.tolerance <= prev);
+            }
+        }
     }
 }
