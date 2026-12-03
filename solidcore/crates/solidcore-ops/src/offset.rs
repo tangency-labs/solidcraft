@@ -27,10 +27,12 @@ use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::draft::{draft_surface, refuse_closing_wall, Draft, DraftRefusal};
+use solidcore::offset::offset_executive::by_shell::offset_by_shell;
 use solidcore::offset::offset_executive::p1::certified_offset_surface;
 use solidcore::offset::offset_executive::p2::{
     local_operation_simple, offset_brep_simple, OffsetOptions, ShellOptions,
 };
+use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
 use solidcore::offset::thin_features::shell_brep;
 use solidcore::offset::wall_room::{shell_wall_room, WallRoom};
@@ -768,7 +770,16 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             extend_convex_edges: !round,
             ..offset_options(distance)
         };
-        match offset_brep_simple(k, b, options) {
+        let made = match torus_grown_past_its_hole(k, b, distance) {
+            Ok(Some(made)) => Ok(made),
+            Ok(None) => match offset_by_shell(k, b, options) {
+                Ok(Some(made)) => Ok(made),
+                Ok(None) => offset_brep_simple(k, b, options),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match made {
             Ok(made) => replace_closed(k, b, made, Expect::SOLID),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
