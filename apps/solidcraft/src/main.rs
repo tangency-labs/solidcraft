@@ -1908,28 +1908,39 @@ fn main() -> eframe::Result {
         links.clear();
     }
     // Files given while SolidCraft already runs open in that window, and this launch ends (#18055).
-    // Not with a control port, the sample or safe mode, which want a window of their own; no answer
-    // within a moment starts normally.
+    // A launch with neither a file nor a link, which is what a taskbar or dock icon runs, asks the
+    // running window to come forward and ends the same way (#25693). Not with a control port, the
+    // sample or safe mode, which want a window of their own; no answer within a moment starts
+    // normally.
     // Workshop links go the same way; a window from before them refuses, and this launch opens them.
-    if (!files.is_empty() || !links.is_empty())
-        && !new_instance
+    // A restart after a crash recovers the crashed run's designs (above), so it never asks for a raise.
+    if !new_instance
         && !safe_mode
         && !sample
         && control_port.is_none()
+        && restart.is_none()
         && let Some(endpoint) = settings.as_deref().and_then(single_instance::Endpoint::in_settings)
     {
-        if !links.is_empty() && single_instance::forward_links(&endpoint, &links) {
-            links.clear();
-        }
-        let absolute: Vec<String> = files.iter().map(|f| single_instance::absolute(f)).collect();
-        // A window from before `--read-only` refuses read-only files, and this launch opens them itself.
-        let handed = files.is_empty()
-            || if read_only { single_instance::forward_read_only(&endpoint, &absolute) } else { single_instance::forward(&endpoint, &absolute) };
-        if handed && links.is_empty() {
+        // A window from before the raise request refuses it, and this launch starts a window of its
+        // own, as before.
+        let bare = files.is_empty() && links.is_empty();
+        if bare && single_instance::forward_raise(&endpoint) {
             return Ok(());
         }
-        if handed {
-            files.clear();
+        if !bare {
+            if !links.is_empty() && single_instance::forward_links(&endpoint, &links) {
+                links.clear();
+            }
+            let absolute: Vec<String> = files.iter().map(|f| single_instance::absolute(f)).collect();
+            // A window from before `--read-only` refuses read-only files, and this launch opens them itself.
+            let handed = files.is_empty()
+                || if read_only { single_instance::forward_read_only(&endpoint, &absolute) } else { single_instance::forward(&endpoint, &absolute) };
+            if handed && links.is_empty() {
+                return Ok(());
+            }
+            if handed {
+                files.clear();
+            }
         }
     }
     // The window looks the links up once it is ready.

@@ -149,6 +149,16 @@ pub fn parse_request(line: &str, token: &str) -> Result<Handed, &'static str> {
     if !solidcraft_control::auth::tokens_match(given, token) {
         return Err("wrong token");
     }
+    // A bare launch asks the window to come forward: no file and no link travels with it.
+    if let Some(raise) = value.get("raise") {
+        if raise != &Value::Bool(true) {
+            return Err("not a request");
+        }
+        if value.get("files").is_some() || value.get("read_only_files").is_some() || value.get("links").is_some() {
+            return Err("a raise names no files");
+        }
+        return Ok(Handed::Raise);
+    }
     let (files, kind) = match (value.get("files"), value.get("read_only_files"), value.get("links")) {
         (Some(files), None, None) => (files, 0),
         (None, Some(files), None) => (files, 1),
