@@ -1,0 +1,4 @@
+{
+  "issue": "tangency-labs/solidcraft#25733",
+  "reason": "the shell refuses the 2 mm wall at the pocket rim's r0.5 round, where the patterned pocket's wall crosses the round's band: 'the offset is refused at face 7: its offset by 2 collapses (a radius of curvature 0.5)'. Walls of 1 to 0.3 mm are refused too (from 0.45 down the round's offset cannot collapse); 0.25 mm builds, and so does the part without the pattern"
+}
