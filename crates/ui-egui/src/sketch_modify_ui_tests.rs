@@ -1213,6 +1213,14 @@ fn rectangular_pattern_distance_type_shows_its_fields_and_is_kept_when_editing()
     assert!(p.get("spacing").is_none() && p.get("distance2").is_none(), "only what each type uses: {p}");
     // The drag arrow sets the length that is shown: the extent.
     h.step(&json!({"camera": {"yaw": 0.4, "pitch": 1.2}})).unwrap();
+    // Test change: at this orbit the arrow's tip lands about 560 px right of the view's centre,
+    // under the right column. Since the column docks below the axis navigator, that spot is the
+    // Sketch Options card's header, which a press drags as a card; before, it was one of the card's
+    // option rows, through which the press still reached the arrow. Centre the drags' span (10 mm
+    // before the base to the 80 mm tip) and halve the scale, so the arrow is in the open view.
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("an anchor");
+    h.app.cam.target = at + dir.expect("a direction") * 35.0;
+    h.app.cam.distance *= 2.0;
     h.frames(5);
     let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("an anchor");
     let to = at + dir.expect("a direction") * 60.0;

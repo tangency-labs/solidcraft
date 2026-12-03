@@ -85,6 +85,35 @@ fn scratch_dir() -> PathBuf {
     d
 }
 
+/// Buttons pinned around a scrolling page (Preferences, a dialog, the sketch palette): a step
+/// clicks them where they are, without scrolling the page under them.
+const PAGE_CHROME: &[&str] = &[
+    "prefs:ok",
+    "prefs:apply",
+    "prefs:cancel",
+    "prefs:search",
+    "dialog:ok",
+    "dialog:apply",
+    "dialog:cancel",
+    "sketch_palette:finish",
+    "sketch_palette:cancel",
+    "sketch_palette:look_at",
+    "sketch_palette:slice",
+];
+
+/// The sketch palette's options area, when `at` lies in the options content scrolled out of it
+/// (under its pinned footer, or above the area). A point within the scrolled-out content's height
+/// above or below the visible area is taken for an option; accessibility bounds and handles are
+/// not clipped, so such an option may lie outside the palette's card.
+fn palette_options_hiding(at: egui::Pos2) -> Option<egui::Rect> {
+    rect_of("sketch_palette:options").filter(|body| {
+        let scroll = count_of("sketch_palette:options:scroll_y").unwrap_or(0.0);
+        let below = count_of("sketch_palette:options:content_height").unwrap_or(0.0) - scroll - f64::from(body.height());
+        let (y, top, bottom) = (f64::from(at.y), f64::from(body.top()), f64::from(body.bottom()));
+        (y < top && scroll > 0.5 && y >= top - scroll) || (y > bottom && below > 0.5 && y <= bottom + below)
+    })
+}
+
 fn widget_centre(n: &egui::accesskit::Node) -> Option<[f64; 2]> {
     n.bounds().filter(|b| b.x1 > b.x0 && b.y1 > b.y0).map(|b| [(b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0])
 }
@@ -488,20 +517,10 @@ impl Harness {
             if menu_action && crate::ui_kit::Menu::contains_point(&self.ctx, at) {
                 return Ok(point);
             }
-            // The sketch palette's options scroll the same way (under its pinned footer, or above
-            // the area). A widget in the options' columns within the scrolled-out content's height
-            // above or below the visible area is taken for an option; accessibility bounds are not
-            // clipped, so such an option may lie outside the palette's card. Any other widget in
-            // that band (the card's own header, or another card) only scrolls the options to their
-            // end before it is clicked.
-            let palette = || {
-                rect_of("sketch_palette:options").filter(|body| {
-                    let scroll = count_of("sketch_palette:options:scroll_y").unwrap_or(0.0);
-                    let below = count_of("sketch_palette:options:content_height").unwrap_or(0.0) - scroll - f64::from(body.height());
-                    let (y, top, bottom) = (f64::from(at.y), f64::from(body.top()), f64::from(body.bottom()));
-                    (y < top && scroll > 0.5 && y >= top - scroll) || (y > bottom && below > 0.5 && y <= bottom + below)
-                })
-            };
+            // The sketch palette's options scroll the same way (see `palette_options_hiding`). Any
+            // other widget in that band (the card's own header, or another card) only scrolls the
+            // options to their end before it is clicked.
+            let palette = || palette_options_hiding(at);
             let page = if self.app.prefs_window.shell.open {
                 rect_of("prefs:page_body")
             } else {
@@ -514,21 +533,7 @@ impl Harness {
                 // Only a widget in the dialog's columns is its; one beside it may be a palette option.
                 dialog.filter(|body| body.x_range().contains(at.x)).or_else(palette)
             };
-            let chrome = [
-                "prefs:ok",
-                "prefs:apply",
-                "prefs:cancel",
-                "prefs:search",
-                "dialog:ok",
-                "dialog:apply",
-                "dialog:cancel",
-                "sketch_palette:finish",
-                "sketch_palette:cancel",
-                "sketch_palette:look_at",
-                "sketch_palette:slice",
-            ]
-            .iter()
-            .any(|key| handle_at(key) == Some(at));
+            let chrome = PAGE_CHROME.iter().any(|key| handle_at(key) == Some(at));
             let Some(page) = page.filter(|page| !chrome && page.x_range().contains(at.x)) else { return Ok(point) };
             if page.contains(at) {
                 return Ok(point);
@@ -543,6 +548,31 @@ impl Harness {
             }
         }
         Err(format!("widget `{text}` could not be revealed in its page"))
+    }
+
+    /// A step's point; a sketch palette handle scrolled out of the palette's options
+    /// area (below the navigator the column is shorter, so its last options sit under the pinned
+    /// footer) is first scrolled into view with wheel input, as a person scrolls to an option
+    /// before clicking it, like a `widget` step does.
+    fn reveal_palette_handle(&mut self, v: &Value) -> Result<[f64; 2], String> {
+        let Some(name) = v.get("handle").and_then(Value::as_str).filter(|name| name.starts_with("sketch_palette:")) else { return self.at(v) };
+        if PAGE_CHROME.contains(&name) {
+            return self.at(v);
+        }
+        for _ in 0..32 {
+            let point = self.at(v)?;
+            let at = egui::pos2(point[0] as f32, point[1] as f32);
+            let Some(body) = palette_options_hiding(at).filter(|body| body.x_range().contains(at.x)) else { return Ok(point) };
+            self.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":if at.y < body.top() {100} else {-100}}));
+            // Follow the wheel's actual smoothing, rather than clicking its moving content.
+            for _ in 0..120 {
+                if self.ctx.input(|input| !input.is_scrolling()) {
+                    break;
+                }
+                self.frame();
+            }
+        }
+        Err(format!("handle `{name}` could not be scrolled into the sketch palette's options"))
     }
 
     /// Centres of the visible widgets whose label or value is `text`, with click targets first.
@@ -640,7 +670,7 @@ impl Harness {
             } else if let Some(t) = s.get("text").and_then(Value::as_str) {
                 self.call("ui.text", json!({ "text": t }))
             } else if let Some(at) = s.get("click") {
-                let [x, y] = self.at(at)?;
+                let [x, y] = self.reveal_palette_handle(at)?;
                 // Hover first, as a hand does.
                 self.call("ui.move", json!({"x": x, "y": y}));
                 let mut p = json!({"x": x, "y": y, "double": flag("double"), "shift": flag("shift"), "ctrl": flag("ctrl"), "alt": flag("alt")});
