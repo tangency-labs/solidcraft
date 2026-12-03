@@ -5,6 +5,10 @@
 //! follows the path's segments ([`PointPath::segs`]), each free-form span exactly as a
 //! [`PathSeg::Bezier`] ([`SpaceBezier`]); [`PointPath::points`] is its polyline, for what takes
 //! points (rails, curve networks).
+//!
+//! Reading a body edge's path as one straight line is here too ([`edge_line`]), since it is the
+//! same segments: an app that selects the edges running parallel to one asks which edge is
+//! straight and which way it runs, and whether two directions run parallel ([`directions_parallel`]).
 
 use solidcore_record::brep;
 use solidcore_record::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
@@ -14,6 +18,50 @@ use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::{KernelError, PathSeg, Result, SweepControl};
+
+/// The point `t` of the way along polyline `line` (0 its first point, 1 its last), by length; `None`
+/// for a line of no length. A drawing leader's end on an edge (#22195).
+pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
+    let total: f64 = line.windows(2).map(|w| w[0].dist(w[1])).sum();
+    if !(total > 0.0 && t.is_finite()) {
+        return None;
+    }
+    let goal = total * t.clamp(0.0, 1.0);
+    let mut acc = 0.0;
+    for w in line.windows(2) {
+        let l = w[0].dist(w[1]);
+        if l > 0.0 && acc + l >= goal {
+            return Some(w[0] + (w[1] - w[0]) * ((goal - acc) / l));
+        }
+        acc += l;
+    }
+    line.last().copied()
+}
+
+/// How far along polyline `line` its point nearest `at` lies, as a part of its length (0 to 1);
+/// `None` when the polyline has no length. A drawing leader picked on an edge keeps this fraction
+/// so it follows the edge when the model changes (#22195).
+pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
+    let total: f64 = line.windows(2).map(|w| w[0].dist(w[1])).sum();
+    if !(total > 0.0) {
+        return None;
+    }
+    let (mut acc, mut best) = (0.0, None::<(f64, f64)>);
+    for w in line.windows(2) {
+        let (a, d) = (w[0], w[1] - w[0]);
+        let l = a.dist(w[1]);
+        if l > 0.0 {
+            // How far along the segment the pick's foot is, by solidcore's projection.
+            let s = (crate::affine::distance_along(a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
+            let gap = (a + d * s).dist(at);
+            if best.is_none_or(|(g, _)| gap < g) {
+                best = Some((gap, (acc + s * l) / total));
+            }
+        }
+        acc += l;
+    }
+    best.map(|(_, f)| f.clamp(0.0, 1.0))
+}
 
 /// One curve of a [`PointPath`], in the path's direction of travel.
 #[derive(Clone, Debug, PartialEq)]
@@ -119,10 +167,15 @@ impl PointPath {
     /// lines between its points, starting where the piece before it ended (as [`Self::points`]
     /// chains them).
     pub(crate) fn segs(&self) -> Result<Vec<PathSeg>> {
-        let mut out: Vec<PathSeg> = Vec::new();
-        for piece in &self.pieces {
+        Ok(self.segs_by_piece()?.into_iter().map(|(s, _)| s).collect())
+    }
+
+    /// [`Self::segs`], each with the index of the piece (the drawn 3D sketch curve) it comes from.
+    pub(crate) fn segs_by_piece(&self) -> Result<Vec<(PathSeg, usize)>> {
+        let mut out: Vec<(PathSeg, usize)> = Vec::new();
+        for (k, piece) in self.pieces.iter().enumerate() {
             if let Some(spans) = piece.spans()? {
-                out.extend(spans);
+                out.extend(spans.into_iter().map(|s| (s, k)));
                 continue;
             }
             let mut pts = piece.points();
@@ -131,10 +184,10 @@ impl PointPath {
             if !pts.iter().all(|p| p.is_finite()) {
                 return Err(KernelError::Invalid("the sweep path has a bad point".into()));
             }
-            if let (Some(end), Some(first)) = (out.last().map(PathSeg::end), pts.first_mut()) {
+            if let (Some(end), Some(first)) = (out.last().map(|(s, _)| s.end()), pts.first_mut()) {
                 *first = end;
             }
-            out.extend(pts.windows(2).filter(|w| w[0].dist(w[1]) > 1e-9).map(|w| PathSeg::Line { a: w[0], b: w[1] }));
+            out.extend(pts.windows(2).filter(|w| w[0].dist(w[1]) > 1e-9).map(|w| (PathSeg::Line { a: w[0], b: w[1] }, k)));
         }
         Ok(out)
     }
@@ -306,6 +359,62 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
         }
     };
     Ok(out)
+}
+
+/// Lines within this angle (radians) of each other, either way along, are one direction: a
+/// hundredth of a degree. An app comparing edges that run parallel passes it to
+/// [`directions_parallel`]; an edge's own pieces run along its line within it ([`edge_line`]).
+pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
+
+/// An edge that runs along one straight line: its ends from its start vertex to its end, and the
+/// line's unit direction in the edge's way from its start to its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeLine {
+    /// The edge's start.
+    pub start: Vec3,
+    /// The edge's end.
+    pub end: Vec3,
+    /// The unit direction of the line it runs along.
+    pub direction: Vec3,
+}
+
+/// Edge `edge` of `record` when its curve is one straight line: a line label, or straight pieces
+/// end to end along one line (a polyline). `None` for an edge the record does not have, a curved
+/// or degenerate edge, and a curve that is not given as straight pieces (a B-spline, an
+/// intersection curve). The direction is the kernel's unit direction ([`solidcore_ops::affine`]).
+///
+/// An app that selects the edges running parallel to one asks this of every edge and compares the
+/// answers with [`directions_parallel`]; it keeps the selection, not the maths.
+#[must_use]
+pub fn edge_line(record: &brep::Brep, edge: usize) -> Option<EdgeLine> {
+    let e = record.edges.get(edge)?;
+    let path = curve_path(e.parameters(), e.interval).ok()?;
+    let ends = |seg: &PathSeg| match seg {
+        PathSeg::Line { a, b } => Some((*a, *b)),
+        _ => None,
+    };
+    let (start, _) = ends(path.first()?)?;
+    let (_, end) = ends(path.last()?)?;
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let unit = |q: [f64; 3]| Vec3::new(q[0], q[1], q[2]);
+    let along = unit(solidcore_ops::affine::directed_unit(arr(end - start))?);
+    // Every piece runs along that line. [`curve_path`] has refused the curve's numbers that are
+    // not finite, so a piece with no direction is one of no length, which says nothing about it.
+    let on_line = |(a, b): (Vec3, Vec3)| match solidcore_ops::affine::directed_unit(arr(b - a)) {
+        None => true,
+        Some(p) => directions_parallel(along, unit(p), PARALLEL_ANGLE),
+    };
+    path.iter().all(|seg| ends(seg).is_some_and(on_line)).then_some(EdgeLine { start, end, direction: along })
+}
+
+/// Whether the directions `a` and `b` run parallel, either way along, within `angle` radians: the
+/// kernel's cosine of the angle between them ([`solidcore_ops::affine::direction_cosine`]),
+/// against the cosine of `angle`. A direction of no length, or one with numbers that are not
+/// finite, is parallel to nothing.
+#[must_use]
+pub fn directions_parallel(a: Vec3, b: Vec3, angle: f64) -> bool {
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    solidcore_ops::affine::direction_cosine(arr(a), arr(b)).is_some_and(|c| c.abs() >= angle.cos())
 }
 
 /// A sketch segment on `plane` as the record curve that is it, on its interval, running the
