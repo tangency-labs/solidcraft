@@ -1,0 +1,104 @@
+# The workspace's crate layers (docs/layers.md §3), checked by `cargo xtask layers`.
+#
+# [layers]: every workspace crate and its layer. A crate's normal and build dependencies on
+# workspace crates go to a strictly lower layer; its dev-dependencies to a lower layer or its own.
+# 1-14 are the kernel; `solidcore-kernel` holds what is not cut out of it yet.
+#
+# [facade]: `crate` is the kernel's one public crate. The crates in `behind` are the kernel's
+# own: only the facade and other crates in `behind` may depend on them.
+
+[layers]
+"cad-values" = 0
+"solidcore-kernel" = 8
+"solidcore-sweep" = 9
+"solidcore-blend" = 11
+"solidcore-offset" = 12
+"solidcore" = 14
+"solidcore-record" = 15
+"solidcore-convert" = 16
+"solidcore-ssi" = 16
+"solidcore-step-export" = 16
+"solidcore-ops" = 17
+"solidcore-tess" = 18
+"solidcore-step" = 18
+"solidcore-cadir" = 19
+"goldens" = 19
+"diagnostics" = 19
+"xtask" = 19
+
+[facade]
+crate = "solidcore"
+behind = ["solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset"]
+
+# [planned]: the crates still to be cut out of the uncut crate, and their layers.
+[planned]
+"solidcore-numerics" = 1
+"solidcore-base" = 2
+"solidcore-geom" = 3
+"solidcore-nurbs" = 4
+"solidcore-geometry" = 5
+"solidcore-intersect" = 6
+"solidcore-brep" = 7
+
+# [uncut]: the crate the planned crates come out of. [modules]: its modules by the crate each
+# will be cut into (the longest prefix wins). A library reference from one planned crate's module
+# to a module of a crate at the same or a higher layer needs a row in scripts/ci/layer-violations.tsv,
+# which may only shrink (`cargo xtask layers --update` rewrites it).
+[uncut]
+crate = "solidcore-kernel"
+
+[modules]
+"blend::fillet_section::interval" = "solidcore-numerics"
+"blend::fillet_section::series" = "solidcore-numerics"
+"error" = "solidcore-base"
+"kernel" = "solidcore-base"
+"limits" = "solidcore-base"
+"profile" = "solidcore-base"
+"math" = "solidcore-base"
+"geom::vector2d" = "solidcore-base"
+"geom::vector3d" = "solidcore-base"
+"topology::database_io" = "solidcore-base"
+"geom" = "solidcore-geom"
+"nurbs" = "solidcore-nurbs"
+"curve" = "solidcore-geometry"
+"surface" = "solidcore-geometry"
+"eval" = "solidcore-geometry"
+"blend::fillet_section" = "solidcore-geometry"
+"intersect::surface_intersector" = "solidcore-intersect"
+"intersect::surface_drop_lib" = "solidcore-intersect"
+"intersect::surface_drop_curve" = "solidcore-intersect"
+"intersect::adv_surface_intersector" = "solidcore-intersect"
+"intersect::surface_tracer" = "solidcore-intersect"
+"intersect::surface_silhouette" = "solidcore-intersect"
+"topology" = "solidcore-brep"
+"query" = "solidcore-brep"
+"heal" = "solidcore-brep"
+"mass" = "solidcore-brep"
+"intersect" = "solidcore-brep"
+"boolean" = "solidcore-brep"
+"primitive" = "solidcore-brep"
+"primitive::api_curves" = "solidcore-geometry"
+"prism::placement" = "solidcore-geometry"
+"prism::profile" = "solidcore-geometry"
+"prism::read" = "solidcore-geometry"
+"sweep::analytic_revolution" = "solidcore-brep"
+"sweep::rotational_sweep_geometry" = "solidcore-brep"
+"sweep::screw_net" = "solidcore-geometry"
+"sweep::section_blend" = "solidcore-geometry"
+"sweep::topology_sweep" = "solidcore-brep"
+"sweep::trans_sweep_geometry" = "solidcore-brep"
+"blend::blend_corner::event" = "solidcore-brep"
+"blend::blend_corner::mixed::algebra" = "solidcore-geometry"
+"blend::blend_corner::on_face" = "solidcore-geometry"
+"blend::blend_setback" = "solidcore-geometry"
+"blend::definition_check" = "solidcore-brep"
+"blend::fillet_exact::class" = "solidcore-geometry"
+"blend::fillet_exact::rational" = "solidcore-geometry"
+"blend::fillet_law" = "solidcore-geometry"
+"blend::hcr" = "solidcore-brep"
+"offset::construction::bernstein" = "solidcore-nurbs"
+"offset::construction::sheets" = "solidcore-geometry"
+"offset::construction::curves" = "solidcore-geometry"
+"offset::construction::domain" = "solidcore-geometry"
+"offset::draft::definition" = "solidcore-geometry"
+"offset::procedural_screw" = "solidcore-geometry"
