@@ -3,9 +3,9 @@
 //! outline's pieces tidied. The values are the record's (`solidcore_record::projection`), so the
 //! application holds no kernel type.
 
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcore_record::brep::{Brep, Curve};
-use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlaneRelation, Projection};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlanarSpline, PlaneRelation, Projection};
 
 use crate::Backend;
 
@@ -106,4 +106,7 @@ pub trait Projections: Backend {
     fn meet_at_shared_ends(&self, geom: Vec<OutlinePiece>, gap: f64) -> Vec<OutlinePiece>;
     /// The pieces, those that coincide within `tol` drawn once.
     fn drop_coincident(&self, geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece>;
+    /// `spline` cut exactly, in order along it, at its interior knot nearest each of `at` within
+    /// `tol` times (1 + its size); `None` when none of them cuts it.
+    fn split_spline_at(&self, spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<Option<Vec<PlanarSpline>>, ProjectionRefused>;
 }

@@ -35,6 +35,38 @@ reply carries its own profile while recording.
 
 # Design loading
 
+## STEP import: a solid with voids keeps the order its file declares (2026-12-02)
+
+SMLib takes a region's first shell as the one enclosing the others. A STEP solid with voids
+(`BREP_WITH_VOIDS`) names its outer shell and its voids, and the reader lists the outer shell
+first. SMLib was not told so: making its body of the record, it proved the order again
+(`put_enclosing_shells_first`), one containment test per void, each casting rays from the void
+through the faces of the outer shell. The work grows with the voids times the outer shell's faces:
+in an assembly from a user, one part with 10 voids and 1,700 faces spent 15 s there.
+
+The reader now says when the order is the file's and certain: a solid with voids whose outer
+shell was certified to face out and every void into its cavity
+(`solidcore_step::topology::Solid::enclosing_shell_first`). The import then makes SMLib's body
+with that order kept (`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
+test, and the body says its order is proven. A copy of the part moved to another place keeps it
+too. Whether each void really lies inside the outer shell is still the modelling check's to say,
+as for any body.
+
+`benchmark_declared_void_order` (`crates/kernel/src/step_in/tests.rs`) reads a solid with 100
+cavities (each a box) inside an outer shell of 200 extruded B-spline sides, then makes SMLib's body
+of it both ways, alternating, five runs each in one process (Windows 11, Intel Core i7-12700H,
+20 threads, `profiling` build):
+
+| SMLib's body made | Containment tests | Median | Range |
+|---|---:|---:|---:|
+| Proving the order | 100 | 1,706 ms | 1,689–1,851 ms |
+| Keeping the file's order | 0 | 21 ms | 19–22 ms |
+
+Both bodies are the same: `a_record_with_its_enclosing_shell_first_keeps_its_order_proven`
+(`crates/smlib`) compares their exports and volume and counts the containment tests, none when the
+order is kept. A file built the same way, opened with `solidcraft-cli bench-open`, took
+3.63 s to import before (3.61–3.90 s, three runs) and 1.76 s after (1.73–1.94 s).
+
 ## An imported SVG: one search, and a preview imported once (2026-11-25)
 
 A 55 mm emblem imported from a 52 KB SVG (5,256 straight segments in 70 outlines) took 70 ms to
@@ -95,9 +127,20 @@ The insert now takes `simplify`, the Simplify box of the Insert SVG/DXF window: 
 of the drawing as it is drawn (the same at any size factor, so the window's preview at scale 1
 and the confirmed insert retain the same edges), within which runs of lines that meet end to end
 are followed by fewer lines (Douglas-Peucker, each removed vertex no further than that from the
-outline kept; arcs, circles, splines and text stay as drawn). It is off by default, 0 — it moves the outline by up to its value — and the
-window starts it at a two-hundredth of the drawing's size when the file has more edges than the
-largest sketch takes, showing it so it can be lowered to 0.
+outline kept; arcs, circles, splines and text stay as drawn). It is off by default, 0 — it moves
+the outline by up to its value.
+
+A dense drawing's Simplify row opens on **Auto**: the smallest distance at which `sketch.insert_svg`
+actually adds the drawing to a sketch, worked out by `sketch.drawing_bounds`' `fit` on the read the
+window already does. It tries the insert on a scratch sketch at the cap (a hundredth of the
+drawing's span), doubles down to a distance that fits, then bisects to 0.01 mm, so the answer is
+the distance asked for, not a guess from the drawing's size: a distance no distance can fit (more
+splines or circles than a sketch takes, which Simplify leaves as drawn) leaves Auto unavailable
+instead. Auto owns the number; turning it off keeps it and lets it be lowered by hand. Reading and
+fitting cost a 55 mm, 900,000-edge drawing 373–402 ms (`drawing_bounds`, `profiling`, three runs),
+against 155–195 ms to read it without the fit; a 1,000,000-edge one 700 ms against 486–494 ms —
+all of it beside the window, in the operations panel's row, so nothing of it is on the window
+thread.
 
 `sketch.insert_svg` through `solidcraft-cli run`, `profiling` build, a quiet machine (load 17),
 three runs each, medians:
@@ -900,8 +943,12 @@ Nothing drawn changed: each state painted the same number of shapes before and a
 772 and 408), and a test compares a frame drawn from the kept list with the frame that built it
 (the same handles at the same points, the same shapes).
 
-What remains inside the bar is one pass over the steps (about 40 ns each) and, with the groups
-on, the grouping worked out again at every frame.
+What remains inside the bar is one pass over the steps (about 40 ns each). With "Fold the
+History bar into groups" on, the grouping plan (`entries`, `folders`, `view`, `within`) and its
+per-feature marks are now cached across frames in egui context memory keyed by document/session
+state, grouping preference, scope, marker and fold revision (`Folds::revision`), with viewport
+hover (`from_view`) resolved in O(1) without rebuilding either cache; steady-state frames and
+viewport hover changes no longer recompute grouping or rebuild the results table.
 
 ## A picked Move feature: each body's faces measured once (2026-11-13)
 
@@ -931,8 +978,14 @@ the control channel with `SOLIDCRAFT_PROFILE_FRAMES=1`. Inside one build of the 
 | 25 pointer moves across the model, the feature picked | 28 s | no frame over 50 ms |
 | the pointer onto the first items of the feature's menu | 1.9 s | no frame over 50 ms |
 
-What is left: the first measurement of the moved bodies, once for each body's geometry (the
-1.6 s above), and again for the bodies a later edit of the Move makes.
+First hover and edits of a non-copy rigid `Move` feature now avoid calling `Body::faces` on the
+UI thread whenever the evaluated rigid motion alone proves whether every face moved (zero move,
+pure translation, screw motion, or off-axis rotation outside the body's `outline_bounds`),
+emitting face points in a single mesh pass per body and lazily consulting `faces_at` only if a
+later feature renamed a face or a rotation axis passes directly through a body (in which case
+only the post-move body is measured, recovering pre-move centroids/normals by the inverse rigid
+matrix). Selecting multiple faces on one body (such as a picked Move feature) also batches their
+highlight triangles and hidden outlines into a single mesh/edge pass per body.
 
 # Recompute performance
 
@@ -1269,9 +1322,13 @@ through the control channel (`ui.drag`), frame times taken as the gaps between f
 | A ring, 40 steps: frame time, median and 90th percentile | 26 and 80 ms | 11 and 31 ms |
 | An arrow moved slowly (1 px a frame), 120 steps: frame time, median and 90th percentile | 8 and 78 ms | 9 and 30 ms |
 
-What is left of a frame of the drag is mostly the highlight, built again when what is under the
-pointer changes (about 16 ms with these bodies picked in the dialog). `a_move_drawn_as_a_layer_looks_as_it_did_built_where_it_lands`
-renders the preview both ways.
+During a Move dialog triad drag drawn as a preview `MovingLayer`, pointer picking and hover
+re-evaluation are now suppressed by `viewport_drag_layer::holds_pointer` unless the user enables
+`move_drag_highlights`, eliminating per-frame raycasts and highlight rebuilds whenever the
+pointer crosses faces behind the dragged triad. When the highlight does rebuild with Move bodies
+picked, `build_highlight` uses O(1) `HashSet` lookups for replaced/live/deduplicated bodies and
+passes the rigid carry transform directly to `moved_body_outline` without cloning meshes.
+`a_move_drawn_as_a_layer_looks_as_it_did_built_where_it_lands` renders the preview both ways.
 
 ## Placement-only model reuse
 
@@ -1282,11 +1339,24 @@ explicitly supported local inputs. Session opening and refresh use this entry po
 reach, occurrence movement, scratch sessions and Undo/Redo share its decision. Joint solving,
 motion traces, view revision and world placement still follow the normal refresh path.
 
-Eligibility is computed during ordinary evaluation with its existing feature-owner index.
-The initial supported set is new-body boxes/cylinders/spheres/tori, embedded STEP/mesh imports,
-sketches on explicit local planes without links or 3D wires, and new-body extrudes of their own
-component's sketches without To Object, From Object or Through All. Other features, attachments,
-failed/skipped/stale results, primed evaluation and `no_cache` retain ordinary evaluation.
+Eligibility is computed during ordinary evaluation with its existing feature-owner index and
+per-feature before/after model states. The supported set covers component-local parametric
+features whose inputs and targets stay strictly inside their own component: boxes, cylinders
+(without reference edges), spheres, tori and cones (new-body and component-local join/cut/intersect),
+embedded STEP/mesh imports, sketches on explicit local planes without links or 3D wires,
+extrudes (without To/From Object or picked placements), revolves (without To Object or external
+axes), sweeps and lofts over own sketches/bodies, fillets, chamfers, shells, drafts (on local
+neutral planes), holes (without To Object or reference edges), threads (faces, target bodies and
+the bodies they mark or cut all their own; Up To a local plane), patterns and mirrors (without
+component patterns, picked placements, external axes or foreign sources), moves (without model
+rotation axes), scales (fixed origin or centre), splits (local plane, own sketch or own tool
+bodies), combines of own bodies, local sheet-metal features (`SheetBase`, `SheetContour`,
+`SheetFlange`, `SheetHem`, `SheetPerforate`, `SheetFold`, `SheetPath`, `SheetTab`, `SheetBead`,
+`SheetUnfold`; excluding world-placement conversions), and local frame features (`FrameMember`
+without cross-component pairs, `FrameMemberTurn`, `FrameTrim` on own members/local planes,
+`FrameCope` on own bodies). Any cross-component reference, external plane/face/axis, foreign
+boolean target, `CapturePosition`, unclassified feature, failed/skipped/stale result, primed
+evaluation, singular occurrence transform or `no_cache` conservatively retains ordinary evaluation.
 The borrowed-document `evaluate` invalidates the retained proof. A saved model establishes a
 shared-input proof on its first ordinary refresh; this does not change saved model formats.
 Renaming results and adopting solved sketches also invalidate it: result labels and

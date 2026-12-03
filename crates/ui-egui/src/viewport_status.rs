@@ -62,17 +62,59 @@ pub(crate) fn section_coordinates(origin: [f64; 3], normal: [f64; 3]) -> Option<
     distance.is_finite().then_some((None, distance, n))
 }
 
-pub(crate) fn section_setting(app: &SolveApp, origin: [f64; 3], normal: [f64; 3], hatch: bool) -> Option<String> {
-    let (axis, offset, _) = section_coordinates(origin, normal)?;
-    let distance = crate::prefs::show_mm(app, offset, 1);
-    let mut text = match axis {
-        Some(axis) => format!("{axis} {distance}"),
-        None => solidcraft_ui_text::format("ui.viewport_status_section_tilted", &[("offset", &distance)]),
-    };
-    if hatch {
-        text = solidcraft_ui_text::format("ui.viewport_status_section_hatch", &[("setting", &text)]);
+/// The chip: the origin plane's axis and the distance, and its X / Y Angle once it is turned.
+pub(crate) fn section_setting(app: &SolveApp, origin: [f64; 3], normal: [f64; 3]) -> Option<String> {
+    let (_, offset, n) = section_coordinates(origin, normal)?;
+    let (i, [a, b]) = section_turn(n)?;
+    let mut text = format!("{} · {}", ["X", "Y", "Z"][i], crate::prefs::show_mm(app, offset, 1));
+    if a != 0.0 || b != 0.0 {
+        text = format!("{text} · {}° / {}°", short_angle(a), short_angle(b));
     }
     Some(text)
+}
+
+/// An angle to a tenth of a degree, without a trailing ".0".
+pub(crate) fn short_angle(deg: f64) -> String {
+    let s = format!("{deg:.1}");
+    let s = s.strip_suffix(".0").unwrap_or(&s);
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
+/// The origin plane a normal is nearest ("YZ" for X, "XZ" for Y, "XY" for Z) and the X and Y
+/// Angle in degrees that turn that plane to it, as the Section Analysis dialog sets them.
+pub(crate) fn section_turn(normal: [f64; 3]) -> Option<(usize, [f64; 2])> {
+    let len = normal.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !len.is_finite() || len == 0.0 {
+        return None;
+    }
+    let n = normal.map(|v| v / len);
+    let i = (0..3).max_by(|a, b| n[*a].abs().total_cmp(&n[*b].abs()))?;
+    let (x, y, n0) = origin_frame(i)?;
+    let dot = |u: [f64; 3]| solidcraft_kernel::affine::distance_along([0.0; 3], u, n);
+    let s = dot(n0).signum();
+    let (cx, cy, cz) = (s * dot(x), s * dot(y), s * dot(n0));
+    // Rounded to a hundredth of a degree, so a plane on its origin plane reads 0° and not 1e-14°.
+    let deg = |r: f64| (r.to_degrees() * 100.0).round() / 100.0 + 0.0;
+    // X Angle: the turn from the origin plane's normal towards -y, as the kernel measures it
+    // (counter-clockwise, folded into a half turn either way).
+    use solidcraft_kernel::api::Vec2;
+    let a = solidcraft_kernel::affine::counterclockwise_sweep(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(cz, -cy)).unwrap_or(0.0);
+    let a = if a > std::f64::consts::PI { a - std::f64::consts::TAU } else { a };
+    Some((i, [deg(a), deg(cx.clamp(-1.0, 1.0).asin())]))
+}
+
+/// The x, y and normal of origin plane `i` (0 "YZ", 1 "XZ", 2 "XY").
+pub(crate) fn origin_frame(i: usize) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    let p = solidcraft_kernel::api::Plane::named(["YZ", "XZ", "XY"].get(i)?)?;
+    let (x, y) = ([p.x.x, p.x.y, p.x.z], [p.y.x, p.y.y, p.y.z]);
+    Some((x, y, [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]))
+}
+
+/// The normal of origin plane `i` turned by X Angle `turn[0]` and Y Angle `turn[1]` (degrees).
+pub(crate) fn turned_normal(i: usize, turn: [f64; 2]) -> Option<[f64; 3]> {
+    let (x, y, n0) = origin_frame(i)?;
+    let (a, b) = (turn[0].to_radians(), turn[1].to_radians());
+    Some(std::array::from_fn(|k| x[k] * b.sin() - y[k] * a.sin() * b.cos() + n0[k] * a.cos() * b.cos()))
 }
 
 pub(crate) fn identity(effect: &Effect) -> String {
@@ -98,20 +140,20 @@ pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem
     }
     let command = solidcraft_engine::find_command(&effect.command)?;
     let setting = match effect.setting {
-        StatusSetting::Zebra { stripes } => solidcraft_ui_text::format("ui.viewport_status_stripes", &[("count", &stripes.to_string())]),
+        StatusSetting::Zebra { stripes } => tr!("ui.viewport_status_stripes", count = &stripes.to_string()),
         StatusSetting::Draft { pull, angle_deg } => format!("{} · {angle_deg}°", direction(pull)),
         StatusSetting::Environment => String::new(),
-        StatusSetting::Accessibility { direction: from } => solidcraft_ui_text::format("ui.viewport_status_from", &[("direction", &direction(from))]),
+        StatusSetting::Accessibility { direction: from } => tr!("ui.viewport_status_from", direction = &direction(from)),
         StatusSetting::Curvature { radius_mm } => format!("R {}", crate::prefs::show_mm(app, radius_mm, 1)),
-        StatusSetting::Continuity { edge_count } => solidcraft_ui_text::format("ui.viewport_status_edges", &[("count", &edge_count.to_string())]),
-        StatusSetting::Section { origin_mm, normal, hatch } => section_setting(app, origin_mm, normal, hatch)?,
-        StatusSetting::Isolate { hidden } => solidcraft_ui_text::format("ui.viewport_status_hidden", &[("count", &hidden.to_string())]),
+        StatusSetting::Continuity { edge_count } => tr!("ui.viewport_status_edges", count = &edge_count.to_string()),
+        StatusSetting::Section { origin_mm, normal, .. } => section_setting(app, origin_mm, normal)?,
+        StatusSetting::Isolate { hidden } => tr!("ui.viewport_status_hidden", count = &hidden.to_string()),
     };
     Some(StatusItem {
         id: identity(effect),
         kind: StatusKind::Mode,
         // The pill names the state, "Isolation", rather than the command (#8120).
-        name: if effect.id == StatusId::Isolate { app.tr("ui.isolation").to_owned() } else { crate::toolbar::persistent_button_name(app, command) },
+        name: if effect.id == StatusId::Isolate { tr!(app, "ui.isolation").to_owned() } else { crate::toolbar::persistent_button_name(app, command) },
         setting,
         has_key: if app.preferences.viewport_status_details { effect.has_details() } else { effect.has_key },
         editable: if app.preferences.viewport_status_details { effect.has_details() } else { effect.id == StatusId::Section },
@@ -121,7 +163,14 @@ pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem
 }
 
 fn clear(app: &mut SolveApp, effect: &Effect) {
-    if let Err(error) = app.run(&effect.clear.command, serde_json::json!({"clear": effect.clear.params.clear})) {
+    // Closing the section hides its planes (the Analysis folder's eye), keeping them in the
+    // browser to show or edit again; the folder's menu turns the section off for good.
+    let (command, params) = if effect.id == StatusId::Section {
+        ("inspect.section", serde_json::json!({"folder": false}))
+    } else {
+        (&*effect.clear.command, serde_json::json!({"clear": effect.clear.params.clear}))
+    };
+    if let Err(error) = app.run(command, params) {
         app.set_status(error, true);
     }
 }
