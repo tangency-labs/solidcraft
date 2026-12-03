@@ -278,6 +278,10 @@ pub struct OffsetExecutive {
     /// surface was offset by along its own NURB normal (the offset distance, negated where
     /// the offset face use is opposite its face), for [`OffsetFailure::Collapses`]'s radius.
     pub(super) collapsed_displacements: Vec<(FaceId, f64)>,
+    /// Not upstream (solidcraft#17130): those of [`Self::collapsed_faces`] that are plane
+    /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
+    /// rails: the edges their neighbours' offsets are mated across.
+    pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
     /// Not upstream (solidcraft#16983): the offset faces with an edge whose offset is
     /// inverted (its neighbours' offsets crossed over it; `TrimmedEdge`), which
     /// `resolve_crossing_loops` resolves when they have one loop.
@@ -384,6 +388,7 @@ impl OffsetExecutive {
             crossing_edgeuses: BTreeSet::new(),
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
+            eliminated_strips: BTreeMap::new(),
             inverted_faces: BTreeSet::new(),
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
@@ -684,6 +689,35 @@ impl OffsetExecutive {
         self.collapsed_faces.contains(&face)
     }
 
+    /// Not upstream: whether original edge use `edgeuse`, on a collapsed face, is one of
+    /// the face's rails, the edges its neighbours' offsets are mated across (the others are
+    /// its ends): a tangent edge of a round, a recorded rail of a plane strip
+    /// ([`Self::eliminated_strips`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and the tangency test.
+    pub(super) fn is_collapsed_rail(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        edgeuse: EdgeuseId,
+    ) -> Result<bool> {
+        if let Some(rails) =
+            eu::face(original, edgeuse)?.and_then(|f| self.eliminated_strips.get(&f))
+        {
+            return Ok(eu::edge(original, edgeuse)?.is_some_and(|e| rails.contains(&e)));
+        }
+        eu2::is_tangent_sector(
+            kernel,
+            original,
+            edgeuse,
+            self.tangency_tol_degrees(),
+            false,
+            true,
+        )
+    }
+
     /// Not upstream (WR-346, `GetEdgeuseAcrossCollapsedFace`): the original edge use
     /// beyond a collapsed face, seen from its edge use `edgeuse`. Across a rail (a
     /// tangent edge of a four-sided round) it is the radial of the opposite rail; across
@@ -712,8 +746,7 @@ impl OffsetExecutive {
             Some(face) if self.is_collapsed_face(face) => {}
             _ => return Ok(None),
         }
-        let tan_tol_deg = self.tangency_tol_degrees();
-        let next = if eu2::is_tangent_sector(kernel, original, edgeuse, tan_tol_deg, false, true)? {
+        let next = if self.is_collapsed_rail(kernel, original, edgeuse)? {
             let loopuse = present(eu::loopuse(original, edgeuse)?, EU_NO_LOOPUSE)?;
             let uses = eu::loopuse_edgeuses(original, loopuse)?;
             if uses.len() == 4 {
@@ -724,9 +757,7 @@ impl OffsetExecutive {
                 // another collapsed round (a seam's split, a corner's mitre) is not one
                 let mut rails = Vec::new();
                 for &u in &uses {
-                    if u == edgeuse
-                        || !eu2::is_tangent_sector(kernel, original, u, tan_tol_deg, false, true)?
-                    {
+                    if u == edgeuse || !self.is_collapsed_rail(kernel, original, u)? {
                         continue;
                     }
                     let beyond = match eu::radial(original, u)? {

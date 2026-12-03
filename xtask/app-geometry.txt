@@ -116,7 +116,6 @@ crates/doc/src/eval.rs:on_edge_without_cap cross,dot
 crates/doc/src/eval.rs:parallel_tapped_wall dot
 crates/doc/src/eval.rs:path_points cross,normalized
 crates/doc/src/eval.rs:path_station normalized
-crates/doc/src/eval.rs:pattern_transforms atan2,cross,dot,normalized
 crates/doc/src/eval.rs:pick_lies_on_a_round_axis dot,normalized
 crates/doc/src/eval.rs:ray_face raycast
 crates/doc/src/eval.rs:replay_planned normalized
@@ -130,6 +129,7 @@ crates/doc/src/eval.rs:same_extrude_from_face dot,normalized
 crates/doc/src/eval.rs:seg_at cross,normalized
 crates/doc/src/eval.rs:sketch_line_plane normalized
 crates/doc/src/eval.rs:slanted_plane dot
+crates/doc/src/eval.rs:source_pattern_transforms atan2,cross,dot,normalized
 crates/doc/src/eval.rs:tangent_face_chain dot,normalized,triangles
 crates/doc/src/eval.rs:trim_to_curved_face dot
 crates/doc/src/eval.rs:trim_to_face dot
@@ -731,6 +731,7 @@ crates/geom/src/fill_iso.rs:targets cross,dot
 crates/geom/src/fill_matched.rs:achieved dot
 crates/geom/src/fill_matched.rs:rows dot,normalized
 crates/geom/src/fill_matched.rs:solve solve
+crates/geom/src/inertia.rs:combine dot
 crates/geom/src/inertia.rs:nearest_in_plane dot,normalized
 crates/geom/src/inertia.rs:principal cross,normalized
 crates/geom/src/inertia.rs:shifted dot
@@ -836,7 +837,6 @@ crates/io/src/lib.rs:weld_for_3mf triangles
 crates/io/src/native_cad/design.rs:Builder::extrude dot
 crates/io/src/native_cad/design.rs:Builder::revolve cross,dot
 crates/io/src/native_cad/design.rs:Builder::sketch cross
-crates/io/src/native_cad/usd.rs:Reader::body_meshes triangles
 crates/io/src/obj.rs:read_obj normalized,triangles
 crates/io/src/paper/flatten.rs:seg normalized
 crates/io/src/paper/png.rs:Sheet::dash distance
@@ -850,7 +850,6 @@ crates/io/src/threemf.rs:parse_model triangles
 crates/io/src/threemf.rs:read_3mf triangles
 crates/io/src/threemf.rs:weld_tagged_lines dot
 crates/io/src/urdf.rs:append triangles
-crates/io/src/urdf.rs:inertial dot
 crates/io/src/urdf.rs:metres triangles
 crates/io/src/urdf.rs:parts triangles
 crates/io/src/urdf.rs:xyz_rpy atan2,hypot
@@ -1361,7 +1360,6 @@ crates/ui-egui/src/sketch_text_handles.rs:screen normalized
 crates/ui-egui/src/sketch_tools.rs:corner_point distance
 crates/ui-egui/src/sketch_tools.rs:glyph_anchors normalized
 crates/ui-egui/src/sketch_tools.rs:glyphs distance,normalized
-crates/ui-egui/src/sketch_tools.rs:nearest_glyph distance
 crates/ui-egui/src/sketch_tools.rs:nearest_on_polyline dot
 crates/ui-egui/src/sketch_tools.rs:on_click dot
 crates/ui-egui/src/sketch_tools.rs:periodic_start_snap distance

@@ -308,7 +308,7 @@ pub use vrml_in::read_vrml;
 
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{MassProperties, Mesh};
+use solidcraft_geom::{MassProperties, Mesh, weld_distance};
 use solidcraft_kernel::api::record::Vec3;
 
 /// Source commit of the checkout at build time, or `"unknown"` without Git.
@@ -1308,11 +1308,6 @@ pub(crate) fn unsealed_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: 
 /// Distance within which an exported mesh's vertices are welded (STL, 3MF and OBJ alike).
 fn weld_eps(b: &solidcraft_kernel::Body) -> f64 {
     weld_distance(b.size())
-}
-
-/// [`weld_eps`] for a body of characteristic size (bounding box diagonal) `size`.
-fn weld_distance(size: f64) -> f64 {
-    (size * 1e-6).max(1e-7)
 }
 
 /// Unit-density [`MassProperties`] of a body from its welded display mesh at standard quality,
