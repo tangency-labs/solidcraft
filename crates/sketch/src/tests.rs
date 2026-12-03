@@ -5214,3 +5214,19 @@ fn curvature_continuity_between_two_control_splines_solves_at_any_size() {
         }
     }
 }
+
+/// Curvature continuity between two control point splines whose end legs at the joint have no
+/// length: neither has a tangent there, so there is no direction to measure the curvature across,
+/// and the constraint still asks for both components of the curvature difference. The second
+/// spline is the first turned half a turn about the joint, so their curvatures point opposite ways.
+#[test]
+fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvatures() {
+    let mut sk = Sketch::new();
+    let pts = [[-2.0, 1.0], [-1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [2.0, -1.0]];
+    let ids: Vec<usize> = pts.iter().map(|p| sk.add_point(v(p[0], p[1]), None).unwrap()).collect();
+    let spline = |pts: &[usize]| CurveKind::Spline { pts: pts.to_vec(), control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    let a = sk.add_curve(spline(&ids[..4]), None).unwrap();
+    let b = sk.add_curve(spline(&ids[3..]), None).unwrap();
+    let r = kind_residual(&sk, &ConstraintKind::Smooth { a, b });
+    assert!(r > CONSISTENT, "opposite curvatures at a joint without a tangent read as continuous: {r}");
+}
