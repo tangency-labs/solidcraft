@@ -74,18 +74,9 @@ pub fn credit(times: KernelTimes) {
     });
 }
 
-/// Each of the kernel's own calls is a profiler span of its name (category `solidcore`), a child
-/// of the operation it runs in: named to the kernel's calls once, before the first of them (a
-/// body sent to the kernel, a timed operation).
-pub(crate) fn kernel_calls_are_spans() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| solidcore_ops::isolated::set_call_scope(|call| Box::new(solidcraft_profile::span("solidcore", call))));
-}
-
 /// Time `f` as `kind` when a capture is running and no timed call is; it is also the
 /// profiler's span `name` (category `kernel`) whenever the profiler records.
 pub(crate) fn timed<T>(kind: Kind, name: &'static str, f: impl FnOnce() -> T) -> T {
-    kernel_calls_are_spans();
     let _span = solidcraft_profile::span("kernel", name);
     let st = STATE.with(Cell::get);
     if !st.on || st.busy {
