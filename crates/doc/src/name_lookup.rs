@@ -1899,6 +1899,37 @@ fn numbered_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec3)
     search(&solids)
 }
 
+/// For a reference that reads only a face's surface (a tangent plane), saved under a piece name
+/// (`stem#k`, `stem#[…]`, `stem#[…]#k`) whose stem now names one face: that face, wherever the
+/// saved point is. An edit can join the pieces into one face again (the cut that split it no longer
+/// reaches it) and move the face off the saved point at the same time (a smaller radius): then no
+/// piece name and no point find it. Every piece lay on the stem's surface, so the one face of the
+/// stem is the surface the pick stood for. The hit is not `on_point`: the caller says that it found
+/// the face by geometry. `None` for a name that is no piece name, without a point, or when the stem
+/// names no face or several, on one body or across bodies.
+pub fn whole_again_surface_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() || crate::sheet::split_sheet_face_name(name).is_some() {
+        return None;
+    }
+    let (core, _) = crate::history_names::instance_suffix(name);
+    if naming::strip_piece(core) == core {
+        return None;
+    }
+    let mut found = None;
+    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for face in (0..names.faces.len()).filter(|&f| crate::history_names::matches(&names, f, name).is_some()) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((bi, face, names.verified(face)));
+        }
+    }
+    let (body, face, verified) = found?;
+    let point = st.bodies.get(body)?.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?.to.into();
+    Some(FaceHit { body, face, point, verified, on_point: false })
+}
+
 /// For a surface-level reference (`Hole`, `Extrude` From/To, …) saved under a non-numbered
 /// neighbour-qualified face name (`stem#[ctx1, ctx2, …]`): recover the face of `stem` after an
 /// unrelated neighbour inside `#[…]` disappeared or changed (for example, deleting a distant cut

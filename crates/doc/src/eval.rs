@@ -23826,13 +23826,15 @@ fn eval_feature_kind(
                 // A plane of numbers alone reads no body: placing them all is the design's size.
                 None if plane_is_fixed(plane) => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
                 // Picks on bodies of other (moved) components are where those bodies are shown.
-                None => doc.resolve_plane_in(
-                    vals,
-                    &*construction_planes_in_frame(doc, st, f.component, plane)?,
-                    0,
-                    f.component,
-                    Some(&*construction_state(doc, st, f.component)?),
-                )?,
+                None => {
+                    let framed = construction_planes_in_frame(doc, st, f.component, plane)?;
+                    let cst = construction_state(doc, st, f.component)?;
+                    let pl = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(&cst))?;
+                    if let Some(note) = crate::construct::whole_again_note(&cst, &framed) {
+                        append_warning(warning, note);
+                    }
+                    pl
+                }
             };
             if let Some(note) = Document::at_angle_precision_note(vals, plane) {
                 append_warning(warning, note);
