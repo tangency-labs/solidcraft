@@ -1149,16 +1149,31 @@ fn a_closed_piece_is_followed_by_its_own_facets_through_a_merge() {
     triangles.extend([[8, 10, 9], [8, 9, 11], [8, 11, 10], [9, 10, 11]]);
     let closed = closed_pieces(&points, &triangles);
     assert_eq!(closed.members.len(), 2);
-    let lost = lost_to_map(&points, &points, &triangles, &closed.members, &|c| {
-        if c == 9 {
-            8
-        } else {
-            c
-        }
-    });
+    let lost = lost_to_map(
+        &points,
+        &points,
+        &triangles,
+        &triangles,
+        &closed.members,
+        &|c| {
+            if c == 9 {
+                8
+            } else {
+                c
+            }
+        },
+    );
     assert_eq!(lost.len(), 1);
     assert_eq!(closed.members[lost[0]], vec![12, 13, 14, 15]);
-    assert!(lost_to_map(&points, &points, &triangles, &closed.members, &|c| c).is_empty());
+    assert!(lost_to_map(
+        &points,
+        &points,
+        &triangles,
+        &triangles,
+        &closed.members,
+        &|c| c
+    )
+    .is_empty());
 }
 
 /// The needle of `a_needle_whose_collapse_would_double_a_facet_stays` with its short edge
@@ -1320,6 +1335,73 @@ fn a_kept_needle_is_not_welded_again_when_turned_out() {
     assert_solid(&r, whole, 1e-15);
     assert_eq!(r.mesh.triangles.len(), 4, "{:?}", r.report);
     assert_eq!(r.report.triangles_after, 4);
+}
+
+/// Whether `r` has a facet over exactly the corners `corners`, in any order.
+fn has_facet(r: &Repaired, corners: [V3; 3]) -> bool {
+    let mut want = corners.to_vec();
+    want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    r.mesh.triangles.iter().any(|t| {
+        let mut got: Vec<V3> = t.iter().map(|c| r.mesh.positions[*c as usize]).collect();
+        got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        got == want
+    })
+}
+
+#[test]
+fn a_kept_needle_inside_a_box_stays_a_cavity() {
+    // The 0.5 µm needle given inside out, as a cavity, in a closed box. It is held out of the
+    // weld and put back as a cavity, still looking into the box's material.
+    let (mut points, mut triangles) = needle(0.0005);
+    let whole = volume(&points, &triangles);
+    for t in &mut triangles {
+        t.swap(1, 2);
+    }
+    let (box_points, box_triangles) = cuboid([-10.0; 3], [10.0; 3]);
+    points.extend(box_points);
+    triangles.extend(box_triangles.iter().map(|t| t.map(|i| i + 4)));
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 8000.0 - whole, 1e-9);
+    assert_eq!(r.mesh.triangles.len(), 16, "{:?}", r.report);
+}
+
+#[test]
+fn a_needle_far_from_the_origin_is_followed_and_kept() {
+    // The 0.5 µm needle 10⁸ mm out along x, beside a unit box: its volume, about 8.3e-8 mm³,
+    // is far below what rounding allows a piece that size, but it is a solid and is kept.
+    let (needle_points, triangles) = needle(0.0005);
+    let far: Vec<V3> = needle_points
+        .iter()
+        .map(|p| [p[0] + 1e8, p[1], p[2]])
+        .collect();
+    let mut points = far.clone();
+    let mut all = triangles.clone();
+    let (box_points, box_triangles) = cuboid([0.0; 3], [1.0; 3]);
+    points.extend(box_points);
+    all.extend(box_triangles.iter().map(|t| t.map(|i| i + 4)));
+    let r = repaired(&points, &all);
+    assert!(r.report.closed(), "{:?}", r.report);
+    assert!(shown_closed(&r.mesh), "{:?}", r.report);
+    assert_eq!(r.mesh.triangles.len(), 16, "{:?}", r.report);
+    for t in &triangles {
+        assert!(has_facet(&r, t.map(|c| far[c as usize])), "{t:?} is gone");
+    }
+}
+
+#[test]
+fn a_flattened_piece_given_with_facets_the_wrong_way_is_still_kept() {
+    // The box 0.5 µm high of `a_piece_the_weld_flattens_is_kept_as_given`, with three of its
+    // facets given the wrong way round, so its facets as given enclose next to nothing. Turned
+    // one way it encloses 0.0005 mm³; the weld flattens it, and it is kept as given.
+    let (points, mut triangles) = cuboid([0.0; 3], [1.0, 1.0, 0.0005]);
+    triangles[2] = [4, 5, 7];
+    triangles[3] = [5, 6, 7];
+    for i in [2, 3, 7] {
+        triangles[i].swap(1, 2);
+    }
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 0.0005, 1e-12);
+    assert_eq!(r.mesh.triangles.len(), 12, "{:?}", r.report);
 }
 
 #[test]

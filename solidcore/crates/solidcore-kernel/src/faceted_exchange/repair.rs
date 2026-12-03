@@ -195,7 +195,17 @@ pub fn repair(
         if given.is_empty() {
             break None;
         }
-        match attempt(positions, &given, cancelled)? {
+        // Once a piece is held out, the rest is welded over its own points only: a point of a
+        // held piece must not draw a corner of the rest onto it, or the two would share an edge
+        // when the held piece is put back.
+        let (points, given) = if held.is_empty() {
+            (None, given)
+        } else {
+            let (points, given) = own_points(positions, &given)?;
+            (Some(points), given)
+        };
+        let points = points.as_deref().unwrap_or(positions);
+        match attempt(points, &given, cancelled)? {
             Attempt::Done(repaired) => break Some(repaired),
             Attempt::Lost(lost) => {
                 let mut out = vec![false; rest.len()];
@@ -218,13 +228,13 @@ pub fn repair(
     };
     let Some(mut repaired) = repaired else {
         // Every piece would be erased: the mesh is kept as given.
-        return keep_whole(positions, triangles, &held, None);
+        return keep_whole(positions, triangles, &held, None, cancelled);
     };
     if held.is_empty() {
         return Ok(repaired);
     }
     repaired.report.triangles_before = triangles.len();
-    keep_whole(positions, triangles, &held, Some(repaired))
+    keep_whole(positions, triangles, &held, Some(repaired), cancelled)
 }
 
 /// The closed pieces of `triangles` at `held` put back as they were given (points with the very
@@ -234,6 +244,7 @@ fn keep_whole(
     triangles: &[Tri],
     held: &[usize],
     repaired: Option<Repaired>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Repaired, RepairError> {
     let same = same_points(positions)?;
     let Repaired {
@@ -258,29 +269,55 @@ fn keep_whole(
         let mut out = [0; 3];
         for (slot, corner) in out.iter_mut().zip(t) {
             let corner = same.get(*corner as usize).copied().unwrap_or(*corner);
-            *slot = match at.get(&corner) {
-                Some(id) => *id,
-                None => {
-                    let id =
-                        u32::try_from(base + held_points.len()).map_err(|_| RepairError::Limit)?;
-                    let point = positions.get(corner as usize).ok_or(RepairError::Invalid)?;
-                    held_points.push(*point);
-                    at.insert(corner, id);
-                    id
-                }
+            *slot = if let Some(id) = at.get(&corner) {
+                *id
+            } else {
+                let id = u32::try_from(base + held_points.len()).map_err(|_| RepairError::Limit)?;
+                let point = positions.get(corner as usize).ok_or(RepairError::Invalid)?;
+                held_points.push(*point);
+                at.insert(corner, id);
+                id
             };
         }
         held_tris.push(out);
     }
-    // Each held piece turned to look out on its own: not through [`outward`], whose weld would
-    // make the needle's close corners one again and take its facets out. The repaired mesh
-    // was turned out already.
+    // Each held piece turned on its own: not through [`outward`], whose weld would make the
+    // needle's close corners one again and take its facets out. The repaired mesh was turned
+    // out already. A held piece first looks out of what it encloses; one that lies inside
+    // the repaired mesh's material is a cavity, and is turned to look into it.
     let base = u32::try_from(base).map_err(|_| RepairError::Limit)?;
     let mut local: Vec<Tri> = held_tris
         .iter()
         .map(|t| t.map(|c| c.saturating_sub(base)))
         .collect();
     difference::orient(&held_points, &mut local).map_err(|_| RepairError::Invalid)?;
+    let repaired_closed =
+        !mesh.triangles.is_empty() && edge_uses(&mesh.triangles).values().all(|n| *n == 2);
+    if repaired_closed {
+        let piece = pieces(&local);
+        // Each held piece's corners, averaged: inside a convex piece such as a needle.
+        let mut middle: BTreeMap<usize, (V3, f64)> = BTreeMap::new();
+        for (t, of) in local.iter().zip(&piece) {
+            let entry = middle.entry(*of).or_insert(([0.0; 3], 0.0));
+            for p in t.iter().filter_map(|c| held_points.get(*c as usize)) {
+                entry.0 = [entry.0[0] + p[0], entry.0[1] + p[1], entry.0[2] + p[2]];
+                entry.1 += 1.0;
+            }
+        }
+        let mut checks = 0u64;
+        let mut cavity: BTreeSet<usize> = BTreeSet::new();
+        for (of, (sum, n)) in middle {
+            let at = [sum[0] / n, sum[1] / n, sum[2] / n];
+            if winding(&mesh.positions, &mesh.triangles, at, &mut checks, cancelled)? > 0.5 {
+                cavity.insert(of);
+            }
+        }
+        for (t, of) in local.iter_mut().zip(&piece) {
+            if cavity.contains(of) {
+                t.swap(1, 2);
+            }
+        }
+    }
     mesh.positions.extend(held_points);
     mesh.triangles
         .extend(local.iter().map(|t| t.map(|c| c.saturating_add(base))));
@@ -290,6 +327,64 @@ fn keep_whole(
     report.crowded_edges = uses.values().filter(|n| **n > 2).count();
     report.triangles_after = mesh.triangles.len();
     Ok(Repaired { mesh, report })
+}
+
+/// How many checks [`winding`] makes between asking whether to stop.
+const WINDING_POLL: u64 = 4096;
+
+/// How many times the closed, outward `triangles` over `points` wind round `at`: 1 inside the
+/// material, 0 outside or in a cavity (the solid angle each facet spans from `at`, summed over
+/// a full turn; A. van Oosterom, J. Strackee, "The Solid Angle of a Plane Triangle", IEEE
+/// TBME 1983). `cancelled` is asked as it goes; `checks` counts the facets seen.
+fn winding(
+    points: &[V3],
+    triangles: &[Tri],
+    at: V3,
+    checks: &mut u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<f64, RepairError> {
+    let mut sum = 0.0;
+    for t in triangles {
+        *checks += 1;
+        if *checks % WINDING_POLL == 0 && cancelled() {
+            return Err(RepairError::Cancelled);
+        }
+        let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) else {
+            continue;
+        };
+        let (a, b, c) = (sub(*a, at), sub(*b, at), sub(*c, at));
+        let (la, lb, lc) = (dot(a, a).sqrt(), dot(b, b).sqrt(), dot(c, c).sqrt());
+        let over = dot(a, cross(b, c));
+        let under = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
+        sum += 2.0 * over.atan2(under);
+    }
+    Ok(sum / (4.0 * std::f64::consts::PI))
+}
+
+/// `triangles` over only the points of `positions` they name, in the order first named.
+fn own_points(positions: &[V3], triangles: &[Tri]) -> Result<(Vec<V3>, Vec<Tri>), RepairError> {
+    let mut at: HashMap<u32, u32> = HashMap::new();
+    let mut points = Vec::new();
+    let mut tris = Vec::with_capacity(triangles.len());
+    for t in triangles {
+        let mut out = [0; 3];
+        for (slot, corner) in out.iter_mut().zip(t) {
+            *slot = if let Some(id) = at.get(corner) {
+                *id
+            } else {
+                let id = u32::try_from(points.len()).map_err(|_| RepairError::Limit)?;
+                points.push(
+                    *positions
+                        .get(*corner as usize)
+                        .ok_or(RepairError::Invalid)?,
+                );
+                at.insert(*corner, id);
+                id
+            };
+        }
+        tris.push(out);
+    }
+    Ok((points, tris))
 }
 
 /// Each point named by the first point with the very same coordinates (0 and -0 alike).
@@ -338,6 +433,12 @@ fn attempt(
         .map(|t| t.map(|c| same.get(c as usize).copied().unwrap_or(c)))
         .collect();
     let given = closed_pieces(positions, &exact);
+    // The same facets each piece turned one way, for the volume it encloses: a facet given
+    // the wrong way round would take away what it should add.
+    let mut oriented = exact.clone();
+    if difference::orient(positions, &mut oriented).is_err() {
+        oriented.clone_from(&exact);
+    }
 
     // 1. Corners a hair apart made one, and facets given twice put right; nothing else moves.
     stop()?;
@@ -346,9 +447,14 @@ fn attempt(
     // A piece closed as given that the weld takes out whole (a needle shorter than
     // [`SAME_CORNER`]: the weld drops two of its facets and the other two are then the same
     // facet each way, both dropped) is held out and the rest repaired again.
-    let lost = lost_to_map(positions, &points, triangles, &given.members, &|c| {
-        became.get(c as usize).copied().unwrap_or(c)
-    });
+    let lost = lost_to_map(
+        positions,
+        &points,
+        &exact,
+        &oriented,
+        &given.members,
+        &|c| became.get(c as usize).copied().unwrap_or(c),
+    );
     if !lost.is_empty() {
         let mut out: Vec<usize> = lost
             .iter()
@@ -407,7 +513,16 @@ fn attempt(
         // piece is followed by its own facets, so no other piece can make up for it.
         let closed_before = closed_pieces(&points, &tris_before);
         let to = |c: u32| merged.get(&c).copied().unwrap_or(c);
-        if !lost_to_map(&points, &points, &tris_before, &closed_before.members, &to).is_empty() {
+        if !lost_to_map(
+            &points,
+            &points,
+            &tris_before,
+            &tris_before,
+            &closed_before.members,
+            &to,
+        )
+        .is_empty()
+        {
             (tris, report) = (tris_before, report_before);
             break;
         }
@@ -1666,9 +1781,10 @@ fn weld_refused(why: &Refusal) -> RepairError {
     }
 }
 
-/// The closed pieces of some triangles (every edge of a piece has two of them) that enclose
-/// something: a sheet doubled onto its own back (a fin of no thickness, flat or bent) is closed
-/// too, but encloses nothing beyond rounding, and the repair takes it out on purpose.
+/// The closed pieces of some triangles (every edge of a piece has two of them), but for a
+/// sheet doubled onto its own back (a fin of no thickness, flat or bent: each facet given
+/// again over the same three corners the other way), which the repair takes out on purpose.
+/// No measure of size decides: a needle however thin, wherever it lies, is followed.
 struct Closed {
     /// The triangles of each piece, by index.
     members: Vec<Vec<usize>>,
@@ -1677,28 +1793,32 @@ struct Closed {
 fn closed_pieces(points: &[V3], tris: &[Tri]) -> Closed {
     let piece = pieces(tris);
     let measured = measure(points, tris, &piece);
-    // The largest coordinate of each piece, about which its volume is rounded.
-    let mut size: BTreeMap<usize, f64> = BTreeMap::new();
-    for (t, of) in tris.iter().zip(&piece) {
-        let largest = t
-            .iter()
-            .filter_map(|c| points.get(*c as usize))
-            .flatten()
-            .fold(0.0, |m: f64, x| m.max(x.abs()));
-        let slot = size.entry(*of).or_default();
-        *slot = slot.max(largest);
-    }
-    // A piece encloses something when its volume is more than rounding can make of a sheet's:
-    // [`ROUNDING`] units in the last place of its largest coordinate, over its area.
-    let solid = |of: &usize| {
-        measured.get(of).is_some_and(|p| {
-            let size = size.get(of).copied().unwrap_or(0.0);
-            !p.open && p.volume.abs() > ROUNDING * f64::EPSILON * size * p.area
-        })
+    let sorted = |mut t: Tri| {
+        t.sort_unstable();
+        t
     };
+    // How many facets over each three corners look each way, by the way they run round them
+    // sorted.
+    let mut ways: HashMap<Tri, (usize, usize)> = HashMap::new();
+    for t in tris {
+        let s = sorted(*t);
+        let entry = ways.entry(s).or_default();
+        if sides(*t).contains(&(s[0], s[1])) {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+        }
+    }
+    let mut doubled: BTreeMap<usize, bool> = BTreeMap::new();
+    for (t, of) in tris.iter().zip(&piece) {
+        let paired = ways.get(&sorted(*t)).is_some_and(|(f, b)| f == b);
+        let slot = doubled.entry(*of).or_insert(true);
+        *slot = *slot && paired;
+    }
     let mut found: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (index, of) in piece.iter().enumerate() {
-        if solid(of) {
+        let closed = measured.get(of).is_some_and(|p| !p.open);
+        if closed && doubled.get(of) == Some(&false) {
             found.entry(*of).or_default().push(index);
         }
     }
@@ -1716,13 +1836,15 @@ fn closed_pieces(points: &[V3], tris: &[Tri]) -> Closed {
 /// copies over its corners come to). Each facet is followed from the piece it was given in, so
 /// no other piece's facet, however its corners are moved or wherever it comes in the facets,
 /// can stand in for a piece that is gone. A piece needs four facets of its own left, and at
-/// least half the volume it enclosed over `before`, now over `after`, the same way round.
+/// least half the volume it enclosed over `before`, now over `after`, the same way round. The
+/// volume is taken over `oriented`: the same facets, each piece turned one way.
 ///
 /// One pass over the facets and one over the pieces' facets: the work grows with the facets.
 fn lost_to_map(
     before: &[V3],
     after: &[V3],
     tris: &[Tri],
+    oriented: &[Tri],
     members: &[Vec<usize>],
     to: &dyn Fn(u32) -> u32,
 ) -> Vec<usize> {
@@ -1777,7 +1899,7 @@ fn lost_to_map(
     let enclosed = |facets: &[usize], points: &[V3], name: &dyn Fn(u32) -> u32, origin: V3| {
         facets
             .iter()
-            .filter_map(|i| tris.get(*i))
+            .filter_map(|i| oriented.get(*i))
             .map(|t| {
                 let [Some(a), Some(b), Some(c)] = t.map(|x| points.get(name(x) as usize)) else {
                     return 0.0;
