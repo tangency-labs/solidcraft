@@ -9931,7 +9931,39 @@ fn a_chamfer_or_round_of_a_half_capsule_s_outline_from_pole_to_pole_builds() {
 /// `rho`). With `rho = R + r − r sin(phi)` the integrand is smooth, and it is summed by
 /// Gauss–Legendre's 5-point rule on 400 panels of `phi` (800 panels move it by 1.4e-14).
 fn tangent_box_round_volume(d: f64) -> f64 {
-    let (big, r, height, top, length) = (12.5_f64, 2.0_f64, 50.0, 25.0, 50.0);
+    tangent_box_round_volume_of(TangentBox {
+        big: 12.5,
+        r: 2.0,
+        height: 50.0,
+        top: 25.0,
+        length: 50.0,
+        d,
+    })
+}
+
+/// The shape of [`tangent_box_round_volume`] at any size: a cylinder of radius `big` and
+/// height `height` whose span holds the box's (it reaches at least `r` past its top), the box
+/// `length` from the axis and `top` high, its sides `d` as there, the round of radius `r`.
+#[derive(Clone, Copy)]
+struct TangentBox {
+    big: f64,
+    r: f64,
+    height: f64,
+    top: f64,
+    length: f64,
+    d: f64,
+}
+
+/// [`tangent_box_round_volume`] of a [`TangentBox`].
+fn tangent_box_round_volume_of(shape: TangentBox) -> f64 {
+    let TangentBox {
+        big,
+        r,
+        height,
+        top,
+        length,
+        d,
+    } = shape;
     let lo = big - d;
     let cylinder = PI * big * big * height;
     let block = length * (2.0 * big - d) * top;
@@ -10010,6 +10042,85 @@ fn a_round_ends_on_a_side_a_hair_off_its_cylinders_tangent_plane() {
         b.check_solid().unwrap();
         let (v, want) = (b.volume(1e-10).unwrap(), tangent_box_round_volume(d));
         assert!(rel(v, want) < 1e-9, "{d:e}: {v} {want}");
+    }
+}
+
+/// #25641: a round ending on a side exactly in its cylinder's tangent plane builds at any
+/// size, not only below about R 20. The side carried on cuts the round off, and its end
+/// closes to a point on the cylinder's rail where the side touches the cylinder (the run-out
+/// [`tangent_box_round_volume`] integrates: on the tangent side the round fills the angles
+/// `asin(R / rho)` the side leaves it). The end's rib, the round against the side carried on,
+/// is certified on pieces graded toward the tangent end, where the rib's Jacobian is nearly
+/// singular: past about R 20 the first graded piece's halves still did not contract after
+/// the six halvings a piece got (`q` 1.14 at the sixth, `blend::fillet_geom::tangent_end_rib`'s
+/// certificate), at every station count alike, and the round was refused as not certified
+/// (1016 spans halved, 1025 stations). A piece whose box contracts weakly is now halved
+/// further, and the rib is certified at 32 spans.
+///
+/// Rows: #20421's shape scaled 1.64 (R 20.5, the first size reported refused) and the
+/// issue's own shape (R 28 about x = 100 from z = -10 to 48, the box from x = 0 to 100,
+/// 56 wide and 38 high, r 6 on the half circle where its top meets the cylinder, from
+/// (100, 28, 38) through (72, 0, 38) to (100, -28, 38); its ends close at (100, ±28, 44)).
+/// Each builds one closed, valid solid with the closed-form volume within 2e-7 relative:
+/// every face is within the round's 4e-5 tolerance of the exact shape, over the round (at
+/// most `(pi/2) r * pi (R + r)`: 1006.7 mm² for R 28, r 6; 384.9 for R 20.5, r 3.28) and its
+/// two end faces (each inside `r * sqrt((R + r)² - R²)`: 115.7 and 39.5 mm²), so the volume
+/// is off by under 4.96e-2 of more than 308 857 mm³ (1.6e-7) and 1.86e-2 of more than
+/// 219 000 (8.5e-8). (On the issue's design the built volume met the closed form within
+/// 1e-16.)
+#[test]
+fn a_round_ends_on_a_side_in_its_cylinders_tangent_plane_at_any_size() {
+    rig_fixes();
+    let s = 1.64_f64;
+    let rig = TangentBox {
+        big: 12.5 * s,
+        r: 2.0 * s,
+        height: 50.0 * s,
+        top: 25.0 * s,
+        length: 50.0 * s,
+        d: 0.0,
+    };
+    let issue = TangentBox {
+        big: 28.0,
+        r: 6.0,
+        height: 58.0,
+        top: 38.0,
+        length: 100.0,
+        d: 0.0,
+    };
+    // (the shape; the cylinder's axis at x and its base at z; where the box starts along x,
+    // at the axis for the rig, `length` before it for the issue's; the picks on the top
+    // edge, the rig's half circle being two edges across the cylinder's seam)
+    let q = rig.big * core::f64::consts::FRAC_1_SQRT_2;
+    let rows: [(TangentBox, [f64; 3], Vec<[f64; 3]>); 2] = [
+        (
+            rig,
+            [0.0, 0.0, 0.0],
+            vec![[q, q, rig.top], [q, -q, rig.top]],
+        ),
+        (issue, [100.0, -10.0, 0.0], vec![[72.0, 0.0, 38.0]]),
+    ];
+    for (shape, [axis, base, x0], picks) in rows {
+        let name = shape.big;
+        let cylinder = make_cylinder([axis, 0.0, base], shape.big, shape.height).unwrap();
+        let block = make_box(
+            [x0, -shape.big, 0.0],
+            [shape.length, 2.0 * shape.big, shape.top],
+        )
+        .unwrap();
+        let b = solidcore_ops::boolean::boolean(cylinder, block, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
+        let radii = vec![shape.r; edges.len()];
+        blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("R {name}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "R {name}: {}", report.text);
+        assert!(b.is_manifold_solid().unwrap(), "R {name}");
+        b.check_solid().unwrap();
+        let (v, want) = (b.volume(1e-10).unwrap(), tangent_box_round_volume_of(shape));
+        assert!(rel(v, want) < 2e-7, "R {name}: {v} {want}");
     }
 }
 
