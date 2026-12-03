@@ -457,7 +457,6 @@ crates/engine/src/cmd/face.rs:face_groups dot
 crates/engine/src/cmd/face.rs:face_is_planar cross,dot,normalized,triangles
 crates/engine/src/cmd/face.rs:face_normal_in cross,normalized,triangles
 crates/engine/src/cmd/face.rs:face_normal_world cross,normalized,triangles
-crates/engine/src/cmd/face.rs:in_a_planar_face_outline cross,dot,normalized,triangles
 crates/engine/src/cmd/face.rs:point_triangle_dist cross,dot,normalized
 crates/engine/src/cmd/face.rs:sketch_of_face cross,dot,normalized,triangles
 crates/engine/src/cmd/face.rs:sketch_of_faces cross,dot,triangles
@@ -632,7 +631,6 @@ crates/engine/src/mesh_lines/projection.rs:merge_lines dot
 crates/engine/src/mesh_lines/scene.rs:Facing::of cross
 crates/engine/src/mesh_lines/scene.rs:Projected::new triangles
 crates/engine/src/mesh_lines/scene.rs:Shared::new triangles
-crates/engine/src/mesh_lines/scene.rs:drawing triangles
 crates/engine/src/mesh_lines/scene.rs:edge_on dot,triangles
 crates/engine/src/mesh_lines/scene.rs:triangle triangles
 crates/engine/src/pick_pieces.rs:grouped_selection_in triangles
