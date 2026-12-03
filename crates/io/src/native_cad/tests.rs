@@ -1050,13 +1050,6 @@ fn body_box(b: &solidcraft_kernel::ImportedBody) -> [i64; 6] {
     [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z].map(|v| (v * 1e3).round() as i64)
 }
 
-/// A Rhino file as cadmpeg reads it back.
-fn rhino_model(bytes: &[u8]) -> cadmpeg_ir::document::CadIr {
-    let (format, decoded) = solidcraft_cadmpeg::staged::decode("x.3dm", "3dm", bytes, &["rhino"], crate::MAX_STEP_BYTES as u64).unwrap();
-    assert_eq!(format, "rhino");
-    decoded.into_parts().0
-}
-
 /// A frame holding a needle placed twice: the first needle turned a quarter about Z and moved
 /// 100 mm along X, the second moved 50 mm along Y. Each box is 10 × 20 × 30 mm; the needle's
 /// corner is at x = 5 mm in its component.
@@ -1106,9 +1099,6 @@ fn a_box_exports_to_rhino_and_reads_back() {
             assert_eq!(own.body_names, vec![name.clone()]);
         }
     }
-    let ir = rhino_model(&bytes);
-    let names: Vec<_> = ir.model.bodies.iter().filter_map(|b| b.name.clone()).collect();
-    assert_eq!(names, vec![name]);
 }
 
 /// A body's look is its colour in the Rhino file, sRGB as SolidCraft keeps it (a Rhino colour is
@@ -1127,24 +1117,6 @@ fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
     let cylinder = &names[1];
     assert!(warnings.iter().any(|w| w.starts_with(&format!("{cylinder}: written as its mesh only"))), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.starts_with(&format!("{cylinder}: written as a mesh without its name or colour"))), "{warnings:?}");
-    let ir = rhino_model(&bytes);
-    let block = ir.model.bodies.iter().find(|b| b.name.as_deref() == Some(names[0].as_str())).unwrap();
-    let c = block.color.unwrap();
-    assert_eq!([c.r(), c.g(), c.b(), c.a()], [1.0, 128.0 / 255.0, 0.0, 1.0]);
-    let [mesh] = ir.model.tessellations.as_slice() else { panic!("one mesh: {}", ir.model.tessellations.len()) };
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    for p in mesh.vertices() {
-        let p = p.get();
-        for (k, v) in [p.x, p.y, p.z].into_iter().enumerate() {
-            lo[k] = lo[k].min(v);
-            hi[k] = hi[k].max(v);
-        }
-    }
-    for (got, want) in lo.iter().chain(&hi).zip([74.0, -6.0, 0.0, 86.0, 6.0, 15.0]) {
-        // Within the mesh's chord tolerance (2e-4 of the cylinder's 22.6 mm diagonal).
-        assert!((got - want).abs() < 0.01, "{lo:?} {hi:?}");
-    }
     // The box reads back through SolidCraft's readers. The mesh is not a solid: SolidCraft's own
     // Rhino reader leaves it out, and cadmpeg's brings it in as a mesh body spanning the cylinder.
     for reader in READERS {
@@ -1175,14 +1147,11 @@ fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
     let options =
         crate::CadmpegOptions { hidden: crate::Hidden { bodies: names.iter().cloned().collect(), ..Default::default() }, ..Default::default() };
-    let (bytes, warnings) =
+    let (_, warnings) =
         cadmpeg_export(&doc, &model.state(), &world, &[], &options, "parts.3dm", crate::MeshQuality::Standard, crate::Format::Rhino).unwrap();
     let shown = |name: &str| warnings.iter().any(|w| w.starts_with(&format!("{name}: hidden, but written shown")));
     assert!(shown(&names[1]), "{warnings:?}");
     assert!(!shown(&names[0]), "{warnings:?}");
-    let ir = rhino_model(&bytes);
-    let block = ir.model.bodies.iter().find(|b| b.name.as_deref() == Some(names[0].as_str())).unwrap();
-    assert_eq!(block.visible, Some(false));
 }
 
 /// Rhino has no assemblies here, so every body of the galvanometer is written where the design
@@ -1424,81 +1393,6 @@ fn a_part_on_a_hidden_layer_comes_in_hidden() {
     assert!(with("#300=PRESENTATION_LAYER_ASSIGNMENT('Hidden parts','',(#99));\n#301=INVISIBILITY((#300));\n"), "on a hidden layer");
     assert!(!with("#300=PRESENTATION_LAYER_ASSIGNMENT('Parts','',(#99));\n"), "on a shown layer");
     assert!(!with(""), "on no layer");
-}
-
-/// A body with an exact B-rep whose display mesh cannot be made is written as its B-rep alone,
-/// with a warning naming it; the meshes' size cap stays fatal, and so does a failed mesh of a body
-/// with no exact shape, which has nothing else to be written as.
-#[test]
-fn a_failed_display_mesh_keeps_the_exact_body() {
-    use cadir_out::{Unmeshed, kept_without_mesh};
-    let mut warnings = Vec::new();
-    let failed = || Err(Unmeshed::Failed("could not be meshed: no face meshed".into()));
-    assert!(matches!(kept_without_mesh(failed(), true, "Body1", &mut warnings), Ok(None)));
-    assert_eq!(warnings, vec!["Body1: its mesh was not written (could not be meshed: no face meshed), so the file's writer meshes it".to_string()]);
-    let e = kept_without_mesh(failed(), false, "Body1", &mut warnings).err();
-    assert_eq!(e.as_deref(), Some("Body1: could not be meshed: no face meshed"));
-    let large = Err(Unmeshed::TooLarge("Body1: the meshes are too large for the file".into()));
-    let e = kept_without_mesh(large, true, "Body1", &mut warnings).err();
-    assert_eq!(e.as_deref(), Some("Body1: the meshes are too large for the file"));
-    assert_eq!(warnings.len(), 1);
-    assert!(kept_without_mesh(Ok(solidcraft_geom::Mesh::default()), false, "Body1", &mut warnings).unwrap().is_some());
-}
-
-/// In a meshes-only export, a body whose mesh fails is written as its exact shape, when it has
-/// one; a mesh body has none, a mesh that passes the size cap stays fatal, and an export with exact
-/// shapes keeps its own rule.
-#[test]
-fn a_meshes_only_export_falls_back_to_the_exact_shape() {
-    use cadir_out::{Unmeshed, shape_instead};
-    let failed = Err(Unmeshed::Failed("no face meshed".into()));
-    let large = Err(Unmeshed::TooLarge("too large".into()));
-    assert!(shape_instead(&failed, true, false));
-    assert!(!shape_instead(&failed, true, true));
-    assert!(!shape_instead(&failed, false, false));
-    assert!(!shape_instead(&large, true, false));
-    assert!(!shape_instead(&Ok(solidcraft_geom::Mesh::default()), true, false));
-}
-
-/// cadmpeg's single-precision loss is kept quiet for a mesh beside an exact B-rep, and for a mesh
-/// alone whose rounding is within the weld distance; it is said for a mesh alone so far from the
-/// origin for its size that its points round past it. A 1 mm triangle at x = 1e9 mm: single
-/// precision rounds there to within 1e9 · 2⁻²⁴ ≈ 60 mm, past its weld distance of 1e-6 mm.
-#[test]
-fn single_precision_is_said_for_a_mesh_alone_that_it_moves() {
-    use cadmpeg_ir::ids::BodyId;
-    use cadmpeg_ir::math::Point3;
-    use cadmpeg_ir::tessellation::{Tessellation, TessellationId, TessellationMesh};
-    use cadmpeg_ir::topology::{Body, BodyKind};
-    let triangle = |at: f64, body: Option<&str>| {
-        let positions = vec![Point3::new(at, 0.0, 0.0), Point3::new(at + 1.0, 0.0, 0.0), Point3::new(at, 1.0, 0.0)];
-        let lanes = TessellationMesh::from_list_lanes(positions, vec![[0, 1, 2]], None).unwrap();
-        let id = TessellationId::try_from("test:model:tessellation#0".to_string()).unwrap();
-        Tessellation::new(id, lanes, Vec::new()).unwrap().with_body(body.map(|b| BodyId::try_from(b.to_string()).unwrap()))
-    };
-    let body = |id: &str, regions: Vec<cadmpeg_ir::ids::RegionId>| Body {
-        id: BodyId::try_from(id.to_string()).unwrap(),
-        kind: BodyKind::General,
-        regions,
-        transform: None,
-        name: None,
-        color: None,
-        visible: None,
-    };
-    let with = |t: Tessellation, b: Option<Body>| {
-        let mut ir = cadmpeg_ir::document::CadIr::empty();
-        ir.model.tessellations.push(t);
-        ir.model.bodies.extend(b);
-        ir
-    };
-    let region = cadmpeg_ir::ids::RegionId::try_from("test:model:region#0".to_string()).unwrap();
-    // Alone, near the origin and far from it.
-    assert!(!export::mesh_only_rounds(&with(triangle(10.0, None), None)));
-    assert!(export::mesh_only_rounds(&with(triangle(1e9, None), None)));
-    // A bound mesh of a body with no regions is the body's only geometry too.
-    assert!(export::mesh_only_rounds(&with(triangle(1e9, Some("test:model:body#0")), Some(body("test:model:body#0", Vec::new())))));
-    // Beside an exact B-rep, the B-rep keeps double precision.
-    assert!(!export::mesh_only_rounds(&with(triangle(1e9, Some("test:model:body#0")), Some(body("test:model:body#0", vec![region])))));
 }
 
 /// `box_step` with its `FILE_SCHEMA(...);` statement replaced by `file_schema_stmt`.

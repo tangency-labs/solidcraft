@@ -8,7 +8,7 @@ use solidcraft_engine::{
     drawing_scene,
     geom::{Seg2Geom, Vec2Geom},
 };
-use solidcraft_kernel::api::record::{Seg2, Vec2, Vec3};
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 
@@ -114,15 +114,18 @@ impl Picked {
 
     /// One end of a straight edge as a corner: named by the edges of this body that meet there
     /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
-    /// start point if no unique edge set names an end.
+    /// start point if no unique edge set names an end, or to the circle's centre when the edge is
+    /// a round edge seen edge-on (#25581).
     pub(super) fn end(&self, app: &SolveApp) -> Option<Value> {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
         if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
             let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
             return Some(json!({"edges": edges, "path": self.path}));
         }
-        let [start, _]: [Vec3; 2] = app.session.doc.edge_line(&app.session.model, &pick, &self.path).ok()?;
-        Some(json!({"point": [start.x, start.y, start.z], "path": self.path}))
+        if let Ok([start, _]) = app.session.doc.edge_line(&app.session.model, &pick, &self.path) {
+            return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
+        }
+        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
     }
 }
 
