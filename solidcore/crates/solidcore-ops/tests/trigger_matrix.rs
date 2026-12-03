@@ -88,8 +88,6 @@ const TRIGGERS: [&str; 7] = [
 ///   quarter turn from the seam passes every one.
 /// - `pole_on_rim`: Offset Face `EdgeVanishes` (solidcore#3478), draft `NotManifoldSolid`
 ///   (solidcore#3479); with the poles off the rim both pass.
-/// - `tangent_chain_to_pole`: Offset Face and draft `ReachUncertified` (solidcore#3480), poles or
-///   not.
 const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "notch_at_seam",
@@ -126,14 +124,7 @@ const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "tangent_chain_to_pole",
         [
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "refused:OffsetRefused",
-            "refused:OffsetRefused",
-            "n/a",
+            "pass", "pass", "pass", "pass", "pass", "pass", "pass", "n/a",
         ],
     ),
     (

@@ -334,7 +334,10 @@ fn halved_ball_pin(turned: bool) -> Body {
 /// V = (25 pi (10 + h) + pi c^2 (3 R - c) / 3) / 2;
 /// A = 5 pi (10 + h) on the side + pi R c on the cap + 25 pi / 2 on the bottom + the flat face,
 /// the rectangle 10 (10 + h) and the circle's segment above z = 10 + h, R^2 acos(h / R) - 5 h.
-/// The move keeps every face, edge and vertex.
+/// The move keeps every face, edge and vertex. The halved pin's own area is 100 pi + 100; the
+/// area integrator meets it to 1e-9 with the poles on the cut, but only to 1e-7 on the turned
+/// ball's sphere (it measures it 6e-8 short), so the moved dome's area is held to the bound
+/// the input meets.
 ///
 /// The flat face drafted 3 degrees about the neutral plane z = 0, along +z, leans into the body:
 /// the plane y = z tan 3. The body is the halved pin less the wedge between y = 0 and that plane,
@@ -351,6 +354,11 @@ fn a_ball_ended_pins_dome_moves_out_and_its_flat_face_drafts() {
             "{turned}: {}",
             volume(&b)
         );
+        // how closely the area integrator meets this body's closed form
+        let area_bound = if turned { 1e-7 } else { 1e-9 };
+        let area = b.area(1e-8).unwrap();
+        let input = 100.0 * PI + 100.0;
+        assert!(rel(area, input) < area_bound, "{turned}: {area} {input}");
         let counts = b.counts().unwrap();
         let o = order(&b);
         // the dome's top is 15 high, as the flat face's is, but it runs out to y = 5
@@ -382,7 +390,7 @@ fn a_ball_ended_pins_dome_moves_out_and_its_flat_face_drafts() {
             - 5.0 * h;
         assert!(rel(volume(&b), v) < 1e-9, "{turned}: {} {v}", volume(&b));
         let area = b.area(1e-8).unwrap();
-        assert!(rel(area, a) < 1e-9, "{turned}: {area} {a}");
+        assert!(rel(area, a) < area_bound, "{turned}: {area} {a}");
 
         let b = halved_ball_pin(turned);
         let o = order(&b);
