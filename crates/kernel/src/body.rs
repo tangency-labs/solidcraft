@@ -933,7 +933,7 @@ impl Body {
     }
 
     /// A body with `record` and nothing else set.
-    fn bare(record: Brep, mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>) -> Body {
+    pub(crate) fn bare(record: Brep, mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>) -> Body {
         let size = span_of(&record);
         Body {
             record: std::sync::Arc::new(record).into(),
@@ -3124,7 +3124,18 @@ impl Body {
     /// in a plane parallel to `plane`, except a cylinder's rim read along its axis
     /// ([`Body::cylinder_edge_projection`]). Nonparallel curves, unreadable edges and mesh
     /// bodies return `None`; drawing measurements must not measure a flattened image.
+    ///
+    /// The big nets (more than 4096 controls) of all `indices` share one budget
+    /// ([`crate::projection::NET_WORK`]), spent in the order given; an edge past it is `None`.
     pub fn planar_edges(&self, plane: &solidcore_record::Plane, indices: &[usize]) -> Vec<Option<Vec<crate::PlanarPiece>>> {
+        self.planar_edges_within(plane, indices, &mut { crate::projection::NET_WORK })
+    }
+
+    /// [`Body::planar_edges`] where the big nets draw on `nets`, the body's budget a caller that
+    /// reads its edges in several calls starts at [`crate::projection::NET_WORK`] and passes to
+    /// each. `&mut 0` reads no big net (a caller with one edge per call, which has no budget to
+    /// share).
+    pub fn planar_edges_within(&self, plane: &solidcore_record::Plane, indices: &[usize], nets: &mut usize) -> Vec<Option<Vec<crate::PlanarPiece>>> {
         if self.is_mesh() {
             return vec![None; indices.len()];
         }
@@ -3133,8 +3144,8 @@ impl Body {
             .iter()
             .map(|&i| {
                 let (record, index) = self.projection_record(i);
-                if solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, tol) {
-                    solidcore_ops::spline_projection::project_edges(&record, plane, &[index], tol).pop().flatten()
+                if solidcore_ops::spline_projection::has_parallel_projection_within(&record, plane, index, tol, nets) {
+                    solidcore_ops::spline_projection::project_edges_within(&record, plane, &[index], tol, nets).pop().flatten()
                 } else {
                     self.cylinder_projection_in(&record, plane, index, tol)
                 }
@@ -3155,19 +3166,33 @@ impl Body {
         limit: usize,
         max_coord: f64,
     ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
+        self.projected_edge_within(plane, edge, limit, max_coord, &mut 0)
+    }
+
+    /// [`Body::projected_edge`] where the edge's big net (more than 4096 controls) draws on
+    /// `nets`, the budget a caller that reads many edges of one body starts at
+    /// [`crate::projection::NET_WORK`] and passes to each; `&mut 0` reads no big net.
+    pub fn projected_edge_within(
+        &self,
+        plane: &solidcore_record::Plane,
+        edge: usize,
+        limit: usize,
+        max_coord: f64,
+        nets: &mut usize,
+    ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
         if self.is_mesh() {
             return Ok(None);
         }
         let tol = self.planar_edges_tolerance();
         let (record, index) = self.projection_record(edge);
-        let cylinder = if solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, tol) {
+        let cylinder = if solidcore_ops::spline_projection::has_parallel_projection_within(&record, plane, index, tol, nets) {
             solidcore_ops::spline_projection::cylinder_edge_projection(&record, plane, index, tol)
         } else {
             self.cylinder_projection_in(&record, plane, index, tol)
         };
         match cylinder {
             Some(pieces) => crate::projection::classify_pieces(plane, &pieces, limit, max_coord).map(Some),
-            None => crate::projection::projected_edge(&record, plane, index, tol, limit, max_coord),
+            None => crate::projection::projected_edge_within(&record, plane, index, tol, limit, max_coord, nets),
         }
     }
 
@@ -3376,6 +3401,25 @@ impl Body {
         Ok(point_class(class))
     }
 
+    /// The point of face `face_index` nearest `point`, when `point` lies within `tolerance` of the
+    /// face's surface inside its outer boundary or on it, else `None`: [`Self::point_lies_on_face`]
+    /// against the face's outer trim loop alone ([`solidcore_ops::Body::point_within_face_outline`]),
+    /// so over an opening in the face (the mouth of a bore) but not past its edge, decided exactly,
+    /// no mesh. `None` too for a mesh body, an index out of range, a point or tolerance that is not
+    /// usable; `Err` for the kernel's failure.
+    pub fn point_within_face_outline(&self, face_index: usize, point: Vec3, tolerance: f64) -> Result<Option<Vec3>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        match body.point_within_face_outline(order, face_index, [point.x, point.y, point.z], tolerance) {
+            Ok(found) => Ok(found.map(|p| Vec3::new(p[0], p[1], p[2]))),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) => Err(KernelError::Failed(format!("point within face outline: {e}"))),
+        }
+    }
+
     /// The point of face `face_index` nearest `point`, when `point` lies on that face itself
     /// within `tolerance`, else `None`: solidcore decides it exactly on the face's surface and
     /// trim ([`solidcore_ops::Body::point_on_face`]), no mesh. `None` too for a mesh body, an
@@ -3464,6 +3508,33 @@ impl Body {
             Err(solidcore_ops::Error::Degenerate) => Err(KernelError::Invalid("the face has no normal at that point".into())),
             Err(solidcore_ops::Error::Unsupported(why)) => Err(KernelError::Invalid(format!("the face has no side that faces out: {why}"))),
             Err(e) => Err(KernelError::Failed(format!("face normal: {e}"))),
+        }
+    }
+
+    /// The principal curvatures `[k1, k2]` (`k1 >= k2`, 1/mm) of face `face_index` at `point`, a
+    /// point of that face (within the body's modelling tolerance), signed by the face's outward
+    /// normal, the sense of [`Body::face_normal_at`]: positive where the surface bends away from
+    /// that normal, round the material. A solid cylinder's side of radius `r` reads `[1/r, 0]`, a
+    /// bore's `[0, -1/r]`, a plane `[0, 0]`, the inner side of a torus one of each sign. Exact,
+    /// from the face's own surface ([`solidcore_ops::Body::face_principal_curvatures_at`]), no
+    /// mesh. `None` for a point off the face, a mesh body, an index out of range, a point that is
+    /// not finite, and where the kernel has none (a pole, an apex).
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Invalid`] where the face has no side that faces out (material on both
+    /// sides); [`KernelError::Failed`] for the kernel's failure.
+    pub fn face_principal_curvatures_at(&self, face_index: usize, point: Vec3) -> Result<Option<[f64; 2]>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        match body.face_principal_curvatures_at(order, face_index, [point.x, point.y, point.z]) {
+            Ok(found) => Ok(found.map(|p| [p.k1, p.k2])),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(solidcore_ops::Error::Unsupported(why)) => Err(KernelError::Invalid(format!("the face has no side that faces out: {why}"))),
+            Err(e) => Err(KernelError::Failed(format!("face curvature: {e}"))),
         }
     }
 
@@ -4009,6 +4080,26 @@ impl Body {
             [dir.x, dir.y, dir.z],
             self.ray_tolerance(),
         )
+    }
+
+    /// Where the ray from `origin` along `dir` first meets the body and how far along it, decided
+    /// exactly as [`Self::fire_ray`] decides it (solidcore's ray fire at the body's own
+    /// tolerance, no mesh; a mesh body's triangles are its exact shape), without the face normal
+    /// there: so a ray through a point where a face has no normal (a sphere's pole, a cone's apex)
+    /// still meets the body. `None` where it meets nothing in front of its origin.
+    pub fn ray_meeting(&self, origin: Vec3, dir: Vec3) -> Result<Option<(Vec3, f64)>> {
+        let (o, d) = ([origin.x, origin.y, origin.z], [dir.x, dir.y, dir.z]);
+        let unit = solidcore_ops::unit_direction(d)
+            .filter(|_| o.iter().all(|x| x.is_finite()))
+            .ok_or_else(|| KernelError::Invalid(format!("ray: the origin {origin} and direction {dir} must be finite, the direction not zero")))?;
+        let at = |t: f64| solidcore_ops::point_along_line(o, unit, t).map(|p| (Vec3::new(p[0], p[1], p[2]), t));
+        if let Some(m) = &self.mesh {
+            return Ok(crate::meshbody::mesh_ray(m, origin, Vec3::new(unit[0], unit[1], unit[2])).and_then(|(t, _)| at(t)));
+        }
+        let form = self.ops_body_result("ray", || KernelError::Failed("ray: the body has no solidcore form".into()))?;
+        let (ops, order) = &*form;
+        let hit = ops.fire_ray(order, o, unit).map_err(|e| KernelError::Failed(format!("ray: {e}")))?;
+        Ok(hit.and_then(|h| at(h.distance)))
     }
 
     /// B-rep faces (a mesh body is one face; [`crate::measure`] counts its triangles).
