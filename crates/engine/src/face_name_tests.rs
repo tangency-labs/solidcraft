@@ -1068,3 +1068,45 @@ fn a_hole_on_the_face_a_kept_tool_cut_leaves_finds_the_face_it_enters() {
         assert!((clip - clip_want).abs() < 0.5, "the clip: {clip} vs {clip_want}");
     }
 }
+
+/// #23681: repeated command calls must read the body's cached exact areas. A blind hole
+/// keeps the reported 2π·2.5·12 wall area; another hole changes the top face's area and
+/// must not inherit the old body's cache. No wall-clock threshold is needed.
+#[test]
+fn model_faces_reuses_exact_areas_until_a_blind_hole_changes_the_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 600, "width": 560, "height": 18, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [37, 37, 18], "diameter": 5, "depth": 12}));
+    let original = s.model.state().body("Plate").unwrap().body.clone();
+    let count = original.record().faces.len();
+    assert!((0..count).all(|f| !original.has_kept_face_area(f)));
+
+    let first = faces(&mut s, "Plate");
+    assert_eq!(first.len(), count);
+    assert!((0..count).all(|f| original.has_kept_face_area(f)), "the command fills the shared body cache");
+    let wall = first.iter().find(|f| f.get("cylinder").is_some()).unwrap();
+    assert!((wall["area"].as_f64().unwrap() - 2.0 * PI * 2.5 * 12.0).abs() < 1e-6);
+    for _ in 0..4 {
+        assert_eq!(faces(&mut s, "Plate"), first);
+    }
+
+    let top_area = |all: &[Value]| {
+        all.iter()
+            .find(|f| {
+                f["plane_normal"][2].as_f64().is_some_and(|z| z > 0.99)
+                    && f["point"][2].as_f64().is_some_and(|z| (z - 18.0).abs() < 1e-6)
+            })
+            .unwrap()["area"]
+            .as_f64()
+            .unwrap()
+    };
+    let before = top_area(&first);
+    assert!((before - (600.0 * 560.0 - PI * 2.5 * 2.5)).abs() < 1e-6);
+    run(&mut s, "solid.hole", json!({"position": [563, 37, 18], "diameter": 5, "depth": 12}));
+    let changed = s.model.state().body("Plate").unwrap().body.clone();
+    assert!((0..changed.record().faces.len()).all(|f| !changed.has_kept_face_area(f)));
+    let after = faces(&mut s, "Plate");
+    assert!((top_area(&after) - (before - PI * 2.5 * 2.5)).abs() < 1e-6);
+    assert!((0..changed.record().faces.len()).all(|f| changed.has_kept_face_area(f)));
+    assert_eq!(faces(&mut s, "Plate"), after);
+}
