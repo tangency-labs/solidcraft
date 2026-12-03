@@ -863,13 +863,15 @@ fn double_click_the_projection_symbol(h: &mut Harness) {
         let (x, y) = ((rect.min.x + rect.max.x) / 2.0, (rect.min.y + rect.max.y) / 2.0);
         [paper.left() + paper.width() * x as f32 / 420.0, paper.bottom() - paper.height() * y as f32 / 297.0]
     };
+    // Past the double click's time, so a click just before (OK, Cancel) doesn't make it a third click.
+    h.frames(30);
     h.step(&json!({"click": at, "double": true})).unwrap();
     h.frames(4);
 }
 
 /// Types `text` in the Title Block window's field labelled `label` (nothing: clears it).
 fn type_in_title_block_window(h: &mut Harness, label: &str, text: &str) {
-    let field = crate::scenario::rect_of(&format!("dialog:control:{label}")).unwrap_or_else(|| panic!("no {label} field")).center();
+    let field = reveal_in_title_block_window(h, label).center();
     h.step(&json!({"click": [field.x, field.y]})).unwrap();
     h.step(&json!({"key": "A", "cmd": true})).unwrap();
     if text.is_empty() {
@@ -878,6 +880,24 @@ fn type_in_title_block_window(h: &mut Harness, label: &str, text: &str) {
         h.step(&json!({"text": text})).unwrap();
     }
     h.frames(2);
+}
+
+/// Scrolls the window's body, as a user does, until the field labelled `label` shows whole between
+/// the window's header and its buttons; the lower cells start below them on a 1000-point screen.
+fn reveal_in_title_block_window(h: &mut Harness, label: &str) -> egui::Rect {
+    let handle = format!("dialog:control:{label}");
+    for _ in 0..32 {
+        let field = crate::scenario::rect_of(&handle).unwrap_or_else(|| panic!("no {label} field"));
+        let top = crate::scenario::rect_of("dialog:header").expect("the window's header").bottom();
+        let bottom = crate::scenario::handle_at("dialog:OK").expect("the window's OK").y - solidcraft_theme::Tokens::get().form_footer_height / 2.0;
+        if field.top() >= top && field.bottom() <= bottom {
+            return field;
+        }
+        let delta = if field.top() < top { 100 } else { -100 };
+        h.call("ui.scroll", json!({"x": field.center().x, "y": (top + bottom) / 2.0, "delta": delta}));
+        h.frames(20);
+    }
+    panic!("the {label} field could not be scrolled into view");
 }
 
 /// The title block's window (#19010): a double-click where no cell's text can be typed in place,
