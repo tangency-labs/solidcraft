@@ -2177,9 +2177,6 @@ fn refresh_links_in(
 /// Remove degree-two straight stations introduced by coplanar face subdivision.
 /// The walk uses endpoint incidence; geometric sorting does not imply adjacency.
 fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
-    if geom.len().saturating_mul(geom.len()).saturating_mul(3) > 10_000_000 {
-        return Err(DocError::Invalid("face family straight-boundary work limit exceeded".into()));
-    }
     let ends = |curve: &LinkGeom| match curve {
         LinkGeom::Line(a, b) | LinkGeom::Arc { a, b, .. } | LinkGeom::Conic { a, b, .. } => Some((*a, *b)),
         LinkGeom::Spline { pts, periodic: false, .. } => pts.first().zip(pts.last()).map(|(a, b)| (*a, *b)),
@@ -2187,6 +2184,10 @@ fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
     };
     let scale = geom.iter().filter_map(&ends).flat_map(|(a, b)| [a.len(), b.len()]).fold(1., f64::max);
     let tol = scale * f64::EPSILON * 512.;
+    let stations = solidcraft_kernel::endpoint_incidence::EndpointIncidence2::new(
+        geom.iter().enumerate().filter_map(|(index, curve)| ends(curve).map(|(a, b)| (index, [a, b]))),
+        tol,
+    );
     let mut used = vec![false; geom.len()];
     let mut result = Vec::new();
     for (index, curve) in geom.iter().enumerate() {
@@ -2205,11 +2206,7 @@ fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
             let mut current = index;
             for _ in 0..geom.len() {
                 let Some(point) = endpoints.get(side).copied() else { break };
-                let mut incidence = geom
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(other, curve)| ends(curve).filter(|(a, b)| a.dist(point) <= tol || b.dist(point) <= tol).map(|_| other));
-                let (Some(one), Some(two), None) = (incidence.next(), incidence.next(), incidence.next()) else { break };
+                let Some([one, two]) = stations.degree_two(point) else { break };
                 let other = if one == current {
                     two
                 } else if two == current {

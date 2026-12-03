@@ -2088,6 +2088,59 @@ fn new_component_with_a_body_picked_and_activate_off_keeps_the_active_component(
     assert!(doc.timeline_groups.is_empty(), "one move needs no folder");
 }
 
+#[test]
+fn new_component_moves_a_body_from_the_picked_nested_placement() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Root"})).unwrap();
+    let parent = app.run("component.create", json!({"name": "Assembly", "activate": true})).unwrap()["occurrence"].as_u64().unwrap();
+    let child = app.run("component.create", json!({"name": "Part", "activate": true})).unwrap()["occurrence"].as_u64().unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Nested"})).unwrap();
+    let copy = app.run("occurrence.copy", json!({"occurrence": parent, "translate": [100, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let picked = app
+        .session
+        .doc
+        .body_frames_with_source(&app.session.model.state())
+        .into_iter()
+        .find(|(_, name, _, path, _)| name == "Nested" && path == &[copy, child])
+        .unwrap()
+        .0;
+    assert_ne!(picked, "Nested", "the chosen copy has a qualified world name");
+    let min_x = |app: &SolveApp, name: &str| app.session.world_state().unwrap().body(name).unwrap().body.exact_bounds().unwrap().min.x;
+    let picked_x = min_x(&app, &picked);
+    assert!((picked_x - min_x(&app, "Nested") - 100.0).abs() < 1e-6);
+    app.session.selection = vec![Sel::Body { name: "Root".into() }, Sel::Body { name: picked.clone() }];
+    app.start("component.create");
+    let mut dialog = app.dialog.take().unwrap();
+    let Kind::Assembly(Asm::NewComponent { name, .. }) = &mut dialog.kind else { panic!("expected New Component") };
+    *name = "Holder".into();
+    let before = app.session.doc.to_json();
+    let undo = app.session.undo.len();
+
+    crate::dialogs::run_dialog(&mut app, &dialog).unwrap();
+
+    let holder = occ(&app, "Holder");
+    assert_eq!(occurrence_of_body(&app.session, "Root"), Some(holder));
+    assert_eq!(occurrence_of_body(&app.session, "Nested"), Some(holder));
+    assert!((min_x(&app, "Nested") - picked_x).abs() < 1e-6, "the moved body keeps the picked pose");
+    assert_eq!(app.session.undo.len(), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.to_json(), before);
+
+    let redo = app.session.redo.len();
+    dialog.inputs[0].items = vec![Sel::Body { name: "Nested".into() }, Sel::Body { name: picked.clone() }];
+    let error = crate::dialogs::run_dialog(&mut app, &dialog).unwrap_err();
+    assert!(error.contains("only one placement"), "{error}");
+    assert_eq!(app.session.doc.to_json(), before);
+
+    // The first transfer succeeds, then the later group is refused. The whole creation rolls back.
+    dialog.inputs[0].items = vec![Sel::Body { name: picked }, Sel::Body { name: "Missing".into() }];
+    let error = crate::dialogs::run_dialog(&mut app, &dialog).unwrap_err();
+    assert!(error.contains("no body `Missing`"), "{error}");
+    assert_eq!(app.session.doc.to_json(), before);
+    assert_eq!((app.session.undo.len(), app.session.redo.len()), (undo, redo));
+}
+
 /// A move the engine refuses leaves no empty component and no undo step behind, and the window
 /// gets the reason.
 #[test]
@@ -4717,7 +4770,7 @@ fn review_alignment_marker(app: &mut SolveApp, hit: crate::viewport::Hit) -> Opt
     app.viewport.hover = Some(hit);
     let mut d = app.dialog.take().unwrap();
     let ctx = egui::Context::default();
-    let _ = ctx.run_ui(Default::default(), |ui| {
+    ctx.run_ui(Default::default(), |ui| {
         let painter = ui.ctx().layer_painter(egui::LayerId::background());
         let proj = crate::viewport::Proj {
             cam: app.cam,
@@ -4726,7 +4779,8 @@ fn review_alignment_marker(app: &mut SolveApp, hit: crate::viewport::Hit) -> Opt
             bounds: None,
         };
         overlay(app, &painter, &proj, &mut d);
-    });
+    })
+    .drop_without_applying_deltas();
     let result = match &d.kind {
         Kind::Assembly(Asm::Joint(f)) => f.hover.as_ref().and_then(|(_, s)| s.clone()),
         _ => None,
@@ -5053,6 +5107,49 @@ fn offsets_typed_as_expressions_stay_expressions_on_a_turned_part() {
     assert_eq!(frame_offsets(&m, ["4 mm", "0"], [4.0, 0.0])[0], json!(m[0][0] * 4.0));
     let up = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     assert_eq!(frame_offsets(&offset_map(&up, 1.0).unwrap(), ["gap", "0"], [4.0, 0.0]), [json!(0.0), json!("gap")]);
+}
+
+#[test]
+fn edit_joint_keep_in_place_defaults_off_and_emits_keep_in_place_when_enabled() {
+    let mut app = cube_on_plate();
+    app.start("joint.create");
+    let mut d = app.dialog.clone().unwrap();
+    for at in [Vec3::new(210.0, 10.0, 0.0), Vec3::new(50.0, 50.0, 10.0)] {
+        d.pick(&app.session, face_sel(&app.session, at).unwrap());
+    }
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let joint_id = app.session.doc.assembly.joints[0].id;
+    let block_occ = occ(&app, "Block");
+    let before_world = solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, block_occ);
+
+    let mut edit = edit_joint(&app, joint_id).unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &edit.kind else { panic!("joint form") };
+    assert!(!f.keep_in_place, "keep_in_place must default to off");
+    let default_cmds = apply_commands(&app, &edit).unwrap();
+    assert_eq!(default_cmds[0].0, "joint.edit");
+    assert!(default_cmds[0].1.get("keep_in_place").is_none(), "keep_in_place is omitted when unchecked: {}", default_cmds[0].1);
+
+    // Re-pick Component 1 (side a) to Block's top face with keep_in_place enabled.
+    let top_sel = face_sel(&app.session, Vec3::new(50.0, 50.0, 30.0)).unwrap();
+    edit.inputs[0].items = vec![top_sel];
+    let Kind::Assembly(Asm::Joint(f)) = &mut edit.kind else { panic!("joint form") };
+    f.keep_in_place = true;
+    let keep_cmds = apply_commands(&app, &edit).unwrap();
+    assert_eq!(keep_cmds[0].0, "joint.edit");
+    let params = &keep_cmds[0].1;
+    assert_eq!(params["keep_in_place"], json!(true), "{params}");
+    for conflicting in ["offset", "offset_x", "offset_y", "angle", "flip"] {
+        assert!(params.get(conflicting).is_none(), "conflicting {conflicting} must not be emitted with keep_in_place: {params}");
+    }
+
+    for (id, p) in keep_cmds {
+        app.run(&id, p).unwrap();
+    }
+    let after_world = solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, block_occ);
+    let (dt, da) = solidcraft_engine::doc::joints::transform_mismatch(&before_world, &after_world);
+    assert!(dt < 1e-6 && da < 1e-8, "Block moved by ({dt}, {da})");
 }
 
 /// Hovering a filled single-pick field in Edit Joint (such as Component 1 whose body/face label is
