@@ -3853,46 +3853,6 @@ impl SolveApp {
             }
             return;
         }
-        // Vertex Chamfer cuts the corners selected in the viewport, by the distance Chamfer opens
-        // with; started with none selected, it says so instead of the command's "`vertices` must
-        // be a list of 1...1000 points" (#24590). The corners are kept as points, as picked.
-        if id == "solid.vertex_chamfer" {
-            let mut bodies: Vec<&str> = Vec::new();
-            let mut vertices = Vec::new();
-            for s in &self.session.selection {
-                if let solidcraft_engine::Sel::Vertex { body, point } = s {
-                    if !bodies.contains(&body.as_str()) {
-                        bodies.push(body.as_str());
-                    }
-                    vertices.push(*point);
-                }
-            }
-            if vertices.is_empty() {
-                let hint = tr!(self, "ui.vertex_chamfer_needs_vertices").to_owned();
-                self.set_status(hint, true);
-                self.restore_command_tab();
-                return;
-            }
-            if bodies.len() > 1 {
-                self.set_status("Select vertices from one body only for Vertex Chamfer.", true);
-                self.restore_command_tab();
-                return;
-            }
-            if vertices.len() > 1000 {
-                self.set_status(format!("Vertex Chamfer takes at most 1000 vertices ({} selected).", vertices.len()), true);
-                self.restore_command_tab();
-                return;
-            }
-            let body = bodies.first().copied().unwrap_or_default();
-            let mut params = json!({ "vertices": vertices, "distance": dialogs::length_default(&self.session, "1") });
-            if !body.is_empty() {
-                params["body"] = json!(body);
-            }
-            if self.run(id, params).is_err() {
-                self.restore_command_tab();
-            }
-            return;
-        }
         // Change Part Size with no standard part selected (its dialog had nothing to open on).
         if id == "parts.resize" {
             dialogs_part_size::needs_a_part(self);
@@ -6255,7 +6215,6 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "select.mode",
     "sketch.toggle_diameter",
     "sketch.toggle_driven",
-    "solid.vertex_chamfer",
     "tab.view.move_to_window",
     "view.ambient_occlusion",
     "view.angle_readout",

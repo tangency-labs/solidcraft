@@ -1439,6 +1439,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             });
             ui_kit::options(ui, "feature_options", &mut [(tr!("ui.dome_reverse"), reverse)]);
         }
+        Kind::VertexChamfer { distance, distance2, distance3 } => {
+            enter |= expr_row(ui, "Distance", distance);
+            // Empty: the same as Distance.
+            enter |= expr_row(ui, "Distance 2", distance2);
+            enter |= expr_row(ui, "Distance 3", distance3);
+        }
         Kind::Mirror => {
             // Feature replay retains the source operation; Join is for body copies.
             if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
