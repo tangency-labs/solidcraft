@@ -29,13 +29,13 @@
 
 use crate::blend::carried_face::plane_normal;
 use crate::blend::straight_wedge::{straight_wedge, StraightWedge};
-use crate::develop::segment_in_region;
 use crate::error::SolidError;
 use crate::eval::Frame;
 use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
 use crate::math::det;
 use crate::math::Vec2;
 use crate::math::EFF_ZERO;
+use crate::prism::profile::{halves, point_of, Region2, H2};
 use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::face_bounding_box;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
@@ -472,7 +472,7 @@ fn fits(k: &Kernel, b: &mut Brep, w: &StraightWedge, reach: f64, tolerance: f64)
 /// along the edge: read in the face's own plane, in the frame of the edge's start, the edge's
 /// direction and `into`, the face's region (its loops read exactly,
 /// [`crate::prism::sheet::planar_face_regions`]) holds both ends of the line and no loop of it
-/// crosses the line ([`crate::develop::segment_in_region`]), the line taken `tolerance` nearer
+/// comes within half the tolerance of the line ([`segment_in_region`]), the line taken `tolerance` nearer
 /// the edge so that a face exactly as wide as the band holds it; on an edge no longer than twice
 /// `reach` the line is one point, found on the face ([`point_on_face`]). A face that holds no region of
 /// the frame's plane, a hold that is not decided, or a region the read refuses (an edge not
@@ -508,12 +508,93 @@ fn holds_contact_line(
     };
     // the line taken `tolerance` in from the face's far side, as far as the points of the plan
     // are found within: a band as wide as its face (its contact line on the face's far edge)
-    // fits, as a point on that edge is on the face; an opening wider than that crosses it
+    // fits, as a point on that edge is on the face; an opening wider than that crosses it; a loop
+    // within half that of the line meets it
     let y = (reach - tolerance).max(0.0);
     let (a, z) = (Vec2::new(along[0], y), Vec2::new(along[1], y));
     Ok(regions
         .iter()
-        .any(|r| segment_in_region(r, a, z) == Some(true)))
+        .any(|r| segment_in_region(r, a, z, tolerance / 2.0) == Some(true)))
+}
+
+/// Whether the segment from `a` to `b` lies wholly in `region`: both ends held by it
+/// ([`crate::prism::profile::Loop2::holds`]) and no segment of its loops within `near` of it ([`clear_of_line`]). None
+/// where a hold or a segment cannot be decided, or `near` is not positive.
+fn segment_in_region(region: &Region2, a: Vec2, b: Vec2, near: f64) -> Option<bool> {
+    if !(near.is_finite() && near > 0.0) {
+        return None;
+    }
+    let held = |p: Vec2| -> Option<bool> {
+        let mut inside = region.outer.holds(p)?;
+        for h in &region.holes {
+            inside = inside && !h.holds(p)?;
+        }
+        Some(inside)
+    };
+    if !(held(a)? && held(b)?) {
+        return Some(false);
+    }
+    for l in std::iter::once(&region.outer).chain(&region.holes) {
+        for s in &l.segs {
+            for span in s.spans()? {
+                if !clear_of_line(span, a, b, near)? {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
+/// The most halvings [`clear_of_line`] makes of one span before calling it undecided.
+const SPLIT_DEPTH: u32 = 60;
+
+/// Whether the rational Bézier `span` stays farther than `near` from the segment `a`..`b`: split
+/// until each piece's control points (which hold the piece, its weights being positive) lie all
+/// more than `near` to one side of the segment's line or past one of its ends, or the piece is
+/// no bigger than `near` while not so placed (it meets the segment). None for a weight that is
+/// not positive and finite, a segment of no length, or a piece still undecided after
+/// [`SPLIT_DEPTH`] halvings.
+fn clear_of_line(span: Vec<H2>, a: Vec2, b: Vec2, near: f64) -> Option<bool> {
+    let d = b - a;
+    let len = (d.x * d.x + d.y * d.y).sqrt();
+    if !(len.is_finite() && len > 0.0) {
+        return None;
+    }
+    let (u, n) = (d * (1.0 / len), Vec2::new(-d.y / len, d.x / len));
+    let mut todo = vec![(span, 0u32)];
+    while let Some((c, depth)) = todo.pop() {
+        if c.iter()
+            .any(|q| !(q[2] > 0.0 && q.iter().all(|x| x.is_finite())))
+        {
+            return None;
+        }
+        let pts: Vec<Vec2> = c.iter().map(|&q| point_of(q) - a).collect();
+        let side: Vec<f64> = pts.iter().map(|p| p.x * n.x + p.y * n.y).collect();
+        let along: Vec<f64> = pts.iter().map(|p| p.x * u.x + p.y * u.y).collect();
+        let all = |v: &[f64], f: &dyn Fn(f64) -> bool| v.iter().all(|&x| f(x));
+        if all(&side, &|x| x > near)
+            || all(&side, &|x| x < -near)
+            || all(&along, &|x| x < -near)
+            || all(&along, &|x| x > len + near)
+        {
+            continue;
+        }
+        let spread = |v: &[f64]| {
+            v.iter().fold(f64::NEG_INFINITY, |m, &x| m.max(x))
+                - v.iter().fold(f64::INFINITY, |m, &x| m.min(x))
+        };
+        if spread(&side).max(spread(&along)) <= near {
+            return Some(false);
+        }
+        if depth >= SPLIT_DEPTH {
+            return None;
+        }
+        let (l, r) = halves(&c);
+        todo.push((l, depth + 1));
+        todo.push((r, depth + 1));
+    }
+    Some(true)
 }
 
 /// The least cosine between an edge's line and another edge leaving its end for [`fits`] to
