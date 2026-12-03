@@ -98,10 +98,11 @@ const NO_READ_BACK: &[&str] = &[];
 /// A vertex at the end of an edge that lies off a face now covers its gap from that face at the
 /// check's factor for a vertex, a quarter of its tolerance (solidcore#3508), so the widest such
 /// vertex sets line #8, the uncertainty, and nothing else moves:
-/// `rounded-cube-conic-corners.step` 1.0310795324751082e-4 -> 1.2789435273066215e-4,
 /// `cylinder_rim_off_its_wall.step` 6.000000000056722e-4 -> 1.1999999999972033e-3 (which now
 /// reads without the Vertex/Face Bad Gaps it needed repair for) and
 /// `tube_patch_shorter_than_its_face.step` 0.015000000000002345 -> 0.03000000000000469.
+/// `rounded-cube-conic-corners.step` keeps #431's digest: on top of #431's remeasured edges and
+/// vertices, solidcore#3508 leaves its export byte-identical.
 /// Entries whose export's bytes differ only on macOS's math functions, beside the pinned values
 /// above: the reader's seam split now lands on the edge's own knot, and the pcurves made beside it
 /// carry macOS libm's rounding for these fixtures (on Linux the split solves within the export's
@@ -147,7 +148,9 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "2b7d457b87394f2c"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "ca6fc53bccb81942"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "fc69a5154f525f58"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "8e711137d0d840fc"),
+    // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
+    // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
+    ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bc5058ffbe75374e"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "d933f881bf7cd710"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "580fd86750a6eb21"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "30a183e14f3b58b3"),
