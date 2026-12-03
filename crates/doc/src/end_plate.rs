@@ -239,7 +239,8 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
     // than `r` inside every edge (on its left: the outline runs counter-clockwise).
     for (i, (a, b)) in ends.iter().enumerate() {
         let inside = outer.segs.iter().all(|s| match *s {
-            Seg2::Line { a: s0, b: s1 } => [a, b].iter().all(|q| (s1 - s0).cross(**q - s0) > (r + TOL) * s0.dist(s1)),
+            Seg2::Line { a: s0, b: s1 } => kernel::planar::left_normal_between(s0.into(), s1.into())
+                .is_some_and(|[nx, ny]| [a, b].iter().all(|q| along(s0.extend(0.0), Vec3::new(nx, ny, 0.0), q.extend(0.0)) > r + TOL)),
             _ => true,
         });
         if !inside {
@@ -305,20 +306,21 @@ const ANGLE_TOL: f64 = 0.05 * PI / 180.0;
 /// `px`, `py`: the profile's x and y. Refuses a cut tilted about both (a compound cut).
 pub fn tilt_of(axis: Vec3, normal: Vec3, px: Vec3, py: Vec3) -> Result<(f64, TiltAxis, i8)> {
     let invalid = DocError::Invalid;
-    let (Some(axis), Some(n)) = (axis.normalized(), normal.normalized()) else {
+    let unit = |v: Vec3| kernel::points::unit_direction(v.into()).map(Vec3::from);
+    let (Some(axis), Some(n)) = (unit(axis), unit(normal)) else {
         return Err(invalid("the end's direction is degenerate".into()));
     };
-    let along = n.dot(axis).abs();
-    if along < 1e-3 {
+    let cos = along(Vec3::ZERO, n, axis).abs();
+    if cos < 1e-3 {
         return Err(invalid("the face lies along the member, not across its end".into()));
     }
-    let (nx, ny) = (n.dot(px), n.dot(py));
+    let (nx, ny) = (along(Vec3::ZERO, n, px), along(Vec3::ZERO, n, py));
     if nx.abs().min(ny.abs()) > ANGLE_TOL.sin() {
         return Err(invalid("the end has a compound cut (tilted about both profile axes); a plated end needs a cut about one".into()));
     }
     // Tilted about x: the normal leans along y, and the other way round.
     let (tilt_axis, slope) = if nx.abs() <= ny.abs() { (TiltAxis::X, ny) } else { (TiltAxis::Y, nx) };
-    Ok((along.min(1.0).acos(), tilt_axis, if slope < 0.0 { -1 } else { 1 }))
+    Ok((cos.min(1.0).acos(), tilt_axis, if slope < 0.0 { -1 } else { 1 }))
 }
 
 /// Whether a profile is symmetric about its x (`TiltAxis::X`) or y axis, so a cut sloping either
@@ -387,19 +389,25 @@ pub struct EndFrame {
     pub section: Vec<Vec<[f64; 2]>>,
 }
 
+/// How far `p` lies from `origin` along `dir` (a unit `dir`; a longer one scales it): the
+/// kernel's [`kernel::affine::distance_along`].
+fn along(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
+    kernel::affine::distance_along(origin.into(), dir.into(), p.into())
+}
+
 /// Whether member body `b` (its line from `origin` along unit `axis`, `len` long) has a face at its
 /// end `at` (0 or `len` along the line) that is neither flat nor runs along the member: the
 /// saddle a tube fitted or coped to a round one ends in.
 fn curved_end(b: &solidcraft_kernel::Body, origin: Vec3, axis: Vec3, at: f64, len: f64) -> bool {
     use solidcraft_kernel::FaceSurface;
     (0..b.face_count()).any(|i| {
-        let along = match solidcraft_kernel::face_surface(b, i) {
+        let lengthwise = match solidcraft_kernel::face_surface(b, i) {
             Some(FaceSurface::Plane { .. }) => return false,
-            Some(FaceSurface::Cylinder { axis: a, .. }) => a.vec().dot(axis).abs() > 1.0 - 1e-9,
+            Some(FaceSurface::Cylinder { axis: a, .. }) => along(Vec3::ZERO, a.vec(), axis).abs() > 1.0 - 1e-9,
             _ => false,
         };
         let edges = b.face_edge_polylines(i);
-        !along && !edges.is_empty() && edges.iter().flatten().all(|p| ((*p - origin).dot(axis) - at).abs() < len / 2.0)
+        !lengthwise && !edges.is_empty() && edges.iter().flatten().all(|p| (along(origin, axis, *p) - at).abs() < len / 2.0)
     })
 }
 
@@ -434,7 +442,7 @@ pub fn end_frame(
         Err(_) => {
             let picked = crate::apply_point(&crate::mat_inverse(&to_author).ok_or_else(degenerate)?, picked.origin);
             let axis = section.normal();
-            let at = if (picked - section.origin).dot(axis) < len / 2.0 { 0.0 } else { len };
+            let at = if along(section.origin, axis, picked) < len / 2.0 { 0.0 } else { len };
             return Err(if curved_end(&body.body, section.origin, axis, at, len) { not_flat() } else { lost() });
         }
     };
@@ -448,13 +456,14 @@ pub fn end_frame(
     let axis = sec.normal();
     let n = face.normal();
     // Along the member's line, onto the face.
-    let onto = |v: Vec3| v - axis * (v.dot(n) / axis.dot(n));
-    let origin = pivot + axis * ((face.origin - pivot).dot(n) / axis.dot(n));
-    let at = (origin - sec.origin).dot(axis);
+    let across = along(Vec3::ZERO, n, axis);
+    let onto = |v: Vec3| v - axis * (along(Vec3::ZERO, n, v) / across);
+    let origin = pivot + axis * (along(pivot, n, face.origin) / across);
+    let at = along(sec.origin, axis, origin);
     // Which end: the nearer one; the face's normal must look out of the member there.
     let out = if at < len / 2.0 { -axis } else { axis };
     // Not clearly away from the member: a face across its middle (a notch, a cope) or along it.
-    if n.dot(out) <= 1e-3 {
+    if along(Vec3::ZERO, n, out) <= 1e-3 {
         return Err(invalid("the picked face is not an end of the member".into()));
     }
     // Facing out but set back from the end (a notch's or a cope's step): the end's face reaches
@@ -463,7 +472,11 @@ pub fn end_frame(
     let vertices: Vec<Vec3> =
         (0..body.body.vertex_count()).filter_map(|i| body.body.vertex_point(i)).map(|v| crate::apply_point(&to_author, v)).collect();
     let farthest = |on_face: bool| {
-        vertices.iter().filter(|v| !on_face || (**v - face.origin).dot(n).abs() < slack).map(|v| v.dot(out)).fold(f64::NEG_INFINITY, f64::max)
+        vertices
+            .iter()
+            .filter(|v| !on_face || along(face.origin, n, **v).abs() < slack)
+            .map(|v| along(Vec3::ZERO, out, *v))
+            .fold(f64::NEG_INFINITY, f64::max)
     };
     let member_far = farthest(false);
     if member_far.is_finite() && !(farthest(true) >= member_far - slack) {
@@ -476,7 +489,7 @@ pub fn end_frame(
     let (sx, sy) = (onto(sec.x), onto(sec.y));
     let (kx, ky) = (sx.len(), sy.len());
     let plane = Plane::new(origin, sx, sy).ok_or_else(degenerate)?;
-    let hand = if plane.normal().dot(n) < 0.0 { -1 } else { 1 };
+    let hand = if along(Vec3::ZERO, plane.normal(), n) < 0.0 { -1 } else { 1 };
     let profile = match profile {
         frame::MemberProfile::Library { profile } => {
             frame::MemberProfile::Library { profile: frame::ProfileSpec::of_profile(&profile.resolve(|_, e, kind| crate::eval::val(vals, e, kind))?) }
@@ -485,7 +498,7 @@ pub fn end_frame(
     };
     let sign = (!symmetric_about(&profile, tilt_axis)).then_some(sign);
     // The section about the pivot, stretched as the cut lays it on the face.
-    let (pu, pv) = ((pivot - sec.origin).dot(sec.x), (pivot - sec.origin).dot(sec.y));
+    let (pu, pv) = (along(sec.origin, sec.x, pivot), along(sec.origin, sec.y, pivot));
     let section = std::iter::once(&region.outer)
         .chain(&region.holes)
         .map(|lp| lp.polyline(0.05).iter().map(|q| [(q.x - pu) * kx, (q.y - pv) * ky]).collect())
@@ -654,7 +667,9 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         }
         let out = fr.plane.normal() * f64::from(fr.hand);
         let same = |o: &EndFrame| {
-            o.body == fr.body && o.plane.origin.dist(fr.plane.origin) < 1e-6 && (o.plane.normal() * f64::from(o.hand)).dot(out) > 1.0 - 1e-9
+            o.body == fr.body
+                && o.plane.origin.dist(fr.plane.origin) < 1e-6
+                && along(Vec3::ZERO, o.plane.normal() * f64::from(o.hand), out) > 1.0 - 1e-9
         };
         if let Some((_, other, _)) = fitted.iter().find(|(_, _, o)| same(o)) {
             skipped.push(format!("{name}: the same end as {other}"));

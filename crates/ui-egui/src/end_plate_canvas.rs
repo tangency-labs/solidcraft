@@ -159,10 +159,10 @@ fn label_rect(d: &Dim, view: &View) -> Rect {
     }
 }
 
+/// How far `p` is from the segment `a`–`b` on screen (the kernel's
+/// [`pixel_segment_distance`](solidcraft_kernel::services::forms_view_queries::pixel_segment_distance)).
 fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
-    let ab = b - a;
-    let t = if ab.length_sq() > 0.0 { ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
-    (a + ab * t).distance(p)
+    solidcraft_kernel::services::forms_view_queries::pixel_segment_distance(p.into(), a.into(), b.into())
 }
 
 /// What `at` (screen) is on: a dimension's value, then a hole (the last drawn first), then a
@@ -442,14 +442,22 @@ fn paint_dim(painter: &egui::Painter, view: &View, d: &Dim, ink: Color32, t: &To
     if leader(d) {
         painter.line_segment([a, b], thin);
     } else if d.value.abs() >= 0.5 {
+        // The unit way from `p` to `q` on screen, once they are `min` points apart.
+        let way = |p: Pos2, q: Pos2, min: f32| {
+            let (p, q) = ([f64::from(p.x), f64::from(p.y)], [f64::from(q.x), f64::from(q.y)]);
+            if solidcraft_kernel::planar::distance(p, q) <= f64::from(min) {
+                return None;
+            }
+            let [x, y] = solidcraft_kernel::planar::unit_between(p, q)?;
+            Some(vec2(x as f32, y as f32))
+        };
         for (foot, end) in [(from, a), (to, b)] {
-            if foot.distance(end) > 1.0 {
-                painter.line_segment([foot, end + (end - foot).normalized() * 5.0], Stroke::new(0.6, ink));
+            if let Some(out) = way(foot, end, 1.0) {
+                painter.line_segment([foot, end + out * 5.0], Stroke::new(0.6, ink));
             }
         }
         painter.line_segment([a, b], thin);
-        if (b - a).length() > 12.0 {
-            let along = (b - a).normalized();
+        if let Some(along) = way(a, b, 12.0) {
             arrow(painter, a, -along, ink);
             arrow(painter, b, along, ink);
         }

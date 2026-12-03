@@ -211,7 +211,9 @@ fn closest(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> ([f64; 2], [f64; 2], f64) {
         [s[0] + t * dx, s[1] + t * dy]
     };
     let pairs = a.map(|p| (p, onto(p, b))).into_iter().chain(b.map(|q| (onto(q, a), q)));
-    pairs.map(|(p, q)| (p, q, (q[0] - p[0]).hypot(q[1] - p[1]))).fold(([0.0; 2], [0.0; 2], f64::INFINITY), |m, c| if c.2 < m.2 { c } else { m })
+    pairs
+        .map(|(p, q)| (p, q, solidcraft_kernel::planar::distance(p, q)))
+        .fold(([0.0; 2], [0.0; 2], f64::INFINITY), |m, c| if c.2 < m.2 { c } else { m })
 }
 
 /// The hole nearest hole `i`, edge to edge, whose shortest line to it doesn't pass through the
@@ -352,7 +354,8 @@ pub fn dims(params: &Value, face: bool, section: &[Vec<[f64; 2]>], vals: &Vals, 
         // Centre to centre, set off to the side away from the section.
         let n = [-u[1], u[0]];
         let mid = [(p0[0] + q0[0]) / 2.0, (p0[1] + q0[1]) / 2.0];
-        let out_side = if (mid[0] + n[0]).hypot(mid[1] + n[1]) >= (mid[0] - n[0]).hypot(mid[1] - n[1]) { 1.0 } else { -1.0 };
+        let from_centre = |s: f64| solidcraft_kernel::planar::distance([0.0; 2], [mid[0] + s * n[0], mid[1] + s * n[1]]);
+        let out_side = if from_centre(1.0) >= from_centre(-1.0) { 1.0 } else { -1.0 };
         let off = out_side * (r + 16.0 * k);
         let line = [[p0[0] + n[0] * off, p0[1] + n[1] * off], [q0[0] + n[0] * off, q0[1] + n[1] * off]];
         out.push(hd_("nc", dist, p0, q0, line, [-u[0], -u[1]]));

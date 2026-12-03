@@ -61,6 +61,11 @@ fn taken_ends(s: &Session, except: Option<u64>) -> Vec<(String, end_cap::Member,
         .collect()
 }
 
+/// `a` · `b`: how far `b` reaches along `a` (the kernel's [`solidcraft_kernel::affine::distance_along`]).
+fn along(a: Vec3, b: Vec3) -> f64 {
+    solidcraft_kernel::affine::distance_along([0.0; 3], a.into(), b.into())
+}
+
 /// The planar faces looked at for [`fitting`], at most.
 const MAX_FITTING_FACES: usize = 4096;
 
@@ -79,12 +84,12 @@ fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
         let Ok(axis) = end_cap::member_axis(&s.doc, &st, &member) else { continue };
         for index in 0..b.body.face_count() {
             // Faces along the member are never ends: only those across its line are tried.
-            let Some(face) = b.body.planar_face(index).filter(|pl| pl.normal().dot(axis).abs() > 1e-3) else { continue };
+            let Some(face) = b.body.planar_face(index).filter(|pl| along(pl.normal(), axis).abs() > 1e-3) else { continue };
             looked += 1;
             if looked > MAX_FITTING_FACES || out.len() >= end_plate::MAX_ENDS {
                 return out;
             }
-            let Some(point) = inside_point(&b.body, index, face.normal()) else { continue };
+            let Some(point) = end_cap::face_inside_point(&b.body, index) else { continue };
             let Ok(plane) = super::sketch::face::capture(
                 s,
                 &json!({"face": [point.x, point.y, point.z], "body": b.name, "index": index}),
@@ -95,7 +100,7 @@ fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
             let end = End { plane, member: member.clone(), number: 0 };
             let Ok(fr) = end_plate::end_frame(&s.doc, &vals, s.active_component, &st, &end) else { continue };
             let out_axis = fr.plane.normal();
-            let side = |n: Vec3| n.dot(out_axis) > 0.0;
+            let side = |n: Vec3| along(n, out_axis) > 0.0;
             if taken.iter().any(|(_, m, n)| *m == member && side(*n) == side(face.normal())) || end_plate::misfit(variant, &fr.variant).is_some() {
                 continue;
             }
@@ -103,18 +108,6 @@ fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
         }
     }
     out
-}
-
-/// A point inside planar face `index` of `body`, decided on the face by the kernel: its first
-/// edge's middle, moved a little across the edge onto whichever side the face lies. Each failed
-/// round tries a quarter as far, for a narrow face.
-fn inside_point(body: &solidcraft_kernel::Body, index: usize, normal: Vec3) -> Option<Vec3> {
-    let edge = body.face_edge_polylines(index).into_iter().next()?;
-    let (a, b) = (*edge.first()?, *edge.get(1)?);
-    let across = normal.cross(b - a).normalized()?;
-    let mid = (a + b) / 2.0;
-    std::iter::successors(Some((body.size() * 1e-3).max(1e-4)), |s| Some(s * 0.25).filter(|s| *s >= 1e-5))
-        .find_map(|step| [across, -across].iter().find_map(|d| body.point_lies_on_face(index, mid + *d * step, step * 0.5).ok().flatten()))
 }
 
 /// `x` mm as an expression.
@@ -150,7 +143,7 @@ fn fit(
     let end = End { plane, member, number: 0 };
     let fr = end_plate::end_frame(&s.doc, vals, s.active_component, &st, &end).map_err(|e| e.to_string())?;
     let axis = fr.plane.normal();
-    let side = |n: Vec3| n.dot(axis) > 0.0;
+    let side = |n: Vec3| along(n, axis) > 0.0;
     let normal = picked_normal(&end.plane).ok_or("the picked face is not an end of the member")?;
     let reason = if let Some((other, ..)) = taken.iter().find(|(_, m, n)| *m == end.member && side(*n) == side(normal)) {
         Some(format!("this end already has {other}"))

@@ -149,7 +149,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
     Some((Kind::EndCap(c), inputs, Map::new()))
 }
 
-/// A saved end's face as a pick in the view (a point on its mesh), if it is still there.
+/// A saved end's face as a pick in the view (a point the kernel puts inside it), if it is still
+/// there.
 pub(crate) fn face_pick(
     app: &SolveApp,
     state: &solidcraft_engine::doc::ModelState,
@@ -160,10 +161,9 @@ pub(crate) fn face_pick(
     let body = state.body(&anchor.target.body)?;
     let name = app.session.doc.world_body_name(state, &body.name, anchor.component, &anchor.path);
     let indices = app.session.doc.configuration_face_indices(body, &anchor.target).ok()?;
-    let mesh = world?.body(&name)?.mesh();
-    let (tri, index) = mesh.triangles.iter().zip(&mesh.tri_face).find(|(_, i)| indices.contains(&(**i as usize)))?;
-    let [a, b, c] = mesh.tri(tri)?;
-    Some(Sel::Face { body: name, index: *index as usize, point: (a + b + c) / 3. })
+    let world = world?.body(&name)?;
+    let (index, point) = indices.iter().find_map(|&index| Some((index, solidcraft_engine::doc::end_cap::face_inside_point(&world.body, index)?)))?;
+    Some(Sel::Face { body: name, index, point })
 }
 
 /// Which saved ends could not be found, and what to do about it.

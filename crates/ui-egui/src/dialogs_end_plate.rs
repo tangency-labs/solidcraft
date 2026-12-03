@@ -301,7 +301,11 @@ fn design_face(app: &SolveApp, body: &str, index: usize, point: solidcraft_kerne
     use solidcraft_engine::geom::prelude::*;
     let st = app.session.model.state();
     let b = st.body(body)?;
-    let on = |i: usize| b.body.planar_face(i).is_some_and(|pl| (point - pl.origin).dot(pl.normal()).abs() < 1e-6);
+    let on = |i: usize| {
+        b.body
+            .planar_face(i)
+            .is_some_and(|pl| solidcraft_kernel::affine::distance_along(pl.origin.into(), pl.normal().into(), point.into()).abs() < 1e-6)
+    };
     if on(index) { Some(index) } else { (0..b.body.face_count()).find(|&i| on(i)) }
 }
 
