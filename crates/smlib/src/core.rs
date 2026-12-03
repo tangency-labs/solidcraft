@@ -7,9 +7,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, PoisonError};
 
-use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
-use solidcore::primitive::api_primitives as primitives;
 
 use crate::{Error, Result};
 
@@ -56,7 +54,7 @@ pub(crate) use convert::from_arrays;
 pub(crate) use convert::{from_arrays_with_shell_order, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
     area, bounds, check, check_local, check_scoped, check_with, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
-    is_manifold_solid, mass_properties, solid_count,
+    face_flat_corners, is_manifold_solid, mass_properties, solid_count,
 };
 
 /// A solidcore body: solidcore-ops' own, with its own lock (solidcore's operations take
@@ -74,12 +72,12 @@ pub(crate) fn fixes() -> UpstreamFixes {
     UpstreamFixes::all()
 }
 
-/// A new kernel, with this backend's fixes and the shared recertify memo ([`start`] sets it).
+/// A new kernel, with this backend's fixes and the shared memos ([`start`] sets them).
 fn fresh() -> Kernel {
     let mut k = Kernel::new(&KernelOptions::default());
     k.fixes = fixes();
-    if let Some(m) = SHARED_RECERTIFY_MEMO.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-        k.recertify_memo = std::sync::Arc::clone(m);
+    if let Some(m) = SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        k.share_memos(m);
     }
     k
 }
@@ -128,11 +126,14 @@ const MOST_RUNNING: usize = 256;
 
 static POOL: Mutex<Pool<Kernel>> = Mutex::new(Pool { idle: Vec::new(), running: 0, most_idle: 8, most_running: MOST_RUNNING });
 
-/// The recertify memo every kernel of this pool shares with solidcore-ops' session's
-/// ([`start`] names it there): a certificate one kernel finished serves the next, whatever
-/// pool made it (a hit returns what recertifying the same blend again returns, so sharing
-/// changes no answer, only the work).
-static SHARED_RECERTIFY_MEMO: Mutex<Option<std::sync::Arc<std::sync::Mutex<solidcore_ops::session::RecertifyMemo>>>> = Mutex::new(None);
+/// The memos every kernel of this pool shares with solidcore-ops' session's ([`start`] names
+/// them there: `SharedMemos`, the blends recertified, the loop area signs certified and the
+/// neighbourhoods a check found clean): what one kernel worked out serves the next, whatever
+/// pool made it (a hit returns what working it out again returns, so sharing changes no
+/// answer, only the work). A feature's operations run on this pool and the check of its
+/// bodies on the session's, so without them the check met almost none of what the
+/// operations and the checks before it had seen.
+static SHARED_MEMOS: Mutex<Option<solidcore_ops::session::SharedMemos>> = Mutex::new(None);
 
 /// Names this crate's fixes ([`fixes`]) to solidcore-ops' session, once: the kernels of its
 /// calls then run with the fixes this crate's own kernels run with ([`fresh`]). Without it
@@ -146,12 +147,11 @@ pub(crate) fn start() {
         if let Err(e) = solidcore_ops::session::set_fixes(on) {
             log::warn!(target: "smlib", "solidcore-ops' session did not take the fixes: {e}");
         }
-        // every kernel this backend's pool and solidcore-ops' session make shares one
-        // recertify memo: a certificate finished once serves the next kernel, whichever
-        // pool made it
-        let memo = std::sync::Arc::new(std::sync::Mutex::new(solidcore_ops::session::RecertifyMemo::default()));
-        *SHARED_RECERTIFY_MEMO.lock().unwrap_or_else(PoisonError::into_inner) = Some(std::sync::Arc::clone(&memo));
-        solidcore_ops::session::set_recertify_memo(memo);
+        // every kernel this backend's pool and solidcore-ops' session make shares one set of
+        // memos: what one kernel worked out serves the next, whichever pool made it
+        let memos = solidcore_ops::session::SharedMemos::default();
+        *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(memos.clone());
+        solidcore_ops::session::set_shared_memos(memos);
     });
 }
 
@@ -245,6 +245,8 @@ fn call_on<T: dump::Answer>(
     };
     start_clean(&mut k);
     k.cancel = stop.clone();
+    // "Certify geometry" as this thread's work names it (`crate::certifying`)
+    k.certify_geometry = solidcore_ops::session::certifies();
     // A profiler span per call: where the kernel's time goes.
     let _span = solidcraft_profile::span("solidcore", call);
     let in_flight = dump::in_flight(call);
@@ -354,60 +356,32 @@ pub(crate) fn with_own_body<T: dump::Answer>(
     call_on(call, &[("brep", body)], stop, |k| f(k, &mut body.kernel()))
 }
 
-/// An axis-aligned box from its lower corner (`SmApiCreateBox`, as `smlib_make_box` checks it:
-/// every edge length positive).
+/// An axis-aligned box from its lower corner, every edge length positive
+/// ([`solidcore_ops::make_box`]).
 pub(crate) fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<Body> {
-    if !origin.iter().chain(&size).all(|x| x.is_finite()) || !size.iter().all(|&s| s > 0.0) {
-        return Err(Error::Argument);
-    }
-    let [x, y, z] = size;
-    run("create_box", |k| primitives::create_box(k, Vec3::new(origin[0], origin[1], origin[2]), x, y, z)).map(Body::from_kernel)
+    call::ops("create_box", || solidcore_ops::make_box(origin, size))
 }
 
-fn point(p: [f64; 3]) -> Result<Vec3> {
-    if !p.iter().all(|x| x.is_finite()) {
-        return Err(Error::Argument);
-    }
-    Ok(Vec3::new(p[0], p[1], p[2]))
-}
-
-/// A cylinder about +Z from its base centre (`SmApiCreateCylinder`, as `smlib_make_cylinder`
-/// checks it: radius and height positive).
+/// A cylinder about +Z from its base centre, radius and height positive
+/// ([`solidcore_ops::make_cylinder`]).
 pub(crate) fn make_cylinder(origin: [f64; 3], radius: f64, height: f64) -> Result<Body> {
-    let o = point(origin)?;
-    if !(radius > 0.0 && height > 0.0 && radius.is_finite() && height.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_cylinder", |k| primitives::create_cylinder(k, o, radius, height)).map(Body::from_kernel)
+    call::ops("create_cylinder", || solidcore_ops::make_cylinder(origin, radius, height))
 }
 
-/// A sphere (`SmApiCreateSphere`; radius positive).
+/// A sphere, radius positive ([`solidcore_ops::make_sphere`]).
 pub(crate) fn make_sphere(center: [f64; 3], radius: f64) -> Result<Body> {
-    let o = point(center)?;
-    if !(radius > 0.0 && radius.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_sphere", |k| primitives::create_sphere(k, o, radius)).map(Body::from_kernel)
+    call::ops("create_sphere", || solidcore_ops::make_sphere(center, radius))
 }
 
-/// A cone or frustum about +Z (`SmApiCreateCone`; `smlib_make_cone`'s checks: base radius and
-/// height positive, top radius at least 0 and not the base radius).
+/// A cone or frustum about +Z: base radius and height positive, top radius at least 0 and not
+/// the base radius ([`solidcore_ops::make_cone`]).
 pub(crate) fn make_cone(origin: [f64; 3], base_radius: f64, top_radius: f64, height: f64) -> Result<Body> {
-    let o = point(origin)?;
-    let ok = base_radius > 0.0 && top_radius >= 0.0 && height > 0.0 && top_radius != base_radius;
-    if !(ok && base_radius.is_finite() && top_radius.is_finite() && height.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_cone", |k| primitives::create_cone(k, o, base_radius, top_radius, height)).map(Body::from_kernel)
+    call::ops("create_cone", || solidcore_ops::make_cone(origin, base_radius, top_radius, height))
 }
 
-/// A ring torus about +Z (`SmApiCreateTorus`; major radius > minor radius > 0).
+/// A ring torus about +Z, major radius > minor radius > 0 ([`solidcore_ops::make_torus`]).
 pub(crate) fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Body> {
-    let o = point(center)?;
-    if !(minor_radius > 0.0 && minor_radius < major_radius && major_radius.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_torus", |k| primitives::create_torus(k, o, major_radius, minor_radius)).map(Body::from_kernel)
+    call::ops("create_torus", || solidcore_ops::make_torus(center, major_radius, minor_radius))
 }
 
 /// The enclosed volume (`SmApiBrepComputeVolume`, [`Body::volume`]), its accuracy clamped as

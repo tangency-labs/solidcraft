@@ -343,7 +343,11 @@ pub fn scope_targets(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) -
             return Ok(());
         }
     }
-    let Some(shown) = solidcraft_engine::shown_scope(&app.session) else { return Ok(()) };
+    let shown = match d.kind {
+        Kind::Extrude { operation: CUT, .. } => solidcraft_engine::shown_scope_for(&app.session, solidcraft_engine::doc::Operation::Cut),
+        _ => solidcraft_engine::shown_scope(&app.session),
+    };
+    let Some(shown) = shown else { return Ok(()) };
     for (_, p) in cmds {
         // An Emboss or Deboss joins or cuts with no `operation`. With a Target Face it names
         // that face's body as its target, so `named` leaves it as it is.
@@ -356,7 +360,7 @@ pub fn scope_targets(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) -
         if shown.is_empty() {
             // Emboss has no New Body to choose instead.
             let refusal = if emboss { "dialog.no_shown_body_show_one" } else { "dialog.no_shown_body" };
-            return Err(solidcraft_ui_text::tr(refusal).to_string());
+            return Err(solidcraft_ui_text::tr_by_id(refusal).to_string());
         }
         if let Some(map) = p.as_object_mut() {
             map.insert("targets".into(), Value::from(shown.clone()));
