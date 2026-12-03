@@ -354,6 +354,15 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     answer = Some(false);
                     escaped = true;
                 }
+                // The whole value is selected before the field reads its state, every frame until the
+                // person takes it over, so the first key replaces it (#25905, as in the in-viewport
+                // box, #11204): only on the first frame was not enough, since a frame without the
+                // keyboard collapses the field's selection to its caret.
+                if !e.owned {
+                    select_all(ctx, id, e);
+                    e.owned = ui.memory(|m| m.has_focus(id))
+                        && ui.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. })));
+                }
                 // The value, with its arrows at its right (the kit's own up and down arrows).
                 let (row, _) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::hover());
                 let (r, up, down) = ui
@@ -372,6 +381,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                         if r.changed() || completed {
                             e.create_variable = None;
                         }
+                        // What is typed or completed is the person's own caret from here on.
+                        e.owned |= r.changed() || completed;
                         let can_step = step(&e.expr, 1.0).is_some();
                         let tip = |id: &str| {
                             if can_step {
@@ -387,6 +398,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                         (r, up.clicked(), down.clicked())
                     })
                     .inner;
+                // A press into the field puts the caret where it landed, so typing goes there.
+                e.owned |= r.hovered() && ui.input(|i| i.pointer.any_pressed());
                 if up {
                     by += 1.0;
                 }
@@ -415,9 +428,6 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 }
                 if let Some(error) = &row_error {
                     crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_parameter_error", true));
-                }
-                if e.fresh == FRESH {
-                    select_all(ctx, id, e);
                 }
                 // A click on a row's field gives it the keyboard; the value field does not take it back.
                 let on_row =
