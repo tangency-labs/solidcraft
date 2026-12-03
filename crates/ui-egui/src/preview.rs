@@ -1883,19 +1883,8 @@ fn build_scene(
 /// model in the colour of material a preview drops, apart from the picked faces' selection blue.
 fn mark_grown(sc: &mut GpuScene, before: &ModelState, grown: &solidcraft_engine::doc::GrownFaces, c: Colors) {
     let Some(body) = before.body(&grown.body) else { return };
-    let m = body.mesh();
     let colour = sc.color(c.lost);
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        if !grown.faces.contains(&(*f as usize)) {
-            continue;
-        }
-        for k in t {
-            let i = *k as usize;
-            if let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) {
-                sc.xray_tri(p.to_f32(), n.to_f32(), colour);
-            }
-        }
-    }
+    crate::viewport::mesh_faces(&body.mesh(), |f| grown.faces.contains(&(f as usize)), |p, n| sc.xray_tri(p, n, colour));
 }
 
 /// Does the triangle lie on the surface `index` holds: its corners, the middles of its sides
