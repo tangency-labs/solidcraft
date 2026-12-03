@@ -268,6 +268,20 @@ fn loose_open_debris_goes_and_a_small_closed_part_stays() {
     triangles.push([base, base + 1, base + 2]);
     triangles.push([base + 3, base + 4, base + 5]);
     triangles.push([base + 3, base + 5, base + 6]);
+    // The stray facet goes. The strip is flat to within rounding: whether it encloses anything
+    // cannot be told, so it stays, open, and is reported rather than taken out.
+    let r = repaired(&points, &triangles);
+    assert!(!r.report.closed());
+    assert_eq!(
+        (
+            r.report.triangles_after,
+            r.report.pieces_removed,
+            r.report.sheets_left_open
+        ),
+        (26, 1, 1)
+    );
+    // Without the strip, the mesh closes: the two boxes, and the stray facet gone.
+    triangles.truncate(triangles.len() - 2);
     let r = repaired(&points, &triangles);
     assert_solid(&r, 1e6 + 1.0, 1e-6);
     assert_eq!(r.report.triangles_after, 24);
@@ -880,7 +894,7 @@ fn fills_of_holes_never_give_an_edge_more_than_two_facets() {
         }
     }
     let mut work = 0;
-    let (fills, _) = fill_holes(&points, &triangles, &mut work, &|| Ok(())).unwrap();
+    let fills = fill_holes(&points, &triangles, &mut work, &|| Ok(())).unwrap();
     let mut all = triangles.clone();
     all.extend(fills.into_iter().flatten());
     assert!(edge_uses(&all).values().all(|n| *n <= 2), "{all:?}");
@@ -946,6 +960,70 @@ fn many_small_sheets_are_kept_rather_than_all_taken_out() {
         (r.report.triangles_after, r.report.pieces_removed),
         (101, 0)
     );
+}
+
+#[test]
+fn a_small_flat_part_beside_a_solid_is_kept_and_reported_not_taken_out() {
+    // A closed box and, apart from it, a flat square of two facets far under 1% of its area:
+    // whether the square encloses anything cannot be told, so it is kept, open, and counted,
+    // and the mesh is not reported closed without it.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    points.extend([
+        [20.0, 0.0, 0.0],
+        [20.1, 0.0, 0.0],
+        [20.1, 0.1, 0.0],
+        [20.0, 0.1, 0.0],
+    ]);
+    triangles.extend([[8, 9, 10], [8, 10, 11]]);
+    let r = repaired(&points, &triangles);
+    assert!(!r.report.closed());
+    assert_eq!(
+        (
+            r.report.triangles_after,
+            r.report.pieces_removed,
+            r.report.sheets_left_open
+        ),
+        (14, 0, 1)
+    );
+    // Loose debris that is no such part still goes.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    points.extend([[20.0, 0.0, 0.0], [20.1, 0.0, 0.0], [20.0, 0.1, 0.0]]);
+    triangles.push([8, 9, 10]);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0, 1e-9);
+}
+
+#[test]
+fn one_long_scan_for_corners_on_an_edge_is_held_to_cancel_and_the_limit() {
+    // One large open triangle and, inside its first edge's reach, 100,000 corners of small
+    // open triangles: the long edge is checked against them all, more than 65,536 tests in one
+    // scan. Cancel is checked as the scan goes, and stops it at the 65,536th test.
+    let mut points = vec![[0.0, 0.0, 0.0], [1_000.0, 0.0, 0.0], [0.0, 1_000.0, 0.0]];
+    let mut triangles = vec![[0, 1, 2]];
+    for k in 0..33_334u32 {
+        let x = 1.0 + f64::from(k % 500) * 1.9;
+        let y = 5.0 + f64::from(k / 500) * 1.9;
+        let first = u32::try_from(points.len()).unwrap();
+        points.extend([[x, y, 1.0], [x + 0.01, y, 1.0], [x, y + 0.01, 1.0]]);
+        triangles.push([first, first + 1, first + 2]);
+    }
+    let stop = || Err(RepairError::Cancelled);
+    let mut work = 0;
+    let mut cut = triangles.clone();
+    assert_eq!(
+        split_at_corners(&points, &mut cut, &mut work, &stop),
+        Err(RepairError::Cancelled)
+    );
+    assert_eq!(work, 65_536);
+    // A limit reached on the mesh's last triangle refuses too: one open triangle, the limit
+    // all but spent.
+    let mut work = MOST_FILL_WORK - 1;
+    let mut one = vec![[0, 1, 2]];
+    assert_eq!(
+        split_at_corners(&points, &mut one, &mut work, &|| Ok(())),
+        Err(RepairError::Limit)
+    );
+    assert_eq!(work, MOST_FILL_WORK + 1);
 }
 
 #[test]

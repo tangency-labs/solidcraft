@@ -128,10 +128,11 @@ pub struct RepairReport {
     pub open_edges: usize,
     /// Edges that still have more than two triangles.
     pub crowded_edges: usize,
-    /// Holes left open as the rim of a lone sheet: filling would lay facets on the sheet's own,
-    /// or give a piece flat to within the rounding of its coordinates a back of the same shape.
-    /// Such a piece encloses nothing a solid could be made of, so the repair says so rather
-    /// than closing it.
+    /// Holes left open as the rim of a part flat to within the rounding of its coordinates,
+    /// which filling would give a back of the same shape. Whether such a part encloses anything
+    /// cannot be told from its coordinates, so it is kept, open (not taken out as debris), and
+    /// the repair says so rather than closing it. A rim whose fill would only lay facets on the
+    /// mesh's own is a sheet for certain: it is left open, and loose, it goes as debris.
     pub sheets_left_open: usize,
 }
 
@@ -311,7 +312,7 @@ fn one_pass(
     stop()?;
     let kept = tris.len();
     let mut hole_of = Vec::new();
-    let (fills, doubling) = fill_holes(points, tris, work, &stop)?;
+    let fills = fill_holes(points, tris, work, &stop)?;
     for (hole, fill) in fills.into_iter().enumerate() {
         hole_of.extend(std::iter::repeat_n(hole, fill.len()));
         tris.extend(fill);
@@ -324,8 +325,12 @@ fn one_pass(
         Vec::new()
     };
     let mut index = 0;
-    tris.retain(|_| {
+    let mut removed_fill = Vec::new();
+    tris.retain(|t| {
         let keep = index < kept || !flat.get(index).copied().unwrap_or(false);
+        if !keep {
+            removed_fill.push(*t);
+        }
         index += 1;
         keep
     });
@@ -339,8 +344,11 @@ fn one_pass(
         index += 1;
         keep
     });
+    // The corners of the fills undone as flat: the pieces round them are kept below, however
+    // small, so that the mesh is refused with them rather than closed without them.
+    let uncertain: BTreeSet<u32> = removed_fill.iter().flatten().copied().collect();
     // What the last pass left: a later pass sees the same sheets again.
-    report.sheets_left_open = sheets.len() + doubling;
+    report.sheets_left_open = sheets.len();
     report.triangles_added += hole_of.len();
     hole_of.dedup();
     report.holes_filled += hole_of.len();
@@ -348,7 +356,7 @@ fn one_pass(
     // 5. Loose debris.
     stop()?;
     let before = tris.len();
-    report.pieces_removed += remove_debris(points, tris);
+    report.pieces_removed += remove_debris(points, tris, &uncertain);
     report.triangles_removed += before - tris.len();
 
     // 6. Slivers taken out and folds laid flat, so that the solid built on the mesh passes its
@@ -684,7 +692,11 @@ fn split_at_corners(
 ) -> Result<usize, RepairError> {
     let mut split = 0;
     for _ in 0..MOST_SPLIT_ROUNDS {
+        // The tests made this round, and why the search stopped, if it did: checked at each
+        // test, so one edge's long scan is held to the limit and to Cancel too.
         let tests = std::cell::Cell::new(0u64);
+        let halt: std::cell::Cell<Option<RepairError>> = std::cell::Cell::new(None);
+        let spent = *work;
         let uses = edge_uses(tris);
         let mut open: BTreeSet<u32> = BTreeSet::new();
         let mut lengths = 0.0;
@@ -725,7 +737,21 @@ fn split_at_corners(
                 return Vec::new();
             }
             let test = |c: u32| -> Option<(f64, u32)> {
-                tests.set(tests.get().saturating_add(1));
+                if halt.get().is_some() {
+                    return None;
+                }
+                let made = tests.get().saturating_add(1);
+                tests.set(made);
+                if spent.saturating_add(made) > MOST_FILL_WORK {
+                    halt.set(Some(RepairError::Limit));
+                    return None;
+                }
+                if made & (POLL_CHECKS - 1) == 0 {
+                    if let Err(why) = stop() {
+                        halt.set(Some(why));
+                        return None;
+                    }
+                }
                 if c == a || c == b {
                     return None;
                 }
@@ -774,17 +800,7 @@ fn split_at_corners(
         };
         let mut next = Vec::new();
         let mut any = false;
-        let mut polled = 0;
         for t in tris.iter() {
-            if work.saturating_add(tests.get()) > MOST_FILL_WORK {
-                return Err(RepairError::Limit);
-            }
-            // The tests made so far, rounded down to a multiple of `POLL_CHECKS`.
-            let block = tests.get() & !(POLL_CHECKS - 1);
-            if block != polled {
-                polled = block;
-                stop()?;
-            }
             let cut = sides(*t).into_iter().enumerate().find_map(|(i, (a, b))| {
                 if uses.get(&key(a, b)) != Some(&1) {
                     return None;
@@ -807,6 +823,10 @@ fn split_at_corners(
                 let meets = stretches.iter().all(|n| *n <= 1) && stretches.contains(&1);
                 (!on.is_empty() && meets).then_some((i, a, b, on))
             });
+            if let Some(why) = halt.get() {
+                *work = spent.saturating_add(tests.get());
+                return Err(why);
+            }
             match cut {
                 Some((i, a, b, on)) => {
                     // The corner across from the split edge.
@@ -878,7 +898,7 @@ fn fill_holes(
     tris: &[Tri],
     work: &mut u64,
     stop: &dyn Fn() -> Result<(), RepairError>,
-) -> Result<(Vec<Vec<Tri>>, usize), RepairError> {
+) -> Result<Vec<Vec<Tri>>, RepairError> {
     let mut uses = edge_uses(tris);
     // Each open edge as the fill runs along it (against the facet there), with that facet's
     // normal, which the fill bends against.
@@ -899,7 +919,6 @@ fn fill_holes(
     };
     let existing: BTreeSet<Tri> = tris.iter().map(|t| sorted(*t)).collect();
     let mut filled = Vec::new();
-    let mut sheets = 0;
     for hole in loops(onward).0 {
         stop()?;
         let fill = match hole.len() {
@@ -927,7 +946,6 @@ fn fill_holes(
         }
         // The fill would only lay facets on the mesh's own: the rim bounds a lone sheet.
         if fill.iter().any(|t| existing.contains(&sorted(*t))) {
-            sheets += 1;
             continue;
         }
         // The fills of holes that share an edge must not give it more than two facets between
@@ -952,7 +970,7 @@ fn fill_holes(
         }
         filled.push(fill);
     }
-    Ok((filled, sheets))
+    Ok(filled)
 }
 
 /// Whether `fill` folds over the rim `hole`: the rim is all but flat (no corner farther from its
@@ -2101,17 +2119,24 @@ fn ears_in_plane(
 
 /// The edge-connected pieces that are still open and small beside the whole taken out. Returns
 /// how many were. When every piece is such (many small sheets, none filled), none is: the mesh
-/// is left as it is, open, rather than taken out whole.
-fn remove_debris(points: &[V3], tris: &mut Vec<Tri>) -> usize {
+/// is left as it is, open, rather than taken out whole. Pieces with a corner in `keep` (round a
+/// fill undone as flat, which may yet be a very thin solid) stay.
+fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> usize {
     if edge_uses(tris).values().all(|n| *n == 2) {
         return 0;
     }
     let piece = pieces(tris);
     let measured = measure(points, tris, &piece);
     let total: f64 = measured.values().map(|p| p.area).sum();
+    let kept: BTreeSet<usize> = tris
+        .iter()
+        .zip(&piece)
+        .filter(|(t, _)| t.iter().any(|c| keep.contains(c)))
+        .map(|(_, of)| *of)
+        .collect();
     let debris: BTreeSet<usize> = measured
         .iter()
-        .filter(|(_, p)| p.open && p.area < DEBRIS_SHARE * total)
+        .filter(|(of, p)| p.open && p.area < DEBRIS_SHARE * total && !kept.contains(*of))
         .map(|(of, _)| *of)
         .collect();
     if debris.is_empty() || piece.iter().all(|of| debris.contains(of)) {
