@@ -35,7 +35,7 @@ fn main() {
     for p in list {
         let bytes = std::fs::read(&p).unwrap_or_default();
         let name = p.strip_prefix(&dir).unwrap_or(&p).display().to_string();
-        match step_export::import(&bytes, &step_export::Limits::default()) {
+        match solidcore_step_export::import(&bytes, &solidcore_step_export::Limits::default()) {
             Err(e) => println!("{name}: PARSE ERROR {e}"),
             Ok(m) => {
                 let (f, e, v): (usize, usize, usize) = m.bodies.iter().fold((0, 0, 0), |a, b| {

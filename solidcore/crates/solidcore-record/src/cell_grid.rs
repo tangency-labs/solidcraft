@@ -1,5 +1,5 @@
 //! A cell grid as data: the parameters of a grid of cells over a sketch area, and the plan the
-//! kernel returns (`solidcore::cell_grid`): the cells with their closed loops, the counts and the
+//! kernel returns (`solidcraft_features_cell_grid`): the cells with their closed loops, the counts and the
 //! open area. The field it is planned over is a list of [`Loop2`] (an outer loop is a field, a
 //! loop inside it a keep-out, a loop inside that a field again). Plain data: the meaning of each
 //! field, the lattice and the clipping are the kernel's.
@@ -21,6 +21,9 @@ pub enum CellShape {
     Circle,
     /// Regular polygons with `sides` sides on a [`DotGrid`].
     Polygon,
+    /// Irregular convex cells: the Voronoi cells of the hexagonal grid's centres, each moved by a
+    /// pseudo-random offset from `seed`.
+    Voronoi,
 }
 
 /// The grid of centres for circles and polygons.
@@ -74,6 +77,21 @@ pub struct CellGridSpec {
     /// With `Clip::Snap`, how many lattice lines further in each straight field edge moves.
     #[serde(default)]
     pub snap_inset: u32,
+    /// Which pseudo-random pattern a voronoi grid uses.
+    #[serde(default)]
+    pub seed: u32,
+    /// How far a voronoi cell's centre moves, 0 to 1 (0: the hexagonal grid's centres, 1: moved
+    /// as far as they can be). Omitted: 0.7, the kernel's and the command's default.
+    #[serde(default = "default_irregularity")]
+    pub irregularity: f64,
+    /// Rounds each corner of a voronoi cell with this radius (0: sharp corners).
+    #[serde(default)]
+    pub corner_radius: f64,
+}
+
+/// The irregularity of a voronoi grid whose record leaves it out.
+fn default_irregularity() -> f64 {
+    0.7
 }
 
 /// How a cell's opening came about.
@@ -122,4 +140,69 @@ pub struct CellGridPlan {
     pub open_area: f64,
     /// Things worth telling the user.
     pub warnings: Vec<String>,
+}
+
+/// A sketched cell and its layout, in the sketch's units (mm and radians): one closed profile of
+/// lines and arcs repeated on the lattice `a = (pitch_x, 0)`, `b = (stagger * pitch_x, pitch_y)`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SketchCell {
+    /// The cell's outline in the cell's own coordinates.
+    pub profile: Loop2,
+    /// The cell's origin in those coordinates (`None`: the outline's centroid).
+    #[serde(default)]
+    pub origin: Option<Vec2>,
+    /// The distance along a row between cell origins.
+    pub pitch_x: f64,
+    /// The distance between rows.
+    pub pitch_y: f64,
+    /// How far each row is shifted along the row against the one before, as a fraction of
+    /// `pitch_x` (0 to 1; 0.5 gives hexagonal and brick layouts).
+    #[serde(default)]
+    pub stagger: f64,
+    /// The cell's turn about its own origin (radians).
+    #[serde(default)]
+    pub cell_angle: f64,
+    /// Mirror the cells with `i + j` odd.
+    #[serde(default)]
+    pub flip: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::float_cmp)]
+    use super::*;
+
+    #[test]
+    fn an_omitted_irregularity_is_the_default_one_and_a_given_one_round_trips() {
+        let spec = CellGridSpec {
+            shape: CellShape::Voronoi,
+            sides: 8,
+            dot_grid: DotGrid::Hexagonal,
+            size: 5.0,
+            web: 1.2,
+            angle: 0.0,
+            anchor: Vec2::ZERO,
+            clip: Clip::Snap,
+            margin: 0.0,
+            keepout_clip: None,
+            snap_inset: 0,
+            seed: 3,
+            irregularity: 0.25,
+            corner_radius: 0.0,
+        };
+        let json = serde_json::to_string(&spec).unwrap();
+        assert_eq!(serde_json::from_str::<CellGridSpec>(&json).unwrap(), spec);
+        // A record without the field means what the kernel and the command default to.
+        let mut value = serde_json::to_value(spec).unwrap();
+        value.as_object_mut().unwrap().remove("irregularity");
+        let read: CellGridSpec = serde_json::from_value(value).unwrap();
+        assert_eq!(read.irregularity, 0.7);
+        assert_eq!(
+            read,
+            CellGridSpec {
+                irregularity: 0.7,
+                ..spec
+            }
+        );
+    }
 }
