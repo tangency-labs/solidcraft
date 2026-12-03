@@ -4101,6 +4101,193 @@ fn carried_face_indices(
     Ok(Ok(out))
 }
 
+/// The solid inside the outside surface a concave chamfer fills up to, within a box (the
+/// kernel's [`solidcore::blend::fill_past_rim::Bound`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RimBound {
+    /// The prism of the square `outline` in the frame (`origin`, `x`, `y`) from `from` to `to`
+    /// along `x` × `y`, the plane's outward normal: what lies behind the plane.
+    Prism {
+        /// A point of the plane, the frame's origin.
+        origin: [f64; 3],
+        /// The frame's first unit direction, in the plane.
+        x: [f64; 3],
+        /// The frame's second unit direction, in the plane.
+        y: [f64; 3],
+        /// The square, in (`x`, `y`) from `origin`.
+        outline: [[f64; 2]; 4],
+        /// Where the prism starts along the outward normal.
+        from: f64,
+        /// Where it ends: the plane.
+        to: f64,
+    },
+    /// The cylinder from `base` along the unit `axis`, `height` long.
+    Cylinder {
+        /// The centre of its start.
+        base: [f64; 3],
+        /// Its unit axis.
+        axis: [f64; 3],
+        /// Its radius.
+        radius: f64,
+        /// Its length.
+        height: f64,
+    },
+}
+
+/// Where a concave chamfer of a chain of edges fills past its walls' rims, and the solids
+/// that build it, clipped at the outside surface (the kernel's
+/// [`solidcore::blend::fill_past_rim::FillPastRim`], its faces by index): the groove's column
+/// (`profile` in `plane`, extruded from `levels[0]` to `levels[1]` along its normal, the
+/// walls' direction) less `below` is the groove carried on past the walls' rims; the body with
+/// the column's part in `inside` and the box (`bounds`) less `inside` joined to it, the groove
+/// cut from that, carries each wall on as one face; the chamfer built on it, of what it adds,
+/// keeps what lies in `inside`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FillPastRim {
+    /// The face the edges share.
+    pub floor: usize,
+    /// The chamfered edges' other faces.
+    pub walls: Vec<usize>,
+    /// The faces the walls meet across their rims, on the outside surface.
+    pub outside: Vec<usize>,
+    /// The unit direction the walls are ruled along, out through the outside surface.
+    pub direction: [f64; 3],
+    /// The profile's plane, square to the direction (`x` × `y` is the direction).
+    pub plane: solidcore_record::Plane,
+    /// The floor's outline seen along the direction: the outer loop first (counter-clockwise),
+    /// then the holes (clockwise).
+    pub profile: solidcore_record::Region2,
+    /// The column's extent along the direction from the plane.
+    pub levels: [f64; 2],
+    /// The box's two corners, least and greatest.
+    pub bounds: [[f64; 3]; 2],
+    /// What lies inside the outside surface.
+    pub inside: RimBound,
+    /// What lies below the floor's surface: the column less this is the groove.
+    pub below: RimBound,
+    /// What lies behind each plane the floor meets past the chain's ends: the box is cut back
+    /// to these.
+    pub ends: Vec<RimBound>,
+}
+
+/// Where a concave chamfer of `body`'s edges at indices `edges` (through `order`), reaching
+/// `reach` from them (its larger distance), fills past its walls' rims, for an application that
+/// builds it clipped at the outside surface (the kernel's
+/// [`solidcore::blend::fill_past_rim::plan`]): concave edges sharing the floor, every face
+/// beside the floor's boundary a plane or a cylinder ruled along one direction, and faces
+/// across the walls' rims on one plane or cylinder holding the material. `None` where that
+/// does not apply.
+///
+/// # Errors
+/// [`Error::Argument`] for no edges, an index past the edges or a reach not finite, positive
+/// and at most [`MAX_SIZE`]; the kernel's refusals; those of [`Body::copy_with_order`].
+pub fn fill_past_rim_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    reach: f64,
+) -> Result<Option<FillPastRim>> {
+    use solidcore::blend::fill_past_rim::{plan, Bound, Piece};
+    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    if edges.is_empty() || !size_ok(reach) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("fill_past_rim", &copy, |k, b| {
+        let mut picked = Vec::with_capacity(edges.len());
+        for &i in edges {
+            match mapped.edges.get(i) {
+                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                _ => return Ok(Err(Error::Argument)),
+            }
+        }
+        let Some(p) = plan(k, b, &picked, reach)? else {
+            return Ok(Ok(None));
+        };
+        let index = |f: FaceId| mapped.faces.iter().position(|&g| g == f);
+        let indices =
+            |fs: &[FaceId]| -> Option<Vec<usize>> { fs.iter().map(|&f| index(f)).collect() };
+        let (Some(floor), Some(walls), Some(outside)) =
+            (index(p.floor), indices(&p.walls), indices(&p.outside))
+        else {
+            return Ok(Err(Error::Exception));
+        };
+        let a = |v: Vec3| [v.x, v.y, v.z];
+        let r = |v: Vec3| solidcore_record::Vec3::new(v.x, v.y, v.z);
+        let v2 = |q: [f64; 2]| Vec2::new(q[0], q[1]);
+        let seg = |piece: &Piece| match *piece {
+            Piece::Line { a, b } => Seg2::Line { a: v2(a), b: v2(b) },
+            Piece::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => Seg2::Arc {
+                center: v2(center),
+                radius,
+                start,
+                sweep,
+            },
+        };
+        let mut loops = p.profile.iter().map(|l| Loop2 {
+            segs: l.iter().map(seg).collect(),
+        });
+        let Some(outer) = loops.next() else {
+            return Ok(Err(Error::Exception));
+        };
+        let profile = Region2 {
+            outer,
+            holes: loops.collect(),
+        };
+        let bound = |b: Bound| match b {
+            Bound::Prism {
+                origin,
+                x,
+                y,
+                outline,
+                from,
+                to,
+            } => RimBound::Prism {
+                origin: a(origin),
+                x: a(x),
+                y: a(y),
+                outline,
+                from,
+                to,
+            },
+            Bound::Cylinder {
+                base,
+                axis,
+                radius,
+                height,
+            } => RimBound::Cylinder {
+                base: a(base),
+                axis: a(axis),
+                radius,
+                height,
+            },
+        };
+        let [origin, x, y] = p.frame;
+        Ok(Ok(Some(FillPastRim {
+            floor,
+            walls,
+            outside,
+            direction: a(p.direction),
+            plane: solidcore_record::Plane {
+                origin: r(origin),
+                x: r(x),
+                y: r(y),
+            },
+            profile,
+            levels: p.levels,
+            bounds: [a(p.bounds[0]), a(p.bounds[1])],
+            inside: bound(p.inside),
+            below: bound(p.below),
+            ends: p.ends.into_iter().map(bound).collect(),
+        })))
+    })?
+}
+
 /// Not upstream: the equal chamfer or the constant round (`kind`) of `body`'s edges `edges`
 /// (through `order`, or the body's own edge order), `each` its distance back along both faces
 /// or its radius, built by carrying the blend on past the edges' ends until it leaves the part,
