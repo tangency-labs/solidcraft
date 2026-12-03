@@ -5,7 +5,7 @@
 //! annotations. `dry_run` reports what would go and what would fail without changing anything, so the UI
 //! can ask first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names]; preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views and annotations ({type: drawing, drawing, object}); each view takes its annotations with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, sketches, fills: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names]; preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, placed_symbols, sketches, fills, images?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -58,7 +58,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-/// Deletes the views and annotations `items` name in the drawing open, as one change: the
+/// Deletes the views, annotations and placed symbols `items` name in the drawing open, as one change: the
 /// record's removal ([`solidcraft_doc::drawing::Drawing::remove_objects`]), with no model evaluated. A
 /// view takes its sketches and their fills with it; the reply lists them too.
 fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value> {
@@ -86,6 +86,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         spec.run_nested_continuing(s, &json!({"entities":entities}))?;
         return serde_json::to_value(SelectionDeleteResult {
             deleted: Vec::new(),
+            emptied_ink_sketches: Vec::new(),
             deleted_joints: Vec::new(),
             bodies: Vec::new(),
             would_fail: Vec::new(),
@@ -96,16 +97,19 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             notes: None,
             centre_marks: None,
             centre_lines: None,
+            placed_symbols: None,
             sketches: None,
             fills: None,
+            images: None,
             param_warnings: Vec::new(),
         })
         .map_err(|error| bad(cmd, error.to_string()));
     }
     let with_projected = super::drawing_sheet::contents_delete(cmd, p, "a view goes with the views projected or cut from it")?;
     let open = s.drawing(cmd)?.clone();
-    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines) =
-        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines, mut placed) =
+        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut images = Vec::new();
     for item in items {
         let Sel::Drawing { drawing, object } = item else { return Err(model()) };
         if *drawing != open.id {
@@ -123,11 +127,23 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             centre_marks.push(*object);
         } else if open.centre_line(*object).is_some() {
             centre_lines.push(*object);
+        } else if open.placed_symbols.by_id(*object).is_some() {
+            placed.push(*object);
+        } else if open.sheet_images.by_id(*object).is_some() {
+            images.push(*object);
         } else {
             return Err(bad(cmd, format!("the drawing open has no selectable object {}", ids::encode(*object))));
         }
     }
-    if views.is_empty() && dimensions.is_empty() && balloons.is_empty() && notes.is_empty() && centre_marks.is_empty() && centre_lines.is_empty() {
+    if views.is_empty()
+        && dimensions.is_empty()
+        && balloons.is_empty()
+        && notes.is_empty()
+        && centre_marks.is_empty()
+        && centre_lines.is_empty()
+        && placed.is_empty()
+        && images.is_empty()
+    {
         return Err(bad(cmd, "nothing to delete"));
     }
     let all = open.with_projected(&views);
@@ -166,6 +182,12 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     gone.centre_lines.extend(centre_lines);
     gone.centre_lines.sort_unstable();
     gone.centre_lines.dedup();
+    gone.placed_symbols.extend(placed);
+    gone.placed_symbols.sort_unstable();
+    gone.placed_symbols.dedup();
+    gone.images.extend(images);
+    gone.images.sort_unstable();
+    gone.images.dedup();
     if s.active_sheet_sketch.as_ref().is_some_and(|entry| entry.goes_with(open.id, &gone)) {
         return Err(bad(cmd, "finish or cancel the sketch being edited before deleting its view"));
     }
@@ -176,6 +198,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     let listed = |objects: &[u64]| objects.iter().map(|id| ids::encode(*id)).collect::<Vec<_>>();
     let reply = SelectionDeleteResult {
         deleted: also,
+        emptied_ink_sketches: Vec::new(),
         deleted_joints: Vec::new(),
         bodies: Vec::new(),
         would_fail: Vec::new(),
@@ -186,8 +209,10 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         notes: Some(listed(&gone.notes)),
         centre_marks: Some(listed(&gone.centre_marks)),
         centre_lines: Some(listed(&gone.centre_lines)),
+        placed_symbols: Some(listed(&gone.placed_symbols)),
         sketches: Some(listed(&gone.sketches)),
         fills: Some(listed(&gone.fills)),
+        images: (!gone.images.is_empty()).then(|| listed(&gone.images)),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
@@ -204,6 +229,9 @@ pub(crate) fn in_drawing(s: &Session, p: &Value) -> bool {
     named || s.sheet_sketching()
 }
 
+/// The delete itself, on `s`: the session, or for `dry_run` a scratch copy of it, which is why
+/// it is apart from `delete`. When nothing could be deleted, the error is the first reason
+/// something was skipped.
 fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "selection.delete";
     if p.get("preserve_projection_link").is_some_and(|value| !value.is_boolean()) {
@@ -258,6 +286,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         .collect::<Result<Vec<_>>>()?;
     joints.sort_unstable();
     joints.dedup();
+    if let Some(why) = joints.iter().find_map(|joint| super::component_link::linked_joint_refusal(s, *joint)) {
+        return Err(bad(cmd, why));
+    }
     let features_before: Vec<(u64, String)> = s.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();
     let mut skipped: Vec<String> = Vec::new();
     let mut skip = |why: String| {
@@ -266,6 +297,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let mut entities = Vec::new();
+    let mut ink = BTreeMap::<u64, Vec<String>>::new();
     let mut features: Vec<u64> = Vec::new();
     let mut bodies: Vec<String> = Vec::new();
     let mut faces: Vec<(String, Vec<Vec3>)> = Vec::new();
@@ -331,6 +363,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             Sel::Profile { .. } => skip("a profile goes with its sketch".into()),
+            Sel::ExternalSketchCurve { sketch, id }
+                if before.state().sketch(*sketch).is_some_and(|s| s.sketch.wires.iter().any(|w| w.id == *id && w.ink_diameter.is_some())) =>
+            {
+                ink.entry(*sketch).or_default().push(id.clone());
+            }
             Sel::ExternalSketchCurve { .. } | Sel::ExternalSketchPoint { .. } => skip("edit the source sketch to delete its geometry".into()),
             Sel::Drawing { .. } => skip("a drawing's objects are deleted with the drawing open".into()),
         }
@@ -352,6 +389,15 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             )?;
             done = true;
         }
+    }
+    let mut emptied_ink_sketches = Vec::new();
+    for (sketch, entities) in ink.into_iter().filter(|(sketch, _)| !features.contains(sketch)) {
+        super::sketch_3d::ink::delete_strokes(s, sketch, &entities)?;
+        if s.doc.feature(sketch).is_none() {
+            emptied_ink_sketches.push(sketch);
+        }
+        s.refresh();
+        done = true;
     }
     // Faces of a body that is going anyway are left to it; the rest become Delete Face features.
     for (body, points) in faces.iter().filter(|(b, _)| !bodies.contains(b)) {
@@ -380,6 +426,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(o) = s.doc.occurrences.iter().find(|o| o.id.to_string() == k || o.name == k).cloned() else {
             return Err(bad(cmd, format!("no occurrence `{k}`")));
         };
+        // A placement a linked design makes is that design's to remove: Update Links would
+        // bring it back.
+        if let Some(why) = super::component_link::kept_occurrence_refusal(s, o.id) {
+            return Err(bad(cmd, why));
+        }
         if s.doc.occurrences.iter().filter(|x| x.component == o.component).count() > 1 {
             // The joints on it and the other assembly records naming it go with it: left behind,
             // a joint stays in the Browser joined to nothing (#7749).
@@ -430,6 +481,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model).into_iter().map(|(name, _)| name).collect();
     let reply = SelectionDeleteResult {
         deleted,
+        emptied_ink_sketches,
         deleted_joints: joints,
         bodies,
         would_fail,
@@ -440,8 +492,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         notes: None,
         centre_marks: None,
         centre_lines: None,
+        placed_symbols: None,
         sketches: None,
         fills: None,
+        images: None,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
@@ -833,6 +887,7 @@ mod tests {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         };
         d.add_views([Arc::new(on_other)]);
         s.doc_mut().put_drawing(Arc::new(d));
@@ -927,6 +982,7 @@ mod tests {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         };
         d.add_views([Arc::new(cut)]);
         s.doc_mut().put_drawing(Arc::new(d));

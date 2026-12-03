@@ -12,8 +12,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::record::Vec3;
 use solidcraft_viewport::surface::{srgb8_to_linear, unit_direction};
 
 pub const MAX_TEXTURE_BINDINGS: usize = 128;
@@ -807,10 +807,10 @@ mod tests {
     #[cfg(feature = "raytrace-cpu")]
     fn cpu_map_core_prepares_existing_rgb_and_gray_builtin_resources_without_a_second_loader() {
         let resources: [(MapRole, &[u8]); 4] = [
-            (MapRole::BaseColor, include_bytes!("../../../../assets/render/starter/materials/exports/SURF-001/base_color.png")),
-            (MapRole::NormalOpenGl, include_bytes!("../../../../assets/render/starter/materials/exports/SURF-001/normal_open_gl.png")),
-            (MapRole::Roughness, include_bytes!("../../../../assets/render/starter/materials/exports/SURF-001/roughness.png")),
-            (MapRole::Metallic, include_bytes!("../../../../assets/render/starter/materials/exports/SURF-001/metallic.png")),
+            (MapRole::BaseColor, crate::SURF_001_BASE_COLOR),
+            (MapRole::NormalOpenGl, crate::SURF_001_NORMAL_OPEN_GL),
+            (MapRole::Roughness, crate::SURF_001_ROUGHNESS),
+            (MapRole::Metallic, crate::SURF_001_METALLIC),
         ];
         for (role, encoded) in resources {
             let map = TextureMap::new(encoded.to_vec(), role).unwrap();
