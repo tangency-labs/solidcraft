@@ -2766,6 +2766,72 @@ fn slot_and_post() -> (Body, [usize; 4]) {
     (b, edges)
 }
 
+/// The block of the kernel case `report-chamfer-wider-than-a-round-the-edge-ends-on` (its body
+/// `b2`): its top edge at x = 14 ends on a 5 mm cove and a 5 mm round narrower than a 1.9 mm
+/// chamfer, which the blend executives refuse and the run-out builds. Under either contract it
+/// is built, to the case's analytic volume (its `method`: 14448 less 25.8 * 1.9^2 / 2), with
+/// the run-out's faces among those it reports made: under [`Contract::Proved`] its result is
+/// proved as the blend's own passes prove theirs. Picked through an order too, as the
+/// application picks (`blend_ordered`): the run-out reads a copy of the body, whose entities are
+/// numbered afresh, so the order's edges are mapped onto the copy's.
+#[test]
+fn a_chamfer_wider_than_the_round_its_edge_ends_on_runs_out_under_either_contract() {
+    use solidcore_ops::Contract;
+    const V: f64 = 14_448.0 - 25.8 * 1.9 * 1.9 / 2.0;
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "report-chamfer-wider-than-a-round-the-edge-ends-on.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b2"].clone()).unwrap();
+    for contract in [Contract::Closed, Contract::Proved] {
+        for ordered in [false, true] {
+            let (b, _) = Body::from_record(&record, true).unwrap();
+            let e = nearest_edge(&b, [14.0, 7.906_404_014_109_142_5, 29.0]);
+            let options = BlendOptions {
+                contract,
+                ..BlendOptions::default()
+            };
+            let made = if ordered {
+                let order = b.own_order();
+                blend_ordered(
+                    &b,
+                    &order,
+                    Blend::Chamfer,
+                    &[e],
+                    &[1.9],
+                    &[],
+                    Corners::Filled,
+                    options,
+                )
+            } else {
+                blend_with(
+                    &b,
+                    Blend::Chamfer,
+                    &[e],
+                    &[1.9],
+                    &[],
+                    Corners::Filled,
+                    options,
+                )
+            }
+            .unwrap();
+            assert!(!made.made.is_empty(), "{contract:?} ordered {ordered}");
+            assert!(
+                rel(volume(&b), V) < 1e-9,
+                "{contract:?} ordered {ordered}: {}",
+                volume(&b)
+            );
+        }
+    }
+}
+
 /// #24691: on the slot whose rims run into the post's foot tangentially, the chamfers by sides
 /// (as the application builds them, the first distance along the face facing up) are built in
 /// two turns as the chamfer of one distance is. Every wedge is a right angle, so Two Distances
@@ -13093,6 +13159,37 @@ fn a_pocket_floor_chamfer_past_a_boss_s_seam_builds_like_the_seam_in_the_wall() 
             .collect();
         let before = b.volume(1e-10).unwrap();
         chamfer_sides(&b, &picks, &along, 1.0, ChamferSecond::Distance(0.5))
+            .unwrap_or_else(|e| panic!("{case}: the floor does not chamfer: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{case}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        seen.push((b.counts().unwrap(), b.volume(1e-10).unwrap() - before));
+    }
+    assert_eq!(seen[0].0, seen[1].0, "the counts");
+    assert!(
+        (seen[0].1 - seen[1].1).abs() <= bound,
+        "added {} and {}",
+        seen[0].1,
+        seen[1].1
+    );
+}
+
+/// #23833's plate with its floor loop chamfered 1 on both sides by `blend` (an equal chamfer):
+/// with the seam at 35.13 degrees the 0.70 mm piece between it and the pocket's corner is
+/// shorter than the chamfer reaches, and the seam split is joined and turned off the chain
+/// before the chamfer, as for the round and the unequal chamfer (solidcore#3474 gave the equal
+/// chamfer the seam pass). Both build a valid solid with the same counts and add the same
+/// volume (within the bound of the round's test above).
+#[test]
+fn a_pocket_floor_equal_chamfer_past_a_boss_s_seam_builds_like_the_seam_in_the_wall() {
+    all_fixes();
+    let bound = 4.0 * 1e-5 * POCKET_WITH_BOSS_AREA;
+    let mut seen = Vec::new();
+    for seam in [35.13, 180.0] {
+        let case = format!("the boss's seam at {seam} degrees");
+        let (b, picks) = pocket_with_boss(-15.0, seam);
+        let before = b.volume(1e-10).unwrap();
+        blend(&b, Blend::Chamfer, &picks, &[1.0], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("{case}: the floor does not chamfer: {e:?}"));
         assert!(b.is_manifold_solid().unwrap(), "{case}");
         let report = b.check(CheckLevel::All).unwrap();
