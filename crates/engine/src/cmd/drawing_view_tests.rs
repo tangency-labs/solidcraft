@@ -4945,6 +4945,21 @@ fn auxiliary_along_reference_looks_along_a_face_and_an_edge() {
     assert_eq!((basis.x, basis.y), (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)));
 }
 
+/// A view looking along a reference isn't made from a turned view yet, as an auxiliary view isn't: its
+/// side is drawn on the parent's paper. The command is refused and the drawing is as it was.
+#[test]
+fn a_view_looking_along_a_reference_isnt_made_from_a_turned_view() {
+    let mut s = block();
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [120.0, 120.0]}));
+    let parent = ids::encode(front);
+    run(&mut s, EDIT, json!({"view": parent, "set": {"rotation": 30}}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let why = create_refused(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "face": [10.0, 10.0, 20.0]}));
+    assert!(why.contains("of a turned view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
 /// What `along_reference` refuses, with the drawing unchanged: neither or both of edge and face, a
 /// toward of no length or not numbers, a place lined up, nothing at the pick, an unknown mode, a pick
 /// that isn't an edge or isn't flat. It reads nothing from `mode` when it is not given: the slope's
@@ -5987,7 +6002,7 @@ fn a_view_with_an_auxiliary_view_isnt_turned() {
     s.doc_mut().put_drawing(Arc::new(d));
     let before = s.drawing("test").unwrap().to_json().unwrap();
     let why = edit_refused(&mut s, front, json!({"rotation": 30}));
-    assert!(why.contains("not supported yet: a section, auxiliary or detail view of a turned view"), "{why}");
+    assert!(why.contains("not supported yet: a section, auxiliary, looking or detail view of a turned view"), "{why}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
@@ -5999,7 +6014,7 @@ fn a_detail_view_and_a_turned_view_are_kept_apart() {
     let (mut s, [_, _, top]) = three_views();
     let detail_of_top =
         json!({"parent": ids::encode(top), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}}, "place": {"at": [60.0, 60.0]}});
-    let refusal = "not supported yet: a section, auxiliary or detail view of a turned view";
+    let refusal = "not supported yet: a section, auxiliary, looking or detail view of a turned view";
     run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"rotation": 30}}));
     let before = s.drawing("test").unwrap().to_json().unwrap();
     let why = s.execute("drawing.view.detail", &detail_of_top).err().map(|e| e.to_string()).unwrap_or_default();

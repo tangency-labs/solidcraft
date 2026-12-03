@@ -876,6 +876,7 @@ impl Drawing {
             ViewKind::Looking { parent, toward, look } => {
                 self.chain_of(view.id)?;
                 self.can_project_from(*parent)?;
+                self.drawn_on_unturned(*parent)?;
                 let unit = |v: &[f64]| v.iter().all(|c| c.is_finite() && c.abs() <= 1.0) && v.iter().any(|c| c.abs() >= 0.5);
                 require(unit(toward) && unit(look), || {
                     "a view looking along a reference has a toward and a look of about unit length: each number at most 1 either way, one at least 0.5".into()
@@ -922,12 +923,12 @@ impl Drawing {
         require(!section, || "not supported yet: a detail of a section view".into())
     }
 
-    /// Whether a section, auxiliary or detail view can be made from view `parent`: its cutting line,
+    /// Whether a section, auxiliary, looking or detail view can be made from view `parent`: its cutting line,
     /// its side or its region is drawn on the parent's paper, which a turned parent turns, so not from a
     /// turned view yet.
     fn drawn_on_unturned(&self, parent: u64) -> Result<()> {
         let turned = self.view(parent).is_some_and(|p| p.rotation != 0.0);
-        require(!turned, || "not supported yet: a section, auxiliary or detail view of a turned view".into())
+        require(!turned, || "not supported yet: a section, auxiliary, looking or detail view of a turned view".into())
     }
 
     /// The rules of a view that ends a chain, a base or flat pattern view: it draws one of the
