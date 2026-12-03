@@ -32,18 +32,20 @@ fn sharp(prev: [f64; 2], here: [f64; 2], next: [f64; 2], smooth_turn_cos: f64) -
     !(scale > 0.0 && into.dot(out) >= smooth_turn_cos * scale)
 }
 
+/// Whether two points are closer than the minimum step.
 fn too_close(a: [f64; 2], b: [f64; 2], min_step: f64) -> bool {
     Vec2::from_array(a).distance(Vec2::from_array(b)) < min_step
 }
 
-/// Most flattened paths can be borrowed. When points coincide, use the last retained
-/// point as the reference for each point that follows.
+/// Borrow the path if its adjacent points are far enough apart. Otherwise return a copy
+/// that retains only points at least `min_step` from the last retained point.
 fn distinct_points(points: &[[f64; 2]], min_step: f64) -> Cow<'_, [[f64; 2]]> {
-    let Some(repeat) = points.windows(2).position(|pair| too_close(pair[0], pair[1], min_step)) else {
+    let Some(repeat) = points.iter().zip(points.iter().skip(1)).position(|(&a, &b)| too_close(a, b, min_step)) else {
         return Cow::Borrowed(points);
     };
-    let mut distinct = points[..=repeat].to_vec();
-    for &point in &points[repeat + 2..] {
+    let mut points = points.iter().copied();
+    let mut distinct: Vec<_> = points.by_ref().take(repeat + 1).collect();
+    for point in points.skip(1) {
         if !distinct.last().is_some_and(|&last| too_close(last, point, min_step)) {
             distinct.push(point);
         }
@@ -74,13 +76,14 @@ pub fn runs(points: &[[f64; 2]], closed: bool, min_step: f64, smooth_turn_cos: f
         let start = points.iter().zip(before).zip(after).position(|((&here, &prev), &next)| sharp(prev, here, next, smooth_turn_cos));
         return match start {
             // An open line from its first sharp turn round to that turn again.
-            Some(start) => split_open(points[start..].iter().chain(&points[..=start]).copied(), smooth_turn_cos),
+            Some(start) => split_open(points.iter().cycle().skip(start).take(n + 1).copied(), smooth_turn_cos),
             None => vec![Run { points: points.to_vec(), closed: true }],
         };
     }
     split_open(points.iter().copied(), smooth_turn_cos)
 }
 
+/// Split an open path at its sharp turns, sharing each turn point between the adjacent runs.
 fn split_open(mut points: impl Iterator<Item = [f64; 2]>, smooth_turn_cos: f64) -> Vec<Run> {
     let Some(mut prev) = points.next() else {
         return Vec::new();
@@ -185,6 +188,13 @@ mod tests {
     fn consecutive_near_points_are_compared_with_the_last_point_kept() {
         let points = [[0.0, 0.0], [0.0006, 0.0], [0.0012, 0.0], [0.0018, 0.0], [2.0, 0.0]];
         assert_eq!(runs(&points, false, 1e-3, COS_30), [Run { points: vec![points[0], points[2], points[4]], closed: false }]);
+    }
+
+    #[test]
+    fn a_closed_loop_drops_a_near_duplicate_and_its_repeated_start() {
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let repeated = [square[0], square[1], [10.0, 0.0004], square[2], square[3], square[0]];
+        assert_eq!(runs(&repeated, true, 1e-3, COS_30), runs(&square, true, 1e-3, COS_30));
     }
 
     #[test]
