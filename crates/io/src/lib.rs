@@ -1627,14 +1627,21 @@ fn selected<'a>(state: &'a ModelState, bodies: &[String]) -> Result<Vec<&'a soli
 /// left out (#24825): a mesh has no exact surfaces for those formats, so one mesh body no longer
 /// stops the solids beside it, hidden or shown, from being written. Each note is led by the
 /// body's name, as the mesh exports' skip notes are. When every body is a mesh there is nothing
-/// to write: the error names them and says how to make them solids.
+/// to write: the error says how to make them solids and names the first few, counting the rest
+/// (#25828): an imported 3DS or OBJ model is often hundreds of meshes, and naming every one turns
+/// the refusal into thousands of characters no status line can show.
 fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
     let (meshes, exact): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) = sel.iter().copied().partition(|b| b.body.is_mesh());
     if exact.is_empty() && !meshes.is_empty() {
-        let names = meshes.iter().map(|b| format!("`{}`", b.name)).collect::<Vec<_>>().join(", ");
+        const SHOWN: usize = 5;
+        let named = |list: &[&solidcraft_doc::ModelBody]| list.iter().map(|b| format!("`{}`", b.name)).collect::<Vec<_>>().join(", ");
+        let (names, as_mesh, convert) = match meshes.len() {
+            1 => (named(&meshes), "is a mesh", "convert it to a solid"),
+            n if n <= SHOWN => (named(&meshes), "are each a mesh", "convert them to solids"),
+            n => (format!("{}, and {} more", named(&meshes[..SHOWN]), n - SHOWN), "are meshes", "convert them to solids"),
+        };
         return Err(IoError::Invalid(format!(
-            "{format} export writes solids and surfaces, and {names} {} mesh: convert it to a solid with Convert Mesh first, or export it as STL, OBJ or 3MF",
-            if meshes.len() == 1 { "is a" } else { "are each a" }
+            "{format} export writes solids and surfaces, and {names} {as_mesh}: {convert} with Convert Mesh first, or export as STL, OBJ or 3MF"
         )));
     }
     let notes = meshes
@@ -3062,7 +3069,8 @@ mod tests {
     }
 
     /// A mesh body beside a solid (#24825): STEP and IGES write the solid and leave the mesh out
-    /// with a note naming it; when every body asked for is a mesh, the refusal names them.
+    /// with a note naming it; when every body asked for is a mesh, the refusal names them, and for
+    /// a design of many meshes it names the first few and counts the rest (#25828).
     #[test]
     fn step_and_iges_leave_out_mesh_bodies_and_name_them() {
         let (mut doc, mut m) = model();
@@ -3091,6 +3099,35 @@ mod tests {
         assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
         let names = [(mesh, [(face, "outer".to_string())].into())].into();
         assert!(export_named_step(&st, &[], &names, "t", &Metadata::default()).is_err());
+
+        // A design that is only imported meshes, as an imported 3DS or OBJ model is (#25828): the
+        // refusal stays one sentence a status line can show. Two meshes are still named in full;
+        // twelve name the first five and count the rest.
+        let add_meshes = |doc: &mut Document, from: usize, to: usize| {
+            for n in from..to {
+                doc.add_feature(mesh_import_feature(&stl, &format!("part{n:02}.stl")).unwrap().kind, None).unwrap();
+            }
+        };
+        let mut scans = Document::new("scan");
+        let mut scan_model = Model::new();
+        add_meshes(&mut scans, 0, 2);
+        scan_model.evaluate(&scans);
+        let two = scan_model.state();
+        assert_eq!(two.bodies.len(), 2, "{:?}", two.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+        assert!(two.bodies.iter().all(|b| b.body.is_mesh()));
+        let two = export(&two, &[], Format::Step, "t").unwrap_err().to_string();
+        assert_eq!(two.matches('`').count(), 4, "{two}");
+        assert!(!two.contains("more"), "{two}");
+        add_meshes(&mut scans, 2, 12);
+        scan_model.evaluate(&scans);
+        let many = scan_model.state();
+        for format in [Format::Step, Format::Iges] {
+            let many = export(&many, &[], format, "t").unwrap_err().to_string();
+            assert!(many.contains(", and 7 more") && many.contains("are meshes"), "{many}");
+            assert_eq!(many.matches('`').count(), 10, "{many}");
+            assert!(many.contains("Convert Mesh") && many.contains("STL"), "{many}");
+            assert!(many.len() < 400, "{} characters: {many}", many.len());
+        }
     }
 
     #[test]
