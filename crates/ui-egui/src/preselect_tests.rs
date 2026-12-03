@@ -6491,6 +6491,28 @@ fn vertex_chamfer_asks_for_its_distance_before_cutting() {
     assert_eq!(count(&h), features, "the edit adds no feature: {:?}", h.app.status);
 }
 
+/// #25827: a bare number typed in an inch design is inches in all three distances.
+#[test]
+fn vertex_chamfer_distances_are_read_in_the_design_unit() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("solid.box", json!({"length": "1 in", "width": "1 in", "height": "1 in", "body_name": "V"})).unwrap();
+    h.app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(25.4, 25.4, 25.4) }];
+    h.app.start("solid.vertex_chamfer");
+    h.frames(3);
+    let d = h.app.dialog.as_mut().expect("the panel is open");
+    let crate::dialogs::Kind::VertexChamfer { distance, distance2, distance3 } = &mut d.kind else { panic!("not its panel") };
+    (*distance, *distance2, *distance3) = ("0.1".into(), "0.2".into(), "0.3".into());
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    let feature = h.app.session.doc.features.last().unwrap();
+    let solidcraft_engine::doc::FeatureKind::VertexChamfer { distance, distance2, distance3, .. } = &feature.kind else {
+        panic!("{:?} {:?}", feature.kind, h.app.status)
+    };
+    let typed = [Some(distance), distance2.as_ref(), distance3.as_ref()].map(|e| e.map(ToString::to_string));
+    assert_eq!(typed, ["0.1 in", "0.2 in", "0.3 in"].map(|s| Some(s.to_string())));
+}
+
 /// A finished sketch is drawn depth-tested, so a point or curve of one that a body hides is not
 /// picked there: the face in front is. Drawn through the bodies (Preferences) or while the sketch
 /// is edited (drawn over everything), it is picked as it shows.
