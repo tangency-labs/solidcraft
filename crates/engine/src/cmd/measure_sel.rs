@@ -750,15 +750,15 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
         let Shape::Round { center, axis, .. } = item.shape else { return Err(bad(cmd, MEASURE_ITEM_COUNT)) };
         rounds.push((center.into(), Vec3::from(axis).into()));
     }
-    let k = solidcraft_feature_holes::ops::hole_spacing::spacing(&rounds).map_err(|e| {
+    let k = solidcraft_kernel::points::hole_spacing(&rounds).map_err(|e| {
         // The kernel's words, without the name of its routine.
         let words = e.to_string();
         bad(cmd, words.split_once(": ").map_or(words.as_str(), |(_, reason)| reason).to_owned())
     })?;
     let pattern = match k.pattern {
-        solidcraft_feature_holes::ops::hole_spacing::Pattern::Line => SpacingPattern::Line,
-        solidcraft_feature_holes::ops::hole_spacing::Pattern::Circle => SpacingPattern::Circle,
-        solidcraft_feature_holes::ops::hole_spacing::Pattern::None => SpacingPattern::None,
+        solidcraft_kernel::points::SpacingPattern::Line => SpacingPattern::Line,
+        solidcraft_kernel::points::SpacingPattern::Circle => SpacingPattern::Circle,
+        solidcraft_kernel::points::SpacingPattern::None => SpacingPattern::None,
     };
     Ok(Spacing {
         pattern,

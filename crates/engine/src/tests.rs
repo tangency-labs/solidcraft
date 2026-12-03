@@ -62,10 +62,7 @@ mod weld_tests {
         assert_eq!(reply["number"], "W1");
         assert_eq!(s.doc.welds.len(), 1);
         assert_eq!(s.doc.welds[0].settings.size["a"], 6.35);
-        assert_eq!(
-            s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size,
-            Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(6.35))
-        );
+        assert_eq!(s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size, Some(solidcraft_geom::weld::Size::Throat(6.35)));
         assert!(s.doc.features.is_empty());
         assert!(s.model.state().bodies.is_empty());
         assert_eq!(s.execute("weld.create", &json!({"weld_type":"spot"})).unwrap()["number"], "W2");
@@ -1080,7 +1077,7 @@ fn revolved_planar_faces_come_out_whole() {
 /// Controls, which measured before the fix too: square (dx 0) the edge sweeps a plane, a rise
 /// of 1e-9 is not written as a cone, and at dx 1e-5 the cone is tall enough to read back. The
 /// 1e-6 relative bound is Measure's accuracy with room (the doc of
-/// `solidcore_ops::isolated::MEASURE_ACCURACY`: analytic primitives within 2e-7 of their
+/// `solidcraft_smlib::MEASURE_ACCURACY`: analytic primitives within 2e-7 of their
 /// closed forms): it shows the body measures at the right volume, not that it resolves the
 /// rise (1e-9 changes the volume by 1e-10 relative).
 #[test]
