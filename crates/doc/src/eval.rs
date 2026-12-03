@@ -23393,11 +23393,7 @@ fn eval_feature_kind(
             // and taken to millimetres through the surface.
             let mut lines = Vec::new();
             for index in 0..solved.curves.len() {
-                let samples: Vec<[f64; 3]> = solved
-                    .polyline(index)
-                    .into_iter()
-                    .filter_map(|p| chart.point(p.x, p.y))
-                    .collect();
+                let samples: Vec<[f64; 3]> = solved.polyline(index).into_iter().filter_map(|p| chart.point(p.x, p.y)).collect();
                 if samples.len() >= 2 {
                     lines.push(samples);
                 }

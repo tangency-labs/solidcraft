@@ -58,6 +58,29 @@ impl SurfaceRef {
     }
 }
 
+impl crate::Document {
+    /// A new, empty sketch on face `face` of `body`, in the chart at `pick` (a point on that
+    /// face, in millimetres): the saved reference a sketch on a curved face needs, created from
+    /// the live body rather than stored by hand.
+    ///
+    /// # Errors
+    ///
+    /// The face's chart (a pick off the face, a singular point, a surface the evaluator does not
+    /// take), the face's certificate, or the document's own feature rules.
+    pub fn add_surface_sketch(&mut self, body: &crate::ModelBody, face: usize, pick: [f64; 3], name: Option<&str>) -> crate::Result<u64> {
+        // The chart tolerance a sketch is drawn and solved at.
+        const TOLERANCE: f64 = 1e-6;
+        let record = body.body.record();
+        let chart = crate::kernel::surface_chart::SurfaceChart::build(record, face, pick, TOLERANCE)
+            .map_err(|error| crate::DocError::Invalid(format!("no chart on that face: {error}")))?;
+        let axes = *chart.chart();
+        let target = self.strong_face_target(body, face, solidcore_record::Vec3::new(pick[0], pick[1], pick[2]))?;
+        let surface =
+            SurfaceRef { target, chart: SurfaceChart { origin: axes.origin, u_axis: axes.u_axis, v_axis: axes.v_axis, tolerance: TOLERANCE } };
+        self.add_feature(crate::document::FeatureKind::SurfaceSketch { surface, sketch: solidcraft_sketch::Sketch::new() }, name)
+    }
+}
+
 /// Where a saved surface reference points now, against an evaluated model.
 pub enum SurfaceAttachment<'a> {
     /// The face is found and its chart rebuilt from the saved axes: the chart its sketch was
@@ -205,8 +228,7 @@ mod tests {
         let a = sketch.add_point(solidcore_record::Vec2::new(0.0, 0.0), Some("a")).expect("a point");
         let b = sketch.add_point(solidcore_record::Vec2::new(3.0, 1.0), Some("b")).expect("a point");
         sketch.add_line_pts(a, b, Some("l")).expect("a line");
-        doc.add_feature(FeatureKind::SurfaceSketch { surface: saved, sketch }, None)
-            .expect("a surface sketch feature");
+        doc.add_feature(FeatureKind::SurfaceSketch { surface: saved, sketch }, None).expect("a surface sketch feature");
         let mut model = crate::Model::new();
         model.evaluate(&doc);
         let state = model.state();
