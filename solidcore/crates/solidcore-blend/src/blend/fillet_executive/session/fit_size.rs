@@ -17,6 +17,7 @@
 //! | [`polygon_fit`]               | one face of `SmFilletExecutive::NoteFitOfPolygonsTakenWhole` |
 //! | [`circle_top_fit`]            | the circle-top fit after `FacesOutlastTheirBlends` in `CreateFilletBrep` |
 //! | [`knife_chamfer_keeps_nothing`], [`knife_chamfer_distance_through`] | not the fork's: a knife edge's chamfer that keeps nothing |
+//! | [`end_short_of_its_face`]     | not the fork's: an End whose rail stops short of its face |
 //!
 //! Deviations: the fork's out-params are returned (`None` for not found). The executive's
 //! loops over solvers and faces run in the session (`creation_*` in `session.rs`) and hand
@@ -29,12 +30,16 @@
 
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
+use crate::blend::blend_corner::end::{ball_touching_with, end_face_runs_on_past_a_side_edge};
+use crate::blend::blend_corner::swept::SweptSolvers;
+use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_executive::p3::FaceFit;
 use crate::blend::fillet_executive::session::ball_regular::{
     ball_section_at, ops_of, rolls_a_ball, set_ball_radius,
 };
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_executive::FitKind;
+use crate::blend::fillet_geom::p1::FilletBrep;
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolverType, FilletSurfaceGeneratorType, SeamDomain,
 };
@@ -42,11 +47,14 @@ use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
+use crate::geom::tol::zone_tol3d;
+use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::query::api_queries::edge_bounding_box;
+use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -1601,6 +1609,137 @@ pub fn corner_takes_per_radius(
     }
     let u = (b.cross(c) + c.cross(a) + a.cross(b)) * (-1.0 / det);
     Ok(smos_max(0.0, u.dot(along)))
+}
+
+/// Not the fork's (tangency-labs/solidcraft#3462): the size past which `corner`, an End on its
+/// end face G that the global merge was left to cut (its end rib deleted, no edges left), ends
+/// a rail short of its face. G runs on smoothly past its side edge's far end P into a face H
+/// that also bounds the rail's face F
+/// ([`crate::blend::blend_corner::end::end_face_runs_on_past_a_side_edge`]). A rail end found
+/// on the side edge's line continued past P, strictly inside F, stops short of F's boundary
+/// with H, where H rises over the line: the merge then has no cut across F there. Where H falls
+/// away from the line (#2364) the rail end lies on or off F's boundary, and the merge cuts it.
+/// The bound is the ball touching F at P and the blend's other face, with the blended edge.
+/// `None` for any other corner.
+///
+/// # Errors
+///
+/// Only an unported operation or a cancellation. Any other failure of the judging is `None`:
+/// it runs on every End the global merge cuts, most of which build, as the #3465 refusal and
+/// `proven_or_main` read a failed test as no.
+pub fn end_short_of_its_face(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+) -> Result<Option<(f64, EdgeId)>> {
+    match judge_end_short_of_its_face(k, target, pseudo, corner, solvers) {
+        Err(err) if err.is_unported_or_cancelled() => Err(err),
+        Err(_) => Ok(None),
+        judged => judged,
+    }
+}
+
+/// [`end_short_of_its_face`], its errors passed on.
+fn judge_end_short_of_its_face(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+) -> Result<Option<(f64, EdgeId)>> {
+    let (Some(vertex), Some(&[fil_eu])) = (corner.vertex, corner.solver_eus.as_deref()) else {
+        return Ok(None);
+    };
+    if !corner.edges.is_empty() || !end_face_runs_on_past_a_side_edge(k, target, corner)? {
+        return Ok(None);
+    }
+    let faces_of = |b: &Brep, eu: EdgeuseId| -> Result<Option<[FaceId; 2]>> {
+        let Some(radial) = eu::radial(b, eu)? else {
+            return Ok(None);
+        };
+        Ok(eu::face(b, eu)?
+            .zip(eu::face(b, radial)?)
+            .map(|(f, g)| [f, g]))
+    };
+    let Some(fil_faces) = faces_of(target, fil_eu)? else {
+        return Ok(None);
+    };
+    let fil_edge = eu::edge(target, fil_eu)?.ok_or_else(|| edgeuse_without_edge(fil_eu))?;
+    let fs = solvers.solver_of_edgeuse(fil_eu)?;
+    let mut least: Option<f64> = None;
+    for &fv in &corner.vertices {
+        // a vertex the deleted end rib took with it has nothing to judge
+        let Ok(record) = pseudo.fillet_vertex(fv) else {
+            continue;
+        };
+        if !record.is_processed() || record.point_class() != PointClassType::Edgeuse {
+            continue;
+        }
+        let Some(EntityRef::Edgeuse(side_eu)) = record.point_class_object() else {
+            continue;
+        };
+        let Some(side_faces) = faces_of(target, side_eu)? else {
+            continue;
+        };
+        let Some(rail_face) = fil_faces.iter().copied().find(|f| side_faces.contains(f)) else {
+            continue;
+        };
+        let other_face = if fil_faces[0] == rail_face {
+            fil_faces[1]
+        } else {
+            fil_faces[0]
+        };
+        if other_face == rail_face {
+            continue;
+        }
+        let side_edge = eu::edge(target, side_eu)?.ok_or_else(|| edgeuse_without_edge(side_eu))?;
+        let point = pseudo.vertex_point(fv)?;
+        let on_side = edge::curve(target, side_edge)?
+            .ok_or_else(|| edge_without_curve(side_edge))?
+            .drop_point(
+                k,
+                &edge::interval(target, side_edge)?,
+                point,
+                None,
+                BIG_DOUBLE,
+                None,
+                SolverOperation::Minimize,
+            )?;
+        if on_side.success && on_side.distance <= corner.approx_tol_3d {
+            continue;
+        }
+        let zone = zone_tol3d(k, target.face(rail_face)?.tolerance);
+        let mut class = PointClassification::new(zone);
+        point_3d_classify(
+            k,
+            target,
+            rail_face,
+            point,
+            zone,
+            true,
+            &mut class,
+            Point3dClassifyOptions::default(),
+        )?;
+        if class.point_class() != PointClassType::Face {
+            continue;
+        }
+        let far = if edge::start_vertex(target, side_edge)? == Some(vertex) {
+            edge::end_vertex(target, side_edge)?
+        } else {
+            edge::start_vertex(target, side_edge)?
+        };
+        let Some(far) = far else {
+            continue;
+        };
+        let p = crate::topology::vertex::point(target, far)?;
+        let (on_g, within, rho) = ball_touching_with(k, target, fs, side_eu, other_face, p, None)?;
+        if !on_g && within && least.is_none_or(|l| rho < l) {
+            least = Some(rho);
+        }
+    }
+    Ok(least.map(|rho| (rho, fil_edge)))
 }
 
 /// The distance `d` of a knife edge's equal chamfer whose chord passes through the profile
