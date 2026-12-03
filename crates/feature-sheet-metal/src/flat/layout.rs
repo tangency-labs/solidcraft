@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use super::chart::{Flatten, arc_as_conics};
+use super::chart::Flatten;
 use super::fold::Wrap;
 use super::{
     Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, FlatPanel, Joint, JointKind, JointRefusal, Lap, Mismatch, Panel, PanelRefusal,
@@ -18,6 +18,7 @@ use cad_values::{Loop2, Region2, Seg2};
 use cad_values::{Vec2, Vec3};
 use solidcore_record::brep::{Curve, Frame};
 use solidcraft_kernel::developables as hermite;
+use solidcraft_kernel::profiles::seg_spans;
 use solidcraft_math::Box2;
 use solidcraft_math::prelude::*;
 
@@ -51,13 +52,13 @@ struct JointFrame {
 impl JointFrame {
     fn from_a(joint: &Joint, a: &Rigid2) -> Option<JointFrame> {
         let along = a.vector(joint.a.dir).normalized()?;
-        Some(JointFrame { origin: a.point(joint.a.origin), along, toward_b: right_of(along) })
+        Some(JointFrame { origin: a.point(joint.a.origin), along, toward_b: -along.perp() })
     }
 
     /// The frame seen from the `b` panel, whose anchor lies `offset` from the `a` one.
     fn from_b(joint: &Joint, b: &Rigid2, offset: f64) -> Option<JointFrame> {
         let along = b.vector(joint.b.dir).normalized()?;
-        let toward_b = right_of(along);
+        let toward_b = -along.perp();
         Some(JointFrame { origin: b.point(joint.b.origin) - toward_b * offset, along, toward_b })
     }
 
@@ -72,12 +73,6 @@ impl JointFrame {
     fn at(&self, along: f64, across: f64) -> Vec2 {
         self.origin + self.along * along + self.toward_b * across
     }
-}
-
-/// Rotated -90 degrees: with a panel's material on the left of an anchor, the other panel's
-/// side.
-fn right_of(v: Vec2) -> Vec2 {
-    Vec2::new(v.y, -v.x)
 }
 
 /// How far the `b` anchor lies from the `a` one in the flat, toward the `b` panel, for a joint
@@ -149,8 +144,9 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
     for (j, joint) in sheet.joints.iter().enumerate() {
         let moved = |a: &Anchor| -> Result<Anchor, Refusal> {
             let map = maps.get(a.panel).ok_or(Refusal::NoPanel(a.panel))?;
-            let dir = map.dir(a.origin, a.dir).ok_or(Refusal::Joint { joint: j, why: JointRefusal::NoDirection })?;
-            Ok(Anchor { panel: a.panel, origin: map.point(a.origin), dir })
+            let unlaid = |why| Refusal::Panel { panel: a.panel, why };
+            let dir = map.dir(a.origin, a.dir).map_err(unlaid)?.ok_or(Refusal::Joint { joint: j, why: JointRefusal::NoDirection })?;
+            Ok(Anchor { panel: a.panel, origin: map.point(a.origin).map_err(unlaid)?, dir })
         };
         neutral.joints.push(Joint { a: moved(&joint.a)?, b: moved(&joint.b)?, kind: joint.kind.clone() });
     }
@@ -543,7 +539,8 @@ fn rip_bands(sheet: &Sheet, maps: &[Flatten], j: usize, joint: &Joint, rip: &Rip
             return Err(off());
         };
         let middle = if edge.len() == 2 { first.lerp(*last, 0.5) } else { edge.get(edge.len() / 2).copied().unwrap_or(*first) };
-        let (ends, middle) = ([map.point(*first), map.point(*last)], map.point(middle));
+        let unlaid = |why| Refusal::Panel { panel, why };
+        let (ends, middle) = ([map.point(*first).map_err(unlaid)?, map.point(*last).map_err(unlaid)?], map.point(middle).map_err(unlaid)?);
         // A plane's chart is its neutral chart.
         let curve = if side > 0.0 { &rip.curves.0 } else { &rip.curves.1 };
         let even = depth.first().filter(|d0| depth.iter().all(|d| (*d - **d0).abs() <= RIP_TOL));
@@ -580,7 +577,7 @@ fn rip_bands(sheet: &Sheet, maps: &[Flatten], j: usize, joint: &Joint, rip: &Rip
             if !(length > 0.0) {
                 return Err(off());
             }
-            inner.push(map.point(*q + square * (*d / length)));
+            inner.push(map.point(*q + square * (*d / length)).map_err(unlaid)?);
         }
         *slot = Some(RipBand { inner: curve_through(&inner), ends, middle });
     }
@@ -1087,20 +1084,12 @@ fn line_meetings(a: Vec2, b: Vec2, s: &Seg2) -> Vec<(f64, f64)> {
     out
 }
 
-/// A segment's Bézier spans as homogeneous points `(x·w, y·w, w)`, in the order it runs: a
-/// line one span of degree 1, an arc its rational quadratic pieces of at most a quarter turn each
-/// ([`arc_as_conics`]), any other curve its own control points.
+/// A segment's Bézier spans as homogeneous points `(x·w, y·w, w)`, in the order it runs
+/// (the kernel's: an arc's are rational quadratics of at most a quarter turn each). A segment
+/// the kernel's profile cannot read (an arc past two turns, a Bézier of no degree) has none, and
+/// meets nothing.
 fn spans(s: &Seg2) -> Vec<Vec<[f64; 3]>> {
-    let h = |p: Vec2, w: f64| [p.x * w, p.y * w, w];
-    match *s {
-        Seg2::Line { a, b } => vec![vec![h(a, 1.0), h(b, 1.0)]],
-        Seg2::Arc { center, radius, start, sweep } => arc_as_conics(center, radius, start, sweep).iter().flat_map(spans).collect(),
-        Seg2::Cubic { p0, p1, p2, p3 } => {
-            vec![vec![h(p0, 1.0), h(p1, 1.0), h(p2, 1.0), h(p3, 1.0)]]
-        }
-        Seg2::Conic { a, apex, b, w } => vec![vec![h(a, 1.0), h(apex, w), h(b, 1.0)]],
-        Seg2::Bezier { n, p } => vec![p.iter().take(usize::from(n) + 1).map(|q| h(*q, 1.0)).collect()],
-    }
+    seg_spans(s).unwrap_or_default()
 }
 
 /// The parameter on `s` of its point `at`, `x` along its span `k` (see [`spans`]): the span's own
@@ -1121,13 +1110,8 @@ fn seg_param(s: &Seg2, k: usize, x: f64, at: Vec2) -> f64 {
 
 /// The point at `x` of a span of homogeneous points (see [`spans`]).
 fn span_point(c: &[[f64; 3]], x: f64) -> Option<Vec2> {
-    let [hx, hy, w] = *split(c, |p, q| toward(p, q, x)).0.last()?;
+    let [hx, hy, w] = *split(c, |p, q| Vec3::from(p).lerp(Vec3::from(q), x).into()).0.last()?;
     (w > 0.0).then(|| Vec2::new(hx / w, hy / w))
-}
-
-/// The homogeneous point `x` of the way from `p` to `q`.
-fn toward(p: [f64; 3], q: [f64; 3], x: f64) -> [f64; 3] {
-    [p[0] + (q[0] - p[0]) * x, p[1] + (q[1] - p[1]) * x, p[2] + (q[2] - p[2]) * x]
 }
 
 /// A Bézier's control points (or a Bernstein polynomial's coefficients) split by de Casteljau,
@@ -1240,7 +1224,7 @@ fn span_crossings(a: &[[f64; 3]], b: &[[f64; 3]], scale: f64) -> Vec<(f64, f64)>
     let margin = ROUNDING * scale;
     let points = |c: &[[f64; 3]]| c.iter().map(|h| (h[2] > 0.0).then(|| Vec2::new(h[0] / h[2], h[1] / h[2]))).collect::<Option<Vec<Vec2>>>();
     let mid = |r: [f64; 2]| 0.5 * (r[0] + r[1]);
-    let half = |p: [f64; 3], q: [f64; 3]| toward(p, q, 0.5);
+    let half = |p: [f64; 3], q: [f64; 3]| -> [f64; 3] { Vec3::from(p).lerp(Vec3::from(q), 0.5).into() };
     let mut out = Vec::new();
     let mut todo = vec![(a.to_vec(), [0.0, 1.0], b.to_vec(), [0.0, 1.0])];
     let mut looked = 0usize;

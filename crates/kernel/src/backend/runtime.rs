@@ -15,6 +15,21 @@ impl Runtime for Solidcore {
         crate::guard(what, || Ok(f()))
     }
 
+    /// solidcore-ops' session runs it as a call of its own (`session::run_declining`): a refusal
+    /// is that call's failure, as the kernel's own are. A panic or another failure of the call
+    /// keeps the session's words.
+    fn guarded_refusable<T, R: std::fmt::Display>(
+        &self,
+        call: &'static str,
+        kind: &'static str,
+        f: impl FnOnce() -> Result<T, R>,
+    ) -> crate::Result<Result<T, R>> {
+        session::run_declining(call, kind, f).map_err(|e| match e {
+            solidcore_ops::Error::Internal(m) => crate::KernelError::Internal(m),
+            e => crate::KernelError::Failed(e.to_string()),
+        })
+    }
+
     fn new_token(&self) -> CancelToken {
         CancelToken::new()
     }
@@ -36,7 +51,7 @@ impl Runtime for Solidcore {
     }
 
     fn stop_token(&self) -> Option<CancelToken> {
-        solidcore_ops::isolated::stop::token()
+        solidcraft_smlib::stop::token()
     }
 
     fn take_failure_code(&self) -> Option<FailureCode> {
@@ -83,5 +98,19 @@ mod tests {
         assert_eq!(Solidcore.guarded("sum", || 2 + 2), Ok(4));
         let e = Solidcore.guarded("probe", || -> u8 { panic!("boom") }).unwrap_err();
         assert_eq!(e, crate::KernelError::Internal("probe: boom".into()));
+    }
+
+    /// Refusable work gives its answer; a refusal is the call's failure code, named by its kind,
+    /// and a success leaves none.
+    #[test]
+    fn refusable_work_records_its_refusal_as_the_calls_failure() {
+        let k = Solidcore;
+        let _ = k.take_failure_code();
+        assert_eq!(k.guarded_refusable("sum", "Sum", || Ok::<_, String>(2 + 2)), Ok(Ok(4)));
+        assert_eq!(k.take_failure_code(), None);
+        let refused = k.guarded_refusable("sum", "Sum", || Err::<u8, _>("no sum".to_string()));
+        assert_eq!(refused, Ok(Err("no sum".to_string())));
+        let code = k.take_failure_code().unwrap();
+        assert_eq!((code.call, code.kind, code.operation), ("sum", FailureCode::OPS, "Sum"));
     }
 }

@@ -971,6 +971,17 @@ pub enum BlendFailure {
     /// or a refusal (a drop that found no point is a [`BlendFailure::Defect`]). A failed
     /// stage ([`ErrorKind::Failed`]); status `SM_ERR`.
     RailEndNotDropped,
+    /// Not upstream (solidcraft#25137): where the blend's corners at its two ends cut its rail
+    /// back, the rail's ends pass each other along it by `overlap` (a length): the corners take
+    /// the whole of the rail, so the blend is larger than its edge allows. The executive refuses
+    /// it as no room (`NoRoomReason::CornersTakeWholeEdge`), with the largest size that fits
+    /// where that follows from the corners. ([`ErrorKind::CornersTakeWholeEdge`]); status
+    /// `SM_ERR_INVALID_INPUT`, the status of the negative interval upstream's trim makes there
+    /// (`SetMinMax`), so the goldens read the status upstream returns.
+    RailEndsCross {
+        /// How far the ends pass each other, along the rail.
+        overlap: f64,
+    },
     /// The rail's curve does not cross the end face's surface (its extension, or an end
     /// cap's plane) within `tolerance`, the solver's approximation tolerance: the rail end
     /// at a mixed-convexity end has no crossing. An empty search ([`ErrorKind::NotFound`]);
@@ -1546,6 +1557,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => SM_ERR,
             Self::RailEndMissesSideEdge { .. } => SM_ERR,
             Self::RailEndNotDropped => SM_ERR,
+            Self::RailEndsCross { .. } => SM_ERR_INVALID_INPUT,
             Self::RailMissesEndSurface { .. } => SM_ERR,
             Self::RailNotBlending { .. } => SM_ERR,
             Self::RationalRoundOutOfTolerance { .. } => SM_ERR,
@@ -1725,6 +1737,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => ErrorKind::NotConverged,
             Self::RailEndMissesSideEdge { .. } => ErrorKind::NotFound,
             Self::RailEndNotDropped => ErrorKind::Failed,
+            Self::RailEndsCross { .. } => ErrorKind::CornersTakeWholeEdge,
             Self::RailMissesEndSurface { .. } => ErrorKind::NotFound,
             Self::RailNotBlending { .. } => ErrorKind::InvalidInput,
             Self::RationalRoundOutOfTolerance { .. } => ErrorKind::NotWithinTolerance,
@@ -1915,6 +1928,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => true,
             Self::RailEndMissesSideEdge { .. } => true,
             Self::RailEndNotDropped => true,
+            Self::RailEndsCross { .. } => true,
             Self::RailMissesEndSurface { .. } => true,
             Self::RailNotBlending { .. } => true,
             Self::RationalRoundOutOfTolerance { .. } => true,
@@ -2478,6 +2492,11 @@ impl core::fmt::Display for BlendFailure {
             Self::RailEndNotDropped => write!(
                 f,
                 "{}: the drop of a processed end vertex onto its rail failed",
+                self.class()
+            ),
+            Self::RailEndsCross { overlap } => write!(
+                f,
+                "{}: where the corners cut the rail back, its ends pass each other by {overlap}",
                 self.class()
             ),
             Self::RailMissesEndSurface { tolerance } => write!(
@@ -3417,6 +3436,12 @@ mod tests {
             (R::NotOneTangentChain, ErrorKind::NotARemovableFillet),
             (R::OppositeEdgeNotTangent, ErrorKind::NotARemovableFillet),
             (R::NoTangentEdge, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesAmbiguous, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesUndecided, ErrorKind::NotARemovableFillet),
+            (
+                R::ChamferNeighboursNotCoaxial,
+                ErrorKind::NotARemovableFillet,
+            ),
             (R::EdgeWithoutTwoVertices, ErrorKind::NotARemovableFillet),
             (R::EdgeNotBetweenTwoFaces, ErrorKind::NotARemovableFillet),
             (R::TangentFaceNotBSpline, ErrorKind::NotARemovableFillet),
@@ -3457,8 +3482,8 @@ mod tests {
         let shapes = [
             (S::MoreThanFourEdges, SM_ERR),
             (S::BlendedEdgeOffRing, SM_ERR),
-            (S::AdjacentBlendedEdges, SM_ERR),
             (S::RingEdgesShareNoFace, SM_ERR_NULL_POINTER),
+            (S::RingFaceRepeated, SM_ERR),
             (S::BevelNotOfThreeEdges, SM_ERR),
             (S::NoConvexSideEdge, SM_ERR_NULL_POINTER),
             (S::RingEdgeOffClosedBlendFaces, SM_ERR),
@@ -4502,6 +4527,35 @@ mod tests {
                 CornerStep::CommonFaceNotPlanar,
                 ErrorKind::NotWithinTolerance,
             ),
+            (
+                CornerStep::EndFaceMitreCreaseEndNotFound,
+                ErrorKind::NotFound,
+            ),
+            (
+                CornerStep::EndFaceMitreCreaseEndOffEndFace,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreCreaseLeavesRound,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreEdgesTurnBack,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreRailMissesSideEdge,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreRailsDoNotCrossAhead,
+                ErrorKind::Unsupported,
+            ),
+            (CornerStep::EndFaceMitreRailsRunOn, ErrorKind::Unsupported),
+            (
+                CornerStep::EndFaceMitreSideEdgeOtherConvexity,
+                ErrorKind::Unsupported,
+            ),
             (CornerStep::OpenSetbackRailsParallel, ErrorKind::Degenerate),
             (CornerStep::RailSquareToEdge, ErrorKind::Degenerate),
             (CornerStep::RoundEndSpanNotBezier, ErrorKind::Unsupported),
@@ -5134,6 +5188,16 @@ mod tests {
             (
                 RemovalStop::SharpDropStopped,
                 ErrorKind::NotConverged,
+                SM_ERR,
+            ),
+            (
+                RemovalStop::SharpEdgeDropStopped,
+                ErrorKind::NotConverged,
+                SM_ERR,
+            ),
+            (
+                RemovalStop::SharpEdgeOffItsFaces,
+                ErrorKind::NotWithinTolerance,
                 SM_ERR,
             ),
             (RemovalStop::SideEdgeDropFailed, ErrorKind::Failed, SM_ERR),

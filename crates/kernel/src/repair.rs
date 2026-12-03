@@ -311,17 +311,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         current = patch_holes(current, &mut report.holes)?;
     }
     if !report.changed() {
-        let holes: Vec<String> = report
-            .holes
-            .iter()
-            .map(|h| {
-                format!(
-                    "a loop of {} edges around faces {}",
-                    h.edges.len(),
-                    h.faces.iter().map(|f| (f + 1).to_string()).collect::<Vec<_>>().join(", ")
-                )
-            })
-            .collect();
+        let holes = hole_descriptions(&report.holes, opts.patch_holes);
         if holes.is_empty() {
             // SMLib takes the part, and it is whole: its check says whether the operations on it
             // will take their results, so "nothing to repair" is said only when it passes.
@@ -333,6 +323,9 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
                 (Some(check), None) if !gap_refused.is_empty() => RepairRefusal::GapRepairRefused { check, refused: gap_refused }.into(),
                 (Some(check), None) => RepairRefusal::CheckFails(check).into(),
             });
+        }
+        if opts.patch_holes {
+            return Err(invalid(format!("nothing sewn: the free edges bound holes, and patching them failed ({})", holes.join("; "))));
         }
         return Err(invalid(format!("nothing sewn: the free edges bound holes ({}); patch them to close the part", holes.join("; "))));
     }
@@ -386,7 +379,7 @@ fn largest_tolerance(r: &Brep) -> f64 {
 /// Whether SMLib takes face `f` of `r` on its own; `Err` with SMLib's reason when it does not.
 fn alone(r: &Brep, f: usize) -> Result<std::result::Result<(), String>> {
     let one = crate::surfaces::Parts::of(r, &[(f, false)])?.canonical()?;
-    Ok(solidcore_ops::isolated::Brep::from_record(&one.brep, true).map(|_| ()).map_err(|e| e.to_string()))
+    Ok(solidcraft_smlib::Brep::from_record(&one.brep, true).map(|_| ()).map_err(|e| e.to_string()))
 }
 
 /// Every face of `record` SMLib refuses on its own, rebuilt where its surface allows (into
@@ -497,7 +490,7 @@ fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
         loops,
         tolerance: r.tolerance,
     };
-    let pcurves = solidcore_ops::isolated::pcurves::SmlibTrims.trims(&trim).map_err(KernelError::Failed)?;
+    let pcurves = solidcraft_smlib::pcurves::SmlibTrims.trims(&trim).map_err(KernelError::Failed)?;
     let mut out = face.clone();
     out.nurbs = Some(form);
     out.domain = domain;
@@ -673,6 +666,24 @@ fn plane_of(s: &b::Surface) -> Option<(Vec3, Vec3)> {
     Some((o, u.cross(v).normalized()?))
 }
 
+/// Each hole as the refusal names it; with `patch_asked`, the reason its patch failed too.
+fn hole_descriptions(holes: &[Hole], patch_asked: bool) -> Vec<String> {
+    holes
+        .iter()
+        .map(|h| {
+            let around = format!(
+                "a loop of {} edges around faces {}",
+                h.edges.len(),
+                h.faces.iter().map(|f| (f + 1).to_string()).collect::<Vec<_>>().join(", ")
+            );
+            match (&h.why, patch_asked) {
+                (Some(why), true) => format!("{around}: the patch failed: {why}"),
+                _ => around,
+            }
+        })
+        .collect()
+}
+
 /// `body` with each hole patched (Patch on its loop, at its continuity) and the patches sewn in
 /// along the hole's own edges; a hole whose patch fails keeps why.
 fn patch_holes(body: Body, holes: &mut [Hole]) -> Result<Body> {
@@ -747,6 +758,21 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_after_patching_says_why_each_patch_failed_not_to_patch() {
+        let hole = |why: Option<&str>| Hole {
+            faces: vec![0, 1, 2],
+            edges: vec![Vec3::ZERO; 3],
+            continuity: Continuity::G1,
+            patched: false,
+            why: why.map(str::to_string),
+        };
+        let asked = hole_descriptions(&[hole(Some("not supported yet: three corners"))], true);
+        assert_eq!(asked, ["a loop of 3 edges around faces 1, 2, 3: the patch failed: not supported yet: three corners"]);
+        // Patching not asked: the loop is only offered.
+        assert_eq!(hole_descriptions(&[hole(None)], false), ["a loop of 3 edges around faces 1, 2, 3"]);
+    }
+
+    #[test]
     fn a_hole_is_offered_then_patched_flat_in_the_plane_around_it() {
         let open = open_box(&box_faces());
         let opts = RepairOptions { gap: 0.2, patch_holes: false, heal_first: true };
@@ -788,7 +814,7 @@ mod tests {
         assert!(bad.smlib_refusal().is_none(), "SMLib takes the part");
         assert!(bad.record().edges.iter().all(|e| e.uses.len() == 2), "it is closed");
         assert_eq!((bad.face_count(), bad.edge_count(), bad.vertex_count()), (6, 12, 8), "a box's topology");
-        let check = bad.smlib().unwrap().check(solidcore_ops::isolated::CheckLevel::All).unwrap();
+        let check = bad.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
         let failure = crate::validation::CheckFailure::of(&check).expect("the check fails it");
         let err = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap_err();
         let refused = match &err {

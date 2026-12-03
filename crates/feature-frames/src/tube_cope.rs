@@ -66,19 +66,11 @@ fn padded(min: Vec3, max: Vec3, pad: f64) -> Box3 {
     Box3 { min: min - p, max: max + p }
 }
 
-fn lower(a: Vec3, b: Vec3) -> Vec3 {
-    Vec3::new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z))
-}
-
-fn upper(a: Vec3, b: Vec3) -> Vec3 {
-    Vec3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z))
-}
-
 /// A box holding a straight swept piece from `a` to `b` whose section reaches `pad` from its
 /// centreline.
 #[must_use]
 pub fn line_box(a: Vec3, b: Vec3, pad: f64) -> Box3 {
-    padded(lower(a, b), upper(a, b), pad)
+    padded(a.min(b), a.max(b), pad)
 }
 
 /// A box holding a circular bend through `a` about `center` whose section reaches `pad` from its
