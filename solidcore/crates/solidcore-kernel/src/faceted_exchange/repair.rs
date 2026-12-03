@@ -226,6 +226,11 @@ pub fn repair(
     // micrometres; those near each other are made one, and the mesh goes through a pass again,
     // which puts right what the merge leaves (facets given twice, edges of more than two).
     for _ in 1..MOST_PASSES {
+        // A part left open as flat to within rounding is kept as the pass left it (see
+        // `one_pass`): no later pass may take it out.
+        if report.sheets_left_open > 0 {
+            break;
+        }
         let (tris_before, report_before) = (tris.clone(), report.clone());
         let merged = merge_crowded_folds(
             &points,
@@ -358,6 +363,11 @@ fn one_pass(
     let before = tris.len();
     report.pieces_removed += remove_debris(points, tris, &uncertain);
     report.triangles_removed += before - tris.len();
+    // A part flat to within rounding was left open: the mesh is refused with it, so nothing that
+    // could take its facets out (laying folds flat, a later pass) runs.
+    if !uncertain.is_empty() {
+        return Ok(());
+    }
 
     // 6. Slivers taken out and folds laid flat, so that the solid built on the mesh passes its
     // checks.

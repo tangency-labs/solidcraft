@@ -994,6 +994,33 @@ fn a_small_flat_part_beside_a_solid_is_kept_and_reported_not_taken_out() {
 }
 
 #[test]
+fn a_small_flat_part_whose_facets_also_fold_is_kept_through_cleanup() {
+    // Beside a closed box, a tetrahedron 1e-15 mm high with its fourth face missing: its fill
+    // is flat to within rounding, and its three facets also fold onto each other, which the
+    // cleanup of folds would lay flat into one. The part is kept as it is, open, and reported,
+    // through the cleanup and the later passes.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    points.extend([
+        [20.0, 0.0, 0.0],
+        [20.1, 0.0, 0.0],
+        [20.0, 0.1, 0.0],
+        [20.1, 0.1, 1e-15],
+    ]);
+    triangles.extend([[8, 11, 10], [8, 9, 11], [8, 10, 9]]);
+    let r = repaired(&points, &triangles);
+    assert!(!r.report.closed());
+    assert_eq!(
+        (
+            r.report.triangles_after,
+            r.report.pieces_removed,
+            r.report.folds_laid_flat,
+            r.report.sheets_left_open
+        ),
+        (15, 0, 0, 1)
+    );
+}
+
+#[test]
 fn one_long_scan_for_corners_on_an_edge_is_held_to_cancel_and_the_limit() {
     // One large open triangle and, inside its first edge's reach, 100,000 corners of small
     // open triangles: the long edge is checked against them all, more than 65,536 tests in one
