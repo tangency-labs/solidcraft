@@ -396,6 +396,7 @@ fn a_selection_box_released_over_the_axis_view_selects_nothing() {
     let b = h.app.viewport.layout.as_ref().map(|l| l.axis_view.center()).expect("the axis view");
     assert!(!crate::shell::over_panel(&h.app, b), "the axis view is not a panel");
     press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.boxsel.is_some(), "the box reached the axis view");
     release(&mut h, b);
     assert!(h.app.viewport.boxsel.is_none());
     assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);

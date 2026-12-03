@@ -1373,15 +1373,17 @@ fn selection_drag_released_over_a_card_leaves_no_rubber_band() {
     h.app.run("select.clear", json!({})).unwrap();
     h.settle();
     let ribbon = rect_of("ribbon:card").unwrap();
-    let viewport = h.app.viewport.rect.unwrap();
-    // From the lower left, so the box would hold the body had the release applied it.
-    h.call(
-        "ui.drag",
-        json!({"x0":viewport.left()+300.0,"y0":viewport.bottom()-100.0,
-        "x1":ribbon.right()-12.0,"y1":ribbon.bottom()-28.0,"steps":12}),
-    );
+    // The body's corners on screen: the box runs from below left of them up to the ribbon card.
+    let corners: Vec<_> = (0..8).filter_map(|k| h.at(&json!({"world":[40*(k&1),30*((k>>1)&1),20*(k>>2)]})).ok()).collect();
+    let (left, right) = corners.iter().fold((f64::MAX, f64::MIN), |(l, r), c| (l.min(c[0]), r.max(c[0])));
+    let (top, bottom) = corners.iter().fold((f64::MAX, f64::MIN), |(t, b), c| (t.min(c[1]), b.max(c[1])));
+    let (x0, y0, x1) = (left - 40.0, bottom + 40.0, right + 40.0);
+    h.call("ui.drag", json!({"x0":x0,"y0":y0,"x1":x1,"y1":ribbon.bottom()-28.0,"steps":12}));
     assert!(h.app.viewport.boxsel.is_none());
     assert!(h.app.session.selection.is_empty());
+    // Control: the same box let go on the open canvas above the body selects it.
+    h.call("ui.drag", json!({"x0":x0,"y0":y0,"x1":x1,"y1":top-20.0,"steps":12}));
+    assert!(!h.app.session.selection.is_empty(), "the box holds the body");
 }
 
 #[test]

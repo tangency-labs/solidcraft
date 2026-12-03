@@ -10668,7 +10668,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             let with = dragged_with(app, &id);
             let q_raw = q;
             // Snap the dragged point (or the line's ends / curve tangency) near the cursor.
-            let (snap, snap_mm_px) = {
+            // Over a panel the geometry under the pointer is hidden: nothing snaps there, and no
+            // snap found earlier is kept for the release.
+            let (snap, snap_mm_px) = if hover.is_none() {
+                crate::drag_snap::clear();
+                (None, 0.0)
+            } else {
                 let st = crate::open_meshing::shown_world(app);
                 let found = crate::sketch_view::active_sketch(app).and_then(|s| st.sketch(s)).and_then(|ss| {
                     let sk = &ss.sketch;
@@ -10684,8 +10689,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         own.iter().filter_map(|&p| if grab.is_some() { sk.point(p).map(|x| (p, x + d)) } else { Some((p, q_raw)) }).collect();
                     Some((crate::drag_snap::find_for_drag(sk, &id, q_raw, d, &moving, &exclude, mm_px), mm_px))
                 });
-                // Over a panel the geometry under the pointer is hidden: nothing snaps there.
-                found.filter(|_| hover.is_some()).unwrap_or((None, 0.0))
+                found.unwrap_or((None, 0.0))
             };
             if let Some(s) = &snap {
                 q += s.offset;
