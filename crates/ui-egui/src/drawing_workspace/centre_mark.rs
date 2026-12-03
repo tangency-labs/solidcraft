@@ -11,13 +11,15 @@ use super::close_panel;
 use super::edge_pick::{self, Picked, Shape};
 use crate::{SolveApp, drawing_sheet_page::OnScreen, ui_kit};
 
-/// The tool's panel: what a click does, then Finish.
+/// The tool's panel, as the Dimension and Detail View tools' (@Nathan-Dane on #25430): one line on
+/// what a click does, then Cancel, which leaves the tool and keeps the marks it made.
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let finished = super::inset(ui, |ui| {
+    let cancel = super::inset(ui, |ui| {
         ui_kit::text(ui, tr!("ui.drawing_centre_mark_tool.pick"), ui_kit::Text::Note("ui.drawing_centre_mark_tool.pick"));
-        super::panels::finish_placement(ui)
+        ui.separator();
+        ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked()
     });
-    if finished {
+    if cancel {
         close_panel(app);
     }
 }
