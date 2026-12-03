@@ -2579,7 +2579,9 @@ impl<'target> FilletSession<'target> {
     /// Zero selects linear, two blend-curve, every other cross-section code circular.
     ///
     /// # Errors
-    /// Native invalid input for an empty edge list; real parameter/constructor/loader errors.
+    /// Native invalid input for an empty edge list; the refusal of a closed edge whose law
+    /// ends at another radius than it starts at, past the body's intersection tolerance
+    /// ([`crate::blend::blend_refusal::law_ends_apart`]); real parameter/constructor/loader errors.
     pub fn prepare_variable_radius_edges(
         &mut self,
         k: &mut Kernel,
@@ -2596,6 +2598,7 @@ impl<'target> FilletSession<'target> {
                 crate::error::blend::BlendFailure::NoEdgesGiven,
             ));
         }
+        self.refuse_law_ends_apart(k, edges, std::slice::from_ref(&law))?;
         let law = self.objects.allocate_law(law)?;
         // The same-parameters overload passes the one law to every edge's solver.
         let laws = vec![Some(law); edges.len()];
@@ -2607,7 +2610,9 @@ impl<'target> FilletSession<'target> {
     /// ([`FilletLaw::chain_of_radii`]), each edge's solver given its part.
     ///
     /// # Errors
-    /// Native invalid input for an empty edge list or one law fewer or more than edges; real
+    /// Native invalid input for an empty edge list or one law fewer or more than edges; the
+    /// refusal of a closed edge whose law ends at another radius than it starts at, past the
+    /// body's intersection tolerance ([`crate::blend::blend_refusal::law_ends_apart`]); real
     /// parameter/constructor/loader errors.
     pub fn prepare_variable_radius_edge_laws(
         &mut self,
@@ -2628,6 +2633,7 @@ impl<'target> FilletSession<'target> {
         if laws.len() != edges.len() {
             return Err(invalid("one variable-radius law per edge"));
         }
+        self.refuse_law_ends_apart(k, edges, &laws)?;
         let mut objects = Vec::new();
         for law in laws {
             objects.push(Some(self.objects.allocate_law(law)?));
@@ -4895,6 +4901,41 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         }))
     }
 
+    fn creation_end_short_of_its_face(
+        &mut self,
+        k: &Kernel,
+        corner: FilletObject,
+        executive: &FilletExecutive<FilletObject>,
+    ) -> Result<Option<(f64, FilletObject)>> {
+        let FilletObject::Corner(id) = corner else {
+            return Err(invalid("object is not a corner"));
+        };
+        let SessionObjects {
+            target,
+            pseudo,
+            solvers,
+            corners,
+            ..
+        } = self;
+        let corner = corners
+            .get(id.0 as usize)
+            .ok_or_else(|| invalid("corner is not live"))?;
+        let lookup = SweptSessionSolvers {
+            solvers: solvers.as_slice(),
+            executive: Some(executive),
+        };
+        Ok(
+            fit_size::end_short_of_its_face(k, target, pseudo, corner, &lookup)?.map(
+                |(fit, edge)| {
+                    (
+                        fit,
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge)),
+                    )
+                },
+            ),
+        )
+    }
+
     fn creation_solver_fit(
         &self,
         solver: FilletObject,
@@ -5602,6 +5643,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                                 &mut other,
                                 ka,
                                 kb,
+                                &blended,
                             )?;
                             Ok(meet.map(|size| BandFit {
                                 size,
