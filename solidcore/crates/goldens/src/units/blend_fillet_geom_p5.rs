@@ -1197,11 +1197,14 @@ mod tests {
     /// `fillet_statuses_pass_on` was removed (WR-661; the near-knot snap of WR-664 leaves
     /// them refused by the same `set_min_max`). Each end point of the rail drops back
     /// onto the rail before its start point, so the trim interval `[param1, param2]` has
-    /// `param1 > param2` and is not an interval. `Extent1d::set_min_max` refuses it.
-    /// Upstream ignored that status and trimmed the rail to its previous interval, but set
-    /// the vertex uses at the reversed parameters.
+    /// `param1 > param2` and is not an interval. `Extent1d::set_min_max` refused it
+    /// (`SM_ERR_INVALID_INPUT`); since solidcraft#25137 the trim names that reversal first,
+    /// `BlendFailure::RailEndsCross` with how far the ends pass each other, at the same
+    /// status. Upstream ignored that status and trimmed the rail to its previous interval,
+    /// but set the vertex uses at the reversed parameters.
     #[test]
     fn wr661_moved_rail_trims_end_before_they_start() {
+        use solidcore::error::blend::BlendFailure;
         const MOVED: [&str; 13] = [
             "gen0001", "gen0023", "gen0073", "gen0092", "gen0105", "gen0113", "gen0124",
             "gen0142", "gen0154", "gen0178", "gen0196", "gen0268", "gen0269",
@@ -1233,14 +1236,12 @@ mod tests {
                 .expect_err("the rail trim is refused");
             assert!(
                 matches!(
-                    e,
-                    SolidError::InvalidInput {
-                        operation: "geom::extent1d::Extent1d::set_min_max",
-                        ..
-                    }
+                    e.blend_failure(),
+                    Some(&BlendFailure::RailEndsCross { overlap }) if overlap > 0.0
                 ),
                 "{name}: {e:?}"
             );
+            assert_eq!(e.upstream_status(), Some(1007), "{name}: {e:?}");
             // The refused interval is [param1, param2]: each end is the rail parameter
             // stored on its processed vertex use, else the rail's natural end. The
             // reversal must be real, not a snap: the rail's points at the two ends are
