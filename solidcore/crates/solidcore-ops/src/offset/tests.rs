@@ -7996,8 +7996,7 @@ fn box_with_corner_cylinder_lobes_shells_unfilleted_and_filleted() {
         let top = face(&body, &o, |b| {
             (b.min().z - 12.0).abs() < 1e-9 && (b.max().z - 12.0).abs() < 1e-9
         });
-        shell(&body, &o, &[top], -t)
-            .unwrap_or_else(|e| panic!("sym unfilleted t={t}: {e:?}"));
+        shell(&body, &o, &[top], -t).unwrap_or_else(|e| panic!("sym unfilleted t={t}: {e:?}"));
         assert!(body.is_manifold_solid().unwrap(), "sym unfilleted t={t}");
         let rep = body.check(crate::CheckLevel::All).unwrap();
         assert!(rep.is_valid(), "sym unfilleted t={t}: {}", rep.text);

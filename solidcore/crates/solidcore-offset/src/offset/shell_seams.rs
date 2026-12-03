@@ -895,7 +895,8 @@ mod tests {
         use crate::primitive::api_primitives::create_box;
 
         let mut k = Kernel::default();
-        let box_body = create_box(&mut k, Point3::new(-15.0, -15.0, 0.0), 30.0, 30.0, 12.0).unwrap();
+        let box_body =
+            create_box(&mut k, Point3::new(-15.0, -15.0, 0.0), 30.0, 30.0, 12.0).unwrap();
         let lobe = create_cylinder(&mut k, Point3::new(-15.0, 15.0, 0.0), 5.0, 6.0).unwrap();
         let mut part = boolean_union(&mut k, box_body, lobe).unwrap();
         part.refresh_cached_topology();
