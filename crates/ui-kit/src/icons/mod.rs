@@ -7,7 +7,7 @@
 //! placeholder master; with no set installed nothing is drawn. A host that draws another host's
 //! icons plus a few of its own installs [`IconSet::extended`] over that host's data.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use egui::{Color32, Painter, Rect, TextureHandle, TextureOptions, pos2};
 
@@ -33,25 +33,27 @@ pub use svg::set_theme_palette;
 pub use svg::theme_palette;
 pub use svg::theme_palette_state;
 
-static INSTALLED: OnceLock<&'static IconSet> = OnceLock::new();
+static INSTALLED: Mutex<Option<&'static IconSet>> = Mutex::new(None);
 
 /// No artwork: what the painters draw from before a set is installed.
 static NO_ICONS: IconSet = IconSet::new(IconData::EMPTY);
 
-/// Install the host's icons, once per process, before the first frame. Installing the same set
-/// again does nothing; a different set is ignored and logged.
+/// Install the host's icons, before the first frame or when switching module icon sets.
 pub fn install(set: &'static IconSet) {
-    if let Err(ignored) = INSTALLED.set(set)
-        && let Some(installed) = INSTALLED.get()
-        && !std::ptr::eq(*installed, ignored)
-    {
-        log::warn!("an icon set is already installed: a second, different set is ignored");
+    if let Ok(mut lock) = INSTALLED.lock() {
+        *lock = Some(set);
     }
 }
 
 /// The installed set, or an empty one before [`install`].
 pub fn installed() -> &'static IconSet {
-    INSTALLED.get().copied().unwrap_or(&NO_ICONS)
+    if let Ok(lock) = INSTALLED.lock()
+        && let Some(set) = *lock
+    {
+        set
+    } else {
+        &NO_ICONS
+    }
 }
 
 /// [`IconSet::resolve`] in the installed set.

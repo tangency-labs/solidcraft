@@ -244,6 +244,7 @@ mod status_tests {
         assert!(app.session.log.last().is_some_and(|l| l.starts_with("Redo: ") && !l.contains("edit.redo")), "{:?}", app.session.log.last());
     }
 }
+pub mod modules;
 mod app_bar_custom;
 mod app_plugins;
 #[cfg(test)]
@@ -526,6 +527,7 @@ pub enum ActiveMode {
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
     pub active_mode: ActiveMode,
+    pub sim_state: modules::sim::SimState,
     /// Effective shell mode; automation can override the saved preference for this session.
     pub layout: ui_kit::LayoutMode,
     /// Ribbon tab; SHEET METAL and the contextual SKETCH join the seven design tabs.
@@ -641,6 +643,7 @@ impl Default for UiState {
             tool_cursor: false,
             recent_colors: Vec::new(),
             active_mode: Default::default(),
+            sim_state: Default::default(),
         }
     }
 }

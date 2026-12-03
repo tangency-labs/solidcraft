@@ -1451,12 +1451,12 @@ pub(crate) fn reserved_height(app: &SolveApp) -> f32 {
 /// Where one pass of the ribbon draws: the folded tab row, the whole ribbon, or the whole ribbon
 /// opened over the view from the folded row.
 #[derive(Clone, Copy)]
-struct RibbonShape {
-    floating: bool,
-    cards: crate::ui_kit::Cards,
-    r: Rect,
-    ws: Rect,
-    folded: bool,
+pub(crate) struct RibbonShape {
+    pub(crate) floating: bool,
+    pub(crate) cards: crate::ui_kit::Cards,
+    pub(crate) r: Rect,
+    pub(crate) ws: Rect,
+    pub(crate) folded: bool,
 }
 
 const POP_OUT_RIBBON: &str = "sc_pop_out_ribbon";
@@ -1990,6 +1990,9 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
     let labels = app.preferences.ribbon_labels;
     let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
     let RibbonShape { floating, cards, r, ws, folded } = shape;
+    if app.ui.active_mode == crate::ActiveMode::Sim {
+        return crate::modules::sim::sim_ribbon_contents(app, ui, shape);
+    }
     if app.ui.active_mode != crate::ActiveMode::Mcad {
         let ribbon_left = if floating { cards.ribbon.left() } else { ws.right() };
         if floating {
