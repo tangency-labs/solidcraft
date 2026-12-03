@@ -73,6 +73,10 @@ macro_rules! unpaged_preferences {
             /// pen: a browser can't tell two pens apart. Kept, like the 3D mouse's buttons, when settings are reset.
             #[serde(deserialize_with = "crate::pen_buttons::jobs_that_read")]
             pen_buttons: std::collections::BTreeMap<crate::pen_buttons::PenButton, crate::pen_buttons::PenJob> = Default::default();
+            /// The first-pen offer of Pencil mode (`pen_offer`) was answered, by its button or its close (×).
+            /// A pen has no identity to remember, so it is offered once. Kept when settings are reset, like
+            /// `space_mouse_offered`.
+            pen_offered: bool = false;
             /// Personal Sheet Metal Rules, offered by the rule manager of every design in this profile
             /// (#9346). No page reset discards this user-authored library.
             personal_sheet_rules: crate::personal_sheet_rules::Library = crate::personal_sheet_rules::Library::default();

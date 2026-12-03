@@ -8613,6 +8613,28 @@ fn painting_one_cap_of_a_multi_profile_extrude_leaves_the_other_cap() {
     assert_eq!(painted.len(), 1, "the other cap was painted too: {painted:?}");
 }
 
+/// A painted face that a later cut parts into pieces that share no edge keeps its colour on
+/// every piece: paint the top of a box, then cut a slot right across it.
+#[test]
+fn a_slot_cut_across_a_painted_top_leaves_both_halves_painted() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Base"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 20, 10]], "color": "#ffff00"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [45, -1, 5], "length": 10, "width": 42, "height": 10, "operation": "cut", "body_name": "Slot", "targets": ["Base"]}),
+    );
+    let st = s.world_state().unwrap();
+    let body = st.body("Base").unwrap();
+    let tops: Vec<usize> = body.body.faces(0.01).unwrap().into_iter().filter(|f| (f.centroid.z - 10.0).abs() < 1e-6).map(|f| f.index).collect();
+    assert_eq!(tops.len(), 2, "the slot parts the top in two");
+    let painted: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(i, _)| i).collect();
+    for top in tops {
+        assert!(painted.contains(&top), "half {top} of the top lost its colour: painted {painted:?}");
+    }
+}
+
 /// Nine 5 x 5 squares in a 3 x 3 grid, 3 apart, overlap their neighbours and together cover
 /// [0, 11]². The centre cell [5, 6]² is bounded only by edges of the four squares beside the middle
 /// one, none of which holds it, but the middle square [3, 8]² holds it, so it is no gap (#24857).
