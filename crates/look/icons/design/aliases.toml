@@ -58,6 +58,3 @@ bom = "list"
 # Render workspace drafts: shared meanings; owner review remains Open.
 # Removing a look override returns the body to its material look.
 render_remove_override = "render_from_material"
-
-# Endplate Connector shows the End Cap drawing (a plate on a member end) until it has its own.
-end_plate = "end_cap"
