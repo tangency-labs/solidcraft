@@ -1284,10 +1284,21 @@ fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
 }
 
 /// What a tangent plane says when its face was found as the one face its stem names now
-/// ([`touched_surface`]): the saved piece is gone and the saved point lies off the face. `None`
-/// for any other plane, or a face its name or point still finds.
+/// ([`touched_surface`]): the saved piece is gone and the saved point lies off the face. A
+/// tangent under an offset, a flip or an angle is read from that base. `None` for any other
+/// plane, or a face its name or point still finds.
 pub(crate) fn whole_again_note(st: &ModelState, plane: &PlaneRef) -> Option<String> {
-    let PlaneRef::Tangent { face, .. } = plane else { return None };
+    whole_again_note_in(st, plane, 0)
+}
+
+fn whole_again_note_in(st: &ModelState, plane: &PlaneRef, depth: usize) -> Option<String> {
+    let face = match plane {
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } if depth < 64 => {
+            return whole_again_note_in(st, base, depth + 1);
+        }
+        PlaneRef::Tangent { face, .. } => face,
+        _ => return None,
+    };
     let GeoRef::Face { at, name } = &**face else { return None };
     let n = name.as_deref()?;
     if face_of(st, *at, name).is_ok() {

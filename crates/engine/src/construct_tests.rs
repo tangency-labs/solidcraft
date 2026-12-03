@@ -737,15 +737,18 @@ fn plane_tangent_to_a_side_piece_made_whole_again_follows_the_new_radius() {
     assert!(parallel(n.normal(), Vec3::X) && on_plane(&n, Vec3::new(35.0, 2.0, 9.0)), "{n:?}");
 
     run(&mut s, "parameters.change", json!({"name": "d", "expression": "7 mm"}));
-    for (name, at) in [("T", Vec3::new(0.0, 3.5, 5.0)), ("N", Vec3::new(33.5, 0.0, 5.0))] {
+    // Each plane by the point the saved pick moves to along its radius, a second point on the
+    // new plane and the plane's normal.
+    for (name, at, other, out) in
+        [("T", Vec3::new(0.0, 3.5, 5.0), Vec3::new(2.0, 3.5, 9.0), Vec3::Y), ("N", Vec3::new(33.5, 0.0, 5.0), Vec3::new(33.5, -2.0, 9.0), Vec3::X)]
+    {
         let id = s.doc.find_feature(name).map(|f| f.id).unwrap_or_else(|| panic!("no feature {name}"));
         let (warning, error) = feature_notes(&s, id);
         assert_eq!(error, None, "{name}");
         let warning = warning.unwrap_or_else(|| panic!("{name}: no warning"));
         assert!(warning.contains("found by geometry"), "{name}: {warning}");
         let pl = plane(&s, name);
-        let out = if name == "T" { Vec3::Y } else { Vec3::X };
-        assert!(parallel(pl.normal(), out) && on_plane(&pl, at) && on_plane(&pl, at + Vec3::Z * 4.0 + out.cross(Vec3::Z) * 2.0), "{name}: {pl:?}");
+        assert!(parallel(pl.normal(), out) && on_plane(&pl, at) && on_plane(&pl, other), "{name}: {pl:?}");
     }
 }
 
