@@ -1632,7 +1632,7 @@ fn spline_holds_leave_other_curves_and_empty_space_alone() {
         let state = crate::open_meshing::session_world(&h.app.session);
         let sk = &state.sketch(sid).unwrap().sketch;
         let point = if command == "sketch.line" {
-            solidcore_record::Vec2::new(4.0, 3.2)
+            solidcraft_kernel_api::Vec2::new(4.0, 3.2)
         } else {
             sk.exact_segs(sk.curve_index(&curve).unwrap()).unwrap()[0].point_at(0.4)
         };
