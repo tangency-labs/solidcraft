@@ -6463,6 +6463,24 @@ fn extrude_from_a_sphere_warns_and_keeps_the_picked_level() {
     assert!((volume - 60.0).abs() < 1e-5, "{volume}");
 }
 
+/// A sketch touching a sphere can start an extrusion at either crossing of the centre line.
+/// The picked pole sets the start, including when that pole is on the sketch plane (#25881).
+#[test]
+fn extrude_from_a_sphere_touching_the_sketch_starts_on_the_picked_side() {
+    for sketch_z in [20.0, -20.0] {
+        for pick_z in [sketch_z, -sketch_z] {
+            let mut s = Session::default();
+            run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0,0,0], "body_name": "Ball"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": sketch_z, "name": "Disc"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0,0], "radius": 2}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Disc", "from": [0,0,pick_z], "distance": 5, "operation": "new", "body_name": "Post"}));
+            let (lo, hi, _) = z_span_and_volume(&mut s, "Post");
+            assert!((lo - pick_z).abs() < 1e-6 && (hi - (pick_z + 5.0)).abs() < 1e-6, "sketch {sketch_z}, pick {pick_z}: {lo} to {hi}");
+        }
+    }
+}
+
 /// The legacy level start is z = 18 - 7 = 11 across the rectangle, with
 /// volume 3 * 4 * 5 = 60 and a flat far end at z = 16.
 #[test]
