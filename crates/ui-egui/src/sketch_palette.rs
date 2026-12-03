@@ -580,7 +580,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let draw_body = |ui: &mut egui::Ui| {
         let t = Tokens::get();
         let report_style = if is_fully_constrained {
-            crate::ui_kit::Text::FullyConstrainedReport("sketch_constraints")
+            crate::ui_kit::Text::SuccessReport("sketch_constraints")
         } else {
             crate::ui_kit::Text::Report("sketch_constraints", !solved)
         };

@@ -60,7 +60,7 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
     let (mut fill, mut ink) = match tone {
         ButtonTone::Primary | ButtonTone::Selected if bevel => (t.control_fill, t.form_ink),
         ButtonTone::Primary => (t.form_primary_fill, t.on_accent),
-        ButtonTone::Success => (t.fully_constrained, egui::Color32::WHITE),
+        ButtonTone::Success => (t.form_success, egui::Color32::WHITE),
         ButtonTone::Danger => (t.form_error, t.on_accent),
         ButtonTone::DangerOutlined => (t.control_fill, t.form_error),
         ButtonTone::Selected => selected_button_palette(&t),

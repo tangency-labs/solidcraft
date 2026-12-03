@@ -975,7 +975,7 @@ pub enum Text<'a> {
     Note(&'a str),
     MonoNote(&'a str),
     Report(&'a str, bool),
-    FullyConstrainedReport(&'a str),
+    SuccessReport(&'a str),
     Error(&'a str),
     Heading(&'a str),
     Inline,
@@ -1066,7 +1066,7 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_hint: Option<&str>)
         Text::Hint(_) | Text::Note(_) | Text::MonoNote(_) => t.form_dim,
         Text::Inline | Text::MonoInline if in_catalog(ui) => t.form_dim,
         Text::Report(_, true) | Text::Value(_, true) | Text::Error(_) => t.form_error,
-        Text::FullyConstrainedReport(_) => t.fully_constrained,
+        Text::SuccessReport(_) => t.form_success,
         Text::SelectedNameCell => t.selected_ink,
         _ => t.form_ink,
     };
@@ -1075,7 +1075,7 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_hint: Option<&str>)
         Text::NameCell(true) | Text::SelectedNameCell => crate::type_face::semibold(t.font_label),
         Text::NameCell(false) => crate::type_face::medium(t.font_label),
         Text::Heading(_) => crate::type_face::semibold(t.font_button),
-        Text::FullyConstrainedReport(_) => crate::type_face::bold(t.font_label),
+        Text::SuccessReport(_) => crate::type_face::bold(t.font_label),
         Text::MonoCell | Text::MonoInline | Text::Value(_, _) => egui::FontId::monospace(t.font_body),
         Text::MonoNote(_) => egui::FontId::monospace(t.font_small),
         Text::Hint(_) | Text::Error(_) => egui::FontId::proportional(t.font_body),
@@ -1130,7 +1130,7 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_hint: Option<&str>)
     let (kind, key) = match style {
         Text::Hint(key) => ("hint", key),
         Text::Note(key) | Text::MonoNote(key) => ("note", key),
-        Text::Report(key, _) | Text::FullyConstrainedReport(key) | Text::Value(key, _) | Text::Error(key) | Text::Heading(key) => ("report", key),
+        Text::Report(key, _) | Text::SuccessReport(key) | Text::Value(key, _) | Text::Error(key) | Text::Heading(key) => ("report", key),
         Text::Inline | Text::MonoInline => ("inline", text),
         Text::Cell | Text::MonoCell | Text::NameCell(_) | Text::SelectedNameCell => ("cell", text),
     };
