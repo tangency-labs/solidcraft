@@ -337,3 +337,27 @@ fn r_still_starts_rectangle_with_a_free_part_in_the_design() {
     assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Sketch)), "R starts Rectangle through Create Sketch");
     assert_eq!(h.app.dialog.as_ref().and_then(|d| d.then_start), Some("sketch.rectangle.two_point"));
 }
+
+/// A drag that began on the canvas keeps following the pointer over a floating panel (the Bill
+/// of Materials) and the release there puts the part under the pointer (#25872).
+#[test]
+fn a_drag_keeps_following_the_pointer_over_a_floating_panel() {
+    let (mut h, _, free) = two_parts();
+    h.call("ui.start", json!({"command": "assembly.bom"}));
+    h.frames(3);
+    let grab = Vec3::new(25.0, 5.0, 10.0);
+    let a = screen(&mut h, grab);
+    let px_per_mm = screen(&mut h, grab + Vec3::new(1.0, 0.0, 0.0)).x - a.x;
+    let panel = crate::shell::covered_rects(&h.app)
+        .into_iter()
+        .filter(|r| r.contains(egui::pos2(r.center().x, a.y)) && r.min.x > a.x)
+        .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
+        .expect("the Bill of Materials floats beside the part on its row");
+    let b = egui::pos2(panel.min.x + 40.0, a.y);
+    assert!(crate::shell::covered(&h.app, b), "the drag ends over the panel");
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.occurrence_drag.is_some());
+    release(&mut h, b);
+    let want = Vec3::new((b.x - a.x) as f64 / px_per_mm as f64, 0.0, 0.0);
+    assert!(origin(&h, &[free]).dist(want) < 0.5, "moved {:?}, want {want:?}", origin(&h, &[free]));
+}

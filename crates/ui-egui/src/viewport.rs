@@ -10793,8 +10793,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             crate::plane_resize::drag_to(&proj, p, mods.shift);
         }
+        // A part or joint drag that began on the canvas keeps following the pointer over a
+        // floating panel (#25872), as joint handle drags do; `hover` stops at the panel.
+        let drag_at = hover.or_else(|| {
+            (crate::joint_drag::active(app) || crate::occurrence_drag::active(app))
+                .then(|| ui.input(|i| i.pointer.interact_pos()))
+                .flatten()
+                .filter(|p| p.is_finite())
+        });
         if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary))
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             if crate::joint_handles::active(app) {
                 // Captured handle motion is handled below, including the release frame.
