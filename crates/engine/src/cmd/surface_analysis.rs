@@ -47,7 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OVERHANG)
         .output(output_schema_for::<contract::AnalysisResult>)
         .at("SKETCH", "INSPECT")
-        .icon("draft_analysis")
+        .icon("overhang_analysis")
         .noundo()
         .params(
             "direction?: X, Y, Z or [x,y,z] build direction (default +Z); angle?: limit in degrees from vertical, 0…90 (default 45); \
