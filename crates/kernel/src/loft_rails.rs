@@ -43,6 +43,10 @@ pub(crate) struct Section {
     pub numbers: Vec<Vec<usize>>,
     /// The sketch segments the curves are, on `plane` (empty for 3D sections).
     pub segs: Vec<Seg2>,
+    /// How many of the section's pieces (`segs` where it has them) each curve joins, in
+    /// order: one each where every curve is a piece of its own, more for a run of one drawn
+    /// curve (#24886).
+    pub pieces: Vec<usize>,
 }
 
 impl Section {
@@ -50,7 +54,7 @@ impl Section {
     /// standing for the profile segments `numbers[i]`.
     pub(crate) fn of(plane: &Plane, segs: &[Seg2], numbers: Vec<Vec<usize>>) -> Result<Section> {
         let curves = segs.iter().map(|s| nurbs(&crate::freeform::segment(plane, s)?.0)).collect::<Result<Vec<_>>>()?;
-        Ok(Section { plane: Some(*plane), curves, numbers, segs: segs.to_vec() })
+        Ok(Section { plane: Some(*plane), curves, numbers, segs: segs.to_vec(), pieces: vec![1; segs.len()] })
     }
 }
 
@@ -215,7 +219,7 @@ pub(crate) fn unified(sections: &[Section]) -> Result<Vec<Section>> {
         .iter()
         .map(|s| {
             let curves = columns.iter_mut().map(|col| col.next().map(curve_n).ok_or_else(|| fail("sections"))).collect::<Result<Vec<_>>>()?;
-            Ok(Section { plane: s.plane, curves, numbers: s.numbers.clone(), segs: s.segs.clone() })
+            Ok(Section { plane: s.plane, curves, numbers: s.numbers.clone(), segs: s.segs.clone(), pieces: s.pieces.clone() })
         })
         .collect()
 }
@@ -279,6 +283,7 @@ pub(crate) fn railed_to_point(base: &Section, apex: Vec3, rails: &[Vec<Vec3>], f
         curves: base.curves.iter().map(|c| with(c, &vec![apex; c.ctrl.len()])).collect(),
         numbers: base.numbers.clone(),
         segs: Vec::new(),
+        pieces: base.pieces.clone(),
     };
     let (mut rows, along) = railed_ending(&[base.clone(), tip], true, rails, fit, true)?;
     rows.pop();
@@ -334,10 +339,13 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
     // would set its parameter by how far that one point moves; the plain loft between the
     // sections can then overshoot a section where the rest of it moves less (#25934). Measured
     // at the pieces, the parameters are those of the loft of the pieces, however they are
-    // joined. Where the pieces do not pair one to one (open sections whose runs join different
-    // numbers of pieces), or the section has no pieces (3D sections), each curve's start.
-    let pieces = sections.first().map_or(0, |s| s.segs.len());
-    let paired = pieces > 0 && sections.iter().all(|s| s.plane.is_some() && s.segs.len() == pieces);
+    // joined. The pieces pair one to one where every section's curves join as many pieces
+    // each, in the same order, and the section carries them; where they do not (open sections
+    // whose runs join different numbers of pieces), or the section has no pieces (3D
+    // sections), each curve's start.
+    let runs = sections.first().map_or(&[][..], |s| s.pieces.as_slice());
+    let pieces: usize = runs.iter().sum();
+    let paired = pieces > 0 && sections.iter().all(|s| s.plane.is_some() && s.pieces.as_slice() == runs && s.segs.len() == pieces);
     let vertices: Vec<Vec<Vec3>> = if paired && pieces != n {
         sections.iter().map(|s| s.plane.map_or_else(Vec::new, |plane| s.segs.iter().map(|g| plane.to_world(g.start())).collect())).collect()
     } else {

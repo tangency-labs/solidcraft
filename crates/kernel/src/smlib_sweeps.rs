@@ -2767,8 +2767,9 @@ mod imp {
                             .collect()
                     })
                     .collect();
+                let pieces = runs.iter().map(|r| r.pieces.len()).collect();
                 let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-                Ok(crate::loft_rails::Section { plane: Some(*pl), curves, numbers, segs: ps.iter().map(|x| x.seg).collect() })
+                Ok(crate::loft_rails::Section { plane: Some(*pl), curves, numbers, segs: ps.iter().map(|x| x.seg).collect(), pieces })
             })
             .collect()
     }
