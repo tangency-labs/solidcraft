@@ -4,7 +4,7 @@ use egui::Color32;
 use solidcraft_color::AnalysisColors;
 
 /// The primary (`active-3`) strokes, light then dark, that the tokens share with SolidCraft's icon artwork
-/// (`crates/look/icons/design/palette.toml`, including its colour vision variants). The look crate's icon tests hold them equal.
+/// (`crates/color/inputs/palette.toml`, including its colour vision variants). The look crate's icon tests hold them equal.
 pub mod icon_strokes {
     pub const SKETCH_PRIMARY: [[u8; 3]; 2] = [[5, 127, 69], [18, 141, 69]];
     pub const CONSTRAINT_PRIMARY: [[u8; 3]; 2] = [[202, 71, 61], [193, 99, 88]];
@@ -257,6 +257,7 @@ impl Tokens {
             dialog_label: Color32::from_rgb(58, 70, 86),
             selected_ink: Color32::from_rgb(26, 80, 127),
             selected_bg: Color32::from_rgb(232, 241, 250),
+            card_fill: Color32::from_rgba_unmultiplied_const(255, 255, 255, 153),
             figure_ground: Color32::from_rgb(247, 248, 250),
             figure_line: Color32::from_rgb(111, 124, 143),
             figure_highlight: Color32::WHITE,
@@ -294,6 +295,7 @@ impl Tokens {
             sketch_lost: Color32::from_rgb(200, 60, 90),
             sketch_construction: Color32::from_rgb(230, 130, 40),
             sketch_centerline: Color32::from_rgb(200, 110, 60),
+            sketch_group: Color32::from_rgb(0, 80, 95),
             bend_up: Color32::from_rgb(30, 140, 50),
             bend_down: Color32::from_rgb(200, 90, 20),
             // The sheet colours of #4894 (22 and 30 Oct) and the drawing UI design's paper presets
@@ -475,6 +477,7 @@ impl Tokens {
         t.sketch_halo = Color32::from_rgb(28, 32, 40);
         t.sketch_point = Color32::from_rgb(232, 234, 238);
         t.sketch_locked = Color32::from_rgb(96, 204, 116);
+        t.sketch_group = Color32::from_rgb(0, 210, 255);
         // Sketch dimensions: Light's plum, lightened for the dark view (#7861).
         t.dimension = Color32::from_rgb(224, 176, 224);
         t.dimension_driven = Color32::from_rgb(176, 104, 144);
@@ -513,6 +516,7 @@ impl Tokens {
         t.form_error_fill = t.timeline_item_error;
         t.form_success = Color32::from_rgb(143, 219, 154);
         t.form_success_fill = Color32::from_rgb(44, 74, 51);
+        t.card_fill = Color32::from_rgba_unmultiplied_const(255, 255, 255, 14);
         t
     }
 

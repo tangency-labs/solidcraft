@@ -555,7 +555,7 @@ pub(crate) fn modifier_motion(
 ) -> Option<(NavMode, egui::Vec2)> {
     let owns = inside
         && ui.input(|i| i.focused && !i.pointer.any_down() && !i.pointer.any_released() && !i.pointer.any_pressed())
-        && !egui::Popup::is_any_open(ui.ctx())
+        && !(egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx()))
         && !crate::dim_view::editing()
         && app.viewport.context_menu.is_none()
         && app.viewport.axis_drag.is_none()
@@ -604,7 +604,7 @@ pub(crate) struct KeyHold {
 /// A menu, the command box or a focused widget has the keyboard, so the view keys are not ours.
 fn view_keys_blocked(app: &SolveApp, ctx: &egui::Context, canvas: Option<egui::Id>) -> bool {
     (app.prefs_window.shell.open && app.prefs_window.shell.section == crate::prefs::PAGE_LAYOUT)
-        || egui::Popup::is_any_open(ctx)
+        || (egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx))
         || app.viewport.context_menu.is_some()
         || app.ui.palette_open
         || ctx.memory(|m| m.focused().is_some_and(|focused| Some(focused) != canvas))
@@ -921,12 +921,32 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     }
 
     // Pencil mode assigns finger gestures to navigation even when the separate preference is off.
+    // Without a pen a finger is the only pointer, so a tool or a dialog keeps it; with a pen (one
+    // used since the app started, or Pencil mode) the pen does their work and fingers move the view.
+    let pen = app.pen_seen || app.preferences.pencil_mode;
     let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
-        && app.tool.is_none()
-        && app.dialog.is_none()
+        && (pen || (app.tool.is_none() && app.dialog.is_none()))
         && app.viewport.context_menu.is_none();
     let had_touch = app.viewport.touch.owned;
-    let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit);
+    // Pencil mode's palms (a touch that landed while the pen tip was down) stay out of the
+    // gesture; palms that a second finger turned into a gesture join it where they are now.
+    // With a tool or a dialog open, fingers navigate only because a pen is in use: the pen's own
+    // touches (the ones the platform names a pen's) stay out, or the pen would turn the view.
+    let mut ignore = app.viewport.fingers.ignore_now.clone();
+    if app.tool.is_some() || app.dialog.is_some() {
+        let named = &app.pointers.frame().touch_sources;
+        let pen_touch = |id: &egui::TouchId| {
+            named.iter().any(|(t, s)| t == id && matches!(s, crate::input_sources::Source::Pen | crate::input_sources::Source::Eraser))
+        };
+        ui.input(|i| {
+            ignore.extend(i.events.iter().filter_map(|e| match e {
+                egui::Event::Touch { device_id, id, phase: egui::TouchPhase::Start, .. } if pen_touch(id) => Some((*device_id, *id)),
+                _ => None,
+            }))
+        });
+    }
+    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now };
+    let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
 
     // ---- navigation ----
     let trackpad_pan = app.preferences.trackpad_pans();
@@ -1068,10 +1088,24 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     }
     let zoom_drag = app.viewport.zoom_shortcut_drag;
 
+    if primary_pressed {
+        app.viewport.form_shift_press = inside
+            && mods.shift
+            && !mods.alt
+            && !mods.ctrl
+            && !mods.command
+            && hover.is_some_and(|p| crate::forms_prototype::owns_pointer(app, &projection(app, rect), p));
+    } else if !primary_down && !primary_released {
+        app.viewport.form_shift_press = false;
+    }
+
     // A left press with the preset's keys (Alias: Shift+Alt) navigates until the button is let
     // go (kept through the release frame, so the end of the drag doesn't select either).
-    if primary_pressed && inside && !zoom_drag {
+    if primary_pressed && inside && !zoom_drag && !app.viewport.form_shift_press {
         let empty_space = |app: &SolveApp| {
+            if hover.is_some_and(|p| crate::forms_prototype::owns_pointer(app, &projection(app, rect), p)) {
+                return false;
+            }
             app.viewport.context_menu.is_none()
                 && hover.is_some_and(|p| {
                     // The free canvas owns navigation, including gray letterbox. Its
@@ -1082,11 +1116,15 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                     let proj = projection(app, rect);
                     !crate::canvas::owns_pointer(app, &proj, p)
                         && pick(app, &proj, p).is_empty()
-                        && (crate::render_workspace::active(app) || (crate::dim_view::hit(p).is_none() && crate::sketch_tools::glyph_at(p).is_none()))
+                        && (crate::render_workspace::active(app)
+                            || (crate::dim_view::hit(p).is_none()
+                                && crate::sketch_tools::glyph_at(p).is_none()
+                                && crate::sketch_group_canvas::glyph_at(p).is_none()))
                 })
         };
-        let openscad_orbit =
-            app.preferences.nav == crate::prefs::OPENSCAD_NAV && app.tool.is_none() && app.dialog.is_none() && !mods.shift && empty_space(app);
+        // An open window (Extrude, Fillet, ...) keeps OpenSCAD's left-drag orbit on empty space:
+        // its picks are clicks, and Shift+left drag still box-selects for it (#22918).
+        let openscad_orbit = app.preferences.nav == crate::prefs::OPENSCAD_NAV && app.tool.is_none() && !mods.shift && empty_space(app);
         let preset = if app.preferences.nav != crate::prefs::OPENSCAD_NAV || openscad_orbit {
             crate::prefs::nav_mode(app, crate::prefs::NavButton::Left, mods)
         } else {
@@ -1098,7 +1136,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         // A left press during a middle drag is the preset's chord (NX: zoom), not a pick (#22063).
         let chord = middle.then(|| crate::prefs::nav_chord(app, crate::prefs::NavButton::Left)).flatten();
         app.viewport.primary_nav = chord.or(preset).or(ctrl_orbit.then_some(NavMode::Orbit));
-    } else if zoom_drag || (!primary_down && !primary_released) {
+    } else if primary_pressed || zoom_drag || (!primary_down && !primary_released) {
         app.viewport.primary_nav = None;
     }
     if had_touch || touch.active {
@@ -1110,18 +1148,38 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // text field, and while a dimension's text is being edited, so those keep the keyboard.
     let space_pan =
         (inside || primary_down) && !ui.ctx().text_edit_focused() && !crate::dim_view::editing() && ui.input(|i| i.key_down(egui::Key::Space));
+    // Keep the mouse binding until a 3D Brush stroke can take the drag.
+    if app.preferences.prefer_option_drag_rotation
+        && app.viewport.primary_nav.is_some()
+        && app.viewport.nav.is_none()
+        && !space_pan
+        && !middle
+        && !secondary_down
+        && !had_touch
+        && !touch.active
+        && picking
+        && crate::viewport::option_only(mods)
+        && app.tool.is_none()
+        && app.dialog.is_none()
+        && !crate::render_workspace::active(app)
+        && !crate::select_other::is_open(app)
+        && resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(p) = ui.input(|i| i.pointer.press_origin().filter(|_| i.focused))
+        && rect.contains(p)
+        && !on_control(p)
+        && !crate::shell::covered(app, p)
+    {
+        let proj = projection(app, rect);
+        let joint_handle = |p| crate::joint_handles::owns_pointer(app, &proj, p);
+        if !joint_handle(p) && !(inside && hover.is_some_and(joint_handle)) && crate::brush_3d::can_rotate_at(app, &proj, p) {
+            app.viewport.primary_nav = None;
+        }
+    }
     if zoom_held {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn);
     } else if space_pan {
         ui.ctx().set_cursor_icon(if primary_down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
     }
-    let primary_nav = if zoom_drag {
-        zoom_held.then_some(NavMode::Zoom)
-    } else if space_pan {
-        Some(NavMode::Pan)
-    } else {
-        app.viewport.nav.or(app.viewport.primary_nav)
-    };
     // The right button also clicks (the context menu), so it navigates only once the press can no
     // longer be a click: a Magic Mouse moves the pointer a fraction of a point as it is clicked (#5517).
     // On that frame the drag catches up with the whole way from the press, so none of it is lost.
@@ -1146,6 +1204,15 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         _ => delta,
     };
     app.viewport.right_drag = side_drag;
+    let primary_nav = if zoom_drag {
+        zoom_held.then_some(NavMode::Zoom)
+    } else if space_pan {
+        Some(NavMode::Pan)
+    } else if app.viewport.form_shift_press {
+        None
+    } else {
+        app.viewport.nav.or(app.viewport.primary_nav)
+    };
     let button = if middle {
         Some(crate::prefs::NavButton::Middle)
     } else if right_drag {
@@ -2042,8 +2109,33 @@ fn finite_screen_vector(vector: [f64; 2]) -> Option<egui::Vec2> {
     (vector.iter().all(|coordinate| coordinate.is_finite()) && narrowed.is_finite()).then_some(narrowed)
 }
 
+/// What the platform's input says about this frame's touches beyond egui's events
+/// (`pencil::filter` reads it from `input_sources`).
+#[derive(Clone, Copy, Default)]
+struct TouchSources<'a> {
+    /// Touches to leave out: palms.
+    ignore: &'a [(egui::TouchDeviceId, egui::TouchId)],
+    /// Touches left out until now that join the gesture this frame, where each is now.
+    promote: &'a [(egui::TouchDeviceId, egui::TouchId, Pos2)],
+}
+
 impl TouchNavigation {
-    fn frame(&mut self, ui: &egui::Ui, rect: Rect, excluded: &[Rect], can_start: bool, enabled: bool, orbit: bool) -> TouchMotion {
+    /// Touchscreen navigation has the fingers now: their presses are its, not a tool's.
+    pub(crate) fn owned(&self) -> bool {
+        self.owned
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn frame(
+        &mut self,
+        ui: &egui::Ui,
+        rect: Rect,
+        excluded: &[Rect],
+        can_start: bool,
+        enabled: bool,
+        orbit: bool,
+        sources: TouchSources<'_>,
+    ) -> TouchMotion {
         if !enabled || !ui.input(|i| i.focused) {
             *self = Self::default();
             return TouchMotion::default();
@@ -2058,7 +2150,18 @@ impl TouchNavigation {
                 && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id())
         };
         // Hit-testing also reads the context, so release its input lock first.
-        let events = ui.input(|i| i.events.clone());
+        let promoted = sources.promote.iter().map(|(device_id, id, pos)| egui::Event::Touch {
+            device_id: *device_id,
+            id: *id,
+            phase: egui::TouchPhase::Start,
+            pos: *pos,
+            force: None,
+        });
+        let own = ui.input(|i| i.events.clone()).into_iter().filter(|e| match e {
+            egui::Event::Touch { device_id, id, .. } => !sources.ignore.contains(&(*device_id, *id)),
+            _ => true,
+        });
+        let events: Vec<egui::Event> = promoted.chain(own).collect();
         let mut ended_last = false;
         for event in &events {
             let egui::Event::Touch { device_id, id, phase, pos, .. } = event else { continue };
@@ -2472,12 +2575,14 @@ mod tests {
                 ..Default::default()
             };
             let mut events = Vec::new();
-            let _ = ctx.run_ui(raw, |ui| {
+            ctx.run_ui(raw, |ui| {
                 if claimed {
                     super::claim_wheel(ui.ctx());
                 }
                 events = ui.input(|i| i.events.clone());
-            });
+            })
+            .textures_delta
+            .clear();
             if claimed {
                 assert!(
                     events
@@ -3094,7 +3199,9 @@ mod tests {
                     let roll = f64::from(quarter) * std::f64::consts::FRAC_PI_2;
                     let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
                     app.preferences.free_orbit = true;
-                    app.cam = Camera { target: Vec3::new(2.0, 3.0, 4.0), yaw: 0.08, pitch: 0.1, roll: roll + 0.08, distance: 47.0, fov, up };
+                    // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+                    app.cam =
+                        Camera { target: Vec3::new(2.0, 3.0, 4.0), yaw: 0.08, pitch: 0.1, roll: roll + 0.08, distance: 47.0, fov, up, frame: None };
                     let expected = Camera { yaw: 0.0, pitch: 0.0, roll, ..app.cam };
                     orbit_drag(&mut app, rect, 0.0, 0.0, None, true, false);
                     let (right, vertical, back) = app.cam.basis();
@@ -4479,6 +4586,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn space_pan_wins_over_shift_drag_on_a_form() {
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", serde_json::json!({"primitive":"box","segments":[1,1,1],"levels":0})).unwrap();
+        app.preferences.forms_exact_face_picking = true;
+        let ctx = crate::fonts::test_context();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let modifiers = egui::Modifiers::SHIFT;
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            focused: true,
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(rect.center()),
+                egui::Event::PointerButton { pos: rect.center(), button: egui::PointerButton::Primary, pressed: true, modifiers },
+                egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            assert!(ui.input(|i| i.key_down(egui::Key::Space) && i.pointer.primary_down() && i.modifiers.shift));
+            let rect = ui.max_rect();
+            app.viewport.rect = Some(rect);
+            assert!(crate::forms_prototype::owns_pointer(&app, &super::projection(&app, rect), rect.center()));
+            let response = ui.interact(rect, ui.scope_id().with("forms_space_pan"), egui::Sense::click_and_drag());
+            let input = super::handle(&mut app, ui, rect, &response, super::NavCaps::MODEL);
+            assert_eq!(input.primary_nav, Some(super::NavMode::Pan));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn openscad_orbit_keeps_ownership_when_shift_moves_over_a_form() {
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", serde_json::json!({"primitive":"box","segments":[1,1,1],"levels":0})).unwrap();
+        app.preferences.nav = crate::prefs::OPENSCAD_NAV.into();
+        app.cam.distance *= 3.0;
+        let ctx = crate::fonts::test_context();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let empty = egui::pos2(85.0, 70.0);
+        let mut frame = |events, expect_form, expected_nav| {
+            let raw = egui::RawInput { screen_rect: Some(rect), focused: true, events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let rect = ui.max_rect();
+                app.viewport.rect = Some(rect);
+                let response = ui.interact(rect, ui.scope_id().with("forms_orbit"), egui::Sense::click_and_drag());
+                if let Some(expect_form) = expect_form {
+                    let point = ui.input(|i| i.pointer.hover_pos()).unwrap();
+                    assert_eq!(crate::forms_prototype::owns_pointer(&app, &super::projection(&app, rect), point), expect_form);
+                }
+                let input = super::handle(&mut app, ui, rect, &response, super::NavCaps::MODEL);
+                assert_eq!(input.primary_nav, expected_nav);
+            });
+            out.textures_delta.clear();
+        };
+        frame(vec![egui::Event::PointerMoved(empty)], None, None);
+        frame(
+            vec![egui::Event::PointerButton { pos: empty, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }],
+            Some(false),
+            Some(super::NavMode::Orbit),
+        );
+        frame(
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT), egui::Event::PointerMoved(rect.center())],
+            Some(true),
+            Some(super::NavMode::Orbit),
+        );
+    }
+
     /// The pinch factor reads native Ctrl+wheel pinches in every wheel unit, scaled the way egui
     /// scales them, and leaves wheels without the zoom modifier to [`immediate_wheel`].
     #[test]
@@ -4749,6 +4924,33 @@ mod tests {
             assert_eq!(turned, turns, "{caps:?}");
             assert_eq!(app.cam.target != before.target, !turns, "{caps:?}: pans where it doesn't turn");
         }
+    }
+
+    #[test]
+    fn maya_alt_drag_on_a_free_part_orbits_with_stroke_rotation_enabled() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let part = h.app.run("component.create", json!({"name": "Free", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.call("ui.prefs", json!({"nav": "maya", "prefer_option_drag_rotation": true}));
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.camera", json!({"target": [0, 0, 0], "distance": 200}));
+        h.settle();
+
+        let [x, y] = h.at(&json!({"world": [28, 5, 10]})).unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let hits = crate::viewport::pick(&h.app, &proj, egui::pos2(x as f32, y as f32));
+        assert!(hits.iter().any(|hit| matches!(hit, crate::viewport::Hit::Face { .. })));
+        let camera = h.app.cam.back();
+        let placement = h.app.session.occurrence_placement(&[part]).unwrap().world;
+        let undo = h.app.session.undo.len();
+        h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x + 40.0, "y1": y + 40.0, "alt": true, "steps": 12}));
+
+        assert_ne!(h.app.cam.back(), camera);
+        assert_eq!(h.app.session.occurrence_placement(&[part]).unwrap().world, placement);
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     #[test]
@@ -5079,6 +5281,17 @@ mod tests {
         time: &mut f64,
         rect: egui::Rect,
     ) -> super::TouchMotion {
+        touch_motion_frame_with(touch, ctx, events, time, rect, super::TouchSources::default())
+    }
+
+    fn touch_motion_frame_with(
+        touch: &mut super::TouchNavigation,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+        rect: egui::Rect,
+        sources: super::TouchSources<'_>,
+    ) -> super::TouchMotion {
         *time += 1.0 / 60.0;
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
@@ -5089,7 +5302,7 @@ mod tests {
         };
         let mut motion = super::TouchMotion::default();
         let mut out = ctx.run_ui(raw, |ui| {
-            motion = touch.frame(ui, rect, &[], true, true, false);
+            motion = touch.frame(ui, rect, &[], true, true, false, sources);
         });
         out.textures_delta.clear();
         motion
@@ -5101,6 +5314,61 @@ mod tests {
         assert_eq!(motion.centre, Some(centre));
         assert_eq!(motion.delta, egui::Vec2::ZERO);
         assert_eq!(motion.zoom, 1.0);
+    }
+
+    /// A palm (Pencil mode: one touch that landed while the pen tip was down) moves nothing:
+    /// its touches are left out of the gesture.
+    #[test]
+    fn touchscreen_palm_moves_nothing() {
+        use egui::TouchPhase::{Move, Start};
+        let ctx = crate::fonts::test_context();
+        let rect = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(700.0, 500.0));
+        let mut time = 0.0;
+        let mut touch = super::TouchNavigation::default();
+        let palm = [(egui::TouchDeviceId(1), egui::TouchId(1))];
+        let sources = super::TouchSources { ignore: &palm, promote: &[] };
+        touch_motion_frame_with(&mut touch, &ctx, vec![finger(1, Start, 300.0, 300.0)], &mut time, rect, sources);
+        for step in 1..6 {
+            let x = 300.0 + 20.0 * step as f32;
+            let motion = touch_motion_frame_with(&mut touch, &ctx, vec![finger(1, Move, x, 300.0)], &mut time, rect, sources);
+            assert!(!motion.active && motion.delta == egui::Vec2::ZERO, "{step}");
+        }
+        assert!(touch.contacts.is_empty());
+    }
+
+    /// A second finger landing beside a palm makes both a gesture: the palm joins where it is
+    /// now, and the two pan and pinch-zoom the view as any two fingers do.
+    #[test]
+    fn touchscreen_palm_joined_by_a_finger_pans_and_zooms() {
+        use egui::TouchPhase::{Move, Start};
+        let ctx = crate::fonts::test_context();
+        let rect = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(700.0, 500.0));
+        let mut time = 0.0;
+        let mut touch = super::TouchNavigation::default();
+        let palm = [(egui::TouchDeviceId(1), egui::TouchId(1))];
+        touch_motion_frame_with(
+            &mut touch,
+            &ctx,
+            vec![finger(1, Start, 300.0, 300.0)],
+            &mut time,
+            rect,
+            super::TouchSources { ignore: &palm, promote: &[] },
+        );
+        let promote = [(egui::TouchDeviceId(1), egui::TouchId(1), egui::pos2(300.0, 300.0))];
+        touch_motion_frame_with(
+            &mut touch,
+            &ctx,
+            vec![finger(2, Start, 400.0, 300.0)],
+            &mut time,
+            rect,
+            super::TouchSources { ignore: &[], promote: &promote },
+        );
+        assert_eq!(touch.contacts.len(), 2);
+        let motion = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 280.0, 310.0), finger(2, Move, 440.0, 310.0)], &mut time, rect);
+        assert!(motion.active);
+        assert_eq!(motion.mode, Some(super::NavMode::Pan));
+        assert_eq!(motion.delta, egui::vec2(10.0, 10.0));
+        assert!(motion.zoom > 1.0, "{}", motion.zoom);
     }
 
     #[test]
@@ -5520,6 +5788,86 @@ mod tests {
         assert!(app.preferences.touchscreen_navigation);
     }
 
+    /// The first pen turns touchscreen navigation on, on the web and on the desktop, until the user
+    /// sets it. Another tab's settings loaded into this one are not the user's choice.
+    #[test]
+    fn touchscreen_navigation_turns_on_with_the_first_pen_until_the_user_sets_it() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use serde_json::json;
+        let at = egui::pos2(300.0, 300.0);
+        let pen = |phase| {
+            let mut input = PointerFrame::default();
+            input.push(PointerEvent::new(Source::Pen, 2, phase, at, 1.0));
+            input
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], PointerFrame::default());
+        let mouse = PointerEvent::new(Source::Mouse, 1, Phase::Move, at, 1.0);
+        let mut input = PointerFrame::default();
+        input.push(mouse);
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], input);
+        h.frame_with_input(Vec::new(), pen(Phase::Leave));
+        assert!(!h.app.preferences.touchscreen_navigation, "no pen yet");
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen(Phase::Move));
+        assert!(h.app.preferences.touchscreen_navigation, "a pen hovering");
+        assert!(!h.app.preferences.touchscreen_navigation_set_by_user);
+
+        let other_tab = crate::SolveApp::new(Default::default(), Default::default()).prefs();
+        h.app.load_prefs(&other_tab);
+        h.frame_with_input(Vec::new(), PointerFrame::default());
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen(Phase::Move));
+        assert!(h.app.preferences.touchscreen_navigation, "another tab's settings aren't a choice");
+        assert!(!h.app.preferences.touchscreen_navigation_set_by_user);
+
+        crate::prefs::control(&mut h.app, &json!({"open":"Navigation", "touchscreen_navigation":false})).unwrap();
+        crate::prefs::control(&mut h.app, &json!({"button":"apply"})).unwrap();
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen(Phase::Down));
+        assert!(!h.app.preferences.touchscreen_navigation, "turned off by the user, it stays off");
+        assert!(h.app.preferences.touchscreen_navigation_set_by_user);
+        let mut next_launch = crate::SolveApp::new(Default::default(), Default::default());
+        next_launch.load_prefs(&h.app.prefs());
+        next_launch.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Down));
+        assert!(!next_launch.preferences.touchscreen_navigation, "and in the next launch, on the desktop too");
+
+        let mut desktop = crate::SolveApp::new(Default::default(), Default::default());
+        desktop.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Enter));
+        assert!(desktop.preferences.touchscreen_navigation, "a pen on the desktop");
+    }
+
+    /// The pen's check keeps its baseline across a settings load and a Preferences Cancel, so a
+    /// user's change right after a load counts as theirs, and a pen's change never does.
+    #[test]
+    fn touchscreen_navigation_baseline_survives_loads_and_cancel() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use serde_json::json;
+        let at = egui::pos2(300.0, 300.0);
+        let pen = || {
+            let mut input = PointerFrame::default();
+            input.push(PointerEvent::new(Source::Pen, 2, Phase::Move, at, 1.0));
+            input
+        };
+        // Loaded on, then turned off before any frame: the user's choice, which the pen keeps.
+        let mut on = crate::SolveApp::new(Default::default(), Default::default());
+        on.preferences.touchscreen_navigation = true;
+        let mut h = crate::scenario::Harness::new();
+        h.app.load_prefs(&on.prefs());
+        h.app.preferences.touchscreen_navigation = false;
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen());
+        assert!(h.app.preferences.touchscreen_navigation_set_by_user, "turned off right after a load");
+        assert!(!h.app.preferences.touchscreen_navigation, "and it stays off");
+
+        // Preferences open with it off; a pen turns it on; Cancel keeps the pen's on, as no choice.
+        let mut h = crate::scenario::Harness::new();
+        h.frame_with_input(Vec::new(), PointerFrame::default());
+        crate::prefs::control(&mut h.app, &json!({"open":"Navigation"})).unwrap();
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen());
+        assert!(h.app.preferences.touchscreen_navigation, "the pen with the dialog open");
+        crate::prefs::control(&mut h.app, &json!({"button":"cancel"})).unwrap();
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen());
+        assert!(h.app.preferences.touchscreen_navigation, "Cancel undoes the user's edits, not the pen's");
+        assert!(!h.app.preferences.touchscreen_navigation_set_by_user, "the pen's change isn't the user's choice");
+    }
+
     #[test]
     fn touchscreen_tool_cancels_an_existing_gesture() {
         use egui::TouchPhase::{Move, Start};
@@ -5549,6 +5897,37 @@ mod tests {
         events.push(finger(1, Move, 380.0, 350.0));
         touchscreen_frame(&mut app, &ctx, events, &mut time, true);
         assert_eq!(app.cam, before, "a cancelled gesture cannot resume without a new press");
+        let mut events = pointer(380.0, 350.0, Some(false));
+        events.extend([finger(1, egui::TouchPhase::End, 380.0, 350.0), egui::Event::PointerGone]);
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        // With a pen, the pen does the tool's work: a finger moves the view during the tool.
+        app.pen_seen = true;
+        app.tool = crate::tools::Tool::for_command("sketch.line");
+        let mut events = pointer(380.0, 350.0, Some(true));
+        events.push(finger(2, Start, 380.0, 350.0));
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        let mut events = pointer(420.0, 370.0, None);
+        events.push(finger(2, Move, 420.0, 370.0));
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        assert_ne!(app.cam, before, "a finger orbits during a tool once a pen has been used");
+        let mut events = pointer(420.0, 370.0, Some(false));
+        events.extend([finger(2, egui::TouchPhase::End, 420.0, 370.0), egui::Event::PointerGone]);
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        // The pen's own touch (a Pencil's in Safari, named by the platform) never turns the view.
+        let mut named = crate::input_sources::PointerFrame::default();
+        named.note_touch_source(egui::TouchId(3), crate::input_sources::Source::Pen);
+        let _ = app.pointers.begin_frame(named, &[]);
+        let before = app.cam;
+        let mut events = pointer(300.0, 300.0, Some(true));
+        events.push(finger(3, Start, 300.0, 300.0));
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        for step in 1..=4 {
+            let (x, y) = (300.0 + 20.0 * step as f32, 300.0 + 10.0 * step as f32);
+            let mut events = pointer(x, y, None);
+            events.push(finger(3, Move, x, y));
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        }
+        assert_eq!(app.cam, before, "the pen's own touch leaves the view alone during a tool");
     }
 
     #[test]
@@ -5570,6 +5949,42 @@ mod tests {
         events.extend([finger(1, Move, 350.0, 330.0), finger(2, Move, 450.0, 330.0)]);
         touchscreen_frame(&mut app, &ctx, events, &mut time, true);
         assert_eq!(app.cam, before);
+    }
+
+    /// A touchscreen that measures no force, in a browser that reports NaN for it (Chrome on Linux
+    /// does). A finger drag there, frame by frame as the web app hands it on (eframe's press for the
+    /// finger's `pointerdown` first; then the earlier press let go far away, the touch's own press
+    /// and its start), still moves the view: the touch keeps its place without the force.
+    #[test]
+    fn touchscreen_finger_without_force_moves_the_view() {
+        use egui::TouchPhase::{End, Move, Start};
+        let nan = |phase, at: egui::Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(0),
+            phase,
+            pos: at,
+            force: Some(f32::NAN),
+        };
+        let button =
+            |at, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.touchscreen_navigation = true;
+        h.app.run("solid.box", serde_json::json!({"length":80,"width":50,"height":20})).unwrap();
+        h.app.fit_view();
+        h.frames(2);
+        let at = h.app.viewport.rect.unwrap().center();
+        let away = at + egui::vec2(1000.0, 1000.0);
+        let before = h.app.cam;
+        h.frame_with(vec![button(at, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(away), button(away, false), egui::Event::PointerMoved(at), button(at, true), nan(Start, at)]);
+        assert!(h.app.viewport.touch.owned, "touchscreen navigation took the finger");
+        for step in 1..=5 {
+            let to = at + egui::vec2(20.0 * step as f32, 8.0 * step as f32);
+            h.frame_with(vec![egui::Event::PointerMoved(to), nan(Move, to)]);
+        }
+        assert_ne!(h.app.cam, before, "the finger moved the view");
+        let end = at + egui::vec2(100.0, 40.0);
+        h.frame_with(vec![button(end, false), egui::Event::PointerGone, nan(End, end)]);
     }
 
     #[test]
@@ -5855,7 +6270,7 @@ mod view_key_tests {
         let ctx = crate::fonts::test_context();
         let mut output = ctx.run_ui(egui::RawInput { events: vec![arrow(true, false)], focused: true, ..Default::default() }, |ui| {
             assert!(ui.memory(|memory| memory.focused().is_none()));
-            assert!(!egui::Popup::is_any_open(ui.ctx()));
+            assert!(!(egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx())));
             app.prefs_window.shell.open = true;
             app.prefs_window.shell.section = crate::prefs::PAGE_LAYOUT;
             let before = app.cam;
@@ -6086,6 +6501,20 @@ mod view_key_tests {
                 }
             }
         }
+    }
+
+    /// Look At a sketch under a design's frame, from straight down the design's top: seen from the
+    /// sketch's own normal (X × Z, along -Y here), its +X points to the screen's right.
+    #[test]
+    fn a_sketch_look_at_under_a_frame_keeps_its_x_to_the_right() {
+        use solidcore_record::Vec3;
+        use solidcraft_viewport::{Camera, ViewFrame};
+        let f = ViewFrame::new(Vec3::Z, -Vec3::Y).unwrap();
+        let cam = Camera { frame: Some(f), ..Default::default() }.looking_from(-Vec3::Y);
+        let framed = crate::dialogs::square_sketch_axes(cam, Vec3::X, Vec3::Z);
+        let (right, _, back) = framed.basis();
+        assert!(back.dist(-Vec3::Y) < 1e-4, "the sketch's normal is the view: back {back:?}");
+        assert!(right.dot(Vec3::X) > 0.999, "the sketch's +X points to the screen's right: right {right:?}");
     }
 
     /// Holding Ctrl (or Shift) before middle-dragging into an unfocused SolidCraft window in
