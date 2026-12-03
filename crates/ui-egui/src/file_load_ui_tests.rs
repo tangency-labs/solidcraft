@@ -2294,6 +2294,7 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     let (doc_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "document.list", "params": {}}));
     let (mutate_box, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
     let (open_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": "a.sc"}}));
+    let (plugin_cmd, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "acme.gear", "params": {}}));
 
     assert!(crate::control_job::is_read_only_request(&inspect_exec));
     assert!(crate::control_job::is_read_only_request(&inspect_direct));
@@ -2302,6 +2303,9 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     assert!(crate::control_job::is_read_only_request(&doc_list));
     assert!(!crate::control_job::is_read_only_request(&mutate_box));
     assert!(!crate::control_job::is_read_only_request(&open_req));
+    // A plugin command may change the design: it waits for the load like any change.
+    assert!(!crate::control_job::is_read_only_request(&plugin_cmd));
+    assert!(w.app.request_must_hold(&plugin_cmd, true, false));
 
     assert!(!w.app.request_must_hold(&inspect_exec, true, false));
     assert!(!w.app.request_must_hold(&bodies_list, true, false));

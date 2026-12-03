@@ -301,6 +301,28 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
     }
 }
 
+/// Engine commands that only read the design or the open documents.
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "document.inspect",
+    "document.list",
+    "document.revision",
+    "document.selection",
+    "doc.info",
+    "engine.commands",
+    "engine.describe",
+    "body.list",
+    "body.topology",
+    "component.list",
+    "component.links",
+    "feature.list",
+    "timeline.list",
+    "parameter.list",
+    "material.list",
+    "joint.list",
+    "configuration.list",
+    "view.list",
+];
+
 /// Pure read-only control/engine requests that do not mutate design state and must not stall
 /// behind a loading document (`doc.open new_tab`) or queued edit.
 pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
@@ -308,29 +330,10 @@ pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
         "document.inspect" | "document.revision" | "document.selection" | "ui.help" | "mcp.options" | "engine.commands" | "engine.describe" => true,
         "ui.documents" => req.params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
         "engine.execute" | "command" => executed(&req.params).is_some_and(|(command, _)| {
-            let Some(id) = spec_id(command) else {
-                return true;
-            };
-            matches!(
-                id,
-                "document.inspect"
-                    | "document.list"
-                    | "document.revision"
-                    | "document.selection"
-                    | "doc.info"
-                    | "engine.commands"
-                    | "engine.describe"
-                    | "body.topology"
-                    | "component.list"
-                    | "component.links"
-                    | "feature.list"
-                    | "timeline.list"
-                    | "parameter.list"
-                    | "material.list"
-                    | "joint.list"
-                    | "configuration.list"
-                    | "view.list"
-            )
+            // Read-only commands match by name first: some (`body.list`) are not engine specs.
+            // Anything else the engine does not know, such as a namespaced plugin command that
+            // later runs as `plugin.run`, may change the design, so it waits like any change.
+            READ_ONLY_COMMANDS.contains(&command) || spec_id(command).is_some_and(|id| READ_ONLY_COMMANDS.contains(&id))
         }),
         _ => false,
     }
