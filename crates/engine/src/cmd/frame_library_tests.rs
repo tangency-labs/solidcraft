@@ -190,7 +190,11 @@ fn a_model_parameter_only_a_library_profile_uses_is_kept() {
     run(&mut s, "frame.library.add", json!({"name": "SHS", "profile": sharp_tube(40.0, 3.0)}));
     // A model parameter (as a sketch dimension makes) that only the library entry reads.
     s.doc_mut().params.push(solidcraft_doc::Param { name: "d9".into(), expr: "3".into(), unit: "mm".into(), comment: String::new(), model: true });
-    run(&mut s, "frame.library.edit", json!({"id": "lp1", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": "d9", "outer_radius": 0}}));
+    run(
+        &mut s,
+        "frame.library.edit",
+        json!({"id": "lp1", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": "d9", "outer_radius": 0}}),
+    );
     s.doc_mut().prune_model_params();
     assert!(s.doc.param("d9").is_some(), "the library entry still reads d9");
 }
