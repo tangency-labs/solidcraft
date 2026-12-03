@@ -1,0 +1,494 @@
+//! The swept volume of a solid under a slide or a turn (`swept_volume`), each case against the
+//! closed form its brep-bench case gives (bmander/brep-bench, `cases/swept/`, MIT OR Apache-2.0):
+//! the solid alone, or a block less it, its volume and area to 1e-6 of the bench's values. And
+//! the motions and faces it refuses by name.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::float_arithmetic
+)]
+
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU};
+
+use solidcore::math::det;
+use solidcore_ops::boolean::{boolean, BooleanOp};
+use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
+use solidcore_ops::swept_volume::{swept_volume, Motion};
+use solidcore_ops::{affine, make_box, make_cylinder, make_torus, Body, Error};
+
+/// tan 59°, the drill's half angle (the kernel's own trigonometry is not ops').
+const TAN_59: f64 = 1.664_279_482_350_518_3;
+/// tan 30° = 1/√3.
+const TAN_30: f64 = 0.577_350_269_189_625_8;
+
+fn degrees(d: f64) -> f64 {
+    d * PI / 180.0
+}
+
+/// `body`'s volume and area match the bench's to 1e-6.
+fn matches(name: &str, body: &Body, volume: f64, area: f64) {
+    let v = body.volume(1e-10).unwrap();
+    let a = body.area(1e-10).unwrap();
+    assert!(
+        (v - volume).abs() <= 1e-6 * volume && (a - area).abs() <= 1e-6 * area,
+        "{name}: volume {v} (bench {volume}), area {a} (bench {area})"
+    );
+}
+
+fn cut(block: Body, tool: Body) -> Body {
+    boolean(block, tool, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+fn slid(body: &Body, by: [f64; 3]) -> Body {
+    swept_volume(body, &Motion::Slide { by }).unwrap()
+}
+
+/// `body` turned about the z axis from `from` to `to` degrees, everything it passes through.
+fn turned(body: &Body, from: f64, to: f64) -> Body {
+    body.transform(&affine::rotation([0.0; 3], [0.0, 0.0, 1.0], degrees(from)).unwrap())
+        .unwrap();
+    swept_volume(
+        body,
+        &Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: degrees(to - from),
+        },
+    )
+    .unwrap()
+}
+
+fn polygon(points: &[[f64; 3]]) -> Vec<Curve> {
+    (0..points.len())
+        .map(|i| Curve::Line {
+            start: points[i],
+            end: points[(i + 1) % points.len()],
+        })
+        .collect()
+}
+
+/// The solid of revolution about the upright line through (`x`, 0) of the section given as
+/// (radius, height) corners.
+fn upright_revolution(x: f64, section: &[[f64; 2]]) -> Body {
+    let points: Vec<[f64; 3]> = section.iter().map(|&[r, z]| [x + r, 0.0, z]).collect();
+    revolve(&polygon(&points), [x, 0.0, 0.0], [0.0, 0.0, 1.0], TAU, true).unwrap()
+}
+
+/// The swung tools' block: 8 to 12 from the z axis, |z| ≤ 1, polar angle 0° to 60°.
+fn ring_sector() -> Body {
+    let section = polygon(&[
+        [8.0, 0.0, -1.0],
+        [12.0, 0.0, -1.0],
+        [12.0, 0.0, 1.0],
+        [8.0, 0.0, 1.0],
+    ]);
+    revolve(&section, [0.0; 3], [0.0, 0.0, 1.0], degrees(60.0), true).unwrap()
+}
+
+/// A cylinder of `radius` and `length` along +x from `start`.
+fn along_x(start: [f64; 3], radius: f64, length: f64) -> Body {
+    let c = make_cylinder([0.0; 3], radius, length).unwrap();
+    c.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], FRAC_PI_2).unwrap())
+        .unwrap();
+    c.transform(&affine::translation(start).unwrap()).unwrap();
+    c
+}
+
+/// swept/box-slid-aslant: a convex polyhedron of twelve faces (a zonotope).
+#[test]
+fn a_box_slid_aslant() {
+    let b = make_box([0.0; 3], [10.0, 6.0, 4.0]).unwrap();
+    let swept = slid(&b, [8.0, 5.0, 3.0]);
+    matches("box slid aslant", &swept, 812.0, 542.618_931_897_169_2);
+    assert_eq!(swept.counts().unwrap()[0], 12);
+}
+
+/// swept/box-slid-along-its-face: the top and bottom slide in their own planes.
+#[test]
+fn a_box_slid_along_its_face() {
+    let b = make_box([0.0; 3], [10.0, 6.0, 4.0]).unwrap();
+    let swept = slid(&b, [8.0, 5.0, 0.0]);
+    matches(
+        "box slid along its face",
+        &swept,
+        632.0,
+        519.471_849_056_452_8,
+    );
+}
+
+/// swept/tilted-box-pushed-aslant-through-plate: no face or edge of the box is level or upright.
+#[test]
+fn a_tilted_box_pushed_aslant_through_a_plate() {
+    let plate = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 4.0]).unwrap();
+    let b = make_box([-2.0, -1.5, -1.0], [4.0, 3.0, 2.0]).unwrap();
+    let m = [
+        [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 0.0],
+        [-2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0, 0.0],
+        [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0, 0.0],
+        [-2.0, -1.0, -8.0, 1.0],
+    ];
+    b.transform(&m).unwrap();
+    let swept = slid(&b, [4.0, 2.0, 18.0]);
+    matches(
+        "tilted box",
+        &cut(plate, swept),
+        3_546.370_370_370_370_4,
+        2_309.917_225_658_577,
+    );
+}
+
+/// swept/bar-plunged-aslant-into-plate: the convex hull of the bar where it starts and stops,
+/// within the plate.
+#[test]
+fn a_bar_plunged_aslant_into_a_plate() {
+    let plate = make_box([0.0, -5.0, 0.0], [20.0, 10.0, 4.0]).unwrap();
+    let section = polygon(&[
+        [6.0, 0.0, -7.0],
+        [6.0, 1.0, -6.0],
+        [6.0, 0.0, -5.0],
+        [6.0, -1.0, -6.0],
+    ]);
+    let bar = extrude(
+        &section,
+        [1.0, 0.0, 0.0],
+        8.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let up = det::sqrt(1.0 - 0.09);
+    let swept = slid(&bar, [0.3 * 8.0, 0.0, up * 8.0]);
+    matches(
+        "bar plunged",
+        &cut(plate, swept),
+        764.869_607_630_829_8,
+        681.245_048_696_171,
+    );
+}
+
+/// swept/drum-pushed-through-plate: the slot is the drum's shadow, 800 − 8·(2·2)·4.
+#[test]
+fn a_drum_pushed_through_a_plate() {
+    let plate = make_box([0.0, -5.0, 0.0], [20.0, 10.0, 4.0]).unwrap();
+    let swept = slid(&along_x([6.0, 0.0, -5.0], 2.0, 8.0), [0.0, 0.0, 16.0]);
+    matches("drum pushed", &cut(plate, swept), 672.0, 672.0);
+}
+
+/// swept/end-mill-slid-across-block: 20·10·10 − 20·(2·2)·3.
+#[test]
+fn an_end_mill_slid_across_a_block() {
+    let block = make_box([0.0, -5.0, 0.0], [20.0, 10.0, 10.0]).unwrap();
+    let mill = make_cylinder([-5.0, 0.0, 7.0], 2.0, 8.0).unwrap();
+    let swept = slid(&mill, [30.0, 0.0, 0.0]);
+    matches("end mill slid", &cut(block, swept), 1760.0, 1096.0);
+}
+
+/// swept/drill-pushed-through-plate: the hole is the cylinder of radius 2, 20·10·4 − π2²·4.
+#[test]
+fn a_drill_pushed_through_a_plate() {
+    let plate = make_box([0.0, -5.0, 0.0], [20.0, 10.0, 4.0]).unwrap();
+    let shoulder = 6.0 + 2.0 / TAN_59;
+    let drill = upright_revolution(
+        10.0,
+        &[[0.0, 6.0], [2.0, shoulder], [2.0, 14.0], [0.0, 14.0]],
+    );
+    let swept = slid(&drill, [0.0, 0.0, -20.0]);
+    matches(
+        "drill pushed",
+        &cut(plate, swept),
+        749.734_517_542_563_3,
+        665.132_741_228_718_4,
+    );
+}
+
+/// swept/core-drill-pushed-aslant-through-plate: a tube (not convex) slid along its axis
+/// through the plate, 1600 − 4·π(2.5² − 1.5²)/cos 30°, the core left as a second lump.
+#[test]
+fn a_core_drill_pushed_aslant_through_a_plate() {
+    let plate = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 4.0]).unwrap();
+    let (s, c) = (0.5, det::sqrt(3.0) / 2.0);
+    let tube = make_cylinder([0.0; 3], 2.5, 12.0).unwrap();
+    let core = make_cylinder([0.0, 0.0, -1.0], 1.5, 14.0).unwrap();
+    let tube = cut(tube, core);
+    tube.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], degrees(30.0)).unwrap())
+        .unwrap();
+    tube.transform(&affine::translation([-18.0 * s, 0.0, 2.0 - 18.0 * c]).unwrap())
+        .unwrap();
+    let swept = slid(&tube, [24.0 * s, 0.0, 24.0 * c]);
+    matches(
+        "core drill",
+        &cut(plate, swept),
+        1_541.958_420_344_505,
+        1_207.062_369_483_242_5,
+    );
+}
+
+/// swept/v-bit-engraving-stopped: 6000 − (15·2² + (π/3)·2³).
+#[test]
+fn a_v_bit_engraving_stopped() {
+    let block = make_box([0.0, -10.0, -10.0], [30.0, 20.0, 10.0]).unwrap();
+    let bit = upright_revolution(5.0, &[[0.0, -2.0], [5.0, 3.0], [0.0, 3.0]]);
+    let swept = slid(&bit, [15.0, 0.0, 0.0]);
+    matches(
+        "v bit",
+        &cut(block, swept),
+        5_931.622_419_590_427,
+        2_230.057_974_880_66,
+    );
+}
+
+/// swept/v-wheel-slid-across-block: a wheel with a bore (not convex), 2000 − 20·2²·tan 30°.
+#[test]
+fn a_v_wheel_slid_across_a_block() {
+    let block = make_box([0.0, -5.0, 0.0], [20.0, 10.0, 10.0]).unwrap();
+    let t = TAN_30;
+    let section = polygon(&[
+        [-8.0, 0.0, 8.0],
+        [-8.0, 3.0 * t, 11.0],
+        [-8.0, -3.0 * t, 11.0],
+    ]);
+    let wheel = revolve(&section, [-8.0, 0.0, 14.0], [0.0, 1.0, 0.0], TAU, true).unwrap();
+    let swept = slid(&wheel, [36.0, 0.0, 0.0]);
+    matches(
+        "v wheel",
+        &cut(block, swept),
+        1_953.811_978_464_83,
+        1_041.569_219_381_653,
+    );
+}
+
+/// swept/square-bar-on-its-edge-swung: 3(8 + (π/2)(8² − 4²)/2).
+#[test]
+fn a_square_bar_on_its_edge_swung() {
+    let section = polygon(&[
+        [4.0, 0.0, 0.0],
+        [6.0, -2.0, 0.0],
+        [8.0, 0.0, 0.0],
+        [6.0, 2.0, 0.0],
+    ]);
+    let bar = extrude(
+        &section,
+        [0.0, 0.0, 1.0],
+        3.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    matches(
+        "square bar swung",
+        &turned(&bar, 0.0, 90.0),
+        137.097_335_529_232_57,
+        181.888_016_947_725_6,
+    );
+}
+
+/// swept/drum-swung-partway-into-ring-sector: 80π/3 − (πr²/2 + (π/6)·2Dr)·1.
+#[test]
+fn a_drum_swung_partway_into_a_ring_sector() {
+    let drum = make_cylinder([10.0, 0.0, -0.5], 1.0, 1.0).unwrap();
+    let swept = turned(&drum, -140.0, 30.0);
+    matches(
+        "drum swung",
+        &cut(ring_sector(), swept),
+        71.733_032_256_966_95,
+        177.362_817_986_669_26,
+    );
+}
+
+/// swept/half-drum-swung-partway-into-ring-sector: 80π/3 − (π/6)(11² − 9²)/2·1.
+#[test]
+fn a_half_drum_swung_partway_into_a_ring_sector() {
+    // the drum's half with y ≤ 0
+    let drum = make_cylinder([10.0, 0.0, -0.5], 1.0, 1.0).unwrap();
+    let below = make_box([8.0, -2.0, -1.0], [4.0, 2.0, 2.0]).unwrap();
+    let half = boolean(drum, below, BooleanOp::Intersect).unwrap().unwrap();
+    let swept = turned(&half, -140.0, 30.0);
+    matches(
+        "half drum swung",
+        &cut(ring_sector(), swept),
+        73.303_828_583_761_84,
+        173.079_632_679_489_66,
+    );
+}
+
+/// swept/bar-swung-partway-into-ring-sector: 80π/3 − 1.2∫ρ(a(ρ) + π/6) dρ.
+#[test]
+fn a_bar_swung_partway_into_a_ring_sector() {
+    let bar = make_box([10.0, -0.5, -0.6], [1.0, 1.0, 1.2]).unwrap();
+    let swept = turned(&bar, -140.0, 30.0);
+    matches(
+        "bar swung",
+        &cut(ring_sector(), swept),
+        76.495_376_128_929_78,
+        168.186_155_248_880_82,
+    );
+}
+
+/// swept/drill-swung-partway-into-ring-sector: 80π/3 − ∫(πR(z)²/2 + (π/3)·10R(z)) dz.
+#[test]
+fn a_drill_swung_partway_into_a_ring_sector() {
+    let shoulder = -0.8 + 1.0 / TAN_59;
+    let drill = upright_revolution(
+        10.0,
+        &[[0.0, -0.8], [1.0, shoulder], [1.0, 3.0], [0.0, 3.0]],
+    );
+    let swept = turned(&drill, -140.0, 30.0);
+    matches(
+        "drill swung",
+        &cut(ring_sector(), swept),
+        65.874_133_399_095_04,
+        156.995_860_448_871_78,
+    );
+}
+
+/// swept/domed-mill-swung-partway-into-ring-sector: 80π/3 − ∫(πR(z)²/2 + (π/3)·10R(z)) dz. The
+/// dome's lowest point lies on its characteristic, where the face's interior point falls: its
+/// side is taken off it.
+#[test]
+fn a_domed_mill_swung_partway_into_a_ring_sector() {
+    let z = 1.2 - det::sqrt(3.0);
+    let section = vec![
+        Curve::Arc {
+            center: [10.0, 0.0, 1.2],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 2.0,
+            start: -FRAC_PI_2,
+            end: -FRAC_PI_3,
+        },
+        Curve::Line {
+            start: [11.0, 0.0, z],
+            end: [11.0, 0.0, 3.0],
+        },
+        Curve::Line {
+            start: [11.0, 0.0, 3.0],
+            end: [10.0, 0.0, 3.0],
+        },
+        Curve::Line {
+            start: [10.0, 0.0, 3.0],
+            end: [10.0, 0.0, -0.8],
+        },
+    ];
+    let mill = revolve(&section, [10.0, 0.0, 0.0], [0.0, 0.0, 1.0], TAU, true).unwrap();
+    let swept = turned(&mill, -140.0, 30.0);
+    matches(
+        "domed mill swung",
+        &cut(ring_sector(), swept),
+        63.212_952_213_117_27,
+        159.700_968_038_077_83,
+    );
+}
+
+/// swept/end-mill-turned-about-a-line-through-its-end: the turn's axis passes through the
+/// mill's flat end.
+#[test]
+fn an_end_mill_turned_about_a_line_through_its_end() {
+    let block = make_box([-10.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+    let mill = make_cylinder([1.5, 0.0, -2.0], 3.0, 6.0).unwrap();
+    let swept = turned(&mill, 0.0, 120.0);
+    matches(
+        "end mill turned",
+        &cut(block, swept),
+        1_906.751_338_599_056_2,
+        1_249.356_285_913_404_2,
+    );
+}
+
+/// A torus slid neither along nor square to its axis, a whole turn and a cylinder turned about
+/// an axis skew to its own are refused by name, never approximated.
+#[test]
+fn what_has_no_exact_characteristic_is_refused_by_name() {
+    let ring = make_torus([0.0; 3], 3.0, 1.0).unwrap();
+    let r = swept_volume(
+        &ring,
+        &Motion::Slide {
+            by: [1.0, 0.0, 1.0],
+        },
+    );
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("torus")),
+        "{r:?}"
+    );
+    let drum = make_cylinder([10.0, 0.0, 0.0], 1.0, 1.0).unwrap();
+    let whole = Motion::Turn {
+        point: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle: TAU,
+    };
+    let r = swept_volume(&drum, &whole);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("whole")),
+        "{r:?}"
+    );
+    let skew = Motion::Turn {
+        point: [0.0, 5.0, 0.0],
+        axis: [1.0, 0.0, 0.0],
+        angle: 1.0,
+    };
+    let r = swept_volume(&drum, &skew);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("skew")),
+        "{r:?}"
+    );
+    let r = swept_volume(&drum, &Motion::Slide { by: [0.0; 3] });
+    assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+}
+
+/// A body placed by a screw about the z axis at `from` degrees, then everything it passes
+/// through to `to` degrees, rising `per_turn` a turn.
+fn screwed(body: &Body, from: f64, to: f64, per_turn: f64) -> Body {
+    body.transform(&affine::rotation([0.0; 3], [0.0, 0.0, 1.0], degrees(from)).unwrap())
+        .unwrap();
+    body.transform(&affine::translation([0.0, 0.0, per_turn * from / 360.0]).unwrap())
+        .unwrap();
+    swept_volume(
+        body,
+        &Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: degrees(to - from),
+            rise: per_turn * (to - from) / 360.0,
+        },
+    )
+    .unwrap()
+}
+
+/// swept/square-bar-screwed-through-rod: a square thread, π5²·20 − (20/6)·2π∫₄⁵ ρ w(ρ) dρ,
+/// w(ρ) = 2 + (6/π)·acos(4/ρ). Four turns: each face's prism is embedded, the faces along the
+/// axis being shorter along it (2) than the rise of a turn (6).
+#[test]
+fn a_square_bar_screwed_through_a_rod() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let bar = make_box([4.0, -8.0, -1.0], [8.0, 16.0, 2.0]).unwrap();
+    let swept = screwed(&bar, -90.0, 1350.0, 6.0);
+    matches(
+        "square thread",
+        &cut(rod, swept),
+        1_300.550_213_182_866_9,
+        821.167_155_563_891_5,
+    );
+}
+
+/// A screw that would need a cone's characteristic off its axis is refused by name.
+#[test]
+fn a_screw_off_a_cones_axis_is_refused_by_name() {
+    let bit = upright_revolution(5.0, &[[0.0, -2.0], [5.0, 3.0], [0.0, 3.0]]);
+    let r = swept_volume(
+        &bit,
+        &Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 1.0,
+        },
+    );
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("screwed")),
+        "{r:?}"
+    );
+}
