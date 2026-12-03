@@ -43,6 +43,7 @@ pub use server::NotificationSink;
 pub use server::Server;
 pub use solidcraft_mcp_server::PROTOCOL_VERSION;
 pub use solidcraft_mcp_server::SUPPORTED_VERSIONS;
+pub use tools::ASSISTANT_TOOLS;
 pub use tools::CORE_TOOLS;
 pub use tools::CallContext;
 pub use tools::call_tool;

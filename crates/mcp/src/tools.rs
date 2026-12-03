@@ -63,6 +63,12 @@ fn expect_schema() -> Value {
 pub const CORE_TOOLS: &[&str] =
     &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "pending", "skill_reference"];
 
+/// External-client tools for driving the desktop app's built-in per-tab Assistant.
+/// Unlike CAD commands, these are not in the engine command registry (so `find_commands`
+/// never discovers them); they are listed alongside [`CORE_TOOLS`] when bridged to the
+/// desktop app for external MCP clients.
+pub const ASSISTANT_TOOLS: &[&str] = &["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"];
+
 /// Every tool, with its JSON schema, as the server has them by default. The same list serves the
 /// headless and the bridged backend.
 pub fn tool_definitions() -> Vec<Value> {

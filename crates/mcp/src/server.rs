@@ -23,7 +23,7 @@ use crate::backend::{Backend, DesignState};
 use crate::options::Options;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tools::call_tool_with;
-use crate::tools::{CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
+use crate::tools::{ASSISTANT_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
 
 /// Maximum number of resource URIs a single MCP session may subscribe to simultaneously.
 pub const MAX_RESOURCE_SUBSCRIPTIONS: usize = 256;
@@ -449,7 +449,8 @@ impl Tools for Agent {
         self.listed = self.options();
         let mut tools = tool_definitions_with(self.listed);
         if self.listed.core_tools {
-            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n)));
+            let include_assistant = self.backend.has_ui() && !self.listed.in_app_assistant;
+            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
         }
         // Every installed, enabled plugin's entries, read afresh: a plugin turned off or removed
         // since the last listing is gone from this one.
