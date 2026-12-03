@@ -785,6 +785,51 @@ impl Body {
         }
     }
 
+    /// [`Body::from_record`] of a record whose uses `bare` (each `(face, loop, position)`,
+    /// sorted) carry no pcurve of their own: the kernel makes their trims, as it makes every trim
+    /// it needs (`to_kernel_with_bare_uses`).
+    ///
+    /// # Errors
+    /// As [`Body::from_record`]; [`Error::Record`] for `bare` not sorted.
+    pub fn from_record_bare(
+        record: &Record,
+        trusted: bool,
+        bare: &[(u32, u32, u32)],
+    ) -> Result<(Body, Order)> {
+        let mut out = None;
+        let mut refusal = None;
+        let made =
+            run(
+                "brep::to_kernel",
+                |k| match solidcore_convert::brep::to_kernel_with_bare_uses(
+                    k, record, trusted, bare,
+                ) {
+                    Ok((b, order)) => {
+                        out = Some(order);
+                        Ok(Some(b))
+                    }
+                    Err(Unsupported::Kernel(e)) => Err(e),
+                    Err(e) => {
+                        refusal = Some(refused(e));
+                        Ok(None)
+                    }
+                },
+            );
+        if let Some(e) = refusal {
+            return Err(e);
+        }
+        match (made?, out) {
+            (Some(b), Some(order)) => {
+                let body = Body::new(b);
+                if trusted {
+                    body.lock().set_trusted_record();
+                }
+                Ok((body, order))
+            }
+            _ => Err(Error::Exception),
+        }
+    }
+
     /// This body as the record in canonical order ([`to_record`]), and the kernel entity each
     /// record face, edge and vertex is. The kernel gives every use on a face its UV trim first,
     /// which is why the body is edited.
