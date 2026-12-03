@@ -4428,8 +4428,12 @@ fn coil_quarter_disk_on_the_top_end_with_a_picked_rim_cuts_and_reopens() {
         let errors: Vec<String> = session.model.results.iter().filter_map(|r| r.error.clone()).collect();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(session.model.state().bodies.len(), 1);
-        let removed = PI * 25.0 * 100.0 - volume(session);
-        assert!(rel(removed, 200.0 * PI) < 1e-3, "removed {removed}, expected {}", 200.0 * PI);
+        // Reference values, derived by hand: the shaft is a cylinder of radius 5 and height 100
+        // (2500 pi mm3), and the cut removes 200 pi mm3.
+        const SHAFT: f64 = 7853.981633974483;
+        const REMOVED: f64 = 628.3185307179587;
+        let removed = SHAFT - volume(session);
+        assert!(rel(removed, REMOVED) < 1e-3, "removed {removed}, expected {REMOVED}");
     }
 }
 
