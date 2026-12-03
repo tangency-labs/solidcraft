@@ -2704,6 +2704,48 @@ pub const MIXED_CORNER_OF_FOUR_EDGES: &str = "a convex and a concave round meeti
 pub const MIXED_CORNER_RAILS_CROSS: &str =
     "a corner whose edges differ in convexity, where the rails cross, is not supported (#2256)";
 
+/// Refusal comment when two adjacent rounds of one convexity meet at a four-edge vertex
+/// whose side faces meet a step face rather than joining tangentially (no corner patch is
+/// built for adjacent `NByTwo` edges).
+pub(crate) const ADJACENT_FOUR_EDGES_STEP_CORNER: &str = "two rounds side by side round a vertex \
+    of four edges would meet in a step there, a corner that is not built yet; round only one of \
+    the two edges";
+
+impl FilletCorner {
+    /// Whether this corner is a four-edge `NByTwo` `Turn` (not a `Join`, `Mixed`, or `End`)
+    /// whose two blended edge uses are adjacent in the vertex ring (`(found1 + found2) % 2 != 0`),
+    /// which `make_nx2_corner_topology` cannot build (`CornerShape::AdjacentBlendedEdges`).
+    pub(crate) fn is_adjacent_four_edge_step_corner(&self) -> bool {
+        if self.kind != FilletCornerKind::NByTwo {
+            return false;
+        }
+        if !self.blend.is_some_and(|b| {
+            b.event == BlendCornerEvent::Turn
+                && b.turn == crate::blend::blend_corner::BlendTurn::Mitre
+        }) {
+            return false;
+        }
+        let (Some(solver_eus), Some(all_eus)) =
+            (self.solver_eus.as_deref(), self.all_eus.as_deref())
+        else {
+            return false;
+        };
+        if all_eus.len() != 4 {
+            return false;
+        }
+        let (Some(&eu1), Some(&eu2)) = (solver_eus.first(), solver_eus.get(1)) else {
+            return false;
+        };
+        let (Some(found1), Some(found2)) = (
+            all_eus.iter().position(|&eu| eu == eu1),
+            all_eus.iter().position(|&eu| eu == eu2),
+        ) else {
+            return false;
+        };
+        (found1 + found2) % 2 != 0
+    }
+}
+
 /// Not upstream (WR-710): whether the filleted edges `edge1` and `edge2` of a 3x2
 /// mixed-convexity corner leave `vertex` along one tangent, within `ang_tol_deg`
 /// degrees and in the same sense. Their common face then closes to a cusp at the

@@ -257,6 +257,9 @@ pub use eval::hole_start;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
+pub use eval::loft_shape::{
+    LoftHandleAt, LoftHandleConnector, LoftHandleEnd, LoftHandleLabel, LoftHandlePoint, LoftHandleSection, LoftHandles, loft_handles,
+};
 pub use eval::map_wire;
 pub use eval::object_height;
 pub use eval::pattern_matrices;
@@ -349,6 +352,12 @@ pub enum DocError {
     /// more: the sketch fails, naming them as the user sees them. `feature` as for `Reselect`.
     #[error("{}", lost_projections_message(feature, links))]
     LostProjections { feature: String, links: Vec<LostProjection> },
+    /// A loft connector's point on a section names a curve or an edge the section no longer has
+    /// (deleted, or no longer part of the section): the loft fails rather than drop the
+    /// connector, and the user moves or removes it (#16528). `connector` and `section` count from
+    /// 0; `what` is the curve or edge, as the user sees it.
+    #[error("loft connector {} has no point on section {}: {what} is not on the section any more; move the connector or remove it", .connector + 1, .section + 1)]
+    LoftConnectorLost { connector: usize, section: usize, what: String },
 }
 
 /// A projection of a sketch whose named face or edge is gone ([`DocError::LostProjections`]).

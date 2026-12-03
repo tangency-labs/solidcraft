@@ -241,6 +241,7 @@ fn stage(s: &Session, cmd: &str, n: usize, v: &Value) -> Result<HoleSeriesStage>
                 Some(_) => req_expr(cmd, v, "cs_angle")?,
             },
             tip_angle: expr(v, "tip_angle"),
+            head_clearance: None,
         },
         other => return Err(at(format!("unknown hole type `{other}`"))),
     };

@@ -1627,6 +1627,171 @@ fn the_top_moves_out() {
     assert!(rel(volume(&b), ABC + 2.0 * 600.0) < 1e-9);
 }
 
+/// A 60 x 20 plate 5 thick (x from -30 to 30, y from -20 to 0) with a bump on its side
+/// y = 0: the cubic Bezier arc on (-10, 0), (-a, 20), (a, 20), (10, 0), which leaves the
+/// side square to it at both ends for `a` = 10 and leaning out over it for `a` = 20. The
+/// bump's wall is one face, an extrusion of the arc.
+fn plate_with_a_bezier_bump(a: f64) -> Body {
+    let line = |a: [f64; 2], b: [f64; 2]| crate::sweep::Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let profile = [
+        line([10.0, 0.0], [30.0, 0.0]),
+        line([30.0, 0.0], [30.0, -20.0]),
+        line([30.0, -20.0], [-30.0, -20.0]),
+        line([-30.0, -20.0], [-30.0, 0.0]),
+        line([-30.0, 0.0], [-10.0, 0.0]),
+        crate::sweep::Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [-10.0, 0.0, 0.0, 1.0],
+                [-a, 20.0, 0.0, 1.0],
+                [a, 20.0, 0.0, 1.0],
+                [10.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        },
+    ];
+    crate::sweep::extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        5.0,
+        0.0,
+        crate::sweep::DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// The bump's wall of `b` ([`plate_with_a_bezier_bump`]) moved `d`: a sound solid of volume
+/// `expected` to within the body's tolerance over the moved wall's `area`, with the plate's
+/// 8 faces, 18 edges and 12 vertices, a face of it through `on`.
+fn bump_moved(b: &Body, d: f64, expected: f64, area: f64, on: [f64; 3]) {
+    let o = order(b);
+    let wall = through(b, &o, [0.0, 15.0, 2.5]);
+    offset_faces(b, &o, &[wall], d).unwrap_or_else(|e| panic!("moved {d}: {e:?}"));
+    let slack = b.tolerance().unwrap() * area;
+    let measured = volume(b);
+    assert!(
+        (measured - expected).abs() <= slack + 1e-9 * expected,
+        "moved {d}: {measured} vs {expected} within {slack}"
+    );
+    assert_eq!(b.counts().unwrap(), [8, 18, 12], "moved {d}");
+    assert!(b.is_manifold_solid().unwrap());
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "moved {d}: {}", report.text);
+    let o = order(b);
+    let nearest = (0..o.faces.len())
+        .filter_map(|i| b.face_distances(&o, i, &[on]).unwrap()[0])
+        .fold(f64::INFINITY, f64::min);
+    assert!(nearest <= b.tolerance().unwrap(), "moved {d}: {nearest}");
+}
+
+/// #9347: the bump's wall of [`plate_with_a_bezier_bump`] moved out 0.5, out 3 and in 2. Its
+/// offset has no closed form (the parallel of a Bezier arc), so the moved face stands on the
+/// certified net of that offset, and the result is proved a solid like any other (it was
+/// refused: the volume's sign has no proof on a face left on the implicit offset surface).
+///
+/// The section is the plate, 1200, and the area under the arc, the integral of y x' with
+/// y = 60 t (1 - t) and x' = 120 t (1 - t): 7200 / 30 = 240. The arc turns by pi (from +y to
+/// -y) and is square to the side y = 0 at both ends, so its parallel at d ends on that side
+/// too, and the strip between them has the area L d + pi d^2 / 2 (d < 0: taken away), L the
+/// arc's length: B' = (120 t (1 - t), 60 (1 - 2 t)) and (1 - 2 t)^2 + 4 t^2 (1 - t)^2 =
+/// (1 - 2 t + 2 t^2)^2, so |B'| = 60 (1 - 2 t + 2 t^2) and L = 60 (1 - 1 + 2 / 3) = 40. Moving
+/// in, 2 stays below the arc's least radius of curvature, 7.5 at its middle (|B'| = 30,
+/// |B''| = 120 across it). The net lies within the body's tolerance of the parallel, over a
+/// wall of area (L + pi |d|) 5 at most. The wall keeps its neighbours: 8 faces, 18 edges, 12
+/// vertices. Its middle moves from (0, 15) to (0, 15 + d).
+#[test]
+fn a_spline_wall_between_planes_moves_onto_its_parallel() {
+    all_fixes();
+    let (h, length) = (5.0, 40.0);
+    for d in [0.5, 3.0, -2.0] {
+        let b = plate_with_a_bezier_bump(10.0);
+        assert!(rel(volume(&b), 1440.0 * h) < 1e-9, "{}", volume(&b));
+        let expected = h * (1440.0 + length * d + 0.5 * PI * d * d);
+        let area = (length + PI * d.abs()) * h;
+        bump_moved(&b, d, expected, area, [0.0, 15.0 + d, 2.5]);
+    }
+}
+
+/// #9347: the same with the arc on (-10, 0), (-20, 20), (20, 20), (10, 0), which leans out
+/// over the side y = 0 at both ends (its end tangents (-+1, 2) / sqrt 5), as the reported
+/// wall does: moved out 1 its parallel runs into the side before its end and is cut there;
+/// moved in 1 it ends 1 / sqrt 5 above the side and the wall is continued along its end
+/// tangent down to it (the kernel's extension of a surface is ruled). The moved face then
+/// reaches past the surface it was moved onto, and was taken for a face that had not moved.
+///
+/// The section is the plate, 1200, and the area under the bump's boundary, the integral of
+/// y dx along it (Green's theorem, the boundary run from left to right over the bump). On
+/// the parallel O = B + d N, with B' = (-30 (1 - t)^2 + 240 t (1 - t) - 30 t^2,
+/// 60 (1 - 2 t)), B'' = (300 (1 - 2 t), -120), N the unit normal B' turned a quarter turn
+/// counter-clockwise, and O' = B' (1 - d k), k = (B' x B'') / |B'|^3 (negative: the arc
+/// turns clockwise). Moved out, the parallel is cut at the two parameters where its height
+/// is 0, found by bisection (the height is negative at the ends, where N points down, and
+/// positive at t = 0.1 and 0.9). Moved in, each straight
+/// continuation runs from height y = |d| / sqrt 5 to the side with slope 2, half as far
+/// along x as it falls, back under the arc: -y^2 / 4 each. At d = 0 the integral is
+/// 60 (-30 / 20 + 240 / 30 - 30 / 20) = 300. The arc's least radius of curvature is about
+/// 7.5 (near t = 0.2 and 0.8), far above the move. The wall's area is at most its length at
+/// d = 0 (below the control polygon's 22.4 + 40 + 22.4) plus pi |d| per unit turned, times 5.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel() {
+    all_fixes();
+    let h = 5.0;
+    let d1 = |t: f64| {
+        let s = 1.0 - t;
+        (
+            -30.0 * s * s + 240.0 * t * s - 30.0 * t * t,
+            60.0 * (1.0 - 2.0 * t),
+        )
+    };
+    let arc_y = |t: f64| 60.0 * t * (1.0 - t);
+    let parallel = |d: f64| {
+        move |t: f64| {
+            let (x1, y1) = d1(t);
+            let (x2, y2) = (300.0 * (1.0 - 2.0 * t), -120.0);
+            let speed = x1.hypot(y1);
+            let k = (x1 * y2 - y1 * x2) / (speed * speed * speed);
+            // (O_y, O_x')
+            (arc_y(t) + d * x1 / speed, x1 * (1.0 - d * k))
+        }
+    };
+    let under = |d: f64, from: f64, to: f64| {
+        let o = parallel(d);
+        integral(from, to, |t| {
+            let (y, dx) = o(t);
+            y * dx
+        })
+    };
+    assert!(rel(under(0.0, 0.0, 1.0), 300.0) < 1e-12);
+    for d in [1.0, -1.0] {
+        let bump = if d > 0.0 {
+            let o = parallel(d);
+            let (mut below, mut above) = (0.0, 0.1);
+            for _ in 0..60 {
+                let mid = 0.5 * (below + above);
+                if o(mid).0 < 0.0 {
+                    below = mid;
+                } else {
+                    above = mid;
+                }
+            }
+            // the arc is its own mirror image in x = 0: the other cut is at 1 - t
+            under(d, above, 1.0 - above)
+        } else {
+            under(d, 0.0, 1.0) - 2.0 * (d * d / 5.0) / 4.0
+        };
+        let b = plate_with_a_bezier_bump(20.0);
+        assert!(rel(volume(&b), 1500.0 * h) < 1e-9, "{}", volume(&b));
+        let area = (85.0 + 2.0 * PI * d.abs()) * h;
+        bump_moved(&b, d, h * (1200.0 + bump), area, [0.0, 15.0 + d, 2.5]);
+    }
+}
+
 /// #18301 (stress corpus S0561): a frustum r 25 at z = 0 to r 10 at z = 50 (its side falls
 /// 0.3 per mm), with a blind hole r 1.2 from z = 40 up through the top, its axis 6.5 out on
 /// +X (it reaches r 7.7). The top moved up 8 meets the extended side at r 25 - 0.3 * 58 = 7.6,
@@ -7553,6 +7718,56 @@ fn a_circle_to_rectangle_loft_shells_open_at_both_ends() {
     }
 }
 
+/// #25015: a 0.48 cube on a 1000 x 200 plate turned 45 degrees about its vertical axis, its +X
+/// corner 0.00001 past the plate's +X edge, shelled closed at 0.24, half the cube's width. The
+/// issue's part is a 1000 x 200 x 1 plate split at z = 0.5, the upper part shelled; the same
+/// slab built 0.5 thick is the control. Either way the body is a 1000 x 200 x 0.5 slab with
+/// the cube on it: at that wall the cube holds no cavity (#22783), and the void is the slab
+/// inset by the wall, 999.52 x 199.52 x 0.02 = 3988.484608, so the shell is 100000.110592 -
+/// 3988.484608 = 96011.625984 (the corner past the edge adds about 5e-11). The cube's bottom
+/// corner is the slab's top-edge vertex: the inner offset's source, the slab with the cube cut
+/// off, has no vertex there, and the shell's inset of the slab's top no vertex 0.24 off it.
+/// The shell proves its result a valid solid.
+#[test]
+fn a_slab_with_a_turned_pad_overhanging_its_edge_shells_split_or_not() {
+    use crate::boolean::{boolean, BooleanOp};
+    use crate::split::{split_body, Tool};
+    let slab = |bottom: f64, height: f64| {
+        let plate = make_box([-500.0, -100.0, bottom], [1000.0, 200.0, height]).unwrap();
+        let pad = make_box([499.420_598_745_030_4, -0.24, 1.0], [0.48, 0.48, 0.48]).unwrap();
+        let pivot = [499.660_598_745_030_4, 0.0, 1.0];
+        let (c, s) = (
+            std::f64::consts::FRAC_1_SQRT_2,
+            std::f64::consts::FRAC_1_SQRT_2,
+        );
+        pad.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [pivot[0] - pivot[0] * c, -pivot[0] * s, 0.0, 1.0],
+        ])
+        .unwrap();
+        boolean(plate, pad, BooleanOp::Union).unwrap().unwrap()
+    };
+    let tool = Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0, 0.0, 0.5],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-1000.0, 1000.0], [-1000.0, 1000.0]],
+    };
+    // the issue's: the part in front of the plane, z > 0.5
+    let (_, split) = split_body(&slab(0.0, 1.0), &tool).unwrap().unwrap();
+    let want = 100_000.110_592 - 999.52 * 199.52 * 0.02;
+    for (name, part) in [("split", split), ("unsplit", slab(0.5, 0.5))] {
+        let o = part.own_order();
+        shell(&part, &o, &[], -0.24).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let got = volume(&part);
+        assert!(rel(got, want) < 1e-8, "{name}: {got} vs {want}");
+    }
+}
+
 /// A pipe r 20 along x from -120 to 120 with a branch r 8 up the z axis to z = 75, united,
 /// the junction chord-rounded 3, shelled 2 in open at both pipe ends and the branch's top
 /// (#20446). The round's skin was interpolated as an open strip, so its ring kinked across its
@@ -7642,4 +7857,84 @@ fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
         lo < got && got < hi,
         "volume {got:.4} outside [{lo:.4}, {hi:.4}] (sharp tee shelled {sharp:.4})"
     );
+}
+
+/// #24852: the inset circle no longer reaches the opening. The cavity boundary is
+/// the radius-t circle about the original edge followed by the circle of radius r-t.
+#[test]
+#[allow(clippy::disallowed_methods)] // independent closed-form oracle
+fn a_round_ended_plate_shells_past_its_opening_mitre() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let c: f64 = 2.8125;
+    let r: f64 = 12.8125;
+    let theta = 12.5_f64.atan2(c);
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [45.0, 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [45.0, 0.0, 0.0],
+            end: [45.0, 25.0, 0.0],
+        },
+        Curve::Line {
+            start: [45.0, 25.0, 0.0],
+            end: [0.0, 25.0, 0.0],
+        },
+        Curve::Arc {
+            center: [c, 12.5, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: PI - theta,
+            end: PI + theta,
+        },
+    ];
+    let integral = |a: f64, y: f64| (y * (a * a - y * y).sqrt() + a * a * (y / a).asin()) / 2.0;
+    let section = 45.0 * 25.0 + r * r * (c / r).acos() - c * (r * r - c * c).sqrt();
+    // Below the loss of the mitre, retain the old result. Above it, both
+    // symmetric openings need the edge tube, including its two end-plane cuts.
+    for opening in [0.0_f64, 25.0] {
+        for t in [0.2, 0.375, 0.75, 1.5, 3.0] {
+            let body = extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                27.5,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let o = order(&body);
+            let open = face(&body, &o, |b| {
+                (b.min().y - opening).abs() < 1e-8 && (b.max().y - opening).abs() < 1e-8
+            });
+            shell(&body, &o, &[open], -t)
+                .unwrap_or_else(|error| panic!("opening {opening}, wall {t}: {error:?}"));
+            assert!(body.is_manifold_solid().unwrap());
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "opening {opening}, wall {t}: {}",
+                report.text
+            );
+            let inner_r = r - t;
+            let cavity = if t < r - 12.5 {
+                (25.0 - t) * (45.0 - t - c) + integral(inner_r, 12.5 - t) - integral(inner_r, -12.5)
+            } else {
+                let join_y = 12.5 * t / r;
+                (45.0 - t) * join_y - integral(t, join_y)
+                    + (25.0 - t - join_y) * (45.0 - t - c)
+                    + integral(inner_r, 12.5 - t)
+                    - integral(inner_r, join_y - 12.5)
+            };
+            let expected = 27.5 * section - (27.5 - 2.0 * t) * cavity;
+            let got = volume(&body);
+            assert!(
+                rel(got, expected) < 1e-8,
+                "opening {opening}, wall {t}: {got} vs {expected}"
+            );
+        }
+    }
 }
