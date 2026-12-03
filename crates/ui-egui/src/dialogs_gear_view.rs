@@ -591,6 +591,24 @@ pub fn rows(
     input: &mut usize,
     hover: &mut Option<(usize, Sel)>,
 ) -> bool {
+    if k.group.is_none() && k.sketch.is_none() && k.items.is_empty() {
+        let label = if k.quick.is_some() { "ui.gear_quick.from_sketch" } else { "ui.gear_quick.from_dimensions" };
+        let switch = ui_kit::button(ui, app.tr(label), ui_kit::Button::Normal);
+        solidcraft_ui_registry::publish_target("gear:quick:mode", switch.rect);
+        if switch.clicked() {
+            k.quick = if k.quick.is_some() { None } else { Some(Box::default()) };
+            k.seen = None;
+            for row in inputs.iter_mut() {
+                row.items.clear();
+            }
+            *input = 0;
+        }
+    }
+    if let Some(q) = &mut k.quick {
+        let t = Tokens::get();
+        let room = (ui.clip_rect().bottom() - ui.cursor().top() - t.space_12).max(t.control_height * 2.0);
+        return egui::ScrollArea::vertical().id_salt("gear_quick_fields").max_height(room).show(ui, |ui| q.rows(app, ui, k.group.is_some())).inner;
+    }
     let mut enter = false;
     if *input == 0 {
         dg::sync_picks(app, k, inputs);

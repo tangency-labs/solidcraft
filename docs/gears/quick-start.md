@@ -1,5 +1,16 @@
 # Quick start: a spur pair in two minutes
 
+## Make a gear by dimensions
+
+Open **Model › Create › Gears**. If the sketch controls are showing, select **Create by dimensions**.
+Choose a gear type, enter its dimensions, and select **OK**. The result is one Gears feature in History. Double-click it to change the
+dimensions. **Rack and pinion** makes both bodies at the same module and pressure angle.
+
+For a drivetrain that follows existing geometry, choose **Use sketch geometry** and follow the
+steps below.
+
+## Make a spur pair from a sketch
+
 You will draw two touching circles, turn them into two meshing spur gears, and get an assembly
 where turning one gear turns the other.
 
@@ -20,8 +31,8 @@ mesh because the circles touch.
 
 ## 2. Open Gears and pick the circles
 
-Click **Model › Create › Gears**. The panel opens on its **Gears** tab, with the type list set to **Spur** and a short
-guide.
+Click **Model › Create › Gears**, then **Use sketch geometry** if the dimensions form is showing.
+The **Gears** tab sets the type list to **Spur** and shows a short guide.
 
 ![The empty dialog: Type, New gear, the status line and the three-step guide](img/w1-01-empty.png)
 

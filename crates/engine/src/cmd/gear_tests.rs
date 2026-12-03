@@ -2133,3 +2133,21 @@ fn gear_sets_are_built_in_data_not_a_missing_plugin() {
     let gears = listed["plugins"].as_array().unwrap().iter().find(|p| p["plugin"] == owner).cloned().unwrap_or_default();
     assert_eq!((&gears["status"], &gears["read_only"], &gears["name"]), (&json!("ready"), &json!(false), &json!("Gear Generator")), "{listed}");
 }
+
+#[test]
+fn rack_and_pinion_rebuilds_from_dimensions_in_place() {
+    let mut s = Session::default();
+    let made = run(&mut s, "gear.create", json!({"type": "rack", "rack_pinion": true, "module": 2, "teeth": 20, "rack_teeth": 10, "face_width": 8}));
+    let group = made["group"].as_u64().unwrap();
+    assert_eq!(made["bodies"].as_array().unwrap().len(), 2);
+    assert!((fact(&made, "length") - 20.0 * std::f64::consts::PI).abs() < 1e-8);
+    assert_eq!(s.doc.features.len(), 1);
+    let before = centre(&mut s, &made["bodies"][1]);
+    assert!((before[2] - 4.0).abs() < 1e-6, "{before:?}");
+    let changed = run(&mut s, "gear.update", json!({"group": group, "rack_teeth": 12, "face_width": 12}));
+    assert_eq!(changed["group"], group);
+    assert!((fact(&changed, "length") - 24.0 * std::f64::consts::PI).abs() < 1e-8);
+    assert_eq!(s.doc.features.len(), 1);
+    let after = centre(&mut s, &changed["bodies"][1]);
+    assert!((after[2] - 6.0).abs() < 1e-6, "{after:?}");
+}

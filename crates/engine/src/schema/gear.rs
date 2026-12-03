@@ -1296,6 +1296,9 @@ pub struct GearParams {
     /// Rack: teeth along it (default 10).
     #[serde(default)]
     pub rack_teeth: Option<u32>,
+    /// Rack: build a matching spur pinion with `teeth` teeth. Default: the rack alone.
+    #[serde(default)]
+    pub rack_pinion: Option<bool>,
     /// Rack: from the pitch line to the back in mm (default 3 modules).
     #[serde(default)]
     pub rack_height: Option<f64>,

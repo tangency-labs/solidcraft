@@ -1681,3 +1681,55 @@ fn a_bevel_pair_says_when_its_block_makes_it_spiral() {
     // An expression is shown as typed.
     assert_eq!(block_bevel(&Block { helix: "d9 / 2".into(), ..Block::default() }, 0, 0, "").unwrap().helix, "d9 / 2");
 }
+
+#[test]
+fn quick_gear_starts_on_an_empty_design_and_reopens_from_its_feature() {
+    let mut app = app();
+    let (g, inputs) = opened(&mut app);
+    let p = request(&app, &g, &inputs).expect("Gears can create from numbers with no sketch or selection");
+    assert_eq!(p["type"], "spur");
+    assert_eq!(p["teeth"], 20);
+    assert!(p.get("sketch").is_none() && p.get("items").is_none());
+    let made = app.session.execute("gear.create", &p).unwrap();
+    let group = made["group"].as_u64().unwrap();
+    assert_eq!(made["bodies"].as_array().unwrap().len(), 1);
+    assert_eq!(app.session.doc.features.len(), 1);
+
+    open_set(&mut app, group).unwrap();
+    let edited = gear(&app);
+    let d = app.dialog.as_ref().unwrap();
+    assert!(commands(&app, &edited, &d.inputs, &d.extra).unwrap().is_empty());
+}
+
+#[test]
+fn quick_gear_all_presets_build_solid_bodies_from_the_form() {
+    let cases = [
+        ("spur", "spur", 1),
+        ("helical", "helical", 1),
+        ("herringbone", "herringbone", 1),
+        ("bevel", "bevel", 2),
+        ("worm", "worm", 1),
+        ("sprocket", "sprocket", 1),
+        ("rack", "rack", 1),
+        ("pinion", "spur", 1),
+        ("rack_pinion", "rack", 2),
+    ];
+    for (i, (preset, kind, count)) in cases.iter().enumerate() {
+        let mut app = app();
+        let (mut g, inputs) = opened(&mut app);
+        g.quick = Some(Box::new(QuickGear::new(i)));
+        let p = request(&app, &g, &inputs).unwrap();
+        assert_eq!(p["ui"]["quick_gear"], *preset);
+        assert_eq!(p["type"], *kind);
+        assert!(p.get("sketch").is_none());
+        let made = app.session.execute("gear.create", &p).unwrap_or_else(|error| panic!("{preset}: {error}"));
+        assert_eq!(made["bodies"].as_array().unwrap().len(), *count, "{preset}: {made}");
+        for body in made["bodies"].as_array().unwrap() {
+            let measurement = app.session.execute("inspect.center_of_mass", &json!({"bodies": [body]})).unwrap();
+            assert!(measurement["volume"].as_f64().is_some_and(|v| v > 0.0), "{preset}: {measurement}");
+        }
+        assert_eq!(app.session.doc.features.len(), 1, "{preset}");
+        app.session.execute("edit.undo", &json!({})).unwrap();
+        assert!(app.session.doc.features.is_empty(), "{preset}");
+    }
+}

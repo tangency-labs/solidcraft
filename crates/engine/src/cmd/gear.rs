@@ -69,7 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              module? (mm) | diametral_pitch?; teeth?, teeth2? (mate or planet), ring_teeth?, planets?; pressure_angle?, helix_angle? (deg, sign = hand); \
              profile_shift?, profile_shift2?; rack?: iso53_a|iso53_b|iso53_c|iso53_d|agma_full_depth|stub|print_fdm, addendum?, dedendum?, root_radius? (coefficients); \
              backlash? (mm); face_width?; center_distance? (pair: gear 2's shift reaches it); shaft_angle?, spiral_angle? (deg); offset?, ring_diameter? (hypoid, mm), hand?: left|right (hypoid pinion); \
-             starts?, worm_diameter?, worm_length? (worm); rim?; rack_teeth?, rack_height?; pins?, pin_circle?, pin_diameter?, eccentricity? (cycloidal drive); \
+             starts?, worm_diameter?, worm_length? (worm); rim?; rack_teeth?, rack_height?, rack_pinion? (rack plus a matching spur pinion); pins?, pin_circle?, pin_diameter?, eccentricity? (cycloidal drive); \
              bore?, bore2?: {type?: round|keyway|d_flat|hex|square|none, diameter, key_width?, key_depth?, flat?}; hub_diameter?, hub_length?; holes?, hole_diameter?; \
              sprocket: chain?: 04b|05b|06b|08b|10b|12b|16b|20b|24b|ansi25|ansi35|ansi40|ansi50|ansi60|ansi80|ansi100|ansi120|custom (chain_pitch?, roller_diameter?, roller_width?, strand_pitch?), \
              strands? (1…4), side_chamfer?; teeth2 > 0 and center_distance? for a pair (even links); pulley: belt?: gt2_2|gt2_3|gt2_5|htd_3m|htd_5m|htd_8m|t2_5|t5|t10|mxl|xl, \
@@ -541,6 +541,7 @@ pub fn spec_of(p: &GearParams) -> std::result::Result<Spec, String> {
     set!(worm_length, p.worm_length);
     set!(rim, p.rim);
     set!(rack_teeth, p.rack_teeth);
+    set!(rack_pinion, p.rack_pinion);
     set!(rack_height, p.rack_height);
     set!(pins, p.pins);
     set!(pin_circle, p.pin_circle);
@@ -785,6 +786,7 @@ fn explicit_params(s: &Spec) -> GearParams {
         worm_length: (s.worm_length > 0.0).then_some(s.worm_length),
         rim: (s.rim > 0.0).then_some(s.rim),
         rack_teeth: Some(s.rack_teeth),
+        rack_pinion: s.rack_pinion.then_some(true),
         rack_height: (s.rack_height > 0.0).then_some(s.rack_height),
         pins: Some(s.pins),
         pin_circle: Some(s.pin_circle),
@@ -2441,6 +2443,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings = plan.warnings.clone();
     let group_name = if !spec.name.trim().is_empty() {
         spec.name.trim().to_string()
+    } else if spec.rack_pinion {
+        "Rack and pinion".to_string()
     } else if spec.train.is_some() {
         "Gear train".to_string()
     } else {

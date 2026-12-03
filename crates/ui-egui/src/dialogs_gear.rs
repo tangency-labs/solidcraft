@@ -40,6 +40,7 @@ use solidcraft_gear::items::{self as gi, ItemKind};
 use crate::SolveApp;
 use crate::dialogs::{Kind, OPS};
 use crate::dialogs_gear_links::{GearItem, Link, Links};
+use crate::dialogs_gear_quick::QuickGear;
 use crate::selection::{AXES, BODIES, CURVES, EDGES, EXTERNAL_POINTS, FACES, POINTS, SKETCH_POINTS, SelInput};
 
 /// Each gear item's colour: its dot on the card, its picked geometry and its outline in the view
@@ -131,6 +132,7 @@ pub(crate) const ADVANCED: [(&str, &str, ValueKind, &str, &str); 4] = [
 pub struct Gear {
     /// The sketch being edited when the dialog opened (it is finished and kept for Edit Sketch).
     pub sketch: Option<u64>,
+    pub(super) quick: Option<Box<QuickGear>>,
     /// Editing this set (its timeline folder): OK updates it.
     pub group: Option<u64>,
     /// The set's request when editing: what the dialog is laid over.
@@ -737,6 +739,7 @@ impl Gear {
 fn new(sketch: Option<u64>) -> Gear {
     Gear {
         sketch,
+        quick: None,
         group: None,
         base: Map::new(),
         legacy: None,
@@ -846,7 +849,15 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     }
     let g = match &app.gear_after_sketch {
         Some(after) => Gear { calc: None, action: None, ..after.dialog.clone() },
-        None => new(None),
+        None => {
+            let mut g = new(app.session.active_sketch);
+            // Keep the default sketch workflow in designs with a drawing to work from.
+            let has_sketch = app.session.doc.features.iter().any(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }));
+            if g.sketch.is_none() && !has_sketch && app.session.selection.is_empty() {
+                g.quick = Some(Box::default());
+            }
+            g
+        }
     };
     Some((Kind::Gear(g), inputs()))
 }
@@ -962,6 +973,12 @@ pub fn for_set(set: &solidcraft_engine::schema::gear::GearSet) -> Gear {
     crate::dialogs_gear_items::positional_ids(&mut r);
     let mut g = new(set.sketch);
     g.group = Some(set.group);
+    if let Some(q) = QuickGear::restored(&set.request) {
+        g.quick = Some(Box::new(q));
+        g.original = Some(comparable(&set.request));
+        g.base = r;
+        return g;
+    }
     g.assembly = r.get("assembly").and_then(Value::as_bool) == Some(true);
     g.equations = r.get("tooth_curves").and_then(Value::as_str) == Some("equations");
     for (key, _, kind, _, _) in ADVANCED {
@@ -1198,6 +1215,7 @@ pub(crate) fn thing_of(app: &SolveApp, sel: &Sel) -> Option<gi::Thing> {
 /// A new gear of the chosen type, made the active one: picks go to it (the Geometry input is
 /// emptied for its picks).
 pub(crate) fn new_gear(k: &mut Gear, inputs: &mut [SelInput]) {
+    k.quick = None;
     k.items.push(GearItem::new(k.new_type()));
     let i = k.items.len() - 1;
     k.active = Some(i);
@@ -1471,6 +1489,21 @@ fn output(app: &SolveApp, k: &Gear, inputs: &[SelInput], p: &mut Map<String, Val
 /// The parameters that make the set as the dialog holds it (the whole of it, when editing: the
 /// set's request with the dialog's keys laid over it).
 pub(crate) fn request(app: &SolveApp, k: &Gear, inputs: &[SelInput]) -> Result<Value, String> {
+    if let Some(q) = &k.quick {
+        let next = q.request(app)?;
+        if k.group.is_none() {
+            return Ok(next);
+        }
+        let mut whole = k.base.clone();
+        for key in ["only", "bore", "face_width", "worm_diameter", "worm_length"] {
+            // These fields can become absent when switching which member is built.
+            whole.remove(key);
+        }
+        if let Some(fields) = next.as_object() {
+            whole.extend(fields.clone());
+        }
+        return Ok(Value::Object(whole));
+    }
     let mut p = Map::new();
     if k.legacy.is_some() {
         // An old set: kept as it was, with its output settings as the dialog has them.
