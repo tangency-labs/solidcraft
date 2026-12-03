@@ -36,6 +36,9 @@ mod continuity_order;
 mod coplanar_tests;
 mod corner_g2;
 mod curvature_comb;
+pub mod datum;
+#[cfg(test)]
+mod datum_tests;
 mod delete_face;
 mod distance;
 pub mod dogbone;
@@ -656,6 +659,7 @@ pub use route::split_body;
 pub use route::split_body_by_faces;
 pub use route::split_body_by_sheet_where_it_cuts;
 pub use route::split_faces;
+pub use route::split_faces_where_crossed;
 pub use route::split_faces_with_map;
 pub use route::trim_keep;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
@@ -895,6 +899,10 @@ pub enum KernelError {
     /// largest wall that works where the kernel names one. The same words as an invalid input.
     #[error("invalid input: {}", fold_words(.op, .largest))]
     WallFolds { op: String, largest: Option<f64> },
+    /// A datum construction the inputs do not allow (parallel planes, a curve that is not a
+    /// circle, ...), as solidcore-ops states it: the caller words it for the construct asked.
+    #[error("invalid input: {0}")]
+    Datum(solidcore_ops::datum::DatumRefusal),
 }
 
 /// The words of [`KernelError::WallFolds`] after "invalid input: ".

@@ -98,6 +98,14 @@ const NO_READ_BACK: &[&str] = &[];
 /// `cone-wall-side-edge-bulging-into-its-gap.step` (#25655) and
 /// `cone-wall-starting-at-a-vertex-coarse-tolerance.step` (#25698) are new: a drafted cone wall
 /// whose whole-turn form's seam is turned into its face's gap.
+/// A vertex at the end of an edge that lies off a face now covers its gap from that face at the
+/// check's factor for a vertex, a quarter of its tolerance (solidcore#3508), so the widest such
+/// vertex sets line #8, the uncertainty, and nothing else moves:
+/// `cylinder_rim_off_its_wall.step` 6.000000000056722e-4 -> 1.1999999999972033e-3 (which now
+/// reads without the Vertex/Face Bad Gaps it needed repair for) and
+/// `tube_patch_shorter_than_its_face.step` 0.015000000000002345 -> 0.03000000000000469.
+/// `rounded-cube-conic-corners.step` keeps #431's digest: on top of #431's remeasured edges and
+/// vertices, solidcore#3508 leaves its export byte-identical.
 /// Entries whose export's bytes differ only on macOS's math functions, beside the pinned values
 /// above: the reader's seam split now lands on the edge's own knot, and the pcurves made beside it
 /// carry macOS libm's rounding for these fixtures (on Linux the split solves within the export's
@@ -183,7 +191,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/washer.step", "490ba83889e1002f"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "7455340237d821cc"),
     ("tests/step-regressions/block_edge_off_its_face.step", "8e25cc9a701de87d"),
-    ("tests/step-regressions/cylinder_rim_off_its_wall.step", "e07c2fdbef7cc0c6"),
+    ("tests/step-regressions/cylinder_rim_off_its_wall.step", "87df449c1ae0a37d"),
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "8f0205848faca50c"),
     ("tests/step-regressions/cylinder_spline_rims.step", "ed34ee7908eddf1d"),
     ("tests/step-regressions/hole_round_revolved.step", "260e07ac4dec005d"),
@@ -197,7 +205,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/torus_patch_and_rest.step", "a82c8cbad7038460"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6b2f15c1dc602029"),
     ("tests/step-regressions/torus_ring_flat_one_loop.step", "ded747bda316bbb6"),
-    ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "d4d26d8feb9acc2e"),
+    ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "fb3871bc4126a806"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1f1c703470962d5e"),
     ("(assembly)", "45b6ef6cf64529e2"),
 ];
@@ -267,6 +275,13 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     if name == "solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step" {
         assert_eq!(digest(&bytes), "5545d4ee93431803", "{name}: fixed input export changed");
         return Some("ca6fc53bccb81942".to_string());
+    }
+    // `cylinder_rim_off_its_wall.scbrep` is the record read before solidcore#3508 covered its
+    // vertices' gaps from their faces: the writer stays byte-identical on it, while `DIGESTS` pins
+    // the live Linux digest, whose only change is line #8, the uncertainty.
+    if name == "tests/step-regressions/cylinder_rim_off_its_wall.step" {
+        assert_eq!(digest(&bytes), "e07c2fdbef7cc0c6", "{name}: fixed input export changed");
+        return Some("87df449c1ae0a37d".to_string());
     }
     Some(digest(&bytes))
 }

@@ -1240,7 +1240,7 @@ fn validate_kind(runtime: &RuntimeManifest, entry: &Entry) -> Result<()> {
                 (1..=16).contains(&bytes.len())
                     && bytes.first().copied().is_some_and(is_alnum)
                     && bytes.last().copied().is_some_and(is_alnum)
-                    && bytes.iter().all(|&c| is_alnum(c) || c == b'_')
+                    && bytes.iter().all(|&c| is_alnum(c) || matches!(c, b'_' | b'-'))
             };
             if entry.extensions.is_empty() || entry.extensions.len() > MAX_EXTENSIONS || !entry.extensions.iter().all(|e| valid(e) && seen.insert(e))
             {
