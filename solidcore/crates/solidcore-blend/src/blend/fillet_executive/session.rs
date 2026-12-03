@@ -8013,6 +8013,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                                 |&(curve_j, _, _), t| curve_j.evaluate_point(k, t),
                                 || sample_off_face(k, self.target, *face_a, p),
                             )?;
+                            let foot_p = e;
                             let FootOnRun::Found { point: e, .. } = foot_r else {
                                 continue;
                             };
@@ -8062,9 +8063,12 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                             // the solvers' tolerance refuses. Bands overlapping by less than
                             // `apart` (ten tolerances) are not bands that only touch: the
                             // trim of their faces leaks there, so only an overlap within the
-                            // tolerance passes.
+                            // tolerance passes. A sample within `apart` of band `b`'s run is
+                            // rail `a` running along it: band `a` then covers band `b` across its
+                            // whole width (#20532).
+                            let at_edge_b = (p - foot_p).length() <= apart;
                             if from_rail > tol
-                                && from_rail < width - apart
+                                && (at_edge_b || from_rail < width - apart)
                                 && (p - e).length() < width
                                 && !sample_off_face(k, self.target, *face_a, p)?
                             {
