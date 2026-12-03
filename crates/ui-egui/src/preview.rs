@@ -1530,6 +1530,11 @@ fn as_new_body(cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, String
         {
             *op = Value::from("new");
             changed = Some(o);
+            // Whether the body a Join runs to joins too means nothing to a new body, and is
+            // refused there.
+            if let Some(map) = p.as_object_mut() {
+                map.remove("to_body_apart");
+            }
         }
     }
     changed.map(|op| (out, op))

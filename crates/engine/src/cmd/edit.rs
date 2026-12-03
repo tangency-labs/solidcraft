@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::brep::{Loop, OrientedEdge};
 use solidcraft_doc::drawing::{self, Drawing};
-use solidcraft_doc::{Document, Feature, FeatureKind};
+use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
@@ -4052,11 +4052,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Cone { .. }
     ) && params.get("participants").is_none()
         && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
+    // An extrude's explicit All (`all_bodies_touched` with no targets) takes every body it
+    // touches: the old participants are no scope of its, and none are kept.
+    let all_touched = params.get("all_bodies_touched").and_then(Value::as_bool) == Some(true)
+        && params.get("targets").and_then(Value::as_array).is_none_or(|t| t.is_empty());
     if !old.participants.is_empty()
         && !targets_are_participants
         && let Some(parameters) = params.as_object_mut()
     {
-        parameters.entry("participants").or_insert_with(|| json!(old.participants));
+        let kept = if all_touched { json!([]) } else { json!(old.participants) };
+        parameters.entry("participants").or_insert(kept);
     }
     let flange_corners = if matches!(old.kind, FeatureKind::SheetFlange { .. })
         && cid == "sheet.flange"
@@ -4224,13 +4229,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         *sketch = Some(*before);
         *profiles = picked.clone();
     }
-    // An old design's Join To Object keeps the body it runs to apart through an edit (#8151).
-    // An edit that says otherwise (the dialog's choice) changes it. An edit that makes a Join
-    // To Object out of an extrude that had none takes the new rule (#19671): what the old
-    // extent had to say about the body it runs to was about nothing.
-    if let (FeatureKind::Extrude { extent: before, .. }, FeatureKind::Extrude { extent: after, .. }) = (&old.kind, &mut new.kind)
-        && (after.to.is_some() || after.to2.is_some())
+    // A Join To Object keeps its rule for the bodies it runs to through an edit that doesn't
+    // say: an older design's still joins them whatever its targets say (#6424), and one from
+    // before #6424 still leaves them apart (#8151). Either side can run to one: `to`, or the
+    // second side's `to2` (#24929).
+    if let (
+        FeatureKind::Extrude { extent: before, operation: Operation::Join, .. },
+        FeatureKind::Extrude { extent: after, operation: Operation::Join, .. },
+    ) = (&old.kind, &mut new.kind)
         && (before.to.is_some() || before.to2.is_some())
+        && (after.to.is_some() || after.to2.is_some())
         && params.get("to_body_apart").is_none()
     {
         after.to_body_apart = before.to_body_apart;

@@ -2242,7 +2242,6 @@
   "dialog.move_kept_edge": "Kiertää tallennetun särmän tai pinnan ympäri, kunnes valitset toisen akselin.",
   "dialog.new_sketch_hint": "Piirrä tälle piirteelle uusi luonnos: valitse taso tai tasomainen pinta. Luonnoksen viimeistely palaa tänne; jos luonnoksessa on vain yksi profiili, se on valittuna, ja jos niitä on useampia, valitset haluamasi.",
   "dialog.new_sketch_return": "Viimeistele luonnos palataksesi kohtaan {command}",
-  "dialog.no_shown_body": "Ei näkyvää kappaletta muutettavaksi: tuo jokin näkyviin tai valitse Uusi kappale",
   "dialog.pattern_sketch_not_object": "Valitse kappaleita tai piirteitä: luonnos ei ole kumpaakaan. Toista sen käyrät luonnoksen omalla Kuvio- tai Peili-toiminnolla tai pursota se ensin.",
   "dialog.preview_alignment_on_hover": "Esikatsele kohdistus osoitettaessa",
   "dialog.primitive_point_tip": "Piste, joka täyttää X:n, Y:n ja Z:n: napsauta tätä ja napsauta sitten mallin kärkipistettä, särmää tai pintaa, luonnoksen pistettä tai origoa.",

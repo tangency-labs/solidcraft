@@ -2395,7 +2395,6 @@
   "dialog.new_sketch_hint": "Eine neue Skizze für dieses Feature zeichnen: Ebene oder ebene Fläche wählen. „Skizze beenden“ kehrt hierher zurück; hat die Skizze nur ein Profil, ist es ausgewählt, sonst wählen Sie die gewünschten aus.",
   "dialog.new_sketch_return": "Skizze beenden, um zu {command} zurückzukehren",
   "dialog.no_cut_body": "Kein Körper zum Schneiden angehakt: Haken setzen oder eine andere Operation wählen",
-  "dialog.no_shown_body": "Kein sichtbarer Körper zum Ändern vorhanden. Blenden Sie einen Körper ein oder wählen Sie „Neuer Körper“.",
   "dialog.no_shown_body_show_one": "Kein sichtbarer Körper zum Ändern vorhanden. Blenden Sie einen Körper ein.",
   "dialog.pattern_sketch_not_object": "Körper oder Funktionen wählen: Eine Skizze ist keines von beiden. Ihre Kurven mit Muster oder Spiegeln in der Skizze wiederholen oder sie zuerst extrudieren.",
   "dialog.preview_alignment_on_hover": "Vorschau der Ausrichtung bei Hover",

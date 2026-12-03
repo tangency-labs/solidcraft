@@ -1158,10 +1158,10 @@ crates/ui-egui/src/dialogs.rs:Dialog::extrude_target dot
 crates/ui-egui/src/dialogs.rs:FaceSnap::new dot,triangles
 crates/ui-egui/src/dialogs.rs:axis_of cross,dot,normalized
 crates/ui-egui/src/dialogs.rs:box_corner dot
-crates/ui-egui/src/dialogs.rs:dialog_commands dot
 crates/ui-egui/src/dialogs.rs:edge_circle_in dot
 crates/ui-egui/src/dialogs.rs:face_sel_on triangles
 crates/ui-egui/src/dialogs.rs:facing dot
+crates/ui-egui/src/dialogs.rs:feature_commands dot
 crates/ui-egui/src/dialogs.rs:feature_of_face triangles
 crates/ui-egui/src/dialogs.rs:flip_toward_viewer dot
 crates/ui-egui/src/dialogs.rs:is_straight_edge cross,normalized
