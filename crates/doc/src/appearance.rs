@@ -881,6 +881,30 @@ mod tests {
         assert!(doc.appearance_chain(&state, AppearanceTarget::Body("B")).is_err());
     }
 
+    /// An export states each body's physical material (#25169): a placed copy of a component's body
+    /// (a world state's body, named for its placement) the material of the body it places, a body
+    /// with an assignment under its own name that one, and a body of the default material none.
+    #[test]
+    fn painted_bodies_carry_their_definitions_material() {
+        let (mut doc, mut state) = chain_fixture();
+        let mut placed = state.bodies[0].clone();
+        placed.source_name = Some("B".into());
+        placed.name = "B (2)".into();
+        let mut own = placed.clone();
+        own.name = "Moved".into();
+        let mut plain = state.bodies[0].clone();
+        plain.name = "Plain".into();
+        state.bodies.extend([placed, own, plain]);
+        doc.materials.insert("B".into(), "Brass".into());
+        doc.materials.insert("Moved".into(), "Steel".into());
+        let painted = doc.painted(&state);
+        let material = |k: usize| painted.bodies[k].body.material().map(|m| (m.name.clone(), m.density));
+        let brass = Some(("Brass".to_string(), crate::material_density("Brass").unwrap()));
+        assert_eq!([material(0), material(1)], [brass.clone(), brass]);
+        assert_eq!(material(2), Some(("Steel".to_string(), crate::material_density("Steel").unwrap())));
+        assert_eq!(material(3), None);
+    }
+
     #[test]
     fn appearance_chain_of_ten_thousand_body_component_has_four_steps() {
         let (mut doc, mut state) = chain_fixture();

@@ -6748,8 +6748,12 @@ impl Document {
                 b.body = b.body.clone().with_color(c).with_paint(Some(paint));
             }
             // Its physical material, unless it is the default, goes as a STEP material property, so
-            // it comes back on import and another program can weigh the part (#25169).
-            let material = self.body_material(&b.name);
+            // it comes back on import and another program can weigh the part (#25169). A body with
+            // an assignment (or a copy's inherited one) under its own name has that; a placed copy
+            // of a component's body, named for its placement, has its definition body's, as the
+            // look above does.
+            let key = if self.resolved_body_material(&b.name).is_some() { b.name.as_str() } else { b.definition_name() };
+            let material = self.body_material(key);
             let material = (material != DEFAULT_MATERIAL)
                 .then(|| self.material_density(&material).map(|density| solidcraft_kernel::PhysicalMaterial { name: material, density }))
                 .flatten();
