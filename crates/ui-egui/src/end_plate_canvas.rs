@@ -97,11 +97,22 @@ pub struct Canvas {
     edit: Option<(String, String, bool)>,
     /// Keys taken for the sketch before the app's shortcuts saw them.
     keys: Vec<Key>,
-    /// Where the sketch was drawn last frame.
+    /// Where the sketch was drawn last frame, as far as it was visible.
     rect: Option<Rect>,
     /// Why the last typed dimension was refused.
     error: Option<String>,
+    /// The parameters and plate before each finished sketch edit, for Undo; and after each one
+    /// taken back, for Redo.
+    undo: Vec<(Value, bool)>,
+    redo: Vec<(Value, bool)>,
+    /// The parameters and plate the last sketch edit (or step back) left. Anything else changed
+    /// since (a value typed in a field) stops the sketch's Undo, so it never throws that away,
+    /// and the next sketch edit starts the list again.
+    last: Option<(Value, bool)>,
 }
+
+/// At most this many sketch edits go back.
+const KEPT: usize = 64;
 
 /// A length in mm: a number, or an expression without parameters.
 // ponytail: an expression naming a design parameter reads as missing here, so its plate or hole
@@ -221,16 +232,17 @@ fn nearest_edge(section: &[Vec<[f64; 2]>], across: bool, at: f64, along: f64) ->
         .min_by(|e, f| (e - at).abs().total_cmp(&(f - at).abs()))
 }
 
-/// The hole a dimension key `hN.x` / `hN.y` is on (0-based) and whether it is the y.
+/// The hole a dimension key `hN.x`, `hN.y`, `hN.nx`, `hN.ny` is on (0-based) and whether it
+/// measures along y.
 fn hole_key(key: &str) -> Option<(usize, bool)> {
     let (n, axis) = key.strip_prefix('h')?.split_once('.')?;
-    Some((n.parse::<usize>().ok()?.checked_sub(1)?, axis == "y"))
+    Some((n.parse::<usize>().ok()?.checked_sub(1)?, axis.ends_with('y')))
 }
 
 /// The dimensions of the plate being edited: width `w`, height `h`, its edges to the section's
 /// `x0`, `x1`, `y0`, `y1`, the corner chamfer `cor` (when there is one), and each hole's
 /// position `hN.x` / `hN.y` from the nearest section edge its centre lines meet, else from the
-/// nearest plate edge.
+/// nearest plate edge, and `hN.nx` / `hN.ny` to the nearest other hole across and up or down.
 pub fn dims(params: &Value, face: bool, section: &[Vec<[f64; 2]>]) -> Vec<Dim> {
     let Some(p) = plate(params, face) else { return Vec::new() };
     let d = |key: &str, value: f64, from: [f64; 2], to: [f64; 2]| Dim { key: key.into(), value, from, to };
@@ -246,14 +258,36 @@ pub fn dims(params: &Value, face: bool, section: &[Vec<[f64; 2]>]) -> Vec<Dim> {
         out.push(d("cor", p.corner, [p.x0 + c, p.y0], [p.x0, p.y0 + c]));
     }
     let nearer = |at: f64, a: f64, b: f64| if (at - a).abs() <= (b - at).abs() { a } else { b };
-    for (n, h) in holes(params).iter().enumerate() {
+    let all = holes(params);
+    for (n, h) in all.iter().enumerate() {
         let Some(h) = h else { continue };
         let ex = nearest_edge(section, true, h.x, h.y).unwrap_or_else(|| nearer(h.x, p.x0, p.x1));
         let ey = nearest_edge(section, false, h.y, h.x).unwrap_or_else(|| nearer(h.y, p.y0, p.y1));
         out.push(d(&format!("h{}.x", n + 1), (h.x - ex).abs(), [ex, h.y], [h.x, h.y]));
         out.push(d(&format!("h{}.y", n + 1), (h.y - ey).abs(), [h.x, ey], [h.x, h.y]));
+        // To the nearest other hole the section doesn't stand between: across (one off in x)
+        // and up or down (one off in y), centre to centre.
+        let others = all.iter().enumerate().filter_map(|(m, o)| o.filter(|_| m != n)).filter(|o| !crosses(section, [h.x, h.y], [o.x, o.y]));
+        let nearest = |off: &dyn Fn(&Hole) -> f64| {
+            others.clone().filter(|o| off(o).abs() > 1e-6).min_by(|a, b| (a.x - h.x).hypot(a.y - h.y).total_cmp(&(b.x - h.x).hypot(b.y - h.y)))
+        };
+        if let Some(o) = nearest(&|o| o.x - h.x) {
+            out.push(d(&format!("h{}.nx", n + 1), (h.x - o.x).abs(), [o.x, h.y], [h.x, h.y]));
+        }
+        if let Some(o) = nearest(&|o| o.y - h.y) {
+            out.push(d(&format!("h{}.ny", n + 1), (h.y - o.y).abs(), [h.x, o.y], [h.x, h.y]));
+        }
     }
     out
+}
+
+/// Whether the segment `a`–`b` crosses an edge of the section.
+fn crosses(section: &[Vec<[f64; 2]>], a: [f64; 2], b: [f64; 2]) -> bool {
+    let side = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| ((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])).signum();
+    section
+        .iter()
+        .flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)))
+        .any(|(&p, &q)| side(a, b, p) * side(a, b, q) < 0.0 && side(p, q, a) * side(p, q, b) < 0.0)
 }
 
 /// Set dimension `dim` to `value` (mm): `w` moves the right edge, `h` the bottom one (the top
@@ -305,6 +339,8 @@ fn offset(key: &str) -> Vec2 {
         "x0" | "x1" => vec2(0.0, -OFF),
         "y0" | "y1" => vec2(OFF, 0.0),
         "cor" => vec2(-OFF, OFF),
+        k if k.ends_with(".nx") => vec2(0.0, 0.8 * OFF),
+        k if k.ends_with(".ny") => vec2(0.8 * OFF, 0.0),
         _ => Vec2::ZERO,
     }
 }
@@ -348,6 +384,9 @@ pub fn hit(params: &Value, face: bool, view: &View, dims: &[Dim], at: Pos2) -> O
 /// [`MIN_SIDE`] wide.
 fn drag_to(work: &mut Value, face: bool, hit: &Hit, at: [f64; 2]) {
     let at = [at[0].round(), at[1].round()];
+    if !at.iter().all(|v| v.is_finite() && v.abs() <= 1e6) {
+        return;
+    }
     match hit {
         Hit::Hole(i) => {
             put(work, &format!("/holes/{i}/x"), at[0]);
@@ -390,25 +429,66 @@ fn add_hole(params: &mut Value, at: [f64; 2], vertical: bool) -> Option<usize> {
     Some(holes.len() - 1)
 }
 
+/// A finished sketch edit: `params` and `face` become the dialog's, once, and the ones before go
+/// on the sketch's Undo list.
+fn commit(k: &mut EndPlate, params: Value, face: bool) {
+    if params == k.params && face == k.face {
+        return;
+    }
+    let c = &mut k.canvas;
+    // Changed since the last sketch edit (a value typed in a field): the older edits can't go
+    // back without taking that with them.
+    if c.last.as_ref().is_none_or(|(p, f)| *p != k.params || *f != k.face) {
+        c.undo.clear();
+    }
+    if c.undo.len() == KEPT {
+        c.undo.remove(0);
+    }
+    c.undo.push((std::mem::replace(&mut k.params, params), std::mem::replace(&mut k.face, face)));
+    c.redo.clear();
+    c.last = Some((k.params.clone(), k.face));
+}
+
+/// Undo (`back`) or Redo of the last sketch edit while the editor is open: false when there is
+/// none to take back or again (or a drag is under way), and the key then works as before.
+pub(crate) fn step(k: &mut EndPlate, back: bool) -> bool {
+    let c = &mut k.canvas;
+    if c.drag.is_some() || c.last.as_ref().is_none_or(|(p, f)| *p != k.params || *f != k.face) {
+        return false;
+    }
+    let Some((params, face)) = (if back { c.undo.pop() } else { c.redo.pop() }) else { return false };
+    let now = (std::mem::replace(&mut k.params, params), std::mem::replace(&mut k.face, face));
+    if back { &mut c.redo } else { &mut c.undo }.push(now);
+    c.last = Some((k.params.clone(), k.face));
+    c.edit = None;
+    c.sel = None;
+    true
+}
+
 /// A key the sketch took.
 fn act(k: &mut EndPlate, key: Key) {
     match key {
         Key::R => {
             let v = !vertical(&k.params, k.canvas.vertical);
             k.canvas.vertical = v;
-            set_field(&mut k.params, k.face, "vertical", json!(v));
+            let mut p = k.params.clone();
+            set_field(&mut p, k.face, "vertical", json!(v));
+            commit(k, p, k.face);
         }
         Key::F if k.params.get("face_plate").is_some() => {
-            k.face = !k.face;
             k.canvas.edit = None;
+            k.canvas.drag = None;
+            commit(k, k.params.clone(), !k.face);
         }
         Key::H => k.canvas.hole_tool = !k.canvas.hole_tool,
         Key::Delete | Key::Backspace => {
+            let mut p = k.params.clone();
             if let Some(i) = k.canvas.sel.take()
-                && let Some(holes) = k.params.get_mut("holes").and_then(Value::as_array_mut)
+                && let Some(holes) = p.get_mut("holes").and_then(Value::as_array_mut)
                 && i < holes.len()
             {
                 holes.remove(i);
+                commit(k, p, k.face);
             }
         }
         _ => {}
@@ -448,28 +528,14 @@ fn fitted(rect: Rect, params: &Value, section: &[Vec<[f64; 2]>]) -> Camera {
     cam
 }
 
-/// The shared navigation, moving the sketch's camera: no orbit, nothing to pick. The dialog
-/// this sketch is in covers the view, so the navigation is told nothing covers it meanwhile.
+/// The shared navigation, moving the sketch's camera: no orbit, nothing to pick. The model view
+/// keeps its own idea of where the pointer is.
 fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, cam: &mut Camera) {
-    let design = std::mem::replace(&mut app.cam, *cam);
-    let perspective = std::mem::replace(&mut app.ui.perspective, false);
-    let animation = app.cam_anim.take();
-    let pending = app.pending_fit.take();
-    let request = app.session.camera.take();
-    let free = app.viewport.orbit_free.take();
-    let spin = std::mem::replace(&mut app.viewport.spin, false);
     let mouse = app.viewport.mouse;
-    let dialog = app.viewport.dialog_rect.take();
-    crate::navigation::handle(app, ui, rect, response, crate::navigation::NavCaps { orbit: false, pick: false });
-    app.viewport.dialog_rect = dialog;
+    crate::navigation::with_camera(app, cam, |app| {
+        crate::navigation::handle(app, ui, rect, response, crate::navigation::NavCaps { orbit: false, pick: false });
+    });
     app.viewport.mouse = mouse;
-    *cam = std::mem::replace(&mut app.cam, design);
-    app.ui.perspective = perspective;
-    app.cam_anim = animation;
-    app.pending_fit = pending;
-    app.session.camera = request;
-    app.viewport.orbit_free = free;
-    app.viewport.spin = spin;
 }
 
 fn fmt(v: f64) -> String {
@@ -572,7 +638,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     });
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, width.clamp(240.0, 420.0)), Sense::click_and_drag());
-    k.canvas.rect = Some(rect);
+    // Only where it shows: a sketch scrolled out of the panel takes no keys.
+    k.canvas.rect = Some(rect.intersect(ui.clip_rect()));
     for key in std::mem::take(&mut k.canvas.keys) {
         act(k, key);
     }
@@ -607,9 +674,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     }
     if !response.dragged()
         && let Some((_, work)) = k.canvas.drag.take()
-        && work != k.params
     {
-        k.params = work;
+        commit(k, work, k.face);
     }
     let edit_id = ui.scope_id().with("end_plate_dim");
     if response.clicked()
@@ -625,7 +691,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
             Some(Hit::Edge(_)) => {}
             None if k.canvas.hole_tool => {
                 let v = vertical(&k.params, k.canvas.vertical);
-                k.canvas.sel = add_hole(&mut k.params, view.plate(at), v).or(k.canvas.sel);
+                let mut p = k.params.clone();
+                if let Some(i) = add_hole(&mut p, view.plate(at), v) {
+                    k.canvas.sel = Some(i);
+                    commit(k, p, k.face);
+                }
             }
             None => k.canvas.sel = None,
         }
@@ -664,9 +734,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
         } else {
             ui.memory_mut(|m| m.surrender_focus(edit_id));
             if !escape {
+                let mut p = k.params.clone();
                 let applied =
-                    app.session.doc.eval(&text, expr::Kind::Length).map_err(|e| e.to_string()).and_then(|v| apply_dim(&mut k.params, k.face, d, v));
+                    app.session.doc.eval(&text, expr::Kind::Length).map_err(|e| e.to_string()).and_then(|v| apply_dim(&mut p, k.face, d, v));
                 k.canvas.error = applied.err();
+                commit(k, p, k.face);
             }
         }
     }
@@ -677,180 +749,5 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    /// An IPE 120's section, plate mm: 120 deep, 64 wide, 6.3 flanges, 4.4 web.
-    fn ibeam() -> Vec<Vec<[f64; 2]>> {
-        let (b, h, tf, tw) = (32.0, 60.0, 6.3, 2.2);
-        vec![vec![
-            [-b, -h],
-            [b, -h],
-            [b, -h + tf],
-            [tw, -h + tf],
-            [tw, h - tf],
-            [b, h - tf],
-            [b, h],
-            [-b, h],
-            [-b, h - tf],
-            [-tw, h - tf],
-            [-tw, -h + tf],
-            [-b, -h + tf],
-        ]]
-    }
-
-    fn params() -> Value {
-        json!({
-            "plate": {"x0": "-60 mm", "x1": "60 mm", "y0": "-80 mm", "y1": "80 mm", "thickness": "10 mm"},
-            "holes": [{"x": "0 mm", "y": "72 mm"}],
-            "bolt": "16 mm",
-            "slot": "0 mm",
-        })
-    }
-
-    fn dim(params: &Value, section: &[Vec<[f64; 2]>], key: &str) -> Dim {
-        dims(params, false, section).into_iter().find(|d| d.key == key).unwrap_or_else(|| panic!("no dimension {key}"))
-    }
-
-    #[test]
-    fn width_dimension_moves_the_right_edge() {
-        let mut p = params();
-        let w = dim(&p, &[], "w");
-        assert_eq!(w.value, 120.0);
-        apply_dim(&mut p, false, &w, 180.0).unwrap();
-        assert_eq!((p["plate"]["x0"].as_str(), p["plate"]["x1"].as_str()), (Some("-60 mm"), Some("120 mm")));
-        // A width of nothing is refused, and the plate is left as it was.
-        let w = dim(&p, &[], "w");
-        assert!(apply_dim(&mut p, false, &w, 0.0).is_err());
-        assert_eq!(p["plate"]["x1"], "120 mm");
-    }
-
-    #[test]
-    fn hole_dimension_to_the_section_edge() {
-        let mut p = params();
-        // The hole above the top flange: measured from the flange's outer edge (y 60), not from
-        // the web's line or the plate's top edge.
-        let d = dim(&p, &ibeam(), "h1.y");
-        assert!((d.value - 12.0).abs() < 1e-9, "{d:?}");
-        assert_eq!((d.from, d.to), ([0.0, 60.0], [0.0, 72.0]));
-        apply_dim(&mut p, false, &d, 20.0).unwrap();
-        assert_eq!(p["holes"][0]["y"], "80 mm");
-        // Across, no section edge meets the hole's line: the nearest plate edge.
-        let d = dim(&p, &ibeam(), "h1.x");
-        assert_eq!((d.value, d.from, d.to), (60.0, [-60.0, 80.0], [0.0, 80.0]));
-    }
-
-    #[test]
-    fn hit_finds_a_hole_before_the_plate_edge() {
-        let mut p = params();
-        p["holes"] = json!([{"x": "-57 mm", "y": "0 mm"}]);
-        let view = View { scale: 1.0, pan: egui::vec2(200.0, 200.0) };
-        // The plate's left edge is at x 140 on screen, the hole's centre 3 px in from it.
-        assert_eq!(hit(&p, false, &view, &[], egui::pos2(141.0, 200.0)), Some(Hit::Hole(0)));
-        assert_eq!(hit(&p, false, &view, &[], egui::pos2(140.0, 150.0)), Some(Hit::Edge(Side::X0)));
-        assert_eq!(hit(&p, false, &view, &[], egui::pos2(200.0, 120.0)), Some(Hit::Edge(Side::Y1)));
-        assert_eq!(hit(&p, false, &view, &[], egui::pos2(200.0, 200.0)), None);
-    }
-
-    /// The sketch in the open editor, as a hand drives it: a click on the width opens its value,
-    /// typing sets it, a drag moves the right edge, H and a click add a hole, and the wheel
-    /// zooms the sketch (not the model) although the dialog covers the view.
-    #[test]
-    fn end_plate_sketch_takes_clicks_typing_drags_keys_and_the_wheel() {
-        let mut h = crate::scenario::Harness::new();
-        for (c, p) in [
-            ("sketch.create", json!({"plane": "XY", "name": "Post path"})),
-            ("sketch.options", json!({"sketch_3d": true})),
-            ("sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 300]]})),
-            ("sketch.finish", json!({})),
-            (
-                "frame.member",
-                json!({"sketch": "Post path", "body_name": "Post", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}}),
-            ),
-            ("select.set", json!({"items": [{"type": "face", "body": "Post", "point": [18.5, 0, 300]}]})),
-        ] {
-            let r = h.call("engine.execute", json!({"command": c, "params": p}));
-            assert_eq!(r["ok"], true, "{c}: {r}");
-        }
-        let r = h.call("ui.start", json!({"command": "frame.end_plate"}));
-        assert!(h.app.dialog.is_some(), "{r}");
-        h.frames_after_preview(30);
-        assert!(h.app.dialog.is_some(), "{:?}", h.app.status);
-        let canvas = |h: &crate::scenario::Harness, at: &str| match h.app.dialog.as_ref().map(|d| &d.kind) {
-            Some(Kind::EndPlate(k)) => (k.params.clone(), k.canvas.clone(), section(k.inspect.as_ref())),
-            k => panic!("{at}: {k:?} {:?}", h.app.status),
-        };
-        let (p, c, s) = canvas(&h, "step 1");
-        assert_eq!(p["plate"]["x1"], "40 mm", "{p}");
-        let (rect, cam) = (c.rect.unwrap(), c.cam.unwrap());
-        let view = View::of(&cam, rect);
-        let w = dims(&p, false, &s).into_iter().find(|d| d.key == "w").unwrap();
-        let at = label_rect(&w, &view).center();
-        h.step(&json!({"click": [at.x, at.y]})).unwrap();
-        h.frames(3);
-        assert!(canvas(&h, "step 2").1.edit.is_some(), "the click opens the width's value");
-        h.step(&json!({"key": "A", "ctrl": true})).unwrap();
-        h.step(&json!({"text": "100"})).unwrap();
-        h.step(&json!({"key": "Enter"})).unwrap();
-        h.frames_after_preview(5);
-        let (p, ..) = canvas(&h, "step 3");
-        assert_eq!((p["plate"]["x0"].as_str(), p["plate"]["x1"].as_str()), (Some("-40 mm"), Some("60 mm")), "{p}");
-        assert!(h.app.dialog.is_some(), "Enter in the value doesn't also run OK");
-        // Drag the right edge 10 mm further out.
-        let (from, to) = (view.screen([60.0, 0.0]), view.screen([70.0, 0.0]));
-        h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]]})).unwrap();
-        h.frames_after_preview(5);
-        assert_eq!(canvas(&h, "step 4").0["plate"]["x1"], "70 mm");
-        // H, then a click on the plate: a hole there.
-        let spot = view.screen([-30.0, 30.0]);
-        h.step(&json!({"move": [spot.x, spot.y]})).unwrap();
-        h.step(&json!({"key": "H"})).unwrap();
-        h.step(&json!({"click": [spot.x, spot.y]})).unwrap();
-        h.frames(3);
-        assert_eq!(canvas(&h, "step 5").0["holes"], json!([{"x": "-30 mm", "y": "30 mm", "vertical": false}]));
-        // The wheel zooms the sketch and leaves the model's camera.
-        let model = h.app.cam;
-        h.call("ui.scroll", json!({"x": spot.x, "y": spot.y, "delta": 120}));
-        h.frames(5);
-        assert_ne!(canvas(&h, "step 6").1.cam.unwrap().distance, cam.distance, "the wheel zooms the sketch");
-        assert_eq!(h.app.cam, model);
-    }
-
-    #[test]
-    fn end_plate_keys_turn_the_slots_switch_plate_and_delete_the_hole() {
-        let mut k = EndPlate { params: params(), ..EndPlate::default() };
-        // F does nothing without a face plate.
-        act(&mut k, Key::F);
-        assert!(!k.face);
-        crate::dialogs_end_plate::set_face_plate(&mut k.params, true);
-        act(&mut k, Key::F);
-        assert!(k.face);
-        act(&mut k, Key::R);
-        assert_eq!(k.params["holes"][0]["vertical"], true);
-        act(&mut k, Key::R);
-        assert_eq!(k.params["holes"][0]["vertical"], false);
-        k.canvas.sel = Some(0);
-        act(&mut k, Key::Delete);
-        assert_eq!(k.params["holes"], json!([]));
-        // With no holes, R turns the direction new holes take.
-        act(&mut k, Key::R);
-        assert!(k.canvas.vertical);
-    }
-
-    #[test]
-    fn end_plate_drags_snap_to_whole_mm_and_new_holes_take_the_shown_direction() {
-        let mut p = params();
-        drag_to(&mut p, false, &Hit::Hole(0), [10.4, -20.6]);
-        assert_eq!((&p["holes"][0]["x"], &p["holes"][0]["y"]), (&json!("10 mm"), &json!("-21 mm")));
-        // An edge stops 10 mm short of the opposite one.
-        drag_to(&mut p, false, &Hit::Edge(Side::X1), [-100.0, 0.0]);
-        assert_eq!(p["plate"]["x1"], "-50 mm");
-        // With no holes, a new hole takes the direction kept for it; after that, the holes'.
-        p["holes"] = json!([]);
-        assert!(vertical(&p, true));
-        assert_eq!(add_hole(&mut p, [5.2, 7.0], true), Some(0));
-        assert_eq!(p["holes"][0], json!({"x": "5 mm", "y": "7 mm", "vertical": true}));
-        assert!(vertical(&p, false));
-    }
-}
+#[path = "end_plate_canvas_tests.rs"]
+mod tests;
