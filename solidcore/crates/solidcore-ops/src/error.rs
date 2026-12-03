@@ -384,6 +384,10 @@ pub enum Error {
     },
     /// Ops was called from inside a kernel call or from the failure callback.
     Reentered,
+    /// Another call changed the body while this one built its result on a copy of it: the
+    /// result is not installed and the body stays as the other call left it. Nothing about the
+    /// body is refused; run the operation again on the body as it is now.
+    ChangedMeanwhile,
     /// A classification that needs one nearest point on a face's surface found `found` of them,
     /// also within 100 times the zone tolerance (the kernel's `IntersectFailure::NotOneFoot`,
     /// `compute_point_parameters`, `intersect/point_class.rs`): the point's place on the face is
@@ -652,6 +656,7 @@ impl Error {
             Error::OutOfFuel { .. } => "OutOfFuel",
             Error::DefinitionNotCertified { .. } => "DefinitionNotCertified",
             Error::Reentered => "Reentered",
+            Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
             Error::Record(..) => "Record",
@@ -1422,6 +1427,10 @@ impl std::fmt::Display for Error {
             Error::Reentered => write!(
                 f,
                 "solidcore-ops was called from inside a call or the failure callback"
+            ),
+            Error::ChangedMeanwhile => write!(
+                f,
+                "the body was changed by another call while this one was built: nothing was changed"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
             // one message for both: which a cut reaches first can differ by platform
