@@ -3746,7 +3746,7 @@ mod tests {
             assert_eq!(worst.to_bits(), reference.to_bits());
         }
         assert_eq!(subdivisions, 2); // Four before pruning.
-        // Non-finite bounds must retain f64::min/max's original behaviour.
+                                     // Non-finite bounds must retain f64::min/max's original behaviour.
         for whole in [f64::NAN, f64::INFINITY, 0.0] {
             for quarter in [f64::NAN, f64::INFINITY, 0.0, 2.0] {
                 let reference = 1.0_f64.max(whole.min(quarter));
