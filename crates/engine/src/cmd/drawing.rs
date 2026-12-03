@@ -716,6 +716,9 @@ fn keep_properties(s: &mut Session, cmd: &str, next: solidcraft_doc::Metadata) -
 fn properties_set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "drawing.properties.set";
     let (next, changed) = super::metadata::setting(cmd, &s.drawing(cmd)?.properties, p)?;
+    if changed.iter().any(|k| k == solidcraft_doc::metadata::PART_NUMBER_EXPRESSION) {
+        return Err(crate::params::bad(cmd, "a drawing's number is text: part_number_expression is a design's or a component's"));
+    }
     let metadata = keep_properties(s, cmd, next)?;
     Ok(json!({"metadata": metadata, "changed": changed}))
 }
