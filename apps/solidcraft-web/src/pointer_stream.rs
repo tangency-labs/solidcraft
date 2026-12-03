@@ -238,12 +238,12 @@ mod web {
                     } else {
                         (Vec::new(), Vec::new())
                     };
-                    if let Some(event) = super::convert(&p, &coalesced, &predicted, at, on_canvas) {
-                        if super::note(&mut pending.borrow_mut(), event) {
-                            // eframe listens to compatibility mouse moves, not raw pen moves,
-                            // and cannot name every pen button. Do not wait for a tip tap.
-                            ctx.request_repaint();
-                        }
+                    if let Some(event) = super::convert(&p, &coalesced, &predicted, at, on_canvas)
+                        && super::note(&mut pending.borrow_mut(), event)
+                    {
+                        // eframe listens to compatibility mouse moves, not raw pen moves,
+                        // and cannot name every pen button. Do not wait for a tip tap.
+                        ctx.request_repaint();
                     }
                 }),
             );
