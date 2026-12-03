@@ -386,6 +386,300 @@ fn a_profile_hidden_by_a_face_is_still_the_profiles_pick() {
     assert!(matches!(candidate(&h.app, &pick(&h.app, &proj, hidden)), Some((_, Sel::Face { .. }))));
 }
 
+fn covered_sketch(cover_width: u32) -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Covered sketch"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Covered sketch").unwrap().id;
+    h.app.run("solid.box", json!({"length":cover_width,"width":20,"height":10,"corner":[-10,-10,1],"body_name":"Cover"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    (h, sketch)
+}
+
+fn profile_dialog_over_a_covered_sketch(command: &str, cover_width: u32) -> (Harness, u64) {
+    let (mut h, sketch) = covered_sketch(cover_width);
+    h.step(&json!({"start":command})).unwrap();
+    h.settle();
+    let input = &h.app.dialog.as_ref().unwrap().inputs[0];
+    if !input.items.is_empty() {
+        let clear = format!("dialog:clear:{}", input.label);
+        h.step(&json!({"click":{"handle":clear}})).unwrap();
+    }
+    (h, sketch)
+}
+
+fn covered_split_plate(cover_z: f64, cover_height: f64) -> Harness {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":16,"width":12,"height":2,"corner":[-8,-6,-2],"body_name":"Plate"})).unwrap();
+    h.app.run("solid.split_face", json!({"body":"Plate","faces":[[-4,2,0]],"plane":{"origin":[0,0,0],"normal":[1,0,0]}})).unwrap();
+    h.app.run("solid.box", json!({"length":22,"width":18,"height":cover_height,"corner":[-11,-9,cover_z],"body_name":"Cover"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h
+}
+
+#[test]
+fn a_covered_split_face_uses_the_plane_of_the_first_extrude_pick() {
+    use crate::viewport::{Hit, build_highlight};
+    use solidcraft_engine::Sel;
+
+    let mut h = covered_split_plate(5.0, 2.0);
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    h.step(&json!({"move":{"world":[-4,2,0]}})).unwrap();
+    assert!(matches!(&h.app.viewport.hover, Some(Hit::Face { body, .. }) if body == "Cover"));
+    h.step(&json!({"hold":{"world":[-4,2,0]}})).unwrap();
+    let menu = h.app.viewport.select_other.popup.as_ref().unwrap();
+    let row = menu.rows.iter().position(|r| matches!(&r.sel, Sel::Face { body, point, .. } if body == "Plate" && point.z.abs() < 1e-6)).unwrap();
+    h.step(&json!({"click":{"handle":format!("select_other:{row}")}})).unwrap();
+    h.step(&json!({"move":{"world":[-4.5,3,0]}})).unwrap();
+    assert!(
+        matches!(&h.app.viewport.hover, Some(Hit::Face { body, .. }) if body == "Cover"),
+        "over an already selected half the cover is still a target"
+    );
+    h.step(&json!({"move":{"world":[4,2,0]}})).unwrap();
+    let Some(Hit::Face { body, index: right, point }) = h.app.viewport.hover.clone() else { panic!("a face under the pointer") };
+    assert_eq!(body, "Plate");
+    assert!(point.z.abs() < 1e-6);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().inputs[0].items[..], [Sel::Face { index, .. }] if *index != right));
+    h.step(&json!({"click":{"world":[4,2,0]}})).unwrap();
+    h.step(&json!({"move":{"world":[10,8,7]}})).unwrap();
+    assert!(matches!(&h.app.viewport.hover, Some(Hit::Face { body, .. }) if body == "Cover"), "the overhang still offers To Object");
+    let picks = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert_eq!(picks.len(), 2);
+    assert!(matches!(&picks[1], Sel::Face { body, index, .. } if body == "Plate" && *index == right));
+    assert!(!build_highlight(&h.app).merged().xray.is_empty(), "the selected split faces remain visible under the cover");
+    h.step(&json!({"click":{"handle":"dialog:clear:Profiles"}})).unwrap();
+    assert!(build_highlight(&h.app).merged().xray.is_empty());
+}
+
+#[test]
+fn a_visible_sketch_establishes_the_plane_for_a_covered_split_face() {
+    use crate::viewport::{Hit, build_highlight};
+
+    let mut h = covered_split_plate(5.0, 2.0);
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-4,2],"radius":1})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    if !h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty() {
+        h.step(&json!({"click":{"handle":"dialog:clear:Profiles"}})).unwrap();
+    }
+    h.step(&json!({"move":{"world":[4,2,0]}})).unwrap();
+    assert!(matches!(&h.app.viewport.hover, Some(Hit::Face { body, point, .. }) if body == "Plate" && point.z.abs() < 1e-6));
+    assert!(!build_highlight(&h.app).merged().xray.is_empty(), "the hover shows the hidden split face before the first click");
+    h.step(&json!({"move":{"world":[-4,2,0]}})).unwrap();
+    assert!(matches!(&h.app.viewport.hover, Some(Hit::Profile { .. })), "a shown sketch region retains pick priority");
+}
+
+#[test]
+fn extrude_collects_a_second_sketch_region_through_the_cover_before_switching_to_object() {
+    use crate::viewport::Hit;
+    use solidcraft_engine::Sel;
+
+    let mut h = covered_split_plate(5.0, 2.0);
+    h.app.preferences.extrude_auto_to_object = true;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    for x in [-13, 4] {
+        h.app.run("sketch.circle.center", json!({"center":[x,2],"radius":1.5})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.view", json!({"view":"fit"}));
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+    h.step(&json!({"click":{"world":[-12.7,2.25,0]}})).unwrap();
+    let first = h.app.dialog.as_ref().unwrap().inputs[0].items[0].clone();
+    assert!(matches!(first, Sel::Profile { .. }));
+    // The covered region and one half of the split plate coincide. The sketch region wins.
+    h.step(&json!({"move":{"world":[4.3,2.25,0]}})).unwrap();
+    assert!(matches!(&h.app.viewport.hover, Some(Hit::Profile { .. })));
+    h.step(&json!({"click":{"world":[4.3,2.25,0]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(&d.inputs[0].items[..], [a, b @ Sel::Profile { .. }] if a == &first && a != b));
+    // Beyond the plate and both circles, a click on the overhang is still a target.
+    h.step(&json!({"click":{"world":[10,8,7]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items.len(), 2);
+    assert!(d.inputs.iter().any(|i| i.label == "To Object" && matches!(&i.items[..], [Sel::Face { body, .. }] if body == "Cover")));
+}
+
+#[test]
+fn a_shallow_cover_still_allows_coplanar_extrude_face_picks() {
+    use crate::viewport::{Hit, build_highlight};
+
+    let mut h = covered_split_plate(0.02, 0.03);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"On the plate"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-4,2],"radius":1})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("On the plate").unwrap().id;
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    if !h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty() {
+        h.step(&json!({"click":{"handle":"dialog:clear:Profiles"}})).unwrap();
+    }
+    let hover = |h: &Harness, name: &str, covered: bool| {
+        assert!(matches!(&h.app.viewport.hover, Some(Hit::Face { body, .. }) if body == name), "{:?}", h.app.viewport.hover);
+        assert_eq!(!build_highlight(&h.app).merged().xray.is_empty(), covered);
+    };
+    h.step(&json!({"move":{"world":[4,2,0]}})).unwrap();
+    hover(&h, "Plate", true);
+
+    h.app.run("sketch.options", json!({"sketch":sketch,"show_profile":false})).unwrap();
+    h.frames(2);
+    hover(&h, "Cover", false);
+    h.app.run("sketch.options", json!({"sketch":sketch,"show_profile":true})).unwrap();
+    h.frames(2);
+    hover(&h, "Plate", true);
+
+    h.app.run("browser.visibility", json!({"items":[sketch],"visible":false})).unwrap();
+    h.frames(2);
+    hover(&h, "Cover", false);
+    h.app.run("browser.visibility", json!({"items":[sketch],"visible":true})).unwrap();
+    h.frames(2);
+    hover(&h, "Plate", true);
+
+    h.app.run("browser.visibility", json!({"items":["Cover"],"visible":false})).unwrap();
+    h.frames(2);
+    hover(&h, "Plate", false);
+}
+
+#[test]
+fn a_covered_profile_picked_in_select_other_stays_visible_before_extrude() {
+    use crate::viewport::{Hit, build_highlight};
+    use solidcraft_engine::Sel;
+
+    let (mut h, sketch) = covered_sketch(20);
+    let profile = Sel::Profile { sketch, index: 0 };
+    h.step(&json!({"move":{"world":[2,2,0]}})).unwrap();
+    assert!(matches!(h.app.viewport.hover, Some(Hit::Face { .. })), "normal hover stays on the cover");
+    assert!(build_highlight(&h.app).merged().xray.is_empty());
+
+    h.step(&json!({"hold":{"world":[2,2,0]}})).unwrap();
+    let menu = h.app.viewport.select_other.popup.as_ref().unwrap();
+    let row = menu.rows.iter().position(|row| row.sel == profile).unwrap();
+    h.step(&json!({"click":{"handle":format!("select_other:{row}")}})).unwrap();
+    assert!(h.app.viewport.select_other.popup.is_none());
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.selection.as_slice(), std::slice::from_ref(&profile));
+    h.step(&json!({"move":{"world":[8,8,11]}})).unwrap();
+    assert!(!build_highlight(&h.app).merged().xray.is_empty(), "the profile remains lit once Select Other closes");
+
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [profile]);
+    assert!(!build_highlight(&h.app).merged().xray.is_empty(), "Extrude adopts the preselected profile and its highlight");
+}
+
+#[test]
+fn an_extrude_profile_only_hovers_through_the_cover_on_its_hidden_side() {
+    use crate::viewport::{Hit, build_highlight, highlight_key};
+
+    let (mut h, sketch) = profile_dialog_over_a_covered_sketch("solid.extrude", 10);
+    let profile = Some(Hit::Profile { sketch, index: 0 });
+    h.step(&json!({"move":{"world":[2,2,0]}})).unwrap();
+    assert_eq!(h.app.viewport.hover, profile);
+    assert!(build_highlight(&h.app).merged().xray.is_empty(), "the exposed side uses the usual profile highlight");
+    let exposed_key = highlight_key(&h.app);
+
+    h.step(&json!({"move":{"world":[-2,2,0]}})).unwrap();
+    assert_eq!(h.app.viewport.hover, profile, "Extrude would pick the same profile through the cover");
+    let highlighted = build_highlight(&h.app).merged();
+    assert!(!highlighted.xray.is_empty(), "the profile under the pointer is filled through the cover");
+    assert!(!highlighted.overlay.is_empty(), "the profile under the pointer is outlined through the cover");
+    assert_ne!(highlight_key(&h.app), exposed_key, "the highlight changes even when the pointer stays on the same profile");
+
+    h.step(&json!({"move":{"world":[2,2,0]}})).unwrap();
+    assert_eq!(h.app.viewport.hover, profile);
+    assert!(build_highlight(&h.app).merged().xray.is_empty(), "the through-cover mark clears on the exposed side of the same profile");
+    h.step(&json!({"move":{"world":[-8,8,11]}})).unwrap();
+    assert!(matches!(h.app.viewport.hover, Some(Hit::Face { .. })), "away from the profile the cover is the pick");
+    assert!(build_highlight(&h.app).merged().xray.is_empty());
+
+    h.app.run("sketch.options", json!({"sketch":sketch,"show_profile":false})).unwrap();
+    h.step(&json!({"move":{"world":[-2,2,0]}})).unwrap();
+    assert!(matches!(h.app.viewport.hover, Some(Hit::Face { .. })), "Show Profile off leaves the cover as the pick");
+    assert!(build_highlight(&h.app).merged().xray.is_empty());
+}
+
+#[test]
+fn a_picked_extrude_profile_stays_marked_through_a_body() {
+    use crate::viewport::{Hit, build_highlight};
+    use solidcraft_engine::Sel;
+
+    let (mut h, sketch) = profile_dialog_over_a_covered_sketch("solid.extrude", 20);
+    assert!(build_highlight(&h.app).merged().xray.is_empty());
+
+    h.step(&json!({"click":{"world":[2,2,0]}})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Profile { sketch, index: 0 }]);
+    assert!(h.app.session.selection.is_empty(), "the profile belongs to the pending Extrude");
+    h.step(&json!({"move":{"world":[8,8,11]}})).unwrap();
+    assert!(!matches!(h.app.viewport.hover, Some(Hit::Profile { .. })), "the pointer has left the chosen profile");
+    let highlighted = build_highlight(&h.app).merged();
+    assert!(!highlighted.xray.is_empty(), "the picked profile stays filled through the cover");
+    assert!(!highlighted.overlay.is_empty(), "the picked profile stays outlined through the cover");
+
+    h.step(&json!({"click":{"handle":"dialog:list_toggle:Profiles"}})).unwrap();
+    h.step(&json!({"move":{"handle":"dialog:list:Profiles:0:remove"}})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().list_hover, Some((0, Sel::Profile { sketch, index: 0 })));
+    assert!(!build_highlight(&h.app).merged().xray.is_empty(), "hovering the picked profile's row keeps it marked through the cover");
+
+    h.app.run("sketch.options", json!({"sketch":sketch,"show_profile":false})).unwrap();
+    h.frames(2);
+    assert!(build_highlight(&h.app).merged().xray.is_empty(), "Show Profile controls the through-cover highlight");
+    h.app.run("sketch.options", json!({"sketch":sketch,"show_profile":true})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:clear:Profiles"}})).unwrap();
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+    assert!(build_highlight(&h.app).merged().xray.is_empty(), "clearing Profiles removes the highlight");
+}
+
+#[test]
+fn a_picked_revolve_profile_stays_marked_through_a_body() {
+    use solidcraft_engine::Sel;
+
+    let (mut h, sketch) = profile_dialog_over_a_covered_sketch("solid.revolve", 20);
+    h.step(&json!({"click":{"world":[2,2,0]}})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Profile { sketch, index: 0 }]);
+    h.step(&json!({"move":{"world":[8,8,11]}})).unwrap();
+    assert!(!crate::viewport::build_highlight(&h.app).merged().xray.is_empty(), "Revolve keeps the picked profile lit while waiting for its axis");
+}
+
+fn assert_covered_profile_feedback(h: &mut Harness, sketch: u64) {
+    use crate::viewport::{Hit, build_highlight};
+    use solidcraft_engine::Sel;
+
+    h.step(&json!({"move":{"world":[2,2,0]}})).unwrap();
+    assert_eq!(h.app.viewport.hover, Some(Hit::Profile { sketch, index: 0 }));
+    assert!(!build_highlight(&h.app).merged().xray.is_empty(), "the profile under the pointer is lit through the cover");
+
+    h.step(&json!({"click":{"world":[2,2,0]}})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Profile { sketch, index: 0 }]);
+    h.step(&json!({"move":{"world":[8,8,11]}})).unwrap();
+    assert!(!matches!(h.app.viewport.hover, Some(Hit::Profile { .. })));
+    assert!(!build_highlight(&h.app).merged().xray.is_empty(), "the picked profile stays lit through the cover");
+}
+
+#[test]
+fn a_covered_surface_extrude_profile_is_visible_during_hover_and_selection() {
+    let (mut h, sketch) = profile_dialog_over_a_covered_sketch("surface.extrude", 20);
+    assert_covered_profile_feedback(&mut h, sketch);
+}
+
+#[test]
+fn a_covered_thin_extrude_profile_is_visible_during_hover_and_selection() {
+    let (mut h, sketch) = profile_dialog_over_a_covered_sketch("solid.extrude", 20);
+    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].label, "Profiles/Curves");
+    assert_covered_profile_feedback(&mut h, sketch);
+}
+
 /// With a Section Analysis on, `view.pick` must not answer with edges or vertices in the
 /// half the section removes: the mouse picker has skipped them since #6722, and an agent
 /// must not get an answer the user cannot see (#10704).

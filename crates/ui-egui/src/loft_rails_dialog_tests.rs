@@ -654,3 +654,29 @@ fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
     assert_eq!(sections(&h), stored);
     assert!((loft_volume(&h) - frustum).abs() < 1e-6 * frustum);
 }
+
+#[test]
+fn loft_picks_the_visible_next_section_above_the_first() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 16, "width": 12, "height": 2, "corner": [-8, -6, -2], "body_name": "Lower"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 8, "height": 2, "corner": [-5, -4, 5], "body_name": "Upper"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    h.step(&json!({"start": "solid.loft"})).unwrap();
+    let Kind::Loft { operation, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Loft dialog") };
+    *operation = 0;
+
+    h.step(&json!({"click": {"world": [-6, 1, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [2, 1, 7]}})).unwrap();
+    assert!(matches!(&h.app.viewport.hover, Some(Hit::Face { body, .. }) if body == "Upper"));
+    h.step(&json!({"click": {"world": [2, 1, 7]}})).unwrap();
+    let sections = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(&sections[..], [Sel::Face { body: first, .. }, Sel::Face { body: second, .. }] if first == "Lower" && second == "Upper"));
+    h.step(&json!({"move": {"world": [8, 7, 7]}})).unwrap();
+    assert!(crate::viewport::build_highlight(&h.app).merged().xray.is_empty());
+    ok(&mut h);
+    assert!(matches!(&h.app.session.doc.features.last().unwrap().kind, FeatureKind::Loft { sections, .. } if sections.len() == 2));
+}
