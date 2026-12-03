@@ -311,6 +311,14 @@ pub struct OffsetExecutive {
     /// neighbours ends at both its ends runs on across the lens: its offset is its whole
     /// closed curve.
     pub(super) open_lens_vertices: BTreeSet<VertexId>,
+    /// Not upstream (#24625): for each of those faces, its open face and its two neighbours:
+    /// the open face's edges with either neighbour run on across the lens, and those along a
+    /// tangent neighbour step down to it all round (`open_lens_steps`).
+    pub(super) open_lens_rings: Vec<(FaceId, [FaceId; 2])>,
+    /// Not upstream (#24625): the source use pairs of the open face's tangent edges around a
+    /// lens on its plane whose offset is empty: their step is one ring along the whole
+    /// tangent circle, built once they are all known, not piece by piece.
+    pub(super) open_lens_steps: Vec<(EdgeuseId, EdgeuseId)>,
     /// Not upstream (#24992): the vertices where a moved face's boundary touches itself that
     /// a local operation keeps whole, the walls of both sides meeting the face's new surface at
     /// one point (`split_moved_face_pinches`); each offset edge ends there at the vertex's drop.
@@ -390,6 +398,8 @@ impl OffsetExecutive {
             dropped_ends: BTreeSet::new(),
             open_lenses: BTreeSet::new(),
             open_lens_vertices: BTreeSet::new(),
+            open_lens_rings: Vec::new(),
+            open_lens_steps: Vec::new(),
             kept_pinches: BTreeSet::new(),
             local_faces: Vec::new(),
             local_surfaces: Vec::new(),

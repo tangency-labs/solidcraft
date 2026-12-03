@@ -249,6 +249,7 @@ fn open_lens(original: &Brep, p: FaceId, open: &[FaceId]) -> Result<Option<OpenL
     }
     Ok(Some(OpenLens {
         face: p,
+        open: o,
         vertices: ends,
         neighbours,
         edges: sides.iter().map(|s| s.0).collect(),
@@ -284,6 +285,8 @@ fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
 pub(super) struct OpenLens {
     /// The face.
     pub(super) face: FaceId,
+    /// The open face whose plane it lies on.
+    pub(super) open: FaceId,
     /// Its two run ends.
     pub(super) vertices: [VertexId; 2],
     /// Its two neighbours.
@@ -383,8 +386,34 @@ impl OffsetExecutive {
             }
             self.open_lenses.insert(lens.face);
             self.open_lens_vertices.extend(lens.vertices);
+            self.open_lens_rings.push((lens.open, lens.neighbours));
         }
         Ok(())
+    }
+
+    /// Not upstream (#24625): whether the edge of source uses `edgeuse` and `radial` lies
+    /// between the open face of a noted lens on its plane and one of the lens's neighbours
+    /// (`open_lens_rings`).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    pub(super) fn around_open_lens(
+        &self,
+        original: &Brep,
+        edgeuse: EdgeuseId,
+        radial: EdgeuseId,
+    ) -> Result<bool> {
+        if self.open_lens_rings.is_empty() {
+            return Ok(false);
+        }
+        let (Some(a), Some(b)) = (eu::face(original, edgeuse)?, eu::face(original, radial)?) else {
+            return Ok(false);
+        };
+        Ok(self
+            .open_lens_rings
+            .iter()
+            .any(|(o, ns)| (a == *o && ns.contains(&b)) || (b == *o && ns.contains(&a))))
     }
 
     /// Not upstream: takes out of the offset every face of two edges whose offset is empty

@@ -2087,6 +2087,10 @@ impl OffsetExecutive {
             }
             for (edgeuse, radial) in deferred_shell_tangents {
                 kernel.check_cancelled(OP_EXTENDED)?;
+                if self.around_open_lens(original, edgeuse, radial)? {
+                    self.open_lens_steps.push((edgeuse, radial));
+                    continue;
+                }
                 self.mapped_edge_prefix(
                     kernel,
                     original,
