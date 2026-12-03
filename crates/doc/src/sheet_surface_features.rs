@@ -1338,11 +1338,33 @@ impl SurfaceSheet {
         // corner of the hole), and its bend reliefs lie there, inside the hole beside it: cut
         // beside a bend as long as the edge, they would step the hole's sides out. Under the bend,
         // below the hole's edge, they notch the panel to their depth, as any bend relief does. An
-        // end set back stands where its set-back puts it instead (see below).
-        let inset = match self.sheet.panels.get(edge.panel).and_then(|x| edge_hole(&x.region, a, b)) {
+        // end set back stands where its set-back puts it instead (see below). Where the hole's
+        // side beside the edge heads away into the panel (a slit or a slot run out from the hole's
+        // corner, #11903), that side parts the bend's end from the panel already: the flange gives
+        // up nothing there, and its bend's end follows that side, as beside a slanted edge of an
+        // outline. A square relief there would leave a sliver of the zone between the two.
+        let hole = self.sheet.panels.get(edge.panel).and_then(|x| edge_hole(&x.region, a, b));
+        let width = match hole {
             Some(_) if self.reliefs.width >= crate::sheet_surface_convert::MIN_RELIEF => self.reliefs.width,
             _ => 0.0,
         };
+        // At each end, whether the hole's side there heads away into the panel (`out` is away
+        // from its material), read where the side leaves the corner.
+        let parted = match hole.map(|l| &l.segs) {
+            Some(segs) if width > 0.0 => {
+                let n = segs.len();
+                let k = segs.iter().position(|s| matches!(*s, Seg2::Line { a: x, b: y } if x.dist(a) <= 1e-9 && y.dist(b) <= 1e-9));
+                let into_panel = |s: Option<&Seg2>, corner: Vec2, from_end: bool| {
+                    s.and_then(|s| (s.point_at(if from_end { 1.0 - 1e-3 } else { 1e-3 }) - corner).normalized()).is_some_and(|w| w.dot(out) < -0.1)
+                };
+                match k {
+                    Some(k) => (into_panel(segs.get((k + n - 1) % n), a, true), into_panel(segs.get((k + 1) % n), b, false)),
+                    None => (false, false),
+                }
+            }
+            _ => (false, false),
+        };
+        let inset = (if parted.0 { 0.0 } else { width }, if parted.1 { 0.0 } else { width });
         // A set-back counts from where the edge's flat ends: past a bend at that end of the edge,
         // the bend's tangent line, its setback in from the sharp the panel's outline runs to.
         let bent_back = |p: Vec2| {
@@ -1414,9 +1436,9 @@ impl SurfaceSheet {
             // An end at a junction or set back ends square across the edge there; any other end
             // on a hole's edge gives up the relief width at the hole's corner (`inset`).
             let cut = (junction.0 || set.0, junction.1 || set.1);
-            let mut anchor = (if cut.0 { x0 + out * by } else { p + d * inset }, if cut.1 { x1 + out * by } else { q - d * inset });
+            let mut anchor = (if cut.0 { x0 + out * by } else { p + d * inset.0 }, if cut.1 { x1 + out * by } else { q - d * inset.1 });
             let mut strip =
-                (if cut.0 { x0 } else { a + d * (r0.unwrap_or(0.0) + inset) }, if cut.1 { x1 } else { b + d * (r1.unwrap_or(0.0) - inset) });
+                (if cut.0 { x0 } else { a + d * (r0.unwrap_or(0.0) + inset.0) }, if cut.1 { x1 } else { b + d * (r1.unwrap_or(0.0) - inset.1) });
             let mut square_end = junction;
             // An edge moved out to its sharp, at an end where a straight rip of the panel ends (a
             // mitred corner whose rip runs up the panel's side to this edge): the rip's lap takes
@@ -1526,9 +1548,9 @@ impl SurfaceSheet {
             }
             plans.push(FlangeRun { angle, ends: own, toward, sharp, leg, by, junction: square_end, anchor, strip });
         }
-        if inset > 0.0 && plans.iter().any(|run| (run.anchor.1 - run.anchor.0).dot(d) <= 1e-9) {
+        if inset.0.max(inset.1) > 0.0 && plans.iter().any(|run| (run.anchor.1 - run.anchor.0).dot(d) <= 1e-9) {
             return err(format!(
-                "a flange on a hole's edge gives up the bend relief's width, {inset:.3} mm, at each corner of the hole: this edge, {:.3} mm long, leaves it no width",
+                "a flange on a hole's edge gives up the bend relief's width, {width:.3} mm, at each corner of the hole: this edge, {:.3} mm long, leaves it no width",
                 a.dist(b)
             ));
         }
@@ -1725,6 +1747,38 @@ impl SurfaceSheet {
     #[allow(clippy::too_many_arguments)]
     pub fn add_fold(&mut self, a: Vec3, b: Vec3, angle: f64, radius: f64, position: &str, flip: bool, stays: FoldSide) -> Result<usize> {
         let f = self.fold_setup(a, b, angle, radius, flip)?;
+        let n = if stays == FoldSide::Left { f.across } else { -f.across };
+        match self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
+            Ok(plan) => Ok(self.apply_fold(f.i, plan)),
+            Err(why) => err(why),
+        }
+    }
+
+    /// Three 3D reference points `(mid, moving_side, bend_direction)` capturing the orientation of
+    /// a fold on its panel, so Pattern and Mirror can transform them by any rigid motion or
+    /// reflection and replay the fold with the matching side and bend direction (#25429).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fold_markers(&self, a: Vec3, b: Vec3, angle: f64, radius: f64, flip: bool, stays: FoldSide) -> Result<[Vec3; 3]> {
+        let f = self.fold_setup(a, b, angle, radius, flip)?;
+        let mid = (f.line[0] + f.line[1]) * 0.5;
+        let n = if stays == FoldSide::Left { f.across } else { -f.across };
+        let z_face = f.place.inverse().point(a).z;
+        Ok([
+            f.place.point(Vec3::new(mid.x, mid.y, z_face)),
+            f.place.point(Vec3::new(mid.x + n.x, mid.y + n.y, z_face)),
+            f.place.point(Vec3::new(mid.x, mid.y, z_face + if flip { 1.0 } else { -1.0 })),
+        ])
+    }
+
+    /// Replay a patterned or mirrored fold on `a`..`b`, recovering its `stays` side and `flip`
+    /// from the transformed [`Self::fold_markers`] in the target panel's frame (#25429).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_copied_fold(&mut self, a: Vec3, b: Vec3, angle: f64, radius: f64, position: &str, markers: [Vec3; 3]) -> Result<usize> {
+        let mut f = self.fold_setup(a, b, angle, radius, false)?;
+        let back = f.place.inverse();
+        let (qm, qn, qb) = (back.point(markers[0]), back.point(markers[1]), back.point(markers[2]));
+        f.bend.toward_material = qb.z > qm.z;
+        let stays = if (qn.x - qm.x) * f.across.x + (qn.y - qm.y) * f.across.y > 0.0 { FoldSide::Left } else { FoldSide::Right };
         let n = if stays == FoldSide::Left { f.across } else { -f.across };
         match self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
             Ok(plan) => Ok(self.apply_fold(f.i, plan)),
@@ -3346,7 +3400,11 @@ impl SurfaceSheet {
             let (a2, b2) = (Vec2::new(qa.x, qa.y), Vec2::new(qb.x, qb.y));
             on_face(qa.z)
                 && on_face(qb.z)
-                && (b2 - a2).normalized().is_some_and(|d| crate::sheet_surface_convert::extent_across(&panel.region, (a2, d)).is_some())
+                && (qa.z - qb.z).abs() < 1e-4
+                && (b2 - a2).normalized().is_some_and(|d| {
+                    crate::sheet_surface_convert::extent_across(&panel.region, (a2, d))
+                        .is_some_and(|(lo, hi)| hi >= -1e-9 && lo <= a2.dist(b2) + 1e-9)
+                })
         })
     }
 

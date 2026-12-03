@@ -798,6 +798,49 @@ pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
     convert::loop2(lp).holds(convert::vec2(p))
 }
 
+/// Where a point lies against a planar region ([`region_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionPlace {
+    /// In the material: inside the outer loop and outside every hole.
+    Inside,
+    /// Outside the outer loop, or inside a hole.
+    Outside,
+    /// On a loop of the region, or within rounding of it, where inside and outside cannot be
+    /// told apart.
+    Boundary,
+}
+
+/// Where `p` lies against `region`, decided exactly by each loop's even–odd test
+/// ([`kp::Loop2::holds`]): inside the outer loop and in no hole is [`RegionPlace::Inside`]; on or
+/// within rounding of any loop the test reaches is [`RegionPlace::Boundary`].
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite; [`Error::Profile`] for a malformed
+/// segment.
+pub fn region_place(region: &Region2, p: Vec2) -> Result<RegionPlace> {
+    if !(p.x.is_finite() && p.y.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let k = convert::region2(region);
+    // A malformed segment would read as undecided below: refuse it as the area does.
+    k.signed_area()
+        .map_err(|_| Error::Profile(ProfileRefusal::FreeForm))?;
+    let at = convert::vec2(p);
+    match k.outer.holds(at) {
+        None => return Ok(RegionPlace::Boundary),
+        Some(false) => return Ok(RegionPlace::Outside),
+        Some(true) => {}
+    }
+    for hole in &k.holes {
+        match hole.holds(at) {
+            None => return Ok(RegionPlace::Boundary),
+            Some(true) => return Ok(RegionPlace::Outside),
+            Some(false) => {}
+        }
+    }
+    Ok(RegionPlace::Inside)
+}
+
 /// How far `p` is from `seg`, exactly, for a line or a circular arc ([`kp::Seg2::distance_to`]):
 /// the foot clamped to a line's ends; on an arc the radial distance where `p` is within its angles,
 /// else the distance to the nearer end. `None` for a free-form segment or a point that is no number.
@@ -807,18 +850,22 @@ pub fn segment_distance(seg: &Seg2, p: Vec2) -> Option<f64> {
 }
 
 /// Whether the circles `a` and `b` (centre and radius) are one hole: their centres and their radii
-/// each less than `tol` apart ([`solidcore::develop::same_circle`]).
+/// each less than `tol` apart ([`solidcore::prism::circles::same_circle`]).
 #[must_use]
 pub fn same_circle(a: (Vec2, f64), b: (Vec2, f64), tol: f64) -> bool {
-    solidcore::develop::same_circle((convert::vec2(a.0), a.1), (convert::vec2(b.0), b.1), tol)
+    solidcore::prism::circles::same_circle(
+        (convert::vec2(a.0), a.1),
+        (convert::vec2(b.0), b.1),
+        tol,
+    )
 }
 
 /// Where a note `height` high stands to name the circle `at` (centre and radius), level with its
 /// centre and clear of its rim on the right: its lower left corner
-/// ([`solidcore::develop::note_beside`]).
+/// ([`solidcore::prism::circles::note_beside`]).
 #[must_use]
 pub fn note_beside(at: (Vec2, f64), height: f64) -> Vec2 {
-    convert::record_vec2(solidcore::develop::note_beside(
+    convert::record_vec2(solidcore::prism::circles::note_beside(
         (convert::vec2(at.0), at.1),
         height,
     ))
@@ -925,7 +972,7 @@ pub fn loop_placement(lp: &Loop2, other: &Loop2, tol: f64) -> Option<LoopPlaceme
 /// Whether the closed loop `lp` (in one plane's coordinates) crosses or touches itself anywhere
 /// but where its neighbouring pieces join, pieces within `tol` of each other counting as meeting
 /// ([`kp::loop_crosses`]): what a loop moved past a neck does
-/// ([`crate::develop::offset_closed_contour`]). `None` for a loop with a segment other than a
+/// (`solidcraft_develop::ops::offset_closed_contour`). `None` for a loop with a segment other than a
 /// line or an arc, or a `tol` that is not positive and finite.
 #[must_use]
 pub fn loop_crosses_itself(lp: &Loop2, tol: f64) -> Option<bool> {

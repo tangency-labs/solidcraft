@@ -253,12 +253,12 @@ impl ModelBody {
     pub fn section_note(&self, line: &CuttingLine) -> Result<Option<String>> {
         let tolerance = self.section_closing()?;
         let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
-        Ok(kernel::section::inner_segment_within(&points, tolerance).map(|step| {
+        Ok(solidcraft_features_drawing::ops::section_reach::inner_segment_within(&points, tolerance).map(|step| {
             let mut note = format!(
                 "the cutting line has a step of {step:.3e} mm, no longer than the body's tolerance ({tolerance:.3e} mm), so it was closed: the cut is made as if the step were not there"
             );
             // Closing is per step, so steps that are each within the tolerance can add up to a longer one.
-            if let Some(kept) = kernel::section::accumulated_step(&points, tolerance) {
+            if let Some(kept) = solidcraft_features_drawing::ops::section_reach::accumulated_step(&points, tolerance) {
                 note.push_str(&format!(
                     "; the steps closed add up to a step of {kept:.3e} mm, longer than the tolerance, so that one is kept and cut"
                 ));
@@ -276,7 +276,7 @@ impl ModelBody {
             let line = self.section_line(line)?;
             let bounds = self.body.exact_bounds()?;
             let half = bounds.size() * 0.5;
-            let span = |axis: Vec3| kernel::box_reach([half.x, half.y, half.z], [axis.x, axis.y, axis.z]);
+            let span = |axis: Vec3| solidcraft_features_drawing::ops::section_reach::box_reach([half.x, half.y, half.z], [axis.x, axis.y, axis.z]);
             let center = parent.to_local(bounds.center());
             let reach = Vec2::new(span(parent.x), span(parent.y));
             let region = line.kept(solidcraft_geom::Aabb2 { min: center - reach, max: center + reach })?;
@@ -286,7 +286,7 @@ impl ModelBody {
                 // The kernel cannot hold a step this short, next to a part this large, as two ends
                 // apart: say that, in words, never with its own message. A cancelled cut says so.
                 let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
-                let shortest = kernel::section::inner_segment_within(&points, f64::INFINITY);
+                let shortest = solidcraft_features_drawing::ops::section_reach::inner_segment_within(&points, f64::INFINITY);
                 match shortest {
                     Some(step) if !kernel::watch::cancelled() => DocError::Invalid(format!(
                         "the cutting line has a step of {step:.3e} mm, longer than the body's tolerance ({:.3e} mm) but too short, next to a part {:.3e} mm across, for the kernel to cut as two separate ends: lengthen the step or remove it",
@@ -1114,9 +1114,12 @@ fn with_largest_fit(
         Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
             kernel::KernelError::TooLarge(format!("{why}; {}", kernel::largest_fit_note(size, largest)))
         }
-        Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
-            no_size_builds(&format!("no {size} tried builds ({tried} tried, down to {} mm)", show_mm(at)), m)
-        }
+        Ok(kernel::FitSearch {
+            found: None,
+            smallest_refused: Some((at, e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))),
+            tried,
+            ..
+        }) => no_size_builds(&format!("no {size} tried builds ({tried} tried, down to {} mm)", show_mm(at)), e.failed_words().unwrap_or_default()),
         // The search samples sizes and building is not monotone in the size, so it says what it
         // tried, not that nothing smaller builds.
         Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => kernel::KernelError::TooLarge(format!(
@@ -1482,6 +1485,21 @@ pub struct ModelState {
     /// its sketch plane and the interval along the plane's normal it ran over. A pocket it leaves
     /// is as deep as the extrude ran from the panel's face (see `sheet_surface_cuts`).
     cut_extents: BTreeMap<u64, (Plane, (f64, f64))>,
+    /// Each sheet-metal Fold that ran, as it resolved against its sheet (by feature id): the sheet
+    /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
+    /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
+    pub(crate) fold_runs: BTreeMap<u64, FoldRun>,
+}
+
+/// Resolved geometry of one evaluated [`FeatureKind::SheetFold`], in the folded sheet's component
+/// frame, for Pattern and Mirror replay (#25429).
+#[derive(Clone, Debug)]
+pub(crate) struct FoldRun {
+    pub(crate) body: String,
+    pub(crate) a: Vec3,
+    pub(crate) b: Vec3,
+    pub(crate) radius: f64,
+    pub(crate) markers: [Vec3; 3],
 }
 
 /// The model as it was before each feature ran (by feature id), for the features a pattern
@@ -1564,6 +1582,7 @@ impl ModelState {
             member_ends,
             legacy_picks,
             cut_extents,
+            fold_runs,
             dogbones,
             tab_slots,
         } = self;
@@ -1589,6 +1608,7 @@ impl ModelState {
             member_ends: member_ends.clone(),
             legacy_picks: legacy_picks.clone(),
             cut_extents: cut_extents.clone(),
+            fold_runs: fold_runs.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
         }
@@ -2617,6 +2637,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(&f.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if !bodies.is_empty()) {
         // Saved body copies predating cosmetic thread propagation must rebuild once.
         "body-copy-threads".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceLoft { .. }) {
+        // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
+        // joints matched across the sections (#17014), rebuild once.
+        "loft-joined-sections".hash(&mut h);
+        // And lofts predating the pairing of #16528 (a circle on a tilted plane, a smooth closed
+        // section, tangent joints beside a corner, rails turning smooth sections), with or
+        // without rails.
+        "loft-pairing-16528".hash(&mut h);
     }
     let owned;
     let names: &[String] = match &cached {
@@ -3686,6 +3715,26 @@ fn validation_digest(validation: kernel::Validation) -> u64 {
             h.finish()
         }
     }
+}
+
+/// The rigor feature `f` of `doc` is built at: the design's "Certify geometry"
+/// ([`Document::certify_geometry`]) as the application's policy reads it
+/// ([`kernel::rigor::for_design`]). The one place a feature's own setting would join it.
+fn feature_rigor(doc: &Document, _f: &Feature) -> kernel::rigor::Rigor {
+    kernel::rigor::for_design(doc.certify_geometry)
+}
+
+/// What the rigor of "Certify geometry" ([`kernel::rigor`]) adds to the context digest: nothing
+/// when certified (how every evaluation before the setting certified, so its results and saved
+/// caches stand), so a result built with the proofs is never taken for one built without them,
+/// nor the reverse.
+pub(crate) fn certify_digest(rigor: kernel::rigor::Rigor) -> u64 {
+    if rigor == kernel::rigor::Rigor::Certified {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("certify geometry", "off").hash(&mut h);
+    h.finish()
 }
 
 /// What the tolerance heal preference ([`kernel::heals_tolerance_defects`]) adds to the context
@@ -6264,7 +6313,9 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         }
         // Copies meet the bodies they change where those are placed relative to their source's
         // tools' frame, whatever the pattern's own placement (#14271).
-        FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
+        FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. }
+            if bodies.is_empty() && !doc.is_component_pattern(f.id) =>
+        {
             for src in replayed_sources(doc, features) {
                 if let Some(targets) = eligible_mirror_hole_targets(f, src)
                     && let Some((start, end)) = doc.feature_index(src.id).zip(doc.feature_index(f.id))
@@ -6279,6 +6330,22 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
                             }
                         }
                     }
+                }
+                if let FeatureKind::Pattern { bodies: inner_bodies, .. } = &src.kind
+                    && !inner_bodies.is_empty()
+                {
+                    for b in inner_bodies {
+                        reads.placed_body(st, &b.0);
+                    }
+                    match st {
+                        Some(inner_st) => {
+                            for b in inner_st.bodies.iter().filter(|b| b.feature == src.id) {
+                                reads.placed_body(Some(inner_st), &b.name);
+                            }
+                        }
+                        None => reads.all = true,
+                    }
+                    continue;
                 }
                 if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } = &src.kind {
                     match axis {
@@ -7436,8 +7503,16 @@ impl Model {
         self.validation = validation;
     }
 
-    /// Re-evaluate the document, reusing results up to the first changed feature.
+    /// Re-evaluate the document, reusing results up to the first changed feature. The kernel
+    /// work runs at the rigor of the design's "Certify geometry" ([`Document::certify_geometry`],
+    /// as the application's policy reads it: [`kernel::rigor::for_design`]).
     pub fn evaluate(&mut self, doc: &Document) {
+        let rigor = kernel::rigor::for_design(doc.certify_geometry);
+        kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+    }
+
+    /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at.
+    fn evaluate_at(&mut self, doc: &Document, rigor: kernel::rigor::Rigor) {
         // A model that only shows another build's state is replaced, never evaluated.
         if self.shown_only {
             return;
@@ -7478,8 +7553,8 @@ impl Model {
         // read once: the context, the fingerprints and the model's record agree
         let heal = kernel::heals_tolerance_defects();
         self.heal_off = !heal;
-        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal);
-        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal);
+        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor);
+        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor);
         let previous_context = self.context;
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
@@ -7634,8 +7709,8 @@ impl Model {
                 };
                 let (ctx, shared_ctx) = if has_driven {
                     (
-                        context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal),
-                        shared_context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal),
+                        context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor),
+                        shared_context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor),
                     )
                 } else {
                     (base_ctx, base_shared_ctx)
@@ -7999,53 +8074,77 @@ impl Model {
                             None => Ok(()),
                         }
                     }
-                    None => kernel::guard(&f.name, || {
-                        let _val_guard = EvalValidationGuard::new(validation);
-                        let (r, deferred) = kernel::validating(validation, || {
-                            IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
-                            let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
-                            let r = eval_feature(
-                                eval_doc,
-                                vals,
-                                f,
-                                &mut next,
-                                &mut warning,
-                                &mut import_report,
-                                &mut repair,
-                                heal,
-                                meshes,
-                                prepared_imports.get(f.id),
-                                self.import_layouts
-                                    .get(&f.id)
-                                    .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
-                                    .zip(self.results.get(i).filter(|r| r.id == f.id)),
-                                &ReplayHistory { doc, results: &out, empty: &self.empty },
-                                Some(&before_states),
-                            );
-                            IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
-                            r
-                        });
-                        r.map_err(|e| match e {
-                            // A panic the kernel caught stays one.
-                            crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
-                            e => {
-                                kernel_error_code = feature_failure_code(&e);
-                                if let crate::DocError::LostProjections { links, .. } = &e {
-                                    lost_projections = Some(Arc::new(links.clone()));
+                    None => {
+                        // With "Certify geometry" off, a feature that fails is run once more
+                        // certified, from the state it started from: what the sampled bounds let
+                        // through, the proofs may refine (kernel::rigor).
+                        let first = feature_rigor(doc, f);
+                        let retry = (first == kernel::rigor::Rigor::Fast).then(|| (next.clone(), warning.clone()));
+                        let mut at = first;
+                        loop {
+                            let r = kernel::with_rigor(at, || {
+                                kernel::guard(&f.name, || {
+                                    let _val_guard = EvalValidationGuard::new(validation);
+                                    let (r, deferred) = kernel::validating(validation, || {
+                                        IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
+                                        let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
+                                        let r = eval_feature(
+                                            eval_doc,
+                                            vals,
+                                            f,
+                                            &mut next,
+                                            &mut warning,
+                                            &mut import_report,
+                                            &mut repair,
+                                            heal,
+                                            meshes,
+                                            prepared_imports.get(f.id),
+                                            self.import_layouts
+                                                .get(&f.id)
+                                                .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
+                                                .zip(self.results.get(i).filter(|r| r.id == f.id)),
+                                            &ReplayHistory { doc, results: &out, empty: &self.empty },
+                                            Some(&before_states),
+                                        );
+                                        IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
+                                        r
+                                    });
+                                    r.map_err(|e| match e {
+                                        // A panic the kernel caught stays one.
+                                        crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
+                                        e => {
+                                            kernel_error_code = feature_failure_code(&e);
+                                            if let crate::DocError::LostProjections { links, .. } = &e {
+                                                lost_projections = Some(Arc::new(links.clone()));
+                                            }
+                                            kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
+                                        }
+                                    })?;
+                                    // The checks the feature's steps left to its end: the bodies it keeps.
+                                    if !deferred {
+                                        Ok(())
+                                    } else if let Some(detached) = checks.detach(&state, &next) {
+                                        apart = Some((detached, replaced(&state, &next)));
+                                        Ok(())
+                                    } else {
+                                        check_kept(&state, &next)
+                                    }
+                                })
+                            });
+                            let again =
+                                r.is_err() && at == kernel::rigor::Rigor::Fast && !kernel::watch::cancelled() && !crate::progress::cancelled();
+                            match retry.as_ref().filter(|_| again) {
+                                Some((start, notes)) => {
+                                    next = start.clone();
+                                    warning = notes.clone();
+                                    (import_report, repair, lost_projections, kernel_error_code, apart) = (None, None, None, None, None);
+                                    kernel::failure::clear();
+                                    at = kernel::rigor::Rigor::Certified;
                                 }
-                                kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
+                                None => break r,
                             }
-                        })?;
-                        // The checks the feature's steps left to its end: the bodies it keeps.
-                        if !deferred {
-                            Ok(())
-                        } else if let Some(detached) = checks.detach(&state, &next) {
-                            apart = Some((detached, replaced(&state, &next)));
-                            Ok(())
-                        } else {
-                            check_kept(&state, &next)
                         }
-                    }),
+                    }
                 };
                 if r.is_ok()
                     && let Some(after) = apart.take()
@@ -8132,7 +8231,9 @@ impl Model {
                         // Copies made through a pattern or mirror among the sources come after (#395).
                         // A Pattern of components places occurrences in reconcile, not here (#12116).
                         let mats = match &f.kind {
-                            FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => {
+                            FeatureKind::Pattern { features, bodies, components, .. }
+                                if bodies.is_empty() && components.is_empty() && !eval_doc.is_component_pattern(f.id) =>
+                            {
                                 copy_instances(eval_doc, vals, &state, f, features, &mats).unwrap_or(mats)
                             }
                             FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
@@ -9199,6 +9300,28 @@ mod largest_fit_tests {
         assert!(e.contains("a smaller radius fails otherwise: "), "{e}");
     }
 
+    /// #18545, #25053: a two-sided chamfer SMLib fails inside the blend (its status 1001) instead
+    /// of refusing it as too large is refused naming the scale of its sizes that builds. The
+    /// chamfer is 6 mm along the plate and 12 mm along the boss at the boss's base edge of a plate
+    /// with a 16 mm round and a boss (the kernel's `boss_on_rounded_plate`): its contact on the
+    /// boss reaches past the rails, and carrying the plate's face on does not change that.
+    #[test]
+    fn a_two_distance_chamfer_failed_inside_the_blend_is_refused_with_the_scale_that_fits() {
+        let plate = kernel::box_solid(Vec3::new(0.0, -10.5, -100.0), Vec3::new(48.5, 0.0, 0.0)).unwrap();
+        let plate = kernel::fillet(&plate, &[Vec3::new(48.5, -5.25, 0.0)], 16.0).unwrap();
+        let boss = kernel::cylinder(Vec3::new(14.388009991673611, -14.038301415494109, -24.0), Vec3::Z, 12.90348790056394, 24.0).unwrap();
+        let body = kernel::boolean(&plate, &boss, kernel::BoolOp::Union).unwrap().unwrap();
+        let cut = kernel::box_solid(Vec3::new(-1.0, -11.0, -64.0), Vec3::new(26.796894836538296, 1.0, -24.0)).unwrap();
+        let body = kernel::boolean(&body, &cut, kernel::BoolOp::Cut).unwrap().unwrap();
+        let edge = Vec3::new(26.796894836538296, -10.5, -12.0);
+        let failed = kernel::chamfer_sides_carrying_face(&body, &[edge], 6.0, kernel::ChamferSide::Distance(12.0), false).unwrap_err();
+        assert!(failed.to_string().contains("the blend failed (status 1001): "), "{failed}");
+        let twelve = Some(crate::Expr::new("12 mm"));
+        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 6.0, &twelve, &None, false).unwrap_err().to_string();
+        let words = "the operation failed: not supported yet: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
+        assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
+    }
+
     /// A refusal naming 0 mm as the largest radius that fits names no size at all: the clause is
     /// dropped, and the rest of the refusal is kept. A size a round can have stays.
     #[test]
@@ -9488,13 +9611,55 @@ fn pattern_copy_name(names: &mut BodyNames, f: &Feature, slot: Option<usize>, so
     }
 }
 
+/// Collect seed body names referenced by any body pattern in `features` (recursively across
+/// chained patterns, bounded by `MAX_NESTING`).
+fn collect_pattern_seed_bodies<'a>(doc: &'a Document, features: &[FeatureId]) -> std::collections::BTreeSet<&'a str> {
+    let mut seeds = std::collections::BTreeSet::new();
+    let mut stack: Vec<(FeatureId, usize)> = features.iter().map(|&id| (id, 0)).collect();
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some((id, depth)) = stack.pop() {
+        if depth >= MAX_NESTING || !visited.insert(id.0) {
+            continue;
+        }
+        let Some(src) = doc.feature(id.0) else { continue };
+        match &src.kind {
+            FeatureKind::Pattern { bodies, .. } if !bodies.is_empty() => {
+                for b in bodies {
+                    seeds.insert(b.0.as_str());
+                }
+            }
+            FeatureKind::Pattern { features: inner, bodies, components, .. } if bodies.is_empty() && components.is_empty() => {
+                for &child in inner {
+                    stack.push((child, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    seeds
+}
+
 /// A pattern's Join (#21625): the bodies it copies from and the copies it made (`st.bodies` from
 /// `before` on, made by `f`) are joined into one where they touch or overlap. The bodies copied
 /// from are the bodies picked, or, for a pattern of features, the bodies those features made.
 /// The first keeps its name and place; each piece that touches nothing of the rest stays a body
 /// of its own, named as a copy. A join the kernel refuses fails the feature, saying so.
-fn join_pattern_copies(st: &mut ModelState, f: &Feature, features: &[FeatureId], bodies: &[crate::BodyName], before: usize) -> Result<()> {
-    let source = |b: &ModelBody| if bodies.is_empty() { features.iter().any(|g| g.0 == b.feature) } else { bodies.iter().any(|n| *n == b.name) };
+fn join_pattern_copies(
+    doc: &Document,
+    st: &mut ModelState,
+    f: &Feature,
+    features: &[FeatureId],
+    bodies: &[crate::BodyName],
+    before: usize,
+) -> Result<()> {
+    let body_pattern_seeds = if bodies.is_empty() { collect_pattern_seed_bodies(doc, features) } else { std::collections::BTreeSet::new() };
+    let source = |b: &ModelBody| {
+        if bodies.is_empty() {
+            features.iter().any(|g| g.0 == b.feature) || body_pattern_seeds.contains(b.name.as_str())
+        } else {
+            bodies.iter().any(|n| *n == b.name)
+        }
+    };
     let mut group: Vec<usize> = st.bodies.iter().take(before).enumerate().filter(|(_, b)| source(b)).map(|(i, _)| i).collect();
     group.extend(st.bodies.iter().enumerate().skip(before).filter(|(_, b)| b.feature == f.id).map(|(i, _)| i));
     let [first, rest @ ..] = group.as_slice() else { return Ok(()) };
@@ -11457,15 +11622,28 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
     first.filter(|(d, _, _)| *d <= reach).map(|(_, n, _)| -n)
 }
 
-/// A hole placed on a face drills into the material: when its direction leaves every face it
-/// starts on (as designs saved before format 18 can say: their direction was taken from any face
-/// whose plane passed near the point, such as the other side of a thin plate or a face of another
-/// body at the same height), it is mirrored in the face it starts on, so it goes in at the same
-/// angle. A direction that enters a face there, or a spot on no face, is kept. Where the faces of
-/// the hole's own bodies (`scope`, see [`hole_drill_scope`]) pass through the spot, only they
-/// count: a hole that names the plate it drills, saved with the direction into a body touching
+/// Whether a hole mirrors a direction that leaves its face: only a design saved before an
+/// explicit direction was kept marks its holes so (`mirror_outward`, see
+/// `format/pending/hole-keeps-explicit-direction.rs`). In any other design the direction stands,
+/// and a hole it sends away from the part removes nothing and says so. The last release does not
+/// know the flag and mirrors every hole's direction, so it drills such a hole into the part.
+fn hole_mirrors_outward(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Hole { mirror_outward: true, .. })
+}
+
+/// The direction a hole drills in. With `mirror` (the hole is marked `mirror_outward`, saved before
+/// this change) it drills into the material: when its direction leaves every face it starts on
+/// (older builds took the direction from any face whose plane passed near the point, such as the
+/// other side of a thin plate or a face of another body at the same height), it is mirrored in the
+/// face it starts on, so it goes in at the same angle. Without `mirror` the direction is kept
+/// as given. With it, a direction that enters a face there, or a spot on no face, is kept too.
+/// Where the faces of the hole's own bodies (`scope`, see [`hole_drill_scope`]) pass through the
+/// spot, only they count: a hole that names the plate it drills, saved with the direction into a body touching
 /// the plate there, drills the plate (#12066).
-fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> Result<Vec3> {
+fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], mirror: bool) -> Result<Vec3> {
+    if !mirror {
+        return Ok(dir);
+    }
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let tol = size * 1e-5;
     // The face's own outward normal, not a display facet. A revolved face's mesh is a coarse
@@ -12321,7 +12499,7 @@ fn with_propagation_hint(e: DocError) -> DocError {
     match e {
         DocError::Kernel(kernel::KernelError::TooLarge(m)) => DocError::Kernel(kernel::KernelError::TooLarge(m + HINT)),
         DocError::Kernel(kernel::KernelError::Invalid(m)) => DocError::Kernel(kernel::KernelError::Invalid(m + HINT)),
-        DocError::Kernel(kernel::KernelError::Failed(m)) => DocError::Kernel(kernel::KernelError::Failed(m + HINT)),
+        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(e.failed_and(HINT)),
         DocError::Invalid(m) => DocError::Invalid(m + HINT),
         e => e,
     }
@@ -12389,14 +12567,15 @@ fn bisect_failing_pick(
 }
 
 /// Matches a failing edge coordinate already reported by the kernel to the nearest pick in
-/// `picked_edges` (using resolved edge midpoints when available), formatting a pick-index hint.
+/// `picked_edges` (using resolved edge midpoints when available), formatting a pick-index hint
+/// to say after `msg`.
 fn annotate_failing_pick(msg: &str, body: &Body, picked_edges: &[Vec3]) -> Option<String> {
     let at = parse_edge_point(msg)?;
     let refs = kernel::blend_edge_middles(body, picked_edges).unwrap_or_else(|_| picked_edges.to_vec());
     let tol = (body.size() * 0.05 + 1e-3).max(1e-2);
     let (idx, _) = refs.iter().enumerate().map(|(i, p)| (i, p.dist(at))).filter(|(_, d)| *d <= tol).min_by(|a, b| a.1.total_cmp(&b.1))?;
     let p = *picked_edges.get(idx)?;
-    Some(format!("{msg} [pick #{}/{} at ({:.3}, {:.3}, {:.3})]", idx + 1, picked_edges.len(), p.x, p.y, p.z))
+    Some(format!(" [pick #{}/{} at ({:.3}, {:.3}, {:.3})]", idx + 1, picked_edges.len(), p.x, p.y, p.z))
 }
 
 /// On a failed multi-edge `Chamfer` or constant `Fillet`, identifies which picked edge failed so
@@ -12429,31 +12608,35 @@ fn with_failing_edge_hint(
     if picked_edges.len() < 2 {
         return e;
     }
-    let DocError::Kernel(kernel::KernelError::Failed(msg)) = e else {
+    // The operation's failure, also a failed wrapper call's, whose error a hint keeps whole.
+    let DocError::Kernel(failed) = e else {
         return e;
     };
-    if let Some(annotated) = annotate_failing_pick(&msg, body, picked_edges) {
-        return DocError::Kernel(kernel::KernelError::Failed(annotated));
+    let Some(msg) = failed.failed_words() else {
+        return DocError::Kernel(failed);
+    };
+    if let Some(pick) = annotate_failing_pick(&msg, body, picked_edges) {
+        return DocError::Kernel(failed.failed_and(&pick));
     }
     if msg.contains("at (") || has_each_r || initial_elapsed > FAILING_PICK_INITIAL_LIMIT {
-        return DocError::Kernel(kernel::KernelError::Failed(msg));
+        return DocError::Kernel(failed);
     }
     let probe_kind = match &f.kind {
         FeatureKind::Chamfer { distance2, angle, flip, .. } => match (distance2, angle) {
             (Some(expr), _) => match val(vals, expr, Kind::Length) {
                 Ok(d2) => ProbeKind::ChamferSides(kernel::ChamferSide::Distance(d2), *flip),
-                Err(_) => return DocError::Kernel(kernel::KernelError::Failed(msg)),
+                Err(_) => return DocError::Kernel(failed),
             },
             (None, Some(expr)) => match val(vals, expr, Kind::Angle) {
                 Ok(a) => ProbeKind::ChamferSides(kernel::ChamferSide::Angle(a), *flip),
-                Err(_) => return DocError::Kernel(kernel::KernelError::Failed(msg)),
+                Err(_) => return DocError::Kernel(failed),
             },
             (None, None) => ProbeKind::Chamfer,
         },
         FeatureKind::Fillet { style, corner, setbacks, turn, .. } if style.is_constant() && corner.is_rolling() && setbacks.is_empty() => {
             ProbeKind::Fillet(turn.kernel())
         }
-        _ => return DocError::Kernel(kernel::KernelError::Failed(msg)),
+        _ => return DocError::Kernel(failed),
     };
     let deadline = now() + FAILING_PICK_BUDGET;
     let found = bisect_failing_pick(
@@ -12483,8 +12666,8 @@ fn with_failing_edge_hint(
     if let Some(idx) = found
         && let Some(p) = picked_edges.get(idx)
     {
-        return DocError::Kernel(kernel::KernelError::Failed(format!(
-            "{msg} (failing edge: pick #{}/{} at ({:.3}, {:.3}, {:.3}))",
+        return DocError::Kernel(failed.failed_and(&format!(
+            " (failing edge: pick #{}/{} at ({:.3}, {:.3}, {:.3}))",
             idx + 1,
             picked_edges.len(),
             p.x,
@@ -12492,7 +12675,7 @@ fn with_failing_edge_hint(
             p.z
         )));
     }
-    DocError::Kernel(kernel::KernelError::Failed(msg))
+    DocError::Kernel(failed)
 }
 
 /// How many points along each edge [`left_sharp_note`] checks.
@@ -13090,7 +13273,7 @@ pub(crate) fn hole_spots<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st:
             let dir = self::direction(vals, direction, "direction")?;
             let at = hole_start(st, f, single_hole_position(vals, st, position, at, points)?, dir);
             let at = with_references(vals, st, f, at, dir, true)?;
-            let dir = hole_dir_into_face(st, at, dir, hole_drill_scope(f))?;
+            let dir = hole_dir_into_face(st, at, dir, hole_drill_scope(f), hole_mirrors_outward(f))?;
             return Ok((vec![HoleSpot { at: hole_start(st, f, at, dir), point: None }], dir));
         }
     };
@@ -13236,7 +13419,10 @@ fn hole_spots_raw<'a>(
                 Some(before) => with_references(vals, before, f, hole_start(before, f, p, dir), dir, false)?,
                 None => with_references(vals, st, f, p, dir, false)?,
             };
-            Ok((vec![HoleSpot { at: p, point: None }], hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f))?))
+            Ok((
+                vec![HoleSpot { at: p, point: None }],
+                hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f), hole_mirrors_outward(f))?,
+            ))
         }
     }
 }
@@ -14022,8 +14208,12 @@ fn hole_tools_reaching(
             }
             tools.extend(bore(tip_angle.as_ref())?);
         }
-        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle } => {
+        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle, head_clearance } => {
             let (rc, half) = (val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0);
+            let hc = match head_clearance {
+                Some(e) => val(vals, e, Kind::Length)?,
+                None => 0.0,
+            };
             // The angle and the width are told apart: an angle out of range is not a countersink
             // too narrow (#9625). The cone's length grows as 1 / tan(half), so a near-flat angle
             // is refused at a floor the message names, rather than built kilometres long.
@@ -14037,18 +14227,27 @@ fn hole_tools_reaching(
             if !(rc > r) {
                 return Err(DocError::Invalid("the countersink must be wider than the hole".into()));
             }
-            // One revolved tool: the cone from its rim on the face to just inside the hole
-            // radius, and above the face the rim's cylinder, as the bore's own cylinder runs on
-            // above it. The cone widening on above the face would cut what stands beside the rim
-            // (#5041). The cone is the profile's first segment (`csink:side:0`).
+            if !(hc >= 0.0 && hc.is_finite()) {
+                return Err(DocError::Invalid("the countersink head clearance must be non-negative".into()));
+            }
+            let hc = if hc == 0.0 { 0.0 } else { hc };
+            if hc > 0.0 && !(-hc > bottom) {
+                return Err(DocError::Invalid("the countersink head clearance must be shallower than the hole".into()));
+            }
+            // One revolved tool: the cylindrical head-clearance pocket from `+top` down to `-hc`
+            // (when `hc > 0`), then the cone from its rim at `-hc` to just inside the hole radius,
+            // and above the face the rim's cylinder, as the bore's own cylinder runs on above it.
+            // The cone widening on above the face would cut what stands beside the rim (#5041).
+            // The cone is the profile's first segment (`csink:side:0`).
             // The cone stops at the hole's depth when that comes first: a countersink deeper
             // than its hole is cut to the hole (#10697).
             let reach = (rc - r * 0.9) / half.tan();
-            let len = reach.min(-bottom);
+            let len = reach.min((-bottom - hc).max(0.0));
             let r_end = rc - len * half.tan();
+            let z_rim = 0.0 - hc;
             let up = -dir;
             let rp = Plane::new(*position, up.any_perp(), up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-            let pts = [Vec2::new(rc, 0.0), Vec2::new(r_end, -len), Vec2::new(0.0, -len), Vec2::new(0.0, top), Vec2::new(rc, top)];
+            let pts = [Vec2::new(rc, z_rim), Vec2::new(r_end, z_rim - len), Vec2::new(0.0, z_rim - len), Vec2::new(0.0, top), Vec2::new(rc, top)];
             let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
             tools.extend(
                 kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
@@ -15908,9 +16107,14 @@ fn feature_tools_with_constructor(
                 })
                 .collect()
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, .. } if sections.iter().any(|s| s.point.is_some()) => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } if sections.iter().any(|s| s.point.is_some()) => {
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: a centerline on a loft to a point".into()));
+            }
+            if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
+                return Err(DocError::Invalid(
+                    "a loft to a point takes no connectors, end angle or strength: remove them, or end the loft on a profile".into(),
+                ));
             }
             // A profile lofted to a sketch point (an apex), following its guide rails if it has any.
             let [a, b] = &sections[..] else { return Err(DocError::Invalid("not supported yet: a point section in a loft of more than two".into())) };
@@ -16141,25 +16345,36 @@ fn feature_tools_with_constructor(
             let coil = Traced::unnamed(kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?);
             Ok(vec![coil.with_recipe(tool_recipe(doc, f, vals))])
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, .. } => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
+            // Which segments come from the drawn curve of the segment before them, outline then
+            // holes, section after section (#17014).
+            let mut joins: Vec<bool> = Vec::new();
             for sec in sections {
                 let ss = st
                     .sketch(sec.sketch.0)
                     .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
                 let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &sec.profiles)?);
                 let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+                for lp in std::iter::once(&r.outer).chain(&r.holes) {
+                    joins.extend(surface::section_joins(ss, &lp.segs));
+                }
                 secs.push((ss.plane, r.clone()));
                 sketches.push(ss);
             }
             // Its caps are the first and last sections, its sides named by the curves they run
-            // between.
+            // between. The pieces of one drawn curve are one curve for the loft (#17014).
             let body = if let Some(line) = centerline {
                 // The loft follows the centerline between its sections like a sweep along its
                 // path (#20229). With guide rails too, and through sections with holes, it waits.
                 if !rails.is_empty() {
                     return Err(DocError::Invalid("not supported yet: a loft with both a centerline and guide rails".into()));
+                }
+                if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
+                    return Err(DocError::Invalid(
+                        "a loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline".into(),
+                    ));
                 }
                 if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
                     return Err(DocError::Invalid("not supported yet: a centerline on a loft whose sections have holes".into()));
@@ -16168,18 +16383,32 @@ fn feature_tools_with_constructor(
                 // The centerline runs from its end nearest the first section.
                 let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
                 kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start)?)?
-            } else if rails.is_empty() {
-                kernel::loft_regions(&secs)?
             } else {
-                // Rails shape the sections' outlines; sections with holes wait for rails that
-                // carry the holes too.
-                if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
-                    return Err(DocError::Invalid("not supported yet: guide rails on a loft whose sections have holes".into()));
+                // Connectors on the outlines, and how the loft leaves its ends (#16528).
+                let shaped: Vec<loft_shape::ShapeSection> =
+                    secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
+                let shape = loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                if rails.is_empty() {
+                    kernel::loft_regions_shaped(&secs, &joins, &shape)?
+                } else {
+                    if crate::LoftEndLeave::any_set(leave) {
+                        return Err(DocError::Invalid(
+                            "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
+                                .into(),
+                        ));
+                    }
+                    // Rails shape the sections' outlines; sections with holes wait for rails that
+                    // carry the holes too.
+                    if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
+                        return Err(DocError::Invalid("not supported yet: guide rails on a loft whose sections have holes".into()));
+                    }
+                    let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
+                    // The rails run from the end at the first section; they also turn the pairing of
+                    // smooth sections.
+                    let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
+                    let rails = rail_polylines(doc, st, rails, f.component, start)?;
+                    kernel::loft_with_rails_shaped(&outlines, &joins, &rails, kernel_rail_fit(*rail_fit), &shape)?
                 }
-                let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
-                // The rails run from the end at the first section.
-                let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                kernel::loft_with_rails(&outlines, &rail_polylines(doc, st, rails, f.component, start)?, kernel_rail_fit(*rail_fit))?
             };
             let roles = crate::lineage::SectionRoles {
                 sections: sketches.into_iter().zip(secs.iter().map(|(_, r)| std::iter::once(&r.outer).chain(&r.holes).collect())).collect(),
@@ -16298,6 +16527,8 @@ fn feature_tools_with_constructor(
             val(vals, height, Kind::Length)?,
         )?]),
         FeatureKind::Hole { .. } => Ok(hole_feature_tools(doc, vals, st, f)?.into_iter().map(|tool| tool.traced).collect()),
+        // A pattern's or mirror's copy of a Combine combines a copy of its tools.
+        FeatureKind::Combine { .. } => combine_copy_tools(doc, vals, f, st),
         _ => Err(DocError::Invalid(format!("{} cannot be patterned or mirrored yet", f.name))),
     }
 }
@@ -17304,6 +17535,117 @@ fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> b
     doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.body_names.iter().any(|n| n.trim() == name))
 }
 
+/// A Combine cut's tools grown by its clearance `offset` (#3774), at the picked faces only when
+/// faces are picked. The tool bodies themselves are not changed: the grown copies cut.
+fn grown_cut_tools(
+    vals: &BTreeMap<String, Value>,
+    tools: Vec<Traced>,
+    offset: f64,
+    offset_edges: &crate::OffsetEdges,
+    offset_faces: &[crate::FacePick],
+    offset_radius: Option<&crate::Expr>,
+) -> Result<Vec<Traced>> {
+    if offset == 0.0 {
+        return Ok(tools);
+    }
+    let round = match (offset_edges, offset_radius) {
+        (crate::OffsetEdges::Sharp, None) => None,
+        (crate::OffsetEdges::Sharp, Some(_)) => {
+            return Err(DocError::Invalid("a rounding radius is only for an offset with round edges".into()));
+        }
+        (crate::OffsetEdges::Round, None) => Some(offset.abs()),
+        (crate::OffsetEdges::Round, Some(e)) => Some(val(vals, e, Kind::Length)?),
+    };
+    // Each picked face goes to the tool it lies on (exactly: its nearest face).
+    let mut picked: Vec<Vec<Vec3>> = vec![Vec::new(); tools.len()];
+    for p in offset_faces.iter().map(|p| p.0) {
+        let nearest = tools
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.body.nearest_face(p).map(|(d, _)| (d, i, t.body.size())))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        match nearest {
+            Some((d, i, size)) if d <= size * 1e-3 + 1e-6 => {
+                if let Some(slot) = picked.get_mut(i) {
+                    slot.push(p);
+                }
+            }
+            _ => return Err(DocError::Invalid(format!("no tool face at ({:.3}, {:.3}, {:.3}) to offset", p.x, p.y, p.z))),
+        }
+    }
+    tools
+        .into_iter()
+        .zip(picked)
+        .map(|(t, at)| match (offset_faces.is_empty(), at.is_empty()) {
+            // Faces are picked, none of this tool's: it cuts as it is.
+            (false, true) => Ok(t),
+            (all, _) => {
+                let faces = if all { None } else { Some(at.as_slice()) };
+                Ok(Traced::step(kernel::offset_tool(&t.body, faces, offset, round)?, &[&t]))
+            }
+        })
+        .collect()
+}
+
+/// The tools Combine `f` combines with its target, as it finds them in `st` (the model before it
+/// ran: a Combine that does not keep its tools removes them), for the copies a pattern or mirror
+/// makes of it. Each tool is moved into its target's frame and grown by a cut's clearance, as
+/// the Combine does. A tool of a suppressed feature is left out, as the Combine leaves it out.
+fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Vec<Traced>> {
+    let FeatureKind::Combine { target, tools, operation, offset, offset_edges, offset_faces, offset_radius, placement, .. } = &f.kind else {
+        return Err(DocError::Invalid(format!("{} is not a Combine", f.name)));
+    };
+    if !placement.is_empty() {
+        return Err(DocError::Invalid(format!("not supported yet: a pattern or mirror of {}, which places its tool with constraints", f.name)));
+    }
+    let offset = match offset {
+        Some(_) if *operation != Operation::Cut => return Err(DocError::Invalid("an offset is only for a cut".into())),
+        Some(e) => val(vals, e, Kind::Length)?,
+        None => 0.0,
+    };
+    let target_world = st.body(target).map(|b| body_world(doc, b));
+    // A tool of a further placement (`Drill (Hinge:2)`) is placed where its occurrence puts it, in
+    // the target's frame, as the Combine places it (#20040).
+    let missing: Vec<&str> = tools.iter().map(|t| t.0.as_str()).filter(|t| st.body(t).is_none()).collect();
+    let placed = match &target_world {
+        Some(w) if !missing.is_empty() => with_placed_copies(doc, st, std::borrow::Cow::Owned(ModelState::default()), w, &missing).into_owned(),
+        _ => ModelState::default(),
+    };
+    let mut found = Vec::new();
+    for t in tools {
+        let Some(b) = st.body(t) else {
+            if let Some(p) = placed.body(t) {
+                found.push(p.traced());
+                continue;
+            }
+            if body_made_by_suppressed_feature(doc, f, &t.0) {
+                continue;
+            }
+            return Err(DocError::Unknown(format!("body `{t}`, a tool of {}", f.name)));
+        };
+        let traced = b.traced();
+        let world = body_world(doc, b);
+        match target_world.filter(|w| *w != world) {
+            Some(w) => {
+                let into_target =
+                    crate::mat_inverse(&w).ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
+                let rel = crate::mat_mul(&into_target, &world);
+                found.push(Traced::step(kernel::transform_matrix(&b.body, rel)?, &[&traced]));
+            }
+            None => found.push(traced),
+        }
+    }
+    if tools.is_empty() {
+        return Err(DocError::Invalid(format!("{} has no tool body to copy", f.name)));
+    }
+    // Every tool left out because its feature is suppressed: the Combine changes nothing, and
+    // neither do its copies (the replay applies no copies of a Combine that has none).
+    if found.is_empty() {
+        return Ok(found);
+    }
+    grown_cut_tools(vals, found, offset, offset_edges, offset_faces, offset_radius.as_ref())
+}
+
 /// Find body `n` in `st` for an optional explicit placement `path`. When `path` resolves to a
 /// component `at`, prefer a body named `n` shown by `at` so a same-named body in another
 /// component (such as the root) never shadows the explicit placement. If none is shown by `at`,
@@ -18102,75 +18444,181 @@ pub fn resolve_sketch_pattern_rows(
     Ok(())
 }
 
+/// Convert pattern matrices authored in `feature_component` into `src_parent`'s frame.
+/// Equal parents use `mats` directly without matrix inversion.
+fn pattern_mats_in_parent<'a>(doc: &Document, feature_component: u64, src_parent: u64, mats: &'a [Mat]) -> Result<std::borrow::Cow<'a, [Mat]>> {
+    if src_parent == feature_component {
+        return Ok(std::borrow::Cow::Borrowed(mats));
+    }
+    if let Some(at) = component_in(doc, feature_component, src_parent) {
+        return Ok(std::borrow::Cow::Owned(mats.iter().map(|m| moved_in(m, &at)).collect::<Result<Vec<_>>>()?));
+    }
+    if crate::mat_inverse(&doc.component_transform(feature_component)).is_none() || crate::mat_inverse(&doc.component_transform(src_parent)).is_none()
+    {
+        return Err(DocError::Invalid("a placement the copies are made through is singular".into()));
+    }
+    Ok(std::borrow::Cow::Borrowed(mats))
+}
+
 /// Keep each Pattern of components' occurrences in step with its count and spacing (#12116):
 /// add or remove copies when the count changes, update transforms when the source or spacing
 /// moves, and retain copies of a suppressed or rolled-back Pattern for later reactivation.
-/// Surviving copies keep their occurrence ids.
+/// Surviving copies keep their occurrence ids. Chained component patterns (`features: [...]`)
+/// place copies of all active occurrences belonging to their referenced pattern features.
 pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Result<()> {
     let marker = doc.marker.unwrap_or(doc.features.len());
     // The values the features are built with, as `pattern_matrices` reads them when the copies
     // are first placed: a bare number is in the design's unit (#8523).
     let vals = doc.evaluation_values();
-    // Snapshot each Pattern of components before mutating the document. The placement tree
-    // excludes the stored copies of suppressed and rolled-back patterns.
-    let plans: Vec<(u64, bool, Vec<u64>, crate::PatternKind, u64)> = doc
-        .features
-        .iter()
-        .enumerate()
-        .filter_map(|(i, f)| match &f.kind {
-            FeatureKind::Pattern { pattern, components, .. } if !components.is_empty() => {
-                Some((f.id, f.suppressed || i >= marker, components.clone(), pattern.clone(), f.component))
-            }
-            _ => None,
-        })
-        .collect();
-    for (feature_id, inactive, components, pattern, feature_component) in plans {
+    enum ComponentPatternPlan {
+        Direct { components: Vec<u64> },
+        Chained { features: Vec<FeatureId> },
+    }
+    struct PlanEntry {
+        feature_id: u64,
+        inactive: bool,
+        kind: ComponentPatternPlan,
+        pattern: crate::PatternKind,
+        feature_component: u64,
+    }
+    // Snapshot each component Pattern (direct and chained) in timeline order before mutating
+    // the document. The placement tree excludes the stored copies of suppressed and rolled-back
+    // patterns.
+    let mut plans = Vec::new();
+    for (i, f) in doc.features.iter().enumerate() {
+        let FeatureKind::Pattern { features, pattern, components, .. } = &f.kind else {
+            continue;
+        };
+        if !doc.validate_component_pattern(f.id)? {
+            continue;
+        }
+        let kind = if !components.is_empty() {
+            ComponentPatternPlan::Direct { components: components.clone() }
+        } else {
+            ComponentPatternPlan::Chained { features: features.clone() }
+        };
+        plans.push(PlanEntry {
+            feature_id: f.id,
+            inactive: f.suppressed || i >= marker,
+            kind,
+            pattern: pattern.clone(),
+            feature_component: f.component,
+        });
+    }
+    // Active occurrences (seeds + generated) belonging to each reconciled pattern feature.
+    let mut pattern_all_occurrences: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+    for PlanEntry { feature_id, inactive, kind, pattern, feature_component } in plans {
         if inactive {
             continue;
         }
-        let seed = components.first().and_then(|id| occurrence_origin(doc, *id));
+        let seed = match &kind {
+            ComponentPatternPlan::Direct { components } => components.first().and_then(|id| occurrence_origin(doc, *id)),
+            ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, features),
+        };
         let mats = pattern_transforms(doc, &vals, st, feature_component, &pattern, seed)?;
-        let mut made = Vec::with_capacity(components.len().saturating_mul(mats.len()));
         let previous = match &doc.feature(feature_id).map(|f| &f.kind) {
             Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
             _ => Vec::new(),
         };
-        // Occurrences are stored per component, then per matrix. Shrink/grow each component's
-        // block on its own so survivors keep their ids when the count changes.
-        let old_per = match components.len() {
-            0 => 0,
-            n => previous.len() / n,
-        };
+        let mut made = Vec::new();
         let mut leftover = std::collections::BTreeSet::new();
-        for (ci, component) in components.into_iter().enumerate() {
-            let src = doc.occurrence_of(component).cloned().ok_or_else(|| DocError::Unknown(format!("component {component}")))?;
-            // The first placement is the pattern's seed; keep it by id so later adds of this
-            // reconcile do not change which occurrence we read as the source.
-            let seed = src.id;
-            let src = doc.occurrences.iter().find(|o| o.id == seed).cloned().unwrap_or(src);
-            let start = ci.saturating_mul(old_per);
-            let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
-            let mut old = block.iter().copied();
-            for m in &mats {
-                let transform = crate::mat_mul(m, &src.transform);
-                match old.next() {
-                    Some(id) if doc.occurrences.iter().any(|o| o.id == id && o.component == component) => {
-                        if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
-                            o.parent = src.parent;
-                            o.transform = transform;
-                        }
+        let mut full = Vec::new();
+        let mut seen_full = std::collections::HashSet::new();
+        match kind {
+            ComponentPatternPlan::Direct { components } => {
+                made.reserve(components.len().saturating_mul(mats.len()));
+                // Occurrences are stored per component, then per matrix. Shrink/grow each
+                // component's block on its own so survivors keep their ids when the count changes.
+                let old_per = match components.len() {
+                    0 => 0,
+                    n => previous.len() / n,
+                };
+                for (ci, component) in components.into_iter().enumerate() {
+                    let src = doc.occurrence_of(component).cloned().ok_or_else(|| DocError::Unknown(format!("component {component}")))?;
+                    // The first placement is the pattern's seed; keep it by id so later adds of
+                    // this reconcile do not change which occurrence we read as the source.
+                    let seed = src.id;
+                    let src = doc.occurrences.iter().find(|o| o.id == seed).cloned().unwrap_or(src);
+                    if seen_full.insert(seed) {
+                        full.push(seed);
+                    }
+                    let start = ci.saturating_mul(old_per);
+                    let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
+                    let mut old = block.iter().copied();
+                    for m in &mats {
+                        let transform = crate::mat_mul(m, &src.transform);
+                        let id = match old.next() {
+                            Some(id) if doc.occurrences.iter().any(|o| o.id == id && o.component == component) => {
+                                if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                                    o.parent = src.parent;
+                                    o.transform = transform;
+                                }
+                                id
+                            }
+                            Some(id) => {
+                                leftover.insert(id);
+                                doc.add_occurrence(component, src.parent, transform)?
+                            }
+                            None => doc.add_occurrence(component, src.parent, transform)?,
+                        };
                         made.push(id);
+                        if seen_full.insert(id) {
+                            full.push(id);
+                        }
                     }
-                    Some(id) => {
-                        leftover.insert(id);
-                        made.push(doc.add_occurrence(component, src.parent, transform)?);
-                    }
-                    None => {
-                        made.push(doc.add_occurrence(component, src.parent, transform)?);
-                    }
+                    leftover.extend(old);
                 }
             }
-            leftover.extend(old);
+            ComponentPatternPlan::Chained { features } => {
+                let mut source_occs = Vec::new();
+                let mut seen_sources = std::collections::HashSet::new();
+                for src_id in features {
+                    if let Some(occs) = pattern_all_occurrences.get(&src_id.0) {
+                        for &occ_id in occs {
+                            if seen_sources.insert(occ_id) && doc.occurrences.iter().any(|o| o.id == occ_id) {
+                                source_occs.push(occ_id);
+                            }
+                        }
+                    }
+                }
+                if source_occs.len().saturating_mul(mats.len()) > MAX_INSTANCES {
+                    return Err(DocError::Invalid("too many pattern instances".into()));
+                }
+                made.reserve(source_occs.len().saturating_mul(mats.len()));
+                let src_snapshots: Vec<crate::Occurrence> =
+                    source_occs.iter().filter_map(|&id| doc.occurrences.iter().find(|o| o.id == id).cloned()).collect();
+                let mut per_comp_old: std::collections::HashMap<u64, std::collections::VecDeque<u64>> = std::collections::HashMap::new();
+                for id in previous {
+                    if let Some(o) = doc.occurrences.iter().find(|o| o.id == id) {
+                        per_comp_old.entry(o.component).or_default().push_back(id);
+                    } else {
+                        leftover.insert(id);
+                    }
+                }
+                for src in &src_snapshots {
+                    if seen_full.insert(src.id) {
+                        full.push(src.id);
+                    }
+                    let mats_in_parent = pattern_mats_in_parent(doc, feature_component, src.parent, &mats)?;
+                    for m in mats_in_parent.iter() {
+                        let transform = crate::mat_mul(m, &src.transform);
+                        let id = if let Some(id) = per_comp_old.get_mut(&src.component).and_then(|q| q.pop_front()) {
+                            if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                                o.parent = src.parent;
+                                o.transform = transform;
+                            }
+                            id
+                        } else {
+                            doc.add_occurrence(src.component, src.parent, transform)?
+                        };
+                        made.push(id);
+                        if seen_full.insert(id) {
+                            full.push(id);
+                        }
+                    }
+                }
+                leftover.extend(per_comp_old.into_values().flatten());
+            }
         }
         if !leftover.is_empty() {
             doc.remove_occurrences(&leftover);
@@ -18178,6 +18626,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         if let Some(FeatureKind::Pattern { occurrences, .. }) = doc.feature_mut(feature_id).map(|f| &mut f.kind) {
             *occurrences = made;
         }
+        pattern_all_occurrences.insert(feature_id, full);
     }
     Ok(())
 }
@@ -18185,7 +18634,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
 /// Where the patterned bodies sit, the point a Pattern on Path measures from when it has no
 /// start point (`from_seed`). The centre of those bodies, or the first component's origin.
 fn path_pattern_seed(doc: &Document, st: &ModelState, f: &Feature) -> Option<Vec3> {
-    let FeatureKind::Pattern { bodies, placements, components, .. } = &f.kind else { return None };
+    let FeatureKind::Pattern { features, bodies, placements, components, .. } = &f.kind else { return None };
     if !bodies.is_empty() {
         let mut sum = Vec3::ZERO;
         let mut n = 0.0;
@@ -18202,7 +18651,40 @@ fn path_pattern_seed(doc: &Document, st: &ModelState, f: &Feature) -> Option<Vec
         }
         return (n > 0.0).then_some(sum * (1.0 / n));
     }
-    components.first().and_then(|id| occurrence_origin(doc, *id))
+    if !components.is_empty() {
+        return components.first().and_then(|id| occurrence_origin(doc, *id));
+    }
+    if doc.is_component_pattern(f.id) {
+        return chained_pattern_seed_origin(doc, features);
+    }
+    None
+}
+
+/// The origin of the first seed component referenced (directly or transitively) by a chained
+/// component pattern's `features`.
+fn chained_pattern_seed_origin(doc: &Document, features: &[FeatureId]) -> Option<Vec3> {
+    let mut stack: Vec<(FeatureId, usize)> = features.iter().rev().map(|&id| (id, 0)).collect();
+    let mut visited = std::collections::HashSet::new();
+    while let Some((id, depth)) = stack.pop() {
+        if depth >= MAX_NESTING || !visited.insert(id.0) {
+            continue;
+        }
+        let Some(f) = doc.feature(id.0) else { continue };
+        match &f.kind {
+            FeatureKind::Pattern { components, .. } if !components.is_empty() => {
+                if let Some(origin) = components.first().and_then(|cid| occurrence_origin(doc, *cid)) {
+                    return Some(origin);
+                }
+            }
+            FeatureKind::Pattern { features: inner, bodies, .. } if bodies.is_empty() && !inner.is_empty() => {
+                for &child in inner.iter().rev() {
+                    stack.push((child, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The origin of a component's first occurrence.
@@ -19185,7 +19667,9 @@ fn source_label(doc: &Document, id: FeatureId) -> String {
 /// or mirror of bodies (its copies are bodies, which a pattern or mirror of features can't take).
 fn copied_features(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Option<(Vec<FeatureId>, Vec<Mat>)>> {
     match &src.kind {
-        FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => {
+        FeatureKind::Pattern { features, bodies, components, .. }
+            if bodies.is_empty() && components.is_empty() && !doc.is_component_pattern(src.id) =>
+        {
             Ok(Some((features.clone(), own_copies(doc, vals, st, src)?)))
         }
         FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => Ok(Some((features.clone(), own_copies(doc, vals, st, src)?))),
@@ -19294,6 +19778,12 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             crate::name_lookup::locate_level_face_on_body(input, body, n, from)
         } else {
             crate::name_lookup::locate_face_on_body(input, body, n, from)
+        };
+        // A hole's start face named on two bodies at its point (a cut that keeps its tool, #25379):
+        // the one the hole's axis enters.
+        let hit = match (hit, k, hole_axis) {
+            (None, 0, Some(axis)) if matches!(f.kind, FeatureKind::Hole { .. }) => crate::name_lookup::hole_entry_face(input, n, from, axis),
+            (hit, ..) => hit,
         };
         match hit {
             // A vertex or an edge point saved with the name of a wall along the extrusion, before
@@ -19572,6 +20062,51 @@ fn replayed_face_owners(st: &ModelState, pattern: u64, seed: &ModelBody) -> Vec<
     copies
 }
 
+/// Each copy's own targets, for a copied join, cut or intersect that names bodies: a target that
+/// a feature this pattern or mirror also copies made is, for each instance, that body's copy of
+/// the same instance. So the copy of a boss joined onto a new plate joins the copied plate, not
+/// the original plate where the copy does not touch it. `None` when no target was copied by
+/// `pattern`, and the copies change `targets` as the source does.
+fn instance_targets(st: &ModelState, pattern: u64, targets: &[String], first: usize, count: usize) -> Option<Vec<Vec<String>>> {
+    let copied: Vec<(&String, Vec<(usize, usize)>)> = targets
+        .iter()
+        .map(|t| (t, st.bodies.iter().find(|b| &b.name == t).map(|b| replayed_face_owners(st, pattern, b)).unwrap_or_default()))
+        .collect();
+    if copied.iter().all(|(_, owners)| owners.is_empty()) {
+        return None;
+    }
+    let per_instance = (0..count)
+        .map(|k| {
+            let instance = first + k + 1;
+            let mut names: Vec<String> = Vec::with_capacity(targets.len());
+            for (t, owners) in &copied {
+                let mine: Vec<String> =
+                    owners.iter().filter(|(n, _)| *n == instance).filter_map(|(_, i)| st.bodies.get(*i)).map(|b| b.name.clone()).collect();
+                // A target whose maker made no copy for this instance stays the source's target.
+                let chosen = if mine.is_empty() { vec![(*t).clone()] } else { mine };
+                for name in chosen {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+            names
+        })
+        .collect();
+    Some(per_instance)
+}
+
+/// `targets` and every instance's own targets, each name once, in that order.
+fn union_targets(targets: &[String], per_instance: &[Vec<String>]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::with_capacity(targets.len() * 2);
+    for name in targets.iter().chain(per_instance.iter().flatten()) {
+        if !all.contains(name) {
+            all.push(name.clone());
+        }
+    }
+    all
+}
+
 /// The native edit checks the face on a single output. For a multi-body constructor, check
 /// which of this instance's outputs contains the picked point before applying the edit.
 fn replayed_face_owner(st: &ModelState, copies: &[(usize, usize)], at: Vec3) -> Result<usize> {
@@ -19800,7 +20335,14 @@ fn replay_planned(
         // as the source's own tools do (#3383).
         let _frames = ToolFrames::install(doc, src, st);
         let in_tools: Vec<Mat>;
-        let mats: &[Mat] = match tools_component(doc, src).and_then(|c| component_in(doc, own, c)) {
+        let tools_at = match (&src.kind, tools_component(doc, src)) {
+            (_, Some(c)) => component_in(doc, own, c),
+            // A Combine's tools are moved into its target's frame (#3383), so its copies are made
+            // there: the target's component and its body offset.
+            (FeatureKind::Combine { target, .. }, None) => st.body(target).and_then(|b| body_in(doc, own, b)),
+            _ => None,
+        };
+        let mats: &[Mat] = match tools_at {
             Some(at) => {
                 in_tools = mats.iter().map(|m| moved_in(m, &at)).collect::<Result<_>>()?;
                 &in_tools
@@ -19994,9 +20536,10 @@ fn replay_planned(
             // extrude's copies reach the face where it is now, not where it was picked. They follow
             // them to where the feature found them, before it ran: a cut up to a face it splits has
             // left no one face of that name to find (#15054).
-            let tools = if matches!(src.kind, FeatureKind::Form { .. }) {
+            let tools = if matches!(src.kind, FeatureKind::Form { .. } | FeatureKind::Combine { .. }) {
                 // The saved Form is its original tool, not the body after it was
                 // combined. A face used to cap/match it may already be consumed.
+                // A Combine that does not keep its tools has removed them.
                 // Earlier evaluation results also survive saved-model reloads.
                 // The model as it was before the source ran: recorded for this pass, or else
                 // found in the earlier results.
@@ -20009,7 +20552,7 @@ fn replay_planned(
                             .results
                             .iter()
                             .position(|r| r.id == src.id)
-                            .ok_or_else(|| DocError::Invalid("the Form pattern source has no earlier evaluation state".into()))?;
+                            .ok_or_else(|| DocError::Invalid(format!("the pattern source {} has no earlier evaluation state", src.name)))?;
                         inputs
                             .history
                             .results
@@ -20145,18 +20688,43 @@ fn replay_planned(
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
         let ReplayBuilt { copies, instances, axes, reaches, .. } = built;
+        // A Combine whose tools are all left out (their features are suppressed) changes nothing,
+        // and neither do its copies.
+        if copies.is_empty() && matches!(src.kind, FeatureKind::Combine { .. }) {
+            return Ok(());
+        }
+        // A target copied by this pattern too is, for each copy, its copy of the same instance.
+        let per_instance = if op == Operation::NewBody { None } else { instance_targets(st, f.id, &targets, first, instances.len()) };
+        let scope_targets = match &per_instance {
+            Some(per) => union_targets(&targets, per),
+            None => targets.clone(),
+        };
         // Checked against the bodies the copies cut, in the frames they cut them in, as they were
         // before the cut.
         let miss_check = match op {
             Operation::Cut => {
-                let into: Vec<String> = miss_scope(st, f, &targets).map(|b| b.name.clone()).collect();
+                let into: Vec<String> = miss_scope(st, f, &scope_targets).map(|b| b.name.clone()).collect();
                 let before: Vec<ModelBody> = st.bodies.iter().filter(|b| into.contains(&b.name)).cloned().collect();
                 Some((targets_as_shown(st, f, &into)?.into_owned(), before, st.bodies.len(), copies.clone()))
             }
             _ => None,
         };
         // New bodies from a pattern join their source when they touch it (as one feature would).
-        if f.body_names.is_empty() {
+        if let Some(per) = &per_instance {
+            // Each copy changes its own instance's targets, in instance order.
+            let mut tools: Vec<Option<Traced>> = copies.iter().cloned().map(Some).collect();
+            for (range, own_targets) in instances.iter().zip(per) {
+                let mine: Vec<Traced> = tools.get_mut(range.clone()).into_iter().flatten().filter_map(Option::take).collect();
+                if !mine.is_empty() {
+                    apply_traced(doc, st, f, mine, op, own_targets)?;
+                }
+            }
+            // Any copy no instance claims changes every target, as before.
+            let rest: Vec<Traced> = tools.into_iter().flatten().collect();
+            if !rest.is_empty() {
+                apply_traced(doc, st, f, rest, op, &scope_targets)?;
+            }
+        } else if f.body_names.is_empty() {
             apply_traced(doc, st, f, copies, op, &targets)?;
         } else {
             let start = st.bodies.iter().filter(|b| b.feature == f.id).count();
@@ -20173,7 +20741,7 @@ fn replay_planned(
             let some_instances: Vec<std::ops::Range<usize>> = unsure.iter().filter_map(|k| instances.get(*k).cloned()).collect();
             let some_axes: Vec<Vec<(Vec3, Vec3)>> =
                 if axes.is_empty() { Vec::new() } else { unsure.iter().map(|k| axes.get(*k).cloned().unwrap_or_default()).collect() };
-            let (m, t) = count_copy_misses(&shown, f, &targets, &copies, &some_instances, &some_axes);
+            let (m, t) = count_copy_misses(&shown, f, &scope_targets, &copies, &some_instances, &some_axes);
             *missed += m + cut.iter().filter(|c| **c == CopyCut::Missed).count();
             *total += t + (instances.len() - unsure.len());
         }
@@ -20532,23 +21100,75 @@ fn replay_planned(
             }
             continue;
         }
-        // A moved copy is copied again as a body: each instance is the copy the Move made,
-        // placed by the pattern (#5931). Frame members are too: each instance is every member
-        // the feature made, as it is here, placed by the pattern.
-        if matches!(src.kind, FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. }) {
+        // A sheet-metal Fold repeats on the copy of its bend line against the sheet, keeping its
+        // angle, radius, bend position, flip, and the side that stays (mirrored under a mirror,
+        // unchanged under a translation or rotation), in pattern order (#25429).
+        if matches!(src.kind, FeatureKind::SheetFold { .. }) {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
-            let made: Vec<ModelBody> = st.bodies.iter().filter(|b| b.feature == src.id).cloned().collect();
-            if made.is_empty() {
-                let what = if matches!(src.kind, FeatureKind::FrameMember { .. }) { "member" } else { "copy" };
-                return Err(DocError::Invalid(format!("{} made no {what} to repeat", src.name)));
+            more::replay_sheet_fold(doc, vals, f, src, own, mats, st, sources)?;
+            continue;
+        }
+        // A component pattern places assembly occurrences rather than solid geometry.
+        if doc.validate_component_pattern(src.id)? {
+            return Err(DocError::Invalid(format!(
+                "{} places component occurrences and cannot be patterned or mirrored as solid geometry",
+                src.name
+            )));
+        }
+        // A body pattern copies its seed bodies plus the bodies it created; a moved copy or frame
+        // member copies the bodies it created (#5931).
+        let copy_bodies: Option<Vec<(ModelBody, Option<Mat>)>> = match &src.kind {
+            FeatureKind::Pattern { bodies: src_bodies, placements: src_placements, .. } if !src_bodies.is_empty() => {
+                let mut seen = std::collections::HashSet::new();
+                let mut copied = Vec::new();
+                for (s, name) in src_bodies.iter().enumerate() {
+                    if let Some(mb) = st.body(&name.0)
+                        && seen.insert(mb.name.clone())
+                    {
+                        let at = match mirrored_placement(doc, own, mb, src_placements.get(s).map(Vec::as_slice))? {
+                            Some((_, _, source)) => Some(source),
+                            None => body_in(doc, own, mb),
+                        };
+                        copied.push((mb.clone(), at));
+                    }
+                }
+                for mb in &st.bodies {
+                    if mb.feature == src.id && seen.insert(mb.name.clone()) {
+                        let at = body_in(doc, own, mb);
+                        copied.push((mb.clone(), at));
+                    }
+                }
+                if copied.is_empty() {
+                    return Err(DocError::Invalid(format!("{} made no body to copy", src.name)));
+                }
+                Some(copied)
             }
-            // Each copy is a body of the pattern's, in its frame: the source taken there first.
-            let made_in: Vec<Option<Mat>> = made.iter().map(|b| body_in(doc, own, b)).collect();
+            FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. } => {
+                let made: Vec<ModelBody> = st.bodies.iter().filter(|b| b.feature == src.id).cloned().collect();
+                if made.is_empty() {
+                    let what = if matches!(src.kind, FeatureKind::FrameMember { .. }) { "member" } else { "copy" };
+                    return Err(DocError::Invalid(format!("{} made no {what} to repeat", src.name)));
+                }
+                Some(
+                    made.into_iter()
+                        .map(|mb| {
+                            let at = body_in(doc, own, &mb);
+                            (mb, at)
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        };
+        if let Some(copy_list) = copy_bodies {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
             let mut output = 0;
             for (k, m) in mats.iter().enumerate() {
-                for (mb, at) in made.iter().zip(&made_in) {
+                for (mb, at) in &copy_list {
                     let m = at.map_or(*m, |at| crate::mat_mul(m, &at));
                     let moved = moved_copy(mb, transform_pattern_copy(&f.kind, &mb.body, m)?, first + k + 1);
                     let name = copy_body_name(st, f, output, &mb.name);
@@ -20601,7 +21221,16 @@ fn replay_planned(
         }
         let tools_comp = tools_component(doc, src);
         let (mut op, mut targets, mut scoped) = resolve_replay_targets(doc, st, f, src);
-        let mut can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
+        // Copies that change copies of their targets (see `instance_targets`) are applied one
+        // instance at a time, never batched, and built against the copies too.
+        let retarget = |st: &ModelState, op: Operation, targets: &[String]| {
+            (op != Operation::NewBody)
+                .then(|| instance_targets(st, f.id, targets, *first, mats.len()))
+                .flatten()
+                .map(|per| union_targets(targets, &per))
+        };
+        let mut retargeted = retarget(st, op, &targets);
+        let mut can_batch = retargeted.is_none() && plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         let matches_pending = pending.as_ref().is_some_and(|b| {
             can_batch && b.copies.len() < batch_limit && b.tools_comp == tools_comp && b.scoped.component == scoped.component && b.targets == targets
         });
@@ -20610,7 +21239,8 @@ fn replay_planned(
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
             (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
-            can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
+            retargeted = retarget(st, op, &targets);
+            can_batch = retargeted.is_none() && plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         }
         let target_tol = |st: &ModelState, scoped: &Feature, targets: &[String]| {
             2.0 * miss_scope(st, scoped, targets).map(|b| b.body.tolerance()).fold(0.0, f64::max)
@@ -20626,7 +21256,7 @@ fn replay_planned(
             src,
             mats,
             *first,
-            &targets,
+            retargeted.as_deref().unwrap_or(&targets),
             extra_tol,
             can_batch && pending.is_some(),
             sources,
@@ -20751,7 +21381,13 @@ fn transferred_mirror_hole<'a>(doc: &Document, st: &'a ModelState, f: &Feature, 
 /// `f`'s component has no body for it (#12996), those `f`'s earlier copies made aside: a join's
 /// copies join that component's bodies, as the join did, not new bodies of `f` (#19451).
 fn copy_targets<'a>(st: &ModelState, f: &'a Feature, src: &Feature) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
-    let (op, targets) = feature_op(src);
+    let (op, targets) = match &src.kind {
+        // A Combine's copies change its target as the Combine did; a new body joins, as there.
+        FeatureKind::Combine { target, operation, .. } => {
+            (if *operation == Operation::NewBody { Operation::Join } else { *operation }, vec![target.0.clone()])
+        }
+        _ => feature_op(src),
+    };
     let targets = if targets.is_empty() { src.participants.clone() } else { targets };
     let own = copies_may_use_source_component(f, src, op, &targets) && !st.bodies.iter().any(|b| b.in_default_scope(f) && b.feature != f.id);
     let scope = if own { std::borrow::Cow::Owned(Feature { component: src.component, ..f.clone() }) } else { std::borrow::Cow::Borrowed(f) };
@@ -20779,6 +21415,9 @@ fn kept_in(doc: &Document, st: &ModelState, own: u64, src: &Feature) -> Option<M
         (FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. }, None) if bodies.is_empty() => {
             component_in(doc, own, src.component)
         }
+        (FeatureKind::Pattern { bodies, .. }, None) if !bodies.is_empty() => {
+            st.bodies.iter().filter(|b| b.feature == src.id || bodies.iter().any(|n| *n == b.name)).find_map(|b| body_in(doc, own, b))
+        }
         (FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. }, None) => {
             st.bodies.iter().filter(|b| b.feature == src.id).find_map(|b| body_in(doc, own, b))
         }
@@ -20804,6 +21443,10 @@ fn picked_body(doc: &Document, st: &ModelState, src: &Feature) -> Option<usize> 
             Some(position.0),
         ),
         FeatureKind::Thread { face, target_bodies, .. } => (target_bodies.first().map(|n| &**n), Some(face.0)),
+        FeatureKind::SheetFold { body, a, b, .. } => {
+            let run = st.fold_runs.get(&src.id);
+            (run.map(|r| r.body.as_str()).or(body.as_deref()), Some(run.map_or((a.0 + b.0) * 0.5, |r| (r.a + r.b) * 0.5)))
+        }
         _ => return None,
     };
     if let Some(n) = named {
@@ -20882,6 +21525,8 @@ pub use model_cache::{PendingChecks, SavedModel};
 pub mod cell_grid;
 #[path = "eval_frame.rs"]
 pub(crate) mod frame_member;
+#[path = "eval_loft_shape.rs"]
+pub(crate) mod loft_shape;
 #[path = "eval_release.rs"]
 mod release;
 #[path = "eval_shaft_spline.rs"]
@@ -22190,9 +22835,10 @@ fn chamfer_with(
     Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, flip) {
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
-            // the blend (status 1001) instead of refusing it as too large (#18545): where a
-            // smaller scale of its sizes builds, it is refused naming that scale.
-            Err(kernel::KernelError::Failed(why)) if why.contains("(status 1001)") && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // the blend (status 1001, `SM_ERR`) instead of refusing it as too large (#18545):
+            // where a smaller scale of its sizes builds, it is refused naming that scale. The
+            // status is read from the wrapper's error, never from the words (#25053).
+            Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
                 match kernel::chamfer_sides_max_why(b, edges, d, s, flip) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
@@ -22204,7 +22850,7 @@ fn chamfer_with(
                             kernel::KernelError::TooLarge(format!("the chamfer is larger than the faces beside its edges allow; {fits}")).into()
                         );
                     }
-                    _ => return Err(kernel::KernelError::Failed(why).into()),
+                    _ => return Err(e.into()),
                 }
             }
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
@@ -22215,9 +22861,14 @@ fn chamfer_with(
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
                     },
-                    Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
+                    Ok(kernel::FitSearch {
+                        found: None,
+                        smallest_refused: Some((at, e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))),
+                        tried,
+                        ..
+                    }) => {
                         let tried = format!("no scale of its sizes tried builds ({tried} tried, down to {} times)", show_mm(at));
-                        return Err(no_size_builds(&tried, m).into());
+                        return Err(no_size_builds(&tried, e.failed_words().unwrap_or_default()).into());
                     }
                     Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
                         "{why}; none of the {tried} scales of its sizes tried builds (the smallest, {} times: {})",
@@ -22942,6 +23593,8 @@ fn eval_feature_kind(
             // into its outline, and one along the panel into its rim is a bore of it.
             let handled = if st.surface_sheets.is_empty() { Vec::new() } else { more::surface_hole_cut(f, st, &tools)? };
             let tools: Vec<Traced> = tools.into_iter().map(|tool| tool.traced).collect();
+            // Whether the cut left every body as it was (read from the exact bodies, below).
+            let mut removed_nothing = false;
             if handled.is_empty() {
                 // A hole moved off the material (a changed position, parameter or sketch point)
                 // cuts nothing: it says so, as a pattern does of its copies (#10701). Also catch
@@ -22951,8 +23604,9 @@ fn eval_feature_kind(
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
                 let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
                 apply_traced(doc, st, f, tools, Operation::Cut, &[])?;
+                removed_nothing = cut_left_bodies_unchanged(&before, st);
                 match (missed, total) {
-                    (0, _) if cut_left_bodies_unchanged(&before, st) => {
+                    (0, _) if removed_nothing => {
                         let msg = if spots.len() <= 1 {
                             "the hole removes no material".into()
                         } else {
@@ -22973,7 +23627,11 @@ fn eval_feature_kind(
             } else {
                 apply_beside_sheet_cut(doc, st, f, tools, Operation::Cut, &[], &handled)?;
             }
-            hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, false, None)?;
+            // A tapped hole that removed nothing (a direction pointing away from the part, a spot
+            // off the material) has no wall to thread: it is told so by the warning above, as the
+            // untapped hole is, and threads only the bore that is already there, as a copy does.
+            // When material was removed, a thread that cannot be placed still fails the hole.
+            hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
             Ok(())
         }
         FeatureKind::Thread { .. } => thread::eval(doc, vals, f, st, warning),
@@ -23074,7 +23732,7 @@ fn eval_feature_kind(
                 crate::DomeShape::Elliptical => kernel::DomeShape::Elliptical,
                 crate::DomeShape::Spherical => kernel::DomeShape::Spherical,
             };
-            let nb = Traced::step(kernel::dome(&mb.body, index, h, shape, *reverse)?, &[&mb.traced()]);
+            let nb = Traced::step(solidcraft_features_plastic::dome_guard::dome(&mb.body, index, h, shape, *reverse)?, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
             }
@@ -23535,14 +24193,17 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Pattern { features, pattern, bodies, placements, components, join, body_name_template, body_name_start, .. } => {
-            if body_name_template.is_some() && (!components.is_empty() || *join) {
+        FeatureKind::Pattern { features, pattern, bodies, placements, join, body_name_template, body_name_start, .. } => {
+            let is_comp_pattern = doc.validate_component_pattern(f.id)?;
+            if body_name_template.is_some() && (is_comp_pattern || *join) {
                 return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));
             }
             // Component placements are reconciled on the document after evaluation (#12116).
-            if !components.is_empty() {
-                let seed = components.first().and_then(|id| occurrence_origin(doc, *id));
-                let _ = pattern_transforms(doc, vals, st, f.component, pattern, seed)?;
+            if is_comp_pattern {
+                if *join {
+                    return Err(DocError::Invalid("`join` joins bodies: a pattern of components places occurrences, which are not joined".into()));
+                }
+                let _ = pattern_transforms(doc, vals, st, f.component, pattern, path_pattern_seed(doc, st, f))?;
                 return Ok(());
             }
             let mats = own_copies(doc, vals, st, f)?;
@@ -23596,14 +24257,14 @@ fn eval_feature_kind(
                 } else {
                     replay(doc, vals, f, st, features, &mats, history, warning, sources)?;
                 }
-                return if *join { join_pattern_copies(st, f, features, bodies, before) } else { Ok(()) };
+                return if *join { join_pattern_copies(doc, st, f, features, bodies, before) } else { Ok(()) };
             }
             // Bodies: each copy is a new body named after its source. Unresolved/missing bodies
             // (other than bodies of suppressed features) and placements that no longer show their
             // body fail the pattern; suppressed bodies, deleted placements and per-body transform
             // failures are left out with a warning while other bodies still copy.
             pattern_bodies(doc, f, st, &mats, bodies, placements, warning)?;
-            if *join { join_pattern_copies(st, f, features, bodies, before) } else { Ok(()) }
+            if *join { join_pattern_copies(doc, st, f, features, bodies, before) } else { Ok(()) }
         }
         FeatureKind::Mirror { features, plane, bodies, combine, placements } => {
             let m = mirror_copy(doc, vals, st, f, plane)?;
@@ -24155,46 +24816,7 @@ fn eval_feature_kind(
                 _ => {}
             }
             // The grown copies cut; the tool bodies stay as they are.
-            let tb = if offset == 0.0 {
-                tb
-            } else {
-                let round = match (offset_edges, offset_radius) {
-                    (crate::OffsetEdges::Sharp, None) => None,
-                    (crate::OffsetEdges::Sharp, Some(_)) => {
-                        return Err(DocError::Invalid("a rounding radius is only for an offset with round edges".into()));
-                    }
-                    (crate::OffsetEdges::Round, None) => Some(offset.abs()),
-                    (crate::OffsetEdges::Round, Some(e)) => Some(val(vals, e, Kind::Length)?),
-                };
-                // Each picked face goes to the tool it lies on (exactly: its nearest face).
-                let mut picked: Vec<Vec<Vec3>> = vec![Vec::new(); tb.len()];
-                for p in offset_faces.iter().map(|p| p.0) {
-                    let nearest = tb
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, t)| t.body.nearest_face(p).map(|(d, _)| (d, i, t.body.size())))
-                        .min_by(|a, b| a.0.total_cmp(&b.0));
-                    match nearest {
-                        Some((d, i, size)) if d <= size * 1e-3 + 1e-6 => {
-                            if let Some(slot) = picked.get_mut(i) {
-                                slot.push(p);
-                            }
-                        }
-                        _ => return Err(DocError::Invalid(format!("no tool face at ({:.3}, {:.3}, {:.3}) to offset", p.x, p.y, p.z))),
-                    }
-                }
-                tb.into_iter()
-                    .zip(picked)
-                    .map(|(t, at)| match (offset_faces.is_empty(), at.is_empty()) {
-                        // Faces are picked, none of this tool's: it cuts as it is.
-                        (false, true) => Ok(t),
-                        (all, _) => {
-                            let faces = if all { None } else { Some(at.as_slice()) };
-                            Ok(Traced::step(kernel::offset_tool(&t.body, faces, offset, round)?, &[&t]))
-                        }
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            };
+            let tb = grown_cut_tools(vals, tb, offset, offset_edges, offset_faces, offset_radius.as_ref())?;
             // The tool moved to where its placement puts it (#23542). Only this copy moves: the
             // tool body, a kept tool and a linked component's placement stay where they are.
             let tb = match (placement.is_empty(), target_world) {
@@ -25309,6 +25931,18 @@ fn extrude_normal(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64
     }
 }
 
+/// The name of the face that face point `slot` of `kind` picks at `p` in `st`: for a face a
+/// Thread threads, the cylinder a pick on its rim lies on as well
+/// ([`crate::naming::cylinder_face_names_at`], #24989); for any other, the face holding `p`.
+fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> String {
+    let names = if kind.thread_face_slot(slot) {
+        crate::naming::cylinder_face_names_at(st, std::slice::from_ref(&p))
+    } else {
+        crate::naming::face_names_at(st, std::slice::from_ref(&p))
+    };
+    names.into_iter().next().unwrap_or_default()
+}
+
 /// The names of the faces a feature's face points lie on (empty where none), found in
 /// [`face_point_state`]. A To / From point is named after the nearest face over every body, the
 /// one `object_height` resolves it to, not the first body with a face within tolerance: a part
@@ -25321,6 +25955,7 @@ fn extrude_normal(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64
 /// A Shaft Spline names each pick on the body whose round face of the pick's own kind lies there
 /// (the outside of a shaft, the inside of a bore): a hub that sits on its shaft with no play has
 /// its bore on the shaft's own surface, and the bore's pick would otherwise take the shaft's name.
+/// A Thread names a pick on a rim after the cylinder it lies on ([`slot_face_name`]).
 pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64) -> Result<Vec<String>> {
     if let FeatureKind::TransformFace { body, face, .. } = kind {
         let owner = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -25381,7 +26016,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             } else {
                 st
             };
-            names.push(crate::naming::face_names_at(input, std::slice::from_ref(point)).pop().unwrap_or_default());
+            names.push(slot_face_name(kind, slot, input, *point));
         }
         return Ok(names);
     }
@@ -25396,12 +26031,13 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         return Ok(on_named
             .into_iter()
             .zip(&pts)
-            .map(|(name, p)| {
+            .enumerate()
+            .map(|(slot, (name, p))| {
                 if !name.is_empty() {
                     return name;
                 }
-                let name = crate::naming::face_names_at(&own, std::slice::from_ref(p)).pop().unwrap_or_default();
-                if name.is_empty() { crate::naming::face_names_at(st, std::slice::from_ref(p)).pop().unwrap_or_default() } else { name }
+                let name = slot_face_name(kind, slot, &own, *p);
+                if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name }
             })
             .collect());
     }
