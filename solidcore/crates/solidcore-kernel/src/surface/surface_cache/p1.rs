@@ -2932,7 +2932,9 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                 at
             } else {
                 if lazy.len() >= LAZY_POLAR_INPUTS {
-                    lazy.remove(0);
+                    // (the oldest inputs' boxes go first; rebuilt from an iterator, which
+                    // cannot panic, where `Vec::remove` can)
+                    *lazy = core::mem::take(&mut *lazy).into_iter().skip(1).collect();
                 }
                 lazy.push((inputs, std::collections::BTreeMap::new()));
                 lazy.len() - 1
