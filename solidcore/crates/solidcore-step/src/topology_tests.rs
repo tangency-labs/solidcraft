@@ -352,6 +352,23 @@ fn a_corner_written_as_two_vertices_at_one_point_is_one_vertex() {
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
 }
 
+#[test]
+fn cancelling_step_import_interrupts_the_shell_volume_check() {
+    use solidcore_ops::cancel::{CancelToken, within};
+
+    let ex = cube(BoxStyle::default());
+    let solid = one_solid(&ex);
+    // Allow the initial check. The volume calculation must also poll the token.
+    let token = CancelToken::after_polls(2);
+    let sign = within(&token, || crate::kernel::shell_volume_positive(&solid.brep, 0));
+    let error = sign.expect_err("the shell check must stop the read");
+    assert!(error.contains("cancelled"), "{error}");
+
+    let read = within(&token, || read_solid(&ex, solid.item, units::Context::default()));
+    assert_eq!(read.unwrap_err(), "STEP import cancelled");
+    assert_eq!(counts(&one_solid(&ex).brep), [2, 1, 6, 12, 8]);
+}
+
 /// Two vertices that really are apart (1 mm, against tolerances of 1e-7 mm) are never one: the
 /// loop stays open and the solid is refused naming it, as before vertices could join.
 #[test]
@@ -1024,6 +1041,173 @@ fn a_band_whose_vertices_line_up_across_a_hole_gets_its_seam_clear_of_it() {
     let foot_end = seam.vertices.map(|v| s.brep.vertices[v as usize].point).into_iter().find(|p| p[2].abs() < 1e-9).unwrap();
     let angle = det::atan2(foot_end[1], foot_end[0]);
     assert!(angle.abs() > east, "the seam at {angle} rad crosses the hole");
+}
+
+/// A cylinder's wall, radius 5 from z = 0 to 10, between its two rims (each one circle with its
+/// vertex at angle 0), with windows through it, read as a sheet. Each window is its corners
+/// (angle in degrees, height) clockwise seen from outside, its angles unwrapped so that an arc runs
+/// from the lower angle to the higher; corners at one angle are joined by a ruling, at one height
+/// by an arc about the axis.
+fn wall_with_windows(windows: &[&[(f64, f64)]]) -> Solid {
+    let s = one_solid(&wall_file(windows));
+    assert!(s.sheet);
+    assert!(s.notes.iter().any(|n| n.contains("1 seam edges added")), "{:?}", s.notes);
+    s
+}
+
+/// The file of [`wall_with_windows`]'s wall.
+fn wall_file(windows: &[&[(f64, f64)]]) -> p21::Exchange {
+    let (radius, deg) = (5.0, PI / 180.0);
+    let at = |angle: f64, z: f64| [radius * det::cos(angle * deg), radius * det::sin(angle * deg), z];
+    let ring = |w: &mut W, z: f64| {
+        let v = w.vertex(at(0.0, z));
+        let k = w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+    };
+    let mut w = W::default();
+    let (foot, top) = (ring(&mut w, 0.0), ring(&mut w, 10.0));
+    // Outward: the foot runs +u, the top -u.
+    let (f, t) = (w.oe(foot, true), w.oe(top, false));
+    let mut bounds = vec![w.bound(&[f], true, true), w.bound(&[t], false, true)];
+    for corners in windows {
+        let vs: Vec<u64> = corners.iter().map(|&(a, z)| w.vertex(at(a, z))).collect();
+        let mut oes = Vec::new();
+        for i in 0..corners.len() {
+            let j = (i + 1) % corners.len();
+            let ((a0, z0), (a1, z1)) = (corners[i], corners[j]);
+            let oe = if a0 == a1 {
+                let e = w.line_edge((vs[i], at(a0, z0)), (vs[j], at(a1, z1)), true, (z1 - z0).abs());
+                w.oe(e, true)
+            } else if a0 < a1 {
+                let e = arc_about_z(&mut w, (vs[i], vs[j]), radius, z0);
+                w.oe(e, true)
+            } else {
+                let e = arc_about_z(&mut w, (vs[j], vs[i]), radius, z0);
+                w.oe(e, false)
+            };
+            oes.push(oe);
+        }
+        bounds.push(w.bound(&oes, false, true));
+    }
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let surface = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(radius)));
+    let face = w.face(&bounds, surface, true);
+    let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('windows',(#{open}))"));
+    w.file(&[model])
+}
+
+/// The seam of [`wall_with_windows`]'s wall: its angle in degrees from 0 to 360, and the height
+/// ranges of its edges from the foot up, each a ruling at that angle.
+fn wall_seam(s: &Solid) -> (f64, Vec<[f64; 2]>) {
+    let mut rulings: Vec<[V; 2]> = Vec::new();
+    for e in &s.brep.edges {
+        let [a, b] = e.vertices.map(|v| s.brep.vertices[v as usize].point);
+        if det::hypot(a[0] - b[0], a[1] - b[1]) < 1e-9 && (a[2] - b[2]).abs() > 1e-9 {
+            rulings.push(if a[2] < b[2] { [a, b] } else { [b, a] });
+        }
+    }
+    let at = |p: V| det::atan2(p[1], p[0]);
+    let foot = rulings.iter().find(|[a, _]| a[2].abs() < 1e-9).unwrap_or_else(|| panic!("no seam from the foot: {rulings:?}"))[0];
+    let angle = at(foot);
+    let mut on: Vec<[f64; 2]> = rulings.iter().filter(|[a, _]| (at(*a) - angle).abs() < 1e-9).map(|[a, b]| [a[2], b[2]]).collect();
+    on.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    ((angle / (PI / 180.0)).rem_euclid(360.0), on)
+}
+
+/// [`wall_seam`]'s edges at `angle` are from the foot to the first window the ruling there
+/// crosses, from each window to the next, and from the last to the top; `windows` gives each
+/// window's range of angles (degrees, unwrapped) and its heights there.
+fn assert_seam_between(angle: f64, on: &[[f64; 2]], windows: &[([f64; 2], [f64; 2])]) {
+    let mut gaps: Vec<[f64; 2]> =
+        windows.iter().filter(|([a0, a1], _)| [-360.0, 0.0, 360.0].iter().any(|k| *a0 < angle + k && angle + k < *a1)).map(|(_, z)| *z).collect();
+    gaps.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    let mut want = Vec::new();
+    let mut from = 0.0;
+    for [lo, hi] in gaps {
+        want.push([from, lo]);
+        from = hi;
+    }
+    want.push([from, 10.0]);
+    assert_eq!(on.len(), want.len(), "seam at {angle}°: {on:?}, want {want:?}");
+    for (g, w) in on.iter().zip(&want) {
+        assert!((g[0] - w[0]).abs() < 1e-9 && (g[1] - w[1]).abs() < 1e-9, "seam at {angle}°: {on:?}, want {want:?}");
+    }
+}
+
+/// The wall of [`wall_with_windows`] with two windows through it (#25089): one from −100° to 100°
+/// at z 2 to 4, one from 80° to 280° at z 6 to 8, each bounded by two arcs and two rulings. The
+/// windows overlap in angle, so no ruling from rim to rim misses both, and the face was refused
+/// ("a band whose other loops leave its seam no angle"). Its seam runs along one ruling through a
+/// window: from the foot up to the window, on from the window's top to the rim. That splits the
+/// foot, the top and the window's two arcs, each in two, and adds two seam edges, so
+/// 2 + 2 + 6 + 4 + 2 edges and 2 + 2 + 8 + 2 vertices; the foot, the crossed window and the top
+/// are one loop, the other window its own. (A ruling where the windows overlap would cross both:
+/// the widest ranges between their pieces' ends are each within one window.)
+#[test]
+fn a_band_whose_windows_together_cover_every_angle_gets_its_seam_through_one() {
+    let low: &[(f64, f64)] = &[(-100.0, 2.0), (-100.0, 4.0), (100.0, 4.0), (100.0, 2.0)];
+    let high: &[(f64, f64)] = &[(80.0, 6.0), (80.0, 8.0), (280.0, 8.0), (280.0, 6.0)];
+    let s = wall_with_windows(&[low, high]);
+    assert_eq!(counts(&s.brep), [1, 1, 1, 2 + 2 + 6 + 4 + 2, 2 + 2 + 8 + 2]);
+    assert_eq!(s.brep.faces[0].loops.len(), 2);
+    let (angle, on) = wall_seam(&s);
+    assert_seam_between(angle, &on, &[([-100.0, 100.0], [2.0, 4.0]), ([80.0, 280.0], [6.0, 8.0])]);
+}
+
+/// The wall of [`wall_with_windows`] with a window shaped like a C opening east: two bars from
+/// 210° round to 510° (150°), at z 2 to 3 and 6 to 7, joined by its back from 210° to 240°; and a
+/// small window from 140° to 220° at z 8 to 9 over the gap the C leaves. Together they reach every
+/// angle. A ruling between 240° and 510° crosses the C four times, through both bars, and its
+/// stretch between them would join the C to itself, cutting the face in two: no seam there. Those
+/// are the widest ranges between the loops' pieces' ends (the bars' arcs, 270° and 300° long, in
+/// pieces of at most a quarter turn), tried first; the seam goes through the C's back or the small
+/// window instead, each loop it crosses split at both crossings. Crossing k windows it leaves
+/// 4 + 8 + 4 + 2k + (k + 1) edges, 4 + 12 + 2k vertices and 3 − k loops.
+#[test]
+fn a_band_seam_never_crosses_one_window_twice() {
+    let c: &[(f64, f64)] = &[(210.0, 2.0), (210.0, 7.0), (510.0, 7.0), (510.0, 6.0), (240.0, 6.0), (240.0, 3.0), (510.0, 3.0), (510.0, 2.0)];
+    let small: &[(f64, f64)] = &[(140.0, 8.0), (140.0, 9.0), (220.0, 9.0), (220.0, 8.0)];
+    let s = wall_with_windows(&[c, small]);
+    let (angle, on) = wall_seam(&s);
+    assert!((150.0..240.0).contains(&angle), "seam at {angle}°");
+    assert_seam_between(angle, &on, &[([210.0, 240.0], [2.0, 7.0]), ([140.0, 220.0], [8.0, 9.0])]);
+    let k = on.len() - 1;
+    assert_eq!(counts(&s.brep), [1, 1, 1, 4 + 8 + 4 + 2 * k + k + 1, 4 + 12 + 2 * k]);
+    assert_eq!(s.brep.faces[0].loops.len(), 3 - k);
+}
+
+/// The wall of [`wall_with_windows`] with three windows, each 240° wide and overlapping the next
+/// by 120°: from 0° to 240° at z 1 to 2, from 120° to 360° at z 4 to 5, from 240° round to 480°
+/// (120°) at z 7 to 8. Every ruling crosses two of them, so the seam has three edges: from the
+/// foot to the lower window, from it to the upper one (a stretch between two windows), and from
+/// that to the top. Both crossed windows split at both crossings, the rims once each: 2 + 2 +
+/// 4 + 4 + 4 + 4 + 3 edges, 2 + 2 + 12 + 4 vertices, and two loops, the third window its own.
+#[test]
+fn a_band_seam_runs_through_two_windows_from_one_to_the_next() {
+    let w1: &[(f64, f64)] = &[(0.0, 1.0), (0.0, 2.0), (240.0, 2.0), (240.0, 1.0)];
+    let w2: &[(f64, f64)] = &[(120.0, 4.0), (120.0, 5.0), (360.0, 5.0), (360.0, 4.0)];
+    let w3: &[(f64, f64)] = &[(240.0, 7.0), (240.0, 8.0), (480.0, 8.0), (480.0, 7.0)];
+    let s = wall_with_windows(&[w1, w2, w3]);
+    let (angle, on) = wall_seam(&s);
+    assert_seam_between(angle, &on, &[([0.0, 240.0], [1.0, 2.0]), ([120.0, 360.0], [4.0, 5.0]), ([240.0, 480.0], [7.0, 8.0])]);
+    assert_eq!(on.len(), 3, "seam at {angle}°: {on:?}");
+    assert_eq!(counts(&s.brep), [1, 1, 1, 2 + 2 + 4 + 4 + 4 + 4 + 3, 2 + 2 + 12 + 4]);
+    assert_eq!(s.brep.faces[0].loops.len(), 2);
+}
+
+/// The wall of [`wall_with_windows`] with two C-shaped windows: one opening east from its back at
+/// 0° to 30°, its bars to 300° at z 1 to 2 and 3 to 4; one from its back at 180° to 210°, its bars
+/// round to 480° (120°) at z 6 to 7 and 8 to 9. Between them they reach every angle, and every
+/// ruling between 30° and 300° crosses the first C's two bars, every one between 210° and 480°
+/// the second's: those ranges overlap all round, so each ruling crosses one window twice, and a
+/// seam along it would cut the face in two. The face is refused, naming that.
+#[test]
+fn a_band_whose_every_ruling_crosses_a_window_twice_is_refused() {
+    let c1: &[(f64, f64)] = &[(0.0, 1.0), (0.0, 4.0), (300.0, 4.0), (300.0, 3.0), (30.0, 3.0), (30.0, 2.0), (300.0, 2.0), (300.0, 1.0)];
+    let c2: &[(f64, f64)] = &[(180.0, 6.0), (180.0, 9.0), (480.0, 9.0), (480.0, 8.0), (210.0, 8.0), (210.0, 7.0), (480.0, 7.0), (480.0, 6.0)];
+    let r = read_solids(&wall_file(&[c1, c2]));
+    assert!(r.failures.iter().any(|f| f.message.contains("no ruling that crosses each of them once")), "{:?}", r.failures);
 }
 
 /// A drill point's cone to its tip whose edge turns back partway round (a second drill point and
@@ -2568,6 +2752,8 @@ fn a_solid_with_a_void_and_a_face_left_out_keeps_its_cavity() {
     let s = read_solid_without(&ex, solid, units::Context::default(), &NoTrims, &skip).unwrap();
     solidcore_ops::record_check::validate(&s.brep).unwrap();
     assert!(s.sheet);
+    // A face left out opens the outer shell: no enclosing shell is declared.
+    assert!(!s.enclosing_shell_first);
     assert_eq!(counts(&s.brep)[..3], [2, 2, 11]);
     assert_eq!(s.brep.regions[0], Region { shells: vec![0, 1], void: false });
     assert_eq!(s.brep.regions[1], Region { shells: vec![1], void: true });
@@ -2587,6 +2773,8 @@ fn a_solid_with_a_void() {
     assert_eq!(s.brep.regions[0], Region { shells: vec![0], void: false });
     assert_eq!(s.brep.regions[1], Region { shells: vec![0, 1], void: false });
     assert_eq!(s.brep.regions[2], Region { shells: vec![1], void: true });
+    // Both shells' sides certified: the region lists the enclosing shell first, as declared.
+    assert!(s.enclosing_shell_first);
     faces_away(&s.brep, 0, |_| [5.0; 3]);
     // The void's faces face into the cavity, out of the material around it.
     for (shell, p, n) in sides(&s.brep) {
@@ -3411,10 +3599,6 @@ fn swept_and_offset_surfaces_are_the_files_own() {
         ("#11=TOROIDAL_SURFACE('',#4,10.,2.);#10=OFFSET_SURFACE('',#11,9.,.F.);", "meets its axis"),
         ("#11=CYLINDRICAL_SURFACE('',#4,5.);#12=OFFSET_SURFACE('',#11,-6.,.F.);#10=OFFSET_SURFACE('',#12,6.,.F.);", "collapses"),
         ("#7=ELLIPSE('',#4,9.,4.);#8=VECTOR('',#3,1.);#10=SURFACE_OF_LINEAR_EXTRUSION('',#7,#8);", "profile's plane"),
-        (
-            "#7=ELLIPSE('',#4,9.,4.);#8=VECTOR('',#2,1.);#11=SURFACE_OF_LINEAR_EXTRUSION('',#7,#8);#10=OFFSET_SURFACE('',#11,1.,.F.);",
-            "not supported yet",
-        ),
     ] {
         let exch = parse(&format!(
             "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
@@ -3422,6 +3606,68 @@ fn swept_and_offset_surfaces_are_the_files_own() {
         let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
         let e = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap_err();
         assert!(e.contains(why), "{data}: {e}");
+    }
+}
+
+/// An OFFSET_SURFACE of a B-spline (a lofted sheet thickened in MitCad, written by OpenCascade:
+/// #15527, whose two offset faces were left out and the part came in open) is read as the
+/// kernel's certified offset over the spline's own (u, v): at each of the file's parameters
+/// within its uncertainty of the exact offset, with STEP's normal, either way along it. The
+/// offset of a sweep read as a rational spline (an ellipse extruded) is read the same way.
+#[test]
+fn offset_of_a_spline_is_its_certified_offset() {
+    const TOL: f64 = 1e-6;
+    // A bicubic sheet over [0, 30]² with a bump in the middle, as a loft between curves is
+    // (sampled inside its parameters: STEP's offset normal is a central difference).
+    let mut points = String::new();
+    let mut rows = Vec::new();
+    for i in 0..4 {
+        let mut row = Vec::new();
+        for j in 0..4 {
+            let id = 20 + 4 * i + j;
+            let z = [0.0, 4.0, 3.0, 1.0][i] + [0.0, 2.0, 2.5, 0.5][j];
+            write!(points, "#{id}=CARTESIAN_POINT('',({},{},{}));", real(10.0 * i as f64), real(10.0 * j as f64), real(z)).unwrap();
+            row.push(format!("#{id}"));
+        }
+        rows.push(format!("({})", row.join(",")));
+    }
+    let sheet = format!(
+        "{points}#11=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+        rows.join(",")
+    );
+    let ellipse = "#7=ELLIPSE('',#4,9.,4.);#8=VECTOR('',#2,1.);#11=SURFACE_OF_LINEAR_EXTRUSION('',#7,#8);";
+    for (basis, us, vs, same_parameters) in [(sheet.as_str(), (0.01, 0.99), (0.01, 0.99), true), (ellipse, (-1.0, 2.0), (0.0, 4.0), false)] {
+        for d in [2.5, -2.5] {
+            let data = format!(
+                "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\
+{basis}#10=OFFSET_SURFACE('',#11,{},.F.);\n",
+                real(d)
+            );
+            let exch = parse(&data);
+            let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+            let n = 8;
+            let grid: Vec<(f64, f64)> = (0..=n)
+                .flat_map(|i| (0..=n).map(move |j| (us.0 + (us.1 - us.0) * i as f64 / n as f64, vs.0 + (vs.1 - vs.0) * j as f64 / n as f64)))
+                .collect();
+            let ext = swept::Extent { points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(), seam: Vec::new(), walks: Vec::new() };
+            let (record, reversed) = swept::map_surface(&s, &ext, TOL).unwrap_or_else(|e| panic!("offset {d}: {e}"));
+            assert!(matches!(record, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "offset {d}: {record:?}");
+            let eval = SurfaceEval::new(&record).unwrap();
+            for &(u, v) in &grid {
+                let p = v3(s.point(u, v).unwrap());
+                let (at, su, sv) = if same_parameters {
+                    eval.derivs(u, v).unwrap()
+                } else {
+                    let q = eval.project(p, None, f64::INFINITY).unwrap_or_else(|| panic!("offset {d}: no parameters at ({u}, {v})"));
+                    eval.derivs(q[0], q[1]).unwrap()
+                };
+                assert!(at.dist(p) <= TOL, "offset {d}: ({u}, {v}) is {} off", at.dist(p));
+                let mine = su.cross(sv).normalized().unwrap();
+                let theirs = v3(s.normal(u, v).unwrap());
+                let agree = mine.dot(theirs) * if reversed { -1.0 } else { 1.0 };
+                assert!(agree > 0.999, "offset {d}: ({u}, {v}) normal {mine:?} vs {theirs:?}");
+            }
+        }
     }
 }
 
