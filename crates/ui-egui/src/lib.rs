@@ -2345,7 +2345,8 @@ impl SolveApp {
                 // as other imports' warnings do (#16190).
                 "sketch.insert_svg" | "sketch.insert_dxf" => {
                     if let Some(w) = v.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty()) {
-                        self.set_status(format!("imported with {} warning(s): {}", w.len(), w.first().and_then(Value::as_str).unwrap_or("")), false);
+                        let status = tr!(self, "ui.import_warning_status", count = &w.len().to_string(), warning = w.first().and_then(Value::as_str).unwrap_or(""));
+                        self.set_status(status, false);
                     }
                 }
                 // A linked design that couldn't be read keeps its bodies without history: say which and why.

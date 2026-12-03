@@ -82,7 +82,8 @@ fn report(app: &mut SolveApp, path: &str, r: &Value) {
             for w in &warnings {
                 app.session.echo(format!("URDF: {w}"));
             }
-            app.set_localized_status(format!("Exported {shown} with {} warning(s): {}", warnings.len(), crate::i18n::tr_diagnostic(first)), true);
+            let status = tr!(solidcraft_ui_text::Locale::for_language(&app.preferences.language), "ui.exported_with_warnings", path = &shown, count = &warnings.len().to_string(), warning = &crate::i18n::tr_diagnostic(first));
+            app.set_localized_status(status, true);
         }
     }
 }
@@ -137,7 +138,7 @@ mod tests {
         assert_eq!(line, format!("Exported {path}"));
         report(&mut app, &path, &json!({"warnings": [sentence]}));
         let line = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(line, format!("Exported {path} with 1 warning(s): {}", crate::i18n::tr_diagnostic(sentence)));
+        assert_eq!(line, tr!(solidcraft_ui_text::Locale::for_language(&app.preferences.language), "ui.exported_with_warnings", path = &path, count = "1", warning = &crate::i18n::tr_diagnostic(sentence)));
     }
 
     #[test]

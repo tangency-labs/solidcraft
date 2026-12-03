@@ -1654,7 +1654,7 @@ fn an_opened_files_import_warnings_are_said_on_the_web_as_on_the_desktop() {
     let path = dir.join("triangle.obj");
     std::fs::write(&path, "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 1 nope 2\nf 1 2 3\n").unwrap();
     let path = path.to_string_lossy().into_owned();
-    let warned = "imported with 1 warning(s): 1 vertex or face line(s) could not be read and were left out";
+    let warned = tr!("ui.import_warning_status", count = "1", warning = "1 vertex or face line(s) could not be read and were left out");
 
     let mut web = Win::new();
     // In millimetres, so the desktop's open asks no unit first.
@@ -2101,7 +2101,7 @@ fn opening_a_saved_link_cycle_in_the_background_warns_and_keeps_the_model() {
     let (text, _, is_error) = desktop.app.status.as_ref().expect("opening the design warns about the cycle");
     let diagnostic = text.to_ascii_lowercase();
     assert!(!is_error && diagnostic.contains("cycl") && diagnostic.contains("a.sc") && diagnostic.contains("b.sc"), "{text}");
-    assert!(!diagnostic.starts_with("imported with"), "a design-open warning must be identified as such: {text}");
+    assert!(!diagnostic.starts_with(&tr!("ui.import_warning_status", count = "1", warning = "").to_ascii_lowercase()), "a design-open warning must be identified as such: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
