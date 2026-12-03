@@ -8,6 +8,19 @@ const MAX_GROUPS: usize = 10_000;
 const MAX_INSTANCES: usize = 100_000;
 const MAX_REFERENCES: usize = 4 * MAX_ENTITIES;
 
+/// Surface entities with no reader of their own: a root of one of these is reported, not read.
+const UNREAD_SURFACES: [i64; 11] = [108, 114, 118, 120, 122, 140, 190, 192, 194, 196, 198];
+
+/// The parameter index of the surface pointer of an entity that has one: SURF of a face (510),
+/// PTS of a trimmed surface (144), SPTR of a bounded surface (143) and of a curve on a surface (142).
+fn surface_pointer(typ: i64) -> Option<usize> {
+    match typ {
+        144 | 510 => Some(1),
+        143 | 142 => Some(2),
+        _ => None,
+    }
+}
+
 struct Group {
     seq: usize,
     members: Vec<usize>,
@@ -86,25 +99,19 @@ impl Assembly {
                 out.referenced.insert(definition);
             }
         }
-        // Index geometry references once instead of rescanning all parameters for each patch.
+        // Index surface references once: only the pointer fields the specification defines count
+        // (a trimmed surface's, a bounded surface's, a face's and a curve on a surface's surface
+        // pointer). Other integers, such as a B-spline's degrees and indices, are no references.
         for (&seq, params) in &t.f.params {
             if watch.as_ref().is_some_and(|w| w.cancelled()) {
                 return Err("IGES import cancelled".into());
             }
-            if t.f.des.get(&seq).is_some_and(|d| matches!(d.typ, 308 | 402 | 406 | 408)) {
-                continue;
-            }
-            for p in params.iter().skip(1) {
-                let p = p.trim();
-                if p.starts_with('0') {
-                    continue;
-                }
-                if let Ok(id) = p.parse::<usize>()
-                    && id != seq
-                    && t.f.des.get(&id).is_some_and(|d| d.typ == 128)
-                {
-                    out.surface_references.insert(id);
-                }
+            let Some(field) = t.f.des.get(&seq).and_then(|d| surface_pointer(d.typ)) else { continue };
+            if let Some(id) = params.get(field).and_then(|s| int(s)).and_then(|x| usize::try_from(x).ok())
+                && id != seq
+                && t.f.des.contains_key(&id)
+            {
+                out.surface_references.insert(id);
             }
         }
         let mut depths = HashMap::with_capacity(out.groups.len());
@@ -175,12 +182,21 @@ impl Assembly {
             items.clear();
             let members = group.map(|g| g.members.as_slice()).unwrap_or(seqs);
             items.extend(members.iter().filter(|s| seq != 0 || !self.referenced.contains(*s)).filter_map(|s| solids.get(s).copied()));
-            let surfaces = members
-                .iter()
-                .copied()
-                .filter(|s| seq != 0 || !self.referenced.contains(s))
-                .filter(|s| f.des.get(s).is_some_and(|d| matches!(d.typ, 143 | 144) || (d.typ == 128 && !self.surface_references.contains(s))));
-            items.extend(sew_surfaces(t, surfaces, if seq == 0 { "Body1" } else { name }, styles, &mut faces, &mut sewer)?);
+            let mut surfaces = Vec::new();
+            for &s in members.iter().filter(|s| seq != 0 || !self.referenced.contains(*s)) {
+                let Some(d) = f.des.get(&s) else { continue };
+                match d.typ {
+                    143 | 144 => surfaces.push(s),
+                    128 if !self.surface_references.contains(&s) => surfaces.push(s),
+                    // Used as another entity's surface: it is imported through that entity.
+                    128 => {}
+                    typ if UNREAD_SURFACES.contains(&typ) && !self.surface_references.contains(&s) => {
+                        t.warn(format!("{}: not imported: only trimmed, bounded and B-spline surfaces are read as surfaces of their own", t.describe(s)));
+                    }
+                    _ => {}
+                }
+            }
+            items.extend(sew_surfaces(t, surfaces.into_iter(), if seq == 0 { "Body1" } else { name }, styles, &mut faces, &mut sewer)?);
             made += items.len();
             list.clear();
             let _ = write!(list, "#{origin}");
