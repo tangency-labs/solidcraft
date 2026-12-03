@@ -13108,6 +13108,37 @@ fn a_pocket_floor_chamfer_past_a_boss_s_seam_builds_like_the_seam_in_the_wall() 
     );
 }
 
+/// #23833's plate with its floor loop chamfered 1 on both sides by `blend` (an equal chamfer):
+/// with the seam at 35.13 degrees the 0.70 mm piece between it and the pocket's corner is
+/// shorter than the chamfer reaches, and the seam split is joined and turned off the chain
+/// before the chamfer, as for the round and the unequal chamfer (solidcore#3474 gave the equal
+/// chamfer the seam pass). Both build a valid solid with the same counts and add the same
+/// volume (within the bound of the round's test above).
+#[test]
+fn a_pocket_floor_equal_chamfer_past_a_boss_s_seam_builds_like_the_seam_in_the_wall() {
+    all_fixes();
+    let bound = 4.0 * 1e-5 * POCKET_WITH_BOSS_AREA;
+    let mut seen = Vec::new();
+    for seam in [35.13, 180.0] {
+        let case = format!("the boss's seam at {seam} degrees");
+        let (b, picks) = pocket_with_boss(-15.0, seam);
+        let before = b.volume(1e-10).unwrap();
+        blend(&b, Blend::Chamfer, &picks, &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: the floor does not chamfer: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{case}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        seen.push((b.counts().unwrap(), b.volume(1e-10).unwrap() - before));
+    }
+    assert_eq!(seen[0].0, seen[1].0, "the counts");
+    assert!(
+        (seen[0].1 - seen[1].1).abs() <= bound,
+        "added {} and {}",
+        seen[0].1,
+        seen[1].1
+    );
+}
+
 /// #23833's plate chamfered as in the test above, 1 along the walls and 0.5 along the floor,
 /// but with one of the boss's two pieces chamfered the other way round, 1 along the floor: the
 /// two pieces of the one floor edge ask for different setbacks on each face. Joined, they would

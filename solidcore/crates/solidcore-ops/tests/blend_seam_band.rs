@@ -114,22 +114,27 @@ fn blended(b: &Body, kind: Blend, size: f64, at: [f64; 3]) -> Result<(f64, usize
 
 /// `kind` of `size` on edge `e` of `b`: its volume and its face count.
 fn blended_edge(b: &Body, kind: Blend, size: f64, e: usize) -> Result<(f64, usize), String> {
-    blended_edges(b, kind, size, &[e])
-}
-
-/// `kind` of `size` on the edges `edges` of `b`: its volume and its face count.
-fn blended_edges(
-    b: &Body,
-    kind: Blend,
-    size: f64,
-    edges: &[usize],
-) -> Result<(f64, usize), String> {
-    blend(b, kind, edges, &[size], &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
+    blend(b, kind, &[e], &[size], &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
     b.check_solid().map_err(|e| format!("{e:?}"))?;
     if !b.check(CheckLevel::All).unwrap().is_valid() {
         return Err("invalid".into());
     }
     Ok((volume(b), b.counts().unwrap()[0]))
+}
+
+/// `kind` of `size` on the edges `edges` of `b`, a valid solid: its volume and its counts.
+fn blended_counts(
+    b: &Body,
+    kind: Blend,
+    size: f64,
+    edges: &[usize],
+) -> Result<(f64, Vec<usize>), String> {
+    blend(b, kind, edges, &[size], &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
+    b.check_solid().map_err(|e| format!("{e:?}"))?;
+    if !b.check(CheckLevel::All).unwrap().is_valid() {
+        return Err("invalid".into());
+    }
+    Ok((volume(b), b.counts().unwrap().to_vec()))
 }
 
 /// The angles in degrees about the stand-in's pin (from +X toward +Z about (20, y, 5)) of the
@@ -301,10 +306,11 @@ fn mouth_top(turn: f64, off: f64) -> [f64; 3] {
 }
 
 /// A round or chamfer of 0.3 on the mouth of a blind radial hole whose wall passes 1e-5 from the
-/// cylinder's seam builds the solid its twin a quarter turn round builds (solidcore#3474: both
-/// were refused as `NoRoom`): the same volume and face count, a valid body. The cut leaves the
-/// mouth touching the seam within the body's tolerance, split there in two: picked by its top
-/// piece alone (the session runs it on into the other, #2864) or by both.
+/// cylinder's seam builds the solid its twin a quarter turn round builds (solidcore#3474: all four
+/// were refused as `NoRoom`): a valid body with the twin's counts (faces, edges, vertices) and
+/// volume. The cut leaves the mouth touching the seam within the body's tolerance, split there
+/// in two: picked by its top piece alone (the session runs it on into the other across the
+/// hole's own seam, #2864) or by both.
 #[test]
 fn a_blend_on_a_hole_s_mouth_a_hair_off_the_seam_equals_its_twin() {
     all_fixes();
@@ -313,7 +319,7 @@ fn a_blend_on_a_hole_s_mouth_a_hair_off_the_seam_equals_its_twin() {
     for kind in [Blend::Round, Blend::Chamfer] {
         let twin = radial_hole(90.0, off);
         let picked = edge_within(&twin, mouth_top(90.0, off), 1e-5);
-        let reference = blended_edges(&twin, kind, 0.3, &[picked])
+        let reference = blended_counts(&twin, kind, 0.3, &[picked])
             .unwrap_or_else(|e| panic!("{kind:?} on the twin a quarter turn round: {e}"));
         for whole in [false, true] {
             let body = radial_hole(0.0, off);
@@ -325,7 +331,8 @@ fn a_blend_on_a_hole_s_mouth_a_hair_off_the_seam_equals_its_twin() {
             } else {
                 vec![top]
             };
-            match blended_edges(&body, kind, 0.3, &picks) {
+            assert_eq!(picks.len(), usize::from(whole) + 1, "the mouth's pieces");
+            match blended_counts(&body, kind, 0.3, &picks) {
                 Ok(got) if rel(got.0, reference.0) < 1e-7 && got.1 == reference.1 => {}
                 Ok(got) => failed.push(format!(
                     "{kind:?} on {picks:?}: {got:?} against the twin's {reference:?}"
