@@ -27,11 +27,21 @@ pub struct EndPlate {
     /// Editing: the numbers of the saved ends no face could be found for. The picks start empty
     /// then, as End Cap's do, so OK never drops those ends unasked.
     pub unresolved: Vec<u64>,
+    /// The sketch canvas's own state (`end_plate_canvas`).
+    pub canvas: crate::end_plate_canvas::Canvas,
 }
 
 impl Default for EndPlate {
     fn default() -> Self {
-        Self { feature: None, params: json!({}), face: false, inspect: None, left_out: Vec::new(), unresolved: Vec::new() }
+        Self {
+            feature: None,
+            params: json!({}),
+            face: false,
+            inspect: None,
+            left_out: Vec::new(),
+            unresolved: Vec::new(),
+            canvas: Default::default(),
+        }
     }
 }
 
@@ -136,7 +146,7 @@ pub fn set_face_plate(params: &mut Value, on: bool) {
 }
 
 /// `x` mm as the engine writes it.
-fn mm(x: f64) -> String {
+pub(crate) fn mm(x: f64) -> String {
     format!("{} mm", (x * 1e4).round() / 1e4 + 0.0)
 }
 
@@ -226,7 +236,7 @@ pub(crate) fn lit_ends(app: &SolveApp) -> Vec<LitEnd> {
     }
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[SelInput]) -> bool {
+pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[SelInput]) -> bool {
     // The preview's reply: the last good one stays while the next computes.
     if let Some(report) = app.preview.report.as_ref().filter(|r| r.get("mark").is_some()) {
         k.left_out = report
@@ -278,6 +288,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[SelIn
     } else {
         section_heading(ui, "ui.end_plate.end_plate");
     }
+    crate::end_plate_canvas::show(app, ui, k);
     let mut enter = false;
     let face = k.face;
     let mut edit = |ui: &mut egui::Ui, params: &mut Value, label: &str, key: &str| {
@@ -313,7 +324,8 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[SelIn
         }
     }
     edit(ui, &mut k.params, tr!(app, "ui.end_plate.slot"), "slot");
-    let vertical = k.params.pointer("/holes/0/vertical").and_then(Value::as_bool).unwrap_or(false);
+    // With no holes yet, the direction new holes will take.
+    let vertical = crate::end_plate_canvas::vertical(&k.params, k.canvas.vertical);
     let mut dir = usize::from(vertical);
     choice_row(
         ui,
@@ -323,6 +335,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, inputs: &[SelIn
         &[tr!(app, "ui.end_plate.horizontal"), tr!(app, "ui.end_plate.vertical")],
     );
     if (dir == 1) != vertical {
+        k.canvas.vertical = dir == 1;
         set_field(&mut k.params, face, "vertical", json!(dir == 1));
     }
     edit(ui, &mut k.params, tr!(app, "ui.end_plate.hole_top"), "hole_top");
