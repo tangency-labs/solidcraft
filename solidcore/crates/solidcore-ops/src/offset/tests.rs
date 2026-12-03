@@ -7707,6 +7707,90 @@ fn a_circle_to_rectangle_loft_shells_open_at_both_ends() {
     }
 }
 
+/// #25014: an ellipse (semi-axes 30 and 20, as a rational quadratic B-spline) extruded 25 along
+/// z, its side drafted `draft` inward (radians) about the bottom (the Draft, as the issue
+/// builds it), shelled closed at `wall`. A side drafted inward from the bottom is, at height z,
+/// the outline offset inward by z tan(draft), and its inward offset by the wall is the same
+/// family at z tan(draft) + wall / cos(draft) (the issue's derivation). For an inward offset d
+/// below the outline's least radius of curvature (20^2 / 30 = 13.3 here; d is at most 3.2) the
+/// area is Steiner's `A(d) = A0 - L d + pi d^2`, `A0 = 600 pi`, L the ellipse's length
+/// (quadrature). So the shell is
+/// `int_0^25 A(z t) dz - int_wall^(25 - wall) A(z t + wall / cos(draft)) dz`, both polynomials
+/// in z. The drafted side and its offset are certified B-spline approximations, so the shell's
+/// volume is held to 1e-6 relative (the undrafted spline of the issue built within 8e-8 of its
+/// closed form).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn drafted_ellipse_shell(draft: f64, wall: f64) -> f64 {
+    let (a, b, h) = (30.0_f64, 20.0_f64, 25.0_f64);
+    let length = integral(0.0, 2.0 * PI, |th| {
+        let (s, c) = det::sin_cos(th);
+        (a * a * s * s + b * b * c * c).sqrt()
+    });
+    let t = det::tan(draft);
+    // int A(t z + e) dz from z0 to z1
+    let area = |z0: f64, z1: f64, e: f64| {
+        let g = |z: f64| {
+            600.0 * PI * z - length * (t * z * z / 2.0 + e * z)
+                + PI * (t * t * z * z * z / 3.0 + t * e * z * z + e * e * z)
+        };
+        g(z1) - g(z0)
+    };
+    area(0.0, h, 0.0) - area(wall, h - wall, wall / det::cos(draft))
+}
+
+#[test]
+fn a_drafted_spline_extrusion_shells_closed_to_its_offset_family() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let (a, b) = (30.0, 20.0);
+    let ellipse = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [a, 0.0, 0.0, 1.0],
+            [a, b, 0.0, r],
+            [0.0, b, 0.0, 1.0],
+            [-a, b, 0.0, r],
+            [-a, 0.0, 0.0, 1.0],
+            [-a, -b, 0.0, r],
+            [0.0, -b, 0.0, 1.0],
+            [a, -b, 0.0, r],
+            [a, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ],
+    };
+    let z = [0.0, 0.0, 1.0];
+    // undrafted first: the same closed form at t = 0, against a body that builds today
+    for (draft, wall) in [(0.0, 1.9), (3.0 * PI / 180.0, 1.9), (3.0 * PI / 180.0, 1.0)] {
+        let part = extrude(
+            std::slice::from_ref(&ellipse),
+            z,
+            25.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        // as the issue builds it: the side (the face that is not flat in z) drafted about the
+        // bottom, pulled along z
+        if draft != 0.0 {
+            let o = part.own_order();
+            let side = face(&part, &o, |bx| bx.max().z - bx.min().z > 1.0);
+            crate::offset::draft(&part, &o, &[side], [0.0; 3], z, z, draft).unwrap();
+        }
+        let o = part.own_order();
+        shell(&part, &o, &[], -wall)
+            .unwrap_or_else(|e| panic!("draft {draft}, wall {wall}: {e:?}"));
+        let want = drafted_ellipse_shell(draft, wall);
+        let got = volume(&part);
+        assert!(
+            rel(got, want) < 1e-6,
+            "draft {draft}, wall {wall}: {got} vs {want}"
+        );
+    }
+}
+
 /// #25015: a 0.48 cube on a 1000 x 200 plate turned 45 degrees about its vertical axis, its +X
 /// corner 0.00001 past the plate's +X edge, shelled closed at 0.24, half the cube's width. The
 /// issue's part is a 1000 x 200 x 1 plate split at z = 0.5, the upper part shelled; the same
@@ -7961,6 +8045,112 @@ fn a_cut_sphere_notched_beside_its_meridian_shells_like_a_rotated_notch() {
         assert!(body.is_manifold_solid().unwrap());
         let got = volume(&body);
         assert!((got - 3_235.719_686).abs() < 1e-5, "base {base:?}: {got}");
+    }
+}
+
+/// SolidCraft #14376: corner cylinder lobes on a 30×30×12 box whose concave box-wall boundary
+/// sits on `u = 0°/360°` (the `-X` lobes have a single 270° open-arc cylinder face with no seam
+/// edge, and a filleted lobe top produces an open 270° `SurfOfRevolution` whose extension is
+/// capped at 22.5°). Turning open-arc seams (and widening open revolutions to 360° with their
+/// seam in the unused angular gap) lets inward shells succeed cleanly for unfilleted and filleted
+/// corner lobes.
+#[test]
+#[allow(clippy::disallowed_methods)] // independent closed-form oracle
+fn box_with_corner_cylinder_lobes_shells_unfilleted_and_filleted() {
+    all_fixes();
+    let sym = [(-15.0, 15.0), (15.0, 15.0), (15.0, -15.0), (-15.0, -15.0)];
+    let asym = [(-15.0, 15.0), (16.5, 15.0), (15.0, -15.0), (-15.0, -15.0)];
+
+    let build_lobed_box = |centers: &[(f64, f64)], fil_r: Option<f64>| {
+        let mut body = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 12.0]).unwrap();
+        for &(cx, cy) in centers {
+            let cyl = make_cylinder([cx, cy, 0.0], 5.0, 6.0).unwrap();
+            body = crate::boolean::boolean(body, cyl, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        if let Some(r) = fil_r {
+            let edges: Vec<usize> = {
+                let b = body.lock();
+                b.edge_list()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, &e)| {
+                        let (Some(va), Some(vb)) =
+                            solidcore::topology::edge::start_end_vertices(&b, e).ok()?
+                        else {
+                            return None;
+                        };
+                        let pa = b.vertex(va).ok()?.point;
+                        let pb = b.vertex(vb).ok()?.point;
+                        if (pa.z - 6.0).abs() > 1e-6 || (pb.z - 6.0).abs() > 1e-6 {
+                            return None;
+                        }
+                        let crv = b.edge(e).ok()?.curve.as_ref()?;
+                        matches!(crv.kind(), solidcore::curve::curve::CurveKind::Ellipse(_))
+                            .then_some(idx)
+                    })
+                    .collect()
+            };
+            let radii = vec![r; edges.len()];
+            blend(&body, Blend::Round, &edges, &radii, &[], Corners::Filled).unwrap();
+        }
+        body
+    };
+
+    // Unfilleted symmetric 4-lobe box: compare against exact closed-form volume.
+    for t in [1.0_f64, 2.0] {
+        let body = build_lobed_box(&sym, None);
+        let o = order(&body);
+        let top = face(&body, &o, |b| {
+            (b.min().z - 12.0).abs() < 1e-9 && (b.max().z - 12.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -t).unwrap_or_else(|e| panic!("sym unfilleted t={t}: {e:?}"));
+        assert!(body.is_manifold_solid().unwrap(), "sym unfilleted t={t}");
+        let rep = body.check(crate::CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "sym unfilleted t={t}: {}", rep.text);
+
+        let r = 5.0 - t;
+        let v_out = 30.0 * 30.0 * 12.0 + 3.0 * PI * 25.0 * 6.0;
+        let lobe_extra =
+            0.75 * PI * r * r + t * (r * r - t * t).sqrt() + r * r * (t / r).asin() - t * t;
+        let v_cav = (12.0 - t) * (30.0 - 2.0 * t).powi(2) + (6.0 - 2.0 * t) * 4.0 * lobe_extra;
+        let expected = v_out - v_cav;
+        let got = volume(&body);
+        assert!(
+            rel(got, expected) < 1e-7,
+            "sym unfilleted t={t}: got {got} vs analytic {expected}"
+        );
+    }
+
+    // Filleted symmetric 4-lobe boxes (R2.0 at t=2.0, R2.4 at t=1.0, R2.5 at t=1.0 and t=1.5)
+    // and asymmetric (16.5, 15) corner lobe within its geometric wall-thickness limits.
+    for (label, centers, fil_r, t) in [
+        ("sym_fil2.0_t2.0", &sym[..], Some(2.0), 2.0),
+        ("sym_fil2.4_t1.0", &sym[..], Some(2.4), 1.0),
+        ("sym_fil2.5_t1.0", &sym[..], Some(2.5), 1.0),
+        ("sym_fil2.5_t1.5", &sym[..], Some(2.5), 1.5),
+        ("asym_unfil_t1.0", &asym[..], None, 1.0),
+        ("asym_fil2.5_t0.8", &asym[..], Some(2.5), 0.8),
+    ] {
+        let body = build_lobed_box(centers, fil_r);
+        let v_before = volume(&body);
+        let o = order(&body);
+        let top = face(&body, &o, |b| {
+            (b.min().z - 12.0).abs() < 1e-9 && (b.max().z - 12.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -t).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(body.is_manifold_solid().unwrap(), "{label}: not manifold");
+        let rep = body.check(crate::CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{label}: invalid: {}", rep.text);
+        let v_after = volume(&body);
+        // Inner cavity strictly exceeds the box cavity `(12 - t)(30 - 2t)^2` and stays strictly
+        // below the full outer solid.
+        let min_cav = (12.0 - t) * (30.0 - 2.0 * t).powi(2);
+        assert!(
+            v_after > 0.0 && v_after < v_before - min_cav,
+            "{label}: unexpected volume {v_after} vs v_before={v_before}, min_cav={min_cav}"
+        );
     }
 }
 

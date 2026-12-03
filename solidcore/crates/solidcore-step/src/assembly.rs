@@ -72,6 +72,78 @@ pub(crate) const CHECKED_GAP_FACTOR: f64 = 4.0;
 pub(crate) fn vertex_cover(gap: f64, stated: f64) -> f64 {
     (VERTEX_GAP_MARGIN * gap).max((CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * gap).min(stated))
 }
+
+/// The most a vertex's tolerance is given over the body's: the kernel grows a vertex to cover a
+/// gap only below this ratio (`GROWTH_PAST_RATIO` times `LARGE_SMALL_SIZE_RATIO` in
+/// `validate_and_update`), and its pointer check refuses one past it whatever its clearance
+/// (`SmBrep` Test #82), where the gap it would cover is a refusal of its own that names it.
+pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
+
+/// Each vertex of a finished record covers its gaps at the ends of the edge uses it bounds, as the
+/// record check measures them (`SmBrep` tests #0 to #3): from the end of its edge's curve, and from
+/// the face's surface where the use's pcurve ends. That is where the check's solve for the
+/// vertex's point on the face starts, and the point it measures to on the NIST CTC files (its
+/// offsets there are these distances, where the surface's nearest point is nearer). A vertex's
+/// gap from its curve is covered as [`vertex_cover`] covers it, up to what the file states. Its
+/// gap from the face is covered up to that, or up to as much as the edge's own gap from the
+/// surface at that end asks of a vertex, where that is more: a vertex on the edge's end lies off
+/// the face by that gap, which the edge's tolerance holds for the edge's own check (a raised
+/// edge's, [`Assembly::cover_edge`], [`Assembly::raise_edges`]) whatever the file states, but the
+/// check holds a vertex's gap to a quarter of its record tolerance, an edge's to a half
+/// ([`CHECKED_GAP_FACTOR`]). A vertex is raised only where its zone (half the cover) stays short
+/// of every vertex it shares an edge with, so its ball reaches none of them, and the cover is
+/// under [`MAX_TOLERANCE`] and [`VERTEX_GROWTH_RATIO`] times the body's tolerance; otherwise it
+/// keeps its tolerance and the check names the gap, as before. Run on the finished, validated
+/// record, so the reader's own decisions (vertices joined, poles, seams) keep the reach they were
+/// made with; a curve, pcurve or surface that does not evaluate is the record check's to name.
+/// The edges whose gaps these are are named in the body's note already (`raised_edges`).
+fn cover_use_ends(brep: &mut Brep, stated: f64) {
+    let curves: Vec<Option<CurveEval>> = brep.edges.iter().map(|e| CurveEval::new(e.parameters()).ok()).collect();
+    let mut need = vec![0.0f64; brep.vertices.len()];
+    // Each vertex's distance to the nearest vertex it shares an edge with.
+    let mut apart = vec![f64::INFINITY; brep.vertices.len()];
+    for e in &brep.edges {
+        let [a, b] = e.vertices;
+        if a == b {
+            continue;
+        }
+        let (Some(p), Some(q)) = (brep.vertices.get(a as usize), brep.vertices.get(b as usize)) else { continue };
+        let d = v3(p.point).dist(v3(q.point));
+        for v in [a, b] {
+            if let Some(x) = apart.get_mut(v as usize) {
+                *x = x.min(d);
+            }
+        }
+    }
+    for face in &brep.faces {
+        let Ok(surface) = SurfaceEval::new(face.parameters()) else { continue };
+        for l in &face.loops {
+            let Loop::Edges { edges } = l else { continue };
+            for u in edges {
+                let (Some(edge), Some(Some(curve))) = (brep.edges.get(u.edge as usize), curves.get(u.edge as usize)) else { continue };
+                for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
+                    let (Some(x), Some(end)) = (brep.vertices.get(v as usize), curve.point(t)) else { continue };
+                    let p = v3(x.point);
+                    let mut cover = vertex_cover(end.dist(p), stated);
+                    if let Some(s) = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q)) {
+                        let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
+                        cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
+                    }
+                    if let Some(n) = need.get_mut(v as usize) {
+                        *n = n.max(cover);
+                    }
+                }
+            }
+        }
+    }
+    let limit = MAX_TOLERANCE.min(VERTEX_GROWTH_RATIO * brep.tolerance);
+    for ((x, cover), apart) in brep.vertices.iter_mut().zip(need).zip(apart) {
+        if cover > x.tolerance && cover < limit && 0.5 * cover < apart {
+            x.tolerance = cover;
+        }
+    }
+}
+
 /// Intervals an edge's curve is measured over against each face's surface it bounds.
 pub(crate) const EDGE_GAP_SAMPLES: usize = 16;
 /// The least span of a face's parameter box along a direction of its surface that is not
@@ -1433,6 +1505,7 @@ impl<'t> Assembly<'t> {
         }
         solidcore_ops::record_check::validate_file(&brep, self.source_bytes)
             .map_err(|e| if e.contains("the file is valid but too large") { e } else { format!("the record is invalid: {e}") })?;
+        cover_use_ends(&mut brep, self.stated);
         // A disagreement on a face names the file's face too, so a reader can leave it out.
         solidcore_ops::record_check::agreement(&brep).map_err(|e| {
             use solidcore_ops::record_check::Record;
