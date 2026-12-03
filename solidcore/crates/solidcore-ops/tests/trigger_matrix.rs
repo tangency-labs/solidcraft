@@ -85,8 +85,6 @@ const TRIGGERS: [&str; 7] = [
 ///   (tangency-labs/solidcore#3481).
 /// - `hole_hair_off_seam`: shell invalid (solidcore#3475), Offset Face and draft `SeamOpened`
 ///   (solidcore#3476, #3477); the same hole a quarter turn from the seam passes every one.
-/// - `pole_on_rim`: Offset Face `EdgeVanishes` (solidcore#3478), draft `NotManifoldSolid`
-///   (solidcore#3479); with the poles off the rim both pass.
 /// - `tangent_chain_to_pole`: Offset Face and draft `ReachUncertified` (solidcore#3480), poles or
 ///   not.
 const EXPECTED: [(&str, [&str; 8]); 7] = [
@@ -112,14 +110,7 @@ const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "pole_on_rim",
         [
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "refused:OffsetRefused",
-            "refused:OffsetRefused",
-            "n/a",
+            "pass", "pass", "pass", "pass", "pass", "pass", "pass", "n/a",
         ],
     ),
     (
