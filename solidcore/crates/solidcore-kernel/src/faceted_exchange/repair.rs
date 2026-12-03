@@ -1518,14 +1518,17 @@ fn closed_corners(points: &[V3], tris: &[Tri]) -> Vec<BTreeSet<u32>> {
     corners.into_values().collect()
 }
 
-/// Whether some piece of `closed` has none of its corners left in `tris`: it was taken out
-/// whole. A merge moves a corner onto another within micrometres, so a piece only merged keeps
-/// the corners it was merged onto, or others of its own.
+/// Whether some piece of `closed` has no facet left in `tris` with two of its corners: it was
+/// taken out whole. A merge moves a corner onto another within micrometres, so a facet of a
+/// piece only merged keeps two of its corners. Another piece that touches it at a corner has no
+/// facet with two of them (two would make an edge, and the two one piece), so it cannot hide
+/// the loss.
 fn erased_any(closed: &[BTreeSet<u32>], tris: &[Tri]) -> bool {
-    let left: BTreeSet<u32> = tris.iter().flatten().copied().collect();
-    closed
-        .iter()
-        .any(|corners| corners.iter().all(|c| !left.contains(c)))
+    closed.iter().any(|corners| {
+        !tris
+            .iter()
+            .any(|t| t.iter().filter(|c| corners.contains(c)).count() >= 2)
+    })
 }
 
 /// What each piece holds: its area, its signed volume (about its first corner), and whether it

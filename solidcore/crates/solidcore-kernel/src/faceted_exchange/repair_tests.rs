@@ -1109,6 +1109,32 @@ fn a_merge_of_corners_that_would_erase_a_closed_needle_is_undone() {
 }
 
 #[test]
+fn a_merge_that_would_erase_a_needle_touching_a_box_at_a_corner_is_undone() {
+    // The closed needle of `a_needle_whose_collapse_would_double_a_facet_stays`, touching a
+    // closed box at one corner, the origin: the box keeps that corner when the needle goes, and
+    // must not hide the loss. The needle stays.
+    let mut points = vec![
+        [0.0, 0.0, 0.0],
+        [0.005, 0.0, 0.0],
+        [1.0, 0.001, 0.0],
+        [0.0, 1.0, 1.0],
+    ];
+    let mut triangles = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    if volume(&points, &triangles) < 0.0 {
+        for t in &mut triangles {
+            t.swap(1, 2);
+        }
+    }
+    let needle = volume(&points, &triangles);
+    let (box_points, box_triangles) = cuboid([-10.0; 3], [0.0; 3]);
+    points.extend(box_points);
+    triangles.extend(box_triangles.iter().map(|t| t.map(|i| i + 4)));
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0 + needle, 1e-9);
+    assert_eq!(r.mesh.triangles.len(), 16, "{:?}", r.report);
+}
+
+#[test]
 fn a_closed_piece_erased_is_seen_though_another_piece_closes() {
     // Before a merge: a closed box (corners 0..8) and a closed needle (corners 8..12); an open
     // piece elsewhere (corners 12..16) is not followed. After: the needle is gone and the open
