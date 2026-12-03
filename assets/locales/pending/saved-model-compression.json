@@ -1,0 +1,12 @@
+{
+  "en": {
+    "prefs.saved_model_compression": "Saved model compression",
+    "prefs.saved_model_compression.balanced": "Balanced",
+    "prefs.saved_model_compression.fastest": "Fastest",
+    "prefs.saved_model_compression.smallest": "Smallest",
+    "prefs.saved_model_compression_tip": "How hard a save compresses the part of a design file that lets it open without rebuilding. Fastest saves quickest and makes the largest file; Smallest makes the smallest file and saves slowest. The design opens the same either way.",
+    "ui.design_properties.compression_default": "Default ({choice})",
+    "ui.design_properties.compression_level": "Level {level}",
+    "ui.design_properties.compression_tip": "How hard every save of this design compresses the part of the file that lets it open without rebuilding. Default follows Preferences. The design opens the same either way."
+  }
+}
