@@ -5669,6 +5669,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         print_faces,
         plugin_screens,
         collision_shapes,
+        body_metadata,
         edgeless_bodies,
         user_materials,
         appearances,
@@ -5722,6 +5723,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *print_faces == b.print_faces
         && *plugin_screens == b.plugin_screens
         && *collision_shapes == b.collision_shapes
+        && *body_metadata == b.body_metadata
         && *edgeless_bodies == b.edgeless_bodies
         && *user_materials == b.user_materials
         && *appearances == b.appearances

@@ -391,6 +391,7 @@ fn build_to(
                 // A copy starts free, even of a grounded part (#2804); the parts inside it keep theirs.
                 o.grounded = false;
                 o.bom_type = source_occurrence.as_ref().and_then(|o| o.bom_type);
+                o.metadata = source_occurrence.as_ref().map(|o| o.metadata.clone()).unwrap_or_default();
             }
             (root_occurrence, clone_path)
         }
@@ -414,6 +415,7 @@ fn build_to(
         if let Some(o) = scratch.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
             o.grounded = old.grounded;
             o.bom_type = old.bom_type;
+            o.metadata = old.metadata.clone();
         }
         occurrences.insert(old.id, id);
     }
@@ -731,6 +733,9 @@ fn build_to(
         }
         if let Some(shape) = source.collision_shapes.get(old) {
             scratch.doc_mut().collision_shapes.insert(new.clone(), *shape);
+        }
+        if let Some(meta) = source.body_metadata.get(old) {
+            scratch.doc_mut().body_metadata.insert(new.clone(), meta.clone());
         }
         if let Some(look) = source.appearances.bodies.get(old) {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());

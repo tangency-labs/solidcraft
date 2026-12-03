@@ -688,6 +688,7 @@ pub(super) fn sync(
                     grounded: false,
                     bom_type: o.bom_type,
                     expressed_moves: Vec::new(),
+                    metadata: Default::default(),
                 });
                 placed.insert(id);
                 id

@@ -1666,7 +1666,7 @@ fn command_profiles(set: &Value, cmd: &str) -> Result<Value> {
 
 /// Fields of a stored feature left out of its definition: bookkeeping timeline.edit recomputes, and
 /// the name and suppression, which timeline.rename and timeline.suppress change.
-const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names"];
+const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "metadata"];
 
 /// timeline.edit keeps accepting names for pattern and mirror seeds and for construction planes
 /// (#1134): each name in the merged definition resolves to the feature's id, refused when it
@@ -1762,6 +1762,11 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let marker = s.doc.marker.unwrap_or(usize::MAX);
     let rolled_back = s.doc.features.iter().position(|x| x.id == id).is_some_and(|i| i >= marker);
     let r = s.model.result(id);
+    let metadata = if f.metadata.is_empty() {
+        serde_json::Map::new()
+    } else {
+        serde_json::to_value(&f.metadata).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default()
+    };
     let info = FeatureInfo {
         id: f.id,
         name: f.name.clone(),
@@ -1775,6 +1780,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         error: r.and_then(|r| r.error.clone()),
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
+        metadata,
     };
     reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
 }

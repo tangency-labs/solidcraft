@@ -13,6 +13,7 @@ fn occurrence(id: u64, component: u64, parent: u64, x: f64) -> Occurrence {
         grounded: false,
         bom_type: None,
         expressed_moves: Vec::new(),
+        metadata: Default::default(),
     }
 }
 

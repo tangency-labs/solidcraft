@@ -3559,6 +3559,7 @@ mod tests {
             grounded: false,
             expressed_moves: Vec::new(),
             bom_type: None,
+            metadata: Default::default(),
         });
         Ok(id)
     }
@@ -3629,6 +3630,7 @@ mod tests {
             grounded: false,
             expressed_moves: Vec::new(),
             bom_type: None,
+            metadata: Default::default(),
         }
     }
 

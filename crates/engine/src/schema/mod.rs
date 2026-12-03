@@ -134,6 +134,7 @@ pub mod motion_simulate;
 pub mod motion_trace;
 pub mod new_design;
 pub mod notes;
+pub mod object_metadata;
 pub mod panels;
 pub mod parameter_sweep;
 pub mod parameters;
