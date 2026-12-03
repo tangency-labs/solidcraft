@@ -154,107 +154,6 @@ pub trait LocaleNames {
     fn dynamic(self, text: &str) -> String;
 }
 
-/// Auto-generated feature name prefixes (`FeatureKind::base_name`) mapped to their catalog message id.
-const FEATURE_NAME_KEYS: &[(&str, &str)] = &[
-    ("Extrude", "ui.extrude"),
-    ("Revolve", "ui.revolve"),
-    ("Fillet", "ui.fillet"),
-    ("Chamfer", "ui.chamfer"),
-    ("Dogbone", "cmd.solid_dogbone"),
-    ("Box", "ui.box"),
-    ("Cylinder", "ui.cylinder"),
-    ("Sphere", "ui.sphere"),
-    ("Torus", "ui.torus"),
-    ("Cone", "ui.cone"),
-    ("Combine", "ui.combine"),
-    ("FingerJoint", "cmd.solid.finger_joint"),
-    ("RectangularPattern", "ui.rectangular_pattern"),
-    ("PathPattern", "ui.pattern_on_path"),
-    ("CircularPattern", "ui.circular_pattern"),
-    ("Mirror", "ui.mirror"),
-    ("Plane", "ui.plane"),
-    ("Hole", "ui.hole"),
-    ("Thread", "ui.thread"),
-    ("Loft", "ui.loft"),
-    ("Sweep", "ui.sweep"),
-    ("Shell", "ui.shell"),
-    ("Dome", "cmd.solid_dome"),
-    ("Split", "ui.split_body"),
-    ("SplitFace", "cmd.solid_split_face"),
-    ("Axis", "ui.axis"),
-    ("Point", "ui.point"),
-    ("Move", "ui.move"),
-    ("Scale", "ui.scale"),
-    ("OffsetFace", "cmd.solid_offset_face"),
-    ("TransformFace", "cmd.solid_transform_face"),
-    ("DeleteFace", "cmd.face_delete"),
-    ("OffsetSurface", "cmd.surface_offset"),
-    ("Midsurface", "cmd.surface_midsurface"),
-    ("BoundingSolid", "cmd.solid_bounding_solid"),
-    ("Pipe", "ui.pipe"),
-    ("EndCap", "cmd.frame_end_cap"),
-    ("Rotate", "cmd.frame_rotate_member"),
-    ("Gusset", "cmd.frame.gusset"),
-    ("Member", "ui.rotate_member.member"),
-    ("Cope", "cmd.frame_cope"),
-    ("MountingPlate", "cmd.frame.plate"),
-    ("Emboss", "cmd.solid_emboss"),
-    ("Boss", "cmd.plastic_boss"),
-    ("Lip", "cmd.plastic_lip"),
-    ("Groove", "Groove"),
-    ("SnapFit", "cmd.plastic_snap_fit"),
-    ("Rest", "cmd.plastic_rest"),
-    ("BoundaryFill", "cmd.solid_boundary_fill"),
-    ("CornerJoin", "cmd.sheet.corner_join"),
-    ("Hem", "cmd.sheet_hem"),
-    ("Perforate", "cmd.sheet_perforate"),
-    ("Fold", "cmd.sheet_fold"),
-    ("PathFlange", "cmd.sheet_path_flange"),
-    ("Tab", "cmd.sheet_tab"),
-    ("Bead", "cmd.sheet_bead"),
-    ("Unfold", "cmd.sheet_unfold"),
-    ("Refold", "cmd.sheet_refold"),
-    ("ConvertToSheetMetal", "cmd.sheet_convert"),
-    ("RecognizeSheetMetal", "cmd.sheet_recognize"),
-    ("Coil", "ui.coil"),
-    ("CellGrid", "cmd.solid_cell_grid"),
-    ("TabSlot", "cmd.solid_tab_slot"),
-    ("Shaft Spline", "cmd.shaft_spline_insert"),
-    ("Rib", "cmd.solid_rib"),
-    ("Web", "cmd.solid_web"),
-    ("ReplaceFace", "cmd.solid_replace_face"),
-    ("Align", "ui.feature_kind.align"),
-    ("Remove", "cmd.solid_remove"),
-    ("Patch", "cmd.surface_patch"),
-    ("SurfaceExtrude", "cmd.surface_extrude"),
-    ("SurfaceRevolve", "cmd.surface_revolve"),
-    ("SurfaceSweep", "cmd.surface_sweep"),
-    ("SurfaceLoft", "cmd.surface_loft"),
-    ("Blend", "cmd.surface_blend"),
-    ("Boundary", "Boundary"),
-    ("Match", "cmd.surface_match"),
-    ("Fair", "cmd.surface_fair"),
-    ("Morph", "cmd.surface.morph"),
-    ("Stitch", "cmd.surface_stitch"),
-    ("Thicken", "cmd.surface_thicken"),
-    ("Trim", "ui.trim"),
-    ("SurfaceFillet", "cmd.surface_fillet"),
-    ("SurfaceChamfer", "cmd.surface_chamfer"),
-    ("Extend", "ui.extend"),
-    ("RuledSurface", "cmd.surface_ruled"),
-    ("Unstitch", "cmd.surface_unstitch"),
-    ("ReverseNormal", "cmd.surface_reverse_normal"),
-    ("Untrim", "cmd.surface_untrim"),
-    ("Import", "ui.feature_kind.import"),
-    ("Mesh", "ui.feature_kind.mesh_import"),
-    ("ConvertMesh", "cmd.mesh_convert"),
-    ("ReduceMesh", "cmd.mesh_reduce"),
-    ("Repair", "ui.feature_kind.repair"),
-    ("CapturePosition", "cmd.component_capture_position"),
-    ("BodyTransfer", "ui.feature_kind.body_transfer"),
-    ("Unknown", "ui.material_review.unknown"),
-];
-
 /// Split an auto-generated `<Prefix><digits>` name into its English prefix and trailing number.
 fn split_numbered_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let number = text.strip_prefix(prefix)?;
@@ -275,12 +174,22 @@ fn default_name(locale: Locale, text: &str) -> Option<String> {
     if matches!(locale.catalog().id, "en" | "en-GB") {
         return None;
     }
-    for (prefix, id) in FEATURE_NAME_KEYS {
-        if let Some(number) = split_numbered_prefix(text, prefix)
-            && let Some(translated) = locale.reading(id)
-        {
-            let sep = if locale.reading("browser.sketch_name").is_some_and(|template| template.contains(" {number}")) { " " } else { "" };
-            return Some(solidcraft_ui_text::bidi::visual(&format!("{translated}{sep}{number}")).into_owned());
+    for &kind in solidcraft_engine::doc::DefaultFeatureKind::ALL {
+        if kind == solidcraft_engine::doc::DefaultFeatureKind::Sketch {
+            continue;
+        }
+        if let Some(number) = split_numbered_prefix(text, kind.prefix()) {
+            // Prefer the `#23850` `feature_name.<Prefix>` `{number}` message when present in the
+            // active catalog, falling back to the feature's existing UI label key otherwise.
+            if locale.reading(kind.message_id()).is_some() {
+                return Some(solidcraft_ui_text::bidi::visual(&locale.format(kind.message_id(), &[("number", number)])).into_owned());
+            }
+            if let Some(fallback_id) = kind.fallback_ui_id()
+                && let Some(translated) = locale.reading(fallback_id)
+            {
+                let sep = if locale.reading("browser.sketch_name").is_some_and(|template| template.contains(" {number}")) { " " } else { "" };
+                return Some(solidcraft_ui_text::bidi::visual(&format!("{translated}{sep}{number}")).into_owned());
+            }
         }
     }
     None
@@ -1870,11 +1779,29 @@ mod tests {
         install();
         let english = ENGLISH.messages();
         let french = FRENCH.messages();
-        for (prefix, id) in FEATURE_NAME_KEYS {
-            let text = english.get(*id).unwrap_or_else(|| panic!("missing English key {id} for {prefix}"));
-            assert!(!text.contains('{'), "unexpected placeholder in {id}: {text}");
-            assert!(french.contains_key(*id), "missing French key {id} for {prefix}");
+        for &kind in solidcraft_engine::doc::DefaultFeatureKind::ALL {
+            let prefix = kind.prefix();
+            if kind == solidcraft_engine::doc::DefaultFeatureKind::Sketch {
+                assert_eq!(kind.message_id(), "browser.sketch_name");
+            } else {
+                assert_eq!(kind.message_id(), format!("feature_name.{prefix}"));
+            }
+            if let Some(id) = kind.fallback_ui_id() {
+                assert!(id.contains('.'), "expected message key for {prefix}, got literal {id:?}");
+                let text = english.get(id).unwrap_or_else(|| panic!("missing English key {id} for {prefix}"));
+                assert!(!text.contains('{'), "unexpected placeholder in {id}: {text}");
+                assert!(french.contains_key(id), "missing French key {id} for {prefix}");
+            }
         }
+        // Catalogs shipping `#23850`'s `feature_name.<Prefix>` messages take priority over fallback keys.
+        static WITH_FEATURE_NAMES: Catalog = Catalog::new(
+            "test-fr",
+            "Test FR",
+            r#"{"browser.sketch_name":"Esquisse{number}","feature_name.Groove":"Rainure{number}","feature_name.Draft":"Dépouille {number}","ui.extrude":"Extrusion"}"#,
+        );
+        let locale = Locale::new(&WITH_FEATURE_NAMES);
+        assert_eq!(locale.given_name("Groove2"), "Rainure2");
+        assert_eq!(locale.given_name("Draft1"), "Dépouille 1");
     }
 
     #[test]

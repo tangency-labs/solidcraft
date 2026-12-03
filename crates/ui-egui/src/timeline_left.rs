@@ -649,7 +649,7 @@ fn timeline_group_name(
         if !names {
             return false;
         }
-        let display_name = crate::i18n::tr_name(&group.name);
+        let display_name = solidcraft_ui_text::bidi::visual(&group.name);
         ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(
             pos2(rect.left() + 40.0 + offset, rect.center().y),
             egui::Align2::LEFT_CENTER,
