@@ -64,20 +64,43 @@
 //! |------|----------|
 //! | `crossing_inside_coincident_pair` (crate) | none (own design) |
 //! | [`strip_contacts`] (super) | none (own design) |
+//! | [`seam_strip_contacts`] (super) | none (own design, #19680) |
 //!
-//! Deviations: not upstream at all; always on. Planes only (two planar faces whose
-//! boundary edges are lines or B-splines); every other pair is intersected as upstream
-//! does.
+//! The strip beside a seam (not upstream; #19680): two curved faces crossing at a small
+//! angle meet in a curve fixed only to the band over the sine of that angle, and where a
+//! seam of one face lies within the band of the other face's surface beside the curve, the
+//! strip between them lies within the band of both surfaces. The seam bounds no material,
+//! so nothing else relates the curve's ends to the seam's points across the strip:
+//! [`seam_strip_contacts`] declares each end of the curve and its foot on the seam one
+//! contact, once the strip is proved (the seam piece within the band of the other surface,
+//! the angle enclosed by the two surfaces' normal cones, the curve and the seam piece within
+//! the strip's width of each other: `surface/normal_cone.rs`, `seam_strip_width`).
+//!
+//! Deviations: not upstream at all; always on. The planar strip rule is for planes only (two
+//! planar faces whose boundary edges are lines or B-splines); the seam strip for a seam
+//! piece that a plane, cylinder, sphere or extrusion holds within the band, and two
+//! surfaces with a normal cone (`Surface::normal_cone_in_ball`); every other pair is
+//! intersected as upstream does.
 
+use crate::curve::curve::Curve;
+use crate::curve::proximity::foot_on;
+use crate::error::EntityRef;
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::solution_array::SolutionObject;
-use crate::geom::tol::{xsect_tol3d, xsect_tol_3d_from_zones, zone_tol3d};
+use crate::geom::tol::{xsect_tol3d, xsect_tol_3d_from_zones, zone_tol3d, USE_DEFAULT};
+use crate::intersect::point_class::ClassGeometry;
 use crate::intersect::point_class::{object_zone_tol_3d, ClassObject, PointClassType};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::math::gamma;
+use crate::surface::normal_cone::{may_have_normal_cones, seam_strip_width};
 use crate::surface::surface::p2::SurfaceKind;
+use crate::surface::surface::Surface;
+use crate::topology::face::p2 as face_p2;
 use crate::topology::proto_topology::DeclaredContact;
+use crate::topology::topology_traverser::face_edges;
+use crate::topology::{edge, Brep, EdgeId};
 
 use super::p1::{can_imprint, ignore_soft, FaceIntersection};
 use super::p2::IntersectorBrepP2;
@@ -85,6 +108,7 @@ use super::p2::IntersectorBrepP2;
 const OP_STRIP: &str =
     "boolean::topology_intersector::coincident_strip::crossing_inside_coincident_pair";
 const OP_STRIP_CONTACTS: &str = "boolean::topology_intersector::coincident_strip::strip_contacts";
+const OP_SEAM_STRIP: &str = "boolean::topology_intersector::coincident_strip::seam_strip_contacts";
 
 /// An edge definition (or a curve interval of a face pair that becomes one) as the strip
 /// test reads it: what it is (`id`: its index), its
@@ -434,6 +458,142 @@ pub(super) fn strip_contacts<O: ClassObject + SolutionObject + Ord>(
         for end in crossing.ends {
             contacts.extend(strip.contacts_at(end));
         }
+    }
+    Ok(contacts)
+}
+
+/// Not upstream (#19680): the contact points a proved strip between an intersection
+/// curve and a seam of one of its two faces declares (docs/booleans.md, "Seams and poles"
+/// and "One point or two"). For each curve interval of a face pair and each seam edge of
+/// either face (the face on both sides of it): the curve's two ends are dropped onto the
+/// seam (where to look); the seam piece between the two feet, when it is a piece (a curve
+/// that crosses the seam drops both ends onto one point and declares nothing), lies
+/// within the band of both tolerances of the other face's surface, and the two surfaces
+/// are proved to cross along the curve, so the strip between the curve and the seam is
+/// proved, of the width `w` ([`seam_strip_width`]). Where each end lies within `w` of its
+/// foot and the curve and the seam piece are proved within `w` of each other
+/// ([`Curve::proved_together`](crate::curve::curve::Curve)), each end of the curve and its
+/// foot are one contact point, the segment between them widened by the band (the system
+/// zone tolerance, the curve's, plus the seam's own, at most the B-rep's): the strip's
+/// end, as the planar strips declare theirs ([`strip_contacts`]). A coincident pair, a
+/// face without a seam, or anything not proved declares nothing.
+///
+/// # Errors
+///
+/// The kernel's cancellation and those of the topology and curve queries.
+pub(super) fn seam_strip_contacts<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    brep: &impl IntersectorBrepP2<O>,
+    intersections: &[FacePairIntersection<O>],
+) -> Result<Vec<DeclaredContact>> {
+    // the curve's own tolerance, the system zone tolerance (each body's zone tolerance
+    // reads the same)
+    let tol = zone_tol3d(k, USE_DEFAULT);
+    let face_of = |o: O| match ClassGeometry::topology_entity(brep, o) {
+        Some((b, EntityRef::Face(f))) => Some((b, f)),
+        _ => None,
+    };
+    let mut contacts = Vec::new();
+    for (f1, f2, coincident, fi, _) in intersections {
+        if *coincident {
+            continue;
+        }
+        k.check_cancelled(OP_SEAM_STRIP)?;
+        let (Some((b1, g1)), Some((b2, g2))) = (face_of(*f1), face_of(*f2)) else {
+            continue;
+        };
+        let (Some(s1), Some(s2)) = (face_p2::surface(b1, g1)?, face_p2::surface(b2, g2)?) else {
+            continue;
+        };
+        // each face's seam edges, the face's surface and the other's
+        let mut seams = Vec::new();
+        for (b, g, own, crossing) in [(b1, g1, s1, s2), (b2, g2, s2, s1)] {
+            for e in face_edges(b, g)? {
+                if edge::face_on_both_sides(b, e, g)? {
+                    seams.push((b, e, own, crossing));
+                }
+            }
+        }
+        if seams.is_empty() {
+            continue;
+        }
+        for cc in &fi.cc1 {
+            let Some(curve) = cc.curve().and_then(|c| ClassGeometry::curve(brep, c)) else {
+                continue;
+            };
+            for ll in 0..cc.size() {
+                let ivl = cc.at(ll)?.interval;
+                let ordered = ivl.min() < ivl.max();
+                if !ordered {
+                    continue;
+                }
+                for &(b, e, own, crossing) in &seams {
+                    contacts.extend(seam_strip_ends(k, b, e, curve, &ivl, [own, crossing], tol)?);
+                }
+            }
+        }
+    }
+    Ok(contacts)
+}
+
+/// The two contacts [`seam_strip_contacts`] declares for the curve `curve` over `ivl`, the
+/// intersection of the surfaces `[own, crossing]`, and the seam edge `e` of a face on `own`;
+/// none where the strip is not proved.
+fn seam_strip_ends(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    curve: &Curve,
+    ivl: &Extent1d,
+    surfaces: [&Surface; 2],
+    tol: f64,
+) -> Result<Vec<DeclaredContact>> {
+    let [own, crossing] = surfaces;
+    if !may_have_normal_cones(own, crossing) {
+        return Ok(Vec::new());
+    }
+    let Some(seam) = edge::curve(b, e)? else {
+        return Ok(Vec::new());
+    };
+    let seam_ivl = edge::interval(b, e)?;
+    let band = tol + edge::tolerance(b, e)?.min(b.tolerance());
+    let ends = [
+        curve.evaluate_point(k, ivl.min())?,
+        curve.evaluate_point(k, ivl.max())?,
+    ];
+    let mut feet = [0.0; 2];
+    for (foot, end) in feet.iter_mut().zip(ends) {
+        let Some((s, _)) = foot_on(k, seam, &seam_ivl, end)? else {
+            return Ok(Vec::new());
+        };
+        *foot = s;
+    }
+    let [s0, s1] = feet;
+    let (lo, hi) = (s0.min(s1), s0.max(s1));
+    let ordered = lo < hi;
+    if !ordered {
+        return Ok(Vec::new());
+    }
+    let piece = Extent1d::from_min_max(lo, hi);
+    let Some(width) = seam_strip_width(k, curve, ivl, own, crossing, seam, &piece, band)? else {
+        return Ok(Vec::new());
+    };
+    let mut contacts = Vec::new();
+    for (end, s) in ends.into_iter().zip(feet) {
+        let on = seam.evaluate_point(k, s)?;
+        let gap = end.distance(on) + gamma(8) * (end.length() + on.length());
+        let within = gap <= width;
+        if !within {
+            return Ok(Vec::new());
+        }
+        contacts.push(DeclaredContact {
+            a: end,
+            b: on,
+            radius: band,
+        });
+    }
+    if !curve.proved_together(k, ivl, seam, &piece, width, &[])? {
+        return Ok(Vec::new());
     }
     Ok(contacts)
 }
