@@ -453,7 +453,9 @@ pub struct PoleRepair {
     pub collapsed_poles: usize,
     /// Unbounded analytic face domains widened clear of the surface's singular threshold.
     pub widened_domains: usize,
-    /// The largest certified surface deviation introduced by pole collapse, mm.
+    /// Thin two-edge faces collapsed onto one shared edge when pole tightening would leave a degenerate surface.
+    pub collapsed_slivers: usize,
+    /// The largest certified surface deviation introduced by pole or sliver collapse, mm.
     pub largest_deviation: f64,
     /// Failed tests of the check before (the one that decided the repair) and after (SMLib's
     /// check of the repaired body as kept).
@@ -472,6 +474,9 @@ impl PoleRepair {
         }
         if self.widened_domains > 0 {
             done.push(format!("{} analytic surface domains widened", self.widened_domains));
+        }
+        if self.collapsed_slivers > 0 {
+            done.push(format!("{} degenerate sliver faces collapsed (largest deviation {:.2e} mm)", self.collapsed_slivers, self.largest_deviation));
         }
         format!("{}; SMLib's check fails {} tests, was {}", done.join(", "), self.failed[1], self.failed[0])
     }
@@ -561,6 +566,7 @@ pub(crate) fn repair_surface_poles(body: &Body, max_dev: f64, own: Option<&Check
     let pole_repair = PoleRepair {
         collapsed_poles: report.collapsed_poles,
         widened_domains: report.widened_domains,
+        collapsed_slivers: report.collapsed_slivers,
         largest_deviation: report.largest_deviation,
         failed: [before_failures, check.as_ref().map_or(0, |c| c.failures)],
         check,

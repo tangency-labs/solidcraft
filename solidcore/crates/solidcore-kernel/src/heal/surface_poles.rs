@@ -22,10 +22,12 @@ use std::collections::BTreeMap;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result, SolidError};
+use crate::geom::attribute::AttributeStore;
 use crate::geom::extent2d::{Extent2d, SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::geom::tol::{approx_tol3d, approx_tol_3d, SmallTopoType, ZONE_TOL_3D};
 use crate::geom::vector2d::Point2;
 use crate::heal::bad_gaps::curve_as_bspline;
+use crate::heal::stitch::bounds;
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::b_spline_curve::ControlPointForm;
@@ -38,10 +40,13 @@ use crate::query::curve_surface_gap::{
 use crate::query::face::p2::face_vertices;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1;
+use crate::topology::brep::p3::collapse_two_edge_face_pair;
 use crate::topology::brep::validation::{check_brep_local, BrepCheck, CheckLevel};
-use crate::topology::edge;
-use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::edge::{self, NotifyEnv};
+use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
 use crate::topology::face::{p1 as face1, p2 as face2, p3 as face3, p4 as face4};
+use crate::topology::loopuse as lu1;
+use crate::topology::topology::NotifyRecords;
 use crate::topology::{vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, NamingScheme, VertexId};
 
 const OP: &str = "heal::surface_poles";
@@ -72,6 +77,18 @@ pub struct DomainWiden {
     pub old_domain: Extent2d,
     /// Analytic UV domain after repair.
     pub new_domain: Extent2d,
+}
+
+/// A thin two-edge face failing `SmSurface::Test #5` whose edges are certified coincident and
+/// collapsed into one shared edge without growing any tolerance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SliverFaceCollapse {
+    /// Face removed by the collapse.
+    pub face: FaceId,
+    /// Edge kept after the collapse.
+    pub kept_edge: EdgeId,
+    /// Certified upper bound on the distance between the two collapsed edges, mm.
+    pub deviation: f64,
 }
 
 /// Why a face failing `SmSurface::Test #5` was left unchanged.
@@ -111,6 +128,8 @@ pub struct SurfacePolesHealed {
     pub collapsed_poles: Vec<SplinePoleCollapse>,
     /// Analytic face domains widened without changing geometry.
     pub widened_domains: Vec<DomainWiden>,
+    /// Thin two-edge faces collapsed onto one shared edge when tightening would leave a degenerate surface.
+    pub collapsed_slivers: Vec<SliverFaceCollapse>,
     /// Faces failing `SmSurface::Test #5` that could not be repaired safely.
     pub refused_faces: Vec<(FaceId, PoleRefusal)>,
 }
@@ -529,16 +548,32 @@ fn verify_face_gaps_after(
     Ok(Ok(()))
 }
 
-fn local_check(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<Option<BrepCheck>> {
+fn local_check_faces(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<Option<BrepCheck>> {
     if b.naming() == NamingScheme::Unknown {
         return Ok(None);
     }
-    let edges = face4::edges(b, f, None, false, None)?;
+    let mut live_faces = Vec::new();
+    let mut edges = Vec::new();
+    for &f in faces {
+        if b.face(f).is_err() {
+            continue;
+        }
+        live_faces.push(f);
+        for e in face4::edges(b, f, None, false, None)? {
+            if !edges.contains(&e) {
+                edges.push(e);
+            }
+        }
+    }
     let was = b.validate_only();
     b.set_validate_only(true);
-    let chk = check_brep_local(k, b, CheckLevel::Level2, &[f], &edges);
+    let chk = check_brep_local(k, b, CheckLevel::Level2, &live_faces, &edges);
     b.set_validate_only(was);
     Ok(Some(chk?))
+}
+
+fn local_check(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<Option<BrepCheck>> {
+    local_check_faces(k, b, &[f])
 }
 
 fn local_improved(before: Option<&BrepCheck>, after: Option<&BrepCheck>) -> bool {
@@ -1000,10 +1035,256 @@ fn try_widen_cylinder_face(
     }
 }
 
+fn other_face_of_edge(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<FaceId>> {
+    let uses = &b.edge(e)?.edgeuses;
+    if uses.len() != 4 {
+        return Ok(None);
+    }
+    let mut other: Option<FaceId> = None;
+    let mut on_f = 0usize;
+    let mut on_other = 0usize;
+    for &eu in uses {
+        let Some(face) = eu1::face(b, eu)? else {
+            return Ok(None);
+        };
+        if face == f {
+            on_f += 1;
+        } else {
+            match other {
+                None => {
+                    other = Some(face);
+                    on_other = 1;
+                }
+                Some(prev) if prev == face => on_other += 1,
+                Some(_) => return Ok(None),
+            }
+        }
+    }
+    Ok((on_f == 2 && on_other == 2).then_some(other).flatten())
+}
+
+fn snapshot_faces_tolerances(
+    b: &Brep,
+    faces: &[FaceId],
+    skip_edge: EdgeId,
+) -> Result<(BTreeMap<EdgeId, f64>, BTreeMap<VertexId, f64>)> {
+    let mut edges = BTreeMap::new();
+    let mut verts = BTreeMap::new();
+    for &f in faces {
+        for e in face4::edges(b, f, None, false, None)? {
+            if e != skip_edge {
+                edges.insert(e, b.edge(e)?.tolerance);
+            }
+        }
+        for v in face_vertices(b, f, false, None)? {
+            verts.insert(v, b.vertex(v)?.tolerance);
+        }
+    }
+    Ok((edges, verts))
+}
+
+fn remake_other_face_trims(
+    k: &Kernel,
+    b: &mut Brep,
+    keep: EdgeId,
+    other_face: FaceId,
+) -> Result<()> {
+    for eu in edge::edgeuses(b, keep, None, None)? {
+        if eu1::face(b, eu)? == Some(other_face) {
+            eu1::delete_uv_trim_curve(b, eu)?;
+        }
+    }
+    for eu in edge::edgeuses(b, keep, None, None)? {
+        if eu1::face(b, eu)? == Some(other_face) && eu1::uv_trim_curve(b, eu)?.0.is_none() {
+            eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+        }
+    }
+    Ok(())
+}
+
+fn collapse_sliver_with_env(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+    keep: EdgeId,
+    gone: EdgeId,
+    reversed: bool,
+) -> Result<Option<FaceId>> {
+    if reversed {
+        edge::reverse_orientation(k, b, gone)?;
+    }
+    let Some(collapsed_other) = collapse_two_edge_face_pair(k, b, env, f, keep, gone, false)?
+    else {
+        return Ok(None);
+    };
+    remake_other_face_trims(k, b, keep, collapsed_other)?;
+    Ok(Some(collapsed_other))
+}
+
+fn try_collapse_thin_two_edge_sliver(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+    max_dev: f64,
+) -> Result<Option<SliverFaceCollapse>> {
+    let loops = face2::loops(b, f, false, None)?;
+    let [l] = loops[..] else {
+        return Ok(None);
+    };
+    let Some(lu) = b.loop_(l)?.loopuse else {
+        return Ok(None);
+    };
+    let uses = lu1::edgeuses(b, lu, None, None)?;
+    let [use1, use2] = uses[..] else {
+        return Ok(None);
+    };
+    let (Some(e1), Some(e2)) = (eu1::edge(b, use1)?, eu1::edge(b, use2)?) else {
+        return Ok(None);
+    };
+    if e1 == e2 {
+        return Ok(None);
+    }
+    let ends1 = edge::start_end_vertices(b, e1)?;
+    let ends2 = edge::start_end_vertices(b, e2)?;
+    if ends1.0.is_none() || ends1.1.is_none() || ends1.0 == ends1.1 {
+        return Ok(None);
+    }
+    let reversed = if ends1 == ends2 {
+        false
+    } else if ends1 == (ends2.1, ends2.0) {
+        true
+    } else {
+        return Ok(None);
+    };
+
+    let tol1 = edge::tolerance(b, e1)?;
+    let tol2 = edge::tolerance(b, e2)?;
+    if !(tol1.is_finite() && tol2.is_finite() && tol1 >= 0.0 && tol2 >= 0.0) {
+        return Ok(None);
+    }
+    let pairs: [(EdgeId, EdgeId); 2] = if tol1 >= tol2 {
+        [(e1, e2), (e2, e1)]
+    } else {
+        [(e2, e1), (e1, e2)]
+    };
+
+    let floor = (b.tolerance() * 1.0e-3).max(1.0e-12);
+    for (keep, gone) in pairs {
+        let keep_tol = edge::tolerance(b, keep)?;
+        let gone_tol = edge::tolerance(b, gone)?;
+        if gone_tol > keep_tol {
+            continue;
+        }
+        let (Some(keep_other), Some(other_face)) = (
+            other_face_of_edge(b, keep, f)?,
+            other_face_of_edge(b, gone, f)?,
+        ) else {
+            continue;
+        };
+        if keep_other == other_face {
+            continue;
+        }
+        let (Some(c_keep), Some(c_gone)) =
+            (b.edge(keep)?.curve.as_ref(), b.edge(gone)?.curve.as_ref())
+        else {
+            continue;
+        };
+        let (ik, ig) = (edge::interval(b, keep)?, edge::interval(b, gone)?);
+        let range_gone = if reversed {
+            [ig.max(), ig.min()]
+        } else {
+            [ig.min(), ig.max()]
+        };
+        let Ok(dev) = bounds::curves(c_keep, [ik.min(), ik.max()], c_gone, range_gone) else {
+            continue;
+        };
+        if !(dev.is_finite() && dev <= keep_tol.min(max_dev)) {
+            continue;
+        }
+        let Some(bs_keep) = curve_as_bspline(k, c_keep)? else {
+            continue;
+        };
+        let mut gaps_ok = true;
+        for gf in [keep_other, other_face] {
+            let Some(gap) =
+                curve_face_gap_bound(k, b, gf, bs_keep.as_ref(), [ik.min(), ik.max()], floor)?
+            else {
+                gaps_ok = false;
+                break;
+            };
+            if !(gap.is_finite() && gap <= 0.5 * keep_tol) {
+                gaps_ok = false;
+                break;
+            }
+        }
+        if !gaps_ok {
+            continue;
+        }
+
+        let (old_edges, old_verts) =
+            snapshot_faces_tolerances(b, &[f, keep_other, other_face], gone)?;
+        let before_local = local_check_faces(k, b, &[f, keep_other, other_face])?;
+        let mut accepted = false;
+        b.with_rollback_untouched(
+            |probe| {
+                let mut records = NotifyRecords::new();
+                let mut attributes = AttributeStore::default();
+                let naming = probe.naming();
+                let key_of =
+                    |entity: EntityRef| crate::topology::scheme_owner_identity(naming, entity);
+                let mut scratch_env = NotifyEnv {
+                    records: &mut records,
+                    attributes: &mut attributes,
+                    context: None,
+                    key_of: &key_of,
+                };
+                let collapsed = match collapse_sliver_with_env(
+                    k,
+                    probe,
+                    &mut scratch_env,
+                    f,
+                    keep,
+                    gone,
+                    reversed,
+                ) {
+                    Ok(c) => c,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => return Ok(false),
+                };
+                if collapsed != Some(other_face) {
+                    return Ok(false);
+                }
+                if tolerances_grew(probe, &old_edges, &old_verts)? {
+                    return Ok(false);
+                }
+                let after_local = local_check_faces(k, probe, &[keep_other, other_face])?;
+                if !local_improved(before_local.as_ref(), after_local.as_ref()) {
+                    return Ok(false);
+                }
+                accepted = true;
+                Ok(false)
+            },
+            |_| false,
+        )?;
+        if accepted {
+            collapse_sliver_with_env(k, b, env, f, keep, gone, reversed)?;
+            return Ok(Some(SliverFaceCollapse {
+                face: f,
+                kept_edge: keep,
+                deviation: dev,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// Repairs `SmSurface::Test #5 Bad Surf Pole Approximation` defects on `b` up to `max_dev`,
 /// tightening near-singular spline boundary rows/columns to exact poles within certified surface
-/// deviation and widening narrow unbounded analytic domains (`Plane`, `Cylinder`) without
-/// changing geometry or growing any tolerance.
+/// deviation, widening narrow unbounded analytic domains (`Plane`, `Cylinder`), and collapsing
+/// certified coincident two-edge sliver faces when pole tightening would leave a degenerate
+/// surface, without growing any tolerance.
 ///
 /// # Errors
 ///
@@ -1011,6 +1292,7 @@ fn try_widen_cylinder_face(
 pub fn heal_near_singular_surfaces(
     k: &mut Kernel,
     b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
     max_dev: f64,
 ) -> Result<SurfacePolesHealed> {
     if !(max_dev.is_finite() && max_dev > 0.0) {
@@ -1023,6 +1305,9 @@ pub fn heal_near_singular_surfaces(
     let faces = p1::faces(b, None)?;
     for f in faces {
         k.check_cancelled(OP)?;
+        if b.face(f).is_err() {
+            continue;
+        }
         let (bad_sides, face_tol, approx_tol, kind_tag) = {
             let Some(surface) = b.face(f)?.surface.as_ref() else {
                 continue;
@@ -1046,6 +1331,17 @@ pub fn heal_near_singular_surfaces(
                 match try_heal_bspline_face(k, b, f, &bs, bad_sides, face_tol, approx_tol, max_dev)?
                 {
                     Ok(collapsed) => out.collapsed_poles.extend(collapsed),
+                    Err(
+                        why @ (PoleRefusal::DegenerateSurface | PoleRefusal::WorsenedValidation),
+                    ) => {
+                        if let Some(sliver) =
+                            try_collapse_thin_two_edge_sliver(k, b, env, f, max_dev)?
+                        {
+                            out.collapsed_slivers.push(sliver);
+                        } else {
+                            out.refused_faces.push((f, why));
+                        }
+                    }
                     Err(why) => out.refused_faces.push((f, why)),
                 }
             }

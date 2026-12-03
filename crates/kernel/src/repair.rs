@@ -1125,4 +1125,159 @@ mod tests {
         assert!(after.as_ref().is_none_or(|c| !c.tests.iter().any(|t| t.name.contains("SmSurface::Test #5"))), "Test #5 cleared: {after:?}");
         assert!(report.largest_edge_tolerance[1] <= report.largest_edge_tolerance[0] + 1e-15, "edge tolerances must not grow");
     }
+
+    #[test]
+    fn repair_collapses_uniformly_thin_two_edge_sliver_failing_pole_test() {
+        let good = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut rec = good.record().clone();
+        rec.tolerance = 0.01;
+        for v in &mut rec.vertices {
+            v.tolerance = 0.005;
+        }
+        for e in &mut rec.edges {
+            e.tolerance = 0.005;
+        }
+        // Locate edge between (10,0,0) and (10,0,10) shared by front (y=0) and right (x=10) faces.
+        let p_bot = [10.0, 0.0, 0.0];
+        let p_top = [10.0, 0.0, 10.0];
+        let near = |a: [f64; 3], b: [f64; 3]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs() < 1e-9;
+        let e_front = rec
+            .edges
+            .iter()
+            .position(|e| {
+                let a = rec.vertices[e.vertices[0] as usize].point;
+                let b = rec.vertices[e.vertices[1] as usize].point;
+                (near(a, p_bot) && near(b, p_top)) || (near(a, p_top) && near(b, p_bot))
+            })
+            .expect("vertical edge");
+        let face_a = rec.edges[e_front].uses[0].face as usize;
+        let face_b = rec.edges[e_front].uses[1].face as usize;
+        let front_face = if matches!(rec.faces[face_a].surface, b::Surface::Plane { origin, .. } if origin[1].abs() < 1e-9)
+            && matches!(&rec.faces[face_a].loops[0], b::Loop::Edges { edges } if edges.len() == 4)
+        {
+            // Confirm `face_a` is y = 0 (normal along ±Y).
+            match rec.faces[face_a].surface {
+                b::Surface::Plane { u_axis, v_axis, .. } => {
+                    let ny = u_axis[2] * v_axis[0] - u_axis[0] * v_axis[2];
+                    if ny.abs() > 0.9 { face_a } else { face_b }
+                }
+                _ => face_b,
+            }
+        } else {
+            face_b
+        };
+        let right_face = if front_face == face_a { face_b } else { face_a };
+
+        let [v0, v1] = rec.edges[e_front].vertices;
+        let reversed_dir = !near(rec.vertices[v0 as usize].point, p_bot);
+        let (v_bot, v_top) = if reversed_dir { (v1, v0) } else { (v0, v1) };
+        let w = 0.9995_f64;
+        let (q0, q2) = if reversed_dir { (p_top, p_bot) } else { (p_bot, p_top) };
+        rec.edges[e_front].curve = b::Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![[q0[0], q0[1], q0[2], 1.0], [9.9995 * w, 0.0, 5.0 * w, w], [q2[0], q2[1], q2[2], 1.0]],
+        };
+        rec.edges[e_front].interval = [0.0, 1.0];
+        if let b::Surface::Plane { origin, u_axis, v_axis } = rec.faces[front_face].surface {
+            let uv = |p: [f64; 3]| {
+                let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+                [d[0] * u_axis[0] + d[1] * u_axis[1] + d[2] * u_axis[2], d[0] * v_axis[0] + d[1] * v_axis[1] + d[2] * v_axis[2]]
+            };
+            let u0 = uv(q0);
+            let u1 = uv([9.9995, 0.0, 5.0]);
+            let u2 = uv(q2);
+            if let b::Loop::Edges { edges } = &mut rec.faces[front_face].loops[0] {
+                for oe in edges.iter_mut() {
+                    if oe.edge == e_front as u32 {
+                        oe.pcurve = b::Curve2::RationalSpline {
+                            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                            homogeneous: vec![[u0[0], u0[1], 1.0], [u1[0] * w, u1[1] * w, w], [u2[0], u2[1], 1.0]],
+                        };
+                    }
+                }
+            }
+        }
+
+        let e_sliver = rec.edges.len() as u32;
+        rec.edges.push(b::Edge {
+            nurbs: None,
+            curve: b::Curve::Spline {
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                points: vec![[10.0, 0.0, 0.0], [10.0, 0.0, 10.0 / 3.0], [10.0, 0.0, 20.0 / 3.0], [10.0, 0.0, 10.0]],
+            },
+            interval: [0.0, 1.0],
+            vertices: [v_bot, v_top],
+            tolerance: 0.005,
+            uses: vec![
+                b::EdgeUseRef { face: right_face as u32, r#loop: 0, position: 0, upper: true },
+                b::EdgeUseRef { face: 6, r#loop: 0, position: 0, upper: false },
+            ],
+        });
+        let right_pos = match &mut rec.faces[right_face].loops[0] {
+            b::Loop::Edges { edges } => {
+                let mut pos = 0;
+                for (i, oe) in edges.iter_mut().enumerate() {
+                    if oe.edge == e_front as u32 {
+                        oe.edge = e_sliver;
+                        // Keep exact same geometric direction on right_face: p_top -> p_bot.
+                        oe.forward = false;
+                        pos = i as u32;
+                    }
+                }
+                pos
+            }
+            b::Loop::Vertex { .. } => panic!("expected edge loop"),
+        };
+        rec.edges[e_sliver as usize].uses[0].position = right_pos;
+        for u in &mut rec.edges[e_front].uses {
+            if u.face == right_face as u32 {
+                *u = b::EdgeUseRef { face: 6, r#loop: 0, position: 1, upper: !reversed_dir };
+            }
+        }
+        rec.faces.push(b::Face {
+            nurbs: None,
+            surface: b::Surface::Spline {
+                u_knots: vec![0.0, 0.0, 1.0, 1.0],
+                v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                points: vec![
+                    vec![[10.0, 0.0, 0.0], [9.9994, 0.0, 10.0 / 3.0], [9.9994, 0.0, 20.0 / 3.0], [9.9996, 0.0, 10.0]],
+                    vec![[10.0, 0.0, 0.0], [10.0, 0.0, 10.0 / 3.0], [10.0, 0.0, 20.0 / 3.0], [10.0004, 0.0, 10.0]],
+                ],
+            },
+            domain: [[0.0, 1.0], [0.0, 1.0]],
+            loops: vec![b::Loop::Edges {
+                edges: vec![
+                    b::OrientedEdge {
+                        edge: e_sliver,
+                        forward: true,
+                        pcurve: b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[1.0, 0.0], [1.0, 1.0]] },
+                    },
+                    b::OrientedEdge {
+                        edge: e_front as u32,
+                        forward: reversed_dir,
+                        pcurve: b::Curve2::Spline {
+                            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                            points: if reversed_dir { vec![[1.0, 1.0], [0.0, 0.5], [1.0, 0.0]] } else { vec![[1.0, 0.0], [0.0, 0.5], [1.0, 1.0]] },
+                        },
+                    },
+                ],
+            }],
+        });
+        if let b::Shell::Faces { faces, .. } = &mut rec.shells[0] {
+            faces.push(b::OrientedFace { face: 6, forward: true });
+        }
+        let rec = rec.canonical().unwrap().brep;
+
+        let bad = Body::from_record(rec).unwrap();
+        let before = crate::validation::failing_check(&bad).unwrap().expect("sliver triggers Test #5");
+        assert!(before.tests.iter().any(|t| t.name.contains("SmSurface::Test #5")), "{before:?}");
+
+        let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.05, patch_holes: false, heal_first: false }).unwrap();
+        let poles = report.poles_repaired.as_ref().expect("poles_repaired populated");
+        assert_eq!(poles.collapsed_slivers, 1, "{poles:?}");
+        assert!(report.closed, "solid must stay closed");
+        assert_eq!(report.faces, [7, 6]);
+        assert!(crate::validation::failing_check(&repaired).unwrap().is_none(), "check passes after sliver collapse");
+        assert!(report.largest_edge_tolerance[1] <= report.largest_edge_tolerance[0] + 1e-15, "edge tolerances must not grow");
+    }
 }

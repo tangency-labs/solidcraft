@@ -3131,3 +3131,171 @@ fn repair_surface_poles_widens_narrow_plane_and_respects_limits_and_cancel() {
     });
     assert!(matches!(cancelled, Err(solidcore_ops::Error::Cancelled)));
 }
+
+fn thin_two_edge_sliver_box_record() -> Record {
+    use solidcore_record::brep::Curve2;
+    let mut rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 0.01,
+            edge: 0.005,
+            vertex: 0.005,
+        },
+    );
+    // Find the shared vertical edge between corner 1 (10,0,0) and corner 5 (10,0,10)
+    // on front face (2, y = 0) and right face (3, x = 10).
+    let front_face = 2_usize;
+    let right_face = 3_usize;
+    let e_front = match &rec.faces[front_face].loops[0] {
+        Loop::Edges { edges } => edges[1].edge as usize,
+        Loop::Vertex { .. } => panic!("expected edge loop"),
+    };
+    let w = 0.9995_f64;
+    rec.edges[e_front].curve = Curve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![
+            [10.0, 0.0, 0.0, 1.0],
+            [9.9995 * w, 0.0, 5.0 * w, w],
+            [10.0, 0.0, 10.0, 1.0],
+        ],
+    };
+    if let Loop::Edges { edges } = &mut rec.faces[front_face].loops[0] {
+        edges[1].pcurve = Curve2::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [10.0, 0.0, 1.0],
+                [9.9995 * w, 5.0 * w, w],
+                [10.0, 10.0, 1.0],
+            ],
+        };
+    }
+
+    let e_sliver = rec.edges.len() as u32;
+    let verts = rec.edges[e_front].vertices;
+    rec.edges.push(Edge {
+        nurbs: None,
+        curve: Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [10.0, 0.0, 0.0],
+                [10.0, 0.0, 10.0 / 3.0],
+                [10.0, 0.0, 20.0 / 3.0],
+                [10.0, 0.0, 10.0],
+            ],
+        },
+        interval: [0.0, 1.0],
+        vertices: verts,
+        tolerance: 0.005,
+        uses: vec![
+            EdgeUseRef {
+                face: right_face as u32,
+                r#loop: 0,
+                position: 3,
+                upper: true,
+            },
+            EdgeUseRef {
+                face: 6,
+                r#loop: 0,
+                position: 0,
+                upper: false,
+            },
+        ],
+    });
+    if let Loop::Edges { edges } = &mut rec.faces[right_face].loops[0] {
+        edges[3].edge = e_sliver;
+    }
+    rec.edges[e_front].uses[1] = EdgeUseRef {
+        face: 6,
+        r#loop: 0,
+        position: 1,
+        upper: true,
+    };
+
+    rec.faces.push(Face {
+        nurbs: None,
+        surface: Surface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                vec![
+                    [10.0, 0.0, 0.0],
+                    [9.9994, 0.0, 10.0 / 3.0],
+                    [9.9994, 0.0, 20.0 / 3.0],
+                    [9.9996, 0.0, 10.0],
+                ],
+                vec![
+                    [10.0, 0.0, 0.0],
+                    [10.0, 0.0, 10.0 / 3.0],
+                    [10.0, 0.0, 20.0 / 3.0],
+                    [10.0004, 0.0, 10.0],
+                ],
+            ],
+        },
+        domain: [[0.0, 1.0], [0.0, 1.0]],
+        loops: vec![Loop::Edges {
+            edges: vec![
+                OrientedEdge {
+                    edge: e_sliver,
+                    forward: true,
+                    pcurve: Curve2::Spline {
+                        knots: vec![0.0, 0.0, 1.0, 1.0],
+                        points: vec![[1.0, 0.0], [1.0, 1.0]],
+                    },
+                },
+                OrientedEdge {
+                    edge: e_front as u32,
+                    forward: false,
+                    pcurve: Curve2::Spline {
+                        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                        points: vec![[1.0, 0.0], [0.0, 0.5], [1.0, 1.0]],
+                    },
+                },
+            ],
+        }],
+    });
+    if let Shell::Faces { faces, .. } = &mut rec.shells[0] {
+        faces.push(OrientedFace {
+            face: 6,
+            forward: true,
+        });
+    }
+    rec.canonical().unwrap().brep
+}
+
+#[test]
+fn repair_surface_poles_collapses_uniformly_thin_two_edge_sliver_face() {
+    let rec = thin_two_edge_sliver_box_record();
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before.text.contains("SmSurface::Test #5"),
+        "expected Test #5 before repair: {before}"
+    );
+
+    let (healed_opt, report) =
+        solidcore_ops::heal::repair_surface_poles(&body, &order, 0.05).unwrap();
+    assert!(
+        report.kept,
+        "before ({}):\n{}\nreport: {report:?}",
+        before.failures, before.text
+    );
+    assert_eq!(report.collapsed_slivers, 1, "{report:?}");
+    assert!(
+        report.largest_deviation > 0.0 && report.largest_deviation <= 0.005,
+        "{report:?}"
+    );
+    let healed = healed_opt.unwrap();
+    assert_eq!(healed.record.faces.len(), 6);
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after.is_valid(),
+        "expected clean check after sliver collapse, got {after}"
+    );
+    for (vb, va) in rec.vertices.iter().zip(healed.record.vertices.iter()) {
+        assert!(va.tolerance <= vb.tolerance, "vertex tol grew");
+    }
+    for edge in &healed.record.edges {
+        assert!(edge.tolerance <= 0.005, "edge tol grew: {}", edge.tolerance);
+    }
+}

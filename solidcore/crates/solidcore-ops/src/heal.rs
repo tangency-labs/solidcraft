@@ -359,7 +359,9 @@ pub struct PoleRepairReport {
     pub collapsed_poles: usize,
     /// Unbounded analytic face domains widened without changing surface geometry.
     pub widened_domains: usize,
-    /// Largest certified surface deviation across collapsed spline poles (mm).
+    /// Thin two-edge faces collapsed onto one shared edge when tightening would leave a degenerate surface.
+    pub collapsed_slivers: usize,
+    /// Largest certified surface deviation across collapsed spline poles and sliver edges (mm).
     pub largest_deviation: f64,
     /// Faces failing `SmSurface::Test #5` that could not be repaired safely, each with why.
     pub refused: Vec<String>,
@@ -409,10 +411,12 @@ fn pole_refusal_text(r: &PoleRefusal) -> String {
 fn summarise_surface_poles(healed: &SurfacePolesHealed, report: &mut PoleRepairReport) {
     report.collapsed_poles = healed.collapsed_poles.len();
     report.widened_domains = healed.widened_domains.len();
+    report.collapsed_slivers = healed.collapsed_slivers.len();
     report.largest_deviation = healed
         .collapsed_poles
         .iter()
         .map(|p| p.deviation)
+        .chain(healed.collapsed_slivers.iter().map(|s| s.deviation))
         .fold(0.0, f64::max);
     report.refused = healed
         .refused_faces
@@ -442,6 +446,7 @@ pub fn repair_surface_poles(
         kept: false,
         collapsed_poles: 0,
         widened_domains: 0,
+        collapsed_slivers: 0,
         largest_deviation: 0.0,
         refused: Vec::new(),
         why_not: None,
@@ -484,8 +489,8 @@ pub fn repair_surface_poles(
             (a, expect_copy, copies, tolerances)
         };
         let expect = Expect::of(k, &mut expect_copy)?;
-        let healed = match edit_brep(k, &mut a, |k, b, _| {
-            heal_near_singular_surfaces(k, b, max_dev)
+        let healed = match edit_brep(k, &mut a, |k, b, scope| {
+            heal_near_singular_surfaces(k, b, scope.env, max_dev)
         }) {
             Ok(h) => h,
             Err(e) if e.is_cancelled() => return Err(e),
@@ -535,7 +540,10 @@ pub fn repair_surface_poles(
         }
     };
     summarise_surface_poles(&healed, &mut report);
-    if healed.collapsed_poles.is_empty() && healed.widened_domains.is_empty() {
+    if healed.collapsed_poles.is_empty()
+        && healed.widened_domains.is_empty()
+        && healed.collapsed_slivers.is_empty()
+    {
         report.why_not = Some("no near-singular surface boundary could be repaired".into());
         return Ok((None, report));
     }
