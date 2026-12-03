@@ -2141,7 +2141,18 @@ fn main() -> eframe::Result {
         log::warn!("graphics: safe graphics record not saved: {reason}");
     }
     let probe_confirm = probe.confirm.clone();
-    let wgpu_options = wgpu_options(cpu_renderer, backend_launch.backend.as_deref());
+    // Automatic on Windows whose start-up test found no GPU on Direct3D 12 and passed on OpenGL's
+    // (`gpu_probe::opengl_after_d3d12`) starts the window on OpenGL, this launch only; any other
+    // launch starts the API it would have.
+    let opengl = if probe.software {
+        None
+    } else {
+        gpu_probe::window_api(cfg!(target_os = "windows"), backend_launch.backend.as_deref(), probe.adapter.as_deref())
+    };
+    if let Some(api) = opengl {
+        log::info!("graphics: Direct3D 12 has no GPU here, only WARP; starting {api} on {}", probe.adapter.as_deref().unwrap_or_default());
+    }
+    let wgpu_options = wgpu_options(cpu_renderer, opengl.or(backend_launch.backend.as_deref()));
     // A start after a crash: the design files to reopen (those that stopped a start while being
     // reopened left out, #5064), and what to say: what happened and whether anything was lost,
     // from the crashed runs' records and the last one's journal, read before it becomes a report below.

@@ -17,7 +17,9 @@
 //!   software renderer chosen any other way (safe mode, `SOLIDCRAFT_RENDERER=cpu`, the `cpu` API)
 //!   needs no test, and neither does an API named by `WGPU_BACKEND`, used as it is. The API the
 //!   test runs is the one the window would start (the user's choice in Preferences, or the
-//!   default); only the software renderer replaces it.
+//!   default); only the software renderer replaces it. One step is added for Automatic on
+//!   Windows: when Direct3D 12 offers only WARP (no GPU), OpenGL's GPU is tested next, and a
+//!   pass there starts the window on OpenGL ([`opengl_after_d3d12`], [`window_api`]).
 //! - A crash or a failure is kept; a test that runs out of time ([`TIMEOUT`]) is kept only when it
 //!   does so twice in a row, since a busy machine can be slow.
 //! - A test that can't run at all (no program to start) is not a failure: the app starts as
@@ -117,6 +119,8 @@ pub struct Choice {
     pub why: Option<String>,
     /// The kept result to check against the window's adapter ([`confirm`]), when one passed.
     pub confirm: Option<PathBuf>,
+    /// The adapter it passed on ([`adapter_summary`]), kept or tested now.
+    pub adapter: Option<String>,
     /// How long this launch waited for the test (zero when a kept result was used).
     pub waited: Duration,
 }
@@ -174,7 +178,7 @@ pub fn decide(
     let hung_before = kept.is_some_and(|r| r.hung);
     if let Some(record) = kept.filter(|r| !r.hung) {
         let choice = if record.passed {
-            Choice { confirm: Some(PathBuf::new()), ..Choice::default() }
+            Choice { confirm: Some(PathBuf::new()), adapter: Some(record.detail.clone()), ..Choice::default() }
         } else {
             Choice { software: true, why: Some(record.detail.clone()), ..Choice::default() }
         };
@@ -185,7 +189,7 @@ pub fn decide(
     let waited = started.elapsed();
     match outcome {
         Outcome::Passed(adapter) => (
-            Choice { confirm: Some(PathBuf::new()), waited, ..Choice::default() },
+            Choice { confirm: Some(PathBuf::new()), adapter: Some(adapter.clone()), waited, ..Choice::default() },
             Some(Some(Record { key: key.to_string(), passed: true, detail: adapter, hung: false })),
         ),
         Outcome::Failed(why) => (
@@ -200,6 +204,32 @@ pub fn decide(
         // A first hang kept for this launch is forgotten too: the hang was not seen twice in a row.
         Outcome::Unavailable(_) => (Choice { waited, ..Choice::default() }, (previous_failed || hung_before).then_some(None)),
     }
+}
+
+/// The API name that starts OpenGL ([`opengl_after_d3d12`]).
+pub const OPENGL: &str = "gl";
+
+/// Automatic (no API chosen in Preferences, `backend`), as the window starts it.
+fn automatic(backend: Option<&str>) -> bool {
+    crate::startup::chosen_backends(backend).is_none() && !crate::startup::cpu_renderer_env(backend)
+}
+
+/// Whether the test, having drawn on Direct3D 12's `d3d12` adapter, tries OpenGL on the GPU
+/// next. Automatic on Windows starts Direct3D 12 alone (`startup::window_backends`), and wgpu
+/// offers no Direct3D 12 adapter for a GPU below resource binding tier 2 or without shader model
+/// 6 (Intel Haswell and Broadwell, such as the HD Graphics 5500, #25570), so only WARP, the
+/// software one, is left there. Only then, and only for Automatic on Windows, is OpenGL tried;
+/// any GPU on Direct3D 12 is kept as it is, and WARP stays when OpenGL has no GPU either.
+pub fn opengl_after_d3d12(windows: bool, backend: Option<&str>, d3d12: eframe::wgpu::DeviceType) -> bool {
+    windows && automatic(backend) && d3d12 == eframe::wgpu::DeviceType::Cpu
+}
+
+/// The API the window starts in place of `backend`: OpenGL when Automatic on Windows passed the
+/// test on OpenGL (`passed_on`, the test's adapter: [`opengl_after_d3d12`] took it), else
+/// `None`, the window starts as chosen.
+pub fn window_api(windows: bool, backend: Option<&str>, passed_on: Option<&str>) -> Option<&'static str> {
+    let on_opengl = passed_on.is_some_and(|adapter| adapter.starts_with(&format!("{:?} ", eframe::wgpu::Backend::Gl)));
+    (windows && automatic(backend) && on_opengl).then_some(OPENGL)
 }
 
 /// The start-up test for this launch, before the window's graphics device: `backend` is the API
@@ -479,7 +509,7 @@ pub fn drivers_fingerprint() -> String {
 
 /// The child: `args` follow [`ARG`] (the API choice, maybe empty). Prints one [`ANSWER`] line and
 /// ends the process; never returns.
-pub fn child(args: &[String], options: impl FnOnce(Option<&str>) -> eframe::egui_wgpu::WgpuConfiguration) -> ! {
+pub fn child(args: &[String], options: impl Fn(Option<&str>) -> eframe::egui_wgpu::WgpuConfiguration) -> ! {
     #[cfg(target_os = "windows")]
     crate::native_crash::quiet_child();
     let say = |line: String| {
@@ -516,8 +546,23 @@ pub fn child(args: &[String], options: impl FnOnce(Option<&str>) -> eframe::egui
         _ => {}
     }
     let backend = args.first().map(String::as_str).filter(|b| !b.trim().is_empty());
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(&options(backend)))) {
-        Ok(Ok(adapter)) => {
+    let tested = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(&options(backend)))) {
+        // Automatic on Windows found no GPU on Direct3D 12, only WARP: OpenGL's GPU, if it draws,
+        // else WARP as before. A panic in this try is not the test's failure.
+        Ok(Ok((warp, device))) if opengl_after_d3d12(cfg!(target_os = "windows"), backend, device) => {
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let opengl = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(&options(Some(OPENGL)))));
+            std::panic::set_hook(hook);
+            match opengl {
+                Ok(Ok((gpu, device))) if device != eframe::wgpu::DeviceType::Cpu => Ok(Ok((gpu, device))),
+                _ => Ok(Ok((warp, device))),
+            }
+        }
+        tested => tested,
+    };
+    match tested {
+        Ok(Ok((adapter, _))) => {
             say(format!("ok {adapter}"));
             std::process::exit(0);
         }
@@ -549,7 +594,7 @@ enum Failure {
 
 /// Make the device `config` describes, as eframe makes the window's (without a surface), draw a
 /// triangle over a small target and read it back.
-fn draw(config: &eframe::egui_wgpu::WgpuConfiguration) -> Result<String, Failure> {
+fn draw(config: &eframe::egui_wgpu::WgpuConfiguration) -> Result<(String, eframe::wgpu::DeviceType), Failure> {
     use eframe::wgpu;
     let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &config.wgpu_setup else { return Err(Failure::Unavailable("no device to create".into())) };
     let instance = pollster::block_on(config.wgpu_setup.new_instance());
@@ -564,7 +609,8 @@ fn draw(config: &eframe::egui_wgpu::WgpuConfiguration) -> Result<String, Failure
         }))
         .map_err(|e| Failure::Unavailable(format!("no adapter: {e}")))?,
     };
-    let summary = adapter_summary(&adapter.get_info());
+    let info = adapter.get_info();
+    let summary = adapter_summary(&info);
     let (device, queue) = pollster::block_on(adapter.request_device(&(setup.device_descriptor)(&adapter)))
         .map_err(|e| Failure::Unavailable(format!("no device on {summary}: {e}")))?;
     let lost = solidcraft_viewport_gpu::DeviceLost::watch(&device);
@@ -580,7 +626,7 @@ fn draw(config: &eframe::egui_wgpu::WgpuConfiguration) -> Result<String, Failure
     if !close {
         return Err(Failure::Driver(format!("{summary}: drew {pixel:?}, not {PROBE_COLOUR:?}")));
     }
-    Ok(summary)
+    Ok((summary, info.device_type))
 }
 
 fn render(device: &eframe::wgpu::Device, queue: &eframe::wgpu::Queue) -> Result<[u8; 4], String> {
@@ -735,6 +781,121 @@ mod tests {
         let (choice, keep) = decide(Mode::Auto, Some(&first), "k", false, || Outcome::Unavailable("no adapter".into()));
         assert!(!choice.software);
         assert_eq!(keep, Some(None));
+    }
+
+    /// A fake adapter as one backend reports it: what wgpu-hal 30's Direct3D 12 backend reads
+    /// before it offers an adapter at all (`dx12/adapter.rs`: resource binding tier 2 or higher,
+    /// and shader model 6.0 or higher), and the summary the test prints.
+    struct Fake {
+        backend: eframe::wgpu::Backend,
+        name: &'static str,
+        device: eframe::wgpu::DeviceType,
+        binding_tier: u8,
+        shader_model: (u8, u8),
+    }
+
+    impl Fake {
+        fn offered(&self) -> bool {
+            self.backend != eframe::wgpu::Backend::Dx12 || (self.binding_tier >= 2 && self.shader_model >= (6, 0))
+        }
+
+        fn summary(&self) -> String {
+            format!("{:?} {} [8086:1616] {:?} driver x", self.backend, self.name, self.device)
+        }
+    }
+
+    /// wgpu's high-performance pick among the adapters a backend offers: a discrete GPU, then an
+    /// integrated one, then a virtual one, then software (as `startup::best_adapter`).
+    fn pick(adapters: &[Fake]) -> Option<&Fake> {
+        use eframe::wgpu::DeviceType;
+        let rank = |t: DeviceType| match t {
+            DeviceType::DiscreteGpu => 0,
+            DeviceType::IntegratedGpu => 1,
+            DeviceType::VirtualGpu => 2,
+            DeviceType::Cpu => 3,
+            DeviceType::Other => 4,
+        };
+        adapters.iter().filter(|a| a.offered()).min_by_key(|a| rank(a.device))
+    }
+
+    /// The window's adapter and API for Automatic on Windows, as the test and `main` decide them:
+    /// Direct3D 12's pick, then OpenGL's only when that is software. Returns the adapters tried in
+    /// order and the API the window starts (`None`: as chosen, Direct3D 12 alone).
+    fn launch(backend: Option<&str>, d3d12: &[Fake], opengl: &[Fake]) -> (Vec<String>, Option<&'static str>) {
+        let first = pick(d3d12).expect("WARP is always there");
+        let mut tried = vec![first.summary()];
+        let mut passed = first.summary();
+        if opengl_after_d3d12(true, backend, first.device) {
+            match pick(opengl) {
+                Some(gpu) if gpu.device != eframe::wgpu::DeviceType::Cpu => {
+                    tried.push(gpu.summary());
+                    passed = gpu.summary();
+                }
+                other => tried.extend(other.map(Fake::summary).or(Some("OpenGL: no GPU".into()))),
+            }
+        }
+        (tried, window_api(true, backend, Some(&passed)))
+    }
+
+    fn warp() -> Fake {
+        use eframe::wgpu::{Backend, DeviceType};
+        Fake { backend: Backend::Dx12, name: "Microsoft Basic Render Driver", device: DeviceType::Cpu, binding_tier: 3, shader_model: (6, 5) }
+    }
+
+    /// #25570: an Intel HD Graphics 5500 (Broadwell: Direct3D 12 feature level 11_1, resource
+    /// binding tier 1, shader model 5.1) is not offered by wgpu's Direct3D 12 backend, so
+    /// Automatic on Windows found only WARP. The test then takes its OpenGL GPU, as 0.51.2 did.
+    /// A machine whose GPU Direct3D 12 offers takes exactly the path it took before: one adapter
+    /// tried, and the window's API and backends unchanged.
+    #[test]
+    fn automatic_on_windows_tries_opengl_only_when_direct3d_12_has_no_gpu() {
+        use crate::startup::window_backends;
+        use eframe::wgpu::{Backend, Backends, DeviceType};
+        let hd5500 =
+            |backend| Fake { backend, name: "Intel(R) HD Graphics 5500", device: DeviceType::IntegratedGpu, binding_tier: 1, shader_model: (5, 1) };
+        let (tried, api) = launch(None, &[hd5500(Backend::Dx12), warp()], &[hd5500(Backend::Gl)]);
+        assert_eq!(tried, [warp().summary(), hd5500(Backend::Gl).summary()]);
+        assert_eq!(api, Some("gl"));
+        assert_eq!(window_backends(true, false, false, api), Some(Backends::GL));
+
+        // No GPU on OpenGL either (a CI runner, a GPU-less VM): WARP as before.
+        let (tried, api) = launch(None, &[warp()], &[]);
+        assert_eq!(tried, [warp().summary(), "OpenGL: no GPU".to_string()]);
+        assert_eq!(api, None);
+
+        // Every GPU Direct3D 12 offers: exactly today's order, one adapter, no OpenGL.
+        let iris = |device| Fake { backend: Backend::Dx12, name: "Intel(R) Iris(R) Xe Graphics", device, binding_tier: 3, shader_model: (6, 6) };
+        for automatic in [None, Some(""), Some("auto"), Some(" Auto ")] {
+            for device in [DeviceType::DiscreteGpu, DeviceType::IntegratedGpu, DeviceType::VirtualGpu, DeviceType::Other] {
+                let (tried, api) = launch(automatic, &[iris(device), warp()], &[hd5500(Backend::Gl)]);
+                assert_eq!(tried, [iris(device).summary()], "{automatic:?} {device:?}");
+                assert_eq!(api, None);
+                assert_eq!(window_backends(true, false, false, api.or(automatic)), Some(Backends::DX12));
+            }
+        }
+    }
+
+    /// A chosen API (or the software renderer), and macOS and Linux, never take the OpenGL step:
+    /// the window starts what was chosen, whatever the test passed on.
+    #[test]
+    fn a_chosen_api_and_other_systems_never_switch_to_opengl() {
+        use eframe::wgpu::DeviceType;
+        let on_gl = Some("Gl Intel(R) HD Graphics 5500 [8086:1616] IntegratedGpu driver x");
+        for chosen in ["dx12", "vulkan", "gl", "cpu", "DX12"] {
+            assert!(!opengl_after_d3d12(true, Some(chosen), DeviceType::Cpu), "{chosen}");
+            assert_eq!(window_api(true, Some(chosen), on_gl), None, "{chosen}");
+        }
+        assert!(!opengl_after_d3d12(false, None, DeviceType::Cpu));
+        assert_eq!(window_api(false, None, on_gl), None);
+        assert!(opengl_after_d3d12(true, None, DeviceType::Cpu));
+        assert_eq!(window_api(true, None, Some("Dx12 Microsoft Basic Render Driver [1414:008c] Cpu driver x")), None);
+        assert_eq!(window_api(true, None, None), None);
+        // A kept pass on OpenGL is used without testing again; its adapter reaches `main`.
+        let kept = Record { key: "k".into(), passed: true, detail: on_gl.unwrap_or_default().into(), hung: false };
+        let (choice, _) = decide(Mode::Auto, Some(&kept), "k", false, unreachable_run);
+        assert_eq!(window_api(true, None, choice.adapter.as_deref()), Some("gl"));
+        let (choice, _) = decide(Mode::Auto, None, "k", false, || Outcome::Passed(on_gl.unwrap_or_default().into()));
+        assert_eq!(choice.adapter.as_deref(), on_gl);
     }
 
     #[test]
