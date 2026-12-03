@@ -2863,7 +2863,7 @@ type Shown = (Vec<bool>, Vec<String>, usize);
 /// Lays out the application bar for one combination of options (`bits`) at `width`, checks it,
 /// and says what it shows.
 fn application_bar_at(left: f32, quick: usize, bits: u32, width: u32) -> Shown {
-    let has = |bit| bits & (1 << bit) != 0;
+    let has = |bit: u32| bits & (1 << bit) != 0;
     let mut m = measured_bar();
     m.name = if has(6) { 380.0 } else { 50.0 };
     m.quick = quick;
