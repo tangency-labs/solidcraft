@@ -3,7 +3,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
-use solidcore_record::{Seg2, Vec2};
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use crate::model::{ConstraintKind, CurveKind, Sketch};
 
@@ -268,6 +268,29 @@ impl Shape {
 pub fn axis_mode_between(a: Vec2, b: Vec2) -> &'static str {
     let d = b - a;
     if d.x.abs() >= d.y.abs() { "horizontal" } else { "vertical" }
+}
+
+/// The ends of the segment from `a` to `b` turned to horizontal (`horizontal`) or vertical,
+/// keeping its length and the way it ran along that axis: about its middle when both ends may
+/// move, about the end that may not when one may not (`a_moves`, `b_moves`). `None` when neither
+/// may move, or the segment has no length or is not finite.
+pub fn turned_to_axis(a: Vec2, b: Vec2, horizontal: bool, a_moves: bool, b_moves: bool) -> Option<(Vec2, Vec2)> {
+    let d = b - a;
+    let length = d.len();
+    if !(a.is_finite() && b.is_finite() && length.is_finite() && length > 0.0) {
+        return None;
+    }
+    let sign = |v: f64| if v < 0.0 { -1.0 } else { 1.0 };
+    let along = if horizontal { Vec2::new(length * sign(d.x), 0.0) } else { Vec2::new(0.0, length * sign(d.y)) };
+    match (a_moves, b_moves) {
+        (true, true) => {
+            let mid = (a + b) * 0.5;
+            Some((mid - along * 0.5, mid + along * 0.5))
+        }
+        (false, true) => Some((a, a + along)),
+        (true, false) => Some((b - along, b)),
+        (false, false) => None,
+    }
 }
 
 /// Unit direction from `from` toward `to`, or `None` when points coincide or are non-finite.
@@ -550,8 +573,12 @@ fn line_ends(sk: &Sketch, c: usize) -> Option<(Vec2, Vec2)> {
     }
 }
 
+/// How close a segment's start must be to a line to count as drawn off it.
+const ON_LINE: f64 = 1e-6;
+
 /// Parallel or perpendicular direction inferred from existing non-axis lines in `sk`, starting at
-/// `prev` with cursor `lp` within `tol`.
+/// `prev` with cursor `lp` within `tol`. A construction line gives only the perpendicular, and only
+/// to a segment that starts on it.
 pub fn infer_line_direction(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<LineInference> {
     if !(prev.is_finite() && lp.is_finite() && tol.is_finite() && tol > 0.0) {
         return None;
@@ -567,16 +594,17 @@ pub fn infer_line_direction(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Opti
         }
     };
     for (i, c) in sk.curves.iter().enumerate() {
-        if c.construction && c.link.is_none() {
-            continue;
-        }
         let Some((a, b)) = line_ends(sk, i) else { continue };
         let Some(dir) = (b - a).normalized() else { continue };
+        let guide_line = c.construction && c.link.is_none();
+        if guide_line && snap_distance(&Shape::Line { a, b }, c.infinite, prev) > ON_LINE {
+            continue;
+        }
         // Axis-aligned directions are the H/V snaps' business.
         let axis = dir.x.abs() < 1e-9 || dir.y.abs() < 1e-9;
         let touches = a.dist(prev) < 1e-9 || b.dist(prev) < 1e-9;
         for (kind, d) in [(LineInferenceKind::Parallel, dir), (LineInferenceKind::Perpendicular, dir.perp())] {
-            if axis || (kind == LineInferenceKind::Parallel && touches) {
+            if axis || (kind == LineInferenceKind::Parallel && (touches || guide_line)) {
                 continue;
             }
             let t = v.dot(d);
@@ -653,6 +681,44 @@ impl Sketch {
 }
 
 #[cfg(test)]
+mod turned_to_axis_tests {
+    use super::*;
+
+    /// A vertical, a steep and a reversed segment turned to horizontal, and the mirror cases
+    /// turned to vertical: the length and the way along the axis stay, about the middle, or about
+    /// the end that may not move.
+    #[test]
+    fn a_segment_turns_to_the_axis_keeping_its_length() {
+        let v = Vec2::new;
+        for (a, b, horizontal) in [
+            (v(10.0, 10.0), v(10.0, 40.0), true),
+            (v(10.0, 10.0), v(13.0, 40.0), true),
+            (v(13.0, 40.0), v(10.0, 10.0), true),
+            (v(10.0, 10.0), v(40.0, 10.0), false),
+            (v(10.0, 10.0), v(40.0, 13.0), false),
+        ] {
+            let length = (b - a).len();
+            for (a_moves, b_moves) in [(true, true), (false, true), (true, false)] {
+                let (na, nb) = turned_to_axis(a, b, horizontal, a_moves, b_moves).unwrap();
+                let d = nb - na;
+                let case = format!("{a:?}-{b:?} horizontal {horizontal}, moves {a_moves} {b_moves}: {na:?} {nb:?}");
+                assert!((d.len() - length).abs() < 1e-9, "{case}");
+                let (across, along, was) = if horizontal { (d.y, d.x, (b - a).x) } else { (d.x, d.y, (b - a).y) };
+                assert!(across.abs() < 1e-12 && along * was.signum() > 0.0, "{case}");
+                match (a_moves, b_moves) {
+                    (false, _) => assert_eq!(na, a, "{case}"),
+                    (_, false) => assert_eq!(nb, b, "{case}"),
+                    _ => assert!(((na + nb) * 0.5 - (a + b) * 0.5).len() < 1e-9, "{case}"),
+                }
+            }
+        }
+        assert!(turned_to_axis(v(0.0, 0.0), v(0.0, 5.0), true, false, false).is_none());
+        assert!(turned_to_axis(v(1.0, 1.0), v(1.0, 1.0), true, true, true).is_none());
+        assert!(turned_to_axis(v(f64::NAN, 0.0), v(0.0, 5.0), true, true, true).is_none());
+    }
+}
+
+#[cfg(test)]
 mod intersection_snap_tests {
     use super::*;
     use crate::model::Sketch;
@@ -692,6 +758,25 @@ mod intersection_snap_tests {
             assert!(at.dist(v(20.0, 15.0)) < 1e-9, "{at:?}");
             assert_ne!(a, b);
         }
+    }
+
+    #[test]
+    fn a_segment_starting_on_a_construction_line_snaps_square_to_it() {
+        let mut sk = Sketch::new();
+        let i = sk.add_line(v(0.0, 0.0), v(20.0, 10.0), None, None, None).unwrap();
+        sk.curves[i].construction = true;
+        let (on, square) = (v(10.0, 5.0), v(-1.0, 2.0));
+        let found = infer_line_direction(&sk, on, on + square * 4.0 + v(0.1, 0.0), 0.5).expect("square to the line");
+        assert_eq!(found.kind, LineInferenceKind::Perpendicular);
+        assert!((found.at - on).dot(v(2.0, 1.0)).abs() < 1e-9, "{:?}", found.at);
+        // Not parallel to it, and nothing from a start off the line or past the segment's end.
+        assert!(infer_line_direction(&sk, on, on + v(8.0, 4.1), 0.5).is_none());
+        for off in [v(10.0, 7.0), v(30.0, 15.0)] {
+            assert!(infer_line_direction(&sk, off, off + square * 4.0, 0.5).is_none(), "{off:?}");
+        }
+        sk.curves[i].infinite = true;
+        let beyond = v(30.0, 15.0);
+        assert!(infer_line_direction(&sk, beyond, beyond + square * 4.0, 0.5).is_some(), "an infinite line has no end");
     }
 
     #[test]

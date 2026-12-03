@@ -1,16 +1,17 @@
-//! `drawing.note.add`, `.edit` and `.inspect` (W19e, #4896): a note on a sheet, a view, or an edge or
+//! `drawing.note.add`, `.edit`, `.delete` and `.inspect` (W19e, #4896): a note on a sheet, a view, or an edge or
 //! corner of a view's model, and where it stands with the model now. What it points at is picked as
 //! a dimension's is and saved by name ([`solidcraft_doc::Document::edge_reference`]). Adding and
 //! editing are one undo step of the drawing each, and none of the commands evaluates the model. A
-//! note is deleted as a drawing's other objects are (`selection.delete`).
+//! note is deleted by `drawing.note.delete`, or as a drawing's other objects are (`selection.delete`).
 
 use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::bom::Tree;
+use solidcraft_doc::drawing::dimension::Reference;
 use solidcraft_doc::drawing::fields::{FieldState, Values, no_field};
 use solidcraft_doc::drawing::note::{Anchor, Branch, End, Note, leaders_refused};
-use solidcraft_doc::drawing::{ByNumber, kept_by_number};
+use solidcraft_doc::drawing::{ByNumber, Drawing, OnSheet, kept_by_number};
 use solidcraft_doc::{DocError, ids};
 use solidcraft_geom::cell::{Content, HAlign, Part};
 
@@ -18,14 +19,18 @@ use super::CommandSpec;
 use super::drawing_dimension::status_words;
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::params::bad;
+use crate::schema::drawing_balloon::AtEdge;
 use crate::schema::drawing_note::{
-    AddParams, AnchorParam, BranchParam, BranchResult, BranchesSet, EditParams, EditResult, FieldResult, InspectParams, NoteResult,
+    AddParams, AnchorParam, BranchParam, BranchResult, BranchesSet, DeleteParams, DeleteResult, EditParams, EditResult, FieldResult, InspectParams,
+    NoteResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const ADD: &str = "drawing.note.add";
 const ADD_CONTRACT: TypedContract<AddParams> = TypedContract::new();
+const DELETE: &str = "drawing.note.delete";
+const DELETE_CONTRACT: TypedContract<DeleteParams> = TypedContract::new();
 const EDIT: &str = "drawing.note.edit";
 const EDIT_CONTRACT: TypedContract<EditParams> = TypedContract::new();
 const INSPECT: &str = "drawing.note.inspect";
@@ -41,11 +46,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "anchor: {sheet: id or name}, {view: id}, {edge: {view, edge}} or {corner: {view, corner}} (an edge or a corner as drawing.dimension.add \
              takes it; its leader ends there); at: [x, y] on paper in mm, from the sheet's lower-left corner or the view's centre; content: text, \
-             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; branches?: [{edge} or \
+             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge} or\
              {corner}], more leaders of a note on a view, 16 leaders in all, its anchor's included → what drawing.note.inspect answers \
              for it. Saved by name, never the point picked; an edge or a corner on a part its view doesn't \
              draw is refused. One undo step; no model is evaluated.",
         ),
+    CommandSpec::new(DELETE, "Delete Note", crate::checked!("drawing.note.delete", delete)).begins_edit()
+        .icon("delete")
+        .in_drawing()
+        .doc_only()
+        .contract(&DELETE_CONTRACT)
+        .output(output_schema_for::<DeleteResult>)
+        .params("note: its id → {note}. One undo step; no model is evaluated."),
     CommandSpec::new(EDIT, "Edit Note", crate::checked!("drawing.note.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .in_drawing()
@@ -87,25 +99,11 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(ADD, why));
     }
     let record = s.drawing(ADD)?.clone();
-    let on_view = |view: u64| record.view(view).map(|_| view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))));
-    let anchor = match request.anchor {
-        AnchorParam::Sheet(named) => Anchor::Sheet(crate::drawing_scene::sheet_id(&record, &named, ADD)?),
-        AnchorParam::View(view) => Anchor::View(on_view(view.0)?),
-        AnchorParam::Edge { view, edge } => Anchor::Edge {
-            view: on_view(view.0)?,
-            edge: s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(|why| bad(ADD, why.to_string()))?,
-        },
-        AnchorParam::Corner { view, corner } => Anchor::Corner {
-            view: on_view(view.0)?,
-            point: s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map_err(|why| bad(ADD, why.to_string()))?,
-        },
-    };
+    let anchor = anchor(s, &record, request.anchor, request.at_edge, ADD)?;
     let branches = request.branches.iter().map(|pick| branch(s, pick, ADD)).collect::<Result<Vec<_>>>()?;
     let align = Some(request.align.unwrap_or(HAlign::Left));
-    let mut note = Note { id: 0, anchor, at: request.at, content: request.content.0, cap_mm: request.cap_mm, align, branches };
-    if let Some(view) = note.anchor.view() {
-        check_drawn(&record, view, note.paths(), ADD)?;
-    }
+    let mut note = Note { id: 0, anchor, at: request.at, content: request.content.0, cap_mm: request.cap_mm, align, branches, hardware: None };
+    check_on_view(s, &record, &note.anchor, note.references(), ADD)?;
     note.id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
     let id = note.id;
     s.edit_drawing(ADD, |d| {
@@ -113,6 +111,51 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     answer(s, ADD, id)
+}
+
+/// The anchor `param` names in `record`: a sheet, a view, or an edge or a corner of a view's model,
+/// saved by name, an edge's leader ending where `at_edge` says. A note's, and anything else placed as a note is.
+pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge: AtEdge, cmd: &str) -> Result<Anchor> {
+    let on_view = |view: u64| record.view(view).map(|_| view).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(view))));
+    Ok(match param {
+        AnchorParam::Sheet(named) => Anchor::Sheet(crate::drawing_scene::sheet_id(record, &named, cmd)?),
+        AnchorParam::View(view) => Anchor::View(on_view(view.0)?),
+        AnchorParam::Edge { view, edge: picked } => {
+            let edge = s.doc.edge_reference(&s.model, &picked.pick, &picked.path).map_err(|why| bad(cmd, why.to_string()))?;
+            let along = super::drawing_balloon::leader_along(s, &edge, &picked.pick, at_edge, cmd)?;
+            Anchor::Edge { view: on_view(view.0)?, edge, along }
+        }
+        AnchorParam::Corner { view, corner } => Anchor::Corner {
+            view: on_view(view.0)?,
+            point: s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map_err(|why| bad(cmd, why.to_string()))?,
+        },
+    })
+}
+
+/// Refuses an object anchored at `anchor` whose leaders point at the model through `references`,
+/// when its view doesn't draw a part they point at. A note's, and anything else placed as a note is.
+pub(super) fn check_on_view<'a>(
+    s: &Session,
+    record: &Drawing,
+    anchor: &Anchor,
+    references: impl IntoIterator<Item = Reference<'a>>,
+    cmd: &str,
+) -> Result<()> {
+    match anchor.view() {
+        Some(view) => check_drawn(s, record, view, references, cmd),
+        None => Ok(()),
+    }
+}
+
+fn delete(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: DeleteParams = crate::schema::read(DELETE, p)?;
+    let id = request.note.0;
+    s.edit_drawing(DELETE, |d| {
+        d.notes.by_id(id).ok_or_else(|| bad(DELETE, format!("the drawing has no note {}", ids::encode(id))))?;
+        d.remove_objects(&OnSheet { notes: vec![id], ..Default::default() });
+        Ok(())
+    })?;
+    serde_json::to_value(DeleteResult { note: ids::encode(id) }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -176,7 +219,7 @@ fn new_branches(s: &Session, id: u64, set: BranchesSet) -> Result<Vec<Branch>> {
     })?;
     let added = set.add.iter().map(|pick| branch(s, pick, EDIT)).collect::<Result<Vec<_>>>()?;
     if let Some(view) = note.anchor.view() {
-        check_drawn(record, view, added.iter().map(Branch::path), EDIT)?;
+        check_drawn(s, record, view, added.iter().map(Branch::reference), EDIT)?;
     }
     Ok(kept.into_iter().chain(added).collect())
 }
@@ -187,7 +230,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Note `id` of the open drawing as the model has it now.
-fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
+pub(super) fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let d = s.drawing(cmd)?;
     let note = d.notes.by_id(id).ok_or_else(|| bad(cmd, format!("the drawing has no note {}", ids::encode(id))))?;
     let resolved = crate::drawing_view::ViewSessions::new(s)
@@ -199,7 +242,9 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let read = |values: &Values| (values.text(&note.content), fields(values, &note.content));
     let at = d.sheet_of(&note.anchor).ok_or_else(|| bad(cmd, format!("note {} is on no sheet", ids::encode(id))))?;
     let (text, fields) = crate::title_block_text::with_values(s, &mut Tree::new(&s.doc, &state), d, at, std::iter::once(&note.content), read);
-    let mut warnings = note.anchor.view().map(|view| drawn_warning(d, view, note.paths())).unwrap_or_default();
+    // A hardware callout says what its hole's record says now.
+    let text = crate::drawing_hardware_callout::text(s, d, note).unwrap_or(text);
+    let mut warnings = note.anchor.view().map(|view| drawn_warning(s, d, view, note.references())).unwrap_or_default();
     warnings.extend(off_paper(d, note, &text, at));
     let reply = NoteResult {
         note: ids::encode(id),
@@ -253,8 +298,8 @@ fn branch_result(end: End) -> BranchResult {
     BranchResult { status: status.into(), why, point, exact: end.exact, candidates }
 }
 
-/// Each field `content` reads, in order, as `values` read it.
-fn fields(values: &Values, content: &Content) -> Vec<FieldResult> {
+/// Each field `content` reads, in order, as `values` read it: a note's, and a placed symbol's texts'.
+pub(super) fn fields(values: &Values, content: &Content) -> Vec<FieldResult> {
     let field = |part: &Part| {
         let Part::Field { source, key, .. } = part else { return None };
         let (state, value) = match values.state(*source, key) {

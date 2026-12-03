@@ -306,7 +306,8 @@ impl Descriptor {
 
     /// Records the axes and buttons among an input item's fields: the `i`th field takes the `i`th
     /// usage, and fields past the last usage take the last one (HID 1.11, 6.2.2.8). The first
-    /// declaration of an axis or button wins.
+    /// usable declaration of an axis or button wins: an unnumbered field cannot hide a later
+    /// numbered one, since fields of report zero are excluded from numbered layouts.
     fn note_fields(&mut self, globals: &Globals, usages: &[u32], start: u32, relative: bool) {
         let bits = globals.report_size;
         if !(1..=32).contains(&bits) {
@@ -326,7 +327,7 @@ impl Descriptor {
                 None => self.buttons.get_mut(button),
             };
             if let Some(slot) = slot
-                && slot.is_none()
+                && slot.is_none_or(|field| field.report_id == 0 && globals.report_id != 0)
             {
                 *slot = Some(Field {
                     report_id: globals.report_id,
@@ -682,6 +683,23 @@ mod tests {
         assert_eq!(layout.axes[1], field(1, 0, 16, (-350, 350), false));
         assert_eq!(layout.decode(&[0, 100, 0]), None);
         assert_eq!(layout.decode(&[1, 100, 0]).map(|r| r.axes), Some(axes(&[(1, 100)])));
+    }
+
+    #[test]
+    fn unnumbered_fields_do_not_hide_later_numbered_fields() {
+        let bytes = controller(&[
+            0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02, // X before the first report id
+            0x05, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x09, 0x01, 0x81, 0x02, // button 1 before any report id
+            0x85, 0x01, 0x05, 0x01, 0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x09, 0x30, 0x81, 0x02, // report 1: X
+            0x05, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x09, 0x01, 0x81, 0x02, // report 1: button 1
+            0x85, 0x02, 0x05, 0x01, 0x75, 0x10, 0x09, 0x30, 0x81, 0x02, // another declaration of X: the first valid one wins
+        ]);
+        let layout = layout(&bytes);
+        assert_eq!(layout.axes[0], field(1, 0, 16, (-350, 350), false));
+        assert_eq!(layout.buttons[0], field(1, 16, 1, (0, 1), false));
+        assert_eq!(layout.decode(&[1, 100, 0, 1]), Some(Report { axes: axes(&[(0, 100)]), buttons: Some(1) }));
+        assert_eq!(layout.decode(&[0, 100, 0, 1]), None);
+        assert_eq!(layout.decode(&[2, 100, 0]), None);
     }
 
     #[test]

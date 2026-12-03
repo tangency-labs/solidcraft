@@ -12,6 +12,8 @@ use crate::SolveApp;
 
 /// A host picker answer: a selected path, or `None` when cancelled.
 pub type FilePickerFuture = Pin<Box<dyn Future<Output = Option<String>>>>;
+/// A host picker answer for several files: the selected paths, none when cancelled.
+pub type FilesPickerFuture = Pin<Box<dyn Future<Output = Vec<String>>>>;
 type Completion = Box<dyn FnOnce(&mut SolveApp, Option<String>)>;
 
 type Ready = Box<dyn FnOnce(&mut SolveApp)>;
@@ -28,11 +30,40 @@ impl Wake for Repaint {
     }
 }
 
+// AppKit can return nil when constructing a native panel. The Objective-C
+// binding panics in that case; treat just this known failure as cancellation.
+fn guard_picker<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
+    #[cfg(any(target_os = "macos", test))]
+    {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(value) => Ok(value),
+            Err(payload) => {
+                let message = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
+                if message.is_some_and(|m| {
+                    m.contains("unexpected NULL returned from +[NSSavePanel savePanel]")
+                        || m.contains("unexpected NULL returned from +[NSOpenPanel openPanel]")
+                }) {
+                    Err(())
+                } else {
+                    std::panic::resume_unwind(payload)
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    {
+        Ok(f())
+    }
+}
+
 impl SolveApp {
     /// Keep the target design and editors unchanged until the picker answers.
     /// (A save being written keeps it unchanged too, see [`crate::save_job`].)
     pub fn file_picker_busy(&self) -> bool {
-        self.file_picker.is_some() || self.saving.is_some() || self.disk_prompt
+        self.file_picker.is_some()
+            || self.saving.is_some()
+            || self.disk_prompt
+            || (crate::documents::saving_to_close(self) && crate::save_job::host_pending(self, self.session.uid))
     }
 
     pub(crate) fn pick_open(&mut self, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
@@ -46,8 +77,7 @@ impl SolveApp {
         }
         // The dialog offers the files installed importer plugins read too.
         solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
-        let future = self.services.pick_open.as_ref().map(|pick| pick(extensions));
-        self.begin_picker(future, Box::new(complete));
+        self.begin_picker(|services| services.pick_open.as_ref().map(|pick| pick(extensions)), Box::new(complete));
     }
 
     /// Ask for one file of a kind (`label`, `extensions`), with the host's dialog for it, or the
@@ -58,19 +88,20 @@ impl SolveApp {
         if self.file_picker_busy() {
             return;
         }
-        let future = match self.services.pick_file.as_ref() {
-            Some(pick) => Some(pick(label, extensions)),
-            None => self.services.pick_open.as_ref().map(|pick| pick(extensions)),
-        };
-        self.begin_picker(future, Box::new(complete));
+        self.begin_picker(
+            |services| match services.pick_file.as_ref() {
+                Some(pick) => Some(pick(label, extensions)),
+                None => services.pick_open.as_ref().map(|pick| pick(extensions)),
+            },
+            Box::new(complete),
+        );
     }
 
     pub(crate) fn pick_save(&mut self, name: &str, extensions: &[&str], complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
         if self.file_picker_busy() {
             return;
         }
-        let future = self.services.pick_save.as_ref().map(|pick| pick(name, extensions));
-        self.begin_picker(future, Box::new(complete));
+        self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(name, extensions)), Box::new(complete));
     }
 
     /// Ask for a program (a slicer). Without a host dialog, the answer is a cancel.
@@ -78,28 +109,94 @@ impl SolveApp {
         if self.file_picker_busy() {
             return;
         }
-        let future = self.services.pick_program.as_ref().map(|pick| pick());
-        self.begin_picker(future, Box::new(complete));
+        self.begin_picker(|services| services.pick_program.as_ref().map(|pick| pick()), Box::new(complete));
+    }
+
+    /// Ask for files, several at once (the agent chat's files): the types `extensions` names listed
+    /// under `label`, or any type when it names none. The host's dialog for several, else one file
+    /// as [`Self::pick_file`] asks.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn pick_files(&mut self, label: &str, extensions: &[&str], complete: impl FnOnce(&mut SolveApp, Vec<String>) + 'static) {
+        if self.file_picker_busy() {
+            return;
+        }
+        match self.services.pick_files.as_ref() {
+            Some(pick) => {
+                let future = pick(label, extensions);
+                self.begin_file_task(future, complete);
+            }
+            None => self.pick_file(label, extensions, move |app, path| complete(app, path.into_iter().collect())),
+        }
+    }
+
+    /// Ask for folders, several at once (the agent chat's files): the host's dialog for several,
+    /// else one as [`Self::pick_folder`] asks.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn pick_folders(&mut self, complete: impl FnOnce(&mut SolveApp, Vec<String>) + 'static) {
+        if self.file_picker_busy() {
+            return;
+        }
+        match self.services.pick_folders.as_ref() {
+            Some(pick) => {
+                let future = pick();
+                self.begin_file_task(future, complete);
+            }
+            None => self.pick_folder("", move |app, path| complete(app, path.into_iter().collect())),
+        }
+    }
+
+    /// Ask for files and folders in one dialog, several at once, where the host's dialog can
+    /// (macOS). Without one, the answer is a cancel (the chat then offers files and folders apart).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn pick_files_or_folders(&mut self, complete: impl FnOnce(&mut SolveApp, Vec<String>) + 'static) {
+        if self.file_picker_busy() {
+            return;
+        }
+        match self.services.pick_files_or_folders.as_ref() {
+            Some(pick) => {
+                let future = pick();
+                self.begin_file_task(future, complete);
+            }
+            None => complete(self, Vec::new()),
+        }
     }
 
     /// Ask for a folder, starting in `current` (empty: the folder last used): a plugin field's
-    /// Browse button, the document library's folder, or a folder setting. The plugin dialog shows
-    /// Browse only when this service is set. Without a host dialog, the answer is a cancel and
-    /// nothing is changed.
+    /// Browse button, the document library's folder, a folder setting, or one the agent chat
+    /// attaches. The plugin dialog shows Browse only when this service is set. Without a host
+    /// dialog, the answer is a cancel and nothing is changed.
     pub(crate) fn pick_folder(&mut self, current: &str, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
         if self.file_picker_busy() {
             return;
         }
-        let future = self.services.pick_folder.as_ref().map(|pick| pick(current));
-        self.begin_picker(future, Box::new(complete));
+        self.begin_picker(|services| services.pick_folder.as_ref().map(|pick| pick(current)), Box::new(complete));
     }
 
-    fn begin_picker(&mut self, future: Option<FilePickerFuture>, complete: Completion) {
-        let Some(future) = future else {
-            complete(self, None);
-            return;
+    fn begin_picker(&mut self, open: impl FnOnce(&crate::Services) -> Option<FilePickerFuture>, complete: Completion) {
+        let mut future = match guard_picker(|| open(&self.services)) {
+            Ok(Some(future)) => future,
+            Ok(None) => {
+                complete(self, None);
+                return;
+            }
+            Err(()) => {
+                complete(self, None);
+                self.set_status(tr!(self, "file.picker_unavailable").to_string(), true);
+                return;
+            }
         };
-        self.begin_file_task(future, move |app, path| complete(app, path));
+        let future = std::future::poll_fn(move |cx| match guard_picker(|| future.as_mut().poll(cx)) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(path)) => Poll::Ready(Ok(path)),
+            Err(()) => Poll::Ready(Err(())),
+        });
+        self.begin_file_task(future, move |app, result| match result {
+            Ok(path) => complete(app, path),
+            Err(()) => {
+                complete(app, None);
+                app.set_status(tr!(app, "file.picker_unavailable").to_string(), true);
+            }
+        });
     }
 
     /// Keep the existing picker/input lock while asynchronous file work runs.
@@ -261,6 +358,29 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_native_save_panel_keeps_unsaved_design() {
+        for during_poll in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+            let before = h.app.session.doc.to_json();
+            h.app.services.pick_save = Some(Box::new(move |_, _| {
+                if during_poll {
+                    Box::pin(async { panic!("unexpected NULL returned from +[NSSavePanel savePanel]") })
+                } else {
+                    panic!("unexpected NULL returned from +[NSSavePanel savePanel]")
+                }
+            }));
+            crate::documents::request_quit(&mut h.app);
+            crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::Save);
+            tick(&mut h.app, &h.ctx);
+            assert!(!h.app.file_picker_busy());
+            assert!(!h.app.quit_requested && h.app.session.is_dirty());
+            assert_eq!(h.app.session.doc.to_json(), before);
+            assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+        }
+    }
+
+    #[test]
     fn save_as_waits_for_its_path_and_saves_only_on_completion() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
@@ -280,12 +400,17 @@ mod tests {
     fn sheet_exports_wait_for_a_path_and_write_only_on_completion() {
         for (command, extension, field) in [("sheet.export_dxf", "dxf", "dxf"), ("sheet.export_bend_table", "csv", "text")] {
             let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
             for (id, params) in [
                 ("sketch.create", json!({"plane": "XY", "name": "Base"})),
                 ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
                 ("sketch.finish", json!({})),
                 ("sheet.flange", json!({"sketch": "Base"})),
                 ("sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": "20 mm", "position": "outside"})),
+                ("sketch.create", json!({"plane": "XY", "name": "Marks"})),
+                ("sketch.text", json!({"text": "AB", "at": [40, 28], "height": 8})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"sketch": "Marks", "distance": 1, "operation": "cut"})),
             ] {
                 h.app.run(id, params).unwrap();
             }
@@ -296,9 +421,31 @@ mod tests {
             let text = expected[field].as_str().unwrap();
             assert!(text.contains(if extension == "dxf" { "BEND_UP" } else { "Body1" }));
             let path = h.dir.join(format!("flat.{extension}"));
+            let custom = if extension == "dxf" {
+                assert!(text.contains("ETCH"), "fixture includes a shallow marking");
+                h.app.start(command);
+                h.frames(2);
+                h.step(&json!({"click": {"handle": "dialog:sheet_dxf:markings"}})).unwrap();
+                h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+                assert!(!h.app.file_picker_busy());
+                assert!(h.app.dialog.is_none());
+                Some(h.app.session.execute(command, &json!({"units":"inches", "bend_lines":false, "markings":false})).unwrap())
+            } else {
+                None
+            };
             for outcome in ["cancel", "fail", "save"] {
                 h.app.start(command);
                 h.frames(2);
+                if extension == "dxf" {
+                    assert!(!h.app.file_picker_busy(), "DXF options are shown before the save picker");
+                    if outcome == "save" {
+                        h.step(&json!({"click": {"handle": "dialog:sheet_dxf:units"}})).unwrap();
+                        h.step(&json!({"click": {"handle": "dialog:Units:in"}})).unwrap();
+                        h.step(&json!({"click": {"handle": "dialog:sheet_dxf:bend_lines"}})).unwrap();
+                        h.step(&json!({"click": {"handle": "dialog:sheet_dxf:markings"}})).unwrap();
+                    }
+                    h.step(&json!({"click": {"handle": "dialog:Export DXF…"}})).unwrap();
+                }
                 assert!(h.app.file_picker_busy(), "{command} must open the save picker");
                 assert!(!path.exists());
                 assert_eq!(h.app.session.doc.to_json(), before);
@@ -314,7 +461,7 @@ mod tests {
                 }
                 assert_eq!(h.app.session.doc.to_json(), before);
             }
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), custom.as_ref().map_or(text, |v| v[field].as_str().unwrap()));
             assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| text.starts_with("Exported ") && !error));
         }
     }
@@ -490,7 +637,7 @@ mod tests {
         }));
         crate::params_dialog::open(&mut h.app);
         h.frames(2);
-        h.step(&json!({"widget": "Import…"})).unwrap();
+        h.step(&json!({"click": {"handle": "params:import"}})).unwrap();
         h.frames(2);
         h.app.params = None;
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -630,7 +777,7 @@ mod tests {
         let hint = if command == "canvas.decal" { "Click a face to place the decal" } else { "Click a plane or face to place the canvas" };
         assert!(placement_hint_painted(&mut h, hint), "{command}: placement instruction is visible");
         // An expired ordinary status must not dismiss the active placement instruction.
-        h.app.status = Some(("Old status".into(), crate::now_ms() - 7000.0, false));
+        h.app.status = Some(("Old status".into(), h.app.status_now_ms() - 7000.0, false));
         assert!(placement_hint_painted(&mut h, hint));
         (h, hint)
     }

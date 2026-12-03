@@ -22,6 +22,7 @@ pub struct ScrewSweepOptions<'a> {
     pub tolerance: f64,
 }
 
+/// A 3D curve of a profile, path or section.
 pub use solidcore_ops::sweep::Curve;
 
 /// How a drafted [`Brep::extrude`] closes the gap its offset opens at a sharp corner of the
@@ -123,12 +124,44 @@ impl Brep {
     /// The planar `profile` turned `angle` radians (0 < angle <= 2 pi) right-handed about the
     /// axis through `origin` along `direction`, in the profile's plane (touching it at most).
     pub fn revolve(profile: &[Curve], origin: [f64; 3], direction: [f64; 3], angle: f64, cap: bool) -> Result<Brep> {
-        let r = core::sweep::revolve(profile, origin, direction, angle, cap).map(Brep::made_core);
+        Self::revolve_profile(profile, origin, direction, angle, cap, false)
+    }
+
+    /// Like [`Self::revolve`], with contiguous pieces of the same circle certified and joined
+    /// before turning the profile.
+    pub fn revolve_joining_arcs(profile: &[Curve], origin: [f64; 3], direction: [f64; 3], angle: f64, cap: bool) -> Result<Brep> {
+        Self::revolve_profile(profile, origin, direction, angle, cap, true)
+    }
+
+    fn revolve_profile(profile: &[Curve], origin: [f64; 3], direction: [f64; 3], angle: f64, cap: bool, join_arcs: bool) -> Result<Brep> {
+        let revolve = |curves: &[Curve]| core::sweep::revolve(curves, origin, direction, angle, cap);
+        let (result, joined) = if join_arcs {
+            let join = || solidcore_ops::sweep::join_profile_arcs(profile);
+            let joined = match crate::stop::token() {
+                Some(stop) => solidcore_ops::cancel::within(&stop, join),
+                None => join(),
+            };
+            match joined {
+                Ok(curves) => (revolve(&curves), Some(curves)),
+                Err(e) => (
+                    Err(match e {
+                        solidcore_ops::Error::Argument => crate::Error::Argument,
+                        solidcore_ops::Error::Cancelled => crate::Error::Cancelled("smlib_revolve"),
+                        e => crate::Error::Refused(e),
+                    }),
+                    None,
+                ),
+            }
+        } else {
+            (revolve(profile), None)
+        };
+        let r = result.map(Brep::made_core);
+        // Replay the profile actually sent to the sweep, without needing the join recipe.
         trace::made(
             "revolve",
             &[],
             &r,
-            || json!({"profile": trace::curves(profile), "origin": origin, "direction": direction, "angle": angle, "cap": cap}),
+            || json!({"profile": trace::curves(joined.as_deref().unwrap_or(profile)), "origin": origin, "direction": direction, "angle": angle, "cap": cap}),
         );
         r
     }
@@ -222,11 +255,20 @@ impl Brep {
         r
     }
 
-    /// A loft from the planar `section` (one closed loop, in order) to the point `apex`
-    /// off its plane. Each line gives a triangle and each curved edge gives a ruled face.
+    /// A loft from the planar `section` (one closed loop of lines, in order) to the point `apex`
+    /// off its plane: a pyramid, its base the section and a triangle on each line.
     pub fn loft_to_point(section: &[Curve], apex: [f64; 3]) -> Result<Brep> {
         let r = core::sweep::loft_to_point(section, apex).map(Brep::made_core);
         trace::made("loft_to_point", &[], &r, || json!({"section": trace::curves(section), "apex": apex}));
+        r
+    }
+
+    /// A loft from the planar `section` (one closed loop of curves, in order) to the point `apex`
+    /// off its plane with a tangent tip: a dome, its base the section and one curved wall on each
+    /// curve, reaching the apex tangent to the plane through it parallel to the section's.
+    pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Brep> {
+        let r = core::sweep::loft_to_point_tangent(section, apex).map(Brep::made_core);
+        trace::made("loft_to_point_tangent", &[], &r, || json!({"section": trace::curves(section), "apex": apex}));
         r
     }
 
@@ -250,14 +292,37 @@ impl Brep {
     /// `turns` right-handed turns about it, rising `pitch` (signed) per turn, capped at both ends,
     /// its walls within about `tolerance` of the true screw surfaces.
     pub fn screw_sweep(profile: &[Curve], origin: [f64; 3], direction: [f64; 3], pitch: f64, turns: f64, tolerance: f64) -> Result<Brep> {
-        let r = core::sweep::screw_sweep(profile, origin, direction, pitch, turns, None, tolerance, false).map(Brep::made_core);
-        trace::made(
+        Self::screw_sweep_faces(profile, origin, direction, pitch, turns, tolerance).map(|(brep, _)| brep)
+    }
+
+    /// [`screw_sweep`](Self::screw_sweep) with the profile curve each face of the result comes
+    /// from: entry `i` is the index into `profile` of the curve that face `i` is a wall of, and
+    /// `None` for a cap.
+    pub fn screw_sweep_faces(
+        profile: &[Curve],
+        origin: [f64; 3],
+        direction: [f64; 3],
+        pitch: f64,
+        turns: f64,
+        tolerance: f64,
+    ) -> Result<(Brep, Vec<Option<usize>>)> {
+        let r = core::sweep::screw_sweep_faces(profile, origin, direction, pitch, turns, None, tolerance, false)
+            .map(|(body, faces)| (Brep::made_core(body), faces));
+        trace::call(
             "screw_sweep",
             &[],
             &r,
+            |(brep, _)| vec![brep.id],
             || json!({"profile": trace::curves(profile), "origin": origin, "direction": direction, "pitch": pitch, "turns": turns, "tolerance": tolerance}),
         );
         r
+    }
+
+    /// Whether `profile` lies in one half-plane through the axis (through `origin` along
+    /// `direction`): the test [`screw_sweep`](Self::screw_sweep) makes of its section, so a caller
+    /// judging a section judges it as the sweep does.
+    pub fn screw_section_holds_axis(profile: &[Curve], origin: [f64; 3], direction: [f64; 3]) -> Result<bool> {
+        core::sweep::screw_section_holds_axis(profile, origin, direction)
     }
 
     /// [`screw_sweep`](Self::screw_sweep) with the profile moved off the axis as it turns: at turn

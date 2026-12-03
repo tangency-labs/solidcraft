@@ -16,7 +16,7 @@
   {"click": {"handle": "dialog:Modeled"}},
   {"click": {"handle": "dialog:thread.point"}},
   {"click": {"handle": "dialog:thread.point:thread.follow_point"}},
-  {"expect": {"shown_handles": ["dialog:thread.point_depth", "dialog:row:Start end (optional)"], "hidden_handles": ["dialog:Start"]}},
+  {"expect": {"shown_handles": ["dialog:thread.point_depth", "dialog:row:Start side (optional)"], "hidden_handles": ["dialog:Chamfer"]}},
   {"click": {"handle": "dialog:thread.point_depth"}},
   {"click": {"handle": "dialog:thread.point_depth:thread.point_full_depth"}},
   {"click": {"handle": "dialog:OK"}},
