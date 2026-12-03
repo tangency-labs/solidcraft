@@ -3,8 +3,8 @@
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelBody, ModelState, PlaneRef, Result, frame};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -850,7 +850,7 @@ fn cuts_steel(section: &[Vec<[f64; 2]>], a: Vec2, b: Vec2, r: f64) -> bool {
 mod tests {
     use super::*;
     use crate::{Expr, FeatureKind, PlaneRef};
-    use solidcore_record::{Plane, Vec3};
+    use solidcraft_kernel::api::{Plane, Vec3};
 
     fn e(s: &str) -> Expr {
         Expr::from(s)
@@ -1206,8 +1206,7 @@ mod tests {
         // An L of 40 tubes, mitred at (600, 0): the first member's start is square, its end cut at
         // 45° about the profile's vertical axis.
         let mut sk = solidcraft_sketch::Sketch::new();
-        let p: Vec<usize> =
-            [(0.0, 0.0), (600.0, 0.0), (600.0, 400.0)].iter().map(|&(x, y)| sk.add_point(solidcore_record::Vec2::new(x, y), None).unwrap()).collect();
+        let p: Vec<usize> = [(0.0, 0.0), (600.0, 0.0), (600.0, 400.0)].iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
         sk.add_line_pts(p[0], p[1], None).unwrap();
         sk.add_line_pts(p[1], p[2], None).unwrap();
         let mut doc = Document::new("end frames");
@@ -1251,7 +1250,7 @@ mod tests {
         assert!(misfit(&square.variant, &mitre.variant).unwrap().contains("45° cut"));
         // The section lies on the face: 40 square at the square end, 40√2 wide across the mitre.
         let size = |f: &EndFrame| {
-            let b: solidcraft_geom::Aabb2 = f.section[0].iter().map(|q| solidcore_record::Vec2::new(q[0], q[1])).collect();
+            let b: solidcraft_geom::Aabb2 = f.section[0].iter().map(|q| Vec2::new(q[0], q[1])).collect();
             (b.max.x - b.min.x, b.max.y - b.min.y, b.max.x + b.min.x, b.max.y + b.min.y)
         };
         let (w, h, cx, cy) = size(&square);
@@ -1270,8 +1269,8 @@ mod tests {
     fn lines_sketch(lines: &[[[f64; 2]; 2]]) -> FeatureKind {
         let mut sk = solidcraft_sketch::Sketch::new();
         for [a, b] in lines {
-            let a = sk.add_point(solidcore_record::Vec2::new(a[0], a[1]), None).unwrap();
-            let b = sk.add_point(solidcore_record::Vec2::new(b[0], b[1]), None).unwrap();
+            let a = sk.add_point(Vec2::new(a[0], a[1]), None).unwrap();
+            let b = sk.add_point(Vec2::new(b[0], b[1]), None).unwrap();
             sk.add_line_pts(a, b, None).unwrap();
         }
         FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }
@@ -1556,7 +1555,7 @@ mod tests {
     /// Stores the names `fid`'s bodies have in `st` as the session pins them.
     fn pin(doc: &mut Document, st: &ModelState, fid: u64) {
         let made: Vec<String> = st.bodies.iter().filter(|b| b.feature == fid).map(|b| b.name.clone()).collect();
-        doc.feature_mut(fid).unwrap().pin_body_names(&made, st.pattern_left_out(fid));
+        doc.feature_mut(fid).unwrap().pin_body_names(&made, st.pattern_left_out(fid), st.pattern_body_layout(fid));
     }
 
     #[test]
@@ -1610,8 +1609,7 @@ mod tests {
     fn an_inward_plate_on_a_mitred_end_cuts_the_whole_section_back() {
         // An L of 40 tubes mitred at (600, 0); the plate goes on the first member's 45° end.
         let mut sk = solidcraft_sketch::Sketch::new();
-        let p: Vec<usize> =
-            [(0.0, 0.0), (600.0, 0.0), (600.0, 400.0)].iter().map(|&(x, y)| sk.add_point(solidcore_record::Vec2::new(x, y), None).unwrap()).collect();
+        let p: Vec<usize> = [(0.0, 0.0), (600.0, 0.0), (600.0, 400.0)].iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
         sk.add_line_pts(p[0], p[1], None).unwrap();
         sk.add_line_pts(p[1], p[2], None).unwrap();
         let mut doc = Document::new("end plates");

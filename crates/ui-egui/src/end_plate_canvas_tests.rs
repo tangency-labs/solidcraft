@@ -802,8 +802,8 @@ fn end_plate_pick_of_an_end_that_does_not_fit_is_not_added() {
     let st = h.app.session.model.state();
     let post = st.body("Post").unwrap();
     // The post's side is no member end.
-    let side = solidcraft_engine::doc::appearance::faces_within(post, solidcore_record::Vec3::new(20.0, 0.0, 150.0), 1e-6)[0];
-    let sel = Sel::Face { body: "Post".into(), index: side, point: solidcore_record::Vec3::new(20.0, 0.0, 150.0) };
+    let side = solidcraft_engine::doc::appearance::faces_within(post, solidcraft_kernel::api::Vec3::new(20.0, 0.0, 150.0), 1e-6)[0];
+    let sel = Sel::Face { body: "Post".into(), index: side, point: solidcraft_kernel::api::Vec3::new(20.0, 0.0, 150.0) };
     let session = &h.app.session;
     let d = h.app.dialog.as_mut().unwrap();
     d.pick(session, sel);
@@ -967,7 +967,7 @@ fn end_plate_apply_to_the_lit_ends_and_remove_from_all_but_the_first() {
 fn end_plate_click_on_a_lit_end_of_a_rebuilt_member_picks_it() {
     let mut h = editor_on(1, [18.5, 0.0, 0.0]);
     assert!(h.app.preview.effective_replaced().contains(&"Post".to_string()), "the preview rebuilds the post");
-    let top = solidcore_record::Vec3::new(18.5, 0.0, 300.0);
+    let top = solidcraft_kernel::api::Vec3::new(18.5, 0.0, 300.0);
     let design = solidcraft_engine::doc::appearance::faces_within(h.app.session.model.state().body("Post").unwrap(), top, 1e-6)[0];
     let lit = crate::dialogs_end_plate::lit_ends(&h.app);
     assert_eq!(lit.len(), 1, "its top lights");

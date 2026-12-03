@@ -8852,7 +8852,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     for (body, face, at) in crate::dialogs_end_plate::lit_ends(app) {
         let Some(b) = st.body(&body).filter(|_| crate::viewport::body_shown(app, &body)) else { continue };
         let face = if app.preview.effective_replaced().contains(&body) {
-            let at = solidcore_record::Vec3::new(at[0], at[1], at[2]);
+            let at = solidcraft_kernel::api::Vec3::new(at[0], at[1], at[2]);
             (0..b.body.face_count()).find(|i| b.body.planar_face(*i).is_some_and(|pl| (at - pl.origin).dot(pl.normal()).abs() < 1e-6))
         } else {
             Some(face)

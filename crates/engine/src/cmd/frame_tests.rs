@@ -11186,11 +11186,11 @@ fn end_plate_refusal_says_why_a_pick_would_be_left_out() {
     let refusal = |s: &Session, feature, picked: &[Value], pick: &Value| crate::cmd::end_plate_refusal(s, feature, picked, pick);
     // A new type: the first end fits, and sets the type.
     assert_eq!(refusal(&s, None, &[], &top), None);
-    assert_eq!(refusal(&s, None, &[top.clone()], &bottom), None);
-    let other = refusal(&s, None, &[top.clone()], &beam_top).unwrap();
+    assert_eq!(refusal(&s, None, std::slice::from_ref(&top), &bottom), None);
+    let other = refusal(&s, None, std::slice::from_ref(&top), &beam_top).unwrap();
     assert!(other.contains("I-Beam") && other.contains("Rect Tube"), "{other}");
     assert!(refusal(&s, None, &[], &side).unwrap().contains("not an end of the member"));
-    assert!(refusal(&s, None, &[top.clone()], &top).unwrap().contains("picked twice"));
+    assert!(refusal(&s, None, std::slice::from_ref(&top), &top).unwrap().contains("picked twice"));
     // An end another type has; the type being edited may take its own ends again.
     let id = run(&mut s, "frame.end_plate", json!({"faces": [top.clone()], "direction": "outward"}))["feature"].as_u64().unwrap();
     assert!(refusal(&s, None, &[], &top).unwrap().contains("already has EP-1"));
@@ -11468,7 +11468,7 @@ fn an_end_plate_on_a_coped_ends_set_back_face_is_refused() {
     let mut s = coped_or_not(true, true);
     let st = s.model.state();
     let v = st.body("V").unwrap();
-    let on = solidcraft_doc::appearance::faces_within(v, solidcore_record::Vec3::new(218.5, 20.0, 0.0), 1e-6);
+    let on = solidcraft_doc::appearance::faces_within(v, solidcraft_kernel::api::Vec3::new(218.5, 20.0, 0.0), 1e-6);
     let index = on.iter().copied().find(|i| v.body.planar_face(*i).is_some_and(|pl| pl.normal().y < -0.999));
     let index = index.unwrap_or_else(|| panic!("no flat face at the coped end: {on:?}"));
     let step = json!({"body": "V", "index": index, "face": [218.5, 20.0, 0.0]});

@@ -253,7 +253,7 @@ pub(crate) fn refused_end(s: &solidcraft_engine::Session, k: &EndPlate, inputs: 
     if picked.iter().any(|p| matches!(p, Sel::Face { body: b, index: i, .. } if b == body && i == index)) {
         return None;
     }
-    let face = |body: &String, index: &usize, point: &solidcore_record::Vec3| json!({"face": point, "body": body, "index": index});
+    let face = |body: &String, index: &usize, point: &solidcraft_kernel::api::Vec3| json!({"face": point, "body": body, "index": index});
     let picks: Vec<Value> = picked
         .iter()
         .filter_map(|p| match p {
@@ -293,7 +293,7 @@ pub(crate) fn lit_ends(app: &SolveApp) -> Vec<LitEnd> {
 /// The face of `body` through `point` on the design as it is: the lit ends are numbered as the
 /// preview built the design, which rebuilds a member whose other end has a plate (as
 /// `viewport::build_highlight` finds them again).
-fn design_face(app: &SolveApp, body: &str, index: usize, point: solidcore_record::Vec3) -> Option<usize> {
+fn design_face(app: &SolveApp, body: &str, index: usize, point: solidcraft_kernel::api::Vec3) -> Option<usize> {
     use solidcraft_engine::geom::prelude::*;
     let st = app.session.model.state();
     let b = st.body(body)?;
@@ -315,7 +315,7 @@ fn ends_buttons(app: &SolveApp, ui: &mut egui::Ui, k: &EndPlate, inputs: &mut [S
         .into_iter()
         .take(room)
         .filter_map(|(body, index, [x, y, z])| {
-            let point = solidcore_record::Vec3::new(x, y, z);
+            let point = solidcraft_kernel::api::Vec3::new(x, y, z);
             Some(Sel::Face { index: design_face(app, &body, index, point)?, body, point })
         })
         .collect();
@@ -654,7 +654,7 @@ mod tests {
             "ends": [{"number": 1, "body": "EP-1.1"}, {"number": 3, "body": null}],
             "fitting": [{"body": "Post", "index": 1, "point": [0, 0, 0]}, {"body": "Post2", "index": 4, "point": [200, 0, 0]}],
         });
-        let picked = [Sel::Face { body: "Post2".into(), index: 4, point: solidcore_record::Vec3::new(200.0, 0.0, 0.0) }];
+        let picked = [Sel::Face { body: "Post2".into(), index: 4, point: solidcraft_kernel::api::Vec3::new(200.0, 0.0, 0.0) }];
         assert_eq!(fitting_faces(&inspect, &picked), vec![("Post".to_string(), 1, [0.0, 0.0, 0.0])]);
         assert_eq!(fitting_faces(&json!({}), &[]), vec![]);
         assert_eq!(placed(&inspect), vec![("EP-1.1".to_string(), true), ("EP-1.3".to_string(), false)]);
@@ -699,7 +699,7 @@ mod tests {
         }
         let st = h.app.session.model.state();
         let post = st.body("Post").unwrap();
-        let top = solidcraft_engine::doc::appearance::faces_within(post, solidcore_record::Vec3::new(18.5, 0.0, 300.0), 1e-6)[0];
+        let top = solidcraft_engine::doc::appearance::faces_within(post, solidcraft_kernel::api::Vec3::new(18.5, 0.0, 300.0), 1e-6)[0];
         let pick = json!({"face": [18.5, 0, 300], "body": "Post", "index": top});
         let r = h.call("engine.execute", json!({"command": "frame.end_plate", "params": {"faces": [pick]}}));
         assert_eq!(r["ok"], true, "{r}");

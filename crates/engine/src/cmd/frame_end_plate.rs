@@ -8,11 +8,11 @@ use crate::schema::end_plate::{
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::end_plate::{self, Chamfers, CheckLevel, End, FacePlate, Hole, Plate, PlateNums, TiltAxis};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{Expr, FeatureKind, PlaneRef, end_cap, frame};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::Vec3;
 
 const CONTRACT: TypedContract<EndPlateParams> = TypedContract::new();
 const INSPECT_CONTRACT: TypedContract<InspectParams> = TypedContract::new();
@@ -77,7 +77,6 @@ fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
         let Ok(Some(line)) = frame::member_of_body(&s.doc, &st, source, &b.name) else { continue };
         let member = end_cap::Member { feature: source.id.into(), line };
         let Ok(axis) = end_cap::member_axis(&s.doc, &st, &member) else { continue };
-        let mesh = b.mesh();
         for index in 0..b.body.face_count() {
             // Faces along the member are never ends: only those across its line are tried.
             let Some(face) = b.body.planar_face(index).filter(|pl| pl.normal().dot(axis).abs() > 1e-3) else { continue };
@@ -85,12 +84,7 @@ fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
             if looked > MAX_FITTING_FACES || out.len() >= end_plate::MAX_ENDS {
                 return out;
             }
-            let Some([p, q, r]) =
-                mesh.tri_face.iter().position(|f| *f as usize == index).and_then(|t| mesh.triangles.get(t)).and_then(|t| mesh.tri(t))
-            else {
-                continue;
-            };
-            let point = (p + q + r) / 3.0;
+            let Some(point) = inside_point(&b.body, index, face.normal()) else { continue };
             let Ok(plane) = super::sketch::face::capture(
                 s,
                 &json!({"face": [point.x, point.y, point.z], "body": b.name, "index": index}),
@@ -109,6 +103,18 @@ fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
         }
     }
     out
+}
+
+/// A point inside planar face `index` of `body`, decided on the face by the kernel: its first
+/// edge's middle, moved a little across the edge onto whichever side the face lies. Each failed
+/// round tries a quarter as far, for a narrow face.
+fn inside_point(body: &solidcraft_kernel::Body, index: usize, normal: Vec3) -> Option<Vec3> {
+    let edge = body.face_edge_polylines(index).into_iter().next()?;
+    let (a, b) = (*edge.first()?, *edge.get(1)?);
+    let across = normal.cross(b - a).normalized()?;
+    let mid = (a + b) / 2.0;
+    std::iter::successors(Some((body.size() * 1e-3).max(1e-4)), |s| Some(s * 0.25).filter(|s| *s >= 1e-5))
+        .find_map(|step| [across, -across].iter().find_map(|d| body.point_lies_on_face(index, mid + *d * step, step * 0.5).ok().flatten()))
 }
 
 /// `x` mm as an expression.
