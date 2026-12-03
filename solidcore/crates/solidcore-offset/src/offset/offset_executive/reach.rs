@@ -6215,7 +6215,7 @@ mod tests {
             let edge = (Dv::constant(p), Dv::constant(Vec3::Y));
             match radical_piece(edge, edge, Ivl::from(0.0), &planes, 1e-6) {
                 PieceBound::Value { upper, .. } => {
-                    assert!(h <= upper && upper < h + 1e-6, "{upper}")
+                    assert!(h <= upper && upper < h + 1e-6, "{upper}");
                 }
                 other => panic!("{other:?}"),
             }
@@ -6244,7 +6244,8 @@ mod tests {
             normal: Vec3::Y,
             raw: Vec3::Y,
         };
-        let far = sqrt((5.0 - sqrt(24.75)).powi(2) + 0.25);
+        let short = 5.0 - sqrt(24.75);
+        let far = sqrt(short * short + 0.25);
         match corner_with_cylinders(p, leaning, &planes[0], planes[0].quadric(), 1e-6) {
             CornerMeeting::Within(r) => assert!(far - 1e-9 <= r && r < far + 1e-6, "{r}"),
             other => panic!("{other:?}"),
