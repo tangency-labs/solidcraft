@@ -45,11 +45,10 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // key and the twist's roll (roll_key, trackpad_twist_rolls, #22691) are two more portable
     // Navigation preferences; 113 -> 115 because show_discord_button and show_donate_button ride
     // along so a profile can deploy the common setup (#25189); 115 -> 117 because
-    // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences; 117 ->
-    // 118 because the toolbar icon size travels with the other toolbar settings (#22061).
+    // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences.
     assert_eq!(
         keys.len(),
-        118,
+        117,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -879,7 +878,6 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "ribbon_help",
         "ribbon_icon_grid",
         "ribbon_labels",
-        "ribbon_large_icons",
         "ribbon_menus_follow_hover",
         "ribbon_menus_skip_pinned",
         "ribbon_reveal",
@@ -948,8 +946,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, keyboard_profile (the keyboard profile your keys sit on, #15302).
     // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
     // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
-    // Test change: one more portable key, ribbon_large_icons (the toolbar icon size, #22061).
-    assert_eq!(expected.len(), 118);
+    assert_eq!(expected.len(), 117);
     assert_eq!(actual, expected);
 }
 

@@ -518,8 +518,6 @@ fn groups(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, workspace: &W
         small_icons: false,
         accent: crate::workspace::tab_accent(&t, &app.ui.tab),
         exit: false,
-        // A plugin's workspace ribbon follows the toolbar's icon size (#22061).
-        large_icons: app.preferences.ribbon_large_icons,
         reveal: None,
         more_tip: solidcraft_ui_text::tr_label("More toolbar panels"),
         handles: crate::toolbar::RIBBON_HANDLES,
