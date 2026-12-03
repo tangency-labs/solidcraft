@@ -141,11 +141,59 @@ const SAVE_LIMITS: Limits = Limits { max_expanded: || usize::MAX, part_limit: |_
 /// bytes don't come from outside and a save may be over that limit (#18686).
 const WRITTEN_LIMITS: Limits = Limits { check_size: |_| Ok(()), ..SAVE_LIMITS };
 
-/// The Deflate level of a part: STEP sources take [`STEP_LEVEL`], and so does a mesh past the file
-/// limit: level 1 of a large payload leaves more on disk, and that part exists only because
-/// compression is what makes it fit. Everything else is level 1.
+/// Deflate level for the saved model (`cache/bodies.bin` and `cache/model.json`). The encoded
+/// bodies repeat a lot, and level 1's fixed Huffman codes leave about half of it on disk: the
+/// bodies of a 1,280-body design took 1.77 MB at level 1 and 0.93 MB at level 6, for 32 ms more
+/// in a save of about 180 ms, and they read back faster (#19988).
+pub const SAVED_MODEL_LEVEL: i64 = 6;
+
+/// The Deflate levels a save may be asked to write the saved model at.
+pub const SAVED_MODEL_LEVELS: std::ops::RangeInclusive<u8> = solidcraft_doc::metadata::CACHE_LEVELS;
+
+/// The level one save writes the saved model at (#19988), from what may name one, first to last:
+/// the save's own `explicit` level (`file.save`'s `cache_level`), the level the design `file`
+/// carries ([`solidcraft_doc::Metadata::cache_level`]), the `preference` of whoever saves (the
+/// window's "Saved model compression", which an organization's policy may have set), then
+/// [`SAVED_MODEL_LEVEL`]. A level outside [`SAVED_MODEL_LEVELS`] names nothing.
+pub fn saved_model_level(explicit: Option<u8>, file: Option<u8>, preference: Option<u8>) -> u8 {
+    let default = u8::try_from(SAVED_MODEL_LEVEL).unwrap_or(*SAVED_MODEL_LEVELS.start());
+    [explicit, file, preference].into_iter().flatten().find(|level| SAVED_MODEL_LEVELS.contains(level)).unwrap_or(default)
+}
+
+thread_local! {
+    /// The level the saves this thread is writing were asked for ([`with_saved_model_level`]).
+    static ASKED_SAVED_MODEL_LEVEL: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `write` (a save on this thread) with the saved model deflated at `level` instead of
+/// [`SAVED_MODEL_LEVEL`]; `None` changes nothing. A level outside [`SAVED_MODEL_LEVELS`] is
+/// brought into it. Nothing else in the file changes, and every release reads any level. The
+/// level before is back when `write` returns, however it returns.
+pub fn with_saved_model_level<T>(level: Option<u8>, write: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u8>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ASKED_SAVED_MODEL_LEVEL.with(|asked| asked.set(self.0));
+        }
+    }
+    let Some(level) = level else { return write() };
+    let level = level.clamp(*SAVED_MODEL_LEVELS.start(), *SAVED_MODEL_LEVELS.end());
+    let _restore = Restore(ASKED_SAVED_MODEL_LEVEL.with(|asked| asked.replace(Some(level))));
+    write()
+}
+
+/// The Deflate level of a part: the saved model takes the level the save was asked for
+/// ([`with_saved_model_level`]), else the design's own (the writers set it), else [`SAVED_MODEL_LEVEL`]; STEP sources take [`STEP_LEVEL`], and
+/// so does a mesh past the file limit: level 1 of a large payload leaves more on disk, and that
+/// part exists only because compression is what makes it fit. Everything else is level 1.
 fn part_level(name: &str, length: usize) -> i64 {
-    if name.ends_with(".step") || name.ends_with(".records") || (name.ends_with(".mesh") && length > max_part()) { STEP_LEVEL } else { 1 }
+    if native_cache::ENTRIES.contains(&name) {
+        ASKED_SAVED_MODEL_LEVEL.with(|asked| asked.get()).map_or(SAVED_MODEL_LEVEL, i64::from)
+    } else if name.ends_with(".step") || name.ends_with(".records") || (name.ends_with(".mesh") && length > max_part()) {
+        STEP_LEVEL
+    } else {
+        1
+    }
 }
 
 /// A design container being written, within [`LIMITS`].
@@ -240,7 +288,12 @@ pub fn write_design_container_with_thumbnail(
     thumbnail: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "write_design_container_with_thumbnail");
-    reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)?)
+    // A design's own level is for every save of it, also one that goes straight to this writer; a
+    // level the save was asked for still wins (#19988).
+    let own = if ASKED_SAVED_MODEL_LEVEL.with(|asked| asked.get()).is_none() { doc.metadata.cache_level() } else { None };
+    with_saved_model_level(own, || {
+        reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)?)
+    })
 }
 
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
@@ -1229,6 +1282,8 @@ pub fn read_design_with_model(bytes: &[u8]) -> Result<(Document, Option<solidcra
 /// one reading of the file.
 pub struct DesignFile {
     pub doc: Document,
+    /// The native file this design came from, for checking external changes before a save.
+    pub disk: Option<crate::design_lock::FileStamp>,
     /// The model the file keeps; `None` for a signed file, which is evaluated from its timeline
     /// (its signature does not cover the cache).
     pub model: Option<solidcraft_doc::SavedModel>,
@@ -1303,12 +1358,24 @@ pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
 pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool) -> Result<DesignFile> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let disk = crate::design_lock::FileStamp::from_file(&source);
+    #[cfg(target_arch = "wasm32")]
+    let disk: Option<crate::design_lock::FileStamp> = None;
     if !is_container_source(&mut source)? {
         let mut bytes = Vec::new();
         source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
-        return Ok(DesignFile { doc: crate::read_design(&bytes)?, model: None, signed: false, chain: None, report: None, stale: None });
+        return Ok(DesignFile {
+            doc: crate::read_design(&bytes)?,
+            disk: disk.map(|stamp| stamp.with_bytes(&bytes)),
+            model: None,
+            signed: false,
+            chain: None,
+            report: None,
+            stale: None,
+        });
     }
-    let mut reader = DesignContainerReader::new(source)?;
+    let mut reader = DesignContainerReader::new(&mut source)?;
     let signed = reader.has_provenance();
     let (model, stale) = match if signed { None } else { reader.cache_before_document() } {
         Some((model, CacheStanding::Current)) => (Some(model), None),
@@ -1323,7 +1390,12 @@ pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPrevie
     }
     let chain = reader.provenance_chain();
     let report = if verify { reader.provenance() } else { None };
-    Ok(DesignFile { doc: reader.read_document()?, model, signed, chain, report, stale })
+    let doc = reader.read_document()?;
+    // Read the same open file, after notifying the caller of its preview. The container
+    // reader seeks between entries, so the bytes it visits need not cover the whole file.
+    #[cfg(not(target_arch = "wasm32"))]
+    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
+    Ok(DesignFile { doc, disk, model, signed, chain, report, stale })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2703,7 +2775,7 @@ fn hydrate_texture_resources<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec2;
+    use solidcraft_kernel::api::record::Vec2;
 
     /// A save copies an import's source blob from the container the design came from when the
     /// content has not changed: the file it writes is the one encoding the content writes, and an
@@ -2871,7 +2943,7 @@ mod tests {
             id: 1,
             name: "Scan".into(),
             file: "scan.ply".into(),
-            origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+            origin: solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0),
             points: Points::new(vec![0.0; n * 3].into()),
             colors: Colors(vec![128; n * 3].into()),
             source_points: n as u64,
@@ -2983,7 +3055,10 @@ mod tests {
     }
 
     fn native_geometry() -> solidcraft_doc::SavedModel {
-        saved_model(vec![solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.)).unwrap()])
+        saved_model(vec![
+            solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.))
+                .unwrap(),
+        ])
     }
 
     #[test]
@@ -3471,7 +3546,7 @@ mod tests {
 
     #[test]
     fn model_cache_stores_repeated_parts_once_and_keeps_placed_copies() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let share = solidcraft_kernel::DisplayShare::new(part.clone());
         let mut bodies = vec![part.clone(), part.clone()];
@@ -3502,7 +3577,7 @@ mod tests {
     /// same (sorted) order, the same numbers.
     #[test]
     fn the_model_cache_manifest_is_what_a_json_tree_writes() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let share = solidcraft_kernel::DisplayShare::new(part.clone());
         let t = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [50.5, -0.25, 1e-7, 1.]];
@@ -3520,7 +3595,7 @@ mod tests {
     /// a part of its own and opens with the same records, which build the same body.
     #[test]
     fn an_import_kept_as_records_survives_saving_and_opening() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let brep = solidcraft_kernel::brep_record(&part).unwrap();
         let body = solidcraft_kernel::RecordBody {
@@ -3582,7 +3657,7 @@ mod tests {
     /// it from that cache: the kernel bodies' own encoding keeps no names, the records do.
     #[test]
     fn model_cache_keeps_the_names_of_imported_colours() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let faces = vec![solidcraft_kernel::FacePaint { face: 0, color: [0., 0., 1.], opacity: 1., name: Some("Accent".into()) }];
         let named = part.with_color(Some([0.5, 0.5, 0.5])).with_paint(Some(solidcraft_kernel::Paint {
@@ -3624,7 +3699,7 @@ mod tests {
 
     #[test]
     fn model_cache_keeps_mesh_bodies_with_the_rest_of_the_model() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let corners = [Vec3::ZERO, Vec3::new(10., 0., 0.), Vec3::new(0., 10., 0.), Vec3::new(0., 0., 10.)];
         let tetra = solidcraft_kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
             .unwrap()
@@ -3744,7 +3819,7 @@ mod tests {
     /// the failing body and feature rather than misdiagnosing the refusal as file size budget (#21610).
     #[test]
     fn unencodable_body_refusal_identifies_body_and_feature_name() -> Result<()> {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let broken = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.))?.with_paint(Some(solidcraft_kernel::Paint {
             opacity: 1.0,
             faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
@@ -3778,14 +3853,14 @@ mod tests {
 
     /// A box the cache cannot store exactly (a paint on a face it does not have).
     fn unencodable_box() -> solidcraft_kernel::Body {
-        solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 10., 10.)).unwrap().with_paint(Some(
-            solidcraft_kernel::Paint {
+        solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 10., 10.))
+            .unwrap()
+            .with_paint(Some(solidcraft_kernel::Paint {
                 opacity: 1.0,
                 faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
                 name: None,
                 layer: None,
-            },
-        ))
+            }))
     }
 
     /// A model of one feature per entry of `held`, whose state holds the first `held[i]` bodies:
@@ -3815,7 +3890,8 @@ mod tests {
     /// and the note names the body, its feature and why, never the design file budget.
     #[test]
     fn a_body_that_fails_the_round_trip_leaves_out_only_the_states_holding_it() -> Result<()> {
-        let healthy = || solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.));
+        let healthy =
+            || solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.));
         // Feature 1 makes a healthy body, feature 2 a body that cannot be stored, feature 3 merges
         // it away: the final state is healthy, the state of feature 2 is not.
         let mut model = held_timeline_model(vec![healthy()?, unencodable_box()], &[1, 2, 1]);
@@ -3858,7 +3934,8 @@ mod tests {
     /// and the refusal names the body and the reason, not the design file budget (#21610).
     #[test]
     fn a_failing_body_in_the_final_state_still_refuses_the_cache_naming_it() -> Result<()> {
-        let healthy = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.))?;
+        let healthy =
+            solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.))?;
         let mut model = held_timeline_model(vec![healthy, unencodable_box()], &[1, 2]);
         model.records["model_bodies"][1]["name"] = json!("CoolingFin");
         let metadata = serde_json::to_vec(&json!({"features": [{"id": 1, "name": "Base"}, {"id": 2, "name": "Fin Import"}]})).map_err(invalid)?;
@@ -3954,7 +4031,7 @@ mod tests {
 
     #[test]
     fn native_cache_prededup_encodes_unique_bodies_once_and_preserves_metadata() -> Result<()> {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         use solidcraft_kernel::{DisplayShare, FacePaint, Paint};
 
         let base = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0))?;
@@ -4007,8 +4084,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn opening_adopts_the_model_with_a_large_point_clouds_properties() {
-        use solidcore_record::Vec3;
         use solidcraft_doc::point_cloud::{ColorBy, Colors, Column, Complex, Floats, On, PointCloud, Points};
+        use solidcraft_kernel::api::record::Vec3;
 
         let mut doc = Document::new("With a scan");
         doc.add_feature(FeatureKind::MeshImport { file: "reference.obj".into(), meshes: vec![mesh()] }, None).unwrap();
@@ -4070,7 +4147,13 @@ mod tests {
     /// document evaluated it.
     fn timeline_model() -> solidcraft_doc::SavedModel {
         let bodies: Vec<_> = (0..40)
-            .map(|i| solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10. + f64::from(i), 20., 30.)).unwrap())
+            .map(|i| {
+                solidcraft_kernel::box_solid(
+                    solidcraft_kernel::api::record::Vec3::ZERO,
+                    solidcraft_kernel::api::record::Vec3::new(10. + f64::from(i), 20., 30.),
+                )
+                .unwrap()
+            })
             .collect();
         let records: Vec<Value> = (0..40)
             .map(|i| json!({"name": format!("Body{i}"), "feature": 1 + i / 8, "component": 0, "key": "0000000000000001", "names": 0, "body": i}))
@@ -4267,6 +4350,42 @@ mod tests {
             write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, 70_000, ContainerContents::Design, None).unwrap();
         assert!(!DesignContainerReader::new(Cursor::new(&dropped)).unwrap().has_model_cache());
         assert!(take_last_cache_refusal().is_some());
+    }
+
+    /// The converted STEP imports a design's open keeps ([`ImportCache::step_store`]) are found
+    /// only under their own key, read back as written, count against the cache's budget with the
+    /// opened files, and go with the cache when it is cleared; a damaged entry is a miss.
+    #[test]
+    fn kept_step_imports_are_found_only_under_their_key_and_cleared_with_the_cache() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-step-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cache = ImportCache::new(dir.clone());
+        let store = cache.step_store().expect("a build that trusts its caches keeps imports");
+        assert_eq!(Some(store.identity().to_owned()), native_cache::import_store_identity(), "keyed as the model cache is, but the document");
+        let key = "a".repeat(64);
+        let bytes: Vec<u8> = (0..100_000u32).flat_map(|n| (n % 251).to_le_bytes()).collect();
+        assert!(store.read(&key).is_none());
+        store.write(&key, &bytes);
+        assert_eq!(store.read(&key), Some(bytes.clone()));
+        assert!(store.read(&"b".repeat(64)).is_none(), "another key is another import");
+        assert!(store.read("../escape").is_none(), "only this cache's own names");
+        let path = dir.join(format!("{key}.step-import"));
+        assert!(std::fs::metadata(&path).unwrap().len() < bytes.len() as u64, "kept compressed");
+        // Damaged on disk: a miss, never an error.
+        let mut damaged = std::fs::read(&path).unwrap();
+        damaged.truncate(damaged.len() / 2);
+        std::fs::write(&path, &damaged).unwrap();
+        assert_ne!(store.read(&key), Some(bytes.clone()));
+        // The budget is the cache's: a kept import that does not fit is not kept.
+        cache.budget = 64;
+        let small = cache.step_store().unwrap();
+        small.write(&"c".repeat(64), &bytes);
+        assert!(small.read(&"c".repeat(64)).is_none());
+        store.write(&key, &bytes);
+        let cache = ImportCache::new(dir.clone());
+        assert_eq!(cache.clear().unwrap(), 1, "cleared with the opened files");
+        assert!(store.read(&key).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4653,7 +4772,7 @@ mod tests {
         assert!(write_design_container(&payloads).is_ok() && crate::write_design(&plain).is_ok());
         let far = solidcraft_doc::NamedView {
             name: "Far".into(),
-            target: solidcore_record::Vec3::new(1e12, 0.0, 0.0),
+            target: solidcraft_kernel::api::record::Vec3::new(1e12, 0.0, 0.0),
             distance: 1.0,
             ..Default::default()
         };
@@ -4825,7 +4944,7 @@ mod tests {
     /// Records this build wrote read whole.
     #[test]
     fn a_newer_builds_records_this_build_cannot_read_cost_only_their_import() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let brep = solidcraft_kernel::brep_record(&part).unwrap();
         let face_origin = (0..brep.faces.len() as u64).collect();
@@ -5192,7 +5311,7 @@ mod tests {
             id: 7,
             name: "Scan".into(),
             file: "scan.ply".into(),
-            origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+            origin: solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0),
             points: Points::new(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into()),
             colors: Colors::default(),
             source_points: 3,
@@ -5616,7 +5735,7 @@ mod tests {
     /// A valid STEP cube, padded with a comment to `length` bytes. `noisy` padding barely
     /// compresses; otherwise it is repetitive like the text of a real large export.
     fn padded_step(length: usize, noisy: bool) -> String {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let cube = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let step = solidcraft_kernel::step_export(&[&cube], "padded").unwrap();
         let (head, tail) = step.split_at(step.find("DATA;").unwrap() + 5);
@@ -5738,6 +5857,79 @@ mod tests {
         reader.hydrated = max_expanded() - length;
         assert!(reader.blob(reference, "mesh_blob", "mesh").is_ok());
         assert!(reader.blob(reference, "mesh_blob", "mesh").unwrap_err().to_string().contains("resolved payloads too large"));
+    }
+
+    /// #19988: one save's level is the save's own, else the design's, else the preference, else
+    /// the default; a level out of range is passed over.
+    #[test]
+    fn a_saves_level_is_its_own_then_the_designs_then_the_preference_then_the_default() {
+        assert_eq!(saved_model_level(Some(2), Some(4), Some(9)), 2, "the save's own level wins");
+        assert_eq!(saved_model_level(None, Some(4), Some(9)), 4, "then the design's");
+        assert_eq!(saved_model_level(None, None, Some(9)), 9, "then the preference");
+        assert_eq!(i64::from(saved_model_level(None, None, None)), SAVED_MODEL_LEVEL, "then the default");
+        assert_eq!(saved_model_level(Some(0), Some(10), Some(3)), 3, "a level out of range names nothing");
+        assert_eq!(i64::from(saved_model_level(Some(200), Some(0), Some(77))), SAVED_MODEL_LEVEL);
+        for level in SAVED_MODEL_LEVELS {
+            assert_eq!(saved_model_level(Some(level), None, None), level);
+        }
+    }
+
+    /// The saved model is deflated at [`SAVED_MODEL_LEVEL`] by a plain save and a compact one
+    /// alike, smaller than level 1 left it, and reads back as the same bodies (#19988).
+    #[test]
+    fn the_saved_model_is_deflated_at_its_own_level_under_either_policy() {
+        use std::io::Write as _;
+        let deflated = |bytes: &[u8], level: u32| {
+            let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap().len() as u64
+        };
+        let boxes = (1..=24)
+            .map(|i| {
+                solidcraft_kernel::box_solid(
+                    solidcraft_kernel::api::record::Vec3::ZERO,
+                    solidcraft_kernel::api::record::Vec3::new(10. + f64::from(i), 20., 30.),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let model = saved_model(boxes);
+        let doc = document();
+        for policy in [DesignCompression::Fast, DesignCompression::Compact] {
+            let bytes = write_design_container_with_cache(&doc, policy, None, Some(&model)).unwrap();
+            let raw = parts(&bytes);
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+            for name in native_cache::ENTRIES {
+                let entry = archive.by_name(name).unwrap();
+                assert_eq!(entry.compression(), zip::CompressionMethod::Deflated, "{name} under {policy:?}");
+                assert_eq!(entry.compressed_size(), deflated(&raw[name], SAVED_MODEL_LEVEL as u32), "{name} under {policy:?}");
+            }
+            let bodies = archive.by_name("cache/bodies.bin").unwrap().compressed_size();
+            assert!(bodies < deflated(&raw["cache/bodies.bin"], 1), "level 1 left the bodies no larger under {policy:?}");
+            assert_eq!(read_design_geometry(&bytes).unwrap().bodies.len(), 24);
+        }
+        // A save asked for a level writes the saved model at it, and only that save.
+        let size = |bytes: &[u8]| zip::ZipArchive::new(Cursor::new(bytes)).unwrap().by_name("cache/bodies.bin").unwrap().compressed_size();
+        let write = || write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model)).unwrap();
+        let raw = parts(&write())["cache/bodies.bin"].clone();
+        for level in [1, 4, 9] {
+            let bytes = with_saved_model_level(Some(level), write);
+            assert_eq!(size(&bytes), deflated(&raw, u32::from(level)), "level {level}");
+            assert_eq!(read_design_geometry(&bytes).unwrap().bodies.len(), 24, "level {level}");
+        }
+        assert_eq!(size(&with_saved_model_level(Some(0), write)), deflated(&raw, 1), "a level under the range is level 1");
+        assert_eq!(size(&with_saved_model_level(Some(200), write)), deflated(&raw, 9), "a level over the range is level 9");
+        assert_eq!(size(&with_saved_model_level(None, write)), deflated(&raw, SAVED_MODEL_LEVEL as u32));
+        assert_eq!(size(&write()), deflated(&raw, SAVED_MODEL_LEVEL as u32), "the level asked for ends with its save");
+        // A design with a level of its own is written at it by the writer itself, and a level the
+        // save was asked for wins over it.
+        let mut own = doc.clone();
+        own.metadata.set(solidcraft_doc::metadata::Owner::Design, solidcraft_doc::metadata::CACHE_LEVEL, serde_json::json!(1)).unwrap();
+        let write_own = || write_design_container_with_cache(&own, DesignCompression::Fast, None, Some(&model)).unwrap();
+        let raw_own = parts(&write_own())["cache/bodies.bin"].clone();
+        assert_eq!(size(&write_own()), deflated(&raw_own, 1), "the design's own level");
+        assert_eq!(size(&with_saved_model_level(Some(9), write_own)), deflated(&raw_own, 9), "the level asked for wins");
+        assert_eq!(size(&write()), deflated(&raw, SAVED_MODEL_LEVEL as u32), "another design is not touched by it");
     }
 
     #[test]
@@ -5888,10 +6080,10 @@ mod tests {
 
     #[test]
     fn saved_sections_round_trip_and_an_old_design_has_none() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let mut doc = Document::new("Sections");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
-        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false };
+        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false, slice: None };
         doc.saved_sections.push(solidcraft_doc::SavedSection { name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
         doc.saved_sections.push(solidcraft_doc::SavedSection {
             name: "Hidden".into(),
@@ -6187,7 +6379,7 @@ mod tests {
     #[test]
     #[ignore = "manual IO performance measurement"]
     fn benchmark_step_storage() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let bodies: Vec<_> = (0..512)
             .map(|i| {
                 let corner = Vec3::new((i % 32) as f64 * 12.0, (i / 32) as f64 * 12.0, 0.0);

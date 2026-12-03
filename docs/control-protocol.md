@@ -564,6 +564,13 @@ run, so nothing is queued to apply unseen behind it. `control.pending` belongs t
 connection: a new connection has nothing pending. The bridged MCP server does this itself
 ([mcp.md](mcp.md#long-running-requests)).
 
+When SolidCraft detects that a client has hung up, it releases the connection slot (#24359).
+Input that is still waiting to be read can delay detection. Closing only the sending side
+counts as hanging up. Keep both sides of the connection open until you read the reply.
+An ordinary request still runs after the client hangs up, and a change still applies, as after
+a timeout. `control.running` lists the request until the app answers it. Its reply is lost with
+the connection.
+
 `control.pending` answers only for its own connection, but both it and `control.running` add a
 `background` list while the app runs work no connection owns that holds others out: a plugin package
 job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archive or plugin),
@@ -571,8 +578,8 @@ job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archi
 install or removal then runs. `control.running` answers for the whole
 app, the same on every connection, at once (it never waits behind a running request, and a
 connection may ask it while it is `busy`): every request the app has been sent and has not
-answered yet, oldest first, from any connection, including a timed-out one whose connection has
-since closed:
+answered yet, oldest first, from any connection, including one whose connection has since
+closed:
 
 ```text
 {"id":1,"method":"control.running","token":"…"}
@@ -597,6 +604,8 @@ an absent or false flag means there are no plugin tools to list or call.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
+`version` is the app's version, such as `"0.53.0"`, the one `solidcraft --version` prints; an app
+older than this field leaves it out.
 
 Any request's `params` may carry `allow_paths: ["/abs/folder", …]`: every file that request
 reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.recovery_*`'s
@@ -681,9 +690,9 @@ a menu (neither describes the open one).
 | `document.revision` | — | `{document_id, revision}`: the active design's id and a number that moves whenever the design changes, for programs that follow it ([Following the design](#following-the-design)) |
 | `document.selection` | — | `{selection}`: what the user has selected, as the block of text the chat's Attach selection sends (faces and edges with the names and indices the tools take, features and bodies by name, at most 64 items with the rest counted); `null` when nothing is selected. The MCP server adds it to every tool reply |
 | `control.subscribe` | — | `{document_id, revision}`, as `document.revision`; the connection is then sent a `design.changed` line whenever they change, and `design.opened`, `design.closed` and `design.saved` events when a design opens, closes or is saved ([Following the design](#following-the-design)) |
-| `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
+| `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), `timeline_folders` (including empty folders, each with `id`, `name`, `parent` as an ID or `null`, and direct `features` and `joints` as ID lists; omitted with `timeline: false`), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
 | `mcp.options` | — | `{"compact": bool}`: the output the MCP server bridged to this app should give its agents (Preferences › AI › Agents through MCP, `ui.prefs` `mcp_compact`, default false; [MCP](mcp.md#compact-output)) |
-| `document.export` | — | `{name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `revision` is the one `document.revision` answers for this state. Only reads |
+| `document.export` | — | `{document_id, name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `document_id` and `revision` are the ones `document.revision` answers for this state, so the reply says which design was read. Only reads |
 | `document.import` | `text`: a design's JSON; `name?`: the name it takes | `{name, features, errors, revision}`: replaces the active design with `text`, timeline and parameters as saved; it opens saved, with a new `document_id` and nothing to undo. It does not ask about unsaved changes in the design it replaces: that is the caller's to decide. A text that does not read changes nothing. Waits behind a file loading or a design change, and evaluates on the window thread in the frame it runs |
 | `document.saved` | `revision`: as `document.export` gave it | `{revision, dirty}`: the host saved the design at that revision, so it counts as saved from there. Refused when the design has changed since |
 
@@ -1417,6 +1426,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `right_drag_orbits` (default true; false: a right drag the mouse preset would orbit leaves the camera alone, #6492)
 - `nav_button_map` (default `{}`: every button follows the mouse mapping): what dragging a button does, by `left`, `middle`, `right`, `extra1` (side back), `extra2` (side forward) or `button6` to `button16` (the further buttons of a mouse with many), as `orbit`, `pan`, `zoom` or `none`, after any keys held (`shift+`, `ctrl+`, `alt+`), e.g. `{"extra1": "orbit", "extra2": "shift+pan"}`. A mapped button replaces the preset's bindings for it; a plain click on a side button still goes Back
 - `save_prompt_one_at_a_time` (default false: closing several tabs or quitting with more than one unsaved design asks once, in one "Save changes to N designs?" list; true restores one "Save changes?" prompt per design, #11680)
+- `saved_model_compression` (`balanced` (default), `fastest` or `smallest`: how hard a save from the window compresses the saved model, Deflate level 6, 1 or 9; a save that gives `cache_level` keeps its own; nothing is shown on a save, #19988)
 - `scale_bar` (default false: a bar in the view's bottom left corner and the length it stands for, a round number in the design's units that changes with the zoom; in a perspective view the label says the length holds at the view's centre; the rect `view:scale_bar`; #375). Not in Preferences: the navigation bar's View menu turns it on and off (its row's handle `view:scale_bar_toggle`), and `view.scale_bar {enabled: bool}` sets the same preference.
 - `select_hidden_edges` (default false: v0.30.1 visible-only edge picking; true allows ordinary edge picks through faces in any visual style, including Fillet and Chamfer inputs; hidden bodies and section-clipped edges stay excluded)
 - `select_other_hidden` (default true: Select Other includes hidden geometry near the pointer; false restores the original visible-only list under the pointer)

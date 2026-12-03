@@ -47,6 +47,7 @@ fn measured() -> (Drawing, [u64; 3]) {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     let kinds = [
         DimensionKind::Linear {
@@ -494,6 +495,23 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
         assert_eq!(changed("path", json!([0])), rule("an occurrence path is at most 64 occurrences, none of them 0"));
         assert!(changed("edges", json!(["F4:boss"])).starts_with("damaged drawing: "), "{key}: a face has no edges");
     }
+}
+
+/// An inch length shows the places it is asked for. 38.1 mm is 1.5 in (38.1 / 25.4 =
+/// 1.5000000000000002), so 0, 1, 2 and 3 places read "2", "1.5", "1.50" and "1.500". 80 mm is
+/// 80 / 25.4 = 3.1496062992125986 in: two places round it to "3.15", four keep "3.1496".
+#[test]
+fn an_inch_length_shows_the_decimals_it_asks_for() {
+    let inch_and_a_half = 38.1;
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 0), "2");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 1), "1.5");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 2), "1.50");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 3), "1.500");
+    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "Ø1.5");
+    assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 2), "3.15");
+    assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 4), "3.1496");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 0), "38");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 1), "38.1");
 }
 
 /// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).

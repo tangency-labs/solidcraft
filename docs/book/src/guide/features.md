@@ -271,7 +271,8 @@ start **Cylinder**: it stands where you clicked, and the window has **Reference 
 **Reference 2**. Pick one or two straight edges of that face; each gets a **Distance**, measured
 from where you clicked, which you can also type in the window or in its box on the canvas. The
 cylinder's base centre then follows the edges when the part changes, and the distances are
-parameters like its radius. Edit Feature picks the edges again.
+parameters like its radius. Edit Feature picks the edges again. A **Cone** takes its face and
+reference edges in the same way, and so does its base centre.
 
 A **Hole** with **Single** placement drills where you pick a planar face. A pick on or near a
 point of a shown sketch that lies on that face, such as a circle's centre, places the hole
@@ -329,7 +330,8 @@ or `far: "same"` (the hole's own counterbore or countersink) on `solid.hole`.
 
 The **Thread** feature's **Hand** is **Right** (the default), **Left**, or **Both** (a right- and
 a left-handed groove crossing, as on a reversing screw). Scripts use `hand: "left"` (or `"right"`,
-`"both"`) on `solid.thread`; omitted, a thread is right-handed. Tapped holes are right-handed.
+`"both"`) on `solid.thread`; omitted, a thread is right-handed, unless its designation ends in LH
+(`M8x1-LH`). A tapped hole's **Hand** is Right or Left.
 
 **Shaft Spline** (MODEL › CREATE, in the Create menu) is one History feature that cuts a spline into a
 picked round shaft or bore, or, with nothing picked, makes a new splined shaft, a hub or both. Pick

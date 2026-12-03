@@ -4,7 +4,14 @@
 //! And rounds on the top edges of a block whose corners a sphere trims, whose rails cross past
 //! the edges' ends (SolidCraft #18563), mitred where they cross (SolidCraft #22798). And rounds
 //! along a tab's two top edges, the outer one's tangent chain running on round a ring's top edge
-//! to meet the inner one at a corner (SolidCraft #21749).
+//! to meet the inner one at a corner (SolidCraft #21749). And rounds of one radius either side of
+//! a notch in a chamfered edge, on one cylinder, built in turns (SolidCraft #24996).
+//! And rounds on a roof's two slopes, converging onto a hair-thin cap their rails run on to,
+//! refused naming the size at which they meet there (SolidCraft #21345). And chamfers ending
+//! either side of a short wall, their bands overlapping near both free ends, built in turns
+//! (SolidCraft #19967).
+//! And rounds on both edges of a boss's side wall as high as the radius, each band the whole
+//! wall, refused and not built open (SolidCraft #20532).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 use solidcore::math::det;
 
@@ -18,6 +25,7 @@ mod volume_leak;
 use solidcore::blend::definition_check::surface_kind_name;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+use solidcore::query::api_queries::face_bounding_box;
 use solidcore::topology::proto_topology::p1::api_transform::{
     api_rotate, api_translate, TransformObject,
 };
@@ -915,4 +923,479 @@ fn rounds_overlapping_past_a_tab_corner_are_refused() {
             .unwrap_or_else(|e| panic!("rim alone at {centre:?}: {e:?}"));
         assert!(c.check(CheckLevel::All).unwrap().is_valid(), "{centre:?}");
     }
+}
+
+/// SolidCraft #24996: a 60 x 40 x 25 block, a notch `gap` wide, 2.4 deep and 12.5 tall in the
+/// middle of its top +Y edge, and the top loop chamfered 4 across the top and 2 down the sides.
+/// The chamfer's lower edges at y = 20, z = 23 run from the block's corners to the notch.
+fn chamfered_notch(gap: f64) -> Body {
+    let b = built(|k| {
+        let stock = create_box(k, Vec3::new(-30.0, -20.0, 0.0), 60.0, 40.0, 25.0)?;
+        let notch = create_box(k, Vec3::new(-gap / 2.0, 17.6, 12.5), gap, 2.4, 12.5)?;
+        boolean_difference(k, stock, notch)
+    });
+    let mid = (30.0 + gap / 2.0) / 2.0;
+    let top: Vec<usize> = [
+        [0.0, -20.0, 25.0],
+        [30.0, 0.0, 25.0],
+        [-30.0, 0.0, 25.0],
+        [-mid, 20.0, 25.0],
+        [mid, 20.0, 25.0],
+        [0.0, 17.6, 25.0],
+        [-gap / 2.0, 18.8, 25.0],
+        [gap / 2.0, 18.8, 25.0],
+    ]
+    .iter()
+    .map(|&p| edge_at(&b, p))
+    .collect();
+    chamfer_sides_facing(&b, &top, 4.0, ChamferSecond::Distance(2.0), [0.0, 0.0, 1.0]).unwrap();
+    b
+}
+
+/// What an R`r` round takes off the lower edge of the chamfer of [`chamfered_notch`], `length`
+/// long, between the side y = 20 and the chamfer `(y - 20) + 2 (z - 23) = 0` (normals 63.43°
+/// apart, cos = 1/sqrt 5), where each end of the edge is cut by a face of the same 2 : 1 slope
+/// running square across it (the side chamfer at the notch, the end chamfer at the block's
+/// corner: `x` within `2 (z - 23)` of the end goes for `z > 23`).
+///
+/// Along the edge the round takes the section `r^2 (tan(phi / 2) - phi / 2)`, `phi = atan 2`,
+/// `tan(phi / 2) = (sqrt 5 - 1) / 2`. In the section (`u = y - 20`, `w = z - 23`) the ball's
+/// centre is at `(-r, -c)`, `c = r (sqrt 5 - 1) / 2`, and above `w = 0` the section lies between
+/// the circle and the chamfer, `-r + sqrt(r^2 - (w + c)^2) <= u <= -2 w`, up to the chamfer's
+/// contact at `w_2 = 2 r / sqrt 5 - c`. Each end face has already taken `2 w` of the edge's
+/// length at height `w`, so each end gives back `W = 2 int_0^w2 w (r - 2 w - sqrt(r^2 - (w +
+/// c)^2)) dw`, whose antiderivative is closed: `int (s - c) sqrt(r^2 - s^2) ds = -(r^2 -
+/// s^2)^(3/2) / 3 - c (s sqrt(r^2 - s^2) / 2 + r^2 asin(s / r) / 2)`, `s = w + c`. At R2:
+/// 0.257838519 mm² a millimetre, W = 0.0270733215 mm³.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn round_off_chamfer_lower_edge(r: f64, length: f64) -> f64 {
+    let s5 = 5.0_f64.sqrt();
+    let section = r * r * ((s5 - 1.0) / 2.0 - det::atan(2.0) / 2.0);
+    let c = r * (s5 - 1.0) / 2.0;
+    let w2 = 2.0 * r / s5 - c;
+    let f = |s: f64| {
+        let root = (r * r - s * s).sqrt();
+        -det::powi(root, 3) / 3.0 - c * (s * root / 2.0 + r * r * det::asin(s / r) / 2.0)
+    };
+    let ends = 2.0 * ((r * w2 * w2 / 2.0 - 2.0 * det::powi(w2, 3) / 3.0) - (f(c + w2) - f(c)));
+    section * length - 2.0 * ends
+}
+
+/// SolidCraft #24996: rounds of one radius on the chamfer's lower edge either side of a notch
+/// narrower than the run-on its blends' surfaces trace past their ends (half each edge's length)
+/// lie on one cylinder: each round's run-on overlaps the other round, and in one merge both cut
+/// the side chamfer at the notch along the same curve (a bare status 1001 before). Neither round
+/// reaches the other, so they are built in turns: each takes off its closed form, and both what
+/// the two take off apart.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn rounds_either_side_of_a_notch_in_one_chamfered_edge_build() {
+    all_fixes();
+    // at R2 the section and each end's give-back, against the quadrature above
+    let one = round_off_chamfer_lower_edge(2.0, 1.0);
+    let section = round_off_chamfer_lower_edge(2.0, 2.0) - one;
+    assert!(
+        (section - 0.257_838_519_411_398_8).abs() < 1e-12,
+        "{section}"
+    );
+    assert!(
+        ((section - one) / 2.0 - 0.027_073_321_465_7).abs() < 1e-10,
+        "{one}"
+    );
+    for gap in [4.8, 8.0] {
+        let length = 30.0 - gap / 2.0;
+        let mid = (30.0 + gap / 2.0) / 2.0;
+        let part = chamfered_notch(gap);
+        let before = volume(&part);
+        let edges = [
+            edge_at(&part, [-mid, 20.0, 23.0]),
+            edge_at(&part, [mid, 20.0, 23.0]),
+        ];
+        for picked in [&edges[..1], &edges[..]] {
+            let c = part.copy().unwrap();
+            let made = blend(&c, Blend::Round, picked, &[2.0], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("gap {gap}, {} rounds: {e:?}", picked.len()));
+            // The rounds' faces: each within its band (between the side, 2 below the edge, and
+            // the chamfer's contact, 1.236 in and 0.553 up), together spanning each edge. A
+            // round made after the other may be split where the later one's run-on ends on it
+            // (one surface), as two separate fillets on main are; no face is made elsewhere.
+            let (kk, read) = kernel_copy(&c);
+            // the ball's centre (18, 23 - c), c = sqrt 5 - 1; the chamfer's normal (0, 1, 2) / sqrt 5
+            let s5 = 5.0_f64.sqrt();
+            let (low_z, eps) = (23.0 - (s5 - 1.0), 1e-6);
+            let (contact_y, contact_z) = (18.0 + 2.0 / s5, low_z + 4.0 / s5);
+            let mut spans: Vec<[f64; 2]> = Vec::new();
+            for &f in &made.made {
+                let face = read.face_list()[f];
+                let bb = face_bounding_box(&kk, &read, face, true).unwrap();
+                let (lo, hi) = (bb.min(), bb.max());
+                assert!(
+                    lo.y > contact_y - eps
+                        && hi.y < 20.0 + eps
+                        && lo.z > low_z - eps
+                        && hi.z < contact_z + eps,
+                    "gap {gap}: a made face off the rounds' bands: {lo:?} .. {hi:?}"
+                );
+                spans.push([lo.x, hi.x]);
+            }
+            let covered = |from: f64, to: f64| {
+                let mut x = from;
+                let mut sorted = spans.clone();
+                sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                for [a, b] in sorted {
+                    if a <= x + eps && b > x {
+                        x = b;
+                    }
+                }
+                x >= to - eps
+            };
+            assert!(covered(-30.0, -gap / 2.0), "gap {gap}: {spans:?}");
+            if picked.len() == 2 {
+                assert!(covered(gap / 2.0, 30.0), "gap {gap}: {spans:?}");
+            }
+            assert!(c.check(CheckLevel::All).unwrap().is_valid(), "gap {gap}");
+            let want = picked.len() as f64 * round_off_chamfer_lower_edge(2.0, length);
+            let took = before - volume(&c);
+            assert!(
+                (took - want).abs() < 1e-6,
+                "gap {gap}, {} rounds: took {took}, want {want}",
+                picked.len()
+            );
+        }
+    }
+}
+
+/// The roof of SolidCraft #21345: a 10 high prism on the hexagon (-45, 0) (45, 0) (45, 13)
+/// (w, 70) (-w, 70) (-45, 13), its two slopes converging onto a cap 2w wide at y = 70 (a
+/// pentagon for w = 0), with the four edges along its slopes.
+fn roof(w: f64) -> (Body, Vec<usize>) {
+    let mut corners = vec![
+        (-45.0, 0.0),
+        (45.0, 0.0),
+        (45.0, 13.0),
+        (w, 70.0),
+        (-w, 70.0),
+        (-45.0, 13.0),
+    ];
+    corners.dedup();
+    let n = corners.len();
+    let sides: Vec<Curve> = (0..n)
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % n]);
+            Curve::Line {
+                start: [a.0, a.1, 0.0],
+                end: [b.0, b.1, 0.0],
+            }
+        })
+        .collect();
+    let body = extrude(
+        &sides,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let edges = [(-1.0, 0.0), (-1.0, 10.0), (1.0, 0.0), (1.0, 10.0)]
+        .iter()
+        .map(|&(s, z)| edge_at(&body, [s * (45.0 + w) / 2.0, 41.5, z]))
+        .collect();
+    (body, edges)
+}
+
+/// The length of the roof's slope from (45, 13) to (w, 70).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn roof_slope(w: f64) -> f64 {
+    ((45.0 - w) * (45.0 - w) + 57.0 * 57.0).sqrt()
+}
+
+/// Rounds on the roof's slopes, whose cap is 2w = 0.0158 wide (the issue's): each rail runs on
+/// past its edge's end onto the cap, and the two first meet at the cap's middle (0, 70), at the
+/// radius w cos(theta) = 57 w / hypot(45 - w, 57) = 0.0061957732, the distance from that point to
+/// either slope. Every size above it is refused as the bands overlap, naming that size; it
+/// builds (0.0062 built on main, 0.0063 did not). Main named 0.905673 at 2, where its stations
+/// along the edges last overlapped, and no size at 0.9 and below. A wide cap (w = 2) names its
+/// own 2 cos(theta) = 1.59663 at 3, which also builds; and a hair below the issue's size, 0.006,
+/// builds as on main, giving up the closed form 4 L r^2 (1 - pi/4) for the slopes' length L.
+#[test]
+fn rounds_converging_onto_a_hair_thin_cap_name_the_size_their_bands_meet_at() {
+    all_fixes();
+    let meet = |w: f64| 57.0 * w / roof_slope(w);
+    let thin = 45.0 * 0.01 / 57.01;
+    assert!((meet(thin) - 0.006_195_773_2).abs() < 1e-10);
+    for (w, radii) in [(thin, &[2.0, 0.9, 0.5, 0.1, 0.01][..]), (2.0, &[3.0][..])] {
+        let (body, edges) = roof(w);
+        let fit = meet(w);
+        let mut named = Vec::new();
+        for &r in radii {
+            let c = body.copy().unwrap();
+            let before = volume(&c);
+            match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
+                Err(Error::TooLarge {
+                    size,
+                    kind: FitKind::Radius,
+                    why: Some(RoomReason::BandsOverlap),
+                    ..
+                }) => {
+                    assert!(
+                        (size - fit).abs() <= 1e-6 * fit,
+                        "w {w} r {r}: {size} vs {fit}"
+                    );
+                    named.push(size);
+                }
+                other => panic!("w {w} r {r}: {other:?}"),
+            }
+            assert_eq!(volume(&c).to_bits(), before.to_bits(), "w {w} r {r}");
+        }
+        for size in &named {
+            assert!((size - named[0]).abs() <= 1e-9 * fit, "w {w}: {named:?}");
+        }
+        let c = body.copy().unwrap();
+        blend(&c, Blend::Round, &edges, &[named[0]], &[], Corners::Filled).unwrap();
+        assert!(c.check(CheckLevel::All).unwrap().is_valid(), "w {w}");
+        assert!(volume(&c) < volume(&body), "w {w}");
+    }
+    let (body, edges) = roof(thin);
+    let c = body.copy().unwrap();
+    blend(&c, Blend::Round, &edges, &[0.006], &[], Corners::Filled).unwrap();
+    assert!(c.check(CheckLevel::All).unwrap().is_valid());
+    let removed = volume(&body) - volume(&c);
+    let closed = 4.0 * roof_slope(thin) * 0.006 * 0.006 * (1.0 - std::f64::consts::FRAC_PI_4);
+    assert!(
+        (removed - closed).abs() < 0.01 * closed,
+        "{removed} vs {closed}"
+    );
+}
+
+/// The issue's control: the slopes meet at an apex (a pentagon), and rounds of 2 on them build
+/// (11 faces), their edges sharing the apex.
+#[test]
+fn rounds_meeting_at_a_roof_apex_build() {
+    all_fixes();
+    let (body, edges) = roof(0.0);
+    let c = body.copy().unwrap();
+    blend(&c, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
+    assert!(c.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(kernel_copy(&c).1.face_list().len(), 11);
+    let v = volume(&c);
+    assert!((v - 37_100.642).abs() < 1e-3, "{v}");
+}
+
+/// The issue's roof with its two cap edges rounded too. The slopes' rails now meet the caps'
+/// rounds before they run on to the cap, so the cap's middle is no limit: 0.016 builds, and a
+/// refusal of all six together (0.02) names no size below it. At 0.5 ops rounds the slopes in a
+/// pass of their own, where the cap edges are sharp, and names the size that pass allows; it
+/// builds.
+#[test]
+fn rounds_converging_onto_a_rounded_cap_name_no_size_below_one_that_builds() {
+    all_fixes();
+    let (body, mut edges) = roof(45.0 * 0.01 / 57.01);
+    edges.push(edge_at(&body, [0.0, 70.0, 0.0]));
+    edges.push(edge_at(&body, [0.0, 70.0, 10.0]));
+    let builds = 0.016;
+    let c = body.copy().unwrap();
+    blend(&c, Blend::Round, &edges, &[builds], &[], Corners::Filled).unwrap();
+    assert!(c.check(CheckLevel::All).unwrap().is_valid());
+    for r in [0.02, 0.5] {
+        let c = body.copy().unwrap();
+        match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
+            Err(Error::NoRoom) => {}
+            Err(Error::TooLarge { size, .. }) => {
+                assert!(r > 0.1 || size >= builds, "r {r}: {size}");
+                let c = body.copy().unwrap();
+                blend(&c, Blend::Round, &edges, &[size], &[], Corners::Filled).unwrap();
+                assert!(
+                    c.check(CheckLevel::All).unwrap().is_valid(),
+                    "r {r}: {size}"
+                );
+            }
+            other => panic!("r {r}: {other:?}"),
+        }
+    }
+}
+
+/// A disc r 20, 10 high, with a boss r 10, 1 high, on top and a bore r 6 through both, and the
+/// edges at the boss wall's foot and top.
+fn boss_on_disc() -> (Body, Vec<usize>) {
+    let disc = make_cylinder([0.0; 3], 20.0, 10.0).unwrap();
+    let boss = make_cylinder([0.0, 0.0, 10.0], 10.0, 1.0).unwrap();
+    let joined = boolean(disc, boss, BooleanOp::Union).unwrap().unwrap();
+    let bore = make_cylinder([0.0; 3], 6.0, 11.0).unwrap();
+    let part = boolean(joined, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let edges = vec![
+        edge_at(&part, [0.0, -10.0, 10.0]),
+        edge_at(&part, [0.0, -10.0, 11.0]),
+    ];
+    (part, edges)
+}
+
+/// Both rounds of the 1 high boss wall at once: their bands on the wall meet at r 0.5. From
+/// there to the wall's height they are refused naming 0.5; at the wall's height each rail lies
+/// on the other round's edge, and the two are still refused, not built as an open body.
+#[test]
+fn rounds_as_high_as_a_boss_wall_on_both_its_edges_are_refused() {
+    all_fixes();
+    let (part, edges) = boss_on_disc();
+    let c = part.copy().unwrap();
+    blend(&c, Blend::Round, &edges, &[0.5], &[], Corners::Filled).unwrap();
+    assert!(c.check(CheckLevel::All).unwrap().is_valid());
+    for r in [0.6, 0.99, 0.999_99] {
+        let c = part.copy().unwrap();
+        match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
+            Err(Error::TooLarge {
+                size,
+                why: Some(RoomReason::BandsOverlap),
+                ..
+            }) if (size - 0.5).abs() < 1e-9 => {}
+            other => panic!("{r}: {other:?}"),
+        }
+    }
+    for r in [1.0, 1.000_01] {
+        let c = part.copy().unwrap();
+        match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
+            Err(
+                Error::NoRoom
+                | Error::TooLarge {
+                    why: Some(RoomReason::BandsOverlap),
+                    ..
+                },
+            ) => {}
+            other => panic!("{r}: {other:?}"),
+        }
+    }
+}
+
+/// SolidCraft #19967's block, 5 tall: a tangent chain (the wall x = 4.5 and the arc r 4.5 on to
+/// `P`) and the V edge from `Q` to the origin, with a 0.687 wall `PQ` between them, and the
+/// mirror image on the left. Returns the part and the bottom edges of the chain and of the V.
+fn notched_arc_block() -> (Body, [usize; 3]) {
+    let p: [f64; 2] = [3.995_872_981_732_775, 2.069_540_797_824_006];
+    let q = [3.325_878_449_210_181, 2.222_280_932_078_408_7];
+    // the arc's sweep, from (4.5, 0) to `P`
+    let tp = 0.477_880_275_986_251_27;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let arc = |start: f64| Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 4.5,
+        start,
+        end: start + tp,
+    };
+    let profile = vec![
+        line([2.5, -5.0], [2.5, -4.0]),
+        line([2.5, -4.0], [3.7, -2.8]),
+        line([3.7, -2.8], [4.5, -2.8]),
+        line([4.5, -2.8], [4.5, 0.0]),
+        arc(0.0),
+        line(p, q),
+        line(q, [0.0, 0.0]),
+        line([0.0, 0.0], [-q[0], q[1]]),
+        line([-q[0], q[1]], [-p[0], p[1]]),
+        arc(core::f64::consts::PI - tp),
+        line([-4.5, 0.0], [-4.5, -2.8]),
+        line([-4.5, -2.8], [-3.7, -2.8]),
+        line([-3.7, -2.8], [-2.5, -4.0]),
+        line([-2.5, -4.0], [-2.5, -5.0]),
+        line([-2.5, -5.0], [2.5, -5.0]),
+    ];
+    let part = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        5.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let edges = [
+        [4.5, -1.4, 0.0],
+        [4.372_152_125_543_98, 1.065_028_540_040_715, 0.0],
+        [2.660_702_759_368_145, 1.777_824_745_662_727, 0.0],
+    ]
+    .map(|at| edge_at(&part, at));
+    (part, edges)
+}
+
+/// SolidCraft #19967 case 4: chamfering the chain and the V edge of [`notched_arc_block`] in
+/// one feature. From about 0.26 the V's band, near its end `Q`, runs inside the arc's near its
+/// end `P`, and the arc's inside the V's: no corner trims them, as the wall `PQ` between them
+/// is not chamfered. Each chamfer's edge stays whole while the other is cut, so the two built
+/// one after the other, in either order, take off what both do, and one feature gives that body.
+#[test]
+fn chamfers_overlapping_near_free_ends_build_as_two_features_do() {
+    all_fixes();
+    let chamfer = |b: &Body, edges: &[usize], d: f64| {
+        blend(b, Blend::Chamfer, edges, &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{edges:?} at {d}: {e:?}"));
+    };
+    let v_at = [2.660_702_759_368_145, 1.777_824_745_662_727, 0.0];
+    let chain_at = [
+        [4.5, -1.4, 0.0],
+        [4.372_152_125_543_98, 1.065_028_540_040_715, 0.0],
+    ];
+    for d in [0.25, 0.4, 0.5] {
+        let (part, [wall, arc, v]) = notched_arc_block();
+        let one = part.copy().unwrap();
+        chamfer(&one, &[wall, arc, v], d);
+        assert!(one.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        // the chain first, then the V on what it left
+        let chain_first = part.copy().unwrap();
+        chamfer(&chain_first, &[wall, arc], d);
+        let v_then = edge_at(&chain_first, v_at);
+        chamfer(&chain_first, &[v_then], d);
+        assert!(
+            rel(volume(&chain_first), volume(&one)) < 1e-10,
+            "{d}: {} against {}",
+            volume(&chain_first),
+            volume(&one)
+        );
+        assert_eq!(chain_first.counts().unwrap(), one.counts().unwrap(), "{d}");
+        // and the other way round, below the size at which the V's bevel reaches `P`
+        if d < 0.49 {
+            let v_first = part.copy().unwrap();
+            chamfer(&v_first, &[v], d);
+            let then = chain_at.map(|at| edge_at(&v_first, at));
+            chamfer(&v_first, &then, d);
+            assert!(
+                rel(volume(&v_first), volume(&one)) < 1e-10,
+                "{d}: {} against {}",
+                volume(&v_first),
+                volume(&one)
+            );
+        }
+    }
+    // rounds are refused there as before
+    let (part, [wall, arc, v]) = notched_arc_block();
+    match blend(
+        &part,
+        Blend::Round,
+        &[wall, arc, v],
+        &[0.4],
+        &[],
+        Corners::Filled,
+    ) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::BandsOverlap),
+            ..
+        }) => {}
+        other => panic!("round 0.4: {other:?}"),
+    }
+    // and a chamfer whose turns would cut into each other's edges
+    let refused = blend(
+        &part,
+        Blend::Chamfer,
+        &[wall, arc, v],
+        &[1.2],
+        &[],
+        Corners::Filled,
+    );
+    assert!(
+        matches!(refused, Err(Error::TooLarge { .. } | Error::NoRoom)),
+        "chamfer 1.2 refused as too large"
+    );
 }

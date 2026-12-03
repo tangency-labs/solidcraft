@@ -4,7 +4,7 @@
 //! a file picker, and the outcome is taken up as running the command here would have left it.
 
 use serde_json::Value;
-use solidcraft_engine::Session;
+use solidcraft_engine::{EngineError, Session};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use crate::SolveApp;
@@ -12,7 +12,7 @@ use crate::SolveApp;
 /// A save being written on a worker thread.
 pub struct Saving {
     command: &'static str,
-    done: std::sync::mpsc::Receiver<(Session, Result<Value, String>, bool)>,
+    done: Receiver<(Session, solidcraft_engine::Result<Value>)>,
     /// How far the file is written, and its Cancel: until the file is replaced, a cancelled save
     /// leaves the file and its backup as they were, and the design unsaved.
     pub(crate) progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
@@ -70,8 +70,14 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
     }
     // The window's saves keep the bodies' display meshes, so a file browser can show the model
     // in 3D (Quick Look on macOS, #19328). An explicit `preview` wins.
+    // The window's saves compress the saved model at the design's own level, else as Preferences
+    // says, or as the organization's policy set that preference (#19988). An explicit
+    // `cache_level` wins. Nothing is shown.
+    let level =
+        solidcraft_engine::io::saved_model_level(None, app.session.doc.metadata.cache_level(), Some(app.preferences.saved_model_compression.level()));
     if let Some(given) = params.as_object_mut() {
         given.entry("preview").or_insert(Value::Bool(true));
+        given.entry("cache_level").or_insert(Value::from(level));
     }
     if app.services.persist_design.is_some() {
         return match start_host(app, command, params, None, None) {
@@ -96,18 +102,18 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         let job = std::thread::Builder::new().name("save".into()).spawn(move || {
-            let r = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
-            // A cancelled save is the engine's cancellation, not an error: carry it as such
-            // rather than reading the message again (the panel's outcome depends on it).
-            let cancelled = matches!(&r, Err(solidcraft_engine::EngineError::Cancelled(_)));
-            let r = r.map_err(|e| e.to_string());
-            let _ = tx.send((copy, r, cancelled));
+            let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
+            let _ = tx.send((copy, result));
         });
         if job.is_ok() {
             app.saving = Some(Saving { command, done: rx, progress });
             return true;
         }
-        // No thread to write on: save here, as before.
+        // No worker could start: check before the synchronous save so it can still offer a copy.
+        if command == "file.save" && params.get("overwrite").and_then(Value::as_bool) != Some(true) && app.session.disk_changed() {
+            app.disk_prompt = true;
+            return false;
+        }
     }
     let r = app.run(command, params);
     offer_container(app, &r);
@@ -237,13 +243,24 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
     };
     let Some(Saving { command, .. }) = app.saving.take() else { return };
     let (r, cancelled) = match outcome {
-        Some((copy, Ok(v), _)) => {
+        Some((copy, Ok(v))) => {
             let previous = app.session.path.clone();
             app.session.adopt_save(&copy);
             crate::control::post_design_saved(app, &copy.document_id, previous);
             (Ok(v), false)
         }
-        Some((_, Err(e), cancelled)) => (Err(e), cancelled),
+        // Checking the bytes can take time on a synced drive. The worker asks here only for
+        // the interactive Save of the design still on screen. A close waits for the answer.
+        Some((copy, Err(EngineError::FileChangedOnDisk(path))))
+            if command == "file.save"
+                && app.session.uid == copy.uid
+                && app.session.document_id == copy.document_id
+                && app.session.path.as_deref() == Some(path.as_str()) =>
+        {
+            app.disk_prompt = true;
+            return;
+        }
+        Some((_, Err(e))) => (Err(e.to_string()), matches!(e, EngineError::Cancelled(_))),
         None => (Err(format!("{command}: the save stopped")), false),
     };
     let outcome = match &r {
@@ -617,6 +634,46 @@ mod tests {
         assert!(!saved(&mut h, "Plain.sc", json!({"preview": false})));
     }
 
+    /// #19988: the window's saves compress the saved model as "Saved model compression" says, a
+    /// `cache_level` given to the save wins over it, and no save says anything about compression.
+    #[test]
+    fn window_saves_compress_the_saved_model_as_the_preference_says() {
+        use crate::prefs::SavedModelCompression as Compression;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for i in 0..12 {
+            h.app.run("solid.box", json!({"length": 10 + i, "width": 20, "height": 5, "corner": [40 * i, 0, 0], "operation": "new"})).unwrap();
+        }
+        h.frames(2);
+        let saved = |h: &mut crate::scenario::Harness, name: &str, choice: Compression, extra: Value| {
+            h.app.preferences.saved_model_compression = choice;
+            let path = h.dir.join(name);
+            let mut params = json!({"path": path.to_string_lossy()});
+            if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                params.extend(extra.clone());
+            }
+            super::start(&mut h.app, "file.save_as", params);
+            super::tick(&mut h.app, true);
+            let said = h.app.status.as_ref().map(|status| status.0.to_lowercase()).unwrap_or_default();
+            assert!(!said.contains("compress") && !said.contains("level"), "{said}");
+            assert!(h.app.dialog.is_none(), "a save asks nothing");
+            std::fs::metadata(&path).unwrap().len()
+        };
+        let fastest = saved(&mut h, "Part a.sc", Compression::Fastest, json!({}));
+        let balanced = saved(&mut h, "Part b.sc", Compression::Balanced, json!({}));
+        let smallest = saved(&mut h, "Part c.sc", Compression::Smallest, json!({}));
+        assert!(fastest > balanced && balanced >= smallest, "{fastest} {balanced} {smallest}");
+        let asked = saved(&mut h, "Part d.sc", Compression::Smallest, json!({"cache_level": 1}));
+        assert!(asked > balanced, "the save's own level wins: {asked} against {balanced}");
+        // A design with a level of its own keeps it whatever the preference says, and a save
+        // that names a level still wins.
+        h.app.run("document.metadata.set", json!({"key": "cache_level", "value": 1})).unwrap();
+        let own = saved(&mut h, "Part e.sc", Compression::Smallest, json!({}));
+        assert!(own > balanced, "the design's own level, not the preference: {own} against {balanced}");
+        let over = saved(&mut h, "Part f.sc", Compression::Fastest, json!({"cache_level": 9}));
+        assert!(over < own, "the save's own level wins over the design's: {over} against {own}");
+    }
+
     /// #6003: an agent's `engine.script` that arrives while the window's Save is being written
     /// waits for the save, as the other design-changing requests do, and runs after it: the
     /// file has the design as it was when Save was pressed, and the script's change is left
@@ -639,7 +696,7 @@ mod tests {
         h.app.drain_control(&h.ctx);
         assert!(reply.try_recv().is_err(), "held while the save is written");
         assert_eq!(h.app.session.doc.features.len(), 1);
-        finish.send((copy, Ok(json!({})), false)).unwrap();
+        finish.send((copy, Ok(json!({})))).unwrap();
         super::tick(&mut h.app, false);
         assert!(h.app.saving.is_none() && !h.app.session.is_dirty());
         h.app.drain_control(&h.ctx);
@@ -662,11 +719,31 @@ mod tests {
         h.app.saving = Some(super::Saving { command: "file.save_as", done, progress: Default::default() });
         // A change that reaches the session past the window's guards.
         h.app.session.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
-        finish.send((copy, Ok(json!({})), false)).unwrap();
+        finish.send((copy, Ok(json!({})))).unwrap();
         super::tick(&mut h.app, false);
         assert_eq!(h.app.session.path.as_deref(), path.to_str());
         assert_eq!(h.app.session.doc.name, "Plate");
         assert!(h.app.session.is_dirty(), "the sphere is not in the file");
+    }
+
+    #[test]
+    fn closing_a_design_waits_for_the_save_workers_overwrite_prompt() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("Part.sc");
+        h.app.run("file.save_as", json!({"path": path})).unwrap();
+        h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
+        std::fs::write(&path, b"other writer").unwrap();
+        crate::documents::close(&mut h.app, 0, false);
+        crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::Save);
+        assert!(h.app.saving.is_some() && !h.app.disk_prompt);
+        super::tick(&mut h.app, true);
+        assert!(h.app.disk_prompt && crate::documents::saving_to_close(&h.app));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other writer");
+        crate::open_elsewhere::answer_disk(&mut h.app, crate::open_elsewhere::DiskAnswer::Overwrite);
+        super::tick(&mut h.app, true);
+        assert!(h.app.session.path.is_none(), "the saved tab has closed");
+        let saved = std::fs::read(path).unwrap();
+        assert_eq!(solidcraft_engine::io::read_design(&saved).unwrap().features.len(), 1);
     }
 
     /// #3044: Save writes on a worker while the window keeps drawing; the design waits (commands
@@ -759,7 +836,7 @@ mod tests {
         };
         assert_eq!(shown(&h), Some(solidcraft_ui_text::tr_by_id("operations.cancelling").to_string()), "drawn while it stops");
         // The worker stops before replacing the file: cancelled, not an error, still unsaved.
-        finish.send((h.app.session.scratch(), Err(format!("{}: save cancelled", path.display())), true)).unwrap();
+        finish.send((h.app.session.scratch(), Err(solidcraft_engine::EngineError::Cancelled("file.save_as".into())))).unwrap();
         super::tick(&mut h.app, false);
         assert!(h.app.saving.is_none() && h.app.session.is_dirty() && !path.exists());
         assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| !error), "{:?}", h.app.status);
