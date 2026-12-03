@@ -2397,7 +2397,7 @@ fn planar_sides(
         top.push(c.ends(k)?.start);
     }
     let corner = |pts: &[Point3], i: usize| pts.get(i % n0).copied();
-    let mut walls = Vec::with_capacity(n0);
+    let mut walls = Vec::new();
     let mut shared_edge = false;
     let mut triangular_wall = false;
     for i in 0..n0 {
