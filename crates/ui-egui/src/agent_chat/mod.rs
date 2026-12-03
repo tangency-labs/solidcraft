@@ -1702,6 +1702,8 @@ pub fn shutdown(app: &mut SolveApp) {
     end_turn(app);
     app.agent_chat.disconnect_document(&mut app.session, true);
     crate::documents::disconnect_background_chats(app, true);
+    #[cfg(not(target_arch = "wasm32"))]
+    process::finish_cleanups();
 }
 
 /// Mark the origin only for this synchronous dispatch on a specific conversation and session
