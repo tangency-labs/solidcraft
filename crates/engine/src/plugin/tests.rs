@@ -617,6 +617,23 @@ fn failing_shell(suppressed: bool) -> Value {
     json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
 }
 
+/// A `sketch.edit` for a sketch that is not there first closes the open sketch, as it does from a
+/// script, then fails. The plugin's run goes on and keeps that exit (#25682).
+#[test]
+fn a_failed_sketch_edit_keeps_the_exit_of_the_sketch_it_closed() {
+    let mut session = Session::default();
+    session.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
+    let base = session.active_sketch.unwrap();
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    let refused = host.run_command("sketch.edit", &json!({"sketch": "Nope"}));
+    assert!(matches!(&refused, Err(HostError::CommandFailed { .. })), "{refused:?}");
+    assert_eq!(host.transaction.as_ref().unwrap().active_sketch, None, "the sketch stays closed");
+    assert_eq!(host.sketch_exits, vec![Some(base)]);
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.active_sketch, None);
+}
+
 /// A feature that fails to compute comes back in the command's reply, as it does from a script,
 /// and the run goes on (#24815). The run may not commit while that feature still fails.
 #[test]

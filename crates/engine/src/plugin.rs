@@ -1322,9 +1322,16 @@ impl PluginHost for SolidCraftHost {
         s.plugin_state.ui_caller = ui_caller;
         let refused_path = solidcraft_io::vfs::refused_paths() != refused_paths;
         if reply.is_err() {
-            // The failed command left the sketch as it was: a sketch it closed before failing is
-            // open again, so its exit must not be published when the run commits.
-            s.sketch_finish_events.retain(|event| event.sequence <= finish_sequence);
+            // A failed command restores the session as it was once its edit started. A sketch
+            // closed by that start (`sketch.edit` closes the open one first) stays closed; one the
+            // command closed itself is open again, so that exit is dropped.
+            let open = s.active_sketch;
+            s.sketch_finish_events
+                .retain(|event| event.sequence <= finish_sequence || event.domain != crate::SketchDomain::Model || Some(event.sketch) != open);
+        }
+        // The plugin goes on after a command's own error, so the exits stay with the run.
+        for event in s.sketch_finish_events.iter().filter(|event| event.sequence > finish_sequence && event.domain == crate::SketchDomain::Model) {
+            self.sketch_exits.push(Some(event.sketch));
         }
         let reply = reply.map_err(|e| command_error(name, e, refused_path))?;
         // A linked design the plugin brought in (any link its file or design command added or
@@ -1338,9 +1345,6 @@ impl PluginHost for SolidCraftHost {
             }
         }
         let camera_after = s.camera;
-        for event in s.sketch_finish_events.iter().filter(|event| event.sequence > finish_sequence && event.domain == crate::SketchDomain::Model) {
-            self.sketch_exits.push(Some(event.sketch));
-        }
         if matches!(name, "sketch.finish" | "sketch.cancel") {
             self.sketch_exits.push(reply.get("sketch").and_then(Value::as_u64));
         }
