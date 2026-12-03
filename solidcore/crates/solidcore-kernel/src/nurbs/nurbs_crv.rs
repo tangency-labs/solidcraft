@@ -2341,7 +2341,7 @@ pub(crate) fn crv_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, 
 ///
 /// Not upstream.
 #[must_use]
-pub(crate) fn crv_piece_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
+pub fn crv_piece_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
     let (p, n) = (cur.degree(), cur.n());
     let knots = cur.knots();
     nonempty_spans(knots, p, n)?;
@@ -2782,7 +2782,7 @@ pub(crate) fn crv_point_error(cur: &Curve) -> Option<f64> {
 
 /// Whether the knot vector is clamped (its first and last `p + 1` knots equal), which
 /// Bezier extraction assumes.
-pub(crate) fn is_clamped(knots: &[f64], p: usize) -> bool {
+pub fn is_clamped(knots: &[f64], p: usize) -> bool {
     let k = p.saturating_add(1);
     let ends_equal =
         |s: Option<&[f64]>| s.is_some_and(|s| s.windows(2).all(|w| matches!(w, [a, b] if a == b)));
