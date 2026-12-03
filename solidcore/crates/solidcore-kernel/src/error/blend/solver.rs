@@ -456,7 +456,8 @@ pub enum SolverFailure {
     },
     /// A station trace's given points do not run strictly one way along the edge: the edge
     /// parameter of given point `index` does not continue past the one before it in the
-    /// trace's direction. The caller's points ([`ErrorKind::InvalidInput`]).
+    /// trace's direction by more than rounding (a span of rounding size would trace a curve of
+    /// zero length). The caller's points ([`ErrorKind::InvalidInput`]).
     StationsNotMonotone {
         /// The given point's index.
         index: usize,

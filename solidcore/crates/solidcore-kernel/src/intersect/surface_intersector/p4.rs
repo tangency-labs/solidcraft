@@ -1471,9 +1471,11 @@ fn station_anchors<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         return Err(SolidError::invalid_input(OP_DLI, "fewer than two stations"));
     };
     let sign = if s_second > s_first { 1.0 } else { -1.0 };
+    // a span of rounding size is no run along the edge: a trace over it would be zero length
+    let room = 1e-9 * leader.interval.length().abs();
     for (index, pair) in ss.windows(2).enumerate() {
         let [a, b] = pair else { continue };
-        if !is_positive((b - a) * sign) {
+        if !is_positive((b - a) * sign - room) {
             return Err(SolidError::blend_solver(
                 OP_DLI,
                 SolverFailure::StationsNotMonotone { index: index + 1 },
@@ -1525,8 +1527,12 @@ fn station_anchors<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 /// only where each foot re-solved there is within `tol` of its given one, so that the
 /// station is the seam's within the station test's tolerance; s and s + period themselves
 /// would run the stations past the closed edge's interval, where it has no extension. Where
-/// either is not found there (or its seam side not read), the stations stay as given. The two
-/// run the edge's own direction, as two seam points do. Other
+/// either is not found there (a station given twice well off the seam: a rail end on a
+/// support's own seam, which the edge's vertex is not on, #25530), the stations run one
+/// period from its own s instead, the solver taking a closed edge's s as periodic, the given
+/// points between behind it a period on; where it is not found there either (or its seam side
+/// not read), the stations stay as given. The two run the edge's own direction, as two seam
+/// points do. Other
 /// given points not both at the seam are left as they are (a trace across the seam is not
 /// taken: `StationsNotMonotone` decides it).
 ///
@@ -1572,13 +1578,91 @@ fn seam_stations<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         _ => true,
     };
     let (s0, s1) = if up { (lo, hi) } else { (hi, lo) };
+    let ends = SeamEnds {
+        ids: [id_first, id_last],
+        last: n - 1,
+        up,
+        twice,
+        tol,
+    };
+    let solved = if let Some(solved) = seam_ends(v, k, &ends, [s0, s1])? {
+        solved
+    } else {
+        // the one station given twice off the seam (a rail end on a support's seam, which the
+        // edge's vertex is not on: #25530): the stations run one period from its own s, a
+        // closed edge's leader holding a period on either side; where it is not found there
+        // either, the stations stay as given, which the monotone check refuses
+        {
+            let period = hi - lo;
+            let from = first;
+            let to = if up { first + period } else { first - period };
+            let Some(solved) = seam_ends(v, k, &ends, [from, to])? else {
+                return Ok(());
+            };
+            // the given points between, behind the first in the trace's direction, a period on
+            for (i, x) in ss.iter_mut().enumerate().take(n - 1).skip(1) {
+                let behind = if up { *x < from } else { *x > from };
+                if behind {
+                    *x = if up { *x + period } else { *x - period };
+                    if let Some(&id) = points.get(i) {
+                        let p = v.intersector_mut().point_mut(id)?;
+                        p.user_doubles[0] = *x;
+                        p.user_doubles[1] = *x;
+                    }
+                }
+            }
+            solved
+        }
+    };
+    for (id, s, slot, q) in solved {
+        *v.intersector_mut().point_mut(id)? = q;
+        if let Some(x) = ss.get_mut(slot) {
+            *x = s;
+        }
+    }
+    Ok(())
+}
+
+/// A re-solved seam end: its point id, s, slot among the stations and point.
+type SeamEnd = (TsectId, f64, usize, TsectPnt);
+
+/// What [`seam_ends`] re-solves: the first and last given points, the last's slot, the
+/// trace's direction, whether they are one station given twice, and the station test's
+/// tolerance.
+struct SeamEnds {
+    ids: [TsectId; 2],
+    last: usize,
+    up: bool,
+    twice: bool,
+    tol: f64,
+}
+
+/// The first and last given points of a closed leader re-solved at the stations `at` (first,
+/// last), each foot on the side of a support's seam its trace leaves from or arrives at
+/// ([`seam_side`]): `(id, s, slot, point)` for each. `None` where the one station given twice
+/// is not found at both with each foot within the tolerance of its given one.
+///
+/// # Errors
+///
+/// `StationNotSolved` where a seam station is not found; those of the solver.
+fn seam_ends<'s, V: IntersectorVirtuals<'s> + ?Sized>(
+    v: &mut V,
+    k: &Kernel,
+    ends: &SeamEnds,
+    at: [f64; 2],
+) -> Result<Option<Vec<SeamEnd>>> {
+    let feet = |p: &TsectPnt| [p.surface_pv[0][0][0], p.surface_pv[1][0][0]];
+    let together =
+        |a: [Point3; 2], b: [Point3; 2]| a.iter().zip(&b).all(|(x, y)| x.distance(*y) <= ends.tol);
+    let [id_first, id_last] = ends.ids;
+    let [s0, s1] = at;
     let mut solved = Vec::new();
-    for (id, s, slot) in [(id_first, s0, 0), (id_last, s1, n - 1)] {
+    for (id, s, slot) in [(id_first, s0, 0), (id_last, s1, ends.last)] {
         let p = v.intersector().point(id)?.clone();
         let mut guesses = [p.uv_pos(SrfIndex::First), p.uv_pos(SrfIndex::Second)];
         // the given point's uv tangents run along increasing s; the trace along it up the
         // edge, against it down
-        let along = if up { 1.0 } else { -1.0 };
+        let along = if ends.up { 1.0 } else { -1.0 };
         let arriving = slot != 0;
         let mut sided = Ok(());
         for (srf, guess) in [SrfIndex::First, SrfIndex::Second]
@@ -1595,12 +1679,11 @@ fn seam_stations<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             Err(e) => Err(e),
         };
         let mut q = match station {
-            Ok(Some(q)) if !twice || together(feet(&q), feet(&p)) => q,
+            Ok(Some(q)) if !ends.twice || together(feet(&q), feet(&p)) => q,
             // a stop, or an unported call, is no answer on the stations: it passes
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            // the one station given twice is not found a period on: the stations as given,
-            // left to the monotone check, as before
-            _ if twice => return Ok(()),
+            // the one station given twice is not found here
+            _ if ends.twice => return Ok(None),
             Ok(_) => {
                 return Err(SolidError::blend_solver(
                     OP_DLI,
@@ -1613,13 +1696,7 @@ fn seam_stations<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         q.curve_parameter = p.curve_parameter;
         solved.push((id, s, slot, q));
     }
-    for (id, s, slot, q) in solved {
-        *v.intersector_mut().point_mut(id)? = q;
-        if let Some(x) = ss.get_mut(slot) {
-            *x = s;
-        }
-    }
-    Ok(())
+    Ok(Some(solved))
 }
 
 /// A seam station's foot `uv` on trace surface `srf` on the side of the surface's own seam

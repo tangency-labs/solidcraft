@@ -947,7 +947,7 @@ impl SetbackFs {
         let closed = start.distance(end) <= self.curve_based.solver.approx_tol_3d;
         // a closed edge's stations run its one period, the curve as it stands
         let interval = if closed {
-            self.edge_curve()?.natural_interval()
+            self.edge_interval
         } else {
             self.reach_interval(k)?
         };
@@ -1390,14 +1390,21 @@ impl SetbackFs {
         if self.curve_based.extended.is_some() {
             return Ok(());
         }
+        if self.curve_based.original.is_none() {
+            return Err(SolidError::invalid_input(OP, "no original curve"));
+        }
+        let Some(bsc) = self.curve_based.base_b_spline_curve()? else {
+            return Ok(());
+        };
+        if let Some(periods) = self.periodic_leader(&bsc)? {
+            self.curve_based.extended = Some(periods);
+            return Ok(());
+        }
         let original = self
             .curve_based
             .original
             .as_ref()
             .ok_or_else(|| SolidError::invalid_input(OP, "no original curve"))?;
-        let Some(bsc) = self.curve_based.base_b_spline_curve()? else {
-            return Ok(());
-        };
         if original.degree()? > 1 && original.is_line(k, 5, ANALYTIC_TOL)?.is_none() {
             let ivl = original.natural_interval();
             let first = ignored(bsc.create_extended_curve(
@@ -1418,6 +1425,38 @@ impl SetbackFs {
             self.curve_based.extended = second.or(Some(first));
         }
         Ok(())
+    }
+
+    /// A closed edge's leader (#25530): the edge's curve, one period, with a period before and
+    /// one after it (`[lo − P, hi + P]`, the edge's interval `[lo, hi]` of period P), so that a
+    /// station trace round the edge from a given station anywhere on it (a rail end on a
+    /// support's own seam, which the edge's vertex is not on) runs one period on the curve
+    /// itself, and the definition's leader holds every station of it; not the curve continued
+    /// past its ends, which leaves the edge. `None` for an edge that is not closed (its ends
+    /// farther apart than the 3D tolerance), whose curve is not the edge's interval alone,
+    /// or where the copies do not join.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations and the reparameterisation.
+    fn periodic_leader(&self, curve: &BSplineCurve) -> Result<Option<BSplineCurve>> {
+        let (lo, hi) = (self.edge_interval.min(), self.edge_interval.max());
+        let period = hi - lo;
+        let natural = curve.natural_interval();
+        let snap = EFF_ZERO * (1.0 + lo.abs() + hi.abs());
+        let spans = period > snap;
+        if !spans || (natural.min() - lo).abs() > snap || (natural.max() - hi).abs() > snap {
+            return Ok(None);
+        }
+        let start = curve.evaluate_point(lo)?;
+        let end = curve.evaluate_point(hi)?;
+        if start.distance(end) > self.curve_based.solver.approx_tol_3d {
+            return Ok(None);
+        }
+        let mut before = curve.copy();
+        before.edit_parameterization(&Extent1d::from_min_max(lo - period, lo))?;
+        let mut copies = [before, curve.copy(), curve.copy()];
+        ignored(BSplineCurve::create_by_joining(&mut copies, None))
     }
 
     /// The extended edge as a B-spline curve: the leader the definition stores.
