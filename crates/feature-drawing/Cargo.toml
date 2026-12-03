@@ -1,0 +1,18 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-drawing"
+description = "SolidCraft drawing paper maths: section reach, paper gaps, stroke runs and the centre mark"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cad-values = { workspace = true }
+solidcraft-math = { workspace = true }
+solidcore-record = { workspace = true }
+solidcraft-geom = { workspace = true }
+thiserror = { workspace = true }

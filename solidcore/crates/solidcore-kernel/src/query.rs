@@ -15,10 +15,22 @@ pub mod distance_bound;
 pub mod edge;
 pub mod edge_contacts;
 pub mod edge_turn;
-#[cfg(test)]
-pub(crate) mod exact;
+#[cfg(any(test, feature = "test-support"))]
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    dead_code,
+    missing_docs,
+    reason = "test support: test code, built outside `cfg(test)` only for the unit tests of the layer crates above"
+)]
+pub mod exact;
 pub mod face;
 pub mod face_normal_angle;
+pub mod face_rise;
 mod face_surface;
 pub mod faces_continue;
 pub mod flush_contact;

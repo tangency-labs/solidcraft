@@ -7846,6 +7846,8 @@ mod tests {
             ("construct_menu_groups", json!(false), PAGE_LAYOUT),
             ("ribbon_menus_follow_hover", json!(true), PAGE_LAYOUT),
             ("ribbon_menus_skip_pinned", json!(true), PAGE_LAYOUT),
+            ("ribbon_small_icons", json!(true), PAGE_LAYOUT),
+            ("ribbon_help", json!(false), PAGE_LAYOUT),
             ("history_sketches", json!("under_feature"), PAGE_LAYOUT),
             ("history_play_button", json!(false), PAGE_LAYOUT),
             ("history_folder_kind_icon", json!(true), PAGE_LAYOUT),
@@ -12926,10 +12928,12 @@ mod tests {
         // The row is drawn where the preference exists only.
         let mut h = crate::scenario::Harness::new();
         for available in [false, true] {
-            let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
-                crate::scenario::clear_handles();
-                super::interface::windows_smooth_window_drag_row(&mut h.app, ui, available);
-            });
+            h.ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    crate::scenario::clear_handles();
+                    super::interface::windows_smooth_window_drag_row(&mut h.app, ui, available);
+                })
+                .drop_without_applying_deltas();
             assert_eq!(crate::scenario::handle_at("prefs:windows_smooth_window_drag").is_some(), available, "available: {available}");
         }
     }

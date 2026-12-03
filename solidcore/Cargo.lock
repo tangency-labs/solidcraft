@@ -198,8 +198,7 @@ dependencies = [
  "solidcore",
  "solidcore-record",
  "solidcore-ssi",
- "ssi",
- "step-export",
+ "solidcore-step-export",
 ]
 
 [[package]]
@@ -241,6 +240,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -263,13 +268,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "nurbs-grid-mesh"
-version = "0.1.0"
-dependencies = [
- "solidcore",
 ]
 
 [[package]]
@@ -425,7 +423,19 @@ version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
+ "solidcore-blend",
  "solidcore-kernel",
+ "solidcore-offset",
+ "solidcore-sweep",
+]
+
+[[package]]
+name = "solidcore-blend"
+version = "1.0.1"
+dependencies = [
+ "serde_json",
+ "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
@@ -462,10 +472,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-offset"
+version = "1.0.1"
+dependencies = [
+ "serde_json",
+ "solidcore-blend",
+ "solidcore-kernel",
+ "solidcore-sweep",
+]
+
+[[package]]
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "log",
  "serde",
  "serde_json",
  "solidcore",
@@ -489,7 +510,6 @@ name = "solidcore-ssi"
 version = "0.1.0"
 dependencies = [
  "solidcore",
- "ssi",
 ]
 
 [[package]]
@@ -500,6 +520,21 @@ dependencies = [
  "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-step-export"
+version = "0.1.0"
+dependencies = [
+ "solidcore",
+ "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-sweep"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]
@@ -528,21 +563,6 @@ dependencies = [
  "num-traits",
  "robust",
  "smallvec",
-]
-
-[[package]]
-name = "ssi"
-version = "0.1.0"
-dependencies = [
- "solidcore",
-]
-
-[[package]]
-name = "step-export"
-version = "0.1.0"
-dependencies = [
- "solidcore",
- "solidcore-record",
 ]
 
 [[package]]
