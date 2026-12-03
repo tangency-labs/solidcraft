@@ -1657,6 +1657,23 @@ fn a_shaded_drawing_opened_from_its_file_draws_no_picture_when_its_bodies_look_t
     opens_with_its_picture(&mut opened, &drawing, sheet, &before, &rows, "a feature at a time");
 }
 
+/// A turned shaded view opened from its design's file shows the picture it had, at once, and
+/// draws nothing: its kept lines and pixels are placed again through the plane it is drawn
+/// through, turned (#5624 after #17835).
+#[test]
+fn a_turned_shaded_view_opened_from_its_file_shows_its_picture_where_it_drew() {
+    let folder = crate::tests::Folder::new("sheet-pictures-turned");
+    let (mut s, sheet, view) = shaded_front([200.0, 150.0]);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": 30}}));
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let before = settled(&mut s, sheet);
+    let rows = only_picture(&before).rows.clone().unwrap();
+    run(&mut s, "file.save", json!({"path": folder.path("turned.sc")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("turned.sc")}));
+    opens_with_its_picture(&mut opened, &drawing, sheet, &before, &rows, "turned 30 degrees");
+}
+
 /// A picture the file kept shows out of date, its pixels meanwhile, and is drawn again when its
 /// bodies look otherwise (a new colour) or its sheet's dpi changed; its lines aren't drawn.
 #[test]
