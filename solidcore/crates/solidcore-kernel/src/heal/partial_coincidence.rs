@@ -2408,6 +2408,23 @@ fn try_split_hairpin(
     Ok(None)
 }
 
+/// Fast endpoint-sharing check for two edges before paying for a full B-rep rollback snapshot.
+fn edges_share_both_vertices(b: &Brep, eu_a: EdgeuseId, eu_b: EdgeuseId) -> Result<bool> {
+    let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
+        return Ok(false);
+    };
+    if e_a == e_b {
+        return Ok(false);
+    }
+    let (Some(sa), Some(ea)) = edge::start_end_vertices(b, e_a)? else {
+        return Ok(false);
+    };
+    let (Some(sb), Some(eb)) = edge::start_end_vertices(b, e_b)? else {
+        return Ok(false);
+    };
+    Ok(sa != ea && ((sa == sb && ea == eb) || (sa == eb && ea == sb)))
+}
+
 /// Scans all multi-edge faces (`edgeuses.len() >= 4`) once and applies the first certified fold on
 /// each touched face per round, returning whether any edit was performed.
 fn fold_hairpins_round(
@@ -2449,23 +2466,26 @@ fn fold_hairpins_round(
                 }
                 if eus.len() >= 4 {
                     // 1. Equal-endpoint hairpin fold (`oa == ob` mutual slit OR `oa != ob` 3-face fold).
-                    let mut bound_out = 0.0_f64;
-                    let equal_ok = try_with_rollback(k, b, 0.0, 0.0, &[f], |k, b| {
-                        if let Some(d) =
-                            try_fold_equal_pair(k, b, env, f, loop_id, eu_a, eu_b, true)?
-                        {
-                            bound_out = d;
-                            Ok(true)
-                        } else {
-                            Ok(false)
+                    if edges_share_both_vertices(b, eu_a, eu_b)? {
+                        let mut bound_out = 0.0_f64;
+                        let equal_ok = try_with_rollback(k, b, 0.0, 0.0, &[f], |k, b| {
+                            if let Some(d) =
+                                try_fold_equal_pair(k, b, env, f, loop_id, eu_a, eu_b, true)?
+                            {
+                                bound_out = d;
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        })?;
+                        if equal_ok {
+                            healed.folded_hairpins += 1;
+                            healed.largest_partial_bound =
+                                healed.largest_partial_bound.max(bound_out);
+                            any = true;
+                            edited_face = true;
+                            break;
                         }
-                    })?;
-                    if equal_ok {
-                        healed.folded_hairpins += 1;
-                        healed.largest_partial_bound = healed.largest_partial_bound.max(bound_out);
-                        any = true;
-                        edited_face = true;
-                        break;
                     }
 
                     // 2. Pinched vertex-close merge + fold.
