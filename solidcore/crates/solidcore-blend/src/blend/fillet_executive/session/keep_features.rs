@@ -60,7 +60,15 @@
 //!   crosses it nowhere, so the fork's surface intersection there found only the rail, slowly
 //!   (the tangent case). With one rim of a hole through a cylinder rounded, the other rim is
 //!   an inner loop of the outer face whose wall is the hole the round rolls on.
-//! - **The trace.** The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
+//! - **A boss on a curved face, reached exactly (#26006).** Its walls can't be continued down
+//!   along a plane's normal, so it is refused where a round reaches it. It was refused
+//!   wherever a sheet face's box met its footprint's rim's; the boxes are now only the first
+//!   test, then the face must touch the rim, its rail on the face cross it, or the round cross
+//!   the boss's own walls. A groove's floor loop on a cylinder chamfered was refused for the
+//!   island in its middle: the chamfers round the groove's ends have boxes spanning the
+//!   island's ends, 0.9 clear of them. The refusal names the curved face
+//!   ([`KeepStop::BossOnCurvedFace`]), not walls that are not upright.
+//! - **The trace.**The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
 //!   port's kernel has no message channel for a step that goes on.
 //! - **Merging on a face.** The fork's `MergeCurvesOnSurface` takes the face's surface; the
 //!   port's takes the face, whose surface no other face of these bodies shares.
@@ -74,6 +82,7 @@ use super::{invalid, FilletObject, FilletSession};
 use crate::blend::fillet_cliff_overflow::{distance_to_surface, edge_curve, plane_of, Refusal};
 use crate::blend::fillet_geom::p1::{FilletErrorType, FilletGeomType, FilletSurfaceStorage};
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, KeepStop, OverflowInput};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -91,6 +100,7 @@ use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
 use crate::query::face::p2::{curve_on_classify_cached, CurveOnClassifyCache};
 use crate::surface::surface::p2::TsectCurveType;
+use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p3::{
     delete_face, orient_trimmed_surfaces, with_kernel_callbacks, DeleteFaceOptions,
@@ -330,6 +340,9 @@ struct Feature {
     rim_curves: Vec<Curve>,
     /// A boss (its rim concave), else a cut.
     boss: bool,
+    /// A boss on a face that is not planar: its walls are not continued down (none in `walls`);
+    /// its own walls are in `tilted_walls`.
+    on_curved_face: bool,
     /// The faces carried to the round: a cut's walls in the target, a boss's continued walls in
     /// the sheet.
     walls: Vec<FaceId>,
@@ -338,6 +351,55 @@ struct Feature {
     /// A boss whose walls are not upright: its own walls in the target, which the band
     /// reaches only where the round crosses one of them (nothing is continued from it).
     tilted_walls: Vec<FaceId>,
+}
+
+/// Not the fork's (#26006): the footprint of a boss on a curved face, whose walls are not
+/// continued down.
+struct Footprint<'a> {
+    /// The body the boss stands on.
+    target: &'a Brep,
+    /// The face the footprint is an inner loop of.
+    support: FaceId,
+    /// Copies of the footprint's edges.
+    rim_curves: &'a [Curve],
+    /// Points along them, nine to a curve, their ends among them.
+    rim_points: &'a [Point3],
+}
+
+impl Footprint<'_> {
+    /// Whether `sheet_face` reaches the footprint: a point of its rim lies within `tol` of the
+    /// face's surface, or the face's rail on the support (an edge of it lying on the support's
+    /// surface) meets the rim within `tol`. Run once the face's box meets the rim's.
+    fn reached_by(&self, k: &Kernel, sheet: &Brep, sheet_face: FaceId, tol: f64) -> Result<bool> {
+        for &p in self.rim_points {
+            if distance_to_surface(k, sheet, sheet_face, p)? <= tol {
+                return Ok(true);
+            }
+        }
+        for e in face::p4::edges(sheet, sheet_face, None, false, None)? {
+            if !edge_on_surface(k, sheet, e, self.target, self.support, tol)? {
+                continue;
+            }
+            let rail = edge::curve(sheet, e)?
+                .ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?
+                .clone_for_evaluation()?;
+            let rail_ivl = edge::interval(sheet, e)?;
+            for rim in self.rim_curves {
+                let crossings = rail.global_curve_intersect::<NoObject>(
+                    k,
+                    &rail_ivl,
+                    rim,
+                    &rim.natural_interval(),
+                    tol,
+                    &CurveIntersectOptions::default(),
+                )?;
+                if !crossings.as_slice().is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Not the fork's (#22144): per sheet face, the faces its round rolls on. A round is the
@@ -589,6 +651,7 @@ fn restore_geometry_owners(b: &mut Brep, built: &GeometryOwners) -> Result<()> {
 
 /// What the refusals say.
 const NOT_UPRIGHT: &str = "Fillet Error: a boss inside a round's band, kept, whose walls are not upright to a planar face it stands on (its walls continued are not built yet)";
+const ON_CURVED_FACE: &str = "Fillet Error: a boss inside a round's band, kept, standing on a curved face (its walls continued down a curved face are not built yet)";
 const NO_ROUND: &str = "Fillet Error: a kept boss's wall continued down meets no round";
 const NOT_CLOSED: &str = "Fillet Error: a round kept round a feature does not close on the body (its rails and creases enclose no part of it)";
 const NOT_SEWN: &str =
@@ -599,6 +662,13 @@ impl FilletSession<'_> {
     fn not_upright(&mut self) -> SolidError {
         self.note_keep_refusal(FilletErrorType::NotExact, NOT_UPRIGHT);
         not_built(KeepStop::WallsNotUpright)
+    }
+
+    /// Not the fork's (#26006): the refusal of a kept boss on a curved face that a round
+    /// reaches.
+    fn boss_on_curved_face(&mut self) -> SolidError {
+        self.note_keep_refusal(FilletErrorType::NotExact, ON_CURVED_FACE);
+        not_built(KeepStop::BossOnCurvedFace)
     }
 
     /// The fork's `SmFilletExecutive::KeepFeaturesInBands` (`eb883ad`): trim the rounds in place
@@ -809,6 +879,7 @@ impl FilletSession<'_> {
                         support,
                         rim_curves,
                         boss,
+                        on_curved_face: false,
                         walls,
                         creases: Vec::new(),
                         tilted_walls: Vec::new(),
@@ -842,14 +913,15 @@ impl FilletSession<'_> {
                 };
                 if frame.is_none() {
                     // no plane to continue the walls along: judged below, only if the band
-                    // reaches it
+                    // reaches it (its own walls kept to find whether the round crosses them)
                     features.push(Feature {
                         support,
                         rim_curves,
                         boss,
+                        on_curved_face: true,
                         walls: Vec::new(),
                         creases: Vec::new(),
-                        tilted_walls: Vec::new(),
+                        tilted_walls: walls,
                     });
                     continue;
                 }
@@ -886,6 +958,7 @@ impl FilletSession<'_> {
                     support,
                     rim_curves,
                     boss,
+                    on_curved_face: false,
                     walls: swept,
                     creases: Vec::new(),
                     tilted_walls: leaning,
@@ -916,24 +989,43 @@ impl FilletSession<'_> {
             CurveOnClassifyCache::default(),
         );
         for feature in &mut features {
-            if feature.boss && feature.walls.is_empty() {
-                // a boss whose walls aren't upright: reached when its footprint's rim crosses a
-                // sheet face's box
+            if feature.on_curved_face {
+                // A boss on a curved face: its walls can't be continued down, so it is refused
+                // where a round reaches it. The boxes first: a sheet face whose box misses the
+                // footprint's rim's leaves it. Then exactly (#26006): a box can span the rim
+                // with its face well clear of it (a groove's end arc chamfered round the
+                // island's end), so the face reaches the footprint only where it touches the rim
+                // or its rail crosses it; or, the footprint inside the band, where the round
+                // crosses the boss's own walls (`tilted_walls`, below).
                 let mut rim_box = Extent3d::default();
+                let mut rim_points = Vec::new();
                 for rim_curve in &feature.rim_curves {
                     let ivl = rim_curve.natural_interval();
                     for j in 0..=8u32 {
-                        rim_box.add_point(
-                            rim_curve.evaluate_point(k, ivl.evaluate(f64::from(j) / 8.0))?,
-                        );
+                        let p = rim_curve.evaluate_point(k, ivl.evaluate(f64::from(j) / 8.0))?;
+                        rim_box.add_point(p);
+                        rim_points.push(p);
                     }
                 }
-                if sheet_boxes.iter().zip(&sheet_faces).any(|(b, &f)| {
-                    reaches(reach, f, feature.support) && !b.are_disjoint(&rim_box, on_tol)
-                }) {
-                    return Err(self.not_upright());
+                let mut near = false;
+                for (b, &f) in sheet_boxes.iter().zip(&sheet_faces) {
+                    if !reaches(reach, f, feature.support) || b.are_disjoint(&rim_box, on_tol) {
+                        continue;
+                    }
+                    near = true;
+                    let footprint = Footprint {
+                        target: &*self.objects.target,
+                        support: feature.support,
+                        rim_curves: &feature.rim_curves,
+                        rim_points: &rim_points,
+                    };
+                    if footprint.reached_by(k, sheet, f, on_tol)? {
+                        return Err(self.boss_on_curved_face());
+                    }
                 }
-                continue;
+                if !near {
+                    continue;
+                }
             }
             for wall in feature.walls.clone() {
                 let (copy, body, wall_cache) = if feature.boss {
@@ -997,7 +1089,14 @@ impl FilletSession<'_> {
             // is refused; clear of the band it is refused only if the round crosses one of its
             // own walls, a crease piece lying in both faces.
             if !feature.tilted_walls.is_empty() {
-                let refuse = |this: &mut Self| this.not_upright();
+                let on_curved_face = feature.on_curved_face;
+                let refuse = |this: &mut Self| {
+                    if on_curved_face {
+                        this.boss_on_curved_face()
+                    } else {
+                        this.not_upright()
+                    }
+                };
                 if !feature.creases.is_empty() {
                     return Err(refuse(self));
                 }
