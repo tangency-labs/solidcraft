@@ -1035,13 +1035,23 @@ fn parallel_takes_one_preselected_3d_line_then_a_planar_line() {
 /// the selection, as for any curve the tool refuses).
 #[test]
 fn a_tool_that_refuses_a_3d_line_does_not_keep_it_preselected() {
-    for cmd in ["sketch.constraint.tangent", "sketch.constraint.coincident"] {
+    // The pick is put straight into the running tool, so the per-frame stale-pick filter
+    // (`drop_gone_picks`) is what decides, not the seed: tools that refuse a 3D line drop it,
+    // Parallel and Perpendicular keep it.
+    for (cmd, kept) in [
+        ("sketch.constraint.tangent", false),
+        ("sketch.constraint.coincident", false),
+        ("sketch.constraint.parallel", true),
+        ("sketch.constraint.perpendicular", true),
+    ] {
         let (mut h, _sketch, ids) = two_skew_3d_lines("Refuse3d");
-        h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: ids[0].clone(), sketch: None }];
         h.app.start(cmd);
+        h.frames(2);
+        let Some(tool) = h.app.tool.as_mut() else { panic!("{cmd} did not start: {:?}", h.app.status) };
+        tool.picks.push(ids[0].clone());
         h.frames(3);
-        let picks = h.app.tool.as_ref().map(|t| t.picks.clone()).unwrap_or_default();
-        assert!(!picks.contains(&ids[0]), "{cmd} keeps the 3D line as a pick: {picks:?}");
+        let Some(tool) = h.app.tool.as_ref() else { panic!("{cmd} ended: {:?}", h.app.status) };
+        assert_eq!(tool.picks.contains(&ids[0]), kept, "{cmd}: picks {:?}", tool.picks);
     }
 }
 
