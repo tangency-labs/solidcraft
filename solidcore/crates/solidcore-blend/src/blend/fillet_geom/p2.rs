@@ -57,6 +57,9 @@
 //!   centre stands off the side face (the side's offset surface), the crossing ahead of the
 //!   vertex along both nearest the rails' points there, else the midpoint of those points. For
 //!   straight and circular edges on a plane between square faces it is the crossing itself.
+//!   The same rails say whether two rounds next to each other round a vertex of four edges have
+//!   a crossing beside the vertex to mitre on (`rails_cross_beside_vertex`, read by
+//!   [`crate::blend::blend_corner::end_face_mitre`]).
 //! - **Rails rolled over a smooth far edge, the whole length (#15767, solidcore-native).** A
 //!   solver's rail rolled before the trace onto the face beyond a smooth far edge of its face
 //!   (`FilletSolver::rolled_faces`, [`crate::blend::fillet_tangent_rollover`]) has its section's
@@ -2632,6 +2635,13 @@ struct RailAtVertex {
     offset: f64,
 }
 
+impl RailAtVertex {
+    /// The rail's point beside the vertex: the edge's point there moved to the rail.
+    fn at_vertex(self) -> Point3 {
+        self.point + self.binormal * self.offset
+    }
+}
+
 /// A rail's osculating circle at the vertex in a plane frame, as the generalised circle
 /// `k |X - q|^2 - 2 (X - q) . b = 0`: its point at the vertex `q`, the unit normal `b` towards
 /// its centre side, its curvature `k` (`0` for a line) and the unit direction it leaves the
@@ -2662,8 +2672,30 @@ impl PlaneRail {
 /// points at the vertex, which those rails meet at or next to.
 fn rails_crossing(rails: [RailAtVertex; 2]) -> Point3 {
     let [r0, r1] = rails;
-    let at_vertex = |r: RailAtVertex| r.point + r.binormal * r.offset;
-    let mid = (at_vertex(r0) + at_vertex(r1)) * 0.5;
+    let mid = (r0.at_vertex() + r1.at_vertex()) * 0.5;
+    let origin = r0.point;
+    let (eu, ev) = (r0.leaving, r0.binormal);
+    let to2 = |w: Vec3| Point2::new(w.dot(eu), w.dot(ev));
+    let Some(ahead) = crossings_ahead(rails) else {
+        return mid;
+    };
+    let m = to2(mid - origin);
+    let best = ahead
+        .into_iter()
+        .flatten()
+        .min_by(|a, b| a.distance(m).total_cmp(&b.distance(m)));
+    match best {
+        Some(x) => origin + eu * x.x + ev * x.y,
+        None => mid,
+    }
+}
+
+/// The crossings of two rails' osculating circles ([`rails_crossing`]) that lie ahead of the
+/// vertex along both rails, in the plane frame of the first rail (its edge's direction leaving
+/// the vertex and its direction towards the rail, from its edge's point at the vertex); `None`
+/// where a rail's offset shrinks it to a point.
+fn crossings_ahead(rails: [RailAtVertex; 2]) -> Option<[Option<Point2>; 2]> {
+    let [r0, r1] = rails;
     let origin = r0.point;
     let (eu, ev) = (r0.leaving, r0.binormal);
     let to2 = |w: Vec3| Point2::new(w.dot(eu), w.dot(ev));
@@ -2676,30 +2708,21 @@ fn rails_crossing(rails: [RailAtVertex; 2]) -> Point3 {
         }
         let leaving = to2(r.leaving) * shrink.signum();
         Some(PlaneRail {
-            q: to2(at_vertex(r) - origin),
+            q: to2(r.at_vertex() - origin),
             b: to2(r.binormal),
             k: r.curvature / shrink,
             leaving,
         })
     };
-    let (Some(p0), Some(p1)) = (plane(r0), plane(r1)) else {
-        return mid;
-    };
-    let m = to2(mid - origin);
-    let best = plane_rail_crossings(p0, p1)
-        .into_iter()
-        .flatten()
-        .filter(|x| {
+    let (p0, p1) = (plane(r0)?, plane(r1)?);
+    Some(plane_rail_crossings(p0, p1).map(|x| {
+        x.filter(|x| {
             x.x.is_finite()
                 && x.y.is_finite()
                 && (*x - p0.q).dot(p0.leaving) > 0.0
                 && (*x - p1.q).dot(p1.leaving) > 0.0
         })
-        .min_by(|a, b| a.distance(m).total_cmp(&b.distance(m)));
-    match best {
-        Some(x) => origin + eu * x.x + ev * x.y,
-        None => mid,
-    }
+    }))
 }
 
 /// The crossings of two generalised circles in the plane ([`PlaneRail`]): at most two, none
@@ -2774,14 +2797,38 @@ fn second_order_rail_guess(
 ) -> Result<Point2> {
     const OP: &str = OP_RAIL_RAIL;
     let common = face_surface(target, face, OP)?;
-    let uv_at = |srf: &Surface, p: Point3| -> Result<Point2> {
-        let domain = srf.natural_uv_domain_with_nurb(k)?;
-        let dropped = srf.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
-        if !dropped.success {
-            return Err(defect(OP, FOOT_NO_DROP));
-        }
-        Ok(dropped.result_uv)
-    };
+    let rails = rails_at_vertex(k, target, common, pairs, ends, OP)?;
+    foot_uv(k, common, rails_crossing(rails), OP)
+}
+
+/// The foot of `p` on `srf`, in its parameters.
+fn foot_uv(k: &Kernel, srf: &Surface, p: Point3, op: &'static str) -> Result<Point2> {
+    let domain = srf.natural_uv_domain_with_nurb(k)?;
+    let dropped = srf.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Err(defect(op, FOOT_NO_DROP));
+    }
+    Ok(dropped.result_uv)
+}
+
+/// The rails of two rounds on their common face (`common`, its surface) to second order at
+/// the vertex they meet at ([`RailAtVertex`]): each on its edge's own span of its curve
+/// (`ends`: the edge, its parameter at the vertex and whether it leaves the vertex forwards),
+/// offset as far as the round's centre stands off the side face, read from that face's offset
+/// surface (`pairs`: each round's solver and its rail on the common face) and taken within
+/// the common face.
+///
+/// # Errors
+/// As [`second_order_rail_guess`], at the operation `op`.
+fn rails_at_vertex(
+    k: &Kernel,
+    target: &Brep,
+    common: &Surface,
+    pairs: [(&FilletSolver, usize); 2],
+    ends: [Option<(EdgeId, f64, bool)>; 2],
+    op: &'static str,
+) -> Result<[RailAtVertex; 2]> {
+    let uv_at = |srf: &Surface, p: Point3| foot_uv(k, srf, p, op);
     let mut rails = [RailAtVertex {
         point: Point3::new(0.0, 0.0, 0.0),
         leaving: Vec3::new(0.0, 0.0, 0.0),
@@ -2790,15 +2837,15 @@ fn second_order_rail_guess(
         offset: 0.0,
     }; 2];
     for ((slot, (fs, index)), end) in rails.iter_mut().zip(pairs).zip(ends) {
-        let (e, vertex_param, from_min) = end.ok_or_else(|| defect(OP, NO_RAIL_END))?;
+        let (e, vertex_param, from_min) = end.ok_or_else(|| defect(op, NO_RAIL_END))?;
         let ivl = edge::interval(target, e)?;
         let curve =
-            edge::curve(target, e)?.ok_or_else(|| edge_without_curve_status(OP, e, SM_ERR))?;
+            edge::curve(target, e)?.ok_or_else(|| edge_without_curve_status(op, e, SM_ERR))?;
         // the span the edge runs along from the vertex (the flag picks the span that starts
         // at the parameter; an edge's curve can run on past its end, into the next edge's)
         let pv = curve.evaluate(k, vertex_param, 2, from_min, true)?;
         let (Some(&at), Some(&d1), Some(&d2)) = (pv.first(), pv.get(1), pv.get(2)) else {
-            return Err(defect(OP, SHORT_EVALUATION));
+            return Err(defect(op, SHORT_EVALUATION));
         };
         // the way the edge leaves the vertex: towards its middle
         let unit = d1.unitize()?;
@@ -2810,7 +2857,7 @@ fn second_order_rail_guess(
         };
         // the round's centre lies on the side face's offset surface: its point over the
         // vertex is the vertex moved by the offset, taken within the common face
-        let side = solver_surface(fs, usize::from(index == 0), OP)?;
+        let side = solver_surface(fs, usize::from(index == 0), op)?;
         let side_offset = side.evaluate_point(k, uv_at(side.base_surface(), at)?)? - at;
         let common_normal =
             common.evaluate_normal(k, uv_at(common, at)?, Side::Left, Side::Left)?;
@@ -2826,7 +2873,59 @@ fn second_order_rail_guess(
             offset: in_face.length(),
         };
     }
-    uv_at(common, rails_crossing(rails))
+    Ok(rails)
+}
+
+/// Whether the rails of two rounds on the face they share (`face`; `pairs`: each round's
+/// solver and its rail on that face) cross beside the vertex `vertex` their edges meet at,
+/// ahead of it along both rails: on each round's own side of the vertex, where neither round
+/// has run off its edge. Judged to second order at the vertex ([`rails_crossing`]'s rails,
+/// exact for straight and circular edges on a plane): rails that run side by side (the edges
+/// running on into each other), rails that cross only past the vertex along one of them
+/// (one round too wide for the other) or behind it along both (the face turning back at the
+/// vertex), and a rail its offset shrinks to a point, do not.
+///
+/// # Errors
+/// [`SolverFailure::SolverEdgeUseMissing`] and the set-up causes of a solver without its
+/// edge use, edge, vertex use or offset surface; those of [`second_order_rail_guess`].
+pub(crate) fn rails_cross_beside_vertex(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    pairs: [(&FilletSolver, usize); 2],
+    vertex: VertexId,
+) -> Result<bool> {
+    const OP: &str = "blend::fillet_geom::p2::rails_cross_beside_vertex";
+    let mut ends: [Option<(EdgeId, f64, bool)>; 2] = [None, None];
+    for (end, (fs, index)) in ends.iter_mut().zip(pairs) {
+        let eu = solver_edgeuse(fs, index, OP)?;
+        let e = eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP, eu))?;
+        let ivl = edge::interval(target, e)?;
+        *end = Some(rail_end_at_vertex(target, eu, e, &ivl, Some(vertex), OP)?);
+    }
+    let common = face_surface(target, Some(face), OP)?;
+    let rails = rails_at_vertex(k, target, common, pairs, ends, OP)?;
+    Ok(crossings_ahead(rails).is_some_and(|ahead| ahead.iter().any(Option::is_some)))
+}
+
+/// Where the blended edge `e` of the solver edge use `eu` meets the corner's vertex
+/// (`cp_vertex`): the edge, its parameter there (an end of `ivl`, its interval) and whether
+/// it leaves the vertex forwards.
+fn rail_end_at_vertex(
+    target: &Brep,
+    eu: EdgeuseId,
+    e: EdgeId,
+    ivl: &Extent1d,
+    cp_vertex: Option<VertexId>,
+    op: &'static str,
+) -> Result<(EdgeId, f64, bool)> {
+    let vu = eu1::vertexuse(target, eu)?
+        .ok_or_else(|| missing_set_up(op, FilletSetUp::EdgeUseVertexUse))?;
+    let pv = vertexuse_unit::vertex(target, vu)?;
+    let orient = eu1::orientation(target, eu)?;
+    let from_min = (pv == cp_vertex && orient == OrientType::Same)
+        || (pv != cp_vertex && orient == OrientType::Opposite);
+    Ok((e, if from_min { ivl.min() } else { ivl.max() }, from_min))
 }
 
 /// The surface of a target face (`pFace->GetSurface()`, dereferenced).
@@ -2980,13 +3079,8 @@ impl FilletBrep {
             let curve = edge::curve(target, e)?.ok_or_else(|| edge_without_curve(OP, e))?;
             let owner_zone_tol_3d = Some(edge::tolerance(target, e)?);
 
-            let vu = eu1::vertexuse(target, eu)?
-                .ok_or_else(|| missing_set_up(OP, FilletSetUp::EdgeUseVertexUse))?;
-            let pv = vertexuse_unit::vertex(target, vu)?;
-            let orient = eu1::orientation(target, eu)?;
-            let from_min = (pv == cp_vertex && orient == OrientType::Same)
-                || (pv != cp_vertex && orient == OrientType::Opposite);
-            let vertex_param = if from_min { ivl.min() } else { ivl.max() };
+            let at_vertex = rail_end_at_vertex(target, eu, e, &ivl, cp_vertex, OP)?;
+            let (_, vertex_param, from_min) = at_vertex;
             let offset_param = if from_min {
                 arc_length_param(
                     k,
@@ -3008,7 +3102,7 @@ impl FilletBrep {
             };
             // Not upstream (#17511): whether twice the radius runs past the edge's far end
             past_end |= offset_param < ivl.min() || offset_param > ivl.max();
-            *end = Some((e, vertex_param, from_min));
+            *end = Some(at_vertex);
             if let Some(d1) = ignore_status(curve.evaluate(k, vertex_param, 1, from_min, true))?
                 .and_then(|pv| pv.get(1).copied())
                 .and_then(|d| d.unitize().ok())
@@ -5341,6 +5435,69 @@ mod tests {
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::surface::cone::Cone;
+
+    /// Two straight rails in the plane z = 0 beside a vertex at the origin. Rail 0's edge
+    /// leaves along -x and its rail is the line y = d0. Rail 1's edge leaves along
+    /// (cos t, sin t), turned t from running straight on, and its rail is that line moved d1
+    /// to its left, the points s (cos t, sin t) + d1 (-sin t, cos t). They cross where
+    /// s sin t + d1 cos t = d0, at x = s cos t - d1 sin t: ahead of rail 1 where s > 0
+    /// (d0 > d1 cos t) and ahead of rail 0 where x < 0 (d0 cos t < d1).
+    fn straight_rails(turn_deg: f64, d0: f64, d1: f64) -> [RailAtVertex; 2] {
+        let (sin, cos) = det::sin_cos(turn_deg.to_radians());
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        [
+            RailAtVertex {
+                point: origin,
+                leaving: Vec3::new(-1.0, 0.0, 0.0),
+                binormal: Vec3::new(0.0, 1.0, 0.0),
+                curvature: 0.0,
+                offset: d0,
+            },
+            RailAtVertex {
+                point: origin,
+                leaving: Vec3::new(cos, sin, 0.0),
+                binormal: Vec3::new(-sin, cos, 0.0),
+                curvature: 0.0,
+                offset: d1,
+            },
+        ]
+    }
+
+    /// At a right angle the rails y = 1 and x = -2 cross at (-2, 1), ahead of the vertex
+    /// along both: (2, 1) in rail 0's frame (its edge's direction -x, then +y).
+    #[test]
+    fn rails_at_a_right_angle_cross_ahead_of_the_vertex() {
+        let ahead = crossings_ahead(straight_rails(90.0, 1.0, 2.0)).unwrap();
+        let [Some(x), None] = ahead else {
+            panic!("{ahead:?}")
+        };
+        // cos 90 degrees rounds to 6e-17, not 0, and the crossing is a 2 x 2 solve on it:
+        // a few rounding errors on values of size 2
+        assert!(
+            (x.x - 2.0).abs() < 1e-12 && (x.y - 1.0).abs() < 1e-12,
+            "{x:?}"
+        );
+    }
+
+    /// Turned 30 degrees with rail 0 twice as far in as rail 1: d0 cos 30 = 1.73 > d1 = 1,
+    /// so the crossing is at x = (2 - cos 30) cos 30 / sin 30 - sin 30 = 1.46 > 0, past the
+    /// vertex along rail 0 (its round has run off its edge there). Rails of equal offsets
+    /// at that turn cross ahead of both (cos 30 < 1).
+    #[test]
+    fn a_rail_too_far_in_crosses_the_other_only_past_the_vertex() {
+        let past = crossings_ahead(straight_rails(30.0, 2.0, 1.0)).unwrap();
+        assert_eq!(past, [None, None]);
+        let ahead = crossings_ahead(straight_rails(30.0, 1.0, 1.0)).unwrap();
+        assert!(ahead[0].is_some(), "{ahead:?}");
+    }
+
+    /// Edges that run straight on into each other with rails 2 and 1 in: the lines y = 2
+    /// and y = 1 never cross.
+    #[test]
+    fn rails_of_edges_running_on_with_different_offsets_never_cross() {
+        let none = crossings_ahead(straight_rails(0.0, 2.0, 1.0)).unwrap();
+        assert_eq!(none, [None, None]);
+    }
 
     #[test]
     fn an_edge_use_without_an_edge_records_the_lookup_that_failed() {
