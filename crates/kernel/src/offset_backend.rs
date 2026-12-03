@@ -382,64 +382,62 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
+    // Half each way, both skins lie `step` from the sheet and come out as offsets of the same
+    // face, so neither has a name of its own (#16784): the one behind keeps the face's.
+    let h = if symmetric { h.map(|h| behind_keeps_source(&r, b, h, step)) } else { h };
     Ok(r.with_checked_history(h, &record::counts(&[b])))
 }
 
-/// [`thicken`] half each way, with a second history over `[b, b]` that tells the two skins
-/// apart: each skin is the offset of its source face, the one on the face's normal side from
-/// operand 0 and the one behind it from operand 1. The first history gives both skins the
-/// same origin, so neither has a name of its own. `None` when a source face doesn't have one
-/// skin on each side.
-pub(crate) fn thicken_symmetric_sided(b: &Body, thickness: f64) -> Result<(Body, Option<History>)> {
-    let wall = thicken(b, thickness, true)?;
-    let sided = wall.history().cloned().and_then(|h| sided_skins(&wall, b, h, thickness.abs() / 2.0));
-    Ok((wall, sided))
-}
-
-/// `h` (over `[input]`, a symmetric thicken's) over `[input, input]`, with each skin behind
-/// its source face (against the face's normal, `distance` from it) offset from operand 1, and
-/// the edges of those skins named again from their faces.
-fn sided_skins(result: &Body, input: &Body, mut h: History, distance: f64) -> Option<History> {
+/// `h`, a symmetric thicken's history (both skins offsets of their source face), with the skin
+/// behind each source face (against its normal) recorded as that face, moved (Modified, or Split
+/// where it is in pieces), as a one-sided thicken keeps its near skin and an offset solid its
+/// moved faces; the skin in front stays its offset. `h` as it was when a skin's side can't be
+/// told or a source face lacks a skin on either side.
+fn behind_keeps_source(result: &Body, input: &Body, h: History, distance: f64) -> History {
     let chord = (input.size().max(result.size()) * 1e-3).min(distance / 8.0).max(1e-6);
-    let source = input.mesh(&crate::MeshTolerance::chord(chord)).ok()?;
-    let made = result.mesh(&crate::MeshTolerance::chord(chord)).ok()?;
+    let (Ok(source), Ok(made)) = (input.mesh(&crate::MeshTolerance::chord(chord)), result.mesh(&crate::MeshTolerance::chord(chord))) else {
+        return h;
+    };
     let at = |mesh: &solidcraft_geom::Mesh, face: usize| -> Vec<[Vec3; 3]> {
         mesh.triangles.iter().zip(&mesh.tri_face).filter(|(_, t)| **t as usize == face).filter_map(|(t, _)| mesh.tri(t)).collect()
     };
-    let mut behind = vec![false; h.faces.len()];
-    let mut sides: BTreeMap<usize, [usize; 2]> = BTreeMap::new();
-    for (i, f) in h.faces.iter().enumerate() {
-        let [FaceOrigin::Offset { operand: 0, face }] = f.origins[..] else { continue };
-        let tris = at(&made, i);
-        let p = tris.iter().max_by(|x, y| area(x).total_cmp(&area(y))).map(|[a, b, c]| (*a + *b + *c) * (1.0 / 3.0))?;
+    let side = |i: usize, face: usize| -> Option<bool> {
+        let p = at(&made, i).iter().max_by(|x, y| area(x).total_cmp(&area(y))).map(|[a, b, c]| (*a + *b + *c) * (1.0 / 3.0))?;
         let (q, [a, b, c]) = at(&source, face)
             .into_iter()
             .map(|t| (solidcraft_geom::compare::closest_on_triangle(p, t[0], t[1], t[2]), t))
             .min_by(|x, y| x.0.dist(p).total_cmp(&y.0.dist(p)))?;
-        let normal = (b - a).cross(c - a).normalized()?;
-        let side = (p - q).dot(normal);
-        if side.abs() < distance / 2.0 {
-            return None;
+        let along = (p - q).dot((b - a).cross(c - a).normalized()?);
+        (along.abs() >= distance / 2.0).then_some(along < 0.0)
+    };
+    let mut behind: Vec<Option<usize>> = vec![None; h.faces.len()];
+    let mut sides: BTreeMap<usize, [usize; 2]> = BTreeMap::new();
+    for (i, f) in h.faces.iter().enumerate() {
+        let [FaceOrigin::Offset { operand: 0, face }] = f.origins[..] else { continue };
+        let Some(back) = side(i, face) else { return h };
+        sides.entry(face).or_default()[usize::from(back)] += 1;
+        if back {
+            behind[i] = Some(face);
         }
-        behind[i] = side < 0.0;
-        sides.entry(face).or_default()[usize::from(behind[i])] += 1;
     }
     if sides.is_empty() || sides.values().any(|[front, back]| *front == 0 || *back == 0) {
-        return None;
+        return h;
     }
-    h.operands = 2;
+    let mut h = h;
     for (f, back) in h.faces.iter_mut().zip(&behind) {
-        if let ([FaceOrigin::Offset { face, .. }], true) = (&f.origins[..], *back) {
-            f.origins = vec![FaceOrigin::Offset { operand: 1, face: *face }];
+        if let Some(face) = *back {
+            let pieces = sides.get(&face).map_or(1, |[_, n]| *n);
+            f.origins = vec![FaceOrigin::Face { operand: 0, face }];
+            f.change = if pieces > 1 { Change::Split } else { Change::Modified };
         }
     }
     let faces = h.faces.clone();
     for e in &mut h.edges {
-        if e.faces.iter().any(|f| behind.get(*f).copied().unwrap_or(false)) {
+        if e.faces.iter().any(|f| behind.get(*f).is_some_and(Option::is_some)) {
             e.origins = record::meeting(&e.faces, &faces);
         }
     }
-    Some(h)
+    h
 }
 
 /// [`crate::offset_solid`] through SMLib: the closed solid `b` grown by `distance` along its
