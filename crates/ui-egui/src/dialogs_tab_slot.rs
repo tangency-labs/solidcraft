@@ -1,11 +1,12 @@
 //! Tab and Slot (`solid.tab_slot`): tabs on the edge of one plate through slots in the plate it
 //! meets at a right angle. Two plate picks and one field per row; an empty field is auto (the
 //! command's default). The command checks the values.
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::{
     SolveApp,
     dialogs::Kind,
     selection::{BODIES, SelInput, SelectionExt as _},
-    ui_kit::{BackingTooltipExt as _, action_row, checkbox, choice_row, expr_row, row},
+    tool_form::{Content, Field, Report},
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{Sel, doc::FeatureKind};
@@ -63,70 +64,77 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     })
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot, _inputs: &mut [SelInput]) -> bool {
-    choice_row(ui, "ui.tab_slot.layout", "tab_slot_layout", &mut t.layout, &["ui.tab_slot.by_count", "ui.tab_slot.by_spacing"]);
-    let mut enter = false;
-    if t.layout == 0 {
-        enter |= tipped(ui, "ui.tab_slot.count_tip", |ui| expr_row(ui, "ui.tab_slot.count", &mut t.count));
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, t: &mut TabSlot, _inputs: &mut [SelInput]) -> bool {
+    let by_count = t.layout == 0;
+    let mut clicked = false;
+    let mut fields = vec![Field::choice("tab_slot_layout", "ui.tab_slot.layout", &mut t.layout, &["ui.tab_slot.by_count", "ui.tab_slot.by_spacing"])];
+    if by_count {
+        fields.push(Field::expr("count", "ui.tab_slot.count", &mut t.count, "").with_help(tr!("ui.tab_slot.count_tip")));
     } else {
-        enter |= tipped(ui, "ui.tab_slot.spacing_tip", |ui| expr_row(ui, "ui.tab_slot.spacing", &mut t.spacing));
+        fields.push(Field::expr("spacing", "ui.tab_slot.spacing", &mut t.spacing, "").with_help(tr!("ui.tab_slot.spacing_tip")));
     }
-    enter |= tipped(ui, "ui.tab_slot.tab_width_tip", |ui| expr_row(ui, "ui.tab_slot.tab_width", &mut t.tab_width));
-    enter |= tipped(ui, "ui.tab_slot.end_distance_tip", |ui| expr_row(ui, "ui.tab_slot.end_distance", &mut t.end_distance));
-    enter |= tipped(ui, "ui.tab_slot.clearance_tip", |ui| expr_row(ui, "ui.tab_slot.clearance", &mut t.clearance));
-    enter |= tipped(ui, "ui.tab_slot.thickness_clearance_tip", |ui| expr_row(ui, "ui.tab_slot.thickness_clearance", &mut t.thickness_clearance));
-    enter |= tipped(ui, "ui.tab_slot.protrusion_tip", |ui| expr_row(ui, "ui.tab_slot.protrusion", &mut t.protrusion));
-    enter |= tipped(ui, "ui.tab_slot.tip_chamfer_tip", |ui| expr_row(ui, "ui.tab_slot.tip_chamfer", &mut t.tip_chamfer));
-    enter |= tipped(ui, "ui.tab_slot.width_jitter_tip", |ui| expr_row(ui, "ui.tab_slot.width_jitter", &mut t.width_jitter));
-    enter |= tipped(ui, "ui.tab_slot.seed_tip", |ui| expr_row(ui, "ui.tab_slot.seed", &mut t.seed));
-    if tipped(ui, "ui.tab_slot.new_seed_tip", |ui| action_row(ui, "tab_slot_new_seed", "ui.tab_slot.new_seed")) {
+    fields.extend([
+        Field::expr("tab_width", "ui.tab_slot.tab_width", &mut t.tab_width, "").with_help(tr!("ui.tab_slot.tab_width_tip")),
+        Field::expr("end_distance", "ui.tab_slot.end_distance", &mut t.end_distance, "").with_help(tr!("ui.tab_slot.end_distance_tip")),
+        Field::expr("clearance", "ui.tab_slot.clearance", &mut t.clearance, "").with_help(tr!("ui.tab_slot.clearance_tip")),
+        Field::expr("thickness_clearance", "ui.tab_slot.thickness_clearance", &mut t.thickness_clearance, "")
+            .with_help(tr!("ui.tab_slot.thickness_clearance_tip")),
+        Field::expr("protrusion", "ui.tab_slot.protrusion", &mut t.protrusion, "").with_help(tr!("ui.tab_slot.protrusion_tip")),
+        Field::expr("tip_chamfer", "ui.tab_slot.tip_chamfer", &mut t.tip_chamfer, "").with_help(tr!("ui.tab_slot.tip_chamfer_tip")),
+        Field::expr("width_jitter", "ui.tab_slot.width_jitter", &mut t.width_jitter, "").with_help(tr!("ui.tab_slot.width_jitter_tip")),
+        Field::expr("seed", "ui.tab_slot.seed", &mut t.seed, "").with_help(tr!("ui.tab_slot.seed_tip")),
+        Field::action("tab_slot_new_seed", "ui.tab_slot.new_seed", true, &mut clicked).with_help(tr!("ui.tab_slot.new_seed_tip")),
+    ]);
+    let mut enter = render(host, fields);
+    if clicked {
         t.seed = fresh_seed(&t.seed).to_string();
     }
-    enter |= relief_rows(app, ui, t);
+    enter |= relief_rows(app, host, t);
     if let Some(reply) = &app.preview.report {
-        let l = solidcraft_ui_text::locale();
-        for (id, args) in summary_args(reply) {
-            // The skipped line names every pair: it wraps instead of running past the dialog.
-            let text = l.format(id, &args.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
-            ui.add(egui::Label::new(text).wrap());
-        }
-        if let Some((id, args)) = relief_summary(t) {
-            ui.add(egui::Label::new(l.format(id, &args.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())).wrap());
-        }
+        let locale = solidcraft_ui_text::locale();
+        let lines: Vec<_> = summary_args(reply)
+            .into_iter()
+            .chain(relief_summary(t))
+            .map(|(id, args)| Report::line(id, locale.format(id, &args.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())))
+            .collect();
+        render(host, [Field::content("summary", Content::Report(&lines))]);
     }
     enter
 }
 
 /// The router relief rows: the style; with a relief, the bit's diameter, the T-bone side (T-bone
 /// only) and the tab roots. A relief picked with no bit typed starts from Dogbone's bit.
-fn relief_rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot) -> bool {
-    let picked = tipped(ui, "ui.tab_slot.relief_tip", |ui| {
-        choice_row(
-            ui,
-            "ui.tab_slot.relief",
+fn relief_rows(app: &SolveApp, host: &mut impl ToolBody, t: &mut TabSlot) -> bool {
+    let before = t.relief;
+    render(
+        host,
+        [Field::choice(
             "tab_slot_relief",
+            "ui.tab_slot.relief",
             &mut t.relief,
             &["ui.tab_slot.relief_none", "ui.tab_slot.relief_dogbone", "ui.dogbone.t_bone"],
         )
-        .changed()
-    });
+        .with_help(tr!(app, "ui.tab_slot.relief_tip"))],
+    );
     if t.relief == 0 {
         return false;
     }
-    if picked && t.bit_diameter.trim().is_empty() {
+    if before != t.relief && t.bit_diameter.trim().is_empty() {
         t.bit_diameter = DEFAULT_BIT.into();
     }
-    let enter = tipped(ui, "ui.tab_slot.bit_diameter_tip", |ui| expr_row(ui, "ui.tab_slot.bit_diameter", &mut t.bit_diameter));
+    let mut fields =
+        vec![Field::expr("tab_slot_bit", "ui.tab_slot.bit_diameter", &mut t.bit_diameter, "").with_help(tr!(app, "ui.tab_slot.bit_diameter_tip"))];
     if t.relief == 2 {
-        tipped(ui, "ui.tab_slot.relief_side_tip", |ui| {
-            choice_row(ui, "ui.tab_slot.relief_side", "tab_slot_relief_side", &mut t.relief_side, &["ui.dogbone.longer", "ui.dogbone.shorter"])
-                .changed()
-        });
+        fields.push(
+            Field::choice("tab_slot_relief_side", "ui.tab_slot.relief_side", &mut t.relief_side, &["ui.dogbone.longer", "ui.dogbone.shorter"])
+                .with_help(tr!(app, "ui.tab_slot.relief_side_tip")),
+        );
     }
-    tipped(ui, "ui.tab_slot.relief_tab_roots_tip", |ui| {
-        row(ui, "", |ui| checkbox(ui, tr!(app, "ui.tab_slot.relief_tab_roots"), &mut t.relief_tab_roots)).changed()
-    });
-    enter
+    fields.push(
+        Field::toggle("tab_slot_relief_tab_roots", "ui.tab_slot.relief_tab_roots", &mut t.relief_tab_roots)
+            .with_help(tr!(app, "ui.tab_slot.relief_tab_roots_tip")),
+    );
+    render(host, fields)
 }
 
 /// The router relief keys as the command takes them: none at all without a relief (so the
@@ -186,13 +194,6 @@ fn relief_summary(t: &TabSlot) -> Option<(&'static str, Vec<(&'static str, Strin
     let style = ["ui.tab_slot.relief_dogbone", "ui.dogbone.t_bone"].get(t.relief.checked_sub(1)?)?;
     let args = vec![("relief", solidcraft_ui_text::tr_by_id(style).to_string()), ("diameter", t.bit_diameter.trim().to_string())];
     Some(("ui.tab_slot.summary_relief", args))
-}
-
-/// One row with a tooltip over the whole of it (label and field).
-fn tipped(ui: &mut egui::Ui, tip: &str, row: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
-    let row = ui.scope(row);
-    row.response.backing_on_hover_text(solidcraft_ui_text::tr_by_id(tip));
-    row.inner
 }
 
 pub fn commands(app: &SolveApp, t: &TabSlot, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {

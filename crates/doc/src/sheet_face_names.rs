@@ -4,11 +4,10 @@
 //! every feature's faces (#7990, see `lineage::sheet_lineage`).
 
 use solidcore_record::{Loop2, Seg2, Vec2};
-use solidcraft_develop::prelude::*;
 use solidcraft_geom::prelude::*;
 
 use solidcore_record::Region2;
-use solidcraft_develop::{CornerRelief, Development, JointKind, Sheet, Surface};
+use solidcraft_feature_sheet_metal::{CornerRelief, Development, JointKind, Sheet, Surface};
 
 use crate::sheet_surface::Piece;
 use crate::sheet_surface_convert::{HoleRecord, PanelMade, RimEdge, SheetFace, SheetPart};
@@ -25,7 +24,7 @@ use crate::SurfaceSheet;
 pub(crate) enum FaceRole {
     Cap { surface: bool, at: Vec2 },
     Wall { a: Vec2, b: Vec2, mid: Vec2, source: Option<Vec<crate::sheet_surface::ConvertedEdge>> },
-    Bead { bead: usize, face: solidcraft_develop::BeadFace },
+    Bead { bead: usize, face: solidcraft_feature_sheet_metal::BeadFace },
     Perforation { feature: u64, hole: usize, wall: usize },
 }
 
@@ -197,7 +196,7 @@ impl<'a> FaceNamer<'a> {
 }
 
 /// Where the center lines of the zones of the bends `joints` cross in the flat of `dev`: the
-/// middle of their corner's relief (see `solidcraft_develop`'s corner cut). None where either
+/// middle of their corner's relief (see `solidcraft_feature_sheet_metal`'s corner cut). None where either
 /// bend has no zone, or the two run alike.
 fn corner_center(dev: &Development, joints: [usize; 2]) -> Option<Vec2> {
     let line = |j: usize| {
@@ -552,7 +551,7 @@ pub(crate) fn root(sheet: &Sheet, recipes: &[(String, PanelMade)], i: usize) -> 
 
 /// The anchor on panel `i` of the bend that makes it, and the span along the anchor the bend's
 /// far side runs; none for a panel no bend makes.
-fn bend_making(sheet: &Sheet, i: usize) -> Option<(solidcraft_develop::Anchor, (f64, f64))> {
+fn bend_making(sheet: &Sheet, i: usize) -> Option<(solidcraft_feature_sheet_metal::Anchor, (f64, f64))> {
     sheet.joints.iter().find_map(|j| match &j.kind {
         JointKind::Bend(b) if j.b.panel == i => Some((j.b, b.ends.far)),
         _ => None,
@@ -564,7 +563,7 @@ fn bend_making(sheet: &Sheet, i: usize) -> Option<(solidcraft_develop::Anchor, (
 /// that bend leaves, as a later panel's are what the bend that makes it leaves (its far edge, its
 /// two ends), so none is left for the model to name from geometry. None for any other panel, a
 /// later flange's bend on the panel never counting (a rim keeps its name when one is added).
-fn contour_bend(sheet: &Sheet, recipes: &[(String, PanelMade)], i: usize) -> Option<(solidcraft_develop::Anchor, (f64, f64))> {
+fn contour_bend(sheet: &Sheet, recipes: &[(String, PanelMade)], i: usize) -> Option<(solidcraft_feature_sheet_metal::Anchor, (f64, f64))> {
     let made = |k: usize| sheet.panels.get(k).and_then(|p| recipes.iter().find(|(key, _)| *key == p.name)).map(|(_, m)| m);
     let Some(PanelMade::Contour { feature, .. }) = made(i) else { return None };
     sheet.joints.iter().find_map(|j| match &j.kind {
@@ -597,7 +596,14 @@ fn sketch_line(sheet: &Sheet, curves: &[(String, String, Vec2, Vec2)], i: usize,
 /// [`RimEdge::End`] for one across it (at the anchors' origin where it lies nearer the origin
 /// than the middle of the bend), [`RimEdge::Past`] for a nearer one reaching past the bend's
 /// ends (which end the caller tells by the stretch). None for one within them.
-fn edge_of_bend(sheet: &Sheet, outline: &[(Vec2, Vec2)], an: solidcraft_develop::Anchor, (lo, hi): (f64, f64), a: Vec2, b: Vec2) -> Option<RimEdge> {
+fn edge_of_bend(
+    sheet: &Sheet,
+    outline: &[(Vec2, Vec2)],
+    an: solidcraft_feature_sheet_metal::Anchor,
+    (lo, hi): (f64, f64),
+    a: Vec2,
+    b: Vec2,
+) -> Option<RimEdge> {
     let small = sheet.thickness * 1e-3;
     let along = |p: Vec2| (p - an.origin).dot(an.dir);
     // How far into the panel from its bend an edge along the bend lies: the panel's material lies
@@ -667,11 +673,15 @@ impl SurfaceSheet {
     ) {
         let small = (self.thickness * 1e-3).max(1e-6);
         let curves = crate::config::ExactSketchCurves::new(ss);
-        // Each drawn segment, and where the chart has it, running the way it was drawn: a mirrored
-        // chart must not turn it round, or the wall's pieces would be ordered backward.
-        let in_chart = crate::sheet_surface_convert::rigid_seg(chart);
-        let mapped: Vec<(&Seg2, Seg2)> =
-            drawn.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).map(|d| (d, in_chart(d))).collect();
+        // A sketch above the naming limit has no candidates. Keep the unnamed walls without
+        // mapping and comparing the entire sketch again for each hole.
+        let mapped: Vec<(&Seg2, Seg2)> = if curves.has_analytic_candidates() {
+            // Preserve the drawn segment's direction in a mirrored chart for ordering the walls.
+            let in_chart = crate::sheet_surface_convert::rigid_seg(chart);
+            drawn.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).map(|d| (d, in_chart(d))).collect()
+        } else {
+            Vec::new()
+        };
         let segs = hole
             .segs
             .iter()
