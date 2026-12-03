@@ -1,6 +1,6 @@
 //! Desktop placement and presentation of a tool's portable title and completion actions.
 use crate::ui_kit;
-pub(crate) use solidcraft_panel_layout::tool::{ToolActions, ToolHeader};
+pub(crate) use solidcraft_panel_layout::tool::{SecondaryAction, ToolActions, ToolHeader};
 
 pub(crate) struct ToolHost<'a> {
     pub panel: ui_kit::Panel<'a>,
@@ -12,6 +12,22 @@ pub(crate) struct ToolHost<'a> {
 }
 
 impl<'a> ToolHost<'a> {
+    /// Present a command form in a floating window with its own remembered placement.
+    pub fn window(
+        ctx: &egui::Context,
+        id: egui::Id,
+        header: ToolHeader<'a>,
+        actions: ToolActions<'a>,
+        body: impl FnOnce(&mut egui::Ui),
+    ) -> (bool, ui_kit::Action) {
+        let accept = actions.can_accept();
+        ui_kit::Window::new(id, header.icon, header.title)
+            .fields()
+            .actions(actions.accept.unwrap_or_default(), actions.cancel, actions.secondary.map(SecondaryAction::label))
+            .apply_enabled(accept)
+            .show(ctx, accept, body)
+    }
+
     pub fn new(
         panel: ui_kit::Panel<'a>,
         header: ToolHeader<'a>,
@@ -30,7 +46,7 @@ impl<'a> ToolHost<'a> {
             drag_key: self.drag_key,
             moved: self.moved,
             docked: self.docked,
-            apply_label: self.actions.apply,
+            apply_label: self.actions.secondary.map(SecondaryAction::label),
         }
     }
 

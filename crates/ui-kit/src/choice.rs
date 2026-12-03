@@ -1010,7 +1010,6 @@ pub fn popup_list(
 
 /// Compact draggable library thumbnail, retaining the caller's distinct payload type.
 /// Tokens: space_16, radius_sm, border.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn color_thumbnail<T: Send + Sync + 'static>(ui: &mut Ui, id: egui::Id, color: egui::Color32, tip: &str, payload: T) -> egui::Response {
     let t = Tokens::get();
     ui.dnd_drag_source(id, payload, |ui| {

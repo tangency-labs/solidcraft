@@ -26,6 +26,7 @@ The primary route is `SolveApp::start` → `dialogs::Dialog` → `dialogs::tool_
 | --- | --- |
 | Sketch plane redefinition | Command header, candidate and saved attachments, selected reference and confirmation. Geometry picking remains in the viewport. |
 | Material Card Review | Command header, multiline material input, review action, evidence, expandable properties and a finish/cancel footer. |
+| Plug-in commands | The entry icon, title, validation and Run/Cancel actions use the shared tool header and footer. Each entry keeps its own window identity and draft. Its input schema supplies keyed fields, bounds, units, conditional choices, help and image resources. Selection fields use the native geometry picker. |
 | Weld | A pinned ISO/AWS symbol communicates the actual weld geometry and opens its definition. Section and dimension controls use the shared vocabulary. |
 
 ## Window panels

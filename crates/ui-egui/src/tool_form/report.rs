@@ -46,6 +46,17 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, host_id: egui::Id, control: Cont
         Content::Error(text) => {
             *control_rect = Some(ui_kit::text(ui, text, ui_kit::Text::Error(id)).rect);
         }
+        Content::Divider => ui_kit::divider(ui, id),
+        Content::Heading(label) => {
+            ui_kit::section_heading(ui, label);
+        }
+        Content::ReadOnly(text) => {
+            ui_kit::read_only_text(ui, text);
+        }
+        Content::Link { label, url } => {
+            let size = solidcraft_theme::Tokens::get().font_small;
+            *control_rect = Some(ui_kit::row(ui, "", |ui| ui.hyperlink_to(egui::RichText::new(label).size(size), url)).rect);
+        }
         Content::Report(rows) => {
             for row in rows {
                 report(ui, row);

@@ -14,8 +14,60 @@ pub(crate) fn register_model_preview(ctx: &egui::Context, resource: &str, image:
     });
 }
 
+/// Register a decoded package picture or swatch used by an illustrated choice.
+pub(crate) fn register_choice_image(ctx: &egui::Context, key: &str, image: egui::load::SizedTexture) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("tool_choice_image", key)), image));
+}
+
 pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_rect: &mut Option<egui::Rect>) -> bool {
     match control {
+        Accessory::TextAction { label, value, hint, action, target, clicked } => {
+            let response = kit::row(ui, label, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let button = kit::button(ui, action, kit::Button::Normal);
+                    super::visible_target(ui, target, button.rect);
+                    *clicked = button.clicked();
+                    kit::text_field_reserving(ui, value, hint, 0.0).1
+                })
+                .inner
+            });
+            *control_rect = Some(response.rect);
+        }
+        Accessory::IconChoice { label, options, selected } => {
+            *control_rect = Some(kit::row(ui, label, |ui| kit::dropdown_icons(ui, id, selected, &options)).rect);
+        }
+        Accessory::ImageChoice { label, titles, images, selected, placeholder, search_hint, preview } => {
+            let textures: Vec<_> = ui
+                .ctx()
+                .data(|data| images.iter().map(|key| key.as_ref().and_then(|k| data.get_temp(egui::Id::unique(("tool_choice_image", k))))).collect());
+            *control_rect = Some(
+                kit::row(ui, label, |ui| {
+                    kit::swatch_picker(
+                        ui,
+                        id,
+                        selected,
+                        kit::SwatchPicker { titles: &titles, textures: &textures, choose: placeholder, search_hint, preview },
+                    )
+                })
+                .rect,
+            );
+        }
+        Accessory::FilteredChoice { label, value, placeholder, options, pending } => {
+            let options: Vec<_> =
+                options.into_iter().map(|(name, target)| kit::SearchOption { label: name, value: name, handle: Some(target) }).collect();
+            let response = kit::row(ui, label, |ui| {
+                let state = ui.make_persistent_id(egui::IdSalt::new(id)).with("filter");
+                let mut filter = ui.data(|data| data.get_temp::<String>(state)).unwrap_or_default();
+                let current = if value.is_empty() { placeholder } else { value.as_str() };
+                if let Some(chosen) = kit::searchable_dropdown_fitting(ui, id, current, &mut filter, &options, pending, true) {
+                    *value = chosen;
+                    filter.clear();
+                }
+                ui.data_mut(|data| data.insert_temp(state, filter));
+                ui.response()
+            });
+            *control_rect = Some(response.rect);
+        }
         Accessory::Scroll { visible_rows, children } => {
             return egui::ScrollArea::vertical()
                 .id_salt(id)

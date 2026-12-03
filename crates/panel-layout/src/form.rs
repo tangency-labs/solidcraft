@@ -170,6 +170,9 @@ impl<'a> Field<'a> {
     pub fn error_status(id: &'a str, text: &'a str) -> Self {
         Self::new(id, Element::Status(text, ResultSeverity::Error))
     }
+    pub fn status(id: &'a str, text: &'a str) -> Self {
+        Self::new(id, Element::Status(text, ResultSeverity::Normal))
+    }
     pub fn hint(id: &'a str, text: &'a str) -> Self {
         Self::new(id, Element::Hint(text))
     }
@@ -230,6 +233,7 @@ pub enum Numeric<'a> {
     BoundedLength(&'a str, &'a mut f64, &'a str, u8, RangeInclusive<f64>, f64),
     Continuous(&'a str, &'a mut f64, RangeInclusive<f64>),
     Number(&'a str, &'a mut f64, RangeInclusive<f64>, f64, &'a str),
+    Integer(&'a str, &'a mut i64, RangeInclusive<i64>, &'a str),
     Unsigned(&'a str, &'a mut u32, RangeInclusive<u32>, f64, &'a str),
 }
 
@@ -292,6 +296,35 @@ pub struct PickOutcome {
     pub removed: Option<usize>,
 }
 pub enum Accessory<'a> {
+    TextAction {
+        label: &'a str,
+        value: &'a mut String,
+        hint: &'a str,
+        action: &'a str,
+        target: &'a str,
+        clicked: &'a mut bool,
+    },
+    IconChoice {
+        label: &'a str,
+        options: Vec<(&'a str, &'a str)>,
+        selected: &'a mut usize,
+    },
+    ImageChoice {
+        label: &'a str,
+        titles: Vec<String>,
+        images: Vec<Option<String>>,
+        selected: &'a mut Option<usize>,
+        placeholder: &'a str,
+        search_hint: &'a str,
+        preview: bool,
+    },
+    FilteredChoice {
+        label: &'a str,
+        value: &'a mut String,
+        placeholder: &'a str,
+        options: Vec<(&'a str, &'a str)>,
+        pending: Option<&'a str>,
+    },
     Scroll {
         visible_rows: usize,
         children: Vec<Field<'a>>,
@@ -481,6 +514,13 @@ pub enum Content<'a> {
     Caption(&'a str),
     Note(&'a str),
     Error(&'a str),
+    Divider,
+    Heading(&'a str),
+    ReadOnly(&'a str),
+    Link {
+        label: &'a str,
+        url: &'a str,
+    },
     Report(&'a [Report]),
     ReportSection {
         label: &'a str,

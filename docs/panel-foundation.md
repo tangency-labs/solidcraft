@@ -497,6 +497,11 @@ regions and pointer handling belong to the renderer. Specialized graphics have
 named semantic inputs, such as a weld section and its editable dimensions. Another
 frontend can implement the same operation with its own interaction model.
 
+Plugin commands project their input schemas into the same field vocabulary. The plugin
+controller owns defaults, conditions, validation and the command payload. The tool host
+renders the resulting fields and completion actions, including when a plugin form opens in
+its own floating window. Docked plugin workspace panels use the workspace panel runtime.
+
 The [tool panel inventory](tool-panel-audit.md) records where each family is
 entered and the behavior it needs. Regression tests exercise declaration
 validation, draft switching and command payloads. The UI architecture guard

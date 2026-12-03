@@ -6,19 +6,32 @@ pub struct ToolHeader<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecondaryAction<'a> {
+    ApplyAndContinue(&'a str),
+    AlternateAccept(&'a str),
+}
+
+impl<'a> SecondaryAction<'a> {
+    pub fn label(self) -> &'a str {
+        match self {
+            Self::ApplyAndContinue(label) | Self::AlternateAccept(label) => label,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToolActions<'a> {
     /// Accept the current draft and finish. Some tools can only be dismissed.
     pub accept: Option<&'a str>,
     pub cancel: &'a str,
-    /// Accept the draft and keep the tool open for another operation.
-    pub apply: Option<&'a str>,
+    pub secondary: Option<SecondaryAction<'a>>,
     pub valid: bool,
     pub applying: bool,
 }
 
 impl ToolActions<'_> {
     pub fn confirm(valid: bool) -> Self {
-        Self { accept: Some("OK"), cancel: "Cancel", apply: None, valid, applying: false }
+        Self { accept: Some("OK"), cancel: "Cancel", secondary: None, valid, applying: false }
     }
 
     pub fn can_accept(self) -> bool {

@@ -8,6 +8,7 @@ pub(crate) mod groups;
 pub(crate) mod host;
 pub(crate) mod presets;
 mod weld;
+pub(crate) use accessory::register_choice_image;
 pub(crate) use accessory::register_model_preview;
 #[cfg(test)]
 pub(crate) use catalog::fitted;
@@ -79,7 +80,8 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
             {
                 kit::expr_row_as(ui, label, handle, value)
             } else {
-                show(ui, id, host_id, element, help, &mut control_rect, scoped.as_deref())
+                let draw = |ui: &mut egui::Ui| show(ui, id, host_id, element, help, &mut control_rect, scoped.as_deref());
+                if let Some(help) = help { kit::with_row_label_tooltip(ui, help, draw) } else { draw(ui) }
             }
         });
         if expression && let Some(editor) = ui.memory(|m| m.focused()) {

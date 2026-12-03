@@ -1839,6 +1839,15 @@ fn desktop_tool_panels_route_to_the_complete_description() {
         calls
     };
     assert!(calls(include_str!("dialogs.rs"), "show").paths.iter().any(|p| p == "dense::rows"));
+    let plugin = include_str!("plugin_menu.rs");
+    assert!(calls(plugin, "show_dialog").paths.iter().any(|p| p == "ToolHost::window"), "plugin commands use the shared tool header and actions");
+    assert!(calls(plugin, "body").paths.iter().any(|p| p == "render"), "plugin status and option rows use the shared renderer");
+    assert!(
+        calls(plugin, "selection_row").paths.iter().any(|p| p.ends_with("::input_rows_range")),
+        "plugin geometry roles use the native pick renderer"
+    );
+    let schema = calls(include_str!("plugin_menu/form_fields.rs"), "field_row");
+    assert!(schema.paths.iter().any(|p| p == "describe_field"), "desktop plugin fields must run the same schema declaration as other hosts");
     let bridge = calls(include_str!("dialogs_dense.rs"), "rows");
     assert!(bridge.paths.iter().any(|p| p == "super::tool_body::describe"));
     for call in bridge.desktop {
@@ -1893,7 +1902,7 @@ fn package_tool_description_drives_export_options_without_desktop_widgets() {
 }
 
 const WINDOW_BODIES: &str = "render_workspace render_ui/ drawing_workspace forms_prototype/ params_dialog params_named
-    design_properties browser_canvas browser/point_clouds plugin_menu";
+    design_properties browser_canvas browser/point_clouds";
 
 /// Each production tool source has a ceiling on direct field/layout construction. A new
 /// tool module starts at zero. Counts are per function so moving a row to a helper cannot
@@ -1909,7 +1918,7 @@ fn tool_body_source(path: &str) -> bool {
             || TOOL_HELPERS.split_ascii_whitespace().any(|prefix| stem.starts_with(prefix)))
 }
 
-const TOOL_HELPERS: &str = "weld_panel/ boundary_curves command_sketch cut_bodies hole_presets personal_sheet_rules sheet_rule_library op_auto
+const TOOL_HELPERS: &str = "plugin_menu weld_panel/ boundary_curves command_sketch cut_bodies hole_presets personal_sheet_rules sheet_rule_library op_auto
     pattern_components primitive_placement sketch_modify_ui sketch_text sketch_attachment_ui material_editor material_card_review rule_editor weld_panel_sections";
 const KIT_FIELDS: &str = "form_row row expr_row expr_row_positive text_row hint_row hint_row_positive checkbox_grid choice_row count_row step_row
     checked_row checked_expr_row dropdown checkbox segmented segmented_icons slider number_field action_row value_row range_track text_field hint_field

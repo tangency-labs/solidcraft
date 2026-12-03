@@ -4856,10 +4856,10 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             chain: inp.chain,
             listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &label_at }),
         };
-        crate::tool_form::render(
-            ui,
-            [crate::tool_form::Field::accessory(&format!("pick_{i}"), crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome))],
-        );
+        let id = format!("pick_{i}");
+        let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
+        let field = if let Some(tip) = inp.tip { field.with_help(solidcraft_ui_text::tr_by_id(tip)) } else { field };
+        crate::tool_form::render(ui, [field]);
         if outcome.chip_hovered
             && !inp.multi
             && let Some(item) = inp.items.first()
@@ -5903,7 +5903,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.op_check.abandon();
         return;
     };
-    // A plugin dialog's picks: its own window draws the fields, Run and Cancel (`plugin_menu`).
+    // The plugin's tool window owns the form and actions. This dialog only routes viewport picks.
     if matches!(d.kind, Kind::PluginPick { .. }) {
         // Escape stops picking at once; the plugin's window closes on it too, as a tool's does.
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !app.esc_handled && escape_routed_here {
@@ -6007,12 +6007,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let repeatable = d.editing.is_none() && !d.extra.contains_key("pattern") && repeatable(&d);
     let ok_label = if repeatable && ok_label == "OK" { tr("ui.dialog_done") } else { ok_label };
     // What the footer's OK takes, for the check in the view's corner too (#6709).
-    use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
+    use crate::tool_form::host::{SecondaryAction, ToolActions, ToolHeader, ToolHost};
     let weld = matches!(d.kind, Kind::Weld(_));
     let actions = ToolActions {
         accept: (!ok_label.is_empty()).then_some(ok_label),
         cancel: close_label,
-        apply: if weld { Some("ui.weld.new_bead") } else { repeatable.then_some("Apply") },
+        secondary: (if weld { Some("ui.weld.new_bead") } else { repeatable.then_some("Apply") }).map(SecondaryAction::ApplyAndContinue),
         valid,
         applying: app.applying.is_some(),
     };
