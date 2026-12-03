@@ -2982,7 +2982,8 @@ fn a_lit_object_with_no_marks_shows_its_box() {
 
 /// A selected view that can't be drawn shows its accent box on top of its red crossed box
 /// (#25425): the lit pass paints after the views' state boxes, so the last box painted where it is
-/// is in the accent colour, not hidden under the red one.
+/// is in the accent colour, not hidden under the red one. Its words are written after both, so a
+/// lit label doesn't cover them.
 #[test]
 fn a_selected_view_that_cant_be_drawn_shows_its_accent_box_over_its_state() {
     let mut h = Harness::new();
@@ -3003,18 +3004,23 @@ fn a_selected_view_that_cant_be_drawn_shows_its_accent_box_over_its_state() {
     h.app.run("select.set", json!({"items": [Sel::Drawing { drawing, object }]})).unwrap();
     h.frames(2);
     let t = Tokens::get();
+    // Every rectangle in paint order: its corners, its stroke's colour, and its fill.
     let mut boxes = Vec::new();
-    fn walk(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
+    fn walk(shape: &egui::Shape, out: &mut Vec<(Rect, Color32, Color32)>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
-            egui::Shape::Rect(r) if r.stroke.width > 0.0 => out.push((r.rect, r.stroke.color)),
+            egui::Shape::Rect(r) => out.push((r.rect, if r.stroke.width > 0.0 { r.stroke.color } else { Color32::TRANSPARENT }, r.fill)),
             _ => {}
         }
     }
     h.shapes.iter().for_each(|s| walk(&s.shape, &mut boxes));
-    let red = boxes.iter().find(|(_, colour)| *colour == t.error).map(|(rect, _)| *rect).expect("the red crossed box");
-    let last = boxes.iter().rev().find(|(rect, _)| (rect.min - red.min).length() < 1.0 && (rect.max - red.max).length() < 1.0);
-    assert_eq!(last.map(|(_, colour)| *colour), Some(t.accent), "the accent box is painted last: {boxes:?}");
+    let red = boxes.iter().find(|(_, stroke, _)| *stroke == t.error).map(|(rect, ..)| *rect).expect("the red crossed box");
+    let at_red = |rect: &Rect| (rect.min - red.min).length() < 1.0 && (rect.max - red.max).length() < 1.0;
+    let last = boxes.iter().rposition(|(rect, stroke, _)| at_red(rect) && *stroke != Color32::TRANSPARENT);
+    assert_eq!(last.map(|i| boxes[i].1), Some(t.accent), "the accent box is painted last: {boxes:?}");
+    // The words' chip sits above the box's top-left corner.
+    let chip = boxes.iter().rposition(|(rect, _, fill)| *fill == t.panel && rect.bottom() <= red.top() && (rect.left() - red.left()).abs() < 2.0 * t.space_8);
+    assert!(chip > last, "the words are written after the accent box: chip {chip:?}, box {last:?}");
 }
 
 /// Dragging a detail view moves the detail and leaves its callout on the parent where it was, in the
