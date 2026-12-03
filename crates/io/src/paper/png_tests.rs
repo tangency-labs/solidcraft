@@ -577,7 +577,7 @@ fn a_closed_strokes_dashes_run_round_its_corners() {
 
 #[test]
 fn weld_identification_renders_end_dashes_and_a_real_gap_in_png() {
-    use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine, Kind, Style, Weld, WeldSide};
+    use solidcraft_geom::weld::{Convention, IdentificationLine, Kind, Style, Weld, WeldSide};
     let weld = Weld {
         arrow_side: Some(WeldSide { kind: Kind::Fillet, size: None, length_mm: None, intermittent: None, contour: None }),
         other_side: None,
