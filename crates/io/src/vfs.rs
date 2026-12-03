@@ -928,11 +928,7 @@ fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
         Err(error) => {
             // PathScope resolves both roots and the file, so a link or .. cannot
             // turn the font-folder grant into access to another folder.
-            if !dirs.is_empty() && PathScope::new(dirs).check(path).is_ok() {
-                Ok(())
-            } else {
-                Err(error)
-            }
+            if !dirs.is_empty() && PathScope::new(dirs).check(path).is_ok() { Ok(()) } else { Err(error) }
         }
     }
 }
@@ -1814,7 +1810,7 @@ mod tests {
 
     #[test]
     fn installed_font_folders_grant_only_contained_font_reads() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.lane/font-scope-test");
+        let root = std::env::temp_dir().join(format!("solidcraft-font-scope-{}", std::process::id()));
         let fonts = root.join("Fonts");
         std::fs::create_dir_all(&fonts).unwrap();
         let font = fonts.join("Bold.ttf");
