@@ -1533,11 +1533,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
             rule_combo(app, host, "sm_conv_rule", rule);
             let labels = MATERIAL_SIDES.map(|(_, label)| label);
             render(host, [Field::choice("sm_conv_side", "Material", side, &labels)]);
-            render(
-                host,
-                [Field::toggle("sm_conv_keep_body", "sheet.convert.keep_body", keep_body)
-                    .with_help(solidcraft_ui_text::tr("sheet.convert.keep_body_hint"))],
-            );
+            render(host, [Field::toggle("sm_conv_keep_body", "sheet.convert.keep_body", keep_body).with_help(tr!("sheet.convert.keep_body_hint"))]);
             // A solid that is sheet metal already: Recognize keeps its own sides. Never shown
             // for a surface body, which is surfaces only.
             if let Some(name) = picked_body(inputs)
