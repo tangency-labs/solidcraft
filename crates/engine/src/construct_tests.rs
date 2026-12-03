@@ -685,6 +685,73 @@ fn plane_tangent_lined_up_with_a_reference() {
     assert_eq!(construction_planes(&s).len(), count);
 }
 
+/// A tangent plane on a cylinder side saved as a piece of it still touches the side once an
+/// edit makes the side whole again and also moves it off the saved point. A post of diameter
+/// `d` (10 mm) has a round cut across its side: the cut and the cylinder's seam leave two pieces
+/// that the same faces bound, so only a number tells them apart (`side:c1#1`). Another post has
+/// two notches that split its side into pieces the notches' faces tell apart (`side:c1#[…]`).
+/// At 7 mm neither cut reaches the side, which is one face again, and the saved point lies
+/// 1.5 mm off it. Each plane touches the whole side where the saved point is nearest, at the
+/// same angle round the post: (0, 3.5) and (3.5, 0) for picks at (0, 5) and (5, 0).
+#[test]
+fn plane_tangent_to_a_side_piece_made_whole_again_follows_the_new_radius() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "10 mm"}));
+    let post = |s: &mut Session, sketch: &str, x: f64| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+        let c = run(s, "sketch.circle.center", json!({"center": [x, 0], "radius": 5}))["curves"][0].as_str().unwrap_or_default().to_string();
+        run(s, "sketch.dimension", json!({"entities": [c.clone()], "type": "diameter", "value": "d"}));
+        if x == 0.0 {
+            run(s, "sketch.constraint.coincident", json!({"a": format!("{c}.center"), "b": "origin"}));
+        } else {
+            run(s, "sketch.constraint.horizontal_vertical", json!({"points": ["origin", format!("{c}.center")], "mode": "horizontal"}));
+            run(s, "sketch.dimension", json!({"entities": ["origin", format!("{c}.center")], "type": "horizontal", "value": x}));
+        }
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": sketch, "profiles": [0], "distance": 10, "body_name": sketch, "name": sketch}));
+    };
+    // Round cut: centre (0, -3.08), radius 5.4, meets the 5 mm circle 10° below the seam at +x
+    // and the 3.5 mm circle 20° above it (y = (5.4² - r² - 3.08²) / (2 · 3.08)).
+    post(&mut s, "Round", 0.0);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cutter"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, -3.08], "radius": 5.4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Cutter", "profiles": [0], "distance": 10, "operation": "cut", "targets": ["Round"]}));
+    // Notches 1 mm wide from y = ±4 outwards: they reach the 5 mm circle, not the 3.5 mm one.
+    post(&mut s, "Notched", 30.0);
+    for y in [4.0, -14.0] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 1, "width": 10, "height": 12, "corner": [29.5, y, -1], "operation": "cut", "targets": ["Notched"]}),
+        );
+    }
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [0, 5, 5]}, "name": "T"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [35, 0, 5]}, "name": "N"}));
+    let saved = s.doc.to_json();
+    assert!(saved.contains(":side:c1#1\""), "the round post's side is a numbered piece: {saved}");
+    assert!(saved.contains(":side:c1#[F"), "the notched post's side is a piece told apart by the notches: {saved}");
+    let t = plane(&s, "T");
+    assert!(parallel(t.normal(), Vec3::Y) && on_plane(&t, Vec3::new(2.0, 5.0, 9.0)), "{t:?}");
+    let n = plane(&s, "N");
+    assert!(parallel(n.normal(), Vec3::X) && on_plane(&n, Vec3::new(35.0, 2.0, 9.0)), "{n:?}");
+
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "7 mm"}));
+    // Each plane by the point the saved pick moves to along its radius, a second point on the
+    // new plane and the plane's normal.
+    for (name, at, other, out) in
+        [("T", Vec3::new(0.0, 3.5, 5.0), Vec3::new(2.0, 3.5, 9.0), Vec3::Y), ("N", Vec3::new(33.5, 0.0, 5.0), Vec3::new(33.5, -2.0, 9.0), Vec3::X)]
+    {
+        let id = s.doc.find_feature(name).map(|f| f.id).unwrap_or_else(|| panic!("no feature {name}"));
+        let (warning, error) = feature_notes(&s, id);
+        assert_eq!(error, None, "{name}");
+        let warning = warning.unwrap_or_else(|| panic!("{name}: no warning"));
+        assert!(warning.contains("found by geometry"), "{name}: {warning}");
+        let pl = plane(&s, name);
+        assert!(parallel(pl.normal(), out) && on_plane(&pl, at) && on_plane(&pl, other), "{name}: {pl:?}");
+    }
+}
+
 #[test]
 fn plane_along_a_path() {
     let mut s = part();
