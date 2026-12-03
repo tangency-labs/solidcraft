@@ -1,5 +1,5 @@
 use serde_json::json;
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::ids;
 

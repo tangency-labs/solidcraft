@@ -13,7 +13,7 @@
 //!   its count form, its length formatter and its capitals, so a tapped hole and a hardware hole read alike.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::hole_callout::{CountPlace, TextStyle};
 use crate::hardware_catalog::HardwareKind;
