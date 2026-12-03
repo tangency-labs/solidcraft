@@ -2759,6 +2759,44 @@ fn a_solid_with_a_void_and_a_face_left_out_keeps_its_cavity() {
     assert_eq!(s.brep.regions[1], Region { shells: vec![1], void: true });
 }
 
+/// A solid with a void of no volume: a square at z = 5 written as two triangles on each side,
+/// all four faces round the diagonal they share, as FreeCAD writes a mesh's flat cavity
+/// (#15018's part has 242 of them). Two faces on one side of an edge in one plane have no radial
+/// order, and the solid was refused ("tangent faces do not determine a radial order"); the void
+/// bounds no material, so it is left out and the solid reads as its outer shell, with a note.
+#[test]
+fn a_void_of_no_volume_is_left_out() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &outer);
+    let ps: [V; 4] = [[2.0, 2.0, 5.0], [8.0, 2.0, 5.0], [8.0, 8.0, 5.0], [2.0, 8.0, 5.0]];
+    let vs: Vec<(u64, V)> = ps.iter().map(|p| (w.vertex(*p), *p)).collect();
+    let e01 = w.line_edge(vs[0], vs[1], true, 1.0);
+    let e12 = w.line_edge(vs[1], vs[2], true, 1.0);
+    let e23 = w.line_edge(vs[2], vs[3], true, 1.0);
+    let e30 = w.line_edge(vs[3], vs[0], true, 1.0);
+    let e02 = w.line_edge(vs[0], vs[2], true, 1.0);
+    let triangle = |w: &mut W, uses: [(u64, bool); 3], z: V| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane([5.0, 5.0, 5.0], z, [1.0, 0.0, 0.0]);
+        w.face(&[bound], plane, true)
+    };
+    let (up, down) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]);
+    let faces = [
+        triangle(&mut w, [(e01, true), (e12, true), (e02, false)], up),
+        triangle(&mut w, [(e02, true), (e23, true), (e30, true)], up),
+        triangle(&mut w, [(e02, true), (e12, false), (e01, false)], down),
+        triangle(&mut w, [(e30, false), (e23, false), (e02, false)], down),
+    ];
+    let inner = closed_shell(&mut w, &faces);
+    let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"));
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+    assert!(s.notes.iter().any(|n| n.starts_with("1 voids of no volume left out")), "{:?}", s.notes);
+}
+
 #[test]
 fn a_solid_with_a_void() {
     let mut w = W::default();
