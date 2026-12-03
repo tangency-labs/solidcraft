@@ -328,12 +328,28 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
     }
     let size = bounds.diagonal();
     let tol = (size * 1e-4).max(1e-6);
+    // The points the sections' parameters along the loft are measured at: the starts of the
+    // matched pieces, on the planes the sections were drawn on. Where several pieces of one drawn
+    // curve are joined into one run (#24886), a closed section is one curve, and its start alone
+    // would set its parameter by how far that one point moves; the plain loft between the
+    // sections can then overshoot a section where the rest of it moves less (#25934). Measured
+    // at the pieces, the parameters are those of the loft of the pieces, however they are
+    // joined. Where the pieces do not pair one to one (open sections whose runs join different
+    // numbers of pieces), or the section has no pieces (3D sections), each curve's start.
+    let pieces = sections.first().map_or(0, |s| s.segs.len());
+    let paired = pieces > 0 && sections.iter().all(|s| s.plane.is_some() && s.segs.len() == pieces);
+    let vertices: Vec<Vec<Vec3>> = if paired && pieces != n {
+        sections.iter().map(|s| s.plane.map_or_else(Vec::new, |plane| s.segs.iter().map(|g| plane.to_world(g.start())).collect())).collect()
+    } else {
+        ctrl.iter().map(|s| s.iter().filter_map(|c| c.first().copied()).collect()).collect()
+    };
     let sections = &section_planes(sections, &ctrl, tol);
     // The sections' parameters along the loft: in proportion to the mean distance between their
-    // curves' starts.
+    // vertices.
     let mut along = vec![0.0];
-    for w in ctrl.windows(2) {
-        let step = w[0].iter().zip(&w[1]).filter_map(|(a, b)| Some(a.first()?.dist(*b.first()?))).sum::<f64>() / n as f64;
+    for w in vertices.windows(2) {
+        let count = w[0].len().min(w[1].len()).max(1) as f64;
+        let step = w[0].iter().zip(&w[1]).map(|(a, b)| a.dist(*b)).sum::<f64>() / count;
         along.push(along.last().copied().unwrap_or(0.0) + step);
     }
     let total = along.last().copied().unwrap_or(0.0);
