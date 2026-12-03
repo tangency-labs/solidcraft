@@ -880,7 +880,8 @@ mod tests {
     #[test]
     fn a_chosen_api_and_other_systems_never_switch_to_opengl() {
         use eframe::wgpu::DeviceType;
-        let on_gl = Some("Gl Intel(R) HD Graphics 5500 [8086:1616] IntegratedGpu driver x");
+        let gl = "Gl Intel(R) HD Graphics 5500 [8086:1616] IntegratedGpu driver x";
+        let on_gl = Some(gl);
         for chosen in ["dx12", "vulkan", "gl", "cpu", "DX12"] {
             assert!(!opengl_after_d3d12(true, Some(chosen), DeviceType::Cpu), "{chosen}");
             assert_eq!(window_api(true, Some(chosen), on_gl), None, "{chosen}");
@@ -891,10 +892,10 @@ mod tests {
         assert_eq!(window_api(true, None, Some("Dx12 Microsoft Basic Render Driver [1414:008c] Cpu driver x")), None);
         assert_eq!(window_api(true, None, None), None);
         // A kept pass on OpenGL is used without testing again; its adapter reaches `main`.
-        let kept = Record { key: "k".into(), passed: true, detail: on_gl.unwrap_or_default().into(), hung: false };
+        let kept = Record { key: "k".into(), passed: true, detail: gl.into(), hung: false };
         let (choice, _) = decide(Mode::Auto, Some(&kept), "k", false, unreachable_run);
         assert_eq!(window_api(true, None, choice.adapter.as_deref()), Some("gl"));
-        let (choice, _) = decide(Mode::Auto, None, "k", false, || Outcome::Passed(on_gl.unwrap_or_default().into()));
+        let (choice, _) = decide(Mode::Auto, None, "k", false, || Outcome::Passed(gl.into()));
         assert_eq!(choice.adapter.as_deref(), on_gl);
     }
 
