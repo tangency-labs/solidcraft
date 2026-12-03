@@ -459,6 +459,24 @@ fn run(
 /// Held for writing by a test that keeps the check runs open ([`ImportChecks::hold_open_for_tests`]).
 static HOLD_OPEN: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// How a run of the checks ended, for what is kept of its import ([`ImportChecks::after_end`]).
+#[derive(Clone, Debug)]
+pub(super) enum Ended {
+    /// It ran to the end: what it found, and the parts it healed.
+    Found { issues: Arc<Vec<ImportIssue>>, heals: Option<Arc<ImportHeals>> },
+    /// A token stopped it: what it found is not complete.
+    Stopped,
+}
+
+impl Ended {
+    fn of(settled: &Settled) -> Ended {
+        if settled.stopped { Ended::Stopped } else { Ended::Found { issues: settled.issues.clone(), heals: settled.heals.clone() } }
+    }
+}
+
+/// What runs when the checks end ([`ImportChecks::after_end`]).
+pub(super) type AfterEnd = Box<dyn FnOnce(Ended) + Send>;
+
 /// A new run's number, which names its row in the operations panel.
 static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
 
@@ -493,6 +511,9 @@ struct Shared {
     /// Called once when the run ends ([`Shared::finish`]): a window's request for the frame its
     /// result needs, instead of polling [`ImportChecks::is_running`] while it runs.
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Run once when the run ends, apart from the window's `wake`, with its [`Ended`] outcome:
+    /// keeping the checked import in the import store ([`super::store`]).
+    after: Mutex<Vec<AfterEnd>>,
     /// The stage under way and how far it is ([`ImportChecks::progress`]).
     progress: Mutex<Progress>,
 }
@@ -531,13 +552,29 @@ impl Shared {
     }
 
     fn finish(&self, settled: Settled) {
+        let ended = Ended::of(&settled);
         // The lock is released before `wake` is taken: `set_wake` locks them in the other order.
         *self.settled.lock().unwrap_or_else(PoisonError::into_inner) = Some(settled);
         let wake = self.wake.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let after = std::mem::take(&mut *self.after.lock().unwrap_or_else(PoisonError::into_inner));
         self.done.notify_all();
         if let Some(wake) = wake {
             wake();
         }
+        for f in after {
+            f(ended.clone());
+        }
+    }
+
+    /// Keep `f` for [`Shared::finish`], unless the run ended already: given back then, for the
+    /// caller to run.
+    fn set_after(&self, f: AfterEnd) -> Option<AfterEnd> {
+        let mut after = self.after.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.settled.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            return Some(f);
+        }
+        after.push(f);
+        None
     }
 
     /// Keep `wake` for [`Shared::finish`], unless the run ended already: `false` then, and the
@@ -610,6 +647,7 @@ impl ImportChecks {
             settled: Mutex::new(settled),
             done: Condvar::new(),
             wake: Mutex::new(None),
+            after: Mutex::new(Vec::new()),
             progress: Mutex::new(Progress { stage: ImportCheckStage::Checking, done: 0, total: 0 }),
         });
         (ImportChecks(Some(Arc::new(Handle(shared.clone())))), shared)
@@ -619,6 +657,12 @@ impl ImportChecks {
     /// cannot make a file whose part SMLib's check fails.
     #[doc(hidden)]
     pub fn ended_for_tests(issues: Vec<ImportIssue>, bodies: Vec<HealedBody>) -> ImportChecks {
+        Self::ended(issues, bodies)
+    }
+
+    /// Checks that ended, finding `issues` and healing `bodies`, as a run that ended so does:
+    /// an import kept with what its check found ([`super::store`]).
+    pub(super) fn ended(issues: Vec<ImportIssue>, bodies: Vec<HealedBody>) -> ImportChecks {
         let heals = (!bodies.is_empty()).then(|| Arc::new(ImportHeals::new(bodies)));
         ImportChecks::shared(Some(Settled { issues: Arc::new(issues), stopped: false, heals })).0
     }
@@ -724,6 +768,20 @@ impl ImportChecks {
         let Some(handle) = &self.0 else { return };
         if !handle.0.set_wake(wake.clone()) {
             wake();
+        }
+    }
+
+    /// Run `f` once when the checks end, or at once if they have ended or there is no run, with
+    /// how they ended. Unlike [`Self::on_end`] it takes no window's place (every `f` given runs),
+    /// and `f` holds no copy of the run, so the run still stops when nobody holds the import.
+    pub(super) fn after_end(&self, f: AfterEnd) {
+        match &self.0 {
+            Some(handle) => {
+                if let Some(f) = handle.0.set_after(f) {
+                    f(handle.0.settled().as_ref().map_or(Ended::Stopped, Ended::of));
+                }
+            }
+            None => f(Ended::Found { issues: Arc::default(), heals: None }),
         }
     }
 
