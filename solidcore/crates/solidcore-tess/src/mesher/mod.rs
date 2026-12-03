@@ -362,7 +362,7 @@ fn plan_with_stations(
             split => return Ok(split),
         };
         let fwd = forward.get(fi).copied().unwrap_or(true);
-        let fp = FacePlan {
+        let mut fp = FacePlan {
             flip: !fwd,
             triangles: if fwd {
                 fp.triangles
@@ -374,8 +374,10 @@ fn plan_with_stations(
             },
             ..fp
         };
-        // Its poles of higher order and the normals they get, on the oriented triangles, by the
-        // kernel's evaluator ([`crate::pole`]).
+        // Its poles with no one normal, on the oriented triangles, by the kernel's evaluator
+        // ([`crate::pole`]): a node per triangle where the normal turns, then the poles of
+        // higher order and the normals they get.
+        crate::pole::split_turning(eval.kernel(), &mut fp, fb.reach);
         let (poles, averaged) = crate::pole::plan_poles(fi, eval.kernel(), &fp, fb.reach);
         let mut stats = stats;
         stats.averaged_poles = averaged;

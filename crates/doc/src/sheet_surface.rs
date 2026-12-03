@@ -645,11 +645,11 @@ enum Meets {
 }
 
 /// Refuses a sheet whose flange on a hole's edge (an internal flange, or tongue) does not lie
-/// clear in the hole when laid flat. Such a flange's bend zone lies in a hole of its panel's
-/// piece, and the flange, with all that bends from it, is laid out in the hole, held to the rest
-/// of the sheet by that bend alone. Where any of it runs past the hole's edge into the sheet, ends
-/// on that edge, or lies along the hole's sides with no relief between, the flat would join it to
-/// the sheet where it bends away: that is refused, saying which. Two such flanges that run into
+/// clear in the hole when laid flat. Such a flange's bend zone, or the flange, lies in a hole of
+/// its panel's piece, and the flange, with all that bends from it, is laid out in the hole, held
+/// to the rest of the sheet by that bend alone. Where any of it runs past the hole's edge into
+/// the sheet, ends on that edge, or lies along the hole's sides with no relief between, the flat
+/// would join it to the sheet where it bends away: that is refused, saying which. Two such flanges that run into
 /// each other in one hole (at its corner, or from opposite edges) are refused alike. Only these
 /// flanges are looked at: elsewhere a sheet's pieces overlap where its bends meet (zones at an
 /// outline's corner, flanges at a concave corner), and a flange in a notch of the outline with no
@@ -671,8 +671,16 @@ pub(crate) fn refuse_overlaps(
     use solidcraft_develop::JointKind;
     use std::collections::{BTreeMap, BTreeSet};
 
-    // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole): the
-    // zone, that panel and the flange's.
+    // A point of panel `q` as laid out before its trims and the flat's cuts: its outline's
+    // corners' mean, where the panel holds it.
+    let inner = |q: usize| {
+        let region = &dev.panels.get(q).and_then(Option::as_ref)?.region;
+        let corners = &region.outer.segs;
+        let mean = corners.iter().fold(Vec2::new(0.0, 0.0), |sum, s| sum + s.start()) * (1.0 / corners.len().max(1) as f64);
+        region_holds(region, mean).then_some(mean)
+    };
+    // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole, or
+    // the flange's panel): the zone, that panel and the flange's.
     let mut tongues = Vec::new();
     for (z, zone) in dev.zones.iter().enumerate() {
         let m = zone_middle(zone);
@@ -680,15 +688,22 @@ pub(crate) fn refuse_overlaps(
         // flat's cuts: where a ring of flanges round a hole is ripped open at its corners (a
         // collar converted from a solid), the corners' reliefs part the panel's pieces round the
         // hole, which then hold no hole at all.
-        let in_hole = |r: &Region2| holds(&r.outer, m) && r.holes.iter().any(|h| holds(h, m));
-        let in_hole_of = |p: usize| {
-            pieces.iter().any(|(x, r)| *x == Piece::Panel(p) && in_hole(r))
-                || dev.panels.get(p).and_then(Option::as_ref).is_some_and(|f| in_hole(&f.region))
+        let in_hole = |r: &Region2, m: Vec2| holds(&r.outer, m) && r.holes.iter().any(|h| holds(h, m));
+        let in_hole_at = |p: usize, m: Vec2| {
+            pieces.iter().any(|(x, r)| *x == Piece::Panel(p) && in_hole(r, m))
+                || dev.panels.get(p).and_then(Option::as_ref).is_some_and(|f| in_hole(&f.region, m))
         };
+        // The zone's middle in a hole of panel `p`, or the other panel in it. A collar recognized
+        // from its outside face (#11903) has its hole where that face has it, at the bends'
+        // sharps, and each zone runs from the outside setback short of its sharp for the bend's
+        // allowance: across the hole's edge, its middle on the panel's side, where the allowance
+        // is the longer (R 0.5, T 0.8, a right angle), and wholly on that side where the setback
+        // is (R 1, T 2). Its flange is laid out in the hole all the same.
         let [a, b] = zone.panels;
-        if in_hole_of(a) {
+        let in_hole_of = |p: usize, other: usize| in_hole_at(p, m) || inner(other).is_some_and(|q| in_hole_at(p, q));
+        if in_hole_of(a, b) {
             tongues.push((z, a, b));
-        } else if in_hole_of(b) {
+        } else if in_hole_of(b, a) {
             tongues.push((z, b, a));
         }
     }

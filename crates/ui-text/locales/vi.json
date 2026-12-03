@@ -1,8 +1,5 @@
 {
   "policy.set_by_organization": "Do tổ chức của bạn thiết lập",
-  "prefs.accent": "Màu nhấn",
-  "prefs.accent_locked": "Chủ đề này giữ màu nhấn riêng",
-  "prefs.accent_theme": "Của chủ đề",
   "prefs.anti_aliasing_amd_dx12": "Khử răng cưa sử dụng mức 1× vì kiểm tra khởi động không vẽ được hình ảnh với đa lấy mẫu và đã vượt qua ở mức 1×. Bạn có thể chọn cài đặt khác ở trên; hãy khởi động lại để áp dụng nếu kiểm tra vượt qua.",
   "prefs.appearance.colour": "Màu sắc",
   "prefs.appearance.colour_vision_help": "Thay đổi các màu mang ý nghĩa: trạng thái phác thảo, trục, đường uốn, phân tích và biểu tượng.",

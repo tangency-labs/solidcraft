@@ -1,7 +1,8 @@
 //! Sketch interaction tests: dimension placement, Fix/Unfix, the construction toggle, and
 //! which entity moves when a two-entity constraint is applied.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{DimFrame, Sketch, dim_frame, dim_layout};
 

@@ -21,7 +21,6 @@ impl AppearanceHost for SolveApp {
     fn appearance(&self) -> AppearanceSettings {
         let p = &self.preferences;
         AppearanceSettings {
-            accent: p.accent.clone(),
             color_vision: p.color_vision,
             theme: p.theme.clone(),
             theme_day: p.theme_day.clone(),
@@ -31,9 +30,8 @@ impl AppearanceHost for SolveApp {
         }
     }
     fn set_appearance(&mut self, settings: AppearanceSettings) {
-        let AppearanceSettings { accent, color_vision, theme, theme_day, theme_night, ui_font, ui_scale } = settings;
+        let AppearanceSettings { color_vision, theme, theme_day, theme_night, ui_font, ui_scale } = settings;
         let p = &mut self.preferences;
-        p.accent = accent;
         p.color_vision = color_vision;
         p.theme = theme;
         p.theme_day = theme_day;
@@ -97,17 +95,12 @@ impl AppearanceHost for SolveApp {
         theme_options_row(self, ui);
     }
     /// The theme options row edits a theme's options, so the browser badges the themes with some.
-    fn has_theme_options(&self) -> bool {
-        true
-    }
+    // Nearly every theme has options now (the accent), so the browser no longer badges the ones that do.
     fn view_rows(&mut self, ui: &mut egui::Ui) {
         viewport_rows(self, ui);
     }
     fn has_view_rows(&self) -> bool {
         true
-    }
-    fn accent_accepted(&self) -> bool {
-        accent_accepted(active_theme_file(self))
     }
     /// A theme file another tool writes, reloaded when it changes (#7573); or the organization's
     /// (the `ThemeFile` policy), which the person cannot change. A locked `Theme` locks it too, so a
@@ -309,7 +302,22 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         });
                         let response = setting::legacy_surface_toolbar(app, ui).backing_on_hover_text(tr!(app, "prefs.legacy_surface_toolbar_hint"));
                         crate::scenario::publish_target("prefs:legacy_surface_toolbar", response.rect);
-
+                        // Galleries of small icons beside the panels' large buttons (#6165).
+                        ui_kit::row(ui, tr!(app, "prefs.ribbon"), |ui| {
+                            let mut selected = usize::from(app.preferences.ribbon_small_icons);
+                            if ui_kit::segmented(
+                                ui,
+                                &mut selected,
+                                &[tr!(app, "prefs.ribbon_standard"), tr!(app, "prefs.ribbon_small_icons")],
+                                ui_kit::Segments { intrinsic: true, ..Default::default() },
+                            ) {
+                                app.preferences.ribbon_small_icons = selected == 1;
+                            }
+                        });
+                        ui_kit::row(ui, tr!(app, "prefs.tooltips"), |ui| {
+                            let response = ui_kit::checkbox(ui, tr!(app, "prefs.tooltip_descriptions"), &mut app.preferences.ribbon_help);
+                            crate::scenario::publish_target("prefs:ribbon_help", response.rect);
+                        });
                         let response = setting::construct_menu_groups(app, ui);
                         crate::scenario::publish_target("prefs:construct_menu_groups", response.rect);
                         ui_kit::row(ui, tr!(app, "prefs.toast_place"), |ui| {
@@ -547,6 +555,11 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
             let browser_label = tr!(app, "prefs.layout_page.browser_tree");
             let browser_help = tr!(app, "prefs.layout_page.browser_tree_note");
             browser_tree_check(ui, app, browser_label, browser_help);
+            // The History timeline bar can be closed from its own host menu too; keep a control
+            // here to bring it back (#25216).
+            let timeline_label = tr!(app, "prefs.layout_page.timeline");
+            let timeline_help = tr!(app, "prefs.layout_page.timeline_note");
+            timeline_check(ui, app, timeline_label, timeline_help);
             ui_kit::settings_form(ui, t.form_label_width + t.space_24 * 3.0, |ui| {
                 ui_kit::settings_row_help(ui, tr!(app, "prefs.history_sketches"), tr!(app, "prefs.history_sketches_note"), |ui| {
                     let mut selected = usize::from(app.preferences.history_sketches == HistorySketches::UnderFeature);
@@ -852,8 +865,17 @@ pub(super) fn windows_smooth_window_drag_row(app: &mut SolveApp, ui: &mut egui::
 /// Keep the Browser tree panel reachable from Layout settings. The panel closes from its own host
 /// menu, and the window has no other way back (#16058).
 fn browser_tree_check(ui: &mut egui::Ui, app: &mut SolveApp, label: &str, help: &str) {
+    panel_visibility_check(ui, app, label, help, crate::browser::panel_open(app), "prefs:browser_tree", "view.browser");
+}
+
+/// Keep the History timeline bar reachable from Layout settings. The panel closes from its own
+/// host menu too (#25216).
+fn timeline_check(ui: &mut egui::Ui, app: &mut SolveApp, label: &str, help: &str) {
+    panel_visibility_check(ui, app, label, help, crate::timeline::panel_open(app), "prefs:timeline", "view.timeline");
+}
+
+fn panel_visibility_check(ui: &mut egui::Ui, app: &mut SolveApp, label: &str, help: &str, mut visible: bool, target: &str, cmd: &str) {
     let t = Tokens::get();
-    let mut visible = crate::browser::panel_open(app);
     let width = (ui_kit::ContentWidth::label(ui, label) + t.space_14 + t.space_6 * 2.0 + t.space_16).min(ui.max_rect().width());
     ui.allocate_ui_with_layout(egui::vec2(width.max(0.0), t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
         ui_kit::settings_form(ui, 0.0, |ui| {
@@ -862,10 +884,10 @@ fn browser_tree_check(ui: &mut egui::Ui, app: &mut SolveApp, label: &str, help: 
                 let check_width = (ui.available_width() - t.space_16 - t.space_6).max(0.0);
                 let response =
                     ui_kit::settings_control_width(ui, check_width, |ui| ui_kit::checkbox(ui, label, &mut visible).backing_on_hover_text(help));
-                crate::scenario::publish_target("prefs:browser_tree", response.rect);
+                crate::scenario::publish_target(target, response.rect);
                 ui_kit::help_icon(ui, help);
                 if response.changed() {
-                    let _ = app.run("view.browser", json!({"visible": visible}));
+                    let _ = app.run(cmd, json!({"visible": visible}));
                 }
             })
         });

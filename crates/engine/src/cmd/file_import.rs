@@ -10,10 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::{JointKind, RigidGroup};
 use solidcraft_doc::kernel::{StepImport, StepNode};
 use solidcraft_doc::{FeatureKind, IDENTITY, Mat};
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::{EngineError, Result, Session};
 

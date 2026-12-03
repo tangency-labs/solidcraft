@@ -11,7 +11,7 @@ use std::sync::Arc;
 /// The oriented plane each face of `body` lies on (in face order), from its record: the
 /// surface's plane, its normal turned with the face; none for a face on any other surface.
 pub(super) fn actual_planes(body: &Body) -> Result<Vec<Option<Plane>>> {
-    let record = body.record();
+    let record = body.kernel_record();
     let mut forward = vec![true; record.faces.len()];
     for shell in &record.shells {
         if let brep::Shell::Faces { faces, .. } = shell {

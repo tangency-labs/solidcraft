@@ -1228,6 +1228,12 @@ for field validation. Nothing runs until Apply or an explicit Preview request.
 - The most recently opened dialog on the design is previewed (the one picking in the viewport,
   when one is). While a native tool is open, its own preview is the one shown. Read entries, long jobs and
   importers are not previewed.
+- An entry whose result is not in the design, such as one that saves a setting to a file in a
+  folder it has a write grant for, can leave the box out. It sets `"x-solidcraft-preview": false`
+  on its root `input_schema`, beside `x-solidcraft-field-order`. Its dialog then has no
+  **Preview** box and runs nothing until Run, as a job's dialog does. `false` is the only valid
+  value. Scripts are unaffected: `plugin.run`'s `preview: true` still runs a preview when a script
+  asks for one.
 
 ## Long jobs
 
@@ -1447,6 +1453,11 @@ with an empty set; `show-panel` requests visibility in the current workspace. Ca
 `show-panel(true)` again reopens a panel the user closed. Closing a panel keeps the other
 workspaces' placements and does not cancel a command already running.
 
+A panel with nothing to show until one of the plugin's commands runs can declare
+`"initially_visible": false`. It then stays out of the dock until the plugin calls
+`show-panel(id, true)`. A plugin workspace that places such a panel remembers its place but
+keeps it closed until then. Without the key a panel is docked as soon as the plugin loads.
+
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
 A panel can keep its layout in a separate JSON file in the package:
@@ -1492,6 +1503,102 @@ naming a control or prop the app doesn't have draws the "needs a newer SolidCraf
 Rust plugins can build the tree with the generated `panel!` macro in
 [crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
 16 levels.
+
+## Live screens on a face
+
+A plugin with the `screen@0.1` capability draws pictures frame by frame, and SolidCraft shows them
+on a face of the model: a game on the screen of a modelled arcade cabinet, a gauge on a panel. The
+component targets the WIT world `screen-plugin`. It exports `screen-provider` (`start` once, then
+`tick` with what the user did since the last tick, returning a frame) and imports only `log` and
+`source`. It runs no app commands and reads no files except the one the user picks for it.
+
+```json
+{
+  "id": "arcade",
+  "name": "Arcade",
+  "version": "0.1.0",
+  "capabilities": ["screen@0.1"],
+  "runtime": {
+    "module": "arcade.wasm",
+    "entries": [],
+    "commands": [],
+    "screen": {"title": "Play Arcade", "width": 320, "height": 200, "aspect": [4, 3], "rate_hz": 35,
+               "file": {"label": "Level file", "extensions": ["lvl"]}},
+    "limits": {"fuel": 4000000000, "memory_mib": 256, "deadline_ms": 30000}
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `title` | The menu text, in the plugin's words: Plugins › *name* › *title* on Face. |
+| `width`, `height` | The largest frame, 1 to 1024 pixels a side. A frame is RGBA, 4 bytes a pixel, rows top to bottom, passed as bytes. |
+| `aspect` | The shape it is shown at, when its pixels are not square. Default: the frame's shape. |
+| `rate_hz` | Ticks a second, 1 to 60. |
+| `file` | Optional: a file the user may pick (*title* on Face with *label*…). The plugin reads it with `source.read("", offset, len)`; without one, `start` gets none and the plugin uses its own data. |
+
+- **Where it shows.** Select one face and choose *title* on Face (the plugin's button in the Model
+  tab's Plugins group, or the Plugins menu). The face is kept with the design by
+  its persistent name (`plugin.screen`, an undoable edit), so it is found again after edits and when
+  the design opens; `plugin.screens` lists each screen and whether its face is still there. The
+  picture is upright (its top towards +Z, or +Y on a face that looks up or down), in its own shape on
+  the face's bounds, and shows in the 3D view and the Render workspace. On a curved face the picture
+  is laid out square to the face's normal at its middle and carried onto the face, so it follows
+  the curve (a slightly curved tube screen, a drum).
+- **Keys.** While the screen runs it has the keys: every key goes to it (named like the web's
+  `KeyboardEvent.code`), so app shortcuts wait. Escape, or a click in the view, gives them back and
+  pauses it; *title* on Face goes on. Stop *title* stops it and forgets its face.
+- **Agents.** `plugin.screen` marks the face, and `plugin.screen_run` with `play`, `pause` or
+  `stop` does what the menu does, so an agent can start a screen without a click.
+- **Never in the way.** The plugin runs on a worker thread of its own, never on the window's; the
+  view shows the last frame it finished. It is paused while its face isn't drawn (another
+  workspace, the window minimised) and while it doesn't have the keys.
+- **Budgets.** Each `start` and `tick` gets the manifest's fuel. `start` has the manifest's
+  deadline; a tick has at most 250 ms. Memory is the manifest's for the whole run. A screen that
+  traps or runs out stops, and the status bar says why. Its component may be up to 64 MiB, so it
+  can carry its own data.
+
+### A screen's shader
+
+A screen can put its frames through one of the plugin's shaders before they are shown: a CRT
+tube's scanlines, a gauge's glow, a colour grade. Add a shader with `"kind": "screen"` (needs
+`shaders@0.2`, see [plugin-shaders.md](plugin-shaders.md#screens)) and name it in the screen:
+
+```json
+"capabilities": ["screen@0.1", "shaders@0.2"],
+"shaders": [{"id": "crt", "name": "CRT", "kind": "screen", "source": "crt.wgsl", "animated": true,
+             "settings": [{"id": "scanlines", "name": "Scanlines", "min": 0, "max": 1, "default": 0.45}]}],
+"runtime": { ..., "screen": {"title": "Play Arcade", "width": 320, "height": 200, "rate_hz": 35,
+                             "shader": "crt", "scale": 3} }
+```
+
+`scale` (1 to 8, default 1) makes the shader's picture that many times the frame's size, at most
+1024 pixels a side, so the effect can be finer than the frame's pixels: a 320 x 200 frame at 3 is a
+960 x 600 picture. The shader draws each new frame on the graphics card, and once a step at the
+screen's rate while it is animated. Its settings are sliders on the plugin's card in Preferences ›
+Plugins. A shader the graphics card refuses leaves the frames as they are, and the status bar says
+why.
+
+A screen can also be drawn by its shader alone, with no runtime and no frames: an animated
+pattern, a clock face, a test card. Declare `screen` at the top of the manifest instead of in a
+runtime; `width` and `height` are then the shader's picture, and `rate_hz` how often it is drawn:
+
+```json
+{
+  "id": "plasma",
+  "name": "Plasma",
+  "version": "1.0.0",
+  "capabilities": ["screen@0.1", "shaders@0.2"],
+  "shaders": [{"id": "plasma", "name": "Plasma", "kind": "screen", "source": "plasma.wgsl", "animated": true}],
+  "screen": {"title": "Plasma", "width": 320, "height": 240, "rate_hz": 30, "shader": "plasma"}
+}
+```
+
+Such a screen takes no keys and runs no plugin code; it is the example in
+[docs/plugin-examples/plasma](plugin-examples/plasma).
+
+A ray-traced render in the Render workspace (CPU or GPU ray tracing) shows each running screen's
+picture as it is when the render starts, as the colour of a thin sheet on its face.
 
 ## Commands and permissions
 

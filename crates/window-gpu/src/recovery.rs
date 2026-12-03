@@ -193,4 +193,36 @@ mod tests {
         // (3, 1) and (3, 2) in a 4-wide image.
         assert_eq!(white, vec![7, 11]);
     }
+
+    /// #25217: the UI's frame uploaded on a lost device skips the frame instead of ending the app
+    /// with egui-wgpu's "Failed to create staging buffer". Needs a graphics adapter; skipped
+    /// without one.
+    #[test]
+    fn the_ui_frame_uploaded_on_a_lost_device_is_skipped_without_a_panic() {
+        use crate::wgpu;
+        use egui::epaint::{ClippedPrimitive, Mesh, Primitive, Rect, pos2};
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no graphics adapter: skipped");
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            eprintln!("no graphics device: skipped");
+            return;
+        };
+        let mut renderer = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
+        let mut mesh = Mesh::default();
+        mesh.add_colored_rect(Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0)), Color32::RED);
+        let primitives = vec![ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(mesh) }; 4];
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: 1.0 };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        assert!(
+            crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen).is_some(),
+            "a working device uploads"
+        );
+        device.destroy();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        // egui-wgpu gets no staging buffer on it and panics (renderer.rs, as reported): caught.
+        assert!(crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen).is_none());
+    }
 }
