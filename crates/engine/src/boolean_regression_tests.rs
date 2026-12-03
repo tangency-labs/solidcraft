@@ -3598,7 +3598,7 @@ fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
 /// and the join and the intersection add up to the cradle and the box. The cut leaves the cradle
 /// apart at y 20 and 70 (two pieces); the intersection fills the box's box. Volumes are SMLib's,
 /// integrated on the exact faces to within 2e-7 of a primitive's closed form
-/// (`solidcore_ops::isolated::MEASURE_ACCURACY`), the bound below.
+/// (`solidcraft_smlib::MEASURE_ACCURACY`), the bound below.
 #[test]
 fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
     const MEASURED: f64 = 2e-7;
