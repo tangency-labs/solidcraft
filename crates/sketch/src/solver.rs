@@ -408,7 +408,16 @@ impl State<'_> {
                     let delta = q - Vec2::new(hit.point[0], hit.point[1]);
                     return delta.len().copysign(Vec2::new(tangent.x, tangent.y).cross(delta));
                 }
-                if *control && let Some(hit) = crate::curves::bspline_closest(&p, *degree, *periodic, nurbs.as_ref(), q) {
+                if *control
+                    && let Some(hit) = solidcraft_kernel::curves::bspline_closest(
+                        &p,
+                        *degree,
+                        *periodic,
+                        nurbs.as_ref().map(|n| n.knots.as_slice()),
+                        nurbs.as_ref().map(|n| n.weights.as_slice()),
+                        q,
+                    )
+                {
                     return hit.signed_dist;
                 }
                 self.segs(c)
@@ -419,7 +428,8 @@ impl State<'_> {
         if segs.is_empty() {
             return crate::curves::polyline_signed_dist(&self.poly(c), q);
         }
-        let mut order: Vec<(f64, usize)> = segs.iter().enumerate().map(|(i, seg)| (crate::curves::seg_ctrl_aabb_dist2(seg, q), i)).collect();
+        let mut order: Vec<(f64, usize)> =
+            segs.iter().enumerate().map(|(i, seg)| (solidcraft_kernel::curves::seg_ctrl_aabb_dist2(seg, q), i)).collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let mut best_d = f64::INFINITY;
         let mut best_signed = f64::INFINITY;
@@ -1397,7 +1407,14 @@ fn point_on_bspline_gradient(s: &State<'_>, b: &Block<'_>) -> Option<(f64, Vec<(
         return None;
     };
     let ctrl = s.spline_points(pts, false);
-    let hit = crate::curves::bspline_closest(&ctrl, *degree, *periodic, nurbs.as_ref(), s.p(*p))?;
+    let hit = solidcraft_kernel::curves::bspline_closest(
+        &ctrl,
+        *degree,
+        *periodic,
+        nurbs.as_ref().map(|n| n.knots.as_slice()),
+        nurbs.as_ref().map(|n| n.weights.as_slice()),
+        s.p(*p),
+    )?;
     if !hit.analytic_grad_ok {
         return None;
     }
