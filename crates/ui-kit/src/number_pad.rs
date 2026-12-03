@@ -5,6 +5,7 @@
 
 use egui::{Rect, Ui, vec2};
 use solidcraft_theme::Tokens;
+use solidcraft_ui_text::tr_by_id;
 
 /// What a key on the pad does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,13 +56,12 @@ pub fn number_pad(ui: &mut Ui) -> (Option<PadKey>, Rect) {
             key(ui, label, at(row, col, 1), label, *k, false);
         }
     }
-    let tr = solidcraft_ui_text::tr_by_id;
     let n = KEYS.len();
-    key(ui, "backspace", at(n, 0, 1), tr("ui.number_pad_backspace"), PadKey::Backspace, false);
-    key(ui, "clear", at(n, 1, 1), tr("ui.number_pad_clear"), PadKey::Clear, false);
-    key(ui, "keyboard", at(n, 2, 2), tr("ui.number_pad_keyboard"), PadKey::Keyboard, false);
-    key(ui, "cancel", at(n + 1, 0, 2), tr("ui.number_pad_cancel"), PadKey::Cancel, false);
-    key(ui, "enter", at(n + 1, 2, 2), tr("ui.number_pad_enter"), PadKey::Enter, true);
+    key(ui, "backspace", at(n, 0, 1), tr_by_id("ui.number_pad_backspace"), PadKey::Backspace, false);
+    key(ui, "clear", at(n, 1, 1), tr_by_id("ui.number_pad_clear"), PadKey::Clear, false);
+    key(ui, "keyboard", at(n, 2, 2), tr_by_id("ui.number_pad_keyboard"), PadKey::Keyboard, false);
+    key(ui, "cancel", at(n + 1, 0, 2), tr_by_id("ui.number_pad_cancel"), PadKey::Cancel, false);
+    key(ui, "enter", at(n + 1, 2, 2), tr_by_id("ui.number_pad_enter"), PadKey::Enter, true);
     (pressed, rect)
 }
 
