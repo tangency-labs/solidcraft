@@ -5734,7 +5734,7 @@ mod tests {
         let mut solved = crate::SolvedSketch {
             feature: 2,
             name: "Large sketch".into(),
-            plane: solidcore_record::Plane::XY,
+            plane: super::Plane::XY,
             report: solidcraft_sketch::solve(&mut sketch),
             sketch,
             profiles: Vec::new(),
