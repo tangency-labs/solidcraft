@@ -2983,6 +2983,64 @@ fn a_cut_balls_cap_moved_past_the_sphere_is_refused_with_the_room() {
     assert!(rel(volume(&b), before) < 1e-12);
 }
 
+/// A ball r 10 at the origin less x < 0: its flat face is the disc x = 0. `make_sphere` puts the
+/// poles at +-z, so the flat face's rim is a great circle through both poles; `poles_on_rim`
+/// false turns the sphere first so its poles are at +-x and the rim is its equator.
+fn half_ball(poles_on_rim: bool) -> Body {
+    let ball = make_sphere([0.0; 3], 10.0).unwrap();
+    if !poles_on_rim {
+        // z goes to x, x to -z: a rotation (determinant +1) about y
+        ball.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    }
+    let left = make_box([-11.0, -11.0, -11.0], [11.0, 22.0, 22.0]).unwrap();
+    crate::boolean::boolean(ball, left, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The half ball's flat face moved out 0.5 is the ball cut at x = -0.5, whichever way its poles
+/// lie: a cap of height h = 10.5, V = pi h² (3R - h) / 3 = pi 110.25 19.5 / 3. With the poles on
+/// the rim the move was refused as an edge vanishing (tangency-labs/solidcore#3478), though the
+/// rim only grows to the circle of radius sqrt(99.75).
+#[test]
+fn a_half_balls_flat_face_moves_out_with_its_poles_on_the_rim() {
+    all_fixes();
+    let expected = PI * 110.25 * 19.5 / 3.0;
+    for poles_on_rim in [false, true] {
+        let b = half_ball(poles_on_rim);
+        let o = order(&b);
+        let flat = through(&b, &o, [0.0, 1.0, 1.0]);
+        let [faces, ..] = b.counts().unwrap();
+        offset_faces(&b, &o, &[flat], 0.5)
+            .unwrap_or_else(|e| panic!("poles on the rim {poles_on_rim}: {e:?}"));
+        // the move keeps every face, and the result is one closed surface without a handle:
+        // V - E + F = 2
+        let [f, e, v] = b.counts().unwrap();
+        assert_eq!(f, faces, "poles on the rim {poles_on_rim}");
+        assert_eq!(v + f, e + 2, "poles on the rim {poles_on_rim}: {f} {e} {v}");
+        // the flat face is the disc at x = -0.5
+        let o = order(&b);
+        face(&b, &o, |bx| {
+            (bx.min().x + 0.5).abs() < 1e-9 && (bx.max().x + 0.5).abs() < 1e-9
+        });
+        let measured = volume(&b);
+        assert!(
+            rel(measured, expected) < 1e-9,
+            "poles on the rim {poles_on_rim}: {measured} vs {expected}"
+        );
+        assert!(b.is_manifold_solid().unwrap());
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+    }
+}
+
 /// The upper half of a frustum's side (r 50 at z = 0 to r 30 at z = 100, split at z = 50)
 /// moved out 4: the cone 4 out beside the cone it came from never meets it, and the cone of
 /// normals through the split circle closes the step. In a half-plane through the axis the
@@ -6799,6 +6857,54 @@ mod drafts {
         b.check_solid().unwrap();
         let report = b.check(crate::CheckLevel::All).unwrap();
         assert_eq!(report.failures, 0, "{}", report.text);
+    }
+
+    /// 3 degrees, radians.
+    const THREE_DEGREES: f64 = 0.052_359_877_559_829_89;
+
+    /// The half ball's flat face (the disc x = 0) drafted 3 degrees about its line at z = 0,
+    /// pulled up: the new face is a plane through the ball's centre, so the result is half the
+    /// ball again, V = 2 pi 1000 / 3, whichever way its poles lie. With the poles on the rim the
+    /// draft was refused as not a manifold solid (tangency-labs/solidcore#3479).
+    #[test]
+    fn a_half_balls_flat_face_drafts_with_its_poles_on_the_rim() {
+        all_fixes();
+        let expected = 2.0 * PI * 1000.0 / 3.0;
+        for poles_on_rim in [false, true] {
+            let b = super::half_ball(poles_on_rim);
+            let o = order(&b);
+            let flat = super::through(&b, &o, [0.0, 1.0, 1.0]);
+            let [faces, ..] = b.counts().unwrap();
+            draft(&b, &o, &[flat], [0.0; 3], Z, Z, THREE_DEGREES)
+                .unwrap_or_else(|e| panic!("poles on the rim {poles_on_rim}: {e:?}"));
+            // the draft keeps every face, and the result is one closed surface without a
+            // handle: V - E + F = 2
+            let [f, e, v] = b.counts().unwrap();
+            assert_eq!(f, faces, "poles on the rim {poles_on_rim}");
+            assert_eq!(v + f, e + 2, "poles on the rim {poles_on_rim}: {f} {e} {v}");
+            // leaning in as it rises (`the_sides_of_a_block`), the face is the plane
+            // x = z tan 3 degrees: 0.47 at z = 9, -0.47 at z = -9; a draft the other way, or
+            // none, puts these two points on the other side
+            for (point, wanted) in [
+                ([0.3, 0.0, 9.0], crate::PointClass::Outside),
+                ([-0.3, 0.0, -9.0], crate::PointClass::Inside),
+            ] {
+                assert_eq!(
+                    b.classify_point(point).unwrap(),
+                    wanted,
+                    "poles on the rim {poles_on_rim}: {point:?}"
+                );
+            }
+            let measured = volume(&b);
+            assert!(
+                rel(measured, expected) < 1e-9,
+                "poles on the rim {poles_on_rim}: {measured} vs {expected}"
+            );
+            assert!(b.is_manifold_solid().unwrap());
+            b.check_solid().unwrap();
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{}", report.text);
+        }
     }
 }
 

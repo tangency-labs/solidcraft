@@ -1496,8 +1496,110 @@ impl OffsetExecutive {
                 &mut delete_faces,
             )?;
         }
+        self.inverted_cell_faces(
+            kernel,
+            original,
+            result,
+            &mut original_cache,
+            &mut delete_faces,
+        )?;
         // All candidates are gathered in first-seen order, without duplicates.
         Ok(Some(delete_faces))
+    }
+
+    /// Not upstream (#25013): the faces of the cells the merge keeps on the wrong side of an
+    /// inset, at an edge of more than two faces. Where a face's offset splits (a band
+    /// between two sides whose insets meet again across it), the pieces of the sides past the
+    /// line where they now meet bound a cell outside the inset, a few thousandths of a
+    /// millimetre across: its edges lie about the wall from the
+    /// input, so the distance test above keeps them, and the cell's faces meet the sides'
+    /// faces along that line. A face of the inset has one side at least the wall inside the
+    /// input; one of such a cell has neither: each side is nearer the input's boundary than the
+    /// wall. Each face at an edge of more than two faces is tested so, at a point within it
+    /// (the middle of its edges' middles) a step either side along its normal. (The band's
+    /// piece between them is gone before the merge: `crossing_loops` keeps only the pieces of
+    /// its loop that wind the right way.) Faces of more than two faces' edges only, so an
+    /// offset whose edges each have two faces is as before.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations, the normals and the point solves on `original`.
+    fn inverted_cell_faces(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        result: &mut Brep,
+        original_cache: &mut Option<(BrepCache, OriginalKeys)>,
+        delete_faces: &mut Vec<FaceId>,
+    ) -> Result<()> {
+        if !self.inset {
+            return Ok(());
+        }
+        let mut at_joins: Vec<FaceId> = Vec::new();
+        for e in crate::topology::brep::p1::edges(result, None)? {
+            let faces = edge::faces(result, e, None)?;
+            if faces.len() > 2 {
+                for f in faces {
+                    if !at_joins.contains(&f) {
+                        at_joins.push(f);
+                    }
+                }
+            }
+        }
+        if at_joins.is_empty() {
+            return Ok(());
+        }
+        let wall = self.offset_distance.abs();
+        let tol = result.tolerance().max(original.tolerance());
+        let step = 100.0 * tol;
+        let mut excess: Vec<FaceId> = Vec::new();
+        for f in at_joins {
+            if delete_faces.contains(&f) {
+                continue;
+            }
+            let Some(at) = face_middle(kernel, result, f)? else {
+                continue;
+            };
+            let Some(fu) = result.face(f)?.faceuse else {
+                continue;
+            };
+            let Some(normal) =
+                crate::query::api_queries::face_normal_at_point(kernel, result, f, at, tol, fu)?
+            else {
+                continue;
+            };
+            let mut inside_either = false;
+            for side in [at + normal.value * step, at - normal.value * step] {
+                // as above: the solve runs with the original's editing disabled
+                original.set_editing_enabled(false);
+                let (cache, keys) = &*match &mut *original_cache {
+                    Some(made) => made,
+                    empty => empty.insert(make_original_brep_cache(kernel, original)?),
+                };
+                let solutions = solve_original_brep_point(kernel, original, cache, keys, side)?;
+                original.set_editing_enabled(true);
+                let nearest = solutions
+                    .as_slice()
+                    .iter()
+                    .map(|s| s.start.solution_value.abs())
+                    .fold(f64::INFINITY, f64::min);
+                if nearest >= wall - step / 2.0 {
+                    inside_either = true;
+                }
+            }
+            if !inside_either {
+                excess.push(f);
+            }
+        }
+        if excess.is_empty() {
+            return Ok(());
+        }
+        for f in excess {
+            if !delete_faces.contains(&f) {
+                delete_faces.push(f);
+            }
+        }
+        Ok(())
     }
 
     /// Builds a closing ruled side wall, or succeeds without work for null/ambiguous mappings.
@@ -4145,6 +4247,24 @@ pub(super) fn solve_original_brep_point(
             (result, _) => return result,
         }
     }
+}
+
+/// A point within face `f` of `b`: the middle of its edges' middles, where that lies on
+/// the face's surface within the B-rep's tolerance (a flat face's, or a sliver's); `None`
+/// for a face without edges.
+fn face_middle(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Vec3>> {
+    let mut sum = Vec3::new(0.0, 0.0, 0.0);
+    let mut count = 0.0_f64;
+    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        let primary = present(eu::primary_edgeuse(b, e)?, EDGE_NO_EDGEUSE)?;
+        let point = eu3::normalized_evaluate(k, b, primary, 0.5, false, false, true)?.point;
+        sum += point;
+        count += 1.0;
+    }
+    if count == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(sum * (1.0 / count)))
 }
 
 fn collect_excess_faces(

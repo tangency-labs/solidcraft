@@ -1527,6 +1527,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         spline_degree: 3,
         preselected: false,
         finished: false,
+        spline_handles: Vec::new(),
         brush: Default::default(),
     })
 }

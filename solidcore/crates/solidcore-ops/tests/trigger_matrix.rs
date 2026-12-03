@@ -83,11 +83,8 @@ const TRIGGERS: [&str; 7] = [
 /// The cells that are not a pass, and why:
 /// - `notch_at_seam` x extend: the 350 degree band extended past its own start runs over itself
 ///   (tangency-labs/solidcore#3481).
-/// - `hole_hair_off_seam`: fillet and chamfer `NoRoom` (solidcore#3474), shell invalid
-///   (solidcore#3475), Offset Face and draft `SeamOpened` (solidcore#3476, #3477); the same hole a
-///   quarter turn from the seam passes every one.
-/// - `pole_on_rim`: Offset Face `EdgeVanishes` (solidcore#3478), draft `NotManifoldSolid`
-///   (solidcore#3479); with the poles off the rim both pass.
+/// - `hole_hair_off_seam`: shell invalid (solidcore#3475), Offset Face and draft `SeamOpened`
+///   (solidcore#3476, #3477); the same hole a quarter turn from the seam passes every one.
 const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "notch_at_seam",
@@ -98,8 +95,8 @@ const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "hole_hair_off_seam",
         [
-            "refused:NoRoom",
-            "refused:NoRoom",
+            "pass",
+            "pass",
             "pass",
             "pass",
             "refused:NotSolidBecause",
@@ -111,14 +108,7 @@ const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "pole_on_rim",
         [
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "refused:OffsetRefused",
-            "refused:OffsetRefused",
-            "n/a",
+            "pass", "pass", "pass", "pass", "pass", "pass", "pass", "n/a",
         ],
     ),
     (

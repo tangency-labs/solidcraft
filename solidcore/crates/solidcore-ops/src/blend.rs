@@ -1121,8 +1121,10 @@ struct Made {
 /// patch has no face is [`Error::Unsupported`]. With `overflow`, a stop for overflowing blends
 /// fills `stopped`.
 ///
-/// A single open round first places any cylinder seam whose boundary meets the selection at
-/// an end ([`seam_turns_for_open_round`], #24782). The round is built in that chart once.
+/// A single open round beside a cylinder seam whose boundary meets the selection at an end runs
+/// first on `b` as it is, kept only when it builds; when it is refused, the seam is placed
+/// ([`seam_turns_for_open_round`], #24782) and the round built in that chart once. The turned
+/// chart can break a face whose loop meets the selection (#20532), so it is the fallback.
 ///
 /// Otherwise, a pass beside a cylinder whose seam may lie in the band the blend covers (solidcore#3459)
 /// runs first on `b` as it is, exactly as one with no such cylinder. Only when that pass fails
@@ -1155,6 +1157,16 @@ fn pass(
         {
             let turns = seam_turns_for_open_round(k, b, p.edges)?;
             if !turns.is_empty() {
+                let (given, note) = (stopped.clone(), crate::session::note());
+                let first = b.with_rollback(
+                    |b| pass_on(k, b, p.clone(), stopped, &[], None),
+                    |r| matches!(r, Ok(Ok(_))),
+                )?;
+                if first.is_ok() {
+                    return Ok(first);
+                }
+                *stopped = given;
+                crate::session::note_back(note);
                 return pass_turning_seams(k, b, p, stopped, turns);
             }
         }
@@ -3174,6 +3186,21 @@ fn blend_on_body(
                     made: Vec::new(),
                 }));
             }
+            // a closed face's seam that touches the chain, or cuts off a piece of it no longer
+            // than the chamfer reaches: moved off the chain first, on a copy, the pieces joined,
+            // as for the rounds below (#19691, solidcore#3474)
+            let (picked, each) = match off_short_seam_pieces(k, b, &picked, &picked, each)? {
+                Some(off) => {
+                    *b = off.body;
+                    let each: Vec<f64> = off
+                        .kept
+                        .iter()
+                        .filter_map(|&(i, _)| each.get(i).copied())
+                        .collect();
+                    (off.kept.iter().map(|&(_, e)| e).collect(), each)
+                }
+                None => (picked.clone(), each.to_vec()),
+            };
             let sizes: Vec<ChamferSize> = each
                 .iter()
                 .map(|&d| ChamferSize::Distances([d, d]))
@@ -3250,8 +3277,8 @@ fn blend_on_body(
         None => (picked, each.to_vec()),
     };
     // a piece of the chain that a closed face's seam (a B-spline's, a cone's or a torus's) cuts
-    // off no longer than the blend reaches: the seam moved off the chain first, on a copy, the
-    // pieces joined (#19691, #23648, #19689)
+    // off no longer than the blend reaches, or a seam that touches the chain: the seam moved off
+    // the chain first, on a copy, the pieces joined (#19691, #23648, #19689, solidcore#3474)
     let (picked, sizes, asked, places) = match off_short_seam_pieces(k, b, &picked, &asked, &sizes)?
     {
         Some(off) => {
@@ -3525,12 +3552,13 @@ struct OffSeamPieces {
 }
 
 /// A copy of `b` with the chain `picked` (blended at `sizes`, one an edge) taken off the seams
-/// of closed faces where a seam's vertex cuts off a piece of it no longer than its size
-/// ([`chain_off_short_seam_pieces`]; a size is how far a round reaches from its edge at a right
-/// wedge), with each pick as it is on the copy and its place in `picked`, and `asked` as the
-/// copy's edges.
-/// `None`, nothing copied, where no seam cuts off such a piece; `None` too where the turn
-/// fails: a seam is only the surface's parameterisation, and the body is blended as it is.
+/// of closed faces where a seam's vertex cuts off a piece of it no longer than its size, or
+/// where a seam touches it at a vertex ([`chain_off_short_seam_pieces`]; a size is how far a
+/// round reaches from its edge at a right wedge), with each pick as it is on the copy and its
+/// place in `picked`, and `asked` as the copy's edges.
+/// `None`, nothing copied, where no seam cuts off such a piece or touches the chain; `None` too
+/// where the turn fails: a seam is only the surface's parameterisation, and the body is blended
+/// as it is.
 ///
 /// # Errors
 /// The kernel's, finding the pieces and copying the body; a cancellation of the turn.

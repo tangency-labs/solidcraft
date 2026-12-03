@@ -302,7 +302,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Pl::SnapFit { length, thickness, width, catch_depth, catch_length, base_height, .. } => {
                 vec![length, thickness, width, catch_depth, catch_length, base_height]
             }
-            Pl::Rest { width, length, height, thickness, .. } => vec![width, length, height, thickness],
+            Pl::Rest { diameter, width, length, height, thickness, .. } => vec![diameter, width, length, height, thickness],
             Pl::Rules { values, .. } => {
                 let kinds = solidcraft_engine::doc::plastic::PlasticRule::library()
                     .first()
@@ -313,44 +313,37 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             _ => vec![],
         },
         D::Assembly(k) => match k {
-            Asm::Joint(f) => {
-                let kind = f.joint_kind();
-                let mut values: Vec<_> = f.offset.iter_mut().collect();
-                for (i, (_, lo, hi)) in f.limits.iter_mut().enumerate() {
-                    if !kind.is_angle(i) {
-                        values.extend([lo, hi]);
+            Asm::Joint(f) => f.length_fields(),
+            Asm::Drive { joint, values, drafts, .. } => {
+                let mut fields = Vec::new();
+                for (joint, values) in std::iter::once((doc.assembly.joints.get(*joint), values))
+                    .chain(drafts.iter_mut().map(|(id, values)| (doc.assembly.joints.iter().find(|j| j.id == *id), values)))
+                {
+                    if let Some(joint) = joint {
+                        fields.extend(values.iter_mut().enumerate().filter_map(|(i, v)| (!joint.kind.is_angle(i)).then_some(v)));
                     }
                 }
-                values
+                fields
             }
-            Asm::Drive { joint, values, .. } => values
-                .iter_mut()
-                .enumerate()
-                .filter(|(i, _)| doc.assembly.joints.get(*joint).is_some_and(|j| !j.kind.is_angle(*i)))
-                .map(|(_, v)| v)
-                .collect(),
-            Asm::MotionLink { b, ib, offset, .. }
-                if doc
-                    .assembly
-                    .joints
-                    .iter()
-                    .filter(|j| j.kind != solidcraft_engine::doc::joints::JointKind::Rigid)
-                    .nth(*b)
-                    .is_some_and(|j| !j.kind.is_angle(*ib)) =>
-            {
-                vec![offset]
+            Asm::MotionLink { b, ib, offset, drafts, .. } => {
+                let mut fields = Vec::new();
+                if doc.assembly.joints.get(*b).is_some_and(|j| !j.kind.is_angle(*ib)) {
+                    fields.push(offset);
+                }
+                for ([_, (id, index)], (_, value)) in drafts {
+                    if doc.assembly.joints.iter().find(|j| j.id == *id).is_some_and(|j| !j.kind.is_angle(*index)) {
+                        fields.push(value);
+                    }
+                }
+                fields
             }
             Asm::Coupling(f) => f.sizes.iter_mut().collect(),
             Asm::Cam(f) => vec![&mut f.radius],
             Asm::Interference { clearance, .. } => vec![clearance],
-            Asm::Trace(f) if doc.assembly.joints.get(f.joint).is_some_and(|j| !j.kind.is_angle(f.index)) => vec![&mut f.from, &mut f.to],
+            Asm::Trace(f) => f.length_fields(doc),
             _ => vec![],
         },
-        D::Motion(crate::dialogs_motion::Mo::MotionStudy { tracks, .. }) => tracks
-            .iter_mut()
-            .filter(|t| doc.assembly.joints.get(t.joint).is_some_and(|j| !j.kind.is_angle(t.index)))
-            .flat_map(|t| t.points.iter_mut().map(|(_, v)| v))
-            .collect(),
+        D::Motion(crate::dialogs_motion::Mo::MotionStudy { tracks, .. }) => tracks.iter_mut().flat_map(|t| t.length_fields(doc)).collect(),
         D::SketchModify(k) => {
             use crate::sketch_modify_ui::Mod;
             match k {

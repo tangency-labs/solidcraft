@@ -1289,6 +1289,50 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     }
 }
 
+/// [`touched`] for a tangent plane, which reads only the face's surface: a face saved as a piece
+/// that no name or point finds any more is the one face its stem names now
+/// ([`crate::name_lookup::whole_again_surface_face`]), and [`whole_again_note`] says so.
+fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
+    let GeoRef::Face { at, name: Some(n) } = g else { return touched(ctx, g) };
+    match touched(ctx, g) {
+        Err(DocError::Reselect { .. }) => {
+            let hit = crate::name_lookup::whole_again_surface_face(ctx.st, n, *at).ok_or_else(|| DocError::reselect(n.as_str()))?;
+            let b = ctx.st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
+            Ok(kernel::face_surface(&b.body, hit.face).map_or(Touched::Face(b, hit.face), Touched::Surface))
+        }
+        other => other,
+    }
+}
+
+/// What a tangent plane says when its face was found as the one face its stem names now
+/// ([`touched_surface`]): the saved piece is gone and the saved point lies off the face. A
+/// tangent under an offset, a flip or an angle is read from that base. `None` for any other
+/// plane, or a face its name or point still finds.
+pub(crate) fn whole_again_note(st: &ModelState, plane: &PlaneRef) -> Option<String> {
+    whole_again_note_in(st, plane, 0)
+}
+
+fn whole_again_note_in(st: &ModelState, plane: &PlaneRef, depth: usize) -> Option<String> {
+    let face = match plane {
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } if depth < 64 => {
+            return whole_again_note_in(st, base, depth + 1);
+        }
+        PlaneRef::Tangent { face, .. } => face,
+        _ => return None,
+    };
+    let GeoRef::Face { at, name } = &**face else { return None };
+    let n = name.as_deref()?;
+    if face_of(st, *at, name).is_ok() {
+        return None;
+    }
+    crate::name_lookup::whole_again_surface_face(st, n, *at).map(|_| {
+        format!(
+            "face `{}` was found by geometry: its pieces are one face again and the saved point no longer lies on it; the plane touches that face, check it",
+            crate::name_lookup::quoted(n)
+        )
+    })
+}
+
 fn face_surface_at(ctx: &Ctx, g: &GeoRef) -> Result<FaceSurface> {
     match touched(ctx, g)? {
         Touched::Surface(s) => Ok(s),
@@ -1506,7 +1550,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             kernel::datum::plane_through_points(pa, pb, pc).map_err(|e| worded(Asked::ThreePoints, e))
         }
         PlaneRef::Tangent { face, at, reference, angle } => {
-            let s = match touched(ctx, face)? {
+            let s = match touched_surface(ctx, face)? {
                 Touched::Surface(s) => s,
                 // Any other curved face: where it is nearest the point, with its normal there.
                 Touched::Face(b, fi) => {

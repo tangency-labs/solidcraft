@@ -15703,7 +15703,7 @@ fn feature_tools_with_constructor(
             let from = match (&from_at, extent.from) {
                 (Some(ReferenceEnd::Level(h)), _) => *h,
                 (Some(ReferenceEnd::Slanted(pl)), _) => level_on(&ss.plane, centre, pl)?,
-                (None, Some(p)) => height_at(&tst, from_face, &ss.plane, centre, p.0),
+                (None, Some(p)) => height_at(ObjectEnd::From, &tst, from_face, &ss.plane, centre, p.0),
                 (None, None) => 0.0,
             };
             // From Object on a flat face at a slant starts on the face, so both ends follow its
@@ -15853,7 +15853,7 @@ fn feature_tools_with_constructor(
                     };
                     let h = match &to_at {
                         Some(ReferenceEnd::Level(h)) => *h,
-                        _ => height_at(&tst, to_end_face, &ss.plane, centre, p.0),
+                        _ => height_at(ObjectEnd::To, &tst, to_end_face, &ss.plane, centre, p.0),
                     };
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                     // Past the face by the offset, in the direction travelled.
@@ -15923,7 +15923,7 @@ fn feature_tools_with_constructor(
                             "not supported yet: the second side's To Object on a curved face or a face not parallel to the sketch; pick a plane parallel to the sketch, a vertex or a point, or use a Distance".into(),
                         ));
                     }
-                    let h = height_at(&tst, end_face, &ss.plane, centre, p.0);
+                    let h = height_at(ObjectEnd::To, &tst, end_face, &ss.plane, centre, p.0);
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                     let to = h + if h >= start { off } else { -off };
                     if (to - start).abs() < 1e-9 {
@@ -23056,11 +23056,23 @@ mod thread;
 use thread::thread_on;
 pub use thread::{THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadInfo, suggested_thread, suggested_thread_in};
 
-/// Height above `plane` (along its normal) of the object at `p` as seen from `centre`: the face
-/// there if it is planar and parallel (its plane), else where a ray from `centre` along the
-/// normal meets the body there, else the point itself.
+/// Which end of an extrusion the picked object sets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ObjectEnd {
+    From,
+    To,
+}
+
+impl ObjectEnd {
+    /// Height of the picked object above the sketch plane, measured along the normal through `centre`.
+    pub fn height(self, st: &ModelState, plane: &Plane, centre: Vec3, p: Vec3) -> f64 {
+        height_at(self, st, face_at(st, p, Some(plane.normal())), plane, centre, p)
+    }
+}
+
+/// Height above `plane` of a To Object pick at `p` as seen from `centre`.
 pub fn object_height(st: &ModelState, plane: &Plane, centre: Vec3, p: Vec3) -> f64 {
-    height_at(st, face_at(st, p, Some(plane.normal())), plane, centre, p)
+    ObjectEnd::To.height(st, plane, centre, p)
 }
 
 /// What an extrude From a flat face at a slant needs to know about its other end to tell whether
@@ -23128,7 +23140,7 @@ fn flat_to_end(st: &ModelState, face: Option<(usize, usize)>, plane: &Plane, cen
         Some(face) if square_face_level(st, face, plane).is_none() => {
             slanted_plane(st, face, n).filter(|slope| slope.normal().dot(n).abs() >= FROM_SLOPE_LEAST_SINE)
         }
-        face => Some(plane.offset(height_at(st, face, plane, centre, p))),
+        face => Some(plane.offset(height_at(ObjectEnd::To, st, face, plane, centre, p))),
     }
 }
 
@@ -23189,7 +23201,7 @@ fn reference_end(ctx: &crate::construct::Ctx, r: &crate::ObjectRef, plane: &Plan
 }
 
 /// [`object_height`] of the point `p` on `face` (`(body index, face index)`, see [`object_face`]).
-fn height_at(st: &ModelState, face: Option<(usize, usize)>, plane: &Plane, centre: Vec3, p: Vec3) -> f64 {
+fn height_at(end: ObjectEnd, st: &ModelState, face: Option<(usize, usize)>, plane: &Plane, centre: Vec3, p: Vec3) -> f64 {
     let n = plane.normal();
     let h = |q: Vec3| level_along(plane, q);
     let Some((bi, fi)) = face else { return h(p) };
@@ -23197,34 +23209,28 @@ fn height_at(st: &ModelState, face: Option<(usize, usize)>, plane: &Plane, centr
     if let Some(square) = square_face_level(st, (bi, fi), plane) {
         return square.level;
     }
-    // A curved or slanted face: where the profile's middle meets it. A surface round the sketch
-    // plane is met both ways, and the end is on the side the pick is on (#23614): the level nearer
-    // the pick's, the one along the normal when they are as near. Each way it is the first place
-    // the line meets the picked face, past any other face it meets before (a profile whose middle
-    // is in a bore meets the bore first, then the face round it): every exact crossing along the
-    // line, a meeting at the middle itself (a sketch on the face, within the body's tolerance of
-    // it) not being an end. A mesh body, which has no exact crossings, and a line the kernel
-    // cannot follow: the first hit.
+    // Keep the first crossing of the picked face on each side, even if another face is in front.
+    // From Object can also start at the profile centre on a curved face. Keep that crossing
+    // separately so it cannot hide the opposite side. To Object needs an end away from the sketch.
+    let mut hits_centre = false;
     let meets = |dir: Vec3| -> Option<f64> {
         if !b.body.is_mesh()
             && let Ok(hits) = b.body.face_hits_by_ray([centre.x, centre.y, centre.z], [dir.x, dir.y, dir.z])
         {
             let on_face = b.body.record().tolerance;
-            return hits
-                .into_iter()
-                .filter(|hit| hit.face == fi && hit.distance > on_face)
-                .map(|hit| hit.distance)
-                .min_by(f64::total_cmp)
-                .map(|t| h(centre + dir * t));
+            let (near, beyond) = hits.split_at(hits.partition_point(|hit| hit.distance <= on_face));
+            hits_centre |= near.iter().any(|hit| hit.face == fi);
+            return beyond.iter().find(|hit| hit.face == fi).map(|hit| h(centre + dir * hit.distance));
         }
         ray_face(b, centre, dir).filter(|(_, hit_face)| *hit_face == fi).map(|(t, _)| h(centre + dir * t))
     };
     let [along, against] = [n, n * -1.0].map(meets);
-    let away = |level: f64| (level - h(p)).abs();
-    match (along, against) {
-        (Some(along), Some(against)) if away(against) < away(along) => against,
-        _ => along.or(against).unwrap_or_else(|| h(p)),
-    }
+    // A second crossing of this face distinguishes a near and a far side. A lone contact
+    // (for example at the edge of a slanted face) keeps the level of the pick.
+    let middle = (end == ObjectEnd::From && hits_centre && (along.is_some() || against.is_some())).then(|| h(centre));
+    let pick = h(p);
+    // Nearest the pick's level, with the crossing further along the normal first in a tie.
+    [along, middle, against].into_iter().flatten().min_by(|a, b| (a - pick).abs().total_cmp(&(b - pick).abs())).unwrap_or(pick)
 }
 
 /// The face a To Object pick is on: the nearest face over every solid body, `(body index,
@@ -25128,13 +25134,15 @@ fn eval_feature_kind(
                 // A plane of numbers alone reads no body: placing them all is the design's size.
                 None if plane_is_fixed(plane) => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
                 // Picks on bodies of other (moved) components are where those bodies are shown.
-                None => doc.resolve_plane_in(
-                    vals,
-                    &*construction_planes_in_frame(doc, st, f.component, plane)?,
-                    0,
-                    f.component,
-                    Some(&*construction_state(doc, st, f.component)?),
-                )?,
+                None => {
+                    let framed = construction_planes_in_frame(doc, st, f.component, plane)?;
+                    let cst = construction_state(doc, st, f.component)?;
+                    let pl = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(&cst))?;
+                    if let Some(note) = crate::construct::whole_again_note(&cst, &framed) {
+                        append_warning(warning, note);
+                    }
+                    pl
+                }
             };
             if let Some(note) = Document::at_angle_precision_note(vals, plane) {
                 append_warning(warning, note);
