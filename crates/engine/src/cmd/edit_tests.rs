@@ -2500,6 +2500,54 @@ fn deleting_an_edge_does_not_move_its_named_height_to_another_edge() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+/// #25340: `sheet.flange` is one command with base, contour and edge forms; `timeline.redefine`
+/// accepts switching between them while still refusing unrelated feature kinds.
+#[test]
+fn redefine_sheet_flange_switches_between_contour_and_base_forms() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name":"AL2","thickness":"2 mm","k_factor":0.5,"bend_radius":"1 mm","active":true}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+    let sketch = s.doc.find_feature("Base").unwrap().id;
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[80,40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let curves: Vec<String> = s.model.state().sketch(sketch).unwrap().sketch.curves.iter().take(2).map(|c| c.id.clone()).collect();
+    let flange =
+        run(&mut s, "sheet.flange", json!({"type":"contour","sketch":sketch,"curves":curves,"distance":"30 mm"}))["feature"].as_u64().unwrap();
+    assert!(matches!(s.doc.feature(flange).unwrap().kind, solidcraft_doc::FeatureKind::SheetContour { .. }));
+    let orig_body = s.doc.feature(flange).unwrap().body_names.clone();
+
+    // Exact #25340 flow: change sheet metal rule, then redefine ContourFlange1 to a base flange.
+    run(&mut s, "sheet.manage_rules", json!({"name":"ST3","thickness":"3 mm","k_factor":0.44,"bend_radius":"2 mm","active":true}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":flange,"command":"sheet.flange","params":{"type":"base","sketch":sketch,"profiles":[0],"flip":false,"exact_regions":true}}),
+    );
+    assert!(matches!(s.doc.feature(flange).unwrap().kind, solidcraft_doc::FeatureKind::SheetBase { .. }));
+    assert_eq!(s.doc.feature(flange).unwrap().body_names, orig_body, "body name stays stable across flange form change");
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // And back from SheetBase to SheetContour, plus undo/redo roundtrip.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":flange,"command":"sheet.flange","params":{"type":"contour","sketch":sketch,"curves":curves,"distance":"25 mm"}}),
+    );
+    assert!(matches!(s.doc.feature(flange).unwrap().kind, solidcraft_doc::FeatureKind::SheetContour { .. }));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(matches!(s.doc.feature(flange).unwrap().kind, solidcraft_doc::FeatureKind::SheetBase { .. }));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(matches!(s.doc.feature(flange).unwrap().kind, solidcraft_doc::FeatureKind::SheetContour { .. }));
+
+    // Unrelated commands are still rejected.
+    let err = s
+        .execute("timeline.redefine", &json!({"feature":flange,"command":"solid.extrude","params":{"sketch":sketch,"distance":"10 mm"}}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is not a solid.extrude feature"), "{err}");
+}
+
 /// A pick point that moves by a hair still names the same edge: the height named on that edge, and
 /// an expression reading it downstream, keep their values. Matching the point by its f64 bits gave
 /// every key a new identity, so the edge's inputs fell back to the constructor's names and the
@@ -3514,6 +3562,47 @@ fn remove_history_keeps_references_to_the_body_faces() {
     let names = solidcraft_doc::naming::face_names(state.body("Block").unwrap());
     let painted = s.doc.appearances.faces.iter().find(|f| f.body == "Block").and_then(|f| f.name.clone()).expect("the face keeps its appearance");
     assert!(names.contains(&painted), "{painted} is a face of the base: {names:?}");
+}
+
+/// Remove History still rewrites an unsorted legacy multi-face edge name (`B|A`) when its faces
+/// move to the frozen base feature, rather than letting canonical re-sorting block the rename.
+#[test]
+fn remove_history_rewrites_unsorted_legacy_edge_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "On Top"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Block", "edge": [5, 0, 10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Reverse the two face tokens of the projected edge name to simulate an unsorted legacy name.
+    let sketch_id = s.doc.find_feature("On Top").unwrap().id;
+    let mut doc = (*s.doc).clone();
+    let reversed = {
+        let f = doc.feature_mut(sketch_id).unwrap();
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut f.kind else { panic!("expected sketch") };
+        let link = sketch.links.first_mut().expect("projected edge link");
+        let name = link.edge_name.as_deref().expect("edge name");
+        let (a, b) = name.split_once('|').expect("two-face edge name");
+        assert!(a < b, "starting name should be sorted: {name}");
+        let unsorted = format!("{b}|{a}");
+        link.edge_name = Some(unsorted.clone());
+        unsorted
+    };
+    *s.doc_mut() = doc;
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert_eq!(out["broken"], json!([]), "{out}");
+    let base_id = out["feature"].as_u64().unwrap();
+    let f = s.doc.feature(sketch_id).unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { panic!("expected sketch") };
+    let updated = sketch.links.first().and_then(|l| l.edge_name.as_deref()).expect("rewritten edge name");
+    assert_ne!(updated, reversed, "unsorted legacy edge name must be rewritten");
+    let parts: Vec<&str> = updated.split('|').collect();
+    assert_eq!(parts.len(), 2, "two-face edge name: {updated}");
+    assert!(parts[0] <= parts[1], "rewritten edge name must be canonically sorted: {updated}");
+    let prefix = format!("F{base_id}:");
+    assert!(parts.iter().all(|p| p.starts_with(&prefix)), "faces moved to frozen base F{base_id}: {updated}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
 }
 
 /// A sketch on the body's face that comes before the body's last features keeps the features

@@ -4,7 +4,8 @@
 //! B-spline times degree 1 along the extrusion vector (a circle extruded along its axis, and a
 //! circle revolved in a plane through the axis, become the cylinder and ring torus they are, so
 //! whole turns keep a periodic parameter); OFFSET_SURFACE of an analytic surface
-//! becomes that surface moved along its normal; HYPERBOLA and PARABOLA become exact rational
+//! becomes that surface moved along its normal, and of a spline (or a sweep read as one) the
+//! kernel's certified bicubic offset of it over its own (u, v); HYPERBOLA and PARABOLA become exact rational
 //! quadratic and quadratic splines.
 //!
 //! Profiles are bounded where the face needs them: a line, a conic or an open conic over the
@@ -621,8 +622,9 @@ fn extruded(curve: BCurve, d: Vec3, ext: &Extent) -> R<BSurface> {
 }
 
 /// An analytic surface moved `d` along its natural normal (every analytic kind's natural
-/// normal points out of its axis, or along z × … for a plane): checked at each level.
-fn offset(s: BSurface, d: f64) -> R<BSurface> {
+/// normal points out of its axis, or along z × … for a plane): checked at each level. A spline
+/// becomes its certified offset within `tol` ([`spline_offset`]).
+fn offset(s: BSurface, d: f64, tol: f64) -> R<BSurface> {
     let bad = |what: &str| Err(format!("an offset {what}"));
     Ok(match s {
         BSurface::Plane { origin, u_axis, v_axis } => {
@@ -657,7 +659,52 @@ fn offset(s: BSurface, d: f64) -> R<BSurface> {
             }
             BSurface::Torus { frame, major_radius, minor_radius: r, tube_start }
         }
+        BSurface::Spline { .. } | BSurface::RationalSpline { .. } => spline_offset(&s, d, tol)?,
         _ => return Err(unsupported("an OFFSET_SURFACE of a spline or swept surface")),
+    })
+}
+
+/// A spline (a B-spline, or a sweep read as one) moved `d` along its natural normal
+/// `S_u × S_v`, STEP's surface normal: the kernel's certified bicubic offset of it over the
+/// spline's own (u, v), so the file's pcurves stay on it. Taken only where its certified
+/// bound from the exact offset is within `tol`, the file's distance uncertainty (#15527).
+fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Nurb;
+    if d == 0.0 {
+        return Ok(s.clone());
+    }
+    let (u_knots, v_knots, net) = match s {
+        BSurface::Spline { u_knots, v_knots, points } => {
+            (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| CPoint::new(p[0], p[1], p[2], NOW)).collect::<Vec<_>>()).collect::<Vec<_>>())
+        }
+        BSurface::RationalSpline { u_knots, v_knots, homogeneous } => (
+            u_knots,
+            v_knots,
+            homogeneous.iter().map(|r| r.iter().map(|h| CPoint::new(h[0], h[1], h[2], h[3])).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        ),
+        _ => return Err("an offset of a surface that is not a spline".into()),
+    };
+    // Degrees from the counts: knots = points + degree + 1 along each parameter.
+    let rows = net.len();
+    let cols = net.first().map_or(0, Vec::len);
+    let degree =
+        |knots: &[f64], count: usize| knots.len().checked_sub(count + 1).filter(|p| *p >= 1).ok_or("a spline whose knots do not match its points");
+    let (p, q) = (degree(u_knots, rows)?, degree(v_knots, cols)?);
+    let base = Nurb::new(net, p, q, u_knots.clone(), v_knots.clone()).map_err(|e| format!("an offset spline: {e}"))?;
+    let kernel = solidcore::kernel::Kernel::default();
+    let made = solidcore::offset::construction::sheets::certified_offset(&kernel, &base, d, tol)
+        .map_err(|e| unsupported(format!("an OFFSET_SURFACE of a spline the kernel cannot offset within the file's tolerance: {e}")))?;
+    if !(made.bound <= tol) {
+        return Err(unsupported(format!("an OFFSET_SURFACE of a spline whose offset is certified only within {:.3e}", made.bound)));
+    }
+    let g = made.surface;
+    let (u_knots, v_knots) = (g.u_knots().to_vec(), g.v_knots().to_vec());
+    let cpts = g.cpts();
+    Ok(if g.is_rational() {
+        BSurface::RationalSpline { u_knots, v_knots, homogeneous: cpts.iter().map(|r| r.iter().map(|c| [c.x, c.y, c.z, c.w]).collect()).collect() }
+    } else {
+        BSurface::Spline { u_knots, v_knots, points: cpts.iter().map(|r| r.iter().map(|c| [c.x, c.y, c.z]).collect()).collect() }
     })
 }
 
@@ -937,7 +984,7 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
         Surface::Offset { basis, distance, .. } => {
             // Along STEP's normal: the record's, or its opposite.
             let b = map_surface_in(basis, ext, tol, depth + 1, reversed)?;
-            offset(b, if *reversed { -*distance } else { *distance })?
+            offset(b, if *reversed { -*distance } else { *distance }, tol)?
         }
     })
 }

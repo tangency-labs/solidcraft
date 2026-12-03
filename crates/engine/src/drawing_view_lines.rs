@@ -161,9 +161,10 @@ fn lines_with(
         return Err(bad(cmd, ONE_NAME));
     }
     // The edges a view draws are the display mesh's, the same rule the mesh projection follows.
-    let ask = Ask { tangent_edges: request.tangent_edges, sources: true };
-    let drawn = exact::lines(&placed, shown, frame, request, opts, &|item| mesh_lines::drawn_edges(&item.body.mesh(), ask), prepared)
-        .ok_or_else(|| bad(cmd, refused(Refused::Cancelled)))?;
+    let ask = Ask { tangent_edges: request.tangent_edges, sources: true, tangent_joins: true };
+    let drawn =
+        exact::lines(&placed, shown, frame, request, opts, &|item| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask), prepared)
+            .ok_or_else(|| bad(cmd, refused(Refused::Cancelled)))?;
     let mut made = Made { uncertain: drawn.uncertain, split_edges: drawn.split.len(), ..Made::default() };
     let split: BTreeSet<(usize, usize)> = drawn.split.into_iter().collect();
     let mut stats = Stats {
@@ -236,7 +237,7 @@ fn meshed(
     let started = web_time::Instant::now();
     let names: BTreeSet<&str> = shown.bodies.iter().filter_map(|b| shown.body(b)).map(|b| b.name.as_str()).collect();
     let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
-    let mut scene = mesh_lines::prepare_placed(&placed, cmd, model_chord_mm, Ask { tangent_edges, sources: true }, refused)?;
+    let mut scene = mesh_lines::prepare_placed(&placed, cmd, model_chord_mm, Ask { tangent_edges, sources: true, tangent_joins: true }, refused)?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
     if scene.placements.len() != shown.bodies.len() {
         return Err(bad(cmd, ONE_NAME));
@@ -1056,7 +1057,7 @@ mod tests {
     /// view treats tangent edges: a block in iso, a plate with a hole from the top (its upright edges
     /// seen end on), a box with a rounded edge and a cylinder in iso, a block whose front face is
     /// split, and a prism whose front bends by 0.2°, a join too smooth to show in the shading that
-    /// `hlr` still draws. Each is drawn exact. The same edges are seen; an edge only hidden is one the
+    /// `hlr` still draws. The round's edges and the bend are tangent edges, the split is not. Each is drawn exact. The same edges are seen; an edge only hidden is one the
     /// mesh draws too (the mesh also keeps a hidden stretch under a visible one, which `hlr` leaves
     /// out as covered).
     #[test]
@@ -1099,8 +1100,14 @@ mod tests {
                 assert!(edges(&exact, None).is_subset(&edges(&mesh, None)), "{name}, tangent edges {tangent_edges}");
                 drawn.push(edges(&exact, None).len());
             }
-            // The crease is the one edge the view draws only with tangent edges.
-            assert_eq!(drawn[1] - drawn[0], usize::from(name == "creased"), "{name}: {drawn:?}");
+            // The view draws only with tangent edges the crease, too slight to see, and the round's
+            // two edges, where it meets the top and the side tangentially (#24560).
+            let tangent = match name {
+                "creased" => 1,
+                "rounded" => 2,
+                _ => 0,
+            };
+            assert_eq!(drawn[1] - drawn[0], tangent, "{name}: {drawn:?}");
         }
     }
 

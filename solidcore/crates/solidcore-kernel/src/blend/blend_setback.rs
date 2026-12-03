@@ -137,10 +137,10 @@ mod scale;
 mod spring;
 
 pub use curved::{no_more_concave, round_end_curvature};
-pub(crate) use face_plane::{FacePlane, Hom2};
+pub use face_plane::{FacePlane, Hom2};
 pub use spring::{spring_curve, SpringCurve, SpringHalf};
 
-pub(crate) use scale::{bisect_thousandths, model_rounds, unequal_radii};
+pub use scale::{bisect_thousandths, model_rounds, unequal_radii};
 pub use scale::{certified_scale, CertifiedScale};
 
 const OP: &str = "blend::blend_setback";
@@ -355,10 +355,7 @@ fn raise_knot(
 }
 
 /// The interval of `domain` in `dir` (u for [`SurfParamType::U`], else v).
-pub(crate) fn interval_in(
-    domain: &Extent2d,
-    dir: SurfParamType,
-) -> crate::geom::extent1d::Extent1d {
+pub fn interval_in(domain: &Extent2d, dir: SurfParamType) -> crate::geom::extent1d::Extent1d {
     if dir == SurfParamType::U {
         domain.u_interval()
     } else {
@@ -367,7 +364,7 @@ pub(crate) fn interval_in(
 }
 
 /// The UV point at `along` in the rails' direction `dir` and `across` in the other.
-pub(crate) fn uv_at(dir: SurfParamType, along: f64, across: f64) -> Point2 {
+pub fn uv_at(dir: SurfParamType, along: f64, across: f64) -> Point2 {
     if dir == SurfParamType::U {
         Point2::new(along, across)
     } else {
@@ -1618,7 +1615,7 @@ fn round_jets(
 
 /// Whether the built round runs across its end opposite to the model.
 /// Returns no orientation if the boundary jets do not agree to working roundoff.
-pub(crate) fn model_end_reversal(
+pub fn model_end_reversal(
     kernel: &Kernel,
     model: &Round<'_>,
     actual: &Round<'_>,

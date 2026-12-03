@@ -27,8 +27,8 @@ use super::definition_box::{definition_enclosable, gn_def_face_of, GnDefs};
 use super::form::{gn_form, gn_form_normalized, hermite_knots, hermite_points_sided};
 use super::series::{Trunc, VSer};
 use super::station::{
-    feet_on_knots, gn_solve_station_with, smax, surface_partials, vec3, GnStation, Nurbs,
-    StationOptions,
+    feet_on_knots, gn_solve_station_with, knot_line_turns, may_kink, smax, surface_partials, vec3,
+    GnStation, Nurbs, StationOptions,
 };
 use super::tay::{
     acos_clamped, gn_area_sum, gn_half_angle, gn_invert, gn_target, gn_wedge_cos, GnAreaCells,
@@ -242,7 +242,7 @@ type Built = (Surface, Option<BSplineCurve>);
 /// contains every point the trace evaluated), the section rolls on it. A plane, cylinder,
 /// cone, sphere or torus continues as itself and keeps its analytic kind, and a blend by its
 /// definition keeps its definition.
-pub(crate) fn rolled_on(offset: &OffsetSurface) -> Cow<'_, Surface> {
+pub fn rolled_on(offset: &OffsetSurface) -> Cow<'_, Surface> {
     let base = offset.base_surface();
     let extends = matches!(
         base.kind(),
@@ -293,6 +293,7 @@ fn solve_top(
         equal_setback: law.and_then(GnLaw::equal_setback),
         top: n,
         sides,
+        pin: None,
         before,
     };
     gn_solve_station_with(k, faces, center, s, seed, r, side, tr, tol, opts)
@@ -1856,6 +1857,7 @@ impl GnSectionFsg {
                 equal_setback: gn_law.and_then(GnLaw::equal_setback),
                 top: n,
                 sides: None,
+                pin: None,
                 before: false,
             };
             let solved =
@@ -2212,6 +2214,7 @@ impl GnSectionFsg {
         // a station wherever a foot crosses a knot line of its face: the face is only as
         // smooth there as the knot allows, and a span's enclosures are taken on one side
         for (f, nf) in face_n.iter().enumerate() {
+            let turns = faces.get(f).copied().is_some_and(may_kink);
             for c in 0..2 {
                 let inner = inner_knots(nf, c);
                 let mut next: Vec<GnStation> = Vec::new();
@@ -2221,6 +2224,11 @@ impl GnSectionFsg {
                     next.push(*a);
                     for &dk in &inner {
                         let q = 2 * f + c;
+                        // (on the line's spans the feet's other parameter is in at either station)
+                        let other = q ^ 1;
+                        let kinks = turns
+                            && (knot_line_turns(nf, c, dk, param(a, other, 0, 0))
+                                || knot_line_turns(nf, c, dk, param(b, other, 0, 0)));
                         let xa = param(a, q, 0, 0);
                         let xb = param(b, q, 0, 0);
                         if !crosses_knot(xa, xb, dk) {
@@ -2228,12 +2236,19 @@ impl GnSectionFsg {
                         }
                         // the parameter where that foot is on the knot line: the secant,
                         // kept in its bracket. Every trial station is solved on the piece
-                        // the foot comes from (xa's side of the line), carried on past the
+                        // the foot moves into (xb's side of the line), carried back past the
                         // line: the face is only as smooth across the line as its knot
                         // allows, so a solve that takes the piece each iterate's value is
                         // in has no fixed point once the trial is within the jump of the
                         // face's normal of the line (each piece's foot lies on the other's
-                        // side), while the one piece's foot is smooth in s through it
+                        // side), while the one piece's foot is smooth in s through it. It
+                        // is that piece's foot the station keeps, the value the feet's uv
+                        // curves (the definition's seeds, the rails' trims) take there: on
+                        // the line to the secant's 1e-12 (1 + |k|), so that they cross it
+                        // at the station and not inside a span beside it, the kink's step
+                        // from it. (A curve on the face merges a crossing with its knots
+                        // within 1e-12 of the face's domain size: a face whose domain lies
+                        // far from 0 next to its size could still split a few 1e-12 off)
                         let after = if xb > xa { 1 } else { -1 };
                         let mut ai_after = [0_i32; 4];
                         let mut ai_before = [0_i32; 4];
@@ -2241,8 +2256,130 @@ impl GnSectionFsg {
                             *x = after;
                             *y = -after;
                         }
-                        let (mut s0, mut s1, mut x0, mut x1) = (a.s, b.s, xa - dk, xb - dk);
+                        if !kinks {
+                            // a line the face does not turn across here (a kind smooth by
+                            // type, [`may_kink`]; a knot under its degree's multiplicity,
+                            // or a net G1 across it, [`knot_line_turns`]): the pieces'
+                            // feet are one, and the crossing is placed as before
+                            let (mut s0, mut s1, mut x0, mut x1) = (a.s, b.s, xa - dk, xb - dk);
+                            let mut at: Option<GnStation> = None;
+                            for _ in 0..60 {
+                                k.check_cancelled(OP_CERTIFY)?;
+                                let mut ds = s0 - x0 * (s1 - s0) / (x1 - x0);
+                                let inside = ds > s0 && ds < s1;
+                                if !inside {
+                                    ds = 0.5 * (s0 + s1);
+                                }
+                                let t = (ds - a.s) / (b.s - a.s);
+                                let mut seed = [0.0_f64; 4];
+                                for (q2, sq) in seed.iter_mut().enumerate() {
+                                    *sq = (1.0 - t) * param(a, q2, 0, 0) + t * param(b, q2, 0, 0);
+                                }
+                                // (the seed names the piece: kept on xa's side of the line)
+                                if let Some(sq) = seed.get_mut(q) {
+                                    *sq = if after > 0 {
+                                        smin(*sq, dk)
+                                    } else {
+                                        smax(*sq, dk)
+                                    };
+                                }
+                                let tol_ds = solve_tol(ds)?;
+                                let st = solve_top(
+                                    k,
+                                    faces,
+                                    center,
+                                    ds,
+                                    seed,
+                                    r,
+                                    side,
+                                    tr,
+                                    tol_ds,
+                                    self.order,
+                                    Some(ai_before),
+                                    false,
+                                    law,
+                                )?;
+                                let x = param(&st, q, 0, 0) - dk;
+                                at = Some(st);
+                                if x.abs() <= 1.0e-12 * (1.0 + dk.abs()) {
+                                    break;
+                                }
+                                if (x < 0.0) == (x0 < 0.0) {
+                                    s0 = ds;
+                                    x0 = x;
+                                } else {
+                                    s1 = ds;
+                                    x1 = x;
+                                }
+                            }
+                            if let Some(st) = at {
+                                // on the knot line the face's derivatives of order n + 1
+                                // differ on its two sides, and with them the jets'
+                                // s-derivatives: the station is solved on the piece after it
+                                // (the foot moves on to xb's side) and on the piece before,
+                                // for the span ending there (3bc54a4)
+                                let on = [0, 1, 2, 3].map(|q2| param(&st, q2, 0, 0));
+                                let tol_on = solve_tol(st.s)?;
+                                let mut st = solve_top(
+                                    k,
+                                    faces,
+                                    center,
+                                    st.s,
+                                    on,
+                                    r,
+                                    side,
+                                    tr,
+                                    tol_on,
+                                    self.order,
+                                    Some(ai_after),
+                                    false,
+                                    law,
+                                )?;
+                                st.before = ai_before;
+                                next.push(st);
+                            }
+                            continue;
+                        }
+                        // (the bracket's start on that piece too: at a.s its foot is
+                        // still on xa's side unless the piece crosses the line before a,
+                        // a kink's step before it, which leaves no bracket. A station an
+                        // earlier coordinate's pass placed keeps the pieces it was solved
+                        // on, the ones after its own line)
+                        let mut start = [0, 1, 2, 3].map(|q2| param(a, q2, 0, 0));
+                        let mut from_sides = a.before.map(|x| -x);
+                        if let (Some(sq), Some(fq)) = (start.get_mut(q), from_sides.get_mut(q)) {
+                            *sq = dk;
+                            *fq = after;
+                        }
+                        let from = solve_top(
+                            k,
+                            faces,
+                            center,
+                            a.s,
+                            start,
+                            r,
+                            side,
+                            tr,
+                            solve_tol(a.s)?,
+                            self.order,
+                            Some(from_sides),
+                            false,
+                            law,
+                        )?;
+                        let xa_after = param(&from, q, 0, 0) - dk;
+                        if (xa_after < 0.0) != (xa < dk) {
+                            return Err(SolidError::blend(
+                                OP_CERTIFY,
+                                BlendFailure::Defect {
+                                    why: "a foot's piece after a knot line crosses it before \
+                                          the station before the crossing: no bracket to place \
+                                          the crossing station in",
+                                },
+                            ));
+                        }
+                        let (mut s0, mut s1, mut x0, mut x1) = (a.s, b.s, xa_after, xb - dk);
                         let mut at: Option<GnStation> = None;
+                        let mut placed = false;
                         for _ in 0..60 {
                             k.check_cancelled(OP_CERTIFY)?;
                             let mut ds = s0 - x0 * (s1 - s0) / (x1 - x0);
@@ -2255,12 +2392,12 @@ impl GnSectionFsg {
                             for (q2, sq) in seed.iter_mut().enumerate() {
                                 *sq = (1.0 - t) * param(a, q2, 0, 0) + t * param(b, q2, 0, 0);
                             }
-                            // (the seed names the piece: kept on xa's side of the line)
+                            // (the seed names the piece: kept on xb's side of the line)
                             if let Some(sq) = seed.get_mut(q) {
                                 *sq = if after > 0 {
-                                    smin(*sq, dk)
-                                } else {
                                     smax(*sq, dk)
+                                } else {
+                                    smin(*sq, dk)
                                 };
                             }
                             let tol_ds = solve_tol(ds)?;
@@ -2275,13 +2412,14 @@ impl GnSectionFsg {
                                 tr,
                                 tol_ds,
                                 self.order,
-                                Some(ai_before),
+                                Some(ai_after),
                                 false,
                                 law,
                             )?;
                             let x = param(&st, q, 0, 0) - dk;
                             at = Some(st);
                             if x.abs() <= 1.0e-12 * (1.0 + dk.abs()) {
+                                placed = true;
                                 break;
                             }
                             if (x < 0.0) == (x0 < 0.0) {
@@ -2292,29 +2430,21 @@ impl GnSectionFsg {
                                 x1 = x;
                             }
                         }
-                        if let Some(st) = at {
+                        if !placed {
+                            return Err(SolidError::blend(
+                                OP_CERTIFY,
+                                BlendFailure::Defect {
+                                    why: "the secant placing a station where a foot crosses a \
+                                          knot line did not reach the line in its 60 rounds",
+                                },
+                            ));
+                        }
+                        if let Some(mut st) = at {
                             // on the knot line the face's derivatives of order n + 1
                             // differ on its two sides, and with them the jets'
-                            // s-derivatives: the station is solved on the piece after it
-                            // (the foot moves on to xb's side) and on the piece before,
-                            // for the span ending there (3bc54a4)
-                            let on = [0, 1, 2, 3].map(|q2| param(&st, q2, 0, 0));
-                            let tol_on = solve_tol(st.s)?;
-                            let mut st = solve_top(
-                                k,
-                                faces,
-                                center,
-                                st.s,
-                                on,
-                                r,
-                                side,
-                                tr,
-                                tol_on,
-                                self.order,
-                                Some(ai_after),
-                                false,
-                                law,
-                            )?;
+                            // s-derivatives: the station is the piece after's (the foot
+                            // moves on to xb's side), and the span ending there takes the
+                            // piece before's (`solve_before`, 3bc54a4)
                             st.before = ai_before;
                             next.push(st);
                         }
@@ -2635,6 +2765,7 @@ impl GnSectionFsg {
             equal_setback: None,
             top: n,
             sides: None,
+            pin: None,
             before: false,
         };
         let (at, curves) = gn_solve_station_with(
