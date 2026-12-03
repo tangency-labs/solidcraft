@@ -5031,6 +5031,109 @@ fn a_round_is_carried_on_between_a_flat_end_and_a_sloped_one() {
         .is_empty());
 }
 
+/// A block 60 x 25 x 40 at (-30, 0, 0) less a groove of radius 10 about z through the origin,
+/// its top arc and both upright edges chamfered 0.5 (SolidCraft #12316). The top front edges
+/// either side of the groove lie on one line, y = 0, z = 40.
+fn chamfered_groove() -> Body {
+    let b = make_box([-30.0, 0.0, 0.0], [60.0, 25.0, 40.0]).unwrap();
+    let c = make_cylinder([0.0, 0.0, -1.0], 10.0, 42.0).unwrap();
+    let b = solidcore_ops::boolean::boolean(b, c, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let groove: Vec<usize> = [[0.0, 10.0, 40.0], [-10.0, 0.0, 20.0], [10.0, 0.0, 20.0]]
+        .iter()
+        .map(|&p| edge_at(&b, p))
+        .collect();
+    blend(&b, Blend::Chamfer, &groove, &[0.5], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The groove's two top front edges chamfered 0.5 together (SolidCraft #12316): the kernel
+/// refuses each End at the groove (its side edge is a 0.017 sliver where the groove's chamfers
+/// meet), and both are carried on past it as one prism. Together they build what chamfering
+/// them one after the other builds; main refused them, naming 0.0119.
+#[test]
+fn collinear_chamfers_either_side_of_a_groove_run_out_together() {
+    all_fixes();
+    let both = chamfered_groove();
+    let edges = [
+        edge_at(&both, [-20.0, 0.0, 40.0]),
+        edge_at(&both, [20.0, 0.0, 40.0]),
+    ];
+    blend(&both, Blend::Chamfer, &edges, &[0.5], &[], Corners::Filled).unwrap();
+    assert!(both.check(CheckLevel::All).unwrap().is_valid());
+    let in_turn = chamfered_groove();
+    for p in [[-20.0, 0.0, 40.0], [20.0, 0.0, 40.0]] {
+        let e = edge_at(&in_turn, p);
+        blend(&in_turn, Blend::Chamfer, &[e], &[0.5], &[], Corners::Filled).unwrap();
+    }
+    assert!(
+        rel(volume(&both), volume(&in_turn)) < 1e-9,
+        "{} vs {}",
+        volume(&both),
+        volume(&in_turn)
+    );
+}
+
+/// The run-out plan of the groove's top front edges: one prism for the two at one size; none
+/// for two sizes, or where the front face right of the groove's middle is tilted 30 degrees
+/// about their line (the two prisms would cut into each other's band), though each alone has one.
+#[test]
+fn collinear_edges_share_a_run_out_only_as_one_prism() {
+    use solidcore::blend::run_out::{plan, RunOutKind};
+    all_fixes();
+    let flat = chamfered_groove();
+    let tan = det::tan(PI / 6.0);
+    let wedge = extrude(
+        &[
+            Curve::Line {
+                start: [0.0, 0.0, 40.0],
+                end: [0.0, 41.0 * tan, -1.0],
+            },
+            Curve::Line {
+                start: [0.0, 41.0 * tan, -1.0],
+                end: [0.0, -1.0, -1.0],
+            },
+            Curve::Line {
+                start: [0.0, -1.0, -1.0],
+                end: [0.0, -1.0, 40.0],
+            },
+            Curve::Line {
+                start: [0.0, -1.0, 40.0],
+                end: [0.0, 0.0, 40.0],
+            },
+        ],
+        [1.0, 0.0, 0.0],
+        31.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let tilted = solidcore_ops::boolean::boolean(
+        chamfered_groove(),
+        wedge,
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let planned = |b: &Body, at: &[[f64; 3]], each: &[f64]| {
+        let picked: Vec<usize> = at.iter().map(|&p| edge_at(b, p)).collect();
+        let (k, mut brep) = kernel_copy(b);
+        let edges: Vec<EdgeId> = picked.iter().map(|&i| brep.edge_list()[i]).collect();
+        plan(&k, &mut brep, &edges, RunOutKind::Chamfer, each)
+            .unwrap()
+            .map(|p| p.len())
+    };
+    let (l, r) = ([-20.0, 0.0, 40.0], [20.0, 0.0, 40.0]);
+    assert_eq!(planned(&flat, &[l, r], &[0.5, 0.5]), Some(2));
+    assert_eq!(planned(&flat, &[l, r], &[0.5, 0.4]), None);
+    assert_eq!(planned(&flat, &[r], &[0.4]), Some(1));
+    assert_eq!(planned(&tilted, &[l], &[0.5]), Some(1));
+    assert_eq!(planned(&tilted, &[r], &[0.5]), Some(1));
+    assert_eq!(planned(&tilted, &[l, r], &[0.5, 0.5]), None);
+}
+
 /// The kernel rig's fix set (SolidCraft's preset, `solidcraft_fixes.rs`), as the rig runs its
 /// entries.
 fn rig_fixes() {
@@ -7501,6 +7604,80 @@ fn a_round_runs_over_knot_lines_where_a_loft_face_s_normal_turns() {
     assert_eq!(made.dropped, vec![false]);
     let removed = before - volume(&b);
     assert!((removed - 127.1).abs() < 1.0, "removed {removed}");
+}
+
+/// A slot of width 9, its arc centres 20 apart along y, in the plane z = `z` with its centre
+/// line at x = `x`: the arc about y = 10, the side x - 4.5, the arc about y = -10, the side
+/// x + 4.5.
+fn slot_section(x: f64, z: f64) -> Vec<Curve> {
+    let arc = |y: f64, start: f64| Curve::Arc {
+        center: [x, y, z],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 4.5,
+        start,
+        end: start + PI,
+    };
+    vec![
+        arc(10.0, 0.0),
+        Curve::Line {
+            start: [x - 4.5, 10.0, z],
+            end: [x - 4.5, -10.0, z],
+        },
+        arc(-10.0, PI),
+        Curve::Line {
+            start: [x + 4.5, -10.0, z],
+            end: [x + 4.5, 10.0, z],
+        },
+    ]
+}
+
+/// #12030: a round on the end arc of a leaning slot. The loft runs from a slot of width 9 at
+/// z = 0 to the same slot 98.67 along x at z = 40, so each end wall is an oblique cylinder whose
+/// rulings rise atan(40 / 98.67) from the top. Square to its rulings the wall is a half ellipse,
+/// whose tip radius is 4.5 sin^2 of that slope, 4.5 * 1600 / (1600 + 98.67^2) = 0.635158. The
+/// top arc's dihedral runs from 22 to 158 degrees along it, so the ball's contact crosses that
+/// tip and no ball wider than it fits. Asked above it, the refusal must name it less the fit
+/// margin of 0.01, and that size builds. On main every size asked named another size just
+/// below it (2 -> 1.943, 0.8 -> 0.79), from a section the ball check judged off its station.
+#[test]
+fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
+    all_fixes();
+    let lean = 98.67;
+    let tip = 4.5 * 1600.0 / (1600.0 + lean * lean);
+    let loft = || {
+        solidcore_ops::sweep::loft(&[slot_section(0.0, 0.0), slot_section(lean, 40.0)], 1, true)
+            .unwrap()
+    };
+    let b = loft();
+    let before = volume(&b);
+    let arc = edge_at(&b, [lean, 14.5, 40.0]);
+    for r in [2.0, 1.5, 1.2, 0.8, 0.7] {
+        let refused = blend(&b, Blend::Round, &[arc], &[r], &[], Corners::Filled);
+        let Err(Error::TooLarge {
+            size,
+            why: Some(solidcore_ops::RoomReason::BallDoesNotFit),
+            ..
+        }) = refused
+        else {
+            panic!("r {r}: {refused:?}");
+        };
+        assert!((size - (tip - 0.01)).abs() < 1e-3, "r {r}: named {size}");
+        assert!(rel(volume(&b), before) < 1e-12, "r {r}");
+    }
+    let b = loft();
+    let made = blend(
+        &b,
+        Blend::Round,
+        &[arc],
+        &[tip - 0.01],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(made.dropped, vec![false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!(volume(&b) < before);
 }
 
 /// The plate of [`shallow_corner_plate`] drafted `draft` degrees in (its walls meet the cap at

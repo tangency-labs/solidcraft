@@ -2642,6 +2642,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
         // joints matched across the sections (#17014), rebuild once.
         "loft-joined-sections".hash(&mut h);
+        // And lofts predating the pairing of #16528 (a circle on a tilted plane, a smooth closed
+        // section, tangent joints beside a corner, rails turning smooth sections), with or
+        // without rails.
+        "loft-pairing-16528".hash(&mut h);
     }
     let owned;
     let names: &[String] = match &cached {
@@ -16074,9 +16078,14 @@ fn feature_tools_with_constructor(
                 })
                 .collect()
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, .. } if sections.iter().any(|s| s.point.is_some()) => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } if sections.iter().any(|s| s.point.is_some()) => {
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: a centerline on a loft to a point".into()));
+            }
+            if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
+                return Err(DocError::Invalid(
+                    "a loft to a point takes no connectors, end angle or strength: remove them, or end the loft on a profile".into(),
+                ));
             }
             // A profile lofted to a sketch point (an apex), following its guide rails if it has any.
             let [a, b] = &sections[..] else { return Err(DocError::Invalid("not supported yet: a point section in a loft of more than two".into())) };
@@ -16307,7 +16316,7 @@ fn feature_tools_with_constructor(
             let coil = Traced::unnamed(kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?);
             Ok(vec![coil.with_recipe(tool_recipe(doc, f, vals))])
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, .. } => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
             // Which segments come from the drawn curve of the segment before them, outline then
@@ -16333,6 +16342,11 @@ fn feature_tools_with_constructor(
                 if !rails.is_empty() {
                     return Err(DocError::Invalid("not supported yet: a loft with both a centerline and guide rails".into()));
                 }
+                if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
+                    return Err(DocError::Invalid(
+                        "a loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline".into(),
+                    ));
+                }
                 if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
                     return Err(DocError::Invalid("not supported yet: a centerline on a loft whose sections have holes".into()));
                 }
@@ -16340,18 +16354,32 @@ fn feature_tools_with_constructor(
                 // The centerline runs from its end nearest the first section.
                 let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
                 kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start)?)?
-            } else if rails.is_empty() {
-                kernel::loft_regions_joined(&secs, &joins)?
             } else {
-                // Rails shape the sections' outlines; sections with holes wait for rails that
-                // carry the holes too.
-                if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
-                    return Err(DocError::Invalid("not supported yet: guide rails on a loft whose sections have holes".into()));
+                // Connectors on the outlines, and how the loft leaves its ends (#16528).
+                let shaped: Vec<loft_shape::ShapeSection> =
+                    secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
+                let shape = loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                if rails.is_empty() {
+                    kernel::loft_regions_shaped(&secs, &joins, &shape)?
+                } else {
+                    if crate::LoftEndLeave::any_set(leave) {
+                        return Err(DocError::Invalid(
+                            "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
+                                .into(),
+                        ));
+                    }
+                    // Rails shape the sections' outlines; sections with holes wait for rails that
+                    // carry the holes too.
+                    if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
+                        return Err(DocError::Invalid("not supported yet: guide rails on a loft whose sections have holes".into()));
+                    }
+                    let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
+                    // The rails run from the end at the first section; they also turn the pairing of
+                    // smooth sections.
+                    let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
+                    let rails = rail_polylines(doc, st, rails, f.component, start)?;
+                    kernel::loft_with_rails_shaped(&outlines, &joins, &rails, kernel_rail_fit(*rail_fit), &shape)?
                 }
-                let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
-                // The rails run from the end at the first section.
-                let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                kernel::loft_with_rails_joined(&outlines, &joins, &rail_polylines(doc, st, rails, f.component, start)?, kernel_rail_fit(*rail_fit))?
             };
             let roles = crate::lineage::SectionRoles {
                 sections: sketches.into_iter().zip(secs.iter().map(|(_, r)| std::iter::once(&r.outer).chain(&r.holes).collect())).collect(),
@@ -21468,6 +21496,8 @@ pub use model_cache::{PendingChecks, SavedModel};
 pub mod cell_grid;
 #[path = "eval_frame.rs"]
 pub(crate) mod frame_member;
+#[path = "eval_loft_shape.rs"]
+pub(crate) mod loft_shape;
 #[path = "eval_release.rs"]
 mod release;
 #[path = "eval_shaft_spline.rs"]

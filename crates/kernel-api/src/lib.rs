@@ -41,6 +41,7 @@ pub mod frames;
 pub mod hatch;
 pub mod held;
 pub mod hole_stacks;
+pub mod lines;
 pub mod mesh;
 pub mod modelling;
 pub mod planar;
@@ -73,6 +74,7 @@ pub use held::{
     HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, StoredBody, Validity,
 };
 pub use hole_stacks::{HoleStacks, HoleStacksRefused};
+pub use lines::Lines;
 pub use mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
 pub use modelling::{
     Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
@@ -84,7 +86,7 @@ pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{FaceHit, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint};
-pub use regions::{RegionPlace, Regions};
+pub use regions::{PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use shaft_spline::ShaftSplines;

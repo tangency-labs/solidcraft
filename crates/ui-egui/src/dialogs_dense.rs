@@ -1932,6 +1932,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         }
         _ => {}
     }
+    // Loft and Surface Loft: the first and the last section's angle and strength (#16528).
+    if crate::loft_handles::applies(d) {
+        enter |= crate::loft_handles::rows(app, ui, d);
+    }
     // A Cut with bodies in several components lists the ones it may cut (#20647).
     crate::cut_bodies::rows(app, d, ui);
     enter
