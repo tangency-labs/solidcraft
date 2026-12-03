@@ -2290,6 +2290,8 @@ impl SolveApp {
                 *saved = material;
             } else if self.personal_materials.len() < solidcraft_engine::doc::MAX_USER_MATERIALS {
                 self.personal_materials.push(material);
+            } else {
+                self.set_status(tr!(self, "ui.material_saved_design_only", limit = &solidcraft_engine::doc::MAX_USER_MATERIALS.to_string()), false);
             }
         }
         if self.dialog.as_ref().is_some_and(|dialog| dialog.command() == Some(id)) {
