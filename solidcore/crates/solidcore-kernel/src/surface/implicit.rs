@@ -2322,6 +2322,7 @@ impl AnalyticSupport {
         match (surface.kind_mut(), *self) {
             (SurfaceKind::Cone(c), Self::Cylinder { placement, radius }) => {
                 on_axis_from(
+                    k,
                     &mut c.rev,
                     placement,
                     about.is_some().then_some(&form),
@@ -2345,6 +2346,7 @@ impl AnalyticSupport {
                 },
             ) => {
                 on_axis_from(
+                    k,
                     &mut c.rev,
                     placement,
                     about.is_some().then_some(&form),
@@ -2392,10 +2394,18 @@ fn not_form() -> SolidError {
 /// axial rounding in either the height datum or span. The original converted heights
 /// determine their order for inside-out surfaces. The generator line is reparameterised
 /// with the same affine map, keeping its NURBS points and matching the surface interval.
-/// With `about_axis` (the form) the sweep's angles are read off the form's end meridians about the same axis ([`sweep_about`]) instead of kept
-/// from the recognised circle. A placement off the axis or turned about it is still refused
-/// by `evaluates_as`.
+/// With `about_axis` (the form) the sweep's angles are read off the form's end meridians
+/// about the same axis ([`sweep_about`]) instead of kept from the recognised circle, and the
+/// generator is turned back by the whole quarters of the frame's grid the sweep starts at: it
+/// lies at the angle 0 of its frame ([`Cone::new_bounded`]), and [`Cone::make_nurb`] turns it
+/// from there to the sweep's start, so a generator left at the first meridian while the sweep
+/// starts at that meridian's angle in the support's frame was turned twice (solidcore#3512: a
+/// label whose face starts at 180 degrees of its frame got a converter that read the form 180
+/// degrees off). A label's own form starts on its frame's quarter grid ([`crate::eval::form`]);
+/// a form that does not (the label turned about its axis against it, #2588) keeps the rest of
+/// the turn, and `evaluates_as` refuses it, as it refuses a placement off the axis.
 fn on_axis_from(
+    k: &Kernel,
     rev: &mut crate::surface::surf_of_revolution::SurfOfRevolution,
     placement: Axis2Placement,
     about_axis: Option<&BSplineSurface>,
@@ -2430,6 +2440,15 @@ fn on_axis_from(
     };
     rev.anal_uv_domain = Extent2d::from_bounds(u0, lo, u1, hi);
     rev.position = placement;
+    // the generator stood on the first meridian: `cone_conventions_on` reads its cone with x
+    // there and the sweep from `d.u_min()` = 0. That meridian stands at `u0` in the support's
+    // frame; the label's own form starts on the frame's quarter grid, so the generator goes
+    // back by the whole quarters of `u0` (none for a sweep starting within half a quarter of
+    // the x axis), and stands at the support's angle 0 exactly where the form is the label's
+    if about_axis.is_some() {
+        let quarters = ((u0 - d.u_min()) / 90.0).round();
+        rev.gen_curve = Some(rev.create_generator_from_angle(k, -90.0 * quarters)?);
+    }
     match rev
         .gen_curve
         .as_mut()
@@ -2634,8 +2653,9 @@ fn sweep_about(
 /// - **Inside out:** the end rows (iso curves at the ends of the linear direction) are
 ///   circles about the axis; the NURBS's linear direction runs from the first to the last
 ///   along the axis or against it, and its sweep turns about the axis one way or the other
-///   (read at the first row's first two control points, which a rational quadratic arc's span
-///   of under 180 degrees keeps on its own side). The cone is inside out where the two
+///   (read at the first two control points of the end row farther from the axis, which a
+///   rational quadratic arc's span of under 180 degrees keeps on its own side; a cone's apex
+///   row, on the axis, shows no turn). The cone is inside out where the two
 ///   disagree, and its STEP z is then against the linear direction, so that the sweep always
 ///   turns counter-clockwise about it.
 /// - **Frame and sweep:** x is the first meridian's direction from the axis (each meridian's
@@ -2646,9 +2666,8 @@ fn sweep_about(
 ///   from and along the axis.
 ///
 /// Nothing is proved here: the caller proves the support's numbers on the result
-/// ([`AnalyticSupport::build`]). `None` where the form is not rational of degree 1 by 2, an
-/// end row lies on the axis where its turn or a meridian is read, or the rows do not stand
-/// apart along the axis.
+/// ([`AnalyticSupport::build`]). `None` where the form is not rational of degree 1 by 2, both
+/// end rows lie on the axis, or the rows do not stand apart along the axis.
 ///
 /// # Errors
 ///
@@ -2691,7 +2710,9 @@ fn cone_conventions_on(
         let s = p - o;
         s - z * s.dot(z)
     };
-    let (Some(&f0), Some(&f1), Some(&l0)) = (first.first(), first.get(1), last.first()) else {
+    let (Some(&f0), Some(&f1), Some(&l0), Some(&l1)) =
+        (first.first(), first.get(1), last.first(), last.get(1))
+    else {
         return Ok(None);
     };
     let (h_first, h_last) = (height_of(f0), height_of(l0));
@@ -2700,7 +2721,12 @@ fn cone_conventions_on(
         return Ok(None);
     }
     let along = if h_last > h_first { 1.0 } else { -1.0 };
-    let turn = radial(f0).cross(radial(f1)).dot(z);
+    // on the end row farther from the axis: a cone's apex row lies on it (a drill point)
+    let turn = if radial(f0).length() >= radial(l0).length() {
+        radial(f0).cross(radial(f1)).dot(z)
+    } else {
+        radial(l0).cross(radial(l1)).dot(z)
+    };
     if turn == 0.0 || !turn.is_finite() {
         return Ok(None);
     }

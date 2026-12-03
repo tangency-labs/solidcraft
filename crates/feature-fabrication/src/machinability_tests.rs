@@ -52,7 +52,7 @@ fn record(edges: Vec<Edge>, faces: Vec<Face>, forward: &[bool]) -> Brep {
 }
 
 fn run(record: &Brep, setups: &[Vec3]) -> Report {
-    analyse(&Query::new(record), setups, 1.5).unwrap_or_else(|e| panic!("{e}"))
+    analyse(&Query::new(record), setups, 1.5, 3.0).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// A quarter of a cylinder wall of radius 3, 2 mm tall, from the +x side round to the +y side,
@@ -188,10 +188,12 @@ fn an_overhang_is_an_undercut_but_the_stocks_underside_is_not() {
 fn a_call_the_module_cannot_read_is_refused() {
     let record = overhang();
     let q = Query::new(&record);
-    assert!(analyse(&q, &[], 1.5).is_err());
-    assert!(analyse(&q, &[Vec3::ZERO], 1.5).is_err());
-    assert!(analyse(&q, &[Vec3::Z], -1.0).is_err());
-    assert!(analyse(&q, &[Vec3::Z], f64::NAN).is_err());
-    assert!(analyse(&q, &[Vec3::Z; 65], 1.5).is_err());
-    assert!(analyse(&q, &[Vec3::Z; 64], 1.5).is_ok());
+    assert!(analyse(&q, &[], 1.5, 3.0).is_err());
+    assert!(analyse(&q, &[Vec3::ZERO], 1.5, 3.0).is_err());
+    assert!(analyse(&q, &[Vec3::Z], -1.0, 3.0).is_err());
+    assert!(analyse(&q, &[Vec3::Z], f64::NAN, 3.0).is_err());
+    assert!(analyse(&q, &[Vec3::Z], 1.5, -1.0).is_err());
+    assert!(analyse(&q, &[Vec3::Z], 1.5, f64::NAN).is_err());
+    assert!(analyse(&q, &[Vec3::Z; 65], 1.5, 3.0).is_err());
+    assert!(analyse(&q, &[Vec3::Z; 64], 1.5, 3.0).is_ok());
 }

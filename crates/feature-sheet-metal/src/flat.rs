@@ -25,16 +25,19 @@
 //! at any depth through the sheet, has its place on the folded sheet.
 //!
 //! What is exact and what is not:
-//! - A plane's flat is its own chart, a cylinder's an affine map of its chart (a line stays a
-//!   line, an arc becomes exact elliptical conics, every Bézier and conic keeps its kind), a cone's
-//!   polar: a ruling stays a line and a circle round the axis becomes an arc about the apex. A
-//!   bend's zone is its neutral arc's length wide, and its fold and unfold are inverses
-//!   ([`Bent::point`], [`Bent::unwrapped`]). A surface's first fundamental form is its closed form.
-//! - Followed within a stated distance, not exactly: a line across both of a cone's parameters (a
-//!   spiral in the flat) by cubic pieces sized from the Hermite remainder's bound, within 1e-4 mm;
-//!   any other curve on a cone by chords; a rip's edge given only as points by a cubic spline
-//!   through them; a torn end of a zone by a cubic spline checked against its curve at samples.
-//!   None of these is a certificate.
+//! - A panel's flat is the kernel's chart of its surface at the neutral depth
+//!   (`solidcraft_kernel::developables`). A plane's flat is its own chart, a cylinder's a linear
+//!   map of its chart (a line stays a line, an arc becomes exact elliptical conics, every Bézier
+//!   and conic keeps its kind), a cone's polar: a ruling stays a line and a circle round the axis
+//!   becomes an arc about the apex. A bend's zone is its neutral arc's length wide, and its fold
+//!   and unfold are inverses ([`Bent::point`], [`Bent::unwrapped`]). A surface's first fundamental
+//!   form is its closed form.
+//! - Proved within the chart's follow tolerance (`FOLLOW_TOL`, 1e-4 mm), not exactly: any other
+//!   curve on a cone (a line across both its parameters is a spiral in the flat), by the kernel's
+//!   cubic Hermite spans, each with a bound proved by interval enclosures of its derivatives.
+//! - Followed within a stated distance, not exactly: a rip's edge given only as points by a cubic
+//!   spline through them; a torn end of a zone by a cubic spline checked against its curve at
+//!   samples. Neither is a certificate.
 //! - Proved within a tolerance, not exactly: a curve carried into the flat by a map of closed
 //!   form (a cut's outline read off its walls, in the application), by cubic pieces each proved
 //!   within the tolerance of it from bounds on the curve's derivatives and the map's, every bound
