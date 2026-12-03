@@ -59,6 +59,44 @@ pub(crate) fn curves_within(a: &Curve, a_on: [f64; 2], b: &Curve, b_on: [f64; 2]
     a.curve.proved_together(&kernel, &a.interval, &b.curve, &b.interval, tol, &[]).map(Some).map_err(|e| e.to_string())
 }
 
+/// A record curve over an interval of its parameter, made the kernel's once to drop points onto
+/// ([`Self::nearest`]).
+pub(crate) struct CurveNearest {
+    kernel: solidcore::kernel::Kernel,
+    record: k::Curve,
+    interval: [f64; 2],
+    made: solidcore::curve::from_parameters::EdgeCurve,
+}
+
+impl CurveNearest {
+    /// `curve` over `interval` as the kernel's ([`solidcore::curve::from_parameters::from_parameters`]):
+    /// `None` where it does not convert or the kernel cannot make it.
+    pub(crate) fn new(curve: &Curve, interval: [f64; 2]) -> Option<Self> {
+        let kernel = solidcore::kernel::Kernel::default();
+        let record = c::curve(curve).ok()?;
+        let made = solidcore::curve::from_parameters::from_parameters(&kernel, &record, interval).ok()?;
+        Some(CurveNearest { kernel, record, interval, made })
+    }
+
+    /// The record parameter in the interval of the point nearest `p`, and how far it lies: the
+    /// kernel's global minimising drop of `p` onto the curve
+    /// ([`solidcore::curve::curve::Curve::drop_point`], no guess, no end snapping, `tol` its
+    /// distance tolerance) and its parameter as the record's
+    /// ([`solidcore::curve::from_parameters::record_parameter`]: radians on a circle or ellipse).
+    /// `None` where the drop fails or finds no point.
+    pub(crate) fn nearest(&self, p: Vec3, tol: f64) -> Option<(f64, f64)> {
+        use solidcore::geom::global_solver::SolverOperation;
+        let (k, curve) = (&self.kernel, &self.made.curve);
+        let dropped = curve.drop_point(k, &self.made.interval, c::vec3(p), None, tol, None, SolverOperation::Minimize).ok()?;
+        if !dropped.success {
+            return None;
+        }
+        let at = curve.evaluate_point(k, dropped.parameter).ok()?;
+        let s = solidcore::curve::from_parameters::record_parameter(&self.record, self.interval, dropped.parameter, at);
+        Some((s, dropped.distance))
+    }
+}
+
 /// A curve record ready to evaluate.
 pub(crate) struct CurveEval(k::CurveEval);
 

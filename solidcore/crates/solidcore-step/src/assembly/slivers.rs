@@ -51,47 +51,6 @@ const SHORT_EDGE_PIECES: usize = 64;
 const ORDER_PIECES: usize = 16;
 const ORDER_HALVINGS: u32 = 4;
 
-/// The samples a point's nearest point on a curve is first sought among ([`nearest_on`]), and
-/// the narrowings of the bracket round the nearest sample after them.
-const NEAREST_SAMPLES: usize = 64;
-const NEAREST_NARROWINGS: usize = 64;
-
-/// The parameter in `[lo, hi]` of the point of `curve` nearest `p`, and how far it lies: the
-/// nearest of [`NEAREST_SAMPLES`] even samples, its bracket between the samples either side
-/// narrowed by golden sections, and an end of the interval itself where that lies no farther
-/// (so a point whose nearest point is an end gets the end exactly). `None` where a point cannot
-/// be evaluated.
-fn nearest_on(curve: &CurveEval, [lo, hi]: [f64; 2], p: Vec3) -> Option<(f64, f64)> {
-    let param = |k: usize| if k >= NEAREST_SAMPLES { hi } else { lo + (hi - lo) * (k as f64 / NEAREST_SAMPLES as f64) };
-    let dist = |t: f64| curve.point(t).map(|q| q.dist(p));
-    let mut best = (0usize, f64::INFINITY);
-    for k in 0..=NEAREST_SAMPLES {
-        let d = dist(param(k))?;
-        if d < best.1 {
-            best = (k, d);
-        }
-    }
-    let (mut x, mut y) = (param(best.0.saturating_sub(1)), param(best.0 + 1));
-    let g = 0.5 * (5.0f64.sqrt() - 1.0);
-    for _ in 0..NEAREST_NARROWINGS {
-        let (c, d) = (y - g * (y - x), x + g * (y - x));
-        if dist(c)? <= dist(d)? {
-            y = d;
-        } else {
-            x = c;
-        }
-    }
-    let t = 0.5 * (x + y);
-    let mut out = (t, dist(t)?);
-    for end in [lo, hi] {
-        let d = dist(end)?;
-        if d <= out.1 {
-            out = (end, d);
-        }
-    }
-    Some(out)
-}
-
 /// Union-find root of `v` in `parent` (a vertex not in it is its own).
 fn root(parent: &HashMap<u32, u32>, mut v: u32) -> u32 {
     while let Some(&p) = parent.get(&v) {
@@ -311,7 +270,8 @@ impl Assembly<'_> {
     /// where `against`), run alongside each other within `tol`: not only does each lie within
     /// `tol` of the other as a set (two halves of one small circle do), but the two are matched
     /// in order. `a` is cut into [`ORDER_PIECES`] equal pieces of its parameter; each cut's
-    /// nearest point on `b` must lie within `tol` of it, strictly inside `b`, and strictly
+    /// nearest point on `b` (the kernel's drop of the cut onto `b`, [`kernel::CurveNearest`])
+    /// must lie within `tol` of it, strictly inside `b`, and strictly
     /// further along `b` than the cut before's, and each piece of `a` must be proved within `tol`
     /// of the piece of `b` between its ends' nearest points, both ways ([`kernel::curves_within`],
     /// the kernel's enclosure). A piece whose proof fails is halved, at most
@@ -320,11 +280,12 @@ impl Assembly<'_> {
     /// decides is the order of the matched points and the proofs of the pieces between them.
     pub(crate) fn edges_alongside(&self, a: u32, b: u32, against: bool, tol: f64) -> R<bool> {
         let (ea, eb) = (self.edges.get(a as usize).ok_or("edge reference")?, self.edges.get(b as usize).ok_or("edge reference")?);
-        let (Ok(ca), Ok(cb)) = (CurveEval::new(&ea.curve), CurveEval::new(&eb.curve)) else { return Ok(false) };
+        let Ok(ca) = CurveEval::new(&ea.curve) else { return Ok(false) };
         let ([a0, a1], [b0, b1]) = (ea.interval, eb.interval);
         if !(a0 < a1 && b0 < b1) {
             return Ok(false);
         }
+        let Some(nb) = kernel::CurveNearest::new(&eb.curve, eb.interval) else { return Ok(false) };
         // Where along `b` (0 at the vertex `a` starts at, 1 at its end) parameter `s` is.
         let along = |s: f64| if against { (b1 - s) / (b1 - b0) } else { (s - b0) / (b1 - b0) };
         let at = |u: f64| if against { b1 - u * (b1 - b0) } else { b0 + u * (b1 - b0) };
@@ -333,7 +294,7 @@ impl Assembly<'_> {
         // its nearest point lies within `tol` of it, strictly inside `b`.
         let matched = |k: f64| -> Option<f64> {
             let p = ca.point(ta(k))?;
-            let (s, d) = nearest_on(&cb, [b0, b1], p)?;
+            let (s, d) = nb.nearest(p, tol)?;
             let u = along(s);
             (d <= tol && 0.0 < u && u < 1.0).then_some(u)
         };
