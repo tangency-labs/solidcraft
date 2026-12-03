@@ -1,5 +1,20 @@
 {
   "en": {
     "ui.material_saved_design_only": "Saved in this design only: your personal library is full ({limit} materials)."
+  },
+  "ar": {
+    "ui.material_saved_design_only": "حُفظت في هذا التصميم فقط: مكتبتك الشخصية ممتلئة ({limit} مادة)."
+  },
+  "he": {
+    "ui.material_saved_design_only": "נשמר בעיצוב הזה בלבד: הספרייה האישית שלך מלאה ({limit} חומרים)."
+  },
+  "ja": {
+    "ui.material_saved_design_only": "このデザインにのみ保存しました: 個人ライブラリがいっぱいです ({limit} 件の材料)。"
+  },
+  "vi": {
+    "ui.material_saved_design_only": "Chỉ lưu trong thiết kế này: thư viện cá nhân của bạn đã đầy ({limit} vật liệu)."
+  },
+  "zh": {
+    "ui.material_saved_design_only": "仅保存在此设计中：您的个人材料库已满（{limit} 种材料）。"
   }
 }
