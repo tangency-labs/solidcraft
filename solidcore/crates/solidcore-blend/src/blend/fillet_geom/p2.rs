@@ -57,6 +57,9 @@
 //!   centre stands off the side face (the side's offset surface), the crossing ahead of the
 //!   vertex along both nearest the rails' points there, else the midpoint of those points. For
 //!   straight and circular edges on a plane between square faces it is the crossing itself.
+//!   A rail within its edge's tolerance of its tangent line over the corner is that line
+//!   (#25628): a straight edge's curvature of rounding noise made a circle that met the other
+//!   rail again about 1e24 mm on, and that crossing was taken.
 //!   The same rails say whether two rounds next to each other round a vertex of four edges have
 //!   a crossing beside the vertex to mitre on (`rails_cross_beside_vertex`, read by
 //!   [`crate::blend::blend_corner::end_face_mitre`]).
@@ -2624,8 +2627,8 @@ fn as_edgeuse(obj: Option<EntityRef>, op: &'static str) -> Result<Option<Edgeuse
 /// One rail of a corner, to second order at the common vertex: where the filleted edge leaves the
 /// vertex (`point`), its unit direction leaving it (`leaving`), the unit direction in the common
 /// face from the edge to the rail (`binormal`), the edge's curvature in the face along it
-/// (`curvature`, positive where the edge turns towards the rail) and the rail's distance from the
-/// edge (`offset`).
+/// (`curvature`, positive where the edge turns towards the rail), the rail's distance from the
+/// edge (`offset`) and the edge's tolerance (`tolerance`).
 #[derive(Debug, Clone, Copy)]
 struct RailAtVertex {
     point: Point3,
@@ -2633,6 +2636,7 @@ struct RailAtVertex {
     binormal: Vec3,
     curvature: f64,
     offset: f64,
+    tolerance: f64,
 }
 
 impl RailAtVertex {
@@ -2694,8 +2698,17 @@ fn rails_crossing(rails: [RailAtVertex; 2]) -> Point3 {
 /// vertex along both rails, in the plane frame of the first rail (its edge's direction leaving
 /// the vertex and its direction towards the rail, from its edge's point at the vertex); `None`
 /// where a rail's offset shrinks it to a point.
+///
+/// Not upstream (#25628): a rail that bends off its tangent line by no more than its edge's
+/// tolerance over the corner's reach (twice the larger offset, as far as upstream's guess
+/// steps along each edge) is that line. A straight edge on a B-spline curve evaluates to a
+/// curvature of rounding noise (1e-13 or -2e-25 per mm), and as a circle of that curvature
+/// its rail met the other rail a second time about `2/k` on, some 1e24 mm away. Where that
+/// crossing lay ahead along both rails, [`rails_crossing`] took it instead of the midpoint of
+/// a concave corner, and the guess was a point that drops onto no face.
 fn crossings_ahead(rails: [RailAtVertex; 2]) -> Option<[Option<Point2>; 2]> {
     let [r0, r1] = rails;
+    let reach = 2.0 * r0.offset.max(r1.offset);
     let origin = r0.point;
     let (eu, ev) = (r0.leaving, r0.binormal);
     let to2 = |w: Vec3| Point2::new(w.dot(eu), w.dot(ev));
@@ -2707,10 +2720,17 @@ fn crossings_ahead(rails: [RailAtVertex; 2]) -> Option<[Option<Point2>; 2]> {
             return None;
         }
         let leaving = to2(r.leaving) * shrink.signum();
+        let k = r.curvature / shrink;
+        // within its edge's tolerance of its tangent line over the corner's reach: the line
+        let k = if 0.5 * k.abs() * reach * reach <= r.tolerance {
+            0.0
+        } else {
+            k
+        };
         Some(PlaneRail {
             q: to2(r.at_vertex() - origin),
             b: to2(r.binormal),
-            k: r.curvature / shrink,
+            k,
             leaving,
         })
     };
@@ -2835,6 +2855,7 @@ fn rails_at_vertex(
         binormal: Vec3::new(0.0, 0.0, 0.0),
         curvature: 0.0,
         offset: 0.0,
+        tolerance: 0.0,
     }; 2];
     for ((slot, (fs, index)), end) in rails.iter_mut().zip(pairs).zip(ends) {
         let (e, vertex_param, from_min) = end.ok_or_else(|| defect(op, NO_RAIL_END))?;
@@ -2871,6 +2892,7 @@ fn rails_at_vertex(
             binormal,
             curvature,
             offset: in_face.length(),
+            tolerance: edge::tolerance(target, e)?,
         };
     }
     Ok(rails)
@@ -5452,6 +5474,7 @@ mod tests {
                 binormal: Vec3::new(0.0, 1.0, 0.0),
                 curvature: 0.0,
                 offset: d0,
+                tolerance: 1e-5,
             },
             RailAtVertex {
                 point: origin,
@@ -5459,6 +5482,7 @@ mod tests {
                 binormal: Vec3::new(-sin, cos, 0.0),
                 curvature: 0.0,
                 offset: d1,
+                tolerance: 1e-5,
             },
         ]
     }
@@ -5647,6 +5671,66 @@ mod tests {
             c.evaluate_point(k, ivl.min()).unwrap(),
             c.evaluate_point(k, ivl.max()).unwrap(),
         )
+    }
+
+    /// Two rails at the vertex at the origin of the xy plane, the first leaving along x, the
+    /// second along `leaving` (y, or y tilted off it), each `offset` from its edge to the side
+    /// `binormals` gives, with the second edge's curvature `curvature` and both edges'
+    /// tolerance 1e-5.
+    fn corner_rails(
+        binormals: [Vec3; 2],
+        leaving: Vec3,
+        curvature: f64,
+        offset: f64,
+    ) -> [RailAtVertex; 2] {
+        let rail = |leaving: Vec3, binormal: Vec3, curvature: f64| RailAtVertex {
+            point: Point3::new(0.0, 0.0, 0.0),
+            leaving,
+            binormal,
+            curvature,
+            offset,
+            tolerance: 1e-5,
+        };
+        [
+            rail(Vec3::X, binormals[0], 0.0),
+            rail(leaving, binormals[1], curvature),
+        ]
+    }
+
+    /// #25628: at the reflex corner of a face between two straight edges (a square notch's
+    /// back edge and side edge on the top face), with rails 0.05 off each, the rails as lines
+    /// cross at (-0.05, -0.05), behind both, so the guess is the midpoint of the rails' points
+    /// at the vertex, (-0.025, -0.025). The side edge, a line on a B-spline curve, evaluated to
+    /// a curvature of rounding noise, -2.337e-25 per mm, leaving the vertex 3.7e-15 off y. As a
+    /// circle its rail met the back edge's rail again 8.6e24 mm on along x, and the tilt put
+    /// that crossing 3e10 ahead along the side edge too, so it was taken. A gently curved edge
+    /// (radius 10 m, 5e-7 mm off its tangent over the corner's 0.1 mm reach, under the
+    /// tolerance) is the line too.
+    #[test]
+    fn a_rail_straight_within_its_tolerance_is_its_line_at_a_concave_corner() {
+        let away = [-Vec3::Y, -Vec3::X];
+        let mid = Point3::new(-0.025, -0.025, 0.0);
+        let tilted = Vec3::new(3.700_743_415_417_048e-15, 1.0, 0.0);
+        for leaving in [Vec3::Y, tilted, Vec3::new(-3.7e-15, 1.0, 0.0)] {
+            for curvature in [0.0, -2.337e-25, 2.337e-25, 1.1e-13, -1e-4, 1e-4] {
+                let x = rails_crossing(corner_rails(away, leaving, curvature, 0.05));
+                assert!(x.distance(mid) < 1e-15, "{leaving:?} {curvature}: {x:?}");
+            }
+        }
+    }
+
+    /// A rail that bends more than its tolerance over the corner keeps its circle. The convex
+    /// corner of a straight edge along x and an arc of radius 10 leaving the vertex along y,
+    /// curving towards +x, both rounded 2 into the face between them: the line's rail is
+    /// y = 2, the arc's rail the circle of radius 8 about (10, 0). They cross at
+    /// x = 10 - sqrt(8^2 - 2^2) = 10 - sqrt(60) and at 10 + sqrt(60), both ahead along both
+    /// rails. The first is nearer the rails' points at the vertex, (0, 2) and (2, 0). As lines
+    /// the rails would cross at (2, 2).
+    #[test]
+    fn a_curved_rail_keeps_its_circle() {
+        let x = rails_crossing(corner_rails([Vec3::Y, Vec3::X], Vec3::Y, 0.1, 2.0));
+        let expected = Point3::new(10.0 - 60.0_f64.sqrt(), 2.0, 0.0);
+        assert!(x.distance(expected) < 1e-12, "{x:?}");
     }
 
     /// Review r2 M3 of #18352: an extrusion lying in a plane reaches the general
