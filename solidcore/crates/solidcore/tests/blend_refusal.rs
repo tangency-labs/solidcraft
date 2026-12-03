@@ -375,7 +375,10 @@ fn a_closed_edge_s_law_ending_at_another_radius_is_refused() {
         panic!("not refused");
     };
     assert_eq!((edge, start_radius, tolerance), (rim, 1.0, tol));
-    assert!((end_radius - apart).abs() <= 4.0 * f64::EPSILON * apart, "{end_radius}");
+    assert!(
+        (end_radius - apart).abs() <= 4.0 * f64::EPSILON * apart,
+        "{end_radius}"
+    );
     let within = FilletLaw::linear(1.0, 1.0 + 0.5 * tol, None);
     assert_eq!(law_ends_apart(&k, &b, rim, &within).unwrap(), None);
     let mut boxed = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();

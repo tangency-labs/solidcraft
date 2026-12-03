@@ -3093,7 +3093,7 @@ fn a_variable_round_of_a_closed_edge_ending_at_another_radius_is_refused() {
     // rounding apart (1e-12, far below the tolerance). Pappus: the cup, plus the concave
     // round's corner of area r^2 (1 - pi/4) at its centroid's radius 360 - c r, c =
     // (10 - 3 pi) / (3 (4 - pi)), turned once round the axis
-    let pi = std::f64::consts::PI;
+    let pi = PI;
     let cupped = pi * (450.0 * 450.0 * 500.0 - 360.0 * 360.0 * 380.0);
     let c = (10.0 - 3.0 * pi) / (3.0 * (4.0 - pi));
     let want = cupped + 2.0 * pi * (360.0 - c * 1.6) * 1.6 * 1.6 * (1.0 - pi / 4.0);
