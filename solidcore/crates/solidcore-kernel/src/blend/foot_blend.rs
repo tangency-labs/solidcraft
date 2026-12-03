@@ -295,7 +295,7 @@ impl FootBlend {
 
     /// Whether the joint is a straight edge between two planes, as the planar bead's frame
     /// reads it ([`FootBlend::of_edge`]): there the planar bead is built, exact
-    /// (`solidcore_blend::blend::weld_bead::bead_body`).
+    /// (`solidcraft_features_weld::weld_bead::bead_body`).
     #[must_use]
     pub fn is_planar(&self) -> bool {
         self.planar.is_some()
@@ -310,10 +310,10 @@ impl FootBlend {
     /// The foot blend of `edge` of `target`: its curve as its B-spline form, and its two
     /// supports, the faces of `pair` in its order (support 1 first) or, where none is given,
     /// the edge's two faces, each read on its edge use toward the other face
-    /// (`solidcore_blend::blend::weld_bead::bead_pair`: on a sheet as on a solid, the blend lies in the
+    /// (`solidcraft_features_weld::weld_bead::bead_pair`: on a sheet as on a solid, the blend lies in the
     /// angle under 180 degrees between them), with its side read from that use's direction
     /// into the face at the middle of the edge. `target` is only read
-    /// (`solidcore_blend::blend::weld_bead::read_edge_use`: no surface cache is built on it and no copy
+    /// (`solidcraft_features_weld::weld_bead::read_edge_use`: no surface cache is built on it and no copy
     /// of it is made).
     ///
     /// # Errors

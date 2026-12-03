@@ -13,9 +13,6 @@ solidcraft-color = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }
-# CADIR read into B-rep records and records written into CADIR: this crate is solidcore-cadir's one
-# caller (RFC 0021 §3.2), and `cargo xtask layers` lets that use through.
-solidcore-cadir = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 # cadmpeg (Apache-2.0), pinned in the workspace: the registry decodes the files, the model is
