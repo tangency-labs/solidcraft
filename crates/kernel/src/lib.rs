@@ -442,6 +442,7 @@ pub use native::brep_record;
 pub use native::decode_native_body;
 pub use native::encode_native_body;
 pub use native::native_preview_mesh;
+pub use native::shared_brep_record;
 pub use native::smlib_body;
 pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;

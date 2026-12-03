@@ -1,5 +1,5 @@
 //! The swept volume of a solid under a rigid motion: everything the solid passes through as it
-//! slides along a straight line or turns about a fixed axis (the kernel's
+//! slides along a straight line, turns about a fixed axis or is screwed along one (the kernel's
 //! `solidcore::sweep::swept_volume`, which holds the geometry and its derivation).
 //!
 //! The workflow, as kernel calls:
@@ -22,7 +22,6 @@ use solidcore_record::brep::{
     Brep as Record, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface,
 };
 
-use crate::affine;
 use crate::body::Body;
 use crate::split::{split_faces, Tool};
 use crate::{Error, Result};
@@ -49,8 +48,8 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
 /// certifies it embedded, otherwise the body united with each front face's prism.
 ///
 /// # Errors
-/// - [`Error::Unsupported`] with the reason: a motion that moves nothing or turns a whole
-///   revolution, a face whose characteristic has no exact form yet (a B-spline face, a torus
+/// - [`Error::Unsupported`] with the reason: a motion that moves nothing, a turn of a whole
+///   revolution, a screw past the kernel's bounds, a face whose characteristic has no exact form yet (a B-spline face, a torus
 ///   slid aslant, a surface of revolution turned about a skew axis), a vertex on a turn's axis,
 ///   a face whose prism the motion may carry across itself;
 /// - [`Error::Record`] for geometry the record refuses;
@@ -76,7 +75,8 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
         }
         let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
         let surface = solidcore_convert::surface(&face.surface).map_err(invalid)?;
-        if !kernel::prism_embeds(&surface, &motion) {
+        let edges = face_curves(&sorted.record, face)?;
+        if !kernel::prism_embeds(&surface, &motion, &edges) {
             return Err(Error::Unsupported(
                 "swept volume: a face this motion may carry across itself is not swept yet",
             ));
@@ -98,6 +98,7 @@ fn envelope_embeds(cut: &Body, s: &Sorted, motion: &Motion) -> Result<bool> {
     }
     match motion {
         Motion::Slide { .. } => Ok(true),
+        Motion::Screw { .. } => Ok(false),
         Motion::Turn { .. } => {
             let surfaces = s
                 .record
@@ -240,12 +241,14 @@ fn cut_at_characteristics(body: &Body, motion: &Motion) -> Result<Body> {
     ))
 }
 
-/// The matrix of `motion`'s end.
-fn end_matrix(motion: &Motion) -> Result<affine::Matrix> {
-    match *motion {
-        Motion::Slide { by } => affine::translation(by),
-        Motion::Turn { point, axis, angle } => affine::rotation(point, axis, angle),
-    }
+/// The curves of `face`'s edges, each in its own parameter (its NURBS form when it has one).
+fn face_curves(record: &Record, face: &Face) -> Result<Vec<solidcore::eval::geometry::Curve>> {
+    face_edges(face)
+        .map(|oe| {
+            let edge = record.edges.get(oe.edge as usize).ok_or(Error::Exception)?;
+            solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve)).map_err(invalid)
+        })
+        .collect()
 }
 
 /// A straight pcurve from `a` to `b` over `[t0, t1]`.
@@ -276,7 +279,7 @@ struct Sorted {
 fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
     let (record, order) = cut.to_record()?;
     let moved_body = cut.copy()?;
-    moved_body.transform(&end_matrix(motion)?)?;
+    moved_body.transform(&motion.end_matrix())?;
     let (moved, _) = moved_body.to_record()?;
     if moved.faces.len() != record.faces.len()
         || moved.edges.len() != record.edges.len()
@@ -512,7 +515,8 @@ fn assemble(
         .enumerate()
     {
         if on {
-            let path = kernel::path(motion, vertex.point, record.tolerance).map_err(refused)?;
+            let path = kernel::path(motion, vertex.point, record.tolerance, record.tolerance)
+                .map_err(refused)?;
             let curve = solidcore_convert::record_curve(path).map_err(invalid)?;
             *slot = Some(index(out.edges.len())?);
             out.edges.push(Edge {
@@ -575,7 +579,7 @@ fn assemble(
             .map_err(invalid)?;
         let t = source.interval;
         let unit = [0.0, 1.0];
-        let wall = kernel::wall(motion, &along, t).map_err(refused)?;
+        let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
         // a flat wall is the plane it lies in, its trims the kernel's
         let (surface, domain) = match kernel::flat_wall(&wall, [t, unit]) {
             Some((plane, domain)) => {
