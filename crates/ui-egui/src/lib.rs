@@ -305,6 +305,8 @@ pub mod params_dialog;
 pub mod parts_library;
 pub(crate) mod pattern_components;
 mod pattern_skip;
+pub mod pen_buttons;
+pub mod pen_offer;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -460,6 +462,7 @@ pub mod timeline_left;
 mod timeline_scope;
 pub mod titlebar;
 pub mod tool_cursor;
+mod tool_form;
 pub mod tool_modifiers;
 pub mod toolbar;
 pub mod toolbar_custom;
@@ -1216,6 +1219,8 @@ pub struct SolveApp {
     /// The platform's pointers with their source kept (mouse, pen, eraser, touch), followed from
     /// frame to frame (`input_sources`, docs/input-sources.md).
     pub pointers: input_sources::Pointers,
+    /// What the pen's buttons with a job are doing (`pen_buttons`).
+    pub(crate) pen_buttons: pen_buttons::State,
     /// Pen-tip release positions from the platform, for this frame and for a held click.
     pen_release: Option<egui::Pos2>,
     /// Touchscreen navigation as the last frame left it (`pencil::pen_turns_on_touch`).
@@ -1279,6 +1284,8 @@ pub struct SolveApp {
     pub parts_library: parts_library::LibraryState,
     /// The 3D mouse: which device, its reading, and the calibration window.
     pub space_mouse: space_mouse::Input,
+    /// The first-pen offer of Pencil mode, for this run (`pen_offer`).
+    pub(crate) pen_offer: pen_offer::State,
     /// The one-time question to make a smooth-scrolling mouse wheel zoom (`wheel_hint`).
     pub wheel_hint: wheel_hint::State,
     pub file_load: file_load::FileLoad,
@@ -1556,6 +1563,7 @@ impl SolveApp {
             pointers: input_sources::Pointers::default(),
             tip_pressing: None,
             click_dist_before_pen: None,
+            pen_buttons: pen_buttons::State::default(),
             pen_release: None,
             touch_nav_seen: None,
             pen_seen: false,
@@ -1589,6 +1597,7 @@ impl SolveApp {
             home: home::HomeState::default(),
             parts_library: parts_library::LibraryState::default(),
             space_mouse: Default::default(),
+            pen_offer: Default::default(),
             wheel_hint: Default::default(),
             file_load: file_load::FileLoad::default(),
             open_meshing: None,
@@ -3802,6 +3811,14 @@ impl SolveApp {
                 }
                 return;
             }
+            if tools::is_constraint_pick_tool(&t)
+                && let Some(sid) = self.session.active_sketch
+            {
+                let state = crate::open_meshing::session_world(&self.session);
+                if let Some(ss) = state.sketch(sid) {
+                    t.spline_handles = crate::viewport::selected_spline_handle_parents(&ss.sketch, &self.session.selection);
+                }
+            }
             if id == "sketch.dimension" {
                 if tools::seed_dimension_preselection(self, &mut t) {
                     t.preselected = true;
@@ -5425,6 +5442,7 @@ impl SolveApp {
             }
             _ => {}
         }
+        pen_buttons::apply(self, raw);
         self.raw_input_hook_with_taps(ctx, raw, taps);
     }
 

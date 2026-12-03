@@ -200,6 +200,9 @@ Opening selection uses the bounds of the swept source profile, not a display tri
 Edge-connected shell classification is structural and lives in `solidcore_record::facets`,
 exposed through `solidcraft_kernel::services::faceted_exchange`. Kernel input values come through
 `solidcraft_kernel::api`; the IFC crate has no direct dependency on a solidcore crate.
+General mesh orientation, connected shells and cavity ownership are shared with mesh repair
+in SolidCore's `faceted_exchange::orientation`. IFC additionally refuses contradictory sheet
+winding; its element joining, source-facet subtraction and sweeps stay in the IFC crate.
 On export, SolidCore joins coplanar source triangles at the precision written in the IFC
 context; open sheets, thin rims and unresolved rings keep their source facets. IFC selects
 the schema representation and writes the records. A geometry refusal aborts the export

@@ -22,72 +22,20 @@ fn edges([a, b, c]: Tri) -> [(u32, u32); 3] {
     [(a, b), (b, c), (c, a)]
 }
 
-fn reverse([a, b, c]: Tri) -> Tri {
-    [a, c, b]
-}
-
 /// Orient each edge-connected sheet consistently. Only a closed component is
 /// flipped as a whole; the sign of the volume of an open sheet is not meaningful.
 pub fn orient(points: &[P], triangles: &mut [Tri]) -> Result<()> {
-    if !points.iter().flatten().all(|c| c.is_finite()) {
-        return Err(Refusal::Invalid);
-    }
-    let key = |(a, b): (u32, u32)| (a.min(b), a.max(b));
-    let mut uses: BTreeMap<_, Vec<usize>> = BTreeMap::new();
-    for (i, &tri) in triangles.iter().enumerate() {
-        vertices(points, tri)?;
-        for edge in edges(tri) {
-            uses.entry(key(edge)).or_default().push(i);
+    solidcraft_kernel::services::faceted_exchange::orientation::orient(points, triangles)?;
+    // Unlike mesh repair, IFC refuses a sheet with contradictory winding.
+    let mut uses: BTreeMap<_, (usize, isize)> = BTreeMap::new();
+    for &tri in triangles.iter() {
+        for (a, b) in edges(tri) {
+            let (count, net) = uses.entry((a.min(b), a.max(b))).or_default();
+            *count += 1;
+            *net += if a < b { 1 } else { -1 };
         }
     }
-    let mut seen = vec![false; triangles.len()];
-    for start in 0..triangles.len() {
-        if std::mem::replace(seen.get_mut(start).ok_or(Refusal::Invalid)?, true) {
-            continue;
-        }
-        let mut stack = vec![start];
-        let mut members = Vec::new();
-        let mut closed = true;
-        while let Some(at) = stack.pop() {
-            members.push(at);
-            for edge in edges(*triangles.get(at).ok_or(Refusal::Invalid)?) {
-                let Some(&[one, other]) = uses.get(&key(edge)).map(Vec::as_slice) else {
-                    closed = false;
-                    continue;
-                };
-                let next = if one == at { other } else { one };
-                if std::mem::replace(seen.get_mut(next).ok_or(Refusal::Invalid)?, true) {
-                    if edges(*triangles.get(next).ok_or(Refusal::Invalid)?).contains(&edge) {
-                        return Err(Refusal::Invalid);
-                    }
-                    continue;
-                }
-                let n = triangles.get_mut(next).ok_or(Refusal::Invalid)?;
-                if edges(*n).contains(&edge) {
-                    *n = reverse(*n);
-                }
-                stack.push(next);
-            }
-        }
-        if closed {
-            // Use source order both for choosing the reference point and summing.
-            members.sort_unstable();
-            let mut origin = None;
-            let mut volume = 0.;
-            for &i in &members {
-                let [a, b, c] = vertices(points, *triangles.get(i).ok_or(Refusal::Invalid)?)?;
-                let o = *origin.get_or_insert(a);
-                volume += (a - o).dot((b - o).cross(c - o));
-            }
-            if volume < 0. {
-                for i in members {
-                    let t = triangles.get_mut(i).ok_or(Refusal::Invalid)?;
-                    *t = reverse(*t);
-                }
-            }
-        }
-    }
-    Ok(())
+    if uses.values().any(|&(count, net)| count == 2 && net != 0) { Err(Refusal::Invalid) } else { Ok(()) }
 }
 
 /// Discard fragments of insufficient doubled area after sewing their vertices.

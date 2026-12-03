@@ -30,23 +30,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::difference;
-use super::geometry::{Bounds, bounds_of};
+use super::geometry::Bounds;
 use super::math::Vec3Math;
 use super::mesh::{Mesh, Refusal};
 
 use solidcraft_kernel::api::Vec3;
+pub use solidcraft_kernel::services::faceted_exchange::orientation::{cavity_owners, islands, shown_closed};
 
 type V3 = [f64; 3];
-
-fn winding_number(triangles: impl IntoIterator<Item = [Vec3; 3]>, q: Vec3) -> f64 {
-    let mut angle = 0.;
-    for [a, b, c] in triangles {
-        let (a, b, c) = (a - q, b - q, c - q);
-        let (la, lb, lc) = (a.length(), b.length(), c.length());
-        angle += 2. * f64::atan2(a.dot(b.cross(c)), la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb);
-    }
-    angle / (4. * std::f64::consts::PI)
-}
 
 /// Corners nearer than this (mm) are one corner.
 const SAME: f64 = 1e-3;
@@ -1380,133 +1371,6 @@ fn join_parts(parts: &[Mesh], cut_parts: bool) -> Mesh {
     if made_closed { made.outwards() } else { made }
 }
 
-/// Whether a mesh is closed as whoever shows it sees it: corners the same when exactly equal,
-/// every edge shared by two triangles that run opposite ways along it.
-pub fn shown_closed(mesh: &Mesh) -> bool {
-    let mut ids: HashMap<[u64; 3], u32> = HashMap::with_capacity(mesh.positions().len());
-    let mut ways: HashMap<(u32, u32), (u32, i32)> = HashMap::with_capacity(mesh.triangles().len() * 2);
-    for t in mesh.triangles() {
-        let mut c = [0; 3];
-        for (slot, i) in c.iter_mut().zip(t) {
-            let Some(p) = mesh.positions().get(*i as usize) else {
-                return false;
-            };
-            let next = ids.len() as u32;
-            *slot = *ids.entry(p.map(|x| (x + 0.0).to_bits())).or_insert(next);
-        }
-        for (a, b) in sides(c) {
-            let way = ways.entry(key(a, b)).or_default();
-            way.0 += 1;
-            way.1 += if a < b { 1 } else { -1 };
-        }
-    }
-    !ways.is_empty() && ways.values().all(|(count, net)| *count == 2 && *net == 0)
-}
-
-/// The closed pieces of a closed mesh [`join`] made: what hangs together over corners that
-/// are exactly equal. A mesh that is open comes back whole.
-pub fn islands(mesh: &Mesh) -> Vec<Mesh> {
-    if !shown_closed(mesh) {
-        return vec![mesh.clone()];
-    }
-    let mut ids: HashMap<[u64; 3], usize> = HashMap::with_capacity(mesh.positions().len());
-    let corner: Vec<usize> = mesh
-        .positions()
-        .iter()
-        .map(|p| {
-            let next = ids.len();
-            *ids.entry(p.map(|x| (x + 0.0).to_bits())).or_insert(next)
-        })
-        .collect();
-    let mut group: Vec<usize> = (0..ids.len()).collect();
-    let of = |i: u32| corner.get(i as usize).copied().unwrap_or(0);
-    for t in mesh.triangles() {
-        for (a, b) in [(t[0], t[1]), (t[1], t[2])] {
-            unite(&mut group, of(a), of(b));
-        }
-    }
-    let mut pieces: BTreeMap<usize, Mesh> = BTreeMap::new();
-    for t in mesh.triangles() {
-        let piece = pieces.entry(root(&mut group, of(t[0]))).or_default();
-        let corners: Vec<V3> = t.iter().filter_map(|i| mesh.positions().get(*i as usize).copied()).collect();
-        if corners.len() == 3 {
-            piece.push_face(&corners, &[[0, 1, 2]]);
-        }
-    }
-    pieces.into_values().map(|piece| exactly_welded(&piece)).collect()
-}
-
-/// Assign inward shells of a closed boundary to the smallest enclosing outward shell.
-/// A separate inside-out solid is not a void. Material boundaries have disjoint shells;
-/// once their extents fit, a point on the inner shell determines which side it lies on:
-/// the outward shell owns it when it winds round that point (a winding number above one
-/// half). A shell with no corners is no cavity.
-///
-/// Refuses ([`Refusal::Invalid`]) when an outward shell that is weighed as an owner has a
-/// triangle naming a corner it does not have, or a corner that is not finite.
-pub fn cavity_owners(shells: &[Mesh]) -> Result<Vec<Option<usize>>, Refusal> {
-    let mut owners = vec![None; shells.len()];
-    if shells.len() < 2 {
-        return Ok(owners);
-    }
-    let volumes: Vec<f64> = shells.iter().map(Mesh::volume_mm3).collect();
-    if !volumes.iter().any(|v| *v < 0.0) {
-        return Ok(owners);
-    }
-    let bounds: Vec<Option<Bounds>> = shells
-        .iter()
-        .map(|shell| bounds_of(shell.triangles().iter().flatten().filter_map(|&i| shell.positions().get(i as usize).copied())))
-        .collect();
-    // The outward shells, smallest first.
-    let mut positive: Vec<(f64, usize)> = volumes.iter().enumerate().filter(|(_, v)| **v > 0.0).map(|(i, v)| (*v, i)).collect();
-    positive.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut solids: Vec<Option<Vec<[Vec3; 3]>>> = vec![None; shells.len()];
-    let holes = volumes.iter().enumerate().zip(owners.iter_mut()).filter(|((_, v), _)| **v < 0.0);
-    for ((hole, &volume), owner) in holes {
-        let (Some(Some((a, b))), Some(corner)) =
-            (bounds.get(hole), shells.get(hole).and_then(|shell| shell.triangles().first().and_then(|t| shell.positions().get(t[0] as usize))))
-        else {
-            continue;
-        };
-        for &(size, i) in &positive {
-            let (Some(Some((lo, hi))), Some(shell), Some(solid)) = (bounds.get(i), shells.get(i), solids.get_mut(i)) else {
-                continue;
-            };
-            let fits = lo.iter().zip(hi).zip(a.iter().zip(b)).all(|((lo, hi), (a, b))| lo <= a && b <= hi);
-            if size <= -volume || !fits {
-                continue;
-            }
-            if solid.is_none() {
-                *solid = Some(solid_triangles(shell)?);
-            }
-            let triangles = solid.as_deref().unwrap_or_default();
-            if winding_number(triangles.iter().copied(), Vec3::from(*corner)).abs() > 0.5 {
-                *owner = Some(i);
-                break;
-            }
-        }
-    }
-    Ok(owners)
-}
-
-/// A shell's triangles by their corners, refused when one names a corner the shell does not
-/// have or a corner is not finite.
-fn solid_triangles(shell: &Mesh) -> Result<Vec<[Vec3; 3]>, Refusal> {
-    shell
-        .triangles()
-        .iter()
-        .map(|t| {
-            let [Some(a), Some(b), Some(c)] = t.map(|i| shell.positions().get(i as usize).copied()) else {
-                return Err(Refusal::Invalid);
-            };
-            if ![a, b, c].iter().flatten().all(|x| x.is_finite()) {
-                return Err(Refusal::Invalid);
-            }
-            Ok([a, b, c].map(Vec3::from))
-        })
-        .collect()
-}
-
 /// A closed boundary that looks out of the material it bounds. The mesh is welded and taken
 /// apart into its shells ([`islands`]); when some inside-out shell is a cavity of another
 /// ([`cavity_owners`]), every shell stays as it is but a separate inside-out solid, which is
@@ -1639,26 +1503,6 @@ fn overlap(first: &[[f64; 2]; 3], second: &[[f64; 2]; 3]) -> bool {
         })
     };
     !apart(first) && !apart(second)
-}
-
-/// The mesh with corners that are exactly equal made one.
-fn exactly_welded(mesh: &Mesh) -> Mesh {
-    let mut ids: HashMap<[u64; 3], u32> = HashMap::with_capacity(mesh.positions().len());
-    let mut out = Mesh::default();
-    for t in mesh.triangles() {
-        let mut corners = [0; 3];
-        for (slot, i) in corners.iter_mut().zip(t) {
-            let Some(p) = mesh.positions().get(*i as usize).copied() else {
-                return mesh.clone();
-            };
-            *slot = *ids.entry(p.map(|x| (x + 0.0).to_bits())).or_insert_with(|| {
-                out.positions_mut().push(p);
-                out.positions().len() as u32 - 1
-            });
-        }
-        out.triangles_mut().push(corners);
-    }
-    out
 }
 
 #[cfg(test)]
