@@ -2261,7 +2261,7 @@ fn blend_impl_in(
         ) if matches!(kind, Blend::Chamfer | Blend::Round) && setbacks.is_empty() => {
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
             // which says what to change, the answer
-            match blend_running_out(body, order, kind, edges, &each) {
+            match blend_running_out(body, order, kind, edges, &each, options.contract) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
                         dropped: vec![false; edges.len()],
@@ -2269,7 +2269,9 @@ fn blend_impl_in(
                         made,
                     });
                 }
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
                 Ok(None) | Err(_) => {}
             }
             // (#22798) rounds refused only for bands that cross past free ends of their edges,
@@ -4196,18 +4198,26 @@ fn carried_face_indices(
 /// inside the blend are cut away, any other piece the prism meets further
 /// along its line kept ([`cut_running_out`]); on a concave edge the like pieces of the air
 /// within it are added, as far as one of the edge's faces, moved out, stands behind them
-/// ([`fill_running_out`]). `body` takes the result, and the faces the blends made (those
-/// holding the middle of each blend's face at its edge's middle) are returned by index in its
-/// native face list. `None`, `body` untouched, where there is no plan or a step gives nothing.
+/// ([`fill_running_out`]). The plan, the build and the result's checks all read one copy of
+/// `body`, taken once: under `contract` the result is held to what the blend's own passes hold
+/// theirs to ([`Contract::Proved`]: no blend face crosses its own boundary, `rounds_cross`, and
+/// the result proved a solid as `body` is; [`Contract::Closed`]: the topology test). `body`
+/// takes the result only if nothing has opened it to change since the copy
+/// ([`Body::take_from_unchanged`]), and the faces the blends made (those holding the middle of
+/// each blend's face at its edge's middle) are returned by index in its native face list.
+/// `None`, `body` untouched, where there is no plan or a step gives nothing.
 ///
 /// # Errors
-/// The kernel's errors from the queries, the prisms, the booleans and the classification.
+/// The kernel's errors from the queries, the prisms, the booleans and the classification;
+/// the contract's refusals; [`Error::ChangedMeanwhile`], `body` as the other call left it, where
+/// another call changed `body` while the run-out was built.
 fn blend_running_out(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,
     edges: &[usize],
     each: &[f64],
+    contract: Contract,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{plan, RunOutKind};
     let kind = match kind {
@@ -4215,8 +4225,20 @@ fn blend_running_out(
         Blend::Round => RunOutKind::Round,
         _ => return Ok(None),
     };
-    let plans = with_body("blend_running_out", body, |k, b| {
-        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+    // one copy, and how often `body` had been opened to change when it was taken: the plan and
+    // the build read only the copy, the picks through `order` mapped onto the copy's own edges
+    // (a copy numbers its entities afresh); unordered, the copy's lists are in the body's order
+    let (snapshot, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let planned = with_body("blend_running_out", &snapshot, |k, b| {
+        let edge_order = copied_order
+            .as_ref()
+            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let mut picked = Vec::with_capacity(edges.len());
         for &i in edges {
             match edge_order.get(i) {
@@ -4224,12 +4246,16 @@ fn blend_running_out(
                 _ => return Ok(Ok(None)),
             }
         }
-        Ok(Ok::<_, Error>(plan(k, b, &picked, kind, each)?))
+        let Some(plans) = plan(k, b, &picked, kind, each)? else {
+            return Ok(Ok(None));
+        };
+        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        Ok(Ok::<_, Error>(Some((plans, expect))))
     })??;
-    let Some(plans) = plans else {
+    let Some((plans, expect)) = planned else {
         return Ok(None);
     };
-    let mut out = body.copy()?;
+    let mut out = snapshot;
     for p in &plans {
         let prism = Prism::of(p);
         let blended = if p.concave {
@@ -4242,22 +4268,48 @@ fn blend_running_out(
         };
         out = blended;
     }
-    // the faces holding the middle of each blend's face
+    // the faces holding the middle of each blend's face, the contract on them and on the
+    // result, then the faces' indices in the result as it is finished
     let made: Vec<usize> = with_body("blend_running_out", &out, |k, b| {
-        let mut made = Vec::new();
-        for (i, &f) in b.face_list().to_vec().iter().enumerate() {
-            for p in &plans {
-                if solidcore::query::face::p1::point_on_face(k, b, f, p.face_point, p.tolerance)?
-                    .is_some()
-                {
-                    made.push(i);
-                    break;
+        let made_faces =
+            |k: &mut Kernel, b: &mut Brep| -> solidcore::Result<Vec<(usize, FaceId)>> {
+                let mut made = Vec::new();
+                for (i, &f) in b.face_list().to_vec().iter().enumerate() {
+                    for p in &plans {
+                        if solidcore::query::face::p1::point_on_face(
+                            k,
+                            b,
+                            f,
+                            p.face_point,
+                            p.tolerance,
+                        )?
+                        .is_some()
+                        {
+                            made.push((i, f));
+                            break;
+                        }
+                    }
                 }
+                Ok(made)
+            };
+        if contract == Contract::Proved {
+            let faces: Vec<FaceId> = made_faces(k, b)?.into_iter().map(|(_, f)| f).collect();
+            match rounds_cross(k, b, &faces) {
+                Ok(()) => {}
+                Err(e @ SolidError::RoundRefused { .. }) => {
+                    return Ok(Err(room::refusal(b, e, false)));
+                }
+                Err(e) => return Err(e),
             }
         }
-        Ok(Ok::<_, Error>(made))
+        if let Err(e) = done(k, b, expect, contract)? {
+            return Ok(Err(e));
+        }
+        Ok(Ok(made_faces(k, b)?.into_iter().map(|(i, _)| i).collect()))
     })??;
-    body.take_from(&out);
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
     Ok(Some(made))
 }
 

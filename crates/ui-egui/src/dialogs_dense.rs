@@ -390,9 +390,43 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let mut enter = false;
         picks_range(host, d, &app.session, index + 1..index + 2, PickLayout::Inline);
         let distance = pattern_distance(&d.extra, index);
-        let mut chosen = PATTERN_DISTANCES.iter().position(|(kind, _)| *kind == distance).unwrap_or(0);
-        let labels = PATTERN_DISTANCES.map(|(_, label)| label);
-        render(host, [Field::choice(type_key, type_label, &mut chosen, &labels)]);
+        let references = !d.pattern_uses_components();
+        let had_reference = d.pattern_reference_input(index).is_some();
+        let reference_choice = PATTERN_DISTANCES.len();
+        let mut chosen = if references && had_reference {
+            reference_choice
+        } else {
+            PATTERN_DISTANCES.iter().position(|(kind, _)| *kind == distance).unwrap_or(0)
+        };
+        let [first, second, third, fourth] = PATTERN_DISTANCES.map(|(_, label)| label);
+        let labels = [first, second, third, fourth, "ui.pattern_up_to_reference"];
+        let options = if references { &labels[..] } else { &labels[..reference_choice] };
+        render(host, [Field::choice(type_key, type_label, &mut chosen, options)]);
+        let to_reference = chosen == reference_choice;
+        if had_reference != to_reference {
+            set_pattern_reference(d, index, to_reference);
+            if to_reference {
+                host.clear_focus();
+            }
+        }
+        if let Some(input) = d.pattern_reference_input(index) {
+            if let Kind::PatternRect { count, count2, .. } = &mut d.kind {
+                enter |= quantity_row(
+                    host,
+                    &app.session.doc,
+                    if index == 0 { "count1" } else { "count2" },
+                    quantity_label,
+                    if index == 0 { count } else { count2 },
+                );
+            }
+            picks_range(host, d, &app.session, input..input + 1, PickLayout::Inline);
+            let key = PATTERN_OFFSETS[index];
+            let label = if index == 0 { "ui.pattern_offset_from" } else { "ui.pattern_offset_from_2" };
+            let mut offset = d.extra.get(key).and_then(Value::as_str).unwrap_or("0").to_owned();
+            enter |= render(host, [Field::expr(key, label, &mut offset, "").with_quantity(solidcraft_panel_layout::form::Quantity::Length)]);
+            d.extra.insert(key.into(), json!(offset));
+            return enter;
+        }
         let distance = PATTERN_DISTANCES.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
         if distance.is_default() {
             d.extra.remove(type_key);
@@ -440,6 +474,58 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             solid_pattern_alignment_row(host, &mut d.extra, index);
         }
         enter
+    }
+}
+
+/// A skipped member has a stable restore target even when its visible number is shared with another group.
+fn pattern_restore<T>(host: &mut impl ToolBody, id: &str, choices: impl Iterator<Item = (T, String, String, bool)>) -> Option<T> {
+    let mut choices: Vec<_> = choices.map(|choice| (choice, false)).collect();
+    if choices.is_empty() {
+        return None;
+    }
+    let buttons = choices.iter_mut().map(|((_, target, label, enabled), clicked)| (target.as_str(), label.as_str(), *enabled, clicked)).collect();
+    render(host, [Field::control(id, crate::tool_form::Control::Actions { buttons })]);
+    choices.into_iter().find_map(|((value, _, _, _), clicked)| clicked.then_some(value))
+}
+
+fn pattern_skip_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    if d.pattern_skip_command().is_none() {
+        return;
+    }
+    let selecting = d.pattern_skip_selecting;
+    render(host, [Field::toggle("pattern_skip", "ui.pattern_skip", &mut d.pattern_skip_selecting)]);
+    if d.pattern_skip_selecting && !selecting {
+        d.awaiting_pick = false;
+        d.pick_refused = None;
+        host.clear_focus();
+    }
+    if !d.pattern_skip_selecting && !d.has_pattern_skips() {
+        return;
+    }
+    crate::pattern_skip::show_status(app, d, host);
+    let skipped = crate::pattern_skip::skipped_choices(app, d);
+    let list = format!("[{}]", skipped.iter().map(|(_, label, _)| *label).collect::<Vec<_>>().join(", "));
+    render(host, [Field::value("pattern_skip_list", "ui.pattern_skip_list", &list)]);
+    let choices = skipped.into_iter().map(|(number, shown, enabled)| {
+        let label = solidcraft_ui_text::format("ui.pattern_skip_restore", &[("number", shown)]);
+        (number, format!("pattern:restore:{shown}"), label, enabled)
+    });
+    if let Some(number) = pattern_restore(host, "restore_skipped_members", choices) {
+        crate::pattern_skip::restore(app, d, number);
+    }
+    let groups = crate::pattern_skip::whole_choices(app, d).into_iter().map(|(address, number)| {
+        let label = solidcraft_ui_text::format("ui.pattern_skip_restore_instance", &[("number", &number.to_string())]);
+        (address, format!("pattern:restore-instance:{number}"), label, true)
+    });
+    if let Some(address) = pattern_restore(host, "restore_skipped_instances", groups) {
+        crate::pattern_skip::restore_whole(app, d, &address);
+    }
+    if d.has_pattern_skips() {
+        let mut clear = false;
+        render(host, [Field::action("clear_skipped_instances", tr!(app, "ui.pattern_skip_clear"), true, &mut clear)]);
+        if clear {
+            d.set_pattern_skipped(Vec::new(), Vec::new());
+        }
     }
 }
 
@@ -1067,12 +1153,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             enter |= pattern_direction_group(app, d, host, 0);
             enter |= pattern_direction_group(app, d, host, 1);
             pattern_join_option(host, d);
+            pattern_skip_group(app, d, host);
         }
         Kind::PatternCirc { count, angle } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
             enter |= render(host, [Field::expr("total_angle", "Total angle", angle, "")]);
             solid_pattern_alignment_row(host, &mut d.extra, 0);
             pattern_join_option(host, d);
+            pattern_skip_group(app, d, host);
         }
         Kind::Hole { kind, opts, cb_diameter, cb_depth, cs_diameter, cs_angle, .. } => {
             let doc = &app.session.doc;
@@ -1661,6 +1749,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 &[("pattern.orientation_identical", "identical"), ("pattern.orientation_path", "path")],
             );
             extra_options(host, "feature_options", &mut d.extra, &[("Flip direction", "flip")]);
+            pattern_skip_group(app, d, host);
         }
         Kind::ScaleInk { factor, .. } => {
             enter |= render(host, [Field::positive("scale_factor", "Scale factor", factor, "")]);

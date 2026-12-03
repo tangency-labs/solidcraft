@@ -11,6 +11,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
             Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
         ],
+        Kind::VertexChamfer { distance, distance2, distance3 } => vec![
+            Field::expr("distance", "Distance", distance, "").with_quantity(Quantity::Length),
+            Field::expr("distance2", "Distance 2", distance2, "").with_quantity(Quantity::Length),
+            Field::expr("distance3", "Distance 3", distance3, "").with_quantity(Quantity::Length),
+        ],
         Kind::Pipe { diameter, wall, hollow, operation } => {
             let tube = *hollow == 1;
             vec![

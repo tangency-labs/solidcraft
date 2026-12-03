@@ -3326,7 +3326,13 @@ fn body(
                     }
                     let before = input.clone();
                     let mut row_edited = false;
-                    ui.add_enabled_ui(field.enabled, |ui| {
+                    // A preview error can appear above the row during an edit. Keep its widget
+                    // identity tied to the dialog and schema key throughout the edit or drag.
+                    let scope = egui::UiBuilder::new().scope_id(egui::Id::unique(("plugin_dialog_field", id, &field.key)));
+                    ui.scope_builder(scope, |ui| {
+                        if !field.enabled {
+                            ui.disable();
+                        }
                         if let Input::Selection(items) = input {
                             let slot = picker.as_ref().and_then(|_| dialog.picker_fields.iter().position(|key| key == &field.key));
                             let mut idle = None;

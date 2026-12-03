@@ -116,7 +116,6 @@ crates/doc/src/eval.rs:on_edge_without_cap cross,dot
 crates/doc/src/eval.rs:parallel_tapped_wall dot
 crates/doc/src/eval.rs:path_points cross,normalized
 crates/doc/src/eval.rs:path_station normalized
-crates/doc/src/eval.rs:pattern_transforms atan2,cross,dot,normalized
 crates/doc/src/eval.rs:pick_lies_on_a_round_axis dot,normalized
 crates/doc/src/eval.rs:ray_face raycast
 crates/doc/src/eval.rs:replay_planned normalized
@@ -130,6 +129,7 @@ crates/doc/src/eval.rs:same_extrude_from_face dot,normalized
 crates/doc/src/eval.rs:seg_at cross,normalized
 crates/doc/src/eval.rs:sketch_line_plane normalized
 crates/doc/src/eval.rs:slanted_plane dot
+crates/doc/src/eval.rs:source_pattern_transforms atan2,cross,dot,normalized
 crates/doc/src/eval.rs:tangent_face_chain dot,normalized,triangles
 crates/doc/src/eval.rs:trim_to_curved_face dot
 crates/doc/src/eval.rs:trim_to_face dot
@@ -1358,7 +1358,6 @@ crates/ui-egui/src/sketch_text_handles.rs:screen normalized
 crates/ui-egui/src/sketch_tools.rs:corner_point distance
 crates/ui-egui/src/sketch_tools.rs:glyph_anchors normalized
 crates/ui-egui/src/sketch_tools.rs:glyphs distance,normalized
-crates/ui-egui/src/sketch_tools.rs:nearest_glyph distance
 crates/ui-egui/src/sketch_tools.rs:nearest_on_polyline dot
 crates/ui-egui/src/sketch_tools.rs:on_click dot
 crates/ui-egui/src/sketch_tools.rs:periodic_start_snap distance
