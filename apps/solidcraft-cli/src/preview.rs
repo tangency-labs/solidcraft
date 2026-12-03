@@ -172,21 +172,31 @@ struct Part {
 
 /// The bodies a component draws: its own, plus those of every component placed under it. An
 /// imported STEP assembly names a component with no bodies of its own; its parts sit in the
-/// subcomponents below it. `depth` bounds the walk: components do not contain themselves, but the
-/// same component can be placed twice under one parent.
-fn component_bodies(components: &[&Value], id: u64, depth: usize) -> Vec<String> {
-    let Some(c) = components.iter().find(|c| c.get("id").and_then(Value::as_u64) == Some(id)) else { return Vec::new() };
-    let mut out: Vec<String> = c.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-    if depth < 16 {
-        // A child entry is a placement, which says what it places, or with `compact` an id.
-        let placed = c.get("children").and_then(Value::as_array).into_iter().flatten();
-        for child in placed.filter_map(|child| child.get("component").and_then(Value::as_u64).or_else(|| child.as_u64())) {
-            for body in component_bodies(components, child, depth + 1) {
-                if !out.contains(&body) {
-                    out.push(body);
-                }
+/// subcomponents below it. Each component is walked once: the same component can be placed twice
+/// under one parent, and a component placed under itself would otherwise never end.
+fn component_bodies(components: &[&Value], id: u64) -> Vec<String> {
+    let find = |wanted: u64| components.iter().find(|c| c.get("id").and_then(Value::as_u64) == Some(wanted));
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut below = vec![id];
+    while let Some(next) = below.pop() {
+        if !seen.insert(next) {
+            continue;
+        }
+        let Some(c) = find(next) else { continue };
+        for body in c.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if !out.iter().any(|b| b.as_str() == body) {
+                out.push(body.to_owned());
             }
         }
+        // A child entry is a placement, which says what it places, or with `compact` an id.
+        below.extend(
+            c.get("children")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|child| child.get("component").and_then(Value::as_u64).or_else(|| child.as_u64())),
+        );
     }
     out
 }
@@ -199,7 +209,7 @@ fn named_parts(s: &mut Session) -> Vec<Part> {
     let mut out = Vec::new();
     for c in components.iter().filter(|c| c.get("id").and_then(Value::as_u64).is_some_and(|id| id != 0)) {
         let Some(id) = c.get("id").and_then(Value::as_u64) else { continue };
-        let bodies = component_bodies(&components, id, 0);
+        let bodies = component_bodies(&components, id);
         if bodies.is_empty() {
             continue;
         }
@@ -252,10 +262,16 @@ pub fn apply(s: &mut Session, bodies: &[&str], tools: &[&str], section: Option<&
         for t in tools {
             if names.iter().any(|b| b == t) {
                 add(&[t.to_string()]);
-            } else if let Some(part) = parts.iter().find(|p| p.name == *t) {
-                add(&part.bodies);
-            } else {
+                continue;
+            }
+            // A part's name is not unique: `component.create` and `component.rename` take a name
+            // another part already has, so a name that matches several parts draws them all.
+            let named: Vec<&Part> = parts.iter().filter(|p| p.name == *t).collect();
+            if named.is_empty() {
                 return Err(format!("--tool: no body `{t}` in the design (it has {}; {})", body_list(s), part_list(&parts)));
+            }
+            for part in named {
+                add(&part.bodies);
             }
         }
         // Everything but the tool see-through, in the colour it already has, so the tool reads
