@@ -606,19 +606,7 @@ mod imp {
     /// the ramps are corner patches rather than split pieces of their round strips.
     fn with_corners(mut h: History) -> History {
         let n = h.faces.len();
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for e in &h.edges {
-            for &f in &e.faces {
-                for &g in &e.faces {
-                    if f != g
-                        && let Some(list) = adj.get_mut(f)
-                        && !list.contains(&g)
-                    {
-                        list.push(g);
-                    }
-                }
-            }
-        }
+        let adj = crate::blend_corner::face_adjacency(&h.edges, n);
         let is_empty_gen = |i: usize| h.faces.get(i).is_some_and(|f| f.change == Change::Generated && f.origins.is_empty());
         let mut seen = vec![false; n];
         let mut corners: Vec<(usize, BTreeSet<FaceOrigin>)> = Vec::new();

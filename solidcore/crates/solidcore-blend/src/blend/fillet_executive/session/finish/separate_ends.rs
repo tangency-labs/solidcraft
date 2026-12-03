@@ -120,7 +120,7 @@ impl FilletSession<'_> {
             || objects
                 .edge_turns
                 .iter()
-                .any(|&(_, t, _)| t == TurnChoice::Swept)
+                .any(|&(_, _, t, _)| t == TurnChoice::Swept)
             || objects.roll_over_classify
             || !objects.roll_over_ends.is_empty()
             || objects.chamfer_corner.is_some()

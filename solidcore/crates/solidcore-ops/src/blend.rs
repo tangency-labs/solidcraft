@@ -240,6 +240,41 @@ pub struct EdgeTurn {
     pub group: u32,
 }
 
+/// Per-edge turn rule at an edge's start and end vertices. Unmerged edges carry the same
+/// [`EdgeTurn`] at both ends; when a cleanup merges collinear picks with different turns across a
+/// removed split or seam vertex, each surviving outer endpoint keeps its owning pick's rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EdgeEndTurns {
+    start: EdgeTurn,
+    end: EdgeTurn,
+}
+
+impl EdgeEndTurns {
+    fn uniform(turn: EdgeTurn) -> Self {
+        Self {
+            start: turn,
+            end: turn,
+        }
+    }
+
+    fn has_swept(self) -> bool {
+        self.start.turn == Turn::Swept || self.end.turn == Turn::Swept
+    }
+
+    fn max_turn(self) -> EdgeTurn {
+        let rank = |t: Turn| match t {
+            Turn::Mitre => 0_u8,
+            Turn::Auto => 1,
+            Turn::Swept => 2,
+        };
+        if (self.end.group, rank(self.end.turn)) > (self.start.group, rank(self.start.turn)) {
+            self.end
+        } else {
+            self.start
+        }
+    }
+}
+
 fn any_swept(turn: Turn, edge_turns: &[EdgeTurn]) -> bool {
     if edge_turns.is_empty() {
         turn == Turn::Swept
@@ -1106,8 +1141,9 @@ struct Pass<'a> {
     overflow: Option<Overflow>,
     /// How two rounds turn at a sharp side edge, set before the corners are made.
     turn: Turn,
-    /// Optional per-edge turn overrides parallel to `edges` (empty: `turn` applies to every edge).
-    edge_turns: &'a [EdgeTurn],
+    /// Optional per-edge turn overrides keyed by edge (empty: `turn` applies to every edge; any
+    /// edge absent from this slice falls back to `turn`).
+    edge_turns: &'a [(EdgeId, EdgeEndTurns)],
     /// How chamfers close their corners, set before the corners are made.
     chamfer_corner: ChamferCorner,
     /// The blend corner's Roll-over step of the pass (#10876).
@@ -1259,20 +1295,25 @@ fn pass_on(
             Turn::Auto => TurnChoice::Auto,
         });
         if !p.edge_turns.is_empty() && !p.section.chamfer() {
-            let mapped: Vec<(EdgeId, TurnChoice, u32)> = p
-                .edges
-                .iter()
-                .copied()
-                .zip(p.edge_turns.iter().copied())
-                .map(|(e, et)| {
-                    let choice = match et.turn {
-                        Turn::Mitre => TurnChoice::Mitre,
-                        Turn::Swept => TurnChoice::Swept,
-                        Turn::Auto => TurnChoice::Auto,
-                    };
-                    (e, choice, et.group)
-                })
-                .collect();
+            let to_choice = |t: Turn| match t {
+                Turn::Mitre => TurnChoice::Mitre,
+                Turn::Swept => TurnChoice::Swept,
+                Turn::Auto => TurnChoice::Auto,
+            };
+            let mut mapped = Vec::new();
+            for &(e, et) in p.edge_turns {
+                if et.start == et.end {
+                    mapped.push((e, None, to_choice(et.start.turn), et.start.group));
+                } else {
+                    let (start_v, end_v) = edge::start_end_vertices(s.target(), e)?;
+                    if let Some(v) = start_v {
+                        mapped.push((e, Some(v), to_choice(et.start.turn), et.start.group));
+                    }
+                    if let Some(v) = end_v {
+                        mapped.push((e, Some(v), to_choice(et.end.turn), et.end.group));
+                    }
+                }
+            }
             s.set_edge_turns(mapped);
         }
         // the corner type the caller chose, always asked: a type refused where it does not
@@ -1301,8 +1342,10 @@ fn pass_on(
             .and_then(|()| s.create_corners(k, None))
             .map(|()| Ok(Vec::new()));
         // a swept turn the corners step refused, with the kernel's reason
+        let pass_has_swept =
+            p.turn == Turn::Swept || p.edge_turns.iter().any(|(_, et)| et.has_swept());
         let refused_turn = match &step {
-            Err(e) if any_swept(p.turn, p.edge_turns) && prepared_ok => {
+            Err(e) if pass_has_swept && prepared_ok => {
                 turn_refusal(&s, e, names.unwrap_or_else(|| Names::of(s.target())))
             }
             _ => None,
@@ -1458,7 +1501,7 @@ fn together<'a>(
     edges: &'a [EdgeId],
     section: Section<'a>,
     turn: Turn,
-    edge_turns: &'a [EdgeTurn],
+    edge_turns: &'a [(EdgeId, EdgeEndTurns)],
     earlier: &'a [FaceId],
     contract: Contract,
 ) -> Pass<'a> {
@@ -1647,7 +1690,7 @@ fn overflow_first(
     sizes: &[f64],
     section: fn(&[f64]) -> Section<'_>,
     turn: Turn,
-    edge_turns: &[EdgeTurn],
+    edge_turns: &[EdgeEndTurns],
     overflowing: &[EdgeId],
     mitred: &[EdgeId],
     dropped: &mut [bool],
@@ -1676,7 +1719,7 @@ fn overflow_first(
             overflow: Some(Overflow {
                 classify_only: true,
             }),
-            turn: edge_turns.get(i).map_or(turn, |et| et.turn),
+            turn: edge_turns.get(i).map_or(turn, |et| et.max_turn().turn),
             edge_turns: &[],
             chamfer_corner: ChamferCorner::Mitre,
             roll_over: RollOverStep::No,
@@ -1731,7 +1774,7 @@ fn overflow_first(
             lead.push(to);
             lead_sizes.push(size);
             if let Some(&et) = edge_turns.get(i) {
-                lead_turns.push(et);
+                lead_turns.push((to, et));
             }
         } else {
             rest.push(i);
@@ -1740,10 +1783,15 @@ fn overflow_first(
     if lead.is_empty() || rest.is_empty() {
         // a single pass: its rounds go together
         let sizes: Vec<f64> = sizes.to_vec();
+        let all_turns: Vec<(EdgeId, EdgeEndTurns)> = again
+            .iter()
+            .copied()
+            .zip(edge_turns.iter().copied())
+            .collect();
         let one = pass_or_refuse(
             k,
             &mut fresh,
-            together(&again, section(&sizes), turn, edge_turns, &[], contract),
+            together(&again, section(&sizes), turn, &all_turns, &[], contract),
         )?;
         if let Err(e) = one {
             return Ok(Err(e));
@@ -1771,7 +1819,7 @@ fn overflow_first(
                 rest_edges.push(e);
                 rest_sizes.push(sizes.get(i).copied().unwrap_or(0.0));
                 if let Some(&et) = edge_turns.get(i) {
-                    rest_turns.push(et);
+                    rest_turns.push((e, et));
                 }
                 left = true;
             }
@@ -1811,7 +1859,7 @@ struct Alone<'a> {
     ends: &'a [VertexId],
     section: fn(&[f64]) -> Section<'_>,
     turn: Turn,
-    edge_turns: &'a [EdgeTurn],
+    edge_turns: &'a [EdgeEndTurns],
 }
 
 /// The Roll-over's second pass asked on its own (#10876, #19476), on `copy`, a copy of the
@@ -1828,23 +1876,44 @@ fn chain_alone(
     contract: Contract,
 ) -> solidcore::Result<Result<Brep>> {
     let (chain, sizes, ends, turned, chain_turns) =
-        match chain_off_seams(k, &mut copy, alone.chain, alone.sizes)? {
-            Some(off) => {
-                let ends = concave_chain_ends(k, &mut copy, &off.edges)?;
-                let chain_turns = if alone.edge_turns.len() == off.edges.len() {
-                    alone.edge_turns.to_vec()
-                } else {
-                    Vec::new()
-                };
-                (off.edges, off.sizes, ends, off.turned, chain_turns)
-            }
-            None => (
+        if let Some(off) = chain_off_seams(k, &mut copy, alone.chain, alone.sizes)? {
+            let ends = concave_chain_ends(k, &mut copy, &off.edges)?;
+            let chain_turns: Vec<(EdgeId, EdgeEndTurns)> = if alone.edge_turns.is_empty() {
+                Vec::new()
+            } else {
+                off.edges
+                    .iter()
+                    .zip(&off.end_sources)
+                    .filter_map(|(&e, &(s_src, e_src))| {
+                        let s_et = alone.edge_turns.get(s_src).copied()?;
+                        let e_et = alone.edge_turns.get(e_src).copied()?;
+                        let et = if s_src == e_src {
+                            s_et
+                        } else {
+                            EdgeEndTurns {
+                                start: s_et.max_turn(),
+                                end: e_et.max_turn(),
+                            }
+                        };
+                        Some((e, et))
+                    })
+                    .collect()
+            };
+            (off.edges, off.sizes, ends, off.turned, chain_turns)
+        } else {
+            let chain_turns: Vec<(EdgeId, EdgeEndTurns)> = alone
+                .chain
+                .iter()
+                .copied()
+                .zip(alone.edge_turns.iter().copied())
+                .collect();
+            (
                 alone.chain.to_vec(),
                 alone.sizes.to_vec(),
                 alone.ends.to_vec(),
                 Vec::new(),
-                alone.edge_turns.to_vec(),
-            ),
+                chain_turns,
+            )
         };
     if ends.is_empty() {
         return Ok(Err(Error::Unsupported(
@@ -1852,21 +1921,12 @@ fn chain_alone(
         )));
     }
     let section = alone.section;
-    let chain_turn = if chain_turns.is_empty() {
-        alone
-            .edge_turns
-            .iter()
-            .max_by_key(|et| et.group)
-            .map_or(alone.turn, |et| et.turn)
-    } else {
-        alone.turn
-    };
     let p = Pass {
         roll_over: RollOverStep::Concave(&ends),
         ..together(
             &chain,
             section(&sizes),
-            chain_turn,
+            alone.turn,
             &chain_turns,
             &[],
             contract,
@@ -1897,7 +1957,7 @@ fn roll_over(
     sizes: &[f64],
     section: fn(&[f64]) -> Section<'_>,
     turn: Turn,
-    edge_turns: &[EdgeTurn],
+    edge_turns: &[EdgeEndTurns],
     roll_overs: &[RollOver],
     dropped: &mut [bool],
     contract: Contract,
@@ -1925,7 +1985,7 @@ fn roll_over(
             lead.push(to);
             lead_sizes.push(size);
             if let Some(&et) = edge_turns.get(i) {
-                lead_turns.push(et);
+                lead_turns.push((to, et));
             }
         }
     }
@@ -1991,7 +2051,7 @@ fn roll_over(
                 remnants.push(e);
                 size_of.push(sizes.get(i).copied().unwrap_or(0.0));
                 if let Some(&et) = edge_turns.get(i) {
-                    remnant_turns.push(et);
+                    remnant_turns.push((e, et));
                 }
                 left = true;
             }
@@ -2026,10 +2086,8 @@ fn roll_over(
             )));
         }
         let chain_sizes = vec![size; chain.len()];
-        let chain_turn = remnant_turns
-            .iter()
-            .max_by_key(|et| et.group)
-            .map_or(turn, |et| et.turn);
+        // Each remnant keeps its own per-edge turn override while run-on end arcs without an
+        // owning remnant fall back to the pass default `turn`.
         let p = Pass {
             roll_over: if ends.is_empty() {
                 RollOverStep::No
@@ -2039,8 +2097,8 @@ fn roll_over(
             ..together(
                 &chain,
                 section(&chain_sizes),
-                chain_turn,
-                &[],
+                turn,
+                &remnant_turns,
                 &first,
                 contract,
             )
@@ -2421,38 +2479,74 @@ fn blend_impl_in(
             if any_auto(turn, edge_turns)
                 && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
         {
-            let mitred = BlendOptions {
-                turn: if turn == Turn::Auto {
-                    Turn::Mitre
-                } else {
-                    turn
-                },
-                ..options
-            };
-            let mitred_edges: Vec<EdgeTurn> = edge_turns
+            // Step down Auto -> Mitre from newest chronological group to oldest so a failing
+            // later Auto corner never silently rewrites an untouched earlier Auto corner to Mitre
+            // (at most 3 individual group steps before demoting all remaining Auto edges).
+            let mut auto_groups: Vec<u32> = edge_turns
                 .iter()
-                .map(|&et| EdgeTurn {
-                    turn: if et.turn == Turn::Auto {
+                .filter(|et| et.turn == Turn::Auto)
+                .map(|et| et.group)
+                .collect();
+            auto_groups.sort_unstable();
+            auto_groups.dedup();
+            auto_groups.reverse();
+            let mut cutoffs: Vec<Option<u32>> = Vec::new();
+            for &g in auto_groups.iter().take(3) {
+                if auto_groups.last().is_some_and(|&min_g| g > min_g) {
+                    cutoffs.push(Some(g));
+                }
+            }
+            cutoffs.push(None);
+            let mut last = Err(e);
+            for cutoff in cutoffs {
+                let mitred = BlendOptions {
+                    turn: if turn == Turn::Auto {
                         Turn::Mitre
                     } else {
-                        et.turn
+                        turn
                     },
-                    group: et.group,
-                })
-                .collect();
-            crossing.clear();
-            blend_session(
-                body,
-                order,
-                kind,
-                edges,
-                &each,
-                &mitred_edges,
-                setbacks,
-                corners,
-                mitred,
-                &mut crossing,
-            )
+                    ..options
+                };
+                let mitred_edges: Vec<EdgeTurn> = edge_turns
+                    .iter()
+                    .map(|&et| EdgeTurn {
+                        turn: if et.turn == Turn::Auto
+                            && cutoff.is_none_or(|min_demoted| et.group >= min_demoted)
+                        {
+                            Turn::Mitre
+                        } else {
+                            et.turn
+                        },
+                        group: et.group,
+                    })
+                    .collect();
+                crossing.clear();
+                match blend_session(
+                    body,
+                    order,
+                    kind,
+                    edges,
+                    &each,
+                    &mitred_edges,
+                    setbacks,
+                    corners,
+                    mitred,
+                    &mut crossing,
+                ) {
+                    ok @ Ok(_) => {
+                        last = ok;
+                        break;
+                    }
+                    err @ Err(Error::Cancelled | Error::OutOfFuel { .. }) => {
+                        last = err;
+                        break;
+                    }
+                    err @ Err(_) => {
+                        last = err;
+                    }
+                }
+            }
+            last
         }
         other => other,
     };
@@ -3400,7 +3494,7 @@ fn blend_on_body(
     // blend runs through that vertex as along one edge: those splits are taken out before the
     // construction, which then meets no corner there (#16654).
     let through = if back.is_empty() {
-        without_splits_at_picks(k, b, &picked, each)?
+        without_splits_with_ends(k, b, &picked, each)?
     } else {
         None
     };
@@ -3411,31 +3505,47 @@ fn blend_on_body(
     // picks share stays a vertex), they may.
     let split_joined = through
         .as_ref()
-        .is_some_and(|(_, left, _)| left.len() < picked.len());
+        .is_some_and(|d| d.picks.len() < picked.len());
     // each pick's place among the asked edges, through the cleanups below, for `dropped`
     let places: Vec<usize> = match &through {
-        Some((_, _, kept)) => kept.clone(),
+        Some(d) => d.kept.clone(),
         None => (0..picked.len()).collect(),
     };
     // the asked edges, at their places in `edges`, for the crossings noted below
     let asked = picked.clone();
-    let (picked, sizes, remapped_turns): (Vec<EdgeId>, Vec<f64>, Vec<EdgeTurn>) = match through {
-        Some((clean, picks, kept)) => {
-            *b = clean;
-            let sizes = kept
+    let (picked, sizes, remapped_turns): (Vec<EdgeId>, Vec<f64>, Vec<EdgeEndTurns>) = match through
+    {
+        Some(d) => {
+            *b = d.body;
+            let sizes = d
+                .kept
                 .iter()
                 .map(|&i| each.get(i).copied().unwrap_or(0.0))
                 .collect();
             let remapped_turns = if edge_turns.is_empty() {
                 Vec::new()
             } else {
-                kept.iter()
-                    .filter_map(|&i| edge_turns.get(i).copied())
+                d.end_picks
+                    .iter()
+                    .filter_map(|&(s_i, e_i)| {
+                        Some(EdgeEndTurns {
+                            start: edge_turns.get(s_i).copied()?,
+                            end: edge_turns.get(e_i).copied()?,
+                        })
+                    })
                     .collect()
             };
-            (picks, sizes, remapped_turns)
+            (d.picks, sizes, remapped_turns)
         }
-        None => (picked, each.to_vec(), edge_turns.to_vec()),
+        None => (
+            picked,
+            each.to_vec(),
+            edge_turns
+                .iter()
+                .copied()
+                .map(EdgeEndTurns::uniform)
+                .collect(),
+        ),
     };
     // a piece of the chain that a closed face's seam (a B-spline's, a cone's or a torus's) cuts
     // off no longer than the blend reaches: the seam moved off the chain first, on a copy, the
@@ -3496,6 +3606,11 @@ fn blend_on_body(
     };
     // the input's edge order, for the asked edges' places in a copy of it
     let input_order = b.edge_list().to_vec();
+    let pass_edge_turns: Vec<(EdgeId, EdgeEndTurns)> = picked
+        .iter()
+        .copied()
+        .zip(edge_turns.iter().copied())
+        .collect();
     let mut stopped = Stopped::default();
     let p = Pass {
         edges: &picked,
@@ -3508,7 +3623,7 @@ fn blend_on_body(
             classify_only: false,
         }),
         turn,
-        edge_turns,
+        edge_turns: &pass_edge_turns,
         chamfer_corner: ChamferCorner::Mitre,
         roll_over: step,
         contract,
@@ -3830,6 +3945,15 @@ fn wedges_differ(a: f64, b: f64) -> bool {
 /// of each in the picks asked.
 pub type WithoutSplits = (Brep, Vec<EdgeId>, Vec<usize>);
 
+/// [`WithoutSplits`] together with the original pick index owning each surviving edge's start
+/// and end vertices after any collinear picks were merged across removed split vertices.
+struct WithoutSplitsDetail {
+    body: Brep,
+    picks: Vec<EdgeId>,
+    kept: Vec<usize>,
+    end_picks: Vec<(usize, usize)>,
+}
+
 /// A copy of `b` without the splits of its faces where picked edges meet, the picks as its
 /// edges (in their order) and the place of each in `picked`: at every vertex two or more picks
 /// share where every other edge lies between two faces on one surface (a seam, or a split a
@@ -3856,6 +3980,15 @@ pub fn without_splits_at_picks(
     picked: &[EdgeId],
     sizes: &[f64],
 ) -> solidcore::Result<Option<WithoutSplits>> {
+    Ok(without_splits_with_ends(k, b, picked, sizes)?.map(|d| (d.body, d.picks, d.kept)))
+}
+
+fn without_splits_with_ends(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    sizes: &[f64],
+) -> solidcore::Result<Option<WithoutSplitsDetail>> {
     // the vertices two or more picks share, and the other edges there
     let mut uses: HashMap<VertexId, usize> = HashMap::new();
     for &e in picked {
@@ -3881,7 +4014,7 @@ pub fn without_splits_at_picks(
     // Which of those vertices have only splits beside their picks is read off the body with the
     // splits taken out at all of them: one where an edge that is no pick is left has another
     // edge of the body, and its splits stay.
-    let Some((all, picks, at)) = splits_out_at(k, b, picked, None)? else {
+    let Some((all, picks, at, pre_ends)) = splits_out_at(k, b, picked, None)? else {
         return Ok(None);
     };
     let pairs: HashSet<Vec<usize>> = at.values().cloned().collect();
@@ -3895,15 +4028,16 @@ pub fn without_splits_at_picks(
             only_splits.remove(pair);
         }
     }
-    let (c, picks) = if only_splits.len() == pairs.len() {
-        (all, picks)
+    let (c, picks, at, pre_ends) = if only_splits.len() == pairs.len() {
+        (all, picks, at, pre_ends)
     } else if only_splits.is_empty() {
         return Ok(None);
     } else {
-        let Some((c, picks, _)) = splits_out_at(k, b, picked, Some(&only_splits))? else {
+        let Some((c, picks, at, pre_ends)) = splits_out_at(k, b, picked, Some(&only_splits))?
+        else {
             return Ok(None);
         };
-        (c, picks)
+        (c, picks, at, pre_ends)
     };
     if c.edge_list().len() == b.edge_list().len() {
         return Ok(None);
@@ -3920,22 +4054,83 @@ pub fn without_splits_at_picks(
     if left.is_empty() || (left.len() < picks.len() && !one_size) {
         return Ok(None);
     }
-    Ok(Some((c, left, kept)))
+    let live_verts: HashSet<VertexId> = c.vertex_list().iter().copied().collect();
+    let walk_end = |start_pick: usize, mut v: Option<VertexId>| -> (usize, Option<VertexId>) {
+        let mut cur = start_pick;
+        for _ in 0..picks.len() {
+            let Some(vert) = v else {
+                break;
+            };
+            if live_verts.contains(&vert) {
+                break;
+            }
+            let Some(sharing) = at.get(&vert) else {
+                break;
+            };
+            let Some(&next) = sharing.iter().find(|&&p| p != cur) else {
+                break;
+            };
+            let (a, z) = pre_ends.get(next).copied().unwrap_or((None, None));
+            v = if a == Some(vert) {
+                z
+            } else if z == Some(vert) {
+                a
+            } else {
+                None
+            };
+            cur = next;
+        }
+        (cur, v)
+    };
+    let mut end_picks = Vec::new();
+    for (&e, &k_idx) in left.iter().zip(&kept) {
+        let (pre_a, pre_z) = pre_ends.get(k_idx).copied().unwrap_or((None, None));
+        let (pick_a, end_a) = walk_end(k_idx, pre_a);
+        let (pick_z, end_z) = walk_end(k_idx, pre_z);
+        let (cur_s, cur_e) = edge::start_end_vertices(&c, e)?;
+        let start_pick = if cur_s.is_some() && cur_s == end_a {
+            pick_a
+        } else if cur_s.is_some() && cur_s == end_z {
+            pick_z
+        } else {
+            k_idx
+        };
+        let end_pick = if cur_e.is_some() && cur_e == end_z {
+            pick_z
+        } else if cur_e.is_some() && cur_e == end_a {
+            pick_a
+        } else {
+            k_idx
+        };
+        end_picks.push((start_pick, end_pick));
+    }
+    Ok(Some(WithoutSplitsDetail {
+        body: c,
+        picks: left,
+        kept,
+        end_picks,
+    }))
 }
 
 /// The vertices two or more picks share, each with the places of its picks, ascending.
 type PickVertices = HashMap<VertexId, Vec<usize>>;
 
+/// Pre-removal `(start, end)` vertices of each pick in `splits_out_at`.
+type PickEnds = Vec<(Option<VertexId>, Option<VertexId>)>;
+
+/// Output of [`splits_out_at`].
+type SplitsOut = (Brep, Vec<EdgeId>, PickVertices, PickEnds);
+
 /// [`without_splits_at_picks`]'s removal: a copy of `b` with the splits taken out at the
 /// vertices two or more picks share (those whose picks are in `only`, or all of them), the
-/// picks as the copy's edges, and those vertices with the places of their picks. `None` when
-/// the picks are not all in the copy.
+/// picks as the copy's edges, those vertices with the places of their picks, and each pick's
+/// pre-removal endpoints. `None` when the picks are not all in the copy.
 fn splits_out_at(
     k: &mut Kernel,
     b: &Brep,
     picked: &[EdgeId],
     only: Option<&HashSet<Vec<usize>>>,
-) -> solidcore::Result<Option<(Brep, Vec<EdgeId>, PickVertices)>> {
+) -> solidcore::Result<Option<SplitsOut>> {
     // a copy's ids are its own: the picks are mapped through the copy
     let (mut c, map) = brep_copy_mapped(k, b)?;
     let Some(picks) = crate::split::copies_of(&map, picked, EntityRef::Edge, |e| match e {
@@ -3945,8 +4140,10 @@ fn splits_out_at(
         return Ok(None);
     };
     let mut seen: HashMap<VertexId, Vec<usize>> = HashMap::new();
+    let mut pre_ends: PickEnds = Vec::new();
     for (i, &e) in picks.iter().enumerate() {
         let (a, z) = edge::start_end_vertices(&c, e)?;
+        pre_ends.push((a, z));
         for v in [a, z].into_iter().flatten() {
             seen.entry(v).or_default().push(i);
         }
@@ -3994,7 +4191,7 @@ fn splits_out_at(
         Some(&keep_vertices),
     )?;
     c.refresh_cached_topology();
-    Ok(Some((c, picks, at)))
+    Ok(Some((c, picks, at, pre_ends)))
 }
 
 /// `picks`, one flag per pick left after the cleanups, onto `dropped`, one per asked edge, at

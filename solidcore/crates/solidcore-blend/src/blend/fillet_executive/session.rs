@@ -459,12 +459,18 @@ struct SessionObjects<'target> {
     /// How a blend corner's Turn is made ([`FilletSession::set_turns`]; the fork's
     /// `m_bSweptTurns`, WR-697, is [`TurnChoice::Swept`]).
     turns: crate::blend::blend_corner::TurnChoice,
-    /// Not upstream: per-edge turn overrides `(edge, turn, order)`
-    /// ([`FilletSession::set_edge_turns`]). When non-empty, each `BlendCornerEvent::Turn`
-    /// corner picks the [`TurnChoice`] of whichever blended edge at the vertex has the
-    /// highest `order` (so earlier rounds re-blended with a later round keep their own turn
-    /// choice at corners they already formed).
-    edge_turns: Vec<(EdgeId, crate::blend::blend_corner::TurnChoice, u32)>,
+    /// Not upstream: per-edge (and optionally per-vertex) turn overrides
+    /// `(edge, vertex, turn, order)` ([`FilletSession::set_edge_turns`]). When non-empty, each
+    /// `BlendCornerEvent::Turn` corner picks the [`TurnChoice`] of whichever matching blended
+    /// edge at the vertex has the highest `order` (so earlier rounds re-blended with a later
+    /// round keep their own turn choice at corners they already formed, even if cleanup merged
+    /// collinear picks with different turns into one edge).
+    edge_turns: Vec<(
+        EdgeId,
+        Option<VertexId>,
+        crate::blend::blend_corner::TurnChoice,
+        u32,
+    )>,
     /// Not upstream (#10876): note the blend corner's Roll-over corners the corners step
     /// refuses ([`FilletSession::set_roll_over_classify`]).
     roll_over_classify: bool,
@@ -3134,7 +3140,8 @@ impl<'target> FilletSession<'target> {
                 // stays Mitred where it does not. With per-edge turn overrides
                 // (`set_edge_turns`), each Turn corner takes the choice of whichever blended
                 // edge at the vertex carries the highest order.
-                let corner_turn = resolve_turn_choice(target, &edgeuses, turns, edge_turns);
+                let corner_turn =
+                    resolve_turn_choice(target, vertex, &edgeuses, turns, edge_turns);
                 if let Some(blend) = corner.blend.as_mut().filter(|blend| {
                     corner_turn != crate::blend::blend_corner::TurnChoice::Mitre
                         && blend.event == crate::blend::blend_corner::BlendCornerEvent::Turn
@@ -3590,14 +3597,21 @@ impl<'target> FilletSession<'target> {
         self.objects.turns = turns;
     }
 
-    /// Not upstream: per-edge turn overrides `(edge, turn, order)` read when corners are
-    /// created. At a two-round `Turn` corner, the corner takes the [`TurnChoice`] of whichever
-    /// blended edge meeting at its vertex carries the highest `order` (ties broken
+    /// Not upstream: per-edge (and optionally per-vertex) turn overrides
+    /// `(edge, vertex, turn, order)` read when corners are created. An entry with `vertex == None`
+    /// applies to both ends of `edge`; `Some(v)` applies only when resolving a `Turn` corner at
+    /// `v`. At a two-round `Turn` corner, the corner takes the [`TurnChoice`] of whichever
+    /// matching blended edge meeting at its vertex carries the highest `order` (ties broken
     /// deterministically), falling back to [`Self::set_turns`] when none of the corner's edges
     /// is listed. Set before [`Self::create_corners`] / [`Self::do_fillet`].
     pub fn set_edge_turns(
         &mut self,
-        edge_turns: Vec<(EdgeId, crate::blend::blend_corner::TurnChoice, u32)>,
+        edge_turns: Vec<(
+            EdgeId,
+            Option<VertexId>,
+            crate::blend::blend_corner::TurnChoice,
+            u32,
+        )>,
     ) {
         self.objects.edge_turns = edge_turns;
     }
@@ -9237,7 +9251,63 @@ impl FilletParametersAccess<FilletObject> for SessionObjects<'_> {
                 _ => return Err(invalid("edge is not in the target")),
             }
         }
-        Ok(runs_on_across_seams(k, self.target, &ids, ang_tol_deg)?
+        let run_ons = runs_on_across_seams(k, self.target, &ids, ang_tol_deg)?;
+        if !self.edge_turns.is_empty() {
+            let mut added = Vec::new();
+            let mut last_for_source: Option<(
+                usize,
+                EdgeId,
+                crate::blend::blend_corner::TurnChoice,
+                u32,
+            )> = None;
+            for run_on in &run_ons {
+                if self.edge_turns.iter().any(|&(e, _, _, _)| e == run_on.edge) {
+                    continue;
+                }
+                let Some(&src_edge) = ids.get(run_on.source) else {
+                    continue;
+                };
+                let run_ends =
+                    crate::topology::edge::start_end_vertices(self.target, run_on.edge).ok();
+                let mut inherited = None;
+                for &(_, at_v, choice, order) in self
+                    .edge_turns
+                    .iter()
+                    .filter(|&&(e, _, _, _)| e == src_edge)
+                {
+                    let matches =
+                        at_v.is_none() || run_ends.is_some_and(|(s, z)| s == at_v || z == at_v);
+                    if matches {
+                        inherited = Some((choice, order));
+                        break;
+                    }
+                    if inherited.is_none() {
+                        inherited = Some((choice, order));
+                    }
+                }
+                if let Some((prev_src, prev_edge, prev_choice, prev_order)) = last_for_source {
+                    if prev_src == run_on.source {
+                        let prev_ends =
+                            crate::topology::edge::start_end_vertices(self.target, prev_edge).ok();
+                        let touches_prev = matches!(
+                            (run_ends, prev_ends),
+                            (Some((rs, rz)), Some((ps, pz)))
+                                if (rs.is_some() && (rs == ps || rs == pz))
+                                    || (rz.is_some() && (rz == ps || rz == pz))
+                        );
+                        if touches_prev {
+                            inherited = Some((prev_choice, prev_order));
+                        }
+                    }
+                }
+                if let Some((choice, order)) = inherited {
+                    added.push((run_on.edge, None, choice, order));
+                    last_for_source = Some((run_on.source, run_on.edge, choice, order));
+                }
+            }
+            self.edge_turns.extend(added);
+        }
+        Ok(run_ons
             .into_iter()
             .map(|run_on| RunOn {
                 source: run_on.source,
@@ -10765,14 +10835,21 @@ fn unclassified_corner<O>(
 }
 
 /// Resolves the [`crate::blend::blend_corner::TurnChoice`] for a single `BlendCornerEvent::Turn`
-/// corner from optional per-edge overrides `(edge, choice, order)`, taking the choice with the
-/// highest `order` (ties broken deterministically by `Mitre < Auto < Swept`) and falling back to
-/// the session default `default_turns` when no edge at the corner is overridden.
+/// corner at `vertex` from optional per-edge (and optionally per-vertex) overrides
+/// `(edge, at_vertex, choice, order)`, taking the choice with the highest `order` (ties broken
+/// deterministically by `Mitre < Auto < Swept`) and falling back to the session default
+/// `default_turns` when no edge at the corner is overridden.
 fn resolve_turn_choice(
     target: &Brep,
+    vertex: VertexId,
     edgeuses: &[EdgeuseId],
     default_turns: crate::blend::blend_corner::TurnChoice,
-    edge_turns: &[(EdgeId, crate::blend::blend_corner::TurnChoice, u32)],
+    edge_turns: &[(
+        EdgeId,
+        Option<VertexId>,
+        crate::blend::blend_corner::TurnChoice,
+        u32,
+    )],
 ) -> crate::blend::blend_corner::TurnChoice {
     use crate::blend::blend_corner::TurnChoice;
     if edge_turns.is_empty() {
@@ -10790,7 +10867,10 @@ fn resolve_turn_choice(
         let Some(edge) = target.edgeuse(eu).ok().and_then(|u| u.edge) else {
             continue;
         };
-        for &(_, choice, order) in edge_turns.iter().filter(|&&(e, _, _)| e == edge) {
+        for &(_, _, choice, order) in edge_turns
+            .iter()
+            .filter(|&&(e, v, _, _)| e == edge && v.is_none_or(|v| v == vertex))
+        {
             let key = (order, rank(choice));
             if best.is_none_or(|(bo, br, _)| key > (bo, br)) {
                 best = Some((order, rank(choice), choice));
