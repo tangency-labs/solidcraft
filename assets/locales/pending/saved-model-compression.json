@@ -1,4 +1,24 @@
 {
+  "ar": {
+    "prefs.saved_model_compression": "ضغط النموذج المحفوظ",
+    "prefs.saved_model_compression.balanced": "متوازن",
+    "prefs.saved_model_compression.fastest": "الأسرع",
+    "prefs.saved_model_compression.smallest": "الأصغر",
+    "prefs.saved_model_compression_tip": "مقدار ضغط الحفظ لجزء ملف التصميم الذي يتيح فتحه دون إعادة بنائه. «الأسرع» يحفظ بأقصى سرعة وينتج أكبر ملف؛ «الأصغر» ينتج أصغر ملف ويحفظ بأبطأ سرعة. يُفتح التصميم بالشكل نفسه في الحالتين.",
+    "ui.design_properties.compression_default": "افتراضي ({choice})",
+    "ui.design_properties.compression_level": "المستوى {level}",
+    "ui.design_properties.compression_tip": "مقدار ضغط كل حفظ لهذا التصميم لجزء الملف الذي يتيح فتحه دون إعادة بنائه. «افتراضي» يتبع التفضيلات. يُفتح التصميم بالشكل نفسه في الحالتين."
+  },
+  "de": {
+    "prefs.saved_model_compression": "Komprimierung des gespeicherten Modells",
+    "prefs.saved_model_compression.balanced": "Ausgewogen",
+    "prefs.saved_model_compression.fastest": "Am schnellsten",
+    "prefs.saved_model_compression.smallest": "Am kleinsten",
+    "prefs.saved_model_compression_tip": "Wie stark beim Speichern der Teil einer Designdatei komprimiert wird, durch den sie sich ohne Neuberechnung öffnen lässt. „Am schnellsten“ speichert am schnellsten und ergibt die größte Datei; „Am kleinsten“ ergibt die kleinste Datei und speichert am langsamsten. Das Design öffnet sich in beiden Fällen gleich.",
+    "ui.design_properties.compression_default": "Standard ({choice})",
+    "ui.design_properties.compression_level": "Stufe {level}",
+    "ui.design_properties.compression_tip": "Wie stark jedes Speichern dieses Designs den Teil der Datei komprimiert, durch den sie sich ohne Neuberechnung öffnen lässt. „Standard“ folgt den Einstellungen. Das Design öffnet sich in beiden Fällen gleich."
+  },
   "en": {
     "prefs.saved_model_compression": "Saved model compression",
     "prefs.saved_model_compression.balanced": "Balanced",
@@ -8,5 +28,55 @@
     "ui.design_properties.compression_default": "Default ({choice})",
     "ui.design_properties.compression_level": "Level {level}",
     "ui.design_properties.compression_tip": "How hard every save of this design compresses the part of the file that lets it open without rebuilding. Default follows Preferences. The design opens the same either way."
+  },
+  "he": {
+    "prefs.saved_model_compression": "דחיסת המודל השמור",
+    "prefs.saved_model_compression.balanced": "מאוזן",
+    "prefs.saved_model_compression.fastest": "המהיר ביותר",
+    "prefs.saved_model_compression.smallest": "הקטן ביותר",
+    "prefs.saved_model_compression_tip": "עד כמה שמירה דוחסת את החלק בקובץ העיצוב שמאפשר לפתוח אותו בלי לבנות אותו מחדש. ״המהיר ביותר״ שומר הכי מהר ויוצר את הקובץ הגדול ביותר; ״הקטן ביותר״ יוצר את הקובץ הקטן ביותר ושומר הכי לאט. העיצוב נפתח באותו אופן בשני המקרים.",
+    "ui.design_properties.compression_default": "ברירת מחדל ({choice})",
+    "ui.design_properties.compression_level": "רמה {level}",
+    "ui.design_properties.compression_tip": "עד כמה כל שמירה של העיצוב הזה דוחסת את החלק בקובץ שמאפשר לפתוח אותו בלי לבנות אותו מחדש. ״ברירת מחדל״ פועלת לפי ההגדרות. העיצוב נפתח באותו אופן בשני המקרים."
+  },
+  "ja": {
+    "prefs.saved_model_compression": "保存モデルの圧縮",
+    "prefs.saved_model_compression.balanced": "バランス",
+    "prefs.saved_model_compression.fastest": "最速",
+    "prefs.saved_model_compression.smallest": "最小",
+    "prefs.saved_model_compression_tip": "デザイン ファイルのうち、再構築せずに開くための部分を保存時にどの程度圧縮するかを指定します。「最速」は最も速く保存でき、ファイルは最も大きくなります。「最小」はファイルが最も小さくなり、保存は最も遅くなります。どちらでもデザインは同じように開きます。",
+    "ui.design_properties.compression_default": "既定 ({choice})",
+    "ui.design_properties.compression_level": "レベル {level}",
+    "ui.design_properties.compression_tip": "このデザインを保存するたびに、ファイルのうち再構築せずに開くための部分をどの程度圧縮するかを指定します。「既定」は設定に従います。どちらでもデザインは同じように開きます。"
+  },
+  "ko": {
+    "prefs.saved_model_compression": "저장된 모델 압축",
+    "prefs.saved_model_compression.balanced": "균형",
+    "prefs.saved_model_compression.fastest": "가장 빠름",
+    "prefs.saved_model_compression.smallest": "가장 작음",
+    "prefs.saved_model_compression_tip": "디자인 파일에서 다시 빌드하지 않고 열 수 있게 하는 부분을 저장할 때 얼마나 강하게 압축할지 정합니다. '가장 빠름'은 가장 빨리 저장하고 파일이 가장 큽니다. '가장 작음'은 파일이 가장 작고 저장이 가장 느립니다. 어느 쪽이든 디자인은 똑같이 열립니다.",
+    "ui.design_properties.compression_default": "기본값 ({choice})",
+    "ui.design_properties.compression_level": "수준 {level}",
+    "ui.design_properties.compression_tip": "이 디자인을 저장할 때마다 파일에서 다시 빌드하지 않고 열 수 있게 하는 부분을 얼마나 강하게 압축할지 정합니다. '기본값'은 설정을 따릅니다. 어느 쪽이든 디자인은 똑같이 열립니다."
+  },
+  "vi": {
+    "prefs.saved_model_compression": "Nén mô hình đã lưu",
+    "prefs.saved_model_compression.balanced": "Cân bằng",
+    "prefs.saved_model_compression.fastest": "Nhanh nhất",
+    "prefs.saved_model_compression.smallest": "Nhỏ nhất",
+    "prefs.saved_model_compression_tip": "Mức độ nén khi lưu đối với phần của tệp thiết kế cho phép mở tệp mà không cần dựng lại. Nhanh nhất lưu nhanh nhất và tạo tệp lớn nhất; Nhỏ nhất tạo tệp nhỏ nhất và lưu chậm nhất. Thiết kế mở ra giống nhau trong cả hai trường hợp.",
+    "ui.design_properties.compression_default": "Mặc định ({choice})",
+    "ui.design_properties.compression_level": "Mức {level}",
+    "ui.design_properties.compression_tip": "Mức độ nén mỗi lần lưu thiết kế này đối với phần của tệp cho phép mở tệp mà không cần dựng lại. Mặc định sẽ theo Cài đặt. Thiết kế mở ra giống nhau trong cả hai trường hợp."
+  },
+  "zh": {
+    "prefs.saved_model_compression": "已保存模型的压缩",
+    "prefs.saved_model_compression.balanced": "均衡",
+    "prefs.saved_model_compression.fastest": "最快",
+    "prefs.saved_model_compression.smallest": "最小",
+    "prefs.saved_model_compression_tip": "保存时对设计文件中无需重建即可打开的那部分数据的压缩程度。“最快”保存最快，文件最大；“最小”文件最小，保存最慢。无论哪种，设计打开后都相同。",
+    "ui.design_properties.compression_default": "默认（{choice}）",
+    "ui.design_properties.compression_level": "级别 {level}",
+    "ui.design_properties.compression_tip": "每次保存此设计时，对文件中无需重建即可打开的那部分数据的压缩程度。“默认”遵循设置。无论哪种，设计打开后都相同。"
   }
 }
