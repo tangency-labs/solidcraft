@@ -1157,7 +1157,7 @@ mod tests {
         for kind in [Normal, Dev, Build] {
             let e = seam_check(&[seam_crate("solidcore", kind, true)], "", PUB);
             assert_eq!(e.len(), 1, "{kind:?}");
-            assert!(e[0].contains("crates/kernel") && e[0].contains("`solidcore`"), "{}", e[0]);
+            assert!(e[0].contains("crates/smlib") && e[0].contains("`solidcore`"), "{}", e[0]);
             assert!(e[0].contains("call solidcore-ops or solidcore-tess instead (solidcore docs/layers.md") && e[0].contains("solidcore_ops::Order"));
         }
         for dep in ["solidcore-convert", "solidcore-ssi", "step-import", "step-reader"] {

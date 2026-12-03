@@ -36,6 +36,7 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
     "geom",
     "math",
     "profile",
+    "smlib",
     "sketch",
     "kernel",
     "kernel/services",
