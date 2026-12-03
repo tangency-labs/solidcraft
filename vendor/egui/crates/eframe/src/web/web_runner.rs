@@ -99,9 +99,6 @@ impl WebRunner {
 
         {
             // First set up the app runner:
-            WAKE_RUNNERS.with(|runners| {
-                runners.borrow_mut().push((self.runner_id, self.clone()));
-            });
             let text_agent = TextAgent::attach(self, &canvas)?;
             let app_runner = AppRunner::new(
                 canvas.clone(),
@@ -112,6 +109,12 @@ impl WebRunner {
             )
             .await?;
             self.app_runner.replace(Some(app_runner));
+            WAKE_RUNNERS.with(|runners| {
+                let mut runners = runners.borrow_mut();
+                if !runners.iter().any(|(id, _)| *id == self.runner_id) {
+                    runners.push((self.runner_id, self.clone()));
+                }
+            });
         }
 
         {
@@ -243,7 +246,7 @@ impl WebRunner {
                 // Cast the event to the expected event type
                 let event = event.unchecked_into::<E>();
                 closure(event, &mut runner_lock, &web_runner);
-                let when = runner_lock.needs_repaint.when_to_repaint();
+                let when = runner_lock.next_wake_time();
                 drop(runner_lock);
                 let _ = web_runner.schedule_repaint(when);
             }

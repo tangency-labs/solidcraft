@@ -16,6 +16,7 @@ pub struct AppRunner {
     app: Box<dyn epi::App>,
     pub(crate) needs_repaint: Arc<NeedRepaint>,
     last_save_time: f64,
+    dirty_since_last_save: bool,
     pub(crate) text_agent: TextAgent,
 
     // If not empty, the painter should capture n frames from now.
@@ -166,6 +167,7 @@ impl AppRunner {
             app,
             needs_repaint,
             last_save_time: now_sec(),
+            dirty_since_last_save: false,
             text_agent,
             screenshot_commands_with_frame_delay: vec![],
             textures_delta: Default::default(),
@@ -200,9 +202,20 @@ impl AppRunner {
             .expect("app_mut got the wrong type of App")
     }
 
+    /// Next time (in [`now_sec`] seconds) when the runner should wake up,
+    /// accounting for both repaint requests and pending auto-save.
+    pub(crate) fn next_wake_time(&self) -> f64 {
+        let repaint = self.needs_repaint.when_to_repaint();
+        let interval = self.app.auto_save_interval().as_secs_f64();
+        if !self.dirty_since_last_save || !interval.is_finite() || interval <= 0.0 {
+            return repaint;
+        }
+        repaint.min(self.last_save_time + interval)
+    }
+
     pub fn auto_save_if_needed(&mut self) {
         let time_since_last_save = now_sec() - self.last_save_time;
-        if time_since_last_save > self.app.auto_save_interval().as_secs_f64() {
+        if time_since_last_save >= self.app.auto_save_interval().as_secs_f64() {
             self.save();
         }
     }
@@ -215,6 +228,7 @@ impl AppRunner {
             self.app.save(storage);
         }
         self.last_save_time = now_sec();
+        self.dirty_since_last_save = false;
     }
 
     pub fn canvas(&self) -> &web_sys::HtmlCanvasElement {
@@ -262,6 +276,7 @@ impl AppRunner {
     ///
     /// The result can be painted later with a call to [`Self::run_and_paint`] or [`Self::paint`].
     pub fn logic(&mut self) {
+        self.dirty_since_last_save = true;
         // We sometimes miss blur/focus events due to the text agent, so let's just poll each frame:
         self.update_focus();
 
