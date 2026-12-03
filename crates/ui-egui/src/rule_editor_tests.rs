@@ -51,7 +51,13 @@ fn frame(app: &mut SolveApp, ctx: &egui::Context, kind: &mut Kind, labels: &[&st
     for pair in rows.windows(2) {
         assert_eq!(pair[1].1.top() - pair[0].1.top(), Tokens::get().control_height + Tokens::get().form_gap_y);
     }
-    let expected: Vec<_> = labels.iter().flat_map(|label| [format!("dialog:{label}"), format!("dialog:row:{label}")]).collect();
+    let mut expected: Vec<_> = labels.iter().flat_map(|label| [format!("dialog:{label}"), format!("dialog:row:{label}")]).collect();
+    let active = scenario::rect_of("dialog:row:Active rule").expect("Active rule checkbox row");
+    for alias in ["control", "checkbox", "widget"] {
+        let handle = format!("dialog:{alias}:Active rule");
+        assert_eq!(scenario::rect_of(&handle), Some(active), "{handle} must address the same clickable row");
+        expected.push(handle);
+    }
     assert_eq!(scenario::handles("dialog:").into_iter().map(|(name, _)| name).collect::<Vec<_>>(), expected);
 }
 

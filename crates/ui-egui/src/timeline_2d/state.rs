@@ -282,6 +282,8 @@ impl Timeline2DState {
         let title = tr!("ui.timeline_2d_group_tip_title", name = group_name, count = &count);
         let mut tip = format!("{title}\n{step_range} • {status}\n\n{}\n", tr!("ui.timeline_2d_group_tip_features"));
         for (step, name, comp) in features {
+            let name = crate::i18n::tr_name(name);
+            let comp = crate::i18n::tr_name(comp);
             tip.push_str(&format!("  • [{step:02}] {name} ({comp})\n"));
         }
         tip.push('\n');
