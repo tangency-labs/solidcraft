@@ -1137,6 +1137,8 @@ pub struct Tokens {
     /// Successful validation text and its badge surface.
     pub form_success: Color32,
     pub form_success_fill: Color32,
+    /// Fully constrained status text and finish button fill Green (#2E8C40).
+    pub fully_constrained: Color32,
     /// Corner radius of dense form controls and actions.
     pub control_radius: u8,
     /// Width of the dense form label column.

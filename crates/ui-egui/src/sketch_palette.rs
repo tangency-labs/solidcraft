@@ -506,6 +506,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             ss.ends.untied.len(),
         )
     };
+    let is_fully_constrained = remaining == 0 && solved && geometry;
     let status = constraint_status(remaining, solved, geometry);
     let fraction = constrained_fraction(remaining, total, solved && geometry);
     let option_label = |label: &'static str| {
@@ -578,7 +579,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     let draw_body = |ui: &mut egui::Ui| {
         let t = Tokens::get();
-        let status_label = crate::ui_kit::text(ui, &status, crate::ui_kit::Text::Report("sketch_constraints", !solved));
+        let report_style = if is_fully_constrained {
+            crate::ui_kit::Text::FullyConstrainedReport("sketch_constraints")
+        } else {
+            crate::ui_kit::Text::Report("sketch_constraints", !solved)
+        };
+        let status_label = crate::ui_kit::text(ui, &status, report_style);
         let meter = crate::ui_kit::progress(ui, "sketch_palette", fraction);
         crate::scenario::publish_target("sketch_palette:status_header", status_label.rect.union(meter.rect).intersect(ui.clip_rect()));
         crate::scenario::publish_rect("sketch_palette:meter", meter.rect);
@@ -712,7 +718,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Cancel Sketch beside Finish Sketch, Cancel left of OK as in every dialog footer; the same
         // discard as the ribbon's X (#19961). "Cancel Sketch", not "Cancel": an open dialog's Cancel
         // stays the only one.
-        let (cancel_button, button) = crate::ui_kit::wide_secondary_and_primary(ui, tr!("cmd.sketch_cancel"), "Finish Sketch");
+        let (cancel_button, button) =
+            crate::ui_kit::wide_secondary_and_primary_styled(ui, tr!("cmd.sketch_cancel"), "Finish Sketch", is_fully_constrained);
         crate::panel_runtime::register_content_focus(ui.ctx(), &cancel_button);
         crate::panel_runtime::register_content_focus(ui.ctx(), &button);
         for (name, response) in [("sketch_palette:finish", &button), ("sketch_palette:cancel", &cancel_button)] {
@@ -1562,6 +1569,21 @@ mod tests {
         assert_eq!(dof_text(4, true, true), "4 degrees of freedom");
         assert_eq!(dof_text(4, false, true), "Constraints conflict");
         assert_eq!(dof_text(0, true, false), "No geometry yet");
+    }
+
+    #[test]
+    fn fully_constrained_sketch_styles_finish_button_and_status_text() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        let rectangle = h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        h.settle();
+        assert!(h.widget("Fully constrained").is_none());
+
+        h.app.run("sketch.constraint.fix", json!({"entities": rectangle["curves"]})).unwrap();
+        h.settle();
+        assert!(h.widget("Fully constrained").is_some(), "fully constrained status text is present");
+        assert!(crate::scenario::handle_at("sketch_palette:finish").is_some(), "finish sketch button is present");
     }
 
     /// #2906: a new sketch has no degree of freedom (only the fixed origin), which is not
