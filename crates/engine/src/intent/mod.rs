@@ -37,9 +37,6 @@ use solidcraft_doc::{Document, FabricationMode, FdmSettings, IntentSetup, Intent
 use solidcraft_io::Format;
 
 pub mod print_bridge;
-#[cfg(test)]
-#[path = "tests.rs"]
-mod tests;
 
 /// What a kind sees while it searches or draws: the design, its evaluated bodies, and the
 /// setup the intent is read for (its process and its profile).
@@ -567,3 +564,7 @@ pub fn apply_on_copy(doc: &Document, state: &mut ModelState, bodies: &[String], 
     }
     Ok(copy.added)
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

@@ -697,7 +697,7 @@ fn send_to_slicer_follows_the_views_intent_switch_after_the_dialog_opens() {
             let d = h.app.dialog.as_ref().unwrap();
             let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
             assert_eq!(commands[0].0, "file.send_to_slicer");
-            assert_eq!(commands[0].1.get("manufacturing_intent").cloned(), (shown && !plain).then(|| json!(true)));
+            assert_eq!(commands[0].1.get("manufacturing_intent").cloned(), (shown && !plain).then_some(json!(true)));
         }
     }
 }
