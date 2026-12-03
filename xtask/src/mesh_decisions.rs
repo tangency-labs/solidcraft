@@ -25,7 +25,7 @@ use syn::visit::{self, Visit};
 pub const LIST: &str = "xtask/mesh-decisions";
 
 /// The crates whose code decides geometry: the document, the engine and the kernel.
-pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/feature-drawing", "crates/feature-plastic", "crates/kernel"];
+pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/features-drawing", "crates/features-plastic", "crates/kernel"];
 
 /// The crates where `ModelBody::mesh()` (no argument) is a display mesh. In the kernel, the
 /// one argument-less `mesh()` is a T-spline's control net (`geom::tspline::TSpline::mesh`),
@@ -617,7 +617,7 @@ mod tests {
         std::fs::write(src.join("eval/nested.rs"), "fn hit(b: &Body) { b.mesh(&t); }").unwrap();
         std::fs::write(src.join("tests.rs"), "fn fixture(b: &Body) { b.mesh(&t); }").unwrap();
         std::fs::write(root.join("crates/engine/src/lib.rs"), "").unwrap();
-        for feature in ["crates/feature-drawing", "crates/feature-plastic"] {
+        for feature in ["crates/features-drawing", "crates/features-plastic"] {
             std::fs::create_dir_all(root.join(feature).join("src")).unwrap();
             std::fs::write(root.join(feature).join("src/lib.rs"), "").unwrap();
         }
