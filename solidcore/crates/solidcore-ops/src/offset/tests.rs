@@ -8017,6 +8017,112 @@ fn a_round_ended_plate_shells_past_its_opening_mitre() {
     }
 }
 
+/// SolidCraft #14376: corner cylinder lobes on a 30×30×12 box whose concave box-wall boundary
+/// sits on `u = 0°/360°` (the `-X` lobes have a single 270° open-arc cylinder face with no seam
+/// edge, and a filleted lobe top produces an open 270° `SurfOfRevolution` whose extension is
+/// capped at 22.5°). Turning open-arc seams (and widening open revolutions to 360° with their
+/// seam in the unused angular gap) lets inward shells succeed cleanly for unfilleted and filleted
+/// corner lobes.
+#[test]
+#[allow(clippy::disallowed_methods)] // independent closed-form oracle
+fn box_with_corner_cylinder_lobes_shells_unfilleted_and_filleted() {
+    all_fixes();
+    let sym = [(-15.0, 15.0), (15.0, 15.0), (15.0, -15.0), (-15.0, -15.0)];
+    let asym = [(-15.0, 15.0), (16.5, 15.0), (15.0, -15.0), (-15.0, -15.0)];
+
+    let build_lobed_box = |centers: &[(f64, f64)], fil_r: Option<f64>| {
+        let mut body = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 12.0]).unwrap();
+        for &(cx, cy) in centers {
+            let cyl = make_cylinder([cx, cy, 0.0], 5.0, 6.0).unwrap();
+            body = crate::boolean::boolean(body, cyl, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        if let Some(r) = fil_r {
+            let edges: Vec<usize> = {
+                let b = body.lock();
+                b.edge_list()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, &e)| {
+                        let (Some(va), Some(vb)) =
+                            solidcore::topology::edge::start_end_vertices(&b, e).ok()?
+                        else {
+                            return None;
+                        };
+                        let pa = b.vertex(va).ok()?.point;
+                        let pb = b.vertex(vb).ok()?.point;
+                        if (pa.z - 6.0).abs() > 1e-6 || (pb.z - 6.0).abs() > 1e-6 {
+                            return None;
+                        }
+                        let crv = b.edge(e).ok()?.curve.as_ref()?;
+                        matches!(crv.kind(), solidcore::curve::curve::CurveKind::Ellipse(_))
+                            .then_some(idx)
+                    })
+                    .collect()
+            };
+            let radii = vec![r; edges.len()];
+            blend(&body, Blend::Round, &edges, &radii, &[], Corners::Filled).unwrap();
+        }
+        body
+    };
+
+    // Unfilleted symmetric 4-lobe box: compare against exact closed-form volume.
+    for t in [1.0_f64, 2.0] {
+        let body = build_lobed_box(&sym, None);
+        let o = order(&body);
+        let top = face(&body, &o, |b| {
+            (b.min().z - 12.0).abs() < 1e-9 && (b.max().z - 12.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -t).unwrap_or_else(|e| panic!("sym unfilleted t={t}: {e:?}"));
+        assert!(body.is_manifold_solid().unwrap(), "sym unfilleted t={t}");
+        let rep = body.check(crate::CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "sym unfilleted t={t}: {}", rep.text);
+
+        let r = 5.0 - t;
+        let v_out = 30.0 * 30.0 * 12.0 + 3.0 * PI * 25.0 * 6.0;
+        let lobe_extra =
+            0.75 * PI * r * r + t * (r * r - t * t).sqrt() + r * r * (t / r).asin() - t * t;
+        let v_cav = (12.0 - t) * (30.0 - 2.0 * t).powi(2) + (6.0 - 2.0 * t) * 4.0 * lobe_extra;
+        let expected = v_out - v_cav;
+        let got = volume(&body);
+        assert!(
+            rel(got, expected) < 1e-7,
+            "sym unfilleted t={t}: got {got} vs analytic {expected}"
+        );
+    }
+
+    // Filleted symmetric 4-lobe boxes (R2.0 at t=2.0, R2.4 at t=1.0, R2.5 at t=1.0 and t=1.5)
+    // and asymmetric (16.5, 15) corner lobe within its geometric wall-thickness limits.
+    for (label, centers, fil_r, t) in [
+        ("sym_fil2.0_t2.0", &sym[..], Some(2.0), 2.0),
+        ("sym_fil2.4_t1.0", &sym[..], Some(2.4), 1.0),
+        ("sym_fil2.5_t1.0", &sym[..], Some(2.5), 1.0),
+        ("sym_fil2.5_t1.5", &sym[..], Some(2.5), 1.5),
+        ("asym_unfil_t1.0", &asym[..], None, 1.0),
+        ("asym_fil2.5_t0.8", &asym[..], Some(2.5), 0.8),
+    ] {
+        let body = build_lobed_box(centers, fil_r);
+        let v_before = volume(&body);
+        let o = order(&body);
+        let top = face(&body, &o, |b| {
+            (b.min().z - 12.0).abs() < 1e-9 && (b.max().z - 12.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -t).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(body.is_manifold_solid().unwrap(), "{label}: not manifold");
+        let rep = body.check(crate::CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{label}: invalid: {}", rep.text);
+        let v_after = volume(&body);
+        // Inner cavity strictly exceeds the box cavity `(12 - t)(30 - 2t)^2` and stays strictly
+        // below the full outer solid.
+        let min_cav = (12.0 - t) * (30.0 - 2.0 * t).powi(2);
+        assert!(
+            v_after > 0.0 && v_after < v_before - min_cav,
+            "{label}: unexpected volume {v_after} vs v_before={v_before}, min_cav={min_cav}"
+        );
+    }
+}
+
 /// A radius-5 cylinder cut on y=-4 has a six-wide opening: its generators
 /// start at x=-3 and x=3. Their edge tubes leave width 6-2t, strictly positive
 /// only for t<3, even though the cylinder itself permits an inset up to 5.

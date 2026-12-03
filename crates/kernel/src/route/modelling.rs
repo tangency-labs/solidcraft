@@ -685,6 +685,18 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
     }
 }
 
+/// [`split_faces_with_map`], except that a listed face the tool misses is left whole and named
+/// in the third value instead of refusing the split; a tool that misses them all is refused. A
+/// body a held kernel keeps is split as by [`split_faces_with_map`], every listed face or none.
+pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    if let Some(made) = held_one(body, OpKind::Split, |k, h| k.split_faces(h, &body.held_face_ids(faces)?, &held_tool(tool, h)?)) {
+        return made.and_then(|b| split_map(&b).map(|map| (b, map, Vec::new())));
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::splitface::split_faces_where_crossed(body, faces, tool),
+    }
+}
+
 /// [`split_faces_with_map`] without the map.
 pub fn split_faces(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Body> {
     split_faces_with_map(body, faces, tool).map(|(b, _)| b)
