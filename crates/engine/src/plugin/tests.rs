@@ -2215,6 +2215,50 @@ mod native {
         fixed(&s.plugin_state.listener_failures["sample"], "listener");
     }
 
+    /// The fuel a workspace hook's stop names depends on what bound its budget: the preference, the
+    /// manifest's own request, or the 1,000,000 cap that neither of them raises.
+    fn workspace_hook_fuel_stop(max_fuel: Option<u64>, request: Option<u64>) -> (crate::EngineError, String) {
+        let f = workspace_fixture_running("document.inspect", "{}", "(loop $forever br $forever)");
+        if let Some(request) = request {
+            let path = f.0.join("sample/plugin.json");
+            let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            m["runtime"]["limits"]["fuel"] = json!(request);
+            std::fs::write(path, m.to_string()).unwrap();
+        }
+        let mut session = Session::default();
+        if let Some(max_fuel) = max_fuel {
+            session.plugin_limits.max_fuel = max_fuel;
+        }
+        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+        let text = error.to_string();
+        (error, text)
+    }
+
+    #[test]
+    fn a_hook_stopped_by_a_lowered_preference_still_advises_raising_it() {
+        let (_, text) = workspace_hook_fuel_stop(Some(500_000), None);
+        assert!(text.contains("all 500,000 fuel"), "{text}");
+        assert!(text.contains("Max plugin fuel"), "{text}");
+        assert!(!text.contains("fixed budget"), "{text}");
+    }
+
+    #[test]
+    fn a_hook_stopped_by_a_small_manifest_request_advises_raising_the_request() {
+        let (_, text) = workspace_hook_fuel_stop(None, Some(200_000));
+        assert!(text.contains("all 200,000 fuel"), "{text}");
+        assert!(text.contains("raise runtime.limits"), "{text}");
+        assert!(!text.contains("fixed budget"), "{text}");
+    }
+
+    #[test]
+    fn a_fixed_budget_fuel_stop_stays_a_plugin_failure() {
+        // Callers and the usage counter tell plugin failures apart by the variant and its host error.
+        let (error, text) = workspace_hook_fuel_stop(None, None);
+        assert!(text.contains("fixed budget"), "{text}");
+        assert!(matches!(error, crate::EngineError::PluginFailed(_)), "{error:?}");
+        assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, allowed: 1_000_000 }) if limit == "fuel"), "{error:?}");
+    }
+
     #[test]
     fn workspace_hooks_stop_at_the_fuel_and_memory_caps() {
         for (code, diagnostic) in [("(loop $forever br $forever)", "1,000,000 fuel"), ("i32.const 10000 memory.grow drop", "32 MiB")] {
