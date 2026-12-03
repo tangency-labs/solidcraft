@@ -3050,7 +3050,7 @@ fn blend_on_body(
     // constant rounds between planes, built in closed form ([`exact_round`]); anything it does
     // not cover, or a result that does not finish, goes to the fillet sessions as before.
     // `exact_round::endings` only covers valence-3 vertices with 1 or 3 rounded edges and
-    // valence-4 vertices with all 4 rounded (never a 2-round sharp-side-edge turn where
+    // vertices of valence 4 or more with all rounded (never a 2-round sharp-side-edge turn where
     // `Turn::Auto` differs from `Turn::Mitre`), so `Turn::Auto` is semantically identical here.
     if kind == Blend::Round
         && matches!(turn, Turn::Mitre | Turn::Auto)

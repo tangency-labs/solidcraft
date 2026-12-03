@@ -105,3 +105,205 @@ fn rounds_it_does_not_cover_are_left_to_the_sessions() {
     radii[0] = 2.0;
     assert!(round(&k, &rec, &edges, &radii).is_none());
 }
+
+/// The record of the convex polyhedron with corners `points` and faces `faces`, each a cycle
+/// of corners counter-clockwise about its outward normal: each face on its plane with the
+/// outward normal as the natural one, each edge a line used by its two faces.
+fn polyhedron_record(points: &[[f64; 3]], faces: &[Vec<usize>]) -> r::Brep {
+    let sub = |p: [f64; 3], q: [f64; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let cross = |p: [f64; 3], q: [f64; 3]| {
+        [
+            p[1] * q[2] - p[2] * q[1],
+            p[2] * q[0] - p[0] * q[2],
+            p[0] * q[1] - p[1] * q[0],
+        ]
+    };
+    let mut ends: Vec<(usize, usize)> = Vec::new();
+    let mut uses: Vec<Vec<r::EdgeUseRef>> = Vec::new();
+    let mut out = Vec::new();
+    for (fi, cycle) in faces.iter().enumerate() {
+        // the plane's axes square to each other, not of unit length: (u, v) of a point are its
+        // projections over the axes' squared lengths
+        let o = points[cycle[0]];
+        let u = sub(points[cycle[1]], o);
+        let normal = cross(u, sub(points[cycle[2]], o));
+        let v = cross(normal, u);
+        let uv = |p: [f64; 3]| [dot(sub(p, o), u) / dot(u, u), dot(sub(p, o), v) / dot(v, v)];
+        let mut edges = Vec::new();
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for k in 0..cycle.len() {
+            let (p, q) = (cycle[k], cycle[(k + 1) % cycle.len()]);
+            let (e, forward) = if let Some(e) = ends.iter().position(|&x| x == (q, p)) {
+                (e, false)
+            } else {
+                ends.push((p, q));
+                uses.push(Vec::new());
+                (ends.len() - 1, true)
+            };
+            uses[e].push(r::EdgeUseRef {
+                face: fi as u32,
+                r#loop: 0,
+                position: k as u32,
+                upper: !forward,
+            });
+            let (s0, s1) = (uv(points[p]), uv(points[q]));
+            for w in [s0, s1] {
+                for i in 0..2 {
+                    lo[i] = lo[i].min(w[i]);
+                    hi[i] = hi[i].max(w[i]);
+                }
+            }
+            edges.push(OrientedEdge {
+                edge: e as u32,
+                forward,
+                pcurve: Curve2::Spline {
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points: vec![s0, s1],
+                },
+            });
+        }
+        out.push(r::Face {
+            surface: r::Surface::Plane {
+                origin: o,
+                u_axis: u,
+                v_axis: v,
+            },
+            nurbs: None,
+            domain: [[lo[0], hi[0]], [lo[1], hi[1]]],
+            loops: vec![Loop::Edges { edges }],
+        });
+    }
+    let edges = ends
+        .iter()
+        .zip(uses)
+        .map(|(&(p, q), uses)| r::Edge {
+            curve: r::Curve::Line {
+                start: points[p],
+                end: points[q],
+            },
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [p as u32, q as u32],
+            tolerance: 1e-7,
+            uses,
+        })
+        .collect();
+    let region = || r::Region {
+        shells: vec![0],
+        void: false,
+    };
+    let rec = r::Brep {
+        version: r::VERSION,
+        tolerance: 1e-7,
+        regions: vec![region(), region()],
+        shells: vec![Shell::Faces {
+            faces: (0..faces.len() as u32)
+                .map(|face| OrientedFace {
+                    face,
+                    forward: true,
+                })
+                .collect(),
+            wires: Vec::new(),
+        }],
+        faces: out,
+        edges,
+        vertices: points
+            .iter()
+            .map(|&point| r::Vertex {
+                point,
+                tolerance: 1e-7,
+            })
+            .collect(),
+    };
+    rec.canonical().unwrap().brep
+}
+
+/// The octahedron `|x| + |y| + |z| <= a`: its six corners on the axes and its eight faces.
+fn octahedron_record(a: f64) -> r::Brep {
+    // corners 0..6: +x, -x, +y, -y, +z, -z
+    let points: Vec<[f64; 3]> = (0..6)
+        .map(|i| {
+            let mut p = [0.0; 3];
+            p[i / 2] = if i % 2 == 0 { a } else { -a };
+            p
+        })
+        .collect();
+    let mut faces = Vec::new();
+    for sx in [0, 1] {
+        for sy in [0, 1] {
+            for sz in [0, 1] {
+                let (x, y, z) = (sx, 2 + sy, 4 + sz);
+                // counter-clockwise about the outward normal: x, y, z where the signs' product
+                // is positive
+                faces.push(if (sx + sy + sz) % 2 == 0 {
+                    vec![x, y, z]
+                } else {
+                    vec![x, z, y]
+                });
+            }
+        }
+    }
+    polyhedron_record(&points, &faces)
+}
+
+/// Every edge of the octahedron `|x| + |y| + |z| <= 10` rounded r 2 (brep-bench
+/// `fillet/octahedron-all-edges`, MIT/Apache): four planes at each corner, and one ball
+/// touches all four (its centre on the axis at 10 − 2√3), so each corner is that ball's
+/// quadrilateral between the four rounds' contacts, fanned into two triangles: 8 planes, 12
+/// cylinders and 12 sphere patches, all in closed form. Its volume is Steiner's over the
+/// octahedron shrunk by r, `|x| + |y| + |z| <= a′`, a′ = 10 − 2√3:
+/// V′ + S′r + M′r² + 4πr³/3 with V′ = 4a′³/3, S′ = 4√3 a′², M′ = 12 · √2 a′ · (π − θ)/2,
+/// θ = arccos(−1/3) the octahedron's dihedral angle: 1270.7657089174302; its area
+/// S′ + 2M′r + 4πr², 619.2950465096912.
+#[test]
+fn every_edge_of_an_octahedron_rounds_with_a_ball_at_each_four_plane_corner() {
+    let rec = octahedron_record(10.0);
+    rec.validate_built().unwrap();
+    let edges: Vec<u32> = (0..12).collect();
+    let r = round(&Kernel::default(), &rec, &edges, &[2.0]).expect("built in closed form");
+    r.record.validate_built().unwrap();
+    // 8 planes, 12 rounds, 6 corners of 2 triangles; 12 contact lines and 24 end arcs on the
+    // rounds plus one great circle across each corner; 4 contacts at each corner
+    assert_eq!(
+        (
+            r.record.faces.len(),
+            r.record.edges.len(),
+            r.record.vertices.len()
+        ),
+        (32, 54, 24)
+    );
+    assert_eq!(r.made.len(), 24);
+
+    // through the blend: a valid body, its volume and area Steiner's
+    let (body, order) = crate::Body::from_record(&rec, false).unwrap();
+    crate::blend::blend_ordered(
+        &body,
+        &order,
+        crate::blend::Blend::Round,
+        &(0..12).collect::<Vec<_>>(),
+        &[2.0],
+        &[],
+        crate::blend::Corners::Filled,
+        crate::blend::BlendOptions::default(),
+    )
+    .unwrap();
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // Steiner's V′ + S′r + M′r² + 4πr³/3, evaluated
+    let exact = 1_270.765_708_917_430_2;
+    let volume = body.volume(1e-12).unwrap();
+    assert!(
+        (volume - exact).abs() <= 1e-12 * exact,
+        "volume {volume}, exact {exact}"
+    );
+    // S′ + 2M′r + 4πr², evaluated
+    let exact_area = 619.295_046_509_691_2;
+    let area = body.area(1e-12).unwrap();
+    assert!(
+        (area - exact_area).abs() <= 1e-12 * exact_area,
+        "area {area}, exact {exact_area}"
+    );
+    let (record, _) = body.to_record().unwrap();
+    assert_eq!(record.faces.len(), 32);
+}
