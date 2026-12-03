@@ -282,6 +282,14 @@ pub struct PenReading {
     pub sample: Sample,
 }
 
+impl PenReading {
+    /// A tip bit is contact; barrel and eraser bits alone also occur while hovering.
+    /// Positive pressure covers platforms that omit the tip bit during an eraser press.
+    pub fn touching(&self) -> bool {
+        self.buttons & 1 != 0 || (self.buttons != 0 && self.sample.pressure.is_some_and(|p| p > 0.0))
+    }
+}
+
 /// What a pen has shown it can do, by name of the feature, never the device: each is set the
 /// first time a pen reports it, so Preferences offers only what the pen in use has.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -308,7 +316,11 @@ impl PenCaps {
         self.eraser |= e.source == Source::Eraser || e.buttons & 32 != 0;
         self.barrel |= e.buttons & 2 != 0;
         self.side |= e.buttons & 4 != 0;
-        self.hover |= e.phase == Phase::Move && e.buttons == 0;
+        // A barrel press can be a Down or Move with zero pressure, without tip contact.
+        // Pressure can be absent, so retain button-free moves as evidence of hover too.
+        self.hover |= matches!(e.phase, Phase::Down | Phase::Move | Phase::Enter)
+            && e.buttons & 1 == 0
+            && (e.sample.pressure == Some(0.0) || (e.phase == Phase::Move && e.buttons == 0));
     }
 }
 
@@ -987,6 +999,41 @@ mod tests {
         eraser.source = Source::Eraser;
         p.begin_frame(frame(vec![eraser, pen(3, Phase::Move, P, 4, true)]), &[]);
         assert_eq!(p.pen_caps(), PenCaps { pen: true, eraser: true, barrel: true, side: true, hover: true });
+    }
+
+    #[test]
+    fn hovering_buttons_register_before_any_tip_contact() {
+        for phase in [Phase::Down, Phase::Move] {
+            for (source, buttons) in [(Source::Pen, 2), (Source::Pen, 4), (Source::Eraser, 32)] {
+                let mut p = Pointers::default();
+                let mut e = pen(3, phase, P, buttons, true);
+                e.source = source;
+                e.button = (phase == Phase::Down).then_some(if buttons == 2 { 2 } else { 1 });
+                e.sample.pressure = Some(0.0);
+                p.begin_frame(frame(vec![e]), &[]);
+                let caps = p.pen_caps();
+                assert!(caps.pen && caps.hover);
+                assert_eq!((caps.barrel, caps.side, caps.eraser), (buttons == 2, buttons == 4, buttons == 32));
+                let reading = p.pen_reading().unwrap();
+                assert_eq!((reading.phase, reading.buttons, reading.sample.pressure), (phase, buttons, Some(0.0)));
+                assert!(!reading.touching());
+                p.begin_frame(frame(vec![pen(3, Phase::Up, P, 0, true)]), &[]);
+                assert_eq!(p.pen_caps(), caps, "release keeps the discovered buttons");
+            }
+        }
+    }
+
+    #[test]
+    fn button_pressure_distinguishes_hover_from_contact() {
+        for buttons in [2, 4, 32] {
+            let mut reading = PenReading { source: Source::Pen, phase: Phase::Move, buttons, sample: Sample { pos: P, ..Default::default() } };
+            reading.sample.pressure = Some(0.0);
+            assert!(!reading.touching());
+            reading.sample.pressure = Some(0.7);
+            assert!(reading.touching());
+            reading.sample.pressure = None;
+            assert!(!reading.touching());
+        }
     }
 
     /// The readout keeps the latest pen event as reported, and counts the fingers down.
