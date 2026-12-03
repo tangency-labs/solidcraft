@@ -449,6 +449,132 @@ fn exact_class(k: &Kernel, surface: &Surface, tolerance: f64) -> Result<Option<E
     })
 }
 
+/// The most pieces [`beyond_surface`] proves a quadric over before it gives up.
+const BEYOND_PIECES: usize = 256;
+
+/// (not in the fork, solidcraft#18252) Whether every point of `extent`, grown by
+/// `tolerance` on every side, lies past `surface` on the side away from the material of a
+/// face moved onto it. `surface` must be a plane, cone, cylinder or sphere proved on its
+/// implicit equation ([`exact_class`]). Its side is read at `at` from the face's outward
+/// normal there, `outward`: the equation's gradient (a plane's normal) at `at` must make
+/// less than 60 degrees with it, or with its opposite, or nothing is decided. Past a plane,
+/// the box's signed height over it has the outward sign throughout; past a quadric, so has
+/// the equation's value over the box, in rounded interval arithmetic, and where the outward
+/// side is the negative one the box is on the quadric's own nappe ([`quadric::on_nappe`]),
+/// the box halved across its widest side until every piece is proved (at most
+/// [`BEYOND_PIECES`] of them). Any other surface, or a side or sign not decided, is `false`.
+///
+/// # Errors
+///
+/// Those of the surface's exact class.
+pub fn beyond_surface(
+    k: &Kernel,
+    surface: &Surface,
+    at: Vec3,
+    outward: Vec3,
+    extent: &crate::geom::extent3d::Extent3d,
+    tolerance: f64,
+) -> Result<bool> {
+    let Some(class) = exact_class(k, surface, tolerance)? else {
+        return Ok(false);
+    };
+    let (lo, hi) = (extent.min(), extent.max());
+    let grow = Ivl::new(-tolerance, tolerance);
+    let x: [Ivl; 3] = [
+        Ivl::new(lo.x, hi.x) + grow,
+        Ivl::new(lo.y, hi.y) + grow,
+        Ivl::new(lo.z, hi.z) + grow,
+    ];
+    if x.iter().any(|v| !v.is_finite() || v.lo > v.hi) {
+        return Ok(false);
+    }
+    // the sense of the gradient `g` that points out of the material: +1 or -1
+    let sense = |g: Vec3| -> Option<f64> {
+        let lengths = g.length() * outward.length();
+        if lengths.is_nan() || lengths <= EFF_ZERO {
+            return None;
+        }
+        let cosine = g.dot(outward) / lengths;
+        if cosine >= 0.5 {
+            Some(1.0)
+        } else if cosine <= -0.5 {
+            Some(-1.0)
+        } else {
+            None
+        }
+    };
+    match class {
+        Exact::Plane(plane) => {
+            let Some(s) = sense(plane.raw) else {
+                return Ok(false);
+            };
+            let o = [plane.point.x, plane.point.y, plane.point.z];
+            let n = [plane.raw.x, plane.raw.y, plane.raw.z];
+            let mut height = Ivl::from(0.0);
+            for ((xi, oi), ni) in x.iter().zip(o).zip(n) {
+                height = height + (*xi - Ivl::from(oi)) * Ivl::from(ni);
+            }
+            Ok(if s > 0.0 {
+                height.lo > 0.0
+            } else {
+                height.hi < 0.0
+            })
+        }
+        Exact::Quadric(q) => {
+            let Some(g) = quadric::gradient_at(&q, at) else {
+                return Ok(false);
+            };
+            let Some(s) = sense(Vec3::new(g.x.v.mid(), g.y.v.mid(), g.z.v.mid())) else {
+                return Ok(false);
+            };
+            // the box halved across its widest side until each piece is proved: the
+            // equation's projected form repeats a coordinate, so its value over a wide box
+            // is far wider than its range there
+            let mut pieces = vec![x];
+            let mut tried = 0;
+            while let Some(piece) = pieces.pop() {
+                tried += 1;
+                if tried > BEYOND_PIECES {
+                    return Ok(false);
+                }
+                let Some((value, _)) = quadric::value_and_gradient(&q, piece) else {
+                    return Ok(false);
+                };
+                let proved = if s > 0.0 {
+                    value.lo > 0.0
+                } else {
+                    value.hi < 0.0 && quadric::on_nappe(&q, piece)
+                };
+                if proved {
+                    continue;
+                }
+                // a point of the piece on the material side: not past
+                if (s > 0.0 && value.hi <= 0.0) || (s < 0.0 && value.lo >= 0.0) {
+                    return Ok(false);
+                }
+                let widest = (0..3)
+                    .max_by(|&i, &j| {
+                        let width = |n: usize| piece.get(n).map_or(0.0, |v| v.hi - v.lo);
+                        width(i).total_cmp(&width(j))
+                    })
+                    .unwrap_or(0);
+                let (mut low, mut high) = (piece, piece);
+                if let (Some(l), Some(h), Some(v)) =
+                    (low.get_mut(widest), high.get_mut(widest), piece.get(widest))
+                {
+                    let mid = v.mid();
+                    *l = Ivl::new(v.lo, mid);
+                    *h = Ivl::new(mid, v.hi);
+                }
+                pieces.push(low);
+                pieces.push(high);
+            }
+            Ok(true)
+        }
+        Exact::Net(_) | Exact::Torus(_) => Ok(false),
+    }
+}
+
 /// How far the plane `old` of a moved face could move and still meet the quadric `q` beside
 /// it, when its new plane `new` (parallel to it) passes the quadric's extent along their
 /// normal and `old` cut the quadric at an angle (strictly inside that extent, by more than

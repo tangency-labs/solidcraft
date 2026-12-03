@@ -6035,34 +6035,31 @@ mod drafts {
 
     /// #18252: the report's other two parts, a Ø20 x 50 cylinder and a 20 x 20 x 50 block about
     /// the Z axis, each with the notch r 1.2 about (0, 10) from z = 40 up through its rim (on
-    /// the block, through its +Y top edge: half the disc), drafted 3 degrees about z = 0, the
-    /// cylinder's side and the block's four sides; and the frustum above drafted leaning out.
-    /// Drafted by +-3 degrees the cylinder is r = 10 -+ s z and the block's section
-    /// (20 -+ 2 s z)^2, s = tan 3 degrees. Leaning in, both are 10 - 40 s = 7.904 from the axis
-    /// at the notch's floor, inside its 8.8: the notch is passed whole, and the right bodies are
-    /// the drafted cylinder, pi (100 h - 10 s h^2 + s^2 h^3 / 3) = 11951.391778173 (h = 50), and
-    /// the drafted block, a^2 h - 2 a s h^2 + (4/3) s^2 h^3 = 15216.984626593 (a = 20). Leaning
-    /// out, both are 10 + 40 s = 12.096 from it at the floor, past the notch's 11.2: the notch is
-    /// left whole inside the top, and the right bodies are the drafted cylinder,
-    /// pi (100 h + 10 s h^2 + s^2 h^3 / 3), the drafted block, a^2 h + 2 a s h^2 + (4/3) s^2 h^3,
-    /// and the frustum leaning out (k = tan(atan(0.3) - 3 degrees), its top radius
-    /// 25 - 50 k = 12.812, past 11.2 from z = 40 to 50), each less the notch's whole disc,
-    /// pi 1.44 * 10: 20138.347563289, 25653.301548989 and 58045.321477400. Each needs the local
-    /// operation to drop the notch's edges on the top and to delete or close its wall, a change
-    /// of topology it does not make. So each draft is refused naming the drafted face and the
-    /// notch's wall, whose new surfaces are proved apart near the vertex where the wall, the
-    /// side and the top met, and the part is left as it was: the cylinder less the notch's
+    /// the block, through its +Y top edge: half the disc), and the frustum above, drafted
+    /// 3 degrees about z = 0 leaning out, the cylinder's and the frustum's side and the block's
+    /// four sides (leaning in, the cylinder and the block build: the test below). Drafted by
+    /// -3 degrees the cylinder is r = 10 + s z and the block's section (20 + 2 s z)^2,
+    /// s = tan 3 degrees: both are 10 + 40 s = 12.096 from the axis at the notch's floor, past
+    /// the notch's 11.2, so the notch is left whole inside the top, and the right bodies are the
+    /// drafted cylinder, pi (100 h + 10 s h^2 + s^2 h^3 / 3), the drafted block,
+    /// a^2 h + 2 a s h^2 + (4/3) s^2 h^3, and the frustum leaning out (k = tan(atan(0.3) -
+    /// 3 degrees), its top radius 25 - 50 k = 12.812, past 11.2 from z = 40 to 50), each less
+    /// the notch's whole disc, pi 1.44 * 10: 20138.347563289, 25653.301548989 and
+    /// 58045.321477400. Each needs the local operation to close the notch's wall inside the top,
+    /// a change of topology it does not make. So each draft is refused naming the drafted face
+    /// and the notch's wall, whose new surfaces are proved apart near the vertex where the wall,
+    /// the side and the top met, and the part is left as it was: the cylinder less the notch's
     /// overlap with it, 1000 pi less 10 times the two discs' shared area; the block less the
     /// half disc, 20000 - 7.2 pi. On the cylinder and the frustum the drafted cone and the
     /// notch's cylinder are apart near their edge's end (`SideMissesFace` from the edge); on the
-    /// block the drafted plane and the top meet on a line 10 -+ 50 s from the axis, 2.62 from
+    /// block the drafted plane and the top meet on a line 10 + 50 s from the axis, 2.62 from
     /// the notch's, which its r 1.2 wall misses, and the drafted plane is apart from the wall
     /// near the vertex (`SideMissesFace` from the corner, where the local operation went on
     /// and failed at a mate: "an offset edge's extended curve is cut at neither end").
-    /// Building them is #18252's open part.
     #[test]
     #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
-    fn a_cylinders_and_a_blocks_sides_drafted_past_a_notch_in_their_rims_are_refused_naming_it() {
+    fn a_cylinders_and_a_blocks_sides_drafted_out_past_a_notch_in_their_rims_are_refused_naming_it()
+    {
         all_fixes();
         let notched = |base: crate::Body| {
             let notch = make_cylinder([0.0, 10.0, 40.0], 1.2, 10.0).unwrap();
@@ -6072,12 +6069,9 @@ mod drafts {
         };
         let cylinder = PI * 100.0 * 50.0 - 10.0 * super::discs_overlap(10.0, 1.2, 10.0);
         let block = 20000.0 - 7.2 * PI;
-        for angle in [THREE, -THREE] {
+        {
+            let angle = -THREE;
             for part in ["cylinder", "block", "frustum"] {
-                if part == "frustum" && angle == THREE {
-                    // leaning in: the test above
-                    continue;
-                }
                 let b = notched(match part {
                     "cylinder" => make_cylinder([0.0; 3], 10.0, 50.0).unwrap(),
                     "block" => make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 50.0]).unwrap(),
@@ -6128,6 +6122,71 @@ mod drafts {
                 assert!(b.is_manifold_solid().unwrap());
             }
         }
+    }
+
+    /// #18252: the report's cylinder and block, each with a notch r 1.2 about (0, 10) from
+    /// z = 40 up through its rim (on the block, through its +Y top edge), their sides drafted
+    /// 3 degrees about z = 0, leaning in, build. The cylinder r 10 drafts to r = 10 - s z and
+    /// the 20 x 20 block, all four sides drafted, to (20 - 2 s z)^2, s = tan 3 degrees: both are
+    /// 10 - 40 s = 7.904 from the axis at the notch's floor, inside the notch's 8.8, so the
+    /// drafted side passes the notch whole (every point of its wall and floor is past the side's
+    /// new surface), and the bodies are the drafted cylinder, pi (100 h - 10 s h^2 + s^2 h^3 / 3)
+    /// = 11951.391778173, and the drafted block, a^2 h - 2 a s h^2 + (4/3) s^2 h^3 =
+    /// 15216.984626593 (h = 50, a = 20). The notch comes off first and stays off; the frustum,
+    /// whose side passes only the notch's top, is the test above. So does a ledge: a 30 x 20 x 10
+    /// block less a 0.02 x 0.02 strip along the top of its x = 30 side, that side drafted the
+    /// same way, comes in 9.98 s = 0.523 at the ledge, past it, and the body is the block with
+    /// that side drafted to its top, 6000 - 20 s h^2 / 2 = 6000 - 1000 s = 5947.592220717
+    /// (h = 10).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+    fn a_cylinder_and_a_block_drafted_in_past_a_notch_in_their_rims_build_to_their_closed_forms() {
+        all_fixes();
+        let notched = |base: crate::Body| {
+            let notch = make_cylinder([0.0, 10.0, 40.0], 1.2, 10.0).unwrap();
+            crate::boolean::boolean(base, notch, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let (h, a, s) = (50.0, 20.0, TAN_THREE);
+        let cylinder = PI * (100.0 * h - 10.0 * s * h * h + s * s * h * h * h / 3.0);
+        assert!((cylinder - 11951.391778173).abs() < 1e-8, "{cylinder}");
+        let block = a * a * h - 2.0 * a * s * h * h + 4.0 / 3.0 * s * s * h * h * h;
+        assert!((block - 15216.984626593).abs() < 1e-8, "{block}");
+        for (part, want) in [("cylinder", cylinder), ("block", block)] {
+            let b = notched(match part {
+                "cylinder" => make_cylinder([0.0; 3], 10.0, 50.0).unwrap(),
+                _ => make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 50.0]).unwrap(),
+            });
+            let o = order(&b);
+            let faces = match part {
+                "block" => vec![
+                    side(&b, &o, 0, -10.0),
+                    side(&b, &o, 0, 10.0),
+                    side(&b, &o, 1, -10.0),
+                    side(&b, &o, 1, 10.0),
+                ],
+                _ => vec![face(&b, &o, |bx| bx.max().x > 9.9 && bx.max().z > 49.0)],
+            };
+            draft(&b, &o, &faces, [0.0; 3], Z, Z, THREE).unwrap_or_else(|e| panic!("{part}: {e}"));
+            assert!(b.is_manifold_solid().unwrap(), "{part}");
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{part}: {got} vs {want}");
+        }
+        let ledge = crate::boolean::boolean(
+            make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap(),
+            make_box([29.98, -1.0, 9.98], [1.0, 22.0, 1.0]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let o = order(&ledge);
+        let x30 = side(&ledge, &o, 0, 30.0);
+        draft(&ledge, &o, &[x30], [0.0; 3], Z, Z, THREE).unwrap();
+        assert!(ledge.is_manifold_solid().unwrap());
+        let want = 6000.0 - 1000.0 * s;
+        assert!((want - 5947.592220717).abs() < 1e-8, "{want}");
+        assert!(rel(volume(&ledge), want) < 1e-9, "{}", volume(&ledge));
     }
 
     /// A finite radial removal leaves an overhang above the fixed top plane and
@@ -7111,42 +7170,88 @@ fn a_box_rounded_to_its_hole_s_edge_shells_open_at_its_top_to_its_closed_form() 
     }
 }
 
-/// solidcraft#17882, seed 12's assembly: the box 11.2 <= x <= 35.1, |y| <= 7.15, 0 <= z <= 11,
-/// its top edge at y = 7.15 rounded 3.3 (its tangent edge on the top at y = 3.85), joined to the
-/// boss of radius 4.3 about x = 16.5, y = 0 from z = 10.5 to 19.8, which crosses that edge,
-/// shelled 1.1 inward open at the top. Inset by 1.1 the boss's wall (radius 3.2) no longer meets
-/// the inner round, so the edge between them has no offset, and the step wall's end there is
-/// found 0.93 off the round's tangent line: refused by name
-/// (`OffsetRefusal::TangentGapUncertified`, not a bare status), the part left as it was. Building
-/// it is #17882's open part.
+/// #24625 (solidcraft#17882, seed 12's assembly): the box 11.2 <= x <= 35.1, |y| <= 7.15,
+/// 0 <= z <= 11, its top edge at y = 7.15 rounded `big` (its tangent edge on the top at
+/// y = 7.15 - big), joined to the boss of radius `r` about x = 16.5, y = 0 from z = 10.5 to 19.8,
+/// shelled 1.1 inward open at the top. At R 3.3 the boss of r 3.7 is clear of the tangent edge,
+/// r 3.85 touches it and r 4.3 (the seed) crosses it, its wall meeting the round along an edge;
+/// R 3 with r 4 (clear) and r 4.5 (crossing), and R 2 with r 5.1 (clear), are the issue's other
+/// sizes. Where the boss crosses, inset by 1.1 the boss's wall and the round's inset no longer
+/// meet, so the edge between them has no offset: the step down from the top to the round's inset
+/// runs on past it, and the top's edge with the boss closes on itself round the boss's inner
+/// wall (`offset_executive/open_lens.rs`). The crossing sizes were refused ("an end of the step
+/// between them falls off its edge"); the others built, and are the control.
+///
+/// Closed form:
+/// - the part: the box, 23.9 * 14.3 * 11, less the round's corner, 23.9 (1 - pi/4) R^2, plus
+///   the boss, pi r^2 9.3, less the boss inside the box, from z = 10.5 to 11 the boss's disc cut
+///   at `y <= y_max(z)`, where the round is: `y_max = (7.15 - R) + sqrt(R^2 - (z - (11 - R))^2)`, by
+///   quadrature (the disc's segment above y = c is r^2 acos(c/r) - c sqrt(r^2 - c^2)). Checked
+///   against the built part.
+/// - the main cavity: the box's inset section, 12.1 wide and 9.9 tall (z = 1.1 up to the open
+///   top), less the corner the round's inset (radius R - 1.1 about the round's axis) leaves
+///   under the top, (R - 1.1) R - pi/4 (R - 1.1)^2, along the inset length 21.7; the step at
+///   the tangent edge runs straight up from the inset round to the top.
+/// - the boss's cavity: the column of radius r - 1.1 from the open top to 1.1 under the boss's
+///   top, pi (r - 1.1)^2 (18.7 - 11), open into the main cavity: it stays inside the tangent
+///   edge and clear of the box's inset walls at every size here.
 #[test]
-fn a_boss_crossing_a_rounds_edge_on_the_open_face_is_refused_naming_the_tangent_step() {
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_boss_crossing_a_rounds_edge_on_the_open_face_shells_to_its_closed_form() {
     all_fixes();
-    let b = make_box([11.2, -7.15, 0.0], [23.9, 14.3, 11.0]).unwrap();
-    let edge = edge_at(&b, [23.15, 7.15, 11.0]);
-    blend(&b, Blend::Round, &[edge], &[3.3], &[], Corners::Filled).unwrap();
-    let boss = turned_cylinder([16.5, 0.0, 10.5], 4.3, 9.3);
-    let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
-        .unwrap()
-        .unwrap();
-    let before = volume(&b);
-    let o = order(&b);
-    let top = face(&b, &o, |bx| {
-        (bx.min().z - 11.0).abs() < 1e-9 && (bx.max().z - 11.0).abs() < 1e-9
-    });
-    let e = shell(&b, &o, &[top], -1.1).unwrap_err();
-    assert!(
-        matches!(
-            e,
-            Error::OffsetRefused {
-                why: crate::OffsetRefusal::TangentGapUncertified,
-                ..
+    for (big, r) in [
+        (3.3_f64, 3.7_f64),
+        (3.3, 3.85),
+        (3.3, 4.3),
+        (3.0, 4.0),
+        (3.0, 4.5),
+        (2.0, 5.1),
+    ] {
+        let b = make_box([11.2, -7.15, 0.0], [23.9, 14.3, 11.0]).unwrap();
+        let edge = edge_at(&b, [23.15, 7.15, 11.0]);
+        blend(&b, Blend::Round, &[edge], &[big], &[], Corners::Filled).unwrap();
+        let boss = turned_cylinder([16.5, 0.0, 10.5], r, 9.3);
+        let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let segment = |c: f64| {
+            if c >= r {
+                0.0
+            } else {
+                r * r * (c / r).acos() - c * (r * r - c * c).sqrt()
             }
-        ),
-        "{e:?}"
-    );
-    assert!(e.to_string().contains("tangent to an open face"), "{e}");
-    assert!(rel(volume(&b), before) < 1e-12);
+        };
+        let inside = integral(10.5, 11.0, |z| {
+            let dz = z - (11.0 - big);
+            let y_max = if dz <= 0.0 {
+                7.15
+            } else {
+                (7.15 - big) + (big * big - dz * dz).max(0.0).sqrt()
+            };
+            PI * r * r - segment(y_max)
+        });
+        let part =
+            23.9 * 14.3 * 11.0 - 23.9 * (1.0 - PI / 4.0) * big * big + PI * r * r * 9.3 - inside;
+        assert!(
+            rel(volume(&b), part) < 1e-9,
+            "R {big} r {r}: part {}",
+            volume(&b)
+        );
+        let w = big - 1.1;
+        let main = 21.7 * (12.1 * 9.9 - (w * big - PI / 4.0 * w * w));
+        let column = PI * (r - 1.1) * (r - 1.1) * (18.7 - 11.0);
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - 11.0).abs() < 1e-9 && (bx.max().z - 11.0).abs() < 1e-9
+        });
+        shell(&b, &o, &[top], -1.1).unwrap_or_else(|e| panic!("R {big} r {r}: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "R {big} r {r}: {}", report.text);
+        assert!(b.is_manifold_solid().unwrap(), "R {big} r {r}");
+        let got = volume(&b);
+        let want = part - main - column;
+        assert!(rel(got, want) < 1e-9, "R {big} r {r}: {got} vs {want}");
+    }
 }
 
 /// #25732: a 40 diameter, 60 tall cylinder, its top edge rounded 4 (the round's tangent edge on
@@ -8102,6 +8207,37 @@ fn a_round_ended_plate_shells_past_its_opening_mitre() {
                 "opening {opening}, wall {t}: {got} vs {expected}"
             );
         }
+    }
+}
+
+/// #25577: rotating a rim notch cannot change the shell's volume. The expected
+/// value integrates disc sections less their circular lens, as derived in the issue.
+#[test]
+fn a_cut_sphere_notched_beside_its_meridian_shells_like_a_rotated_notch() {
+    crate::test_corpus::rig_fixes();
+    for base in [
+        [15.87516142891883, 1.9948056561399259, 0.0],
+        [14.041320990245964, 7.670808617667248, 0.0],
+    ] {
+        let sphere = make_sphere([0.0; 3], 20.0).unwrap();
+        let cutter = make_box([-30.0, -30.0, 12.0], [60.0, 60.0, 20.0]).unwrap();
+        let cut = crate::boolean::boolean(sphere, cutter, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let notch = make_cylinder(base, 2.0, 12.0).unwrap();
+        let body = crate::boolean::boolean(cut, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let top = face(&body, &o, |bx| {
+            (bx.min().z - 12.0).abs() < 1e-9 && (bx.max().z - 12.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -0.8).unwrap();
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+        assert!(body.is_manifold_solid().unwrap());
+        let got = volume(&body);
+        assert!((got - 3_235.719_686).abs() < 1e-5, "base {base:?}: {got}");
     }
 }
 
