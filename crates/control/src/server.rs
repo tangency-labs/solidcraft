@@ -790,8 +790,9 @@ impl Drop for Subscription {
 /// posted event), each round sends `events.dropped` if the connection fell behind the watch's
 /// bound, then the one-off events posted since, in order; then the `design.changed` line if the
 /// design differs from the last one the connection was told of (`seen`), after those events. With
-/// `changes` (`control.subscribe {"changes": true}`, #25222) that line also carries `features`: the
-/// features created, changed and deleted since `seen`, or null where the watch does not know them.
+/// `changes` (`control.subscribe {"changes": true}`, #25222) that line also carries `changes`: the
+/// revision they count from (`since`, the one in `seen`) and the features created, changed and
+/// deleted since then, or null where the watch does not know them.
 /// Holds the connection's seat on the watch (`seat`), which it leaves when the thread ends: on
 /// `stop`, or on the first write a closed client refuses (#7226).
 #[allow(clippy::too_many_arguments)]
@@ -819,7 +820,8 @@ fn send_events(
         let Some(now) = n.design.filter(|now| *now != seen) else { continue };
         let mut params = json!({"document_id": now.0, "revision": now.1});
         if changes && let Some(fields) = params.as_object_mut() {
-            fields.insert("features".into(), watch.changes(&seen, &now).map_or(Value::Null, |c| c.to_json()));
+            let since = seen.1;
+            fields.insert("changes".into(), watch.changes(&seen, &now).map_or(Value::Null, |c| json!({"since": since, "features": c.to_json()})));
         }
         if lines.send(&json!({"event": event, "params": params})).is_err() {
             break;
@@ -1506,7 +1508,7 @@ mod tests {
         let (tx, rx) = channel::<ControlRequest>();
         std::thread::spawn(move || {
             for req in rx {
-                WATCH.publish_features("d-1", 3, vec![(1, 10)]);
+                WATCH.publish_features("d-1", 3, vec![crate::KeptFeature { id: 1, component: 0, fingerprint: 10 }]);
                 let _ = req.reply.send(json!({"ok": true, "result": {"document_id": "d-1", "revision": 3}}));
             }
         });
@@ -1527,12 +1529,14 @@ mod tests {
         };
         writeln!(out, "{}", json!({"id": 1, "method": "control.subscribe", "params": {"changes": true}, "token": token})).unwrap();
         assert_eq!(next()["result"]["revision"], 3);
-        let line = |id: &str, revision: u64, features: Value| json!({"event": "design.changed", "params": {"document_id": id, "revision": revision, "features": features}});
-        WATCH.publish_features("d-1", 4, vec![(1, 11), (2, 20)]);
-        assert_eq!(next(), line("d-1", 4, json!({"created": [2], "changed": [1], "deleted": []})));
+        let line = |id: &str, revision: u64, changes: Value| json!({"event": "design.changed", "params": {"document_id": id, "revision": revision, "changes": changes}});
+        let kept = |id, component, fingerprint| crate::KeptFeature { id, component, fingerprint };
+        WATCH.publish_features("d-1", 4, vec![kept(1, 0, 11), kept(2, 3, 20)]);
+        let features = json!({"created": [{"id": 2, "component": 3}], "changed": [{"id": 1, "component": 0}], "deleted": []});
+        assert_eq!(next(), line("d-1", 4, json!({"since": 3, "features": features})));
         WATCH.publish("d-1", 5);
         assert_eq!(next(), line("d-1", 5, Value::Null), "published without its features");
-        WATCH.publish_features("d-2", 1, vec![(1, 10)]);
+        WATCH.publish_features("d-2", 1, vec![kept(1, 0, 10)]);
         assert_eq!(next(), line("d-2", 1, Value::Null), "another design");
     }
 

@@ -81,8 +81,8 @@ pub fn cancelled_chat_response() -> Value {
 /// It also keeps the one-off events the window posts (`post`), which such connections are sent
 /// in order, ahead of the change line of the same moment. While a connection asked for the
 /// features that changed (`control.subscribe {"changes": true}`, #25222), it also keeps each
-/// published revision's features with their own fingerprints (`publish_features`), so each such
-/// connection can be told what changed since the revision it last heard of.
+/// published revision's features with their components and own fingerprints (`publish_features`),
+/// so each such connection can be told what changed since the revision it last heard of.
 #[derive(Default)]
 pub struct DocumentWatch {
     subscribers: AtomicUsize,
@@ -97,43 +97,69 @@ pub struct DocumentWatch {
 pub const EVENT_LIMIT: usize = 256;
 
 /// The most published revisions whose features a watch keeps. A connection whose last revision
-/// fell out is told the changes are not known (`features: null`), so that it reads the design
+/// fell out is told the changes are not known (`changes: null`), so that it reads the design
 /// again.
 pub const FEATURES_LIMIT: usize = 64;
 
-/// A published revision's features: each feature's id with its own fingerprint, in timeline order.
-type Features = Arc<Vec<(u64, u64)>>;
+/// A feature of a published revision: its id, the component it is in (0 for the root) and its
+/// own fingerprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptFeature {
+    pub id: u64,
+    pub component: u64,
+    pub fingerprint: u64,
+}
 
-/// The features created, changed and deleted between two revisions of one design, by id: created
-/// and changed in timeline order, deleted in the order the older revision had them.
+/// A published revision's features, in timeline order.
+type Features = Arc<Vec<KeptFeature>>;
+
+/// A feature that [`FeatureChanges`] names: its id and the component it is in, 0 for the root. A
+/// deleted feature names the component it was in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeatureRef {
+    pub id: u64,
+    pub component: u64,
+}
+
+impl FeatureRef {
+    fn of(feature: &KeptFeature) -> FeatureRef {
+        FeatureRef { id: feature.id, component: feature.component }
+    }
+}
+
+/// The features created, changed and deleted between two revisions of one design: created and
+/// changed in timeline order, deleted in the order the older revision had them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FeatureChanges {
-    pub created: Vec<u64>,
-    pub changed: Vec<u64>,
-    pub deleted: Vec<u64>,
+    pub created: Vec<FeatureRef>,
+    pub changed: Vec<FeatureRef>,
+    pub deleted: Vec<FeatureRef>,
 }
 
 impl FeatureChanges {
     /// The changes from `before` to `after`: by id, a feature only `after` has is created, one
-    /// only `before` has is deleted, and one whose fingerprint differs is changed.
-    pub fn between(before: &[(u64, u64)], after: &[(u64, u64)]) -> FeatureChanges {
-        let old: std::collections::HashMap<u64, u64> = before.iter().copied().collect();
-        let new: std::collections::HashSet<u64> = after.iter().map(|(id, _)| *id).collect();
+    /// only `before` has is deleted, and one whose fingerprint or component differs is changed.
+    pub fn between(before: &[KeptFeature], after: &[KeptFeature]) -> FeatureChanges {
+        let old: std::collections::HashMap<u64, &KeptFeature> = before.iter().map(|f| (f.id, f)).collect();
+        let new: std::collections::HashSet<u64> = after.iter().map(|f| f.id).collect();
         let mut changes = FeatureChanges::default();
-        for (id, fingerprint) in after {
-            match old.get(id) {
-                None => changes.created.push(*id),
-                Some(was) if was != fingerprint => changes.changed.push(*id),
+        for feature in after {
+            match old.get(&feature.id) {
+                None => changes.created.push(FeatureRef::of(feature)),
+                Some(was) if was.fingerprint != feature.fingerprint || was.component != feature.component => {
+                    changes.changed.push(FeatureRef::of(feature))
+                }
                 Some(_) => {}
             }
         }
-        changes.deleted = before.iter().map(|(id, _)| *id).filter(|id| !new.contains(id)).collect();
+        changes.deleted = before.iter().filter(|f| !new.contains(&f.id)).map(FeatureRef::of).collect();
         changes
     }
 
-    /// `{"created": [...], "changed": [...], "deleted": [...]}`.
+    /// `{"created": [...], "changed": [...], "deleted": [...]}`, each feature as `{"id", "component"}`.
     pub fn to_json(&self) -> Value {
-        json!({"created": self.created, "changed": self.changed, "deleted": self.deleted})
+        let list = |features: &[FeatureRef]| features.iter().map(|f| json!({"id": f.id, "component": f.component})).collect::<Vec<_>>();
+        json!({"created": list(&self.created), "changed": list(&self.changed), "deleted": list(&self.deleted)})
     }
 }
 
@@ -208,12 +234,12 @@ impl DocumentWatch {
         self.change_subscribers.load(Ordering::Relaxed) > 0 && !self.state().features.iter().any(|((id, r), _)| id == document_id && *r == revision)
     }
 
-    /// Publish the design as [`publish`] does, keeping `features`, each feature's id with its own
-    /// fingerprint in timeline order, as this revision's. Nothing is kept while no connection
-    /// asked for the features that changed.
+    /// Publish the design as [`publish`] does, keeping `features`, each feature with its component
+    /// and its own fingerprint in timeline order, as this revision's. Nothing is kept while no
+    /// connection asked for the features that changed.
     ///
     /// [`publish`]: DocumentWatch::publish
-    pub fn publish_features(&self, document_id: &str, revision: u64, features: Vec<(u64, u64)>) {
+    pub fn publish_features(&self, document_id: &str, revision: u64, features: Vec<KeptFeature>) {
         let mut state = self.state();
         if self.change_subscribers.load(Ordering::Relaxed) > 0 && !state.features.iter().any(|((id, r), _)| id == document_id && *r == revision) {
             state.features.push_back(((document_id.to_string(), revision), Arc::new(features)));
@@ -416,32 +442,41 @@ mod tests {
     fn changes_compare_the_kept_features_of_two_revisions() {
         static WATCH: DocumentWatch = DocumentWatch::new();
         let d = |r: u64| ("d-1".to_string(), r);
-        WATCH.publish_features("d-1", 1, vec![(1, 10), (2, 20)]);
+        // Features as (id, component, fingerprint), and as (id, component) where a change names them.
+        let kept =
+            |features: &[(u64, u64, u64)]| features.iter().map(|&(id, component, fingerprint)| KeptFeature { id, component, fingerprint }).collect();
+        let named = |features: &[(u64, u64)]| features.iter().map(|&(id, component)| FeatureRef { id, component }).collect();
+        let changes =
+            |c: &[(u64, u64)], m: &[(u64, u64)], x: &[(u64, u64)]| FeatureChanges { created: named(c), changed: named(m), deleted: named(x) };
+        WATCH.publish_features("d-1", 1, kept(&[(1, 0, 10), (2, 5, 20)]));
         assert!(!WATCH.wants_features("d-1", 1) && WATCH.changes(&d(1), &d(1)).is_none(), "nothing is kept without a subscriber");
 
         let subscriber = WATCH.join_with(true);
         assert!(subscriber.changes() && WATCH.wants_features("d-1", 1));
-        WATCH.publish_features("d-1", 1, vec![(1, 10), (2, 20)]);
+        WATCH.publish_features("d-1", 1, kept(&[(1, 0, 10), (2, 5, 20)]));
         assert!(!WATCH.wants_features("d-1", 1), "kept once");
-        // Feature 2 changed and 3 was made; then 1 was deleted and 4 was made and deleted again.
-        WATCH.publish_features("d-1", 2, vec![(1, 10), (2, 21), (3, 30)]);
-        WATCH.publish_features("d-1", 3, vec![(2, 21), (3, 30)]);
-        let changes = |c: &[u64], m: &[u64], x: &[u64]| FeatureChanges { created: c.to_vec(), changed: m.to_vec(), deleted: x.to_vec() };
-        assert_eq!(WATCH.changes(&d(1), &d(2)), Some(changes(&[3], &[2], &[])));
-        assert_eq!(WATCH.changes(&d(2), &d(3)), Some(changes(&[], &[], &[1])));
-        assert_eq!(WATCH.changes(&d(1), &d(3)), Some(changes(&[3], &[2], &[1])), "two revisions in one line");
+        // Feature 2 changed and 3 was made, both in component 5; then 1, in the root, was deleted.
+        WATCH.publish_features("d-1", 2, kept(&[(1, 0, 10), (2, 5, 21), (3, 5, 30)]));
+        WATCH.publish_features("d-1", 3, kept(&[(2, 5, 21), (3, 5, 30)]));
+        assert_eq!(WATCH.changes(&d(1), &d(2)), Some(changes(&[(3, 5)], &[(2, 5)], &[])));
+        assert_eq!(WATCH.changes(&d(2), &d(3)), Some(changes(&[], &[], &[(1, 0)])));
+        assert_eq!(WATCH.changes(&d(1), &d(3)), Some(changes(&[(3, 5)], &[(2, 5)], &[(1, 0)])), "two revisions in one line");
         // Undone back to the first revision's features: the line says nothing changed.
-        WATCH.publish_features("d-1", 4, vec![(1, 10), (2, 20)]);
+        WATCH.publish_features("d-1", 4, kept(&[(1, 0, 10), (2, 5, 20)]));
         assert_eq!(WATCH.changes(&d(1), &d(4)), Some(FeatureChanges::default()));
         assert_eq!(WATCH.changes(&d(1), &("d-2".to_string(), 4)), None, "another design");
         assert_eq!(WATCH.changes(&d(1), &d(9)), None, "a revision published without its features");
-        assert_eq!(WATCH.changes(&d(3), &d(4)).map(|c| c.to_json()), Some(json!({"created": [1], "changed": [2], "deleted": [3]})));
+        let json = json!({"created": [{"id": 1, "component": 0}], "changed": [{"id": 2, "component": 5}], "deleted": [{"id": 3, "component": 5}]});
+        assert_eq!(WATCH.changes(&d(3), &d(4)).map(|c| c.to_json()), Some(json));
+        // Feature 2 moved to component 6, and nothing else about it changed: changed, in component 6.
+        WATCH.publish_features("d-1", 5, kept(&[(1, 0, 10), (2, 6, 20)]));
+        assert_eq!(WATCH.changes(&d(4), &d(5)), Some(changes(&[], &[(2, 6)], &[])));
 
-        for r in 5..5 + FEATURES_LIMIT as u64 {
-            WATCH.publish_features("d-1", r, vec![(2, r)]);
+        for r in 6..6 + FEATURES_LIMIT as u64 {
+            WATCH.publish_features("d-1", r, kept(&[(2, 0, r)]));
         }
-        assert_eq!(WATCH.changes(&d(1), &d(4 + FEATURES_LIMIT as u64)), None, "fallen out of the kept ones");
+        assert_eq!(WATCH.changes(&d(1), &d(5 + FEATURES_LIMIT as u64)), None, "fallen out of the kept ones");
         drop(subscriber);
-        assert!(!WATCH.wants_features("d-1", 99) && WATCH.changes(&d(5), &d(6)).is_none(), "cleared with the last subscriber");
+        assert!(!WATCH.wants_features("d-1", 99) && WATCH.changes(&d(6), &d(7)).is_none(), "cleared with the last subscriber");
     }
 }

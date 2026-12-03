@@ -25,6 +25,8 @@ pub use request::ControlResponse;
 pub use request::DOCUMENT_WATCH;
 pub use request::DocumentWatch;
 pub use request::FeatureChanges;
+pub use request::FeatureRef;
+pub use request::KeptFeature;
 pub use request::Subscriber;
 pub use request::cancelled_chat_response;
 pub use request::chat_turn_cancelled;

@@ -954,26 +954,33 @@ closes or is saved (#21184):
 
 A client that keeps its own copy of the design can ask which features changed, so that it reads
 only those (#25222). It subscribes with `{"changes": true}`, and each of its `design.changed`
-lines then also carries `features`:
+lines then also carries `changes`:
 
 ```text
 {"id":1,"method":"control.subscribe","params":{"changes":true},"token":"…"}
 → {"id":1,"ok":true,"result":{"document_id":"18f3a0c2d4e5b6a7-1","revision":3}}
-{"event":"design.changed","params":{"document_id":"18f3a0c2d4e5b6a7-1","revision":4,"features":{"created":[12],"changed":[7],"deleted":[]}}}
+{"event":"design.changed","params":{"document_id":"18f3a0c2d4e5b6a7-1","revision":4,"changes":{"since":3,"features":{"created":[{"id":12,"component":3}],"changed":[{"id":7,"component":0}],"deleted":[{"id":9,"component":3}]}}}}
 ```
 
-- `created`, `changed` and `deleted` are feature ids, since the revision the connection was last
-  told of: created and changed in timeline order, deleted in the order the features had. Read
-  each named feature with `timeline.inspect`.
+- `since` is the revision the changes are counted from: the last one this connection was told
+  of.
+- `features` holds three lists: `created`, `changed` and `deleted`. Created and changed are in
+  timeline order, deleted in the order the features had. Read each named feature with
+  `timeline.inspect`.
+- Each entry is `{id, component}`. `component` is the id of the component the feature is in, 0
+  for the root. A deleted feature carries the component it was in.
 - A feature is changed when its definition changed, or a parameter value it reads. A feature
-  that only rebuilds, because a feature before it changed, is not listed. Neither is a feature
-  that only moved in the timeline, nor a move of the rollback marker.
+  moved to another component is changed, and carries its new component. A feature that only
+  rebuilds, because a feature before it changed, is not listed. Neither is a feature that only
+  moved in the timeline, nor a move of the rollback marker.
 - A line may carry three empty lists: the design changed in a way no feature definition shows,
   such as what is shown or hidden.
-- `features` is null when the app does not know the changes: the line names another design (a
+- `features` is the only kind of change in `changes` for now. Later versions may add other kinds
+  beside it. A client must ignore a kind it does not know.
+- `changes` is null when the app does not know the changes: the line names another design (a
   tab switched or a design opened), or the connection fell more than 64 revisions behind. The
   client then reads the design again, for example with `document.export`.
-- An app older than this sends no `features`, whatever the client asked. A connection that did
+- An app older than this sends no `changes`, whatever the client asked. A connection that did
   not ask gets the lines as before.
 
 ### Example: driving a hinge and reading its angle (#17909)

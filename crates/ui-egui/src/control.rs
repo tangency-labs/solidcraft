@@ -81,14 +81,22 @@ pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
     publish_revision(app, watch);
 }
 
-/// Publish the active design's id and revision on `watch`, with its features' own fingerprints
-/// while a connection asked for the features that changed and the watch lacks this revision's
-/// (#25222). The revision.
+/// Publish the active design's id and revision on `watch`, with its features' components and own
+/// fingerprints while a connection asked for the features that changed and the watch lacks this
+/// revision's (#25222). The revision.
 fn publish_revision(app: &mut SolveApp, watch: &DocumentWatch) -> u64 {
     let revision = app.session.design_revision();
     let id = &app.session.document_id;
     if watch.wants_features(id, revision) {
-        watch.publish_features(id, revision, app.session.model.own_fingerprints(&app.session.doc));
+        let doc = &app.session.doc;
+        let fingerprints = app.session.model.own_fingerprints(doc);
+        let features = doc
+            .features
+            .iter()
+            .zip(fingerprints)
+            .map(|(f, (id, fingerprint))| solidcraft_control::KeptFeature { id, component: f.component, fingerprint })
+            .collect();
+        watch.publish_features(id, revision, features);
     } else {
         watch.publish(id, revision);
     }
@@ -4104,7 +4112,9 @@ pub(crate) mod tests {
     /// #25222: while a connection asked for the features that changed, each published revision
     /// carries the features, and two revisions compare to what a person did between them. A box
     /// whose width reads a parameter is changed when the parameter is; a cylinder after it, which
-    /// rebuilds but reads nothing that changed, is not.
+    /// rebuilds but reads nothing that changed, is not. Each feature is named with its component:
+    /// the root, a component, a component inside it, and for a deleted feature the one it was in.
+    /// A feature moved to another component is changed, in its new component.
     #[test]
     fn subscribed_frames_name_the_features_created_changed_and_deleted() {
         static WATCH: DocumentWatch = DocumentWatch::new();
@@ -4123,19 +4133,33 @@ pub(crate) mod tests {
             seen = now;
             changes
         };
-        let feature = |h: &crate::scenario::Harness, n: usize| h.app.session.doc.features[n].id;
-        let lists = |created: &[u64], changed: &[u64], deleted: &[u64]| json!({"created": created, "changed": changed, "deleted": deleted});
+        let last = |h: &crate::scenario::Harness| h.app.session.doc.features.last().map(|f| f.id).unwrap();
+        // Each feature as (id, component).
+        let named = |features: &[(u64, u64)]| features.iter().map(|&(id, component)| json!({"id": id, "component": component})).collect::<Vec<_>>();
+        let lists = |c: &[(u64, u64)], m: &[(u64, u64)], x: &[(u64, u64)]| json!({"created": named(c), "changed": named(m), "deleted": named(x)});
 
         step(&mut h, "parameters.add", json!({"name": "w", "expression": "10", "unit": "mm"}));
         let made = step(&mut h, "solid.box", json!({"length": 10, "width": "w", "height": 10}));
-        let block = feature(&h, 0);
-        assert_eq!(made, lists(&[block], &[], &[]));
+        let block = last(&h);
+        assert_eq!(made, lists(&[(block, 0)], &[], &[]));
+        // A component, and a component inside it; each becomes the active one.
+        step(&mut h, "component.create", json!({"name": "Outer"}));
+        let outer = h.app.session.active_component;
         let made = step(&mut h, "solid.cylinder", json!({"base": [40, 0, 0], "radius": 5, "height": 10}));
-        let cylinder = feature(&h, 1);
-        assert_eq!(made, lists(&[cylinder], &[], &[]));
-        assert_eq!(step(&mut h, "parameters.change", json!({"name": "w", "expression": "20"})), lists(&[], &[block], &[]));
-        assert_eq!(step(&mut h, "timeline.delete", json!({"feature": block})), lists(&[], &[], &[block]));
-        assert_eq!(step(&mut h, "edit.undo", json!({})), lists(&[block], &[], &[]), "undone: the box is back as it was");
+        let cylinder = last(&h);
+        assert_eq!(made, lists(&[(cylinder, outer)], &[], &[]));
+        step(&mut h, "component.create", json!({"name": "Inner"}));
+        let inner = h.app.session.active_component;
+        assert!(outer != 0 && h.app.session.doc.components.iter().any(|c| c.id == inner && c.parent == outer), "Inner is inside Outer");
+        let made = step(&mut h, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+        let small = last(&h);
+        assert_eq!(made, lists(&[(small, inner)], &[], &[]));
+
+        assert_eq!(step(&mut h, "parameters.change", json!({"name": "w", "expression": "20"})), lists(&[], &[(block, 0)], &[]));
+        assert_eq!(step(&mut h, "timeline.delete", json!({"feature": small})), lists(&[], &[], &[(small, inner)]), "deleted from Inner");
+        assert_eq!(step(&mut h, "edit.undo", json!({})), lists(&[(small, inner)], &[], &[]), "undone: the box is back as it was");
+        let moved = step(&mut h, "component.move_features", json!({"features": [block], "component": outer}));
+        assert_eq!(moved, lists(&[], &[(block, outer)], &[]), "moved from the root to Outer");
         drop(counted);
     }
 
