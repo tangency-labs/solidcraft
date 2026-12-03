@@ -737,11 +737,11 @@ fn split_at_corners(
                 return Vec::new();
             }
             let test = |c: u32| -> Option<(f64, u32)> {
+                let made = tests.get().saturating_add(1);
+                tests.set(made);
                 if halt.get().is_some() {
                     return None;
                 }
-                let made = tests.get().saturating_add(1);
-                tests.set(made);
                 if spent.saturating_add(made) > MOST_FILL_WORK {
                     halt.set(Some(RepairError::Limit));
                     return None;
@@ -776,24 +776,29 @@ fn split_at_corners(
             let cells = (hx - lx + 1)
                 .saturating_mul(hy - ly + 1)
                 .saturating_mul(hz - lz + 1);
-            let mut found: Vec<(f64, u32)> = if cells > MOST_CELLS {
-                open.iter().filter_map(|c| test(*c)).collect()
+            // Both scans end at once when the search is halted (the limit passed, or Cancel).
+            let mut found: Vec<(f64, u32)> = Vec::new();
+            if cells > MOST_CELLS {
+                for c in &open {
+                    if halt.get().is_some() {
+                        break;
+                    }
+                    found.extend(test(*c));
+                }
             } else {
-                let mut found = Vec::new();
-                for x in lx..=hx {
+                'cells: for x in lx..=hx {
                     for y in ly..=hy {
                         for z in lz..=hz {
-                            found.extend(
-                                grid.get(&[x, y, z])
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(|c| test(*c)),
-                            );
+                            for c in grid.get(&[x, y, z]).into_iter().flatten() {
+                                if halt.get().is_some() {
+                                    break 'cells;
+                                }
+                                found.extend(test(*c));
+                            }
                         }
                     }
                 }
-                found
-            };
+            }
             found.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
             found.dedup_by_key(|f| f.1);
             found.into_iter().map(|(_, c)| c).collect()
@@ -802,7 +807,7 @@ fn split_at_corners(
         let mut any = false;
         for t in tris.iter() {
             let cut = sides(*t).into_iter().enumerate().find_map(|(i, (a, b))| {
-                if uses.get(&key(a, b)) != Some(&1) {
+                if halt.get().is_some() || uses.get(&key(a, b)) != Some(&1) {
                     return None;
                 }
                 let on = on_edge(a, b);

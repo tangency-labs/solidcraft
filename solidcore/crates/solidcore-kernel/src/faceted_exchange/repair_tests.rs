@@ -1014,6 +1014,7 @@ fn one_long_scan_for_corners_on_an_edge_is_held_to_cancel_and_the_limit() {
         split_at_corners(&points, &mut cut, &mut work, &stop),
         Err(RepairError::Cancelled)
     );
+    // Every corner visited is counted, after the halt too: none is, so the scan stopped there.
     assert_eq!(work, 65_536);
     // A limit reached on the mesh's last triangle refuses too: one open triangle, the limit
     // all but spent.
