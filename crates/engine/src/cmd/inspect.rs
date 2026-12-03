@@ -930,16 +930,37 @@ fn model_edges(s: &mut Session, p: &Value) -> Result<Value> {
         .body
         .edges(tol)?
         .iter()
-        .map(|e| ModelEdge {
-            index: e.index,
-            name: names.get(e.index).cloned(),
-            mid: e.mid.into(),
-            length: e.length,
-            start: e.points.first().map(|&p| p.into()),
-            end: e.points.last().map(|&p| p.into()),
+        .map(|e| {
+            let (mid, length) = edge_mid_and_length(&b.body, e.index).unwrap_or((e.mid, e.length));
+            ModelEdge {
+                index: e.index,
+                name: names.get(e.index).cloned(),
+                mid: mid.into(),
+                length,
+                start: e.points.first().map(|&p| p.into()),
+                end: e.points.last().map(|&p| p.into()),
+            }
         })
         .collect();
     reply("model.edges", ModelEdges { body: b.name.clone(), edges, param_warnings: Vec::new() })
+}
+
+/// Edge `index`'s length and the point halfway along it, measured on its exact curve rather than
+/// on the polyline [`solidcraft_kernel::Body::edges`] samples: a small arc on a large part can be
+/// one chord there, and then its length is the chord and its `mid` sits on it (#25739). `None`
+/// where the kernel gives no exact curve or no measure, and the caller keeps the polyline's.
+fn edge_mid_and_length(body: &solidcraft_kernel::Body, index: usize) -> Option<(Vec3, f64)> {
+    let exact = body.edge_exact(index)?;
+    // The interval is on the NURBS form when the edge has one, as every point of the edge is.
+    let interval = Some(exact.interval);
+    let curve = exact.form.unwrap_or(exact.curve);
+    let length = solidcraft_kernel::curves::arc_length(&curve, interval).ok()?;
+    if !(length.is_finite() && length > 0.0) {
+        return None;
+    }
+    let mid = solidcraft_kernel::curves::point_at_arc_length(&curve, interval, false, length * 0.5).ok()?.point;
+    let mid = Vec3::from(mid);
+    mid.is_finite().then_some((mid, length))
 }
 
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
