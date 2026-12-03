@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::difference;
 use super::mend::outward;
-use super::mesh::{weld_mapped, Mesh};
+use super::mesh::{weld_mapped, Mesh, Refusal};
 use crate::math::det;
 
 type V3 = [f64; 3];
@@ -197,7 +197,10 @@ pub fn repair(
     // 1. Corners a hair apart made one, and facets given twice put right; nothing else moves.
     stop()?;
     let ((points, mut tris), became) =
-        weld_mapped(positions, triangles, SAME_CORNER).map_err(|_| RepairError::Invalid)?;
+        weld_mapped(positions, triangles, SAME_CORNER).map_err(|why| match why {
+            Refusal::Limit => RepairError::Limit,
+            Refusal::Invalid => RepairError::Invalid,
+        })?;
     // A facet two of whose corners the weld made one is gone.
     report.triangles_removed += triangles.len().saturating_sub(tris.len());
     // The work of all passes together, and how far each corner's triangles have been taken from
@@ -232,6 +235,7 @@ pub fn repair(
             break;
         }
         let (tris_before, report_before) = (tris.clone(), report.clone());
+        let closed_before = closed_pieces(&points, &tris);
         let merged = merge_crowded_folds(
             &points,
             &mut tris,
@@ -250,6 +254,12 @@ pub fn repair(
             &mut reach,
             &stop,
         ) {
+            // A merge that takes out a piece that was closed (two corners of a needle made one,
+            // leaving a facet twice, both copies dropped) erases a solid: it is undone.
+            Ok(()) if closed_pieces(&points, &tris) < closed_before => {
+                (tris, report) = (tris_before, report_before);
+                break;
+            }
             Ok(()) => {}
             // The whole mesh was one fold (a solid of next to no thickness): merging its corners
             // leaves nothing, so the merge is undone and the mesh kept as the last pass left it.
@@ -737,7 +747,8 @@ fn split_at_corners(
             }
         }
         // The corners on an open edge from `a` to `b`, by how far along it they are.
-        let on_edge = |a: u32, b: u32| -> Vec<u32> {
+        // The facet's own third corner (`apex`) is never one: its sides are no second face.
+        let on_edge = |a: u32, b: u32, apex: u32| -> Vec<u32> {
             let (Some(&p), Some(&q)) = (points.get(a as usize), points.get(b as usize)) else {
                 return Vec::new();
             };
@@ -762,7 +773,7 @@ fn split_at_corners(
                         return None;
                     }
                 }
-                if c == a || c == b {
+                if c == a || c == b || c == apex {
                     return None;
                 }
                 let r = points.get(c as usize).copied()?;
@@ -820,7 +831,8 @@ fn split_at_corners(
                 if halt.get().is_some() || uses.get(&key(a, b)) != Some(&1) {
                     return None;
                 }
-                let on = on_edge(a, b);
+                let apex = t.iter().copied().find(|c| *c != a && *c != b).unwrap_or(a);
+                let on = on_edge(a, b, apex);
                 // A T-junction: another face runs along the edge over these corners. Each stretch
                 // between them is an open edge of that face, or no edge where a hole is beside it;
                 // a stretch two facets have already would get a third, so then the edge stays.
@@ -944,7 +956,7 @@ fn fill_holes(
                 .into_iter()
                 .collect(),
             n if n <= MOST_OPTIMAL => {
-                let fill = least_bending(points, &hole, &rim, &uses, work)?;
+                let fill = least_bending(points, &hole, &rim, &uses, work, stop)?;
                 // Over a rim that is all but flat, a facet that faces against the rim lies
                 // outside it, over another facet of the fill: ear clipping, which keeps inside
                 // the rim, is used then (and leaves the rim open if it cannot).
@@ -1147,8 +1159,11 @@ fn least_bending(
     rim: &HashMap<(u32, u32), Option<V3>>,
     edges: &HashMap<(u32, u32), u32>,
     work: &mut u64,
+    stop: &dyn Fn() -> Result<(), RepairError>,
 ) -> Result<Vec<Tri>, RepairError> {
     let n = hole.len();
+    // The candidate facets weighed so far: Cancel is polled every `POLL_CHECKS` of them.
+    let mut weighed = 0u64;
     let steps = (n as u64).pow(3) / 6;
     *work = work.saturating_add(steps);
     if *work > MOST_FILL_WORK {
@@ -1171,6 +1186,10 @@ fn least_bending(
             let k = i + span;
             let mut chosen: Option<(Weight, usize, Option<V3>)> = None;
             for m in i + 1..k {
+                weighed = weighed.wrapping_add(1);
+                if weighed & (POLL_CHECKS - 1) == 0 {
+                    stop()?;
+                }
                 let (Some(&left), Some(&right)) = (weight.get(at(i, m)), weight.get(at(m, k)))
                 else {
                     continue;
@@ -1478,6 +1497,14 @@ fn pieces(tris: &[Tri]) -> Vec<usize> {
     (0..tris.len()).map(|i| root(&mut group, i)).collect()
 }
 
+/// How many pieces are closed: every edge of theirs has two triangles.
+fn closed_pieces(points: &[V3], tris: &[Tri]) -> usize {
+    measure(points, tris, &pieces(tris))
+        .values()
+        .filter(|p| !p.open)
+        .count()
+}
+
 /// What each piece holds: its area, its signed volume (about its first corner), and whether it
 /// has an edge without two triangles.
 #[derive(Clone, Copy, Default)]
@@ -1672,6 +1699,9 @@ fn remove_slivers(
         let mut gone = vec![false; tris.len()];
         let mut added: Vec<Tri> = Vec::new();
         let mut renamed: HashMap<u32, u32> = HashMap::new();
+        // The diagonals caps took this round: `uses` is from its start, so a second cap on the
+        // same diagonal would not be seen there and would give it four facets.
+        let mut diagonals: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut changed = 0;
         for (i, shape) in found {
             if touched.get(i).copied().unwrap_or(true) {
@@ -1783,6 +1813,7 @@ fn remove_slivers(
                         || uses.get(&key(a, b)) != Some(&2)
                         || d == c
                         || uses.contains_key(&key(c, d))
+                        || diagonals.contains(&key(c, d))
                         || !stays_clean(points, other, [b, c, d])
                         || !stays_clean(points, other, [c, a, d])
                     {
@@ -1798,6 +1829,7 @@ fn remove_slivers(
                     }
                     added.push([b, c, d]);
                     added.push([c, a, d]);
+                    diagonals.insert(key(c, d));
                     // The sliver goes; its neighbour is split, not taken out.
                     *dropped += 1;
                     changed += 1;

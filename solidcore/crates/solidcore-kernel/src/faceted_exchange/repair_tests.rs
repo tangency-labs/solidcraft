@@ -621,18 +621,18 @@ fn a_hole_every_fill_of_which_crosses_the_mesh_stays_open() {
     let mut edges = HashMap::new();
     let mut work = 0;
     assert_eq!(
-        least_bending(&points, &[0, 1, 2, 3], &rim, &edges, &mut work)
+        least_bending(&points, &[0, 1, 2, 3], &rim, &edges, &mut work, &|| Ok(()))
             .unwrap()
             .len(),
         2
     );
     edges.insert(key(0, 2), 2);
-    let one = least_bending(&points, &[0, 1, 2, 3], &rim, &edges, &mut work).unwrap();
+    let one = least_bending(&points, &[0, 1, 2, 3], &rim, &edges, &mut work, &|| Ok(())).unwrap();
     assert_eq!(one.len(), 2, "the free diagonal is used");
     assert!(one.iter().all(|t| t.contains(&1) && t.contains(&3)));
     edges.insert(key(1, 3), 2);
     assert!(
-        least_bending(&points, &[0, 1, 2, 3], &rim, &edges, &mut work)
+        least_bending(&points, &[0, 1, 2, 3], &rim, &edges, &mut work, &|| Ok(()))
             .unwrap()
             .is_empty()
     );
@@ -914,13 +914,24 @@ fn a_flat_rim_whose_inner_diagonal_is_taken_is_left_open() {
     let hole = [0, 1, 2, 3];
     let edges = HashMap::from([(key(1, 3), 2)]);
     let mut work = 0;
-    let fill = least_bending(&points, &hole, &HashMap::new(), &edges, &mut work).unwrap();
+    let fill = least_bending(&points, &hole, &HashMap::new(), &edges, &mut work, &|| {
+        Ok(())
+    })
+    .unwrap();
     assert!(folds_over_flat_rim(&points, &hole, &fill), "{fill:?}");
     assert!(by_ears(&points, &hole, &edges, &mut work, &|| Ok(()))
         .unwrap()
         .is_empty());
     // With the diagonal free, the fill takes it and lies inside the rim.
-    let fill = least_bending(&points, &hole, &HashMap::new(), &HashMap::new(), &mut work).unwrap();
+    let fill = least_bending(
+        &points,
+        &hole,
+        &HashMap::new(),
+        &HashMap::new(),
+        &mut work,
+        &|| Ok(()),
+    )
+    .unwrap();
     assert_eq!(fill.len(), 2);
     assert!(!folds_over_flat_rim(&points, &hole, &fill), "{fill:?}");
 }
@@ -1018,6 +1029,103 @@ fn a_small_flat_part_whose_facets_also_fold_is_kept_through_cleanup() {
         ),
         (15, 0, 0, 1)
     );
+}
+
+#[test]
+fn a_facet_s_own_corner_never_splits_it() {
+    // One open facet whose third corner lies 0.5 µm from the side across from it: the corner is
+    // the facet's own, so its sides are no second face along that side, and nothing is split.
+    let points = vec![[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [2.0, 0.0005, 0.0]];
+    let mut triangles = vec![[0, 1, 2]];
+    let mut work = 0;
+    assert_eq!(
+        split_at_corners(&points, &mut triangles, &mut work, &|| Ok(())),
+        Ok(0)
+    );
+    assert_eq!(triangles, vec![[0, 1, 2]]);
+}
+
+#[test]
+fn the_search_for_the_least_bending_fill_is_held_to_cancel() {
+    // A rim of 100 corners on a circle: the search weighs about 160,000 candidate facets, and
+    // Cancel is polled as it goes.
+    let n = 100u32;
+    let points: Vec<V3> = (0..n)
+        .map(|i| {
+            let a = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+            [det::cos(a) * 10.0, det::sin(a) * 10.0, 0.0]
+        })
+        .collect();
+    let hole: Vec<u32> = (0..n).collect();
+    let mut work = 0;
+    assert_eq!(
+        least_bending(
+            &points,
+            &hole,
+            &HashMap::new(),
+            &HashMap::new(),
+            &mut work,
+            &|| { Err(RepairError::Cancelled) }
+        ),
+        Err(RepairError::Cancelled)
+    );
+    let mut work = 0;
+    let fill = least_bending(
+        &points,
+        &hole,
+        &HashMap::new(),
+        &HashMap::new(),
+        &mut work,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(fill.len(), 98);
+}
+
+#[test]
+fn a_merge_of_corners_that_would_erase_a_closed_needle_is_undone() {
+    // The closed needle of `a_needle_whose_collapse_would_double_a_facet_stays`, beside a closed
+    // box: merging the needle's two close corners would leave one facet twice, both copies
+    // dropped, and the needle gone while the box still closes. The needle stays.
+    let mut points = vec![
+        [0.0, 0.0, 0.0],
+        [0.005, 0.0, 0.0],
+        [1.0, 0.001, 0.0],
+        [0.0, 1.0, 1.0],
+    ];
+    let mut triangles = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    if volume(&points, &triangles) < 0.0 {
+        for t in &mut triangles {
+            t.swap(1, 2);
+        }
+    }
+    let needle = volume(&points, &triangles);
+    let (box_points, box_triangles) = cuboid([10.0; 3], [20.0; 3]);
+    points.extend(box_points);
+    triangles.extend(box_triangles.iter().map(|t| t.map(|i| i + 4)));
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0 + needle, 1e-9);
+    assert_eq!(r.mesh.triangles.len(), 16, "{:?}", r.report);
+}
+
+#[test]
+fn two_caps_in_one_round_never_share_a_diagonal() {
+    // Two slivers, A-B-C and E-F-C, whose corner C lies 0.05 µm from both AB and EF, each with
+    // a neighbour across its long side that ends at D: both caps would take the diagonal C-D.
+    // Only one may, so no edge gets more than two facets.
+    let points = vec![
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [1.0, 0.00005, 0.0],
+        [1.0, -1.0, 0.5],
+        [1.0, 0.0001, -1.0],
+        [1.0, 0.0001, 1.0],
+    ];
+    let mut tris = vec![[0, 1, 2], [1, 0, 3], [4, 5, 2], [5, 4, 3]];
+    let mut reach = vec![0.0; points.len()];
+    let mut dropped = 0;
+    remove_slivers(&points, &mut tris, &mut reach, &mut dropped);
+    assert!(edge_uses(&tris).values().all(|n| *n <= 2), "{tris:?}");
 }
 
 #[test]
@@ -1166,14 +1274,16 @@ fn zz_real_file() {
     );
     if ascii {
         let text = String::from_utf8_lossy(&bytes);
-        for line in text.lines() {
+        for (number, line) in text.lines().enumerate() {
             let l = line.trim();
             if let Some(rest) = l.strip_prefix("vertex") {
-                let v: Vec<f64> = rest
-                    .split_whitespace()
-                    .map(|x| x.parse().unwrap())
-                    .collect();
-                soup.push([v[0], v[1], v[2]]);
+                // A parse error, not a repair refusal: exactly three numbers, or the file and
+                // line are named.
+                let v: Result<Vec<f64>, _> = rest.split_whitespace().map(str::parse).collect();
+                match v.as_deref() {
+                    Ok(&[x, y, z]) => soup.push([x, y, z]),
+                    _ => panic!("{path}:{}: a vertex needs three numbers: {l:?}", number + 1),
+                }
             }
         }
     } else {
