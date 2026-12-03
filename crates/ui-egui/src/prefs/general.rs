@@ -149,6 +149,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
             link_folders(app, ui);
+            saved_model_compression_row(app, ui, labels);
             ui.horizontal(|ui| {
                 let (single, tip) = (tr!(app, "ui.slicer_single_instance").to_string(), tr!(app, "ui.slicer_single_instance_tip").to_string());
                 let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
@@ -336,4 +337,38 @@ fn link_folders(app: &mut SolveApp, ui: &mut egui::Ui) {
     if clear.clicked() {
         app.preferences.linked_file_folders.clear();
     }
+}
+
+/// "Saved model compression": how hard a save compresses the saved model (#19988). An
+/// organization's `SavedModelCompression` policy sets it; a pick in the locked row changes nothing.
+fn saved_model_compression_row(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
+    let t = Tokens::get();
+    let locked = app.policy.locks("saved_model_compression");
+    // The label and its help icon are wider than the page's label column: this row's is wider,
+    // so the label is not cut short.
+    ui_kit::settings_form(ui, labels + t.space_24 * 2.0, |ui| {
+        ui_kit::settings_row_help(ui, tr!(app, "prefs.saved_model_compression"), tr!(app, "prefs.saved_model_compression_tip"), |ui| {
+            crate::policy::row(ui, locked, |ui| {
+                ui_kit::settings_control_width(ui, t.space_24 * 8.0 + t.space_8, |ui| {
+                    let all = SavedModelCompression::ALL;
+                    let mut selected = all.iter().position(|c| *c == app.preferences.saved_model_compression).unwrap_or(1);
+                    let options = [
+                        tr!(app, "prefs.saved_model_compression.fastest"),
+                        tr!(app, "prefs.saved_model_compression.balanced"),
+                        tr!(app, "prefs.saved_model_compression.smallest"),
+                    ];
+                    let response = ui_kit::dropdown(ui, "pref_saved_model_compression", &mut selected, &options);
+                    crate::scenario::publish_target("prefs:saved_model_compression", response.rect);
+                    for (choice, option) in all.iter().zip(options) {
+                        if let Some(rect) = crate::scenario::rect_of(&format!("dialog:{}:{option}", tr!(app, "prefs.saved_model_compression"))) {
+                            crate::scenario::publish_target(&format!("dialog:list:{}", choice.label_id()), rect);
+                        }
+                    }
+                    if let Some(choice) = all.get(selected).filter(|_| !locked) {
+                        app.preferences.saved_model_compression = *choice;
+                    }
+                });
+            });
+        });
+    });
 }

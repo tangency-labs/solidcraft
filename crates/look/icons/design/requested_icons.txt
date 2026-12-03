@@ -167,6 +167,7 @@ export	false
 export_tray	false
 extend	false
 extrude	false
+extrude_cut	false
 eye	false
 fastener	false
 feature_group	false
@@ -290,6 +291,7 @@ prefs_graphics	false
 prefs_layout	false
 prefs_mouse3d	false
 prefs_navigation	false
+prefs_pen	false
 prefs_plugins	false
 prefs_shortcuts	false
 prefs_sketch	false
@@ -427,13 +429,10 @@ update	false
 warning	false
 web	false
 weld	false
-weld_both_sides	false
 weld_face_concave	false
 weld_face_convex	false
 weld_face_flat	false
 weld_flag_tack	false
-weld_new_bead	false
-weld_tangent_chain	false
 weld_type_fillet	false
 weld_type_groove	false
 weld_type_spot	false

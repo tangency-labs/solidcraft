@@ -225,18 +225,46 @@ impl<'a> Faces<'a> {
         matches!(self.surf(f), Some(Surf::Plane { .. }))
     }
 
-    /// Do faces `a` and `b` lie on one surface: the same analytic surface, or the very same
-    /// free-form surface record (pieces cut from one surface)?
+    /// Do faces `a` and `b` lie on one surface: the same analytic surface, the same surface of
+    /// revolution, or the very same free-form surface record (pieces cut from one surface)?
     fn same(&self, a: usize, b: usize) -> bool {
         match (self.surf(a), self.surf(b)) {
             (Some(x), Some(y)) => x.same(y, self.tol),
             (None, None) => match &self.shape {
                 Shape::Record(r) => match (r.faces.get(a), r.faces.get(b)) {
-                    (Some(x), Some(y)) => x.surface == y.surface,
+                    (Some(x), Some(y)) => {
+                        x.surface == y.surface
+                            || matches!(
+                                (&x.surface, &y.surface),
+                                (
+                                    solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
+                                    solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
+                                )
+                            ) && match (crate::offset::record_face_sense(r, a), crate::offset::record_face_sense(r, b)) {
+                                (Some(sa), Some(sb)) => {
+                                    solidcore_ops::face_surface::same_revolution(&x.surface, sa, &y.surface, sb, self.tol).unwrap_or(false)
+                                }
+                                _ => false,
+                            }
+                    }
                     _ => false,
                 },
                 Shape::Held(h) => match (h.exact(a), h.exact(b)) {
-                    (Some(x), Some(y)) => x.surface == y.surface,
+                    (Some(x), Some(y)) => {
+                        x.surface == y.surface
+                            || matches!(
+                                (&x.surface, &y.surface),
+                                (
+                                    solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
+                                    solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
+                                )
+                            ) && match (h.body.face_sense(a), h.body.face_sense(b)) {
+                                (Some(sa), Some(sb)) => {
+                                    solidcore_ops::face_surface::same_revolution(&x.surface, sa, &y.surface, sb, self.tol).unwrap_or(false)
+                                }
+                                _ => false,
+                            }
+                    }
                     _ => false,
                 },
             },

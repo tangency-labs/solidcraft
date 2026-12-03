@@ -45,10 +45,18 @@ pub enum PanelRefusal {
     ConeApex,
     /// A cut drawn on a panel the flat has no place for.
     CutUnplaced,
-    /// A line across both of a cone's parameters that more cubic pieces than a flat takes would
-    /// be needed to follow within its distance (a panel far past any sheet's size): refused
-    /// rather than followed less closely.
+    /// A curve on a cone, other than a ruling or a circle round its axis, that no pieces the flat
+    /// takes are proved to follow within its distance (a panel far past any sheet's size):
+    /// refused rather than followed less closely.
     ConeSpiral,
+    /// A number of the panel (its radius, its half angle, a point of its region) that is not
+    /// finite.
+    NotFinite,
+    /// A panel the kernel's chart refuses for a reason none of the others names: a segment of its
+    /// region the chart cannot read (an arc past two turns, a Bézier of no degree, a weight not
+    /// above 0), or a refusal no plane, roll or cone should meet, reported rather than laid
+    /// wrong.
+    ChartRefused,
 }
 
 /// Why a joint is not laid out.

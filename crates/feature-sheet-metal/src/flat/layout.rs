@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use super::chart::{Flatten, arc_as_conics};
+use super::chart::Flatten;
 use super::fold::Wrap;
 use super::{
     Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, FlatPanel, Joint, JointKind, JointRefusal, Lap, Mismatch, Panel, PanelRefusal,
@@ -18,6 +18,7 @@ use cad_values::{Loop2, Region2, Seg2};
 use cad_values::{Vec2, Vec3};
 use solidcore_record::brep::{Curve, Frame};
 use solidcraft_kernel::developables as hermite;
+use solidcraft_kernel::profiles::seg_spans;
 use solidcraft_math::Box2;
 use solidcraft_math::prelude::*;
 
@@ -143,8 +144,9 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
     for (j, joint) in sheet.joints.iter().enumerate() {
         let moved = |a: &Anchor| -> Result<Anchor, Refusal> {
             let map = maps.get(a.panel).ok_or(Refusal::NoPanel(a.panel))?;
-            let dir = map.dir(a.origin, a.dir).ok_or(Refusal::Joint { joint: j, why: JointRefusal::NoDirection })?;
-            Ok(Anchor { panel: a.panel, origin: map.point(a.origin), dir })
+            let unlaid = |why| Refusal::Panel { panel: a.panel, why };
+            let dir = map.dir(a.origin, a.dir).map_err(unlaid)?.ok_or(Refusal::Joint { joint: j, why: JointRefusal::NoDirection })?;
+            Ok(Anchor { panel: a.panel, origin: map.point(a.origin).map_err(unlaid)?, dir })
         };
         neutral.joints.push(Joint { a: moved(&joint.a)?, b: moved(&joint.b)?, kind: joint.kind.clone() });
     }
@@ -537,7 +539,8 @@ fn rip_bands(sheet: &Sheet, maps: &[Flatten], j: usize, joint: &Joint, rip: &Rip
             return Err(off());
         };
         let middle = if edge.len() == 2 { first.lerp(*last, 0.5) } else { edge.get(edge.len() / 2).copied().unwrap_or(*first) };
-        let (ends, middle) = ([map.point(*first), map.point(*last)], map.point(middle));
+        let unlaid = |why| Refusal::Panel { panel, why };
+        let (ends, middle) = ([map.point(*first).map_err(unlaid)?, map.point(*last).map_err(unlaid)?], map.point(middle).map_err(unlaid)?);
         // A plane's chart is its neutral chart.
         let curve = if side > 0.0 { &rip.curves.0 } else { &rip.curves.1 };
         let even = depth.first().filter(|d0| depth.iter().all(|d| (*d - **d0).abs() <= RIP_TOL));
@@ -574,7 +577,7 @@ fn rip_bands(sheet: &Sheet, maps: &[Flatten], j: usize, joint: &Joint, rip: &Rip
             if !(length > 0.0) {
                 return Err(off());
             }
-            inner.push(map.point(*q + square * (*d / length)));
+            inner.push(map.point(*q + square * (*d / length)).map_err(unlaid)?);
         }
         *slot = Some(RipBand { inner: curve_through(&inner), ends, middle });
     }
@@ -1081,20 +1084,12 @@ fn line_meetings(a: Vec2, b: Vec2, s: &Seg2) -> Vec<(f64, f64)> {
     out
 }
 
-/// A segment's Bézier spans as homogeneous points `(x·w, y·w, w)`, in the order it runs: a
-/// line one span of degree 1, an arc its rational quadratic pieces of at most a quarter turn each
-/// ([`arc_as_conics`]), any other curve its own control points.
+/// A segment's Bézier spans as homogeneous points `(x·w, y·w, w)`, in the order it runs
+/// (the kernel's: an arc's are rational quadratics of at most a quarter turn each). A segment
+/// the kernel's profile cannot read (an arc past two turns, a Bézier of no degree) has none, and
+/// meets nothing.
 fn spans(s: &Seg2) -> Vec<Vec<[f64; 3]>> {
-    let h = |p: Vec2, w: f64| [p.x * w, p.y * w, w];
-    match *s {
-        Seg2::Line { a, b } => vec![vec![h(a, 1.0), h(b, 1.0)]],
-        Seg2::Arc { center, radius, start, sweep } => arc_as_conics(center, radius, start, sweep).iter().flat_map(spans).collect(),
-        Seg2::Cubic { p0, p1, p2, p3 } => {
-            vec![vec![h(p0, 1.0), h(p1, 1.0), h(p2, 1.0), h(p3, 1.0)]]
-        }
-        Seg2::Conic { a, apex, b, w } => vec![vec![h(a, 1.0), h(apex, w), h(b, 1.0)]],
-        Seg2::Bezier { n, p } => vec![p.iter().take(usize::from(n) + 1).map(|q| h(*q, 1.0)).collect()],
-    }
+    seg_spans(s).unwrap_or_default()
 }
 
 /// The parameter on `s` of its point `at`, `x` along its span `k` (see [`spans`]): the span's own
