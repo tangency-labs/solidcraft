@@ -929,8 +929,10 @@ fn schema_text<'a>(entry: &'a solidcraft_engine::plugin::Entry, key: &str) -> Op
     entry.input_schema.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
 }
 
-fn command_description<'a>(plugin: &'a Listed, name: &str) -> &'a str {
-    plugin.entries.iter().find(|entry| entry.name == name).and_then(|entry| schema_text(entry, "description")).unwrap_or(plugin.description.as_str())
+/// The entry's own description from its schema; none without one (the plugin's description is
+/// shown in Preferences › Plugins, not in its dialogs, #23388).
+fn command_description<'a>(plugin: &'a Listed, name: &str) -> Option<&'a str> {
+    plugin.entries.iter().find(|entry| entry.name == name).and_then(|entry| schema_text(entry, "description"))
 }
 
 /// The name of the entry's first slot of `kind` (`menu` or `ribbon`).
@@ -1020,6 +1022,15 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
     }
     let mut buttons = Vec::new();
     for plugin in app.plugin_menu.listed.iter().filter(|p| shown(app, p)) {
+        // A live-screen plugin's button opens its screen's menu (on Face, Stop).
+        if let Some(spec) = &plugin.screen {
+            buttons.push(RibbonButton {
+                id: format!("{RIBBON_GROUP_PREFIX}{}:{SCREEN_GROUP}", plugin.id),
+                label: spec.title.clone(),
+                name: format!("{}: {}", plugin.name, spec.title),
+                icon: crate::plugin_images::GENERIC.to_owned(),
+            });
+        }
         for (index, group) in plugin.ribbon_groups.iter().enumerate() {
             let icon = group.icon.as_ref().and_then(|path| plugin.images.get(path)).map_or(crate::plugin_images::GENERIC, String::as_str);
             buttons.push(RibbonButton {
@@ -1055,8 +1066,24 @@ fn ribbon_group<'a>(app: &'a SolveApp, id: &str) -> Option<(usize, &'a solidcraf
     Some((p, plugin.ribbon_groups.get(index)?))
 }
 
+/// The group id suffix of a live-screen plugin's ribbon button.
+const SCREEN_GROUP: &str = "screen";
+
+/// The listed plugin a live-screen group button `id` opens, if it is still there and shown.
+fn screen_group(app: &SolveApp, id: &str) -> Option<usize> {
+    let (plugin, group) = id.strip_prefix(RIBBON_GROUP_PREFIX)?.split_once(':')?;
+    (group == SCREEN_GROUP).then_some(())?;
+    app.plugin_menu.listed.iter().position(|p| p.id == plugin && p.screen.is_some() && shown(app, p))
+}
+
 /// The group's rows reuse the Plugins menu actions and dialog path, in declared order.
 fn ribbon_group_rows(app: &SolveApp, id: &str) -> Vec<crate::ui_kit::Item> {
+    if let Some(p) = screen_group(app, id)
+        && let Some(plugin) = app.plugin_menu.listed.get(p)
+        && let Some(spec) = &plugin.screen
+    {
+        return crate::plugin_screens::menu_rows(app, p, spec, &plugin.id);
+    }
     let Some((p, group)) = ribbon_group(app, id) else { return Vec::new() };
     let Some(plugin) = app.plugin_menu.listed.get(p) else { return Vec::new() };
     group
@@ -1074,7 +1101,7 @@ pub(crate) fn toggle_ribbon_group(app: &mut SolveApp, ctx: &egui::Context, id: &
     if !id.starts_with(RIBBON_GROUP_PREFIX) {
         return false;
     }
-    if ribbon_group(app, id).is_none() {
+    if ribbon_group(app, id).is_none() && screen_group(app, id).is_none() {
         return true;
     }
     let state = &mut app.plugin_menu;
@@ -1137,7 +1164,7 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         Item::action(LAST_REPORT, tr!(app, "ui.plugin_menu_last_report"), "").on_if(app.import_report.is_some()),
         Item::sep(),
     ];
-    if app.plugin_menu.listed.iter().all(|plugin| plugin.entries.is_empty()) {
+    if app.plugin_menu.listed.iter().all(|plugin| plugin.entries.is_empty() && plugin.screen.is_none()) {
         rows.push(Item::action("empty", tr!(app, "ui.plugin_menu_empty"), "").on_if(false));
     } else if !app.plugin_menu.listed.iter().any(|p| shown(app, p)) {
         rows.push(Item::action("empty", tr!(app, "ui.plugin_menu_all_off"), "").on_if(false));
@@ -1145,6 +1172,12 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     // A plugin turned off in Preferences › Plugins is left out; the others keep their index.
     // Entries only a docked panel runs are left out (`listed_in_menus`), and so is a plugin that
     // has no other entry.
+    // A live-screen plugin (`screen@0.1`) has no entries: its rows start and stop its screen.
+    for (p, plugin) in app.plugin_menu.listed.iter().enumerate().filter(|(_, p)| shown(app, p)) {
+        if let Some(spec) = &plugin.screen {
+            rows.push(Item::submenu(&format!("plugin:{p}"), &plugin.name, "", crate::plugin_screens::menu_rows(app, p, spec, &plugin.id)));
+        }
+    }
     for (p, plugin) in app.plugin_menu.listed.iter().enumerate().filter(|(_, p)| shown(app, p) && !p.entries.is_empty()) {
         let row = |e: usize, entry: &solidcraft_engine::plugin::Entry| {
             // Keep the menu's unillustrated rows for entries without an annotation.
@@ -1276,6 +1309,9 @@ pub(crate) fn adopt(app: &mut SolveApp, plugins: &[Listed]) {
 
 /// Run the Plugins menu's row `id` (from the menu or the File submenu).
 pub(crate) fn choose(app: &mut SolveApp, id: &str) {
+    if crate::plugin_screens::choose(app, id) {
+        return;
+    }
     if id == INSTALL {
         install_plugin_action(app);
         return;
@@ -1412,6 +1448,9 @@ pub(crate) struct EntryDialog {
     pub(crate) read: bool,
     /// A long job: never previewed, since a preview would run it whole on every change.
     pub(crate) job: bool,
+    /// The entry's schema says `"x-solidcraft-preview": false`: its result is not in the design,
+    /// so the dialog has no Preview box and runs nothing until Run.
+    pub(crate) no_preview: bool,
     /// The fields, or `None` when the schema needs the agent or the CLI.
     pub(crate) fields: Option<Vec<(Field, Input)>>,
     pub(crate) running: Option<Running>,
@@ -1785,6 +1824,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
         pending: None,
         note: false,
     });
+    let no_preview = !entry.offers_preview();
     app.plugin_menu.dialogs.push(EntryDialog {
         id,
         label: command_title(&plugin, entry),
@@ -1792,6 +1832,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
         entry: entry.name.clone(),
         read: entry.effect == solidcraft_engine::plugin::Effect::Read,
         job: entry.job,
+        no_preview,
         fields,
         plugin,
         session: app.session.uid,
@@ -1815,7 +1856,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
         replace_existing: false,
         picked_on: prefilled.then(|| app.session.doc.clone()),
         picks_cleared: false,
-        preview: true,
+        preview: !no_preview,
         form_guard: None,
         changed: false,
         revalidated: false,
@@ -2591,7 +2632,7 @@ pub(crate) fn editing_dialog_open(app: &SolveApp) -> bool {
 
 /// The dialog the viewport previews, and the `plugin.run` it previews: the dialog picking in the
 /// viewport, else the most recently opened one, when it is a command that edits the design on
-/// this design and is not a long job, has Preview on, is not running and its fields make parameters. `None` while a
+/// this design and is not a long job or an entry that says it has no preview, has Preview on, is not running and its fields make parameters. `None` while a
 /// native tool is open: its own preview is the one shown.
 pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(String, Value)>)> {
     if app.dialog.as_ref().is_some_and(|d| !matches!(d.kind, crate::dialogs::Kind::PluginPick { .. })) {
@@ -2601,7 +2642,7 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
         Some(id) => app.plugin_menu.dialogs.iter().find(|d| d.id == id),
         None => app.plugin_menu.dialogs.iter().rev().find(|d| d.session == app.session.uid),
     }?;
-    if dialog.read || dialog.job || dialog.opens.is_some() || !dialog.preview || dialog.running.is_some() {
+    if dialog.read || dialog.job || dialog.no_preview || dialog.opens.is_some() || !dialog.preview || dialog.running.is_some() {
         return None;
     }
     let params = dialog.ready(app).ok()?;
@@ -3212,13 +3253,11 @@ fn body(
     let field_errors = dialog.form_guard.as_ref().map(|_| dialog.field_errors(app)).unwrap_or_default();
     let id = dialog.id;
     let plugin = &dialog.plugin;
-    let description = command_description(plugin, &dialog.entry);
-    let about = if description.is_empty() {
-        format!("{} {}", plugin.name, plugin.version)
-    } else {
-        format!("{} {} · {}", plugin.name, plugin.version, description)
-    };
-    ui_kit::text(ui, &about, ui_kit::Text::Note("plugin_about"));
+    // What this command is for, when its schema says so; the plugin's own name, version and
+    // description belong in Preferences › Plugins, not above every form (#23388).
+    if let Some(purpose) = command_description(plugin, &dialog.entry) {
+        ui_kit::text(ui, purpose, ui_kit::Text::Note("entry_description"));
+    }
     let missing = missing_groups(app, plugin);
     let other_design = dialog.session != app.session.uid;
     if other_design {
@@ -3318,7 +3357,7 @@ fn body(
         }
     }
     // Preview: a command that edits the design, as the native tools have it.
-    if !dialog.read && !dialog.job && dialog.opens.is_none() && dialog.fields.is_some() {
+    if !dialog.read && !dialog.job && !dialog.no_preview && dialog.opens.is_none() && dialog.fields.is_some() {
         ui.add_enabled_ui(editable, |ui| ui_kit::checkbox(ui, app.tr_label("Preview"), &mut dialog.preview));
     }
     if dialog.changed {

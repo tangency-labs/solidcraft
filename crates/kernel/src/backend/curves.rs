@@ -66,6 +66,21 @@ impl Curves for Solidcore {
         curve_fit::fit_spline_bounds(pieces, near).map_err(refused)
     }
 
+    fn curve_distance(&self, a: &Curve, b: &Curve) -> Result<f64, CurveRefused> {
+        curve_fit::curve_distance(a, b).map_err(refused)
+    }
+
+    fn rebuild_within(
+        &self,
+        curve: &Curve,
+        degree: usize,
+        tolerance: f64,
+        start: Option<[f64; 3]>,
+        end: Option<[f64; 3]>,
+    ) -> Result<(Curve, f64), CurveRefused> {
+        curve_fit::rebuild_within(curve, degree, tolerance, start, end).map_err(refused)
+    }
+
     fn fit_splines(&self, p: &[Vec2], periodic: bool, limit: usize) -> Result<Vec<PlanarSpline>, CurveRefused> {
         fit_projection::fit_splines(p, periodic, limit).map_err(refused)
     }
@@ -104,6 +119,11 @@ impl Curves for Solidcore {
 
     fn pcurve_eval(&self, c: &Curve2, t: f64) -> Option<[f64; 2]> {
         pcurve::eval(c, t)
+    }
+
+    fn curve_points(&self, curve: &Curve, ts: &[f64]) -> Option<Vec<Option<[f64; 3]>>> {
+        let exact = solidcore_ops::eval_curve::ExactCurve::new(curve).ok()?;
+        Some(ts.iter().map(|&t| exact.point(t)).collect())
     }
 
     fn seg_curve(&self, seg: &Seg2, plane: &Plane) -> Result<Option<Curve>, CurveRefused> {

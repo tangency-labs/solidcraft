@@ -287,8 +287,19 @@ impl Projected {
             }
             let origin = Origin::Edge(u32::try_from(i).map_err(|_| Refused::Work)?);
             for w in edge.windows(2) {
-                if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
-                    add(*a, *b, origin)?;
+                let &[a, b] = w else { continue };
+                let Some(kept) = placed.edge_clips.get(&i) else {
+                    add(a, b, origin)?;
+                    continue;
+                };
+                let height = |point: Vec3| (point - kept.origin).dot(kept.axis);
+                let (s, t) = (height(a), height(b));
+                let first = kept.kept.partition_point(|span| span[1] < s.min(t));
+                for &[lo, hi] in kept.kept.iter().skip(first).take_while(|span| span[0] <= s.max(t)) {
+                    let (mut start, mut end) = (0.0, 1.0);
+                    if clip(&mut start, &mut end, s - lo, t - lo) && clip(&mut start, &mut end, hi - s, hi - t) {
+                        add(a + (b - a) * start, a + (b - a) * end, origin)?;
+                    }
                 }
             }
         }
@@ -319,7 +330,15 @@ impl Projected {
                 let b = shared.mesh.positions.get(edge.vertices[1] as usize).ok_or("invalid silhouette")?;
                 let triangle = named.or_else(|| shared.incident.get(edge.start).copied());
                 let face = triangle.and_then(|t| shared.mesh.tri_face.get(t)).copied().unwrap_or(0);
-                add(*a, *b, Origin::Silhouette(face))?;
+                let origin = Origin::Silhouette(face);
+                if placed.silhouette_clips.is_empty() {
+                    add(*a, *b, origin)?;
+                } else {
+                    let ranges = placed.silhouette_clips.iter().fold(vec![[0.0, 1.0]], |ranges, clip| clip.remaining(*a, *b, ranges));
+                    for [lo, hi] in ranges {
+                        add(*a + (*b - *a) * lo, *a + (*b - *a) * hi, origin)?;
+                    }
+                }
             }
         }
         Ok(Self { nodes, segments: result })
@@ -732,6 +751,8 @@ mod tests {
             mesh: 0,
             transform: solidcraft_doc::IDENTITY,
             visibility: Vec::new(),
+            edge_clips: std::collections::BTreeMap::new(),
+            silhouette_clips: Vec::new(),
             tangent: Vec::new(),
             joins: Vec::new(),
             reference: false,
@@ -788,6 +809,8 @@ mod tests {
             placements.push(Placement {
                 mesh: 0,
                 transform,
+                edge_clips: Default::default(),
+                silhouette_clips: Vec::new(),
                 visibility: vec![true; mesh.edges.len()],
                 tangent: Vec::new(),
                 joins: Vec::new(),
@@ -851,6 +874,8 @@ mod tests {
             placements: vec![Placement {
                 mesh: 0,
                 transform: solidcraft_doc::IDENTITY,
+                edge_clips: Default::default(),
+                silhouette_clips: Vec::new(),
                 visibility: Vec::new(),
                 tangent: Vec::new(),
                 joins: Vec::new(),
@@ -896,6 +921,8 @@ mod tests {
             .map(|i| Placement {
                 mesh: 0,
                 transform: solidcraft_doc::rigid(Vec3::new((i % 10) as f64 * 20., (i / 10) as f64 * 20., 0.), Vec3::ZERO, Vec3::Z, 0.),
+                edge_clips: Default::default(),
+                silhouette_clips: Vec::new(),
                 visibility: vec![true; 4],
                 tangent: Vec::new(),
                 joins: Vec::new(),

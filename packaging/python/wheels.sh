@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # The Python wheel of the `solidcraft` client (python/, docs/python-api.md) and the CLI archives it
-# downloads (python/src/solidcraft/_download.py). The macOS, Linux and FreeBSD packages carry the
-# launcher as solidcraft-cli, so their package jobs write the real CLI alone and this script copies
-# those archives. Windows keeps the real CLI in its package: its archive is made from the portable
-# zip's signed solidcraft-cli.exe.
+# downloads (python/src/solidcraft/_download.py). Every desktop package carries the launcher as
+# solidcraft-cli, so the package jobs write the real CLI alone and this script copies those archives.
 #
 #   VERSION=<version> packaging/python/wheels.sh [ARTIFACTS] [OUT]
 #
@@ -11,7 +9,7 @@
 # archive each package job writes:
 #   solidcraft-cli-<version>-linux-<arch>.tar.gz
 #   solidcraft-cli-<version>-freebsd-x86_64.tar.gz
-#   solidcraft-<version>-windows-<arch>-portable.zip
+#   solidcraft-cli-<version>-windows-<arch>.zip
 # macOS needs none: solidcraft-cli-<version>-macos-universal.zip is already the notarized CLI alone.
 # OUT gets the archives and one py3-none-any wheel, which carries no binary. The bindings are
 # generated from the Linux x86_64 CLI, which runs here; every binary of one release has the same
@@ -28,14 +26,6 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
 xtask() { (cd "$ROOT" && cargo run -q --release -p xtask -- "$@"); }
-
-# cli_dir <name> <binary>: $WORK/<name>/ with the binary and the licence files, as the macOS CLI zip has.
-cli_dir() {
-  mkdir -p "$WORK/$1"
-  cp "$2" "$WORK/$1/"
-  chmod +x "$WORK/$1/$(basename "$2")"
-  cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$ROOT/NOTICE" "$ROOT/THIRD-PARTY-LICENSES.txt" "$WORK/$1/"
-}
 
 find_one() { # <dir> <file name>: the one file of that name below dir
   local found
@@ -63,13 +53,14 @@ done
 $generated || { echo "wheels.sh: the bindings were not generated" >&2; exit 1; }
 
 for arch in x64 x86 arm64; do
-  zip="$IN/solidcraft-$VERSION-windows-$arch-portable.zip"
+  zip="$IN/solidcraft-cli-$VERSION-windows-$arch.zip"
   [ -f "$zip" ] || { echo "wheels.sh: missing $zip" >&2; exit 1; }
+  # The real CLI, not the package's launcher (a launcher is a few hundred KB).
   mkdir -p "$WORK/pkg-windows-$arch"
   unzip -q "$zip" -d "$WORK/pkg-windows-$arch"
-  name="solidcraft-cli-$VERSION-windows-$arch"
-  cli_dir "$name" "$(find_one "$WORK/pkg-windows-$arch" solidcraft-cli.exe)"
-  (cd "$WORK" && zip -qr -9 "$OUT/$name.zip" "$name")
+  cli="$(find_one "$WORK/pkg-windows-$arch" solidcraft-cli.exe)"
+  [ "$(wc -c <"$cli")" -gt 10000000 ] || { echo "wheels.sh: $zip holds no real CLI" >&2; exit 1; }
+  cp "$zip" "$OUT/"
 done
 
 xtask python wheel --platform any --version "$VERSION" --out "$OUT"

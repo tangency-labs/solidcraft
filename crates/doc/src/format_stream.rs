@@ -47,6 +47,12 @@ pub(crate) fn validate_raw_streaming(s: &str) -> Result<()> {
                     "metadata" | "drawings" => {
                         map.next_value::<IgnoredAny>()?;
                     }
+                    "components" => {
+                        map.next_value_seed(ComponentsSeed { error: self.error, anchor_visited: &mut anchor_visited })?;
+                    }
+                    "links" => {
+                        map.next_value_seed(LinksSeed { error: self.error, anchor_visited: &mut anchor_visited })?;
+                    }
                     "user_materials" => {
                         map.next_value_seed(UserMaterialsSeed { error: self.error, anchor_visited: &mut anchor_visited })?;
                     }
@@ -213,6 +219,187 @@ fn check_slice_numbers_and_anchors(s: &str, depth: usize, check_anchors: bool, a
         return Err(err);
     }
     res.map_err(|e| DocError::Invalid(format!("damaged design: {e}")))
+}
+
+struct ComponentsSeed<'a> {
+    error: &'a mut Option<DocError>,
+    anchor_visited: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for ComponentsSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ComponentsSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("components array")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+        NumberDepthAnchorSeed { depth: 1, check_anchors: true, anchor_visited: self.anchor_visited, error: self.error }.visit_map(map)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        while seq
+            .next_element_seed(ObjectWithIgnoredFieldSeed {
+                ignored_key: "metadata",
+                depth: 2,
+                error: self.error,
+                anchor_visited: self.anchor_visited,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
+struct LinksSeed<'a> {
+    error: &'a mut Option<DocError>,
+    anchor_visited: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for LinksSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LinksSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("links map")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<(), A::Error> {
+        NumberDepthAnchorSeed { depth: 1, check_anchors: true, anchor_visited: self.anchor_visited, error: self.error }.visit_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        while map.next_key::<BorrowedKey<'de>>()?.is_some() {
+            map.next_value_seed(ObjectWithIgnoredFieldSeed {
+                ignored_key: "inherited_metadata",
+                depth: 2,
+                error: self.error,
+                anchor_visited: self.anchor_visited,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Streaming validator for an object entry whose opaque `Metadata` field (`ignored_key`) follows
+/// the same rules as top-level `metadata`, while every other field stays subject to depth,
+/// float-range and face-anchor checks.
+struct ObjectWithIgnoredFieldSeed<'a> {
+    ignored_key: &'static str,
+    depth: usize,
+    error: &'a mut Option<DocError>,
+    anchor_visited: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for ObjectWithIgnoredFieldSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ObjectWithIgnoredFieldSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("design entry object")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<(), A::Error> {
+        NumberDepthAnchorSeed { depth: self.depth, check_anchors: true, anchor_visited: self.anchor_visited, error: self.error }.visit_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+            if key.0.as_ref() == self.ignored_key {
+                map.next_value::<IgnoredAny>()?;
+            } else {
+                map.next_value_seed(NumberDepthAnchorSeed {
+                    depth: self.depth + 1,
+                    check_anchors: !skips_anchors(key.0.as_ref()),
+                    anchor_visited: self.anchor_visited,
+                    error: self.error,
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
 struct UserMaterialsSeed<'a> {
@@ -2758,7 +2945,7 @@ fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
                             "curve" => curve = Some(map.next_value_seed(BoundedIdSeed)?),
                             "side" => {
                                 let side = map.next_value::<BorrowedKey<'de>>()?;
-                                if !matches!(side.0.as_ref(), "inside" | "outside" | "left" | "right") {
+                                if !matches!(side.0.as_ref(), "inside" | "outside" | "left" | "right" | "both") {
                                     return Err(de::Error::custom("invalid curve side"));
                                 }
                                 side_ok = true;
