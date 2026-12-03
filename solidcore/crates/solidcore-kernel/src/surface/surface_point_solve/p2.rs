@@ -2918,4 +2918,110 @@ mod tests {
             assert!(nearest < 1e-9, "u {u}: {nearest}");
         }
     }
+
+    /// The outline of #24997's part: a closed clamped cubic of eight Bezier spans (its seam at
+    /// (30, 0)), extruded 25 along z.
+    fn closed_outline_extrusion() -> Surface {
+        let outline: [[f64; 2]; 25] = [
+            [30.0, 0.0],
+            [30.673825483413076, 5.32064353123241],
+            [27.23978185386842, 11.828872446190253],
+            [22.7, 15.1],
+            [16.50571183334128, 19.563277609017522],
+            [8.252855916670642, 18.0],
+            [0.0, 18.0],
+            [-8.252855916670642, 18.0],
+            [-16.50571183334128, 19.563277609017522],
+            [-22.7, 15.1],
+            [-27.23978185386842, 11.828872446190253],
+            [-30.673825483413076, 5.32064353123241],
+            [-30.0, 0.0],
+            [-29.330500117178946, -5.286487834579224],
+            [-24.60570250002315, -9.400588676408523],
+            [-19.7, -13.1],
+            [-13.336278602242025, -17.898909636068662],
+            [-6.668139301121012, -22.0],
+            [0.0, -22.0],
+            [6.668139301121012, -22.0],
+            [13.336278602242025, -17.898909636068662],
+            [19.7, -13.1],
+            [24.60570250002315, -9.400588676408523],
+            [29.330500117178946, -5.286487834579224],
+            [30.0, 0.0],
+        ];
+        let rows: Vec<Vec<CPoint>> = outline
+            .iter()
+            .map(|p| {
+                [0.0, 25.0]
+                    .into_iter()
+                    .map(|z| CPoint::from_point(Point3::new(p[0], p[1], z)))
+                    .collect()
+            })
+            .collect();
+        let inner: [f64; 7] = [
+            1.0,
+            2.3644462148286856,
+            3.7288924296573707,
+            4.72889242965737,
+            5.72247296245332,
+            7.011354564409313,
+            8.300236166365305,
+        ];
+        let u: Vec<f64> = [
+            vec![0.0; 4],
+            inner.iter().flat_map(|&x| [x; 3]).collect(),
+            vec![9.293816699161257; 4],
+        ]
+        .concat();
+        Surface::from(
+            BSplineSurface::from_data(
+                24,
+                1,
+                3,
+                1,
+                u.len() - 1,
+                3,
+                &rows,
+                &u,
+                &[0.0, 0.0, 25.0, 25.0],
+            )
+            .unwrap(),
+        )
+    }
+
+    /// #24997: a fillet drops onto its face over the face's domain extended past its ends. Past
+    /// the seam of a closed clamped outline the extension curves back into the material, and a
+    /// point 0.74 inside the rim near the seam lies 0.648 from it there (u -0.223). The net's
+    /// extra starts (#22991) must not trade the face's own foot (u 9.075) for that one.
+    #[test]
+    fn a_drop_onto_a_face_keeps_its_foot_over_a_nearer_extension_past_the_seam() {
+        let k = Kernel::default();
+        let s = closed_outline_extrusion();
+        let natural = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let extended = Extent2d::from_points(
+            natural.min() - Vec2::new(1.0, 5.0),
+            natural.max() + Vec2::new(1.0, 5.0),
+        );
+        let q = Point3::new(28.34122083966302, -3.011142800628438, 12.0);
+        // the extension's minimum is there and nearer than the face
+        let past = Point2::new(-0.223_252_126_830_970_7, 12.0);
+        let on_extension = s.evaluate_point(&k, past).unwrap().distance(q);
+        assert!(on_extension < 0.65, "{on_extension}");
+        let drop = s
+            .drop_point::<crate::surface::surface::p4::NoObject>(
+                &k,
+                q,
+                &extended,
+                &crate::surface::surface::p5::DropPointOptions::default(),
+            )
+            .unwrap();
+        assert!(drop.success);
+        let uv = drop.result_uv;
+        let d = s.evaluate_point(&k, uv).unwrap().distance(q);
+        assert!(
+            natural.contains_point(uv, 1e-9),
+            "foot {uv:?} off the face, {d} away"
+        );
+        assert!((d - 0.740_083_445).abs() < 1e-6, "foot {uv:?}: {d}");
+    }
 }
