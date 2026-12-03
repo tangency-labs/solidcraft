@@ -2352,6 +2352,18 @@ impl ModelState {
         self.bodies.iter().find(|b| b.name == name)
     }
 
+    /// Update the names of an already placed body's copies after a name-only edit. The caller
+    /// has checked that the placement and geometry still agree with the renamed definition.
+    pub fn follow_body_rename(&mut self, names: &BTreeMap<String, String>, definition: &ModelBody) {
+        for body in &mut self.bodies {
+            if let Some(name) = names.get(&body.name) {
+                body.name.clone_from(name);
+                body.source_name = Some(definition.definition_name().to_owned());
+                body.names = crate::naming::NameCell::same(definition);
+            }
+        }
+    }
+
     /// The frame member whose body is the body called `name` now. A member's record stays when a
     /// later feature removes its body, and another body can take the name; it counts only while
     /// the body of that name is the one its feature made.

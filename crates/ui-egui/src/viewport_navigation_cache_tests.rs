@@ -27,6 +27,30 @@ fn frame_events(app: &mut SolveApp, ctx: &egui::Context, events: Vec<egui::Event
 }
 
 #[test]
+fn body_rename_reuses_the_published_model_scene() {
+    let ctx = crate::fonts::test_context();
+    let mut app = app();
+    app.run("component.create", json!({"name": "Support"})).unwrap();
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]})).unwrap();
+    frame(&mut app, &ctx);
+    let builds = app.viewport.scenes_built;
+    assert!(builds > 0);
+    let slots = app.viewport.palette.lock().unwrap().slots("Body1").unwrap();
+    let mesh = app.session.world_state().unwrap().body("Body1").unwrap().mesh();
+
+    for (command, params, name) in
+        [("body.rename", json!({"body": "Body1", "name": "Panel"}), "Panel"), ("edit.undo", json!({}), "Body1"), ("edit.redo", json!({}), "Panel")]
+    {
+        app.run(command, params).unwrap();
+        frame(&mut app, &ctx);
+        assert_eq!(app.viewport.scenes_built, builds, "{command} rebuilt the model scene");
+        assert_eq!(app.viewport.palette.lock().unwrap().slots(name), Some(slots));
+        assert!(app.viewport.body_lines.lock().unwrap().contains_key(name));
+        assert!(std::sync::Arc::ptr_eq(&app.session.world_state().unwrap().body(name).unwrap().mesh(), &mesh));
+    }
+}
+
+#[test]
 fn face_hover_and_clicks_follow_device_rotation_on_each_axis() {
     use crate::space_mouse::{DeviceMotion, Motion};
     for rotation in [[0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]] {
