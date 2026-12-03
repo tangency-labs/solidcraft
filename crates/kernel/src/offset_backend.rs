@@ -32,7 +32,7 @@ fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
 /// The error for SMLib's refusal of `op`, in the words of the operation; `wall` is its wall's
 /// thickness, where it has one.
 fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
-    match e {
+    crate::failure::translated(e, |e| match e {
         // Offset Face has no wall: what it moves in is the picked face.
         SmError::NoRoom if op == "offset faces" => {
             KernelError::Invalid(format!("{op}: the face moves in too far: it leaves no room inside the body"))
@@ -52,10 +52,7 @@ fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
              which the {op} does not build; move the feature clear of the edge"
         )),
         // solidcore's one construction: a face curves tighter than the wall is thick.
-        SmError::WallFolds { largest } => {
-            let largest = largest.map(|w| format!("; the largest wall that works is {} mm", crate::blend::trimmed_mm(w))).unwrap_or_default();
-            KernelError::Invalid(format!("{op}: the wall is thicker than a face curves, so the face's offset would fold{largest}"))
-        }
+        SmError::WallFolds { largest } => KernelError::WallFolds { op: op.to_string(), largest },
         // A face the drafted face runs into without meeting it, a hole's wall near the side
         // (#19686): the draft trims only the faces around the drafted one.
         SmError::DraftCutsThrough { at: [x, y, z], depth } => KernelError::Invalid(format!(
@@ -86,7 +83,7 @@ fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         }
         SmError::NoEffect => KernelError::Failed(format!("SMLib made no change: the {op} reported success but moved no face onto its new surface")),
         e => failed(op, "operation", e),
-    }
+    })
 }
 
 /// How far a selection point may be from the face it picks: the kernel's own picking reach.
@@ -139,11 +136,14 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     let step = crate::validation::step();
     let (body, or) = body_from_smlib_ordered(&r)?;
     if step == Step::Check
-        && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.record())?
+        && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())?
     {
-        let input = sb.check(CheckLevel::All).is_ok_and(|c| !c.is_valid());
-        let what = if input { "SMLib's check refuses the result (the body already fails it)" } else { "SMLib's check refuses the result" };
-        return Err(failed(name, what, detail));
+        let input = sb.check(CheckLevel::All);
+        if !crate::validation::inherited(&detail, std::slice::from_ref(&input)) {
+            let input = input.is_ok_and(|c| !c.is_valid());
+            let what = if input { "SMLib's check refuses the result (the body already fails it)" } else { "SMLib's check refuses the result" };
+            return Err(failed(name, what, detail));
+        }
     }
     let history = match (ob, or) {
         (Some(ob), Some(or)) => r.history().map_err(|e| failed(name, "history", e))?.history(&[ob], &or).map(Some).unwrap_or_else(|e| {
@@ -156,35 +156,75 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     Ok((body, history))
 }
 
-/// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the faces under the
-/// points `open` (the face of the nearest triangle) and the faces
-/// on the same surface joined to them: a round wall stored in pieces (a hole's two halves) opens
-/// whole. SMLib is given one point inside each, never the pick itself, which may lie on the
-/// line between two pieces.
+/// Resolve the original picks against the trimmed faces and carry their indices into SMLib.
+/// A round wall stored in pieces opens whole, including when the pick falls on its seam.
+fn shell_open_faces(b: &Body, sb: &Brep, order: Option<&Order>, open: &[Vec3]) -> Result<Vec<usize>> {
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    // An import that re-shared topology can have different numbering. Pick on its own
+    // canonical record in that case, preserving intentional Split Face boundaries.
+    let canonical;
+    let (body, order) = match order {
+        Some(order) => (b, order),
+        None => {
+            let probe = sb.try_clone().map_err(|e| failed("shell", "copy for face order", e))?;
+            let (record, order) = probe.to_native_ordered().map_err(|e| failed("shell", "face order", e))?;
+            canonical = (Body::from_smlib_record(record)?.with_split_lines(b.splits.clone()), order);
+            (&canonical.0, &canonical.1)
+        }
+    };
+    let reach = exact_pick_reach(b);
+    let mut picked = Vec::new();
+    for &p in open {
+        let face = body.face_within(p, reach)?.ok_or_else(|| KernelError::Invalid(format!("no face at {p}")))?;
+        if !picked.contains(&face) {
+            picked.push(face);
+        }
+    }
+    let mut opened = crate::offset::with_same_surface(body, &picked);
+    if !order.faces.is_empty() {
+        for face in &mut opened {
+            *face = order.faces.iter().position(|f| f == face).ok_or_else(|| KernelError::Failed("shell: missing selected face".into()))?;
+        }
+    }
+    Ok(opened)
+}
+
+/// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the selected faces.
 pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
-    let picked = faces_under(b, open)?;
-    let opened = crate::offset::with_same_surface(b, &picked);
-    let tol = pick_tolerance(b);
-    let pts = points(&face_points(b, &opened)?);
+    b.require_brep("shell")?;
+    let (sb, order) = smlib_body_ordered(b)?;
+    let opened = shell_open_faces(b, &sb, order.as_ref(), open)?;
+    let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     let seen = std::cell::RefCell::new(None);
+    // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
+    // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
+    // wall the refusal names does build. The kernel's shell gives its result by the topology test
+    // alone (the plain call's contract), so this check is the one the result gets.
     let attempt = |t: f64| {
-        run("shell", b, Some(t), |s| {
-            s.shell(&pts, tol, -t).inspect_err(|e| {
+        crate::validation::validating(crate::Validation::EachStep, || {
+            let result = tagged.shell_faces(&opened, -t).map_err(|e| {
                 *seen.borrow_mut() = Some(e.clone());
-            })
+                refused("shell", Some(t), e)
+            })?;
+            finish_run("shell", b, &sb, order.clone(), result)
         })
+        .0
     };
     let (r, h) = match attempt(thickness) {
         Ok(done) => done,
         Err(first) => {
+            let code = crate::failure::code_for(&first);
             let failure = seen.borrow().clone();
-            return Err(match failure {
+            let error = match failure {
                 Some(f) if shell_may_be_thinner(&f) => thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok()),
                 _ => first,
-            });
+            };
+            return Err(crate::failure::remember(error, code));
         }
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
@@ -223,20 +263,63 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
     let t = crate::blend::trimmed_mm(thickness);
     if let Some(w) = walls.into_iter().find(|w| builds(*w)) {
         let w = crate::blend::trimmed_mm(w);
-        let why = if matches!(failure, SmError::WallFolds { .. }) {
-            "a face curves tighter than the wall is thick, so its offset would fold"
-        } else {
-            "the walls offset from this body do not close into a solid"
-        };
+        let why = shell_refusal_cause(failure);
         return KernelError::Invalid(format!("shell: a wall of {t} mm does not fit: {why}; a wall of {w} mm builds"));
     }
     match first {
-        KernelError::Invalid(_) | KernelError::Failed(_) if matches!(failure, SmError::WallFolds { .. }) => KernelError::Invalid(format!(
-            "shell: a wall of {t} mm does not fit, and no thinner wall builds either, so the wall is not the obstacle: \
+        KernelError::Invalid(_) | KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::WallFolds { .. }
+            if matches!(failure, SmError::WallFolds { .. }) =>
+        {
+            KernelError::Invalid(format!(
+                "shell: a wall of {t} mm does not fit, and no thinner wall builds either, so the wall is not the obstacle: \
              a face of the body curves too tightly to offset inwards, or the body has faces too small or too many to offset into a solid \
              (a curve cut as many tiny flat pieces, for example); round the tight bend or rebuild the body with smoother faces"
-        )),
+            ))
+        }
         other => other,
+    }
+}
+
+/// Why the kernel refused a shell's wall, in the words of the cause it gives (#18284, #18239):
+/// a fold only where it says the wall folds, an edge of the offset that closes to nothing
+/// where it says so (a thin crest), and a result that is not a solid only where its check
+/// says that. A refusal with no cause the shell can name says only that the kernel refused
+/// it, never a cause it did not give.
+fn shell_refusal_cause(failure: &SmError) -> String {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why, Unsoundness};
+    const NOT_SOLID: &str = "the walls offset from this body do not close into a solid";
+    let refusal = match failure {
+        SmError::WallFolds { .. } => return "a face curves tighter than the wall is thick, so its offset would fold".into(),
+        SmError::NotSolid => return NOT_SOLID.into(),
+        SmError::Refused(r) | SmError::RefusedWithDiagnostic { refusal: r, .. } => r,
+        _ => return "the kernel cannot offset this body's faces into that wall".into(),
+    };
+    let mm = crate::blend::trimmed_mm;
+    match refusal {
+        Ops::NotSolid => NOT_SOLID.into(),
+        r if r.not_solid_test().is_some() => NOT_SOLID.into(),
+        Ops::OffsetRefused { why, .. } => match why {
+            Why::Unsound { what: Unsoundness::NotManifoldSolid } => NOT_SOLID.into(),
+            Why::EdgeVanishes => "an edge of the wall closes to nothing, where the wall is as thick as the part is there \
+                                  (a thin crest or ridge, for example)"
+                .into(),
+            Why::LoopGapUncertified => "a gap in the outline of a face's offset cannot be bridged within tolerance".into(),
+            Why::TangentGapUncertified => "where an open face is tangent to a round, an end of the step between them falls off its edge \
+                                           (a hole or a boss that crosses the round's edge on the open face, for example)"
+                .into(),
+            Why::Collapses { radius, .. } => {
+                format!("a face's offset collapses onto a line or point, as the face curves with a radius of {} mm", mm(*radius))
+            }
+            Why::WallsMeetAcross { largest, .. } => format!(
+                "the wall reaches half the width between two opposite faces (of a boss, for example); the largest wall that fits there is {} mm",
+                mm(*largest)
+            ),
+            Why::LoopsCross { crossing } => format!("the outlines of a face's offset cross in a way the shell cannot resolve: {crossing}"),
+            // the kernel's statement only in words: its own, never a cause read into it
+            Why::Phrase { .. } => "the kernel cannot offset this body's faces into that wall".into(),
+            why => format!("the kernel refuses the offset: {why}"),
+        },
+        other => format!("the kernel refuses the offset: {other}"),
     }
 }
 
@@ -299,7 +382,65 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
+    // Half each way, both skins lie `step` from the sheet and come out as offsets of the same
+    // face, so neither has a name of its own (#16784): the one behind keeps the face's.
+    let h = if symmetric { h.map(|h| behind_keeps_source(&r, b, h, step)) } else { h };
     Ok(r.with_checked_history(h, &record::counts(&[b])))
+}
+
+/// `h`, a symmetric thicken's history (both skins offsets of their source face), with the skin
+/// behind each source face (against its normal) recorded as that face, moved (Modified, or Split
+/// where it is in pieces), as a one-sided thicken keeps its near skin and an offset solid its
+/// moved faces; the skin in front stays its offset. `h` as it was when a skin's side can't be
+/// told or a source face lacks a skin on either side.
+fn behind_keeps_source(result: &Body, input: &Body, h: History, distance: f64) -> History {
+    // Exact geometry only, all from the kernel: a point of the skin face (its closest point to
+    // the result's box centre), the source face's closest point to that and its normal there,
+    // and which of the two rays from there along the normal reaches the skin, `distance` away.
+    let Ok(bounds) = result.exact_bounds() else { return h };
+    let centre = (bounds.min + bounds.max) * 0.5;
+    let side = |i: usize, face: usize| -> Option<bool> {
+        let s = result.closest_to_point(&[i], &[], [centre.x, centre.y, centre.z]).ok()??.to;
+        let q = input.closest_to_point(&[face], &[], s).ok()??.to;
+        let n = input.face_normal_at(face, Vec3::from(q)).ok()??;
+        let reaches = |d: Vec3| -> Option<bool> {
+            let hits = result.face_hits_by_ray(q, [d.x, d.y, d.z]).ok()?;
+            Some(hits.iter().any(|hit| hit.face == i && hit.distance >= distance / 2.0))
+        };
+        match (reaches(n)?, reaches(-n)?) {
+            (false, true) => Some(true),
+            (true, false) => Some(false),
+            _ => None,
+        }
+    };
+    let mut behind: Vec<Option<usize>> = vec![None; h.faces.len()];
+    let mut sides: BTreeMap<usize, [usize; 2]> = BTreeMap::new();
+    for (i, f) in h.faces.iter().enumerate() {
+        let [FaceOrigin::Offset { operand: 0, face }] = f.origins[..] else { continue };
+        let Some(back) = side(i, face) else { return h };
+        sides.entry(face).or_default()[usize::from(back)] += 1;
+        if back {
+            behind[i] = Some(face);
+        }
+    }
+    if sides.is_empty() || sides.values().any(|[front, back]| *front == 0 || *back == 0) {
+        return h;
+    }
+    let mut h = h;
+    for (f, back) in h.faces.iter_mut().zip(&behind) {
+        if let Some(face) = *back {
+            let pieces = sides.get(&face).map_or(1, |[_, n]| *n);
+            f.origins = vec![FaceOrigin::Face { operand: 0, face }];
+            f.change = if pieces > 1 { Change::Split } else { Change::Modified };
+        }
+    }
+    let faces = h.faces.clone();
+    for e in &mut h.edges {
+        if e.faces.iter().any(|f| behind.get(*f).is_some_and(Option::is_some)) {
+            e.origins = record::meeting(&e.faces, &faces);
+        }
+    }
+    h
 }
 
 /// [`crate::offset_solid`] through SMLib: the closed solid `b` grown by `distance` along its

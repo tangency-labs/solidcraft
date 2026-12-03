@@ -12,7 +12,7 @@
 use solidcraft_viewport::vec::Vec3Ops;
 use std::sync::{Arc, Mutex};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
 use crate::environment::Environment;
@@ -33,6 +33,8 @@ pub use motions::{MAX_MOTIONS, MOTIONS_PER_ROW, MotionRows, Motions, UNMOVED, UN
 #[cfg(not(target_arch = "wasm32"))]
 mod msaa_check;
 mod oit;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod opaque_overdraw_measurement;
 mod pass_times;
 pub use pass_times::PassTimes;
 mod product_highlights;
@@ -215,6 +217,35 @@ impl Palette {
     pub fn with_materials(mut self, materials: Vec<Material>) -> Palette {
         self.materials = materials;
         self
+    }
+
+    /// An entry of its own for `rgba`: a colour that already has an entry gets another one, so
+    /// two bodies of the same colour with different finishes do not share one. The palette looks
+    /// its entries up by colour, so this entry is not found by one: a colour interned later gets
+    /// an entry of its own.
+    ///
+    /// `None` at [`MAX_PALETTE`]: the palette is full, so no entry is given and none is written.
+    /// The caller then draws the colour with the entry it already has, as [`Palette::intern`]
+    /// does, and leaves every entry's finish as it is.
+    pub fn own_entry(&mut self, rgba: [u8; 4]) -> Option<PaletteIndex> {
+        if self.entries.len() >= MAX_PALETTE {
+            return None;
+        }
+        let i = u32::try_from(self.entries.len()).unwrap_or(0);
+        self.entries.push(rgba);
+        Some(PaletteIndex(i))
+    }
+
+    /// An entry's PBR finish (`Material::default()`: none). The list grows to reach the entry, so
+    /// the entries before it have none.
+    pub fn set_material(&mut self, i: PaletteIndex, material: Material) {
+        let at = i.0 as usize;
+        if self.materials.len() <= at {
+            self.materials.resize(at + 1, Material::default());
+        }
+        if let Some(slot) = self.materials.get_mut(at) {
+            *slot = material;
+        }
     }
 
     /// The PBR materials by palette index.
@@ -909,6 +940,8 @@ pub struct GpuScene {
     pub glass: Vec<u8>,
     /// Depth-tested lines.
     pub lines: Vec<u8>,
+    /// Sketch ink capsules. Fully covered pixels write depth, and partial coverage blends over them.
+    pub ink: Vec<u8>,
     /// Lines drawn only where the model hides them (hidden edges).
     pub hidden: Vec<u8>,
     /// Lines drawn over everything (active sketch, highlights).
@@ -1502,6 +1535,17 @@ impl GpuScene {
     pub fn line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, width: f32, on_top: bool) {
         let out = if on_top { &mut self.overlay } else { &mut self.lines };
         out.extend_from_slice(&line_record(a, b, c, width.to_bits()));
+    }
+
+    /// A round stroke path. Positive width is in pixels, negative width is projected at unit eye depth.
+    pub fn ink_path(&mut self, points: impl Iterator<Item = [f32; 3]>, color: PaletteIndex, width: f32) {
+        let word = width.to_bits();
+        let mut points = points;
+        let Some(mut a) = points.next() else { return };
+        for b in points {
+            self.ink.extend_from_slice(&line_record(a, b, color, word));
+            a = b;
+        }
     }
 }
 
@@ -2556,6 +2600,7 @@ struct Batches {
     lines: Option<Batch>,
     hidden: Option<Batch>,
     overlays: Option<Batch>,
+    ink: Option<Batch>,
     ghost: Option<Batch>,
     xray: Option<Batch>,
     under: Option<Batch>,
@@ -2849,6 +2894,7 @@ impl Batches {
             let own_lines = own("sc_lines", spilled.as_ref().map_or(&sc.lines, |(l, _)| l), LINE_SIZE);
             let own_hidden = own("sc_hidden", spilled.as_ref().map_or(&sc.hidden, |(_, h)| h), LINE_SIZE);
             self.overlays = own("sc_overlay", &sc.overlay, LINE_SIZE);
+            self.ink = own("sc_ink", &sc.ink, LINE_SIZE);
             self.ghost = own("sc_ghost", &sc.ghost, TRI_SIZE);
             self.xray = own("sc_xray", &sc.xray, TRI_SIZE);
             self.under = own("sc_under", &sc.under, LINE_SIZE);
@@ -3412,6 +3458,10 @@ pub struct Renderer {
     tri_cut_instanced: Option<Cut>,
     /// `tri_instanced` and `tri_cut_instanced` for flat triangles.
     tri_instanced_flat: wgpu::RenderPipeline,
+    /// `tri`, `tri_planned`, `tri_instanced` and `tri_instanced_flat` while no section is shown,
+    /// with nothing to cut away (`fs_solid_whole`: no `discard`, so the GPU may skip what nearer
+    /// faces hide).
+    tri_whole: [wgpu::RenderPipeline; 4],
     /// `glass_far`, `glass_near` and `trans` for instanced meshes, smooth and flat.
     glass_far_instanced: (wgpu::RenderPipeline, wgpu::RenderPipeline),
     glass_near_instanced: (wgpu::RenderPipeline, wgpu::RenderPipeline),
@@ -3473,6 +3523,8 @@ pub struct Renderer {
     /// behind an edge then leaves it alone instead of blending over it ([`EDGE_DEPTH_BIAS`]).
     line_depth: wgpu::RenderPipeline,
     overlay: wgpu::RenderPipeline,
+    ink: wgpu::RenderPipeline,
+    ink_fractional: Option<wgpu::RenderPipeline>,
     /// Reference planes, axes and the ground shadow: as `trans` and `line`, but not cut by a section.
     guide_trans: wgpu::RenderPipeline,
     guide_line: wgpu::RenderPipeline,
@@ -4459,6 +4511,14 @@ impl Renderer {
         let caps = || (cap(TriSource::Built), cap(TriSource::Planned), cap(TriSource::Instanced));
         let flat = || (solid("sc_tris_instanced_flat", "fs_solid", None, opaque(), TriSource::InstancedFlat), marks(TriSource::InstancedFlat));
         let flat_cap = || cap(TriSource::InstancedFlat);
+        let wholes = || {
+            [
+                solid("sc_tris_whole", "fs_solid_whole", None, opaque(), TriSource::Built),
+                solid("sc_tris_planned_whole", "fs_solid_whole", None, opaque(), TriSource::Planned),
+                solid("sc_tris_instanced_whole", "fs_solid_whole", None, opaque(), TriSource::Instanced),
+                solid("sc_tris_instanced_flat_whole", "fs_solid_whole", None, opaque(), TriSource::InstancedFlat),
+            ]
+        };
         let hover = || {
             (
                 solid("sc_tris_hl_hover", "fs_hl_hover", None, highlight_depth(t.depth), TriSource::Planned),
@@ -4548,7 +4608,12 @@ impl Renderer {
             )
         };
         let lines_all = || {
+            let ink = if t.depth.is_some() { "fs_ink" } else { "fs_ink_no_depth" };
             (
+                pipeline("sc_ink", "vs_ink", ink, line_layout(), depth(wgpu::CompareFunction::LessEqual, true), alpha),
+                t.depth.map(|_| {
+                    pipeline("sc_ink_fractional", "vs_ink", "fs_ink_fractional", line_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha)
+                }),
                 pipeline("sc_overlay", "vs_line", "fs_line_all", line_layout(), depth(wgpu::CompareFunction::Always, false), alpha),
                 pipeline("sc_guide_lines", "vs_line", "fs_line_all", line_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha),
             )
@@ -4562,6 +4627,7 @@ impl Renderer {
             let caps = jobs.spawn(caps);
             let flat = jobs.spawn(flat);
             let flat_cap = jobs.spawn(flat_cap);
+            let wholes = jobs.spawn(wholes);
             let hover = jobs.spawn(hover);
             let selected = jobs.spawn(selected);
             let see_through_tris = jobs.spawn(see_through_tris);
@@ -4650,7 +4716,7 @@ impl Renderer {
                     lit_hidden: pipe("sc_edges_inst_lit_hidden", "vs_edge_inst_lit_a", wgpu::CompareFunction::Greater),
                 }
             });
-            let (overlay, guide_line) = lines_all.join();
+            let (ink, ink_fractional, overlay, guide_line) = lines_all.join();
             let (ss_blit, copy_blit, ss_filter) = blits.join();
             let (depth_reset, section_stencil) = resets.join();
             let (pbr, pbr_palette, pbr_instanced) = pbr.join();
@@ -4704,6 +4770,7 @@ impl Renderer {
                 tri_cut_instanced: cut(instanced_marks, instanced_cap),
                 tri_instanced_flat,
                 tri_cut_instanced_flat: cut(flat_marks, flat_cap.join()),
+                tri_whole: wholes.join(),
                 glass_far_instanced: (glass_far_smooth, glass_far_flat),
                 glass_near_instanced: (glass_near_smooth, glass_near_flat),
                 trans_instanced: (trans_smooth, trans_flat),
@@ -4739,6 +4806,8 @@ impl Renderer {
                 line_lit_hidden,
                 line_depth,
                 overlay,
+                ink,
+                ink_fractional,
                 guide_trans: guide_trans.join(),
                 guide_line,
                 uniform,
@@ -5236,6 +5305,13 @@ impl Renderer {
     /// instead, so pointer moves and UI animations over a still view cost no scene work.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame) {
         self.activate(0);
+        self.prepare_timed(device, queue, encoder, frame, false);
+    }
+
+    /// [`Renderer::prepare`] into an explicit retained view `slot` so capture sequences keep their
+    /// uploaded geometry separate from view `0` and from each other.
+    pub(crate) fn prepare_slot(&mut self, slot: u64, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame) {
+        self.activate(slot);
         self.prepare_timed(device, queue, encoder, frame, false);
     }
 
@@ -5834,22 +5910,30 @@ impl Renderer {
                 all(pass, |c| &c.rest, false);
             }
             _ => {
+                // With no section shown nothing is cut away: the pipelines that can't discard.
+                // (A section drawn without a stencil keeps the ones that cut.)
+                let [tri, tri_planned, tri_instanced, tri_instanced_flat] = if sectioned {
+                    [&res.tri, &res.tri_planned, &res.tri_instanced, &res.tri_instanced_flat]
+                } else {
+                    let [a, b, c, d] = &res.tri_whole;
+                    [a, b, c, d]
+                };
                 pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
-                tris(pass, &res.tri, &m.tris);
-                tris(pass, &res.tri, &m.open_tris);
-                block_class(pass, &res.tri, TriClass::Opaque);
-                planned(pass, &res.tri_planned, m, false);
-                instanced(pass, &res.tri_instanced, &res.tri_instanced_flat, m, false);
+                tris(pass, tri, &m.tris);
+                tris(pass, tri, &m.open_tris);
+                block_class(pass, tri, TriClass::Opaque);
+                planned(pass, tri_planned, m, false);
+                instanced(pass, tri_instanced, tri_instanced_flat, m, false);
                 in_moving(pass, &|pass, mv| {
-                    tris(pass, &res.tri, &mv.tris);
-                    tris(pass, &res.tri, &mv.open_tris);
-                    blocks_of(pass, &res.tri, TriClass::Opaque, mv);
-                    planned(pass, &res.tri_planned, mv, false);
-                    instanced(pass, &res.tri_instanced, &res.tri_instanced_flat, mv, false);
+                    tris(pass, tri, &mv.tris);
+                    tris(pass, tri, &mv.open_tris);
+                    blocks_of(pass, tri, TriClass::Opaque, mv);
+                    planned(pass, tri_planned, mv, false);
+                    instanced(pass, tri_instanced, tri_instanced_flat, mv, false);
                 });
                 pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
-                tris(pass, &res.tri, &pv.tris);
-                tris(pass, &res.tri, &pv.open_tris);
+                tris(pass, tri, &pv.tris);
+                tris(pass, tri, &pv.open_tris);
             }
         }
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
@@ -5944,6 +6028,7 @@ impl Renderer {
         in_moving(pass, &|pass, mv| instanced_edges(pass, mv, false));
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
         lines(pass, &res.line, &sk.lines);
+        lines(pass, &res.ink, &sk.ink);
         pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
         // Whole bodies' edges first, so an edge or a face's outline lit over them keeps its own.
         lit_lines(pass, &res.line_lit, &m.blocks, &h.lit_edges, |e| e.halo, tally);
@@ -5951,6 +6036,17 @@ impl Renderer {
         if let (Some(e), Some(p)) = (&h.lit_shared_edges, &res.edge_pipes) {
             e.draw(pass, &p.lit_a, tally);
             e.draw(pass, &p.lit_b, tally);
+        }
+        lines(pass, &res.ink, &h.ink);
+        // Blend subpixel coverage after both opaque ink batches. A closer thin stroke then
+        // shows the depth-tested color beneath it, regardless of which stroke was submitted first.
+        if let Some(ink_fractional) = &res.ink_fractional {
+            if sk.ink.is_some() {
+                pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
+                lines(pass, ink_fractional, &sk.ink);
+                pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
+            }
+            lines(pass, ink_fractional, &h.ink);
         }
         lines(pass, &res.line, &h.lines);
         lines(pass, &res.guide_line, &h.guide_lines);
@@ -6667,6 +6763,31 @@ mod tests {
         assert_eq!(palette.entries(), entries.as_slice());
     }
 
+    /// A palette at its cap gives no entry of its own: the colour is drawn with the entry it
+    /// already has, and no other entry's finish is written.
+    #[test]
+    fn a_full_palette_gives_no_entry_of_its_own() {
+        use super::*;
+        let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
+        // The finish entry 0 already has: the face's own finish is another one.
+        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        palette.set_material(PaletteIndex(0), held);
+        let before = palette.materials()[0];
+        assert_ne!(before, finish, "the test writes another finish");
+        // Every entry is taken: the palette is at its cap.
+        palette.entries = vec![[0, 0, 0, 255]; MAX_PALETTE];
+        let rgba = [200, 100, 50, 255];
+        // What the capture does with a colour and a finish.
+        let got = palette.own_entry(rgba);
+        if let Some(i) = got {
+            palette.set_material(i, finish);
+        }
+        assert!(got.is_none(), "a full palette gives no entry of its own");
+        assert_eq!(palette.len(), MAX_PALETTE, "the palette did not grow");
+        assert_eq!(palette.materials()[0], before, "entry 0 keeps the finish it had");
+    }
+
     #[test]
     #[ignore = "timing"]
     fn palette_hasher_timing() {
@@ -7085,7 +7206,7 @@ mod tests {
     #[test]
     fn shared_tris_share_each_vertex_once() {
         use super::{SHARED_SIZE, SharedTris};
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcore_tess::Mesh;
         let p = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
         // Two triangles of a square, each corner its own vertex (as an STL is read).
@@ -8322,6 +8443,56 @@ mod glass_tests {
         }
     }
 
+    #[test]
+    fn ink_blends_fractional_coverage_and_clips_at_the_far_plane() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth = Some(crate::depth_format(&device, true));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth, samples: 1, tess: false, oit: false, edges: false }, None);
+        let render = |renderer: &mut Renderer, key, strokes: &[([f32; 2], f32, [u8; 4])], with_depth| {
+            let mut sketch = GpuScene::default();
+            // The middle pixel's centre in the fixed 64 × 64 view.
+            let y = -0.15625;
+            for &([a, b], width, rgba) in strokes {
+                let color = sketch.color(rgba);
+                sketch.ink_path([[-2.0, y, a], [2.0, y, b]].into_iter(), color, width);
+            }
+            let mut frame = test_frame(GpuScene::default(), 1.0);
+            frame.sketch_key = key;
+            frame.sketch_slot = Arc::new(Mutex::new(Some(sketch)));
+            render_frame(renderer, &device, &queue, &frame, with_depth)
+        };
+        let pixel = |bytes: &[u8], x: usize| {
+            let at = (32 * 64 + x) * 4;
+            <[u8; 4]>::try_from(&bytes[at..at + 4]).unwrap()
+        };
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let near_thin = ([20.0; 2], 0.25, red);
+        let near_opaque = ([20.0; 2], 3.0, red);
+        let far_opaque = ([-20.0; 2], 3.0, blue);
+        let far_thin = ([-20.0; 2], 0.25, blue);
+        let first = pixel(&render(&mut renderer, 1, &[near_thin, far_opaque], true), 32);
+        assert!(first[0] > 50 && first[0] < 80 && first[1] < 5 && first[2] > 180, "red ink blends over blue: {first:?}");
+        assert_eq!(first, pixel(&render(&mut renderer, 2, &[far_opaque, near_thin], true), 32));
+        assert_eq!(pixel(&render(&mut renderer, 3, &[near_opaque, far_thin], true), 32), red);
+        let both_thin = pixel(&render(&mut renderer, 4, &[near_thin, far_thin], true), 32);
+        assert!(both_thin[0] < 220 && both_thin[2] < 220, "both thin strokes contribute: {both_thin:?}");
+
+        let white = [255; 4];
+        assert_eq!(pixel(&render(&mut renderer, 5, &[([-80.0; 2], 3.0, red)], true), 32), white);
+        let crossing = render(&mut renderer, 6, &[([-80.0, 0.0], 3.0, red)], true);
+        assert_eq!(pixel(&crossing, 26), white);
+        assert_eq!(pixel(&crossing, 32), red);
+
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false }, None);
+        assert_eq!(pixel(&render(&mut renderer, 7, &[far_opaque, near_thin], false), 32), first);
+    }
+
     /// A frame of opaque triangles at the fixed view.
     fn test_scene() -> GpuScene {
         test_scene_with_color([255, 0, 0, 255])
@@ -8771,6 +8942,58 @@ mod glass_tests {
         }
     }
 
+    /// A window device (`window_device_request`) asks for 32-bit float depth with stencil so
+    /// close perspective views of large assemblies (`near = 0.001`, `far = 1000.0`) use reversed
+    /// depth and do not let hidden edges behind a solid face bleed through.
+    #[test]
+    fn window_device_hides_edges_behind_faces_at_close_zoom() {
+        let Some((adapter, _)) = crate::select::pick(crate::test_env::policy()) else { return };
+        if !adapter.features().contains(crate::FLOAT_DEPTH_STENCIL) {
+            eprintln!("skipping: adapter does not offer FLOAT_DEPTH_STENCIL");
+            return;
+        }
+        let base_limits =
+            if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
+        let stock = wgpu::Limits { max_texture_dimension_2d: 8192, ..base_limits };
+        let base = wgpu::DeviceDescriptor { label: Some("egui wgpu device"), required_limits: stock, ..Default::default() };
+        let request = crate::window_device_request(&adapter, base);
+        let (device, queue) = match pollster::block_on(adapter.request_device(&request)) {
+            Ok(opened) => opened,
+            Err(error) => panic!("window device failed: {error}"),
+        };
+        let depth = crate::depth_format(&device, true);
+        assert_eq!(depth, wgpu::TextureFormat::Depth32FloatStencil8);
+        assert!(reversed_depth(Some(depth)));
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (near, far) = (0.001f32, 1000.0f32);
+        let (a, b) = (-far / (far - near), -far * near / (far - near));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false }, None);
+        let mut sc = GpuScene::default();
+        let (green, black) = (sc.color([0, 200, 0, 255]), sc.color([0, 0, 0, 255]));
+        for p in [
+            [-300.0, -300.0, -200.0],
+            [300.0, -300.0, -200.0],
+            [300.0, 300.0, -200.0],
+            [-300.0, -300.0, -200.0],
+            [300.0, 300.0, -200.0],
+            [-300.0, 300.0, -200.0],
+        ] {
+            sc.tri(p, [0.0, 0.0, 1.0], green);
+        }
+        sc.line([-300.0, 0.0, -205.0], [300.0, 0.0, -205.0], black, 2.0, false);
+        let mut frame = test_frame(sc, 1.0);
+        frame.view_proj = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
+        frame.eye = [0.0, 0.0, 0.0, 1.0];
+        let img = render_frame(&mut renderer, &device, &queue, &frame, true);
+        let at = (32 * 64 + 32) * 4;
+        let p = img.get(at..at + 3).unwrap_or_default();
+        assert!(
+            p.len() == 3 && p[1] > p[0].saturating_add(50) && p[1] > p[2].saturating_add(50),
+            "hidden edge behind solid face bled through at close zoom: {p:?}"
+        );
+    }
+
     /// A still view shows the picture it drew last: a reused frame (whose filtered picture is
     /// cached once) draws the same pixels as the frame before it, and changing the camera draws
     /// again rather than keeping the cached picture.
@@ -8963,7 +9186,7 @@ mod glass_tests {
     #[test]
     fn a_frame_drawn_straight_into_the_window_binds_no_depth_pyramid() {
         use super::*;
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use std::sync::Arc;
         let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
         if !gpu_cull::supported(&device) || hiz::Kernel::new(&device, 1).is_none() {

@@ -166,6 +166,11 @@ pub struct SelInput {
     pub(crate) chain_seeds: Vec<(Sel, Option<Vec<Sel>>)>,
     /// The items as the chains last wrote them: a difference is a pick or a removal to follow.
     pub(crate) chain_written: Vec<Sel>,
+    /// The input takes geometry from outside the sketch being edited, never that sketch's own
+    /// curves and points (Project and Intersect: the command refuses them, "a sketch cannot
+    /// project its own geometry"). A click on one falls through to what lies under it, such as
+    /// the body edge a face sketch's projected line covers (#25300).
+    pub other_sketches: bool,
 }
 
 impl SelInput {
@@ -182,12 +187,20 @@ impl SelInput {
             chain: None,
             chain_seeds: Vec::new(),
             chain_written: Vec::new(),
+            other_sketches: false,
         }
     }
 
     /// This input with face picks as places (see [`SelInput::places`]).
     pub fn places(mut self) -> SelInput {
         self.places = true;
+        self
+    }
+
+    /// This input never takes the open sketch's own curves or points (see
+    /// [`SelInput::other_sketches`]).
+    pub fn other_sketches(mut self) -> SelInput {
+        self.other_sketches = true;
         self
     }
 
@@ -222,13 +235,21 @@ impl SelInput {
     /// exactly the joint-origin kinds: one that takes more besides them (Measure's items take
     /// sketch curves too) handles them itself.
     pub fn rejects(&self, sel: &Sel) -> bool {
-        self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. })
+        (self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+            // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
+            || (self.other_sketches
+                && matches!(sel, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. }))
     }
 
     /// The selection a hit stands for, if this input accepts it. A curve of another sketch than
     /// the `active` one names its sketch: curve ids repeat from one sketch to the next (#3726).
     pub fn accepts(&self, h: &Hit, active: Option<u64>, planar: impl Fn(&str, usize) -> bool) -> Option<Sel> {
         let a = self.accept;
+        if self.other_sketches
+            && matches!(h, Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::SketchMidpoint { sketch, .. } if Some(*sketch) == active)
+        {
+            return None;
+        }
         match h {
             Hit::Profile { sketch, index } if a & PROFILES != 0 => Some(Sel::Profile { sketch: *sketch, index: *index }),
             Hit::Edge { body, index, mid, .. } if a & EDGES != 0 => Some(Sel::Edge { body: body.clone(), index: *index, point: *mid }),
@@ -285,11 +306,7 @@ impl SelInput {
         }
         // A pick of something already in (or a chain fully in) takes it out.
         let places = self.places;
-        // Whether two picks are the same item of this input.
-        let same = |a: &Sel, b: &Sel| match (a, b) {
-            (Sel::Face { point: p, .. }, Sel::Face { point: q, .. }) if places => same_item(a, b) && p.dist(*q) <= 1e-9,
-            _ => same_item(a, b),
-        };
+        let same = |a: &Sel, b: &Sel| same_pick(places, a, b);
         if picked.iter().all(|p| self.items.iter().any(|x| same(x, p))) {
             self.items.retain(|x| !picked.iter().any(|p| same(x, p)));
         } else {
@@ -299,6 +316,15 @@ impl SelInput {
                 }
             }
         }
+    }
+}
+
+/// Whether two picks are the same item of an input. Where face picks are `places` (see
+/// [`SelInput::places`]), two points on one face are two items (#24384).
+pub(crate) fn same_pick(places: bool, a: &Sel, b: &Sel) -> bool {
+    match (a, b) {
+        (Sel::Face { point: p, .. }, Sel::Face { point: q, .. }) if places => same_item(a, b) && p.dist(*q) <= 1e-9,
+        _ => same_item(a, b),
     }
 }
 

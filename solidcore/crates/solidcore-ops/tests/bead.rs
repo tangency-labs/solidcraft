@@ -1,9 +1,8 @@
 //! Beads along joints as bodies of their own (#15130), on a tee of two plates: the volumes
-//! against their closed forms, the parts left as they were, the joints' order and faces, and
-//! the refusals.
+//! against their closed forms, the parts left as they were, one body per part, the joints'
+//! faces, beads meeting at a vertex joined, and the refusals.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use solidcore::math::det;
 use solidcore_ops::bead::{beads, Joint};
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::{edge_faces_along, make_box, Body, Error, FitKind};
@@ -33,7 +32,7 @@ fn joint(body: usize, edge: usize, legs: [f64; 2]) -> Joint {
         body,
         edge,
         legs,
-        along: None,
+        faces: None,
     }
 }
 
@@ -46,7 +45,7 @@ fn close(got: f64, want: f64) -> bool {
 fn segment_area(c: f64, h: f64) -> f64 {
     let h = h.abs();
     let r = (c * c / 4.0 + h * h) / (2.0 * h);
-    r * r * det::asin(c / (2.0 * r)) - (c / 2.0) * (r - h)
+    r * r * (c / (2.0 * r)).asin() - (c / 2.0) * (r - h)
 }
 
 #[test]
@@ -79,8 +78,9 @@ fn a_convex_bead_adds_its_segment_and_a_concave_one_takes_it() {
     }
 }
 
+/// Two beads on one part that do not meet: one body, both beads in it.
 #[test]
-fn beads_come_back_in_the_order_of_their_joints() {
+fn beads_on_one_part_are_one_body() {
     let t = tee(0.0);
     let right = edge_at(&t, [55.0, 50.0, 10.0]);
     let left = edge_at(&t, [45.0, 50.0, 10.0]);
@@ -90,24 +90,30 @@ fn beads_come_back_in_the_order_of_their_joints() {
         0.0,
     )
     .unwrap();
-    let (r, l) = (got[0].bounds().unwrap(), got[1].bounds().unwrap());
-    assert!(close(r.0[0], 55.0) && close(r.1[0], 55.0 + LEG), "{r:?}");
-    assert!(close(l.0[0], 45.0 - LEG) && close(l.1[0], 45.0), "{l:?}");
+    assert_eq!(got.len(), 1);
+    got[0].check_solid().unwrap();
+    let (lo, hi) = got[0].bounds().unwrap();
+    assert!(
+        close(lo[0], 45.0 - LEG) && close(hi[0], 55.0 + LEG),
+        "{lo:?} {hi:?}"
+    );
+    let v = got[0].volume(1e-12).unwrap();
+    assert!(close(v, 2.0 * LEG * LEG / 2.0 * LENGTH), "{v}");
 }
 
 #[test]
-fn the_first_leg_runs_along_the_face_named() {
+fn the_first_leg_runs_along_the_first_face_named() {
     let t = tee(0.0);
     let (e, base, web) = left_corner(&t);
-    for (along, reach) in [
-        (base, [45.0 - 4.0, 10.0 + 8.0]),
-        (web, [45.0 - 8.0, 10.0 + 4.0]),
+    for (faces, reach) in [
+        ([base, web], [45.0 - 4.0, 10.0 + 8.0]),
+        ([web, base], [45.0 - 8.0, 10.0 + 4.0]),
     ] {
         let j = Joint::Edge {
             body: 0,
             edge: e,
             legs: [4.0, 8.0],
-            along: Some(along),
+            faces: Some(faces),
         };
         let (lo, hi) = beads(&[&t], &[j], 0.0).unwrap()[0].bounds().unwrap();
         assert!(
@@ -129,8 +135,10 @@ fn one_call_lays_beads_on_two_bodies_and_leaves_both() {
         0.0,
     )
     .unwrap();
-    assert!(close(got[0].bounds().unwrap().0[0], 255.0));
-    assert!(close(got[1].bounds().unwrap().1[0], 45.0));
+    // one body per part, in the order of the parts
+    assert_eq!(got.len(), 2);
+    assert!(close(got[0].bounds().unwrap().1[0], 45.0));
+    assert!(close(got[1].bounds().unwrap().0[0], 255.0));
     for bead in &got {
         assert!(close(bead.volume(1e-12).unwrap(), LEG * LEG / 2.0 * LENGTH));
     }
@@ -153,13 +161,13 @@ fn left_corner(t: &Body) -> (usize, usize, usize) {
 fn a_leg_past_its_face_is_refused_with_the_leg_that_fits_and_its_face() {
     let t = tee(0.0);
     let before = t.to_smb(false).unwrap();
-    let (e, base, _) = left_corner(&t);
+    let (e, base, web) = left_corner(&t);
     // the base reaches 45 from the joint; the web's leg fits
     let along = |legs| Joint::Edge {
         body: 0,
         edge: e,
         legs,
-        along: Some(base),
+        faces: Some([base, web]),
     };
     let got = beads(&[&t], &[along([60.0, LEG])], 0.0);
     let Err(Error::TooLarge {
@@ -188,27 +196,27 @@ fn a_leg_past_its_face_is_refused_with_the_leg_that_fits_and_its_face() {
 }
 
 /// A plate with a block standing on it whose side ends `w` short of the plate's end: the
-/// joint's edge, and the plate's top, which runs only `w` past it.
-fn narrow_top(w: f64) -> (Body, usize, usize) {
+/// joint's edge, the plate's top, which runs only `w` past it, and the block's side.
+fn narrow_top(w: f64) -> (Body, usize, usize, usize) {
     let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
     let block = make_box([40.0, 0.0, 10.0], [60.0 - w, 100.0, 10.0]).unwrap();
     let part = union_all(vec![plate, block]).unwrap();
     let e = edge_at(&part, [100.0 - w, 50.0, 10.0]);
     let faces = edge_faces_along(&part, e, [0.0, 0.0, 1.0]).unwrap();
-    let top = if faces[0].1 > faces[1].1 {
-        faces[0].0
+    let (top, side) = if faces[0].1 > faces[1].1 {
+        (faces[0].0, faces[1].0)
     } else {
-        faces[1].0
+        (faces[1].0, faces[0].0)
     };
-    (part, e, top)
+    (part, e, top, side)
 }
 
-fn along_top(e: usize, top: usize, leg: f64) -> Joint {
+fn along_top(e: usize, top: usize, side: usize, leg: f64) -> Joint {
     Joint::Edge {
         body: 0,
         edge: e,
         legs: [leg, 1.0],
-        along: Some(top),
+        faces: Some([top, side]),
     }
 }
 
@@ -216,8 +224,8 @@ fn along_top(e: usize, top: usize, leg: f64) -> Joint {
 /// with the leg it finds, not the leg asked, so the fit is the face's 0.05, not 0 (#21560).
 #[test]
 fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
-    let (part, e, top) = narrow_top(0.05);
-    let got = beads(&[&part], &[along_top(e, top, 1e6)], 0.0);
+    let (part, e, top, side) = narrow_top(0.05);
+    let got = beads(&[&part], &[along_top(e, top, side, 1e6)], 0.0);
     let Err(Error::TooLarge {
         size,
         kind: FitKind::Leg,
@@ -230,7 +238,7 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
     // toe's limit, 0.05 plus the face's tolerance, which is then taken off
     assert!((0.05 - 1.1e-7..=0.05).contains(&size), "{size}");
     assert_eq!(
-        beads(&[&part], &[along_top(e, top, size)], 0.0)
+        beads(&[&part], &[along_top(e, top, side, size)], 0.0)
             .unwrap()
             .len(),
         1
@@ -242,9 +250,9 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
 /// fits, whatever the leg asked (#21560).
 #[test]
 fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
-    let (part, e, top) = narrow_top(5e-5);
+    let (part, e, top, side) = narrow_top(5e-5);
     for leg in [1.0, 1e6] {
-        let got = beads(&[&part], &[along_top(e, top, leg)], 0.0);
+        let got = beads(&[&part], &[along_top(e, top, side, leg)], 0.0);
         assert!(matches!(got, Err(Error::NoRoom)), "{leg}: {got:?}");
     }
 }
@@ -271,7 +279,7 @@ fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_builds() {
 }
 
 #[test]
-fn each_joint_s_along_orders_its_own_legs_only() {
+fn each_joint_s_faces_order_its_own_legs_only() {
     // a block on a plate: the plate's top runs along both of the block's opposite foot edges
     let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
     let block = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
@@ -288,54 +296,52 @@ fn each_joint_s_along_orders_its_own_legs_only() {
         edge_at(&part, [50.0, 40.0, 10.0]),
         edge_at(&part, [50.0, 60.0, 10.0]),
     );
-    let (top, _) = up(front);
-    let (_, side) = up(back);
-    let j = |edge, along| Joint::Edge {
+    let (top, front_side) = up(front);
+    let (back_top, side) = up(back);
+    let j = |edge, faces| Joint::Edge {
         body: 0,
         edge,
         legs: [4.0, 8.0],
-        along: Some(along),
+        faces: Some(faces),
     };
-    let got = beads(&[&part], &[j(front, top), j(back, side)], 0.0).unwrap();
-    // front: 4 along the plate, 8 up the block; back: 4 up the block, 8 along the plate
+    let got = beads(
+        &[&part],
+        &[j(front, [top, front_side]), j(back, [side, back_top])],
+        0.0,
+    )
+    .unwrap();
+    // front: 4 along the plate, 8 up the block; back: 4 up the block, 8 along the plate (one
+    // body: the front reaches y 36 and z 18, the back y 68 and z 14)
+    assert_eq!(got.len(), 1);
     let (lo, hi) = got[0].bounds().unwrap();
-    assert!(close(lo[1], 36.0) && close(hi[2], 18.0), "{lo:?} {hi:?}");
-    let (_, hi) = got[1].bounds().unwrap();
-    assert!(close(hi[1], 68.0) && close(hi[2], 14.0), "{hi:?}");
+    assert!(
+        close(lo[1], 36.0) && close(hi[1], 68.0) && close(hi[2], 18.0),
+        "{lo:?} {hi:?}"
+    );
+    let v = got[0].volume(1e-12).unwrap();
+    assert!(close(v, 2.0 * 4.0 * 8.0 / 2.0 * 20.0), "{v}");
 }
 
 #[test]
 fn the_kernel_s_refusals_of_its_input_come_through_with_its_reasons() {
     let t = tee(0.0);
-    let (e, _, web) = left_corner(&t);
+    let (e, base, web) = left_corner(&t);
     let right = edge_at(&t, [55.0, 50.0, 10.0]);
     let top = edge_at(&t, [45.0, 50.0, 60.0]);
-    // a face not on the joint's edge
+    // faces not on the joint's edge
     let off = Joint::Edge {
         body: 0,
         edge: right,
         legs: [LEG, LEG],
-        along: Some(web),
+        faces: Some([web, base]),
     };
     for (joints, want) in [
-        (
-            vec![joint(0, e, [LEG, LEG]), joint(0, e, [LEG, LEG])],
-            "each edge is listed once",
-        ),
-        (
-            vec![joint(0, top, [LEG, LEG])],
-            "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge",
-        ),
-        (
-            vec![off],
-            "a bead's first leg runs along one of its edge's two faces",
-        ),
+        (vec![joint(0, e, [LEG, LEG]), joint(0, e, [LEG, LEG])], "each edge is listed once"),
+        (vec![joint(0, top, [LEG, LEG])], "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge"),
+        (vec![off], "a bead's two faces are two different faces of its edge"),
     ] {
         let got = beads(&[&t], &joints, 0.0);
-        assert!(
-            matches!(got, Err(Error::Refused { reason, .. }) if reason == want),
-            "{want}: {got:?}"
-        );
+        assert!(matches!(got, Err(Error::Refused { reason, .. }) if reason == want), "{want}: {got:?}");
     }
     let got = beads(&[&t], &[joint(0, e, [1e-9, LEG])], 0.0);
     let Err(Error::BlendFailed {
@@ -377,15 +383,17 @@ fn a_sagitta_too_large_for_several_joints_is_refused_with_the_smallest_fit() {
     // one body, the wider joint first
     let one = [joint(0, left, [LEG, LEG]), joint(0, right, [4.0, 8.0])];
     assert_eq!(fit_of(&[&a], &one).to_bits(), narrow.to_bits());
-    assert_eq!(beads(&[&a], &one, narrow).unwrap().len(), 2);
+    assert_eq!(beads(&[&a], &one, narrow).unwrap().len(), 1);
     // two bodies, the wider body first
     let two = [joint(0, left, [LEG, LEG]), joint(1, other, [4.0, 8.0])];
     assert_eq!(fit_of(&[&a, &b], &two).to_bits(), narrow.to_bits());
     assert_eq!(beads(&[&a, &b], &two, narrow).unwrap().len(), 2);
 }
 
+/// Beads meeting at an inside corner are joined there (the kernel's corners, #17916): one
+/// body, the part left as it was.
 #[test]
-fn beads_meeting_at_a_vertex_are_refused_and_the_part_left() {
+fn beads_meeting_at_a_vertex_are_one_body_and_the_part_left() {
     // a block on a plate: its four inside corners meet at its foot's corners
     let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
     let block = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
@@ -397,11 +405,14 @@ fn beads_meeting_at_a_vertex_are_refused_and_the_part_left() {
         &[&part],
         &[joint(0, a, [LEG, LEG]), joint(0, b, [LEG, LEG])],
         0.0,
-    );
+    )
+    .unwrap();
+    assert_eq!(got.len(), 1);
+    got[0].check_solid().unwrap();
+    let (lo, hi) = got[0].bounds().unwrap();
     assert!(
-        matches!(&got, Err(Error::BlendFailed { phrase, .. })
-            if phrase.ends_with("weld beads that meet at a vertex are not built yet (their corner, #17916)")),
-        "{got:?}"
+        close(lo[0], 40.0 - LEG) && close(lo[1], 40.0 - LEG) && close(hi[2], 10.0 + LEG),
+        "{lo:?} {hi:?}"
     );
     assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
 }
@@ -425,7 +436,7 @@ fn bad_arguments_are_refused() {
                 body: 0,
                 edge: e,
                 legs: [LEG, LEG],
-                along: Some(usize::MAX),
+                faces: Some([usize::MAX, 0]),
             }],
             0.0,
         ),

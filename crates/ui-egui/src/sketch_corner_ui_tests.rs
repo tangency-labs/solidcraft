@@ -1079,7 +1079,7 @@ fn corner_candidates_agree_with_engine_spatial_curve_filter() {
         for id in [&line, &spline, &linked, &"side".to_owned()] {
             let state = crate::open_meshing::session_world(&h.app.session);
             let sk = &state.sketch(sketch).unwrap().sketch;
-            let hit = Hit::SketchCurve { sketch, id: id.clone(), straight: true, point: solidcore_record::Vec3::ZERO };
+            let hit = Hit::SketchCurve { sketch, id: id.clone(), straight: true, point: solidcore_record::Vec3::ZERO, ink_frame: None };
             let offered = candidate(h.app.dialog.as_ref().unwrap(), &h.app.session, &hit).is_some();
             // Fillet takes a drawn 3D line, to round the corner it makes with another (#21319).
             let fillet_line = cmd == "sketch.fillet" && *id == line;
@@ -1393,6 +1393,50 @@ fn a_two_point_rectangle_corner_clicked_on_a_body_vertex_is_joined_to_it() {
     assert!(!aligned, "no alignment was added for the vertex click: {:?}", sk.constraints);
     assert!(ss.report.ok());
     assert_eq!(ss.report.dof, 4, "width and height, and the free point");
+}
+
+/// #25579: Coincident picking a point of another sketch projects it and ties to the projection.
+#[test]
+fn coincident_takes_a_point_of_another_sketch() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,10],[30,20]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-20,25],"radius":3})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    for at in [[-20, 25, 0], [30, 20, 0]] {
+        h.step(&json!({"move":{"world":at}})).unwrap();
+        h.step(&json!({"click":{"world":at}})).unwrap();
+    }
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    let centre = sk.point(sk.resolve_point("c1.center").unwrap()).unwrap();
+    assert!(centre.dist(Vec2::new(30.0, 20.0)) < 1e-6, "the centre went to the other sketch's point: {centre:?} {:?}", sk.constraints);
+}
+
+/// #25579: another sketch's point on an origin axis is picked, not the axis under it.
+#[test]
+fn coincident_takes_a_point_of_another_sketch_lying_on_an_axis() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,10],[30,0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-20,25],"radius":3})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    for at in [[-20, 25, 0], [30, 0, 0]] {
+        h.step(&json!({"move":{"world":at}})).unwrap();
+        h.step(&json!({"click":{"world":at}})).unwrap();
+    }
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    let centre = sk.point(sk.resolve_point("c1.center").unwrap()).unwrap();
+    assert!(centre.dist(Vec2::new(30.0, 0.0)) < 1e-6, "the centre went to the point, not onto the axis: {centre:?} {:?}", sk.constraints);
 }
 
 /// With the snap suppress modifier held (Alt by default), a rectangle corner clicked over a line

@@ -147,3 +147,64 @@ fn a_long_chain_of_overlap_pieces_is_followed_back_only_so_far() {
     let id = crate::frame::member_of_body(&doc, &st, f18, &last[0]).unwrap().unwrap();
     assert!(id.contains('>'), "{id}");
 }
+
+#[test]
+fn i_beams_fit_to_an_earlier_channel_with_a_gap_wider_than_its_root_radius() {
+    // A: a 200 × 75 channel along X, its root radius 5. B: two I-beam uprights from its line, fitted to it. With a 10 mm
+    // weld gap the channel's root fillets, grown by 10, would turn inside out; grown as if sharp (the same shape), each
+    // upright stops square on the same flat side as with no gap, 10 short of it.
+    let ends = |gap: &str| {
+        let mut doc = Document::new("gap past the root radius");
+        let a = doc.add_feature(lines_sketch(&[[[0.0, 0.0], [600.0, 0.0]]]), None).unwrap();
+        let channel = serde_json::json!({"source": "library",
+            "profile": {"kind": "channel", "height": "200", "width": "75", "web": "6", "flange": "9", "root_radius": "5"}});
+        doc.add_feature(member(a, 40.0, serde_json::json!({"profile": channel, "body_name": "A"})), None).unwrap();
+        let b = doc.add_feature(lines_sketch(&[[[200.0, 0.0], [200.0, 400.0]], [[400.0, 0.0], [400.0, 400.0]]]), None).unwrap();
+        let beam = serde_json::json!({"source": "library",
+            "profile": {"kind": "i_beam", "height": "177.8", "width": "101.2", "web": "4.8", "flange": "7.7", "root_radius": "7.6"}});
+        let extra = serde_json::json!({"profile": beam, "corner": "auto", "fit_ends": true, "gap": gap, "body_name": "B"});
+        doc.add_feature(member(b, 40.0, extra), None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "gap {gap}: {:?}", model.results.iter().find(|r| r.error.is_some()));
+        let st = model.state();
+        let side = st.body("A").unwrap().body.exact_bounds().unwrap();
+        let uprights: Vec<_> = st.bodies.iter().filter(|b| b.name.starts_with('B')).map(|b| b.body.exact_bounds().unwrap()).collect();
+        assert_eq!(uprights.len(), 2, "gap {gap}");
+        for bb in &uprights {
+            // Square: the whole end in the channel's y range, the far end where the line ends.
+            assert!(bb.min.y >= side.min.y - 1e-6 && (bb.max.y - 400.0).abs() < 1e-6, "gap {gap}: {bb:?} on {side:?}");
+        }
+        uprights.iter().map(|bb| bb.min.y).collect::<Vec<f64>>()
+    };
+    let (flush, gapped) = (ends("0"), ends("10"));
+    for (f, g) in flush.iter().zip(&gapped) {
+        assert!((g - (f + 10.0)).abs() < 1e-6, "with no gap the end is at {f}, with 10 at {g}");
+    }
+}
+
+#[test]
+fn a_tube_passing_through_an_earlier_tube_stands_off_it_by_the_weld_gap() {
+    // A: one 40 tube along X, y −20…20. B: a 25 tube on a line crossing it, (300, −100) to (300, 100), fitted to A: A
+    // splits it in two, each piece welded to A's side. With no gap they end on A's sides, y = ∓20; with a 2 mm weld
+    // gap 2 short of them, y = ∓22, as B's free ends fitted to A are.
+    let pieces = |gap: &str| {
+        let mut doc = Document::new("through");
+        let a = doc.add_feature(lines_sketch(&[[[0.0, 0.0], [600.0, 0.0]]]), None).unwrap();
+        doc.add_feature(member(a, 40.0, serde_json::json!({"body_name": "A"})), None).unwrap();
+        let b = doc.add_feature(lines_sketch(&[[[300.0, -100.0], [300.0, 100.0]]]), None).unwrap();
+        doc.add_feature(member(b, 25.0, serde_json::json!({"corner": "butt", "fit_ends": true, "gap": gap, "body_name": "B"})), None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "gap {gap}: {:?}", model.results.iter().find(|r| r.error.is_some()));
+        let st = model.state();
+        let mut made: Vec<_> = st.bodies.iter().filter(|b| b.name.starts_with('B')).map(|b| b.body.exact_bounds().unwrap()).collect();
+        made.sort_by(|p, q| p.min.y.total_cmp(&q.min.y));
+        assert_eq!(made.len(), 2, "gap {gap}: {made:?}");
+        (made[0].max.y, made[1].min.y)
+    };
+    let (below, above) = pieces("0");
+    assert!((below + 20.0).abs() < 1e-6 && (above - 20.0).abs() < 1e-6, "{below} {above}");
+    let (below, above) = pieces("2");
+    assert!((below + 22.0).abs() < 1e-6 && (above - 22.0).abs() < 1e-6, "{below} {above}");
+}

@@ -3,10 +3,10 @@ use crate::gpu::{Frame, GpuScene, SceneSlot};
 use crate::{SolveApp, viewport::Proj};
 use egui::{Pos2, Sense, Stroke};
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::forms_prototype::{FormTargetSpace, FormTransformStamp};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
 use solidcraft_viewport_egui::ViewportCallback;
@@ -260,7 +260,10 @@ pub(crate) fn start_source(app: &mut SolveApp, pipe: bool) {
             state.bodies.iter().any(|b| !b.body.is_mesh() && !b.body.is_surface())
         };
         if !available {
-            app.set_status(app.tr(if pipe { "forms.prototype.pipe_source_required" } else { "forms.prototype.surface_required" }).to_owned(), true);
+            app.set_status(
+                (if pipe { tr!(app, "forms.prototype.pipe_source_required") } else { tr!(app, "forms.prototype.surface_required") }).to_owned(),
+                true,
+            );
             return;
         }
         if !run(app, "form.prototype.create", json!({})) {
@@ -341,6 +344,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
     }
     if matches!(id, "form.prototype.close" | "form.prototype.commit") {
         *app.forms_prototype = State::default();
+        app.viewport.invalidate_view_uploads();
     }
     if matches!(id, "form.prototype.parameters" | "form.prototype.undo" | "form.prototype.redo") {
         controls::sync(app);
@@ -436,14 +440,14 @@ pub(crate) fn install_validation_input_for_test(app: &mut SolveApp, input: Arc<s
 
 pub(crate) fn repair_prompt(app: &mut SolveApp, ctx: &egui::Context) {
     let Some((feature, error)) = app.forms_prototype.repair_offer.clone() else { return };
-    let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique("forms_repair_offer"), "edit", app.tr("forms.repair.title"))
-        .actions(app.tr("forms.repair.open"), app.tr("forms.prototype.cancel"), None)
+    let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique("forms_repair_offer"), "edit", tr!(app, "forms.repair.title"))
+        .actions(tr!(app, "forms.repair.open"), tr!(app, "forms.prototype.cancel"), None)
         .show(ctx, app.forms_prototype.repair_entry.is_none(), |ui| {
-            ui.add(egui::Label::new(app.tr("forms.repair.offer")).wrap());
+            ui.add(egui::Label::new(tr!(app, "forms.repair.offer")).wrap());
             if app.forms_prototype.repair_entry.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(app.tr("forms.prototype.previewing"));
+                    ui.label(tr!(app, "forms.prototype.previewing"));
                 });
             }
             ui.add(egui::Label::new(egui::RichText::new(&error).color(Tokens::get().error)).wrap());
@@ -493,7 +497,7 @@ fn repair_entry_tick(app: &mut SolveApp) {
     let result = match pending.done.try_recv() {
         Ok(result) => result,
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
-        Err(_) => Err(app.tr("forms.prototype.preview_stopped").to_owned()),
+        Err(_) => Err(tr!(app, "forms.prototype.preview_stopped").to_owned()),
     };
     app.forms_prototype.repair_entry = None;
     // ComputedCommands also checks exact document/draft/authoring context.
@@ -522,6 +526,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.session.forms_prototype.is_none() {
         app.forms_prototype.tool_panel = None;
         app.forms_prototype.matching_preview = false;
+        ui.ctx().request_repaint();
         return;
     }
     tool_panel::tick(app);
@@ -534,6 +539,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     panel::show(app, ui);
     live_cad::restore_fixed_profile_handles(app);
     if app.session.forms_prototype.is_none() {
+        ui.ctx().request_repaint();
         return;
     }
     let busy = app.forms_prototype.pending.is_some()
@@ -853,7 +859,7 @@ fn begin_drag_hit(app: &mut SolveApp, proj: &Proj, pos: Pos2, mods: egui::Modifi
         app.forms_prototype.drag = None;
         selection::pressed(app, hit, mods.shift);
         selection::blocked_drag(app, toggle);
-        app.set_status(app.tr("forms.fill.cap_rim_editing").to_owned(), false);
+        app.set_status(tr!(app, "forms.fill.cap_rim_editing").to_owned(), false);
         return;
     }
     let dirs = match basis(app) {
@@ -861,7 +867,7 @@ fn begin_drag_hit(app: &mut SolveApp, proj: &Proj, pos: Pos2, mods: egui::Modifi
         Err(key) => {
             selection::pressed(app, hit, mods.shift);
             selection::blocked_drag(app, toggle);
-            app.set_status(app.tr(key).to_owned(), true);
+            app.set_status(app.tr_by_id(key).to_owned(), true);
             return;
         }
     };
@@ -981,7 +987,7 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
     };
     if shift_extrude && surface::cap_selected(app) {
         crate::gizmo::cancel(ui.ctx(), id);
-        app.set_status(app.tr("forms.fill.cap_rim_editing").to_owned(), false);
+        app.set_status(tr!(app, "forms.fill.cap_rim_editing").to_owned(), false);
         return true;
     }
     if event.started || app.forms_prototype.gizmo_drag.is_none() {
@@ -1095,7 +1101,7 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
             })
             .collect();
         let Some(positions) = positions else {
-            let error = app.tr("forms.prototype.invalid_number").to_owned();
+            let error = tr!(app, "forms.prototype.invalid_number").to_owned();
             end_failed_snap_gizmo(app, ui.ctx(), id, error);
             return true;
         };
@@ -1395,6 +1401,10 @@ fn render(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
         *app.forms_prototype.overlay_slots[1].lock().unwrap_or_else(|e| e.into_inner()) = Some(highlight);
         app.forms_prototype.uploaded = key;
     }
+    // Forms draws through `ViewportCallback`, replacing the shared main-viewport
+    // GPU renderer's batches. Forget the Design viewport's cached upload keys so
+    // the next Design frame re-uploads its scenes even if the document is unchanged.
+    app.viewport.invalidate_view_uploads();
     let frame = viewport_frame(app, proj, ui.ctx().pixels_per_point(), key);
     ui.painter().add(egui_wgpu::Callback::new_paint_callback(proj.rect, ViewportCallback(frame)));
     if !combined {
@@ -3136,7 +3146,7 @@ mod tests {
     fn exact_face_click_uses_one_released_press_and_preserves_the_source() {
         let (mut h, point, projection) = exact_face_press_fixture();
         let at = projection.to_screen(point).unwrap();
-        h.app.set_status(h.app.tr("forms.face_pick.unresolved").to_owned(), true);
+        h.app.set_status(tr!(h.app, "forms.face_pick.unresolved").to_owned(), true);
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let _permit = face_press::hold_for_test(&h.app).unwrap();
         let empty = egui::pos2(projection.rect.left() + 12.0, projection.rect.center().y);
@@ -3198,8 +3208,11 @@ mod tests {
         let points = [projection.to_screen(first).unwrap(), projection.to_screen(second).unwrap()];
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let _permit = face_press::hold_for_test(&h.app).unwrap();
-        let events = |at, pressed, ctrl| {
-            let mods = egui::Modifiers { ctrl, ..Default::default() };
+        // An additive click as the platform sends it: Command on macOS, where Control with a click
+        // is a secondary click (`control_click`), Control elsewhere.
+        let additive = if cfg!(target_os = "macos") { egui::Modifiers::MAC_CMD } else { egui::Modifiers::CTRL } | egui::Modifiers::COMMAND;
+        let events = |at, pressed, add| {
+            let mods = if add { additive } else { egui::Modifiers::NONE };
             crate::test_support::pointer(at, pressed)
                 .into_iter()
                 .map(|event| match event {
@@ -3627,6 +3640,102 @@ mod tests {
             "clear must upload an empty scene rather than retain a previous tint"
         );
         assert_eq!(cleared.slot.lock().unwrap().as_ref().unwrap().tris, body);
+    }
+    #[test]
+    fn cancelling_new_form_reuploads_empty_design_scene() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let ctx = egui::Context::default();
+        let draw_design = |app: &mut SolveApp| {
+            let _ = crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                crate::viewport::show(app, ui);
+            });
+        };
+        let consume_design_uploads = |app: &SolveApp| {
+            let [model, sketch, hl, _] = app.viewport.upload_slots_for_test();
+            (model.lock().unwrap().take(), sketch.lock().unwrap().take(), hl.lock().unwrap().take())
+        };
+
+        draw_design(&mut app);
+        let (initial_model, initial_sketch, initial_hl) = consume_design_uploads(&app);
+        assert!(initial_model.is_some() && initial_sketch.is_some() && initial_hl.is_some());
+        let initial_keys = app.viewport.upload_keys_for_test();
+        assert_ne!(initial_keys[0], 0);
+
+        app.run("form.prototype.create", json!({})).unwrap();
+        let proj = crate::viewport::projection(&app, rect);
+        let _ = crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| render(&mut app, ui, &proj));
+        let form_scene = app.forms_prototype.slot.lock().unwrap().take().unwrap();
+        assert!(!form_scene.tris.is_empty(), "creating a form uploads form geometry to the shared GPU renderer");
+
+        app.run("form.prototype.close", json!({})).unwrap();
+        assert!(app.session.forms_prototype.is_none());
+
+        draw_design(&mut app);
+        let (reuploaded_model, reuploaded_sketch, reuploaded_hl) = consume_design_uploads(&app);
+        let restored = reuploaded_model.expect("cancelling a new form must re-upload the empty design scene to replace the form's GPU batches");
+        assert!(restored.tris.is_empty() && restored.instanced.is_empty(), "empty design scene has no form body geometry");
+        assert!(reuploaded_sketch.is_some(), "sketch scene must re-upload after cancelling a form");
+        assert!(reuploaded_hl.is_some(), "highlight scene must re-upload after cancelling a form");
+    }
+    #[test]
+    fn cancelling_edited_form_reuploads_original_design_scene() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        app.run("form.prototype.create", json!({"primitive":"box","dimensions":[10,10,10],"segments":[1,1,1],"levels":0})).unwrap();
+        let feature = app.run("form.prototype.commit", json!({"name":"BoxForm","tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let ctx = egui::Context::default();
+        let draw_design = |app: &mut SolveApp| {
+            let _ = crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                crate::viewport::show(app, ui);
+            });
+        };
+        let consume_design_uploads = |app: &SolveApp| {
+            let [model, sketch, hl, _] = app.viewport.upload_slots_for_test();
+            (model.lock().unwrap().take(), sketch.lock().unwrap().take(), hl.lock().unwrap().take())
+        };
+
+        draw_design(&mut app);
+        let (initial_model, _, _) = consume_design_uploads(&app);
+        assert!(initial_model.is_some());
+        let original_key = app.viewport.upload_keys_for_test()[0];
+        assert_ne!(original_key, 0);
+
+        app.run("form.edit", json!({"feature":feature})).unwrap();
+        app.run("form.prototype.parameters", json!({"dimensions":[25,25,25]})).unwrap();
+        let proj = crate::viewport::projection(&app, rect);
+        let _ = crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| render(&mut app, ui, &proj));
+        assert!(app.forms_prototype.slot.lock().unwrap().take().is_some());
+
+        app.run("form.prototype.close", json!({})).unwrap();
+        assert!(app.session.forms_prototype.is_none());
+
+        draw_design(&mut app);
+        assert_eq!(app.viewport.upload_keys_for_test()[0], original_key, "document scene key is unchanged after cancelling form edit");
+        let (reuploaded_model, reuploaded_sketch, reuploaded_hl) = consume_design_uploads(&app);
+        assert!(
+            reuploaded_model.is_some(),
+            "cancelling an edited form must re-upload the original design scene even when the document scene key matches"
+        );
+        assert!(reuploaded_sketch.is_some());
+        assert!(reuploaded_hl.is_some());
     }
     #[test]
     fn all_filter_paints_unselected_surface_points_and_clicks_them() {

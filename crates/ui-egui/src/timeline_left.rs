@@ -160,7 +160,7 @@ fn vertical_marker(app: &mut SolveApp, ui: &mut egui::Ui, drag: &mut Option<Drag
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    response.backing_on_hover_text(solidcraft_ui_text::tr("ui.history_marker_tip"));
+    response.backing_on_hover_text(tr!("ui.history_marker_tip"));
     rect.center().y
 }
 
@@ -330,7 +330,7 @@ pub(crate) fn selection_items(app: &SolveApp, groups: &[solidcraft_engine::doc::
             items.push(Item::sep());
         }
         let mut remove = Item::action("ui.history.deleteFolders", "Delete Selected Folders", "delete").with(json!({"groups":selected_groups}));
-        remove.tip = Some(solidcraft_ui_text::tr("timeline.delete_folders_tip").to_string());
+        remove.tip = Some(tr!("timeline.delete_folders_tip").to_string());
         items.push(remove);
         let contents = folder_features(app, &selected_groups);
         let joints = folder_joints(app, &selected_groups);
@@ -345,11 +345,11 @@ pub(crate) fn selection_items(app: &SolveApp, groups: &[solidcraft_engine::doc::
         )
         .on_if(has_contents)
         .with(json!({"groups":selected_groups,"suppressed":!all_suppressed}));
-        suppress.tip = Some(solidcraft_ui_text::tr("timeline.suppress_folders_tip").to_string());
+        suppress.tip = Some(tr!("timeline.suppress_folders_tip").to_string());
         items.push(suppress);
         let mut delete = Item::action("ui.history.deleteFoldersWithFeatures", "Delete Folders and Features…", "delete")
             .with(json!({"groups":selected_groups,"features":contents}));
-        delete.tip = Some(solidcraft_ui_text::tr("timeline.delete_folders_with_features_tip").to_string());
+        delete.tip = Some(tr!("timeline.delete_folders_with_features_tip").to_string());
         items.push(delete);
     }
     if !features.is_empty() && !feature_menu {
@@ -1133,6 +1133,7 @@ fn feature_row(app: &mut SolveApp, ui: &mut egui::Ui, rows: &mut Rows, index: us
         let depth = group_id.map_or(1, |group| table.depth_of(group) + 2) + usize::from(row_kind == RowKind::Nested);
         crate::sketch_pattern_tree::rows(app, ui, id, depth, "timeline", None, false);
         crate::sketch_link_tree::rows(app, ui, id, depth, "timeline", false);
+        crate::sketch_group_tree::rows(app, ui, id, depth, "timeline", None, false);
     }
     if let Some(listed) = listed.filter(|_| names && fold_open) {
         for child in listed {
@@ -1248,7 +1249,7 @@ fn feature_row_body(
         crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
-            let listed = solidcraft_ui_text::format("ui.history_sketch_listed_under", &[("feature", host)]);
+            let listed = tr!("ui.history_sketch_listed_under", feature = host);
             crate::ui_kit::text(ui, &listed, crate::ui_kit::Text::Value("history_listed_under", false));
         }
     });
@@ -2471,7 +2472,10 @@ mod tests {
             let sketch = matches!(feature.5, TimelineKind::Sketch);
             assert_eq!(
                 sketch && table.has_patterns[index],
-                sketch && (crate::sketch_pattern_tree::has_patterns(app, feature.0) || crate::sketch_link_tree::has_links(app, feature.0))
+                sketch
+                    && (crate::sketch_pattern_tree::has_patterns(app, feature.0)
+                        || crate::sketch_link_tree::has_links(app, feature.0)
+                        || crate::sketch_group_tree::has_groups(app, feature.0))
             );
         }
         for (at, group) in groups.iter().enumerate() {

@@ -221,7 +221,9 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
     let prior =
         state.0.try_borrow().map_err(|_| error(Rule::Lifecycle, "plugin panel visibility borrowed"))?.visibility.get(&visibility_key).copied();
     let request = panel.visibility_revision > 0 && prior != Some(panel.visibility_revision);
-    let open = existing.is_none() || (request && panel.visible && existing.is_some_and(|instance| !instance.requested_open));
+    // A panel declared hidden stays out of the dock until the plugin asks for it.
+    let open =
+        (existing.is_none() && (panel.visible || request)) || (request && panel.visible && existing.is_some_and(|instance| !instance.requested_open));
     let close = request && !panel.visible && (existing.is_none() || existing.is_some_and(|instance| instance.requested_open));
     if !open && !close {
         state
@@ -306,7 +308,7 @@ impl PanelController for PluginController {
         if current && self.panel().is_ok() {
             Availability::Available
         } else {
-            Availability::Unavailable { reason: solidcraft_ui_text::tr("ui.plugin_dialog_disabled").into() }
+            Availability::Unavailable { reason: tr!("ui.plugin_dialog_disabled").into() }
         }
     }
     fn update(&mut self, _owner: &ContentOwner, _services: &mut ContentServices<'_>) -> PanelResult<()> {
@@ -318,7 +320,7 @@ impl PanelController for PluginController {
             title: panel
                 .as_ref()
                 .map(|panel| {
-                    let title = format!("{} · {} · {}", solidcraft_ui_text::tr("ui.plugin_panel_badge"), panel.plugin_name, panel.panel.title);
+                    let title = format!("{} · {} · {}", tr!("ui.plugin_panel_badge"), panel.plugin_name, panel.panel.title);
                     if title.len() <= 256 {
                         title
                     } else {
@@ -333,9 +335,9 @@ impl PanelController for PluginController {
                         short
                     }
                 })
-                .unwrap_or_else(|| solidcraft_ui_text::tr("ui.plugin_panel_badge").into()),
+                .unwrap_or_else(|| tr!("ui.plugin_panel_badge").into()),
             icon: crate::plugin_images::GENERIC.into(),
-            status: Some(solidcraft_ui_text::tr("ui.plugin_panel_badge").into()),
+            status: Some(tr!("ui.plugin_panel_badge").into()),
             attention: false,
             actions: Vec::new(),
             menu_heading: None,
@@ -351,12 +353,12 @@ impl PanelController for PluginController {
         }
         let panel = self.panel()?;
         if !(1..=model::UI_VERSION).contains(&panel.ui_version) {
-            ui.label(solidcraft_ui_text::tr("ui.plugin_panel_newer"));
+            ui.label(tr!("ui.plugin_panel_newer"));
             return Ok(());
         }
         self.availability(&context.owner, services.models).require()?;
         if let Some(failure) = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.listener_failures.get(&panel.plugin).cloned()) {
-            ui.label(solidcraft_ui_text::format("prefs.plugin_listener_failed", &[("error", &failure)]));
+            ui.label(tr!("prefs.plugin_listener_failed", error = &failure));
         }
         let units = panel.units.as_str();
         let mut events = Vec::new();
@@ -430,7 +432,7 @@ fn value_text(value: Option<&model::UiValue>, unit: Option<&str>, units: &str) -
 
 pub(super) fn draw(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mut Actions, units: &str, depth: usize) {
     if depth == 0 && !(1..=model::UI_VERSION).contains(&panel.ui_version) {
-        ui.label(solidcraft_ui_text::tr("ui.plugin_panel_newer"));
+        ui.label(tr!("ui.plugin_panel_newer"));
         return;
     }
     if depth >= model::MAX_WIDGETS {
@@ -481,10 +483,11 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions
         model::Widget::ItemList(spec) => {
             let rows = panel.data.rows(&spec.bind);
             if rows.is_empty() {
-                ui.label(solidcraft_ui_text::tr("ui.plugin_panel_empty"));
+                ui.label(tr!("ui.plugin_panel_empty"));
             }
             let selected_id = ui.scope_id().with("plugin-list-selection");
             let mut selected = ui.ctx().data_mut(|data| data.get_temp::<String>(selected_id));
+            let mut picked = false;
             egui::ScrollArea::vertical().id_salt("plugin-list").show_rows(ui, crate::ui_kit::row_height(), rows.len(), |ui, range| {
                 for index in range {
                     if let Some((id, fields)) = rows.get(index) {
@@ -494,19 +497,21 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions
                             && let Some(entry) = &spec.on_select
                         {
                             selected = Some(id.clone());
+                            picked = true;
                             actions.push((entry.clone(), event(panel, model::EventKind::Select, &spec.bind, Some(id.clone()), None)));
                         }
                     }
                 }
             });
-            let row = selected.clone();
             ui.ctx().data_mut(|data| {
+                if picked {
+                    data.insert_temp(panel_selection_id(panel), selected.clone());
+                }
                 // Nothing selected stores nothing: an empty row id would have every press of the
                 // panel's buttons refused (#23395).
                 if let Some(selected) = selected {
                     data.insert_temp(selected_id, selected);
                 }
-                data.insert_temp(panel_selection_id(panel), row);
             });
         }
         model::Widget::Form(spec) => form(ui, panel, spec, actions, units),
@@ -525,7 +530,7 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions
         }
         model::Widget::Controls(controls) => kit_controls(ui, panel, controls, actions),
         model::Widget::ItemTree(_) | model::Widget::Chart(_) | model::Widget::Unknown => {
-            ui.label(solidcraft_ui_text::tr("ui.plugin_panel_newer"));
+            ui.label(tr!("ui.plugin_panel_newer"));
         }
     });
 }
@@ -558,7 +563,7 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
                 log::warn!("plugin {} panel {}: {refusal}", panel.plugin, panel.panel.id);
                 ui.ctx().data_mut(|data| data.insert_temp(said, true));
             }
-            ui.label(solidcraft_ui_text::tr("ui.plugin_panel_newer"));
+            ui.label(tr!("ui.plugin_panel_newer"));
         }
     }
 }
@@ -589,11 +594,12 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
     let columns: Vec<_> = spec.columns.iter().map(|column| crate::ui_kit::Column::new(&column.label, 1.0).flex()).collect();
     let selected_id = ui.scope_id().with("plugin-selection");
     let mut selected = ui.ctx().data_mut(|data| data.get_temp::<BTreeSet<String>>(selected_id).unwrap_or_default());
+    let mut picked = false;
     crate::ui_kit::table_custom(
         ui,
         &format!("plugin:{}:{}:{}", panel.plugin, panel.panel.id, spec.bind),
         &columns,
-        solidcraft_ui_text::tr("ui.plugin_panel_empty"),
+        tr!("ui.plugin_panel_empty"),
         |ui, table| {
             table.headers(ui, |_, _| false);
             egui::ScrollArea::vertical().id_salt("plugin-table").show_rows(ui, crate::ui_kit::table_row_height(), rows.len(), |ui, range| {
@@ -630,6 +636,7 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
                             if spec.select == model::SelectionMode::Single {
                                 selected.clear();
                             }
+                            picked = true;
                             if !selected.insert(row_id.clone()) {
                                 selected.remove(&row_id);
                             }
@@ -650,8 +657,12 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
         Some(selected.iter().cloned().collect::<Vec<_>>().join(","))
     };
     ui.ctx().data_mut(|data| {
+        // A button acts on the table or list picked in last, so only a pick writes this: a table
+        // drawn later, with nothing picked in it, leaves it alone (#23397).
+        if picked {
+            data.insert_temp(panel_selection_id(panel), selection_str);
+        }
         data.insert_temp(selected_id, selected);
-        data.insert_temp(panel_selection_id(panel), selection_str);
     });
 }
 

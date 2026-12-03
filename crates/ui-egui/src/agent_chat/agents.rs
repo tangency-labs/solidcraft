@@ -33,9 +33,9 @@ impl Mode {
     }
     pub fn label(self) -> &'static str {
         solidcraft_ui_text::tr(match self {
-            Mode::Ask => "ui.ai_mode_ask",
-            Mode::Edits => "ui.ai_mode_edits",
-            Mode::All => "ui.ai_mode_all",
+            Mode::Ask => msg!("ui.ai_mode_ask"),
+            Mode::Edits => msg!("ui.ai_mode_edits"),
+            Mode::All => msg!("ui.ai_mode_all"),
         })
     }
 }
@@ -129,9 +129,9 @@ impl ServiceTier {
 
     pub(super) fn label(self) -> &'static str {
         solidcraft_ui_text::tr(match self {
-            Self::Default => "ui.agent_chat_service_tier_default",
-            Self::Fast => "ui.agent_chat_service_tier_fast",
-            Self::Ultrafast => "ui.agent_chat_service_tier_ultrafast",
+            Self::Default => msg!("ui.agent_chat_service_tier_default"),
+            Self::Fast => msg!("ui.agent_chat_service_tier_fast"),
+            Self::Ultrafast => msg!("ui.agent_chat_service_tier_ultrafast"),
         })
     }
 }
@@ -278,7 +278,7 @@ impl Entry {
         match self.kind {
             Kind::Api | Kind::Anthropic => format!("{} · {}", self.model, self.base_url),
             Kind::Acp => match (&self.problem, &self.version) {
-                (Some(p), _) => solidcraft_ui_text::format("ui.agent_chat_cannot_start", &[("error", p)]),
+                (Some(p), _) => tr!("ui.agent_chat_cannot_start", error = p),
                 (None, Some(v)) => v.clone(),
                 (None, None) => super::panel::short_command(&self.argv.join(" ")),
             },
@@ -289,10 +289,7 @@ impl Entry {
     pub fn problem_hint(&self) -> Option<String> {
         let problem = self.problem.as_deref()?;
         let program = self.argv.first().map(String::as_str).unwrap_or_default();
-        Some(solidcraft_ui_text::format(
-            "ui.agent_chat_reinstall",
-            &[("agent", &self.name), ("program", program), ("error", problem), ("install", self.install)],
-        ))
+        Some(tr!("ui.agent_chat_reinstall", agent = &self.name, program = program, error = problem, install = self.install))
     }
 }
 
@@ -314,7 +311,7 @@ pub(super) fn entries_with(
     let mut out = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(d) = detection {
-        out.extend(d.found.iter().map(|f| Entry {
+        out.extend(d.found.iter().filter(|f| !preferences.agent_hidden_discovered.contains(f.id)).map(|f| Entry {
             id: f.id.to_string(),
             name: f.name.to_string(),
             kind: Kind::Acp,
@@ -419,6 +416,7 @@ pub const OPENAI_PRESETS: &[ApiPreset] = &[
     // UnoRouter serves OpenAI-compatible chat completions and GET /v1/models (#17068).
     ApiPreset { name: "UnoRouter", base_url: "https://api.unorouter.com/v1" },
     ApiPreset { name: "LLMTR", base_url: "https://llmtr.com/v1" },
+    ApiPreset { name: "Morse", base_url: "https://inference.trymorse.ai/v1" },
     // AI/ML API lists image, video and speech models too; the picker keeps the chat ones (#20006).
     ApiPreset { name: "AI/ML API", base_url: "https://api.aimlapi.com/v1" },
     ApiPreset { name: "OpenRouter", base_url: "https://openrouter.ai/api/v1" },
@@ -485,7 +483,7 @@ pub fn normalize_url(url: &str) -> Result<String, String> {
     let u = url.trim().trim_end_matches('/').to_string();
     let lower = u.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) || u.len() < 10 || u.contains(char::is_whitespace) {
-        return Err(solidcraft_ui_text::tr("ui.ai_bad_url").to_string());
+        return Err(tr!("ui.ai_bad_url").to_string());
     }
     Ok(u)
 }
@@ -611,6 +609,7 @@ mod tests {
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Mammouth AI" && key_safe_for(p.base_url)));
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Mistral AI" && p.base_url == "https://api.mistral.ai/v1"));
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "LLMTR" && key_safe_for(p.base_url)));
+        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Morse" && key_safe_for(p.base_url)));
         // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Google Gemini"
             && p.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"

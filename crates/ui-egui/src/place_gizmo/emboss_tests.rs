@@ -56,13 +56,18 @@ fn plate_emboss(height: f64) -> Harness {
 /// along -X, and the rectangle's middle is at (8, 0) in it: 8 mm across the axis from the line of
 /// the wall that faces the sketch. The view looks at the wall from between X and Y.
 fn wall(off: f64, pick: f64) -> Harness {
+    wall_drawn(off, pick, [[0, 1, 0], [0, 0, 1]], [[2, -3], [14, 3]])
+}
+
+/// [`wall`] with the sketch's x and y as given, and the rectangle between two of its points.
+fn wall_drawn(off: f64, pick: f64, [x_dir, y_dir]: [[i32; 3]; 2], [p0, p1]: [[i32; 2]; 2]) -> Harness {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.app.preferences.placement_handles = true;
     h.app.run("solid.cylinder", json!({"radius": RADIUS, "height": 60})).unwrap();
-    let plane = json!({"origin": [RADIUS + off, 0, 30], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    let plane = json!({"origin": [RADIUS + off, 0, 30], "x_dir": x_dir, "y_dir": y_dir});
     let sketch = h.app.run("sketch.create", json!({"plane": plane, "name": "Badge"})).unwrap()["sketch"].as_u64().unwrap();
-    h.app.run("sketch.rectangle.two_point", json!({"p0": [2, -3], "p1": [14, 3]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": p0, "p1": p1})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.cam = h.app.cam.looking_from(Vec3::new(0.82, 0.57, 0.2));
     h.app.cam.target = Vec3::new(17.0, 9.0, 30.0);
@@ -141,6 +146,13 @@ fn number(text: &str, unit: &str) -> f64 {
 
 fn drag_marker(h: &mut Harness, to: [f64; 3]) {
     h.step(&json!({"drag": [{"handle": "emboss:position"}, {"world": to}], "steps": 12})).unwrap();
+    h.settle();
+}
+
+/// The marker pressed and let go where it stands.
+fn press_marker(h: &mut Harness) {
+    let marker = h.at(&json!({"handle": "emboss:position"})).unwrap();
+    h.step(&json!({"drag": [marker, marker], "steps": 2})).unwrap();
     h.settle();
 }
 
@@ -532,6 +544,70 @@ fn the_grip_stands_where_it_is_turned_past_half_the_way_round_a_cylinder() {
     let (_, n) = place(&h);
     let round = Vec3::new(-n.y, n.x, 0.0);
     turned_freely_the_grip_stands_where_asked(&mut h, n, |a| angle_of(round, n) + a);
+}
+
+#[test]
+fn the_grip_stands_where_it_is_turned_on_the_half_turn_round_a_cylinder() {
+    let mut h = wall(20.0, 50.0);
+    // The middle half a nudge short of the half turn, 62.83 mm round this wall: a step along the
+    // wall from it is read back from the other side of that line.
+    let short = std::f64::consts::PI * RADIUS - 8.0 - 5e-4;
+    set_fields(&mut h, [&format!("{short} mm"), "", ""]);
+    let (_, n) = place(&h);
+    let round = Vec3::new(-n.y, n.x, 0.0);
+    turned_freely_the_grip_stands_where_asked(&mut h, n, |a| angle_of(round, n) + a);
+}
+
+/// A turn round this wall, 125.66 mm.
+const TURN: f64 = std::f64::consts::TAU * RADIUS;
+
+#[test]
+fn a_press_on_the_marker_leaves_an_offset_typed_a_turn_round_a_cylinder() {
+    let mut h = wall(20.0, 50.0);
+    // The middle is 128 mm round the wall, which is built 2.34 mm round it: in view, with a whole
+    // turn between the field and the short way there.
+    let typed = ["120 mm", "", ""];
+    set_fields(&mut h, typed);
+    press_marker(&mut h);
+    assert_eq!(fields(&h), typed.map(str::to_owned), "the marker was not moved");
+}
+
+#[test]
+fn a_press_leaves_an_offset_typed_a_turn_round_in_a_sketch_whose_x_runs_along_the_axis() {
+    // The same rectangle in a sketch turned a quarter: its y runs back round the wall, so the
+    // turn is in Offset Y, the other way.
+    let mut h = wall_drawn(20.0, 50.0, [[0, 0, 1], [0, -1, 0]], [[-3, -14], [3, -2]]);
+    let typed = ["", "-120 mm", ""];
+    set_fields(&mut h, typed);
+    let built = Vec3::from(on_wall(((128.0 - TURN) / RADIUS).to_degrees(), 30.0));
+    assert!(place(&h).0.dist(built) < 1e-6, "128 mm round the wall is 2.34 mm round it: {:?}", place(&h).0);
+    press_marker(&mut h);
+    assert_eq!(fields(&h), typed.map(str::to_owned), "the marker was not moved");
+}
+
+#[test]
+fn a_drag_keeps_the_offset_on_the_turn_round_a_cylinder_it_was_typed_on() {
+    let mut h = wall(20.0, 50.0);
+    set_fields(&mut h, ["120 mm", "", ""]);
+    // Dropped 18 mm round the wall: Offset X 10 mm the short way, which is 135.66 mm on the turn
+    // of 120 mm.
+    let dropped = on_wall((18.0 / RADIUS).to_degrees(), 30.0);
+    drag_marker(&mut h, dropped);
+    let (x, step) = (number(&fields(&h)[0], "mm"), crate::canvas::snap_step(h.app.cam.half_height()));
+    assert!((x - (10.0 + TURN)).abs() <= step / 2.0 + 1e-9, "the nearest step to 135.66 mm, not 10 mm: {x}");
+    assert!(place(&h).0.dist(Vec3::from(dropped)) <= step / 2.0 + 1e-6, "which is built within half a step of the pointer: {:?}", place(&h).0);
+}
+
+#[test]
+fn a_drag_brings_back_an_offset_typed_past_the_turns_the_build_takes() {
+    let mut h = wall(20.0, 50.0);
+    // Two turns round: the build takes an offset one turn either way, and refuses this one.
+    set_fields(&mut h, ["250 mm", "", ""]);
+    let dropped = on_wall((18.0 / RADIUS).to_degrees(), 30.0);
+    drag_marker(&mut h, dropped);
+    let [x, ..] = fields(&h);
+    assert_eq!(number(&x, "mm"), 10.0, "the short way round, which is built: '{x}'");
+    ok(&mut h);
 }
 
 #[test]
