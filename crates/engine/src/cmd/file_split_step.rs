@@ -513,7 +513,8 @@ fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]
     let step = step_export_bodies(export, &header).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let sf = solidcraft_io::step_import_feature(step.as_bytes(), &format!("{name}.step")).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
-    let _ = import::add_in_component(dest, sf.kind, name, sf.body_names, &sf.invisible, &layers, name, import::Tree::Step(&sf.import))?;
+    let materials: Vec<Option<solidcraft_kernel::FileMaterial>> = sf.import.bodies.iter().map(|b| b.material.clone()).collect();
+    let _ = import::add_in_component(dest, sf.kind, name, sf.body_names, &sf.invisible, &layers, &materials, name, import::Tree::Step(&sf.import))?;
     Ok(())
 }
 

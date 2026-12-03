@@ -6708,8 +6708,8 @@ impl Document {
         self.model_body_look(b).map(|l| l.rgb()).or_else(|| b.body.color()).or_else(|| b.imported.as_ref().and_then(|i| i.color))
     }
 
-    /// The model with each body carrying the colour, opacity and face colours it is shown with
-    /// (for export).
+    /// The model with each body carrying the colour, opacity and face colours it is shown with,
+    /// and its physical material when that is not the default (for export).
     pub fn painted(&self, state: &crate::ModelState) -> crate::ModelState {
         self.painted_with_faces(state, true)
     }
@@ -6746,6 +6746,15 @@ impl Document {
             let paint = solidcraft_kernel::Paint { opacity, faces, name, layer };
             if c != b.body.color() || b.body.paint() != Some(&paint) {
                 b.body = b.body.clone().with_color(c).with_paint(Some(paint));
+            }
+            // Its physical material, unless it is the default, goes as a STEP material property, so
+            // it comes back on import and another program can weigh the part (#25169).
+            let material = self.body_material(&b.name);
+            let material = (material != DEFAULT_MATERIAL)
+                .then(|| self.material_density(&material).map(|density| solidcraft_kernel::PhysicalMaterial { name: material, density }))
+                .flatten();
+            if b.body.material() != material.as_ref() {
+                b.body = b.body.clone().with_material(material);
             }
         }
         st

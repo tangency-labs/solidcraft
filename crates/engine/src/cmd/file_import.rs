@@ -626,8 +626,9 @@ pub(crate) fn component_name(path: &str, name: Option<&str>) -> String {
 
 /// Add an import feature `kind` (named `feature_name`, with the file's `body_names`) inside a
 /// new component named `name`, and for a STEP assembly (`imp`) the components of its tree.
-/// By body, `hidden` says which start hidden and `layers` which folder of the Bodies folder each
-/// goes into (the file's layer). Evaluates the design. Returns the feature and the component.
+/// By body, `hidden` says which start hidden, `layers` which folder of the Bodies folder each
+/// goes into (the file's layer) and `materials` the physical material the file states for it
+/// ([`assign_materials`]). Evaluates the design. Returns the feature and the component.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_in_component(
     s: &mut Session,
@@ -636,11 +637,12 @@ pub(crate) fn add_in_component(
     body_names: Vec<String>,
     hidden: &[bool],
     layers: &[Option<String>],
+    materials: &[Option<solidcraft_kernel::FileMaterial>],
     name: &str,
     tree: Tree<'_>,
 ) -> Result<(u64, Placed)> {
     let (top, top_occ) = new_component(s, name)?;
-    add_into_component(s, top, top_occ, kind, feature_name, body_names, hidden, layers, tree)
+    add_into_component(s, top, top_occ, kind, feature_name, body_names, hidden, layers, materials, tree)
 }
 
 /// [`add_in_component`] into the component `top` that already exists (placed by `top_occ`), empty
@@ -655,6 +657,7 @@ pub(crate) fn add_into_component(
     body_names: Vec<String>,
     hidden: &[bool],
     layers: &[Option<String>],
+    materials: &[Option<solidcraft_kernel::FileMaterial>],
     tree: Tree<'_>,
 ) -> Result<(u64, Placed)> {
     let (plan, imp, prepared) = match tree {
@@ -762,8 +765,69 @@ pub(crate) fn add_into_component(
     }
     let layered: Vec<(&str, &str)> = built_names.iter().zip(layers).filter_map(|(name, layer)| Some((name.as_deref()?, layer.as_deref()?))).collect();
     put_in_folders(s, id, &layered)?;
+    let stated: Vec<(&str, &solidcraft_kernel::FileMaterial)> =
+        built_names.iter().zip(materials).filter_map(|(name, m)| Some((name.as_deref()?, m.as_ref()?))).collect();
+    assign_materials(s, id, &stated);
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
     Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), rigid_group }))
+}
+
+/// Give each of the feature's bodies named in `stated` the physical material its file states
+/// (#25169), as [`file_material`] finds or makes it in the design. A body whose material is the
+/// default, or for which none can be found or made, is left with the default.
+fn assign_materials(s: &mut Session, feature: u64, stated: &[(&str, &solidcraft_kernel::FileMaterial)]) {
+    for (name, m) in stated {
+        if !s.model.state().bodies.iter().any(|b| b.feature == feature && b.name == *name) {
+            continue;
+        }
+        if let Some(material) = file_material(s.doc_mut(), m).filter(|m| m != solidcraft_doc::DEFAULT_MATERIAL) {
+            s.doc_mut().materials.insert((*name).to_string(), material);
+        }
+    }
+}
+
+/// The design's material for one a STEP file states, by name and density (g/cm³):
+/// - with a name and a density: the built-in material of that name when its density is the
+///   file's, else this design's material of that name, or a copy of it named `<name> (imported
+///   N)`, with the file's density; else a new design material with the file's name and density,
+///   named `<name> (imported N)` (the first N free) when the name is taken by a material of
+///   another density;
+/// - with a name alone: the built-in or design material of that name, if there is one;
+/// - with a density alone, or a density no material may have: none (nothing names it).
+///
+/// Names are compared without regard to ASCII case; a name is cut to 128 characters.
+fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::FileMaterial) -> Option<String> {
+    let name: String = m.name.as_deref()?.trim().chars().take(128).collect();
+    if name.is_empty() {
+        return None;
+    }
+    let Some(density) = m.density else { return doc.material_name(&name) };
+    if !solidcraft_doc::valid_density(density) {
+        return None;
+    }
+    let base: String = name.chars().take(64).collect();
+    let copy = |n: &str| {
+        n.strip_prefix(base.as_str())
+            .and_then(|rest| rest.strip_prefix(" (imported "))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if solidcraft_doc::material_density(&name) == Some(density) {
+        return doc.material_name(&name);
+    }
+    if let Some(same) = doc.user_materials.iter().find(|u| (u.name.eq_ignore_ascii_case(&name) || copy(&u.name)) && u.density == density) {
+        return Some(same.name.clone());
+    }
+    if doc.user_materials.len() >= solidcraft_doc::MAX_USER_MATERIALS {
+        return None;
+    }
+    let new = if doc.material_name(&name).is_none() {
+        name
+    } else {
+        (1..=solidcraft_doc::MAX_USER_MATERIALS + 1).map(|k| format!("{base} (imported {k})")).find(|n| doc.material_name(n).is_none())?
+    };
+    doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None });
+    Some(new)
 }
 
 /// Put each of the feature's bodies named in `layered` into the group its layer names in its

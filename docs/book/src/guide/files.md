@@ -134,6 +134,16 @@ on the layer `Frame/Rails`. A body in no folder is on no layer. When you insert 
 file, each body on a layer goes into a folder of that name in its component's Bodies folder, and
 a `/` in the name nests the folders, so an exported design comes back with the same folders.
 
+Physical materials travel through STEP too, as the CAx Implementor Forum's recommended practice
+for material identification and density writes them: a STEP export states each body's material
+by name and density, unless it is the Default material. When you insert or open a STEP file that
+states a body's material this way, the body gets it: the built-in material when the name and
+density are a built-in's, otherwise a material of this design with the file's name and density
+(made once; when the name is taken by a material of another density, it is followed by
+`(imported 1)`). A file that names a material without a density gets it only if the design has
+a material of that name. A file that gives the material in another way (for example as a product
+the part is made from) comes in with the Default material, as before.
+
 A glTF file (`.glb`, or `.gltf` with the `.bin` files it names in the same folder) comes in the
 same way: its nodes become nested components, a mesh placed several times is one component with
 an occurrence for each place, and the whole import is rigid until you unlock it. glTF is in metres

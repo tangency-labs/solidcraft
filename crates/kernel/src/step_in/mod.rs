@@ -85,6 +85,18 @@ pub struct ImportedBody {
     /// The presentation layer the file puts the body on (`PRESENTATION_LAYER_ASSIGNMENT`), by
     /// its name; `None` when it is on none.
     pub layer: Option<String>,
+    /// The physical material the file states for the body ([`solidcore_step::material`]): on
+    /// its solid's shape aspect, else on its part. `None` when it states none.
+    pub material: Option<FileMaterial>,
+}
+
+/// A physical material as a STEP file states it: its name, its density, or both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileMaterial {
+    /// The material's name.
+    pub name: Option<String>,
+    /// Its density (g/cm³).
+    pub density: Option<f64>,
 }
 
 /// One product occurrence in the file's assembly tree.
@@ -467,6 +479,8 @@ struct Reader {
     /// Item → the layer its body is on (the first layer that names it), after resolving the
     /// targets above.
     layers: HashMap<u64, String>,
+    /// Item → the physical material the file states for it ([`Reader::read_materials`]).
+    materials: HashMap<u64, FileMaterial>,
     /// Items that gave no part: reported once when the file could not be read, else (the
     /// body could not be made) at every instance, as the message says.
     unreadable: HashMap<u64, Option<String>>,
@@ -554,6 +568,7 @@ impl Reader {
             invisible: HashSet::new(),
             layer_targets: Vec::new(),
             layers: HashMap::new(),
+            materials: HashMap::new(),
             unreadable: HashMap::new(),
             once: HashSet::new(),
             shown: HashMap::new(),
@@ -965,6 +980,31 @@ impl Reader {
     }
 
     /// Representations of a product (its own shape representations and those linked to them).
+    /// The physical materials the file states ([`solidcore_step::material::read`]), by item: a
+    /// material on a shape aspect is its items', and one on a part is every item of the part's
+    /// own shape representations (and those linked to them) that has none from an aspect.
+    fn read_materials(&mut self) {
+        use solidcore_step::material::{Target, read};
+        let stated = read(&self.ex);
+        for s in &stated {
+            if let Target::Items(items) = &s.target {
+                for item in items {
+                    self.materials.entry(*item).or_insert_with(|| FileMaterial { name: s.name.clone(), density: s.density });
+                }
+            }
+        }
+        for s in &stated {
+            if let Target::Definition(pd) = s.target {
+                let own = self.pd_reps.get(&pd).cloned().unwrap_or_default();
+                let items: Vec<u64> =
+                    self.rep_closure(&own).iter().filter_map(|r| self.reps.get(r)).flat_map(|(items, _)| items.iter().copied()).collect();
+                for item in items {
+                    self.materials.entry(item).or_insert_with(|| FileMaterial { name: s.name.clone(), density: s.density });
+                }
+            }
+        }
+    }
+
     fn rep_closure(&self, roots: &[u64]) -> Vec<u64> {
         let mut seen: Vec<u64> = Vec::new();
         let mut stack: Vec<u64> = roots.to_vec();
@@ -1399,6 +1439,7 @@ impl Reader {
                         refused: part.refused.clone(),
                         hidden: self.invisible.contains(&item),
                         layer: self.layers.get(&item).cloned(),
+                        material: self.materials.get(&item).cloned(),
                     });
                 }
                 Err(parallel::Failure { read, msg }) => {
@@ -1982,6 +2023,7 @@ impl StepReading {
         if body_index.is_none() {
             rd.stated = solidcore_step::validation::read(&ex);
         }
+        rd.read_materials();
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();

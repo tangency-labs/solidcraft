@@ -5945,6 +5945,34 @@ fn a_torus_face_round_most_of_its_tube_is_formed_within_one_turn_of_it() {
     }
 }
 
+/// A body's physical material goes out as a STEP material property and comes back on the body it
+/// was written for (#25169), each of two bodies with its own; a body with no material writes the
+/// very bytes it wrote before materials were written, and comes back with none.
+#[test]
+fn a_bodys_material_goes_out_and_comes_back() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let pin = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 8.0).unwrap();
+    let plain = step_export(&[&block, &pin], "materials").unwrap();
+    assert!(!plain.contains("PROPERTY_DEFINITION") && !plain.contains("MASS_UNIT"), "{plain}");
+    assert_eq!(step_import(&plain).unwrap().bodies.iter().map(|b| b.material.clone()).collect::<Vec<_>>(), vec![None, None]);
+
+    let steel = crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 };
+    let brass = crate::PhysicalMaterial { name: "Brass".into(), density: 8.5 };
+    let block_steel = block.clone().with_material(Some(steel));
+    let pin_brass = pin.clone().with_material(Some(brass));
+    let text = step_export(&[&block_steel, &pin_brass], "materials").unwrap();
+    let imp = step_import(&text).unwrap();
+    let got: Vec<(f64, Option<FileMaterial>)> =
+        imp.bodies.iter().map(|b| (measure(&b.body).unwrap().bbox.min.x.round(), b.material.clone())).collect();
+    let file = |name: &str, density: f64| Some(FileMaterial { name: Some(name.into()), density: Some(density) });
+    assert_eq!(got, vec![(0.0, file("Steel", 7.85)), (38.0, file("Brass", 8.5))]);
+    // Both with one material: it is the part's, and every body of the part has it.
+    let both =
+        step_export(&[&block_steel, &pin.with_material(Some(crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 }))], "materials").unwrap();
+    assert!(!both.contains("SHAPE_ASPECT"), "{both}");
+    assert!(step_import(&both).unwrap().bodies.iter().all(|b| b.material == file("Steel", 7.85)));
+}
+
 /// A colour comes in with its name in the file: `COLOUR_RGB`'s own, or a pre-defined colour's,
 /// decoded and made safe as a design keeps names (no control characters, at most 128
 /// characters); an empty or blank name is none. A face's over-riding style names the face's
@@ -7069,6 +7097,7 @@ fn the_checks_heal_a_shared_import_once_they_end() {
             refused: None,
             hidden: k > 1,
             layer: None,
+            material: None,
         })
         .collect();
     heals.apply(&mut bodies);

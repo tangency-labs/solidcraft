@@ -82,6 +82,24 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
     Some((kind, 1.0))
 }
 
+/// The grams in mass unit `#id` (ISO 10303-41 `mass_unit`): an `SI_UNIT` of the gram with its
+/// prefix (a kilogram is 1000), or a `CONVERSION_BASED_UNIT` of a mass unit (a pound given as
+/// 0.45359237 kg). `None` for a unit that is not a mass, or one whose size cannot be read.
+pub fn grams(ex: &Exchange, id: u64) -> Option<f64> {
+    grams_at(ex, id, 0)
+}
+
+fn grams_at(ex: &Exchange, id: u64, depth: usize) -> Option<f64> {
+    let e = ex.get(id).filter(|e| e.has("MASS_UNIT") && depth <= 4)?;
+    if let Some(si) = e.record("SI_UNIT") {
+        return (si.get(1).and_then(Param::as_enum) == Some("GRAM")).then(|| si_prefix(si.first()));
+    }
+    let cb = e.record("CONVERSION_BASED_UNIT")?;
+    let mp = ex.get(cb.get(1)?.as_ref_id()?)?.params();
+    let g = mp.first()?.as_f64()? * grams_at(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
+    (g.is_finite() && g > 0.0).then_some(g)
+}
+
 /// The units and uncertainty of the representation context `id`.
 pub fn context(ex: &Exchange, id: u64) -> Context {
     let mut c = Context::default();
