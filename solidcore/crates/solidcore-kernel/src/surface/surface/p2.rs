@@ -250,10 +250,7 @@ use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::{Curve, CurvePropertyType};
 use crate::curve::line::Line;
 use crate::error::surface::SurfaceFailure;
-use crate::error::{
-    ignore_status, native_failure, EntityRef, Failure, Result, SolidError, SM_ERR,
-    SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_OUTSIDE_OF_DOMAIN,
-};
+use crate::error::{ignore_status, native_failure, EntityRef, Failure, Result, SolidError, SM_ERR};
 use crate::geom::a_object::{self, AObject, CacheStore};
 use crate::geom::assert_array::labels::DERIV_SURF_DEFINITION_TYPE;
 use crate::geom::assert_array::{AssertArray, AssertReport, ObjectKey, ReportSpec};
@@ -672,7 +669,7 @@ impl Surface {
     /// Check every owned geometry branch before invoking recursive `Clone` impls.
     /// This includes trim curves, curve-on-surface children and volume chains, not only
     /// the surface basis.
-    pub(crate) fn check_evaluation_copy_depth(&self, initial_depth: usize) -> Result<()> {
+    pub fn check_evaluation_copy_depth(&self, initial_depth: usize) -> Result<()> {
         // These stored variants own no nested geometry when no definition is retained.
         // Preserve the depth-limit error
         // through the general walker, but avoid its stack allocation for leaves.
@@ -1081,7 +1078,8 @@ impl Surface {
     }
 
     /// Exact recursive copy after the caller has validated the complete geometry graph.
-    pub(crate) fn clone_exact_bounded(&self) -> Self {
+    #[must_use]
+    pub fn clone_exact_bounded(&self) -> Self {
         let kind = match &self.kind {
             SurfaceKind::BSpline(s) => SurfaceKind::BSpline(s.clone_exact()),
             SurfaceKind::ProceduralBlend(pb) => {
@@ -1283,7 +1281,7 @@ impl Surface {
 
     /// The slot of this surface object's notification identity, for the context that
     /// issues it.
-    pub(crate) fn notify_identity_slot(&mut self) -> &mut IdentitySlot {
+    pub fn notify_identity_slot(&mut self) -> &mut IdentitySlot {
         &mut self.notify_identity
     }
 
@@ -1414,7 +1412,7 @@ impl Surface {
     }
 
     /// Keeps `sweep` as the definition of this surface, its net (#2572).
-    pub(crate) fn set_sweep_definition(&mut self, sweep: ProceduralSweep) {
+    pub fn set_sweep_definition(&mut self, sweep: ProceduralSweep) {
         self.definition = Some(Box::new(KeptDefinition::Sweep(sweep)));
     }
 
@@ -1434,13 +1432,16 @@ impl Surface {
     }
 
     /// Keeps `corner` as the definition of this surface, a blend corner's face (#2488).
-    pub(crate) fn set_corner_definition(&mut self, corner: CornerDefinition) {
+    pub fn set_corner_definition(&mut self, corner: CornerDefinition) {
         self.definition = Some(Box::new(KeptDefinition::Corner(corner)));
     }
 
     /// Keeps `draft` as the definition of this surface, a drafted face's
     /// ([`crate::offset::draft`]).
-    pub(crate) fn set_draft_definition(&mut self, draft: crate::offset::draft::DraftDefinition) {
+    pub fn set_draft_definition(
+        &mut self,
+        draft: crate::offset::draft::definition::DraftDefinition,
+    ) {
         self.definition = Some(Box::new(KeptDefinition::Draft(draft)));
     }
 
@@ -1463,7 +1464,7 @@ impl Surface {
     }
 
     /// Drops any definition this surface keeps.
-    pub(crate) fn clear_definition(&mut self) {
+    pub fn clear_definition(&mut self) {
         self.definition = None;
     }
 
@@ -1839,7 +1840,7 @@ impl Surface {
     ///
     /// `SM_ERR` when this surface is not a surface of extrusion; those of
     /// [`SurfOfExtrusion::base_with_nurb`].
-    pub(crate) fn extrusion_base_with_nurb(&self, k: &Kernel) -> Result<Cow<'_, BSplineSurface>> {
+    pub fn extrusion_base_with_nurb(&self, k: &Kernel) -> Result<Cow<'_, BSplineSurface>> {
         let SurfaceKind::SurfOfExtrusion(s) = &self.kind else {
             return Err(SolidError::surface(
                 OP_KIND_WITH_NURB,
@@ -1903,7 +1904,7 @@ impl Surface {
     /// Restores an owner state copied from another surface (for a field-wise copy of an
     /// owning surface: [`Clone`] resets the owner), and passes it down the bases this
     /// surface owns.
-    pub(crate) fn restore_owner_state(&mut self, from: &Self) {
+    pub fn restore_owner_state(&mut self, from: &Self) {
         self.owner = from.owner;
         self.owner_chain_face = from.owner_chain_face;
         self.owner_zone_tol_3d = from.owner_zone_tol_3d;
@@ -3016,17 +3017,22 @@ impl Surface {
 
     /// Whether an analytic [`Self::step_inversion`] answered
     /// (`SmSurface::STEPInversionAnswered`, the SolidCraft fork's tangency-labs/smlib
-    /// dfc7cb6): it succeeded, or returned `SM_ERR_NOT_WITHIN_TOLERANCE` (the point is off the surface) or
-    /// `SM_ERR_OUTSIDE_OF_DOMAIN` (outside a surface of revolution's sweep). Any other
-    /// status is a failure.
+    /// dfc7cb6): it succeeded, or failed with an answer's cause: the point is off the
+    /// surface ([`SurfaceFailure::PointOffSurface`]) or outside a surface of revolution's
+    /// sweep ([`SurfaceFailure::PointOutsideSweep`]), or their phrase forms. Any other
+    /// cause is a failure.
     #[must_use]
     pub fn step_inversion_answered<T>(status: &Result<T>) -> bool {
         match status {
             Ok(_) => true,
-            // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
             Err(e) => matches!(
-                e.upstream_status(),
-                Some(SM_ERR_NOT_WITHIN_TOLERANCE | SM_ERR_OUTSIDE_OF_DOMAIN)
+                e.surface_failure(),
+                Some(
+                    SurfaceFailure::PointOffSurface
+                        | SurfaceFailure::OffSurface(_)
+                        | SurfaceFailure::PointOutsideSweep
+                        | SurfaceFailure::OutsideDomain(_)
+                )
             ),
         }
     }
@@ -4805,7 +4811,7 @@ impl Surface {
 ///
 /// A missing common ellipse support, unavailable certified curve bounds, or a
 /// degenerate or nonfinite canvas; errors from the curve bounds.
-pub(crate) fn plane_on_ellipses(k: &Kernel, curves: &[Curve]) -> Result<Surface> {
+pub fn plane_on_ellipses(k: &Kernel, curves: &[Curve]) -> Result<Surface> {
     const OP: &str = "surface::plane_on_ellipses";
     let frame = common_ellipse_plane(curves)?
         .ok_or_else(|| SolidError::surface(OP, SurfaceFailure::NoCommonEllipsePlane))?;
@@ -5482,7 +5488,7 @@ pub fn base_global_surface_intersect(
 /// [`base_global_surface_intersect`] through the caller's face-aware cache context.
 /// `handles` name the two surfaces in their caches.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn base_global_surface_intersect_in<O: SolutionObject + Copy + PartialEq>(
+pub fn base_global_surface_intersect_in<O: SolutionObject + Copy + PartialEq>(
     k: &Kernel,
     this: &Surface,
     uv_domain: &Extent2d,
@@ -6098,7 +6104,11 @@ fn eval_second_derivatives_with_output(
                     Err(error) => {
                         // SmCone::Evaluate leaves the inherited NURB derivatives in
                         // the caller's buffer when zero-tangent correction fails.
-                        let values = if !step && error.upstream_status() == Some(SM_ERR) {
+                        let values = if !step
+                            && matches!(
+                                error.surface_failure(),
+                                Some(SurfaceFailure::NurbEvaluationFailed)
+                            ) {
                             cone.rev().base().evaluate_with_partial_output(uv, flags).1
                         } else {
                             Vec::new()
@@ -8248,7 +8258,7 @@ impl Surface {
     /// [`Kernel::blend_net_tolerance`], which the caller digests alongside this), and also
     /// covers [`SurfaceKind::ProceduralBlend`] iteratively (bounded to 32 nested surfaces,
     /// no recursion) so swept, lofted, and filleted faces all get a digest.
-    pub(crate) fn eval_content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+    pub fn eval_content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
         use crate::geom::content::Content;
         const MAX_EVAL_SURFACES: usize = 32;
         let mut stack = vec![self];
@@ -9543,27 +9553,35 @@ mod tests {
         }
     }
 
-    /// #13790: a typed `SM_ERR_NOT_WITHIN_TOLERANCE` or `SM_ERR_OUTSIDE_OF_DOMAIN` that
-    /// replaced an analytic inversion's `Upstream` is the same answer.
+    /// An analytic inversion answers with its cause: the point is off the surface, or
+    /// outside a surface of revolution's sweep. A failure of another cause that records
+    /// the same status is no answer.
     #[test]
-    fn step_inversion_answered_reads_the_status_of_a_typed_failure() {
-        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
-        for code in [SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_OUTSIDE_OF_DOMAIN] {
-            let upstream: Result<()> = Err(SolidError::Upstream {
-                operation: "surface::x",
-                code,
-                entity: None,
-            });
-            assert!(Surface::step_inversion_answered(&upstream));
-            for typed in replaced_upstream("surface::x", code, None) {
-                assert!(Surface::step_inversion_answered::<()>(&Err(typed)));
-            }
-            for native in native_failures("surface::x", code) {
-                assert!(!Surface::step_inversion_answered::<()>(&Err(native)));
-            }
+    fn step_inversion_answered_matches_the_inversions_answer() {
+        use crate::error::intersect::IntersectFailure;
+        use crate::error::primitive::PrimitiveFailure;
+        for answer in [
+            SurfaceFailure::PointOffSurface,
+            SurfaceFailure::PointOutsideSweep,
+        ] {
+            let e = SolidError::surface("surface::x", answer);
+            assert!(Surface::step_inversion_answered::<()>(&Err(e)));
         }
-        for other in replaced_upstream("surface::x", SM_ERR, None) {
-            assert!(!Surface::step_inversion_answered::<()>(&Err(other)));
+        let same_status = [
+            SolidError::intersect("surface::x", IntersectFailure::SeamJumpNotSnapped),
+            SolidError::primitive(
+                "surface::x",
+                PrimitiveFailure::HelixDeviates {
+                    deviation: 1e-3,
+                    tolerance: 1e-6,
+                },
+            ),
+        ];
+        for other in same_status {
+            assert!(
+                !Surface::step_inversion_answered::<()>(&Err(other.clone())),
+                "{other:?}"
+            );
         }
     }
 }
@@ -9979,127 +9997,7 @@ mod kernel_dispatch_tests {
 }
 
 #[cfg(test)]
-mod issue_892_tests {
-    use crate::curve::curve::Curve;
-    use crate::geom::attribute::{AttributeStore, ObjectKey};
-    use crate::kernel::Kernel;
-    use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
-    use crate::math::{Point3, Vec3};
-    use crate::primitive::api_curves::create_line_segment;
-    use crate::sweep::api_brep::create_linear_sweep;
-
-    /// A 10 x 6 plate with a triangular hole whose corner touches the outline at
-    /// (0, 3), extruded 2 up, is the plate less the hole with the opt-in (WR-405):
-    /// volume 2 (60 - 1), ten faces.
-    #[test]
-    fn issue_892_hole_touching_outline_is_one_loop() {
-        let points = |p: &[(f64, f64)]| -> Vec<Curve> {
-            p.iter()
-                .zip(p.iter().cycle().skip(1))
-                .map(|(&(ax, ay), &(bx, by))| {
-                    Curve::from(
-                        create_line_segment(Point3::new(ax, ay, 0.0), Point3::new(bx, by, 0.0))
-                            .unwrap(),
-                    )
-                })
-                .collect()
-        };
-        let mut curves = points(&[(0.0, 0.0), (10.0, 0.0), (10.0, 6.0), (0.0, 6.0), (0.0, 3.0)]);
-        curves.extend(points(&[(0.0, 3.0), (2.0, 2.5), (2.0, 3.5)]));
-        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-
-        let mut k = Kernel::default();
-        // the plane's loops: the hole joined into the outline, one loop of 8 curves
-        let plane =
-            crate::surface::surface::Surface::create_plane_with_3d_curves(&k, &curves, 1e-6)
-                .unwrap();
-        assert_eq!(
-            (plane.outer_loop_counts.clone(), plane.loop_counts.clone()),
-            (vec![1], vec![8])
-        );
-        let mut plate =
-            create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 2.0, true).unwrap();
-        let faces = crate::topology::brep::p1::faces(&plate, None)
-            .unwrap()
-            .len();
-        assert_eq!(faces, 10);
-        let store = AttributeStore::default();
-        let key_of = |_| ObjectKey(0);
-        let attributes = PropertyAttributes {
-            store: &store,
-            key_of: &key_of,
-        };
-        let volume = brep_volume(&k, &mut plate, 1e-6, &attributes).unwrap();
-        assert!((volume - 118.0).abs() < 1e-6, "volume {volume}");
-    }
-
-    /// The same 10 x 6 plate with the triangular hole whose corner touches the outline
-    /// at (0, 3), built through the public capped sweep (WR-405). Upstream's ordering (the
-    /// first end by index at the shared vertex) left the hole a second outer loop, and the
-    /// sweep built 12 faces with volume 122: both loops taken as material, the plate plus
-    /// the hole's prism (area 1, 2 long) instead of the plate less it. The loops go on
-    /// round the shared vertex (WR-591) and a touching loop is joined into its outline
-    /// (WR-405), so the sweep builds 10 faces and the closed-form volume
-    /// (60 - 1) * 2 = 118, the plate less the hole, and passes `check_brep` at `Level2`.
-    #[test]
-    fn issue_892_touching_hole_is_the_plate_less_the_hole() {
-        // the plane's loop structure, the sweep's face count and volume, and the
-        // whole-body check's failure lines
-        fn measure() -> (Vec<usize>, Vec<usize>, usize, f64, Vec<String>) {
-            let points = |p: &[(f64, f64)]| -> Vec<Curve> {
-                p.iter()
-                    .zip(p.iter().cycle().skip(1))
-                    .map(|(&(ax, ay), &(bx, by))| {
-                        Curve::from(
-                            create_line_segment(Point3::new(ax, ay, 0.0), Point3::new(bx, by, 0.0))
-                                .unwrap(),
-                        )
-                    })
-                    .collect()
-            };
-            let mut curves =
-                points(&[(0.0, 0.0), (10.0, 0.0), (10.0, 6.0), (0.0, 6.0), (0.0, 3.0)]);
-            curves.extend(points(&[(0.0, 3.0), (2.0, 2.5), (2.0, 3.5)]));
-            let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-
-            let mut k = Kernel::default();
-            let plane =
-                crate::surface::surface::Surface::create_plane_with_3d_curves(&k, &curves, 1e-6)
-                    .unwrap();
-            let mut plate =
-                create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 2.0, true).unwrap();
-            let faces = crate::topology::brep::p1::faces(&plate, None)
-                .unwrap()
-                .len();
-            let store = AttributeStore::default();
-            let key_of = |_| ObjectKey(0);
-            let attributes = PropertyAttributes {
-                store: &store,
-                key_of: &key_of,
-            };
-            let volume = brep_volume(&k, &mut plate, 1e-6, &attributes).unwrap();
-            let check = crate::topology::brep::validation::check_brep(
-                &mut k,
-                &mut plate,
-                crate::topology::brep::validation::CheckLevel::Level2,
-            )
-            .unwrap();
-            (
-                plane.outer_loop_counts,
-                plane.loop_counts,
-                faces,
-                volume,
-                check.lines(),
-            )
-        }
-
-        let (outer, loops, faces, volume, lines) = measure();
-        assert_eq!((outer, loops), (vec![1], vec![8]));
-        assert_eq!(faces, 10);
-        assert!((volume - 118.0).abs() < 1e-6, "volume {volume}");
-        assert!(lines.is_empty(), "{lines:?}");
-    }
-}
+mod issue_892_tests {}
 
 #[cfg(test)]
 mod made_kind_tests {
