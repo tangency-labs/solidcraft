@@ -17,6 +17,7 @@ mod clip;
 pub(in crate::offset) mod consumed;
 mod crossing_loops;
 mod edgeuse;
+mod eliminated_strip;
 mod empty;
 mod empty_lens;
 mod extinct_branches;

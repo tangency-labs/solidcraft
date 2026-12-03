@@ -181,17 +181,6 @@ pub(crate) fn flip_blocked(app: &SolveApp, d: &Dialog) -> Option<&'static str> {
 /// follows the part when it changes (bodies only).
 pub(crate) const SNAPS: [(&str, &str); 3] = [("Auto", "auto"), ("Center", "center"), ("Joint Origin", "origin")];
 
-/// Align's Flip, drawn off and disabled with `blocked`'s reason (its ticked value kept).
-pub(crate) fn flip_row(ui: &mut egui::Ui, flip: &mut bool, blocked: Option<&'static str>) {
-    use crate::ui_kit::{self, BackingTooltipExt as _};
-    let mut off = false;
-    let mut items = [("Flip", if blocked.is_some() { &mut off } else { flip })];
-    let cells = ui_kit::checkbox_grid_enabled(ui, &mut items, 1, |_| blocked.is_none());
-    if let (Some(why), Some(cell)) = (blocked, cells.into_iter().next()) {
-        cell.backing_on_disabled_hover_text(solidcraft_ui_text::tr_by_id(why));
-    }
-}
-
 /// A round edge or cylindrical face picked for a side of bodies `moved`, as its circle (found
 /// from its exact geometry): a joint origin at its centre whose z is its axis, which the bodies
 /// turn to meet and Flip turns over. `None` for any other pick, or where the command takes no

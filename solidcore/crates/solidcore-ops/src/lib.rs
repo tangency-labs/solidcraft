@@ -61,7 +61,7 @@ pub mod curve_sweep;
 pub mod cylinder_circle;
 pub mod cylinder_wall;
 pub mod datum;
-pub mod developable;
+pub mod develop;
 pub mod dome;
 #[cfg(test)]
 mod dome_tests;
@@ -144,6 +144,7 @@ pub mod surface_cvs;
 pub mod surface_intersection;
 pub mod sweep;
 pub mod sweep_definition;
+pub mod swept_volume;
 pub mod tangent;
 pub mod threads;
 pub mod trim;
