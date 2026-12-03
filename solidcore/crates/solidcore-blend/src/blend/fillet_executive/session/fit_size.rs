@@ -17,6 +17,7 @@
 //! | [`polygon_fit`]               | one face of `SmFilletExecutive::NoteFitOfPolygonsTakenWhole` |
 //! | [`circle_top_fit`]            | the circle-top fit after `FacesOutlastTheirBlends` in `CreateFilletBrep` |
 //! | [`knife_chamfer_keeps_nothing`], [`knife_chamfer_distance_through`] | not the fork's: a knife edge's chamfer that keeps nothing |
+//! | [`end_short_of_its_face`]     | not the fork's: an End whose rail stops short of its face |
 //!
 //! Deviations: the fork's out-params are returned (`None` for not found). The executive's
 //! loops over solvers and faces run in the session (`creation_*` in `session.rs`) and hand
@@ -29,12 +30,16 @@
 
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
+use crate::blend::blend_corner::end::{ball_touching_with, end_face_runs_on_past_a_side_edge};
+use crate::blend::blend_corner::swept::SweptSolvers;
+use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_executive::p3::FaceFit;
 use crate::blend::fillet_executive::session::ball_regular::{
     ball_section_at, ops_of, rolls_a_ball, set_ball_radius,
 };
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_executive::FitKind;
+use crate::blend::fillet_geom::p1::FilletBrep;
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolverType, FilletSurfaceGeneratorType, SeamDomain,
 };
@@ -42,11 +47,14 @@ use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
+use crate::geom::tol::zone_tol3d;
+use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::query::api_queries::edge_bounding_box;
+use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -348,6 +356,42 @@ fn ball_through_at(
     max: f64,
     ratio: Option<[f64; 2]>,
 ) -> Result<Option<(f64, f64, f64)>> {
+    let Some((rho, chord, centre)) = ball_touching(k, solver, lk, q, max, ratio)? else {
+        return Ok(None);
+    };
+    // the ball's centre square to the filleted edge within it, not past an end
+    let edgeuse = solver.base().edgeuse(0)?.ok_or_else(|| {
+        SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
+    })?;
+    let e = eu::edge(target, edgeuse)?.ok_or_else(|| edgeuse_without_edge(edgeuse))?;
+    let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
+    let ivl = edge::interval(target, e)?;
+    let dropped = curve.drop_point(
+        k,
+        &ivl,
+        centre,
+        None,
+        EFF_ZERO,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    let ends = 1.0e-9 * (1.0 + ivl.length());
+    let found = dropped.success
+        && (edge::is_closed(target, e)?
+            || (dropped.parameter > ivl.min() + ends && dropped.parameter < ivl.max() - ends));
+    Ok(found.then_some((rho, chord, dropped.parameter)))
+}
+
+/// [`ball_through`]'s ball without its test against the filleted edge's ends: its radius, the
+/// distance between its two contacts and its centre, which may lie past an end.
+fn ball_touching(
+    k: &Kernel,
+    solver: &mut SolverObject,
+    lk: usize,
+    q: Point3,
+    max: f64,
+    ratio: Option<[f64; 2]>,
+) -> Result<Option<(f64, f64, Point3)>> {
     if lk > 1 {
         return Err(SolidError::blend(
             OP,
@@ -457,27 +501,7 @@ fn ball_through_at(
         // the fork's pdChord: h at rho again for its foot
         let _ = h(&mut st, solver, rho)?;
         let chord = q.distance(st.foot_at);
-        // the ball's centre square to the filleted edge within it, not past an end
-        let edgeuse = solver.base().edgeuse(0)?.ok_or_else(|| {
-            SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
-        })?;
-        let e = eu::edge(target, edgeuse)?.ok_or_else(|| edgeuse_without_edge(edgeuse))?;
-        let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
-        let ivl = edge::interval(target, e)?;
-        let dropped = curve.drop_point(
-            k,
-            &ivl,
-            q + n * (rho * ratio_k),
-            None,
-            EFF_ZERO,
-            None,
-            SolverOperation::Minimize,
-        )?;
-        let ends = 1.0e-9 * (1.0 + ivl.length());
-        let found = dropped.success
-            && (edge::is_closed(target, e)?
-                || (dropped.parameter > ivl.min() + ends && dropped.parameter < ivl.max() - ends));
-        return Ok(found.then_some((rho, chord, dropped.parameter)));
+        return Ok(Some((rho, chord, q + n * (rho * ratio_k))));
     }
     Ok(None)
 }
@@ -863,7 +887,10 @@ fn rolls_through(
 /// constant ball's rail on its face `mine` first reaches into the band `other` takes off
 /// the same face (its face `theirs`), both blends at that radius. `None` where the two do
 /// not roll a constant ball of one radius, or no radius below theirs keeps them apart.
-/// Both solvers' radii are their own again after.
+/// Both solvers' radii are their own again after. Not the fork's (#21345): the least of that
+/// and the radius at which the two rails, run on past an end of either edge, meet on the
+/// face's boundary there, which the stations along the edge do not reach, on an edge that none
+/// of the call's `blended` edges is.
 ///
 /// # Errors
 ///
@@ -876,6 +903,7 @@ pub fn bands_meet_at(
     other: &mut SolverObject,
     mine: usize,
     theirs: usize,
+    blended: &[EdgeId],
 ) -> Result<Option<f64>> {
     let (rolls, law) = rolls_a_ball(this);
     let (other_rolls, other_law) = rolls_a_ball(other);
@@ -1000,32 +1028,247 @@ pub fn bands_meet_at(
         }
         Ok(smos_min(least, smos_min(f1, f2)))
     };
-    let (mut hi, mut lo) = (own, 0.0);
-    let least = least_at(target, this, other, hi)?;
-    if !(least <= 0.0) {
-        return Ok(None); // the bands do not overlap at the blends' radius
-    }
-    let mut tr = 0.5 * own;
-    while tr > 1.0e-6 * own {
-        if least_at(target, this, other, tr)? > 0.0 {
-            lo = tr;
-            break;
+    let stations = 'stations: {
+        let (mut hi, mut lo) = (own, 0.0);
+        let least = least_at(target, this, other, hi)?;
+        if !(least <= 0.0) {
+            break 'stations None; // the bands do not overlap at the blends' radius
         }
-        hi = tr;
-        tr *= 0.5;
-    }
-    if !(lo > 0.0) {
+        let mut tr = 0.5 * own;
+        while tr > 1.0e-6 * own {
+            if least_at(target, this, other, tr)? > 0.0 {
+                lo = tr;
+                break;
+            }
+            hi = tr;
+            tr *= 0.5;
+        }
+        if !(lo > 0.0) {
+            break 'stations None;
+        }
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if least_at(target, this, other, mid)? > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(0.5 * (lo + hi))
+    };
+    // the stations lie along the edge: rails that run on past its ends meet beyond them
+    let past = bands_meet_past_an_end(k, &*target, this, other, [mine, theirs], own, blended)?;
+    Ok(match (stations, past) {
+        (Some(s), Some(p)) => Some(smos_min(s, p)),
+        (s, p) => s.or(p),
+    })
+}
+
+/// Not the fork's (#21345): the radius at which the rail of `this` on its face `mine` and the
+/// rail of `other` on the same face (its face `theirs`) meet on that face's boundary past an
+/// end of either filleted edge: the ball of each that touches the face at a point of a boundary
+/// edge at an end of either filleted edge (none of the edges `blended` in the call, whose rails
+/// the run-on meets first) and its other face, the two equal
+/// there, the least over those edges, each up to `max`. Taken only where a rail runs on to that
+/// point ([`runs_on_to`]), which [`bands_meet_at`]'s stations along the edge do not reach.
+/// `None` where no such point holds the two balls as one.
+///
+/// # Errors
+///
+/// Those of [`ball_touching`], [`runs_on_to`], the evaluations and the topology lookups.
+fn bands_meet_past_an_end(
+    k: &Kernel,
+    target: &Brep,
+    this: &mut SolverObject,
+    other: &mut SolverObject,
+    [mine, theirs]: [usize; 2],
+    max: f64,
+    blended: &[EdgeId],
+) -> Result<Option<f64>> {
+    let (Some(this_use), Some(other_use)) =
+        (this.base().edgeuse(mine)?, other.base().edgeuse(theirs)?)
+    else {
+        return Ok(None);
+    };
+    let face = eu::face(target, this_use)?;
+    if face != eu::face(target, other_use)? {
         return Ok(None);
     }
-    for _ in 0..40 {
-        let mid = 0.5 * (lo + hi);
-        if least_at(target, this, other, mid)? > 0.0 {
-            lo = mid;
-        } else {
-            hi = mid;
+    let Some(face) = face else {
+        return Ok(None);
+    };
+    let blended_of = |s: &SolverObject| -> Result<Option<EdgeId>> {
+        match s.base().edgeuse(0)? {
+            Some(edgeuse) => eu::edge(target, edgeuse),
+            None => Ok(None),
+        }
+    };
+    let (Some(ea), Some(eb)) = (blended_of(this)?, blended_of(other)?) else {
+        return Ok(None);
+    };
+    let (a0, a1) = edge::start_end_vertices(target, ea)?;
+    let (b0, b1) = edge::start_end_vertices(target, eb)?;
+    let ends = [a0, a1, b0, b1];
+    let mut found: Option<f64> = None;
+    for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
+        if e == ea || e == eb || blended.contains(&e) {
+            continue;
+        }
+        let (p0, p1) = edge::start_end_vertices(target, e)?;
+        if ![p0, p1].iter().any(|v| v.is_some() && ends.contains(v)) {
+            continue;
+        }
+        let Some(curve) = edge::evaluation_curve(target, e)? else {
+            continue;
+        };
+        let curve = curve.clone();
+        let ivl = edge::interval(target, e)?;
+        let balls = |this: &mut SolverObject,
+                     other: &mut SolverObject,
+                     t: f64|
+         -> Result<Option<(f64, f64, [Point3; 2])>> {
+            let q = curve.evaluate_point(k, ivl.evaluate(smos_max(0.0, smos_min(1.0, t))))?;
+            let x = ball_touching(k, this, mine, q, max, None)?;
+            let y = ball_touching(k, other, theirs, q, max, None)?;
+            Ok(match (x, y) {
+                (Some((x, _, cx)), Some((y, _, cy))) => Some((x - y, 0.5 * (x + y), [cx, cy])),
+                _ => None,
+            })
+        };
+        let mut previous: Option<(f64, f64)> = None;
+        for j in 0..=STEPS {
+            let t = j as f64 / STEPS as f64;
+            let here = balls(this, other, t)?.map(|(d, _, _)| (t, d));
+            if let (Some((t0, d0)), Some((t1, d1))) = (previous, here) {
+                if d0 == 0.0 || d0.signum() != d1.signum() {
+                    // bisect the sign change of the difference: there the two balls are one
+                    let (mut lo, mut hi, mut dlo) = (t0, t1, d0);
+                    let mut met = None;
+                    for _ in 0..60 {
+                        let mid = 0.5 * (lo + hi);
+                        let Some((d, mean, centres)) = balls(this, other, mid)? else {
+                            met = None; // a mean of two unequal radii is no meet
+                            break;
+                        };
+                        met = Some((mean, centres));
+                        if d == 0.0 {
+                            break;
+                        }
+                        if d.signum() == dlo.signum() {
+                            lo = mid;
+                            dlo = d;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    if let Some((rho, [ca, cb])) = met {
+                        let (ra, rb) = (
+                            runs_on_to(k, target, this, ca, [p0, p1])?,
+                            runs_on_to(k, target, other, cb, [p0, p1])?,
+                        );
+                        if let (Some(ra), Some(rb)) = (ra, rb) {
+                            if (ra || rb) && found.is_none_or(|r| rho < r) {
+                                found = Some(rho);
+                            }
+                        }
+                    }
+                }
+            }
+            previous = here;
         }
     }
-    Ok(Some(0.5 * (lo + hi)))
+    Ok(found)
+}
+
+/// Whether the rail of `solver`'s ball with its centre at `c` reaches a point of the boundary
+/// edge whose end vertices are `at` by running on past an end of its filleted edge: `Some(true)`
+/// where `c` lies past an end at one of `at` by more than the edge's tolerance and the solver
+/// extends its rail past that end (no blend meets it there); `Some(false)` where `c` lies between
+/// the ends or at one; `None` past any other end, where the rail leaves the face first.
+///
+/// # Errors
+///
+/// Those of the drop, the evaluations and the topology lookups; `SM_ERR_NULL_POINTER` without
+/// the solver's edge use, the edge's curve or a first derivative.
+fn runs_on_to(
+    k: &Kernel,
+    target: &Brep,
+    solver: &SolverObject,
+    c: Point3,
+    at: [Option<VertexId>; 2],
+) -> Result<Option<bool>> {
+    let base = solver.base();
+    let edgeuse = |index: usize| -> Result<EdgeuseId> {
+        base.edgeuse(index)?.ok_or_else(|| {
+            SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index })
+        })
+    };
+    let (eu0, eu1) = (edgeuse(0)?, edgeuse(1)?);
+    let e = eu::edge(target, eu0)?.ok_or_else(|| edgeuse_without_edge(eu0))?;
+    if edge::is_closed(target, e)? {
+        return Ok(Some(false));
+    }
+    let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
+    let ivl = edge::interval(target, e)?;
+    let dropped = curve.drop_point(k, &ivl, c, None, EFF_ZERO, None, SolverOperation::Minimize)?;
+    let ends = 1.0e-9 * (1.0 + ivl.length());
+    if dropped.success
+        && dropped.parameter > ivl.min() + ends
+        && dropped.parameter < ivl.max() - ends
+    {
+        return Ok(Some(false));
+    }
+    let tangents = |t: f64, from_left: bool| -> Result<(Point3, Vec3)> {
+        let pv = curve.evaluate(k, t, 1, from_left, false)?;
+        match (pv.first(), pv.get(1)) {
+            (Some(&p), Some(&d)) => Ok((p, d)),
+            _ => Err(null_defect(FIRST_DERIVATIVE_ASKED)),
+        }
+    };
+    let (p_min, d_min) = tangents(ivl.min(), false)?;
+    let (p_max, d_max) = tangents(ivl.max(), true)?;
+    let at_start = if dropped.success {
+        dropped.parameter - ivl.min() <= ivl.max() - dropped.parameter
+    } else {
+        c.distance(p_min) <= c.distance(p_max)
+    };
+    let (p, leaving) = if at_start {
+        (p_min, -d_min)
+    } else {
+        (p_max, d_max)
+    };
+    if !((c - p).dot(leaving.unitize()?) > edge::tolerance(target, e)?) {
+        return Ok(Some(false));
+    }
+    // the vertex at that end, and whether the solver's rail runs on past it
+    let (v0, v1) = edge::start_end_vertices(target, e)?;
+    let point_of = |v: Option<VertexId>| -> Result<Option<Point3>> {
+        v.map(|v| crate::topology::vertex::point(target, v))
+            .transpose()
+    };
+    let end = match (point_of(v0)?, point_of(v1)?) {
+        (Some(q0), Some(q1)) if q0.distance(p) <= q1.distance(p) => v0,
+        (Some(_), Some(_)) => v1,
+        _ => None,
+    };
+    if end.is_none() || !at.contains(&end) {
+        return Ok(None);
+    }
+    let vertex_of = |edgeuse: EdgeuseId| -> Result<Option<VertexId>> {
+        match eu::vertexuse(target, edgeuse)? {
+            Some(vertexuse) => crate::topology::vertexuse::vertex(target, vertexuse),
+            None => Ok(None),
+        }
+    };
+    // as `FilletSolver::set_extension_flags_with_lookup` pairs the flags with the vertices
+    let (mut before, mut after) = (vertex_of(eu0)?, vertex_of(eu1)?);
+    if eu::orientation(target, eu0)?
+        == crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Opposite
+    {
+        std::mem::swap(&mut before, &mut after);
+    }
+    let extends = (before == end && base.extend_before) || (after == end && base.extend_after);
+    Ok(extends.then_some(true))
 }
 
 /// `BandsMeetAt`'s `G`: the section found at a station, and the other's ball through its
@@ -1366,6 +1609,137 @@ pub fn corner_takes_per_radius(
     }
     let u = (b.cross(c) + c.cross(a) + a.cross(b)) * (-1.0 / det);
     Ok(smos_max(0.0, u.dot(along)))
+}
+
+/// Not the fork's (tangency-labs/solidcraft#3462): the size past which `corner`, an End on its
+/// end face G that the global merge was left to cut (its end rib deleted, no edges left), ends
+/// a rail short of its face. G runs on smoothly past its side edge's far end P into a face H
+/// that also bounds the rail's face F
+/// ([`crate::blend::blend_corner::end::end_face_runs_on_past_a_side_edge`]). A rail end found
+/// on the side edge's line continued past P, strictly inside F, stops short of F's boundary
+/// with H, where H rises over the line: the merge then has no cut across F there. Where H falls
+/// away from the line (#2364) the rail end lies on or off F's boundary, and the merge cuts it.
+/// The bound is the ball touching F at P and the blend's other face, with the blended edge.
+/// `None` for any other corner.
+///
+/// # Errors
+///
+/// Only an unported operation or a cancellation. Any other failure of the judging is `None`:
+/// it runs on every End the global merge cuts, most of which build, as the #3465 refusal and
+/// `proven_or_main` read a failed test as no.
+pub fn end_short_of_its_face(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+) -> Result<Option<(f64, EdgeId)>> {
+    match judge_end_short_of_its_face(k, target, pseudo, corner, solvers) {
+        Err(err) if err.is_unported_or_cancelled() => Err(err),
+        Err(_) => Ok(None),
+        judged => judged,
+    }
+}
+
+/// [`end_short_of_its_face`], its errors passed on.
+fn judge_end_short_of_its_face(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+) -> Result<Option<(f64, EdgeId)>> {
+    let (Some(vertex), Some(&[fil_eu])) = (corner.vertex, corner.solver_eus.as_deref()) else {
+        return Ok(None);
+    };
+    if !corner.edges.is_empty() || !end_face_runs_on_past_a_side_edge(k, target, corner)? {
+        return Ok(None);
+    }
+    let faces_of = |b: &Brep, eu: EdgeuseId| -> Result<Option<[FaceId; 2]>> {
+        let Some(radial) = eu::radial(b, eu)? else {
+            return Ok(None);
+        };
+        Ok(eu::face(b, eu)?
+            .zip(eu::face(b, radial)?)
+            .map(|(f, g)| [f, g]))
+    };
+    let Some(fil_faces) = faces_of(target, fil_eu)? else {
+        return Ok(None);
+    };
+    let fil_edge = eu::edge(target, fil_eu)?.ok_or_else(|| edgeuse_without_edge(fil_eu))?;
+    let fs = solvers.solver_of_edgeuse(fil_eu)?;
+    let mut least: Option<f64> = None;
+    for &fv in &corner.vertices {
+        // a vertex the deleted end rib took with it has nothing to judge
+        let Ok(record) = pseudo.fillet_vertex(fv) else {
+            continue;
+        };
+        if !record.is_processed() || record.point_class() != PointClassType::Edgeuse {
+            continue;
+        }
+        let Some(EntityRef::Edgeuse(side_eu)) = record.point_class_object() else {
+            continue;
+        };
+        let Some(side_faces) = faces_of(target, side_eu)? else {
+            continue;
+        };
+        let Some(rail_face) = fil_faces.iter().copied().find(|f| side_faces.contains(f)) else {
+            continue;
+        };
+        let other_face = if fil_faces[0] == rail_face {
+            fil_faces[1]
+        } else {
+            fil_faces[0]
+        };
+        if other_face == rail_face {
+            continue;
+        }
+        let side_edge = eu::edge(target, side_eu)?.ok_or_else(|| edgeuse_without_edge(side_eu))?;
+        let point = pseudo.vertex_point(fv)?;
+        let on_side = edge::curve(target, side_edge)?
+            .ok_or_else(|| edge_without_curve(side_edge))?
+            .drop_point(
+                k,
+                &edge::interval(target, side_edge)?,
+                point,
+                None,
+                BIG_DOUBLE,
+                None,
+                SolverOperation::Minimize,
+            )?;
+        if on_side.success && on_side.distance <= corner.approx_tol_3d {
+            continue;
+        }
+        let zone = zone_tol3d(k, target.face(rail_face)?.tolerance);
+        let mut class = PointClassification::new(zone);
+        point_3d_classify(
+            k,
+            target,
+            rail_face,
+            point,
+            zone,
+            true,
+            &mut class,
+            Point3dClassifyOptions::default(),
+        )?;
+        if class.point_class() != PointClassType::Face {
+            continue;
+        }
+        let far = if edge::start_vertex(target, side_edge)? == Some(vertex) {
+            edge::end_vertex(target, side_edge)?
+        } else {
+            edge::start_vertex(target, side_edge)?
+        };
+        let Some(far) = far else {
+            continue;
+        };
+        let p = crate::topology::vertex::point(target, far)?;
+        let (on_g, within, rho) = ball_touching_with(k, target, fs, side_eu, other_face, p, None)?;
+        if !on_g && within && least.is_none_or(|l| rho < l) {
+            least = Some(rho);
+        }
+    }
+    Ok(least.map(|rho| (rho, fil_edge)))
 }
 
 /// The distance `d` of a knife edge's equal chamfer whose chord passes through the profile
