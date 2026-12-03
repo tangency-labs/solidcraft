@@ -54,7 +54,7 @@ pub struct PlateParams {
     pub y0: LengthExpr,
     pub y1: LengthExpr,
     pub thickness: LengthExpr,
-    /// The hole diameter; default: the bolt's + 2 mm.
+    /// The hole diameter; default: the bolt's clearance (ISO 273 medium below M12, the bolt + 2 mm from M12).
     #[serde(default)]
     pub hole: Option<LengthExpr>,
     #[serde(default)]

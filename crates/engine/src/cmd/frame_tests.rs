@@ -11174,6 +11174,31 @@ fn ends_of_another_profile_are_left_out_with_the_reason() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// The editor asks before adding a picked end: one that the type's ends rule out says why.
+#[test]
+fn end_plate_refusal_says_why_a_pick_would_be_left_out() {
+    let mut s = two_posts(json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7}));
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let beam = measured(&mut s, "Post2");
+    let beam_top = face_pick(&s, "Post2", [(beam.2[0] + beam.3[0]) / 2.0, (beam.2[1] + beam.3[1]) / 2.0, 300.0], [0.0, 0.0, 1.0]);
+    let side = face_pick(&s, "Post", [20.0, 0.0, 150.0], [1.0, 0.0, 0.0]);
+    let refusal = |s: &Session, feature, picked: &[Value], pick: &Value| crate::cmd::end_plate_refusal(s, feature, picked, pick);
+    // A new type: the first end fits, and sets the type.
+    assert_eq!(refusal(&s, None, &[], &top), None);
+    assert_eq!(refusal(&s, None, &[top.clone()], &bottom), None);
+    let other = refusal(&s, None, &[top.clone()], &beam_top).unwrap();
+    assert!(other.contains("I-Beam") && other.contains("Rect Tube"), "{other}");
+    assert!(refusal(&s, None, &[], &side).unwrap().contains("not an end of the member"));
+    assert!(refusal(&s, None, &[top.clone()], &top).unwrap().contains("picked twice"));
+    // An end another type has; the type being edited may take its own ends again.
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top.clone()], "direction": "outward"}))["feature"].as_u64().unwrap();
+    assert!(refusal(&s, None, &[], &top).unwrap().contains("already has EP-1"));
+    assert_eq!(refusal(&s, Some(id), &[], &top), None);
+    // Edited, the type keeps its own profile: the beam is refused with no other pick.
+    assert!(refusal(&s, Some(id), &[], &beam_top).unwrap().contains("I-Beam"));
+}
+
 #[test]
 fn end_plate_inspect_lists_the_free_ends_that_fit() {
     // A tube post and an I-beam post; EP-1 on the tube's top.

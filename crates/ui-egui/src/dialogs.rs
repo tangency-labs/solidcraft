@@ -35,6 +35,7 @@ pub mod tool_body;
 mod tool_definitions;
 pub(crate) use auto::Auto;
 pub(crate) use dense::angle_step;
+pub(crate) use dense::feature_name_row;
 #[cfg(test)]
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
@@ -2738,6 +2739,14 @@ impl Dialog {
         }
         // Move/Copy moves one kind at a time (`dialogs_move::admit`).
         let Some(sel) = crate::dialogs_move::admit(s, &mut *self, sel) else { return };
+        // Endplate Connector's Member Ends take only ends that fit the type, and say why not.
+        if let Kind::EndPlate(k) = &self.kind
+            && self.active == 0
+            && let Some(why) = crate::dialogs_end_plate::refused_end(s, k, &self.inputs, &sel)
+        {
+            self.error = Some(why);
+            return;
+        }
         // Frame Member's Corner Overrides take only corners of the frame, and say why not.
         if let Kind::Frame(m) = &self.kind
             && self.active == 2
@@ -6287,6 +6296,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(r) = app.viewport.dialog_rect {
         crate::scenario::publish_rect("dialog:outer", r);
         crate::scenario::publish_target("dialog:card", r);
+    }
+    // Endplate Connector's Edit Plate window, beside the dialog.
+    if let Kind::EndPlate(k) = &mut d.kind {
+        crate::end_plate_canvas::show_window(app, ctx, k);
     }
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives

@@ -23,7 +23,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EndPlateResult>)
         .at("WELDMENTS", "CREATE")
         .icon("end_plate")
-        .params("faces: [{face:[x,y,z],body,index,path?,number?}] planar end faces of frame members, picked in world mm (1–256): any flat end, square or cut about one profile axis; the first that fits sets the type's profile and cut, and ends of another profile or cut, picked twice, or already on another Endplate Connector are left out (listed in the reply's left_out with the reason; none fitting is refused); number: the end's number in the plate names (default: one past the highest); mark?: the type's mark (default the next free EP-n); plate?: {x0,x1,y0,y1 (the outline from the profile's centre along its x and y), thickness, hole? (default bolt + 2), chamfer?: {corner?,top?,bottom?,hole_top?,hole_bottom?}} (default: the section's bounding box and 20 mm all round, 10 thick, no chamfers); holes?: [{x,y,vertical?}] (at most 64, shared by both plates; vertical: the slot runs along y); bolt? (default 16); slot?: the end plate's slot length centre to centre (default 0: round holes); face_plate?: {plate's fields, slot?} (default none; hole defaults to the end plate's); direction?: outward|inward (default inward: the member is cut back by the plates' thickness; outward: the plates stand past the end). One end plate body per end, named `<mark>.<number>`, and `<mark>.<number> FP` for its face plate. Common name/body_names fields supported. → left_out: [{index, reason}]"),
+        .params("faces: [{face:[x,y,z],body,index,path?,number?}] planar end faces of frame members, picked in world mm (1–256): any flat end, square or cut about one profile axis; the first that fits sets the type's profile and cut, and ends of another profile or cut, picked twice, or already on another Endplate Connector are left out (listed in the reply's left_out with the reason; none fitting is refused); number: the end's number in the plate names (default: one past the highest); mark?: the type's mark (default the next free EP-n); plate?: {x0,x1,y0,y1 (the outline from the profile's centre along its x and y), thickness, hole? (default the bolt's clearance: M4 4.5, M5 5.5, M6 6.6, M8 9, M10 11, M12 up the bolt + 2), chamfer?: {corner?,top?,bottom?,hole_top?,hole_bottom?}} (default: the section's bounding box and 20 mm all round, 10 thick, no chamfers); holes?: [{x,y,vertical?}] (at most 64, shared by both plates; vertical: the slot runs along y); bolt? (default 16); slot?: the end plate's slot length centre to centre (default 0: round holes); face_plate?: {plate's fields, slot?} (default none; hole defaults to the end plate's); direction?: outward|inward (default inward: the member is cut back by the plates' thickness; outward: the plates stand past the end). One end plate body per end, named `<mark>.<number>`, and `<mark>.<number> FP` for its face plate. Common name/body_names fields supported. → left_out: [{index, reason}]"),
     CommandSpec::new("frame.end_plate.inspect", "Inspect Endplate Connector", crate::checked!("frame.end_plate.inspect", inspect))
         .icon("inspect")
         .noundo()
@@ -44,12 +44,13 @@ fn picked_normal(plane: &PlaneRef) -> Option<Vec3> {
     }
 }
 
-/// The ends the Endplate Connectors have: an end is known by its member and which way its face
-/// looks along it.
-fn taken_ends(s: &Session) -> Vec<(String, end_cap::Member, Vec3)> {
+/// The ends the Endplate Connectors have, but `except`'s (the one being edited): an end is known
+/// by its member and which way its face looks along it.
+fn taken_ends(s: &Session, except: Option<u64>) -> Vec<(String, end_cap::Member, Vec3)> {
     s.doc
         .features
         .iter()
+        .filter(|f| Some(f.id) != except)
         .filter_map(|f| match &f.kind {
             FeatureKind::FrameEndPlate { mark, ends, .. } => {
                 Some(ends.iter().filter_map(|e| Some((mark.clone(), e.member.clone(), picked_normal(&e.plane)?))))
@@ -68,7 +69,7 @@ const MAX_FITTING_FACES: usize = 4096;
 fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
     let st = s.model.state();
     let vals = s.doc.evaluation_values();
-    let taken = taken_ends(s);
+    let taken = taken_ends(s, None);
     let mut out = Vec::new();
     let mut looked = 0usize;
     for b in &st.bodies {
@@ -121,6 +122,73 @@ fn chamfers(c: Option<ChamfersParams>) -> Chamfers {
     Chamfers { corner: len(c.corner), top: len(c.top), bottom: len(c.bottom), hole_top: len(c.hole_top), hole_bottom: len(c.hole_bottom) }
 }
 
+/// Whether the end face `plane` takes a plate of `variant` (none: the first end sets it): its end,
+/// its frame and its picked normal, or why it is left out (another Endplate Connector has it, it is
+/// `picked` already, it isn't a member end, or it is of another profile or cut).
+fn fit(
+    s: &Session,
+    vals: &std::collections::BTreeMap<String, solidcraft_doc::expr::Value>,
+    taken: &[(String, end_cap::Member, Vec3)],
+    picked: &[(end_cap::Member, Vec3)],
+    variant: Option<&end_plate::Variant>,
+    plane: PlaneRef,
+) -> std::result::Result<(End, end_plate::EndFrame, Vec3), String> {
+    // A face an Endplate Connector made: its plate, or a member end it cut back.
+    if let Some(anchor) = super::sketch::face::anchor(&plane)
+        && let Some(FeatureKind::FrameEndPlate { mark, .. }) = s.doc.feature(anchor.target.origin_feature).map(|f| &f.kind)
+    {
+        return Err(format!("this end already has {mark}"));
+    }
+    let st = s.model.state();
+    let member = end_cap::member(&s.doc, &st, &plane).map_err(|e| e.to_string())?;
+    let end = End { plane, member, number: 0 };
+    let fr = end_plate::end_frame(&s.doc, vals, s.active_component, &st, &end).map_err(|e| e.to_string())?;
+    let axis = fr.plane.normal();
+    let side = |n: Vec3| n.dot(axis) > 0.0;
+    let normal = picked_normal(&end.plane).ok_or("the picked face is not an end of the member")?;
+    let reason = if let Some((other, ..)) = taken.iter().find(|(_, m, n)| *m == end.member && side(*n) == side(normal)) {
+        Some(format!("this end already has {other}"))
+    } else if picked.iter().any(|(m, n)| *m == end.member && side(*n) == side(normal)) {
+        Some("this end is picked twice".into())
+    } else {
+        match variant {
+            None if matches!(fr.variant.profile, frame::MemberProfile::Sketch { .. }) => Some("not supported yet: sketch profiles".into()),
+            None => None,
+            Some(want) => end_plate::misfit(want, &fr.variant),
+        }
+    };
+    match reason {
+        Some(reason) => Err(reason),
+        None => Ok((end, fr, normal)),
+    }
+}
+
+/// Why the face pick `pick` (as `frame.end_plate`'s `faces` take one) would be left out of the
+/// Endplate Connector `feature` (none: a new type) that has the picks `picked` already, by the
+/// rules `frame.end_plate` fits ends by; none when it fits. A new type takes its profile and cut
+/// from the first of `picked` that fits, else from `pick` itself.
+pub fn end_plate_refusal(s: &Session, feature: Option<u64>, picked: &[Value], pick: &Value) -> Option<String> {
+    let cmd = "frame.end_plate";
+    let vals = s.doc.evaluation_values();
+    let taken = taken_ends(s, feature);
+    let mut variant = feature.and_then(|id| match &s.doc.feature(id)?.kind {
+        FeatureKind::FrameEndPlate { variant, .. } => Some(variant.clone()),
+        _ => None,
+    });
+    let mut sides = Vec::new();
+    for p in picked.iter().take(end_plate::MAX_ENDS) {
+        let Ok(plane) = super::sketch::face::capture(s, p, cmd) else { continue };
+        if let Ok((end, fr, normal)) = fit(s, &vals, &taken, &sides, variant.as_ref(), plane) {
+            variant.get_or_insert(fr.variant);
+            sides.push((end.member, normal));
+        }
+    }
+    match super::sketch::face::capture(s, pick, cmd) {
+        Ok(plane) => fit(s, &vals, &taken, &sides, variant.as_ref(), plane).err(),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
 fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.end_plate";
     let args: EndPlateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
@@ -153,7 +221,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         Some(mark) => mark.to_string(),
         None => end_plate::next_mark(&s.doc),
     };
-    let taken = taken_ends(s);
+    let taken = taken_ends(s, None);
     let vals = s.doc.evaluation_values();
     // A redefine fits the ends to the type being edited: `timeline.redefine` leaves it in the
     // design suppressed, its ends and mark let go.
@@ -171,16 +239,17 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             value["path"] = json!(path);
         }
         let plane = super::sketch::face::capture(s, &value, cmd)?;
-        // A face an Endplate Connector made: its plate, or a member end it cut back.
-        if let Some(anchor) = super::sketch::face::anchor(&plane)
-            && let Some(FeatureKind::FrameEndPlate { mark, .. }) = s.doc.feature(anchor.target.origin_feature).map(|f| &f.kind)
-        {
-            left_out.push(LeftOut { index, reason: format!("this end already has {mark}") });
-            continue;
-        }
+        let sides: Vec<_> = fitted.iter().map(|(_, e, _, n)| (e.member.clone(), *n)).collect();
+        let (end, fr, normal) = match fit(s, &vals, &taken, &sides, variant.as_ref(), plane) {
+            Ok(fit) => fit,
+            Err(reason) => {
+                left_out.push(LeftOut { index, reason });
+                continue;
+            }
+        };
         // Pin each member's name to its line, so the plate finds its member after renames and
         // when other lines come and go.
-        if let Some(anchor) = super::sketch::face::anchor(&plane)
+        if let Some(anchor) = super::sketch::face::anchor(&end.plane)
             && let Some(pins) = super::browser::member_pins(s, anchor.target.origin_feature)
         {
             let source = s.doc_mut().feature_mut(anchor.target.origin_feature).ok_or_else(|| bad(cmd, "the member's feature disappeared"))?;
@@ -191,43 +260,6 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 names.extend(pins);
                 source.body_names.clear();
             }
-        }
-        let st = s.model.state();
-        let member = match end_cap::member(&s.doc, &st, &plane) {
-            Ok(member) => member,
-            Err(e) => {
-                left_out.push(LeftOut { index, reason: e.to_string() });
-                continue;
-            }
-        };
-        let end = End { plane, member, number: 0 };
-        let fr = match end_plate::end_frame(&s.doc, &vals, s.active_component, &st, &end) {
-            Ok(fr) => fr,
-            Err(e) => {
-                left_out.push(LeftOut { index, reason: e.to_string() });
-                continue;
-            }
-        };
-        let axis = fr.plane.normal();
-        let side = |n: Vec3| n.dot(axis) > 0.0;
-        let Some(normal) = picked_normal(&end.plane) else {
-            left_out.push(LeftOut { index, reason: "the picked face is not an end of the member".into() });
-            continue;
-        };
-        let reason = if let Some((other, ..)) = taken.iter().find(|(_, m, n)| *m == end.member && side(*n) == side(normal)) {
-            Some(format!("this end already has {other}"))
-        } else if fitted.iter().any(|(_, e, _, n)| e.member == end.member && side(*n) == side(normal)) {
-            Some("this end is picked twice".into())
-        } else {
-            match &variant {
-                None if matches!(fr.variant.profile, frame::MemberProfile::Sketch { .. }) => Some("not supported yet: sketch profiles".into()),
-                None => None,
-                Some(want) => end_plate::misfit(want, &fr.variant),
-            }
-        };
-        if let Some(reason) = reason {
-            left_out.push(LeftOut { index, reason });
-            continue;
         }
         if section.is_none() {
             section = Some(fr.section);

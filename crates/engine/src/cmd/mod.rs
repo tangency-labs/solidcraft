@@ -164,6 +164,7 @@ pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
 pub use file::use_step_import_store;
 pub use frame::member_section_view;
+pub use frame_end_plate::end_plate_refusal;
 pub(crate) use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;

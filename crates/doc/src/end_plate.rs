@@ -65,8 +65,9 @@ pub struct Plate {
     pub y1: Expr,
     #[walk(length = "Thickness")]
     pub thickness: Expr,
-    /// The hole diameter. None: on the end plate, the bolt's diameter + 2 mm; on the face plate,
-    /// the end plate's hole diameter.
+    /// The hole diameter. None: on the end plate, the bolt's clearance hole ([`clearance`]: ISO
+    /// 273 medium below M12, the bolt + 2 mm from M12 up); on the face plate, the end plate's hole
+    /// diameter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(length = "Hole Diameter")]
     pub hole: Option<Expr>,
@@ -483,8 +484,15 @@ pub fn end_frame(
     Ok(EndFrame { plane, hand, variant: Variant { profile, tilt, axis: tilt_axis, sign }, body: anchor.target.body.clone(), to_member, len, section })
 }
 
-/// A plate's numbers: its outline, thickness and chamfers, its hole (none: the bolt's diameter
-/// + 2 mm) and `slot`.
+/// The hole a bolt of diameter `bolt` (mm) gets when the plate gives none: ISO 273's medium
+/// clearance for M4, M5, M6, M8 and M10 (4.5, 5.5, 6.6, 9, 11), else the bolt + 2 mm (M12 up).
+pub fn clearance(bolt: f64) -> f64 {
+    const SMALL: [(f64, f64); 5] = [(4.0, 4.5), (5.0, 5.5), (6.0, 6.6), (8.0, 9.0), (10.0, 11.0)];
+    SMALL.iter().find(|(b, _)| (b - bolt).abs() < 1e-9).map_or(bolt + 2.0, |(_, hole)| *hole)
+}
+
+/// A plate's numbers: its outline, thickness and chamfers, its hole (none: the bolt's
+/// [`clearance`]) and `slot`.
 pub fn nums(vals: &BTreeMap<String, Value>, plate: &Plate, bolt: &Expr, slot: &Expr) -> Result<PlateNums> {
     let len = |e: &Expr| crate::eval::val(vals, e, Kind::Length);
     let c = &plate.chamfer;
@@ -496,7 +504,7 @@ pub fn nums(vals: &BTreeMap<String, Value>, plate: &Plate, bolt: &Expr, slot: &E
         t: len(&plate.thickness)?,
         hole: match &plate.hole {
             Some(h) => len(h)?,
-            None => len(bolt)? + 2.0,
+            None => clearance(len(bolt)?),
         },
         slot: len(slot)?,
         ch: [len(&c.corner)?, len(&c.top)?, len(&c.bottom)?, len(&c.hole_top)?, len(&c.hole_bottom)?],
@@ -862,6 +870,16 @@ mod tests {
 
     fn levels_and_texts(c: &[Check]) -> Vec<(CheckLevel, &str)> {
         c.iter().map(|c| (c.level, c.text.as_str())).collect()
+    }
+
+    #[test]
+    fn bolt_clearance_is_iso_273_medium_below_m12_and_bolt_plus_two_above() {
+        let holes: Vec<f64> = [4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 30.0].map(clearance).to_vec();
+        assert_eq!(holes, [4.5, 5.5, 6.6, 9.0, 11.0, 14.0, 18.0, 32.0]);
+        // A plate with no hole of its own takes its bolt's.
+        let (p, vals) = (plate(), BTreeMap::new());
+        assert_eq!(super::nums(&vals, &p, &e("10 mm"), &e("0 mm")).unwrap().hole, 11.0);
+        assert_eq!(super::nums(&vals, &p, &e("16 mm"), &e("0 mm")).unwrap().hole, 18.0);
     }
 
     #[test]

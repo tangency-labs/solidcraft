@@ -1280,9 +1280,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     enter
 }
 
+// Endplate Connector shows the name under its Member Ends.
 pub(super) fn edit_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if d.editing.is_some()
-        && !matches!(d.kind, Kind::Extrude { .. })
+        && !matches!(d.kind, Kind::Extrude { .. } | Kind::EndPlate(_))
         && let Some(name) = d.extra.get("feature_edit_name").and_then(Value::as_str)
     {
         let mut name = name.to_string();
@@ -1291,6 +1292,18 @@ pub(super) fn edit_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
         return enter;
     }
     false
+}
+
+/// The Name row of a feature being edited: Enter in it.
+pub(crate) fn feature_name_row(ui: &mut egui::Ui, extra: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(name) = extra.get("feature_edit_name").and_then(Value::as_str) else { return false };
+    let mut name = name.to_string();
+    let mut enter = false;
+    form_row(ui, "Name", |ui| {
+        enter = ui_kit::text_field(ui, &mut name, "").0;
+    });
+    extra.insert("feature_edit_name".into(), json!(name));
+    enter
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body): empty names it as the
@@ -1959,7 +1972,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Plastic(k) => enter |= crate::dialogs_plastic::rows(app, host, k, &d.inputs),
         Kind::Frame(_) => enter |= crate::dialogs_frame::rows(app, host, d),
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, host, k, &d.inputs),
-        Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &d.inputs),
+        Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &d.inputs, &mut d.extra),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),

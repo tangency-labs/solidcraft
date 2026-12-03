@@ -1,39 +1,42 @@
-//! The Endplate Connector editor's sketch, in its dialog: the member's section projected onto
-//! the end face (construction look), the plate being edited with its holes and slots, the other
-//! plate's outline dashed and its holes dotted, and the dimensions, each click-to-edit. Holes
-//! and plate edges drag (1 mm snap), the Hole tool places holes, R turns every slot, F switches
-//! plate, Delete removes the selected hole. Pan and zoom go through `navigation::handle`.
+//! The Endplate Connector editor's sketches: a small one in its dialog and a large one in the Edit
+//! Plate window beside it, both of the same parameters. Each draws the member's section projected
+//! onto the end face (construction look), the plate being edited with its edge and hole chamfers,
+//! its holes and slots, the other plate's outline dashed and its holes dotted, the centrelines and
+//! the dimensions ([`dims`]), each click-to-edit. The plate, its edges and its holes drag (snapped,
+//! [`Snap`]), the Hole tool places holes, R turns every slot, F switches plate, Delete removes the
+//! selected hole. Pan and zoom go through `navigation::handle`.
 //!
 //! A drag changes a copy of the parameters, drawn as it goes; the dialog's parameters change
 //! once, when the drag ends, as for a typed dimension, a new hole or a deleted one: the preview
-//! runs once per finished edit, not per mouse move.
+//! runs once per finished edit, not per mouse move, and each finished edit is one Undo step.
 use crate::{
     SolveApp,
     dialogs::Kind,
-    dialogs_end_plate::{EndPlate, mm, set_field},
+    dialogs_end_plate::{EndPlate, set_field},
     ui_kit::{Button, StatusTone, button, segmented, status_line},
 };
-use egui::{FontId, Key, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
+use egui::{Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::{Document, expr};
+use solidcraft_engine::doc::expr;
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
-use std::collections::BTreeMap;
-use std::f64::consts::{FRAC_PI_2, PI};
 
-/// The design's values the type's expressions read ([`Document::evaluation_values`]).
-pub type Vals = BTreeMap<String, expr::Value>;
+pub(crate) use crate::end_plate_geom::vertical;
+pub use crate::end_plate_geom::{Dim, Vals, apply_dim, dims};
+use crate::end_plate_geom::{
+    Hole, Snap, add_hole, centre_plate, driven, hole_size, holes, inset, mirror_holes, nearest_clear, outline, plain, plate, plate_key, put_all,
+    section, shift, slot_ends, slot_outline, snap_hole,
+};
 
-/// Holes a type may have (the engine's cap).
-const MAX_HOLES: usize = 64;
-/// The smallest plate side an edge drag leaves, mm (the prototype's).
-const MIN_SIDE: f64 = 10.0;
 /// How near a plate edge counts as on it, points.
 const EDGE_TOL: f32 = 6.0;
-/// How far a dimension's line stands off the plate edge it measures, points.
+/// How far the fitted sketch leaves room for dimensions, points.
 const OFF: f32 = 22.0;
-/// The keys the sketch takes while the pointer is over it.
+/// The keys a sketch takes while the pointer is over it (and S over the Edit Plate window's).
 const KEYS: [Key; 5] = [Key::R, Key::F, Key::H, Key::Delete, Key::Backspace];
+/// The dialog's sketch and the Edit Plate window's.
+const SMALL: usize = 0;
+const BIG: usize = 1;
 
 /// Where plate millimetres land on screen: `scale` points a mm, `pan` the plate origin.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,40 +74,49 @@ pub enum Side {
 pub enum Hit {
     Hole(usize),
     Edge(Side),
-    Dim(String),
+    /// Inside the plate, away from its holes and edges.
+    Plate,
+    Dim(&'static str),
 }
 
-/// A dimension shown: its key, its value (mm) and the two points it measures between (plate
-/// mm). Typing a value moves what the key names (see [`apply_dim`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Dim {
-    pub key: String,
-    pub value: f64,
-    pub from: [f64; 2],
-    pub to: [f64; 2],
+/// A drag under way: what it holds, the parameters as dragged so far and where it started (mm).
+#[derive(Clone, Debug)]
+struct Drag {
+    hit: Hit,
+    work: Value,
+    grab: [f64; 2],
 }
 
-/// The sketch's own state in the dialog; none of it is saved with the type.
+/// One sketch's view: its camera, drag, typed dimension and where it was drawn.
+#[derive(Clone, Debug, Default)]
+struct Sketch {
+    /// The camera, for the shared navigation; none until the sketch is fitted.
+    cam: Option<Camera>,
+    drag: Option<Drag>,
+    /// The dimension being typed: its key, its text and whether its box has had the keyboard.
+    edit: Option<(&'static str, String, bool)>,
+    /// Where the sketch was drawn last frame, as far as it was visible.
+    rect: Option<Rect>,
+}
+
+/// The sketches' state in the dialog; none of it is saved with the type.
 #[derive(Clone, Debug, Default)]
 pub struct Canvas {
-    /// The sketch's camera, for the shared navigation; none until the sketch is fitted.
-    cam: Option<Camera>,
+    /// The dialog's sketch ([`SMALL`]) and the Edit Plate window's ([`BIG`]).
+    views: [Sketch; 2],
+    /// The Edit Plate window is open, and where it was drawn.
+    pub window: bool,
+    window_rect: Option<Rect>,
     /// The selected hole.
     sel: Option<usize>,
     /// The Hole tool is on (else Select).
     hole_tool: bool,
     /// The slot direction new holes take while the type has none: what Slot Direction shows.
     pub vertical: bool,
-    /// The hole or edge being dragged, with the parameters as dragged so far.
-    drag: Option<(Hit, Value)>,
-    /// The dimension being typed: its key, its text and whether its box has had the keyboard.
-    edit: Option<(String, String, bool)>,
-    /// Keys taken for the sketch before the app's shortcuts saw them.
+    /// Keys taken for the sketches before the app's shortcuts saw them.
     keys: Vec<Key>,
-    /// Where the sketch was drawn last frame, as far as it was visible.
-    rect: Option<Rect>,
-    /// Why the last typed dimension was refused.
-    error: Option<String>,
+    /// Why the last edit was refused, or what a button found.
+    note: Option<String>,
     /// The parameters and plate before each finished sketch edit, for Undo; and after each one
     /// taken back, for Redo.
     undo: Vec<(Value, bool)>,
@@ -118,260 +130,19 @@ pub struct Canvas {
 /// At most this many sketch edits go back.
 const KEPT: usize = 64;
 
-/// A length in mm: a number, or an expression of the design's parameters `vals`, read as the
-/// features read it.
-fn num(v: Option<&Value>, vals: &Vals) -> Option<f64> {
-    let v = match v? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => Document::eval_as_features(vals, s, expr::Kind::Length).ok(),
-        _ => None,
-    }?;
-    v.is_finite().then_some(v)
+/// Whether the dimension is a hole's (drawn in the accent).
+fn hole_dim(d: &Dim) -> bool {
+    d.hole.is_some() && !matches!(d.key, "px" | "py")
 }
 
-/// Whether the sketch may write over `v`: a number, or an expression of no parameters
-/// (`"40 mm"`). One naming a parameter is the user's, changed in the properties only.
-fn plain(v: &Value) -> bool {
-    num(Some(v), &Vals::new()).is_some()
-}
-
-/// Why a drag or a typed dimension leaves a field alone.
-fn driven() -> String {
-    tr!("error.end_plate_dim_expression").into()
-}
-
-/// The params block of the plate being edited: the face plate's only while there is one.
-fn plate_key(params: &Value, face: bool) -> &'static str {
-    if face && params.get("face_plate").is_some() { "face_plate" } else { "plate" }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Plate {
-    x0: f64,
-    x1: f64,
-    y0: f64,
-    y1: f64,
-    corner: f64,
-}
-
-fn plate(params: &Value, face: bool, vals: &Vals) -> Option<Plate> {
-    let p = params.get(plate_key(params, face))?;
-    let n = |key: &str| num(p.get(key), vals);
-    let corner = num(p.pointer("/chamfer/corner"), vals).unwrap_or(0.0).max(0.0);
-    Some(Plate { x0: n("x0")?, x1: n("x1")?, y0: n("y0")?, y1: n("y1")?, corner })
-}
-
-/// The plate's outline with its corners chamfered (the prototype's `octo`).
-fn outline(p: &Plate) -> Vec<[f64; 2]> {
-    let c = p.corner.min((p.x1 - p.x0) / 2.0).min((p.y1 - p.y0) / 2.0).max(0.0);
-    let Plate { x0, x1, y0, y1, .. } = *p;
-    if c > 0.0 {
-        vec![[x0 + c, y0], [x1 - c, y0], [x1, y0 + c], [x1, y1 - c], [x1 - c, y1], [x0 + c, y1], [x0, y1 - c], [x0, y0 + c]]
-    } else {
-        vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-    }
-}
-
-/// The plate's hole radius and slot length (centre to centre), mm, as the engine sizes them: the
-/// end plate's hole is the bolt's + 2 unless given, the face plate's its own, else the end
-/// plate's; each with its own slot.
-fn hole_size(params: &Value, face: bool, vals: &Vals) -> (f64, f64) {
-    let key = plate_key(params, face);
-    let bolt = num(params.get("bolt"), vals).unwrap_or(16.0);
-    let end = num(params.pointer("/plate/hole"), vals).unwrap_or(bolt + 2.0);
-    let d = if key == "face_plate" { num(params.pointer("/face_plate/hole"), vals).unwrap_or(end) } else { end };
-    let slot = if key == "face_plate" { params.pointer("/face_plate/slot") } else { params.get("slot") };
-    ((d / 2.0).max(0.0), num(slot, vals).unwrap_or(0.0).max(0.0))
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Hole {
-    x: f64,
-    y: f64,
-    vertical: bool,
-}
-
-/// The type's holes, shared by both plates; one that doesn't read is none, so numbers stay.
-fn holes(params: &Value, vals: &Vals) -> Vec<Option<Hole>> {
-    let all = params.get("holes").and_then(Value::as_array).into_iter().flatten().take(MAX_HOLES);
-    let vertical = |h: &Value| h.get("vertical").and_then(Value::as_bool).unwrap_or(false);
-    all.map(|h| Some(Hole { x: num(h.get("x"), vals)?, y: num(h.get("y"), vals)?, vertical: vertical(h) })).collect()
-}
-
-/// The slot direction Slot Direction shows: the holes' (they all turn together), or `fallback`
-/// while there are none.
-pub(crate) fn vertical(params: &Value, fallback: bool) -> bool {
-    params.pointer("/holes/0").map_or(fallback, |h| h.get("vertical").and_then(Value::as_bool).unwrap_or(false))
-}
-
-/// The ends of a slot's centre segment (both the centre for a round hole).
-fn slot_ends(h: &Hole, slot: f64) -> [[f64; 2]; 2] {
-    let a = slot / 2.0;
-    if h.vertical { [[h.x, h.y - a], [h.x, h.y + a]] } else { [[h.x - a, h.y], [h.x + a, h.y]] }
-}
-
-/// A hole's or slot's outline, mm.
-fn slot_outline(h: &Hole, r: f64, slot: f64) -> Vec<[f64; 2]> {
-    let [a, b] = slot_ends(h, slot);
-    let turn = if h.vertical { FRAC_PI_2 } else { 0.0 };
-    let mut pts = Vec::with_capacity(34);
-    for (c, start) in [(b, turn - FRAC_PI_2), (a, turn + FRAC_PI_2)] {
-        for k in 0..=16 {
-            let t = start + PI * f64::from(k) / 16.0;
-            pts.push([c[0] + r * t.cos(), c[1] + r * t.sin()]);
-        }
-    }
-    pts
-}
-
-/// The section's loops from an inspect reply (plate mm).
-fn section(inspect: Option<&Value>) -> Vec<Vec<[f64; 2]>> {
-    let loops = inspect.and_then(|i| i.get("section")).and_then(Value::as_array).into_iter().flatten();
-    loops.map(|l| l.as_array().into_iter().flatten().filter_map(|q| Some([q.get(0)?.as_f64()?, q.get(1)?.as_f64()?])).collect()).collect()
-}
-
-fn bounds(points: impl Iterator<Item = [f64; 2]>) -> Option<([f64; 2], [f64; 2])> {
-    let (lo, hi) = points
-        .fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]));
-    lo.iter().chain(&hi).all(|v| v.is_finite()).then_some((lo, hi))
-}
-
-/// The section edge nearest `at` across (an x, among the upright edges) or up and down (a y,
-/// among the level ones), of those the line through the hole meets (`along` within their span).
-fn nearest_edge(section: &[Vec<[f64; 2]>], across: bool, at: f64, along: f64) -> Option<f64> {
-    let (i, j) = if across { (0, 1) } else { (1, 0) };
-    let edges = section.iter().flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)));
-    edges
-        .filter(|(a, b)| (a[i] - b[i]).abs() < 1e-4 && a[j].min(b[j]) <= along && along <= a[j].max(b[j]))
-        .map(|(a, _)| a[i])
-        .min_by(|e, f| (e - at).abs().total_cmp(&(f - at).abs()))
-}
-
-/// The hole a dimension key `hN.x`, `hN.y`, `hN.nx`, `hN.ny` is on (0-based) and whether it
-/// measures along y.
-fn hole_key(key: &str) -> Option<(usize, bool)> {
-    let (n, axis) = key.strip_prefix('h')?.split_once('.')?;
-    Some((n.parse::<usize>().ok()?.checked_sub(1)?, axis.ends_with('y')))
-}
-
-/// The dimensions of the plate being edited: width `w`, height `h`, its edges to the section's
-/// `x0`, `x1`, `y0`, `y1`, the corner chamfer `cor` (when there is one), and each hole's
-/// position `hN.x` / `hN.y` from the nearest section edge its centre lines meet, else from the
-/// nearest plate edge, and `hN.nx` / `hN.ny` to the nearest other hole across and up or down.
-pub fn dims(params: &Value, face: bool, section: &[Vec<[f64; 2]>], vals: &Vals) -> Vec<Dim> {
-    let Some(p) = plate(params, face, vals) else { return Vec::new() };
-    let d = |key: &str, value: f64, from: [f64; 2], to: [f64; 2]| Dim { key: key.into(), value, from, to };
-    let mut out = vec![d("w", p.x1 - p.x0, [p.x0, p.y0], [p.x1, p.y0]), d("h", p.y1 - p.y0, [p.x0, p.y0], [p.x0, p.y1])];
-    if let Some((lo, hi)) = bounds(section.iter().flatten().copied()) {
-        out.push(d("x0", lo[0] - p.x0, [p.x0, p.y1], [lo[0], p.y1]));
-        out.push(d("x1", p.x1 - hi[0], [hi[0], p.y1], [p.x1, p.y1]));
-        out.push(d("y0", lo[1] - p.y0, [p.x1, p.y0], [p.x1, lo[1]]));
-        out.push(d("y1", p.y1 - hi[1], [p.x1, hi[1]], [p.x1, p.y1]));
-    }
-    let c = p.corner.min((p.x1 - p.x0) / 2.0).min((p.y1 - p.y0) / 2.0);
-    if c > 0.0 {
-        out.push(d("cor", p.corner, [p.x0 + c, p.y0], [p.x0, p.y0 + c]));
-    }
-    let nearer = |at: f64, a: f64, b: f64| if (at - a).abs() <= (b - at).abs() { a } else { b };
-    let all = holes(params, vals);
-    for (n, h) in all.iter().enumerate() {
-        let Some(h) = h else { continue };
-        let ex = nearest_edge(section, true, h.x, h.y).unwrap_or_else(|| nearer(h.x, p.x0, p.x1));
-        let ey = nearest_edge(section, false, h.y, h.x).unwrap_or_else(|| nearer(h.y, p.y0, p.y1));
-        out.push(d(&format!("h{}.x", n + 1), (h.x - ex).abs(), [ex, h.y], [h.x, h.y]));
-        out.push(d(&format!("h{}.y", n + 1), (h.y - ey).abs(), [h.x, ey], [h.x, h.y]));
-        // To the nearest other hole the section doesn't stand between: across (one off in x)
-        // and up or down (one off in y), centre to centre.
-        let others = all.iter().enumerate().filter_map(|(m, o)| o.filter(|_| m != n)).filter(|o| !crosses(section, [h.x, h.y], [o.x, o.y]));
-        let nearest = |off: &dyn Fn(&Hole) -> f64| {
-            others.clone().filter(|o| off(o).abs() > 1e-6).min_by(|a, b| (a.x - h.x).hypot(a.y - h.y).total_cmp(&(b.x - h.x).hypot(b.y - h.y)))
-        };
-        if let Some(o) = nearest(&|o| o.x - h.x) {
-            out.push(d(&format!("h{}.nx", n + 1), (h.x - o.x).abs(), [o.x, h.y], [h.x, h.y]));
-        }
-        if let Some(o) = nearest(&|o| o.y - h.y) {
-            out.push(d(&format!("h{}.ny", n + 1), (h.y - o.y).abs(), [h.x, o.y], [h.x, h.y]));
-        }
-    }
-    out
-}
-
-/// Whether the segment `a`–`b` crosses an edge of the section.
-fn crosses(section: &[Vec<[f64; 2]>], a: [f64; 2], b: [f64; 2]) -> bool {
-    let side = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| ((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])).signum();
-    section
-        .iter()
-        .flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)))
-        .any(|(&p, &q)| side(a, b, p) * side(a, b, q) < 0.0 && side(p, q, a) * side(p, q, b) < 0.0)
-}
-
-/// Set dimension `dim` to `value` (mm): `w` moves the right edge, `h` the bottom one (the top
-/// stays, as in the prototype), `x0`… the plate edge it names, `cor` sets the corner chamfer and
-/// a hole's moves that hole. A plate left under 1 mm, or a value out of range, is refused and
-/// the parameters stay as they were; so is one on a field an expression of parameters drives.
-pub fn apply_dim(params: &mut Value, face: bool, dim: &Dim, value: f64, vals: &Vals) -> Result<(), String> {
-    let hole = hole_key(&dim.key);
-    if !value.is_finite() || value.abs() > 1e6 {
-        return Err(tr!("error.end_plate_dim_large").into());
-    }
-    if matches!(dim.key.as_str(), "w" | "h") && value <= 0.0 {
-        return Err(tr!("error.end_plate_dim_positive").into());
-    }
-    if (hole.is_some() || dim.key == "cor") && value < 0.0 {
-        return Err(tr!("error.end_plate_dim_negative").into());
-    }
-    let Some(p) = plate(params, face, vals) else { return Err(tr!("error.end_plate_dim_positive").into()) };
-    let d = value - dim.value;
-    let key = plate_key(params, face);
-    let mut out = params.clone();
-    let written = match (dim.key.as_str(), hole) {
-        ("w", _) => put(&mut out, &format!("/{key}/x1"), p.x1 + d),
-        ("h", _) => put(&mut out, &format!("/{key}/y0"), p.y0 - d),
-        ("x0", _) => put(&mut out, &format!("/{key}/x0"), p.x0 - d),
-        ("x1", _) => put(&mut out, &format!("/{key}/x1"), p.x1 + d),
-        ("y0", _) => put(&mut out, &format!("/{key}/y0"), p.y0 - d),
-        ("y1", _) => put(&mut out, &format!("/{key}/y1"), p.y1 + d),
-        ("cor", _) => {
-            let free = out.pointer(&format!("/{key}/chamfer/corner")).is_none_or(plain);
-            if free {
-                set_field(&mut out, face, "corner", json!(mm(value)));
-            }
-            free
-        }
-        (_, Some((i, y))) => {
-            let axis = usize::from(y);
-            let away = if dim.to[axis] < dim.from[axis] { -1.0 } else { 1.0 };
-            put(&mut out, &format!("/holes/{i}/{}", if y { "y" } else { "x" }), dim.from[axis] + away * value)
-        }
-        _ => return Err(tr!("error.end_plate_dim_large").into()),
-    };
-    if !written {
-        return Err(driven());
-    }
-    if plate(&out, face, vals).is_none_or(|q| q.x1 - q.x0 < 1.0 || q.y1 - q.y0 < 1.0) {
-        return Err(tr!("error.end_plate_dim_positive").into());
-    }
-    *params = out;
-    Ok(())
-}
-
-/// Where a dimension's value is written, and its line stands off what it measures.
-fn offset(key: &str) -> Vec2 {
-    match key {
-        "w" => vec2(0.0, OFF),
-        "h" => vec2(-OFF, 0.0),
-        "x0" | "x1" => vec2(0.0, -OFF),
-        "y0" | "y1" => vec2(OFF, 0.0),
-        "cor" => vec2(-OFF, OFF),
-        k if k.ends_with(".nx") => vec2(0.0, 0.8 * OFF),
-        k if k.ends_with(".ny") => vec2(0.8 * OFF, 0.0),
-        _ => Vec2::ZERO,
-    }
-}
-
+/// The label's box: on the line's middle; the corner chamfer's at the leader's end.
 fn label_rect(d: &Dim, view: &View) -> Rect {
-    let at = view.screen(d.from).lerp(view.screen(d.to), 0.5) + offset(&d.key);
-    Rect::from_center_size(at, vec2(46.0, 16.0))
+    let [a, b] = d.line.map(|q| view.screen(q));
+    if d.key == "cor" {
+        Rect::from_min_size(b + vec2(2.0, -18.0), vec2(64.0, 16.0))
+    } else {
+        Rect::from_center_size(a.lerp(b, 0.5), vec2(46.0, 16.0))
+    }
 }
 
 fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -381,10 +152,10 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 /// What `at` (screen) is on: a dimension's value, then a hole (the last drawn first), then a
-/// plate edge.
+/// plate edge, then the plate.
 pub fn hit(params: &Value, face: bool, view: &View, dims: &[Dim], at: Pos2, vals: &Vals) -> Option<Hit> {
     if let Some(d) = dims.iter().find(|d| label_rect(d, view).contains(at)) {
-        return Some(Hit::Dim(d.key.clone()));
+        return Some(Hit::Dim(d.key));
     }
     let (r, slot) = hole_size(params, face, vals);
     let reach = (r as f32 * view.scale).max(6.0) + 3.0;
@@ -401,76 +172,59 @@ pub fn hit(params: &Value, face: bool, view: &View, dims: &[Dim], at: Pos2, vals
     let in_y = at.y > hi.y - EDGE_TOL && at.y < lo.y + EDGE_TOL;
     let in_x = at.x > lo.x - EDGE_TOL && at.x < hi.x + EDGE_TOL;
     let sides = [(in_y, at.x - lo.x, Side::X0), (in_y, at.x - hi.x, Side::X1), (in_x, at.y - hi.y, Side::Y1), (in_x, at.y - lo.y, Side::Y0)];
-    sides.into_iter().find(|(inside, d, _)| *inside && d.abs() < EDGE_TOL).map(|(.., s)| Hit::Edge(s))
+    let edge = sides.into_iter().find(|(inside, d, _)| *inside && d.abs() < EDGE_TOL).map(|(.., s)| Hit::Edge(s));
+    edge.or_else(|| Rect::from_min_max(pos2(lo.x, hi.y), pos2(hi.x, lo.y)).contains(at).then_some(Hit::Plate))
 }
 
 /// Whether a drag of `hit` would move a field an expression of parameters drives.
 fn drives_expression(params: &Value, face: bool, hit: &Hit) -> bool {
     let key = plate_key(params, face);
-    let fields = match hit {
+    let fields: Vec<String> = match hit {
         Hit::Hole(i) => vec![format!("/holes/{i}/x"), format!("/holes/{i}/y")],
         Hit::Edge(Side::X0) => vec![format!("/{key}/x0")],
         Hit::Edge(Side::X1) => vec![format!("/{key}/x1")],
         Hit::Edge(Side::Y0) => vec![format!("/{key}/y0")],
         Hit::Edge(Side::Y1) => vec![format!("/{key}/y1")],
+        Hit::Plate => ["x0", "x1", "y0", "y1"].map(|f| format!("/{key}/{f}")).to_vec(),
         Hit::Dim(_) => Vec::new(),
     };
     fields.iter().any(|ptr| params.pointer(ptr).is_some_and(|v| !plain(v)))
 }
 
-/// Move what a drag holds to `at` (plate mm), snapped to whole mm. An edge keeps the plate
-/// [`MIN_SIDE`] wide. An expression of parameters is never written over.
-fn drag_to(work: &mut Value, face: bool, hit: &Hit, at: [f64; 2], vals: &Vals) {
-    let at = [at[0].round(), at[1].round()];
+/// Move what `drag` holds to `at` (plate mm), snapped: a hole to the centreline, the section's
+/// sides and the other holes' centrelines, else the grid; an edge likewise, keeping the plate
+/// [`MIN_SIDE`](crate::end_plate_geom::MIN_SIDE) wide; the whole plate by grid steps from where it
+/// was grabbed (`base` is the plate before the drag). An expression of parameters is never written
+/// over.
+fn drag_to(work: &mut Value, base: &Value, face: bool, drag: (&Hit, [f64; 2]), at: [f64; 2], vals: &Vals, snap: &Snap) {
     if !at.iter().all(|v| v.is_finite() && v.abs() <= 1e6) {
         return;
     }
-    match hit {
-        Hit::Hole(i) => {
-            if !drives_expression(work, face, hit) {
-                put(work, &format!("/holes/{i}/x"), at[0]);
-                put(work, &format!("/holes/{i}/y"), at[1]);
-            }
+    match drag {
+        (Hit::Hole(i), _) => {
+            let [x, y] = snap_hole(work, vals, snap, at, Some(*i));
+            put_all(work, &[(format!("/holes/{i}/x"), x), (format!("/holes/{i}/y"), y)]);
         }
-        Hit::Edge(side) => {
+        (Hit::Edge(side), _) => {
             let Some(p) = plate(work, face, vals) else { return };
+            let min = crate::end_plate_geom::MIN_SIDE;
             let (field, v) = match side {
-                Side::X0 => ("x0", at[0].min(p.x1 - MIN_SIDE)),
-                Side::X1 => ("x1", at[0].max(p.x0 + MIN_SIDE)),
-                Side::Y0 => ("y0", at[1].min(p.y1 - MIN_SIDE)),
-                Side::Y1 => ("y1", at[1].max(p.y0 + MIN_SIDE)),
+                Side::X0 => ("x0", snap.at(at[0], 0, []).min(p.x1 - min)),
+                Side::X1 => ("x1", snap.at(at[0], 0, []).max(p.x0 + min)),
+                Side::Y0 => ("y0", snap.at(at[1], 1, []).min(p.y1 - min)),
+                Side::Y1 => ("y1", snap.at(at[1], 1, []).max(p.y0 + min)),
             };
             let key = plate_key(work, face);
-            put(work, &format!("/{key}/{field}"), v);
+            put_all(work, &[(format!("/{key}/{field}"), v)]);
         }
-        Hit::Dim(_) => {}
-    }
-}
-
-/// Write `x` mm at `ptr`, where there is a value already and it is [`plain`]: whether it did.
-fn put(v: &mut Value, ptr: &str, x: f64) -> bool {
-    match v.pointer_mut(ptr) {
-        Some(slot) if plain(slot) => {
-            *slot = json!(mm(x));
-            true
+        (Hit::Plate, grab) => {
+            let mut moved = base.clone();
+            if shift(&mut moved, face, snap.step(at[0] - grab[0]), snap.step(at[1] - grab[1]), vals) {
+                *work = moved;
+            }
         }
-        _ => false,
+        (Hit::Dim(_), _) => {}
     }
-}
-
-/// Add a hole at `at` (plate mm, whole mm), slotted `vertical`: its index, none past the cap.
-fn add_hole(params: &mut Value, at: [f64; 2], vertical: bool) -> Option<usize> {
-    let m = params.as_object_mut()?;
-    let holes = m.entry("holes").or_insert_with(|| json!([]));
-    if !holes.is_array() {
-        *holes = json!([]);
-    }
-    let holes = holes.as_array_mut()?;
-    if holes.len() >= MAX_HOLES {
-        return None;
-    }
-    holes.push(json!({"x": mm(at[0].round()), "y": mm(at[1].round()), "vertical": vertical}));
-    Some(holes.len() - 1)
 }
 
 /// A finished sketch edit: `params` and `face` become the dialog's, once, and the ones before go
@@ -497,19 +251,22 @@ fn commit(k: &mut EndPlate, params: Value, face: bool) {
 /// none to take back or again (or a drag is under way), and the key then works as before.
 pub(crate) fn step(k: &mut EndPlate, back: bool) -> bool {
     let c = &mut k.canvas;
-    if c.drag.is_some() || c.last.as_ref().is_none_or(|(p, f)| *p != k.params || *f != k.face) {
+    if c.views.iter().any(|v| v.drag.is_some()) || c.last.as_ref().is_none_or(|(p, f)| *p != k.params || *f != k.face) {
         return false;
     }
     let Some((params, face)) = (if back { c.undo.pop() } else { c.redo.pop() }) else { return false };
     let now = (std::mem::replace(&mut k.params, params), std::mem::replace(&mut k.face, face));
     if back { &mut c.redo } else { &mut c.undo }.push(now);
     c.last = Some((k.params.clone(), k.face));
-    c.edit = None;
+    for v in &mut c.views {
+        v.edit = None;
+    }
     c.sel = None;
     true
 }
 
-/// A key the sketch took.
+/// A key the sketches took, or the Delete button. Escape (the Edit Plate window's): the Hole tool
+/// goes back to Select, else the selected hole is let go, else the window closes.
 fn act(k: &mut EndPlate, key: Key) {
     match key {
         Key::R => {
@@ -520,11 +277,17 @@ fn act(k: &mut EndPlate, key: Key) {
             commit(k, p, k.face);
         }
         Key::F if k.params.get("face_plate").is_some() => {
-            k.canvas.edit = None;
-            k.canvas.drag = None;
+            for v in &mut k.canvas.views {
+                v.edit = None;
+                v.drag = None;
+            }
             commit(k, k.params.clone(), !k.face);
         }
         Key::H => k.canvas.hole_tool = !k.canvas.hole_tool,
+        Key::S => k.canvas.hole_tool = false,
+        Key::Escape if k.canvas.hole_tool => k.canvas.hole_tool = false,
+        Key::Escape if k.canvas.sel.is_some() => k.canvas.sel = None,
+        Key::Escape => k.canvas.window = false,
         Key::Delete | Key::Backspace => {
             let mut p = k.params.clone();
             if let Some(i) = k.canvas.sel.take()
@@ -539,19 +302,62 @@ fn act(k: &mut EndPlate, key: Key) {
     }
 }
 
-/// Before the app's shortcuts: the sketch's keys while the pointer is over it and no text is being
-/// typed, so R, F, H and Delete act on the sketch and not on the model. (S stays the app's
-/// command search: H turns the Hole tool on and off.)
+/// Mirror holes: every hole off the centreline gets its mirror image, or the sketch says each
+/// has one.
+fn mirror(k: &mut EndPlate, vals: &Vals) {
+    let mut p = k.params.clone();
+    if mirror_holes(&mut p, vals) == 0 {
+        k.canvas.note = Some(tr!("error.end_plate_mirrored").into());
+    } else {
+        commit(k, p, k.face);
+    }
+}
+
+/// Centre plate, or why not.
+fn centre(k: &mut EndPlate, vals: &Vals) {
+    let mut p = k.params.clone();
+    match centre_plate(&mut p, k.face, vals) {
+        Ok(()) => commit(k, p, k.face),
+        Err(e) => k.canvas.note = Some(e),
+    }
+}
+
+/// Before the app's shortcuts: the sketches' keys while the pointer is over one and no text is
+/// being typed, so R, F, H and Delete act on the sketch and not on the model; S too over the Edit
+/// Plate window's (elsewhere it stays the app's command search). Escape is the window's while it
+/// is open.
 pub fn claim_keys(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(Kind::EndPlate(k)) = app.dialog.as_mut().map(|d| &mut d.kind) else { return };
-    let over = ctx.input(|i| i.pointer.hover_pos()).zip(k.canvas.rect).is_some_and(|(p, r)| r.contains(p));
-    if !over || ctx.text_edit_focused() {
+    if ctx.text_edit_focused() {
         return;
     }
-    for key in KEYS {
+    let c = &mut k.canvas;
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+    let over = |v: &Sketch| pointer.zip(v.rect).is_some_and(|(p, r)| r.contains(p));
+    let (small, big) = (over(&c.views[SMALL]), c.window && over(&c.views[BIG]));
+    let mut keys: Vec<Key> = Vec::new();
+    if small || big {
+        keys.extend(KEYS);
+    }
+    if big {
+        keys.push(Key::S);
+    }
+    if c.window {
+        keys.push(Key::Escape);
+    }
+    for key in keys {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
-            k.canvas.keys.push(key);
+            c.keys.push(key);
+            app.esc_handled |= key == Key::Escape;
         }
+    }
+}
+
+/// The open editor's Edit Plate window, while it is open: the view treats it as covering it.
+pub(crate) fn window_rect(app: &SolveApp) -> Option<Rect> {
+    match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::EndPlate(k)) if k.canvas.window => k.canvas.window_rect,
+        _ => None,
     }
 }
 
@@ -562,8 +368,8 @@ fn fitted(rect: Rect, params: &Value, section: &[Vec<[f64; 2]>], vals: &Vals) ->
     cam.fov = 0.0;
     cam.up = solidcraft_viewport::UpAxis::Z;
     let plates = [plate(params, false, vals), plate(params, true, vals)].into_iter().flatten().flat_map(|p| [[p.x0, p.y0], [p.x1, p.y1]]);
-    let (lo, hi) = bounds(section.iter().flatten().copied().chain(plates)).unwrap_or(([-100.0; 2], [100.0; 2]));
-    let room = |side: f32| f64::from((side - 3.5 * OFF).max(20.0));
+    let (lo, hi) = crate::end_plate_geom::bounds(section.iter().flatten().copied().chain(plates)).unwrap_or(([-100.0; 2], [100.0; 2]));
+    let room = |side: f32| f64::from((side - 5.0 * OFF).max(20.0));
     let scale = (room(rect.width()) / (hi[0] - lo[0]).max(1.0)).min(room(rect.height()) / (hi[1] - lo[1]).max(1.0));
     cam.target.x = (lo[0] + hi[0]) / 2.0;
     cam.target.y = (lo[1] + hi[1]) / 2.0;
@@ -593,36 +399,47 @@ fn closed(mut pts: Vec<Pos2>) -> Vec<Pos2> {
     pts
 }
 
-fn paint_dim(painter: &egui::Painter, view: &View, d: &Dim, ink: egui::Color32, t: &Tokens) {
-    let (a, b) = (view.screen(d.from), view.screen(d.to));
-    let off = offset(&d.key);
+fn arrow(painter: &egui::Painter, tip: Pos2, dir: Vec2, ink: Color32) {
+    let side = vec2(-dir.y, dir.x) * 2.5;
+    painter.add(Shape::convex_polygon(vec![tip, tip - dir * 7.0 + side, tip - dir * 7.0 - side], ink, Stroke::NONE));
+}
+
+fn paint_dim(painter: &egui::Painter, view: &View, d: &Dim, ink: Color32, t: &Tokens) {
+    let (from, to) = (view.screen(d.from), view.screen(d.to));
+    let [a, b] = d.line.map(|q| view.screen(q));
     let label = label_rect(d, view);
     let thin = Stroke::new(1.0, ink);
     if d.key == "cor" {
-        painter.line_segment([a.lerp(b, 0.5), label.right_top()], thin);
-    } else {
-        if off != Vec2::ZERO {
-            painter.line_segment([a, a + off * 1.2], Stroke::new(0.6, ink));
-            painter.line_segment([b, b + off * 1.2], Stroke::new(0.6, ink));
-        }
-        let (a, b) = (a + off, b + off);
         painter.line_segment([a, b], thin);
-        let along = (b - a).normalized();
-        if (b - a).length() > 12.0 {
-            for (tip, dir) in [(a, -along), (b, along)] {
-                let side = vec2(-dir.y, dir.x) * 2.5;
-                painter.add(Shape::convex_polygon(vec![tip, tip - dir * 7.0 + side, tip - dir * 7.0 - side], ink, Stroke::NONE));
+    } else if d.value.abs() >= 0.5 {
+        for (foot, end) in [(from, a), (to, b)] {
+            if foot.distance(end) > 1.0 {
+                painter.line_segment([foot, end + (end - foot).normalized() * 5.0], Stroke::new(0.6, ink));
             }
         }
+        painter.line_segment([a, b], thin);
+        if (b - a).length() > 12.0 {
+            let along = (b - a).normalized();
+            arrow(painter, a, -along, ink);
+            arrow(painter, b, along, ink);
+        }
     }
-    let text = if d.key == "cor" { format!("{} × 45°", fmt(d.value)) } else { fmt(d.value) };
+    let text = if d.key == "cor" { format!("{} × 45°", fmt(d.value)) } else { fmt(d.value.abs()) };
     let galley = painter.layout_no_wrap(text, FontId::monospace(t.font_small), ink);
     let at = label.center() - galley.size() / 2.0;
     painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(2.0), 2.0, t.control_fill);
     painter.galley(at, galley, ink);
 }
 
-/// Draw the sketch of `params` (the plate `face`), the hole `sel` and its dimensions picked out.
+/// A vertical and a horizontal line through `at` across the sketch, each picked out when another
+/// hole lies on it.
+#[derive(Clone, Copy, Debug)]
+struct Guide {
+    at: [f64; 2],
+    /// The hole the guide is on (none: where the Hole tool would put one).
+    hole: Option<usize>,
+}
+
 /// The parameters drawn: `params`, the plate `face`, read with the design's `vals`.
 struct Drawn<'a> {
     params: &'a Value,
@@ -630,11 +447,30 @@ struct Drawn<'a> {
     vals: &'a Vals,
 }
 
-fn paint(painter: &egui::Painter, view: &View, drawn: &Drawn, section: &[Vec<[f64; 2]>], shown: &[Dim], sel: Option<usize>) {
+/// Draw the sketch of `drawn` in `rect`: the selected hole `sel` with its dimensions `shown`, the
+/// guide and the holes on it, and the hole nearest the selected one picked out.
+fn paint(
+    painter: &egui::Painter,
+    rect: Rect,
+    view: &View,
+    drawn: &Drawn,
+    section: &[Vec<[f64; 2]>],
+    shown: &[Dim],
+    sel: Option<usize>,
+    guide: Option<Guide>,
+) {
     let Drawn { params, face, vals } = *drawn;
     let t = Tokens::get();
     let screen = |pts: Vec<[f64; 2]>| pts.into_iter().map(|q| view.screen(q)).collect::<Vec<_>>();
     let all = holes(params, vals);
+    // The centrelines.
+    let o = view.screen([0.0, 0.0]);
+    let cl = Stroke::new(0.8, t.text_dim);
+    painter.extend(Shape::dashed_line(&[pos2(o.x, rect.top()), pos2(o.x, rect.bottom())], cl, 12.0, 4.0));
+    painter.extend(Shape::dashed_line(&[pos2(rect.left(), o.y), pos2(rect.right(), o.y)], cl, 12.0, 4.0));
+    let micro = FontId::proportional(t.font_micro);
+    painter.text(pos2(o.x + 4.0, rect.bottom() - 4.0), egui::Align2::LEFT_BOTTOM, "CL", micro.clone(), t.text_dim);
+    painter.text(pos2(rect.right() - 4.0, o.y - 3.0), egui::Align2::RIGHT_BOTTOM, "CL", micro.clone(), t.text_dim);
     // The other plate under this one: its outline dashed, its holes dotted at its own size.
     if params.get("face_plate").is_some()
         && let Some(o) = plate(params, !face, vals)
@@ -645,18 +481,47 @@ fn paint(painter: &egui::Painter, view: &View, drawn: &Drawn, section: &[Vec<[f6
             painter.extend(Shape::dashed_line(&closed(screen(slot_outline(h, r, slot))), Stroke::new(1.2, t.text_dim), 2.0, 3.0));
         }
     }
-    if let Some(p) = plate(params, face, vals) {
-        let fill = t.accent.gamma_multiply(if face { 0.1 } else { 0.2 });
-        painter.add(Shape::convex_polygon(screen(outline(&p)), fill, Stroke::new(1.5, t.accent)));
+    let p = plate(params, face, vals).unwrap_or_default();
+    let fill = t.accent.gamma_multiply(if face { 0.1 } else { 0.2 });
+    painter.add(Shape::convex_polygon(screen(outline(&p)), fill, Stroke::new(1.5, t.accent)));
+    // Edge chamfers where they end on the face: the top one thin, the bottom one dashed.
+    let thin = Stroke::new(0.8, t.accent);
+    if let Some(q) = inset(&p, p.top) {
+        painter.add(Shape::closed_line(screen(q), thin));
+    }
+    if let Some(q) = inset(&p, p.bottom) {
+        painter.extend(Shape::dashed_line(&closed(screen(q)), thin, 4.0, 3.0));
     }
     for l in section {
         painter.extend(Shape::dashed_line(&closed(screen(l.clone())), Stroke::new(1.5, t.sketch_construction), 6.0, 3.0));
     }
     let (r, slot) = hole_size(params, face, vals);
+    let near = sel.and_then(|i| nearest_clear(&all, slot, r, section, i)).map(|n| n.0);
+    let on_guide = |i: usize, h: &Hole| guide.is_some_and(|g| g.hole != Some(i) && ((h.x - g.at[0]).abs() < 0.01 || (h.y - g.at[1]).abs() < 0.01));
+    if let Some(g) = guide {
+        let others = all.iter().enumerate().filter(|(i, _)| Some(*i) != g.hole).filter_map(|(_, h)| *h);
+        let (on_x, on_y) = others.fold((false, false), |(x, y), h| (x || (h.x - g.at[0]).abs() < 0.01, y || (h.y - g.at[1]).abs() < 0.01));
+        let at = view.screen(g.at);
+        let line = |on: bool| if on { Stroke::new(1.2, t.accent) } else { Stroke::new(0.8, t.text_dim) };
+        painter.extend(Shape::dashed_line(&[pos2(at.x, rect.top()), pos2(at.x, rect.bottom())], line(on_x), 3.0, 3.0));
+        painter.extend(Shape::dashed_line(&[pos2(rect.left(), at.y), pos2(rect.right(), at.y)], line(on_y), 3.0, 3.0));
+    }
     for (i, h) in all.iter().enumerate() {
         let Some(h) = h else { continue };
-        let on = sel == Some(i);
-        let stroke = if on { Stroke::new(2.4, t.accent) } else { Stroke::new(1.4, t.text) };
+        // Hole chamfers: the top one thin, the bottom one dashed.
+        if p.hole_top > 0.0 {
+            painter.add(Shape::closed_line(screen(slot_outline(h, r + p.hole_top, slot)), thin));
+        }
+        if p.hole_bottom > 0.0 {
+            painter.extend(Shape::dashed_line(&closed(screen(slot_outline(h, r + p.hole_bottom, slot))), thin, 3.0, 3.0));
+        }
+        let stroke = if sel == Some(i) {
+            Stroke::new(2.4, t.accent)
+        } else if near == Some(i) || on_guide(i, h) {
+            Stroke::new(1.8, t.accent.gamma_multiply(0.7))
+        } else {
+            Stroke::new(1.4, t.text)
+        };
         let pts = screen(slot_outline(h, r, slot));
         let top_right = pts.iter().fold(pos2(f32::MIN, f32::MAX), |m, q| pos2(m.x.max(q.x), m.y.min(q.y)));
         painter.add(Shape::convex_polygon(pts, t.control_fill, stroke));
@@ -665,118 +530,124 @@ fn paint(painter: &egui::Painter, view: &View, drawn: &Drawn, section: &[Vec<[f6
             painter.line_segment([c - vec2(e, 0.0), c + vec2(e, 0.0)], Stroke::new(0.8, t.text_dim));
             painter.line_segment([c - vec2(0.0, e), c + vec2(0.0, e)], Stroke::new(0.8, t.text_dim));
         }
-        painter.text(top_right, egui::Align2::LEFT_BOTTOM, (i + 1).to_string(), FontId::proportional(t.font_micro), t.text_dim);
+        painter.text(top_right, egui::Align2::LEFT_BOTTOM, (i + 1).to_string(), micro.clone(), t.text_dim);
+    }
+    // Where the Hole tool puts the next hole.
+    if let Some(g) = guide.filter(|g| g.hole.is_none()) {
+        let ghost = Hole { x: g.at[0], y: g.at[1], vertical: vertical(params, false) };
+        painter.extend(Shape::dashed_line(&closed(screen(slot_outline(&ghost, r, slot))), Stroke::new(1.2, t.accent), 4.0, 3.0));
     }
     for d in shown {
-        paint_dim(painter, view, d, if hole_key(&d.key).is_some() { t.accent } else { t.dimension }, &t);
+        let ink = if hole_dim(d) {
+            t.accent
+        } else if d.hole.is_some() {
+            t.sketch_construction
+        } else {
+            t.dimension
+        };
+        paint_dim(painter, view, d, ink, &t);
     }
 }
 
-/// The sketch in the editor: its tool row, the canvas and its hint. Every finished edit changes
-/// `k.params` once.
-pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
+/// One sketch, `size` big, of `k`: its input (drags, clicks, typed dimensions, the shared
+/// navigation) and its drawing. Every finished edit changes `k.params` once.
+fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, which: usize, size: Vec2) {
     let t = Tokens::get();
     let section = section(k.inspect.as_ref());
     let vals = app.session.doc.evaluation_values();
-    let mut tool = usize::from(k.canvas.hole_tool);
-    ui.push_id("end_plate_tool", |ui| segmented(ui, &mut tool, &[tr!(app, "ui.select"), tr!(app, "ui.hole")], Default::default()));
-    k.canvas.hole_tool = tool == 1;
-    ui.horizontal(|ui| {
-        if button(ui, tr!(app, "ui.fit"), Button::Small).clicked() {
-            k.canvas.cam = None;
-        }
-        if k.canvas.sel.is_some() && button(ui, tr!(app, "ui.delete"), Button::Small).clicked() {
-            act(k, Key::Delete);
-        }
-    });
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, width.clamp(240.0, 420.0)), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let Some(v) = k.canvas.views.get_mut(which) else { return };
     // Only where it shows: a sketch scrolled out of the panel takes no keys.
-    k.canvas.rect = Some(rect.intersect(ui.clip_rect()));
-    for key in std::mem::take(&mut k.canvas.keys) {
-        act(k, key);
-    }
+    v.rect = Some(rect.intersect(ui.clip_rect()));
     let count = holes(&k.params, &vals).len();
     k.canvas.sel = k.canvas.sel.filter(|&i| i < count);
-    let shown = |params: &Value, face: bool, sel: Option<usize>| -> Vec<Dim> {
-        dims(params, face, &section, &vals).into_iter().filter(|d| hole_key(&d.key).is_none_or(|(i, _)| Some(i) == sel)).collect()
-    };
-    let mut cam = k.canvas.cam.unwrap_or_else(|| fitted(rect, &k.params, &section, &vals));
+    let sel = k.canvas.sel;
+    let mut cam = k.canvas.views[which].cam.unwrap_or_else(|| fitted(rect, &k.params, &section, &vals));
     let mut view = View::of(&cam, rect);
-    let before = shown(&k.params, k.face, k.canvas.sel);
-    // A drag on a hole or an edge is the sketch's; any other goes to the navigation.
+    let before = dims(&k.params, k.face, &section, &vals, sel, f64::from(view.scale));
+    // A drag on a hole, an edge or the plate is the sketch's; any other goes to the navigation.
     if response.drag_started_by(PointerButton::Primary)
         && let Some(at) = ui.input(|i| i.pointer.press_origin())
-        && let Some(h @ (Hit::Hole(_) | Hit::Edge(_))) = hit(&k.params, k.face, &view, &before, at, &vals)
+        && let Some(h) = hit(&k.params, k.face, &view, &before, at, &vals).filter(|h| !matches!(h, Hit::Dim(_)))
     {
         if let Hit::Hole(i) = h {
             k.canvas.sel = Some(i);
         }
         // A field an expression of parameters drives stays as it is, and the sketch says why.
         if drives_expression(&k.params, k.face, &h) {
-            k.canvas.error = Some(driven());
+            k.canvas.note = Some(driven());
         } else {
-            k.canvas.error = None;
-            k.canvas.drag = Some((h, k.params.clone()));
+            k.canvas.note = None;
+            k.canvas.views[which].drag = Some(Drag { hit: h, work: k.params.clone(), grab: view.plate(at) });
         }
     }
-    if k.canvas.drag.is_none() {
+    if k.canvas.views[which].drag.is_none() {
         navigate(app, ui, rect, &response, &mut cam);
         view = View::of(&cam, rect);
     }
-    k.canvas.cam = Some(cam);
+    k.canvas.views[which].cam = Some(cam);
+    let snap = Snap::new(&section, f64::from(view.scale), ui.input(|i| i.modifiers.alt));
     let pointer = response.interact_pointer_pos();
-    if let (Some((h, work)), Some(at)) = (&mut k.canvas.drag, pointer)
+    if let (Some(drag), Some(at)) = (&mut k.canvas.views[which].drag, pointer)
         && response.dragged()
     {
-        drag_to(work, k.face, h, view.plate(at), &vals);
+        drag_to(&mut drag.work, &k.params, k.face, (&drag.hit, drag.grab), view.plate(at), &vals, &snap);
     }
     if !response.dragged()
-        && let Some((_, work)) = k.canvas.drag.take()
+        && let Some(drag) = k.canvas.views[which].drag.take()
     {
-        commit(k, work, k.face);
+        commit(k, drag.work, k.face);
     }
     let edit_id = ui.scope_id().with("end_plate_dim");
     if response.clicked()
         && let Some(at) = pointer
     {
-        k.canvas.error = None;
+        k.canvas.note = None;
         match hit(&k.params, k.face, &view, &before, at, &vals) {
             Some(Hit::Dim(key)) => {
-                let value = before.iter().find(|d| d.key == key).map_or(0.0, |d| d.value);
-                k.canvas.edit = Some((key, fmt(value), false));
+                let value = before.iter().find(|d| d.key == key).map_or(0.0, |d| d.value.abs());
+                k.canvas.views[which].edit = Some((key, fmt(value), false));
             }
             Some(Hit::Hole(i)) => k.canvas.sel = Some(i),
-            Some(Hit::Edge(_)) => {}
-            None if k.canvas.hole_tool => {
+            _ if k.canvas.hole_tool => {
                 let v = vertical(&k.params, k.canvas.vertical);
                 let mut p = k.params.clone();
-                if let Some(i) = add_hole(&mut p, view.plate(at), v) {
+                let spot = snap_hole(&k.params, &vals, &snap, view.plate(at), None);
+                if let Some(i) = add_hole(&mut p, spot, v) {
                     k.canvas.sel = Some(i);
                     commit(k, p, k.face);
                 }
             }
-            None => k.canvas.sel = None,
+            Some(Hit::Edge(_) | Hit::Plate) | None => k.canvas.sel = None,
         }
     }
-    let drawn = k.canvas.drag.as_ref().map_or(&k.params, |(_, w)| w);
-    let dims_now = shown(drawn, k.face, k.canvas.sel);
+    let drag = k.canvas.views[which].drag.as_ref();
+    let drawn = drag.map_or(&k.params, |d| &d.work);
+    // The guide: through the hole being dragged, or where the Hole tool would put one.
+    let guide = match drag.map(|d| &d.hit) {
+        Some(Hit::Hole(i)) => holes(drawn, &vals).get(*i).copied().flatten().map(|h| Guide { at: [h.x, h.y], hole: Some(*i) }),
+        _ if k.canvas.hole_tool => response.hover_pos().map(|at| Guide { at: snap_hole(&k.params, &vals, &snap, view.plate(at), None), hole: None }),
+        _ => None,
+    };
+    if let Some(at) = response.hover_pos() {
+        let icon = match drag.map(|d| d.hit.clone()).or_else(|| hit(&k.params, k.face, &view, &before, at, &vals)) {
+            _ if k.canvas.hole_tool => CursorIcon::Crosshair,
+            Some(Hit::Edge(Side::X0 | Side::X1)) => CursorIcon::ResizeHorizontal,
+            Some(Hit::Edge(Side::Y0 | Side::Y1)) => CursorIcon::ResizeVertical,
+            Some(Hit::Hole(_) | Hit::Plate) => CursorIcon::Move,
+            Some(Hit::Dim(_)) => CursorIcon::PointingHand,
+            None => CursorIcon::Default,
+        };
+        ui.ctx().set_cursor_icon(icon);
+    }
+    let sel = k.canvas.sel;
+    let dims_now = dims(drawn, k.face, &section, &vals, sel, f64::from(view.scale));
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_sm, t.control_fill);
-    paint(&painter, &view, &Drawn { params: drawn, face: k.face, vals: &vals }, &section, &dims_now, k.canvas.sel);
-    if k.canvas.hole_tool
-        && k.canvas.drag.is_none()
-        && let Some(at) = response.hover_pos()
-    {
-        let [x, y] = view.plate(at);
-        let ghost = Hole { x: x.round(), y: y.round(), vertical: vertical(&k.params, k.canvas.vertical) };
-        let (r, slot) = hole_size(&k.params, k.face, &vals);
-        let pts = closed(slot_outline(&ghost, r, slot).into_iter().map(|q| view.screen(q)).collect());
-        painter.extend(Shape::dashed_line(&pts, Stroke::new(1.2, t.accent), 4.0, 3.0));
-    }
+    paint(&painter, rect, &view, &Drawn { params: drawn, face: k.face, vals: &vals }, &section, &dims_now, sel, guide);
     // The dimension being typed, over its value. Enter and Esc are its own while it is open:
     // they don't also run OK or Cancel. Clicking elsewhere takes the value too.
-    if let Some((key, mut text, had_focus)) = k.canvas.edit.take()
+    if let Some((key, mut text, had_focus)) = k.canvas.views[which].edit.take()
         && let Some(d) = dims_now.iter().find(|d| d.key == key)
     {
         let (enter, escape) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Enter), i.consume_key(egui::Modifiers::NONE, Key::Escape)));
@@ -789,22 +660,200 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
             field.request_focus();
         }
         if !(escape || enter || field.lost_focus()) {
-            k.canvas.edit = Some((key, text, had_focus || field.has_focus()));
+            k.canvas.views[which].edit = Some((key, text, had_focus || field.has_focus()));
         } else {
             ui.memory_mut(|m| m.surrender_focus(edit_id));
             if !escape {
                 let mut p = k.params.clone();
                 let applied =
                     app.session.doc.eval(&text, expr::Kind::Length).map_err(|e| e.to_string()).and_then(|v| apply_dim(&mut p, k.face, d, v, &vals));
-                k.canvas.error = applied.err();
+                k.canvas.note = applied.err();
                 commit(k, p, k.face);
             }
         }
     }
+}
+
+/// The keys the sketches took since last frame.
+fn take_keys(k: &mut EndPlate) {
+    for key in std::mem::take(&mut k.canvas.keys) {
+        act(k, key);
+    }
+}
+
+/// The Select | Hole switch, with its own id (segment ids are per index: two switches in one Ui
+/// would be linked).
+fn tool_switch(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, id: &str) {
+    let mut tool = usize::from(k.canvas.hole_tool);
+    ui.push_id(id, |ui| segmented(ui, &mut tool, &[tr!(app, "ui.select"), tr!(app, "ui.hole")], Default::default()));
+    k.canvas.hole_tool = tool == 1;
+}
+
+/// The sketch in the editor: its tool row, the canvas, Edit Plate… and its hint. Every finished
+/// edit changes `k.params` once.
+pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
+    take_keys(k);
+    tool_switch(app, ui, k, "end_plate_tool");
+    ui.horizontal(|ui| {
+        if button(ui, tr!(app, "ui.fit"), Button::Small).clicked() {
+            k.canvas.views[SMALL].cam = None;
+        }
+        if k.canvas.sel.is_some() && button(ui, tr!(app, "ui.delete"), Button::Small).clicked() {
+            act(k, Key::Delete);
+        }
+    });
+    let width = ui.available_width();
+    sketch(app, ui, k, SMALL, vec2(width, width.clamp(240.0, 420.0)));
+    if button(ui, tr!(app, "ui.end_plate.edit_plate"), Button::Small).clicked() {
+        k.canvas.window = true;
+    }
     crate::ui_kit::text(ui, tr!(app, "ui.end_plate.canvas_hint"), crate::ui_kit::Text::Hint("end_plate_canvas"));
-    if let Some(e) = &k.canvas.error {
+    if let Some(e) = &k.canvas.note {
         status_line(ui, e, StatusTone::Warning);
     }
+}
+
+/// The Edit Plate window, while it is open: a large sketch of the same plate between the browser
+/// and the editor's dialog, with the prototype's tools, a caption saying what it shows, the plate's
+/// summary and its edge profile. Drawn after the dialog, whose place it takes its own from.
+pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
+    let dialog = app.viewport.dialog_rect.filter(|_| k.canvas.window && k.params.get("plate").is_some());
+    let Some(dialog) = dialog else {
+        k.canvas.window_rect = None;
+        return;
+    };
+    let t = Tokens::get();
+    let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
+    let mut bounds = crate::shell::tool_drag_rect(app, vp);
+    let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
+    if let Some(browser) = app.shell.browser.filter(|b| app.ui.show_browser && b.right() < dialog.left()) {
+        bounds.min.x = bounds.left().max(browser.right() + gap);
+    }
+    bounds.max.x = (dialog.left() - gap).max(bounds.left());
+    if !bounds.is_finite() || bounds.width() < 240.0 || bounds.height() < 240.0 {
+        k.canvas.window_rect = None;
+        return;
+    }
+    let side = crate::frame::Side::Right;
+    let title = tr!(app, "ui.end_plate.edit_plate_title");
+    let frame = crate::ui_kit::Panel::feature_frame(ctx, app.ui.layout, side);
+    let panel = crate::ui_kit::Panel::new(title, egui::Id::unique("end_plate_window"), pos2(bounds.right(), bounds.top()), bounds, side, frame)
+        .width(bounds.width());
+    let margin = panel.positioned_frame(ctx).total_margin().sum();
+    let size = vec2((bounds.width() - margin.x).max(0.0), (bounds.height() - gap - margin.y).max(0.0));
+    let vals = app.session.doc.evaluation_values();
+    take_keys(k);
+    let mut close = false;
+    let response = panel.window(ctx).fixed_size(size).show(ctx, |ui| {
+        crate::ui_kit::panel::header(ui, "end_plate", title, || close = true);
+        ui.add_space(t.space_8);
+        ui.horizontal(|ui| {
+            ui.add_space(t.space_8);
+            // The switch fills the width it is given: a toolbar's share of it.
+            ui.allocate_ui(vec2(14.0 * t.space_16, t.control_height), |ui| tool_switch(app, ui, k, "end_plate_window_tool"));
+            if button(ui, tr!(app, "ui.end_plate.mirror_holes"), Button::Small).clicked() {
+                mirror(k, &vals);
+            }
+            if ui.add_enabled_ui(k.canvas.sel.is_some(), |ui| button(ui, tr!(app, "ui.end_plate.delete_hole"), Button::Small)).inner.clicked() {
+                act(k, Key::Delete);
+            }
+            if button(ui, tr!(app, "ui.end_plate.centre_plate"), Button::Small).clicked() {
+                centre(k, &vals);
+            }
+            if button(ui, tr!(app, "ui.fit"), Button::Small).clicked() {
+                k.canvas.views[BIG].cam = None;
+            }
+        });
+        // The sketch takes what the caption, the summary and the edge profile leave.
+        let below = PROFILE_HEIGHT + 6.0 * t.control_height;
+        let room = vec2(ui.available_width() - 2.0 * t.space_8, (ui.available_height() - below).max(200.0));
+        ui.horizontal(|ui| {
+            ui.add_space(t.space_8);
+            sketch(app, ui, k, BIG, room);
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(t.space_8);
+            ui.vertical(|ui| {
+                ui.set_width(room.x);
+                crate::ui_kit::text(ui, &caption(app, k), crate::ui_kit::Text::Hint("end_plate_caption"));
+                crate::ui_kit::text(ui, tr!(app, "ui.end_plate.window_hint"), crate::ui_kit::Text::Hint("end_plate_window_hint"));
+                if let Some(e) = &k.canvas.note {
+                    status_line(ui, e, StatusTone::Warning);
+                }
+                status_line(ui, &summary(app, k, &vals), StatusTone::Dim);
+                edge_profile(app, ui, k, &vals);
+            });
+        });
+    });
+    if close {
+        k.canvas.window = false;
+    }
+    k.canvas.window_rect = response.map(|r| r.response.rect);
+    if let Some(rect) = k.canvas.window_rect {
+        crate::scenario::publish_rect("end_plate:window", rect);
+    }
+}
+
+/// What the window's sketch shows: `EP-1 End Plate, seen from outside the end of a …`.
+fn caption(app: &SolveApp, k: &EndPlate) -> String {
+    let i = k.inspect.as_ref();
+    let text = |key: &str| i.and_then(|i| i.get(key)).and_then(Value::as_str).unwrap_or("").to_string();
+    let which = if k.face { tr!(app, "ui.end_plate.face_plate") } else { tr!(app, "ui.end_plate.end_plate") };
+    tr!(app, "ui.end_plate.caption", mark = &text("mark"), plate = which, variant = &text("variant")).to_string()
+}
+
+/// `End Plate 180 × 260 × 10 mm · 4 holes, slotted 20 c-c` (or `, round`).
+fn summary(app: &SolveApp, k: &EndPlate, vals: &Vals) -> String {
+    let p = plate(&k.params, k.face, vals).unwrap_or_default();
+    let n = holes(&k.params, vals).len();
+    let count =
+        if n == 1 { tr!(app, "ui.end_plate.holes_one").to_string() } else { tr!(app, "ui.end_plate.holes_other", n = &n.to_string()).to_string() };
+    let which = if k.face { tr!(app, "ui.end_plate.face_plate") } else { tr!(app, "ui.end_plate.end_plate") };
+    let (w, h, th) = (fmt(p.x1 - p.x0), fmt(p.y1 - p.y0), fmt(p.t));
+    match hole_size(&k.params, k.face, vals).1 {
+        slot if slot > 0.0 => {
+            tr!(app, "ui.end_plate.summary_slotted", plate = which, w = &w, h = &h, t = &th, holes = &count, slot = &fmt(slot)).to_string()
+        }
+        _ => tr!(app, "ui.end_plate.summary_round", plate = which, w = &w, h = &h, t = &th, holes = &count).to_string(),
+    }
+}
+
+/// The edge profile's height, points.
+const PROFILE_HEIGHT: f32 = 84.0;
+
+/// A cut through the plate's edge and one hole: the edge and hole chamfers through the thickness.
+fn edge_profile(app: &SolveApp, ui: &mut egui::Ui, k: &EndPlate, vals: &Vals) {
+    let t = Tokens::get();
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), PROFILE_HEIGHT), Sense::hover());
+    let p = plate(&k.params, k.face, vals).unwrap_or_default();
+    let r = hole_size(&k.params, k.face, vals).0;
+    let th = p.t.max(1.0);
+    let cl = |v: f64| v.clamp(0.0, th);
+    let (ct, cb, ht, hb) = (cl(p.top), cl(p.bottom), cl(p.hole_top), cl(p.hole_bottom));
+    let hm = ht.max(hb);
+    // The plate's edge at 0, the hole's centre at `e`, the cut ends at `x`.
+    let e = (r * 2.2).max(30.0) + hm;
+    let x = e + r + hm + 30.0;
+    let s = ((f64::from(rect.width()) - 24.0) / x).min((f64::from(rect.height()) - 36.0) / th) as f32;
+    let (ox, oy) = (rect.left() + 12.0, rect.center().y + th as f32 * s / 2.0);
+    let at = |q: [f64; 2]| pos2(ox + q[0] as f32 * s, oy - q[1] as f32 * s);
+    let fill = t.accent.gamma_multiply(0.35);
+    let edge = [[cb, 0.0], [0.0, cb], [0.0, th - ct], [ct, th], [e - r - ht, th], [e - r, th - ht], [e - r, hb], [e - r - hb, 0.0]];
+    let beyond = [[e + r + hb, 0.0], [e + r, hb], [e + r, th - ht], [e + r + ht, th], [x, th], [x, 0.0]];
+    let painter = ui.painter_at(rect);
+    for piece in [edge.to_vec(), beyond.to_vec()] {
+        painter.add(Shape::convex_polygon(piece.into_iter().map(at).collect(), fill, Stroke::new(1.0, t.accent)));
+    }
+    let centre = at([e, 0.0]).x;
+    painter.extend(Shape::dashed_line(&[pos2(centre, at([0.0, th]).y - 6.0), pos2(centre, oy + 6.0)], Stroke::new(0.8, t.text_dim), 6.0, 3.0));
+    let font = FontId::proportional(t.font_micro);
+    let top = at([0.0, th]).y - 4.0;
+    painter.text(pos2(ox, top), egui::Align2::LEFT_BOTTOM, tr!(app, "ui.end_plate.profile_top"), font.clone(), t.text_dim);
+    let bottom = if k.face { tr!(app, "ui.end_plate.profile_bottom_plate") } else { tr!(app, "ui.end_plate.profile_bottom_beam") };
+    painter.text(pos2(ox, oy + 4.0), egui::Align2::LEFT_TOP, bottom, font.clone(), t.text_dim);
+    painter.text(pos2(centre, at([0.0, th / 2.0]).y), egui::Align2::CENTER_CENTER, tr!(app, "ui.end_plate.profile_hole"), font.clone(), t.text_dim);
+    let thick = tr!(app, "ui.end_plate.profile_thick", t = &fmt(p.t));
+    painter.text(pos2(rect.right() - 8.0, top), egui::Align2::RIGHT_BOTTOM, thick, font, t.text_dim);
 }
 
 #[cfg(test)]
