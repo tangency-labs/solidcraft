@@ -13,9 +13,9 @@ use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
 use solidcore_record::{Region2, Vec3};
+use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
-use solidcraft_kernel::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 
 use crate::SolvedSketch;
 
@@ -1100,7 +1100,7 @@ fn sheet_role(
     let toward = |key: &str| {
         let i = sheet.sheet.panels.iter().position(|p| p.name == key)?;
         sheet.sheet.joints.iter().find_map(|j| match &j.kind {
-            solidcraft_develop::JointKind::Bend(b) if j.b.panel == i => Some(b.toward_material),
+            solidcraft_feature_sheet_metal::JointKind::Bend(b) if j.b.panel == i => Some(b.toward_material),
             _ => None,
         })
     };
@@ -1166,7 +1166,7 @@ fn sheet_role(
             let joins = |key: &str| {
                 let i = sheet.sheet.panels.iter().position(|p| p.name == key)?;
                 sheet.sheet.joints.iter().find_map(|j| match &j.kind {
-                    solidcraft_develop::JointKind::Bend(_) if j.b.panel == i => Some([j.a.panel, j.b.panel]),
+                    solidcraft_feature_sheet_metal::JointKind::Bend(_) if j.b.panel == i => Some([j.a.panel, j.b.panel]),
                     _ => None,
                 })
             };
@@ -1263,6 +1263,7 @@ impl crate::ModelBody {
         remade.transferred = self.transferred;
         remade.source_name = self.source_name.clone();
         remade.source_transform = self.source_transform;
+        remade.support_frame = self.support_frame;
         // A surface stays a surface through a change to its shape (#21969).
         remade.sheet = self.sheet;
         remade
