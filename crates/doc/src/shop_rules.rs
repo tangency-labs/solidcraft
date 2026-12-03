@@ -694,7 +694,7 @@ pub fn read_file(bytes: &[u8]) -> Result<Vec<Profile>, ShopRulesError> {
     Ok(file.profiles)
 }
 
-const BUILTIN: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/sheet-metal/shop-rules.json"));
+const BUILTIN: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/sheet-metal/shop-rules.json"));
 
 fn builtin() -> &'static Result<Vec<Profile>, ShopRulesError> {
     static PROFILES: OnceLock<Result<Vec<Profile>, ShopRulesError>> = OnceLock::new();
