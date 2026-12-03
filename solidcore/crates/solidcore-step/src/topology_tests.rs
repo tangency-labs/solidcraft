@@ -6863,3 +6863,49 @@ fn an_inside_out_outer_shell_is_read_facing_out() {
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
     assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
 }
+
+/// Control lines whose reversal has equal-length steps (`[A, B, A, A]`) or a multi-point zigzag
+/// within `tol` are straightened by the chord-straightening pass within `tol`, while keeping every
+/// point within `tol` of the original control net and clearing non-monotonicity checks.
+#[test]
+fn an_equal_length_foldback_and_zigzag_in_control_net_are_unfolded() {
+    use solidcore::math::Point3;
+    use solidcore::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
+
+    let tol = 1e-3;
+    let check_case = |row: Vec<[f64; 3]>| {
+        let straight = vec![[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [2.0, 2.0, 0.0], [3.0, 2.0, 0.0], [4.0, 2.0, 0.0], [5.0, 2.0, 0.0]];
+        let net = BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0, 1.0, 1.0],
+            points: vec![straight, row.clone()],
+        };
+        let (unfolded, moved) = unfolded_surface(&net, tol).expect("foldback within tolerance");
+        assert!(moved >= 1);
+        let BSurface::Spline { points, .. } = &unfolded else { panic!("a spline") };
+        for (p, orig) in points[1].iter().zip(&row) {
+            let d = (det::powi(p[0] - orig[0], 2) + det::powi(p[1] - orig[1], 2) + det::powi(p[2] - orig[2], 2)).sqrt();
+            assert!(d <= tol + 1e-12, "point moved {d} > {tol}");
+        }
+        let flat: Vec<Point3> = points.iter().flatten().map(|p| Point3::new(p[0], p[1], p[2])).collect();
+        assert!(!grid_has_non_monotonic_points_to_rounding(&flat, 6, false, false).unwrap());
+        assert!(unfolded_surface(&unfolded, tol).is_none());
+    };
+
+    // Equal-length out-and-back foldback (`x = 2.0 -> 2.0005 -> 2.0 -> 2.0`).
+    check_case(vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0005, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [5.0, 0.0, 0.0]]);
+
+    // Multi-point zigzag whose returning step exceeds the prior step, all within `tol`.
+    check_case(vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0004, 0.0, 0.0], [1.9997, 0.0, 0.0], [2.0005, 0.0, 0.0], [5.0, 0.0, 0.0]]);
+
+    // An equal-length out-and-back exceeding `tol` is left untouched.
+    let far_net = BSurface::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0, 1.0, 1.0],
+        points: vec![
+            vec![[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [2.0, 2.0, 0.0], [3.0, 2.0, 0.0], [4.0, 2.0, 0.0], [5.0, 2.0, 0.0]],
+            vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.002, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        ],
+    };
+    assert!(unfolded_surface(&far_net, tol).is_none());
+}

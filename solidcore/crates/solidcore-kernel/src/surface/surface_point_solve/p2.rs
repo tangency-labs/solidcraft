@@ -1746,6 +1746,8 @@ impl SurfPtSolveStepper<'_> {
             // Near singularity, use the surface's own domain. [B50]
             let surface = self.base.surface();
             let srf_domain = surface.natural_uv_domain_with_nurb(k)?;
+            let solver_domain = *self.base.domain();
+            let maximize = op == SolverOperation::Maximize;
 
             // (not upstream: a maximize keeps the farthest drop, or its guess reported
             // unconverged, WR-57)
@@ -1755,9 +1757,51 @@ impl SurfPtSolveStepper<'_> {
                 &srf_domain,
                 prev.uv(),
                 self.base.tight_tol(),
-                op == SolverOperation::Maximize,
+                maximize,
             ) {
-                Ok(inverted) => {
+                Ok(mut inverted) => {
+                    // When the guess lies inside the caller's domain (e.g. a face's UV box) and
+                    // using the full surface natural domain pushes the singular answer outside it,
+                    // retry within the domain overlap and, if needed, clamp onto the caller domain
+                    // when doing so preserves the solved distance within tight_tol.
+                    if solver_domain.contains_point(prev.uv(), 0.0)
+                        && !solver_domain.contains_point(inverted.uv, 0.0)
+                    {
+                        if let Ok(overlap) = solver_domain.intersect(&srf_domain) {
+                            if !overlap.has_negative_area()
+                                && overlap.contains_point(prev.uv(), 0.0)
+                            {
+                                match surface.invert_point_near_singularity_for(
+                                    k,
+                                    self.base.test_point(),
+                                    &overlap,
+                                    prev.uv(),
+                                    self.base.tight_tol(),
+                                    maximize,
+                                ) {
+                                    Ok(in_dom) if solver_domain.contains_point(in_dom.uv, 0.0) => {
+                                        inverted = in_dom;
+                                    }
+                                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                                    Ok(_) | Err(_) => {}
+                                }
+                            }
+                        }
+                        if !solver_domain.contains_point(inverted.uv, 0.0) {
+                            let clamped = solver_domain.clamp_point(inverted.uv);
+                            let test_pt = self.base.test_point();
+                            if let (Ok(p_inv), Ok(p_clamp)) = (
+                                surface.evaluate_point(k, inverted.uv),
+                                surface.evaluate_point(k, clamped),
+                            ) {
+                                if p_clamp.distance(test_pt)
+                                    <= p_inv.distance(test_pt) + self.base.tight_tol()
+                                {
+                                    inverted.uv = clamped;
+                                }
+                            }
+                        }
+                    }
                     self.set_uv(inverted.uv);
                     // end iteration (upstream: always `FoundAnswerConverged`)
                     return Ok(inverted.reason);
@@ -2672,5 +2716,44 @@ mod tests {
         });
         assert!(r.is_err());
         assert!(!oob(&s));
+    }
+
+    #[test]
+    fn near_singularity_trimmed_domain_stays_inside_domain() {
+        let k = Kernel::default();
+        // Bilinear surface `p(u, v) = (u, u * v, 0)` whose `u = 0` edge collapses to `(0, 0, 0)`.
+        let s = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let trimmed = Extent2d::from_bounds(0.0, 0.7, 1.0, 1.0);
+        // Guess lies inside `trimmed` near the singular `u = 0` pole while the test point sits on
+        // the collapsed edge at `(0, 0, 0)`.
+        let prev_uv = Point2::new(1e-9, 0.7001);
+        let test = Point3::new(0.0, -1e-13, 0.0);
+        let mut prev = SurfPtSolveStepper::new(
+            &k,
+            &s,
+            &trimmed,
+            test,
+            prev_uv,
+            1e-12,
+            1e-6,
+            SolverOperation::Minimize,
+        )
+        .unwrap();
+        assert!(prev.is_singular().unwrap().0);
+        let mut this = SurfPtSolveStepper::copy_of(&k, &prev);
+        let _reason = this.step(&k, &mut prev, true).unwrap();
+        assert!(
+            trimmed.contains_point(this.uv(), 0.0),
+            "near-singularity step escaped trimmed domain: {:?}",
+            this.uv()
+        );
     }
 }
