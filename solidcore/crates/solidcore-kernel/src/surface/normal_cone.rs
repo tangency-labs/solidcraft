@@ -10,7 +10,7 @@
 //!
 //! | Rust                               | Kind                                          |
 //! |------------------------------------|-----------------------------------------------|
-//! | [`Surface::normal_cone_in_ball`]   | plane, cylinder, cone, sphere, ring torus, ball patch, linear sweep |
+//! | [`Surface::normal_cone_in_ball`]   | plane, cylinder, cone, sphere, ring torus, ball patch |
 //! | `NormalCone::angle_interval` (crate) | the normals' angles to a direction            |
 //! | [`intersection_reach`]             | a curve with a hull (`curve/proximity.rs`)    |
 //! | [`crossing_line_in_ball`]          | the two surfaces' crossing over a ball        |
@@ -36,7 +36,9 @@
 //!   plane, `u` the unit radial direction. `|u(p) - u(m)| <= phi` as above, so
 //!   `|(p - C(p)) - (m - C(m))| <= rho + R phi`, seen from the origin within the `asin` of
 //!   that over `|m - C(m)|`.
-//! - linear sweep `S(u, t) = A(u) + t D(u)`, `t` in `0..=1`, `D = B - A`: an extrusion
+//! - linear sweep, read only by the seam-strip proof ([`seam_strip_width`], `#19680`;
+//!   every other proof leaves a sweep without a cone, as upstream: building it costs a
+//!   walk of the generator per ball): `S(u, t) = A(u) + t D(u)`, `t` in `0..=1`, `D = B - A`: an extrusion
 //!   (`A` its generator, `D` its vector, `B` none) or a B-spline net of degree one in one
 //!   direction with two control rows `A` and `B` (an extrusion stored as a net), each pair
 //!   of control points of one weight, so `D(u)` is a convex combination of the pairs'
@@ -83,11 +85,10 @@
 //! most [`MAX_PIECES`] pieces in all. Where a piece no larger than `rho` proves no angle
 //! (the surfaces tangent there, or a kind without a closed form), nothing is proved.
 //!
-//! Deviations: not a port. Surfaces of other kinds (a B-spline net not linear in one
-//! direction, revolution,
+//! Deviations: not a port. Surfaces of other kinds (B-spline, extrusion, revolution,
 //! offset, blend, a torus without a hole, a ball patch whose net is not certified on its
-//! sphere) have no cone here, and nothing is proved for
-//! their curves. No recursion: the pieces wait on a stack bounded by [`MAX_PIECES`].
+//! sphere) have no cone here, and nothing is proved for their curves, except a linear
+//! sweep in the seam-strip proof. No recursion: the pieces wait on a stack bounded by [`MAX_PIECES`].
 
 use crate::curve::curve::Curve;
 use crate::error::Result;
@@ -376,9 +377,7 @@ fn sphere_cone(c: Vec3, centre: Vec3, radius: f64) -> Option<NormalCone> {
 
 impl Surface {
     /// A cone holding the normal line of this surface at every point of it within
-    /// `radius` of `centre` (module docs): a plane, cylinder, cone, sphere, ring torus,
-    /// linear sweep (an extrusion, or a B-spline net linear in one direction, by its
-    /// curves' tangent cones) or
+    /// `radius` of `centre` (module docs): a plane, cylinder, cone, sphere, ring torus or
     /// ball patch (its sphere, where its net is certified on it), in closed form with its
     /// rounding. `None` for another kind, a ball patch whose net is not certified on its
     /// sphere, a ball that reaches the surface's axis, centre or apex height, or a cone of a
@@ -436,16 +435,15 @@ impl Surface {
                 let spread = radius + major * phi * (1.0 + gamma(4));
                 cone_about(from_circle, seen_within(spread, from_circle.length(), e)?)
             }
-            SurfaceKind::SurfOfExtrusion(x) => Sweep::of_extrusion(x)?.cone(centre, radius),
-            SurfaceKind::BSpline(s) => Sweep::of_net(s.gw_nurb()?)?.cone(centre, radius),
             _ => None,
         }
     }
 }
 
 /// A surface as [`Surface::normal_cone_in_ball`] reads it, made once for the many balls of
-/// one proof: a linear sweep's curves are made once ([`Sweep`]), any other kind is read in
-/// closed form at each ball.
+/// one proof: a linear sweep's curves are made once ([`Sweep`]) where the proof reads
+/// sweeps (the seam-strip proof only, module docs), any other kind is read in closed form
+/// at each ball.
 enum ConeSource<'s> {
     Closed(&'s Surface),
     Sweep(Box<Sweep>),
@@ -453,8 +451,9 @@ enum ConeSource<'s> {
 }
 
 impl<'s> ConeSource<'s> {
-    /// The source of `surface` (unwrapped from its STEP parameterisation).
-    fn of(surface: &'s Surface) -> Self {
+    /// The source of `surface` (unwrapped from its STEP parameterisation); a linear sweep
+    /// has one only with `sweeps`, any other extrusion or net none.
+    fn of(surface: &'s Surface, sweeps: bool) -> Self {
         let mut s = surface;
         for _ in 0..STEP_DEPTH {
             match s.kind() {
@@ -466,6 +465,7 @@ impl<'s> ConeSource<'s> {
             }
         }
         match s.kind() {
+            SurfaceKind::SurfOfExtrusion(_) | SurfaceKind::BSpline(_) if !sweeps => Self::Nothing,
             SurfaceKind::SurfOfExtrusion(x) => {
                 Sweep::of_extrusion(x).map_or(Self::Nothing, |s| Self::Sweep(Box::new(s)))
             }
@@ -496,8 +496,8 @@ impl<'s> ConeSource<'s> {
 /// [`Surface::normal_cone_in_ball`] reads, or a linear sweep): a cheap test before a proof.
 #[must_use]
 pub(crate) fn may_have_normal_cones(s1: &Surface, s2: &Surface) -> bool {
-    !matches!(ConeSource::of(s1), ConeSource::Nothing)
-        && !matches!(ConeSource::of(s2), ConeSource::Nothing)
+    !matches!(ConeSource::of(s1, true), ConeSource::Nothing)
+        && !matches!(ConeSource::of(s2, true), ConeSource::Nothing)
 }
 
 /// The angle between `a` and `b` as lines, by `atan2` of the cross and the dot products.
@@ -573,7 +573,12 @@ pub fn crossing_line_in_ball(
     centre: Vec3,
     radius: f64,
 ) -> Option<CrossingLine> {
-    let crossing = crossing_over_ball(&ConeSource::of(s1), &ConeSource::of(s2), centre, radius)?;
+    let crossing = crossing_over_ball(
+        &ConeSource::of(s1, false),
+        &ConeSource::of(s2, false),
+        centre,
+        radius,
+    )?;
     let [a1, a2] = crossing.axes;
     let line = a1.cross(a2);
     let len = line.length();
@@ -659,12 +664,41 @@ pub(crate) fn intersection_reach(
     s2: &Surface,
     tolerance: f64,
 ) -> Result<Option<f64>> {
+    reach_of(k, curve, interval, [s1, s2], tolerance, false)
+}
+
+/// Not upstream (#19680): [`intersection_reach`] where a linear sweep has its cone too
+/// (module docs, "linear sweep"), for the seam-strip proof only.
+///
+/// # Errors
+///
+/// The kernel's cancellation.
+pub(crate) fn sweep_intersection_reach(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    s1: &Surface,
+    s2: &Surface,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    reach_of(k, curve, interval, [s1, s2], tolerance, true)
+}
+
+/// [`intersection_reach`], reading sweeps or not.
+fn reach_of(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    [s1, s2]: [&Surface; 2],
+    tolerance: f64,
+    sweeps: bool,
+) -> Result<Option<f64>> {
     let (a, b) = (interval.min(), interval.max());
     if !(tolerance > 0.0 && tolerance.is_finite() && a.is_finite() && b.is_finite() && a < b) {
         return Ok(None);
     }
     let mut rho = 4.0 * tolerance;
-    let sources = [ConeSource::of(s1), ConeSource::of(s2)];
+    let sources = [ConeSource::of(s1, sweeps), ConeSource::of(s2, sweeps)];
     if sources.iter().any(|s| matches!(s, ConeSource::Nothing)) {
         return Ok(None);
     }
@@ -861,7 +895,7 @@ pub(crate) fn point_strip_width(
     if !(band.is_finite() && band > 0.0 && tube_within_band(k, crossing, ends, rho, band)?) {
         return Ok(None);
     }
-    intersection_reach(k, curve, interval, own, crossing, band)
+    sweep_intersection_reach(k, curve, interval, own, crossing, band)
 }
 
 #[cfg(test)]
@@ -1055,7 +1089,8 @@ mod tests {
         let point = |x: f64, z: f64| (Vec3::new(x, x * x, z), Vec3::new(2.0 * x, -1.0, 0.0));
         for (x0, radius) in [(0.3, 0.05), (-0.6, 0.01), (0.0, 0.2)] {
             let (m, _) = point(x0, 0.5);
-            let held = surface.normal_cone_in_ball(m, radius).unwrap();
+            let source = ConeSource::of(&surface, true);
+            let held = source.cone(m, radius).unwrap();
             let mut widest = 0.0_f64;
             for i in -100..=100 {
                 for j in -10..=10 {
@@ -1070,9 +1105,7 @@ mod tests {
             }
             assert!(widest > 0.2 * held.half_angle, "{x0}: {widest} {held:?}");
             // the same over a ball moved along the extrusion
-            let tipped = surface
-                .normal_cone_in_ball(m + Vec3::new(0.0, 0.0, 7.0), radius)
-                .unwrap();
+            let tipped = source.cone(m + Vec3::new(0.0, 0.0, 7.0), radius).unwrap();
             assert!(line_angle(tipped.axis, held.axis) <= 1e-12, "{x0}");
             assert!((tipped.half_angle - held.half_angle).abs() <= 1e-12, "{x0}");
         }
@@ -1086,8 +1119,8 @@ mod tests {
         assert!(tube_within_band(&k, &surface, off(1e-5), 0.0, 2e-5).unwrap());
         assert!(!tube_within_band(&k, &surface, off(3e-5 / 0.857), 0.0, 2e-5).unwrap());
         // a ball no point of the surface reaches
-        assert!(surface
-            .normal_cone_in_ball(Point3::new(0.0, 0.5, 0.5), 0.1)
+        assert!(ConeSource::of(&surface, true)
+            .cone(Point3::new(0.0, 0.5, 0.5), 0.1)
             .is_none());
     }
 

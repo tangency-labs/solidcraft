@@ -680,13 +680,11 @@ them to cross along L1 (the spline wall's an extrusion's, from its generator's t
 `surface/normal_cone.rs`). Its width is then the band over the sine of the least angle the cones
 allow (`seam_strip_width`). Its two ends are declared contacts, L1's end and its foot on the seam
 (`seam_strip_contacts`, `coincident_strip.rs`), and the edge proof takes the seam piece as L1's
-edge within that width (`find_edge_proved_along`, `geom/tools.rs`). No other seam widens. The pass
-reads only the seams that can bound such a strip: a contact pairs an end of the curve with its
-foot on the seam within the strip's width, so a seam whose box lies farther from the curve's box
-than that width is skipped. The width is the band over a sine, never less than the band, so a seam
-within the band of the curve is always read, and one beyond it only once the curve's reach shows
-the width short of the gap; a skipped seam is one no contact could have joined. At 1.5e-5 the cut
-is still refused, by name: the intersection loop is left open across the cut (`LoopLeftOpen`).
+edge within that width (`find_edge_proved_along`, `geom/tools.rs`). No other seam widens. Only
+this proof reads a linear sweep's normal cone (`sweep_intersection_reach`): building it walks the
+generator at every ball, some 40 ms for a pipe crossing a plane, so every other proof leaves a
+sweep without one, as upstream. At 1.5e-5 the cut is still refused, by name: the intersection
+loop is left open across the cut (`LoopLeftOpen`).
 
 **One edge or two.** The same holds one dimension up. An intersection curve that runs between two
 vertices of a face which already has an edge between those two vertices is that edge when the two
