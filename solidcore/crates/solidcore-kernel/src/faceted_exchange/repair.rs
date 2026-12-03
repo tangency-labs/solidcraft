@@ -182,6 +182,128 @@ pub fn repair(
     {
         return Err(RepairError::Invalid);
     }
+    // A closed piece that the repair would erase (a needle whose corners the weld or a merge
+    // makes one, its facets then given twice and dropped) is kept as it was given, beside the
+    // rest repaired without it. Each round holds out at least one more piece.
+    let mut rest: Vec<usize> = (0..triangles.len()).collect();
+    let mut held: Vec<usize> = Vec::new();
+    let repaired = loop {
+        let given: Vec<Tri> = rest
+            .iter()
+            .filter_map(|i| triangles.get(*i).copied())
+            .collect();
+        if given.is_empty() {
+            break None;
+        }
+        match attempt(positions, &given, cancelled)? {
+            Attempt::Done(repaired) => break Some(repaired),
+            Attempt::Lost(lost) => {
+                let mut out = vec![false; rest.len()];
+                for i in lost {
+                    if let Some(slot) = out.get_mut(i) {
+                        *slot = true;
+                    }
+                }
+                let mut kept = Vec::with_capacity(rest.len());
+                for (i, gone) in rest.into_iter().zip(out) {
+                    if gone {
+                        held.push(i);
+                    } else {
+                        kept.push(i);
+                    }
+                }
+                rest = kept;
+            }
+        }
+    };
+    let Some(mut repaired) = repaired else {
+        // Every piece would be erased: the mesh is kept as given.
+        return keep_whole(positions, triangles, &held, None);
+    };
+    if held.is_empty() {
+        return Ok(repaired);
+    }
+    repaired.report.triangles_before = triangles.len();
+    keep_whole(positions, triangles, &held, Some(repaired))
+}
+
+/// The closed pieces of `triangles` at `held` put back as they were given (points with the very
+/// same coordinates made one) beside `repaired`, and the whole counted and turned out again.
+fn keep_whole(
+    positions: &[V3],
+    triangles: &[Tri],
+    held: &[usize],
+    repaired: Option<Repaired>,
+) -> Result<Repaired, RepairError> {
+    let same = same_points(positions)?;
+    let Repaired {
+        mut mesh,
+        mut report,
+    } = repaired.unwrap_or_else(|| Repaired {
+        mesh: Mesh {
+            positions: Vec::new(),
+            triangles: Vec::new(),
+        },
+        report: RepairReport {
+            triangles_before: triangles.len(),
+            ..RepairReport::default()
+        },
+    });
+    let mut at: HashMap<u32, u32> = HashMap::new();
+    for t in held.iter().filter_map(|i| triangles.get(*i)) {
+        let mut out = [0; 3];
+        for (slot, corner) in out.iter_mut().zip(t) {
+            let corner = same.get(*corner as usize).copied().unwrap_or(*corner);
+            *slot = match at.get(&corner) {
+                Some(id) => *id,
+                None => {
+                    let id = u32::try_from(mesh.positions.len()).map_err(|_| RepairError::Limit)?;
+                    let point = positions.get(corner as usize).ok_or(RepairError::Invalid)?;
+                    mesh.positions.push(*point);
+                    at.insert(corner, id);
+                    id
+                }
+            };
+        }
+        mesh.triangles.push(out);
+    }
+    let uses = edge_uses(&mesh.triangles);
+    report.open_edges = uses.values().filter(|n| **n == 1).count();
+    report.crowded_edges = uses.values().filter(|n| **n > 2).count();
+    if report.closed() {
+        mesh = outward(&mesh).map_err(|_| RepairError::Invalid)?;
+    }
+    report.triangles_after = mesh.triangles.len();
+    Ok(Repaired { mesh, report })
+}
+
+/// Each point named by the first point with the very same coordinates (0 and -0 alike).
+fn same_points(positions: &[V3]) -> Result<Vec<u32>, RepairError> {
+    let mut first: HashMap<[u64; 3], u32> = HashMap::new();
+    let mut out = Vec::new();
+    out.try_reserve_exact(positions.len())
+        .map_err(|_| RepairError::Limit)?;
+    for (i, p) in positions.iter().enumerate() {
+        let i = u32::try_from(i).map_err(|_| RepairError::Limit)?;
+        out.push(*first.entry(p.map(|c| (c + 0.0).to_bits())).or_insert(i));
+    }
+    Ok(out)
+}
+
+/// What one round of the repair comes to.
+enum Attempt {
+    /// The mesh repaired.
+    Done(Repaired),
+    /// The triangles (by index into those given) of closed pieces the repair would erase.
+    Lost(Vec<usize>),
+}
+
+/// One round of [`repair`] over `triangles`, already checked.
+fn attempt(
+    positions: &[V3],
+    triangles: &[Tri],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Attempt, RepairError> {
     let stop = || {
         if cancelled() {
             Err(RepairError::Cancelled)
@@ -193,11 +315,33 @@ pub fn repair(
         triangles_before: triangles.len(),
         ..RepairReport::default()
     };
+    // The pieces closed as given, points with the very same coordinates made one: a file of
+    // separate facets (an STL) is already closed this way where it bounds a solid.
+    let same = same_points(positions)?;
+    let exact: Vec<Tri> = triangles
+        .iter()
+        .map(|t| t.map(|c| same.get(c as usize).copied().unwrap_or(c)))
+        .collect();
+    let given = closed_pieces(positions, &exact);
 
     // 1. Corners a hair apart made one, and facets given twice put right; nothing else moves.
     stop()?;
     let ((points, mut tris), became) =
         weld_mapped(positions, triangles, SAME_CORNER).map_err(|why| weld_refused(&why))?;
+    // The same pieces over the welded corners.
+    let welded: Vec<Vec<u32>> = given
+        .corners
+        .iter()
+        .map(|corners| {
+            let mut out: Vec<u32> = corners
+                .iter()
+                .filter_map(|c| became.get(*c as usize).copied())
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        })
+        .collect();
     // A facet two of whose corners the weld made one is gone.
     report.triangles_removed += triangles.len().saturating_sub(tris.len());
     // The work of all passes together, and how far each corner's triangles have been taken from
@@ -214,14 +358,34 @@ pub fn repair(
             *slot = f64::max(*slot, dot(sub(*at, *p), sub(*at, *p)).sqrt());
         }
     }
-    one_pass(
+    let first = one_pass(
         &points,
         &mut tris,
         &mut report,
         &mut work,
         &mut reach,
         &stop,
-    )?;
+    );
+    // A piece closed as given that the weld and the first pass took out whole (a needle shorter
+    // than [`SAME_CORNER`]: the weld drops two of its facets and the other two are then the
+    // same facet each way, both dropped) is held out and the rest repaired again.
+    match first {
+        Ok(()) | Err(RepairError::Invalid) => {
+            let lost = erased(&welded, &tris, &mut work, &stop)?;
+            if !lost.is_empty() {
+                let mut out: Vec<usize> = lost
+                    .iter()
+                    .filter_map(|p| given.members.get(*p))
+                    .flatten()
+                    .copied()
+                    .collect();
+                out.sort_unstable();
+                return Ok(Attempt::Lost(out));
+            }
+            first?;
+        }
+        Err(other) => return Err(other),
+    }
     // Where the surface still folds over itself in one plane, its corners crowd within a few
     // micrometres; those near each other are made one, and the mesh goes through a pass again,
     // which puts right what the merge leaves (facets given twice, edges of more than two).
@@ -232,7 +396,7 @@ pub fn repair(
             break;
         }
         let (tris_before, report_before) = (tris.clone(), report.clone());
-        let closed_before = closed_corners(&points, &tris);
+        let closed_before = closed_pieces(&points, &tris).corners;
         let merged = merge_crowded_folds(
             &points,
             &mut tris,
@@ -255,11 +419,12 @@ pub fn repair(
             // leaving a facet twice, both copies dropped) erases a solid: it is undone. Each
             // closed piece is followed on its own, so a piece closed elsewhere in the same pass
             // does not make up for it.
-            Ok(()) if erased_any(&closed_before, &tris) => {
-                (tris, report) = (tris_before, report_before);
-                break;
+            Ok(()) => {
+                if !erased(&closed_before, &tris, &mut work, &stop)?.is_empty() {
+                    (tris, report) = (tris_before, report_before);
+                    break;
+                }
             }
-            Ok(()) => {}
             // The whole mesh was one fold (a solid of next to no thickness): merging its corners
             // leaves nothing, so the merge is undone and the mesh kept as the last pass left it.
             Err(RepairError::Invalid) => {
@@ -283,7 +448,7 @@ pub fn repair(
         mesh = outward(&mesh).map_err(|_| RepairError::Invalid)?;
     }
     report.triangles_after = mesh.triangles.len();
-    Ok(Repaired { mesh, report })
+    Ok(Attempt::Done(Repaired { mesh, report }))
 }
 
 /// Steps 1 (after the weld) to 6 of the repair, once, on `tris` over `points`; the report adds
@@ -1505,30 +1670,96 @@ fn weld_refused(why: &Refusal) -> RepairError {
     }
 }
 
-/// The corners of each closed piece (every edge of it has two triangles).
-fn closed_corners(points: &[V3], tris: &[Tri]) -> Vec<BTreeSet<u32>> {
-    let piece = pieces(tris);
-    let measured = measure(points, tris, &piece);
-    let mut corners: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
-    for (t, of) in tris.iter().zip(&piece) {
-        if measured.get(of).is_some_and(|p| !p.open) {
-            corners.entry(*of).or_default().extend(t.iter().copied());
-        }
-    }
-    corners.into_values().collect()
+/// The closed pieces of some triangles (every edge of a piece has two of them).
+struct Closed {
+    /// The corners of each piece, sorted.
+    corners: Vec<Vec<u32>>,
+    /// The triangles of each piece, by index.
+    members: Vec<Vec<usize>>,
 }
 
-/// Whether some piece of `closed` has no facet left in `tris` with two of its corners: it was
-/// taken out whole. A merge moves a corner onto another within micrometres, so a facet of a
-/// piece only merged keeps two of its corners. Another piece that touches it at a corner has no
-/// facet with two of them (two would make an edge, and the two one piece), so it cannot hide
-/// the loss.
-fn erased_any(closed: &[BTreeSet<u32>], tris: &[Tri]) -> bool {
-    closed.iter().any(|corners| {
-        !tris
-            .iter()
-            .any(|t| t.iter().filter(|c| corners.contains(c)).count() >= 2)
-    })
+fn closed_pieces(points: &[V3], tris: &[Tri]) -> Closed {
+    let piece = pieces(tris);
+    let measured = measure(points, tris, &piece);
+    let mut found: BTreeMap<usize, (Vec<u32>, Vec<usize>)> = BTreeMap::new();
+    for (index, (t, of)) in tris.iter().zip(&piece).enumerate() {
+        if measured.get(of).is_some_and(|p| !p.open) {
+            let entry = found.entry(*of).or_default();
+            entry.0.extend(t.iter().copied());
+            entry.1.push(index);
+        }
+    }
+    let (mut corners, mut members) = (Vec::new(), Vec::new());
+    for (_, (mut c, m)) in found {
+        c.sort_unstable();
+        c.dedup();
+        corners.push(c);
+        members.push(m);
+    }
+    Closed { corners, members }
+}
+
+/// How many checks [`erased`] makes between asking whether to stop.
+const ERASED_POLL: u64 = 4096;
+
+/// The pieces of `closed` (each by its corners) of which no facet in `tris` keeps two corners:
+/// they were taken out whole. A merge moves a corner onto another within micrometres, so a facet
+/// of a piece only merged keeps two of its corners. Another piece that touches it at a corner
+/// has no facet with two of them (two would make an edge, and the two one piece), so it cannot
+/// hide the loss.
+///
+/// One scan of `tris`: each corner knows its pieces, and each side of a facet is matched by
+/// walking the shorter list of its two corners, so the work grows with the facets, not with the
+/// facets times the pieces. `stop` is asked as it goes, and the checks are added to `work`.
+fn erased(
+    closed: &[Vec<u32>],
+    tris: &[Tri],
+    work: &mut u64,
+    stop: &dyn Fn() -> Result<(), RepairError>,
+) -> Result<Vec<usize>, RepairError> {
+    if closed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut of: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (piece, corners) in closed.iter().enumerate() {
+        for c in corners {
+            of.entry(*c).or_default().push(piece);
+        }
+    }
+    let mut kept = vec![false; closed.len()];
+    let mut checks = 0u64;
+    let mut tick = || {
+        checks += 1;
+        if checks % ERASED_POLL == 0 {
+            stop()
+        } else {
+            Ok(())
+        }
+    };
+    for t in tris {
+        tick()?;
+        for (a, b) in sides(*t) {
+            let (Some(x), Some(y)) = (of.get(&a), of.get(&b)) else {
+                continue;
+            };
+            let (short, long) = if x.len() <= y.len() { (x, y) } else { (y, x) };
+            for piece in short {
+                tick()?;
+                if long.binary_search(piece).is_ok() {
+                    if let Some(slot) = kept.get_mut(*piece) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+    *work = work.saturating_add(checks);
+    Ok(kept
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| !**k)
+        .map(|(p, _)| p)
+        .collect())
 }
 
 /// What each piece holds: its area, its signed volume (about its first corner), and whether it

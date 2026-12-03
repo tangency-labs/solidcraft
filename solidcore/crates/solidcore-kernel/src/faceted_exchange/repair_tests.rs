@@ -1151,14 +1151,119 @@ fn a_closed_piece_erased_is_seen_though_another_piece_closes() {
         [21.0, 0.001, 0.0],
         [20.0, 1.0, 1.0],
     ]);
-    let closed = closed_corners(&all, &before);
+    let closed = closed_pieces(&all, &before).corners;
     assert_eq!(closed.len(), 2);
     let other = [[12, 14, 13], [12, 13, 15], [12, 15, 14], [13, 14, 15]];
     box_triangles.extend(other);
-    assert!(erased_any(&closed, &box_triangles));
+    let mut work = 0;
+    let lost = erased(&closed, &box_triangles, &mut work, &|| Ok(())).unwrap();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(closed[lost[0]], vec![8, 9, 10, 11]);
     // With the needle kept, nothing is erased.
     box_triangles.extend(&needle);
-    assert!(!erased_any(&closed, &box_triangles));
+    assert!(erased(&closed, &box_triangles, &mut work, &|| Ok(()))
+        .unwrap()
+        .is_empty());
+}
+
+/// The needle of `a_needle_whose_collapse_would_double_a_facet_stays` with its short edge
+/// `short` (mm) long, facing out.
+fn needle(short: f64) -> (Vec<V3>, Vec<Tri>) {
+    let points = vec![
+        [0.0, 0.0, 0.0],
+        [short, 0.0, 0.0],
+        [1.0, 0.001, 0.0],
+        [0.0, 1.0, 1.0],
+    ];
+    let mut triangles = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    if volume(&points, &triangles) < 0.0 {
+        for t in &mut triangles {
+            t.swap(1, 2);
+        }
+    }
+    (points, triangles)
+}
+
+#[test]
+fn a_closed_needle_shorter_than_the_weld_is_kept_beside_a_box() {
+    // The needle's short edge, 0.5 µm, is within the weld: welding drops two of its facets and
+    // leaves the other two one facet each way, both dropped, while the box still closes. The
+    // needle is kept as given.
+    let (mut points, mut triangles) = needle(0.0005);
+    let whole = volume(&points, &triangles);
+    assert!(whole > 0.0);
+    let (box_points, box_triangles) = cuboid([10.0; 3], [20.0; 3]);
+    points.extend(box_points);
+    triangles.extend(box_triangles.iter().map(|t| t.map(|i| i + 4)));
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 1000.0 + whole, 1e-9);
+    assert_eq!(r.mesh.triangles.len(), 16, "{:?}", r.report);
+    assert_eq!(r.report.triangles_before, 16);
+    assert_eq!(r.report.triangles_after, 16);
+
+    // The same as an STL gives it, each facet with its own corners.
+    let mut soup_points = Vec::new();
+    let mut soup = Vec::new();
+    for t in &triangles {
+        let at = soup_points.len() as u32;
+        soup_points.extend(t.map(|c| points[c as usize]));
+        soup.push([at, at + 1, at + 2]);
+    }
+    let r = repaired(&soup_points, &soup);
+    assert_solid(&r, 1000.0 + whole, 1e-9);
+    assert_eq!(r.mesh.triangles.len(), 16, "{:?}", r.report);
+
+    // The needle alone is kept as given too, not refused as a mesh with nothing left.
+    let (points, triangles) = needle(0.0005);
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, whole, 1e-15);
+    assert_eq!(r.mesh.triangles.len(), 4, "{:?}", r.report);
+}
+
+#[test]
+fn finding_an_erased_piece_among_many_is_one_scan_and_can_be_cancelled() {
+    // Ten thousand closed boxes and a closed needle; after, the needle is gone. Finding it takes
+    // work in proportion to the facets, not to the facets times the pieces.
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    for i in 0..10_000u32 {
+        let x = f64::from(i) * 3.0;
+        let (p, t) = cuboid([x, 0.0, 0.0], [x + 1.0, 1.0, 1.0]);
+        let at = points.len() as u32;
+        points.extend(p);
+        triangles.extend(t.iter().map(|t| t.map(|c| c + at)));
+    }
+    let boxes = triangles.clone();
+    let (p, t) = needle(0.005);
+    let at = points.len() as u32;
+    points.extend(p.iter().map(|q| [q[0], q[1] + 10.0, q[2]]));
+    triangles.extend(t.iter().map(|t| t.map(|c| c + at)));
+    let closed = closed_pieces(&points, &triangles).corners;
+    assert_eq!(closed.len(), 10_001);
+    let mut work = 0;
+    let lost = erased(&closed, &boxes, &mut work, &|| Ok(())).unwrap();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(closed[lost[0]], vec![at, at + 1, at + 2, at + 3]);
+    assert!(
+        work <= 4 * boxes.len() as u64,
+        "{work} checks for {} facets",
+        boxes.len()
+    );
+    // Asked to stop as it goes, it stops.
+    let asked = std::cell::Cell::new(0);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        if asked.get() > 2 {
+            Err(RepairError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    assert!(matches!(
+        erased(&closed, &boxes, &mut work, &stop),
+        Err(RepairError::Cancelled)
+    ));
+    assert_eq!(asked.get(), 3);
 }
 
 #[test]
