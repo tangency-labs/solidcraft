@@ -3122,6 +3122,99 @@ fn kept_json(kept: Vec<CornerKept>) -> (Vec<String>, Vec<String>) {
     (vcs, moved)
 }
 
+/// Whole millimetres print without a decimal (`40 mm`); any other value drops trailing zeros.
+fn plain_millimetres(v: f64) -> String {
+    let whole = v.round();
+    if whole.is_finite() && whole.abs() < 1e15 && (v - whole).abs() <= 1e-6 {
+        return format!("{}", whole as i64);
+    }
+    let mut text = format!("{v:.6}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    text
+}
+
+/// Unit tangent of `curve` at point `at`. The sense is arbitrary.
+fn end_direction(sk: &Sketch, curve: usize, at: usize) -> Option<Vec2> {
+    match sk.curves.get(curve)?.kind {
+        CurveKind::Line { a, b } => (sk.point(b)? - sk.point(a)?).normalized(),
+        CurveKind::Arc { c, .. } | CurveKind::Circle { c, .. } => (sk.point(at)? - sk.point(c)?).perp().normalized(),
+        CurveKind::Conic { a, b, apex, .. } => {
+            let d = if at == a {
+                sk.point(apex)? - sk.point(a)?
+            } else if at == b {
+                sk.point(b)? - sk.point(apex)?
+            } else {
+                return None;
+            };
+            d.normalized()
+        }
+        _ => None,
+    }
+}
+
+/// A non-construction curve that already ends at `far` tangent to `line`.
+fn tangent_continuation(sk: &Sketch, line: usize, far: usize) -> Option<usize> {
+    let dir = end_direction(sk, line, far)?;
+    (0..sk.curves.len()).find(|&i| {
+        if i == line {
+            return false;
+        }
+        let Some(cu) = sk.curves.get(i) else { return false };
+        if cu.construction {
+            return false;
+        }
+        let Some((a, b)) = cu.kind.ends() else { return false };
+        if a != far && b != far {
+            return false;
+        }
+        end_direction(sk, i, far).is_some_and(|t| dir.cross(t).abs() <= 1e-4)
+    })
+}
+
+/// Move a constraint that sets `from`'s direction onto `to`.
+fn retarget_line_direction(kind: &mut ConstraintKind, from: usize, to: usize) {
+    match kind {
+        ConstraintKind::Horizontal { l } | ConstraintKind::Vertical { l } | ConstraintKind::LineAngle { l, .. } if *l == from => *l = to,
+        ConstraintKind::Parallel { a, b }
+        | ConstraintKind::Perpendicular { a, b }
+        | ConstraintKind::Collinear { a, b }
+        | ConstraintKind::Angle { a, b, .. }
+            if *a == from || *b == from =>
+        {
+            if *a == from {
+                *a = to;
+            }
+            if *b == from {
+                *b = to;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Construction copy of `line` on its own points, so a fillet arc can stay tangent to that
+/// direction after the stub is deleted. Direction constraints move onto the copy.
+fn spent_line_support(sk: &mut Sketch, line: usize, cmd: &str) -> Result<usize> {
+    let Some(CurveKind::Line { a, b }) = sk.curves.get(line).map(|c| c.kind.clone()) else {
+        return Err(bad(cmd, "degenerate line"));
+    };
+    let support = sk.add_line_pts(a, b, None)?;
+    if let Some(c) = sk.curves.get_mut(support) {
+        c.construction = true;
+    }
+    for k in &mut sk.constraints {
+        retarget_line_direction(&mut k.kind, line, support);
+    }
+    Ok(support)
+}
+
 /// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves:
 /// the arc, the tangent constraints and what became of the corner point.
 fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize, Vec<String>, CornerKept)> {
@@ -3158,16 +3251,33 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
     }
     let d = r / half.tan();
     let (len_a, len_b) = (pa.dist(pc), pb.dist(pc));
-    // A radius that needs all of a line (the second corner of a side filleted with half its
-    // length, #2500): the line goes, and the arc meets what was at its far end.
-    let tol = 1e-7 * (1.0 + len_a.max(len_b));
+    // The tangent point lands on a line's far end within the sketch's own end-join tolerance:
+    // that line leaves the profile. Any further and the radius does not fit.
+    let tol = solidcraft_sketch::ENDPOINT_JOIN_TOL;
     if d > len_a + tol || d > len_b + tol {
-        return Err(bad(cmd, format!("the radius is too large for that corner (it needs {d:.3} mm of each line)")));
+        let largest = len_a.min(len_b) * half.tan();
+        return Err(bad(cmd, format!("the radius is larger than the line allows (the largest radius is {} mm)", plain_millimetres(largest))));
     }
-    let (spent_a, spent_b) = (d >= len_a - tol, d >= len_b - tol);
+    let (spent_a, spent_b) = (d + tol >= len_a, d + tol >= len_b);
     // A spent line is cut just short of its far end, and the stub is removed below.
     let short = |len: f64| len - (len * 1e-6).max(1e-6);
     let far_ids = [fa, fb].map(|i| sk.points.get(i).map(|p| p.id.clone()).unwrap_or_default());
+    // The arc stays tangent to a spent line's direction. A curve already tangent at the far end
+    // (the other fillet of that side) takes the tangency; a corner there does not, or the solve
+    // walks out to the exterior arc.
+    let mut follows: [Option<String>; 2] = [None, None];
+    let mut supports: [Option<String>; 2] = [None, None];
+    for (i, (line, far, spent)) in [(la, fa, spent_a), (lb, fb, spent_b)].into_iter().enumerate() {
+        if !spent {
+            continue;
+        }
+        if let Some(next) = tangent_continuation(sk, line, far) {
+            follows[i] = sk.curves.get(next).map(|c| c.id.clone());
+        } else {
+            let copy = spent_line_support(sk, line, cmd)?;
+            supports[i] = sk.curves.get(copy).map(|c| c.id.clone());
+        }
+    }
     let bis = (u + v).normalized().ok_or_else(|| bad(cmd, "the lines are parallel"))?;
     let center = pc + bis * (r / half.sin());
     let (da, db) = (if spent_a { short(len_a) } else { d }, if spent_b { short(len_b) } else { d });
@@ -3187,20 +3297,20 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
     let arc_id = id(sk, arc);
     let mut cons = Vec::new();
     let mut stubs = Vec::new();
-    for ((line, t, spent), far_id) in [(la, ta, spent_a), (lb, tb, spent_b)].into_iter().zip(&far_ids) {
+    for (((line, t, spent), far_id), (follow, support)) in
+        [(la, ta, spent_a), (lb, tb, spent_b)].into_iter().zip(&far_ids).zip(follows.iter().zip(&supports))
+    {
         if !spent {
             cons.push(add_c(sk, ConstraintKind::Tangent { a: line, b: arc })?);
             continue;
         }
         let Some(far) = sk.point_index(far_id) else { return Err(bad(cmd, "the line's far end is gone")) };
-        // The arc ends where the line did, tangent to the curve that goes on from there.
+        // The arc ends where the line did. Tangent to the curve that already continues it, or to
+        // the construction copy of this line when the far end is a corner.
         if let Some(cu) = sk.curves.get_mut(arc) {
             cu.kind.map_points(&|i| if i == t { far } else { i });
         }
-        let next = (0..sk.curves.len()).find(|&i| {
-            i != line && i != arc && sk.curves.get(i).is_some_and(|cu| !cu.construction && cu.kind.ends().is_some_and(|(a, b)| a == far || b == far))
-        });
-        if let Some(n) = next {
+        if let Some(n) = follow.as_ref().or(support.as_ref()).and_then(|name| sk.curve_index(name)) {
             cons.push(add_c(sk, ConstraintKind::Tangent { a: n, b: arc })?);
         }
         stubs.push(id(sk, line));
