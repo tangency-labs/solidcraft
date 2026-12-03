@@ -405,7 +405,8 @@ fn check_moved_pin(b: &Body, counts: [usize; 3], (v, a): (f64, f64), turned: boo
 /// The flat face drafted 3 degrees about the neutral plane through the base, along +z, leans
 /// into the body: the plane y - y0 = (z - z0) tan 3. The body is the halved pin less the wedge
 /// between the cut and that plane, the same as the pin cut by a box turned 3 degrees about the
-/// x axis (both volumes integrated to 1e-8), with the same faces, edges and vertices.
+/// x axis (both volumes integrated to 1e-8), with the same faces, edges and vertices but for the
+/// ball's seam where a pole was on the cut.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_ball_ended_pins_dome_moves_out_and_its_flat_face_drafts() {
@@ -448,9 +449,14 @@ fn a_ball_ended_pins_dome_moves_out_and_its_flat_face_drafts() {
             0,
             "{base:?} {turned}"
         );
+        // with a pole on the cut the drafted face leaves it, and the ball is placed again with
+        // its poles off the rim (solidcore#3478): its seam runs from a pole now inside the
+        // face to the rim, one edge more and the rim edge split, two vertices more
+        let [f, e, v] = counts;
+        let drafted = if turned { counts } else { [f, e + 2, v + 2] };
         assert_eq!(
             b.counts().unwrap(),
-            counts,
+            drafted,
             "{base:?} {turned}: the faces, edges and vertices"
         );
         // the half space below the drafted plane: a box below y' = 0 in the frame turned 3
