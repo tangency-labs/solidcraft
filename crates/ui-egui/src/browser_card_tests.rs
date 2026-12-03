@@ -2445,12 +2445,14 @@ fn a_linked_components_further_placements_carry_no_instance_badge() {
 
 /// A body dropped on the row of a component placed twice, or on that placement's Bodies folder,
 /// moves into the component, placed by that placement, so it stays where it is in the world: the
-/// move refuses a component placed more than once unless the drop names the placement.
+/// move refuses a component placed more than once unless the drop names the placement. The folder
+/// under a further placement needs the preference that lists contents under every placement (#21458).
 #[test]
 fn a_body_dropped_on_a_placements_row_moves_into_its_component() {
     for on_folder in [false, true] {
         let (mut h, component, _) = crate::test_support::component_box();
         h.app.preferences.browser_components_open = true;
+        h.app.preferences.browser_instances_list_contents = true;
         if on_folder {
             h.app.preferences.browser_bodies_folders = crate::prefs::BodiesFolders::Always;
         }
