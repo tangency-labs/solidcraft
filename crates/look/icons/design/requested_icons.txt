@@ -34,11 +34,13 @@ c_collinear	false
 c_concentric	false
 c_equal	false
 c_fix	false
+c_group	false
 c_horizontal	false
 c_hv	false
 c_midpoint	false
 c_parallel	false
 c_perpendicular	false
+c_pierce	false
 c_polygon	false
 c_smooth	false
 c_symmetry	false
@@ -158,6 +160,7 @@ end_cap_inward	false
 end_cap_outward	false
 environment_map	false
 equation_curve	false
+eraser	false
 error	false
 explode	false
 export	false
@@ -223,6 +226,7 @@ measure	false
 merge_lines	false
 mesh_body	false
 mesh_export	false
+mesh_import	false
 mesh_reduce	false
 min_radius	false
 mirror	false
@@ -307,6 +311,7 @@ redo	false
 refold	false
 rename	false
 render_image	false
+render_pick_up	false
 render_scene	false
 reorder	false
 replace_face	false
@@ -391,6 +396,7 @@ surface_extrude	false
 surface_fair	false
 surface_fillet	false
 surface_loft	false
+surface_morph	false
 surface_offset	false
 surface_patch	false
 surface_reverse_normal	false
@@ -405,6 +411,7 @@ surface_untrim	false
 svg	false
 swap	false
 sweep	false
+tab_slot	false
 text	false
 thread	false
 timeline_2d	false

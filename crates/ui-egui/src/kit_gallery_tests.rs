@@ -27,7 +27,8 @@ const APP_ELEMENTS: &[Element] = &[
     }),
     element!("workspace_menu", |ui, _| {
         let app = crate::test_support::sample_app();
-        crate::context_menu::workspace_menu(ui, &crate::context_menu::items(&app, &crate::context_menu::Target::Workspace), None, 550.0);
+        let id = ui.scope_id().with("workspace-menu");
+        Menu::items(ui, id, &crate::context_menu::items(&app, &crate::context_menu::Target::Workspace), false);
     }),
     element!("continuity_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
         let mut order = Continuity::G1;
@@ -527,7 +528,8 @@ fn file_view_application_evidence_in_both_themes_and_widths() {
             app.home.show(0);
             app.home.add_recent(&fixture);
             app.session.path = Some(fixture.clone());
-            let preview = image::load_from_memory(include_bytes!("../../../assets/samples/exports/0.png")).unwrap().to_rgba8();
+            let preview =
+                image::load_from_memory(include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/0.png"))).unwrap().to_rgba8();
             let preview = egui::ColorImage::from_rgba_unmultiplied([preview.width() as usize, preview.height() as usize], preview.as_raw());
             let preview = crate::ui_kit::PreviewImage { picture: preview, shadow: None };
             crate::home::install(&mut app.home, &ctx, &fixture, Some(preview));

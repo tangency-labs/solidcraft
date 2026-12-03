@@ -150,17 +150,24 @@ mod imp {
     }
 
     /// The edges `picks` select: each one's index in the body's edge order and the point halfway
-    /// along it, for SMLib to pick. A pick as near to a smooth join (a seam where a face meets
-    /// itself, or faces meeting tangentially: never a blend's edge) as to a sharp edge, such as
-    /// one at the vertex where a cylinder's seam meets its rim, takes the sharp edge.
+    /// along it, on its curve ([`exact_middle`]), for SMLib to pick. A pick as near to a smooth
+    /// join (a seam where a face meets itself, or faces meeting tangentially: never a blend's
+    /// edge) as to a sharp edge, such as one at the vertex where a cylinder's seam meets its rim,
+    /// takes the sharp edge.
     pub(super) fn resolve(body: &Body, picks: &[Vec3]) -> Result<Picked> {
         if picks.iter().any(|p| !p.is_finite()) {
             return Err(KernelError::Invalid("edge picks must be finite points".into()));
         }
         let chord = (body.size() * 2e-3).max(1e-3);
         let mesh = body.mesh(&crate::MeshTolerance::chord(chord))?;
-        let seams = crate::topo::seam_flags(body, &mesh);
-        let (smooth, _) = crate::smooth_edges::flags(body, &mesh);
+        // A B-rep body's mesh comes with its edges flagged for this body ([`Body::flag_mesh_edges`]):
+        // the same seams and smooth joins, which measured every edge of the body again on each of
+        // the five resolves a fillet makes.
+        let (seams, smooth) = if body.mesh_flagged_for_itself() {
+            (mesh.seams.clone(), mesh.smooth_edges.clone())
+        } else {
+            (crate::topo::seam_flags(body, &mesh), crate::smooth_edges::flags(body, &mesh).0)
+        };
         let hidden: Vec<bool> =
             (0..mesh.edges.len()).map(|i| seams.get(i).copied().unwrap_or(false) || smooth.get(i).copied().unwrap_or(false)).collect();
         let reach = pick_tolerance(body);
@@ -192,7 +199,7 @@ mod imp {
             let Some((_, i)) = chosen.filter(|(d, _)| *d <= reach) else {
                 return Err(KernelError::Invalid(format!("no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)));
             };
-            let (mid, _) = crate::body::polyline_mid(mesh.edges.get(i).map(Vec::as_slice).unwrap_or(&[]));
+            let mid = exact_middle(body, i).unwrap_or_else(|| crate::body::polyline_mid(mesh.edges.get(i).map(Vec::as_slice).unwrap_or(&[])).0);
             out.edges.push(i);
             out.points.push([mid.x, mid.y, mid.z]);
         }
@@ -202,9 +209,9 @@ mod imp {
 
     /// How far `p` is from edge `i` itself, sampled along its curve; `None` for an edge with no
     /// curve to sample.
-    fn exact_distance(body: &Body, i: usize, p: Vec3) -> Option<f64> {
+    pub(super) fn exact_distance(body: &Body, i: usize, p: Vec3) -> Option<f64> {
         const SAMPLES: usize = 512;
-        let record = body.record();
+        let record = body.kernel_record();
         let e = record.edges.get(i)?;
         let eval = solidcraft_geom::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
         let [t0, t1] = e.interval;
@@ -219,10 +226,26 @@ mod imp {
         Some(best)
     }
 
+    /// The point of edge `i` halfway through its parameter interval, on its curve: the point
+    /// SMLib picks the edge by (its nearest edge). The middle of the edge's polyline in a mesh
+    /// stands off the edge by up to the mesh's chord, and can lie nearer another edge than its
+    /// own: on a 1000 mm plate hollowed to a 0.24 mm wall (#24999), the 2 mm chord's middle of the
+    /// top rim at the plate's tip lay nearer the rim of the cavity 0.24 mm in and down, and SMLib
+    /// chamfered that. `None` for an edge with no curve to evaluate: the caller keeps the
+    /// polyline's middle.
+    fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
+        // SMLib's own form of the body: the record it blends (an op internal, as for the picks).
+        let record = body.kernel_record();
+        let e = record.edges.get(i)?;
+        let eval = solidcraft_geom::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+        let [t0, t1] = e.interval;
+        eval.point(t0 + (t1 - t0) * 0.5)
+    }
+
     pub(super) struct Picked {
         /// Each pick's edge in the body's edge order.
         pub(super) edges: Vec<usize>,
-        /// A point halfway along each.
+        /// A point halfway along each, on its curve ([`exact_middle`]).
         pub(super) points: Vec<[f64; 3]>,
         /// Per edge of the body: does a pick pass it over (a seam or a smooth join)?
         pub(super) hidden: Vec<bool>,
@@ -311,7 +334,7 @@ mod imp {
         let mut radii = Vec::with_capacity(later.edges.len());
         for (e, r) in &later.edges {
             let line = mesh.edges.get(*e).ok_or_else(|| failed(what, "corner", "an earlier round's edge is not in the body it was made on"))?;
-            let (mid, _) = crate::body::polyline_mid(line);
+            let mid = exact_middle(base, *e).unwrap_or_else(|| crate::body::polyline_mid(line).0);
             indices.push(*e);
             points.push([mid.x, mid.y, mid.z]);
             radii.push(*r);
@@ -471,7 +494,7 @@ mod imp {
         guard(what, || {
             let (sb, order) = smlib_body_ordered(body)?;
             let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
-            let (r, extra) = op(&tagged).map_err(|e| match e {
+            let (r, extra) = op(&tagged).map_err(|e| crate::failure::translated(e, |e| match e {
                 SmError::Unsupported => super::unsupported(&format!("this {what}, which SMLib cannot build exactly")),
                 SmError::CornerRefused { corner } => match corners.get(corner) {
                     // The same words as `super::unsupported`, the reason after them.
@@ -489,6 +512,14 @@ mod imp {
                     KernelError::Invalid(format!(
                         "not supported yet: the {what} meets a corner of this kind{at}, which SMLib's blends do not handle yet (where its edges \
                          run on tangentially into each other, or meet in a way no blend corner builds){why}"
+                    ))
+                }
+                // Not a size a smaller radius fixes: the face has no width there at all.
+                SmError::FaceClosesToPoint { at } => {
+                    let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
+                    KernelError::Invalid(format!(
+                        "the {what} cannot be built: a face beside its edge narrows to a point{at}, where the edge touches another edge \
+                         of that face tangentially, so no {what} of any size fits there"
                     ))
                 }
                 SmError::NoRoom => KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow")),
@@ -528,7 +559,7 @@ mod imp {
                     })
                 }
                 e => failed(what, "operation", e),
-            })?;
+            }))?;
             let step = crate::validation::step();
             let (out, result_order) = body_from_smlib_ordered(&r)?;
             // Checked here when the evaluation's validation mode checks each step
@@ -536,7 +567,10 @@ mod imp {
             if step == crate::validation::Step::Check
                 && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
             {
-                return Err(failed(what, &crate::validation::refuses([sb.check(CheckLevel::All)].into_iter()), detail));
+                let input = [sb.check(CheckLevel::All)];
+                if !crate::validation::inherited(&detail, &input) {
+                    return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
+                }
             }
             let history = match (order, &result_order) {
                 (Some(o), Some(ro)) => match r.history().map_err(|e| failed(what, "history", e))?.history(&[o], ro) {
@@ -753,6 +787,31 @@ mod tests {
         assert!(!text.contains("ball") && !text.contains("roll"), "{text}");
     }
 
+    /// #16404: a 35 mm boss on a 50 mm base, 7.5 mm off its centre, so the boss's base circle
+    /// touches the base's rim at (0, -25, 15) and the top face between them narrows to a point
+    /// there. A round of the boss's base circle is refused at any radius, naming that point; with
+    /// the boss 1 mm clear of the rim it is too large, with the largest radius that fits.
+    #[test]
+    fn a_round_beside_a_face_that_narrows_to_a_point_is_refused_naming_it() {
+        let on_base = |offset: f64| {
+            let base = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 25.0, 15.0).unwrap();
+            let boss = crate::cylinder(Vec3::new(0.0, -offset, 15.0), Vec3::new(0.0, 0.0, 1.0), 17.5, 25.0).unwrap();
+            crate::boolean(&base, &boss, crate::BoolOp::Union).unwrap().unwrap()
+        };
+        let touching = on_base(7.5);
+        let joint = Vec3::new(17.5, -7.5, 15.0);
+        for radius in [2.0, 0.5] {
+            let e = imp::blend(&touching, "fillet", Kind::Round(FilletTurn::Mitre), &[joint], &[radius]).unwrap_err();
+            let KernelError::Invalid(text) = &e else { panic!("r{radius}: {e:?}") };
+            assert!(text.contains("the fillet cannot be built: a face beside its edge narrows to a point at ("), "r{radius}: {text}");
+            assert!(text.contains("-25.000, 15.000), where the edge touches another edge of that face tangentially"), "r{radius}: {text}");
+        }
+        let clear = on_base(6.5);
+        let e = imp::blend(&clear, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(17.5, -6.5, 15.0)], &[2.0]).unwrap_err();
+        let KernelError::TooLarge(text) = &e else { panic!("{e:?}") };
+        assert!(text.contains("the largest radius that fits is 0.99"), "{text}");
+    }
+
     /// A fixed-angle chamfer's refusal identifies the edge, limiting top face and first
     /// distance. Two explicit setbacks retain the common scale of both inputs.
     #[test]
@@ -844,6 +903,25 @@ mod tests {
             .record
             .is_ok()
         );
+    }
+
+    /// #18204: a round beside a 0.8 mm chamfer on the neighbouring top edge, with a radius 1.5e-5 to
+    /// 2.5e-5 mm over the chamfer's size, is built and passes SMLib's check, like the radii just
+    /// under and just over that band; it failed with "Unable to map new Fillet Edge back to Edge
+    /// in Target Brep". Its volume is measured in solidcore's blend tests.
+    #[test]
+    fn a_round_a_hair_larger_than_the_chamfer_beside_it_is_built() {
+        let b = box_solid(Vec3::new(0.0, -4.15, 0.0), Vec3::new(33.0, 4.15, 9.7)).unwrap();
+        let c = imp::blend(&b, "chamfer", Kind::Chamfer, &[Vec3::new(33.0, 0.0, 9.7)], &[0.8]).unwrap();
+        for g in [1.3e-5, 1.5e-5, 1.8e-5, 2.0e-5, 2.5e-5, 3.0e-5] {
+            let r = imp::blend(&c, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(16.5, 4.15, 9.7)], &[0.8 + g]);
+            let r = match r {
+                Ok(r) => r,
+                Err(e) => panic!("g {g}: {e}"),
+            };
+            assert_eq!(r.face_count(), 8, "g {g}");
+            assert!(matches!(crate::validity(&r).smlib, Some(crate::SmlibCheck::Valid)), "g {g}");
+        }
     }
 
     #[test]
@@ -1016,5 +1094,76 @@ mod tests {
         assert!(removed_neg > 3.5 && removed_neg < 4.5, "removed_neg={removed_neg}");
         assert!((removed_neg - removed_pos).abs() < 1e-4, "neg={removed_neg}, pos={removed_pos}");
         assert!((removed_both - 2.0 * removed_neg).abs() < 1e-3, "both={removed_both}, 2*neg={}", 2.0 * removed_neg);
+    }
+
+    /// The plate of #24999 in z 0..1, 1000 x 200: its outline the closed fit spline through 8
+    /// points (one curve, so its side is one face and each rim one closed edge), hollowed to a
+    /// closed cavity 0.24 inside; and the outline's area and length. Area by Green's theorem,
+    /// (1/2) the integral of x y' - y x' over the cubic pieces, a polynomial of degree 5 that
+    /// 5-point Gauss-Legendre integrates exactly; length the integral of the speed by the same
+    /// rule on 200 steps of each piece, to rounding.
+    fn hollowed_fit_point_plate() -> (Body, f64, f64) {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let fit =
+            [[500.0, 0.0], [379.0, 75.7], [0.0, 90.0], [-379.0, 75.7], [-500.0, 0.0], [-329.0, -65.7], [0.0, -110.0], [329.0, -65.7], [500.0, 0.0]];
+        let fit: Vec<Vec2> = fit.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
+        let pieces = crate::curves::fit_beziers(&fit, true).unwrap();
+        const X: [f64; 5] = [0.0, -0.538_469_310_105_683_1, 0.538_469_310_105_683_1, -0.906_179_845_938_664, 0.906_179_845_938_664];
+        const W: [f64; 5] =
+            [0.568_888_888_888_888_9, 0.478_628_670_499_366_5, 0.478_628_670_499_366_5, 0.236_926_885_056_189_1, 0.236_926_885_056_189_1];
+        let (mut area, mut length) = (0.0, 0.0);
+        for [p0, p1, p2, p3] in &pieces {
+            for i in 0..200 {
+                let (a, b) = (f64::from(i) / 200.0, f64::from(i + 1) / 200.0);
+                for (x, w) in X.iter().zip(W) {
+                    let t = 0.5 * (a + b) + 0.5 * (b - a) * x;
+                    let u = 1.0 - t;
+                    let at = |c: fn(&Vec2) -> f64| c(p0) * u * u * u + c(p1) * 3.0 * u * u * t + c(p2) * 3.0 * u * t * t + c(p3) * t * t * t;
+                    let rate = |c: fn(&Vec2) -> f64| 3.0 * (u * u * (c(p1) - c(p0)) + 2.0 * u * t * (c(p2) - c(p1)) + t * t * (c(p3) - c(p2)));
+                    let (dx, dy) = (rate(|v| v.x), rate(|v| v.y));
+                    let weight = 0.5 * (b - a) * w;
+                    length += weight * (dx * dx + dy * dy).sqrt();
+                    area += weight * 0.5 * (at(|v| v.x) * dy - at(|v| v.y) * dx);
+                }
+            }
+        }
+        let segs = pieces.iter().map(|&[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 }).collect();
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let plate = crate::extrude_whole_sides(&Plane::XY, &[region], 0.0, 1.0, &|_, _| true).unwrap().remove(0);
+        (crate::shell(&plate, &[], 0.24).unwrap(), area, length)
+    }
+
+    /// #24999: the top outer rim of a 1000 x 200 x 1 plate hollowed to a 0.24 wall, chamfered
+    /// 0.2. SMLib picks an edge by a point, its nearest edge; the point was the middle of the
+    /// rim's polyline in a mesh of chord 2 mm, which at the plate's tip stood inside the outline,
+    /// nearer the cavity's rim 0.24 in and 0.24 down, and SMLib chamfered that rim: on 0.53 a
+    /// stitching failure, later no result. The point is now on the rim itself, every other edge
+    /// at least the wall away. Expected by hand from the outline's area A and length L (the
+    /// issue's own quadrature: A = 160562.2438, L = 2104.5501): the cavity is the outline offset
+    /// 0.24 inward, A - 0.24 L + pi 0.24^2 (a closed outline turning once, its least radius of
+    /// curvature far above 0.24), over 1 - 2 (0.24); the chamfer takes a triangle of legs 0.2,
+    /// area 0.02, whose centroid runs 0.2/3 in from the outline, so by Pappus 0.02 (L - 2 pi 0.2/3).
+    #[test]
+    fn a_chamfer_picks_the_rim_it_is_given_not_a_cavity_rim_the_mesh_chord_lies_nearer() {
+        use std::f64::consts::PI;
+        let (body, area, length) = hollowed_fit_point_plate();
+        assert!((area - 160_562.243_8).abs() < 5e-5 && (length - 2_104.550_1).abs() < 5e-5, "A {area}, L {length}");
+        let rim = Vec3::new(0.0, -110.0, 1.0);
+        let picked = imp::resolve(&body, &[rim]).unwrap();
+        let ([e], [[x, y, z]]) = (picked.edges.as_slice(), picked.points.as_slice()) else { panic!("one edge picked") };
+        let point = Vec3::new(*x, *y, *z);
+        let own = imp::exact_distance(&body, *e, point).unwrap();
+        assert!(own < 1e-9, "the point SMLib picks by is {own} off its edge");
+        for other in (0..body.edge_count()).filter(|i| i != e) {
+            let d = imp::exact_distance(&body, other, point).unwrap();
+            assert!(d > 0.3, "edge {other} is {d} from the point that picks edge {e}");
+        }
+        let wall = 0.24;
+        let hollowed = area - (area - wall * length + PI * wall * wall) * (1.0 - 2.0 * wall);
+        let want = hollowed - 0.02 * (length - 2.0 * PI * 0.2 / 3.0);
+        let out = chamfer(&body, &[rim], 0.2).unwrap();
+        let v = crate::validity(&out);
+        assert!(v.record.is_ok(), "{:?}", v.record);
+        assert!((volume(&out) - want).abs() < 1e-7 * want, "{} against {want}", volume(&out));
     }
 }

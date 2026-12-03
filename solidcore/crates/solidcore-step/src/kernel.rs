@@ -111,6 +111,16 @@ pub(crate) fn restart_curve(curve: &Curve, start: f64) -> Result<Curve, Error> {
         | solidcore::SolidError::PortInvariant { reason, .. } => reason.to_string(),
         other => other.to_string(),
     })?;
+    // Knot insertion can add control points. Count them on the kernel curve, before the record
+    // conversion, which would only report the degree or the size.
+    let count = match &restarted {
+        k::Curve::Spline { points, .. } => points.len(),
+        k::Curve::RationalSpline { homogeneous, .. } => homogeneous.len(),
+        _ => 0,
+    };
+    if count > crate::assembly::MAX_SPLINE_POINTS {
+        return Err(format!("a B-spline with {count} control points"));
+    }
     c::record_curve(restarted).map_err(|e| e.to_string())
 }
 
@@ -142,6 +152,11 @@ impl SurfaceEval {
     pub(crate) fn pole_within(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2], String> {
         self.0.pole_within(uv, reach).map_err(|e| e.to_string())
     }
+    /// [`Self::pole_within`], a point off a spline's knot range not certified a pole read as no
+    /// pole ([`k::SurfaceEval::pole_if_certified`]), as the record check reads it.
+    pub(crate) fn pole_if_certified(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2], String> {
+        self.0.pole_if_certified(uv, reach).map_err(|e| e.to_string())
+    }
     /// Whether the piece of the iso-line along `d` through `uv` over the `d` parameters `range`
     /// lies within `reach` mm of `centre`, certified ([`k::SurfaceEval::iso_within`]); refused
     /// where that cannot be decided.
@@ -163,24 +178,21 @@ impl SurfaceEval {
     }
 }
 
-/// The flux of `field` through a face of `s` bounded by `loops` ([`k::face_flux`]).
-pub(crate) fn face_flux(s: &SurfaceEval, v0: f64, loops: &[Vec<(&Curve2, bool)>], field: &dyn Fn(Vec3) -> Vec3) -> Option<f64> {
-    let converted: Vec<Vec<(k::Curve2, bool)>> = loops.iter().map(|l| l.iter().map(|(pc, fwd)| (c::curve2(pc), *fwd)).collect()).collect();
-    let borrowed: Vec<Vec<(&k::Curve2, bool)>> = converted.iter().map(|l| l.iter().map(|(pc, fwd)| (pc, *fwd)).collect()).collect();
-    k::face_flux(&s.0, v0, &borrowed, &|p| c::vec3(field(c::record_vec3(p))))
-}
-
 /// The sign of one closed shell, certified by the kernel's volume enclosure.
 /// No numerical estimate decides a repaired shell's absolute direction.
 pub(crate) fn shell_volume_positive(record: &solidcore_record::brep::Brep, shell: usize) -> Result<bool, Error> {
     use solidcore::mass::enclosure::{VolumeSign, volume_sign};
     use solidcore_record::brep::Region;
 
+    let mut kernel = solidcore::kernel::Kernel::default();
+    if let Some(token) = solidcore_ops::cancel::current() {
+        token.check("STEP shell volume").map_err(|e| e.to_string())?;
+        kernel.set_cancel_token(token);
+    }
     let shell = u32::try_from(shell).map_err(|_| "too many shells".to_string())?;
     let mut single = record.clone();
     single.regions = vec![Region { shells: vec![shell], void: false }, Region { shells: vec![shell], void: false }];
     let single = single.canonical().map_err(|e| e.to_string())?.brep;
-    let mut kernel = solidcore::kernel::Kernel::default();
     let mut body = c::brep::to_kernel_body(&mut kernel, &single, true).map_err(|e| e.to_string())?;
     match volume_sign(&kernel, &mut body).map_err(|e| e.to_string())? {
         VolumeSign::Positive(_) => Ok(true),
@@ -213,7 +225,7 @@ pub(crate) mod form {
         let (form, d) = k::form::wound_surface(&surface_in(s)?, domain, tolerance)?;
         Some((surface_out(form)?, d))
     }
-    pub(crate) use solidcore::eval::form::{angle, param};
+    pub(crate) use solidcore::eval::form::{MAX_WOUND_QUARTERS, angle, param};
 
     pub(crate) fn frame_of(s: &Surface) -> Option<Frame> {
         k::form::frame_of(&surface_in(s)?).map(|f| c::record_frame(&f))

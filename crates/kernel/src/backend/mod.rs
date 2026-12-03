@@ -8,31 +8,31 @@
 //! into [`BackendError`] for anything that compares kernels.
 
 use solidcore_record::brep::Brep;
-use solidcraft_kernel_api::{Backend, BackendError, BackendId, Exported, OpKind, Support};
+use solidcraft_kernel_api::{Backend, BackendError, BackendId, ExactBody, ExactExported, Exported, OpKind, Support};
 
 mod affine;
-mod cell_grid;
 mod curves;
-mod develop;
+mod developables;
 mod dxf;
-mod exchange;
-mod frames;
+pub(crate) mod exchange;
+mod foot_blend;
 mod hatch;
-mod hole_stacks;
-mod mesh;
+mod lines;
 mod modelling;
 #[cfg(feature = "backend-occt")]
 mod occt;
 mod planar;
 mod points;
+mod probe;
 mod profiles;
 mod projection;
 mod query;
+mod regions;
 mod runtime;
 mod sections;
-mod shaft_spline;
 mod tessellate;
-mod tube_cope;
+mod threads;
+mod topology;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -69,6 +69,16 @@ impl Backend for Solidcore {
         }
         Ok(Exported { record: form.record().clone(), history: form.history().cloned() })
     }
+
+    /// An exact body assembled by solidcore's assembly stage, with no history (it has no
+    /// operation's operands to be over).
+    fn import_exact(&self, body: &ExactBody) -> Option<Result<Body>> {
+        Some(crate::exact::body_from_exact(ExactExported { body: body.clone(), history: None }, &[]))
+    }
+
+    fn export_exact(&self, form: &Body) -> Option<Result<ExactExported>> {
+        Some(crate::exact::exact_exported(form))
+    }
 }
 
 /// The application's error, sorted into the interface's kinds. A message keeps its words.
@@ -76,17 +86,22 @@ impl From<KernelError> for BackendError {
     fn from(e: KernelError) -> BackendError {
         match e {
             KernelError::Invalid(m) => BackendError::Invalid(m),
+            // The same words the record check gave before this had its own variant.
+            KernelError::CoordinateCeiling => BackendError::Invalid(solidcore_record::brep::Invalid(crate::BREP_COORDINATE_CEILING).to_string()),
             KernelError::TooLarge(why) => {
                 let largest = crate::blend::named_fit(&why);
                 BackendError::TooLarge { why, largest }
             }
             KernelError::Internal(m) => BackendError::Internal(m),
             KernelError::Failed(m) => BackendError::Failed(m),
+            KernelError::Wrapper { call, error, note } => BackendError::Failed(crate::wrapper_words(&call, &error, &note)),
             // The words after "the operation failed: ", so the way back reads the same.
             KernelError::Lip(r) => BackendError::Failed(format!("raising a band: {r}")),
             KernelError::Repair(r) => BackendError::Failed(r.to_string()),
             KernelError::Heal(h) => BackendError::Failed(h.to_string()),
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
+            KernelError::WallFolds { op, largest } => BackendError::Invalid(crate::fold_words(&op, &largest)),
+            KernelError::Datum(r) => BackendError::Invalid(r.to_string()),
         }
     }
 }

@@ -119,7 +119,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TabList, ui.is_enabled(), label(ui)));
     }
     if page_switch {
-        ui.painter().rect(rect, t.radius_lg, t.pref_well, t.container_border(t.dialog_rule), egui::StrokeKind::Inside);
+        ui.painter().rect(rect, t.radius_lg, t.field, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
     } else {
         ui.painter().rect_filled(rect, t.control_radius, t.control_fill);
     }
@@ -203,7 +203,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
         let ink = if !segment_enabled {
             t.form_dim
         } else if page_switch {
-            if on { t.form_ink } else { t.form_dim }
+            if on { t.form_primary } else { t.form_dim }
         } else if on && primary {
             t.on_accent
         } else if on && workspace_accent {
@@ -483,7 +483,7 @@ pub fn tool_choices<'a>(ui: &mut Ui, label: &str, current: &str, choices: &[Tool
                 egui::Button::new("")
                     .fill(fill)
                     .stroke(if on { egui::Stroke::new(t.sketch_mode_border, t.sketch_accent) } else { t.control_border_stroke(t.control_border) })
-                    .corner_radius(t.control_radius)
+                    .corner_radius(t.sketch_mode_radius)
                     .min_size(vec2(t.sketch_mode_size, t.sketch_mode_size)),
             );
             crate::icons::paint_icon(ui.painter(), response.rect.shrink(t.space_6), choice.icon, f32::from(t.icon.a()) / 255.0);
@@ -514,62 +514,6 @@ pub fn toggle_icon(ui: &mut Ui, row: &str, label: &str, selected: &mut bool, ico
     }
     solidcraft_ui_registry::publish_rect(&format!("dialog:{row}:{label}"), response.rect);
     response
-}
-
-/// One button of [`icon_choices`]: a registry handle, the icon to draw and its hover text.
-pub struct IconChoice<'a> {
-    pub key: &'a str,
-    pub icon: &'a str,
-    pub tip: &'a str,
-}
-
-/// A left-aligned row of square icon buttons; `on` says which are selected (one for a choice,
-/// any for toggles). A selected button has the surface's accent fill, and its icon is drawn for the
-/// ink that reads on that fill (the lighter dark-surface artwork under a light ink), so it follows
-/// the theme, the accent and the colour vision. `None`, drawing nothing, when the row is wider than
-/// the space left; else the row's response (changed on a click) and the clicked button.
-/// Buttons are a form row high, so the row fits a dialog row. Tokens: `control_height/radius, space_4/6, control_fill/border, hover, accent, on_accent, icon`.
-pub fn icon_choices(ui: &mut Ui, options: &[IconChoice<'_>], on: &[bool]) -> Option<(egui::Response, Option<usize>)> {
-    let t = Tokens::get();
-    let side = t.control_height;
-    let width = side * options.len() as f32 + t.space_4 * options.len().saturating_sub(1) as f32;
-    if options.is_empty() || width > ui.available_width() {
-        return None;
-    }
-    let (rect, mut row) = ui.allocate_exact_size(vec2(width, side), egui::Sense::hover());
-    let accent = solidcraft_theme::TabAccent::current(ui.ctx());
-    let ink = accent.on_fill(&t);
-    let light_ink = u16::from(ink.r()) + u16::from(ink.g()) + u16::from(ink.b()) > 3 * 128;
-    let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
-    let mut clicked = None;
-    for (index, option) in options.iter().enumerate() {
-        let column = if rtl { options.len() - 1 - index } else { index };
-        let button = egui::Rect::from_min_size(rect.min + vec2(column as f32 * (side + t.space_4), 0.0), vec2(side, side));
-        let response = ui.interact(button, ui.make_persistent_id(("icon_choice", option.key)), egui::Sense::click());
-        let selected = on.get(index).copied().unwrap_or(false);
-        let fill = if selected {
-            accent.color
-        } else if response.hovered() {
-            t.hover
-        } else {
-            t.control_fill
-        };
-        ui.painter().rect_filled(button, t.control_radius, fill);
-        if !selected {
-            ui.painter().rect_stroke(button, t.control_radius, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
-        }
-        let opacity = f32::from(t.icon.a()) / 255.0;
-        let dark = selected.then_some(light_ink);
-        crate::icons::paint_on(ui.painter(), button.shrink(t.space_6), option.icon, dark, opacity);
-        t.button_bevel(ui, &response, selected);
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, option.tip));
-        solidcraft_ui_registry::publish_target(option.key, button);
-        if response.backing_on_hover_text(option.tip).clicked() {
-            clicked = Some(index);
-            row.mark_changed();
-        }
-    }
-    Some((row, clicked))
 }
 
 #[cfg(test)]
@@ -660,7 +604,9 @@ pub fn swatch_picker(ui: &mut Ui, id: &str, chosen: &mut Option<usize>, options:
             ui.data_mut(|data| data.insert_temp(query_id, query.clone()));
         }
         let hover_id = ui.make_persistent_id(("swatch_hover", id));
-        if preview {
+        // While a search narrows the list the large picture gives way, so the matching tiles sit
+        // right under the search box instead of below the popup's fold (#23596).
+        if preview && query.is_empty() {
             // The highlighted option of the last frame, else the chosen one. The area is reserved
             // whether or not a picture shows, so the tiles never move under the pointer.
             let shown = ui.data(|data| data.get_temp::<usize>(hover_id)).or(*chosen);
@@ -677,13 +623,20 @@ pub fn swatch_picker(ui: &mut Ui, id: &str, chosen: &mut Option<usize>, options:
         let query = query.to_lowercase();
         let visible: Vec<_> = titles.iter().enumerate().filter(|(_, title)| !grid || title.to_lowercase().contains(&query)).collect();
         let side = if grid { t.control_height * 2.0 } else { t.control_height };
-        let width = side + t.space_16;
-        let columns = if grid { (ui.available_width() / width).floor().clamp(1.0, 8.0) as usize } else { 1 };
+        // Grid tiles share the row's width, so a label gets the room there is (#23596).
+        let gap = ui.spacing().item_spacing.x;
+        let narrowest = side + t.space_16;
+        let columns = if grid { ((ui.available_width() + gap) / (narrowest + gap)).floor().clamp(1.0, 8.0) as usize } else { 1 };
+        let width = ((ui.available_width() + gap) / columns as f32 - gap).floor().max(narrowest);
+        let label_font = egui::FontId::proportional(t.font_small);
+        let label_row = ui.fonts_mut(|fonts| fonts.row_height(&label_font));
         for row in visible.chunks(columns.max(1)) {
             ui.horizontal(|ui| {
                 for (index, title) in row {
                     let texture = textures.get(*index).copied().flatten();
-                    let size = if grid { vec2(width, side + t.control_height + t.space_8) } else { vec2(ui.available_width(), side + t.space_8) };
+                    // Two lines of label under a grid tile.
+                    let label = (2.0 * label_row + t.space_4).max(t.control_height);
+                    let size = if grid { vec2(width, side + label + t.space_8) } else { vec2(ui.available_width(), side + t.space_8) };
                     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
                     let selected = *chosen == Some(*index);
                     if response.hovered() {
@@ -697,7 +650,11 @@ pub fn swatch_picker(ui: &mut Ui, id: &str, chosen: &mut Option<usize>, options:
                         t.control_fill
                     };
                     ui.painter().rect(rect, t.control_radius, fill, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
-                    let tile = egui::Rect::from_min_size(rect.min + vec2(t.space_4, t.space_4), vec2(side, side));
+                    let tile = if grid {
+                        egui::Rect::from_min_size(egui::pos2(rect.center().x - side / 2.0, rect.top() + t.space_4), vec2(side, side))
+                    } else {
+                        egui::Rect::from_min_size(rect.min + vec2(t.space_4, t.space_4), vec2(side, side))
+                    };
                     if let Some(texture) = texture {
                         let scale = (side / texture.size.x).min(side / texture.size.y);
                         let artwork = egui::Rect::from_center_size(tile.center(), texture.size * scale);
@@ -709,14 +666,12 @@ pub fn swatch_picker(ui: &mut Ui, id: &str, chosen: &mut Option<usize>, options:
                     } else {
                         egui::Rect::from_min_max(egui::pos2(tile.right() + t.space_8, rect.top()), rect.max - vec2(t.space_4, 0.0))
                     };
-                    paint_text(
-                        ui,
-                        text_rect,
-                        title,
-                        egui::FontId::proportional(t.font_small),
-                        if selected { t.selected_ink } else { t.form_ink },
-                        false,
-                    );
+                    let ink = if selected { t.selected_ink } else { t.form_ink };
+                    if grid {
+                        super::text::paint_two_lines(ui, text_rect.shrink2(vec2(0.0, t.space_2)), title, label_font.clone(), ink);
+                    } else {
+                        paint_text(ui, text_rect, title, label_font.clone(), ink, false);
+                    }
                     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, title.as_str()));
                     solidcraft_ui_registry::publish_target(&format!("swatch:{id}:option:{index}"), response.rect);
                     let response = response.backing_on_hover_text(title.as_str());
@@ -925,6 +880,11 @@ pub struct PopupOption<'a> {
 /// Rows a completion list shows before it scrolls.
 const POPUP_LIST_ROWS: usize = 8;
 
+/// Content width for a suggestion list, including a bound for the frame's margins.
+pub(super) fn suggestion_width(anchor: f32, minimum: f32, content: f32, screen: f32, chrome: f32) -> f32 {
+    anchor.max(minimum).max(content).min((screen - chrome).max(0.0))
+}
+
 /// Focus-neutral suggestion popup. The owner handles navigation and completion semantics;
 /// `selected` is the highlighted row, or `None` when no row is picked yet (#3663). Its rows
 /// take no focus, and where they were drawn is kept under `id.with("rows")`, so an owner can
@@ -941,7 +901,8 @@ pub fn popup_list(
     let t = solidcraft_theme::Tokens::get();
     let mut chosen = None;
     let mut rows = Vec::with_capacity(options.len());
-    // Wide enough for the longest suggestion; still capped so a hostile name cannot fill the screen (#8533).
+    // Fit the longest suggestion, including its kind and any scrollbar. Use the
+    // screen rather than a fixed multiple of the form width as the upper bound.
     let mono = egui::FontId::monospace(t.font_body);
     let kind_font = egui::FontId::proportional(t.font_small);
     let content_w = options
@@ -950,23 +911,28 @@ pub fn popup_list(
             let text_w = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(option.text.to_owned(), mono.clone(), option.color)).size().x;
             let kind = solidcraft_ui_text::tr_label(option.kind);
             let kind_w = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(kind.to_owned(), kind_font.clone(), t.form_dim)).size().x;
-            text_w + kind_w + t.space_8 * 3.0
+            text_w.ceil() + kind_w.ceil() + t.space_8 * 3.0
         })
         .fold(0.0_f32, f32::max);
-    let width = anchor.width().max(t.form_card_width - t.space_16 * 2.0 - t.space_2).max(content_w).min(t.form_card_width * 2.5);
+    let scrolls = options.len() > POPUP_LIST_ROWS;
+    let style = ctx.global_style();
+    let frame = Container::popup_frame(&style)
+        .fill(t.control_fill)
+        .stroke(t.primary_border(t.dialog_border))
+        .corner_radius(t.radius_lg)
+        .inner_margin(t.space_4);
+    let scrollbar = if scrolls { style.spacing.scroll.allocated_width() } else { 0.0 };
+    let screen = ctx.content_rect().shrink(t.space_4);
+    let chrome = frame.total_margin().sum().x;
+    let width = suggestion_width(anchor.width(), t.form_card_width - t.space_16 * 2.0 - t.space_2, content_w + scrollbar, screen.width(), chrome);
+    let left = anchor.left().min((screen.right() - width - chrome).max(screen.left())).max(screen.left());
     let popup = Container::new(ctx, Surface::Popup).area(id);
-    let area = popup.order(egui::Order::Tooltip).fixed_pos(anchor.left_bottom() + egui::vec2(0.0, t.space_2)).show(ctx, |ui| {
-        let frame = Container::popup_frame(ui.style())
-            .fill(t.control_fill)
-            .stroke(t.primary_border(t.dialog_border))
-            .corner_radius(t.radius_lg)
-            .inner_margin(t.space_4);
+    let area = popup.order(egui::Order::Tooltip).fixed_pos(egui::pos2(left, anchor.bottom() + t.space_2)).show(ctx, |ui| {
         Container::show_backing(ui, frame, |ui| {
             super::scope(ui, |ui| {
                 ui.set_width(width);
                 // A long list (every parameter, #9246) scrolls past its first rows and keeps
                 // the chosen row in view.
-                let scrolls = options.len() > POPUP_LIST_ROWS;
                 let followed = id.with("followed");
                 let follow = scrolls && selected.is_some() && ctx.data(|d| d.get_temp::<Option<usize>>(followed)) != Some(selected);
                 ctx.data_mut(|d| d.insert_temp(followed, selected));
@@ -989,18 +955,21 @@ pub fn popup_list(
                         }
                         let inner = rect.shrink2(vec2(t.space_8, 0.0));
                         let kind = solidcraft_ui_text::tr_label(option.kind);
-                        let kind_width = super::metrics::label_width(ui, kind);
+                        let kind_width = ui.fonts_mut(|fonts| fonts.layout_no_wrap(kind.to_owned(), kind_font.clone(), t.form_dim)).size().x.ceil();
                         let text_rect = egui::Rect::from_min_max(
                             inner.min,
                             egui::pos2((inner.right() - kind_width - t.space_8).max(inner.left()), inner.bottom()),
                         );
-                        super::text::paint_text(
+                        // When even the screen cannot fit the full name, preserve its
+                        // distinguishing suffix as well as its prefix.
+                        super::text::paint_text_aligned(
                             ui,
                             text_rect,
                             option.text,
                             mono.clone(),
                             if picked { crate::layout::ink_on(&t, t.selected_bg, t.form_primary, 4.5) } else { option.color },
                             false,
+                            true,
                         );
                         ui.painter().text(inner.right_center(), egui::Align2::RIGHT_CENTER, kind, kind_font.clone(), t.form_dim);
                         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), picked, option.text));

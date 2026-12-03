@@ -393,9 +393,11 @@ fn detached_panel_host_follows_workspace_and_remembers_its_own_placement() {
     detached.swap(&mut app);
     assert!(app.panel_runtime().is_none());
     let mut remembered = None;
-    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+    ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         assert!(prepare_pop_out_panels(&mut app, ui, rect, Some(&review), "detached.review", &remembered));
-    });
+    })
+    .textures_delta
+    .clear();
     let live = app.panel_runtime().unwrap();
     assert_eq!(live.layout().layout().workspace, review);
     assert_ne!(live.environment().window, root);
@@ -411,9 +413,11 @@ fn detached_panel_host_follows_workspace_and_remembers_its_own_placement() {
     assert_eq!(app.panel_runtime().unwrap().environment().window, root);
     let mut reopened = PopOutPanels::default();
     reopened.swap(&mut app);
-    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+    ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         assert!(prepare_pop_out_panels(&mut app, ui, rect, Some(&review), "detached.review", &remembered));
-    });
+    })
+    .textures_delta
+    .clear();
     let live = app.panel_runtime().unwrap();
     assert_eq!(live.layout().layout().workspace, review);
     assert!(live.layout().layout().section(&browser).unwrap().collapsed);
@@ -484,7 +488,7 @@ fn future_application_panel_record_is_retained_without_legacy_reimport() {
     app.load_prefs(&serde_json::json!({"panel_layout":future,"preferences":{"browser_width":777.0}}).to_string());
     assert_eq!(preferences_value(&app), Some(future.clone()));
     super::specimen::control_specimen(&mut app, &serde_json::json!({"preset":"docks","remember":true})).unwrap();
-    assert_eq!(app.status.as_ref().map(|status| status.0.as_str()), Some(app.tr("prefs.panel_layout.recovery")));
+    assert_eq!(app.status.as_ref().map(|status| status.0.as_str()), Some(app.tr_by_id("prefs.panel_layout.recovery")));
     prepare_preference_fixture(&mut app);
     let value = preferences_value(&app).unwrap();
     assert_eq!(value.get("rejected"), Some(&future));
@@ -650,7 +654,7 @@ fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
         h.call("ui.resize", serde_json::json!({"width":200,"height":100}));
         *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         h.app.load_prefs(&saved);
-        let recovery = h.app.tr("prefs.panel_layout.recovery").to_string();
+        let recovery = h.app.tr_by_id("prefs.panel_layout.recovery").to_string();
         h.frame();
         let runtime = h.app.panel_runtime.as_ref().unwrap();
         assert_eq!(runtime.last_error().unwrap().rule, Rule::NoSpace);
@@ -676,6 +680,83 @@ fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
             assert!(h.app.status.is_none());
         }
     }
+}
+
+/// Saved production preferences holding the user layout "Mine" and a 320-point browser column:
+/// the record 0.52 and 0.53 write (version 1, a plain JSON catalogue), as parsed JSON.
+fn saved_production_record_with_a_user_layout() -> (serde_json::Value, f32) {
+    let mut h = crate::scenario::Harness::new();
+    h.app
+        .run_panel_command(
+            "panel.resize",
+            &serde_json::json!({"target":{"type":"column","id":"panel-column-browser"},"size":{"width":320,"height":600},"thickness_only":true}),
+        )
+        .unwrap();
+    h.app.run_panel_command("layout.save", &serde_json::json!({"name":"Mine"})).unwrap();
+    let width = browser_column_width(&h.app);
+    let saved: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+    (saved, width)
+}
+
+fn browser_column_width(app: &crate::SolveApp) -> f32 {
+    app.panel_runtime().unwrap().layout().layout().columns.iter().find(|column| column.id.0 == "panel-column-browser").unwrap().width
+}
+
+/// One saved workspace whose default layout does not read (a plugin's workspace whose panels
+/// changed, say), plus a field a newer build writes. Before #16674 was fixed either one set
+/// every saved layout aside for Classic.
+fn with_one_unreadable_workspace(panel_layout: &mut serde_json::Value) {
+    let catalogue = &mut panel_layout["catalogue"];
+    catalogue["builtins"].as_array_mut().unwrap().push(serde_json::json!({"name":"Gone","record":{"text":"{\"format\":"}}));
+    catalogue["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id":"plugin.gone.workspace","title_key":"ui.plugin_workspace.panel","default_preset":"Gone"}));
+    panel_layout["written_by_a_newer_build"] = serde_json::json!({"anything": [1, 2]});
+}
+
+fn restart_with(h: &mut crate::scenario::Harness, saved: &serde_json::Value) {
+    *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    h.app.load_prefs(&saved.to_string());
+    h.frames(3);
+}
+
+#[test]
+fn one_unreadable_saved_workspace_never_costs_the_other_saved_layouts() {
+    let (mut saved, width) = saved_production_record_with_a_user_layout();
+    with_one_unreadable_workspace(&mut saved["panel_layout"]);
+    let mut h = crate::scenario::Harness::new();
+    let recovery = h.app.tr_by_id("prefs.panel_layout.recovery").to_string();
+    restart_with(&mut h, &saved);
+    let state = h.app.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap();
+    assert!(state.pending.is_none() && !state.failed && state.rejected.is_none(), "the record is restored, not set aside");
+    assert_eq!(user_preset_names(&h.app), ["Mine"]);
+    assert_eq!(browser_column_width(&h.app), width);
+    assert!(state.unread.iter().any(|entry| entry.name == "Gone"), "the unreadable layout is kept verbatim");
+    let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+    assert_ne!(status, recovery);
+    assert!(status.contains("Gone"), "only the unreadable entry is named: {status}");
+}
+
+#[test]
+fn saved_layouts_set_aside_at_an_earlier_start_come_back_once_they_read() {
+    // What an earlier build saved after it set the whole record aside: the fallback layouts, with
+    // the person's own record kept in `rejected`. Every later start showed the recovery notice.
+    let (mut own, width) = saved_production_record_with_a_user_layout();
+    with_one_unreadable_workspace(&mut own["panel_layout"]);
+    let mut fallback: serde_json::Value = serde_json::from_str(&crate::scenario::Harness::new().app.prefs()).unwrap();
+    fallback["panel_layout"]["rejected"] = own["panel_layout"].clone();
+    let mut h = crate::scenario::Harness::new();
+    restart_with(&mut h, &fallback);
+    assert_eq!(user_preset_names(&h.app), ["Mine"], "the kept record is restored");
+    assert_eq!(browser_column_width(&h.app), width);
+    let state = h.app.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap();
+    assert!(state.rejected.is_none(), "nothing is set aside any more");
+    // A kept record that still does not read (a newer build's) stays kept, exactly.
+    let future = serde_json::json!({"version":99,"future":true});
+    fallback["panel_layout"]["rejected"] = future.clone();
+    restart_with(&mut h, &fallback);
+    assert_eq!(preferences_value(&h.app).and_then(|value| value.get("rejected").cloned()), Some(future));
 }
 
 #[test]
@@ -730,7 +811,12 @@ fn invalid_packed_catalogue_and_unknown_legacy_fields_remain_recoverable() {
     let mut restored = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     restored.load_prefs(&serde_json::json!({"panel_layout":unknown_legacy}).to_string());
     super::specimen::control_specimen(&mut restored, &serde_json::json!({"preset":"docks","remember":true})).unwrap();
-    assert_eq!(preferences_value(&restored).unwrap()["rejected"], unknown_legacy);
+    // A legacy snapshot this build can't read only seeds a first layout: it is left out, and the
+    // saved layouts themselves restore instead of being set aside whole (#16674).
+    let value = preferences_value(&restored).unwrap();
+    assert!(value.get("rejected").is_none());
+    assert!(value["legacy"].is_null());
+    assert_eq!(value["catalogue"], valid["catalogue"]);
 }
 
 #[test]
@@ -802,6 +888,35 @@ fn panel_profiles_keep_current_placement_without_named_library_or_recovery() {
     let saved = preferences_value(&app);
     assert_eq!(apply_profile_value(&mut app, &unavailable).unwrap_err().rule, Rule::Availability);
     assert_eq!(preferences_value(&app), saved, "a missing extension must not silently disappear from the imported layout");
+}
+
+#[test]
+fn panel_profiles_save_other_settings_when_layout_contains_recovery_data() {
+    use commands::LayoutCatalogue as _;
+
+    let app = remembered_preference_fixture();
+    let runtime = app.panel_runtime.as_ref().unwrap();
+    let registry = runtime.runtime().layout().registry();
+    let mut record = runtime.preference_record().unwrap();
+    let mut catalogue = commands::InMemoryCatalogue::from_snapshot(&record.catalogue, registry).unwrap();
+    let envelope = context_envelope_with_dormant_priority(runtime.runtime().layout().layout().clone());
+    catalogue.remember(&envelope, None, registry).unwrap();
+    record.catalogue = catalogue.state().export().unwrap();
+
+    let mut app = start_with_saved_layouts(&record.value());
+    let before = preferences_value(&app);
+    let current = app.panel_runtime.as_ref().unwrap().current_preference_envelope().unwrap();
+    assert!(!current.quarantine.is_empty(), "the recovered layout is not portable");
+    assert!(profile_value(&app).is_none());
+    for scale in [1.0, 1.5] {
+        app.preferences.ui_scale = scale;
+        app.run("settings.profile.save", serde_json::json!({"name":"Laptop"})).unwrap();
+        let saved = app.run("settings.profile.export", serde_json::json!({"name":"Laptop"})).unwrap();
+        assert!(saved["profile"].get("panel_layout").is_none());
+        assert_eq!(saved["profile"]["preferences"]["ui_scale"], scale);
+        assert_eq!(preferences_value(&app), before, "saving a profile leaves the machine layout intact");
+    }
+    assert!(validate_profile_value(&serde_json::Value::Null).is_err());
 }
 
 #[test]
@@ -2556,7 +2671,9 @@ fn allocation_paired_resize_and_double_click_transfer_owned_exact_candidates_wit
             let release = interaction.update(&service, &fixture_scope(&service), &host, HostPointerEvent::Release { at });
             let committed = fixture_commit(&mut service, &host, release.candidate.unwrap());
             assert_eq!(committed.sashes[0].bounds, preview.bounds);
-            let axis = |size: Size| if zone == Zone::Bottom { size.width } else { size.height };
+            let axis = |size: Size| {
+                if zone == Zone::Bottom { size.width } else { size.height }
+            };
             assert_eq!(
                 service.layout().sections.iter().map(|section| axis(section.size)).sum::<f32>(),
                 host.sections.iter().map(|section| axis(section.outer.size)).sum::<f32>()
@@ -2969,8 +3086,8 @@ struct RawPanelHost {
     painted_frames: Vec<HostFrame>,
     finished_frames: Vec<HostFrame>,
     clicked_widgets: Vec<egui::Id>,
+    menu_keyboard_intents: Vec<egui::Id>,
     double_clicked_widgets: Vec<egui::Id>,
-    painted_menu: bool,
     late_modal: bool,
     reserve_escape_for_host: bool,
     escape_reservations: usize,
@@ -3004,8 +3121,8 @@ impl RawPanelHost {
             painted_frames: Vec::new(),
             finished_frames: Vec::new(),
             clicked_widgets: Vec::new(),
+            menu_keyboard_intents: Vec::new(),
             double_clicked_widgets: Vec::new(),
-            painted_menu: false,
             late_modal: false,
             reserve_escape_for_host: false,
             escape_reservations: 0,
@@ -3049,6 +3166,7 @@ impl RawPanelHost {
         self.painted_frames.clear();
         self.finished_frames.clear();
         self.clicked_widgets.clear();
+        self.menu_keyboard_intents.clear();
         self.double_clicked_widgets.clear();
         self.modal_observations.clear();
         self.focused_response = None;
@@ -3085,6 +3203,9 @@ impl RawPanelHost {
                 )
                 .unwrap();
             let painted = self.host.frame().unwrap().clone();
+            if let Some(source) = self.host.pending_menu_keyboard_source() {
+                self.menu_keyboard_intents.push(source);
+            }
             for control in &painted.controls {
                 if let Some(response) = ui.ctx().read_response(control.id) {
                     if response.clicked() || response.secondary_clicked() {
@@ -3213,7 +3334,6 @@ impl RawPanelHost {
         if multipass {
             assert!(passes >= 2, "must actually exercise another egui pass");
         }
-        self.painted_menu |= self.host.frame().is_some_and(|frame| frame.menu_bounds.is_some());
         (self.host.frame().cloned(), output)
     }
 
@@ -4515,6 +4635,8 @@ enum MenuRoute {
     CurrentTabs,
     OtherMove,
     KeyboardMove,
+    KeyboardApply,
+    PeekOtherMove,
     OtherApply,
     CloseRefusal,
     LateWindow,
@@ -4530,6 +4652,8 @@ fn actual_popup_actions_preserve_retained_owners_and_respect_late_layers_and_lif
             MenuRoute::CurrentTabs,
             MenuRoute::OtherMove,
             MenuRoute::KeyboardMove,
+            MenuRoute::KeyboardApply,
+            MenuRoute::PeekOtherMove,
             MenuRoute::OtherApply,
             MenuRoute::CloseRefusal,
             MenuRoute::LateWindow,
@@ -4537,6 +4661,17 @@ fn actual_popup_actions_preserve_retained_owners_and_respect_late_layers_and_lif
             MenuRoute::OtherHeaderMenu,
         ] {
             let (mut raw, _) = raw_leaf_fixture(scale);
+            if matches!(route, MenuRoute::PeekOtherMove) {
+                raw.content
+                    .dispatch(vec![
+                        Mutation::Collapse { section: section("editor-section"), collapsed: true },
+                        Mutation::Peek { instance: id("editor") },
+                    ])
+                    .unwrap();
+                raw.frame(Vec::new(), false);
+                raw.frame(Vec::new(), false);
+                assert_eq!(raw.content.runtime.layout().interaction().peek, Some(id("editor")));
+            }
             if matches!(route, MenuRoute::LateModal) {
                 raw.prime_modal();
             }
@@ -4565,13 +4700,15 @@ fn actual_popup_actions_preserve_retained_owners_and_respect_late_layers_and_lif
                 });
             }
             assert!(raw.host.frame().unwrap().menu_bounds.is_some());
-            if matches!(route, MenuRoute::CurrentPanelApply | MenuRoute::OtherApply | MenuRoute::CloseRefusal) {
+            if matches!(route, MenuRoute::CurrentPanelApply | MenuRoute::OtherApply | MenuRoute::KeyboardApply | MenuRoute::CloseRefusal) {
                 scroll_real_host_popup_to_end(&mut raw);
             }
             let target = match route {
                 MenuRoute::CurrentPanelApply => HostControlTarget::Content { instance: id("editor"), action: ControlId::new("apply").unwrap() },
                 MenuRoute::CurrentTabs => HostControlTarget::PanelMenu { instance: id("editor") },
-                MenuRoute::OtherApply => HostControlTarget::Content { instance: id("document-body"), action: ControlId::new("apply").unwrap() },
+                MenuRoute::OtherApply | MenuRoute::KeyboardApply => {
+                    HostControlTarget::Content { instance: id("document-body"), action: ControlId::new("apply").unwrap() }
+                }
                 MenuRoute::CloseRefusal => HostControlTarget::Shared { instance: id("document-body"), action: HostSharedAction::Close },
                 MenuRoute::OtherHeaderMenu => HostControlTarget::Shared { instance: id("next-header"), action: HostSharedAction::Collapse },
                 _ => HostControlTarget::Shared { instance: id("document-body"), action: HostSharedAction::Move(Zone::Bottom) },
@@ -4599,10 +4736,11 @@ fn actual_popup_actions_preserve_retained_owners_and_respect_late_layers_and_lif
             let before = raw.content.runtime.layout().inspect();
             let commits = raw.content.native.commits;
             let at = egui_rect(source.bounds).center();
-            let keyboard = matches!(route, MenuRoute::KeyboardMove);
+            let keyboard = matches!(route, MenuRoute::KeyboardMove | MenuRoute::KeyboardApply);
             if keyboard {
                 raw.ctx.memory_mut(|memory| memory.request_focus(source.id));
                 raw.frame(Vec::new(), false);
+                assert_eq!(raw.ctx.memory(|memory| memory.focused()), Some(source.id), "{route:?}: retain the deliberately focused menu action");
             } else {
                 raw.frame(vec![egui::Event::PointerMoved(at)], false);
                 raw.pointer(at, true, false);
@@ -4622,7 +4760,8 @@ fn actual_popup_actions_preserve_retained_owners_and_respect_late_layers_and_lif
                 )
                 .0;
             let rejected = matches!(route, MenuRoute::CloseRefusal | MenuRoute::LateWindow | MenuRoute::LateModal);
-            let structural = !rejected && matches!(route, MenuRoute::OtherMove | MenuRoute::KeyboardMove | MenuRoute::OtherHeaderMenu);
+            let structural =
+                !rejected && matches!(route, MenuRoute::OtherMove | MenuRoute::KeyboardMove | MenuRoute::PeekOtherMove | MenuRoute::OtherHeaderMenu);
             assert_eq!(raw.content.runtime.layout().inspect().revision, before.revision + u64::from(structural));
             assert_eq!(raw.content.native.commits, commits + u64::from(structural));
             if structural {
@@ -4630,7 +4769,11 @@ fn actual_popup_actions_preserve_retained_owners_and_respect_late_layers_and_lif
                 if matches!(route, MenuRoute::OtherHeaderMenu) {
                     assert!(!raw.content.runtime.layout().layout().containing(&id("next-header")).unwrap().collapsed);
                 } else {
-                    assert_eq!(raw.content.runtime.layout().layout().containing(&id("document-body")).unwrap().location.zone(), Zone::Bottom);
+                    assert_eq!(
+                        raw.content.runtime.layout().layout().containing(&id("document-body")).unwrap().location.zone(),
+                        Zone::Bottom,
+                        "{route:?} at {scale}x must execute its selected placement"
+                    );
                 }
             } else {
                 assert_eq!(raw.content.runtime.layout().inspect(), before);
@@ -4638,8 +4781,11 @@ fn actual_popup_actions_preserve_retained_owners_and_respect_late_layers_and_lif
             if matches!(route, MenuRoute::CloseRefusal) {
                 assert!(released.events.iter().any(|event| matches!(event, HostEvent::Rejected { error, .. } if error.rule == Rule::Lifecycle)));
             }
+            if matches!(route, MenuRoute::PeekOtherMove) {
+                assert!(raw.content.runtime.layout().interaction().peek.is_none(), "an unrelated menu placement dismisses Peek during admission");
+            }
             let apply_editor = matches!(route, MenuRoute::CurrentPanelApply);
-            let apply_other = matches!(route, MenuRoute::OtherApply);
+            let apply_other = matches!(route, MenuRoute::OtherApply | MenuRoute::KeyboardApply);
             assert_eq!(raw.content.commands.calls, u64::from(apply_editor || apply_other));
             assert_eq!(raw.content.probe.state(&editor).unwrap().applies, old_editor.applies + u64::from(apply_editor));
             assert_eq!(raw.content.probe.state(&other).unwrap().applies, old_other.applies + u64::from(apply_other));
@@ -8725,10 +8871,17 @@ fn late_shared_modal_discards_pointer_and_keyboard_intents_without_latent_action
                 let events =
                     if keyboard { vec![host_key(egui::Key::Enter, true)] } else { vec![egui::Event::PointerMoved(at), button_event(at, false)] };
                 raw.frame(events, true);
-                assert!(
-                    raw.clicked_widgets.contains(&widget.id),
-                    "the earlier real response must queue an intent before the late modal blocks finish"
-                );
+                if keyboard && action == 2 {
+                    assert!(
+                        raw.menu_keyboard_intents.contains(&widget.id),
+                        "the shared menu must queue its selected keyboard action before the late modal blocks finish"
+                    );
+                } else {
+                    assert!(
+                        raw.clicked_widgets.contains(&widget.id),
+                        "the earlier real response must queue an intent before the late modal blocks finish"
+                    );
+                }
                 assert_no_host_mutation(&raw, &before, commits);
                 assert_modal_preserves_painted_host_geometry(&raw);
                 assert!(raw.modal_observations[0].visible);
@@ -9550,12 +9703,11 @@ fn host_key(key: egui::Key, pressed: bool) -> egui::Event {
 }
 
 fn assert_no_popup(frame: &HostFrame) {
-    assert!(frame.menu_bounds.is_none());
+    assert!(frame.menu_bounds.is_none(), "remaining menu bounds {:?}; events {:?}", frame.menu_bounds, frame.events);
     assert!(!frame.controls.iter().any(|control| matches!(control.target, HostControlTarget::PanelMenu { .. } | HostControlTarget::Shared { .. })));
 }
 
 fn open_root_popup(raw: &mut RawPanelHost, source: &HostControlTarget, button: egui::PointerButton, multipass: bool) {
-    let previously_painted = raw.painted_menu;
     let at = raw.at(source.clone());
     raw.frame(vec![egui::Event::PointerMoved(at)], false);
     raw.frame(vec![popup_button(at, button, true)], false);
@@ -9563,9 +9715,8 @@ fn open_root_popup(raw: &mut RawPanelHost, source: &HostControlTarget, button: e
     assert_no_popup(&raw.painted_frames[0]);
     assert_no_popup(&raw.finished_frames[0]);
     raw.frame(Vec::new(), false);
-    if !multipass && !previously_painted {
-        assert_no_popup(raw.host.frame().unwrap());
-    }
+    // egui may automatically run the measuring pass during the release frame.
+    // Wait for visible rows without assuming which quiet frame first paints them.
     raw.frame(Vec::new(), false);
     assert!(raw.host.frame().unwrap().menu_bounds.is_some(), "accepted popup is published after it actually paints");
 }
@@ -9849,6 +10000,7 @@ fn late_first_appearance_window_blocks_nested_popup_navigation() {
                     raw.pointer(outside, false, false);
                     raw.frame(Vec::new(), true);
                 }
+                assert!(raw.host.frame().unwrap().menu_bounds.is_none(), "popup cancellation route {cancel} at {scale}x must not retain navigation");
                 assert_no_popup(raw.host.frame().unwrap());
                 assert_eq!(raw.content.commands.calls, 0);
             }
@@ -10103,7 +10255,7 @@ fn exhausted_single_pass_sizing_and_collapsed_headers_publish_only_actual_footpr
         let card = sizing.layout.sections.iter().find(|card| card.instance == id("log-0")).unwrap();
         assert_eq!(sizing.layout.resolved.panels.len(), 1, "intended geometry survives invisible measurement");
         for regions in [&sizing.layout.painted, &sizing.layout.input, &sizing.layout.occlusion, &sizing.layout.reservations] {
-            assert!(!regions.iter().any(|bounds| egui_rect(*bounds).intersect(egui_rect(card.outer)).is_positive()));
+            assert!(!regions.iter().any(|bounds| { egui_rect(*bounds).intersect(egui_rect(card.outer)).is_positive() }));
         }
         assert!(sizing.controls.is_empty(), "no metadata-only controls from an invisible Area");
         let key = ControllerKey { instance: id("log-0"), owner: raw.content.runtime.instance_owner(&id("log-0")).unwrap() };
@@ -13794,6 +13946,12 @@ fn shared_menu_keyboard_entry_end_and_escape_restore_actual_opener() {
         raw.frame(vec![host_key(egui::Key::Enter, false)], false);
         raw.frame(Vec::new(), false);
         assert_ne!(raw.ctx.memory(|memory| memory.focused()), Some(opener.id));
+        assert!(
+            raw.capacity.contains_rect(raw.host.frame().unwrap().menu_bounds.unwrap()),
+            "menu {:?} must fit host {:?} at {scale}x",
+            raw.host.frame().unwrap().menu_bounds,
+            raw.capacity
+        );
         // Settle the entry reveal, then prove a retained first-row focus does
         // not undo manual wheel scrolling on subsequent ordinary paints.
         raw.frame(Vec::new(), false);
@@ -14250,6 +14408,7 @@ fn plugin_table_snapshot() -> solidcraft_engine::plugin::PanelSnapshot {
             id: "tools".into(),
             title: "Tool library".into(),
             zones: vec![DockZone::Bottom],
+            initially_visible: true,
             layout: solidcraft_engine::plugin::ui::Layout {
                 root: 0,
                 nodes: vec![Node {
@@ -14386,6 +14545,102 @@ fn plugin_panel_toolbar_button_receives_selected_table_row() {
 }
 
 #[test]
+fn plugin_panel_table_double_click_on_cell_text_runs_on_edit() {
+    use solidcraft_engine::plugin::ui::*;
+
+    let run_draw = |on_select: Option<String>, target_text: &str| -> Vec<(String, UiEvent)> {
+        let mut panel = plugin_table_snapshot();
+        if let Widget::Table(spec) = &mut panel.panel.layout.nodes[0].widget {
+            spec.on_select = on_select;
+        }
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut frame = |time: f64, events: Vec<egui::Event>| {
+            crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 220.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0);
+                },
+            )
+        };
+        frame(0.50, Vec::new());
+        let output = frame(0.52, Vec::new());
+        let row_rect = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-0").unwrap();
+        let text_shape = crate::test_support::text_shapes(&output).find(|s| s.galley.job.text == target_text).unwrap();
+        let at = egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()).center();
+        assert!(row_rect.contains(at), "cell text `{target_text}` center {at:?} must lie inside row {row_rect:?}");
+        // Timed double-click matching issue #23396: 40 ms press, 80 ms gap.
+        frame(1.00, crate::test_support::pointer(at, true));
+        frame(1.04, crate::test_support::pointer(at, false));
+        frame(1.12, crate::test_support::pointer(at, true));
+        frame(1.16, crate::test_support::pointer(at, false));
+        actions
+    };
+
+    let edit_event = UiEvent { panel: "tools".into(), event: EventKind::Edit, path: "/tools".into(), row: Some("tool-0".into()), value: None };
+    let select_event = UiEvent { panel: "tools".into(), event: EventKind::Select, path: "/tools".into(), row: Some("tool-0".into()), value: None };
+
+    assert_eq!(
+        run_draw(None, "Cutter 0"),
+        vec![("edit".into(), edit_event.clone())],
+        "double-clicking the first column's label text must fire on_edit when on_select is null (#23396)"
+    );
+    assert_eq!(
+        run_draw(None, "1.000 in"),
+        vec![("edit".into(), edit_event.clone())],
+        "double-clicking another column's label text must also fire on_edit (#23396)"
+    );
+    assert_eq!(
+        run_draw(Some("choose".into()), "Cutter 0"),
+        vec![("choose".into(), select_event), ("edit".into(), edit_event)],
+        "double-clicking cell text with on_select declared fires Select on click 1 and Edit on click 2"
+    );
+
+    // Also verify end-to-end inside the shared WorkspacePanelHost + PluginController with realistic
+    // multi-frame press and gap timing.
+    let mut h = plugin_panel_harness();
+    let mut panel = plugin_table_snapshot();
+    if let Widget::Table(spec) = &mut panel.panel.layout.nodes[0].widget {
+        spec.on_select = None;
+    }
+    install_plugin_panel(&mut h.app, panel);
+    h.frames(3);
+    let text_shape = h
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t),
+            _ => None,
+        })
+        .find(|t| t.galley.job.text == "Cutter 0")
+        .unwrap();
+    let at = egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()).center();
+    h.frame_with(crate::test_support::pointer(at, true));
+    h.frames(2);
+    h.frame_with(crate::test_support::pointer(at, false));
+    assert_eq!(
+        h.ctx.data_mut(|d| d.get_temp::<Option<String>>(egui::Id::unique(("machining", "tools", "active-selection"))).flatten()),
+        Some("tool-0".into()),
+        "single-clicking cell text selects the row in the hosted plugin panel"
+    );
+    h.frames(4);
+    h.frame_with(crate::test_support::pointer(at, true));
+    h.frames(2);
+    h.frame_with(crate::test_support::pointer(at, false));
+    assert_eq!(
+        h.app.panel_runtime.as_ref().unwrap().plugins.queued_entries_for_test(),
+        vec![("edit".into(), EventKind::Edit, Some("tool-0".into()))],
+        "double-clicking cell text in a hosted plugin panel queues the on_edit action (#23396)"
+    );
+}
+
+#[test]
 fn plugin_panels_table_rows_support_optional_indent_level() {
     use solidcraft_engine::plugin::ui::*;
     let mut panel = plugin_table_snapshot();
@@ -14474,6 +14729,23 @@ fn plugin_panels_visibility_requests_are_scoped_to_the_document() {
         !h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open,
         "reopening the same document has independent request counters"
     );
+}
+
+#[test]
+fn plugin_panels_declared_hidden_stay_out_of_the_dock_until_the_plugin_shows_them() {
+    let mut h = plugin_panel_harness();
+    let mut panel = plugin_table_snapshot();
+    panel.panel.initially_visible = false;
+    panel.visible = false;
+    let instance = InstanceId(super::plugin::registration(&panel).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, panel);
+    h.frames(3);
+    assert!(h.app.panel_runtime().unwrap().layout().layout().instance(&instance).is_err(), "a hidden panel is not docked at start-up");
+    let package = h.app.session.plugin_state.panels.get_mut("machining").unwrap();
+    package.visible.insert("tools".into(), true);
+    package.visibility_revision.insert("tools".into(), 1);
+    h.frames(2);
+    assert!(h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open, "show-panel(true) docks it");
 }
 
 #[test]
@@ -14645,12 +14917,65 @@ fn plugin_panels_text_draft_keeps_deletion_while_an_older_ack_is_pending() {
 }
 
 #[test]
+fn plugin_panels_choice_field_emits_change_when_option_is_picked() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.layout.nodes = vec![Node {
+        widget: Widget::Form(FormSpec {
+            bind: "/edit".into(),
+            fields: vec![Field {
+                key: "kind".into(),
+                label: "Kind".into(),
+                kind: FieldKind::Choice,
+                choices: vec!["A".into(), "B".into()],
+                on_change: Some("set_kind".into()),
+            }],
+        }),
+    }];
+    panel.data.set_data(&[Datum { path: "/edit/kind".into(), value: UiValue::Text("A".into()) }]).unwrap();
+    panel.data.merge_frame();
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let frame = |actions: &mut Vec<(String, UiEvent)>, events| {
+        crate::ui_kit::test_support::frame(&ctx, events, |ui| super::plugin::draw(ui, &panel, 0, actions, "in", 0));
+    };
+    frame(&mut actions, Vec::new());
+    let trigger = crate::scenario::rect_of("dialog:control:Kind").unwrap().center();
+    frame(&mut actions, crate::test_support::pointer(trigger, true));
+    frame(&mut actions, crate::test_support::pointer(trigger, false));
+    frame(&mut actions, Vec::new());
+    assert!(actions.is_empty(), "opening a choice dropdown must not emit a change event");
+
+    let option_a = crate::scenario::rect_of("dialog:Kind:A").unwrap().center();
+    frame(&mut actions, crate::test_support::pointer(option_a, true));
+    frame(&mut actions, crate::test_support::pointer(option_a, false));
+    frame(&mut actions, Vec::new());
+    assert!(actions.is_empty(), "picking the already-selected option must not emit a change event");
+
+    if crate::scenario::rect_of("dialog:Kind:B").is_none() {
+        let trigger = crate::scenario::rect_of("dialog:control:Kind").unwrap().center();
+        frame(&mut actions, crate::test_support::pointer(trigger, true));
+        frame(&mut actions, crate::test_support::pointer(trigger, false));
+        frame(&mut actions, Vec::new());
+    }
+    let option_b = crate::scenario::rect_of("dialog:Kind:B").unwrap().center();
+    frame(&mut actions, crate::test_support::pointer(option_b, true));
+    frame(&mut actions, crate::test_support::pointer(option_b, false));
+    assert_eq!(actions.len(), 1, "picking a different choice must dispatch one on_change action");
+    let (entry, event) = &actions[0];
+    assert_eq!(entry, "set_kind");
+    assert_eq!(event.event, EventKind::Change);
+    assert_eq!(event.path, "/edit/kind");
+    assert_eq!(event.value, Some(UiValue::Text("B".into())));
+}
+
+#[test]
 fn plugin_panels_unknown_widgets_draw_a_newer_host_placeholder() {
     let mut panel = plugin_table_snapshot();
     panel.panel.layout.nodes = vec![solidcraft_engine::plugin::ui::Node { widget: solidcraft_engine::plugin::ui::Widget::Unknown }];
     let ctx = crate::fonts::test_context();
     let output = crate::test_support::frame(&ctx, Default::default(), |ui| super::plugin::draw(ui, &panel, 0, &mut Vec::new(), "in", 0));
-    assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == solidcraft_ui_text::tr("ui.plugin_panel_newer")));
+    assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == tr!("ui.plugin_panel_newer")));
 }
 
 #[test]
@@ -14669,7 +14994,10 @@ fn production_browser_and_history_mount_existing_content_once_and_preserve_combi
             assert_eq!(crate::scenario::handle_at(&format!("timeline:{name}")).is_some(), !combined);
         }
         if combined {
-            assert!(rows.iter().any(|row| row.0 == solidcraft_ui_text::tr("ui.history_title")), "combined History keeps its real Browser folder");
+            assert!(
+                rows.iter().any(|row| row.0 == solidcraft_ui_text::tr_by_id("ui.history_title")),
+                "combined History keeps its real Browser folder"
+            );
         } else {
             let history = frame.layout.sections.iter().find(|card| card.instance == id("history")).unwrap();
             assert!(history.inline, "Bottom History uses the generic one-row composition");
@@ -14805,6 +15133,7 @@ fn production_assistant_actions_use_the_existing_confirmation_and_close_retains_
         image: false,
         context: Default::default(),
         files: Vec::new(),
+        quotes: Vec::new(),
     });
     let pending = h.app.agent_chat.pending.clone();
     let state = h.app.agent_chat.state();
@@ -15113,7 +15442,7 @@ fn universal_chrome_controls_have_real_accessible_widgets_and_stable_ids_at_both
                     };
                     assert_eq!(node.role(), expected_role, "the actual widget role follows its typed target: {control:?}");
                     if matches!(&control.target, HostControlTarget::Pointer(HostPointerTarget::Menu { .. })) {
-                        assert_eq!(control.accessible_name, solidcraft_ui_text::tr("ui.panel_host.menu"));
+                        assert_eq!(control.accessible_name, solidcraft_ui_text::tr_by_id("ui.panel_host.menu"));
                     }
                 }
             }
@@ -15270,8 +15599,8 @@ fn universal_inline_specimen_uses_one_total_row_with_real_content_and_shared_con
     assert!(runtime.layout().registry().get(&instance.kind).unwrap().header_actions.is_empty(), "the inline log declares no custom or debug actions");
     assert!(frame.controls.iter().any(|control| matches!(control.target, HostControlTarget::Pointer(HostPointerTarget::Menu { .. }))));
     assert!(frame.controls.iter().any(|control| matches!(control.target, HostControlTarget::Pointer(HostPointerTarget::Collapse { .. }))));
-    assert!(h.widget(solidcraft_ui_text::tr("ui.panel_fixture.inline")).is_some());
-    assert!(h.widget(solidcraft_ui_text::tr("ui.panel_fixture.caption")).is_none());
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("ui.panel_fixture.inline")).is_some());
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("ui.panel_fixture.caption")).is_none());
 }
 
 #[test]
@@ -16394,6 +16723,59 @@ fn a_panel_let_go_on_the_toolbar_band_floats_just_below_it_drawn_every_frame() {
     }
 }
 
+/// A `controls` panel (docs/design/plugin-ui.md) draws a tree of the kit's own controls and sends
+/// presses and changes by node id to the entries the tree names, with the values from its data.
+#[test]
+fn plugin_controls_panel_sends_presses_and_changes_by_node_id() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    let mut data = PanelData::default();
+    data.set_data(&[Datum { path: "/coolant".into(), value: UiValue::Flag(true) }]).unwrap();
+    data.merge_frame();
+    panel.data = data;
+    let root = serde_json::json!({"control": "column", "id": "setup", "children": [
+        {"control": "label", "id": "title", "text": "Setup", "role": "heading"},
+        {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "choose"},
+        {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "show"}
+    ]});
+    panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Controls(ControlsSpec { root }) }] };
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    {
+        let mut frame = |events: Vec<egui::Event>| {
+            crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0);
+                },
+            )
+        };
+        frame(Vec::new());
+        assert!(crate::scenario::rect_of("plugin-panel:machining:tools:title").is_some(), "the label is drawn");
+        let post = crate::scenario::rect_of("plugin-panel:machining:tools:post").unwrap().center();
+        frame(crate::test_support::pointer(post, true));
+        frame(crate::test_support::pointer(post, false));
+        let coolant = crate::scenario::rect_of("plugin-panel:machining:tools:coolant").unwrap().left_center() + egui::vec2(6.0, 0.0);
+        frame(crate::test_support::pointer(coolant, true));
+        frame(crate::test_support::pointer(coolant, false));
+    }
+    assert_eq!(
+        actions,
+        vec![
+            ("show".into(), UiEvent { panel: "tools".into(), event: EventKind::Press, path: "post".into(), row: None, value: None }),
+            (
+                "choose".into(),
+                UiEvent { panel: "tools".into(), event: EventKind::Change, path: "coolant".into(), row: None, value: Some(UiValue::Flag(false)) }
+            ),
+        ]
+    );
+}
+
 /// #23395: an item list with nothing selected leaves a button's event without a row; an empty
 /// row id would have the whole press refused.
 #[test]
@@ -16435,4 +16817,58 @@ fn plugin_panel_button_beside_an_unselected_item_list_sends_no_row() {
         actions,
         vec![("show".into(), UiEvent { panel: "tools".into(), event: EventKind::Press, path: "show".into(), row: None, value: None })]
     );
+}
+
+/// #23397: a button sends the row picked in the selectable table, however many tables that take
+/// no selection are drawn after it.
+#[test]
+fn plugin_panel_button_sends_the_picked_row_beside_tables_without_selection() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    let table = |bind: &str, select| {
+        Widget::Table(TableSpec {
+            bind: bind.into(),
+            row_id: "id".into(),
+            columns: vec![Column { key: "name".into(), label: "Tool".into(), unit: None }],
+            select,
+            on_select: None,
+            on_edit: None,
+        })
+    };
+    panel.panel.layout = Layout {
+        root: 0,
+        nodes: vec![
+            Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into() }]) },
+            Node { widget: table("/tools", SelectionMode::Single) },
+            Node { widget: table("/notes", SelectionMode::None) },
+            Node { widget: Widget::ItemList(ListSpec { bind: "/warnings".into(), on_select: None }) },
+        ],
+    };
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    {
+        let mut frame = |events: Vec<egui::Event>| {
+            crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0);
+                },
+            )
+        };
+        frame(Vec::new());
+        for name in ["button:edit", "row:tool-0", "button:edit"] {
+            let at = crate::scenario::rect_of(&format!("plugin-panel:machining:tools:{name}")).unwrap().center();
+            frame(crate::test_support::pointer(at, true));
+            frame(crate::test_support::pointer(at, false));
+            frame(Vec::new());
+        }
+    }
+    let rows: Vec<_> = actions.iter().map(|(_, event)| event.row.clone()).collect();
+    assert_eq!(rows, vec![None, Some("tool-0".to_owned())], "no row before a pick, the picked one after it");
 }

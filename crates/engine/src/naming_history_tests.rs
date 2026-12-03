@@ -3,8 +3,9 @@
 //! names, or says it could not. It never quietly attaches to another face, which is what finding
 //! names again by sampling geometry could do.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 
 use crate::Session;
@@ -165,6 +166,57 @@ fn edges_numbered_between_two_faces_are_not_all_taken_for_the_one_left_there() {
     change(&mut s, "channel_floor", "5 mm");
     assert_eq!(error(&s, "Chamfer"), None);
     assert_eq!(chamfered(&s), [true; 3]);
+}
+
+/// The design of [`edges_numbered_between_two_faces_are_not_all_taken_for_the_one_left_there`]
+/// (its channel joining the pockets' floors) with its chamfer on one edge only, stored as
+/// `edge_name` and picked at `pick`, opened again.
+fn pocket_chamfer_reopened(edge_name: &str, pick: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, -5], "p1": [9, 6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "PocketSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Pocket"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 12, "name": "Row"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ChannelSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, 3], "p1": [33, 9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "ChannelSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Channel"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[18, 0, 5]], "distance": 1, "name": "Chamfer"}));
+    let (block, pocket) = (id(&s, "Block"), id(&s, "Pocket"));
+    let edge_name = edge_name.replace("{block}", &block.to_string()).replace("{pocket}", &pocket.to_string());
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let chamfer = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Chamfer").expect("the chamfer");
+    chamfer["edge_names"] = json!([edge_name]);
+    chamfer["edges"] = json!([pick]);
+    Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
+}
+
+/// A design saved before #22623 can number pieces of an edge past the last one a build makes
+/// now: where a boolean left a counterbore's rim in fifteen pieces, each named for the top and
+/// the counterbore's wall and told apart only by a number along where they lie, the boolean now
+/// merges what it cut apart and leaves fewer, and a chamfer saved on piece 14 found no edge.
+/// Three pocket edges between the block's front wall and the floor a channel joins stand in for
+/// the rim's pieces here: a chamfer saved on edge `~7` of them, picked partway along the middle
+/// pocket's edge, chamfers that edge, the one its pick lies on, and no other. A pick on none of
+/// them, or on an edge between other faces, says nothing, and the chamfer asks for its edge again.
+#[test]
+fn a_numbered_edge_past_the_last_piece_is_the_piece_its_pick_lies_on() {
+    let chamfered = |s: &Session| [6.0, 17.0, 30.0].map(|x| !solid_at(s, [x, 0.2, 4.8]));
+    let saved = "F{block}:side:l1|F{pocket}:top~7";
+
+    let s = pocket_chamfer_reopened(saved, [17.0, 0.0, 5.0]);
+    assert_eq!(error(&s, "Chamfer"), None);
+    assert_eq!(chamfered(&s), [false, true, false]);
+
+    // Between the pockets, on the front wall's top edge (another pair of faces), and in the
+    // middle of the front wall (on no edge): nothing tells which piece was meant.
+    for pick in [[12.0, 0.0, 10.0], [12.0, 0.0, 7.0]] {
+        let s = pocket_chamfer_reopened(saved, pick);
+        assert!(reselect(&s, "Chamfer").is_some_and(|name| name.ends_with("~7")), "{pick:?}: {:?}", error(&s, "Chamfer"));
+        assert_eq!(chamfered(&s), [false; 3], "{pick:?}");
+    }
 }
 
 #[test]
@@ -1034,6 +1086,143 @@ fn a_round_saved_on_a_start_offset_caps_edge_stays_on_the_edge_it_was_picked_on(
     assert!(at_z(&cylinders, 18.59), "{cylinders:?}");
 }
 
+/// #23819: a placement of another body cannot change which saved lid edge is rounded.
+#[test]
+fn an_unrelated_body_mirror_does_not_disable_a_saved_rounds_repick() {
+    let base: Value = serde_json::from_str(include_str!("../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
+    let (expected, _) = lid_rounds(&base, &[]);
+    for before in [44, 45] {
+        let mut script = base.clone();
+        let commands = script["commands"].as_array_mut().unwrap();
+        let at = commands.iter().position(|c| c["params"]["feature"]["id"] == before).unwrap();
+        commands.insert(
+            at,
+            json!({"command": "timeline.add", "params": {"feature": {
+            "centred": true, "corner": [200.0, 0.0, 5.0], "height": "10", "id": 90,
+            "length": "10", "name": "Dummy", "operation": "new_body", "body_names": ["Dummy"],
+            "suppressed": false, "type": "box", "width": "10"}}}),
+        );
+        commands.insert(
+            at + 1,
+            json!({"command": "timeline.add", "params": {"feature": {
+            "bodies": ["Dummy"], "body_names": ["Dummy (2)"], "features": [], "id": 91,
+            "name": "DummyMirror", "plane": {"name": "YZ", "type": "origin"}, "suppressed": false, "type": "mirror"}}}),
+        );
+        let (actual, _) = lid_rounds(&script, &[]);
+        // The disjoint dummy and its copy contribute no material to Lid: its exact mass
+        // moment and volume, hence their ratio, must equal the run without those bodies.
+        assert!((actual - expected).abs() < 1e-9, "before {before}: {actual} != {expected}");
+    }
+}
+
+/// A placement of the picked body still overrides a saved box that happens not to change.
+#[test]
+fn the_lids_own_move_still_disables_a_saved_rounds_repick() {
+    let base: Value = serde_json::from_str(include_str!("../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
+    let (expected, _) = lid_rounds(&base, &[]);
+    let mut turned = lid_round_at(&base, "F44:side:l1|F44:top#2", [0.0, -37.1, 23.4]);
+    let commands = turned["commands"].as_array_mut().unwrap();
+    let at = commands.iter().position(|c| c["params"]["feature"]["id"] == 45).unwrap();
+    commands.insert(
+        at,
+        json!({"command": "timeline.add", "params": {"feature": {
+        "bodies": ["Lid"], "id": 50, "name": "TurnLid", "translate": ["0", "0", "0"], "rotate_axis": [0.0, 1.0, 0.0],
+        "origin": ["0", "0", "20.4 mm"], "angle": "180 deg", "suppressed": false, "type": "move"}}}),
+    );
+    let (actual, _) = lid_rounds(&turned, &[]);
+    // Rotation about z=20.4 maps each mass element's z to 40.8-z, so its centroid
+    // is the reflection of the base run's top round when the stored name follows the body.
+    assert!((actual - (40.8 - expected)).abs() < 1e-9, "{actual} != {}", 40.8 - expected);
+}
+
+/// A rod (radius 3 about y 15, z 10, from x 10 to 30) through a plate joined over it, from z 8 to
+/// 12: the plate's extrude has a start offset, so both its caps are `top`, and they border faces of
+/// the same features, so they are told apart only by where they lie (`#1` at z 8, `#2` at z 12),
+/// as are the rod's side above the plate and below it. Each cap meets the rod's side along two
+/// lines (`~1`, `~2`, at y 15 -/+ sqrt(5)); the upper cap meets only the side above the plate. A
+/// round on the upper cap's line at y 15 + sqrt(5) (its middle at x 20), as built now ("Round").
+/// Returns the session, the plate's and the round's feature ids.
+fn rod_through_offset_plate() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "RodSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [15, 10], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "RodSketch", "distance": 20, "start_offset": 10, "name": "Rod", "body_name": "Part"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PlateSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "PlateSketch", "distance": 4, "start_offset": 8, "operation": "join", "targets": ["Part"], "name": "Plate"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [rod_line(1.0)], "radius": 1, "name": "Round"}));
+    let (plate, round) = (id(&s, "Plate"), id(&s, "Round"));
+    (s, plate, round)
+}
+
+/// The middle of the line where the rod of [`rod_through_offset_plate`] leaves the plate's upper
+/// cap, on the side of `side` (+1: y 15 + sqrt(5), -1: y 15 - sqrt(5)).
+fn rod_line(side: f64) -> [f64; 3] {
+    [20.0, 15.0 + side * 5f64.sqrt(), 12.0]
+}
+
+/// The design of [`rod_through_offset_plate`] saved with its round's edge stored as `edge_name`
+/// and picked at `pick`, opened again.
+fn rod_round_reopened(s: &Session, edge_name: &str, pick: [f64; 3]) -> Session {
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let round = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").expect("the round");
+    round["edge_names"] = json!([edge_name]);
+    round["edges"] = json!([pick]);
+    Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
+}
+
+/// #22418: a design saved by a build that numbered an extrude's two like-named caps the other way
+/// round (the flange of #18324, saved by 0.43.0, whose two `bottom` caps trade numbers since
+/// #21762) stores a round on the upper cap's edge with the lower cap's number. The lower cap does
+/// not meet the face on the edge's other side, so that name finds no edge at all, where #22230's
+/// name found the other cap's edge. On the body it was picked on, the pick, on the one edge named
+/// alike but for its faces' numbers, decides; a pick on an edge named otherwise (the other line,
+/// `~1` for `~2`) still asks for the edge again.
+#[test]
+fn a_round_saved_with_the_other_caps_number_finds_its_edge_at_its_pick() {
+    let (mut s, plate, round) = rod_through_offset_plate();
+    assert_eq!(error(&s, "Round"), None);
+    let stored = s.doc.find_feature("Round").unwrap().edge_names.first().cloned().unwrap_or_default();
+    let (upper, lower) = (format!("F{plate}:top#2"), format!("F{plate}:top#1"));
+    assert!((stored.starts_with(&format!("{upper}|")) || stored.contains(&format!("|{upper}~"))) && stored.ends_with("~2"), "{stored}");
+    // Rounded on the upper cap's line, not the lower's: a point 0.05 from the line along the
+    // bisector of the corner, which the round (radius 1) fills out to 1 / sin(half) - 1, about
+    // 0.095. The rod's wall leaves the cap leaning back over the rod at acos(2 / 3) to the cap's
+    // plane (its normal there is (sqrt(5), 2) / 3 in y, z), so the corner outside it opens
+    // 180 deg - acos(2 / 3). The lower cap's line is the mirror image in z 10.
+    let half = (std::f64::consts::PI - (2.0f64 / 3.0).acos()) / 2.0;
+    let [x, y, z] = rod_line(1.0);
+    let (up, down) = ([x, y + 0.05 * half.cos(), z + 0.05 * half.sin()], [x, y + 0.05 * half.cos(), 20.0 - z - 0.05 * half.sin()]);
+    let rounded = |s: &Session| solid_at(s, up) && !solid_at(s, down);
+    assert!(rounded(&s), "{:?}", names(&s, "Part"));
+    assert!(names(&s, "Part").iter().any(|(n, _)| *n == format!("F{round}:blend({stored})")), "{:?}", names(&s, "Part"));
+    // Before the round (the edge it rounds still there), no edge has the name with the lower
+    // cap's number.
+    let saved = stored.replacen(&format!("{upper}|"), &format!("{lower}|"), 1).replacen(&format!("|{upper}~"), &format!("|{lower}~"), 1);
+    assert_ne!(saved, stored);
+    run(&mut s, "timeline.roll_to", json!({"feature": "Plate"}));
+    let edges = run(&mut s, "model.edges", json!({"body": "Part"}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    let edge_names: Vec<&str> = edges["edges"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+    assert!(edge_names.contains(&stored.as_str()) && !edge_names.contains(&saved.as_str()), "{saved} in {edge_names:?}");
+
+    // Saved with the lower cap's number, picked on the edge: the round is on that edge again.
+    let reopened = rod_round_reopened(&s, &saved, rod_line(1.0));
+    assert_eq!(error(&reopened, "Round"), None);
+    assert!(rounded(&reopened), "{:?}", names(&reopened, "Part"));
+    assert!(has_volume(&reopened, "Part", volume_of(&s, "Part")), "{} {}", volume_of(&reopened, "Part"), volume_of(&s, "Part"));
+
+    // The same name picked on the other line (`~1`): named otherwise, so the pick does not decide.
+    let elsewhere = rod_round_reopened(&s, &saved, rod_line(-1.0));
+    assert_eq!(reselect(&elsewhere, "Round").as_deref(), Some(saved.as_str()));
+}
+
 /// The volumes of the design's bodies, by name.
 fn volumes(s: &Session) -> Vec<(String, f64)> {
     let st = s.model.state();
@@ -1346,6 +1535,44 @@ fn a_sketch_on_a_thickened_surface_follows_the_face() {
     let (volume, min_y) = slab(&cold);
     assert!((volume - (4800.0 + boss)).abs() < 0.05 && (min_y - (-8.0)).abs() < 1e-6, "reopened: {volume} {min_y}");
     assert_eq!(error(&cold, "Boss"), None);
+}
+
+/// A symmetric Thicken's two skins each keep a name of their own (#16784). Both lie half the
+/// thickness from the sheet, so its history gave both the same origin and neither could take
+/// an attachment ("this face can't keep an attachment"). Each takes a sketch now, through a
+/// later Join too, and the sketch follows its skin when the thickness changes.
+#[test]
+fn both_skins_of_a_symmetric_thicken_take_a_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "thick", "expression": "2 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": ["l1"], "distance": 30, "body_name": "Sheet"}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": "thick", "symmetric": true, "body_name": "Slab"}));
+    let named = names(&s, "Slab");
+    assert!(named.iter().all(|(_, exact)| *exact), "every face of the wall is named exactly: {named:?}");
+    let distinct: std::collections::BTreeSet<&String> = named.iter().map(|(n, _)| n).collect();
+    assert_eq!(distinct.len(), named.len(), "no two faces share a name: {named:?}");
+    for (y, name) in [(1.0, "Front"), (-1.0, "Back")] {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [30.0, y, 10.0]}, "name": name}));
+        assert_eq!(made["attachment"], "exact_face", "{name}: {made}");
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // A block joined onto the wall, as in the report: the skins keep their names through it.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [-10, -5, 0], "body_name": "Tab"}));
+    run(&mut s, "solid.combine", json!({"target": "Slab", "tools": ["Tab"], "operation": "join", "name": "Join"}));
+    for (y, name) in [(1.0, "AfterFront"), (-1.0, "AfterBack")] {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [30.0, y, 10.0]}, "name": name}));
+        assert_eq!(made["attachment"], "exact_face", "{name}: {made}");
+        run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    change(&mut s, "thick", "4 mm");
+    for name in ["Front", "Back", "Join", "AfterFront", "AfterBack"] {
+        assert_eq!(error(&s, name), None, "{name}");
+        assert_eq!(warning(&s, name), None, "{name}");
+    }
 }
 
 /// A fillet replaces the edge between two faces with a face of its own, named after that edge: the
@@ -1822,4 +2049,231 @@ fn a_renamed_piece_of_a_mirrored_cut_keeps_its_name_when_an_upstream_notch_takes
     assert!(!solid_at(&s, [92.0, 0.0, -7.5]), "the slot still cuts the right end piece");
     assert!(has_volume(&s, "Beam", 176.0 * 400.0), "{}", volume_of(&s, "Beam"));
     assert!(has_volume(&s, "RightEnd", 2000.0 - 200.0), "{}", volume_of(&s, "RightEnd"));
+}
+
+/// #4341: suppressing or deleting the feature that created a blend's target body must never jump
+/// a Fillet or Chamfer onto another body in the design. Suppressing the upstream maker leaves the
+/// blend failing with a clear suppressed-maker diagnostic (nothing re-pointed, distinct from
+/// `Reselect`/`unknown body`) and recovers cleanly on unsuppress; deleting the upstream maker
+/// invalidates cached state and fails with an actionable missing-reference error.
+#[test]
+fn suppressing_or_deleting_target_body_never_jumps_blend_to_another_body() {
+    let fillet_removed = (4.0 - std::f64::consts::PI) * 30.0;
+    let chamfer_removed = 2.0 * 30.0;
+    for (command, size, removed) in [("solid.fillet", "radius", fillet_removed), ("solid.chamfer", "distance", chamfer_removed)] {
+        for clear_body in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 10, "name": "Extrude1", "body_name": "Body1"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S2"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [140, 30]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S2", "distance": 10, "operation": "new", "name": "Extrude2", "body_name": "Body2"}));
+            run(&mut s, command, json!({"edges": [[40, 15, 10]], size: 2, "name": "Blend"}));
+            if clear_body {
+                let bid = id(&s, "Blend");
+                match &mut s.doc_mut().feature_mut(bid).unwrap().kind {
+                    solidcraft_doc::FeatureKind::Fillet { body, .. } | solidcraft_doc::FeatureKind::Chamfer { body, .. } => *body = None,
+                    other => panic!("unexpected feature kind: {other:?}"),
+                }
+                s.refresh();
+            }
+            assert_eq!(error(&s, "Blend"), None, "{command} clear_body={clear_body}");
+            assert_eq!(warning(&s, "Blend"), None, "{command} clear_body={clear_body}");
+            assert!(has_volume(&s, "Body1", 12000.0 - removed), "{command}: {}", volume_of(&s, "Body1"));
+            assert!(has_volume(&s, "Body2", 12000.0), "{command}: {}", volume_of(&s, "Body2"));
+
+            // Suppressing Extrude1 leaves Blend failing with a suppressed-maker error (not Reselect)
+            // and must never touch Body2.
+            run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": true}));
+            let suppressed_err = error(&s, "Blend").unwrap_or_default();
+            assert!(
+                suppressed_err.contains("Extrude1") && suppressed_err.contains("suppressed"),
+                "{command} clear_body={clear_body}: {suppressed_err}"
+            );
+            assert!(reselect(&s, "Blend").is_none(), "{command} clear_body={clear_body}: suppressed maker must not ask to reselect");
+            assert!(has_volume(&s, "Body2", 12000.0), "{command} jumped onto Body2: {}", volume_of(&s, "Body2"));
+            assert!(solid_at(&s, [139.9, 15.0, 9.9]), "{command} blended Body2's edge");
+
+            // Cold rebuild matches incremental state.
+            let mut cold = Session::new(solidcraft_doc::Document::clone(&s.doc));
+            cold.model.no_cache = true;
+            cold.refresh();
+            assert_eq!(error(&cold, "Blend"), error(&s, "Blend"), "cold {command}");
+            assert!(has_volume(&cold, "Body2", 12000.0), "cold {command}");
+
+            // Unsuppressing Extrude1 restores the exact original blend with no error or warning.
+            run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": false}));
+            assert_eq!(error(&s, "Blend"), None, "unsuppressed {command}");
+            assert_eq!(warning(&s, "Blend"), None, "unsuppressed {command}");
+            assert!(has_volume(&s, "Body1", 12000.0 - removed), "unsuppressed {command}: {}", volume_of(&s, "Body1"));
+            assert!(has_volume(&s, "Body2", 12000.0), "unsuppressed {command}: {}", volume_of(&s, "Body2"));
+
+            // Transitioning from suppressed -> deleted invalidates any cached state and errors clearly.
+            run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": true}));
+            assert!(error(&s, "Blend").as_deref().is_some_and(|e| e.contains("suppressed")));
+            run(&mut s, "timeline.delete", json!({"features": ["Extrude1"]}));
+            let err = error(&s, "Blend").expect("deleted upstream maker must error");
+            if clear_body {
+                assert!(reselect(&s, "Blend").is_some(), "{command}: expected reselect, got {err}");
+            } else {
+                assert!(err.contains("unknown body `Body1`"), "{command}: {err}");
+            }
+            assert!(has_volume(&s, "Body2", 12000.0), "{command} deleted maker jumped onto Body2: {}", volume_of(&s, "Body2"));
+        }
+    }
+}
+
+/// An unnamed single-body fillet saved without edge names, edge refs, or an explicit body keeps
+/// following the moved edge via the unique-nearest fallback (with a warning) when the sole box is
+/// resized so the pick lies more than 5% off the edge.
+#[test]
+fn single_body_unnamed_fillet_follows_moved_edge_after_resize_with_warning() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": "len", "width": 30, "height": 10, "name": "Box1", "body_name": "Body1"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10]], "radius": 2, "name": "Round"}));
+    let fid = id(&s, "Round");
+    {
+        let f = s.doc_mut().feature_mut(fid).unwrap();
+        f.edge_names.clear();
+        f.edge_refs.clear();
+        if let solidcraft_doc::FeatureKind::Fillet { body, .. } = &mut f.kind {
+            *body = None;
+        }
+    }
+    s.refresh();
+    let strip = (4.0 - std::f64::consts::PI) * 30.0;
+    assert_eq!(error(&s, "Round"), None);
+    assert_eq!(warning(&s, "Round"), None);
+    assert!(has_volume(&s, "Body1", 12000.0 - strip), "{}", volume_of(&s, "Body1"));
+
+    // Resize so the saved pick at x=40 is 6 mm off the moved edge at x=34 (> 5% of the ~46.4 mm
+    // body diagonal, so outside pick reach) while remaining uniquely nearest within 0.25 * size.
+    change(&mut s, "len", "34 mm");
+    assert_eq!(error(&s, "Round"), None);
+    let warn = warning(&s, "Round").unwrap_or_default();
+    assert!(warn.contains("re-found on the nearest edge"), "{warn}");
+    assert!(has_volume(&s, "Body1", 34.0 * 30.0 * 10.0 - strip), "{}", volume_of(&s, "Body1"));
+    assert!(!solid_at(&s, [33.9, 15.0, 9.9]), "fillet must land on the moved x=34 top edge");
+    assert!(solid_at(&s, [0.1, 15.0, 9.9]), "opposite top edge must stay sharp");
+}
+
+/// #4341: an unnamed legacy Fillet or Chamfer (empty `edge_names`, `body: None`) must neither
+/// remap its bounding box onto an unrelated body when its original body disappears nor jump onto
+/// an unrelated nearby edge on the same body when the picked edge is gone.
+#[test]
+fn unnamed_blend_never_jumps_to_another_body_or_unrelated_edge() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": "len", "width": 30, "height": 10, "name": "Extrude1", "body_name": "Body1"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [100, 0, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "name": "Extrude2", "body_name": "Body2"}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [[40, 15, 10]], "distance": 2, "name": "Bevel"}));
+    let bid = id(&s, "Bevel");
+    {
+        let f = s.doc_mut().feature_mut(bid).unwrap();
+        f.edge_names.clear();
+        if let solidcraft_doc::FeatureKind::Chamfer { body, .. } = &mut f.kind {
+            *body = None;
+        }
+    }
+    s.refresh();
+    assert_eq!(error(&s, "Bevel"), None);
+    assert!(has_volume(&s, "Body1", 12000.0 - 60.0));
+    assert!(has_volume(&s, "Body2", 12000.0));
+
+    // Suppressing Extrude1 leaves only Body2: EdgeRef must NOT remap onto Body2.
+    run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": true}));
+    assert!(error(&s, "Bevel").is_some(), "unnamed chamfer with Body1 gone must fail cleanly");
+    assert!(has_volume(&s, "Body2", 12000.0), "unnamed chamfer jumped to Body2: {}", volume_of(&s, "Body2"));
+
+    // Restore Extrude1, drop edge_refs, and shrink Body1 so the picked point is 6 mm off the
+    // nearest edge (within the old 0.25 * size jump radius): must refuse instead of chamfering x=34.
+    run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": false}));
+    s.doc_mut().feature_mut(bid).unwrap().edge_refs.clear();
+    change(&mut s, "len", "34 mm");
+    assert!(error(&s, "Bevel").is_some(), "disappeared edge must fail cleanly instead of jumping");
+    assert!(has_volume(&s, "Body1", 34.0 * 30.0 * 10.0), "chamfer jumped to another edge on Body1: {}", volume_of(&s, "Body1"));
+    assert!(has_volume(&s, "Body2", 12000.0));
+}
+
+/// #4341: suppressing an upstream joined feature on the same body leaves a Fillet/Chamfer on its
+/// edges failing with a suppressed-feature diagnostic (leaving the base body untouched and
+/// distinct from `Reselect`), recovers cleanly on unsuppress, and transitions to `Reselect` when
+/// the maker feature is deleted instead.
+#[test]
+fn suppressed_vs_deleted_joined_maker_on_same_body_is_distinct_and_recovers() {
+    let fillet_removed = (1.0 - std::f64::consts::FRAC_PI_4) * 10.0;
+    let chamfer_removed = 0.5 * 10.0;
+    for (command, size, removed) in [("solid.fillet", "radius", fillet_removed), ("solid.chamfer", "distance", chamfer_removed)] {
+        let mut s = Session::default();
+        block(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "BossSketch"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [15, 10], "p1": [25, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "BossSketch", "distance": 5, "operation": "join", "name": "Boss"}));
+        run(&mut s, command, json!({"edges": [[25, 15, 15]], size: 1, "name": "Blend", "tangent_chain": false}));
+        assert_eq!(error(&s, "Blend"), None, "{command}");
+        assert!(has_volume(&s, "Body1", 12500.0 - removed), "{command}: {}", volume_of(&s, "Body1"));
+
+        // Suppress Boss: Body1 stays at 12000 mm³, Blend fails naming suppressed Boss (not Reselect).
+        run(&mut s, "timeline.suppress", json!({"feature": "Boss", "suppressed": true}));
+        let suppressed_err = error(&s, "Blend").unwrap_or_default();
+        assert!(suppressed_err.contains("Boss") && suppressed_err.contains("suppressed"), "{command}: {suppressed_err}");
+        assert!(reselect(&s, "Blend").is_none(), "suppressed {command} must not ask to reselect");
+        assert!(has_volume(&s, "Body1", 12000.0), "suppressed {command} touched Body1: {}", volume_of(&s, "Body1"));
+
+        // Unsuppress Boss: Blend resolves the original edge again.
+        run(&mut s, "timeline.suppress", json!({"feature": "Boss", "suppressed": false}));
+        assert_eq!(error(&s, "Blend"), None, "unsuppressed {command}");
+        assert_eq!(warning(&s, "Blend"), None, "unsuppressed {command}");
+        assert!(has_volume(&s, "Body1", 12500.0 - removed), "unsuppressed {command}: {}", volume_of(&s, "Body1"));
+
+        // Suppress then delete Boss: must switch cleanly from suppressed error to Reselect error.
+        run(&mut s, "timeline.suppress", json!({"feature": "Boss", "suppressed": true}));
+        assert!(error(&s, "Blend").as_deref().is_some_and(|e| e.contains("suppressed")));
+        run(&mut s, "timeline.delete", json!({"features": ["Boss"]}));
+        assert!(reselect(&s, "Blend").is_some(), "deleted {command}: {:?}", error(&s, "Blend"));
+        assert!(has_volume(&s, "Body1", 12000.0), "deleted {command} touched Body1: {}", volume_of(&s, "Body1"));
+    }
+}
+
+/// #4341: a single Fillet spanning two bodies skips the edge whose maker is suppressed (with a
+/// warning) while keeping only the surviving body's own edge rounded, never jumping the skipped
+/// edge onto the surviving body.
+#[test]
+fn multi_body_blend_skips_suppressed_body_without_jumping_to_surviving_body() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 10, "name": "Extrude1", "body_name": "Body1"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S2"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [140, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S2", "distance": 10, "operation": "new", "name": "Extrude2", "body_name": "Body2"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10], [140, 15, 10]], "radius": 2, "name": "Both"}));
+    let strip = (4.0 - std::f64::consts::PI) * 30.0;
+    assert_eq!(error(&s, "Both"), None);
+    assert!(has_volume(&s, "Body1", 12000.0 - strip));
+    assert!(has_volume(&s, "Body2", 12000.0 - strip));
+
+    run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": true}));
+    assert_eq!(error(&s, "Both"), None);
+    let warn = warning(&s, "Both").unwrap_or_default();
+    assert!(warn.contains("Extrude1") && warn.contains("suppressed"), "{warn}");
+    assert!(has_volume(&s, "Body2", 12000.0 - strip), "Body2 must keep only its own rounded edge: {}", volume_of(&s, "Body2"));
+    assert!(solid_at(&s, [100.1, 15.0, 9.9]), "Body2's opposite top edge must stay sharp");
+
+    run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": false}));
+    assert_eq!(error(&s, "Both"), None);
+    assert_eq!(warning(&s, "Both"), None);
+    assert!(has_volume(&s, "Body1", 12000.0 - strip));
+    assert!(has_volume(&s, "Body2", 12000.0 - strip));
 }

@@ -4,7 +4,7 @@
 //! and the planar angle and curve helpers placement reads. Every value is plain numbers or the
 //! record's (`solidcore_record`), so the application holds no kernel type.
 
-use solidcore_record::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::Backend;
 
@@ -15,6 +15,44 @@ pub type Matrix = [[f64; 4]; 4];
 /// A quad offset from its own plane on both sides: its unit normal, its corners moved along the
 /// normal and its corners moved against it ([`Affine::offset_quad`]).
 pub type OffsetQuad = ([f64; 3], [[f64; 3]; 4], [[f64; 3]; 4]);
+
+/// Where a closed loop lies against another ([`Affine::loop_placement`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopPlacement {
+    /// Farther than the distance from the other loop everywhere, and held by it.
+    Inside,
+    /// Farther than the distance from the other loop everywhere, and not held by it.
+    Outside,
+    /// Along the other loop everywhere, within the distance.
+    Coincident,
+    /// Within the distance of the other loop in places, but not along it everywhere.
+    Crossing,
+}
+
+/// A loop's signed area (positive counter-clockwise) and a proved bound on its rounding
+/// ([`Affine::loop_signed_area`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignedArea {
+    /// The area as computed.
+    pub value: f64,
+    /// The bound on its error.
+    pub bound: f64,
+}
+
+impl SignedArea {
+    /// Its sign when the bound decides it: `Some(true)` positive (counter-clockwise),
+    /// `Some(false)` negative, `None` when the area is within its bound of zero.
+    #[must_use]
+    pub fn sign(&self) -> Option<bool> {
+        if self.value > self.bound {
+            Some(true)
+        } else if self.value < -self.bound {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
 
 /// Numbers a placement call refuses, in the kernel's words: a number not finite, an axis of no
 /// length, a map that is not regular.
@@ -45,15 +83,39 @@ pub struct SquareFaceLevel {
 
 /// The placement maths of one kernel ([`crate::OpKind::Affine`]).
 pub trait Affine: Backend {
+    /// Signed volume scale of the linear part.
+    fn linear_determinant(&self, matrix: &Matrix) -> f64;
+    /// Unit direction with the input sense; none for a zero or non-finite direction.
+    fn directed_unit(&self, axis: [f64; 3]) -> Option<[f64; 3]>;
+    /// Point displaced by `by`, in the same frame.
+    fn translated_point(&self, point: [f64; 3], by: [f64; 3]) -> [f64; 3];
+    /// Axis and radians after applying the first turn, then the world-space turn.
+    fn compose_turn(&self, first: [f64; 3], radians: f64, world: [f64; 3], turn: f64) -> Option<([f64; 3], f64)>;
+    /// The move by `by`.
+    fn translation(&self, by: [f64; 3]) -> Result<Matrix, AffineRefused>;
     /// The turn by `angle` radians, right-handed about `axis` (any length but none), about the
     /// line through `point` along it.
     fn rotation(&self, point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix, AffineRefused>;
+    /// The uniform scale by `factor`, keeping `center` in place.
+    fn scaling(&self, center: [f64; 3], factor: f64) -> Result<Matrix, AffineRefused>;
     /// `first`, then `second`: steps stacked into one map.
     fn then(&self, first: &Matrix, second: &Matrix) -> Result<Matrix, AffineRefused>;
     /// The map that undoes `matrix`.
     fn inverse(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused>;
+    /// The map that undoes `matrix` by the kernel's own inversion, without [`Affine::inverse`]'s
+    /// check that the map is regular first: a nearly singular map the inversion accepts is inverted.
+    fn inverse_unchecked(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused>;
+    /// The solution of `A x = right` for a banded `size` by `size` matrix of half-width `band`
+    /// (`rows`: `size` rows of `2 * band + 1` numbers, row `i` holding `A[i][j]` at `j - i + band`,
+    /// the cells outside the matrix ignored), by LU decomposition. The equations are scaled so
+    /// that the kernel's least pivot stands for the share `least_pivot` of the largest diagonal
+    /// number, and every pivot must be at least that and positive. `None` for no unknowns, a number
+    /// not finite, sizes that disagree, or a matrix not positive definite to within that share.
+    fn solve_banded(&self, size: usize, band: usize, rows: &[f64], right: &[f64], least_pivot: f64) -> Option<Vec<f64>>;
     /// `point` under `matrix`.
     fn apply_point(&self, matrix: &Matrix, point: [f64; 3]) -> [f64; 3];
+    /// The translation that brings `from` to `to`.
+    fn translation_between(&self, from: [f64; 3], to: [f64; 3]) -> Result<Matrix, AffineRefused>;
     /// Whether `matrix` is a rotation or reflection and a translation, with the axis and
     /// homogeneous-entry tolerances given. A map not finite, or a tolerance not valid, is not.
     fn is_rigid(&self, matrix: &Matrix, axis_tol: f64, affine_tol: f64) -> bool;
@@ -112,6 +174,19 @@ pub trait Affine: Backend {
     /// already holds it comes back unchanged. The new origin and axes; `None` for a number not
     /// finite or a line square to the plane.
     fn plane_onto_line(&self, origin: [f64; 3], x: [f64; 3], y: [f64; 3], at: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], [[f64; 3]; 2])>;
+    /// The opposite corner of an axis-aligned rectangle from its anchor `a` and cursor `h`.
+    /// Width and height are full side lengths, also when `centered`. A square uses the larger
+    /// cursor extent or one supplied size; two sizes override it. `None` for invalid sizes,
+    /// non-finite or overflowing numbers, or a collapsed square. A normal rectangle may have
+    /// a collapsed extent during placement.
+    fn rectangle_corner(&self, a: [f64; 2], h: [f64; 2], centered: bool, square: bool, width: Option<f64>, height: Option<f64>) -> Option<[f64; 2]>;
+    /// A rectangle's base length and signed perpendicular cursor height. A zero height is
+    /// valid; a zero base, non-finite input or overflowing arithmetic returns `None`.
+    fn rectangle_three_point_dimensions(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Option<(f64, f64)>;
+    /// The corners `[a, b, far_from_b, far_from_a]` on an edge and the cursor's side. A square
+    /// keeps the first edge's length; otherwise the cursor sets the perpendicular height.
+    /// A cursor on the edge chooses its left for a square. `None` for collapsed or bad geometry.
+    fn rectangle_three_point(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2], square: bool) -> Option<[[f64; 2]; 4]>;
     /// How a rectangle `aspect` times as high as wide fits a frame pinned at `bl`, `br` and `tl`:
     /// its width, and whether the frame stretches it. `None` for no area.
     fn fit_aspect(&self, bl: [f64; 3], br: [f64; 3], tl: [f64; 3], aspect: f64) -> Option<(f64, bool)>;
@@ -146,10 +221,41 @@ pub trait Affine: Backend {
     /// Whether `lp` holds `p` by the even-odd rule, decided exactly: `None` when `p` is on the
     /// loop or within rounding of it.
     fn loop_holds(&self, lp: &Loop2, p: Vec2) -> Option<bool>;
+    /// Where the closed loop `a` lies against `b` (both in one frame), two loops within `tol`
+    /// of each other counting as meeting. `None` for a loop with a segment other than a line
+    /// or an arc, an empty loop, a `tol` that is not positive and finite, or a placement the
+    /// kernel cannot decide.
+    fn loop_placement(&self, a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement>;
+    /// The signed area of the closed loop `lp` with a proved bound on its rounding. A malformed
+    /// segment is refused, in the kernel's words.
+    fn loop_signed_area(&self, lp: &Loop2) -> Result<SignedArea, AffineRefused>;
+    /// The point a fraction `t` of the way along `seg`'s parameter (an arc's angle, a Bézier's
+    /// own parameter), as the kernel evaluates the segment: a point that is no number for a
+    /// malformed segment.
+    fn segment_point(&self, seg: &Seg2, t: f64) -> Vec2;
+    /// Whether the closed loop `lp` of lines and arcs crosses or touches itself anywhere but
+    /// where its neighbouring pieces join, pieces within `tol` counting as meeting. `None` for a
+    /// loop with another kind of segment or a `tol` that is not positive and finite.
+    fn loop_crosses_itself(&self, lp: &Loop2, tol: f64) -> Option<bool>;
+    /// The parameters along the segment from `a` to `b` (0 at `a`, 1 at `b`) of those of
+    /// `points` that lie on it within `tol`, in order along it.
+    fn points_along_segment(&self, a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<f64>;
+    /// How far `region` reaches along the unit `d`: its least and greatest coordinates along
+    /// it, each within `eps`. `None` for a `d` that is not of unit length, an `eps` that is
+    /// not positive and finite, or a malformed region.
+    fn region_extent_along(&self, region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)>;
     /// How far `p` is from `seg`, exactly, for a line or a circular arc: the foot clamped to a
     /// line's ends; on an arc the radial distance where `p` is within its angles, else the
     /// distance to the nearer end. `None` for a free-form segment or a point that is no number.
     fn segment_distance(&self, seg: &Seg2, p: Vec2) -> Option<f64>;
+    /// The points where the lines or circles carrying `a` and `b` cross: none for parallel
+    /// lines or circles that miss, two for a line through a circle or two circles that meet in
+    /// two places.
+    fn segment_crossings(&self, a: &Seg2, b: &Seg2) -> Vec<Vec2>;
+    /// The least distance between the closed loops `a` and `b` (in one frame): zero where they
+    /// cross or touch within `tolerance`. `None` for a loop of other than lines and arcs, an
+    /// empty or oversized loop, or a `tolerance` that is not positive and finite.
+    fn loop_distance(&self, a: &Loop2, b: &Loop2, tolerance: f64) -> Option<f64>;
     /// Whether the circles `a` and `b` (centre and radius) are one hole: their centres and their
     /// radii each less than `tol` apart.
     fn same_circle(&self, a: (Vec2, f64), b: (Vec2, f64), tol: f64) -> bool;

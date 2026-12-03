@@ -33,7 +33,10 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::kernel::Kernel;
 use solidcore::surface::face_surface::face_surface;
-use solidcore::surface::procedural_blend::convert::adopt_definitions;
+use solidcore::surface::procedural_blend::convert::{
+    adopt_definitions, adopt_unchecked_definitions,
+};
+use solidcore::surface::procedural_sweep::record::adopt_sweeps;
 use solidcore::topology::brep::enclosing::put_enclosing_shells_first;
 use solidcore::topology::brep::p10::{
     heal_made, make_topology_from_data, MakeTopologyOptions, TopologyEnv, HEALER_VERSION,
@@ -221,7 +224,29 @@ pub fn to_kernel(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<(Brep, Or
 ///
 /// As [`to_kernel`], except for the healer's changes.
 pub fn to_kernel_body(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<Brep> {
-    build(k, record, trusted, &[]).map(|(b, _)| b)
+    build(k, record, trusted, &[], &[]).map(|(b, _)| b)
+}
+
+/// [`to_kernel`] of a record whose blend faces `unchecked` (record face indices, sorted) were
+/// built with "Certify geometry" off: their definitions are adopted with their stated bounds,
+/// marked, never refused (`adopt_unchecked_definitions`); every other face as [`to_kernel`]
+/// adopts it.
+///
+/// # Errors
+///
+/// As [`to_kernel`]; [`Unsupported::Invalid`] for `unchecked` not sorted.
+pub fn to_kernel_unchecked(
+    k: &mut Kernel,
+    record: &r::Brep,
+    trusted: bool,
+    unchecked: &[usize],
+) -> R<(Brep, Order)> {
+    match build(k, record, trusted, &[], unchecked)? {
+        (b, Some(order)) => Ok((b, order)),
+        (_, None) => Err(Unsupported::NotYet(
+            "the healer changed the record's topology, so its record order is not known",
+        )),
+    }
 }
 
 /// [`to_kernel`], the uses `bare` names (each `(face, loop, position)`, sorted) going without
@@ -239,7 +264,7 @@ pub fn to_kernel_with_bare_uses(
     trusted: bool,
     bare: &[(u32, u32, u32)],
 ) -> R<(Brep, Order)> {
-    match build(k, record, trusted, bare)? {
+    match build(k, record, trusted, bare, &[])? {
         (b, Some(order)) => Ok((b, order)),
         (_, None) => Err(Unsupported::NotYet(
             "the healer changed the record's topology, so its record order is not known",
@@ -258,12 +283,16 @@ fn build(
     record: &r::Brep,
     trusted: bool,
     bare: &[(u32, u32, u32)],
+    unchecked: &[usize],
 ) -> R<(Brep, Option<Order>)> {
     record
         .validate_built()
         .map_err(|e| Unsupported::Invalid(e.0))?;
     if !bare.is_sorted() {
         return Err(Unsupported::Invalid("bare uses not sorted"));
+    }
+    if !unchecked.is_sorted() {
+        return Err(Unsupported::Invalid("unchecked faces not sorted"));
     }
     let mut data = data(k, record, bare)?;
     data.set_healer_version(if trusted {
@@ -298,7 +327,7 @@ fn build(
         vertices: b.vertex_list().to_vec(),
         split_edges: 0,
     };
-    adopt(k, &mut b, record, &order.faces)?;
+    adopt(k, &mut b, record, &order.faces, unchecked)?;
     turn_backward_faces(k, &mut b, record, &order.faces)?;
     if (order.faces.len(), order.edges.len(), order.vertices.len())
         != (
@@ -583,10 +612,10 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
     // Faces, their loops and edgeuses.
     let mut eu = 0u64;
     for (fi, f) in rec.faces.iter().enumerate() {
-        // A blend face is built on its net, its NURBS form; its definition is given back once
-        // the body is built ([`adopt`]).
+        // A blend or sweep face is built on its net, its NURBS form; a blend's definition is
+        // given back once the body is built ([`adopt`]).
         let made = match (&f.surface, &f.nurbs) {
-            (r::Surface::Blend { .. }, Some(net)) => {
+            (r::Surface::Blend { .. } | r::Surface::Sweep { .. }, Some(net)) => {
                 face_surface(k, &crate::surface(net)?, None, f.domain, &[])?
             }
             _ => face_surface(
@@ -771,19 +800,55 @@ fn own_tolerances(d: &mut BrepData, rec: &r::Brep, zone: f64) -> R<()> {
 /// Give the record's blend faces their definitions back on the body built from it: each face's
 /// surface, its net, becomes the blend its definition makes, the net certified against it again
 /// ([`adopt_definitions`]); a net its definition does not certify refuses the record. `faces` are
-/// the body's faces in the record's order.
-fn adopt(k: &Kernel, b: &mut Brep, record: &r::Brep, faces: &[FaceId]) -> R<()> {
+/// the body's faces in the record's order; the blend faces `unchecked` names (record indices,
+/// sorted) were built with "Certify geometry" off, and are adopted unproved and marked
+/// (`adopt_unchecked_definitions`).
+fn adopt(
+    k: &Kernel,
+    b: &mut Brep,
+    record: &r::Brep,
+    faces: &[FaceId],
+    unchecked: &[usize],
+) -> R<()> {
     let mut definitions = Vec::new();
+    let mut marked = Vec::new();
     for (i, f) in record.faces.iter().enumerate() {
         if let r::Surface::Blend { definition } = &f.surface {
             let face = *faces
                 .get(i)
                 .ok_or(Unsupported::Invalid("a face the body does not have"))?;
-            definitions.push((face, crate::blend::blend(definition)));
+            let made = (face, crate::blend::blend(definition));
+            if unchecked.binary_search(&i).is_ok() {
+                marked.push(made);
+            } else {
+                definitions.push(made);
+            }
         }
     }
     if !definitions.is_empty() {
         adopt_definitions(k, b, &notify_ref, &definitions)?;
+    }
+    if !marked.is_empty() {
+        adopt_unchecked_definitions(k, b, &notify_ref, &marked)?;
+    }
+    // A screw-swept wall's net carries its definition again as its label, which no evaluation
+    // reads: the kernel works on the net as before. A face whose net it does not describe keeps
+    // its net alone ([`adopt_sweeps`]).
+    let mut sweeps = Vec::new();
+    for (i, f) in record.faces.iter().enumerate() {
+        let r::Surface::Sweep { definition } = &f.surface else {
+            continue;
+        };
+        let Some(sweep) = crate::sweep::sweep(definition) else {
+            continue;
+        };
+        let face = *faces
+            .get(i)
+            .ok_or(Unsupported::Invalid("a face the body does not have"))?;
+        sweeps.push((face, sweep));
+    }
+    if !sweeps.is_empty() {
+        adopt_sweeps(k, b, &sweeps)?;
     }
     Ok(())
 }
