@@ -1474,8 +1474,8 @@ fn hostile_params_never_panic() {
     let _turn = mesh_convert::CHOSEN_PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _reset = mesh_convert::MadeUp;
     *crate::slicers::TEST_DETECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
-    // Keys a command without a contract may read: its parameter text doesn't say exactly.
-    let keys_without_contract = [
+    // The keys of a command without a contract: its parameter text doesn't say exactly which it reads.
+    let keys = [
         "a",
         "add",
         "anchor",
@@ -1663,7 +1663,7 @@ fn hostile_params_never_panic() {
         .map(|spec| {
             let keys: Vec<String> = match spec.contract {
                 Some(contract) => contract.allowed_keys().iter().cloned().chain(UNKNOWN_KEYS.iter().map(|k| k.to_string())).collect(),
-                None => keys_without_contract.iter().map(|k| k.to_string()).collect(),
+                None => keys.iter().map(|k| k.to_string()).collect(),
             };
             (spec.id, keys)
         })
@@ -1676,7 +1676,7 @@ fn hostile_params_never_panic() {
             .map(|_| {
                 scope.spawn(|| {
                     let mut internal = Vec::new();
-                    while let Some((id, keys)) = commands.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    while let Some((id, own_keys)) = commands.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                         let id = *id;
                         // A model with a sketch, a body and an active sketch, so most commands get far.
                         // Built once per command and copied for each call: SMLib serialises every
@@ -1693,7 +1693,7 @@ fn hostile_params_never_panic() {
                         let _ = start.execute("sketch.create", &json!({"plane": "XY"}));
                         let _ = start.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [5, 5]}));
                         for v in hostile_values() {
-                            for k in keys {
+                            for k in own_keys {
                                 let k = k.as_str();
                                 if k == "path"
                                     && (id.starts_with("parameters.")
