@@ -10677,6 +10677,20 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A right click while the middle button is held is the preset's middle + right chord (NX's
         // pan, #22063), not a click of its own.
         let chord = ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some();
+        // A pen's right-click opens the pen wheel as it presses, so a flick can pick on release.
+        let pen_wheel = crate::pen_wheel::wants(app);
+        if pen_wheel
+            && resp.hovered()
+            && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
+            && !crate::mouse_gesture::took_press(app)
+            && !chord
+            && app.tool.is_none()
+            && app.dialog.is_none()
+            && !(picks_joint_glyphs(app)
+                && crate::dialogs_assembly::joint_glyph_at(&crate::dialogs_assembly::joint_glyph_plan(app, &proj), p).is_some())
+        {
+            crate::pen_wheel::open(app, p, held_mods, true);
+        }
         if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord {
             if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
@@ -10695,7 +10709,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         pick_joint_glyph(app, id, false, false);
                     }
                     crate::context_menu::open_for(app, p, crate::context_menu::Target::Joint { id });
-                } else {
+                } else if !pen_wheel {
                     crate::context_menu::open(app, p, held_mods);
                 }
             } else if crate::dialogs_frame::open_menu(app, p) {

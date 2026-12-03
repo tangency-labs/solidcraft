@@ -8,6 +8,8 @@
 macro_rules! pen_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// A pen's right-click in the view opens the pen wheel (on) or the menu a mouse gets (off).
+            pen_wheel: bool = true, PAGE_PEN;
             /// Web app Pencil mode: pen taps toggle items and a pen double-tap takes the whole body or
             /// sketch; finger touches in the view only navigate, and a finger double-tap on a flat face
             /// starts a sketch on it. Off (the default): pens and fingers act as the mouse does.

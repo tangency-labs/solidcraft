@@ -1826,12 +1826,12 @@ fn ui_menu(app: &mut SolveApp, menu: params::Menu) -> Outcome {
             crate::context_menu::close(app);
             ok(json!({"open": false}))
         }
-        params::Menu::Open { at, target } => {
+        params::Menu::Open { at, target, pen } => {
             // A right-click opens a menu only on something that is there.
             if let Err(e) = crate::context_menu::check_target(app, &target) {
                 return err(e);
             }
-            crate::context_menu::request_open(app, at.0, target);
+            crate::context_menu::request_open(app, at.0, target, pen);
             ok(json!({"pending": true}))
         }
         params::Menu::Describe => ok(crate::context_menu::describe(app)),

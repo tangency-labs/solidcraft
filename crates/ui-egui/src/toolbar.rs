@@ -3117,7 +3117,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         app.escape_owner = Some(crate::EscapeOwner::Overlay);
         return;
     }
-    // Select Other is above the underlying editor and has first refusal.
+    // Select Other is above the underlying editor and has first refusal, and so is the pen wheel.
+    if crate::pen_wheel::is_open(app) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        crate::context_menu::close(app);
+        app.esc_handled = true;
+        app.escape_owner = Some(crate::EscapeOwner::Overlay);
+        app.last_escape = None;
+        return;
+    }
     if crate::select_other::is_open(app) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         crate::select_other::close(app);
         app.esc_handled = true;

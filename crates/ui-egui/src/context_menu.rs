@@ -257,8 +257,11 @@ pub struct MenuState {
     pub target: Target,
     /// The radial ring is shown (viewport menus).
     pub radial: bool,
-    /// `ui.menu` asked to open at a point once the pointer got there.
-    pending: Option<(Pos2, Target)>,
+    /// The viewport menu shows as the pen wheel (a pen's right-click).
+    pub(crate) wheel: Option<crate::pen_wheel::Wheel>,
+    /// `ui.menu` asked to open at a point once the pointer got there, as a pen's right-click when
+    /// the flag is set.
+    pending: Option<(Pos2, Target, bool)>,
     /// An inline rename in progress.
     pub rename: Option<Rename>,
     /// The Custom Opacity card, asking for a percentage.
@@ -3879,6 +3882,7 @@ pub fn dismiss_if_browser_took(app: &mut SolveApp) {
 
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
     app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu;
+    app.menu.wheel = None;
     app.menu.target = target;
     app.menu.opener = None;
     app.menu.shown = false;
@@ -3956,6 +3960,7 @@ pub fn open_from(app: &SolveApp, opener: Rect, target: &Target) -> bool {
 
 pub fn close(app: &mut SolveApp) {
     app.viewport.context_menu = None;
+    app.menu.wheel = None;
     app.menu.ink_sketch = None;
     app.menu.profile_sketch = None;
     app.menu.opener = None;
@@ -3963,10 +3968,11 @@ pub fn close(app: &mut SolveApp) {
 }
 
 /// Open the menu at a point for automation: the pointer moves there first so what is under it
-/// counts, then the menu opens on a later frame.
-pub fn request_open(app: &mut SolveApp, at: Pos2, target: Target) {
+/// counts, then the menu opens on a later frame. `pen`: as a pen's right-click, so the view's
+/// menu opens as the pen wheel.
+pub fn request_open(app: &mut SolveApp, at: Pos2, target: Target, pen: bool) {
     app.synthetic.push(egui::Event::PointerMoved(at));
-    app.menu.pending = Some((at, target));
+    app.menu.pending = Some((at, target, pen));
 }
 
 /// What a right-click can open a menu on is there (for `ui.menu`'s `target`): a body, feature,
@@ -4088,6 +4094,7 @@ pub fn describe(app: &SolveApp) -> Value {
         "at": [at.x, at.y],
         "target": app.menu.target,
         "radial": describe_items(radial),
+        "wheel": app.menu.wheel.is_some(),
         "items": describe_items(rows),
         // A rename begun in another design is given up at the next frame; never reported for this one.
         "rename": app.menu.rename.as_ref().filter(|r| r.session == app.session.uid).map(|r| r.text.clone()),
@@ -4144,11 +4151,16 @@ fn list_place(center: Pos2, height: f32, screen: Rect) -> Pos2 {
 /// Show the open menu, the rename box and the Properties window.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     dismiss_if_browser_took(app);
-    if let Some((at, target)) = app.menu.pending.clone()
+    if let Some((at, target, pen)) = app.menu.pending.clone()
         && app.synthetic.is_empty()
     {
         app.menu.pending = None;
-        if target == Target::Viewport { open(app, at, crate::tool_modifiers::Held::default()) } else { open_for(app, at, target) }
+        let held = crate::tool_modifiers::Held::default();
+        match target {
+            Target::Viewport if pen && app.preferences.pen_wheel => crate::pen_wheel::open(app, at, held, false),
+            Target::Viewport => open(app, at, held),
+            target => open_for(app, at, target),
+        }
     }
     let marking = app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
     let can_start = app.tool.is_none()
@@ -4191,6 +4203,14 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
     let pointer = ctx.pointer_hover_pos();
     let just_opened = !std::mem::replace(&mut app.menu.shown, true);
     let id = egui::Id::unique("sc_context_menu");
+    if app.menu.wheel.is_some() {
+        if let Some(item) = crate::pen_wheel::show(app, ctx, at, &list) {
+            run_item(app, &item, at);
+        }
+        // More… shows the list from the next frame on.
+        app.menu.shown = false;
+        return;
+    }
     let output = if app.menu.radial {
         Menu::marking_popup(ctx, id, at, &list, &radial_items(app), just_opened)
     } else {
@@ -5100,6 +5120,93 @@ mod tests {
         assert_eq!(describe(&h.app)["radial"].as_array().unwrap().len(), DIRS);
         open_for(&mut h.app, pos2(point[0] as f32, point[1] as f32), Target::Origin);
         assert!(!h.app.menu.radial, "browser menus remain lists when radial menus are enabled");
+    }
+
+    /// A pen's right-click (here its barrel button set to Right-click) opens the view's menu as
+    /// the pen wheel on the press. Let go where it pressed and it stays for a tap; a tap on More
+    /// opens the usual list, a flick to More does too, and Esc closes the wheel. With the setting
+    /// on Menu, or from a mouse, the list opens as before.
+    #[test]
+    fn a_pen_right_click_opens_the_pen_wheel_and_a_mouse_keeps_the_menu() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use crate::pen_buttons::{PenButton, PenJob};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pen_buttons.insert(PenButton::Barrel, PenJob::RightClick);
+        h.settle();
+        let point = h.at(&json!({"world":[0,0,0]})).unwrap();
+        let at = pos2(point[0] as f32, point[1] as f32);
+        let input = |source: Source, phase: Phase, pos: Pos2, buttons: u16| {
+            let mut frame = PointerFrame::default();
+            frame.push(PointerEvent { buttons, on_canvas: true, ..PointerEvent::new(source, 1, phase, pos, 0.0) });
+            frame
+        };
+        let button = |button: egui::PointerButton, pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // The barrel pressed and let go in place: the platform reports it as the middle button.
+        let barrel = |h: &mut crate::scenario::Harness, to: Pos2| {
+            h.frame_with_input(
+                vec![egui::Event::PointerMoved(at), button(egui::PointerButton::Middle, at, true)],
+                input(Source::Pen, Phase::Down, at, 2),
+            );
+            assert!(crate::pen_wheel::is_open(&h.app) || !h.app.preferences.pen_wheel, "the wheel opens on the press");
+            h.frame_with_input(vec![egui::Event::PointerMoved(to)], input(Source::Pen, Phase::Move, to, 2));
+            h.frame_with_input(vec![button(egui::PointerButton::Middle, to, false)], input(Source::Pen, Phase::Up, to, 0));
+            h.frame();
+        };
+        let tap = |h: &mut crate::scenario::Harness, to: Pos2| {
+            h.frame_with_input(
+                vec![egui::Event::PointerMoved(to), button(egui::PointerButton::Primary, to, true)],
+                input(Source::Pen, Phase::Down, to, 1),
+            );
+            h.frame_with_input(vec![button(egui::PointerButton::Primary, to, false)], input(Source::Pen, Phase::Up, to, 0));
+            h.frame();
+        };
+
+        barrel(&mut h, at);
+        assert!(crate::pen_wheel::is_open(&h.app), "let go in place: the wheel stays for a tap");
+        assert_eq!(describe(&h.app)["wheel"], true);
+        let more = h.at(&json!({"handle": format!("radial:{}", crate::pen_wheel::MORE)})).unwrap();
+        let more = pos2(more[0] as f32, more[1] as f32);
+        tap(&mut h, more);
+        assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "More opens the list");
+        close(&mut h.app);
+        h.frame();
+
+        // A flick toward More and a release there opens the list too.
+        barrel(&mut h, more);
+        assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "a flick to More opens the list");
+        close(&mut h.app);
+        h.frame();
+
+        // Esc closes the wheel and leaves the selection alone.
+        barrel(&mut h, at);
+        assert!(crate::pen_wheel::is_open(&h.app));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(h.app.viewport.context_menu.is_none(), "Esc closes the wheel");
+
+        // A tap in the wheel's hole closes it.
+        barrel(&mut h, at);
+        let hole = Menu::marking_center(at, h.ctx.content_rect());
+        tap(&mut h, hole);
+        assert!(h.app.viewport.context_menu.is_none(), "a tap in the hole closes the wheel");
+
+        // Pen right-click opens: Menu.
+        h.app.preferences.pen_wheel = false;
+        barrel(&mut h, at);
+        assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "the setting on Menu opens the list");
+        close(&mut h.app);
+        h.frame();
+
+        // A mouse's right-click opens the list, whatever the setting.
+        h.app.preferences.pen_wheel = true;
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], input(Source::Mouse, Phase::Move, at, 0));
+        h.step(&json!({"click":point,"button":"right"})).unwrap();
+        assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "a mouse keeps the list");
     }
 
     /// #20011: in the browser, Firefox takes a Shift+right-click for itself: it opens its own

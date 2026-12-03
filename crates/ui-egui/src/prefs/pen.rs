@@ -57,6 +57,21 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Only the web app reads pens yet (docs/input-sources.md).
         #[cfg(target_arch = "wasm32")]
         super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_mode_tip"), &mut app.preferences.pencil_mode);
+        right_click(app, ui);
+    });
+}
+
+/// What a pen's right-click in the view opens: the pen wheel or the menu a mouse gets.
+fn right_click(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
+        ui_kit::row(ui, tr!(app, "prefs.pen.right_click_opens"), |ui| {
+            let mut selected = usize::from(!app.preferences.pen_wheel);
+            let options = [tr!(app, "prefs.pen.right_click_wheel"), tr!(app, "prefs.pen.right_click_menu")];
+            let response = ui_kit::segmented(ui, &mut selected, &options, Default::default());
+            if response {
+                app.preferences.pen_wheel = selected == 0;
+            }
+        });
     });
 }
 
