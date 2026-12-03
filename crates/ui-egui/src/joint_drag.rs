@@ -63,6 +63,9 @@ enum Frames {
     /// `pushed`: the drag's undo step is on top of the history (it went in with the first frame
     /// that moved).
     Applied { pushed: bool },
+    /// The part is shown apart by an exploded view ([`shown_apart`]): the press is held until the
+    /// release and nothing moves.
+    Held,
 }
 
 /// A drag whose frames are shown before the release applies the last.
@@ -156,8 +159,25 @@ fn on_the_design(app: &SolveApp) -> bool {
         || (s.active_component != 0 && s.active_occurrence_path.is_some())
 }
 
+/// Whether a shown exploded view moves the placements on `path` (its uncaptured move is the view's
+/// own). A drag takes the grabbed point with the design's placement and edits the design, while the
+/// part stays drawn where the view has it, so such a press moves nothing (#25873).
+fn shown_apart(app: &SolveApp, path: &[u64]) -> bool {
+    let s = &app.session;
+    path.iter().any(|id| s.exploded.get(id).is_some_and(|m| s.pending_moves.get(id) == Some(m)))
+}
+
+/// Hold the press on a part shown apart until the release: no part moves, and no box selection or
+/// Press Pull starts under it.
+fn hold(app: &mut SolveApp, occurrence: u64, path: Vec<u64>, at: Vec3, normal: Vec3) -> bool {
+    app.viewport.hover = None;
+    app.viewport.joint_drag = Some(Drag { occurrence, path, local: at, origin: at, normal, pivot: None, pointer: at, frames: Frames::Held });
+    true
+}
+
 /// Begin a drag on the part under `p` when joints place it and leave it free to move (it is
-/// neither grounded nor fixed to what is). True when one began.
+/// neither grounded nor fixed to what is). True when one began, or when the press is held on a
+/// part an exploded view shows apart.
 pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some((body, at)) = crate::occurrence_drag::grabbed_face(app, proj, p) else { return false };
     let s = &app.session;
@@ -171,6 +191,9 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
         };
         if path.last() != Some(&occurrence) || joints::motion_axes(&s.doc, &st, occurrence, &path).is_empty() {
             return false;
+        }
+        if shown_apart(app, &path) {
+            return hold(app, occurrence, path, at, proj.ray(p).1);
         }
         let Some(local) = s.doc.path_placement(&path).and_then(|(_, world)| mat_inverse(&world)).map(|inv| apply_point(&inv, at)) else {
             return false;
@@ -189,6 +212,9 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let sol = joints::solve(&s.doc, &s.model.state());
     if !sol.world.contains_key(&occurrence) || sol.dof.get(&occurrence).is_none_or(|d| *d == 0) {
         return false;
+    }
+    if shown_apart(app, &s.doc.occurrence_path(occurrence).unwrap_or_else(|| vec![occurrence])) {
+        return hold(app, occurrence, Vec::new(), at, proj.ray(p).1);
     }
     let Some(local) = mat_inverse(&joints::occurrence_world(&s.doc, occurrence)).map(|inv| apply_point(&inv, at)) else { return false };
     let normal = proj.ray(p).1;
@@ -243,7 +269,7 @@ pub(crate) fn pose_snapshot(app: &SolveApp, revision: u64) -> Option<(Option<&cr
 pub(crate) fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeMap<u64, Mat>)> {
     match &app.viewport.joint_drag.as_ref()?.frames {
         Frames::Shown(sh) => Some((&sh.design, &sh.world, &sh.pending)),
-        Frames::Applied { .. } => None,
+        Frames::Applied { .. } | Frames::Held => None,
     }
 }
 
@@ -312,10 +338,10 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     let (o, dir) = proj.ray(p);
     let facing = dir.dot(d.normal);
     let target = o + dir * ((d.origin - o).dot(d.normal) / facing);
-    if facing.abs() >= 1e-9 && target.is_finite() {
+    if facing.abs() >= 1e-9 && target.is_finite() && !matches!(d.frames, Frames::Held) {
         let world = match &d.frames {
             Frames::Shown(sh) => world_of(&sh.pose, d.occurrence, &d.path),
-            Frames::Applied { .. } => world_of(&app.session.doc, d.occurrence, &d.path),
+            Frames::Applied { .. } | Frames::Held => world_of(&app.session.doc, d.occurrence, &d.path),
         };
         let aimed = aim(&d, &world, target);
         if d.pivot.is_some() {
@@ -325,6 +351,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
             match &mut d.frames {
                 Frames::Shown(sh) => show(app, d.occurrence, &d.path, d.local, sh, aimed),
                 Frames::Applied { pushed } => *pushed = apply(app, reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed), *pushed),
+                Frames::Held => {}
             }
         }
     }
@@ -656,7 +683,7 @@ mod tests {
     fn shown(h: &Harness) -> Option<&super::Shown> {
         match &h.app.viewport.joint_drag.as_ref()?.frames {
             super::Frames::Shown(sh) => Some(sh),
-            super::Frames::Applied { .. } => None,
+            super::Frames::Applied { .. } | super::Frames::Held => None,
         }
     }
 
@@ -1219,6 +1246,50 @@ mod tests {
         let turned = drag_on_the_design(&mut h, end, a, b);
         assert!(turned.dist(Vec3::new(0.0, 55.0, 10.0)) < 0.5, "the arm turned a quarter round: {turned:?}");
         assert_eq!(h.app.session.pending_moves, pending, "the move shown stays");
+    }
+
+    /// The occurrence of the component `name`.
+    fn occurrence(h: &Harness, name: &str) -> u64 {
+        let doc = &h.app.session.doc;
+        doc.find_component(name).and_then(|c| doc.occurrence_of(c)).map(|o| o.id).expect("the occurrence")
+    }
+
+    /// #25873: the arm shown 30 mm apart by an exploded view. A drag would take the grabbed point
+    /// with the design's placement and turn the hinge by the wrong angle under an arm still drawn
+    /// apart, so the press is held until the release: nothing moves and nothing else starts.
+    #[test]
+    fn a_part_an_exploded_view_shows_apart_does_not_drag() {
+        let (mut h, end, _, _) = hinged_arm();
+        let arm = occurrence(&h, "Arm");
+        run(&mut h, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": arm, "translate": [30, 0, 0]}]}));
+        run(&mut h, "explode.show", json!({"view": "Apart"}));
+        h.frames(3);
+        let (doc, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let (a, b) = (screen(&mut h, end + Vec3::new(30.0, 0.0, 0.0)), screen(&mut h, Vec3::new(30.0, 55.0, 10.0)));
+        press_and_move(&mut h, a, b);
+        assert!(h.app.viewport.joint_drag.is_some(), "the press on the arm shown apart is taken");
+        assert!(h.app.viewport.boxsel.is_none() && !crate::drag_extrude::started(&h.app), "nothing else starts");
+        assert!(h.app.session.drag_preview.is_none() && std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "nothing moves");
+        release(&mut h, b);
+        assert!(h.app.viewport.joint_drag.is_none());
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc) && h.app.session.undo.len() == undo, "the design is as it was");
+        let hinge = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Hinge").map(|j| j.values.clone()).expect("the hinge");
+        assert!(hinge.iter().all(|v| v.abs() < 1e-9), "{hinge:?}");
+    }
+
+    /// A part the exploded view leaves in place drags on its joints as before: here the view moves
+    /// only the grounded base, and the arm turns a quarter round.
+    #[test]
+    fn a_part_an_exploded_view_leaves_in_place_still_drags() {
+        let (mut h, end, a, b) = hinged_arm();
+        let base = occurrence(&h, "Base");
+        run(&mut h, "explode.create", json!({"name": "Down", "moves": [{"occurrence": base, "translate": [0, 0, -30]}]}));
+        run(&mut h, "explode.show", json!({"view": "Down"}));
+        h.frames(3);
+        press_and_move(&mut h, a, b);
+        assert!(h.app.viewport.joint_drag.is_some() && super::began_on(&h.app).is_none(), "the arm drags, its frames on the design");
+        release(&mut h, b);
+        assert!(arm_at(&h, end).dist(Vec3::new(0.0, 55.0, 10.0)) < 0.5, "{:?}", arm_at(&h, end));
     }
 
     /// A design changed for another under a drag (a tab opened or switched to) ends the drag: the
