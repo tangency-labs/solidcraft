@@ -795,19 +795,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         && !placing
         && let Some(hit) = hit
     {
-        let kind = match hit.kind {
-            ObjectKind::View => Some("view"),
-            ObjectKind::Dimension => Some("dimension"),
-            ObjectKind::Note => Some("note"),
-            ObjectKind::PartsList => Some("parts_list"),
-            _ => None,
-        };
-        // A dimension's or a note's text is edited where it is, as a sketch dimension's value is.
+        // A dimension's or a note's text is edited where it is, as a sketch dimension's value is;
+        // anything else opens its options, or its view's for a mark drawn on it (#25506).
         let at = response.interact_pointer_pos().or_else(|| response.hover_pos());
-        if let Some(kind) = kind
-            && !at.is_some_and(|at| crate::drawing_workspace::edit_in_place(app, hit.object, at))
-        {
-            crate::drawing_workspace::edit_object(app, kind, hit.object);
+        if !at.is_some_and(|at| crate::drawing_workspace::edit_in_place(app, hit.object, at)) {
+            crate::drawing_workspace::open(app, hit.object);
         }
     }
     // A text cell of the title block likewise: what it shows is typed where it is.

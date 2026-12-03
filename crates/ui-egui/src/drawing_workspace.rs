@@ -392,17 +392,10 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     if ours {
         close_panel(app);
     }
+    // Only what has options of its own shows them: a selected centre mark shows nothing.
     let kind = one.and_then(|object| {
         let drawing = app.session.drawing("drawing.inspect").ok()?;
-        if drawing.view(object).is_some() {
-            Some("view")
-        } else if drawing.dimension(object).is_some() {
-            Some("dimension")
-        } else if drawing.notes.by_id(object).is_some() {
-            Some("note")
-        } else {
-            None
-        }
+        opens(drawing, object).filter(|(_, whose)| *whose == object).map(|(kind, _)| kind)
     });
     if let (Some(object), Some(kind)) = (one, kind) {
         edit_object(app, kind, object);
@@ -504,18 +497,6 @@ pub(crate) fn hide_body_in_view(app: &mut SolveApp, view: u64, body: solidcraft_
 /// Edit object `object` of the open drawing, as a double-click on it at `at` does (the menu's Edit,
 /// with `at` where the menu was opened).
 pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
-    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return };
-    let kind = if drawing.view(object).is_some() {
-        "view"
-    } else if drawing.dimension(object).is_some() {
-        "dimension"
-    } else if drawing.notes.by_id(object).is_some() {
-        "note"
-    } else if drawing.tables.by_id(object).is_some() {
-        "parts_list"
-    } else {
-        return;
-    };
     // A dimension's or a note's text is edited where it is drawn; the menu has no pointer on it,
     // so the box opens where the menu was opened.
     // From a row of the browser there is no place on the sheet to put the box: its options open.
@@ -523,7 +504,42 @@ pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
     if on_sheet && edit_in_place(app, object, at) {
         return;
     }
-    edit_object(app, kind, object);
+    open(app, object);
+}
+
+/// What opens for drawing object `object`, and whose options they are: its own for a view, a
+/// dimension, a note or a parts list; its view's for a mark drawn on a view with no options of its
+/// own (a centre mark, a centre line, a balloon). A view's label and its automatic marks are drawn
+/// as the view itself. The one rule a double-click on the sheet, the menu's Edit and the selected
+/// object's panel follow (#25506). None for anything else.
+pub(crate) fn opens(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64) -> Option<(&'static str, u64)> {
+    use solidcraft_engine::doc::drawing::table::Kind;
+    let own = if drawing.view(object).is_some() {
+        Some("view")
+    } else if drawing.dimension(object).is_some() {
+        Some("dimension")
+    } else if drawing.notes.by_id(object).is_some() {
+        Some("note")
+    } else if drawing.tables.by_id(object).is_some_and(|table| matches!(table.kind, Kind::PartsList(_))) {
+        Some("parts_list")
+    } else {
+        None
+    };
+    if let Some(kind) = own {
+        return Some((kind, object));
+    }
+    let view = (drawing.centre_mark(object).map(|mark| mark.view))
+        .or_else(|| drawing.centre_line(object).map(|line| line.view))
+        .or_else(|| drawing.balloons.by_id(object).map(|balloon| balloon.view))?;
+    Some(("view", view))
+}
+
+/// Opens what [`opens`] says for `object`, if anything.
+pub(crate) fn open(app: &mut SolveApp, object: u64) {
+    let target = app.session.drawing("drawing.inspect").ok().and_then(|drawing| opens(drawing, object));
+    if let Some((kind, whose)) = target {
+        edit_object(app, kind, whose);
+    }
 }
 
 /// A double-click on a dimension or a one-line note edits its text where it is, in the box a
@@ -1826,6 +1842,49 @@ mod tests {
         h.step(&json!({"key":"Z", "cmd": true})).unwrap();
         h.settle();
         assert!(h.app.session.drawing("drawing.inspect").unwrap().view(id).is_some(), "and Ctrl+Z brings it back");
+    }
+
+    /// A double-click on what is drawn inside a view opens that view's options (#25506), as one on
+    /// its lines does: a centre mark on a hole (its own id: its view's options), and a detail's label
+    /// (the detail's options). Before, the mark's or the label's box, the smallest under the pointer,
+    /// was what the double-click hit, and nothing opened.
+    #[test]
+    fn a_double_click_on_a_views_centre_mark_or_label_opens_its_options() {
+        use serde_json::json;
+        use solidcraft_engine::doc::ids;
+        use solidcraft_engine::geom::paper::ObjectKind;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+        let cut = json!({"radius": 6, "height": 100, "base": [50, -10, 10], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+        h.app.run("solid.cylinder", cut).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap()["view"].clone();
+        // The hole's near circle, drawn round (140, 180) on the sheet.
+        h.app.run("drawing.center_mark.add", json!({"view": front, "edge": [56, 0, 10], "overshoot_mm": 2.0})).unwrap();
+        let region = json!({"circle": {"centre": [50, 10], "radius": 8}});
+        let detail = h.app.run("drawing.view.detail", json!({"parent": front, "boundary": region, "place": {"at": [300, 80]}})).unwrap()["view"].clone();
+        let (front, detail) = (ids::decode(front.as_str().unwrap()).unwrap(), ids::decode(detail.as_str().unwrap()).unwrap());
+        enter(&mut h.app, true).unwrap();
+        h.settle();
+        let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
+        let objects = solidcraft_engine::drawing_scene::build(&h.app.session, &d, d.sheets[0].id).unwrap().objects;
+        let mark = solidcraft_engine::drawing_scene::hit(&objects, Vec2::new(140.0, 180.0), 0.5).unwrap();
+        assert_eq!(mark.kind, ObjectKind::CentreMark, "the hole's centre hits its mark, not the view");
+        let label = objects.iter().find(|o| o.kind == ObjectKind::ViewLabel && o.object == detail).unwrap().bounds_mm.center();
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let screen = |p: Vec2| [paper.left() + paper.width() * p.x as f32 / 420.0, paper.bottom() - paper.height() * p.y as f32 / 297.0];
+        // One click selects the mark: it has no options of its own, so the panel shows nothing.
+        h.step(&json!({"click": screen(Vec2::new(140.0, 180.0))})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.drawing_workspace.options, None, "a selected centre mark shows no view's options");
+        for (at, view) in [(Vec2::new(140.0, 180.0), front), (label, detail)] {
+            close_panel(&mut h.app);
+            h.step(&json!({"click": screen(at), "double": true})).unwrap();
+            h.frames(4);
+            assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(view))), "a double-click at {at:?}");
+        }
     }
 
     /// A view's panel offers every visual style, the shaded ones too: picking Shaded with visible
