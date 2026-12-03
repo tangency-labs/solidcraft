@@ -273,6 +273,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         && !items.is_empty()
         && items.iter().all(|item| {
             matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
+                || matches!(item, Sel::Profile { sketch, .. } if s.active_sketch == Some(*sketch))
         })
         && ["joints", "occurrences", "components", "canvases", "point_clouds"].iter().all(|key| keys(p, key).is_empty());
     let before = s.model.clone();
@@ -646,6 +647,9 @@ mod tests {
         assert_eq!(dry["would_fail"], json!([]), "{dry}");
         let dry = run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": outline}], "dry_run": true}));
         assert_eq!(dry["would_fail"], json!([]), "later failures wait for Finish Sketch: {dry}");
+        let profile = s.model.state().sketch(sk).unwrap().profiles.iter().position(|p| p.outer_curves.contains(&outline)).unwrap();
+        let dry = run(&mut s, "selection.delete", json!({"items": [{"type": "profile", "sketch": sk, "index": profile}], "dry_run": true}));
+        assert_eq!(dry["would_fail"], json!([]), "profile failures also wait for Finish Sketch: {dry}");
         assert_eq!(*s.doc, *doc, "the checks change nothing");
         let deleted = run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": outline}]}));
         assert_eq!(deleted["would_fail"], json!([]));
@@ -672,6 +676,39 @@ mod tests {
         // A cache too small to keep a state, as on a large design: only what is kept carries over.
         *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
         let items = json!([{"type": "sketch_curve", "id": hole}]);
+        let ahead = s.ahead();
+        let kept = ahead.kept();
+        let replies = ahead.replies(&[("selection.delete".to_string(), json!({"items": items, "dry_run": true}))]);
+        assert!(replies.iter().all(Result::is_ok), "{replies:?}");
+        let built = kept.len();
+        assert!(built < later, "only the sketch should be built: {built} results");
+        s.model.keep(Some(kept.clone()));
+        run(&mut s, "selection.delete", json!({"items": items}));
+        s.model.keep(None);
+        assert_eq!(kept.len(), built, "the delete found everything it builds among what the check kept");
+        assert!(s.model.state().sketch(sk).unwrap().sketch.curves.iter().all(|c| c.id != hole));
+    }
+
+    /// A geometry-changing sketch delete must not evaluate the later extrusion and cuts,
+    /// even with a cache too small to keep states. Count kept results, not elapsed time.
+    #[test]
+    fn an_active_profile_delete_builds_no_later_history() {
+        let mut s = Session::default();
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [30, 20], [10, 20]], "closed": true}));
+        let hole = run(&mut s, "sketch.circle.center", json!({"center": [30, 15], "radius": 2}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate"}));
+        let later = 6;
+        for i in 0..later {
+            run(&mut s, "solid.cylinder", json!({"base": [12 + 3 * i, 8, -1], "radius": 1, "height": 10, "operation": "cut"}));
+        }
+        run(&mut s, "timeline.roll_to", json!({"position": 1}));
+        run(&mut s, "sketch.edit", json!({"sketch": sk}));
+        // A cache too small to keep a state, as on a large design: only what is kept carries over.
+        *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
+        let profile = s.model.state().sketch(sk).unwrap().profiles.iter().position(|p| p.outer_curves.contains(&hole)).unwrap();
+        let items = json!([{"type": "profile", "sketch": sk, "index": profile}]);
         let ahead = s.ahead();
         let kept = ahead.kept();
         let replies = ahead.replies(&[("selection.delete".to_string(), json!({"items": items, "dry_run": true}))]);
