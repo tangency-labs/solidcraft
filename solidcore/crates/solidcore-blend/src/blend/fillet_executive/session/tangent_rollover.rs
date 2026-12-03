@@ -753,13 +753,16 @@ fn is_ball_at(
 /// A rail's contact: its offset surface's base point at `uv`, read past the base's domain as
 /// the offset is extended. Where the rail may roll onto a sharp far edge (`onto_edge`) every
 /// way: a ball held past the sharp end of its face touches the base's extension there.
-/// Otherwise only round a closed direction, where past the seam the base is itself; in an open
-/// direction `uv` is held to the domain, so a contact past the surface's end is read at the end
-/// and a ball touching the extension there misses it ([`is_ball_at`]). That extension is no
-/// face of the body: a round of a chain can touch an open round's extension a hair past the
-/// smooth edge it ends at, where the next round of the chain crosses back onto the round itself;
-/// rolled onto the face beyond, its rail would end at that round, which the acceptance
-/// ([`rail_within_face`]) refuses, while the trace on the extension builds it (#26014).
+/// Otherwise only round a periodic direction (`OffsetSurface::is_periodic`), which the
+/// extension wraps, so past the seam the base is itself; in any other direction `uv` is held to
+/// the domain, so a contact past the surface's end is read at the end and a ball touching the
+/// extension there misses it ([`is_ball_at`]). A closed surface whose seam is only C0 is not
+/// periodic: the extension does not wrap it but runs on past the seam, as past an open end.
+/// That extension is no face of the body: a round of a chain can touch an open round's
+/// extension a hair past the smooth edge it ends at, where the next round of the chain crosses
+/// back onto the round itself; rolled onto the face beyond, its rail would end at that round,
+/// which the acceptance ([`rail_within_face`]) refuses, while the trace on the extension builds
+/// it (#26014).
 ///
 /// # Errors
 /// Those of the domain and the evaluation.
