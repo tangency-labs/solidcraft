@@ -2385,7 +2385,7 @@ pub(crate) fn project(c: &CurveEval, a: f64, b: f64, knots: &[f64], p: Vec3, clo
     let dips = (0..ts.len()).filter(|&i| i != best && dip(i)).filter_map(refined);
     // Keep the best sampled parameter: an exact point on an interior knot must
     // not be replaced by a less accurate refinement beside that knot.
-    let t = [a, b, *ts.get(best)?, t].into_iter().chain(dips).min_by(|x, y| dist(*x).total_cmp(&dist(*y)))?;
+    let (t, _) = [a, b, *ts.get(best)?, t].into_iter().chain(dips).map(|t| (t, dist(t))).min_by(|x, y| x.1.total_cmp(&y.1))?;
     // Prefer the domain's ends when they are just as near (a vertex at the seam).
     let near_end = |e: f64| (dist(e) - dist(t)).abs() <= 1e-12 * (1.0 + p.len());
     Some(
