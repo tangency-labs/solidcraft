@@ -4028,6 +4028,8 @@ fn smooth_sections_beside_a_cornered_one_are_matched_at_its_corners() {
 /// trailing edge. Nearby but distinct chord knots must not be moved: doing so
 /// introduces creases and made the released loft refuse its control net.
 #[test]
+// The section points are the repro's airfoil coordinates; one of them is near pi/6 by chance.
+#[allow(clippy::approx_constant)]
 fn uneven_wing_fit_knots_preserve_a_closed_loft() {
     use solidcore_ops::sweep::{loft_runs, LoftCurve, LoftRunSection};
     rig_fixes();
