@@ -1,0 +1,142 @@
+//! Opt-in WebHID descriptor discovery. No device is opened and no reports are read or written.
+use serde::Deserialize;
+use solidcraft_ui_egui::pen_detection::Capabilities;
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Collection {
+    usage_page: u16,
+    usage: u16,
+    children: Vec<Collection>,
+    input_reports: Vec<Report>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Report {
+    items: Vec<Item>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Item {
+    is_constant: bool,
+    is_range: bool,
+    usages: Vec<u32>,
+    usage_minimum: u32,
+    usage_maximum: u32,
+}
+
+impl Item {
+    fn has(&self, usage: u16) -> bool {
+        let usage = (0x0D_u32 << 16) | u32::from(usage);
+        !self.is_constant
+            && (if self.is_range {
+                self.usage_minimum <= usage && usage <= self.usage_maximum && self.usage_minimum >> 16 == 0x0D && self.usage_maximum >> 16 == 0x0D
+            } else {
+                self.usages.contains(&usage)
+            })
+    }
+}
+
+/// WebHID exposes parsed descriptor dictionaries, including children and usage ranges.
+fn descriptor(text: &str) -> Option<Capabilities> {
+    if text.len() > 262_144 {
+        return None;
+    }
+    let collections: Vec<Collection> = serde_json::from_str(text).ok()?;
+    let mut caps = Capabilities::default();
+    let mut found = false;
+    let mut pending: Vec<_> = collections.iter().map(|c| (c, false)).collect();
+    let mut visited = 0;
+    while let Some((collection, parent_pen)) = pending.pop() {
+        visited += 1;
+        if visited > 1024 {
+            return None;
+        }
+        let pen = parent_pen || (collection.usage_page == 0x0D && matches!(collection.usage, 0x01 | 0x02 | 0x20 | 0x21));
+        if pen {
+            for item in collection.input_reports.iter().flat_map(|r| &r.items) {
+                caps.barrel |= item.has(0x44);
+                caps.secondary_barrel |= item.has(0x5A);
+                caps.eraser |= item.has(0x45);
+                caps.invert |= item.has(0x3C);
+                caps.in_range |= item.has(0x32);
+                caps.pressure |= item.has(0x30);
+                found |= caps != Capabilities::default();
+            }
+        }
+        pending.extend(collection.children.iter().map(|c| (c, pen)));
+    }
+    found.then_some(caps)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn install(app: &mut solidcraft_ui_egui::SolveApp, window: &web_sys::Window, ctx: &egui::Context) {
+    use solidcraft_ui_egui::pen_detection::Reply;
+    use wasm_bindgen::{JsCast, JsValue};
+    let Ok(hid) = js_sys::Reflect::get(window.navigator().as_ref(), &JsValue::from_str("hid")) else { return };
+    let Ok(request) = js_sys::Reflect::get(&hid, &JsValue::from_str("requestDevice")) else { return };
+    let Some(request) = request.dyn_ref::<js_sys::Function>().cloned() else { return };
+    let ctx = ctx.clone();
+    app.pen_detector.request = Some(Box::new(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Only the digitizer page, never device IDs. The chooser supplies consent each time.
+        let options = js_sys::Object::new();
+        let filter = js_sys::Object::new();
+        let filters = js_sys::Array::new();
+        let setup = js_sys::Reflect::set(&filter, &"usagePage".into(), &JsValue::from_f64(13.0)).and_then(|_| {
+            filters.push(&filter);
+            js_sys::Reflect::set(&options, &"filters".into(), &filters)
+        });
+        let promise = setup.and_then(|_| request.call1(&hid, &options)).and_then(|v| v.dyn_into::<js_sys::Promise>());
+        let Ok(promise) = promise else {
+            let _ = tx.send(Reply::Unavailable);
+            return rx;
+        };
+        let ctx = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let reply = match wasm_bindgen_futures::JsFuture::from(promise).await {
+                Ok(devices) => {
+                    let devices = js_sys::Array::from(&devices);
+                    if devices.length() == 0 {
+                        Reply::Cancelled
+                    } else {
+                        let device = devices.get(0);
+                        let caps = js_sys::Reflect::get(&device, &"collections".into())
+                            .ok()
+                            .and_then(|c| js_sys::JSON::stringify(&c).ok())
+                            .and_then(|s| s.as_string())
+                            .and_then(|s| descriptor(&s));
+                        caps.map_or(Reply::Unavailable, Reply::Found)
+                    }
+                }
+                Err(_) => Reply::Unavailable,
+            };
+            let _ = tx.send(reply);
+            ctx.request_repaint();
+        });
+        rx
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_finds_unpressed_pen_buttons_and_axes_in_children() {
+        let caps = descriptor(r#"[{"usagePage":13,"usage":2,"children":[{"usagePage":13,"usage":32,"inputReports":[{"items":[{"usages":[852036,852058,852037,852028,852018,852016]}]}]}]}]"#).unwrap();
+        assert_eq!(caps, Capabilities { barrel: true, secondary_barrel: true, eraser: true, invert: true, in_range: true, pressure: true });
+    }
+
+    #[test]
+    fn descriptor_handles_ranges_but_ignores_padding_touch_and_vendor_usages() {
+        let caps = descriptor(r#"[{"usagePage":13,"usage":1,"inputReports":[{"items":[{"isRange":true,"usageMinimum":852036,"usageMaximum":852037},{"isConstant":true,"usages":[852058]},{"usages":[4294901850]}]}]},{"usagePage":13,"usage":4,"inputReports":[{"items":[{"usages":[852058]}]}]}]"#).unwrap();
+        assert!(caps.barrel && caps.eraser);
+        assert!(!caps.secondary_barrel);
+        assert_eq!(descriptor("[]"), None);
+        assert_eq!(descriptor("bad"), None);
+        assert_eq!(descriptor(&" ".repeat(262_145)), None);
+    }
+}

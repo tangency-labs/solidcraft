@@ -374,6 +374,14 @@ impl Pointers {
         self.pen_caps
     }
 
+    /// Add descriptor capabilities without inventing a pointer event or a hover reading.
+    pub fn note_pen_descriptor(&mut self, caps: crate::pen_detection::Capabilities) {
+        self.pen_caps.pen = true;
+        self.pen_caps.barrel |= caps.barrel;
+        self.pen_caps.side |= caps.secondary_barrel;
+        self.pen_caps.eraser |= caps.eraser || caps.invert;
+    }
+
     /// The latest pen or eraser event, as the platform reported it.
     pub fn pen_reading(&self) -> Option<PenReading> {
         self.pen_reading
