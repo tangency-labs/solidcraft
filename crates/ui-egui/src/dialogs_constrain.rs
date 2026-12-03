@@ -210,6 +210,8 @@ const WALL_LABELS: [&str; 2] = ["constrain.center_wall_1", "constrain.center_wal
 const PART_FACE_1: &str = "constrain.center_part_face_1";
 const PART_FACE_2: &str = "constrain.center_part_face_2";
 const PART: &str = "constrain.center_part";
+/// The picks of the part Center places: one snap, or a pair of faces.
+const CENTER_PART_PICKS: [&str; 3] = [PART, PART_FACE_1, PART_FACE_2];
 
 /// Center uses two planar wall inputs and either one joint snap or two planar part inputs.
 fn sync_inputs(app: &SolveApp, f: &ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize) {
@@ -285,7 +287,14 @@ fn editing(f: &ConstrainForm, inputs: &[SelInput]) -> Option<u64> {
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
+pub(crate) fn rows(
+    app: &mut SolveApp,
+    ui: &mut egui::Ui,
+    f: &mut ConstrainForm,
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    slots: &mut crate::dialogs::PickSlots,
+) -> bool {
     let mut enter = false;
     let was = (f.center, f.center_pair);
     let now = (!f.center).then(|| refs(app, f, inputs)).flatten();
@@ -312,11 +321,19 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
         } else if !fit.is_empty() {
             crate::ui_kit::checkbox(ui, tr!("constrain.flip"), &mut f.flip);
         }
+        if was != (f.center, f.center_pair) {
+            sync_inputs(app, f, inputs, active);
+            f.editing = None;
+            f.error = None;
+        }
+        // The part's picks Center asks for, right under it.
+        for label in CENTER_PART_PICKS {
+            slots.draw(ui, inputs, *active, label);
+        }
     });
-    if was != (f.center, f.center_pair) {
-        sync_inputs(app, f, inputs, active);
-        f.editing = None;
-        f.error = None;
+    // A closed section keeps them out of sight with it.
+    for label in CENTER_PART_PICKS {
+        slots.hide(label);
     }
     let (cmds, parts) = command_and_parts(app, f, inputs);
     match cmds {

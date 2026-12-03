@@ -384,7 +384,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 
 /// The rows after the inputs; true when Enter was pressed in a field. A choice that adds or
 /// removes a pick input (To Object of Extend and Surface Extrude) changes `inputs` and `active`.
-pub fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
+pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, active: &mut usize, slots: &mut crate::dialogs::PickSlots) -> bool {
     let mut enter = false;
     match k {
         Surf::Fair { strength, iterations, keep_edges, tolerance } => {
@@ -434,6 +434,7 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, active:
             });
             *to_object = extent == 1;
             crate::dialogs::set_object_accepting(inputs, active, EXTEND_TO, EXTEND_TARGETS, *to_object);
+            slots.draw(ui, inputs, *active, EXTEND_TO);
             if !*to_object {
                 enter |= expr_row(ui, "Distance", distance);
             }
@@ -478,6 +479,7 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, active:
             *to_next = extent == 2;
             // The To Object input, the same one Extrude picks its object in.
             crate::dialogs::set_to_object(inputs, active, *to_object);
+            slots.draw(ui, inputs, *active, crate::dialogs::TO_OBJECT);
             if *to_object {
                 // To Object goes one way, toward the object.
                 enter |= expr_row(ui, "To Offset", to_offset);

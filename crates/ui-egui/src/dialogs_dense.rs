@@ -548,10 +548,6 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         for rows in crate::dialogs_shaft_spline::shown_picks(&d.inputs) {
             input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, rows);
         }
-    } else if let Kind::CellGrid(c) = &d.kind {
-        // The cell's profile shows with the Sketch shape only.
-        let shown = crate::dialogs_cell_grid::shown_picks(c);
-        input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, shown);
     } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. })) {
         // A list of a network's curves names each curve, with its own continuity and strength (#24168).
         enter |= crate::boundary_curves::input_rows(app, d, ui);
@@ -565,14 +561,19 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         egui::ScrollArea::vertical().id_salt("loft_rails").max_height(rail_list_height).show(ui, |ui| {
             input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 1..d.inputs.len());
         });
+    } else if matches!(d.kind, Kind::Assembly(crate::dialogs_assembly::Asm::JointOrigin { .. })) {
+        // The Mode first: the picks below are the ones it chooses.
+        crate::dialogs_assembly::joint_origin_mode_row(app, ui, d);
+        ui.scope(|ui| input_rows(d, ui, &app.session, app.preferences.origin_plane_names));
     } else if d.inputs.is_empty() {
         crate::command_sketch::offer_row(app, d, ui);
     } else {
         // One scope for the pick rows (#24287): egui numbers the widgets below them after the
         // rows above, so a row that comes or goes (Extrude's Target Bodies, which follows the
-        // automatic operation as a value is typed) gave every field below a new id, and the
-        // field being typed in lost the keyboard to the shortcuts. A scope counts as one row,
-        // however many it holds.
+        // automatic operation as a value is typed, stood here then) gave every field below a
+        // new id, and the field being typed in lost the keyboard to the shortcuts. A scope
+        // counts as one row, however many it holds; a pick box a control shows has its own
+        // (`PickSlots::draw`).
         ui.scope(|ui| {
             input_rows(d, ui, &app.session, app.preferences.origin_plane_names);
             crate::command_sketch::offer_row(app, d, ui);
@@ -596,6 +597,8 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         ctx.request_repaint();
     }
     d.sync_material(&app.session);
+    // The pick boxes a control shows, each drawn right under it.
+    let mut slots = crate::dialogs::PickSlots::new(d, ui, &app.session, app.preferences.origin_plane_names);
     // The Hole dialog's dropdowns preview each choice on a copy of the form as it stands.
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
     match &mut d.kind {
@@ -757,6 +760,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                     d.active = at;
                 }
             });
+            slots.draw(ui, &d.inputs, d.active, TO_OBJECT);
             if ext == 0 {
                 enter |= expr_row(ui, "Distance", distance);
             }
@@ -777,6 +781,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                     *all2 = ext2 == 2;
                     set_object(&mut d.inputs, &mut d.active, TO_OBJECT2, ext2 == 1);
                 });
+                slots.draw(ui, &d.inputs, d.active, TO_OBJECT2);
                 match ext2 {
                     0 => enter |= expr_row(ui, "Distance 2", distance2),
                     1 => enter |= expr_row(ui, "ui.extrude_to_offset_2", to_offset2),
@@ -799,6 +804,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             if d.inputs.iter().any(|i| i.label == EXTRUDE_TARGETS && !i.items.is_empty()) {
                 *auto_op = false;
             }
+            slots.draw(ui, &d.inputs, d.active, EXTRUDE_TARGETS);
             ui_kit::section(ui, "extrude_options", "Options", true, |ui| {
                 let was_thin = *thin;
                 let was_direction = *direction;
@@ -858,6 +864,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                         }
                     }
                 });
+                slots.draw(ui, &d.inputs, d.active, FROM_OBJECT);
                 if st != 0 {
                     enter |= expr_row(ui, "Offset", start);
                     if *direction == 2 && st == 1 {
@@ -884,6 +891,8 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                     }
                 }
             });
+            // A closed Advanced section keeps From Object out of sight with it.
+            slots.hide(FROM_OBJECT);
         }
         Kind::Fillet { radius, chamfer, chain, ctype, distance2, angle, flip, setback } => {
             if *chamfer {
@@ -1024,6 +1033,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                 opts.all = ext == 2;
                 set_to_object(&mut d.inputs, &mut d.active, ext == 1);
             });
+            slots.draw(ui, &d.inputs, d.active, TO_OBJECT);
             if opts.multiple {
                 // Every point of the picked points' sketches (standalone points and
                 // circle centres), not just the picked ones.
@@ -1094,8 +1104,9 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             enter |= crate::dialogs_hole::rows(doc, ui, &mut d.kind, to_object, &eval);
         }
-        _ => enter |= additional_rows(app, d, ui),
+        _ => enter |= additional_rows(app, d, ui, &mut slots),
     }
+    slots.finish(d, ui, &app.session);
     if d.editing.is_some()
         && !matches!(d.kind, Kind::Extrude { .. })
         && let Some(name) = d.extra.get("feature_edit_name").and_then(Value::as_str)
@@ -1357,9 +1368,9 @@ fn degrees(text: &str) -> Option<f64> {
     matches!(kind, solidcraft_engine::doc::expr::Kind::Angle).then(|| value * per_unit * 180.0 / std::f64::consts::PI)
 }
 
-fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> bool {
+fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui, slots: &mut crate::dialogs::PickSlots) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
-        crate::dialogs_scan_align::fields(ui, app, d);
+        crate::dialogs_scan_align::fields(ui, app, d, slots);
         return false;
     }
     let mut enter = false;
@@ -1378,12 +1389,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
     let unresolved_axis = unresolved_coil_axis(d, &app.session);
     match &mut d.kind {
         Kind::Revolve { angle, operation, .. } => {
-            let cur = usize::from(to_object_on(&d.inputs));
-            let mut ty = cur;
+            let mut ty = usize::from(to_object_on(&d.inputs));
             form_row(ui, "Type", |ui| {
                 ui_kit::segmented(ui, &mut ty, &["Angle", "To Object"], Default::default());
                 set_to_object(&mut d.inputs, &mut d.active, ty == 1);
             });
+            slots.draw(ui, &d.inputs, d.active, TO_OBJECT);
             if ty == 0 {
                 // One Side, Two Sides (a second angle), Symmetric (the angle split).
                 let cur = if d.extra.contains_key("angle2") {
@@ -1463,18 +1474,22 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::AnglePlane { angle, direction_only, through_axis } => {
             enter |= expr_row(ui, "Angle", angle);
             let was = (*through_axis, *direction_only);
+            const PIVOT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
             // One column: both labels are long and would be cut short side by side.
             ui_kit::section(ui, "plane_angle_options", "Options", true, |ui| {
-                ui_kit::checkbox_grid(ui, &mut [("Through the axis", through_axis), ("Use axis direction only", direction_only)], 1)
+                ui_kit::checkbox_grid(ui, &mut [("Through the axis", through_axis), ("Use axis direction only", direction_only)], 1);
+                // The two exclude each other (#6180): the one just turned on wins.
+                if *through_axis && !was.0 {
+                    *direction_only = false;
+                } else if *direction_only && !was.1 {
+                    *through_axis = false;
+                }
+                set_object_accepting(&mut d.inputs, &mut d.active, "Pivot", PIVOT, *direction_only);
+                slots.draw(ui, &d.inputs, d.active, "Pivot");
             });
-            // The two exclude each other (#6180): the one just turned on wins.
-            if *through_axis && !was.0 {
-                *direction_only = false;
-            } else if *direction_only && !was.1 {
-                *through_axis = false;
-            }
-            const PIVOT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
+            // A closed section runs none of its rows: the Pivot box stays out of sight with it.
             set_object_accepting(&mut d.inputs, &mut d.active, "Pivot", PIVOT, *direction_only);
+            slots.hide("Pivot");
         }
         // A face tool cuts with that face extended, with the picked faces as they are, or with
         // the whole surface body (#9305). The choice shows once a face is the tool.
@@ -1495,6 +1510,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             if let Some(inp) = d.inputs.iter_mut().find(|inp| inp.label == SPLIT_TOOL_BODIES) {
                 inp.multi = true;
             }
+            slots.draw(ui, &d.inputs, d.active, SPLIT_TOOL_FACES);
+            slots.draw(ui, &d.inputs, d.active, SPLIT_TOOL_BODIES);
         }
         // The angle turns the plane from its reference, so it shows once one is picked.
         Kind::TangentPlane { angle } => {
@@ -1709,7 +1726,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::Thread { designation, length, suggested, of, options, side, .. } => {
             let mut modeled = d.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false);
             let before = modeled;
-            let (submitted, reset) = crate::dialogs_thread::rows(ui, &app.session.doc, designation, suggested, length, options, &mut modeled, side);
+            let picks = crate::dialogs_thread::Picks { inputs: &d.inputs, active: d.active, slots: &mut *slots };
+            let (submitted, reset) =
+                crate::dialogs_thread::rows(ui, &app.session.doc, designation, suggested, length, options, &mut modeled, side, picks);
             if modeled != before {
                 d.extra.insert("modeled".into(), json!(modeled));
             }
@@ -1839,6 +1858,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                     &["ui.combine_offset_all_faces", "ui.combine_offset_picked_faces"],
                 );
                 *picked_faces = which == 1;
+                crate::dialogs::set_combine_offset_faces(&mut d.inputs, &mut d.active, *picked_faces);
+                slots.draw(ui, &d.inputs, d.active, crate::dialogs::COMBINE_OFFSET_FACES);
                 ui_kit::checkbox_grid(ui, &mut [("ui.combine_offset_round_edges", round_edges)], 1);
                 if *round_edges {
                     // Empty: the rounds take the offset's size, as the hint says.
@@ -1848,7 +1869,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             crate::dialogs::set_combine_offset_faces(&mut d.inputs, &mut d.active, *operation == 2 && *picked_faces);
             // The one tool placed against the target by assembly constraints (#23542).
             let tools = d.inputs.get(1).map_or(0, |i| i.items.body_names().len());
-            enter |= crate::dialogs_combine::rows(app, ui, placement, &mut d.inputs, &mut d.active, tools);
+            enter |= crate::dialogs_combine::rows(app, ui, placement, &mut d.inputs, &mut d.active, tools, slots);
             ui_kit::section(ui, "combine_options", "Options", true, |ui| {
                 let mut new_component = d.extra.get("new_component").and_then(Value::as_bool).unwrap_or(false);
                 let before = new_component;
@@ -1865,7 +1886,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             ui_kit::checkbox_grid(ui, &mut [("ui.finger_joint_inverted", inverted)], 1);
         }
         Kind::Surface(k) => {
-            enter |= crate::dialogs_surface::rows(ui, k, &mut d.inputs, &mut d.active);
+            enter |= crate::dialogs_surface::rows(ui, k, &mut d.inputs, &mut d.active, slots);
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
             // going back to To Object needs a new pick; the null clears it from the feature.
             if matches!(k, crate::dialogs_surface::Surf::Extend { to_object: false, .. })
@@ -1887,13 +1908,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, ui, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, ui, k),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, ui, k, &mut d.inputs),
-        Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, ui, k, &d.inputs),
+        Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, ui, k, &d.inputs, d.active, slots),
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, ui, k, &mut d.inputs),
         Kind::FrameTrim(k) => enter |= crate::dialogs_frame::trim_rows(ui, k),
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, ui, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, ui, k),
         Kind::CapturePosition(k) => enter |= crate::dialogs_capture::rows(app, ui, k),
-        Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, ui, k, &mut d.inputs, &mut d.active),
+        Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, ui, k, &mut d.inputs, &mut d.active, slots),
         Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
             let drawn = labels.hovered_axis;
             measure_rows(app, ui, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);

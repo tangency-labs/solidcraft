@@ -246,6 +246,12 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   with a 10 pt gutter, derived from the compact 70 pt basis and spacing tokens.
   Compact rows retain their 8 pt gutter. Labels widen from the appropriate basis
   to at most 1.6 times that width and never exceed half the row.
+- A command dialog's pick boxes stand at the top of its form, except one a control shows
+  (an Extent Type's To Object, an option's Pivot): that box opens right under the control.
+  The control adds it with `set_object_accepting`, which marks it `follows_control`, and draws
+  it there with `PickSlots::draw` (`crates/ui-egui/src/dialogs.rs`); a box in a closed section
+  stays hidden with `PickSlots::hide`. A box no control drew is counted as
+  `dialog:unplaced_picks`, which the form checks require to be 0.
 - `expr_row`, `hint_row`, `text_row` and `choice_row` compose `row` with the existing
   expression, hinted expression, plain text and dropdown controls. They preserve row order,
   labels, focus IDs and completion; callers keep Enter/change ownership and explicit dropdown IDs.

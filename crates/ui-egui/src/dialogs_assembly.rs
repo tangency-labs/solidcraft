@@ -678,6 +678,19 @@ fn between_faces_snap_pt(app: &SolveApp, param: &Value) -> Option<SnapPt> {
     })
 }
 
+/// Joint Origin's Mode, above the picks: each mode has its own (a snap, or two faces and a snap
+/// between them).
+pub(crate) fn joint_origin_mode_row(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) {
+    let Kind::Assembly(Asm::JointOrigin { between_faces, .. }) = &mut d.kind else { return };
+    let mut mode = usize::from(*between_faces);
+    let modes = [tr!("joint_origin.mode_simple"), tr!("joint_origin.mode_between_faces")];
+    choice_row(ui, tr!("joint_origin.mode"), "jo_mode", &mut mode, &modes);
+    if (mode == 1) != *between_faces {
+        *between_faces = mode == 1;
+        sync_joint_origin_inputs(app, *between_faces, &mut d.inputs, &mut d.active);
+    }
+}
+
 fn sync_joint_origin_inputs(app: &SolveApp, between_faces: bool, inputs: &mut Vec<SelInput>, active: &mut usize) {
     let planar = |sel: &Sel| match sel {
         Sel::Face { body, index, .. } => crate::dialogs::planar_face(&app.session, body, *index).is_some(),
@@ -1914,7 +1927,14 @@ fn shown_offsets(app: &SolveApp, j: &solidcraft_engine::doc::joints::Joint) -> O
 // ---- rows ----
 
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
+pub(crate) fn rows(
+    app: &mut SolveApp,
+    ui: &mut egui::Ui,
+    k: &mut Asm,
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    slots: &mut crate::dialogs::PickSlots,
+) -> bool {
     let t = Tokens::get();
     let mut enter = false;
     // The dialog is temporarily taken out of app while its rows are drawn.
@@ -2124,14 +2144,8 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
             }
         }
-        Asm::JointOrigin { name, frame, between_faces, .. } => {
-            let mut mode = usize::from(*between_faces);
-            let modes = [tr!("joint_origin.mode_simple"), tr!("joint_origin.mode_between_faces")];
-            choice_row(ui, tr!("joint_origin.mode"), "jo_mode", &mut mode, &modes);
-            if (mode == 1) != *between_faces {
-                *between_faces = mode == 1;
-                sync_joint_origin_inputs(app, *between_faces, inputs, active);
-            }
+        Asm::JointOrigin { name, frame, .. } => {
+            // Its Mode stands above the picks it chooses (`joint_origin_mode_row`).
             enter |= text_row(ui, "Name", name, solidcraft_ui_text::tr_label("Joint Origin1")).0;
             crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Export as a robot frame"), frame);
         }
@@ -2296,7 +2310,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
         }
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, ui, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, ui, f, inputs),
-        Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, ui, f, inputs, active),
+        Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, ui, f, inputs, active, slots),
         Asm::Interference { result, overlaps, of, clearance, check } => {
             let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
             if let Some(c) = check.take() {

@@ -171,14 +171,16 @@ impl CellGrid {
     }
 }
 
+const CELL_SKETCH: &str = "ui.cell_grid.cell_sketch";
+
 fn inputs() -> Vec<SelInput> {
     vec![
         SelInput::new("ui.profiles", PROFILES, true),
         SelInput::new("ui.bodies", BODIES, true),
         // A short label keeps the form's label column narrow; the tip says what none means.
         SelInput::new("Anchor", ANCHOR_PICKS, false).tip("ui.cell_grid.anchor_tip"),
-        // One profile: its sketch is the cell sketch. Shown with the Sketch shape only.
-        SelInput::new("ui.cell_grid.cell_sketch", PROFILES, false).tip("ui.cell_grid.cell_sketch_tip"),
+        // One profile: its sketch is the cell sketch. Shown with the Sketch shape only, under it.
+        SelInput::new(CELL_SKETCH, PROFILES, false).tip("ui.cell_grid.cell_sketch_tip").follows_control(),
     ]
 }
 
@@ -191,7 +193,14 @@ pub fn shown_picks(c: &CellGrid) -> std::ops::Range<usize> {
     0..if c.sketched() { CELL_INPUT + 1 } else { CELL_INPUT }
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput]) -> bool {
+pub(crate) fn rows(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    c: &mut CellGrid,
+    inputs: &[SelInput],
+    active: usize,
+    slots: &mut crate::dialogs::PickSlots,
+) -> bool {
     // A sketched cell has no snapped cells; the choice moves to whole cells (see `settled`).
     *c = c.settled();
     choice_row(ui, tr!(app, "ui.cell_grid.mode"), "cell_grid_mode", &mut c.mode, &[tr!(app, "ui.cell_grid.cut"), tr!(app, "ui.cell_grid.raised")]);
@@ -210,6 +219,11 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput])
             tr!(app, "ui.cell_grid.voronoi"),
         ],
     );
+    if c.sketched() {
+        slots.draw(ui, inputs, active, CELL_SKETCH);
+    } else {
+        slots.hide(CELL_SKETCH);
+    }
     let mut enter = false;
     if SHAPES.get(c.shape) == Some(&"polygon") {
         enter |= expr_row(ui, tr!(app, "ui.cell_grid.sides"), &mut c.sides);

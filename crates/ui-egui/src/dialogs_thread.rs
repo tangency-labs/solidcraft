@@ -1037,7 +1037,8 @@ fn pick<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, id: &str, value: &m
 /// caller's: [`sync_inputs`] adds or removes them by the options. `side` is the face picked
 /// ([`Side`]): the Class row offers its side's classes, a hole lists the sizes a hole takes, and
 /// the Custom series' rows start at its diameter; `doc` reads their lengths ([`custom_rows`]) and
-/// the offset's ([`Options::has_offset`]).
+/// the offset's ([`Options::has_offset`]). `picks` draws the Up To box under Extent and the start
+/// side's under Offset.
 pub(crate) fn rows(
     ui: &mut egui::Ui,
     doc: &Document,
@@ -1047,6 +1048,7 @@ pub(crate) fn rows(
     o: &mut Options,
     modeled: &mut bool,
     side: &Side,
+    picks: Picks,
 ) -> (bool, bool) {
     let internal = side.internal;
     let mut enter = false;
@@ -1158,8 +1160,12 @@ pub(crate) fn rows(
         }
         enter |= expr_row(ui, "Length", length);
     }
+    picks.slots.draw(ui, picks.inputs, picks.active, UP_TO);
     // How far in from the end it starts at the thread starts: a plain stretch at that end.
     enter |= crate::ui_kit::expr_row_positive(ui, "Offset", &mut o.offset);
+    // The end to start from shows for an extent, an offset, a chamfer or a fade: under the last
+    // of those rows above the Ends.
+    picks.slots.draw(ui, picks.inputs, picks.active, START_END);
 
     crate::ui_kit::section(ui, "thread_ends", "Ends", true, |ui| {
         // The chamfered ends, the command's `tip`: none, the free end the thread starts from, or
@@ -1435,6 +1441,13 @@ fn picked_face(s: &Session, picks: &[Sel]) -> Option<(bool, f64)> {
     let Some(Sel::Face { body, point, .. }) = picks.first() else { return None };
     let world = crate::open_meshing::session_world(s);
     solidcraft_engine::kernel::cylinder_face_at(&world.body(body)?.body, *point).map(|c| (c.internal, 2.0 * c.radius))
+}
+
+/// The thread's picks, for the rows that show them under themselves.
+pub(crate) struct Picks<'a> {
+    pub(crate) inputs: &'a [SelInput],
+    pub(crate) active: usize,
+    pub(crate) slots: &'a mut crate::dialogs::PickSlots,
 }
 
 /// Add the picks the options use, and take away the others: the end to start from (optional,

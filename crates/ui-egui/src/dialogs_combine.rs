@@ -113,7 +113,15 @@ fn rule_label(i: usize, rule: &Value) -> String {
 
 /// The section's rows, under the Combine dialog's own; `tools` is how many tool bodies are picked.
 /// True when Enter was pressed in a value.
-pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, f: &mut PlacementForm, inputs: &mut Vec<SelInput>, active: &mut usize, tools: usize) -> bool {
+pub(crate) fn rows(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    f: &mut PlacementForm,
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    tools: usize,
+    slots: &mut crate::dialogs::PickSlots,
+) -> bool {
     let mut enter = false;
     ui_kit::section(ui, "combine_placement", tr!("ui.combine_placement"), f.on, |ui| {
         let one = tools == 1;
@@ -136,6 +144,9 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, f: &mut PlacementForm, inp
         {
             *active = at;
         }
+        // The two references, right under the switch that shows them.
+        slots.draw(ui, inputs, *active, TOOL_REFERENCE);
+        slots.draw(ui, inputs, *active, TARGET_REFERENCE);
         if !shown {
             return;
         }
@@ -195,6 +206,9 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, f: &mut PlacementForm, inp
             crate::scenario::publish_handle("dialog:combine_freedom", r.rect.center());
         }
     });
+    // A closed section keeps the references out of sight with it.
+    slots.hide(TOOL_REFERENCE);
+    slots.hide(TARGET_REFERENCE);
     enter
 }
 

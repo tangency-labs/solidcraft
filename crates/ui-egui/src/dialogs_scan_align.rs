@@ -50,12 +50,15 @@ fn plane_idx(form: &ScanAlignForm) -> usize {
     usize::from(form.target_cloud.is_none())
 }
 
+/// The meshes to align to, when the target is not a point cloud: under the Target row.
+const MESH_OCCURRENCES: &str = "Mesh occurrences";
+
 fn sync_inputs(d: &mut Dialog, has_cloud: bool) {
     if has_cloud && d.inputs.len() == 4 {
         d.inputs.remove(0);
         d.active = d.active.saturating_sub(1);
     } else if !has_cloud && d.inputs.len() == 3 {
-        d.inputs.insert(0, SelInput::new("Mesh occurrences", BODIES, true));
+        d.inputs.insert(0, SelInput::new(MESH_OCCURRENCES, BODIES, true).follows_control());
         d.active = 0;
     }
 }
@@ -93,7 +96,7 @@ fn build_dialog(target_cloud: Option<u64>) -> Dialog {
     let form = ScanAlignForm { target_cloud, target_frame: "world".into(), flip_normal: false, flip_direction: false, cached: None };
     let mut inputs = Vec::with_capacity(4);
     if target_cloud.is_none() {
-        inputs.push(SelInput::new("Mesh occurrences", BODIES, true));
+        inputs.push(SelInput::new(MESH_OCCURRENCES, BODIES, true).follows_control());
     }
     inputs.push(SelInput::new("Primary plane", PLANE_PICKS, true));
     inputs.push(SelInput::new("Direction", DIR_PICKS, true));
@@ -274,7 +277,7 @@ pub(crate) fn preview_cloud_transform(app: &SolveApp, cloud_id: u64) -> Option<M
 }
 
 /// Draw the `scan.align` dialog fields inside the standard dialog card.
-pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
+pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog, slots: &mut crate::dialogs::PickSlots) {
     let Kind::ScanAlign(form_box) = &mut d.kind else { return };
 
     // Keep target_cloud valid if the cloud was deleted externally.
@@ -302,6 +305,7 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
         form_box.target_cloud = *next_cloud;
         switched_cloud = Some(form_box.target_cloud.is_some());
     }
+    slots.draw(ui, &d.inputs, d.active, MESH_OCCURRENCES);
 
     // 2. Target frame selector: World Origin (XY), XZ, YZ, or any construction plane.
     let mut frames: Vec<(String, String)> =
