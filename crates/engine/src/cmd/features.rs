@@ -312,6 +312,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "spacing (between instances) | distance (first to last); ",
             "start?: expr (start point: how far along the path the original sits, the copies measured on from there; default 0, the path's start) | start_fraction?: expr (the start point as 0…1 of the path's length, kept as the path changes); ",
             "orientation?: identical (copies keep the original's orientation, the default)|path (copies turn with the path, keeping the original's relation to it); ",
+            "spacing_measured?: along_path (the default)|straight (the straight distance between neighbours' starts on the path, as a chain's links on their pins; with orientation path each copy lies along the line to the next); ",
             "flip?: bool (run from the path's other end)",
         )),
     CommandSpec::new("solid.mirror", "Mirror", crate::checked!("solid.mirror", mirror)).begins_edit()
@@ -4386,6 +4387,11 @@ fn pattern_path(s: &mut Session, p: &Value) -> Result<Value> {
         Some("path" | "path_direction" | "along_path") => true,
         Some(o) => return Err(bad(cmd, format!("unknown orientation `{o}` (identical or path)"))),
     };
+    let straight_spacing = match str_(p, "spacing_measured") {
+        None | Some("along_path") => false,
+        Some("straight") => true,
+        Some(m) => return Err(bad(cmd, format!("unknown spacing_measured `{m}` (along_path or straight)"))),
+    };
     let flip = bool_(p, "flip").unwrap_or(false);
     // The start point: a distance along the path, or a fraction of its length. A value given
     // that isn't a number or an expression is refused rather than read as the path's start.
@@ -4420,6 +4426,7 @@ fn pattern_path(s: &mut Session, p: &Value) -> Result<Value> {
         start_fraction,
         follow_frame: true,
         from_seed: true,
+        straight_spacing,
     };
     finish_pattern(s, p, features, pattern, bodies)
 }

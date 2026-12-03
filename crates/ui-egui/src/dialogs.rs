@@ -11797,6 +11797,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     orient,
                     start: at,
                     start_fraction,
+                    straight_spacing,
                     ..
                 } => {
                     let mut d = start("solid.pattern.path")?;
@@ -11810,6 +11811,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     }
                     d.extra.insert("flip".into(), json!(flip));
                     d.extra.insert("orientation".into(), json!(if *orient { "path" } else { "identical" }));
+                    d.extra.insert("spacing_measured".into(), json!(if *straight_spacing { "straight" } else { "along_path" }));
                     if *extent {
                         d.extra.insert("distance".into(), json!(spacing));
                     }

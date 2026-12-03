@@ -1635,6 +1635,17 @@ impl JsonSchema for PathOrientationParam {
     }
 }
 
+/// Pattern on Path's `spacing_measured`: along the path, or the straight distance between
+/// neighbours' starts on it, as a chain's links sit on their pins.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathSpacingMeasured {
+    /// Along the path (the default).
+    AlongPath,
+    /// In a straight line from each copy's start on the path to the next one's.
+    Straight,
+}
+
 fn path_required(schema: &mut Schema) {
     require(schema, "count");
 }
@@ -1705,6 +1716,9 @@ pub struct PatternPathParams {
     /// How each copy is turned. Default: identical.
     #[serde(default)]
     pub orientation: Option<PathOrientationParam>,
+    /// How the spacing is measured. Default: along_path.
+    #[serde(default)]
+    pub spacing_measured: Option<PathSpacingMeasured>,
     /// Run along the path from its other end. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,

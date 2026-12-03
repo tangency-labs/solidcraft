@@ -1611,6 +1611,15 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::PathPattern { count, spacing, start, fraction } => {
             enter |= quantity_row(ui, &app.session.doc, "Quantity", count);
             enter |= expr_row(ui, if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing);
+            // Along the path, or in a straight line from one copy's start on the path to the next
+            // one's: links of a chain on their pins, which stay a pitch apart round a bend.
+            form_row(ui, "pattern.spacing_measured", |ui| {
+                let was = usize::from(d.extra.get("spacing_measured").and_then(Value::as_str) == Some("straight"));
+                let mut i = was;
+                if ui_kit::segmented(ui, &mut i, &["pattern.spacing_along_path", "pattern.spacing_straight"], Default::default()) && i != was {
+                    d.extra.insert("spacing_measured".into(), json!(if i == 1 { "straight" } else { "along_path" }));
+                }
+            });
             // Where along the path the original sits: a distance, or a fraction of the path's
             // length that keeps its place as the path changes. Empty: the path's start.
             form_row(ui, "pattern.start_point", |ui| {
