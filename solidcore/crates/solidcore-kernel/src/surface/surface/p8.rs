@@ -2908,7 +2908,8 @@ impl Surface {
                 let operand_interval = context
                     .as_deref()
                     .zip(curve_handle)
-                    .and_then(|(context, curve)| context.line_operand_interval(curve));
+                    .and_then(|(context, curve)| context.line_operand_interval(curve))
+                    .or_else(|| interval.is_bounded().then_some(*interval));
 
                 // pass call to global surface/line intersect
                 let mut sols = self.global_line_intersect_under(
