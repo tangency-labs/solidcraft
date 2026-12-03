@@ -1105,6 +1105,10 @@ pub struct Session {
     /// brought up to date by that frame, so the gesture's next frame needn't project them again
     /// while nothing else has run (#3222).
     pub(crate) live_links: Option<(u64, Arc<Document>, u64)>,
+    /// A live sketch edit (a drag) is open: a live frame changed the design, and neither
+    /// `sketch.drag_end` nor another change to the design has come since. The features after the
+    /// sketch are as last evaluated until then (#25965).
+    pub(crate) live_drag: bool,
     /// The component new sketches and features go into (0 = the root).
     pub active_component: u64,
     /// The placement used when authoring shared component geometry.
@@ -1766,6 +1770,7 @@ impl Session {
             appearance_library: None,
             linked_bodies: true,
             live_links: None,
+            live_drag: false,
             active_component: 0,
             active_occurrence_path: None,
             pending_moves: Default::default(),
@@ -3445,6 +3450,13 @@ impl Session {
         self.visibility_revision += 1;
     }
 
+    /// Whether a live sketch edit (a drag) is open: from its first live frame until
+    /// `sketch.drag_end`, or until another command changes the design. A program that follows the
+    /// design is told so (`in_progress` on `design.changed`, #25965).
+    pub fn live_drag_open(&self) -> bool {
+        self.live_drag
+    }
+
     /// Revision of the document and its evaluated model within this session. Selecting or
     /// hiding an item redraws the view without changing either input.
     pub fn model_revision(&self) -> u64 {
@@ -4024,6 +4036,8 @@ impl Session {
                         self.redo.retain(|step| step.part != part);
                     }
                     let pin = outermost && live_edit.is_none() && !render_only;
+                    // A live frame opens a drag or keeps it open; any other change to the design ends it.
+                    self.live_drag = live_edit.is_some() || (self.live_drag && !changed);
                     match live_edit {
                         Some(edit) => {
                             let sketch = edit.sketch;
@@ -4456,6 +4470,7 @@ impl Session {
             appearance_library: self.appearance_library.clone(),
             linked_bodies: self.linked_bodies,
             live_links: None,
+            live_drag: false,
             active_component: self.active_component,
             active_occurrence_path: self.active_occurrence_path.clone(),
             pending_moves: self.pending_moves.clone(),

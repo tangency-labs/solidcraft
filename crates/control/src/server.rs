@@ -754,6 +754,7 @@ impl Subscription {
         let lines = Arc::new(Lines { socket: out.try_clone().ok()?, turn: Mutex::new(()) });
         let stop = Arc::new(AtomicBool::new(false));
         let from = counted.from();
+        let seen = (seen, in_progress_of(reply));
         let seat = Arc::new(Seat::new(counted));
         let first = lines.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let (l, s, watch_seat) = (lines.clone(), stop.clone(), Arc::clone(&seat));
@@ -774,6 +775,11 @@ fn document_of(reply: &Value) -> Option<(String, u64)> {
     Some((result.get("document_id")?.as_str()?.to_string(), result.get("revision")?.as_u64()?))
 }
 
+/// Whether a `control.subscribe` reply says a live edit (a sketch drag) is open (#25965).
+fn in_progress_of(reply: &Value) -> bool {
+    reply.get("result").and_then(|result| result.get("in_progress")).and_then(Value::as_bool) == Some(true)
+}
+
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -789,12 +795,15 @@ impl Drop for Subscription {
 /// The events of a subscribed connection, until `stop`. From `cursor` (the subscriber's first
 /// posted event), each round sends `events.dropped` if the connection fell behind the watch's
 /// bound, then the one-off events posted since, in order; then the `design.changed` line if the
-/// design differs from the last one the connection was told of (`seen`), after those events. Holds
-/// the connection's seat on the watch (`seat`), which it leaves when the thread ends: on `stop`, or
-/// on the first write a closed client refuses (#7226).
-fn send_events(watch: &DocumentWatch, event: &str, lines: &Lines, stop: &AtomicBool, mut seen: (String, u64), mut cursor: u64, seat: Arc<Seat>) {
+/// design differs from the last one the connection was told of (`seen`, with whether a live edit
+/// was open), after those events. While a live edit (a sketch drag) is open, that line carries
+/// `"in_progress": true`; its end is a line without it, even when the revision did not move
+/// (#25965). Holds the connection's seat on the watch (`seat`), which it leaves when the thread
+/// ends: on `stop`, or on the first write a closed client refuses (#7226).
+fn send_events(watch: &DocumentWatch, event: &str, lines: &Lines, stop: &AtomicBool, seen: ((String, u64), bool), mut cursor: u64, seat: Arc<Seat>) {
+    let (mut seen, mut seen_in_progress) = seen;
     'events: while !stop.load(Ordering::Relaxed) {
-        let n = watch.next(&seen, cursor, stop, Duration::from_secs(1));
+        let n = watch.next_live(&seen, seen_in_progress, cursor, stop, Duration::from_secs(1));
         cursor = n.cursor;
         if n.dropped > 0 && lines.send(&json!({"event": "events.dropped", "params": {"count": n.dropped}})).is_err() {
             break;
@@ -804,11 +813,17 @@ fn send_events(watch: &DocumentWatch, event: &str, lines: &Lines, stop: &AtomicB
                 break 'events;
             }
         }
-        let Some(now) = n.design.filter(|now| *now != seen) else { continue };
-        if lines.send(&json!({"event": event, "params": {"document_id": now.0, "revision": now.1}})).is_err() {
+        let Some(now) = n.design.filter(|now| *now != seen || n.in_progress != seen_in_progress) else { continue };
+        let mut params = json!({"document_id": now.0, "revision": now.1});
+        if n.in_progress
+            && let Some(fields) = params.as_object_mut()
+        {
+            fields.insert("in_progress".into(), Value::Bool(true));
+        }
+        if lines.send(&json!({"event": event, "params": params})).is_err() {
             break;
         }
-        seen = now;
+        (seen, seen_in_progress) = (now, n.in_progress);
         std::thread::sleep(EVENT_GAP);
     }
     // The client is gone: it is not counted on the watch any more, whatever the connection's own
@@ -1481,6 +1496,63 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!WATCH.subscribed());
+    }
+
+    /// #25965: while a live edit (a sketch drag) is open, each `design.changed` line carries
+    /// `"in_progress": true`, the latest of a burst too. The end of the drag is one more line
+    /// without it, at the same revision. Nothing else changes.
+    #[test]
+    fn a_drag_in_progress_is_marked_and_its_end_is_a_line_of_its_own() {
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        std::thread::spawn(move || {
+            for req in rx {
+                WATCH.publish("d-1", 3);
+                let _ = req.reply.send(json!({"ok": true, "result": {"document_id": "d-1", "revision": 3}}));
+            }
+        });
+        let hub = hub(Waits::default(), &WATCH);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (tx, hub) = (tx.clone(), Arc::clone(&hub));
+                std::thread::spawn(move || hub.serve(stream, token, tx, false));
+            }
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (mut out, mut lines) = (stream.try_clone().unwrap(), BufReader::new(stream));
+        let mut next = || -> Value {
+            let mut l = String::new();
+            lines.read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+        let changed = |revision: u64| json!({"event": "design.changed", "params": {"document_id": "d-1", "revision": revision}});
+        let dragged = |revision: u64| json!({"event": "design.changed", "params": {"document_id": "d-1", "revision": revision, "in_progress": true}});
+        writeln!(out, "{}", json!({"id": 1, "method": "control.subscribe", "token": token})).unwrap();
+        assert_eq!(next()["result"]["revision"], 3);
+
+        WATCH.publish_live("d-1", 4, true);
+        assert_eq!(next(), dragged(4));
+        // A burst of frames: every line is marked, up to the latest.
+        for revision in 5..=9 {
+            WATCH.publish_live("d-1", revision, true);
+        }
+        let mut last = 4;
+        while last < 9 {
+            let e = next();
+            assert_eq!(e["params"]["in_progress"], true, "{e}");
+            last = e["params"]["revision"].as_u64().unwrap();
+        }
+        // The drag ends: the revision stays, and one line without the mark says so.
+        WATCH.publish_live("d-1", 9, false);
+        assert_eq!(next(), changed(9));
+        // The same design again is no news; the next edit is a plain line, as before.
+        WATCH.publish("d-1", 9);
+        WATCH.publish("d-1", 10);
+        assert_eq!(next(), changed(10));
     }
 
     /// The one-off events a window posts (`DocumentWatch::post`): a subscribed connection gets them

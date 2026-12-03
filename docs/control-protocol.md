@@ -918,6 +918,14 @@ closes or is saved (#21184):
 - Lines are coalesced, not sent per frame: at most about ten a second, and changes made faster
   (a parameter dragged) are followed by one line with the latest. Once the design stops
   changing, the last line names it as it is.
+- While a sketch drag is open, each `design.changed` line also has `"in_progress": true` (#25965).
+  A drag is open from its first `sketch.drag` frame with `live: true` until `sketch.drag_end`.
+  A drag in the window and one sent over the channel both count. Another command that changes
+  the design also ends the drag. During a drag, the features after the sketch are as last
+  evaluated. When the drag ends, the app evaluates the model and sends one more line without
+  `in_progress`, even when `revision` did not move. Act on that line to act on finished edits only.
+  A client that ignores `in_progress` gets the same lines, plus that last one. The
+  `control.subscribe` reply also has `"in_progress": true` when it comes during a drag.
 - An event has `event` and `params` and no `id`; every reply still has its request's `id`. Each
   event is a whole line of its own, between replies, never inside one. Ignore events you don't
   know.

@@ -79,7 +79,7 @@ pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
     // posted by then, so they come ahead of this frame's `design.changed`.
     post_open_close(app, watch);
     let revision = app.session.design_revision();
-    watch.publish(&app.session.document_id, revision);
+    watch.publish_live(&app.session.document_id, revision, app.session.live_drag_open());
 }
 
 /// Compares the open designs after one control request, so a design that one request opens and
@@ -938,12 +938,18 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
         "control.subscribe" => {
             let revision = app.session.design_revision();
             let watch = app.design_watch;
-            watch.publish(&app.session.document_id, revision);
+            let in_progress = app.session.live_drag_open();
+            watch.publish_live(&app.session.document_id, revision, in_progress);
             // The open designs are taken here too, so a tab opened before the next frame is reported.
             if app.open_designs_seen.is_none() {
                 app.open_designs_seen = Some(open_designs(app));
             }
-            ok(json!({"document_id": app.session.document_id, "revision": revision}))
+            // Only while a sketch drag is open, as on `design.changed` (#25965).
+            let mut answer = json!({"document_id": app.session.document_id, "revision": revision});
+            if in_progress && let Some(fields) = answer.as_object_mut() {
+                fields.insert("in_progress".into(), Value::Bool(true));
+            }
+            ok(answer)
         }
         // The solved joint pose the preview shows: what a client follows a joint with (#19437).
         "control.joint_pose" => ok(crate::control_joint_pose::snapshot(app)),
@@ -4088,6 +4094,53 @@ pub(crate) mod tests {
         assert!(now().is_some_and(|(other, _)| other != id), "{:?}", now());
         drop(counted);
         assert!(!WATCH.subscribed());
+    }
+
+    /// #25965: a sketch drag run as the window runs its own (live frames, then `sketch.drag_end`)
+    /// is published in progress from its first frame, also after a read. Its end publishes the
+    /// same revision without it, which a subscribed connection is sent as a line of its own. A
+    /// `control.subscribe` answered during the drag says so too.
+    #[test]
+    fn subscribed_frames_publish_a_drag_in_progress_and_its_end() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let stop = AtomicBool::new(false);
+        let now = || {
+            let n = WATCH.next_live(&(String::new(), 0), false, u64::MAX, &stop, Duration::ZERO);
+            (n.design.map(|(_, revision)| revision), n.in_progress)
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.design_watch = &WATCH;
+        let counted = WATCH.join();
+        let exec = |h: &mut crate::scenario::Harness, command: &str, params: Value| {
+            let r = h.call("engine.execute", json!({"command": command, "params": params}));
+            assert_eq!(r["ok"], true, "{command}: {r}");
+            r
+        };
+        exec(&mut h, "sketch.create", json!({"plane": "XY"}));
+        exec(&mut h, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(before), false) = now() else { panic!("{:?}", now()) };
+
+        exec(&mut h, "sketch.drag", json!({"entity": "l1.end", "from": [20, 0], "to": [22, 3], "live": true}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(first), true) = now() else { panic!("{:?}", now()) };
+        assert!(first > before, "{first} after {before}");
+        exec(&mut h, "sketch.drag", json!({"entity": "l1.end", "from": [22, 3], "to": [24, 6], "live": true}));
+        h.call("document.revision", json!({}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(second), true) = now() else { panic!("{:?}", now()) };
+        assert!(second > first, "{second} after {first}");
+        let subscribed = h.call("control.subscribe", json!({}));
+        assert_eq!(subscribed["result"]["in_progress"], true, "{subscribed}");
+
+        exec(&mut h, "sketch.drag_end", json!({}));
+        publish_design(&mut h.app, &WATCH);
+        assert_eq!(now(), (Some(second), false), "the end keeps the revision and ends the drag");
+        let subscribed = h.call("control.subscribe", json!({}));
+        assert!(subscribed["result"].get("in_progress").is_none(), "{subscribed}");
+        drop(counted);
     }
 
     /// The control events `watch` holds from `cursor` on; `cursor` moves past them.
