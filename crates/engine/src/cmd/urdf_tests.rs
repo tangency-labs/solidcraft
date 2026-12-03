@@ -1567,6 +1567,26 @@ fn a_folder_prefix_creates_the_folder_and_the_meshes_are_in_it() {
 
 #[cfg(unix)]
 #[test]
+fn urdf_export_refuses_a_file_only_grant_before_writing_any_files() {
+    let runtime = tempfile::tempdir().unwrap();
+    let grant = runtime.path().join("doc/test-grant");
+    std::fs::create_dir_all(&grant).unwrap();
+    let path = grant.join("robot.urdf");
+    let mut session = two_cubes();
+
+    let result = solidcraft_io::safe_write::with_test_document_portal_runtime_dir(runtime.path(), || {
+        session.execute("file.export", &json!({"path": path.to_string_lossy()}))
+    });
+    let files: Vec<_> = std::fs::read_dir(&grant).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(
+        matches!(&result, Err(crate::EngineError::BadParams { cmd, msg }) if cmd == "file.export" && msg.contains("Save the URDF in Documents"))
+            && files.is_empty(),
+        "expected an export refusal and an empty folder, got {result:?} and {files:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn default_meshes_stay_in_relative_and_symlinked_export_folders() {
     let cwd = std::env::current_dir().unwrap();
     let temp = tempfile::tempdir_in(&cwd).unwrap();

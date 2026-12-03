@@ -338,12 +338,38 @@ fn document_portal_subpath<'a>(_path: &'a Path, _runtime_dir: Option<&Path>) -> 
     None
 }
 
+#[cfg(all(unix, feature = "test-support"))]
+thread_local! {
+    static TEST_PORTAL_RUNTIME_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Use `runtime_dir` for grant-parent checks on this thread while `test` runs.
+#[cfg(all(unix, feature = "test-support"))]
+pub fn with_test_document_portal_runtime_dir<T>(runtime_dir: &Path, test: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PathBuf>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PORTAL_RUNTIME_DIR.set(self.0.take());
+        }
+    }
+
+    let _restore = Restore(TEST_PORTAL_RUNTIME_DIR.replace(Some(runtime_dir.to_path_buf())));
+    test()
+}
+
 /// Whether this is a Document Portal grant's synthetic parent (doc/<id>). A directory
 /// grant exposes the real directory one level below that parent. Files created directly
 /// in the synthetic parent can appear under temporary names on the host.
 pub fn is_document_portal_grant_parent(path: &Path) -> bool {
     #[cfg(unix)]
     {
+        #[cfg(feature = "test-support")]
+        if let Some(is_grant) =
+            TEST_PORTAL_RUNTIME_DIR.with(|runtime| runtime.borrow().as_deref().map(|dir| document_portal_grant_parent(path, Some(dir))))
+        {
+            return is_grant;
+        }
         let runtime = std::env::var_os("XDG_RUNTIME_DIR");
         document_portal_grant_parent(path, runtime.as_deref().map(Path::new))
     }

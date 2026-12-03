@@ -13,6 +13,8 @@ workspace = true
 [features]
 # Tests only: preserve frozen legacy DXF byte/error baselines during migration.
 dxf-legacy-baseline-tests = []
+# Tests only: simulate a Document Portal runtime directory for an export.
+test-support = []
 # Tests only: trust a model cache even when the build has no git commit.
 trust-unknown-source = []
 
