@@ -322,9 +322,44 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
     let motion = |body: &str| later_motion(doc, model, &vals, f.id, body);
     let copied = |body: &str| later_body_copy(doc, model, f.id, body);
     let copying = later_feature_copy(doc, model, f.id);
-    let may_add = later_may_add(doc, model, f.id);
+    let may_add = later_may_add(doc, model, f.id, &|_, _| true);
     let lumps = if may_add { join_lumps(doc, model, f.id, &own) } else { Vec::new() };
-    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, may_add, copying, &lumps)
+    // Only a later feature that can have put material within `reach` of the hole's line (through
+    // `start` along `direction`, in the model as it is now) can have put any in its space.
+    let adds_near = |start: Vec3, direction: Vec3, reach: f64| {
+        may_add
+            && later_may_add(doc, model, f.id, &|now, was| {
+                now.added_since(was).is_none_or(|boxes| boxes.iter().any(|b| line_meets_box(start, direction, reach, b)))
+            })
+    };
+    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, &adds_near, copying, &lumps)
+}
+
+/// Whether the line through `at` along `dir` passes within `reach` of the box `b`: through the
+/// box grown by `reach` each way, which holds every point that near it. Anything it cannot
+/// decide (a value out of range) passes.
+fn line_meets_box(at: Vec3, dir: Vec3, reach: f64, b: &solidcraft_geom::Aabb3) -> bool {
+    let (p, d) = ([at.x, at.y, at.z], [dir.x, dir.y, dir.z]);
+    let (lo, hi) = ([b.min.x - reach, b.min.y - reach, b.min.z - reach], [b.max.x + reach, b.max.y + reach, b.max.z + reach]);
+    if !p.iter().chain(&d).chain(&lo).chain(&hi).all(|v| v.is_finite()) {
+        return true;
+    }
+    let (mut t0, mut t1) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (((p, d), lo), hi) in p.into_iter().zip(d).zip(lo).zip(hi) {
+        if d == 0.0 {
+            if p < lo || p > hi {
+                return false;
+            }
+            continue;
+        }
+        let (a, c) = ((lo - p) / d, (hi - p) / d);
+        t0 = t0.max(a.min(c));
+        t1 = t1.min(a.max(c));
+        if t0 > t1 {
+            return false;
+        }
+    }
+    true
 }
 
 /// The Patterns and Mirrors after feature `id`, as their `features` and `bodies`.
@@ -344,8 +379,9 @@ fn later_copiers<'a>(doc: &'a Document, model: &'a Model, id: u64) -> impl Itera
 /// Whether a feature after feature `id` may have put material where it had none: any but a
 /// sketch or construction feature, and one that only cuts or intersects (its tools take
 /// material away and add none), evaluated or suppressed. A feature that failed counts as one
-/// that may have.
-fn later_may_add(doc: &Document, model: &Model, id: u64) -> bool {
+/// that may have. Of the others, only those `near` the place in question count: it is given the
+/// model just after the feature and just before it.
+fn later_may_add(doc: &Document, model: &Model, id: u64, near: &dyn Fn(&ModelState, &ModelState) -> bool) -> bool {
     let Some(i) = model.results.iter().position(|r| r.id == id) else { return true };
     model.results.iter().skip(i + 1).filter(|r| !r.skipped).any(|r| {
         let Some(g) = doc.feature(r.id) else { return true };
@@ -364,7 +400,7 @@ fn later_may_add(doc: &Document, model: &Model, id: u64) -> bool {
             _ => matches!(crate::eval::feature_op(g).0, Operation::Cut | Operation::Intersect),
         };
         let marks = matches!(g.kind, FeatureKind::Sketch { .. }) || g.kind.is_construction();
-        !(removes || marks)
+        !(removes || marks) && near(&r.state, &model.state_before(r.id))
     })
 }
 
@@ -443,9 +479,9 @@ fn point_at(doc: &Document, sketch: u64, id: &str) -> Option<usize> {
 
 /// Hole `index` of the Hole feature `f`, drilled into `before`, made in `own` (the model just
 /// after the feature) and found in `after` (the model as it is now), where `motion` (of the body
-/// it is in) carried it. Failed when `after` has no face of that hole there. `may_add`: a later
-/// feature may have put material in the hole's space ([`later_may_add`]); with none, the
-/// space is not measured.
+/// it is in) carried it. Failed when `after` has no face of that hole there. `may_add`: whether
+/// a later feature may have put material within a distance of the hole's line (its start and
+/// direction now) ([`later_may_add`]); with none near its space, the space is not measured.
 fn measure(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -456,7 +492,7 @@ fn measure(
     index: usize,
     motion: &dyn Fn(&str) -> Result<Mat>,
     copied: &dyn Fn(&str) -> bool,
-    may_add: bool,
+    may_add: &dyn Fn(Vec3, Vec3, f64) -> bool,
     copying: bool,
     lumps: &[String],
 ) -> Result<Resolution> {
@@ -662,6 +698,16 @@ fn measure(
     // the mouth) closes the hole at its start, and the ray, starting inside it, would read its
     // far face as the hole's depth.
     let mouth = start + direction * below;
+    // The hole's space reaches `wide` from its line (the counterbore's or countersink's rim, a
+    // slice across the mouth), less a hair: material farther off is none of it.
+    let wide = match form {
+        Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
+        Form::Simple | Form::Drilled { .. } => 0.0,
+    }
+    .max(r);
+    // The reach is the rim plus twice the hair the point tests use (`below`), so a box that
+    // touches the space anywhere is always measured; a wider reach only measures more.
+    let may_add = may_add(start, direction, wide + 2e-3 * (1.0 + wide));
     // The bore was empty just after the feature, so with no later feature adding material the
     // mouth is not in material and nothing is read (the exact point test is left out).
     if may_add

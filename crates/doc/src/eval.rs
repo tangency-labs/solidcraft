@@ -1327,6 +1327,26 @@ impl ModelState {
         self.fitted.get(&feature)?.iter().fold(None, |acc, r| Some(acc.map_or((*r, *r), |(lo, hi): (f64, f64)| (lo.min(*r), hi.max(*r)))))
     }
 
+    /// Exact boxes that hold every bit of material this state's bodies have that the bodies of
+    /// `before` (the state just before the feature that made this one) had not, in each body's
+    /// own coordinates; `None` when that is not known. A body that is the very one of the same
+    /// name in `before` added none, and one a Join made from that body and its tools alone added
+    /// material only inside the tools. Any other body (a new one, one changed another way) is
+    /// not known.
+    pub(crate) fn added_since(&self, before: &ModelState) -> Option<Vec<solidcraft_geom::Aabb3>> {
+        let was: std::collections::HashMap<&str, &Body> = before.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        let mut boxes = Vec::new();
+        for b in &self.bodies {
+            let old = was.get(b.name.as_str());
+            if old.is_some_and(|o| o.same_shape(&b.body)) {
+                continue;
+            }
+            let g = self.grown.get(&b.name).filter(|g| g.to.same_shape(&b.body) && old.is_some_and(|o| o.same_shape(&g.from)))?;
+            boxes.extend_from_slice(g.boxes()?);
+        }
+        Some(boxes)
+    }
+
     /// How the pieces join `feature` split off into bodies of their own touched the others, when
     /// it split any off.
     pub fn kept_separate(&self, feature: u64) -> Option<KeptSeparate> {
@@ -1494,6 +1514,35 @@ pub struct ModelState {
     /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
     /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
     pub(crate) fold_runs: BTreeMap<u64, FoldRun>,
+    /// What a Join made of each body it joined tools to alone, by the body's name: the body
+    /// before and after, and the tools, so a reader can tell where the join can have put
+    /// material ([`ModelState::added_since`]). An entry counts only while both bodies are
+    /// the very ones of the states it is read against.
+    grown: BTreeMap<String, Grown>,
+}
+
+/// A body a Join made from one body and its tools alone: `to` is `from` united with `tools`,
+/// all in the body's own coordinates, so the material `to` has that `from` had not lies in the
+/// tools.
+#[derive(Clone, Debug)]
+struct Grown {
+    from: Body,
+    to: Body,
+    tools: Arc<[Body]>,
+    /// The tools' exact boxes, grown by their tolerance and `to`'s, measured on first use; `None`
+    /// when one cannot be measured.
+    boxes: Arc<OnceLock<Option<Vec<solidcraft_geom::Aabb3>>>>,
+}
+
+impl Grown {
+    fn boxes(&self) -> Option<&[solidcraft_geom::Aabb3]> {
+        self.boxes
+            .get_or_init(|| {
+                let pad = 2.0 * self.to.tolerance() + 1e-6;
+                self.tools.iter().map(|t| more::exact_box(t).map(|b| b.inflated(pad))).collect()
+            })
+            .as_deref()
+    }
 }
 
 /// Resolved geometry of one evaluated [`FeatureKind::SheetFold`], in the folded sheet's component
@@ -1590,6 +1639,7 @@ impl ModelState {
             fold_runs,
             dogbones,
             tab_slots,
+            grown,
         } = self;
         ModelState {
             frame_bodies: frame_bodies.clone(),
@@ -1616,6 +1666,7 @@ impl ModelState {
             fold_runs: fold_runs.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
+            grown: grown.clone(),
         }
     }
 
@@ -10871,6 +10922,17 @@ fn flush_pending_join(state: &mut ModelState, batch: PendingJoin) -> Result<()> 
 /// body, kept under the first one's name; a tool that meets none joins the first target as a
 /// separate piece. A sheet metal body keeps its own identity: only the first body met may be
 /// one. The names of the bodies the tools went into.
+/// Keeps that the body `name` of `state` is `from` joined with `tools` alone (see
+/// [`ModelState::added_since`]), and drops what is kept of bodies that have changed since.
+fn record_grown(state: &mut ModelState, name: &str, from: Body, tools: &[Traced]) {
+    let bodies = &state.bodies;
+    state.grown.retain(|n, g| n != name && bodies.iter().any(|b| b.name == *n && b.body.same_shape(&g.to)));
+    if let Some(to) = bodies.iter().find(|b| b.name == name).map(|b| b.body.clone()) {
+        let tools: Arc<[Body]> = tools.iter().map(|t| t.body.clone()).collect();
+        state.grown.insert(name.to_string(), Grown { from, to, tools, boxes: Arc::default() });
+    }
+}
+
 fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Result<Joined> {
     let mut live: Vec<String> = target_idx.iter().filter_map(|i| state.bodies.get(*i).map(|b| b.name.clone())).collect();
     if live.is_empty() || tools.is_empty() {
@@ -10889,6 +10951,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         if let Some(mb) = state.bodies.iter_mut().find(|b| b.name == *keep) {
             *mb = mb.remade(acc);
         }
+        record_grown(state, keep, base.body, &placed);
         return Ok(Joined { names: vec![keep.clone()], all_apart });
     }
     let mut joined = Vec::new();

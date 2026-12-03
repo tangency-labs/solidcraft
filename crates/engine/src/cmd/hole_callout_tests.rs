@@ -1986,6 +1986,17 @@ fn the_space_prefilter_measures_what_it_cannot_place() {
         run(&mut s, "solid.box", json!({"corner": [50, 0, 8], "length": 5, "width": 5, "height": 5, "operation": "join"}));
         let (c, ms) = same_with_and_without_the_prefilter(&format!("countersunk {countersunk}, far join"), &mut s, "H");
         assert_eq!(lines(&c)[0], "Ø6.00 THRU", "{c}");
+        // The join's tool (x 50..55, y 0..5) is 36.4 from the hole's line at (15, 15) (its
+        // nearest corner (50, 5): 35 and 10 off), far past the countersink's rim (6): its exact
+        // box shows it put nothing in the hole's space, which is not measured.
+        assert_eq!(ms, 0.0, "countersunk {countersunk}, far join: {c}");
+        // A block 6.005 from the axis across the hole's line, inside the box test's reach (6 and
+        // 2 thousandths of 1 + 6) but outside the countersink's space (6 less 7 thousandths).
+        let mut s = Session::default();
+        plate_with_hole_form(&mut s, countersunk);
+        run(&mut s, "solid.box", json!({"corner": [21.005, 10, 8], "length": 5, "width": 10, "height": 5, "operation": "join"}));
+        let (c, ms) = same_with_and_without_the_prefilter(&format!("countersunk {countersunk}, join beside the rim"), &mut s, "H");
+        assert_eq!(lines(&c)[0], "Ø6.00 THRU", "{c}");
         if countersunk {
             assert!(ms > 0.0, "a countersink's space is measured: {c}");
         }
