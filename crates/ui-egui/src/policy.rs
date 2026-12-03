@@ -28,9 +28,21 @@ pub const RECOMMENDED: &str = "Recommended";
 /// 0: no update checks. 1: checks at start and once a day. Locks `check_updates`.
 pub const CHECK_FOR_UPDATES: &str = "CheckForUpdates";
 
+/// Hours between automatic update checks, 1 to 168. The check at start stays. Unset, or a value
+/// outside the range: a check at start, then every 24 hours.
+pub const UPDATE_CHECK_INTERVAL: &str = "UpdateCheckInterval";
+/// The fewest and most hours [`UPDATE_CHECK_INTERVAL`] takes (an hour to a week).
+pub const MIN_CHECK_HOURS: u32 = 1;
+pub const MAX_CHECK_HOURS: u32 = 168;
+
 /// 0: no anonymous usage statistics, and the person cannot turn them on. 1: allowed, the person
 /// chooses. Locks `usage_statistics` when 0.
 pub const USAGE_STATISTICS: &str = "UsageStatistics";
+/// The full path of an exported settings profile (`solidcraft-profile/1`) applied once, at the
+/// first start of a person who has no saved settings yet. It locks nothing: the person may change
+/// every setting afterwards, and a mandatory value above still wins over the profile's.
+pub const SETTINGS_PROFILE: &str = "SettingsProfile";
+
 /// The highest `AgentTurnLimit`: the most Preferences offers (0 is no limit).
 pub const MAX_TURN_LIMIT: u32 = 200;
 
@@ -148,6 +160,13 @@ pub enum Setting {
 /// The organization's name, shown as "Managed by {name}". Mandatory only; it locks nothing.
 pub const ORGANIZATION_NAME: &str = "OrganizationName";
 
+/// The update feed: an https URL that answers like GitHub's `releases/latest` (#25187). Mandatory
+/// only; it locks no preference.
+pub const UPDATE_FEED_URL: &str = "UpdateFeedUrl";
+
+/// The longest update feed URL, in characters.
+pub const MAX_FEED_URL: usize = 2048;
+
 /// The longest organization name shown, in characters; a longer one is cut.
 pub const MAX_NAME: usize = 64;
 
@@ -187,9 +206,18 @@ pub struct Layer {
     pub allowed: BTreeMap<&'static str, bool>,
     /// [`USAGE_STATISTICS`]: 0 turns them off and locks the preference; 1 leaves the choice.
     pub usage_statistics: Option<bool>,
+    /// [`UPDATE_CHECK_INTERVAL`]: hours between automatic update checks, only when in range.
+    pub update_check_hours: Option<u32>,
     /// [`ORGANIZATION_NAME`], cleaned: one line, no control or direction characters, at most
     /// [`MAX_NAME`] characters, never empty.
     pub organization: Option<String>,
+    /// [`SETTINGS_PROFILE`] paths, highest priority first (a lower layer's follows the higher
+    /// one's, so [`apply_settings_profile`] can fall back when a file is unusable): each one
+    /// line, no control characters, at most [`crate::theme_files::MAX_FOLLOW_PATH`] characters,
+    /// absolute, never empty.
+    pub settings_profiles: Vec<String>,
+    /// [`UPDATE_FEED_URL`], when it is a valid https URL (see [`clean_feed_url`]).
+    pub update_feed_url: Option<String>,
 }
 
 impl Layer {
@@ -239,7 +267,40 @@ impl Layer {
                 on
             }
         };
-        Layer { settings, allowed, usage_statistics, organization: text(ORGANIZATION_NAME) }
+        let update_check_hours = match get(UPDATE_CHECK_INTERVAL) {
+            None => None,
+            Some(Value::Number(hours)) if (MIN_CHECK_HOURS..=MAX_CHECK_HOURS).contains(&hours) => Some(hours),
+            Some(value) => {
+                log::warn!("policy: {UPDATE_CHECK_INTERVAL} is {value:?}, not {MIN_CHECK_HOURS} to {MAX_CHECK_HOURS}; ignored");
+                None
+            }
+        };
+        let settings_profile = match get(SETTINGS_PROFILE) {
+            None => None,
+            Some(Value::Text(path)) => profile_path(&path),
+            Some(other) => {
+                log::warn!("policy: {SETTINGS_PROFILE} is {other:?}, expected text; ignored");
+                None
+            }
+        };
+        let settings_profiles = settings_profile.into_iter().collect();
+        let update_feed_url = match get(UPDATE_FEED_URL) {
+            Some(Value::Text(text)) => {
+                let url = clean_feed_url(&text);
+                if url.is_none() {
+                    log::warn!(
+                        "policy: {UPDATE_FEED_URL} is not an https URL without credentials, up to {MAX_FEED_URL} characters on one line; ignored"
+                    );
+                }
+                url
+            }
+            Some(other) => {
+                log::warn!("policy: {UPDATE_FEED_URL} is {other:?}, expected text; ignored");
+                None
+            }
+            None => None,
+        };
+        Layer { settings, allowed, usage_statistics, update_check_hours, organization: text(ORGANIZATION_NAME), update_feed_url, settings_profiles }
     }
 
     /// [`CHECK_FOR_UPDATES`]: whether update checks run.
@@ -250,9 +311,20 @@ impl Layer {
         }
     }
 
+    /// [`UPDATE_CHECK_INTERVAL`]: the hours between automatic update checks.
+    pub fn update_check_hours(&self) -> Option<u32> {
+        self.update_check_hours
+    }
+
     /// Whether any value is set.
     fn any(&self) -> bool {
-        !self.settings.is_empty() || !self.allowed.is_empty() || self.usage_statistics.is_some() || self.organization.is_some()
+        !self.settings.is_empty()
+            || !self.allowed.is_empty()
+            || self.usage_statistics.is_some()
+            || self.update_check_hours.is_some()
+            || self.organization.is_some()
+            || !self.settings_profiles.is_empty()
+            || self.update_feed_url.is_some()
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
@@ -263,13 +335,38 @@ impl Layer {
         for (feature, on) in under.allowed {
             self.allowed.entry(feature).or_insert(on);
         }
+        let mut settings_profiles = self.settings_profiles;
+        for path in under.settings_profiles {
+            if !settings_profiles.contains(&path) {
+                settings_profiles.push(path);
+            }
+        }
         Layer {
             settings: self.settings,
             allowed: self.allowed,
             usage_statistics: self.usage_statistics.or(under.usage_statistics),
+            update_check_hours: self.update_check_hours.or(under.update_check_hours),
             organization: self.organization.or(under.organization),
+            settings_profiles,
+            update_feed_url: self.update_feed_url.or(under.update_feed_url),
         }
     }
+}
+
+/// `path` as the settings profile's path: trimmed, absolute, one line, at most
+/// [`crate::theme_files::MAX_FOLLOW_PATH`] characters (the limit the template and the guide state,
+/// not bytes). None (with one log line) for anything else.
+fn profile_path(path: &str) -> Option<String> {
+    // Control characters (a newline included) are refused before trimming, as for `ThemeFile`.
+    let one_line = !path.chars().any(char::is_control);
+    let path = path.trim();
+    let valid =
+        one_line && !path.is_empty() && path.chars().count() <= crate::theme_files::MAX_FOLLOW_PATH && std::path::Path::new(path).is_absolute();
+    if !valid {
+        log::warn!("policy: {SETTINGS_PROFILE} is not an absolute path on one line; ignored");
+        return None;
+    }
+    Some(path.to_string())
 }
 
 /// `value` as `kind` takes it; None when it is not one of the values `kind` takes.
@@ -312,6 +409,8 @@ fn parse(kind: Kind, value: &Value) -> Option<Setting> {
             let mm = text.trim().replace(',', ".").parse::<f64>().ok()?;
             (mm.is_finite() && (min..=max).contains(&mm)).then_some(Setting::Decimal(mm))
         }
+        // Checked before `follow_path` trims, so a newline or tab at either end is refused too.
+        (Kind::ThemeFile, Value::Text(text)) if text.chars().any(char::is_control) => None,
         (Kind::ThemeFile, Value::Text(text)) => crate::theme_files::follow_path(text).ok().filter(|path| !path.is_empty()).map(Setting::Text),
         _ => None,
     }
@@ -436,6 +535,11 @@ impl Policy {
         self.mandatory.organization.as_deref()
     }
 
+    /// The administrator's update feed ([`UPDATE_FEED_URL`]); None: update checks ask GitHub.
+    pub fn update_feed_url(&self) -> Option<&str> {
+        self.mandatory.update_feed_url.as_deref()
+    }
+
     /// "Managed by {name}", or "Managed by your organization" without a name; None when unmanaged.
     pub fn managed_by(&self) -> Option<String> {
         self.managed().then(|| match self.organization() {
@@ -480,6 +584,54 @@ fn clean_name(text: &str) -> Option<String> {
     let name: String = spaced.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_NAME).collect();
     let name = name.trim_end().to_string();
     (!name.is_empty()).then_some(name)
+}
+
+/// `text` as an update feed URL: `https://`, a host, no user name or password, no spaces or
+/// control characters, at most [`MAX_FEED_URL`] characters. Anything else is None (not set).
+pub fn clean_feed_url(text: &str) -> Option<String> {
+    let url = text.trim();
+    if url.is_empty() || url.chars().count() > MAX_FEED_URL || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return None;
+    }
+    let scheme = url.get(..8)?;
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &url[8..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // A user name or password in the URL would be kept in the policy and sent with each check.
+    if authority.is_empty() || authority.contains('@') || !valid_host_port(authority) {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port`: a host of letters, digits, `.`, `-`, `_` (or an IPv6
+/// address in brackets) and, when there is a port, up to 5 digits that fit 0..=65535 (an empty
+/// port is allowed, as in RFC 3986).
+fn valid_host_port(authority: &str) -> bool {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else { return false };
+        if v6.is_empty() || !v6.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') || !v6.contains(':') {
+            return false;
+        }
+        match after {
+            "" => ("x", None),
+            _ => match after.strip_prefix(':') {
+                Some(port) => ("x", Some(port)),
+                None => return false,
+            },
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let host_ok = !host.is_empty() && host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    let port_ok =
+        port.is_none_or(|p| p.is_empty() || (p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u32>().is_ok_and(|n| n <= 65535)));
+    host_ok && port_ok
 }
 
 /// Update checks run at start and once a day: the administrator's answer, else the person's.
@@ -547,6 +699,31 @@ fn enforce_keeping(app: &mut SolveApp, keep_own: bool) {
     }
 }
 
+/// The first start of a person with no saved settings: apply the [`SETTINGS_PROFILE`] file, then
+/// let the mandatory values win over it. Applied once, because the start that follows has saved
+/// settings; a changed file is not applied again, so nothing the person changed is overwritten.
+/// Nothing locks: the profile's values are the person's own and stay changeable. A path that is
+/// missing, unreadable or not a profile counts as not set, with one log line: the next layer's
+/// profile (user after machine) is tried instead, and the first usable one applies.
+pub fn apply_settings_profile(app: &mut SolveApp) {
+    let paths = app.policy.mandatory.settings_profiles.clone();
+    if paths.is_empty() {
+        return;
+    }
+    for path in paths {
+        match crate::settings_profiles::apply_file(app, &path) {
+            Ok(skipped) => {
+                if !skipped.is_empty() {
+                    log::warn!("policy: {SETTINGS_PROFILE}: {} setting(s) kept their value: {}", skipped.len(), skipped.join(", "));
+                }
+                break;
+            }
+            Err(e) => log::warn!("policy: {SETTINGS_PROFILE} ignored: {e}"),
+        }
+    }
+    enforce_keeping(app, false);
+}
+
 /// The saved preferences hold the person's own values, not the policy's (`saved` is the object
 /// [`SolveApp::prefs`] writes): removing the policy brings the person's choices back.
 pub fn keep_own(app: &SolveApp, saved: &mut serde_json::Value) {
@@ -578,39 +755,23 @@ pub fn unchanged(app: &SolveApp, pref: &str, value: &serde_json::Value) -> bool 
 }
 
 /// `add`, disabled and followed by "Set by your organization" while a mandatory value sets the
-/// preference (`locked`).
+/// preference (`locked`): the kit's [`crate::ui_kit::settings_locked_row`], which the kit's own
+/// pages use too.
 /// The note keeps its room on the control's line: a full-width control or a fixed-height row
 /// would otherwise push it onto a second line that nobody sees.
 pub fn row<R>(ui: &mut egui::Ui, locked: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    if !locked {
-        return add(ui);
-    }
-    let room = note_width(ui);
-    ui.horizontal(|ui| {
-        let control = egui::vec2((ui.available_width() - room).max(0.0), ui.available_height());
-        let inner = ui.allocate_ui(control, |ui| ui.add_enabled_ui(false, add).inner).inner;
-        crate::ui_kit::settings_inline_note(ui, tr!("policy.set_by_organization"));
-        inner
-    })
-    .inner
+    crate::ui_kit::settings_locked_row(ui, locked, add)
 }
 
 /// [`row`] for a tool dialog's narrow panel: the note goes on its own line under the control, so
 /// the control keeps its width and the panel does not grow past the window.
 pub fn row_below<R>(ui: &mut egui::Ui, locked: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    if !locked {
-        return add(ui);
-    }
-    let inner = ui.add_enabled_ui(false, add).inner;
-    crate::ui_kit::settings_inline_note(ui, tr!("policy.set_by_organization"));
-    inner
+    crate::ui_kit::settings_locked_below(ui, locked, add)
 }
 
 /// The width "Set by your organization" takes beside a locked control, with the gap before it.
 pub fn note_width(ui: &egui::Ui) -> f32 {
-    let t = solidcraft_theme::Tokens::get();
-    let note = tr!("policy.set_by_organization").to_owned();
-    ui.painter().layout_no_wrap(note, egui::FontId::proportional(t.font_body), t.form_dim).size().x.ceil() + ui.spacing().item_spacing.x
+    crate::ui_kit::settings_locked_note_width(ui)
 }
 
 // ---- user interface ---------------------------------------------------------------------------
@@ -955,6 +1116,66 @@ mod tests {
     }
 
     #[test]
+    fn the_update_feed_is_one_https_url_without_credentials_and_anything_else_is_not_set() {
+        let url = |v: Value| layer(&[(UPDATE_FEED_URL, v)]).update_feed_url;
+        let good = "https://updates.example.org/solidcraft/latest.json";
+        assert_eq!(url(Value::Text(good.into())).as_deref(), Some(good));
+        assert_eq!(url(Value::Text(format!("  {good}\n"))).as_deref(), Some(good), "spaces around it do not matter");
+        assert_eq!(url(Value::Text("HTTPS://updates.example.org:8443/a?b=c".into())).as_deref(), Some("HTTPS://updates.example.org:8443/a?b=c"));
+        for valid in ["https://updates.example.org:65535/a", "https://[::1]:8443/a", "https://10.0.0.1/a", "https://updates.example.org:/a"] {
+            assert_eq!(url(Value::Text(valid.into())).as_deref(), Some(valid), "{valid}");
+        }
+        assert_eq!(layer(&[]).update_feed_url, None, "unset stays unset");
+        let long = format!("https://example.org/{}", "a".repeat(MAX_FEED_URL));
+        for hostile in [
+            Value::Text(String::new()),
+            Value::Text("http://updates.example.org/latest.json".into()),
+            Value::Text("ftp://updates.example.org/latest.json".into()),
+            Value::Text("file:///etc/solidcraft/latest.json".into()),
+            Value::Text("/updates/latest.json".into()),
+            Value::Text("updates.example.org/latest.json".into()),
+            Value::Text("//updates.example.org/latest.json".into()),
+            Value::Text("https://".into()),
+            Value::Text("https:///latest.json".into()),
+            Value::Text("https://user:secret@updates.example.org/latest.json".into()),
+            Value::Text("https://user@updates.example.org/latest.json".into()),
+            Value::Text("https://updates.example.org/a b".into()),
+            Value::Text("https://updates.example.org/a\nb".into()),
+            Value::Text("https://updates.example.org\\a".into()),
+            Value::Text("https://updates.example.org:abc/latest.json".into()),
+            Value::Text("https://updates.example.org:99999/latest.json".into()),
+            Value::Text("https://updates.example.org:80:90/latest.json".into()),
+            Value::Text("https://[::1/latest.json".into()),
+            Value::Text("https://[updates]/latest.json".into()),
+            Value::Text("https://é".repeat(3000)),
+            Value::Text(long),
+            Value::Number(1),
+        ] {
+            assert_eq!(url(hostile.clone()), None, "{hostile:?}");
+        }
+        let exact = format!("https://example.org/{}", "a".repeat(MAX_FEED_URL - "https://example.org/".len()));
+        assert_eq!(url(Value::Text(exact.clone())).as_deref(), Some(exact.as_str()), "2048 characters are allowed");
+    }
+
+    #[test]
+    fn the_update_feed_is_read_from_the_policy_file_mandatory_only_and_marks_the_computer_managed() {
+        let policy = Policy::from_json(r#"{"UpdateFeedUrl": "https://updates.example.org/latest.json"}"#);
+        assert_eq!(policy.update_feed_url(), Some("https://updates.example.org/latest.json"));
+        assert!(policy.managed());
+        assert_eq!(policy.locked(), Vec::<&str>::new(), "it locks no preference");
+        let recommended = Policy::from_json(r#"{"Recommended": {"UpdateFeedUrl": "https://updates.example.org/latest.json"}}"#);
+        assert_eq!(recommended.update_feed_url(), None);
+        for text in [r#"{"UpdateFeedUrl": "http://x.example/a"}"#, r#"{"UpdateFeedUrl": 1}"#, r#"{"UpdateFeedUrl": null}"#, "{}"] {
+            assert_eq!(Policy::from_json(text).update_feed_url(), None, "{text}");
+        }
+        let machine = layer(&[(UPDATE_FEED_URL, Value::Text("https://machine.example.org/f".into()))]);
+        let user = layer(&[(UPDATE_FEED_URL, Value::Text("https://user.example.org/f".into()))]);
+        assert_eq!(machine.clone().or(user.clone()).update_feed_url.as_deref(), Some("https://machine.example.org/f"));
+        let bad_machine = layer(&[(UPDATE_FEED_URL, Value::Text("http://machine.example.org/f".into()))]);
+        assert_eq!(bad_machine.or(user).update_feed_url.as_deref(), Some("https://user.example.org/f"), "an invalid computer value is not set");
+    }
+
+    #[test]
     fn the_theme_file_is_one_line_path_and_anything_else_is_not_set() {
         assert_eq!(one(THEME_FILE, Value::Text(r"  C:\ProgramData\ACME\theme.json ".into())), text(r"C:\ProgramData\ACME\theme.json"));
         assert_eq!(one(THEME_FILE, Value::Text("/etc/solidcraft/acme-theme.json".into())), text("/etc/solidcraft/acme-theme.json"));
@@ -963,11 +1184,154 @@ mod tests {
             Value::Text("  ".into()),
             Value::Text("a\nb".into()),
             Value::Text("a\u{0}b".into()),
+            Value::Text("\n/etc/solidcraft/theme.json\t".into()),
+            Value::Text("/etc/solidcraft/theme.json\r\n".into()),
             Value::Text("x".repeat(5000)),
             Value::Number(1),
         ] {
             assert_eq!(one(THEME_FILE, hostile), None);
         }
+    }
+
+    #[test]
+    fn the_settings_profile_is_one_line_absolute_path_and_anything_else_is_not_set() {
+        let set = |value: Value| layer(&[(SETTINGS_PROFILE, value)]).settings_profiles.into_iter().next();
+        let absolute = if cfg!(windows) { r"C:\ProgramData\ACME\profile.json" } else { "/etc/solidcraft/profile.json" };
+        assert!(layer(&[]).settings_profiles.is_empty());
+        assert_eq!(set(Value::Text(format!("  {absolute} "))).as_deref(), Some(absolute));
+        let wide = format!("{}{}", if cfg!(windows) { r"C:\" } else { "/" }, "é".repeat(crate::theme_files::MAX_FOLLOW_PATH - 3));
+        assert_eq!(set(Value::Text(wide.clone())).as_deref(), Some(wide.as_str()), "the limit counts characters, not bytes");
+        for hostile in [
+            Value::Text(String::new()),
+            Value::Text("  ".into()),
+            Value::Text("profile.json".into()),
+            Value::Text("a\nb".into()),
+            Value::Text("\n/etc/profile.json".into()),
+            Value::Text(format!("/{}", "x".repeat(5000))),
+            Value::Number(1),
+        ] {
+            assert_eq!(set(hostile), None);
+        }
+        assert!(Policy::from_json(&serde_json::json!({ "SettingsProfile": absolute }).to_string()).managed());
+    }
+
+    fn profile_file(dir: &std::path::Path, preferences: serde_json::Value) -> String {
+        let path = dir.join("profile.json");
+        let doc = serde_json::json!({"format": crate::settings_profiles::FORMAT, "name": "ACME", "preferences": preferences});
+        std::fs::write(&path, doc.to_string()).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// A fresh directory of its own, removed when dropped (even when the test fails).
+    struct Scratch(std::path::PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("solidcraft-policy-{name}-{}-{unique}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    #[test]
+    fn a_settings_profile_applies_at_first_start_and_the_person_may_change_it_after() {
+        use serde_json::json;
+        crate::i18n::install();
+        let dir = scratch("profile-first");
+        let path = profile_file(&dir, json!({"show_donate_button": false, "show_discord_button": false}));
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert!(h.app.preferences.show_donate_button && h.app.preferences.show_discord_button);
+        h.app.policy = Policy::from_json(&json!({ "SettingsProfile": path }).to_string());
+        apply_settings_profile(&mut h.app);
+        assert!(!h.app.preferences.show_donate_button && !h.app.preferences.show_discord_button, "the profile's buttons are applied");
+        assert!(h.app.policy.locked().is_empty(), "the profile locks nothing");
+        assert!(h.app.policy.own.is_empty());
+        // The person changes one; the next start has saved settings, so no profile applies again.
+        h.app.preferences.show_donate_button = true;
+        h.frames(2);
+        assert!(h.app.preferences.show_donate_button, "a later change is the person's");
+        let saved = h.app.prefs();
+        let mut next = crate::scenario::Harness::new();
+        next.app.policy = h.app.policy.clone();
+        next.app.load_prefs(&saved);
+        assert!(next.app.preferences.show_donate_button, "what the person changed is kept");
+        assert!(!next.app.preferences.show_discord_button);
+    }
+
+    #[test]
+    fn a_missing_or_invalid_settings_profile_changes_nothing() {
+        use serde_json::json;
+        crate::i18n::install();
+        let dir = scratch("profile-invalid");
+        let not_a_profile = dir.join("other.json");
+        std::fs::write(&not_a_profile, r#"{"format":"solidcraft-theme/1","name":"x"}"#).unwrap();
+        let garbage = dir.join("garbage.json");
+        std::fs::write(&garbage, "not json {").unwrap();
+        for path in [
+            dir.join("missing.json").to_string_lossy().to_string(),
+            not_a_profile.to_string_lossy().to_string(),
+            garbage.to_string_lossy().to_string(),
+            "relative/profile.json".to_string(),
+        ] {
+            let mut h = crate::scenario::Harness::new();
+            let before = h.app.prefs();
+            h.app.policy = Policy::from_json(&json!({ "SettingsProfile": path }).to_string());
+            apply_settings_profile(&mut h.app);
+            assert!(h.app.preferences.show_donate_button, "{path}");
+            assert_eq!(h.app.prefs(), before, "{path}");
+        }
+        let mut h = crate::scenario::Harness::new();
+        let before = h.app.prefs();
+        apply_settings_profile(&mut h.app);
+        assert_eq!(h.app.prefs(), before, "no policy, no change");
+    }
+
+    #[test]
+    fn an_unusable_machine_profile_falls_back_to_the_users_valid_one() {
+        use serde_json::json;
+        crate::i18n::install();
+        let dir = scratch("profile-fallback");
+        let user = profile_file(&dir, json!({"show_donate_button": false}));
+        let missing = dir.join("missing.json").to_string_lossy().to_string();
+        let machine = layer(&[(SETTINGS_PROFILE, Value::Text(missing))]);
+        let both = machine.or(layer(&[(SETTINGS_PROFILE, Value::Text(user.clone()))]));
+        assert_eq!(both.settings_profiles.len(), 2, "the lower priority path stays a candidate");
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.policy.mandatory = both;
+        assert!(h.app.preferences.show_donate_button);
+        apply_settings_profile(&mut h.app);
+        assert!(!h.app.preferences.show_donate_button, "the user's profile applied");
+    }
+
+    #[test]
+    fn a_mandatory_policy_beats_the_settings_profile() {
+        use serde_json::json;
+        crate::i18n::install();
+        let dir = scratch("profile-mandatory");
+        let path = profile_file(&dir, json!({"show_donate_button": false, "show_discord_button": false}));
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.policy = Policy::from_json(&json!({ "SettingsProfile": path, "ShowDonateButton": 1 }).to_string());
+        apply_settings_profile(&mut h.app);
+        assert!(h.app.preferences.show_donate_button, "the policy's value wins");
+        assert!(!h.app.preferences.show_discord_button, "the profile sets what no policy sets");
+        assert!(h.app.policy.locks("show_donate_button") && !h.app.policy.locks("show_discord_button"));
     }
 
     #[test]
@@ -1275,7 +1639,9 @@ mod tests {
         let refused = h.call("ui.prefs", json!({"send_slicer": "cura"}));
         assert_eq!(refused["ok"], json!(false), "{refused}");
         // Send to Slicer and Open in EasyPrint both start on the organization's slicer, greyed out and
-        // noted; it stays when it is not installed, and sending keeps the person's own choice.
+        // noted; it stays when it is not installed, and sending keeps the person's own choice. On a
+        // machine with installs of it, the dialog starts on one of them (`orca#<install>`).
+        let installed: Vec<String> = solidcraft_engine::slicers::detect().into_iter().filter(|s| s.base_id() == "orca").map(|s| s.id).collect();
         let _language = solidcraft_ui_text::scope("en");
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
         for id in ["file.send_to_slicer", "file.open_in_easyprint"] {
@@ -1283,7 +1649,11 @@ mod tests {
             h.app.start(id);
             h.frames(3);
             let Some(crate::dialogs::Kind::SaveMesh(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("{id}: no dialog") };
-            assert_eq!(k.slicer, "orca", "{id}");
+            if installed.is_empty() {
+                assert_eq!(k.slicer, "orca", "{id}");
+            } else {
+                assert!(installed.contains(&k.slicer), "{id}: {} is not one of {installed:?}", k.slicer);
+            }
             assert!(h.widget("Set by your organization").is_some(), "{id}: the dialog says who set the slicer");
         }
         assert_eq!(saved(&h.app)["send_slicer"], json!("prusa"));
@@ -1454,8 +1824,12 @@ mod tests {
     fn the_templates_offer_every_policy_the_app_reads() {
         let admx = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/solidcraft.admx"));
         let adml = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/en-US/solidcraft.adml"));
-        for name in LOCKS.iter().map(|lock| lock.policy).chain(ALLOWS.iter().map(|(policy, _)| *policy)).chain([ORGANIZATION_NAME, USAGE_STATISTICS])
-        {
+        for name in LOCKS.iter().map(|lock| lock.policy).chain(ALLOWS.iter().map(|(policy, _)| *policy)).chain([
+            ORGANIZATION_NAME,
+            USAGE_STATISTICS,
+            UPDATE_CHECK_INTERVAL,
+            UPDATE_FEED_URL,
+        ]) {
             assert!(admx.contains(&format!(r#"valueName="{name}""#)), "{name} is missing from solidcraft.admx");
             assert!(adml.contains(&format!(r#"<string id="{name}">"#)), "{name} is missing from solidcraft.adml");
         }
@@ -1474,6 +1848,28 @@ mod tests {
         for id in ["dark", "light"].into_iter().chain(crate::theme_files::builtin().iter().map(|t| t.id.as_str())) {
             assert!(admx.contains(&format!("<string>{id}</string>")), "Theme offers no {id}");
         }
+    }
+
+    #[test]
+    fn the_update_check_interval_is_one_to_168_hours_and_anything_else_is_not_set() {
+        let hours = |value: Value| layer(&[(UPDATE_CHECK_INTERVAL, value)]).update_check_hours();
+        for n in [1, 6, 24, 167, 168] {
+            assert_eq!(hours(Value::Number(n)), Some(n));
+        }
+        for hostile in [Value::Number(0), Value::Number(169), Value::Number(u32::MAX), Value::Text("6".into()), Value::Text(String::new())] {
+            assert_eq!(hours(hostile), None);
+        }
+        // A negative number cannot be a REG_DWORD or a plain unsigned: the file reader drops it.
+        assert_eq!(Policy::from_json(r#"{"UpdateCheckInterval": -5}"#).mandatory.update_check_hours(), None);
+        assert_eq!(Policy::from_json(r#"{"UpdateCheckInterval": "6"}"#).mandatory.update_check_hours(), None);
+        assert_eq!(Policy::from_json(r#"{"UpdateCheckInterval": 1.5}"#).mandatory.update_check_hours(), None);
+        assert_eq!(Policy::from_json(r#"{"UpdateCheckInterval": 12}"#).mandatory.update_check_hours(), Some(12));
+        assert_eq!(Policy::default().mandatory.update_check_hours(), None);
+        assert!(Policy::from_json(r#"{"UpdateCheckInterval": 12}"#).managed());
+        assert!(Policy::from_json(r#"{"UpdateCheckInterval": 12}"#).locked().is_empty(), "it locks no preference");
+        let machine = layer(&[(UPDATE_CHECK_INTERVAL, Value::Number(500))]);
+        let user = layer(&[(UPDATE_CHECK_INTERVAL, Value::Number(12))]);
+        assert_eq!(machine.or(user).update_check_hours(), Some(12), "an invalid machine value leaves the user's");
     }
 
     #[test]
@@ -1517,9 +1913,10 @@ mod tests {
         let linux = Policy::from_json(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/linux/policies/policy.json")));
         assert_eq!(linux.locked(), ["check_updates", "usage_statistics"]);
         assert_eq!(linux.organization(), Some("Example Corp"));
+        assert_eq!(linux.update_feed_url(), Some("https://updates.example.org/solidcraft/latest.json"));
         let admx = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/solidcraft.admx"));
         let mobileconfig = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/macos/policies/solidcraft.mobileconfig"));
-        for name in [CHECK_FOR_UPDATES, USAGE_STATISTICS, ORGANIZATION_NAME] {
+        for name in [CHECK_FOR_UPDATES, USAGE_STATISTICS, UPDATE_CHECK_INTERVAL, ORGANIZATION_NAME, UPDATE_FEED_URL] {
             assert!(admx.contains(&format!("valueName=\"{name}\"")), "{name} in the ADMX");
             assert!(mobileconfig.contains(&format!("<key>{name}</key>")), "{name} in the profile");
         }

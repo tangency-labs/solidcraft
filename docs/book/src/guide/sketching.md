@@ -413,6 +413,7 @@ geometry right away.
 Extend finds intersections with exact ellipses, rational conics and spline spans. It keeps the
 original line or circular support and extends only beyond the selected endpoint; conflicting
 constraints or an ambiguous overlap leave the sketch unchanged.
+A line end that is only held on a curve (coincident to it) lets go of it, so the line itself is lengthened. An end that is fixed, or coincident with a point that no curve uses, also lets the line run on: the point stays where it was. If the end cannot be moved there (a dimension holds the line's length, say), it stays on the curve and a second line is added from it.
 To extend two lines or arcs until they meet, hold Shift and click the first curve, then Shift-click the second: both grow to where they cross and are joined there, in one undo step.
 
 Closed convex chains of tangent lines and circular arcs support inward offsets that consume
@@ -526,6 +527,16 @@ you can change it later. A constraint that held the sharp corner (a fixed point,
 it, a third curve joined there) holds a 3D point that stays at the corner on both lines. Fillet
 takes no other 3D curve, and Chamfer takes none. Scripts call `sketch.fillet` with the two lines
 as `a` and `b`.
+
+**3D Blend Curve**, in the same menu, joins an end of one 3D curve to an end of another with a
+smooth curve that is tangent to both. Click near an end of the first curve, then near an end of
+the second; the curve the second click would make shows before you click. The ends can belong
+to a 3D line, arc or spline, or to a model edge that **Include 3D Geometry** brought into the
+sketch. The result is a 3D control point spline of four control points, joined to both ends, so
+it follows an end that moves. It keeps the shape it was made with: after you change the direction
+of one of the curves or move an end the blend is joined to, delete the blend and make it again.
+Scripts call `sketch.blend_curve3d` with the two ends as `a` and `b`, each a curve's id and
+`.start` or `.end`, such as `w1.end`.
 
 Enable **Select 3D sketch curve points** in **Preferences > Sketch** to show and select drawn
 3D curve points as construction references after finishing the sketch. This option is off by default.

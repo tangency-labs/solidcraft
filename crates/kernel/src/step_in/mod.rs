@@ -524,6 +524,15 @@ struct Reader {
     solid_items: usize,
     /// The watch cancelled the import: the walk stops and the import fails.
     cancelled: bool,
+    /// The figures the file states for its parts (its geometric validation properties), checked
+    /// against the bodies read ([`Reader::check_stated`]).
+    stated: Vec<solidcore_step::validation::Stated>,
+    /// Where the file states figures: each product the walk read, at each place it read it, with
+    /// its definition, whether it places products of its own, its world placement and its solids
+    /// (planned-solid indices).
+    read_parts: Vec<(u64, bool, M4, Vec<usize>)>,
+    /// The walk stopped at [`MAX_BODIES`]: some solids were left out without a trace in the tree.
+    bodies_cut: bool,
 }
 
 impl Reader {
@@ -571,6 +580,9 @@ impl Reader {
             watch: None,
             solid_items: 0,
             cancelled: false,
+            stated: Vec::new(),
+            read_parts: Vec::new(),
+            bodies_cut: false,
         }
     }
 
@@ -1144,6 +1156,7 @@ impl Reader {
                             continue;
                         }
                         if self.bodies_so_far() >= MAX_BODIES {
+                            self.bodies_cut = true;
                             self.warn(format!("more than {MAX_BODIES} bodies: the rest are left out"));
                             return;
                         }
@@ -1470,14 +1483,93 @@ impl Reader {
     }
 
     fn product_name(&self, pd: u64) -> String {
-        let name = (|| {
-            let pdf = self.ex.get(self.ex.get(pd)?.params().get(2)?.as_ref_id()?)?;
-            let prod = self.ex.get(pdf.params().get(2)?.as_ref_id()?)?;
-            let p = prod.params();
-            let n = p.get(1).and_then(Param::as_str).filter(|s| !s.trim().is_empty()).or_else(|| p.first().and_then(Param::as_str))?;
-            Some(n.trim().to_string())
-        })();
-        name.filter(|n| !n.is_empty()).unwrap_or_else(|| "Import".into())
+        self.given_product_name(pd).unwrap_or_else(|| "Import".into())
+    }
+
+    /// The name (else the id) the file gives the product of definition `pd`; `None` when it
+    /// gives neither.
+    fn given_product_name(&self, pd: u64) -> Option<String> {
+        let pdf = self.ex.get(self.ex.get(pd)?.params().get(2)?.as_ref_id()?)?;
+        let prod = self.ex.get(pdf.params().get(2)?.as_ref_id()?)?;
+        let p = prod.params();
+        let n = p.get(1).and_then(Param::as_str).filter(|s| !s.trim().is_empty()).or_else(|| p.first().and_then(Param::as_str))?;
+        Some(n.trim().to_string()).filter(|n| !n.is_empty())
+    }
+
+    /// The figures the file states for its parts (its geometric validation properties) checked
+    /// against the bodies read, each part at the first place the walk read it: a warning about
+    /// the file for each part that measures otherwise, or whose figures could not be checked
+    /// ([`solidcore_step::validation::check`]). Bodies the file hides are not counted. Only the
+    /// bodies a figure covers are measured, each taken back into its part's coordinates by the
+    /// inverse of the place's world placement (so a placement that scales is undone too). A
+    /// file cut short at [`MAX_BODIES`] is not checked: its parts may be missing bodies unsaid.
+    fn check_stated(&mut self) {
+        use solidcore_step::validation::{Measured, Part, PartItem, check, covered};
+        if self.stated.is_empty() {
+            return;
+        }
+        if self.bodies_cut {
+            self.warn("the volume, area and centre the file states for its parts were not checked: not all of its bodies were read");
+            return;
+        }
+        let mut worlds: HashMap<u64, M4> = HashMap::new();
+        let parts: Vec<Part> = self
+            .read_parts
+            .iter()
+            .map(|(pd, assembly, world, planned)| {
+                worlds.entry(*pd).or_insert(*world);
+                let (bodies, items, left_out) = self.remap(planned);
+                let shown = bodies
+                    .iter()
+                    .zip(items)
+                    .filter(|(b, _)| !self.bodies.get(**b).is_some_and(|b| b.hidden))
+                    .map(|(b, item)| PartItem { item, body: Some(*b) });
+                let items = shown.chain(left_out.iter().map(|l| PartItem { item: l.item, body: None })).collect();
+                Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default(), assembly: *assembly, items }
+            })
+            .collect();
+        // Each covered body in its part's coordinates (its part's first place is the one checked).
+        let mut world_of: HashMap<usize, M4> = HashMap::new();
+        for part in &parts {
+            let Some(world) = worlds.get(&part.definition) else { continue };
+            for k in part.items.iter().filter_map(|i| i.body) {
+                world_of.entry(k).or_insert(*world);
+            }
+        }
+        let wanted = covered(&self.stated, &parts);
+        let back: Vec<(usize, Option<Body>)> = wanted
+            .iter()
+            .filter_map(|k| Some((*k, self.bodies.get(*k)?)))
+            .map(|(k, b)| {
+                let world = world_of.get(&k).copied().unwrap_or(IDENTITY);
+                let own = if world == IDENTITY { Some(b.body.clone()) } else { crate::transform_matrix(&b.body, placement_inverse(&world)).ok() };
+                (k, own)
+            })
+            .collect();
+        let shown: Vec<(usize, &Body)> = back.iter().filter_map(|(k, b)| Some((*k, b.as_ref()?))).collect();
+        let masses = crate::measure_mass_many(&shown.iter().map(|(_, b)| *b).collect::<Vec<_>>());
+        let measured: BTreeMap<usize, Measured> = shown
+            .iter()
+            .zip(masses)
+            .filter_map(|((k, b), m)| {
+                let m = m.ok()?;
+                let closed = self.bodies.get(*k).is_some_and(|i| i.closed);
+                Some((
+                    *k,
+                    Measured {
+                        volume: m.volume,
+                        area: m.area,
+                        shells: b.shell_count(),
+                        centroid: [m.centroid.x, m.centroid.y, m.centroid.z],
+                        closed,
+                    },
+                ))
+            })
+            .collect();
+        let notes = check(&self.ex, &self.stated, &parts, &measured);
+        for note in notes {
+            self.warn(note);
+        }
     }
 
     /// Placement of a child occurrence in its parent.
@@ -1557,8 +1649,12 @@ impl Reader {
         for r in &reps {
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }
+        let children = self.children.get(&pd).cloned().unwrap_or_default();
+        if !self.stated.is_empty() {
+            self.read_parts.push((pd, !children.is_empty(), world, bodies.clone()));
+        }
         node.bodies = bodies;
-        for nauo in self.children.get(&pd).cloned().unwrap_or_default() {
+        for nauo in children {
             let Some(child) = self.ex.get(nauo).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id) else { continue };
             let child_own = self.pd_reps.get(&child).cloned().unwrap_or_default();
             let child_reps = self.rep_closure(&child_own);
@@ -1581,7 +1677,7 @@ impl Reader {
 /// the file does not parse or has no solid the reader can read.
 pub fn step_orientation_errors(text: &str) -> std::result::Result<Vec<String>, String> {
     let ex = p21::parse(text)?;
-    let read = solidcore_step::topology::read_solids_with(&ex, &solidcraft_smlib::pcurves::SmlibImportTrims);
+    let read = solidcore_step::topology::read_solids_with(&ex, &solidcore_ops::isolated::pcurves::SmlibImportTrims);
     if read.solids.is_empty() {
         return Err(read.failures.first().map_or_else(|| "the file has no solids".into(), |f| format!("solid #{}: {}", f.item, f.message)));
     }
@@ -1656,10 +1752,13 @@ pub fn step_validate(text: &str) -> std::result::Result<usize, String> {
     Ok(n)
 }
 
+/// The hash and length of the STEP text, and the selected body occurrence.
+type ImportKey = (u64, usize, Option<usize>);
+
 /// A recent import: held weakly, so it lives only as long as someone uses it (the command that
 /// read the file, until the timeline has evaluated it), and strongly only when it is small.
 struct Recent {
-    key: (u64, usize),
+    key: ImportKey,
     /// Read healing the parts its check fails ([`crate::heals_tolerance_defects`]): a read of the
     /// same text with the preference the other way is a different import.
     heal: bool,
@@ -1686,36 +1785,48 @@ pub fn step_import_shared(text: &str) -> Result<std::sync::Arc<StepImport>> {
     step_import_shared_with_workers(text, parallel::workers())
 }
 
+/// [`step_import_shared`] reading only the body occurrence `body_index` names, when one is given.
+/// The index addresses the structure walk's body slots in file order: an unreadable body keeps its
+/// slot, and each placement of a repeated part has its own. The file is parsed and walked once and
+/// only the selected occurrence is converted. A selected read is cached apart from a whole one.
+pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Result<std::sync::Arc<StepImport>> {
+    step_import_selection_with_workers(text, parallel::workers(), body_index)
+}
+
 /// [`step_import_shared`] with at most `workers` inner worker threads for solid conversion and
 /// background checks, used when a caller decodes multiple independent imports in parallel so
 /// nested parallelism stays bounded while preserving background check semantics on native targets.
 pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<std::sync::Arc<StepImport>> {
-    let (key, heal) = (text_key(text), crate::heals_tolerance_defects());
+    step_import_selection_with_workers(text, workers, None)
+}
+
+fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Option<usize>) -> Result<std::sync::Arc<StepImport>> {
+    let (key, heal) = (text_key(text, body_index), crate::heals_tolerance_defects());
     if let Some(imp) = recent(key, heal) {
         return Ok(imp);
     }
     let _span = solidcraft_profile::span("import", "step.import");
-    StepReading::with_workers_mode(text, workers.max(1), cfg!(target_arch = "wasm32"))?.finish_shared()
+    StepReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index)?.finish_shared()
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
-fn recent(key: (u64, usize), heal: bool) -> Option<Arc<StepImport>> {
+fn recent(key: ImportKey, heal: bool) -> Option<Arc<StepImport>> {
     RECENT.lock().ok()?.iter().filter(|r| r.key == key && r.heal == heal).find_map(|r| r.import.upgrade())
 }
 
-/// The cache key of a STEP text: its hash and length.
-fn text_key(text: &str) -> (u64, usize) {
+/// The cache key of a STEP text and selection: a whole read and a selected one are apart.
+fn text_key(text: &str, body_index: Option<usize>) -> ImportKey {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
-    (h.finish(), text.len())
+    (h.finish(), text.len(), body_index)
 }
 
 /// Keep `imp`, read healing its parts or not (`heal`), in the recent imports. The four-entry
 /// limit applies only to the strong references that retain small imports after their callers let
 /// go. Weak lookups for active imports must stay until their external owners release them,
 /// however many there are (#18814).
-fn remember_in(cache: &mut Vec<Recent>, key: (u64, usize), heal: bool, imp: &Arc<StepImport>, small: bool) {
+fn remember_in(cache: &mut Vec<Recent>, key: ImportKey, heal: bool, imp: &Arc<StepImport>, small: bool) {
     cache.retain(|r| (r.key, r.heal) != (key, heal) && r.import.strong_count() > 0);
     cache.push(Recent { key, heal, import: Arc::downgrade(imp), _small: small.then(|| imp.clone()) });
     let mut small_kept = 0;
@@ -1732,7 +1843,7 @@ fn remember_in(cache: &mut Vec<Recent>, key: (u64, usize), heal: bool, imp: &Arc
     cache.retain(|r| r.import.strong_count() > 0);
 }
 
-fn remember(key: (u64, usize), heal: bool, imp: &Arc<StepImport>, small: bool) {
+fn remember(key: ImportKey, heal: bool, imp: &Arc<StepImport>, small: bool) {
     #[cfg(test)]
     let _others = recent_for_tests::wait();
     if let Ok(mut cache) = RECENT.lock() {
@@ -1818,7 +1929,11 @@ pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
 pub struct StepReading {
     rd: Reader,
     tree: Vec<StepNode>,
-    key: (u64, usize),
+    /// Whether the file had one root product before a body was selected.
+    source_single_root: bool,
+    /// The one body occurrence this reading converts, when a selection was asked for.
+    body_index: Option<usize>,
+    key: ImportKey,
     small: bool,
     /// One solid per step (no worker threads to share a batch between).
     single: bool,
@@ -1836,9 +1951,20 @@ impl StepReading {
         Self::with_workers_mode(text, workers, workers <= 1)
     }
 
+    /// As [`Self::new`], converting only the body occurrence `body_index` names when one is given
+    /// (see [`step_import_selection_shared`]).
+    pub fn new_selection(text: &str, body_index: Option<usize>) -> Result<StepReading> {
+        let workers = parallel::workers();
+        Self::with_selection_mode(text, workers, workers <= 1, body_index)
+    }
+
     fn with_workers_mode(text: &str, workers: usize, single: bool) -> Result<StepReading> {
+        Self::with_selection_mode(text, workers, single, None)
+    }
+
+    fn with_selection_mode(text: &str, workers: usize, single: bool, body_index: Option<usize>) -> Result<StepReading> {
         let _span = solidcraft_profile::span("import", "step.read_structure");
-        let key = text_key(text);
+        let key = text_key(text, body_index);
         let watch = crate::watch::current();
         let cancelled = || watch.as_ref().is_some_and(|w| w.cancelled());
         let parsed = solidcraft_profile::scope("import", "step.parse", || p21::parse(text));
@@ -1851,6 +1977,11 @@ impl StepReading {
         rd.solid_items = ex.entities.values().filter(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e)).count();
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
+        // The figures the file states for its parts are about whole parts: a read of one body
+        // occurrence does not check them.
+        if body_index.is_none() {
+            rd.stated = solidcore_step::validation::read(&ex);
+        }
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
@@ -1909,7 +2040,31 @@ impl StepReading {
                 });
             }
         }
-        Ok(StepReading { rd, tree, key, small: text.len() <= KEEP_SMALL_BYTES, single, heal: crate::heals_tolerance_defects() })
+        let source_single_root = tree.len() == 1;
+        if let Some(index) = body_index {
+            if rd.cancelled || cancelled() {
+                return Err(crate::watch::cancelled_error("STEP import"));
+            }
+            let count = rd.plan.len();
+            let Some(selected) = std::mem::take(&mut rd.plan).into_iter().nth(index) else {
+                return Err(KernelError::Invalid(format!("STEP body_index {index} is out of range: the file has {count} body slots")));
+            };
+            rd.uses.clear();
+            rd.uses.insert(selected.item, 1);
+            rd.plan.push(selected);
+            rd.solid_items = 1;
+            tree.retain_mut(|node| retain_step_body(node, index));
+        }
+        Ok(StepReading {
+            rd,
+            tree,
+            source_single_root,
+            body_index,
+            key,
+            small: text.len() <= KEEP_SMALL_BYTES,
+            single,
+            heal: crate::heals_tolerance_defects(),
+        })
     }
 
     /// Convert the next solid (or batch of solids); false once all are converted (or the
@@ -1939,18 +2094,18 @@ impl StepReading {
     /// The import, once [`Self::step`] has converted every solid, with SMLib's check of its parts
     /// done: what the check found is in its warnings, after the read's own.
     pub fn finish(self) -> Result<StepImport> {
-        let over = solidcraft_smlib::stop::current();
+        let over = solidcore_ops::isolated::stop::current();
         self.finish_checking(over)?.settled()
     }
 
     /// The import, once [`Self::step`] has converted every solid, with SMLib's check of its parts
     /// started (under `over` too, when given): [`ImportReport::checks`].
-    fn finish_checking(mut self, over: Option<solidcraft_smlib::stop::Stop>) -> Result<StepImport> {
+    fn finish_checking(mut self, over: Option<solidcore_ops::isolated::stop::Stop>) -> Result<StepImport> {
         // Explicit frame-by-frame reads keep their original step size. A desktop caller
         // finishing the whole read can start independent parts across the next window boundary.
         #[cfg(not(target_arch = "wasm32"))]
         if !self.single && self.rd.plan.len() - self.rd.converted > MAX_WINDOW {
-            let parent = solidcraft_smlib::stop::current();
+            let parent = solidcore_ops::isolated::stop::current();
             parallel::with_queue(&self.rd.ex.clone(), self.rd.workers, self.rd.converted, |mut queue| {
                 loop {
                     if parent.as_ref().is_some_and(|token| token.is_stopped()) {
@@ -1974,6 +2129,7 @@ impl StepReading {
         for n in &mut tree {
             rd.remap_node(n);
         }
+        rd.check_stated();
         // A product whose only solid failed stays, so the tree still says where that solid was.
         tree.retain(|n| !n.bodies.is_empty() || !n.left_out.is_empty() || !n.children.is_empty());
         let ex = rd.ex.clone();
@@ -1984,7 +2140,8 @@ impl StepReading {
             rd.warn(warning);
         }
         let warnings: Vec<String> = rd.warnings.iter().map(|(m, n)| if n.times > 1 { format!("{m} (×{})", n.times) } else { m.clone() }).collect();
-        let mut report = rd.report(&warnings, tree.len() == 1);
+        let single_root = if self.body_index.is_some() { self.source_single_root } else { tree.len() == 1 };
+        let mut report = rd.report(&warnings, single_root);
         let jobs = std::mem::take(&mut rd.check_jobs);
         // A check the caller's token stopped stops the import, as a stopped read does.
         if self.single && rd.check_outcomes.iter().any(|o| matches!(o, checks::Outcome::Stopped)) {
@@ -2015,7 +2172,10 @@ impl StepReading {
         };
         if rd.bodies.is_empty() {
             let why = warnings.first().cloned().unwrap_or_else(|| "the file has no solids".into());
-            return Err(KernelError::Failed(format!("STEP import: no bodies ({why})")));
+            return Err(KernelError::Failed(match self.body_index {
+                Some(index) => format!("STEP body_index {index} could not be imported ({why})"),
+                None => format!("STEP import: no bodies ({why})"),
+            }));
         }
         let bodies = std::mem::take(&mut rd.bodies);
         Ok(StepImport {
@@ -2038,6 +2198,19 @@ impl StepReading {
         remember(key, heal, &imp, small);
         Ok(imp)
     }
+}
+
+/// Keep the path to the selected occurrence, its one remaining slot renumbered to 0.
+fn retain_step_body(node: &mut StepNode, index: usize) -> bool {
+    node.bodies.retain_mut(|slot| {
+        if *slot != index {
+            return false;
+        }
+        *slot = 0;
+        true
+    });
+    node.children.retain_mut(|child| retain_step_body(child, index));
+    !node.bodies.is_empty() || !node.children.is_empty()
 }
 
 #[cfg(test)]

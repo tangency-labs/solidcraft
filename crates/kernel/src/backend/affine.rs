@@ -2,8 +2,8 @@
 //! made before the interface existed, its refusal's words kept whole.
 
 use solidcore_ops::{affine as ops, prism};
-use solidcore_record::{Loop2, Seg2, Vec2};
-use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, Matrix, OffsetQuad};
+use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, LoopArea, LoopPlacement, Matrix, OffsetQuad};
 
 use super::Solidcore;
 
@@ -57,6 +57,14 @@ impl Affine for Solidcore {
 
     fn inverse(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused> {
         ops::inverse(matrix).map_err(refused)
+    }
+
+    fn inverse_unchecked(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused> {
+        ops::inverse_unchecked(matrix).map_err(refused)
+    }
+
+    fn solve_banded(&self, size: usize, band: usize, rows: &[f64], right: &[f64], least_pivot: f64) -> Option<Vec<f64>> {
+        solidcore_ops::spline::solve_banded(size, band, rows, right, least_pivot)
     }
 
     fn apply_point(&self, matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
@@ -117,6 +125,14 @@ impl Affine for Solidcore {
         ops::distance_along(origin, direction, point)
     }
 
+    fn region_inward_bound(&self, region: &Region2, at: Vec2, dx: f64, dy: f64) -> Result<f64, AffineRefused> {
+        solidcore_ops::region_bound::region_inward_bound(region, at, dx, dy).map_err(refused)
+    }
+
+    fn region_inward_bound_dotted(&self, region: &Region2, at: Vec2, x: [f64; 3], y: [f64; 3], radial: [f64; 3]) -> Result<f64, AffineRefused> {
+        solidcore_ops::region_bound::region_inward_bound_dotted(region, at, x, y, radial).map_err(refused)
+    }
+
     fn span_along(&self, min: [f64; 3], max: [f64; 3], origin: [f64; 3], direction: [f64; 3]) -> Result<[f64; 2], AffineRefused> {
         ops::span_along(min, max, origin, direction).map_err(refused)
     }
@@ -135,6 +151,18 @@ impl Affine for Solidcore {
 
     fn plane_onto_line(&self, origin: [f64; 3], x: [f64; 3], y: [f64; 3], at: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], [[f64; 3]; 2])> {
         ops::plane_onto_line(origin, x, y, at, dir)
+    }
+
+    fn rectangle_corner(&self, a: [f64; 2], h: [f64; 2], centered: bool, square: bool, width: Option<f64>, height: Option<f64>) -> Option<[f64; 2]> {
+        ops::rectangle_corner(a, h, centered, square, width, height)
+    }
+
+    fn rectangle_three_point_dimensions(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Option<(f64, f64)> {
+        ops::rectangle_three_point_dimensions(a, b, h)
+    }
+
+    fn rectangle_three_point(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2], square: bool) -> Option<[[f64; 2]; 4]> {
+        ops::rectangle_three_point(a, b, h, square)
     }
 
     fn fit_aspect(&self, bl: [f64; 3], br: [f64; 3], tl: [f64; 3], aspect: f64) -> Option<(f64, bool)> {
@@ -167,6 +195,31 @@ impl Affine for Solidcore {
 
     fn loop_holds(&self, lp: &Loop2, p: Vec2) -> Option<bool> {
         prism::loop_holds(lp, p)
+    }
+
+    fn loop_placement(&self, a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement> {
+        Some(match prism::loop_placement(a, b, tol)? {
+            prism::LoopPlacement::Inside => LoopPlacement::Inside,
+            prism::LoopPlacement::Outside => LoopPlacement::Outside,
+            prism::LoopPlacement::Coincident => LoopPlacement::Coincident,
+            prism::LoopPlacement::Crossing => LoopPlacement::Crossing,
+        })
+    }
+
+    fn region_extent_along(&self, region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
+        prism::region_extent_along(region, d, eps)
+    }
+
+    fn loop_signed_area(&self, lp: &Loop2) -> Result<LoopArea, AffineRefused> {
+        prism::loop_area(lp).map(|a| LoopArea { value: a.value, bound: a.bound }).map_err(AffineRefused)
+    }
+
+    fn loop_crosses_itself(&self, lp: &Loop2, tol: f64) -> Option<bool> {
+        prism::loop_crosses_itself(lp, tol)
+    }
+
+    fn points_along_segment(&self, a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<f64> {
+        solidcore_ops::line_split::points_along_segment(a, b, points, tol)
     }
 
     fn segment_distance(&self, seg: &Seg2, p: Vec2) -> Option<f64> {

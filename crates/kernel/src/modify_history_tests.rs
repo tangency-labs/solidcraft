@@ -628,6 +628,21 @@ mod smlib {
         verified(&r, &plate, reach(2.5 * 1.5));
     }
 
+    #[test]
+    fn a_notched_half_torus_shell_opens_at_the_picked_plane() {
+        let ring = crate::torus(Vec3::ZERO, 500.0, 0.5).unwrap();
+        let lower_half = box_solid(Vec3::new(-501.5, -501.5, -1.5), Vec3::new(501.5, 501.5, 0.0)).unwrap();
+        let half_ring = boolean(&ring, &lower_half, BoolOp::Cut).unwrap().unwrap();
+        let notch = cylinder(Vec3::new(0.0, 500.5, 0.0), Vec3::Z, 0.06, 0.25).unwrap();
+        let part = boolean(&half_ring, &notch, BoolOp::Cut).unwrap().unwrap();
+        let shell = crate::shell(&part, &[Vec3::new(500.0, 0.0, 0.0)], 0.05).unwrap();
+
+        // Opposite the notch, the curved wall occupies tube radii 0.45 to 0.5.
+        // The opening has no material just above the removed flat face.
+        assert_eq!(shell.classify_point(Vec3::new(0.0, -500.0, 0.475)).unwrap(), crate::PointClass::Inside);
+        assert_eq!(shell.classify_point(Vec3::new(0.0, -500.0, 0.025)).unwrap(), crate::PointClass::Outside);
+    }
+
     /// A 40 x 40 x 10 plate with an r2 hole 3 from its side, shelled 1.5 open at the top: the
     /// hole's offset just reaches the side's, so the walls would meet along a line. Refused,
     /// saying so and with the wall, never as SMLib's bare status.
@@ -646,7 +661,7 @@ mod smlib {
     #[test]
     fn a_refused_shell_names_only_a_wall_that_builds() {
         use crate::offset_backend::{thinner_shell_hint, thinner_walls};
-        use solidcraft_smlib::Error as SmError;
+        use solidcore_ops::isolated::Error as SmError;
         let walls = thinner_walls(2.0, Some(0.8));
         assert_eq!(walls.len(), 3);
         assert!(walls.iter().all(|w| *w < 0.8 && *w > 0.0), "{walls:?}");
@@ -666,7 +681,7 @@ mod smlib {
     #[test]
     fn a_folding_shell_no_thinner_wall_fixes_says_so_in_its_words() {
         use crate::offset_backend::thinner_shell_hint;
-        use solidcraft_smlib::Error as SmError;
+        use solidcore_ops::isolated::Error as SmError;
         let folds = SmError::WallFolds { largest: None };
         let e = thinner_shell_hint(1.5875, &folds, crate::KernelError::Invalid("fold".into()), |_| false);
         assert_eq!(
@@ -687,7 +702,7 @@ mod smlib {
     #[test]
     fn a_shell_refused_at_every_wall_for_another_reason_keeps_the_kernels_refusal() {
         use crate::offset_backend::thinner_shell_hint;
-        use solidcraft_smlib::Error as SmError;
+        use solidcore_ops::isolated::Error as SmError;
         let not_solid = SmError::RefusedWithDiagnostic {
             refusal: solidcore_ops::Error::NotSolid,
             diagnostic: "offset::offset_executive::p2::shell_brep: the body built is not a manifold solid, as its input was".into(),
@@ -715,14 +730,15 @@ mod smlib {
     #[test]
     fn a_shell_hint_names_the_kernels_own_cause() {
         use crate::offset_backend::thinner_shell_hint;
+        use solidcore_ops::isolated::Error as SmError;
         use solidcore_ops::{Error as Ops, OffsetRefusal as Why, Unsoundness};
-        use solidcraft_smlib::Error as SmError;
         let typed = |why| SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: None, why }, diagnostic: "offset::…".into() };
         let cases = [
             (typed(Why::EdgeVanishes), "an edge of the wall closes to nothing"),
             (SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes }), "an edge of the wall closes to nothing"),
             (typed(Why::Unsound { what: Unsoundness::NotManifoldSolid }), "the walls offset from this body do not close into a solid"),
             (typed(Why::LoopGapUncertified), "a gap in the outline of a face's offset cannot be bridged within tolerance"),
+            (typed(Why::TangentGapUncertified), "where an open face is tangent to a round, an end of the step between them falls off its edge"),
             (
                 typed(Why::Collapses { distance: -2.0, radius: 1.5 }),
                 "a face's offset collapses onto a line or point, as the face curves with a radius of 1.5 mm",
@@ -739,7 +755,7 @@ mod smlib {
     }
 
     /// The typed refusal SMLib gives a closed shell of `b` with a wall of `t`.
-    fn closed_shell_refusal(b: &Body, t: f64) -> solidcraft_smlib::Error {
+    fn closed_shell_refusal(b: &Body, t: f64) -> solidcore_ops::isolated::Error {
         let (sb, _) = crate::native::smlib_body_ordered(b).unwrap();
         sb.tagged(0).unwrap().shell(&[], 1e-3, -t).err().unwrap_or_else(|| panic!("a closed shell of {t} builds"))
     }
@@ -766,7 +782,7 @@ mod smlib {
             )
         };
         assert!(
-            matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if not_manifold(refusal)),
+            matches!(&refusal, solidcore_ops::isolated::Error::RefusedWithDiagnostic { refusal, .. } | solidcore_ops::isolated::Error::Refused(refusal) if not_manifold(refusal)),
             "{refusal:?}"
         );
         let e = offset_backend::shell(&b, &[], 2.0).unwrap_err().to_string();
@@ -798,7 +814,7 @@ mod smlib {
         let vanishes =
             |r: &solidcore_ops::Error| matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes, .. });
         assert!(
-            matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if vanishes(refusal)),
+            matches!(&refusal, solidcore_ops::isolated::Error::RefusedWithDiagnostic { refusal, .. } | solidcore_ops::isolated::Error::Refused(refusal) if vanishes(refusal)),
             "{refusal:?}"
         );
         let e = offset_backend::shell(&b, &[], 3.0).unwrap_err().to_string();

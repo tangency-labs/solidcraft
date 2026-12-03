@@ -11,6 +11,8 @@ use solidcore::kernel::Kernel;
 
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::certified::Verdict;
+use solidcore::geom::extent2d::Extent2d;
+use solidcore::geom::object::ObjectRef;
 use solidcore::mass::integrator::properties::{brep_volume, no_unsure_region, PropertyAttributes};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
@@ -21,6 +23,7 @@ use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::brep::primitive_outward::{is_outward_primitive, Template};
 use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::topology::brep::{is_outward_solid, valid_and_outward_failure, SolidTest};
+use solidcore::topology::brep_cache::{make_brep_cache, BrepCache, CacheObject, CacheSource};
 use solidcore::topology::face::p2 as face_p2;
 use solidcore::topology::FaceId;
 use solidcore::{Brep, EntityRef, Vec3};
@@ -28,7 +31,9 @@ use solidcore::{Brep, EntityRef, Vec3};
 /// The faces a record's open shells use backward, which a body built from its data turns over
 /// ([`Body::turn_over_listed`]).
 pub use solidcore_convert::brep::backward_sheet_faces;
-use solidcore_convert::brep::{to_kernel, to_record, turn_to_record_side, Order, Unsupported};
+use solidcore_convert::brep::{
+    to_kernel_unchecked, to_record, turn_to_record_side, Order, Unsupported,
+};
 use solidcore_record::brep::Brep as Record;
 
 use crate::error::status;
@@ -54,6 +59,88 @@ pub(crate) struct Held {
     /// The body was built from a record its caller trusts (`Body::from_record(_, true)`), so
     /// its check runs validate-only: the record's tolerances are the ones it states (#19593).
     trusted_record: bool,
+    /// The search structure ray fires walk ([`RayCache`]), made by the first ray fire and kept
+    /// for the next while nothing but ray fires has had the B-rep (and used only while the
+    /// B-rep is in the [`RayState`] it was made from): any other mutable access drops it, as
+    /// it drops the proof ([`BodyGuard`]).
+    rays: Option<RayCache>,
+}
+
+/// The B-rep cache (`SM_OC_BREP`, the trees a ray's solve walks) of a body's B-rep, with the
+/// kernel settings and the [`RayState`] of the B-rep it was made from (#24499). A ray fire's
+/// solve may change the B-rep: it prepares missing UV trims, and attaching one may raise edge
+/// and vertex tolerances (`SetUVTrimCurve`), which the trees' boxes hold. So the cache is used
+/// again only for a B-rep in the state it was made from, as a ray fire that makes its own
+/// cache sees it: a ray fire whose solve changed that state makes it again for the next, and
+/// once the trims a body's rays need are made, the rays after them share one cache. Any other
+/// mutable access drops it with the B-rep's proof, and a call under other settings makes it
+/// again.
+#[derive(Debug)]
+pub(crate) struct RayCache {
+    settings: Settings,
+    state: RayState,
+    cache: BrepCache,
+}
+
+/// What of a B-rep a ray fire's solve may change and its B-rep cache reads: how many edge uses
+/// hold a UV trim, the body, edge, vertex and face tolerances, and the faces' UV domains, in
+/// arena order (#24499). Two equal states give the same cache; a trim made or a tolerance raised
+/// tells them apart.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RayState {
+    trims: usize,
+    tolerances: Vec<u64>,
+    domains: Vec<Extent2d>,
+}
+
+impl RayState {
+    /// The state of `b` now: one walk over its edge uses, edges, vertices and faces.
+    pub(crate) fn of(b: &Brep) -> RayState {
+        let edges = b.edges().iter().map(|(_, e)| e.tolerance);
+        let vertices = b.vertices().iter().map(|(_, v)| v.tolerance);
+        let faces = b.faces().iter().map(|(_, f)| f.tolerance);
+        RayState {
+            trims: b
+                .edgeuses()
+                .iter()
+                .filter(|(_, eu)| eu.uv_trim_curve.is_some())
+                .count(),
+            tolerances: std::iter::once(b.tolerance())
+                .chain(edges)
+                .chain(vertices)
+                .chain(faces)
+                .map(f64::to_bits)
+                .collect(),
+            domains: b.faces().iter().map(|(_, f)| f.uv_domain).collect(),
+        }
+    }
+}
+
+impl RayCache {
+    /// The cache `slot` keeps when it was made under `k`'s settings from `b` in the state it
+    /// is in now, else the one made for `b` keyed by `keys` (as a ray fire without a kept
+    /// cache makes it, `BrepQuery::cache`), kept in `slot` from now on.
+    ///
+    /// # Errors
+    /// Those of the cache's build ([`make_brep_cache`]); the slot is then left empty.
+    pub(crate) fn kept<'c>(
+        slot: &'c mut Option<RayCache>,
+        k: &Kernel,
+        b: &Brep,
+        keys: &dyn Fn(CacheObject) -> ObjectRef,
+    ) -> solidcore::Result<&'c BrepCache> {
+        let settings = Settings::of(k);
+        let state = RayState::of(b);
+        let kept = match slot.take() {
+            Some(kept) if kept.settings == settings && kept.state == state => kept,
+            _ => RayCache {
+                settings,
+                state,
+                cache: make_brep_cache(k, CacheSource::Brep(b), keys)?,
+            },
+        };
+        Ok(&slot.insert(kept).cache)
+    }
 }
 
 /// What a body taken out of its lock brings for its proof ([`Body::take_held`]): the proof it
@@ -70,7 +157,7 @@ pub(crate) struct Proof {
 /// beside; it stands for that B-rep only while it is unchanged ([`BodyGuard`]) and the
 /// kernel's settings are the same ([`Outward::holds`]).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Outward {
+pub struct Outward {
     settings: Box<Settings>,
 }
 
@@ -177,11 +264,22 @@ impl std::ops::DerefMut for BodyGuard<'_> {
     fn deref_mut(&mut self) -> &mut Brep {
         self.0.outward = None;
         self.0.primitive = None;
+        self.0.rays = None;
         &mut self.0.brep
     }
 }
 
 impl BodyGuard<'_> {
+    /// The B-rep for a ray fire, with the slot of its kept search structure ([`RayCache`]): the
+    /// proof and the template dropped, as any mutable access drops them, the kept structure
+    /// kept (#24499).
+    pub(crate) fn for_rays(&mut self) -> (&mut Brep, &mut Option<RayCache>) {
+        let held = &mut *self.0;
+        held.outward = None;
+        held.primitive = None;
+        (&mut held.brep, &mut held.rays)
+    }
+
     /// Whether this body came from a record its caller trusts.
     pub(crate) fn trusted_record(&self) -> bool {
         self.0.trusted_record
@@ -221,18 +319,19 @@ impl Body {
 impl Body {
     /// A body the kernel made.
     #[must_use]
-    pub(crate) fn new(b: Brep) -> Body {
+    pub fn new(b: Brep) -> Body {
         Body::held(b, None)
     }
 
     /// A body with the proof [`finish_proved`] made on it, if any.
     #[must_use]
-    pub(crate) fn held(brep: Brep, outward: Option<Outward>) -> Body {
+    pub fn held(brep: Brep, outward: Option<Outward>) -> Body {
         Body(Mutex::new(Held {
             brep,
             outward,
             primitive: None,
             trusted_record: false,
+            rays: None,
         }))
     }
 
@@ -246,12 +345,13 @@ impl Body {
             outward: None,
             primitive: Some(t),
             trusted_record: false,
+            rays: None,
         }))
     }
 
     /// The kernel's body, locked. A body an earlier panic left unfinished is still handed out;
     /// [`with_body`] refuses it first.
-    pub(crate) fn lock(&self) -> BodyGuard<'_> {
+    pub fn lock(&self) -> BodyGuard<'_> {
         BodyGuard(self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -286,6 +386,7 @@ impl Body {
             outward: held.outward.take(),
             primitive: held.primitive.take(),
         };
+        held.rays = None;
         (std::mem::replace(&mut held.brep, Brep::new()), proof)
     }
 
@@ -297,6 +398,7 @@ impl Body {
         held.brep = brep;
         held.outward = proof.outward;
         held.primitive = proof.primitive;
+        held.rays = None;
     }
 
     /// Whether the body holds the proof that it is valid and faces out (tests only).
@@ -307,6 +409,26 @@ impl Body {
             .unwrap_or_else(PoisonError::into_inner)
             .outward
             .is_some()
+    }
+
+    /// Whether the body keeps the search structure a ray fire made ([`RayCache`], tests only).
+    #[cfg(test)]
+    pub(crate) fn keeps_rays(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rays
+            .is_some()
+    }
+
+    /// Whether the search structure the body keeps was made from its B-rep as it is now, so
+    /// the next ray fire walks it again ([`RayState`], tests only).
+    #[cfg(test)]
+    pub(crate) fn kept_rays_fit(&self) -> bool {
+        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.rays
+            .as_ref()
+            .is_some_and(|kept| kept.state == RayState::of(&held.brep))
     }
 
     /// Whether a panic interrupted an edit of this body.
@@ -349,6 +471,7 @@ impl Body {
             outward,
             primitive,
             trusted_record,
+            rays: None,
         })))
     }
 
@@ -617,17 +740,34 @@ impl Body {
     /// [`Error::Unsupported`] for what the conversion does not carry yet; the kernel's error by
     /// its type.
     pub fn from_record(record: &Record, trusted: bool) -> Result<(Body, Order)> {
+        Body::from_record_unchecked(record, trusted, &[])
+    }
+
+    /// [`Body::from_record`] of a record whose blend faces `unchecked` (record face indices,
+    /// sorted) were built with "Certify geometry" off: they are taken with their stated bounds
+    /// and marked, never refused for want of a proof ([`Body::unchecked_faces`],
+    /// [`Body::prove_unchecked`]).
+    ///
+    /// # Errors
+    /// As [`Body::from_record`]; [`Error::Record`] for `unchecked` not sorted.
+    pub fn from_record_unchecked(
+        record: &Record,
+        trusted: bool,
+        unchecked: &[usize],
+    ) -> Result<(Body, Order)> {
         let mut out = None;
         let mut refusal = None;
-        let made = run("brep::to_kernel", |k| match to_kernel(k, record, trusted) {
-            Ok((b, order)) => {
-                out = Some(order);
-                Ok(Some(b))
-            }
-            Err(Unsupported::Kernel(e)) => Err(e),
-            Err(e) => {
-                refusal = Some(refused(e));
-                Ok(None)
+        let made = run("brep::to_kernel", |k| {
+            match to_kernel_unchecked(k, record, trusted, unchecked) {
+                Ok((b, order)) => {
+                    out = Some(order);
+                    Ok(Some(b))
+                }
+                Err(Unsupported::Kernel(e)) => Err(e),
+                Err(e) => {
+                    refusal = Some(refused(e));
+                    Ok(None)
+                }
             }
         });
         if let Some(e) = refusal {
@@ -710,7 +850,7 @@ pub enum Contract {
 /// are an operation's own contract, stated by the operation: [`Expect::FACES`] for one with no
 /// solid input, [`Expect::SOLID`] for one that makes a solid from a sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Expect {
+pub struct Expect {
     solid: bool,
     /// A solid result may be solids touching along edges or at vertices (a boolean's).
     touching: bool,
@@ -796,7 +936,7 @@ impl Expect {
     }
 
     /// A result that must be a solid (an operation whose every input is one).
-    pub(crate) const SOLID: Expect = Expect {
+    pub const SOLID: Expect = Expect {
         solid: true,
         touching: false,
     };
@@ -886,7 +1026,7 @@ pub(crate) fn finish_proved(
 ///
 /// # Errors
 /// The kernel's error from the solid test.
-pub(crate) fn finish_under(
+pub fn finish_under(
     k: &mut Kernel,
     b: Brep,
     expect: Expect,
@@ -1145,5 +1285,108 @@ mod tests {
             assert_eq!(lacking(&b), 0, "{name}: the proof left faces without trims");
             assert_eq!(proved(&mut k, &mut b), (0, 0), "{name}: the repeat proof");
         }
+    }
+
+    /// #24499: a ray fire keeps the B-rep cache it made beside the body for the next, also when
+    /// its solve prepared the union's missing UV trims; the rays fired over the kept cache answer
+    /// as each fired at a fresh union of its own (no trims, no kept cache), again on a second
+    /// pass; and any other mutable access drops the kept cache, as it drops the proof.
+    #[test]
+    fn a_ray_fire_keeps_its_search_structure_until_the_body_changes() {
+        let mut k = Kernel::default();
+        let body = Body::new(united(&mut k));
+        assert!(
+            lacking(&body.lock()) > 0,
+            "the union already has every trim"
+        );
+        assert!(!body.keeps_rays());
+        let order = body.own_order();
+        let rays = [
+            ([3.0, 4.0, 20.0], [0.0, 0.0, -1.0]),
+            ([12.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+            ([30.0, 5.0, 5.0], [-1.0, 0.0, 0.0]),
+            ([-20.0, 5.0, 5.0], [1.0, 0.0, 0.0]),
+            ([50.0, 50.0, 20.0], [0.0, 0.0, -1.0]),
+        ];
+        let kept = body.fire_rays(&order, &rays).unwrap();
+        assert!(body.keeps_rays());
+        assert!(
+            kept.iter().filter(|r| matches!(r, Ok(Some(_)))).count() >= 4,
+            "{kept:?}"
+        );
+        let fresh: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| {
+                let one = Body::new(united(&mut k));
+                let one_order = one.own_order();
+                one.fire_ray(&one_order, o, d)
+            })
+            .collect();
+        assert_eq!(kept, fresh);
+        assert_eq!(body.fire_rays(&order, &rays).unwrap(), kept);
+        assert!(body.keeps_rays());
+        {
+            let mut g = body.lock();
+            let _: &mut Brep = &mut g;
+        }
+        assert!(!body.keeps_rays(), "a mutable access drops the kept cache");
+        assert_eq!(body.fire_rays(&order, &rays).unwrap(), kept);
+    }
+
+    /// #24499: the state a kept ray cache is checked against moves when a UV trim is made
+    /// (`create_missing_uv_trim_curves`, as a ray's solve makes the trims it needs) and when an
+    /// edge's or a vertex's tolerance is raised (as attaching a trim may raise them), and stays
+    /// while nothing changes.
+    #[test]
+    fn the_ray_state_moves_with_a_trim_made_or_a_tolerance_raised() {
+        let mut k = Kernel::default();
+        let mut b = united(&mut k);
+        assert!(lacking(&b) > 0, "the union already has every trim");
+        let bare = RayState::of(&b);
+        assert_eq!(RayState::of(&b), bare);
+        give_missing_trims(&k, &mut b).unwrap();
+        let trimmed = RayState::of(&b);
+        assert!(trimmed.trims > bare.trims, "{} trims", trimmed.trims);
+        assert_ne!(trimmed, bare);
+        let e = b.edges().ids().next().unwrap();
+        b.edge_mut(e).unwrap().tolerance += 1e-3;
+        let raised = RayState::of(&b);
+        assert_ne!(raised, trimmed, "an edge's tolerance raised");
+        let v = b.vertices().ids().next().unwrap();
+        b.vertex_mut(v).unwrap().tolerance += 1e-3;
+        assert_ne!(RayState::of(&b), raised, "a vertex's tolerance raised");
+    }
+
+    /// #24499: each ray fired over the cache the body keeps answers as the same ray fired at a
+    /// copy of the body as it stands just before it, which makes its own cache (as every ray
+    /// fire did before the cache was kept), while the rays' solves make the union's missing UV
+    /// trims; after a second pass, which needs no new trim, the kept cache fits the body, so
+    /// the rays after it walk it again.
+    #[test]
+    fn a_kept_ray_cache_answers_as_one_made_for_the_body_as_it_stands() {
+        let mut k = Kernel::default();
+        let body = Body::new(united(&mut k));
+        let order = body.own_order();
+        let rays = [
+            ([3.0, 4.0, 20.0], [0.0, 0.0, -1.0]),
+            ([12.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+            ([10.0, 9.0, 20.0], [0.0, 0.0, -1.0]),
+            ([30.0, 5.0, 5.0], [-1.0, 0.0, 0.0]),
+            ([14.0, -20.0, 10.0], [0.0, 1.0, 0.0]),
+            ([-20.0, 5.0, 5.0], [1.0, 0.0, 0.0]),
+        ];
+        for pass in 0..2 {
+            for &(o, d) in &rays {
+                let now = body.lock().clone_standing_for_self().unwrap();
+                let fresh = Body::new(now);
+                let fresh_order = fresh.own_order();
+                assert_eq!(
+                    body.fire_ray(&order, o, d),
+                    fresh.fire_ray(&fresh_order, o, d),
+                    "pass {pass}, ray from {o:?}"
+                );
+            }
+        }
+        assert!(body.kept_rays_fit(), "the second pass changed the body");
     }
 }

@@ -6,25 +6,11 @@ use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Vec3};
 use solidcraft_kernel_api::{OpKind, Points};
 
-pub use solidcraft_kernel_api::points::{
-    ClassifiedPoint, Distance, HoleSpacing, PitchCircle, PointNormalFace, PointSetSummary, PointsRefused, SpacingPattern, UnitNormal,
-};
+pub use solidcraft_kernel_api::points::{ClassifiedPoint, Distance, EdgeEnd, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal};
 
 use super::{Which, which};
 use crate::backend::Solidcore;
 use crate::body::Body;
-
-/// The spacing of round items, each its centre and its axis direction: holes along a row or round
-/// a bolt circle, measured centre to centre in the plane square to the axis.
-///
-/// # Errors
-/// The kernel's refusal, in its words: fewer than two items, axes that are not parallel, two
-/// items on one centre.
-pub fn hole_spacing(items: &[([f64; 3], [f64; 3])]) -> Result<HoleSpacing, PointsRefused> {
-    match which(OpKind::Points) {
-        Which::Solidcore => Solidcore.hole_spacing(items),
-    }
-}
 
 /// The distance from `a` to `b`, with its proved rounding bound.
 pub fn point_distance(a: [f64; 3], b: [f64; 3]) -> Result<Distance, PointsRefused> {
@@ -37,6 +23,14 @@ pub fn point_distance(a: [f64; 3], b: [f64; 3]) -> Result<Distance, PointsRefuse
 pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]> {
     match which(OpKind::Points) {
         Which::Solidcore => Solidcore.point_bounds_center(points),
+    }
+}
+
+/// The least-squares plane through `points` within `tolerance`: a point on it and its unit
+/// normal, `None` for a set that is a point or a line.
+pub fn best_fit_plane(points: &[[f64; 3]], tolerance: f64) -> Result<Option<([f64; 3], [f64; 3])>, PointsRefused> {
+    match which(OpKind::Points) {
+        Which::Solidcore => Solidcore.best_fit_plane(points, tolerance),
     }
 }
 
@@ -106,6 +100,19 @@ pub fn stored_edge(record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, 
     }
 }
 
+/// What `point`, picked for the end of an extrusion along `direction`, stands for when it lies
+/// within `tolerance` of an edge of `record`: the one face at the edge that can end the
+/// extrusion, both of two flat faces at an angle (a ridge or a valley), or no edge pick.
+///
+/// # Errors
+/// The kernel's refusal, in its words: a coordinate not finite, a direction of no length, a
+/// tolerance not positive, a record it cannot read.
+pub fn edge_end(record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused> {
+    match which(OpKind::Points) {
+        Which::Solidcore => Solidcore.edge_end(record, point, direction, tolerance),
+    }
+}
+
 /// Centroids of `tool`'s planar faces that lie back to back on a planar face of `target`; `None`
 /// where either record doesn't convert or the kernel fails.
 pub fn flush_contact_points(target: &Body, tool: &Body) -> Option<Vec<[f64; 3]>> {
@@ -123,10 +130,31 @@ pub fn unit_direction(direction: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
+/// Whether two directions point the same way: their unit vectors have a dot product of at least
+/// 1 - 1e-8 (about 0.008 degrees, the tolerance a drill axis is called parallel to a wall by).
+/// A zero or non-finite direction has no way, so it is never the same as another.
+#[must_use]
+pub fn same_direction(a: [f64; 3], b: [f64; 3]) -> bool {
+    match (unit_direction(a), unit_direction(b)) {
+        (Some(a), Some(b)) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2] >= 1.0 - 1e-8,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use solidcore_ops::measure;
+
+    /// Two directions are the same when they point one way, whatever their length: [0, 0, 5] and
+    /// [0, 0, 1] are, [0, 0, 1] and [0.3, 0, 1] (16.7 degrees apart) or [0, 0, -1] are not.
+    #[test]
+    fn same_direction_ignores_length_and_nothing_else() {
+        assert!(same_direction([0.0, 0.0, 5.0], [0.0, 0.0, 1.0]));
+        assert!(!same_direction([0.0, 0.0, 1.0], [0.3, 0.0, 1.0]));
+        assert!(!same_direction([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]));
+        assert!(!same_direction([0.0; 3], [0.0; 3]));
+    }
 
     #[test]
     fn routed_points_are_solidcores() {
@@ -145,13 +173,6 @@ mod tests {
         for v in [[3.0, 4.0, 0.0], [1e-300, 0.0, 0.0], [0.0; 3], [f64::NAN, 1.0, 0.0]] {
             assert_eq!(unit_direction(v), measure::unit_direction(v));
         }
-        let z = [0.0, 0.0, 1.0];
-        let row = [([0.0; 3], z), ([10.0, 0.0, 0.0], z), ([30.0, 0.0, 4.0], z)];
-        let (s, k) = (hole_spacing(&row).unwrap(), solidcore_ops::hole_spacing::spacing(&row).unwrap());
-        assert_eq!((s.pattern, &s.order, &s.gaps, s.span, s.even, s.pitch), (SpacingPattern::Line, &k.order, &k.gaps, k.span, k.even, k.pitch));
-        assert_eq!((s.gaps.as_slice(), s.span), ([10.0, 20.0].as_slice(), 30.0));
-        let words = solidcore_ops::hole_spacing::spacing(&row[..1]).unwrap_err().to_string();
-        assert_eq!(hole_spacing(&row[..1]), Err(PointsRefused(words)));
         // a refusal carries solidcore's words whole
         let words = measure::point_distance([f64::NAN, 0.0, 0.0], [0.0; 3]).unwrap_err().to_string();
         assert_eq!(point_distance([f64::NAN, 0.0, 0.0], [0.0; 3]), Err(PointsRefused(words)));

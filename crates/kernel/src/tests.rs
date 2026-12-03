@@ -2776,259 +2776,27 @@ fn perf_measure_5000_faces() {
     assert!(t.elapsed().as_secs_f64() < 1.5, "{:?}", t.elapsed());
 }
 
-/// A lip on a rounded, shelled rim (#29): the band along the rim's inner (or outer) edge raised,
-/// its walls continuing the walls below. Exactly the band's area times its height is added.
+/// A body wholly on the kept side of a plane is kept without a boolean, with the history the intersection with the
+/// half-space box reports: over the body and the box, each face and edge the body's own, so the names of a body a
+/// later step keeps whole come from that body, not from the step that built it.
 #[test]
-fn raise_band_on_a_rounded_rim() {
-    let b = box_solid(Vec3::new(-40.0, -30.0, 0.0), Vec3::new(40.0, 30.0, 30.0)).unwrap();
-    let f =
-        fillet(&b, &[Vec3::new(40.0, 30.0, 15.0), Vec3::new(-40.0, 30.0, 15.0), Vec3::new(-40.0, -30.0, 15.0), Vec3::new(40.0, -30.0, 15.0)], 6.0)
-            .unwrap();
-    let sh = shell(&f, &[Vec3::new(0.0, 0.0, 30.0)], 2.0).unwrap();
-    let v0 = measure(&sh).unwrap().volume;
-    // A rounded rectangle's area.
-    let ar = |w: f64, h: f64, r: f64| w * h - (4.0 - PI) * r * r;
-    for outside in [false, true] {
-        let lip = crate::lip::raise_band(&sh, Vec3::new(0.0, 29.0, 30.0), 1.0, 1.5, outside).unwrap();
-        assert!(lip.validity().is_empty(), "{:?}", lip.validity());
-        let band = if outside { ar(80.0, 60.0, 6.0) - ar(78.0, 58.0, 5.0) } else { ar(78.0, 58.0, 5.0) - ar(76.0, 56.0, 4.0) };
-        let v = measure(&lip).unwrap().volume;
-        assert!((v - (v0 + band * 1.5)).abs() < 1e-5 * v, "outside {outside}: {v} vs {}", v0 + band * 1.5);
+fn a_half_space_keeping_all_of_a_body_reports_its_faces_as_the_bodys_own() {
+    use crate::history::BodyHistory;
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    // A step of its own first, so its history is not already an identity over one operand.
+    let notch = box_solid(Vec3::new(4.0, -1.0, 25.0), Vec3::new(6.0, 21.0, 31.0)).unwrap();
+    let body = boolean(&block, &notch, BoolOp::Cut).unwrap().unwrap();
+    let below = Plane::from_normal(Vec3::new(0.0, 0.0, -5.0), Vec3::Z).unwrap();
+    let (kept, tool) = half_space(&body, &below, true).unwrap();
+    let kept = kept.unwrap();
+    let history = kept.history().unwrap();
+    assert_eq!(history.operands, 2);
+    assert_eq!(history.faces.len(), body.face_count());
+    for (k, face) in history.faces.iter().enumerate() {
+        assert_eq!(face.origins, vec![crate::history::FaceOrigin::Face { operand: 0, face: k }]);
     }
-}
-
-/// An outside lip on a shelled cylinder (#20625): the band's outer wall rises from the rim's kept
-/// circle, whose interval is on its NURBS form (arc length), not its angle. Taken as an angle,
-/// the wall's form came out half a turn from its edges for radii 35, 40 and 45: its pcurves ran
-/// past its domain, SMLib's check refused it ("Edge endpoints within face domain") and the next
-/// join failed. Every pcurve ends inside its face's domain (SMLib's tests 70 to 72), and a box
-/// joined under the floor adds its 20 × 10 × 1 to the band's area times its height.
-#[test]
-fn raise_band_outside_a_round_rim_keeps_its_wall_form_under_its_edges() {
-    use solidcore_record::brep::{Curve2, Loop};
-    for r in [20.0, 30.0, 35.0, 40.0, 45.0, 50.0] {
-        let b = extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
-        let sh = shell(&b, &[Vec3::new(0.0, 0.0, 20.0)], 4.0).unwrap();
-        let v0 = measure(&sh).unwrap().volume;
-        let lip = crate::lip::raise_band(&sh, Vec3::new(r - 2.0, 0.0, 20.0), 2.0, 4.0, true).unwrap();
-        let rec = crate::native::brep_record(&lip).unwrap();
-        for (fi, f) in rec.faces.iter().enumerate() {
-            for l in &f.loops {
-                let Loop::Edges { edges } = l else { continue };
-                for u in edges {
-                    let pts: Vec<[f64; 2]> = match &u.pcurve {
-                        Curve2::Spline { points, .. } => points.clone(),
-                        Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|h| [h[0] / h[2], h[1] / h[2]]).collect(),
-                    };
-                    for p in [pts.first(), pts.last()].into_iter().flatten() {
-                        for d in 0..2 {
-                            let [lo, hi] = f.domain[d];
-                            assert!(
-                                p[d] >= lo - 1e-4 && p[d] <= hi + 1e-4,
-                                "r {r}: face {fi} edge {}: pcurve end {p:?} off domain {:?}",
-                                u.edge,
-                                f.domain
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        let tab = box_solid(Vec3::new(-10.0, -5.0, -1.0), Vec3::new(10.0, 5.0, 0.0)).unwrap();
-        let joined = boolean(&lip, &tab, BoolOp::Union).unwrap().unwrap();
-        let band = PI * (r * r - (r - 2.0) * (r - 2.0));
-        let want = v0 + band * 4.0 + 200.0;
-        let v = measure(&joined).unwrap().volume;
-        assert!(rel(v, want) < 1e-5, "r {r}: {v} vs {want}");
-    }
-}
-
-/// A lip wider than its rim (#16742): the band reaches past the rim's outer wall, so what is left of
-/// the face is the underside of the overhang. It faces down, away from the rim's top, and the
-/// ring's two edges round with a small fillet. Volume added is the band's area times its height.
-#[test]
-fn raise_band_wider_than_its_rim_leaves_a_downward_underside() {
-    let cup = extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::ZERO, 20.0), holes: vec![] }], 0.0, 15.0).unwrap().pop().unwrap();
-    let sh = shell(&cup, &[Vec3::new(0.0, 0.0, 15.0)], 1.0).unwrap();
-    let v0 = measure(&sh).unwrap().volume;
-    // The rim is 1 wide (r 19 to 20); the band is 3 wide, to r 22.
-    let lip = raise_band(&sh, Vec3::new(19.5, 0.0, 15.0), 3.0, 2.0, false).unwrap();
-    assert!(lip.validity().is_empty(), "{:?}", lip.validity());
-    let band = PI * (22.0 * 22.0 - 19.0 * 19.0) * 2.0;
-    let v = measure(&lip).unwrap().volume;
-    assert!(rel(v, v0 + band) < 1e-5, "{v} vs {}", v0 + band);
-    // The ring r 20 to 22 at z 15 faces down.
-    let mesh = lip.mesh(&MeshTolerance::chord(0.05)).unwrap();
-    let mut seen = 0;
-    for t in &mesh.triangles {
-        let Some([a, b, c]) = mesh.tri(t) else { continue };
-        let (m, n) = ((a + b + c) * (1.0 / 3.0), (b - a).cross(c - a));
-        let r = (m.x * m.x + m.y * m.y).sqrt();
-        if (m.z - 15.0).abs() < 1e-9 && r > 20.1 && r < 21.9 {
-            assert!(n.z < 0.0, "the underside faces up at r {r}: {n:?}");
-            seen += 1;
-        }
-    }
-    assert!(seen > 0, "no underside triangles");
-    // Both edges of the ring round at 0.1.
-    for at in [Vec3::new(20.0, 0.0, 15.0), Vec3::new(22.0, 0.0, 15.0)] {
-        let f = fillet(&lip, &[at], 0.1).unwrap();
-        assert!(f.validity().is_empty(), "{at:?}: {:?}", f.validity());
-    }
-    let both = fillet(&lip, &[Vec3::new(20.0, 0.0, 15.0), Vec3::new(22.0, 0.0, 15.0)], 0.1).unwrap();
-    assert!(both.validity().is_empty(), "{:?}", both.validity());
-}
-
-/// A band exactly as wide as the rim leaves no face beside it, and one whose far edge crosses the
-/// rim's other edge in places only leaves a face with no single side: both are refused by name.
-#[test]
-fn raise_band_refuses_a_band_as_wide_as_the_rim_and_one_that_crosses_it_in_part() {
-    let cup = extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::ZERO, 20.0), holes: vec![] }], 0.0, 15.0).unwrap().pop().unwrap();
-    let sh = shell(&cup, &[Vec3::new(0.0, 0.0, 15.0)], 1.0).unwrap();
-    let r = raise_band(&sh, Vec3::new(19.5, 0.0, 15.0), 1.0, 2.0, false);
-    assert_eq!(r.err(), Some(KernelError::Lip(LipRefusal::BandFillsRim)));
-    // A tube with its bore off the axis: the wall is 5 wide at +x only.
-    let tube = Region2 { outer: Loop2::circle(Vec2::ZERO, 20.0), holes: vec![Loop2::circle(Vec2::new(10.0, 0.0), 5.0)] };
-    let tube = extrude(&Plane::XY, &[tube], 0.0, 15.0).unwrap().pop().unwrap();
-    let r = raise_band(&tube, Vec3::new(-10.0, 0.0, 15.0), 6.0, 2.0, false);
-    assert_eq!(r.err(), Some(KernelError::Lip(LipRefusal::BandCrossesRim)));
-    // Narrower than the narrowest part of the wall it still builds.
-    assert!(raise_band(&tube, Vec3::new(-10.0, 0.0, 15.0), 4.0, 2.0, false).is_ok());
-}
-
-/// #11436: a tilted cut leaves a rim of ellipses, which a band cannot follow; the flat rim still takes it.
-#[test]
-fn raise_band_on_a_sloped_rim_of_ellipses_is_refused_as_not_supported_yet() {
-    let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 30.0), holes: vec![Loop2::circle(Vec2::ZERO, 22.0)] };
-    let ring = extrude(&Plane::XY, &[ring], 0.0, 20.0).unwrap().pop().unwrap();
-    let tilt = 20f64.to_radians();
-    let cut = Plane { origin: Vec3::new(0.0, 0.0, 10.0), x: Vec3::new(tilt.cos(), 0.0, -tilt.sin()), y: Vec3::Y };
-    let sloped = half_space(&ring, &cut, false).unwrap().0.unwrap();
-    let at = Vec3::new(-26.0, 0.0, 10.0 + 26.0 * tilt.tan());
-    let text = raise_band(&sloped, at, 1.5, 3.0, false).unwrap_err().to_string();
-    assert!(text.contains("not supported yet") && text.contains("ellipse"), "{text}");
-    assert!(raise_band(&ring, Vec3::new(-26.0, 0.0, 20.0), 1.5, 3.0, false).is_ok());
-}
-
-/// #21608: a shelled D, three sides of a 60 × 40 rectangle closed by an arc that meets them at
-/// sharp corners, bulging out (s = 1) or biting in (s = −1). The band's far edge moves the lines
-/// by the width and the arc's radius by it, so it closes where they cross. Both bands, inside and
-/// outside, add their area times the height and keep the counts of the lip's faces.
-#[test]
-fn raise_band_where_an_arc_meets_lines_at_sharp_corners() {
-    let (w, h, t) = (1.5, 2.0, 3.0);
-    let half = (20.0f64 / 30.0).atan();
-    let big = (30.0f64 * 30.0 + 20.0 * 20.0).sqrt();
-    for s in [1.0, -1.0] {
-        let cx = 30.0 * s;
-        let d_shape = Loop2 {
-            segs: vec![
-                Seg2::Line { a: Vec2::ZERO, b: Vec2::new(60.0, 0.0) },
-                Seg2::Line { a: Vec2::new(60.0, 0.0), b: Vec2::new(60.0, 40.0) },
-                Seg2::Line { a: Vec2::new(60.0, 40.0), b: Vec2::new(0.0, 40.0) },
-                Seg2::Arc { center: Vec2::new(cx, 20.0), radius: big, start: 20f64.atan2(-cx), sweep: 2.0 * s * half },
-            ],
-        };
-        let b = extrude(&Plane::XY, &[Region2 { outer: d_shape, holes: vec![] }], 0.0, 15.0).unwrap().pop().unwrap();
-        let sh = shell(&b, &[Vec3::new(30.0, 20.0, 15.0)], t).unwrap();
-        let v0 = measure(&sh).unwrap().volume;
-        // The D moved in by d: lines y = d, x = 60 − d, y = 40 − d, and the circle of radius
-        // big − s·d meeting y = d at x₁; a rectangle from x₁, with the circle's segment beyond
-        // the chord x = x₁ added (bulging out) or taken away (biting in).
-        let area = |d: f64| {
-            let rho = big - s * d;
-            let x1 = cx - s * (rho * rho - (20.0 - d) * (20.0 - d)).sqrt();
-            let theta = 2.0 * ((20.0 - d) / rho).asin();
-            (60.0 - d - x1) * (40.0 - 2.0 * d) + s * rho * rho / 2.0 * (theta - theta.sin())
-        };
-        for outside in [false, true] {
-            let lip = raise_band(&sh, Vec3::new(30.0, 1.5, 15.0), w, h, outside).unwrap();
-            assert!(lip.validity().is_empty(), "s {s}, outside {outside}: {:?}", lip.validity());
-            let band = if outside { area(0.0) - area(w) } else { area(t - w) - area(t) };
-            let v = measure(&lip).unwrap().volume;
-            assert!(rel(v, v0 + band * h) < 1e-6, "s {s}, outside {outside}: {v} vs {}", v0 + band * h);
-            // The shell's 11 faces less the rim, the rim's rest, 4 walls on each side and the top;
-            // 4 new edges round the band's edge, 4 up from it and from the loop, 8 on the top.
-            assert_eq!((lip.face_count(), lip.edge_count(), lip.vertex_count()), (20, 44, 28), "s {s}, outside {outside}");
-            // A groove's profile is the same band: its area, as a slab 1 thick.
-            let (plane, region) = rim_band(&sh, Vec3::new(30.0, 1.5, 15.0), w, 0.0, outside).unwrap();
-            let slab = extrude(&plane, &[region], 0.0, 1.0).unwrap().pop().unwrap();
-            let want = if outside { area(0.0) - area(w) } else { area(t - w) - area(t) };
-            let got = measure(&slab).unwrap().volume;
-            assert!(rel(got, want) < 1e-6, "groove s {s}, outside {outside}: {got} vs {want}");
-        }
-    }
-}
-
-/// #21608: a shelled lens, two arcs of radius 25 about (±15, 0) meeting at sharp corners (0, ±20):
-/// the band's far edge closes where the two moved circles cross. Moved in by d, the lens is two
-/// segments of radius 25 − d on the chord x = 0. A band wider than 25 − 15 parts the circles
-/// at the corners, and is refused.
-#[test]
-fn raise_band_where_two_arcs_meet_at_sharp_corners() {
-    let (big, c, t, w, h) = (25.0f64, 15.0f64, 3.0, 1.5, 2.0);
-    let half = (20.0f64 / c).atan();
-    let lens = Loop2 {
-        segs: vec![
-            Seg2::Arc { center: Vec2::new(-c, 0.0), radius: big, start: -half, sweep: 2.0 * half },
-            Seg2::Arc { center: Vec2::new(c, 0.0), radius: big, start: PI - half, sweep: 2.0 * half },
-        ],
-    };
-    let b = extrude(&Plane::XY, &[Region2 { outer: lens, holes: vec![] }], 0.0, 15.0).unwrap().pop().unwrap();
-    let sh = shell(&b, &[Vec3::new(0.0, 0.0, 15.0)], t).unwrap();
-    let v0 = measure(&sh).unwrap().volume;
-    let area = |d: f64| {
-        let rho = big - d;
-        let theta = 2.0 * ((rho * rho - c * c).sqrt() / rho).asin();
-        rho * rho * (theta - theta.sin())
-    };
-    let at = Vec3::new(10.0 - 1.5, 0.0, 15.0);
-    for outside in [false, true] {
-        let lip = raise_band(&sh, at, w, h, outside).unwrap();
-        assert!(lip.validity().is_empty(), "outside {outside}: {:?}", lip.validity());
-        let band = if outside { area(0.0) - area(w) } else { area(t - w) - area(t) };
-        let v = measure(&lip).unwrap().volume;
-        assert!(rel(v, v0 + band * h) < 1e-6, "outside {outside}: {v} vs {}", v0 + band * h);
-        // The shell's 7 faces less the rim, the rim's rest, 2 walls on each side and the top.
-        assert_eq!((lip.face_count(), lip.edge_count(), lip.vertex_count()), (12, 22, 14), "outside {outside}");
-    }
-    let text = raise_band(&sh, at, 11.0, h, true).unwrap_err().to_string();
-    assert!(text.contains("can't go round"), "{text}");
-}
-
-/// A plate shaped as two 20 × 20 squares joined by a neck 10 long and 4 wide, with a hole in one
-/// square. A band 1.5 wide along the outer loop still fits through the neck: it adds its area
-/// (840 − 591) times its height and 25 faces, 60 edges and 36 vertices. A band 3 wide moves the
-/// neck's two sides past each other, so its far edge crosses itself: refused.
-#[test]
-fn raise_band_refuses_a_band_whose_far_edge_crosses_itself_at_a_neck() {
-    let dumbbell = Loop2::polygon(&[
-        Vec2::new(0.0, -10.0),
-        Vec2::new(20.0, -10.0),
-        Vec2::new(20.0, -2.0),
-        Vec2::new(30.0, -2.0),
-        Vec2::new(30.0, -10.0),
-        Vec2::new(50.0, -10.0),
-        Vec2::new(50.0, 10.0),
-        Vec2::new(30.0, 10.0),
-        Vec2::new(30.0, 2.0),
-        Vec2::new(20.0, 2.0),
-        Vec2::new(20.0, 10.0),
-        Vec2::new(0.0, 10.0),
-    ]);
-    let plate = Region2 { outer: dumbbell, holes: vec![Loop2::circle(Vec2::new(10.0, 0.0), 3.0)] };
-    let plate = extrude(&Plane::XY, &[plate], 0.0, 5.0).unwrap().pop().unwrap();
-    let v0 = measure(&plate).unwrap().volume;
-    let at = Vec3::new(45.0, 0.0, 5.0);
-    let lip = raise_band(&plate, at, 1.5, 2.0, true).unwrap();
-    assert!(lip.validity().is_empty(), "{:?}", lip.validity());
-    let v = measure(&lip).unwrap().volume;
-    assert!(rel(v, v0 + 249.0 * 2.0) < 1e-6, "{v} vs {}", v0 + 249.0 * 2.0);
-    let counts = |b: &Body| (b.face_count(), b.edge_count(), b.vertex_count());
-    let (f, e, n) = counts(&plate);
-    assert_eq!(counts(&lip), (f + 25, e + 60, n + 36));
-    let text = raise_band(&plate, at, 3.0, 2.0, true).unwrap_err().to_string();
-    assert!(text.contains("crosses itself"), "{text}");
+    history.check(&kept, &[&body, &tool]).unwrap();
+    assert!(half_space(&body, &below, false).unwrap().0.is_none());
 }
 
 #[test]
@@ -3561,8 +3329,9 @@ fn arch_section(scale: f64, cuts: &[f64]) -> Loop2 {
 }
 
 /// A cut across a loft's wall over a spline passes the kernel's check however the spline is
-/// divided into spans (#22319). The sections are one arch at two sizes ([`arch_section`]), so the
-/// loft is the same body for every division of the arch. Each piece of a section used to be one
+/// divided into spans (#22319), the spans given as the one drawn curve they are. The sections are
+/// one arch at two sizes ([`arch_section`]), so the loft is the same body for every division of
+/// the arch. Each piece of a section used to be one
 /// unit of the wall's parameter whatever its length, so where pieces of different lengths met
 /// the wall's first derivative jumped, and the trim of a cut's edge that crossed that knot line
 /// turned its corner beside the line: with the arch in pieces of 1/4 and 3/4 of its parameter,
@@ -3583,7 +3352,9 @@ fn loft_wall_over_a_spline_takes_a_slanted_cut_however_the_spline_is_divided() {
     let mut left: Option<f64> = None;
     for cuts in divisions {
         let secs = [(Plane::XY, arch_section(1.0, cuts)), (Plane::XY.offset(30.0), arch_section(0.6, cuts))];
-        let (body, _) = validating(Validation::EachStep, || loft(&secs));
+        // The arch's pieces are one drawn curve, as the app says of a spline's spans (#17014).
+        let joins: Vec<bool> = secs.iter().flat_map(|(_, l)| (0..l.segs.len()).map(|i| i > 0 && i + 1 < l.segs.len())).collect();
+        let (body, _) = validating(Validation::EachStep, || crate::loft_with_rails_joined(&secs, &joins, &[], crate::RailFit::Scale));
         let body = body.unwrap_or_else(|e| panic!("{cuts:?}: {e}"));
         // One wall over the arch, one on the line, and the two caps.
         assert_eq!(body.face_count(), 4, "{cuts:?}");
@@ -3754,7 +3525,7 @@ fn loft_through_sections_whose_match_is_past_the_skins_bound_builds() {
     let given: Vec<_> = secs.iter().map(|(p, l)| solidcore_ops::sweep::LoftSection { plane: *p, segs: l.segs.clone() }).collect();
     let matched: Vec<usize> = solidcore_ops::sweep::match_loft_sections(&given, 20_000).unwrap().unwrap().iter().map(|m| m.segs.len()).collect();
     assert_eq!(matched, vec![8203, 8203], "the 200 lone vertices cut the other section");
-    assert!(matched.iter().sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES);
+    assert!(matched.iter().sum::<usize>() > solidcore_ops::isolated::sweeps::MAX_CURVES);
     let m = measure(&loft(&secs).unwrap()).unwrap();
     assert!(rel(m.volume, 40.0 * 0.001 * 10.0) < 1e-9, "{}", m.volume);
     assert!(m.bbox.min.dist(Vec3::ZERO) < 1e-9 && m.bbox.max.dist(Vec3::new(40.0, 0.001, 10.0)) < 1e-9, "{:?}", m.bbox);
@@ -3807,7 +3578,7 @@ fn a_box_cut_round_a_small_hole_of_a_long_plate_keeps_the_hole() {
 #[test]
 fn a_stopped_job_does_not_decide_which_face_a_refusal_names() {
     let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-    let why = solidcraft_smlib::Error::Argument;
+    let why = solidcore_ops::isolated::Error::Argument;
     let plain = crate::body::Refusal::of(body.record(), &why);
     assert_eq!(plain.face, None, "every face of a box is taken on its own");
     let stop = crate::Stop::new();
@@ -3941,6 +3712,44 @@ fn a_floor_arc_split_by_a_balls_seam_is_one_whole_edge() {
     }
 }
 
+/// The vertices inside an edge are where its pieces run on into each other, as [`whole_edge`]
+/// joins them (#18508): for the slot along y, where the ball's seam ends on the x = +5 arc,
+/// at its top; for the slot along x, where it ends on the +x floor arc and the -x floor arc's
+/// middle, `(±√150, 0, 15)` (the ball's section at z = 15 has radius √(12.5² − 2.5²)). A box
+/// has none. Each piece of the split +5 arc runs on at the seam's end only, its other end the
+/// slot's corner: [`RunningOn`] marks that one end of each.
+#[test]
+fn the_vertices_inside_a_balls_split_arcs_are_where_the_pieces_meet() {
+    let points = |b: &Body| -> Vec<Vec3> {
+        let record = b.record();
+        let mut out: Vec<Vec3> = running_on_vertices(b).into_iter().map(|v| Vec3::from(record.vertices[v as usize].point)).collect();
+        out.sort_by(|p, q| p.x.total_cmp(&q.x));
+        out
+    };
+    let top = 12.5 + (12.5f64 * 12.5 - 25.0).sqrt();
+    let along_y = slotted_ball(true);
+    let got = points(&along_y);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].dist(Vec3::new(5.0, 0.0, top)) < 1e-6, "{got:?}");
+    let floor = 150f64.sqrt();
+    let got = points(&slotted_ball(false));
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0].dist(Vec3::new(-floor, 0.0, 15.0)) < 1e-6 && got[1].dist(Vec3::new(floor, 0.0, 15.0)) < 1e-6, "{got:?}");
+    assert!(running_on_vertices(&box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap()).is_empty());
+
+    let ends = RunningOn::of(&along_y);
+    let record = along_y.record();
+    for y in [7.0407, -7.0407] {
+        let piece = edge_near(&along_y, Vec3::new(5.0, y, 21.5376));
+        let at_seam = record.edges[piece].vertices.map(|v| Vec3::from(record.vertices[v as usize].point).dist(Vec3::new(5.0, 0.0, top)) < 1e-6);
+        assert_eq!(at_seam.iter().filter(|x| **x).count(), 1, "y = {y}");
+        assert_eq!([ends.at(piece, 0), ends.at(piece, 1)], at_seam, "y = {y}");
+    }
+    let minus = edge_near(&along_y, Vec3::new(-5.0, 0.0, top));
+    assert_eq!([ends.at(minus, 0), ends.at(minus, 1)], [false, false], "the x = -5 arc ends at the slot's corners");
+    assert!(!ends.at(record.edges.len(), 0));
+}
+
 /// A real corner, two tangent arcs of different radii, and an authored split keep their edges
 /// apart, each stopped by the edge that is not a seam at their vertex (the arcs' by the line
 /// between their two sides); a cylinder's rim, split by the side's seams, is gathered whole and
@@ -3969,6 +3778,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(small, large);
     assert_eq!(whole_edge(&cam, small), vec![small]);
     assert_eq!(whole_edge(&cam, large), vec![large]);
+    // Where they meet stays a vertex: nothing on the cam runs on (#18508).
+    assert_eq!(running_on_vertices(&cam), Vec::<u32>::new());
     // Split Face on the block's +x side along z = 5 divides its vertical edges there.
     let side = block.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_some_and(|n| n.dot(Vec3::X) > 0.99)).unwrap();
     let split = split_faces(&block, &[side], &SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY })).unwrap();
@@ -3976,6 +3787,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(low, high);
     assert_eq!(whole_edge(&split, low), vec![low]);
     assert_eq!(whole_edge(&split, high), vec![high]);
+    // The split's ends on the side's edges stay vertices.
+    assert_eq!(running_on_vertices(&split), Vec::<u32>::new());
     // Split Face across a cylinder's side, through its axis: its rim's pieces stay apart at the
     // authored line, though the side's pieces are one surface.
     let pin = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
@@ -3998,6 +3811,11 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
         let pts: Vec<Vec3> = whole.iter().flat_map(|w| crate::heal::edge_points(cut_pin.record(), *w as u32)).collect();
         assert!(pts.iter().all(|p| p.x >= -1e-6) || pts.iter().all(|p| p.x <= 1e-6), "rim piece {e} gathers {whole:?} across the split at x = 0");
     }
+    // Where the split line crosses a rim stays a vertex; where a rim's pieces meet at the side's
+    // seam is none.
+    let r = cut_pin.record();
+    let joins: Vec<Vec3> = running_on_vertices(&cut_pin).into_iter().map(|v| Vec3::from(r.vertices[v as usize].point)).collect();
+    assert!(!joins.is_empty() && joins.iter().all(|p| p.x.abs() > 1e-6), "{joins:?}");
     // A whole rim is one closed edge, itself alone.
     let whole_rim = rim(&pin);
     assert_eq!(whole_rim.len(), 1);
@@ -4231,6 +4049,112 @@ fn ray_meets_exact_bounds_culls_misses_and_keeps_hits_for_solid_and_mesh() {
     let mesh = mesh_body(&[Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)], &[[0, 1, 2]]).unwrap();
     assert!(mesh.ray_meets_exact_bounds(Vec3::new(2.0, 2.0, 10.0), Vec3::new(0.0, 0.0, -1.0)));
     assert!(!mesh.ray_meets_exact_bounds(Vec3::new(25.0, 2.0, 10.0), Vec3::new(0.0, 0.0, -1.0)));
+}
+
+/// #24499: the box entry is the distance along the ray to the padded exact box, never beyond the
+/// ray's hit on the body, 0 from inside, and `None` exactly where the ray misses the box.
+#[test]
+fn ray_bounds_entry_is_never_beyond_the_hit() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let down = (Vec3::new(5.0, 5.0, 50.0), Vec3::new(0.0, 0.0, -4.0));
+    let entry = solid.ray_bounds_entry(down.0, down.1).unwrap();
+    let hit = solid.fire_ray(down.0, down.1).unwrap().unwrap();
+    assert!(entry <= hit.depth && hit.depth - entry < 1e-2, "{entry} {}", hit.depth);
+    assert_eq!(solid.ray_bounds_entry(Vec3::new(5.0, 5.0, 5.0), Vec3::X), Some(0.0));
+    for (o, d) in [(Vec3::new(5.0, 5.0, 50.0), Vec3::Z), (Vec3::new(25.0, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0)), down] {
+        assert_eq!(solid.ray_bounds_entry(o, d).is_some(), solid.ray_meets_exact_bounds(o, d), "{o} {d}");
+    }
+}
+
+/// #24499: rays fired at a body together answer each as fired alone, in order: a face, an edge, a
+/// miss, a ray that is no ray (its own error, the others still answered), a ray from inside.
+#[test]
+fn rays_fired_together_at_a_body_answer_as_each_alone() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let rays = [
+        (Vec3::new(3.0, 4.0, 20.0), Vec3::new(0.0, 0.0, -2.0)),
+        (Vec3::new(10.0, 5.0, 20.0), Vec3::new(0.0, 0.0, -1.0)),
+        (Vec3::new(30.0, 5.0, 20.0), Vec3::new(0.0, 0.0, -1.0)),
+        (Vec3::new(3.0, 4.0, 20.0), Vec3::ZERO),
+        (Vec3::new(5.0, 5.0, 5.0), Vec3::X),
+    ];
+    let together = solid.fire_rays(&rays);
+    let alone: Vec<_> = rays.iter().map(|&(o, d)| solid.fire_ray(o, d)).collect();
+    assert_eq!(together, alone);
+    assert!(matches!(together[3], Err(KernelError::Invalid(_))), "{:?}", together[3]);
+    assert!(together[0].as_ref().is_ok_and(|h| h.is_some_and(|h| (h.depth - 10.0).abs() < 1e-9)), "{:?}", together[0]);
+    assert!(together[1].as_ref().is_ok_and(|h| h.is_some_and(|h| h.edge.is_some())), "{:?}", together[1]);
+    assert_eq!(together[2], Ok(None));
+    assert!(solid.fire_rays(&[]).is_empty());
+}
+
+/// #24499: the faces a ray's hit reads, kept with the body, share the body's record rather than
+/// copy it: the kept faces' record is the body's own, and a clone of the body (which shares the
+/// record) shares them too.
+#[test]
+fn the_faces_a_ray_reads_share_the_bodys_record() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    assert!(solid.fire_ray(Vec3::new(3.0, 4.0, 20.0), Vec3::new(0.0, 0.0, -1.0)).is_ok_and(|h| h.is_some()));
+    let kept = solid.ray_faces().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&kept.0.rec, solid.record.arc()), "the kept faces copied the record");
+    assert!(std::sync::Arc::ptr_eq(&kept, &solid.clone().ray_faces().unwrap()));
+}
+
+/// #24499: a grid of rays through boxes that overlap along the rays, two of them sharing a top
+/// face: every hit and every error of firing each ray at each body alone is what `fire_rays_at`
+/// lists without `nearest`, in the bodies' order. With `nearest`, its nearest hit (the lowest
+/// body at a tie) is the one of that whole list, and some rays are fired at fewer bodies.
+#[test]
+fn rays_at_many_bodies_give_the_brute_force_hits() {
+    let boxes = [
+        box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap(),
+        box_solid(Vec3::new(0.0, 0.0, 20.0), Vec3::new(10.0, 10.0, 30.0)).unwrap(),
+        box_solid(Vec3::new(5.0, 0.0, 15.0), Vec3::new(15.0, 10.0, 25.0)).unwrap(),
+        // Its top is the second box's: a ray down meets both at one depth.
+        box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 10.0, 30.0)).unwrap(),
+        box_solid(Vec3::new(40.0, 40.0, 0.0), Vec3::new(50.0, 50.0, 10.0)).unwrap(),
+    ];
+    let bodies: Vec<&Body> = boxes.iter().collect();
+    let mut rays = Vec::new();
+    for x in [2.5, 7.5, 12.5, 45.0, 60.0] {
+        for y in [2.5, 7.5, 45.0] {
+            rays.push((Vec3::new(x, y, 100.0), Vec3::new(0.0, 0.0, -3.0)));
+            rays.push((Vec3::new(x, y, -100.0), Vec3::new(0.0, 0.0, 1.0)));
+        }
+    }
+    rays.push((Vec3::new(-50.0, 5.0, 22.0), Vec3::X));
+    let every = fire_rays_at(&bodies, &rays, false);
+    let near = fire_rays_at(&bodies, &rays, true);
+    assert_eq!(every.len(), rays.len());
+    assert_eq!(near.len(), rays.len());
+    // The nearest hit of a list in the bodies' order, the first at a tie (as view.pick takes it).
+    let first = |list: &[BodyRayHit]| -> Option<(usize, f64)> {
+        list.iter().filter_map(|h| h.hit.as_ref().ok().map(|p| (h.body, p.depth))).fold(None, |best: Option<(usize, f64)>, (b, t)| match best {
+            Some((_, bt)) if bt <= t => best,
+            _ => Some((b, t)),
+        })
+    };
+    let mut fewer = false;
+    for (i, &(o, d)) in rays.iter().enumerate() {
+        let brute: Vec<BodyRayHit> = bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(b, body)| match body.fire_ray(o, d) {
+                Ok(None) => None,
+                Ok(Some(p)) => Some(BodyRayHit { body: b, hit: Ok(p) }),
+                Err(e) => Some(BodyRayHit { body: b, hit: Err(e) }),
+            })
+            .collect();
+        assert_eq!(every[i], brute, "ray {i}");
+        assert_eq!(first(&near[i]), first(&brute), "ray {i}");
+        assert!(near[i].iter().all(|h| brute.contains(h)), "ray {i}");
+        fewer |= near[i].len() < brute.len();
+    }
+    assert!(fewer, "a nearest hit leaves out the bodies behind it");
+    // Straight down at (2.5, 2.5): the second and fourth boxes' tops at depth 70, both listed.
+    let down: Vec<usize> = near[0].iter().map(|h| h.body).collect();
+    assert_eq!(down, [1, 3], "{:?}", near[0]);
+    assert!(first(&near[0]).is_some_and(|(b, t)| (b == 1 || b == 3) && (t - 70.0).abs() < 1e-9), "{:?}", near[0]);
 }
 
 /// #21519: a panic the mesher catches is one a crash report marks recovered. Two loops with

@@ -4,6 +4,7 @@
 //! would overlap are refused, and the body becomes its folded sheet. Shells and bent sections,
 //! sheet metal already, are Recognize's (`recognize`), which reads one side of them.
 
+use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 use solidcore_record::{Region2, Seg2, Vec3};
@@ -61,7 +62,7 @@ fn area(c: &SurfaceConversion) -> f64 {
     c.flat().unwrap_or_else(|e| panic!("{e}")).iter().map(|r| r.area()).sum()
 }
 
-/// A body's volume, integrated on its exact faces (to `solidcraft_smlib::MEASURE_ACCURACY`), so
+/// A body's volume, integrated on its exact faces (to `solidcore_ops::isolated::MEASURE_ACCURACY`), so
 /// however its faces happen to be split it measures alike.
 fn fine_volume(b: &solidcraft_kernel::Body) -> f64 {
     solidcraft_kernel::measure_mass(b).map_or(f64::NAN, |m| m.volume)
@@ -310,7 +311,7 @@ fn a_thin_block_converts_to_six_panels_parted_by_rips() {
     rule(&mut s, "Foil", t, TEST.k_factor, t, gap);
     thin_block(&mut s);
     let c = convert(&s, "Block", ConvertRule { thickness: t, bend_radius: t, gap, ..TEST }, &[], &[], false).unwrap_or_else(|e| panic!("{e}"));
-    let ripped = c.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_develop::JointKind::Rip(_))).count();
+    let ripped = c.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_))).count();
     assert_eq!((c.sheet.panels.len(), ripped, c.development.zones.len(), c.development.pieces.len()), (6, 12, 0, 6));
     assert!(c.thickness == t && c.own_thickness.is_none(), "the rule's thickness, none read off the body");
     let cut = t + gap / SQRT_2;
@@ -970,7 +971,9 @@ fn flanges_meeting_at_a_corner_close_it_as_converting_the_same_metal_does() {
 /// How many rips the sheet made from surfaces has.
 fn rips(s: &Session) -> usize {
     let st = s.model.state();
-    st.surface_sheets.first().map_or(0, |k| k.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_develop::JointKind::Rip(_))).count())
+    st.surface_sheets
+        .first()
+        .map_or(0, |k| k.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_))).count())
 }
 
 /// Four flanges round a plate make a tray (#6748), each corner closed: the same as a box 100 x

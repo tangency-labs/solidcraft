@@ -14,6 +14,13 @@ use crate::ui_kit;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
+/// Why `c` can no longer be placed by a sketch: the sketch whose frame it follows is deleted.
+/// A suppressed or rolled-back sketch is still in the design, so it is not reported.
+pub(crate) fn lost_frame(doc: &solidcraft_engine::doc::Document, c: &solidcraft_engine::doc::canvas::Canvas) -> Option<String> {
+    let anchor = c.anchor.as_ref()?;
+    doc.feature(anchor.sketch).is_none().then(|| tr!("browser.canvas_sketch_gone").to_string())
+}
+
 pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut m) = app.tree.canvas_panel.clone() else { return };
     let Some(c) = app.session.doc.canvases.iter().find(|c| c.id == m.canvas).cloned() else {
@@ -93,9 +100,13 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     follow = Some(false);
                 }
                 // Its sketch's points place, turn and size it: only its look is edited here.
-                ui_kit::text(ui, tr!("browser.canvas_anchored"), ui_kit::Text::Note("canvas_anchored"));
-                // Off while its sketch is deleted.
-                let there = app.session.doc.feature(anchor.sketch).is_some();
+                let lost = lost_frame(&app.session.doc, &c);
+                // Edit Sketch is off while the sketch is deleted.
+                let there = lost.is_none();
+                match lost {
+                    Some(why) => ui_kit::text(ui, &why, ui_kit::Text::Note("canvas_sketch_gone")),
+                    None => ui_kit::text(ui, tr!("browser.canvas_anchored"), ui_kit::Text::Note("canvas_anchored")),
+                };
                 if ui_kit::button(ui, tr!("cmd.sketch_edit"), ui_kit::Button::Enabled(there)).clicked() {
                     open_sketch = Some(anchor.sketch);
                 }
@@ -380,6 +391,33 @@ mod tests {
         h.frames(3);
         assert_eq!(h.app.session.active_sketch, Some(sketch));
         assert!(h.app.tree.canvas_panel.is_none());
+    }
+
+    /// An image whose frame sketch is deleted says so, in the Browser, its menu and its card (#24357).
+    #[test]
+    fn a_canvas_whose_sketch_is_deleted_says_so() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.run("canvas.frame_sketch", json!({ "canvas": id })).unwrap();
+        h.app.run("sketch.finish", json!({})).ok();
+        let sketch = h.app.session.doc.canvases[0].anchor.as_ref().unwrap().sketch;
+        let lost = |h: &crate::scenario::Harness| super::lost_frame(&h.app.session.doc, &h.app.session.doc.canvases[0]);
+        assert_eq!(lost(&h), None);
+        h.app.run("timeline.delete", json!({ "features": [sketch] })).unwrap();
+        let why = lost(&h).expect("the frame sketch is gone");
+        assert!(why.contains("was deleted"), "{why}");
+        let menu = crate::browser::canvas_items(&h.app, id);
+        assert!(format!("{menu:?}").contains("was deleted"), "{menu:?}");
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        h.frames(4);
+        assert!(h.widget(&why).is_some(), "the card says why");
+        // Setting the image free ends the warning.
+        h.step(&json!({"widget": "Follow a frame in the sketch"})).unwrap();
+        h.frames(3);
+        assert_eq!(lost(&h), None);
+        assert!(h.app.session.doc.canvases[0].anchor.is_none());
     }
 
     #[test]

@@ -5,7 +5,8 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -356,7 +357,7 @@ fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
 /// crossing's error (about 2e-6 mm) is past the 1e-6 mm the edge's ends were tested at. Before,
 /// the split left a piece of 2e-7 mm at the joint and SMLib's check refused the ring (9 failed
 /// tests). Pappus: the rectangle's area 288 s² times the path of its centre, r 54 s,
-/// V = 2π·54·288·s³, integrated on the exact faces to `solidcraft_smlib::MEASURE_ACCURACY` (1e-8);
+/// V = 2π·54·288·s³, integrated on the exact faces to `solidcore_ops::isolated::MEASURE_ACCURACY` (1e-8);
 /// the ring is two cylinders and two flat rings. Its corners are where the profile stands (the
 /// path begun there, not at the rim's own start at 0°), within the joint test's distance.
 #[test]
@@ -695,7 +696,7 @@ fn an_open_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
 /// K = b/8 - sin(4b)/32 - sin³(2b)/24. It was subtracted with both solids, so it is added back:
 /// V = 32000 - π R² L - (2/3) π R³ - π r² (H - L) + (32/3) R³ K = 31236.592990994.
 ///
-/// `measure` integrates at `solidcraft_smlib::MEASURE_ACCURACY` (1e-8 relative), about 3e-4 mm³
+/// `measure` integrates at `solidcore_ops::isolated::MEASURE_ACCURACY` (1e-8 relative), about 3e-4 mm³
 /// on this volume, which is coarser than 1e-6 absolute, so the bound is 1e-3.
 #[test]
 fn hole_touches_the_floor_of_a_swept_groove() {
