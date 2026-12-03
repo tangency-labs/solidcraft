@@ -259,6 +259,21 @@ impl Radical {
         }
     }
 
+    /// Whether `a` and `b` are a sphere and a cylinder tangent along one circle exactly: equal
+    /// radii, the centre on the axis line ([`Radical::sphere_and_cylinder`]'s one plane).
+    pub fn touching(a: &Implicit, b: &Implicit) -> bool {
+        let pair = match (a, b) {
+            (Implicit::Cone { .. }, Implicit::Sphere { .. }) => {
+                Self::sphere_and_cylinder(a, b, true)
+            }
+            (Implicit::Sphere { .. }, Implicit::Cone { .. }) => {
+                Self::sphere_and_cylinder(b, a, true)
+            }
+            _ => None,
+        };
+        pair.is_some_and(|planes| planes.len() == 1)
+    }
+
     /// The radical planes of the cylinder `cylinder` (origin `o`, an axis `a` of unit length
     /// exactly, radius `r_c`) and the sphere `sphere` (centre `c`, radius `r_s`) whose centre
     /// is on the cylinder's axis line, shown in error-free arithmetic ([`on_one_line`]): with
@@ -323,7 +338,9 @@ impl Radical {
     /// plane, whatever the enclosures of one edge piece decide: a sphere and a cylinder on
     /// two circles apart, where the sphere's normal leans `√(r_s² − r_c²) / r_s` along the
     /// axis off the cylinder's, which has none ([`Radical::sphere_and_cylinder`]). `false`
-    /// where that is not shown here (the pieces decide).
+    /// where that is not shown here (the pieces decide). The reach marks such an edge
+    /// crossing only where the two faces were tangent along their axis circle exactly
+    /// ([`Radical::touching`]).
     pub fn crosses(&self) -> bool {
         self.crossing
     }

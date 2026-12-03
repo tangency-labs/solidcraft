@@ -456,8 +456,10 @@ fn unique_cone_meeting(k: &Kernel, first: &Surface, second: &Surface) -> Result<
 /// length exactly and `c × a = o × a` exactly (`c` the centre, `o` the cylinder's origin,
 /// `a` its axis), as [`unique_cone_meeting`] shows two cones on one axis line; both new
 /// supports' analytic classes checked. Such a pair meets on circles square to the axis,
-/// and where they were tangent along one, the two new ones lie one on each side of it.
-/// `None` for any other pair or a failed proof.
+/// and where they were tangent along one, the two new ones lie one on each side of it: the
+/// reach marks the edge crossing only there (the old faces tangent along their axis circle
+/// exactly, `reach::quadric::Radical::touching`), so the side is never taken across a
+/// near-tangent edge. `None` for any other pair or a failed proof.
 #[allow(clippy::float_cmp)] // a cylinder's slope is zero exactly
 fn sphere_beside_cylinder(k: &Kernel, first: &Surface, second: &Surface) -> Result<Option<bool>> {
     let mut labels = Vec::new();

@@ -1981,11 +1981,41 @@ fn trace_quadric_piece(
     }
 }
 
+/// Whether the faces `faces`, as they stand in `b`, are a sphere and a cylinder tangent along
+/// one circle exactly ([`quadric::Radical::touching`]): their edge is then that circle, and
+/// once one moves the two new circles lie one on each side of it.
+fn touching_before(
+    k: &Kernel,
+    b: &Brep,
+    faces: [Option<FaceId>; 2],
+    tolerance: f64,
+) -> Result<bool> {
+    let mut quadrics = Vec::new();
+    for face in faces {
+        let Some(face) = face else {
+            return Ok(false);
+        };
+        let class = match crate::topology::face::p2::surface(b, face)? {
+            Some(s) => exact_class(k, s, tolerance)?,
+            None => None,
+        };
+        let Some(Exact::Quadric(q)) = class else {
+            return Ok(false);
+        };
+        quadrics.push(q);
+    }
+    Ok(match quadrics.as_slice() {
+        [a, c] => quadric::Radical::touching(a, c),
+        _ => false,
+    })
+}
+
 /// [`trace_quadric_piece`] of two quadrics that meet where each of their radical planes
-/// `planes` meets its quadric ([`quadric::Radical::planes`]): the nearest meeting in each
-/// section is the nearer of the planes', so a bound on either bounds it, and the smaller
-/// bound is taken (with its plane's middle value and crossing); apart where every plane is,
-/// else not decided.
+/// `planes` meets its quadric ([`quadric::Radical::planes`]). Either plane's meeting may be
+/// the one built (a sphere and a cylinder: the cut on the sphere's side, which need not be
+/// the nearer), so the larger bound is taken, with the larger middle value and a crossing
+/// only where every plane's is one; a plane apart adds nothing; apart where every plane is,
+/// and not decided where any plane is not.
 fn radical_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
@@ -2001,17 +2031,26 @@ fn radical_piece(
         };
         let piece = trace_quadric_piece(over, mid, dt, &trace, radical.quadric(), tolerance);
         found = match (found, piece) {
-            (PieceBound::Value { upper: a, .. }, PieceBound::Value { upper: b, .. }) => {
-                if b < a {
-                    piece
-                } else {
-                    found
-                }
-            }
-            (PieceBound::Value { .. }, _) => found,
-            (_, PieceBound::Value { .. }) => piece,
+            (PieceBound::Unknown, _) | (_, PieceBound::Unknown) => PieceBound::Unknown,
+            (
+                PieceBound::Value {
+                    upper: a,
+                    lower: c,
+                    crosses: x,
+                },
+                PieceBound::Value {
+                    upper: b,
+                    lower: d,
+                    crosses: y,
+                },
+            ) => PieceBound::Value {
+                upper: a.max(b),
+                lower: c.max(d),
+                crosses: x && y,
+            },
+            (value @ PieceBound::Value { .. }, PieceBound::Apart)
+            | (PieceBound::Apart, value @ PieceBound::Value { .. }) => value,
             (PieceBound::Apart, PieceBound::Apart) => PieceBound::Apart,
-            _ => PieceBound::Unknown,
         };
     }
     found
@@ -2694,15 +2733,16 @@ enum CornerMeeting {
 }
 
 impl CornerMeeting {
-    /// The meeting nearest the vertex of two ways the same surfaces may meet (two radical
-    /// planes, [`quadric::Radical::planes`]): a bound on either bounds the nearest, so the
-    /// smaller of two bounds; nowhere where neither meets; else not decided.
-    fn nearer(self, other: Self) -> Self {
+    /// The meeting at the vertex of two ways the same surfaces may meet (two radical planes,
+    /// [`quadric::Radical::planes`]), either of which may be the one built: the larger of
+    /// two bounds, the one where the other plane meets nowhere near, nowhere where neither
+    /// does, and not decided where either is not.
+    fn either(self, other: Self) -> Self {
         match (self, other) {
-            (Self::Within(a), Self::Within(b)) => Self::Within(a.min(b)),
-            (Self::Within(a), _) | (_, Self::Within(a)) => Self::Within(a),
+            (Self::Within(a), Self::Within(b)) => Self::Within(a.max(b)),
+            (Self::Uncertified, _) | (_, Self::Uncertified) => Self::Uncertified,
+            (Self::Within(a), Self::Nowhere) | (Self::Nowhere, Self::Within(a)) => Self::Within(a),
             (Self::Nowhere, Self::Nowhere) => Self::Nowhere,
-            _ => Self::Uncertified,
         }
     }
 }
@@ -3035,7 +3075,7 @@ fn kept_straight_edge_corner(
 /// and its hole) where the cylinder meets the plane square to the axis at which the cone's
 /// radius is the cylinder's, on the cone's own nappe wherever its apex has moved; a sphere and a
 /// cylinder whose axis line holds its centre (a pin's ball end) where the cylinder meets the
-/// nearer of the two planes square to the axis on which they meet, in closed form too, a moved
+/// farther of the two planes square to the axis on which they meet, in closed form too, a moved
 /// ball tangent to the pin's side, or one that misses it, left to the certificate below. Any
 /// other two: [`quadric_pair_piece`] proves a root of
 /// both implicit equations and the normal-section plane, uniformly over each edge piece,
@@ -3058,7 +3098,7 @@ fn kept_straight_edge_corner(
 /// A plane and two cylinders on one axis direction, or a cone and a cylinder on one axis
 /// line, meet where the line of the plane and their radical plane meets the (first)
 /// cylinder ([`quadric::Radical`], [`line_with_quadric`]), and a plane, a sphere and a
-/// cylinder whose axis holds its centre where it meets the nearer of their two (or, both
+/// cylinder whose axis holds its centre where it meets the farther of their two (or, both
 /// kept and tangent, their one); any
 /// other plane and two quadrics by the same three-equation certificate, on the plane at
 /// the vertex ([`quadric::meet`]); a plane and two parallel quadrics
@@ -3469,7 +3509,7 @@ pub fn local_extension_reach(
                         // two cylinders on one axis direction, or a cone and a cylinder on
                         // one axis line: the radical plane's meeting with the first cylinder
                         // (the cylinder), in closed form, a tangent meeting included; a
-                        // sphere and a cylinder whose axis holds its centre: the nearer of
+                        // sphere and a cylinder whose axis holds its centre: the farther of
                         // their two planes' meetings with the cylinder (one moves: a moved
                         // one tangent to a kept one is not decided there)
                         _ => {
@@ -3479,11 +3519,19 @@ pub fn local_extension_reach(
                                 };
                                 let (reach, apart, crosses) =
                                     pieces(&piece, bounds, pair, surfaces.as_deref())?;
-                                // met in every section and proved to cross at an angle in
-                                // closed form, where a wide piece's enclosures only cover
-                                // the meeting
-                                let proved = planes.iter().all(quadric::Radical::crosses);
-                                (reach, apart, crosses || (proved && !apart))
+                                // a sphere and a cylinder: crossing at an angle where they
+                                // were tangent along their axis circle exactly (the old edge
+                                // on it, the new circles one on each side) and are met in
+                                // every section, in closed form, where a wide piece's
+                                // enclosures only cover the meeting; otherwise not marked,
+                                // so the mate never takes a side ([`quadric::Radical::crosses`])
+                                if planes.iter().all(quadric::Radical::crosses) {
+                                    let touched =
+                                        touching_before(k, b, [own_face, other_face], tolerance)?;
+                                    (reach, apart, touched && !apart)
+                                } else {
+                                    (reach, apart, crosses)
+                                }
                             } else {
                                 let piece =
                                     |over, mid, dt| quadric_pair_piece(k, over, mid, dt, a, c);
@@ -3897,7 +3945,7 @@ struct Corner {
 /// one or parallel quadrics; a plane and two quadrics, on a kept
 /// straight edge where present and its third's new surface a plane, nowhere for parallel
 /// quadrics, on the radical plane of two
-/// cylinders on one axis direction or of a cone and a cylinder on one axis line, or the nearer
+/// cylinders on one axis direction or of a cone and a cylinder on one axis line, or the farther
 /// of the two of a sphere and a cylinder whose axis holds its centre
 /// ([`quadric::Radical::planes`]), otherwise by [`quadric::meet`];
 /// three quadrics nowhere where two are parallel;
@@ -4101,7 +4149,7 @@ fn corner(
                                     // two cylinders on one axis direction, or a cone and a
                                     // cylinder on one axis line: where the plane's line with
                                     // their radical plane meets the (first) cylinder; a sphere
-                                    // and a cylinder whose axis holds its centre: the nearer
+                                    // and a cylinder whose axis holds its centre: the farther
                                     // of their two planes' meetings
                                     let meeting = planes
                                         .iter()
@@ -4115,7 +4163,7 @@ fn corner(
                                                 at.tolerance,
                                             )
                                         })
-                                        .fold(CornerMeeting::Nowhere, CornerMeeting::nearer);
+                                        .fold(CornerMeeting::Nowhere, CornerMeeting::either);
                                     match meeting {
                                         CornerMeeting::Within(reach) => Some(reach),
                                         CornerMeeting::Nowhere => None,
@@ -6137,7 +6185,7 @@ mod tests {
     /// is tangent to the pin's side along the circle r 5, z = 10. Moved out to 5.5 it meets the
     /// side on the two circles z = 10 ± h, h = √(5.5² − 25) = √5.25, which the three-equation
     /// certificate cannot reach from the tangent edge; their planes hold them. In the edge's
-    /// normal section at (5, 0, 10) the nearer meeting is (5, 0, 10 ± h), h away, and so is the
+    /// normal section at (5, 0, 10) either meeting is (5, 0, 10 ± h), h away, and so is the
     /// corner with the plane y = 0 there. Kept and tangent, the ball and the side meet on
     /// z = 10, where the plane y = 0.5 crosses the side at x = √24.75. A ball moved to touch
     /// or miss the side, or off its axis line, is left to the certificate.
@@ -6179,7 +6227,7 @@ mod tests {
             let corner = planes
                 .iter()
                 .map(|r| corner_with_cylinders(p, cut, r, r.quadric(), 1e-6))
-                .fold(CornerMeeting::Nowhere, CornerMeeting::nearer);
+                .fold(CornerMeeting::Nowhere, CornerMeeting::either);
             match corner {
                 CornerMeeting::Within(r) => assert!(h <= r && r < h + 1e-6, "{r}"),
                 other => panic!("{other:?}"),
