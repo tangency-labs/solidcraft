@@ -15458,6 +15458,55 @@ fn join_apart_tools(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     Ok(out)
 }
 
+/// Whether an extrude's tools are being built again with the hairline slivers beside its
+/// profiles ([`with_slivers`]), and whether it found any.
+struct SliverRetry {
+    wanted: std::cell::Cell<bool>,
+    taken: std::cell::Cell<bool>,
+}
+
+thread_local! {
+    static SLIVERS: SliverRetry = const { SliverRetry { wanted: std::cell::Cell::new(false), taken: std::cell::Cell::new(false) } };
+}
+
+/// An extrude that failed in the kernel, built again with the hairline slivers lying along its
+/// picked profiles taken along ([`solidcraft_sketch::with_slivers_between`], #11924). A circle and
+/// an arc drawn almost on it split the regions beside them into halves with slivers a micron
+/// wide between; picked without them, the extrude would leave walls that thin, which the
+/// kernel refuses ("SMLib failed (status 1005)", "not a closed solid"). Only after a failure,
+/// so a design that builds keeps its result. `None` when that does not apply (not a plain
+/// extrude, a failure outside the kernel, a cancelled evaluation, no sliver beside the
+/// profiles): the first failure then stands.
+#[allow(clippy::too_many_arguments)]
+fn with_slivers(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    constructor: &mut Option<ExtrudeConstructor>,
+    to_body: &mut Vec<String>,
+    warning: &mut Option<String>,
+    failure: &DocError,
+) -> Option<Result<Vec<Traced>>> {
+    if !matches!(&f.kind, FeatureKind::Extrude { thin: None, .. })
+        || !matches!(failure, DocError::Kernel(_))
+        || kernel::watch::cancelled()
+        || crate::progress::cancelled()
+    {
+        return None;
+    }
+    SLIVERS.with(|s| {
+        s.wanted.set(true);
+        s.taken.set(false);
+    });
+    let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning);
+    let taken = SLIVERS.with(|s| {
+        s.wanted.set(false);
+        s.taken.replace(false)
+    });
+    taken.then_some(tools)
+}
+
 /// The tool bodies a feature adds or removes (extrude, revolve, primitives), in the current state.
 /// `to_body` is the bodies the To Object extents run to (an extrude: one per side), when found.
 #[allow(clippy::too_many_arguments)]
@@ -15483,6 +15532,17 @@ fn feature_tools_with_constructor(
             )?;
             let regions = match thin {
                 Some(thin) => thin_regions(vals, &ss, thin)?,
+                None if SLIVERS.with(|s| s.wanted.get()) => {
+                    let picked = select_profiles(&ss, profiles)?;
+                    let all: Vec<Region2> = ss.profiles.iter().map(|p| p.region.clone()).collect();
+                    let with = solidcraft_sketch::with_slivers_between(&all, &picked);
+                    if with.len() == picked.len() {
+                        // No sliver to take along: the first failure stands ([`with_slivers`]).
+                        return Err(DocError::Invalid("no hairline sliver beside the profiles".into()));
+                    }
+                    SLIVERS.with(|s| s.taken.set(true));
+                    solidcraft_sketch::merge_regions(&with)
+                }
                 None => solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?),
             };
             // A thin wall's sides are named by the curves they run beside.
@@ -23937,7 +23997,13 @@ fn eval_feature_kind(
             refuse_ambiguous_targets(doc, st, f, targets)?;
             let mut constructor = None;
             let mut to_body = Vec::new();
-            let tools = feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning)?;
+            let tools = match feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning) {
+                Ok(tools) => tools,
+                Err(e) => match with_slivers(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
+                    Some(tools) => tools?,
+                    None => return Err(e),
+                },
+            };
             // #9969: a cut whose tool lies clear of the body (a profile drawn beside it, a
             // distance that stops short, the wrong direction) reported success and changed
             // nothing. Say so, as a hole does (#10701): the bodies are compared before and after,
