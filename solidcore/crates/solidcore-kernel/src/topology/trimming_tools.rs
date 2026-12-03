@@ -1623,26 +1623,29 @@ fn next_round_the_vertex(
     if candidates.len() >= 2 {
         // Do not jump past an unseen collapsed curve onto an end sitting at its far side:
         // skipping a sub-tolerance step strands it as a zero-normal single-curve loop (#25850).
+        // The collapsed curve whose near end minimizes `near_pt.distance(arrive_pt)` can never
+        // satisfy `near_pt_other.distance(arrive_pt) < d_arr`, so `filtered` is always non-empty.
         if !collapsed_ahead.is_empty() {
-            let filtered: Vec<usize> = candidates
-                .iter()
-                .copied()
-                .filter(|&cand| {
-                    let Ok(pt) = at(ends, cand) else { return true };
-                    let d_arr = pt.distance(arrive_pt);
-                    !collapsed_ahead.iter().any(|&(ci, near_pt, far_pt)| {
-                        cand >> 1 != ci
-                            && pt.distance(far_pt) < d_arr
-                            && near_pt.distance(arrive_pt) < d_arr
-                    })
-                })
-                .collect();
-            if !filtered.is_empty() {
-                candidates = filtered;
+            let mut filtered = Vec::new();
+            for &cand in &candidates {
+                let pt = at(ends, cand)?;
+                let d_arr = pt.distance(arrive_pt);
+                let behind_collapsed = collapsed_ahead.iter().any(|&(ci, near_pt, far_pt)| {
+                    cand >> 1 != ci
+                        && pt.distance(far_pt) < d_arr
+                        && near_pt.distance(arrive_pt) < d_arr
+                });
+                if !behind_collapsed {
+                    filtered.push(cand);
+                }
             }
+            candidates = filtered;
         }
         // Right after traversing a collapsed curve, do not jump back across it (including
         // prematurely closing onto its own start `close`) when a continuation sits at `arrive_pt`.
+        // `filtered` is empty only when every remaining candidate sits back at `prev_pt` (such as
+        // a 1-curve collapsed loop closing onto `close`, or an open dead-end), in which case
+        // keeping `candidates` lets `order_curves_into_loops` report the open/zero-normal loop.
         let arrive_curve = arrive >> 1;
         let prev_pt = at(ends, arrive ^ 1)?;
         if prev_pt.distance(found_pt) <= tol_3d
@@ -1655,14 +1658,13 @@ fn next_round_the_vertex(
                 tol_3d,
             )?
         {
-            let filtered: Vec<usize> = candidates
-                .iter()
-                .copied()
-                .filter(|&cand| {
-                    let Ok(pt) = at(ends, cand) else { return true };
-                    pt.distance(arrive_pt) <= pt.distance(prev_pt)
-                })
-                .collect();
+            let mut filtered = Vec::new();
+            for &cand in &candidates {
+                let pt = at(ends, cand)?;
+                if pt.distance(arrive_pt) <= pt.distance(prev_pt) {
+                    filtered.push(cand);
+                }
+            }
             if !filtered.is_empty() {
                 candidates = filtered;
             }
