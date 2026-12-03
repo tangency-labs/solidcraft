@@ -299,11 +299,13 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> Spli
         (Some(k), Some(c)) => (k, c),
         _ => (knots, ctrl),
     };
-    // The checks the insertions make: the whole curve's knot count with the insertions still
-    // below the most (its length alone), and the knots the insertions read valid. Those are the
-    // window's: a knot equal to `a` or `b` lies in it (the window runs p knots past each end's
-    // span), so counting there gives the multiplicity, and no step reads a knot outside it. A
-    // cut costs O(p) besides the two binary searches, however many spans the curve has.
+    // The knots a cut reads are the window's: a knot equal to `a` or `b` lies in it (the window
+    // runs p knots past each end's span), so counting there gives the multiplicity, and no step
+    // reads a knot outside it. Every cut checks them, inserting or not; the whole curve's knot
+    // count with the insertions still below the most is its length alone. A cut costs O(p)
+    // besides the two binary searches, however many spans the curve has; validating the whole
+    // knot vector is its constructor's job (the importers check it once per curve).
+    check_knots(lk)?;
     let insertions: usize = [a, b].iter().map(|&t| p.saturating_sub(lk.iter().filter(|&&x| x == t).count())).sum();
     if insertions > 0 {
         if knots.len() > MAX_KNOTS {
@@ -312,7 +314,6 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> Spli
         if knots.len() + insertions > MAX_KNOTS {
             return Err(SplineError::TooLarge("too many knots".into()));
         }
-        check_knots(lk)?;
     }
     let (mut k, mut c) = (lk.to_vec(), lc.to_vec());
     for t in [a, b] {
@@ -1012,6 +1013,8 @@ pub(crate) mod tests {
         let mut near = knots.clone();
         near[6] = 0.12; // out of order, inside the cut
         assert!(segment(p, &near, &ctrl, a, b).is_err());
+        // Also when the cut needs no insertion (both ends already have multiplicity p).
+        assert!(segment(p, &near, &ctrl, 0.0, 1.0).is_err());
     }
 
     #[test]
