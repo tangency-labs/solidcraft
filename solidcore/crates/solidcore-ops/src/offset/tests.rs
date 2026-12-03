@@ -7111,42 +7111,88 @@ fn a_box_rounded_to_its_hole_s_edge_shells_open_at_its_top_to_its_closed_form() 
     }
 }
 
-/// solidcraft#17882, seed 12's assembly: the box 11.2 <= x <= 35.1, |y| <= 7.15, 0 <= z <= 11,
-/// its top edge at y = 7.15 rounded 3.3 (its tangent edge on the top at y = 3.85), joined to the
-/// boss of radius 4.3 about x = 16.5, y = 0 from z = 10.5 to 19.8, which crosses that edge,
-/// shelled 1.1 inward open at the top. Inset by 1.1 the boss's wall (radius 3.2) no longer meets
-/// the inner round, so the edge between them has no offset, and the step wall's end there is
-/// found 0.93 off the round's tangent line: refused by name
-/// (`OffsetRefusal::TangentGapUncertified`, not a bare status), the part left as it was. Building
-/// it is #17882's open part.
+/// #24625 (solidcraft#17882, seed 12's assembly): the box 11.2 <= x <= 35.1, |y| <= 7.15,
+/// 0 <= z <= 11, its top edge at y = 7.15 rounded `big` (its tangent edge on the top at
+/// y = 7.15 - big), joined to the boss of radius `r` about x = 16.5, y = 0 from z = 10.5 to 19.8,
+/// shelled 1.1 inward open at the top. At R 3.3 the boss of r 3.7 is clear of the tangent edge,
+/// r 3.85 touches it and r 4.3 (the seed) crosses it, its wall meeting the round along an edge;
+/// R 3 with r 4 (clear) and r 4.5 (crossing), and R 2 with r 5.1 (clear), are the issue's other
+/// sizes. Where the boss crosses, inset by 1.1 the boss's wall and the round's inset no longer
+/// meet, so the edge between them has no offset: the step down from the top to the round's inset
+/// runs on past it, and the top's edge with the boss closes on itself round the boss's inner
+/// wall (`offset_executive/open_lens.rs`). The crossing sizes were refused ("an end of the step
+/// between them falls off its edge"); the others built, and are the control.
+///
+/// Closed form:
+/// - the part: the box, 23.9 * 14.3 * 11, less the round's corner, 23.9 (1 - pi/4) R^2, plus
+///   the boss, pi r^2 9.3, less the boss inside the box, from z = 10.5 to 11 the boss's disc cut
+///   at `y <= y_max(z)`, where the round is: `y_max = (7.15 - R) + sqrt(R^2 - (z - (11 - R))^2)`, by
+///   quadrature (the disc's segment above y = c is r^2 acos(c/r) - c sqrt(r^2 - c^2)). Checked
+///   against the built part.
+/// - the main cavity: the box's inset section, 12.1 wide and 9.9 tall (z = 1.1 up to the open
+///   top), less the corner the round's inset (radius R - 1.1 about the round's axis) leaves
+///   under the top, (R - 1.1) R - pi/4 (R - 1.1)^2, along the inset length 21.7; the step at
+///   the tangent edge runs straight up from the inset round to the top.
+/// - the boss's cavity: the column of radius r - 1.1 from the open top to 1.1 under the boss's
+///   top, pi (r - 1.1)^2 (18.7 - 11), open into the main cavity: it stays inside the tangent
+///   edge and clear of the box's inset walls at every size here.
 #[test]
-fn a_boss_crossing_a_rounds_edge_on_the_open_face_is_refused_naming_the_tangent_step() {
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_boss_crossing_a_rounds_edge_on_the_open_face_shells_to_its_closed_form() {
     all_fixes();
-    let b = make_box([11.2, -7.15, 0.0], [23.9, 14.3, 11.0]).unwrap();
-    let edge = edge_at(&b, [23.15, 7.15, 11.0]);
-    blend(&b, Blend::Round, &[edge], &[3.3], &[], Corners::Filled).unwrap();
-    let boss = turned_cylinder([16.5, 0.0, 10.5], 4.3, 9.3);
-    let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
-        .unwrap()
-        .unwrap();
-    let before = volume(&b);
-    let o = order(&b);
-    let top = face(&b, &o, |bx| {
-        (bx.min().z - 11.0).abs() < 1e-9 && (bx.max().z - 11.0).abs() < 1e-9
-    });
-    let e = shell(&b, &o, &[top], -1.1).unwrap_err();
-    assert!(
-        matches!(
-            e,
-            Error::OffsetRefused {
-                why: crate::OffsetRefusal::TangentGapUncertified,
-                ..
+    for (big, r) in [
+        (3.3_f64, 3.7_f64),
+        (3.3, 3.85),
+        (3.3, 4.3),
+        (3.0, 4.0),
+        (3.0, 4.5),
+        (2.0, 5.1),
+    ] {
+        let b = make_box([11.2, -7.15, 0.0], [23.9, 14.3, 11.0]).unwrap();
+        let edge = edge_at(&b, [23.15, 7.15, 11.0]);
+        blend(&b, Blend::Round, &[edge], &[big], &[], Corners::Filled).unwrap();
+        let boss = turned_cylinder([16.5, 0.0, 10.5], r, 9.3);
+        let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let segment = |c: f64| {
+            if c >= r {
+                0.0
+            } else {
+                r * r * (c / r).acos() - c * (r * r - c * c).sqrt()
             }
-        ),
-        "{e:?}"
-    );
-    assert!(e.to_string().contains("tangent to an open face"), "{e}");
-    assert!(rel(volume(&b), before) < 1e-12);
+        };
+        let inside = integral(10.5, 11.0, |z| {
+            let dz = z - (11.0 - big);
+            let y_max = if dz <= 0.0 {
+                7.15
+            } else {
+                (7.15 - big) + (big * big - dz * dz).max(0.0).sqrt()
+            };
+            PI * r * r - segment(y_max)
+        });
+        let part =
+            23.9 * 14.3 * 11.0 - 23.9 * (1.0 - PI / 4.0) * big * big + PI * r * r * 9.3 - inside;
+        assert!(
+            rel(volume(&b), part) < 1e-9,
+            "R {big} r {r}: part {}",
+            volume(&b)
+        );
+        let w = big - 1.1;
+        let main = 21.7 * (12.1 * 9.9 - (w * big - PI / 4.0 * w * w));
+        let column = PI * (r - 1.1) * (r - 1.1) * (18.7 - 11.0);
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - 11.0).abs() < 1e-9 && (bx.max().z - 11.0).abs() < 1e-9
+        });
+        shell(&b, &o, &[top], -1.1).unwrap_or_else(|e| panic!("R {big} r {r}: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "R {big} r {r}: {}", report.text);
+        assert!(b.is_manifold_solid().unwrap(), "R {big} r {r}");
+        let got = volume(&b);
+        let want = part - main - column;
+        assert!(rel(got, want) < 1e-9, "R {big} r {r}: {got} vs {want}");
+    }
 }
 
 /// solidcraft#17882 (seed 12's shape): the box 0 <= x <= 24, |y| <= 7, 0 <= z <= 11, its top edge
