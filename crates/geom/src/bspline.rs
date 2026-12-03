@@ -732,6 +732,7 @@ fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> Sp
 pub(crate) mod tests {
     use super::*;
     use crate::prelude::*;
+    use solidcore_record::brep::Curve;
 
     fn packed_rim_piece(controls: &[HPoint], range: [f64; 2], cuts: &[f64], reverse: bool, elevate: bool) -> ([f64; 2], CurveN<4>) {
         let degree = controls.len() - 1 + usize::from(elevate);
@@ -934,7 +935,6 @@ pub(crate) mod tests {
     #[test]
     fn a_segment_is_the_same_curve_on_its_interval() {
         use crate::brep::eval::CurveEval;
-        use solidcore_record::brep::Curve;
         let p = 3;
         let mut rng = Lcg(11);
         let ctrl: Vec<HPoint> = (0..KNOTS.len() - p - 1)
@@ -967,7 +967,6 @@ pub(crate) mod tests {
     #[test]
     fn every_span_of_a_dense_curve_is_its_own_segment() {
         use crate::brep::eval::CurveEval;
-        use solidcore_record::brep::Curve;
         let p = 3;
         let mut knots = vec![0.0; p + 1];
         knots.extend((1..400).map(|i| f64::from(i) / 400.0));
