@@ -3061,9 +3061,11 @@ mod tests {
     /// A minimise that ends off a lazy analytic surface (a cylinder without its NURB) has no
     /// net to start from, so its check for a nearer net minimum must not make and keep the
     /// surface's NURB to read its natural domain: a solver built later tests whether the
-    /// surface has one ([`Surface::stand_in_key_domain`]), and would take another path.
+    /// surface has one ([`Surface::stand_in_key_domain`]), and would take another path. (A
+    /// whole [`SurfPtGlobalSolver::solve`] keeps the NURB anyway, from its rough guess, so
+    /// the check is driven on its own.)
     #[test]
-    fn an_off_surface_minimum_on_a_lazy_cylinder_keeps_it_lazy() {
+    fn a_nearer_net_minimum_off_a_lazy_cylinder_keeps_it_lazy() {
         use crate::geom::vector3d::Vec3;
         use crate::surface::cone::Cone;
 
@@ -3097,9 +3099,19 @@ mod tests {
             SolutionRequested::Single,
         )
         .unwrap();
-        let solved = g.solve(&k, Some(Srf)).unwrap();
-        assert_eq!(solved.len(), 1);
-        assert!(solved.get(0).unwrap().start.solution_value > 1.0);
-        assert!(lazy(&s), "the solve kept a NURB on the cylinder");
+        // the solve's minimum, 3.009 off the cylinder
+        let rough = Point2::new(0.131_533_722_591_194_22, 1.0);
+        let mut found: Solution<Srf> = Solution::new();
+        found.num_variables = 2;
+        found.num_objects = 1;
+        found.objects[0] = Some(Srf);
+        found.start.parameters[0] = rough.x;
+        found.start.parameters[1] = rough.y;
+        found.start.solution_value = 3.008_991_914_547_277;
+        let nearer = g
+            .nearer_net_minimum(&k, Some(Srf), &[domain], rough, &found)
+            .unwrap();
+        assert!(nearer.is_none());
+        assert!(lazy(&s), "the check kept a NURB on the cylinder");
     }
 }
