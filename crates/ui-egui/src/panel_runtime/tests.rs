@@ -14379,6 +14379,7 @@ fn plugin_table_snapshot() -> solidcraft_engine::plugin::PanelSnapshot {
             id: "tools".into(),
             title: "Tool library".into(),
             zones: vec![DockZone::Bottom],
+            initially_visible: true,
             layout: solidcraft_engine::plugin::ui::Layout {
                 root: 0,
                 nodes: vec![Node {
@@ -14699,6 +14700,23 @@ fn plugin_panels_visibility_requests_are_scoped_to_the_document() {
         !h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open,
         "reopening the same document has independent request counters"
     );
+}
+
+#[test]
+fn plugin_panels_declared_hidden_stay_out_of_the_dock_until_the_plugin_shows_them() {
+    let mut h = plugin_panel_harness();
+    let mut panel = plugin_table_snapshot();
+    panel.panel.initially_visible = false;
+    panel.visible = false;
+    let instance = InstanceId(super::plugin::registration(&panel).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, panel);
+    h.frames(3);
+    assert!(h.app.panel_runtime().unwrap().layout().layout().instance(&instance).is_err(), "a hidden panel is not docked at start-up");
+    let package = h.app.session.plugin_state.panels.get_mut("machining").unwrap();
+    package.visible.insert("tools".into(), true);
+    package.visibility_revision.insert("tools".into(), 1);
+    h.frames(2);
+    assert!(h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open, "show-panel(true) docks it");
 }
 
 #[test]
@@ -15086,6 +15104,7 @@ fn production_assistant_actions_use_the_existing_confirmation_and_close_retains_
         image: false,
         context: Default::default(),
         files: Vec::new(),
+        quotes: Vec::new(),
     });
     let pending = h.app.agent_chat.pending.clone();
     let state = h.app.agent_chat.state();

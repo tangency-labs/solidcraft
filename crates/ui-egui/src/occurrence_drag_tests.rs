@@ -1,8 +1,8 @@
 //! A left-button drag on a free part repositions it (#2804).
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::scenario::Harness;
 

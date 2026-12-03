@@ -154,3 +154,17 @@ fn what_reads_the_display_mesh_of_a_large_sheet_answers_as_before() {
     assert!(m.contains(Vec3::new(1500.0, 500.0, 1.0)) && m.contains(Vec3::new(1500.0, now.min.y + 1.0, now.max.z - 10.0)));
     assert!(!m.contains(Vec3::new(30.0, 20.0, 1.0)) && !m.contains(Vec3::new(1500.0, 500.0, 3.0)));
 }
+
+#[test]
+fn a_small_round_on_a_large_part_is_not_reported_as_a_chord() {
+    // #25524: the R 1 quarter circles of a 190 mm box came out as one straight segment.
+    let mut s = crate::Session::default();
+    s.execute("solid.box", &solidcraft_derive::json!({"length": 190, "width": 100, "height": 20})).expect("box");
+    s.execute("solid.fillet", &solidcraft_derive::json!({"edges": [[190, 100, 10]], "radius": 1})).expect("fillet");
+    let edges = s.execute("model.edges", &solidcraft_derive::json!({"body": "Body1"})).expect("edges");
+    let arcs: Vec<f64> = edges["edges"].as_array().into_iter().flatten().filter_map(|e| e["length"].as_f64()).filter(|l| *l < 2.0).collect();
+    assert_eq!(arcs.len(), 2, "{edges}");
+    for length in arcs {
+        assert!((length - std::f64::consts::FRAC_PI_2).abs() < 0.01, "{length}");
+    }
+}

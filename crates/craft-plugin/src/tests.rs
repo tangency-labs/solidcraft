@@ -165,6 +165,26 @@ fn swatch_files_stay_inside_the_resolved_package() {
 }
 
 #[test]
+fn missing_controller_takes_its_default_when_deciding_visibility() {
+    let schema = json!({"type":"object","properties":{
+        "edge":{"type":"string","enum":["border","notched"],"default":"border"},
+        "clip_slots":{"type":"boolean","default":true,"x-solidcraft-visible-when":{"field":"edge","eq":"border"}},
+        "depth":{"type":"number","x-solidcraft-visible-when":{"field":"clip_slots","eq":true}},
+        "gap":{"type":"number","x-solidcraft-visible-when":{"field":"mode","eq":"wide"}},
+        "mode":{"type":"string","x-solidcraft-defaults":[{"when":{"field":"edge","eq":"border"},"value":"wide"}]}
+    }});
+    // The dialog would show `edge` as "border", so `clip_slots` is visible and keeps the caller's value.
+    assert_eq!(prepare_input(&schema, &json!({"clip_slots":false})), Ok(json!({"clip_slots":false})));
+    // A defaulted controller drives the next one: clip_slots defaults to true, so depth is shown.
+    assert_eq!(prepare_input(&schema, &json!({"depth":2})), Ok(json!({"depth":2})));
+    // A conditional default counts too.
+    assert_eq!(prepare_input(&schema, &json!({"gap":1})), Ok(json!({"gap":1})));
+    // A controller the caller sets still wins over its default.
+    assert_eq!(prepare_input(&schema, &json!({"edge":"notched","clip_slots":false,"depth":2})), Ok(json!({"edge":"notched"})));
+    assert_eq!(prepare_input(&schema, &json!({"clip_slots":false,"depth":2})), Ok(json!({"clip_slots":false})));
+}
+
+#[test]
 fn conditional_selection_items_keep_shared_pick_objects() {
     let schema = json!({"type":"object","properties":{
         "has_pick":{"type":"boolean"},
@@ -637,6 +657,23 @@ fn field_order_annotation_only_accepts_declared() {
 }
 
 #[test]
+fn preview_annotation_only_accepts_false() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object"}}]);
+    assert!(parse(&value).unwrap().runtime.unwrap().entries[0].offers_preview(), "a dialog previews by default");
+    value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-preview"] = json!(false);
+    assert!(!parse(&value).unwrap().runtime.unwrap().entries[0].offers_preview(), "false leaves the Preview box out");
+    for preview in [json!(true), json!("false"), json!(0), Value::Null, json!([false]), json!({})] {
+        value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-preview"] = preview.clone();
+        assert!(
+            matches!(parse(&value), Err(HostError::InvalidManifest { field, reason })
+                if field == "runtime.entries.make.input_schema.x-solidcraft-preview" && reason.contains("false")),
+            "invalid preview annotation: {preview}"
+        );
+    }
+}
+
+#[test]
 fn network_permission_is_a_typed_refusal() {
     let mut value = manifest();
     value["runtime"]["permissions"] = json!({"net":true});
@@ -997,6 +1034,12 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
     let mut bad_zones = valid.clone();
     bad_zones["runtime"]["ui"]["panels"][0]["zones"] = json!(["left", "left"]);
     assert!(parse(&bad_zones).is_err());
+    assert!(declarations.panels[0].initially_visible, "a panel starts visible unless it says otherwise");
+    let mut hidden = valid.clone();
+    hidden["runtime"]["ui"]["panels"][0]["initially_visible"] = json!(false);
+    assert!(!parse(&hidden).unwrap().runtime.unwrap().ui.unwrap().panels[0].initially_visible);
+    hidden["runtime"]["ui"]["panels"][0]["initially_visible"] = json!("false");
+    assert!(parse(&hidden).is_err());
     let mut importing = importer();
     importing["capabilities"] = json!(["formats@0.2", "ui@0.1"]);
     importing["runtime"]["ui"] = json!({"ui_version":1,"panels":[],"workspaces":[]});

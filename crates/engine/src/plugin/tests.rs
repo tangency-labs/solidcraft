@@ -594,6 +594,89 @@ fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
     assert!(craft_plugin::parse_manifest_with_layouts(&oversized, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| Ok(Vec::new())).is_err());
 }
 
+fn design_host(session: Session) -> SolidCraftHost {
+    SolidCraftHost {
+        user_data: None,
+        session,
+        input_folders: Vec::new(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        messages: Vec::new(),
+    }
+}
+
+/// A 6 mm wall does not fit in a 10 mm cube, so this shell fails to compute.
+fn failing_shell(suppressed: bool) -> Value {
+    json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
+}
+
+/// A feature that fails to compute comes back in the command's reply, as it does from a script,
+/// and the run goes on (#24815). The run may not commit while that feature still fails.
+#[test]
+fn a_failing_feature_is_in_the_reply_and_refuses_only_the_commit_that_keeps_it() {
+    let mut host = design_host(Session::default());
+    host.begin_transaction().unwrap();
+    host.run_command("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    let reply = host.run_command("timeline.add", &failing_shell(false)).unwrap();
+    assert!(reply["error"].as_str().is_some_and(|e| !e.is_empty()), "{reply}");
+    // Calls after it still run, and see the error on the feature.
+    let inspected = host.run_command("timeline.inspect", &json!({"feature": "Thin"})).unwrap();
+    assert_eq!(inspected["error"], reply["error"], "{inspected}");
+    let refused = host.commit_transaction();
+    assert!(matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("`Thin`")), "{refused:?}");
+    assert!(host.session.doc.features.is_empty(), "a refused commit changes nothing");
+    // Deleting the feature that failed lets the same run commit what worked.
+    host.run_command("timeline.delete", &json!({"features": ["Thin"]})).unwrap();
+    host.commit_transaction().unwrap();
+    let names: Vec<_> = host.session.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Block"]);
+
+    // Added suppressed, then switched on: the same.
+    host.begin_transaction().unwrap();
+    host.run_command("timeline.add", &failing_shell(true)).unwrap();
+    host.run_command("timeline.suppress", &json!({"feature": "Thin", "suppressed": false})).unwrap();
+    assert!(host.commit_transaction().is_err());
+    host.run_command("timeline.suppress", &json!({"feature": "Thin", "suppressed": true})).unwrap();
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.doc.features.len(), 2, "a suppressed feature that would fail may stay");
+}
+
+/// A feature that failed before the run, and that the run leaves alone, does not refuse it; once
+/// the run changes that feature, it must compute. A feature the run breaks without touching it
+/// refuses the run too.
+#[test]
+fn a_feature_that_failed_before_the_run_refuses_it_only_when_the_run_changes_it() {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    let reply = session.execute("timeline.add", &failing_shell(false)).unwrap();
+    assert!(reply["error"].is_string(), "{reply}");
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    host.run_command("solid.cylinder", &json!({"radius": 2, "height": 4, "name": "Pin"})).unwrap();
+    host.commit_transaction().unwrap();
+    host.begin_transaction().unwrap();
+    host.run_command("timeline.rename", &json!({"feature": "Thin", "name": "Thinner"})).unwrap();
+    assert!(host.commit_transaction().is_err());
+    host.rollback_transaction().unwrap();
+
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    session.execute("solid.shell", &json!({"faces": [[5, 5, 10]], "thickness": "2 mm", "name": "Walls"})).unwrap();
+    assert!(session.model.results.iter().all(|r| r.error.is_none()));
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    host.run_command("timeline.edit", &json!({"feature": "Block", "set": {"height": "1.5"}})).unwrap();
+    let refused = host.commit_transaction();
+    assert!(matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("`Walls`")), "{refused:?}");
+}
+
 fn panel_host() -> SolidCraftHost {
     let package = Package {
         requested_limits: None,
@@ -619,6 +702,25 @@ fn panel_host() -> SolidCraftHost {
         form_source: None,
         messages: Vec::new(),
     }
+}
+
+#[test]
+fn a_panel_declared_hidden_waits_for_show_panel() {
+    let mut manifest = panel_manifest();
+    manifest["runtime"]["ui"]["panels"][0]["initially_visible"] = json!(false);
+    let package = Package {
+        requested_limits: None,
+        manifest: parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap(),
+        approval: "approved".into(),
+        component: Vec::new(),
+    };
+    let mut session = Session::default();
+    panels::register_package(&mut session, &package).unwrap();
+    assert!(!session.plugin_panels()[0].visible);
+    assert!(panel_host().session.plugin_panels()[0].visible, "without the key a panel starts visible");
+    session.plugin_state.ui_caller = Some("sample".into());
+    panels::show_panel(Some(&mut session), "jobs", true).unwrap();
+    assert!(session.plugin_panels()[0].visible);
 }
 
 #[test]
@@ -1366,6 +1468,46 @@ mod native {
         // Outside any plugin run the command answers too.
         assert_eq!(s.execute("plugin.preview", &json!({})).unwrap()["preview"], json!(false));
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
+    }
+
+    /// A plugin can try a feature, see it fail and delete it, and its run goes on and commits
+    /// (#24815). Leaving the failing feature behind refuses the whole run.
+    #[test]
+    fn a_plugin_run_goes_on_after_a_feature_fails_and_commits_once_it_is_deleted() {
+        let f = Fixture::new("call $box");
+        let mut m = manifest();
+        m["runtime"]["commands"] = json!(["solid.box", "timeline.add", "timeline.delete"]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        // A 6 mm shell on the top face of a 10 mm cube fails to compute.
+        let shell = r#"{"feature":{"type":"shell","name":"Thin","faces":[[5,5,10]],"thickness":"6 mm"}}"#;
+        let delete = r#"{"features":["Thin"]}"#;
+        let data = |at: u32, text: &str| format!("(data (i32.const {at}) \"{}\")", text.replace('"', r"\22"));
+        let call = |name: u32, name_len: usize, args: u32, args_len: usize| {
+            format!("i32.const {name} i32.const {name_len} i32.const {args} i32.const {args_len} i32.const 0 call $run\n")
+        };
+        let add = call(2048, "timeline.add".len(), 2560, shell.len());
+        let remove = call(3072, "timeline.delete".len(), 3328, delete.len());
+        let segments = [data(2048, "timeline.add"), data(2560, shell), data(3072, "timeline.delete"), data(3328, delete)].join("\n    ");
+        let write = |body: &str| {
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", body)
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        };
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+
+        write(&format!("      {add}      {remove}      call $box\n"));
+        let run = f.run(&mut s).unwrap();
+        assert_eq!(s.doc.features.len(), 2, "the cube and the plugin's box: {run}");
+        assert!(s.doc.find_feature("Thin").is_none());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+
+        write(&format!("      {add}      call $box\n"));
+        let before = s.doc.to_json();
+        let refused = f.run(&mut s).unwrap_err().to_string();
+        assert!(refused.contains("`Thin`"), "{refused}");
+        assert_eq!(s.doc.to_json(), before, "a refused run changes nothing");
     }
 
     #[test]

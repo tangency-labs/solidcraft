@@ -1273,6 +1273,34 @@ fn linked_part_properties_of_old_links_fill_gaps_without_overwriting_and_follow_
 }
 
 #[test]
+fn linked_part_with_large_float_design_metadata_saves_and_reopens_in_assembly() {
+    let dir = folder("part-properties-large-floats");
+    let part_path = dir.join("part.sc");
+    let expected = json!({"figure": 3.1e11, "negative": -2_147_483_647.0});
+    numbered_part(&part_path, json!({"com.example.test": expected}));
+
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": part_path}))["component"].as_u64().unwrap();
+    // Also set a large float directly on a local component via component.metadata.set.
+    let local = run(&mut s, "component.create", json!({"name": "Local"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.metadata.set", json!({"component": local, "values": {"com.example.local": {"resistivity": 1.0e12}}}));
+
+    // Save both packed (.sc) and text (.json) assemblies and reopen each.
+    for file in ["assembly.sc", "assembly.json"] {
+        let path = dir.join(file);
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut cold = Session::default();
+        run(&mut cold, "doc.open", json!({"path": path}));
+        let linked = cold.doc.components.iter().find(|comp| comp.id == c).unwrap();
+        assert_eq!(linked.metadata.get("com.example.test"), Some(&expected), "{file}");
+        assert_eq!(cold.doc.links[&c].inherited_metadata.get("com.example.test"), Some(&expected), "{file}");
+        let local_comp = cold.doc.components.iter().find(|comp| comp.id == local).unwrap();
+        assert_eq!(local_comp.metadata.get("com.example.local"), Some(&json!({"resistivity": 1.0e12})), "{file}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn relink_repairs_a_moved_source_for_every_instance_in_one_undo_step() {
     let dir = folder("moved");
     let old = dir.join("old.solidcraft");
@@ -2251,11 +2279,13 @@ fn reordered_assembly(v1: &Path) -> (Session, u64) {
     (s, component)
 }
 
-/// Each body keeps the assembly's name for it, wherever the design now lists it, and the new
-/// box takes the name of the one it replaced, with the material the design gives it.
+/// Surviving bodies keep the assembly's names for them, wherever the design now lists them,
+/// and the new box takes its own new source name with the material the design gives it (never
+/// inheriting the deleted body's name).
 fn assert_reordered(s: &Session, component: u64, what: &str) {
-    let after = [("PartA", (1000, "Steel")), ("Bracket", (8000, "Steel")), ("PartC", (27000, "Brass"))];
+    let after = [("PartA_New", (1000, "Steel")), ("Bracket", (8000, "Steel")), ("PartC", (27000, "Brass"))];
     assert_eq!(linked_bodies(s, component), std::collections::BTreeMap::from(after.map(|(n, (v, m))| (n.to_string(), (v, m.to_string())))), "{what}");
+    assert!(!s.doc.materials.contains_key("PartA"), "{what}: deleted body material must be pruned");
 }
 
 #[test]
@@ -2351,6 +2381,65 @@ fn a_design_saved_without_linked_bodies_reads_them_from_the_linked_files_when_it
         assert!(opened.linked_bodies);
         let again = Session::opened_at(solidcraft_io::read_design(&std::fs::read(&copy).unwrap()).unwrap(), None, copy.to_str());
         assert!(again.linked_bodies);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Each body the session shows: its name and its box (to 1e-6 mm), sorted by name.
+fn named_boxes(s: &mut Session) -> Vec<(String, Vec<f64>)> {
+    let measured = run(s, "inspect.measure", json!({}));
+    let mut bodies: Vec<(String, Vec<f64>)> = measured["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let corners =
+                ["min", "max"].iter().flat_map(|k| b["bbox"][k].as_array().unwrap().iter().map(|v| (v.as_f64().unwrap() * 1e6).round() / 1e6));
+            (b["name"].as_str().unwrap().to_string(), corners.collect())
+        })
+        .collect();
+    bodies.sort_by(|a, b| a.0.cmp(&b.0));
+    bodies
+}
+
+/// #25325: a link that keeps the design's components (`structure: true`) holds the bodies of
+/// each component's first placement only and shows the other placements itself. Saved without
+/// linked bodies, the design read them back as a flat link does, every placement a body, so a
+/// component placed twice came back with its second placement twice. A flat link to the same
+/// file in the same design takes all of the file's bodies again, not the structured read's.
+#[test]
+fn a_link_that_keeps_the_components_reads_its_bodies_back_once_per_placement() {
+    let dir = folder("left-out-structure");
+    let source = dir.join("part.sc");
+    let mut part = Session::default();
+    let block = run(&mut part, "component.create", json!({"name": "Block", "activate": true}))["occurrence"].as_u64().unwrap();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0,0,0], "body_name": "Block"}));
+    run(&mut part, "occurrence.copy", json!({"occurrence": block, "translate": [30, 0, 0]}));
+    run(&mut part, "file.save", json!({"path": source}));
+    // One 10 mm cube for each placement: at the origin, and 30 mm along X.
+    let placed = [vec![0.0, 0.0, 0.0, 10.0, 10.0, 10.0], vec![30.0, 0.0, 0.0, 40.0, 10.0, 10.0]];
+    for (assembly, flat_too) in [("assembly.sc", false), ("both.sc", true)] {
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": source, "structure": true}));
+        if flat_too {
+            run(&mut s, "component.insert_design", json!({"path": source}));
+        }
+        let before = named_boxes(&mut s);
+        let links = if flat_too { 2 } else { 1 };
+        assert_eq!(before.len(), 2 * links, "{assembly}: two placements for each link: {before:?}");
+        let mut boxes: Vec<Vec<f64>> = before.iter().map(|(_, b)| b.clone()).collect();
+        boxes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut expected: Vec<Vec<f64>> = placed.iter().flat_map(|b| std::iter::repeat_n(b.clone(), links)).collect();
+        expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(boxes, expected, "{assembly}");
+        let file = dir.join(assembly);
+        run(&mut s, "file.save", json!({"path": file, "linked_bodies": false}));
+        assert!(linked_payloads(&file).iter().all(|kept| !kept), "{assembly}: saved without the linked bodies");
+
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": file}));
+        assert_eq!(reply["errors"], 0, "{assembly}: {reply}");
+        assert_eq!(named_boxes(&mut opened), before, "{assembly}: the same bodies, names and places as before the save");
     }
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -283,6 +283,27 @@ fn an_import_with_a_sealed_void_reuses_its_proven_shell_order() {
     assert!(rel(prepared.volume(1e-9).unwrap(), SEALED_VOID_VOLUME) < 1e-9);
 }
 
+/// A record whose region lists its enclosing shell first, imported keeping that order: the same
+/// body as one whose order SMLib proved, and said to be proven, so its export prepares the form
+/// a saved design rebuilds, without a single containment test (each a ray cast through the
+/// shells, the cost of a STEP part with many voids).
+#[test]
+fn a_record_with_its_enclosing_shell_first_keeps_its_order_proven() {
+    let tests = || super::convert::CONTAINMENT_TESTS.with(std::cell::Cell::get);
+    let (record, _, _, _) = crate::Brep::from_arrays(&to_arrays(&sealed_void()).unwrap()).unwrap().to_native_prepared().unwrap();
+    let before = tests();
+    let proved = crate::Brep::from_record(&record, true).unwrap();
+    assert!(tests() > before, "SMLib proves the order of a record it is not told");
+    let before = tests();
+    let kept = crate::Brep::from_record_enclosing_first(&record, true).unwrap();
+    assert_eq!(tests(), before, "no containment test for an order given as proven");
+    assert!(proved.enclosing_shell_order_proven());
+    assert!(kept.enclosing_shell_order_proven());
+    assert_eq!(kept.to_native_ordered().unwrap().0, proved.to_native_ordered().unwrap().0);
+    assert!(rel(kept.volume(1e-9).unwrap(), SEALED_VOID_VOLUME) < 1e-9);
+    assert!(kept.to_native_prepared().unwrap().2.is_some());
+}
+
 /// Arrays listing the solid region's void shell before the box around it import with the box
 /// first (SMLib takes a region's first shell as its enclosing one), the volume unchanged.
 #[test]

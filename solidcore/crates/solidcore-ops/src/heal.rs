@@ -1,7 +1,8 @@
 //! Healing tolerance-scale defects of a body (an imported one, typically) that the kernel's full
 //! check fails: edges shorter than their tolerance squeezed into a vertex, the edges that met
 //! the removed vertex re-ended there exactly, and the sliver faces that leaves between two
-//! coincident edges collapsed (`solidcore::heal::tolerance_defects`, where every edit is
+//! coincident edges collapsed, and over-wide edge and vertex tolerances tightened to the gaps
+//! they bound (`solidcore::heal::tolerance_defects`, where every edit is
 //! decided on a certified bound and no tolerance grows).
 //!
 //! The recipe: the heal on a copy, then, only when it proved an edit, the full check of the body
@@ -58,6 +59,10 @@ pub struct HealReport {
     pub after: Option<CheckReport>,
     /// Whether the healed copy is the result.
     pub kept: bool,
+    /// Over-wide edge tolerances tightened to certified bounds.
+    pub tightened_edges: usize,
+    /// Over-wide vertex tolerances tightened to certified bounds.
+    pub tightened_vertices: usize,
     /// Edges squeezed into a vertex.
     pub squeezed_edges: usize,
     /// Edges re-ended at a vertex a squeeze kept.
@@ -145,6 +150,8 @@ fn refusal_text(r: &Refusal) -> String {
 }
 
 fn summarise(healed: &Healed, report: &mut HealReport) {
+    report.tightened_edges = healed.tightened_edges;
+    report.tightened_vertices = healed.tightened_vertices;
     report.squeezed_edges = healed.squeezed.len();
     report.re_ended_edges = healed.squeezed.iter().map(|s| s.re_ended.len()).sum();
     report.collapsed_faces = healed.collapsed.len();
@@ -189,6 +196,8 @@ pub fn heal_tolerance_defects(
         before: None,
         after: None,
         kept: false,
+        tightened_edges: 0,
+        tightened_vertices: 0,
         squeezed_edges: 0,
         re_ended_edges: 0,
         collapsed_faces: 0,
@@ -276,7 +285,11 @@ pub fn heal_tolerance_defects(
         }
     };
     summarise(&healed, &mut report);
-    if healed.squeezed.is_empty() && healed.collapsed.is_empty() && healed.cut_pieces.is_empty() {
+    if healed.tightened_edges == 0
+        && healed.squeezed.is_empty()
+        && healed.collapsed.is_empty()
+        && healed.cut_pieces.is_empty()
+    {
         report.why_not = Some("nothing the heal takes could be proved".into());
         return Ok((None, report));
     }
