@@ -307,19 +307,19 @@ test('isTestFile and isKernelSource', () => {
     'solidcore/crates/solidcore/tests/general_path_sweep.rs',
     'solidcore/crates/goldens/expected/blend.json',
     'solidcore/crates/goldens/src/units/fixtures/a.json',
-    'crates/smlib/src/core/blend_tests.rs',
-    'crates/smlib/src/tests.rs',
+    'solidcore/crates/solidcore-ops/src/isolated/core/blend_tests.rs',
+    'solidcore/crates/solidcore-ops/src/isolated/tests.rs',
     'crates/doc/src/feature_walk_tests/x.rs',
     'tests/kernel-cases/fillets/a.json',
     'tests/oracle/85-plate-width-100/expected.json',
     'crates/ui-egui/src/snapshots/a.snap',
     'scripts/pr-checks/pr-checks.test.js',
   ]) assert.ok(pc.isTestFile(t), t);
-  for (const t of ['solidcore/crates/solidcore/src/sweep/api_brep.rs', 'crates/smlib/src/core/blend.rs', 'crates/kernel/src/attest.rs'])
+  for (const t of ['solidcore/crates/solidcore/src/sweep/api_brep.rs', 'solidcore/crates/solidcore-ops/src/isolated/core/blend.rs', 'crates/kernel/src/attest.rs'])
     assert.ok(!pc.isTestFile(t), t);
   assert.ok(pc.isKernelSource('solidcore/crates/solidcore/src/sweep/api_brep.rs'));
-  assert.ok(pc.isKernelSource('crates/smlib/src/core/blend.rs'));
-  assert.ok(!pc.isKernelSource('crates/smlib/src/core/blend_tests.rs'));
+  assert.ok(pc.isKernelSource('solidcore/crates/solidcore-ops/src/isolated/core/blend.rs'));
+  assert.ok(!pc.isKernelSource('solidcore/crates/solidcore-ops/src/isolated/core/blend_tests.rs'));
   assert.ok(!pc.isKernelSource('solidcore/plan/upstream-issues/WR-774.md'));
   assert.ok(!pc.isKernelSource('crates/kernel/src/ops.rs'));
 });
@@ -370,8 +370,8 @@ test('checkTestChange flags a kernel fix that edits an existing test (#14640)', 
 test('checkTestChange passes added tests, ledgers, non-kernel PRs and bots', async () => {
   const pr = mk(50, 'alice', 'Fix.');
   const added = [
-    { filename: 'crates/smlib/src/core/blend.rs', status: 'modified', deletions: 4 },
-    { filename: 'crates/smlib/src/core/blend_tests.rs', status: 'modified', deletions: 0 },
+    { filename: 'solidcore/crates/solidcore-ops/src/isolated/core/blend.rs', status: 'modified', deletions: 4 },
+    { filename: 'solidcore/crates/solidcore-ops/src/isolated/core/blend_tests.rs', status: 'modified', deletions: 0 },
     { filename: 'solidcore/crates/goldens/expected/new_case.json', status: 'added', deletions: 0 },
     { filename: 'tests/KNOWN_FAILING_TESTS', status: 'modified', deletions: 1 },
   ];
@@ -379,7 +379,7 @@ test('checkTestChange passes added tests, ledgers, non-kernel PRs and bots', asy
   assert.deepEqual(await pc.checkTestChange(f), { edited: [] });
   assert.equal(f.failures.length, 0);
   // a test file deleted outright counts
-  f = fakes(pr, { files: [...added, { filename: 'crates/smlib/src/core/offset_tests.rs', status: 'removed', deletions: 40 }] });
+  f = fakes(pr, { files: [...added, { filename: 'solidcore/crates/solidcore-ops/src/isolated/core/offset_tests.rs', status: 'removed', deletions: 40 }] });
   await pc.checkTestChange(f);
   assert.equal(f.failures.length, 1);
   // edited tests without kernel source: someone else's check
