@@ -581,7 +581,6 @@ fn prepare_body(
     left_out: &[usize],
 ) -> Option<Made> {
     let Some(record) = record else { return Some(Made::Fallback(Fallback::MeshBody)) };
-    // A freeform face is found before the faces are trimmed, which takes seconds for a thread (#21190).
     Some(match hlr::prepare_unless_freeform(record, opts, cancel) {
         Err(HlrError::Cancelled) => return None,
         Err(_) => Made::Fallback(Fallback::Unread),

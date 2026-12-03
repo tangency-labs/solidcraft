@@ -352,7 +352,8 @@ pub fn prepare_unless_freeform(
     prepare_until(b, opts, cancel, !opts.freeform)
 }
 
-/// [`prepare_cancellable`], or `None` before the trims when `stop_at_freeform` and a face is.
+/// [`prepare_cancellable`], or `None` before the trims when `stop_at_freeform` and a face is
+/// freeform.
 fn prepare_until(
     b: &Brep,
     opts: &Options,
@@ -544,7 +545,7 @@ fn prepare_until(
         .collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let mut compared = 0usize;
-    let mut groups = Vec::with_capacity(analytics.len());
+    let mut groups = Vec::new();
     for (i, analytic) in analytics.iter().enumerate() {
         if i % 256 == 0 && cancel() {
             return Err(HlrError::Cancelled);
