@@ -1900,6 +1900,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
         }
         Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
+            if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
+                ui_kit::text(ui, tr!("section.plane_copy_hint"), ui_kit::Text::Hint("section_plane_copy"));
+            }
             enter |= expr_row(ui, "Distance", offset);
             enter |= expr_row(ui, "X Angle", rx);
             enter |= expr_row(ui, "Y Angle", ry);
