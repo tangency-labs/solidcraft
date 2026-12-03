@@ -12667,6 +12667,82 @@ fn a_one_shell_sheet_with_an_arc_rim_chamfers() {
     }
 }
 
+/// A circle of radius `r` about `(cx, 0, z)` in the plane z = `z`, starting at `(cx + r, 0, z)`,
+/// as a rational quadratic B-spline.
+fn circle_at(cx: f64, r: f64, z: f64) -> Curve {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let p = |x: f64, y: f64, wt: f64| [cx + x * r, y * r, z, wt];
+    Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            p(1.0, 0.0, 1.0),
+            p(1.0, 1.0, w),
+            p(0.0, 1.0, 1.0),
+            p(-1.0, 1.0, w),
+            p(-1.0, 0.0, 1.0),
+            p(-1.0, -1.0, w),
+            p(0.0, -1.0, 1.0),
+            p(1.0, -1.0, w),
+            p(1.0, 0.0, 1.0),
+        ],
+        knots: vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ],
+    }
+}
+
+/// #22694, #12047: a round of a loft's rim that fades to nothing where the loft touches the post
+/// on it. The loft between the r25 circle about (25, 0) at z = 0 and the r15 circle about (15, 0)
+/// at z = 30 is an oblique cone (apex (0, 0, 75)); both circles pass through the origin, so its
+/// generator there is the vertical line x = y = 0, which also lies on the r15 cylinder extruded
+/// 20 from its top. Along that line the cone and the cylinder share their tangent plane, so the
+/// rim, where they meet, is sharp everywhere but at (0, 0, 30), where its angle falls to zero
+/// (about linearly along the rim) and an R1 round's width with it. The joined body is Cavalieri's
+/// oblique frustum, 10 (625 + 375 + 225) pi = 12250 pi, plus the cylinder, 4500 pi.
+///
+/// The round fades to nothing at (0, 0, 30): its width there is zero and its ball's system singular.
+/// That construction (a zero-width section, the round split there) is not built yet, so the round is
+/// refused naming the point where the faces touch. On main it was refused as if the rim were smooth
+/// ("the edge is smooth or has no sector to fillet"), which it is not: the faces meet at an angle
+/// everywhere but there.
+#[test]
+fn a_round_of_a_loft_rim_fades_where_the_loft_touches_the_post() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let cone = solidcore_ops::sweep::loft(
+        &[
+            vec![circle_at(25.0, 25.0, 0.0)],
+            vec![circle_at(15.0, 15.0, 30.0)],
+        ],
+        1,
+        true,
+    )
+    .unwrap();
+    let post = extrude(
+        &[circle_at(15.0, 15.0, 30.0)],
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let b = boolean(cone, post, BooleanOp::Union).unwrap().unwrap();
+    let before = volume(&b);
+    assert!((before - 16_750.0 * PI).abs() < 1e-6 * before, "{before}");
+    let rim = edge_at(&b, [15.0, 15.0, 30.0]);
+    let refused = blend(&b, Blend::Round, &[rim], &[1.0], &[], Corners::Filled).unwrap_err();
+    let text = format!("{refused:?}");
+    assert!(
+        text.contains("Unsupported")
+            && text
+                .contains("the round fades to nothing at (0, 0, 30), where the edge's faces touch"),
+        "{text}"
+    );
+    // refused, the body is as it was
+    assert!((volume(&b) - before).abs() < 1e-9 * before);
+}
+
 /// #23833's plate: an 80 x 50 x 8 plate with a 30 x 8 pocket 5 deep along x, and a round
 /// boss of radius 6 standing on the pocket's end wall at x = `wall` (+-15), its axis upright
 /// through (wall, 0), half inside the pocket, from z = 2 to 8. The boss's cylinder is turned
