@@ -288,7 +288,27 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> Spli
     if !(lo <= a && a < b && b <= hi) {
         return invalid(format!("[{a}, {b}] is not a piece of the domain [{lo}, {hi}]"));
     }
-    let (mut k, mut c) = (knots.to_vec(), ctrl.to_vec());
+    // Only the spans [a, b] meets shape the segment: their control points, from the one p before
+    // the span of `a` to the last of the span `b` ends, and the knots between. The insertions
+    // run on them alone (knot insertion changes control points only within p spans of the
+    // knot), so a segment costs the same however many spans the curve has, where copying the
+    // whole curve for each insertion made cutting a curve into its spans quadratic in them.
+    let ia = knots.get(..n).map_or(p, |k| k.partition_point(|&x| x <= a)).saturating_sub(1).max(p);
+    let ib = knots.get(p + 1..=n).map_or(n, |k| p + 1 + k.partition_point(|&x| x < b)).min(n);
+    let (lk, lc) = match (knots.get(ia - p..ib + p + 1), ctrl.get(ia - p..ib)) {
+        (Some(k), Some(c)) => (k, c),
+        _ => (knots, ctrl),
+    };
+    // The whole curve's checks, as the insertions made on it: its knots valid, and its knot count
+    // with the insertions still below the most.
+    let insertions: usize = [a, b].iter().map(|&t| p.saturating_sub(knots.iter().filter(|&&x| x == t).count())).sum();
+    if insertions > 0 {
+        if knots.len() + insertions > MAX_KNOTS {
+            return Err(SplineError::TooLarge("too many knots".into()));
+        }
+        check_knots(knots)?;
+    }
+    let (mut k, mut c) = (lk.to_vec(), lc.to_vec());
     for t in [a, b] {
         // At most p insertions each.
         for _ in 0..p {
