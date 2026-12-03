@@ -3804,6 +3804,12 @@ pub enum FeatureKind {
         body: BodyName,
         #[walk(length = "Tolerance")]
         tolerance: Expr,
+        /// Repair the mesh first, without moving it: holes filled over their own corners, doubled,
+        /// flipped and stray facets put right, edges of more than two facets left with two
+        /// (`format/pending/mesh-convert-repair.rs`). Off in designs from before it, which convert
+        /// the mesh as it is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repair: bool,
     },
     /// Derive a reduced mesh without changing its upstream source.
     MeshReduce {

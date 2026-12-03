@@ -1246,7 +1246,7 @@ impl SavedModel {
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
                 // So is a Delete Face's: the notice and highlight are for the pick just made.
-                grown: BTreeMap::new(),
+                grown_pick: BTreeMap::new(),
                 // A Tab and Slot's report is for the evaluation that made it too.
                 tab_slots: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
@@ -1257,6 +1257,8 @@ impl SavedModel {
                 cut_extents: BTreeMap::new(),
                 // Fold replay falls back to `sources` (pre-fold state) when opened from cache.
                 fold_runs: BTreeMap::new(),
+                // What a join added is read against the evaluation that made it.
+                grown: BTreeMap::new(),
                 hole_start_moved: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {

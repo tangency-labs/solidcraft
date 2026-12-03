@@ -305,6 +305,7 @@ pub mod parts_library;
 pub(crate) mod pattern_components;
 mod pattern_skip;
 pub mod pen_buttons;
+pub mod pen_offer;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -1280,6 +1281,8 @@ pub struct SolveApp {
     pub parts_library: parts_library::LibraryState,
     /// The 3D mouse: which device, its reading, and the calibration window.
     pub space_mouse: space_mouse::Input,
+    /// The first-pen offer of Pencil mode, for this run (`pen_offer`).
+    pub(crate) pen_offer: pen_offer::State,
     /// The one-time question to make a smooth-scrolling mouse wheel zoom (`wheel_hint`).
     pub wheel_hint: wheel_hint::State,
     pub file_load: file_load::FileLoad,
@@ -1590,6 +1593,7 @@ impl SolveApp {
             home: home::HomeState::default(),
             parts_library: parts_library::LibraryState::default(),
             space_mouse: Default::default(),
+            pen_offer: Default::default(),
             wheel_hint: Default::default(),
             file_load: file_load::FileLoad::default(),
             open_meshing: None,
@@ -3807,6 +3811,14 @@ impl SolveApp {
                     self.set_status("Constraint applied", false);
                 }
                 return;
+            }
+            if tools::is_constraint_pick_tool(&t)
+                && let Some(sid) = self.session.active_sketch
+            {
+                let state = crate::open_meshing::session_world(&self.session);
+                if let Some(ss) = state.sketch(sid) {
+                    t.spline_handles = crate::viewport::selected_spline_handle_parents(&ss.sketch, &self.session.selection);
+                }
             }
             if id == "sketch.dimension" {
                 if tools::seed_dimension_preselection(self, &mut t) {
