@@ -265,7 +265,7 @@ pub struct Pointers {
     latest: Option<(Source, Pos2)>,
     /// This frame's events, kept for tools to read.
     frame: PointerFrame,
-    /// What the pens used since the app started have shown they can do.
+    /// Features reported by pens or their selected digitizer since the app started.
     pen_caps: PenCaps,
     /// The latest pen or eraser event, as the platform reported it, for Preferences' readout.
     pen_reading: Option<PenReading>,
@@ -290,11 +290,11 @@ impl PenReading {
     }
 }
 
-/// What a pen has shown it can do, by name of the feature, never the device: each is set the
-/// first time a pen reports it, so Preferences offers only what the pen in use has.
+/// Features reported by pen input or an explicitly selected digitizer descriptor, named by
+/// feature rather than device. A descriptor can cover several compatible pens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PenCaps {
-    /// A pen has been used at all.
+    /// A pen reported input or its digitizer was explicitly detected.
     pub pen: bool,
     /// The eraser end, or the button that turns the tip into one.
     pub eraser: bool,
@@ -369,7 +369,7 @@ impl Pointers {
         (now, tip.filter(|id| self.pen_contact.is_some_and(|(c, _)| c == *id)))
     }
 
-    /// What the pens used since the app started have shown they can do.
+    /// Features reported by pens or their selected digitizer since the app started.
     pub fn pen_caps(&self) -> PenCaps {
         self.pen_caps
     }
