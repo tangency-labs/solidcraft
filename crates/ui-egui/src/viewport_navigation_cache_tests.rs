@@ -51,6 +51,33 @@ fn body_rename_reuses_the_published_model_scene() {
 }
 
 #[test]
+fn rename_into_a_hidden_group_rebuilds_the_scene() {
+    use solidcraft_engine::doc::{BrowserEntry, BrowserGroup};
+
+    let ctx = crate::fonts::test_context();
+    let mut app = app();
+    // The group kept a body name after that body was removed from the design.
+    std::sync::Arc::make_mut(&mut app.session.doc).browser_groups.push(BrowserGroup {
+        id: 42,
+        name: "Hidden".into(),
+        folder: "bodies".into(),
+        items: vec![BrowserEntry::item("Panel")],
+        ..Default::default()
+    });
+    app.session.visibility.hidden_folders.push("c0/g42".into());
+    frame(&mut app, &ctx);
+    assert!(app.viewport.body_lines.lock().unwrap().contains_key("Body1"));
+    let before = app.viewport.scenes_built;
+
+    app.run("body.rename", json!({"body": "Body1", "name": "Panel"})).unwrap();
+    assert!(app.session.body_name_change().is_some());
+    assert!(!app.session.body_visible("Panel"));
+    frame(&mut app, &ctx);
+    assert_eq!(app.viewport.scenes_built, before + 1);
+    assert!(app.viewport.body_lines.lock().unwrap().is_empty());
+}
+
+#[test]
 fn face_hover_and_clicks_follow_device_rotation_on_each_axis() {
     use crate::space_mouse::{DeviceMotion, Motion};
     for rotation in [[0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]] {

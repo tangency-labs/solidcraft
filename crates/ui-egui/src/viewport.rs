@@ -3098,6 +3098,7 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
     let from = app.viewport.scene_world.as_ref()?;
     if std::sync::Arc::ptr_eq(&from.doc, &app.session.doc)
         || !drag_layer::free_for_preview(app)
+        || app.session.active_sketch.is_some()
         || app.dialog.is_some()
         || !app.preview.effective_replaced().is_empty()
         || crate::dialogs_motion::preview_doc(app).is_some()
@@ -3119,8 +3120,15 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
     );
     let lod = lod_generation(app);
     let after = &app.session.doc;
+    // A group can still hold the name of a body that has gone. Taking that name can make the
+    // renamed body enter or leave a hidden group without changing the list of hidden folders.
+    let hidden_group_can_change = !app.session.visibility.hidden_folders.is_empty()
+        && [(&before.browser_groups, &change.new), (&after.browser_groups, &change.old)]
+            .into_iter()
+            .any(|(groups, name)| groups.iter().any(|g| g.component == change.component && g.folder == "bodies" && g.has_item(name)));
     if app.viewport.key_base != base_before
         || app.viewport.key != scene_key_with_lod(base_before, lod)
+        || hidden_group_can_change
         || before.appearances.bodies.get(&change.old) != after.appearances.bodies.get(&change.new)
         || before.resolved_body_material(&change.old) != after.resolved_body_material(&change.new)
         || before.appearances.faces.iter().chain(&after.appearances.faces).any(|face| face.body == change.old || face.body == change.new)
