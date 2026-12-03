@@ -2741,7 +2741,8 @@ fn software_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 /// pick the adapter (a high-performance one, `WGPU_POWER_PREF` aside), with wgpu's default
 /// limits, flags and present mode. The backends are wgpu's (`WGPU_BACKEND`, else every one it
 /// was built with), except on Windows, where Automatic starts D3D12 alone, as Firefox's WebGPU
-/// does there (`startup::window_backends`). Otherwise only two things are ours, both the user's
+/// does there (`startup::window_backends`). The D3D12 compiler uses viewport-gpu's shared
+/// bundle policy, including for software recovery. Otherwise only two things are ours, both the user's
 /// choice:
 /// - `preference` (`graphics.json`'s `backend`, Preferences › Graphics › Graphics API: `dx12`,
 ///   `vulkan`, `gl` or a comma list) starts those backends, unless `WGPU_BACKEND` names others;
@@ -2753,6 +2754,10 @@ fn software_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 fn wgpu_options(cpu: bool, preference: Option<&str>) -> eframe::egui_wgpu::WgpuConfiguration {
     let mut options = eframe::egui_wgpu::WgpuConfiguration::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        // egui-wgpu reads BackendOptions straight from the environment. Override only the
+        // compiler so the main window and software recovery share the headless/probe policy:
+        // Windows must never load an unrelated DXC from PATH.
+        setup.instance_descriptor.backend_options.dx12.shader_compiler = solidcraft_viewport_gpu::dx12_compiler();
         let env_set = std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty());
         if let Some(backends) = startup::window_backends(cfg!(target_os = "windows"), env_set, cpu, preference) {
             solidcraft_engine::note!("SolidCraft graphics: starting {backends:?}");
@@ -3672,6 +3677,19 @@ mod msaa_tests {
         if std::env::var_os(crate::startup::WGPU_BACKEND_ENV).is_none() {
             let eframe::egui_wgpu::WgpuSetup::CreateNew(chosen) = super::wgpu_options(false, Some("vulkan")).wgpu_setup else { panic!() };
             assert_eq!(chosen.instance_descriptor.backends, eframe::wgpu::Backends::VULKAN, "Preferences › Graphics › Graphics API");
+        }
+    }
+
+    /// Both initial window creation and recovery must override egui-wgpu's environment-only
+    /// compiler selection with the same bundle policy used by headless instances.
+    #[test]
+    fn window_and_recovery_use_the_shared_dx12_compiler() {
+        let expected = format!("{:?}", solidcraft_viewport_gpu::dx12_compiler());
+        let headless = solidcraft_viewport_gpu::instance_descriptor_from_env();
+        assert_eq!(format!("{:?}", headless.backend_options.dx12.shader_compiler), expected);
+        for options in [super::wgpu_options(false, None), super::wgpu_options(true, None), super::software_wgpu_options()] {
+            let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = options.wgpu_setup else { panic!("the window creates its instance") };
+            assert_eq!(format!("{:?}", setup.instance_descriptor.backend_options.dx12.shader_compiler), expected);
         }
     }
 
