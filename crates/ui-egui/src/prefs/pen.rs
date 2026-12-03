@@ -44,6 +44,13 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 ui_kit::settings_state_badge(ui, app.tr_by_id(name), ui_kit::SettingsBadgeTone::Neutral);
                             }
                         }
+                        if let Some(crate::pen_detection::Reply::Found(descriptor)) = app.pen_detector.reply {
+                            for (has, name) in [(descriptor.pressure, "ui.pen_report_pressure"), (descriptor.in_range, "ui.pen_proximity")] {
+                                if has {
+                                    ui_kit::settings_state_badge(ui, app.tr_by_id(name), ui_kit::SettingsBadgeTone::Neutral);
+                                }
+                            }
+                        }
                     } else {
                         // Only the web app reads pens yet (docs/input-sources.md): elsewhere the prompt could never complete.
                         let status = if cfg!(target_arch = "wasm32") { tr!(app, "ui.pen_none") } else { tr!(app, "ui.pen_not_read_here") };
@@ -57,11 +64,6 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
         detection(app, ui);
         if cfg!(target_arch = "wasm32") || caps.pen {
             hint_under_controls(ui, tr!(app, "ui.pen_discovery_hint"), "pen_discovery_hint");
-        }
-        // Some pens' second button turns the tip into an eraser, and the platform says so only on
-        // contact: until then nothing tells it from a pen without one.
-        if caps.pen && !caps.eraser {
-            hint_under_controls(ui, tr!(app, "ui.pen_eraser_hint"), "pen_eraser_hint");
         }
         // Only the web app reads pens yet (docs/input-sources.md).
         #[cfg(target_arch = "wasm32")]

@@ -5,6 +5,7 @@
     "ui.pen_detect_found": "Capabilities read from the digitizer descriptor. These may cover several pens; the last pen sample still shows only what your pen reports.",
     "ui.pen_detect_unavailable": "The browser could not read a pen descriptor. Try pressing each pen button while hovering or touching the view.",
     "ui.pen_detected": "Detected",
-    "ui.pen_discovery_hint": "Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching."
+    "ui.pen_discovery_hint": "Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.",
+    "ui.pen_proximity": "Proximity reporting"
   }
 }
