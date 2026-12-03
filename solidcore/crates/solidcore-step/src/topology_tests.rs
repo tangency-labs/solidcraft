@@ -7084,3 +7084,79 @@ fn clamping_never_grows_a_spline_past_the_record_cap() {
     let err = crate::assembly::clamped(degree, uniform(131_073), points(131_073)).unwrap_err();
     assert!(err.contains("a B-spline with 131073 control points"), "{err}");
 }
+
+/// A block `poles - 1` x 10 x 10 mm whose top is one cubic B-spline surface of `poles` x 2
+/// control points a millimetre apart, at height 10 + sin(x / 40); its two long edges cubic
+/// B-spline curves on those poles, its other faces planes. Faces face out of the material.
+fn spline_lid_block(poles: usize) -> p21::Exchange {
+    let mut w = W::default();
+    let top = |x: f64| 10.0 + det::sin(x / 40.0);
+    let length = (poles - 1) as f64;
+    let corners: [V; 4] = [[0.0, 0.0, 0.0], [length, 0.0, 0.0], [length, 10.0, 0.0], [0.0, 10.0, 0.0]];
+    let lids: [V; 4] = [[0.0, 0.0, top(0.0)], [length, 0.0, top(length)], [length, 10.0, top(length)], [0.0, 10.0, top(0.0)]];
+    let low: Vec<(u64, V)> = corners.iter().map(|p| (w.vertex(*p), *p)).collect();
+    let high: Vec<(u64, V)> = lids.iter().map(|p| (w.vertex(*p), *p)).collect();
+    let (spans, degree) = (poles - 3, 3);
+    let mults = (0..=spans).map(|i| if i == 0 || i == spans { degree + 1 } else { 1 }.to_string()).collect::<Vec<_>>().join(",");
+    let knots = (0..=spans).map(|i| format!("{i}.")).collect::<Vec<_>>().join(",");
+    let rows: Vec<Vec<u64>> = [0.0, 10.0].iter().map(|&y| (0..poles).map(|i| w.pt([i as f64, y, top(i as f64)])).collect()).collect();
+    let curve = |w: &mut W, ids: &[u64]| {
+        w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',{degree},({}),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.)", list(ids)))
+    };
+    let (front_c, back_c) = (curve(&mut w, &rows[0]), curve(&mut w, &rows[1]));
+    let front = w.add(format!("EDGE_CURVE('',#{},#{},#{front_c},.T.)", high[0].0, high[1].0));
+    let back = w.add(format!("EDGE_CURVE('',#{},#{},#{back_c},.T.)", high[3].0, high[2].0));
+    let mut line = |a: (u64, V), z: (u64, V)| {
+        let d = sub3(z.1, a.1);
+        w.line_edge(a, z, true, len3(d))
+    };
+    let (ab, bc, dc, da) = (line(low[0], low[1]), line(low[1], low[2]), line(low[3], low[2]), line(low[3], low[0]));
+    let (a_up, b_up, c_up, d_up) = (line(low[0], high[0]), line(low[1], high[1]), line(low[2], high[2]), line(low[3], high[3]));
+    let (top_left, top_right) = (line(high[0], high[3]), line(high[1], high[2]));
+    let net = rows[0].iter().zip(&rows[1]).map(|(f, k)| format!("(#{f},#{k})")).collect::<Vec<_>>().join(",");
+    let lid = w
+        .add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',{degree},1,({net}),.UNSPECIFIED.,.F.,.F.,.F.,({mults}),(2,2),({knots}),(0.,1.),.UNSPECIFIED.)"));
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, true)
+    };
+    let mut faces = vec![face(&mut w, &[(front, true), (top_right, true), (back, false), (top_left, false)], lid)];
+    let planes: [(V, V, V, [(u64, bool); 4]); 5] = [
+        ([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [(da, false), (dc, true), (bc, false), (ab, false)]),
+        ([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [(ab, true), (b_up, true), (front, false), (a_up, false)]),
+        ([0.0, 10.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [(d_up, true), (back, true), (c_up, false), (dc, false)]),
+        ([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [(a_up, true), (top_left, true), (d_up, false), (da, true)]),
+        ([length, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [(bc, true), (c_up, true), (top_right, false), (b_up, false)]),
+    ];
+    for (o, z, x, uses) in planes {
+        let p = w.plane(o, z, x);
+        faces.push(face(&mut w, &uses, p));
+    }
+    let shell = w.add(format!("CLOSED_SHELL('',({}))", list(&faces)));
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('spline lid',#{shell})"));
+    w.file(&[solid])
+}
+
+/// #25446 let a spline of more than 4096 control points in; the orientation check of a solid
+/// holding one evaluated every cell of its volume enclosure first (27,000 for this block,
+/// 1.5 s; 1,300 s for one real assembly). A shell with such a net is now checked within a work
+/// budget: past it, its sign is not certified and the shell is kept as the file writes it,
+/// as any shell whose sign is not certified is, so the block still reads whole and facing
+/// out (`a_block_with_a_4400_point_spline_lid_imports_whole_facing_out` in the kernel crate
+/// measures it). A shell of small nets is certified as before.
+#[test]
+fn a_shell_with_a_net_past_4096_controls_is_oriented_within_a_work_budget() {
+    let s = one_solid(&spline_lid_block(4_400));
+    assert_eq!(s.brep.faces.len(), 6);
+    let BSurface::Spline { points, .. } = &s.brep.faces[0].surface else { panic!("the lid is not a spline surface") };
+    assert_eq!((points.len(), points[0].len()), (4_400, 2));
+    let (big, estimate) = crate::kernel::sign_cells_estimate(&s.brep, 0);
+    assert!(big && estimate > 6 * 4_000, "{estimate}");
+    let err = crate::kernel::shell_volume_positive(&s.brep, 0).unwrap_err();
+    assert!(err.contains("work budget"), "{err}");
+
+    let small = one_solid(&spline_lid_block(1_000));
+    assert!(!crate::kernel::sign_cells_estimate(&small.brep, 0).0);
+    assert_eq!(crate::kernel::shell_volume_positive(&small.brep, 0), Ok(true));
+}
