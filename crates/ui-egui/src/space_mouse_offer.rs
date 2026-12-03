@@ -30,7 +30,7 @@ pub fn swap_offered(device: &str, drivers: Option<crate::space_mouse::DriversPre
 pub(crate) const SHOW_SECONDS: f64 = 30.0;
 
 /// A longer gap than this between two looks at the offer means it was not on screen meanwhile.
-const AWAY_SECONDS: f64 = 2.0;
+pub(crate) const AWAY_SECONDS: f64 = 2.0;
 
 /// Whether the notice, first shown or last pointed at `since`, has been up long enough at `now`.
 pub fn expired(since: f64, now: f64) -> bool {
@@ -179,7 +179,7 @@ pub(crate) fn offerable(app: &SolveApp) -> Option<String> {
 /// Whether something else has the input or the screen: the window is in the background, a file is
 /// being picked or loaded, an issue report takes input, Preferences or the calibration window is up, or
 /// the start page is. No side effects.
-fn input_blocked(app: &SolveApp, ctx: &egui::Context) -> bool {
+pub(crate) fn input_blocked(app: &SolveApp, ctx: &egui::Context) -> bool {
     !ctx.input(|i| i.focused)
         || app.file_picker_busy()
         || app.file_load_holds()
@@ -190,7 +190,7 @@ fn input_blocked(app: &SolveApp, ctx: &egui::Context) -> bool {
 }
 
 /// A status or computing toast is up. No side effects.
-fn status_up(app: &SolveApp) -> bool {
+pub(crate) fn status_up(app: &SolveApp) -> bool {
     app.status.is_some() || app.computing_since().is_some()
 }
 

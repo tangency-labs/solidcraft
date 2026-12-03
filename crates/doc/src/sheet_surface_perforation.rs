@@ -6,15 +6,14 @@
 //! had when the field was made (see [`SurfaceSheet::perforation_holes`]). On a flat panel it is a
 //! cylinder through the thickness; a bend made after the field runs through it and bends it with
 //! the sheet; a hole on a tab a cut left of a zone rides flat with the tab's panel. What each hole
-//! takes out, and which go into the solid, is solidcore's ([`solidcraft_develop::hole_masses`],
-//! [`solidcraft_develop::cut_holes`]): here the sheet's panels, their material in the flat and its
+//! takes out, and which go into the solid, is solidcore's ([`solidcraft_feature_sheet_metal::hole_masses`],
+//! [`solidcraft_feature_sheet_metal::cut_holes`]): here the sheet's panels, their material in the flat and its
 //! bends' zones are gathered for it, and its refusals are worded.
 
 use std::collections::HashSet;
 
 use solidcore_record::{Loop2, Region2, Vec2};
-use solidcraft_develop::prelude::*;
-use solidcraft_develop::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Surface};
+use solidcraft_feature_sheet_metal::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Surface};
 
 use crate::{DocError, Result, SurfaceSheet};
 
@@ -41,7 +40,7 @@ pub(crate) struct ModelledHole {
 
 /// The holes of `sk`'s fields that go into its solid (#732), in the flat of `dev`: each hole of a
 /// field cut into the solid that lies in a flat panel's material clear of every bend's zone
-/// (solidcore's [`solidcraft_develop::cut_holes`] says which). One on a loose piece stays out, as
+/// (solidcore's [`solidcraft_feature_sheet_metal::cut_holes`] says which). One on a loose piece stays out, as
 /// one on a bend does: the solid adds the piece whole after its panels. Refused: holes of two such
 /// fields that meet, and one that meets a region of `keep_out` (a bead's footprint).
 pub(crate) fn modelled_holes(sk: &SurfaceSheet, dev: &Development, keep_out: &[Region2]) -> Result<Vec<ModelledHole>> {
@@ -51,7 +50,7 @@ pub(crate) fn modelled_holes(sk: &SurfaceSheet, dev: &Development, keep_out: &[R
     let holes = flat_holes(sk);
     let (panels, material, bends) = hole_sheet(sk, dev, false)?;
     let asked: Vec<((Vec2, f64), u64, bool)> = holes.iter().map(|h| ((h.centre, h.radius), h.feature, h.model)).collect();
-    let on = solidcraft_develop::cut_holes(&panels, &material, &bends, &asked, keep_out).map_err(|r| refused(sk, r))?;
+    let on = solidcraft_feature_sheet_metal::cut_holes(&panels, &material, &bends, &asked, keep_out).map_err(|r| refused(sk, r))?;
     let n = on.iter().filter(|p| p.is_some()).count();
     if n > MAX_CUT_HOLES {
         return Err(DocError::Invalid(format!(
@@ -199,10 +198,10 @@ pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
     // Laid out flat, the flat is one plane, the sheet's own flat frame (never a panel's, which a
     // cut can take away): every hole is a cylinder through it.
     let Some(dev) = dev.filter(|_| !sk.unfolded) else {
-        return solidcraft_develop::flat_hole_masses(&sk.flat, &circles, t).map_err(|r| refused(sk, r));
+        return solidcraft_feature_sheet_metal::flat_hole_masses(&sk.flat, &circles, t).map_err(|r| refused(sk, r));
     };
     let (panels, material, bends) = hole_sheet(sk, &dev, true)?;
-    solidcraft_develop::hole_masses(&panels, &material, &bends, &circles, t).map_err(|r| refused(sk, r))
+    solidcraft_feature_sheet_metal::hole_masses(&panels, &material, &bends, &circles, t).map_err(|r| refused(sk, r))
 }
 
 #[cfg(test)]

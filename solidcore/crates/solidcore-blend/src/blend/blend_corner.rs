@@ -24,6 +24,7 @@
 //! | [`FilletCorner::make_join_topology`] | `MakeJoinTopology`, `sm_JoinSides` (`SmBlendCornerJoin.cpp`, 68e039c, 543d25a) |
 //! | `FilletBrep::calc_join_section` | `SmFilletVertex::CalcJoinSection` (543d25a) |
 //! | `FilletBrep::calc_rail_int_end_surface` | `SmFilletVertex::CalcRailIntEndSurface` (`SmBlendCornerEnd.cpp`, 3e26f76) |
+//! | `end_face_mitre` (crate)     | none: the Mitre turn at a vertex of four edges, ending on the end face between its side edges |
 //! | [`mixed`]                    | the Mixed corner (`ClassifyMixed`, `MakeMixedTopology`, `CalcMixedVertGeom`, `CalcMixedEdgeGeom`, `CreateMixedPatches`; 6fd0411, 6e79de5, e1a2153) |
 //! | [`on_face`]                  | none: a Setback's spring curve kept inside its trimmed face (solidcore#2343 (d)) |
 //! | [`setback`]                  | the Setback (`ClassifySetBack`, `MakeSetBackTopology`, `BuildSetBackFill`, `CreateSetBackPatches`; 61547af, 1506e2f, f1d81f4) |
@@ -77,6 +78,7 @@ pub mod ball;
 pub mod chamfer;
 pub mod crossing_ends;
 pub mod end;
+pub(crate) mod end_face_mitre;
 pub use solidcore_kernel::blend::blend_corner::event;
 pub mod join_gap;
 pub mod mixed;
@@ -549,6 +551,13 @@ fn mitre_round(
 /// cubics). Where any of this does not hold the edge is left as it was (the rounds'
 /// certified intersection is the mitre then) and `false` is returned.
 ///
+/// Not the fork's: at the Mitre turn that ends on its end face (`end_face_mitre`; four edges at
+/// the vertex) the mitre's far end is not S but Q, where the two rounds meet the end face,
+/// placed before this. The same conic is then cut at Q: Q must lie on both cylinders and on
+/// their plane of symmetry within the corner's tolerance, and it stays where it was placed,
+/// on the end face (S, on a side edge, is moved onto the edge's line). The side edge's line
+/// and the rounds' other faces are read only for S.
+///
 /// # Errors
 ///
 /// A [`BlendFailure::FilletSetUpInvalid`] cause where the mitre has no two vertices, no
@@ -578,12 +587,20 @@ pub fn exact_mitre_curve(
     };
     let start = edge::vertex(pseudo.brep(), mitre)?.ok_or_else(no_ends)?;
     let end = edge::other_vertex(pseudo.brep(), mitre, Some(start))?.ok_or_else(no_ends)?;
-    let from_s = pseudo.fillet_vertex(start)?.vertex_type == FilletVertexType::RailXEdgeuse;
+    // the mitre that ends on its end face runs to Q, placed on that face
+    // ([`end_face_mitre::place_crease_end`]), not to a vertex on a side edge
+    let far_placed = corner.end_face_mitre.is_some();
+    let far_type = if far_placed {
+        FilletVertexType::Precomputed
+    } else {
+        FilletVertexType::RailXEdgeuse
+    };
+    let from_s = pseudo.fillet_vertex(start)?.vertex_type == far_type;
     let (s, x) = if from_s { (start, end) } else { (end, start) };
     {
         let sv = pseudo.fillet_vertex(s)?;
         let xv = pseudo.fillet_vertex(x)?;
-        if sv.vertex_type != FilletVertexType::RailXEdgeuse
+        if sv.vertex_type != far_type
             || xv.vertex_type != FilletVertexType::RailXRail
             || !sv.is_processed()
             || !xv.is_processed()
@@ -643,28 +660,37 @@ pub fn exact_mitre_curve(
         return Ok(false);
     }
 
-    // X and S exactly: on the planes the rounds roll on, X is the foot of C on the common
-    // face and S where each round's rail on its other face meets the side edge's line
-    let Some(EntityRef::Edgeuse(side_eu)) =
-        pseudo.fillet_vertex(s)?.point_classification().object()
-    else {
-        return Err(bad_setup(
-            OP_EXACT,
-            FilletSetUp::PointClassEdgeUse,
-            Some(EntityRef::Vertex(s)),
-        ));
+    // X and the far end exactly. X is the foot of C on the common face. S: on the planes
+    // the rounds roll on, where each round's rail on its other face meets the side edge's
+    // line. Q (the mitre that ends on its end face): where the two rounds and the end face
+    // meet, placed before this.
+    let side = if far_placed {
+        None
+    } else {
+        let Some(EntityRef::Edgeuse(side_eu)) =
+            pseudo.fillet_vertex(s)?.point_classification().object()
+        else {
+            return Err(bad_setup(
+                OP_EXACT,
+                FilletSetUp::PointClassEdgeUse,
+                Some(EntityRef::Vertex(s)),
+            ));
+        };
+        let side_radial = eu1::radial(target, side_eu)?.ok_or_else(|| {
+            bad_setup(
+                OP_EXACT,
+                FilletSetUp::RadialEdgeUse,
+                Some(EntityRef::Edgeuse(side_eu)),
+            )
+        })?;
+        Some((
+            side_eu,
+            [
+                (side_eu, eu1::face(target, side_eu)?),
+                (side_radial, eu1::face(target, side_radial)?),
+            ],
+        ))
     };
-    let side_radial = eu1::radial(target, side_eu)?.ok_or_else(|| {
-        bad_setup(
-            OP_EXACT,
-            FilletSetUp::RadialEdgeUse,
-            Some(EntityRef::Edgeuse(side_eu)),
-        )
-    })?;
-    let walls = [
-        (side_eu, eu1::face(target, side_eu)?),
-        (side_radial, eu1::face(target, side_radial)?),
-    ];
     let Some(EntityRef::Face(common)) = pseudo.fillet_vertex(x)?.point_classification().object()
     else {
         return Err(bad_setup(
@@ -680,45 +706,67 @@ pub fn exact_mitre_curve(
     };
     let common_plane = plane_of(common)?;
     let mut wall_planes = [BlendQuadric::default(), BlendQuadric::default()];
-    for (slot, (wall_eu, wall)) in wall_planes.iter_mut().zip(walls) {
-        let wall = wall.ok_or_else(|| edge_use_without_face(OP_EXACT, wall_eu))?;
-        *slot = plane_of(wall)?;
-        if slot.kind != QuadricKind::Plane {
-            return Ok(false);
+    let mut side_line = None;
+    if let Some((side_eu, walls)) = side {
+        for (slot, (wall_eu, wall)) in wall_planes.iter_mut().zip(walls) {
+            let wall = wall.ok_or_else(|| edge_use_without_face(OP_EXACT, wall_eu))?;
+            *slot = plane_of(wall)?;
+            if slot.kind != QuadricKind::Plane {
+                return Ok(false);
+            }
         }
+        let side_edge =
+            eu1::edge(target, side_eu)?.ok_or_else(|| edge_use_without_edge(OP_EXACT, side_eu))?;
+        let side_curve = edge::curve(target, side_edge)?
+            .ok_or_else(|| edge_without_curve(OP_EXACT, side_edge))?;
+        side_line = Some((side_edge, side_curve));
     }
-    let side_edge =
-        eu1::edge(target, side_eu)?.ok_or_else(|| edge_use_without_edge(OP_EXACT, side_eu))?;
-    let side_curve =
-        edge::curve(target, side_edge)?.ok_or_else(|| edge_without_curve(OP_EXACT, side_edge))?;
     if common_plane.kind != QuadricKind::Plane {
         return Ok(false);
     }
-    let Some((edge_pt, edge_dir)) = side_curve.is_line(k, 10, tol)? else {
-        return Ok(false);
-    };
-    let Ok(edge_dir) = edge_dir.unitize() else {
-        return Ok(false);
-    };
-    let x_pnt = foot(c, &common_plane);
-    let mut on_edge = [Point3::default(); 2];
-    for ((wall, a), slot) in wall_planes.iter().zip(&axis).zip(&mut on_edge) {
-        // the rail on wall ii, Q + s a, meets the edge's line, P + t e
-        let q = foot(c, wall);
-        let qp = q - edge_pt;
-        let ae = a.dot(edge_dir);
-        let d2 = 1.0 - ae * ae;
-        if d2 <= EFF_ZERO {
+    let mut edge_line = None;
+    if let Some((_, side_curve)) = side_line {
+        let Some((edge_pt, edge_dir)) = side_curve.is_line(k, 10, tol)? else {
             return Ok(false);
-        }
-        let t = (qp.dot(edge_dir) - ae * qp.dot(*a)) / d2;
-        let sp = (ae * qp.dot(edge_dir) - qp.dot(*a)) / d2;
-        *slot = edge_pt + edge_dir * t;
-        if slot.distance(q + *a * sp) > tol {
-            return Ok(false); // the rail misses the edge
-        }
+        };
+        let Ok(edge_dir) = edge_dir.unitize() else {
+            return Ok(false);
+        };
+        edge_line = Some((edge_pt, edge_dir));
     }
-    let [s_pnt, s_pnt1] = on_edge;
+    let x_pnt = foot(c, &common_plane);
+    let (s_pnt, s_pnt1) = if let Some((edge_pt, edge_dir)) = edge_line {
+        let mut on_edge = [Point3::default(); 2];
+        for ((wall, a), slot) in wall_planes.iter().zip(&axis).zip(&mut on_edge) {
+            // the rail on wall ii, Q + s a, meets the edge's line, P + t e
+            let q = foot(c, wall);
+            let qp = q - edge_pt;
+            let ae = a.dot(edge_dir);
+            let d2 = 1.0 - ae * ae;
+            if d2 <= EFF_ZERO {
+                return Ok(false);
+            }
+            let t = (qp.dot(edge_dir) - ae * qp.dot(*a)) / d2;
+            let sp = (ae * qp.dot(edge_dir) - qp.dot(*a)) / d2;
+            *slot = edge_pt + edge_dir * t;
+            if slot.distance(q + *a * sp) > tol {
+                return Ok(false); // the rail misses the edge
+            }
+        }
+        let [s_pnt, s_pnt1] = on_edge;
+        (s_pnt, s_pnt1)
+    } else {
+        // Q is the conic's end only where it lies on both cylinders (and, below, on
+        // their plane of symmetry) within the corner's tolerance
+        let q_pnt = pseudo.vertex_point(s)?;
+        for (ci, ai) in centre.iter().zip(&axis) {
+            let off = q_pnt - *ci;
+            if ((off - *ai * off.dot(*ai)).length() - dr).abs() > tol {
+                return Ok(false);
+            }
+        }
+        (q_pnt, q_pnt)
+    };
     if s_pnt1.distance(s_pnt) > tol
         || x_pnt.distance(pseudo.vertex_point(x)?) > tol
         || s_pnt.distance(pseudo.vertex_point(s)?) > tol
@@ -763,6 +811,11 @@ pub fn exact_mitre_curve(
     }
     let um = u - a * (u.dot(m) / am);
     let wm = w - a * (w.dot(m) / am);
+    // Q is not moved (it is on the end face, and the end ribs start from it): the conic,
+    // which ends at Q's angle about the axis, must end at Q within the corner's tolerance
+    if far_placed && (c + (um * det::cos(dt) + wm * det::sin(dt)) * dr).distance(s_pnt) > tol {
+        return Ok(false);
+    }
     // the arc's control points (x, y in U, W) and weights, from X; reversed from S, as the
     // curve runs as the edge does
     let mut arc = [
@@ -908,15 +961,24 @@ pub fn exact_mitre_curve(
 
     set_edge_curve(pseudo.brep_mut(), mitre, Some(curve))?;
     pseudo.set_vertex_point(x, x_pnt)?;
-    pseudo.set_vertex_point(s, s_pnt)?;
-    {
-        let ivl = edge::interval(target, side_edge)?;
-        let dropped =
-            side_curve.drop_point(k, &ivl, s_pnt, None, tol, None, SolverOperation::Minimize)?;
-        if dropped.success {
-            pseudo
-                .fillet_vertex_mut(s)?
-                .set_original_t_param(dropped.parameter);
+    if let Some((side_edge, side_curve)) = side_line {
+        pseudo.set_vertex_point(s, s_pnt)?;
+        {
+            let ivl = edge::interval(target, side_edge)?;
+            let dropped = side_curve.drop_point(
+                k,
+                &ivl,
+                s_pnt,
+                None,
+                tol,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if dropped.success {
+                pseudo
+                    .fillet_vertex_mut(s)?
+                    .set_original_t_param(dropped.parameter);
+            }
         }
     }
     let [uv0, uv1] = uvs;
