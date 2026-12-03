@@ -698,3 +698,141 @@ fn a_strip_across_a_woven_grid_intersects_only_the_faces_it_comes_near() {
         );
     }
 }
+
+// ---- a gear: a ring of teeth joined onto a blank in one union --------------------------
+
+/// The work a gear's union takes: a blank cylinder of radius `z - 2.5` (module 2), 10
+/// thick, and `z` teeth, each a quadrilateral from 1 inside the blank's rim to the tip
+/// circle `z + 2` extruded through the blank's thickness, all joined in one
+/// [`union_all_breps`] (the joined circular pattern of #12063). Checks the union's exact
+/// volume and returns the inner loops it classified
+/// ([`solidcore::kernel::WorkCounters::loops_classified`]).
+///
+/// Each tooth's root lies on the blank's caps as an inner loop until the cut that joins
+/// it to the rim takes a small piece off the cap; the rest of the cap, with every other
+/// tooth's loop, is the new face. The new face's box holds every loop, so WR-527's box
+/// test skipped none: each cut classified every loop left on the cap and moved it, 228,
+/// 936 and 4152 loops for 12, 24 and 48 teeth, about z²·1.8. The kept piece's box holds
+/// none of them, so they move unclassified.
+fn gear_union_loops_classified(z: u32) -> u64 {
+    use solidcore::boolean::api_brep::union_all_breps;
+    use solidcore::eval::Frame;
+    use solidcore::math::Point2;
+    use solidcore::prism::extrude::extrude_region;
+    use solidcore::prism::profile::{Loop2, Region2, Seg2};
+
+    let mut k = Kernel::new(&solidcore::kernel::KernelOptions::default());
+    k.fixes = UpstreamFixes::all();
+    let (thickness, zf) = (10.0, f64::from(z));
+    let (rf, ra) = (zf - 2.5, zf + 2.0);
+    let r0 = rf - 1.0;
+    let (wr, wt) = (0.30 * 2.0 * PI / zf, 0.12 * 2.0 * PI / zf);
+    let frame = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    let polygon = |points: &[Point2]| Loop2 {
+        segs: (0..points.len())
+            .map(|i| Seg2::Line {
+                a: points[i],
+                b: points[(i + 1) % points.len()],
+            })
+            .collect(),
+    };
+    let blank = Loop2 {
+        segs: vec![Seg2::Arc {
+            center: Point2::new(0.0, 0.0),
+            radius: rf,
+            start: 0.0,
+            sweep: 2.0 * PI,
+        }],
+    };
+    let mut bodies = vec![extrude_region(
+        &mut k,
+        &frame,
+        &Region2 {
+            outer: blank,
+            holes: vec![],
+        },
+        0.0,
+        thickness,
+    )
+    .unwrap()];
+    for j in 0..z {
+        let at = 2.0 * PI * f64::from(j) / zf;
+        let polar = |r: f64, a: f64| Point2::new(r * (at + a).cos(), r * (at + a).sin());
+        let tooth = polygon(&[polar(r0, -wr), polar(ra, -wt), polar(ra, wt), polar(r0, wr)]);
+        bodies.push(
+            extrude_region(
+                &mut k,
+                &frame,
+                &Region2 {
+                    outer: tooth,
+                    holes: vec![],
+                },
+                0.0,
+                thickness,
+            )
+            .unwrap(),
+        );
+    }
+    let t0 = Instant::now();
+    k.work_counters.reset();
+    let mut gear = union_all_breps(&mut k, bodies).unwrap().unwrap();
+    let seconds = t0.elapsed().as_secs_f64();
+    let loops = k.work_counters.loops_classified();
+    // a tooth's section outside the blank: the quadrilateral less its part in the disk,
+    // the polygon from the root corners to where the flanks cross the rim, and the
+    // circular segment over the rim between those crossings
+    let flank_crossing = |a0: f64, a1: f64| {
+        let (p, q) = (
+            (r0 * a0.cos(), r0 * a0.sin()),
+            (ra * a1.cos(), ra * a1.sin()),
+        );
+        let d = (q.0 - p.0, q.1 - p.1);
+        let (aa, bb, cc) = (
+            d.0 * d.0 + d.1 * d.1,
+            2.0 * (p.0 * d.0 + p.1 * d.1),
+            p.0 * p.0 + p.1 * p.1 - rf * rf,
+        );
+        let t = (-bb + (bb * bb - 4.0 * aa * cc).sqrt()) / (2.0 * aa);
+        (p.0 + t * d.0, p.1 + t * d.1)
+    };
+    let shoelace = |pts: &[(f64, f64)]| {
+        0.5 * (0..pts.len())
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                a.0 * b.1 - a.1 * b.0
+            })
+            .sum::<f64>()
+    };
+    let (c0, c1) = (flank_crossing(-wr, -wt), flank_crossing(wr, wt));
+    let quad = shoelace(&[
+        (r0 * (-wr).cos(), r0 * (-wr).sin()),
+        (ra * (-wt).cos(), ra * (-wt).sin()),
+        (ra * wt.cos(), ra * wt.sin()),
+        (r0 * wr.cos(), r0 * wr.sin()),
+    ]);
+    let inside_polygon = shoelace(&[
+        (r0 * (-wr).cos(), r0 * (-wr).sin()),
+        c0,
+        c1,
+        (r0 * wr.cos(), r0 * wr.sin()),
+    ]);
+    let theta = c1.1.atan2(c1.0) - c0.1.atan2(c0.0);
+    let segment = 0.5 * rf * rf * (theta - theta.sin());
+    let exact = thickness * (PI * rf * rf + zf * (quad - inside_polygon - segment));
+    let volume = brep_volume_default(&k, &mut gear, 1e-9).unwrap();
+    println!("gear with {z} teeth: {seconds:.3} s, {loops} inner loops classified");
+    assert!(
+        (volume - exact).abs() <= 1e-7 * exact,
+        "volume {volume}, exact {exact}"
+    );
+    loops
+}
+
+#[test]
+fn a_gear_union_classifies_no_tooth_root_loop() {
+    assert_eq!([12, 24, 48].map(gear_union_loops_classified), [0, 0, 0]);
+}
