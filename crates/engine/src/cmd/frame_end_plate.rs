@@ -33,6 +33,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("feature: id|name of an Endplate Connector; plate?: end|face (the plate the editor shows; face needs a face plate) → mark, variant (the profile and cut it fits), section: the profile's section on the end face in plate mm (outline first, then holes; from the first end that resolves), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text}]"),
 ];
 
+/// The highest end number a pick may give.
+const MAX_NUMBER: u32 = 1_000_000;
+
 /// The picked face's outward normal, as stored.
 fn picked_normal(plane: &PlaneRef) -> Option<Vec3> {
     match plane {
@@ -65,6 +68,9 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if args.holes.len() > end_plate::MAX_HOLES {
         return Err(bad(cmd, format!("a plate has at most {} holes", end_plate::MAX_HOLES)));
     }
+    if let Some(n) = args.faces.iter().filter_map(|f| f.number).find(|n| !(1..=MAX_NUMBER).contains(n)) {
+        return Err(bad(cmd, format!("end number {n} must be from 1 to {MAX_NUMBER}")));
+    }
     let marks: Vec<String> = s
         .doc
         .features
@@ -76,6 +82,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let mark = match args.mark.as_deref().map(str::trim) {
         Some("") => return Err(bad(cmd, "the mark can't be empty")),
+        Some(mark) if mark.chars().count() > 64 => return Err(bad(cmd, "the mark can be at most 64 characters")),
         Some(mark) if marks.iter().any(|m| m == mark) => return Err(bad(cmd, format!("another Endplate Connector is already {mark}"))),
         Some(mark) => mark.to_string(),
         None => (1..).map(|n| format!("EP-{n}")).find(|m| !marks.contains(m)).unwrap_or_default(),
@@ -95,8 +102,13 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         .flatten()
         .collect();
     let vals = s.doc.evaluation_values();
-    let mut variant = None;
-    let mut section = Vec::new();
+    // A redefine fits the ends to the type being edited: `timeline.redefine` leaves it in the
+    // design suppressed, its ends and mark let go.
+    let mut variant = s.doc.features.iter().find_map(|f| match &f.kind {
+        FeatureKind::FrameEndPlate { ends, mark, variant, .. } if f.suppressed && ends.is_empty() && mark.is_empty() => Some(variant.clone()),
+        _ => None,
+    });
+    let mut section = None;
     // Each end fitted: its pick's index, the end, the number asked for, its side of the member.
     let mut fitted: Vec<(usize, End, Option<u32>, Vec3)> = Vec::new();
     let mut left_out = Vec::new();
@@ -164,14 +176,14 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             left_out.push(LeftOut { index, reason });
             continue;
         }
-        if variant.is_none() {
-            variant = Some(fr.variant);
-            section = fr.section;
+        if section.is_none() {
+            section = Some(fr.section);
+            variant.get_or_insert(fr.variant);
         }
         super::sketch::face::capture_positions(s, &end.plane)?;
         fitted.push((index, end, pick.number, normal));
     }
-    let Some(variant) = variant else {
+    let Some(variant) = variant.filter(|_| section.is_some()) else {
         let first = left_out.into_iter().next().map_or_else(|| "no end takes a plate".into(), |l| l.reason);
         return Err(bad(cmd, first));
     };
@@ -202,7 +214,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         },
         // The section's bounding box and 20 mm all round.
         None => {
-            let outline = section.first().map(Vec::as_slice).unwrap_or_default();
+            let outline = section.as_ref().and_then(|s| s.first()).map(Vec::as_slice).unwrap_or_default();
             let (lo, hi) = outline.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| {
                 ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])])
             });

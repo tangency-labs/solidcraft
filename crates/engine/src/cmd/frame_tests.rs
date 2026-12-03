@@ -11286,6 +11286,52 @@ fn inspect_lists_section_and_checks() {
     assert!(e.contains("EP-1 has no face plate"), "{e}");
     let e = s.execute("frame.end_plate.inspect", &json!({"feature": "Post member"})).unwrap_err().to_string();
     assert!(e.contains("not an Endplate Connector"), "{e}");
+    // An L of tubes mitred at (600, 0): the member along x ends in a 45° cut about the profile's y.
+    let (mut s, r) = polyline_frame(json!([[0, 0], [600, 0], [600, 400]]), "mitre");
+    r.unwrap();
+    let along_x = bodies(&mut s).into_iter().find(|b| b.2[0] < 1.0).unwrap().0;
+    let n = std::f64::consts::FRAC_1_SQRT_2;
+    let mitre = face_pick(&s, &along_x, [618.5, -18.5, 0.0], [n, n, 0.0]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [mitre]}))["feature"].clone();
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    assert_eq!(r["variant"], "Rect Tube 40x40x3, 45.0° about y");
+}
+
+#[test]
+fn end_plate_redefine_fits_ends_to_the_types_variant() {
+    // A redefine that lists an end of another profile first keeps the type's profile: the tube
+    // ends stay, the beam's is left out and the reply says why.
+    let mut s = two_posts(json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7}));
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let beam = measured(&mut s, "Post2");
+    let mid = [(beam.2[0] + beam.3[0]) / 2.0, (beam.2[1] + beam.3[1]) / 2.0, 300.0];
+    let beam_top = face_pick(&s, "Post2", mid, [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top.clone(), bottom.clone()], "name": "Plates"}));
+    let params = json!({"faces": [beam_top, top, bottom], "plate": end_plate_80(12.0)});
+    let r = run(&mut s, "timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": params}));
+    assert_eq!(r["left_out"][0]["index"], json!(0), "{r}");
+    assert!(r["left_out"][0]["reason"].as_str().unwrap().contains("I-Beam"), "{r}");
+    assert_eq!(r["left_out"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2"]);
+    assert!(rel(measured(&mut s, "EP-1.2").1, 80.0 * 80.0 * 12.0) < 1e-9);
+}
+
+#[test]
+fn end_plate_redefine_never_reuses_a_removed_ends_number() {
+    let mut s = two_posts(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let top2 = face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top.clone(), bottom.clone(), top2.clone()], "name": "Plates"}));
+    // The highest end goes, then an end comes back: it is a new plate, not EP-1.3 again.
+    let redefine = |s: &mut Session, faces: Value| {
+        run(s, "timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": {"faces": faces}}))
+    };
+    redefine(&mut s, json!([top.clone(), bottom.clone()]));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2"]);
+    redefine(&mut s, json!([top, bottom, top2]));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2", "EP-1.4"]);
 }
 
 #[test]
@@ -11315,6 +11361,9 @@ fn end_plate_hostile_params_never_panic() {
         json!({"faces": [top.clone()], "holes": [{"x": 1e308, "y": 0}]}),
         json!({"faces": [top.clone()], "holes": [{"x": 0, "y": 0}, {"x": 1, "y": 0}]}),
         json!({"faces": [top.clone()], "mark": ""}),
+        json!({"faces": [top.clone()], "mark": "M".repeat(65)}),
+        json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "number": 0})]}),
+        json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "number": 1_000_001})]}),
         json!({"faces": [top.clone()], "direction": "sideways"}),
         json!({"faces": [{"face": [1e308, 0, 0], "body": "Post", "index": 0}]}),
         json!({"faces": [{"face": [0, 0, 300], "body": "Post", "index": u64::MAX}]}),

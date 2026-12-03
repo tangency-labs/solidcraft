@@ -123,7 +123,7 @@ pub struct EndPlateParams {
 }
 
 /// An end the command left out, by its place in `faces`, and why.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct LeftOut {
     pub index: usize,
     pub reason: String,

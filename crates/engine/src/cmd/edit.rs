@@ -4344,7 +4344,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect::<Vec<_>>();
             Some((names, removed))
         }
-        _ => keep_end_plate_ends(&old, &mut new, &params, &r).map_err(|e| bad(cmd, e))?,
+        _ => keep_end_plate_ends(&old, &mut new, &params, &r, &trial.doc.reserved_body_names).map_err(|e| bad(cmd, e))?,
     };
     if let Some((_, removed)) = &cap_names {
         trial.doc_mut().reserved_body_names.extend(removed.iter().cloned());
@@ -4469,6 +4469,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         rolled_back,
         warning,
         note,
+        // The ends an Endplate Connector's constructor left out, and why.
+        left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
         param_warnings: Vec::new(),
     };
     reply(cmd, out)
@@ -4484,13 +4486,13 @@ fn keep_end_plate_ends(
     new: &mut Feature,
     params: &Value,
     made: &Value,
+    reserved: &std::collections::BTreeSet<String>,
 ) -> std::result::Result<Option<(Vec<String>, Vec<String>)>, String> {
-    let (FeatureKind::FrameEndPlate { mark: was, variant: kept, ends: before, .. }, FeatureKind::FrameEndPlate { mark, variant, ends: after, .. }) =
+    let (FeatureKind::FrameEndPlate { mark: was, ends: before, .. }, FeatureKind::FrameEndPlate { mark, ends: after, .. }) =
         (&old.kind, &mut new.kind)
     else {
         return Ok(None);
     };
-    variant.clone_from(kept);
     if params.get("mark").is_none() {
         mark.clone_from(was);
     }
@@ -4507,8 +4509,17 @@ fn keep_end_plate_ends(
     let given = |k: usize| given.get(k).copied().unwrap_or(false);
     let key = |e: &solidcraft_doc::end_plate::End| (e.member.clone(), super::sketch::face::anchor(&e.plane).map(|a| a.target.key()));
     let matched: Vec<Option<usize>> = after.iter().map(|e| before.iter().position(|b| key(b) == key(e))).collect();
-    let mut top =
-        before.iter().map(|e| e.number).chain(after.iter().enumerate().filter(|(k, _)| given(*k)).map(|(_, e)| e.number)).max().unwrap_or(0);
+    // Past the numbers of removed ends too, whose names are kept back.
+    let prefix = format!("{mark}.");
+    let removed_numbers =
+        reserved.iter().filter_map(|n| n.strip_prefix(&prefix)).filter_map(|n| n.strip_suffix(" FP").unwrap_or(n).parse::<u32>().ok());
+    let mut top = before
+        .iter()
+        .map(|e| e.number)
+        .chain(after.iter().enumerate().filter(|(k, _)| given(*k)).map(|(_, e)| e.number))
+        .chain(removed_numbers)
+        .max()
+        .unwrap_or(0);
     for (k, (e, m)) in after.iter_mut().zip(&matched).enumerate() {
         if given(k) {
             continue;
