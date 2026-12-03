@@ -30,7 +30,6 @@ fn pointer_on_hover(ui: &Ui, response: &Response) {
 enum ButtonTone {
     Normal,
     Primary,
-    Success,
     Danger,
     DangerOutlined,
     Selected,
@@ -56,11 +55,10 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
                 || (r.has_focus() && ui.input(|i| i.key_down(egui::Key::Space) || i.key_down(egui::Key::Enter)))
         });
     let bevel = t.borders.bevel.is_some();
-    let accented = matches!(tone, ButtonTone::Danger | ButtonTone::Success) || (!bevel && matches!(tone, ButtonTone::Primary | ButtonTone::Selected));
+    let accented = matches!(tone, ButtonTone::Danger) || (!bevel && matches!(tone, ButtonTone::Primary | ButtonTone::Selected));
     let (mut fill, mut ink) = match tone {
         ButtonTone::Primary | ButtonTone::Selected if bevel => (t.control_fill, t.form_ink),
         ButtonTone::Primary => (t.form_primary_fill, t.on_accent),
-        ButtonTone::Success => (t.form_success, t.on_accent),
         ButtonTone::Danger => (t.form_error, t.on_accent),
         ButtonTone::DangerOutlined => (t.control_fill, t.form_error),
         ButtonTone::Selected => selected_button_palette(&t),
@@ -102,7 +100,7 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
         t.control_border_stroke(t.form_primary)
     } else if matches!(tone, ButtonTone::DangerOutlined) {
         t.control_border_stroke(t.form_error)
-    } else if matches!(tone, ButtonTone::Primary | ButtonTone::Danger | ButtonTone::Success) {
+    } else if matches!(tone, ButtonTone::Primary | ButtonTone::Danger) {
         t.control_border_stroke(fill)
     } else {
         t.control_border_stroke(t.control_border)
@@ -848,11 +846,6 @@ pub fn wide_primary_button(ui: &mut Ui, label: &str) -> Response {
 /// A full-width row of a secondary action and the primary one, side by side in the order every
 /// dialog footer uses (Cancel left of OK), each half the row: `(secondary, primary)`.
 pub fn wide_secondary_and_primary(ui: &mut Ui, secondary: &str, primary: &str) -> (Response, Response) {
-    wide_secondary_and_primary_styled(ui, secondary, primary, false)
-}
-
-/// A full-width row of secondary and primary actions with custom success styling for the primary button.
-pub fn wide_secondary_and_primary_styled(ui: &mut Ui, secondary: &str, primary: &str, success: bool) -> (Response, Response) {
     let t = Tokens::get();
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_6 as i8))
@@ -862,7 +855,7 @@ pub fn wide_secondary_and_primary_styled(ui: &mut Ui, secondary: &str, primary: 
                 let size = vec2(dimension((ui.available_width() - t.space_6) / 2.0), t.form_button_height);
                 let add = |ui: &mut Ui, label: &str, tone: ButtonTone| {
                     let mut text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
-                    if matches!(tone, ButtonTone::Primary | ButtonTone::Success) {
+                    if matches!(tone, ButtonTone::Primary) {
                         text = text.bold_face();
                     }
                     let response = ui.add_sized(size, styled_button(ui, text.into(), tone).corner_radius(t.control_radius));
@@ -871,8 +864,7 @@ pub fn wide_secondary_and_primary_styled(ui: &mut Ui, secondary: &str, primary: 
                     response
                 };
                 let secondary = add(ui, secondary, ButtonTone::Normal);
-                let primary_tone = if success { ButtonTone::Success } else { ButtonTone::Primary };
-                let primary = add(ui, primary, primary_tone);
+                let primary = add(ui, primary, ButtonTone::Primary);
                 (secondary, primary)
             })
             .inner
