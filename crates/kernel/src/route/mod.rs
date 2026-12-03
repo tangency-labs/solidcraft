@@ -10,6 +10,7 @@ use solidcraft_kernel_api::OpKind;
 
 pub mod affine;
 pub mod curves;
+pub mod developables;
 pub mod dxf;
 pub mod hatch;
 pub mod held_kernel;
@@ -21,23 +22,15 @@ pub mod projection;
 pub mod query;
 pub mod runtime;
 pub mod sections;
-pub mod shaft_spline;
 pub mod tessellate;
 pub mod threads;
-pub mod tube_cope;
 
-mod cell_grid;
 mod exchange;
 #[cfg(feature = "backend-occt")]
 pub mod foreign;
-mod frames;
-mod holes;
 mod modelling;
 
-pub use cell_grid::*;
 pub use exchange::*;
-pub use frames::*;
-pub use holes::*;
 pub use modelling::*;
 
 /// A kernel compiled into this build.

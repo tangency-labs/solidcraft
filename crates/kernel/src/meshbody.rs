@@ -120,7 +120,7 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
     let points: Vec<[f64; 3]> = positions.iter().map(|p| [p.x, p.y, p.z]).collect();
     let normals: Vec<[f64; 3]> = body.triangle_corner_normals().unwrap_or_default().iter().flatten().map(|n| [n.x, n.y, n.z]).collect();
     let run = || solidcore_ops::reduce_mesh(&points, triangles.as_flattened(), (!normals.is_empty()).then_some(normals.as_slice()), target);
-    let reduction = match solidcraft_smlib::stop::token() {
+    let reduction = match solidcore_ops::isolated::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, run),
         None => run(),
     }
@@ -410,7 +410,7 @@ mod reduction_tests {
         let stop = crate::Stop::new();
         stop.stop();
         let typed = stop.within(|| {
-            let token = solidcraft_smlib::stop::token().unwrap();
+            let token = solidcore_ops::isolated::stop::token().unwrap();
             solidcore_ops::cancel::within(&token, || {
                 solidcore_ops::reduce_mesh(
                     &[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0], [1.0, 1.0, 0.0]],
