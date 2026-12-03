@@ -323,7 +323,7 @@ fn trace_box(s: &Surface, eval: &k::SurfaceEval, uv_p: [f64; 2], uv_q: [f64; 2],
     }
     // A cone's box stays on the points' side of its apex: the kernel's cone is one nappe.
     if let Surface::Cone { radius_at_origin, half_angle, .. } = s {
-        let apex = -radius_at_origin / half_angle.tan();
+        let apex = -radius_at_origin / solidcore::math::det::tan(*half_angle);
         let [lo, hi] = out.get_mut(1)?;
         if uv_p[1].min(uv_q[1]) >= apex {
             *lo = lo.max(apex);
