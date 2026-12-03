@@ -1344,6 +1344,26 @@ fn slab_with_a_bowed_top_edge(bow: f64, depth: f64, tols: Tols) -> Record {
 /// midpoint (`bow` signed): its gap to its face of constant z is `|bow|`, at its middle. That face's
 /// pcurve is the straight foot, the other face's the quadratic in its parameters.
 fn bow_edge(rec: &mut Record, p: [f64; 3], q: [f64; 3], bow: f64) {
+    spline_edge(rec, p, q, |a, b| {
+        let middle = [
+            (a[0] + b[0]) / 2.0,
+            (a[1] + b[1]) / 2.0,
+            (a[2] + b[2]) / 2.0 + 2.0 * bow,
+        ];
+        (vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![a, middle, b])
+    });
+}
+
+/// Makes the line edge from `p` to `q` (one of constant y and z, along x) the B-spline `shape`
+/// gives from the line's start and end, `(knots, points)`, in its face of constant y. The curve's
+/// x must run linearly in its parameter from start to end, so that its face of constant z takes
+/// the straight foot as its pcurve, and the other face the curve itself in its parameters.
+fn spline_edge(
+    rec: &mut Record,
+    p: [f64; 3],
+    q: [f64; 3],
+    shape: impl Fn([f64; 3], [f64; 3]) -> (Vec<f64>, Vec<[f64; 3]>),
+) {
     let e = rec
         .edges
         .iter()
@@ -1352,13 +1372,9 @@ fn bow_edge(rec: &mut Record, p: [f64; 3], q: [f64; 3], bow: f64) {
     let Curve::Line { start: a, end: b } = rec.edges[e].curve.clone() else {
         unreachable!()
     };
-    let middle = [
-        (a[0] + b[0]) / 2.0,
-        (a[1] + b[1]) / 2.0,
-        (a[2] + b[2]) / 2.0 + 2.0 * bow,
-    ];
-    let points = vec![a, middle, b];
-    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let (knots, points) = shape(a, b);
+    let (k0, k1) = (knots[0], knots[knots.len() - 1]);
+    rec.edges[e].interval = [k0, k1];
     rec.edges[e].curve = Curve::Spline {
         knots: knots.clone(),
         points: points.clone(),
@@ -1375,11 +1391,11 @@ fn bow_edge(rec: &mut Record, p: [f64; 3], q: [f64; 3], bow: f64) {
         };
         let uv = |p: [f64; 3]| [dot(sub(p, origin), u_axis), dot(sub(p, origin), v_axis)];
         let normal = cross(u_axis, v_axis);
-        // on the top face (normal z) the pcurve is the straight foot; on the front face the
-        // quadratic itself
+        // on the face of constant z the pcurve is the straight foot; on the face of constant y
+        // the curve itself
         let pcurve = if normal[2].abs() > 0.5 {
             Curve2::Spline {
-                knots: vec![0.0, 0.0, 1.0, 1.0],
+                knots: vec![k0, k0, k1, k1],
                 points: vec![uv(a), uv(b)],
             }
         } else {
@@ -1414,6 +1430,23 @@ fn prism_with_two_bowed_edges(
     top_depth: f64,
     tols: Tols,
 ) -> Record {
+    let (mut rec, corners) = prism(bottom_depth, top_depth, tols);
+    bow_edge(&mut rec, corners[4], corners[5], top_bow);
+    bow_edge(&mut rec, corners[0], corners[1], -bottom_bow);
+    rec
+}
+
+/// The prism of [`prism_with_two_bowed_edges`] with its front top edge bowed up by `top_bow` and
+/// its front bottom edge the chain of [`bump_edge`], its bump `h` deep.
+fn prism_with_a_bowed_top_and_a_bumped_foot(top_bow: f64, h: f64, tols: Tols) -> Record {
+    let (mut rec, corners) = prism(0.1, 0.1, tols);
+    bow_edge(&mut rec, corners[4], corners[5], top_bow);
+    bump_edge(&mut rec, corners[0], corners[1], h);
+    rec
+}
+
+/// The straight-edged prism of [`prism_with_two_bowed_edges`] and its corners.
+fn prism(bottom_depth: f64, top_depth: f64, tols: Tols) -> (Record, [[f64; 3]; 8]) {
     let corners = [
         [0.0, 0.0, 0.0],
         [10.0, 0.0, 0.0],
@@ -1432,10 +1465,40 @@ fn prism_with_two_bowed_edges(
         &[2, 3, 7, 6],
         &[3, 0, 4, 7],
     ];
-    let mut rec = polyhedron(&corners, &cycles, tols);
-    bow_edge(&mut rec, corners[4], corners[5], top_bow);
-    bow_edge(&mut rec, corners[0], corners[1], -bottom_bow);
-    rec
+    (polyhedron(&corners, &cycles, tols), corners)
+}
+
+/// Makes the line edge from `p` to `q` (as [`spline_edge`]) a chain of ten cubic Bézier spans over
+/// [0, 10], its control points evenly spaced along the line, the third of its third span moved `h`
+/// along +z and the second of its fourth span `h` along -z: the chain stays tangent-continuous
+/// (C1) at every joint. The two spans' offsets from the line are `3 t^2 (1 - t) h` and
+/// `3 t (1 - t)^2 h` (t each one's own parameter), at most `4 h / 9`, at `t = 2 / 3` and `1 / 3`;
+/// the healer's and the check's gap samples, at the ends and middle of every span of a curve of
+/// ten spans, read at most `3 h / 8` there.
+fn bump_edge(rec: &mut Record, p: [f64; 3], q: [f64; 3], h: f64) {
+    spline_edge(rec, p, q, |a, b| {
+        let mut knots = vec![0.0; 4];
+        for k in 1..10 {
+            knots.extend([f64::from(k); 3]);
+        }
+        knots.extend([10.0; 4]);
+        let points = (0..=30)
+            .map(|i| {
+                let s = f64::from(i) / 30.0;
+                let dz = match i {
+                    8 => h,
+                    10 => -h,
+                    _ => 0.0,
+                };
+                [
+                    a[0] + s * (b[0] - a[0]),
+                    a[1] + s * (b[1] - a[1]),
+                    a[2] + s * (b[2] - a[2]) + dz,
+                ]
+            })
+            .collect();
+        (knots, points)
+    });
 }
 
 /// SMLib's healer (`Fix_TolSizes`, run by `Body::from_record(rec, false)`) gives an edge
@@ -1604,32 +1667,53 @@ fn a_raise_whose_end_vertex_balls_would_reach_a_face_they_do_not_bound_is_not_ta
     );
 }
 
-/// #21097 review: with two edges past the size class's limit, the larger sets the raise and the
-/// smaller keeps its own formula under the raised limit, not its certified bound. The prism's top
-/// edge bows 0.03 and raises the body to about 3.03e-5, a limit of about 0.0303. Its bottom edge
-/// bows 0.018: its bound is about 0.018, but its formula `1.1 g - def` is about 0.0198, under the
-/// raised limit, so it takes 0.0198 and its end vertices are floored at it. The back face is
-/// 0.019 behind those vertices (the prism is 0.019 deep at its foot, 0.1 at its top, where the
-/// top edge's 0.03 balls clear it). A ball proved at the bound, 0.018, clears the back face, and
-/// the heal raised the body; the ball the vertices got, 0.0198, reaches it, and the check, whose
-/// limit the raise lifted past it, passed it (validity-and-tolerances.md §8). The proof is now made
-/// at the tolerance the step gives: the body keeps its size class's 1e-5 and the check refuses
-/// the edges, as before the raise. At a foot 0.03 deep the body is raised and the check passes.
+/// #21097 review: with two edges past the size class's limit, the larger sets the raise, and the
+/// end vertices of both are proved clear at the tolerance their edges get under it. The prism's
+/// top edge bows 0.03 and raises the body to about 3.03e-5, a limit of about 0.0303. Its bottom
+/// edge bows 0.018: its formula `1.1 g - def`, about 0.0198, reaches the size class's limit
+/// (1e-2), so it takes its certified bound, the bow 0.018 to within the bound's scale (1e-4),
+/// under a raise as without one ([`a_raise_keeps_the_size_class_s_threshold_for_a_certified_gap`]),
+/// and its end vertices are floored at that. The prism is 0.1 deep at its top, where the top
+/// edge's 0.03 balls clear the back face. At a foot 0.019 deep the bottom edge's balls clear it
+/// too, and the body is raised with a check that passes. At a foot 0.0175 deep they reach it: the
+/// body keeps its size class's 1e-5 and the check refuses the edges, as before the raise.
 #[test]
 fn a_raise_proves_each_end_vertex_ball_at_the_tolerance_its_edge_gets_under_it() {
-    let rec = prism_with_two_bowed_edges(0.03, 0.018, 0.019, 0.1, TOLS);
+    let rec = prism_with_two_bowed_edges(0.03, 0.018, 0.0175, 0.1, TOLS);
     let (body, _) = Body::from_record(&rec, false).unwrap();
     assert_eq!(body.tolerance().unwrap(), 1e-5);
     assert!(failed(&body).contains(&59), "{:?}", failed(&body));
 
-    let rec = prism_with_two_bowed_edges(0.03, 0.018, 0.03, 0.1, TOLS);
-    let (body, _) = Body::from_record(&rec, false).unwrap();
-    assert_eq!(failed(&body), Vec::<u32>::new());
-    let body_tol = body.tolerance().unwrap();
-    assert!(
-        (0.03 / 990.0..=(0.03 + 1e-4) / 990.0).contains(&body_tol),
-        "body {body_tol}"
-    );
+    for foot in [0.019, 0.03] {
+        let rec = prism_with_two_bowed_edges(0.03, 0.018, foot, 0.1, TOLS);
+        let (body, _) = Body::from_record(&rec, false).unwrap();
+        assert_eq!(failed(&body), Vec::<u32>::new(), "foot {foot}");
+        let body_tol = body.tolerance().unwrap();
+        assert!(
+            (0.03 / 990.0..=(0.03 + 1e-4) / 990.0).contains(&body_tol),
+            "foot {foot}: body {body_tol}"
+        );
+        // the bottom edge holds its bound, and its end vertices at least that
+        let (healed, _) = body.to_record().unwrap();
+        let bottom = healed
+            .edges
+            .iter()
+            .find(|e| {
+                e.vertices
+                    .iter()
+                    .all(|&v| healed.vertices[v as usize].point[2] == 0.0)
+                    && matches!(&e.curve, Curve::Spline { points, .. } if points.len() == 3)
+            })
+            .unwrap();
+        let zone = bottom.tolerance / 2.0;
+        assert!(
+            (0.018..=0.018 + 1e-4).contains(&zone),
+            "foot {foot}: bottom edge {zone}"
+        );
+        for &v in &bottom.vertices {
+            assert!(healed.vertices[v as usize].tolerance >= bottom.tolerance);
+        }
+    }
 }
 
 /// #21097 review: a vertex is re-measured only where its tolerance was judged bad, by equality to
@@ -1709,6 +1793,86 @@ fn a_heal_on_part_of_the_body_does_not_raise_its_tolerance() {
         (0.03 / 990.0..=(0.03 + 1e-4) / 990.0).contains(&whole),
         "whole body: {whole}"
     );
+}
+
+/// #21097 follow-up: a raise lifted the threshold from which an edge needs the certified bound of
+/// its gap along with the check's limit. The prism's top edge (bowed 0.03) raises the body to
+/// about 3.03e-5, a limit of about 0.0303. Its bottom edge is a C1 chain of ten cubic spans, two
+/// bumped `h = 0.04` off the floor ([`bump_edge`]): the gap samples, the healer's and the check's
+/// alike, read `3 h / 8 = 0.015`, the formula `1.1 * 0.015 - 1e-5 = 0.01649`, past the size
+/// class's limit (1e-2); the gap is `4 h / 9 = 0.01778`. Under the raise the edge kept that
+/// formula, whether read at exactly it (kept) or at any other tolerance (re-measured: under the
+/// raised limit the formula stood), a tolerance under its gap that the check, sampling the same
+/// points, passed. The threshold now stays the size class's limit under a raise
+/// (validity-and-tolerances.md §8: a bound must be a bound): the edge takes its certified bound,
+/// kept or not, and the body is raised as before with a check that passes.
+#[test]
+fn a_raise_keeps_the_size_class_s_threshold_for_a_certified_gap() {
+    use solidcore::geom::tol::brep_size_calc_gap_zone_tol_3d;
+    use solidcore::heal::face_props::HealerOpType;
+    use solidcore::heal::heal_data::p1::HealBrepTargets;
+    use solidcore::heal::heal_data::p2::HealData;
+    use solidcore::topology::brep::p1::HealLoopHandle;
+    let h = 0.04;
+    let mut rec = prism_with_a_bowed_top_and_a_bumped_foot(0.03, h, TOLS);
+    let foot = rec
+        .edges
+        .iter()
+        .position(|e| matches!(&e.curve, Curve::Spline { points, .. } if points.len() == 31))
+        .unwrap();
+    // the edge's gap formula as the healer reads this record
+    let formula = {
+        let mut k = solidcore::Kernel::default();
+        let (mut b, order) = solidcore_convert::brep::to_kernel(&mut k, &rec, true).unwrap();
+        let mut heal = HealData::<HealLoopHandle>::default();
+        heal.heal_brep(
+            &mut k,
+            Some(&mut b),
+            HealerOpType::CacheEdgeprops,
+            HealBrepTargets::default(),
+            false,
+        )
+        .unwrap();
+        let p = heal
+            .tgt_edge_props
+            .iter()
+            .filter_map(|&id| heal.edge_props.get(id))
+            .find(|p| p.edge == Some(order.edges[foot]))
+            .unwrap();
+        let (ee, ef) = (
+            p.max_edge_edge_gap_length(&b).unwrap(),
+            p.max_edge_face_gap_length(&b).unwrap(),
+        );
+        assert!((ef - 3.0 * h / 8.0).abs() < 1e-12, "sampled gap {ef}");
+        brep_size_calc_gap_zone_tol_3d(&k, ee, ef, &b, None)
+    };
+    assert!(
+        1e-2 <= formula && formula < 4.0 * h / 9.0,
+        "formula {formula}"
+    );
+
+    // read at its formula (a record holds twice the zone), so kept; and read at another
+    // tolerance, so re-measured: either way the edge holds its certified bound, the gap `4 h / 9`
+    // to within the bound's own scale (a hundredth of the size class's limit, 1e-4), and the
+    // body is raised by the top edge as before
+    let gap = 4.0 * h / 9.0;
+    for read in [2.0 * formula, TOLS.edge] {
+        rec.edges[foot].tolerance = read;
+        let (body, _) = Body::from_record(&rec, false).unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "read {read}: {}", report.text);
+        assert_eq!(failed(&body), Vec::<u32>::new(), "read {read}");
+        let body_tol = body.tolerance().unwrap();
+        assert!(
+            (0.03 / 990.0..=(0.03 + 1e-4) / 990.0).contains(&body_tol),
+            "read {read}: body {body_tol}"
+        );
+        let zone = body.to_record().unwrap().0.edges[foot].tolerance / 2.0;
+        assert!(
+            (gap..=gap + 1e-4).contains(&zone),
+            "read {read}: the edge's zone {zone}, its gap {gap}"
+        );
+    }
 }
 
 /// #21097: past the clamp the read puts on a stored zone tolerance (1e-4 of the vertices' size,
