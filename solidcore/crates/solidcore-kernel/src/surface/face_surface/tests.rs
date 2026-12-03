@@ -178,7 +178,7 @@ fn a_label_with_its_origin_elsewhere_on_the_axis_keeps_its_numbers() {
 /// face goes back to the record as the same label on the same form. The kernel's reading of
 /// the form starts its angles at the form's first meridian; carried onto the label's frame
 /// unturned, the surface was off the form by up to the diameter, and the label was dropped.
-/// The NIST ctc_01 STEP file lost 51 of its 61 cylinder and cone labels so.
+/// The NIST `ctc_01` STEP file lost 51 of its 61 cylinder and cone labels so.
 #[test]
 fn a_label_whose_face_starts_past_its_frames_x_axis_keeps_its_numbers() {
     let k = k();
