@@ -1135,35 +1135,24 @@ fn a_merge_that_would_erase_a_needle_touching_a_box_at_a_corner_is_undone() {
 }
 
 #[test]
-fn a_closed_piece_erased_is_seen_though_another_piece_closes() {
-    // Before a merge: a closed box (corners 0..8) and a closed needle (corners 8..12); an open
-    // piece elsewhere (corners 12..16) is not followed. After: the needle is gone and the open
-    // piece has closed, so the number of closed pieces is the same, two. The needle's erasure is
-    // still seen, piece by piece.
-    let (points, mut box_triangles) = cuboid([0.0; 3], [10.0; 3]);
-    let needle = vec![[8, 10, 9], [8, 9, 11], [8, 11, 10], [9, 10, 11]];
-    let mut before = box_triangles.clone();
-    before.extend(&needle);
-    let mut all = points.clone();
-    all.extend([
+fn a_closed_piece_is_followed_by_its_own_facets_through_a_merge() {
+    // A closed box (corners 0..8) and a closed needle (corners 8..12). Merging the needle's two
+    // close corners leaves one of its facets twice, one each way, both dropped: the needle is
+    // gone. Left as they are, nothing is.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    points.extend([
         [20.0, 0.0, 0.0],
         [20.005, 0.0, 0.0],
         [21.0, 0.001, 0.0],
         [20.0, 1.0, 1.0],
     ]);
-    let closed = closed_pieces(&all, &before).corners;
-    assert_eq!(closed.len(), 2);
-    let other = [[12, 14, 13], [12, 13, 15], [12, 15, 14], [13, 14, 15]];
-    box_triangles.extend(other);
-    let mut work = 0;
-    let lost = erased(&closed, &box_triangles, &mut work, &|| Ok(())).unwrap();
+    triangles.extend([[8, 10, 9], [8, 9, 11], [8, 11, 10], [9, 10, 11]]);
+    let closed = closed_pieces(&points, &triangles);
+    assert_eq!(closed.members.len(), 2);
+    let lost = lost_to_map(&triangles, &closed.members, &|c| if c == 9 { 8 } else { c });
     assert_eq!(lost.len(), 1);
-    assert_eq!(closed[lost[0]], vec![8, 9, 10, 11]);
-    // With the needle kept, nothing is erased.
-    box_triangles.extend(&needle);
-    assert!(erased(&closed, &box_triangles, &mut work, &|| Ok(()))
-        .unwrap()
-        .is_empty());
+    assert_eq!(closed.members[lost[0]], vec![12, 13, 14, 15]);
+    assert!(lost_to_map(&triangles, &closed.members, &|c| c).is_empty());
 }
 
 /// The needle of `a_needle_whose_collapse_would_double_a_facet_stays` with its short edge
@@ -1221,49 +1210,43 @@ fn a_closed_needle_shorter_than_the_weld_is_kept_beside_a_box() {
 }
 
 #[test]
-fn finding_an_erased_piece_among_many_is_one_scan_and_can_be_cancelled() {
-    // Ten thousand closed boxes and a closed needle; after, the needle is gone. Finding it takes
-    // work in proportion to the facets, not to the facets times the pieces.
-    let mut points = Vec::new();
-    let mut triangles = Vec::new();
-    for i in 0..10_000u32 {
-        let x = f64::from(i) * 3.0;
-        let (p, t) = cuboid([x, 0.0, 0.0], [x + 1.0, 1.0, 1.0]);
-        let at = points.len() as u32;
-        points.extend(p);
-        triangles.extend(t.iter().map(|t| t.map(|c| c + at)));
-    }
-    let boxes = triangles.clone();
-    let (p, t) = needle(0.005);
-    let at = points.len() as u32;
-    points.extend(p.iter().map(|q| [q[0], q[1] + 10.0, q[2]]));
-    triangles.extend(t.iter().map(|t| t.map(|c| c + at)));
-    let closed = closed_pieces(&points, &triangles).corners;
-    assert_eq!(closed.len(), 10_001);
-    let mut work = 0;
-    let lost = erased(&closed, &boxes, &mut work, &|| Ok(())).unwrap();
-    assert_eq!(lost.len(), 1);
-    assert_eq!(closed[lost[0]], vec![at, at + 1, at + 2, at + 3]);
-    assert!(
-        work <= 4 * boxes.len() as u64,
-        "{work} checks for {} facets",
-        boxes.len()
-    );
-    // Asked to stop as it goes, it stops.
-    let asked = std::cell::Cell::new(0);
-    let stop = || {
-        asked.set(asked.get() + 1);
-        if asked.get() > 2 {
-            Err(RepairError::Cancelled)
-        } else {
-            Ok(())
+fn a_box_the_weld_gives_two_of_a_needle_s_corners_does_not_hide_its_loss() {
+    // A needle with a 0.5 µm edge sitting on a unit box: they share one corner as given, the
+    // origin, and the weld makes the needle's corner at (1, 0.0005, 0) one with the box's at
+    // (1, 0, 0), so a box edge then runs between two of the needle's corners. The needle's own
+    // facets all go in the weld, and the box's edge must not stand in for them: the needle is
+    // kept as given.
+    let mut points = vec![
+        [0.0, 0.0, 0.0],
+        [0.0005, 0.0, 0.0],
+        [1.0, 0.0005, 0.0],
+        [0.0, 2.0, 2.0],
+    ];
+    let mut triangles = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    if volume(&points, &triangles) < 0.0 {
+        for t in &mut triangles {
+            t.swap(1, 2);
         }
-    };
-    assert!(matches!(
-        erased(&closed, &boxes, &mut work, &stop),
-        Err(RepairError::Cancelled)
-    ));
-    assert_eq!(asked.get(), 3);
+    }
+    let whole = volume(&points, &triangles);
+    assert!(whole > 0.0);
+    let (box_points, box_triangles) = cuboid([0.0, 0.0, -1.0], [1.0, 1.0, 0.0]);
+    points.extend(box_points);
+    triangles.extend(box_triangles.iter().map(|t| t.map(|i| i + 4)));
+    let r = repaired(&points, &triangles);
+    // The weld moves the box's corner by 0.5 µm.
+    assert_solid(&r, 1.0 + whole, 1e-3);
+    assert_eq!(r.mesh.triangles.len(), 16, "{:?}", r.report);
+    let kept = r
+        .mesh
+        .triangles
+        .iter()
+        .filter(|t| {
+            t.iter()
+                .any(|c| r.mesh.positions[*c as usize] == [0.0, 2.0, 2.0])
+        })
+        .count();
+    assert_eq!(kept, 3, "the needle's facets at its far corner");
 }
 
 #[test]

@@ -328,20 +328,22 @@ fn attempt(
     stop()?;
     let ((points, mut tris), became) =
         weld_mapped(positions, triangles, SAME_CORNER).map_err(|why| weld_refused(&why))?;
-    // The same pieces over the welded corners.
-    let welded: Vec<Vec<u32>> = given
-        .corners
-        .iter()
-        .map(|corners| {
-            let mut out: Vec<u32> = corners
-                .iter()
-                .filter_map(|c| became.get(*c as usize).copied())
-                .collect();
-            out.sort_unstable();
-            out.dedup();
-            out
-        })
-        .collect();
+    // A piece closed as given that the weld takes out whole (a needle shorter than
+    // [`SAME_CORNER`]: the weld drops two of its facets and the other two are then the same
+    // facet each way, both dropped) is held out and the rest repaired again.
+    let lost = lost_to_map(triangles, &given.members, &|c| {
+        became.get(c as usize).copied().unwrap_or(c)
+    });
+    if !lost.is_empty() {
+        let mut out: Vec<usize> = lost
+            .iter()
+            .filter_map(|p| given.members.get(*p))
+            .flatten()
+            .copied()
+            .collect();
+        out.sort_unstable();
+        return Ok(Attempt::Lost(out));
+    }
     // A facet two of whose corners the weld made one is gone.
     report.triangles_removed += triangles.len().saturating_sub(tris.len());
     // The work of all passes together, and how far each corner's triangles have been taken from
@@ -358,34 +360,14 @@ fn attempt(
             *slot = f64::max(*slot, dot(sub(*at, *p), sub(*at, *p)).sqrt());
         }
     }
-    let first = one_pass(
+    one_pass(
         &points,
         &mut tris,
         &mut report,
         &mut work,
         &mut reach,
         &stop,
-    );
-    // A piece closed as given that the weld and the first pass took out whole (a needle shorter
-    // than [`SAME_CORNER`]: the weld drops two of its facets and the other two are then the
-    // same facet each way, both dropped) is held out and the rest repaired again.
-    match first {
-        Ok(()) | Err(RepairError::Invalid) => {
-            let lost = erased(&welded, &tris, &mut work, &stop)?;
-            if !lost.is_empty() {
-                let mut out: Vec<usize> = lost
-                    .iter()
-                    .filter_map(|p| given.members.get(*p))
-                    .flatten()
-                    .copied()
-                    .collect();
-                out.sort_unstable();
-                return Ok(Attempt::Lost(out));
-            }
-            first?;
-        }
-        Err(other) => return Err(other),
-    }
+    )?;
     // Where the surface still folds over itself in one plane, its corners crowd within a few
     // micrometres; those near each other are made one, and the mesh goes through a pass again,
     // which puts right what the merge leaves (facets given twice, edges of more than two).
@@ -396,17 +378,25 @@ fn attempt(
             break;
         }
         let (tris_before, report_before) = (tris.clone(), report.clone());
-        let closed_before = closed_pieces(&points, &tris).corners;
         let merged = merge_crowded_folds(
             &points,
             &mut tris,
             &mut reach,
             &mut report.triangles_removed,
         );
-        if merged == 0 {
+        if merged.is_empty() {
             break;
         }
-        report.corners_merged += merged;
+        // A merge that takes out a piece that was closed (two corners of a needle made one,
+        // leaving a facet twice, both copies dropped) erases a solid: it is undone. Each closed
+        // piece is followed by its own facets, so no other piece can make up for it.
+        let closed_before = closed_pieces(&points, &tris_before);
+        let to = |c: u32| merged.get(&c).copied().unwrap_or(c);
+        if !lost_to_map(&tris_before, &closed_before.members, &to).is_empty() {
+            (tris, report) = (tris_before, report_before);
+            break;
+        }
+        report.corners_merged += merged.len();
         match one_pass(
             &points,
             &mut tris,
@@ -415,16 +405,7 @@ fn attempt(
             &mut reach,
             &stop,
         ) {
-            // A merge that takes out a piece that was closed (two corners of a needle made one,
-            // leaving a facet twice, both copies dropped) erases a solid: it is undone. Each
-            // closed piece is followed on its own, so a piece closed elsewhere in the same pass
-            // does not make up for it.
-            Ok(()) => {
-                if !erased(&closed_before, &tris, &mut work, &stop)?.is_empty() {
-                    (tris, report) = (tris_before, report_before);
-                    break;
-                }
-            }
+            Ok(()) => {}
             // The whole mesh was one fold (a solid of next to no thickness): merging its corners
             // leaves nothing, so the merge is undone and the mesh kept as the last pass left it.
             Err(RepairError::Invalid) => {
@@ -565,13 +546,13 @@ const MOST_FOLD_CORNERS: usize = 4096;
 /// the other way) and of the facets next to them, merged where they lie within [`FOLD_MOVE`]: a
 /// corner becomes the first (by number) within that distance, so none moves farther. Such folds
 /// are corners crowded within micrometres whose facets overlap (#25209); no corner elsewhere
-/// moves. Returns how many corners were merged.
+/// moves. Returns the corners merged, each to the corner it became.
 fn merge_crowded_folds(
     points: &[V3],
     tris: &mut Vec<Tri>,
     reach: &mut [f64],
     dropped: &mut usize,
-) -> usize {
+) -> BTreeMap<u32, u32> {
     let mut along: HashMap<(u32, u32), usize> = HashMap::new();
     for (i, t) in tris.iter().enumerate() {
         for (a, b) in sides(*t) {
@@ -604,7 +585,7 @@ fn merge_crowded_folds(
         }
     }
     if folded.is_empty() {
-        return 0;
+        return BTreeMap::new();
     }
     // The corners of the folded facets and of the facets that share a corner with them.
     let hot: BTreeSet<u32> = folded
@@ -620,7 +601,7 @@ fn merge_crowded_folds(
         .copied()
         .collect();
     if corners.len() > MOST_FOLD_CORNERS {
-        return 0;
+        return BTreeMap::new();
     }
     let mut into: BTreeMap<u32, u32> = BTreeMap::new();
     for &c in &corners {
@@ -648,7 +629,7 @@ fn merge_crowded_folds(
         }
     }
     if into.is_empty() {
-        return 0;
+        return BTreeMap::new();
     }
     for t in tris.iter_mut() {
         for c in t.iter_mut() {
@@ -660,7 +641,7 @@ fn merge_crowded_folds(
     let before = tris.len();
     tris.retain(|[a, b, c]| a != b && b != c && c != a);
     *dropped += before - tris.len();
-    into.len()
+    into
 }
 
 /// Most a corner moves (mm), over all the needles' short edges collapsed and the corners
@@ -1672,8 +1653,6 @@ fn weld_refused(why: &Refusal) -> RepairError {
 
 /// The closed pieces of some triangles (every edge of a piece has two of them).
 struct Closed {
-    /// The corners of each piece, sorted.
-    corners: Vec<Vec<u32>>,
     /// The triangles of each piece, by index.
     members: Vec<Vec<usize>>,
 }
@@ -1681,85 +1660,70 @@ struct Closed {
 fn closed_pieces(points: &[V3], tris: &[Tri]) -> Closed {
     let piece = pieces(tris);
     let measured = measure(points, tris, &piece);
-    let mut found: BTreeMap<usize, (Vec<u32>, Vec<usize>)> = BTreeMap::new();
-    for (index, (t, of)) in tris.iter().zip(&piece).enumerate() {
+    let mut found: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, of) in piece.iter().enumerate() {
         if measured.get(of).is_some_and(|p| !p.open) {
-            let entry = found.entry(*of).or_default();
-            entry.0.extend(t.iter().copied());
-            entry.1.push(index);
+            found.entry(*of).or_default().push(index);
         }
     }
-    let (mut corners, mut members) = (Vec::new(), Vec::new());
-    for (_, (mut c, m)) in found {
-        c.sort_unstable();
-        c.dedup();
-        corners.push(c);
-        members.push(m);
+    Closed {
+        members: found.into_values().collect(),
     }
-    Closed { corners, members }
 }
 
-/// How many checks [`erased`] makes between asking whether to stop.
-const ERASED_POLL: u64 = 4096;
-
-/// The pieces of `closed` (each by its corners) of which no facet in `tris` keeps two corners:
-/// they were taken out whole. A merge moves a corner onto another within micrometres, so a facet
-/// of a piece only merged keeps two of its corners. Another piece that touches it at a corner
-/// has no facet with two of them (two would make an edge, and the two one piece), so it cannot
-/// hide the loss.
+/// The pieces (each by its facets, as indices into `tris`) that would have no facet of their
+/// own left when every corner `c` of `tris` becomes `to(c)` (a weld or a merge) and the facets
+/// then given twice are put right as [`drop_doubles`] does: two of a facet's corners made one
+/// take it out, and copies over the same three corners cancel one each way, one of those left
+/// staying. A piece keeps a facet of its own only where one of its facets stays: its corners
+/// still apart, and the copies over them not cancelled to none nor left looking the other way.
+/// Each facet is followed from the piece it was given in, so no other piece's facet, however
+/// its corners are moved, can stand in for a piece that is gone.
 ///
-/// One scan of `tris`: each corner knows its pieces, and each side of a facet is matched by
-/// walking the shorter list of its two corners, so the work grows with the facets, not with the
-/// facets times the pieces. `stop` is asked as it goes, and the checks are added to `work`.
-fn erased(
-    closed: &[Vec<u32>],
-    tris: &[Tri],
-    work: &mut u64,
-    stop: &dyn Fn() -> Result<(), RepairError>,
-) -> Result<Vec<usize>, RepairError> {
-    if closed.is_empty() {
-        return Ok(Vec::new());
+/// One pass over the facets and one over the pieces' facets: the work grows with the facets.
+fn lost_to_map(tris: &[Tri], members: &[Vec<usize>], to: &dyn Fn(u32) -> u32) -> Vec<usize> {
+    if members.is_empty() {
+        return Vec::new();
     }
-    let mut of: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (piece, corners) in closed.iter().enumerate() {
-        for c in corners {
-            of.entry(*c).or_default().push(piece);
-        }
-    }
-    let mut kept = vec![false; closed.len()];
-    let mut checks = 0u64;
-    let mut tick = || {
-        checks += 1;
-        if checks % ERASED_POLL == 0 {
-            stop()
-        } else {
-            Ok(())
-        }
+    let sorted = |mut t: Tri| {
+        t.sort_unstable();
+        t
     };
-    for t in tris {
-        tick()?;
-        for (a, b) in sides(*t) {
-            let (Some(x), Some(y)) = (of.get(&a), of.get(&b)) else {
-                continue;
-            };
-            let (short, long) = if x.len() <= y.len() { (x, y) } else { (y, x) };
-            for piece in short {
-                tick()?;
-                if long.binary_search(piece).is_ok() {
-                    if let Some(slot) = kept.get_mut(*piece) {
-                        *slot = true;
-                    }
-                }
-            }
+    // Whether a facet runs round its sorted corners the way they are sorted.
+    let forward = |t: Tri| {
+        let s = sorted(t);
+        sides(t).contains(&(s[0], s[1]))
+    };
+    let moved = |t: &Tri| {
+        let m = t.map(to);
+        (m[0] != m[1] && m[1] != m[2] && m[2] != m[0]).then_some(m)
+    };
+    // How many copies over each three corners look each way, once moved.
+    let mut count: HashMap<Tri, (usize, usize)> = HashMap::new();
+    for m in tris.iter().filter_map(moved) {
+        let entry = count.entry(sorted(m)).or_default();
+        if forward(m) {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
         }
     }
-    *work = work.saturating_add(checks);
-    Ok(kept
+    members
         .iter()
         .enumerate()
-        .filter(|(_, k)| !**k)
+        .filter(|(_, facets)| {
+            !facets
+                .iter()
+                .filter_map(|i| tris.get(*i))
+                .filter_map(moved)
+                .any(|m| {
+                    count
+                        .get(&sorted(m))
+                        .is_some_and(|(f, b)| f != b && (f > b) == forward(m))
+                })
+        })
         .map(|(p, _)| p)
-        .collect())
+        .collect()
 }
 
 /// What each piece holds: its area, its signed volume (about its first corner), and whether it
