@@ -20,6 +20,9 @@ usage-stats = ["dep:getrandom", "solidcraft-engine/usage-stats"]
 mas = []
 
 [dependencies]
+# Security-scoped bookmarks of opened files and linked designs (Mac App Store build, #26091);
+# does nothing in any other build.
+solidcraft-bookmarks = { workspace = true }
 solidcraft-feature-weld = { workspace = true }
 solidcraft-feature-frames = { workspace = true }
 solidcraft-feature-cell-grid = { workspace = true }

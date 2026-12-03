@@ -990,6 +990,7 @@ impl DialogFolder {
     fn answer(&self, kind: DialogKind, picked: Option<rfd::FileHandle>) -> Option<String> {
         let picked = picked?;
         self.picked(kind, picked.path());
+        solidcraft_bookmarks::remember(picked.path());
         Some(picked.path().to_string_lossy().into_owned())
     }
 
@@ -999,6 +1000,7 @@ impl DialogFolder {
         if let Some(first) = picked.first() {
             self.chosen(first.path());
         }
+        picked.iter().for_each(|p| solidcraft_bookmarks::remember(p.path()));
         picked.iter().map(|p| p.path().to_string_lossy().into_owned()).collect()
     }
 
@@ -1018,6 +1020,7 @@ impl DialogFolder {
     fn answer_folder(&self, picked: Option<rfd::FileHandle>) -> Option<String> {
         let picked = picked?;
         self.chosen_folder(picked.path());
+        solidcraft_bookmarks::remember(picked.path());
         Some(picked.path().to_string_lossy().into_owned())
     }
 
@@ -1838,6 +1841,8 @@ fn main() -> eframe::Result {
     solidcraft_engine::timing::profile_from_env();
     // Validate before legacy adoption, crash markers or any user preference read.
     let settings = settings_dir().map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    // The Mac App Store build reopens files through bookmarks kept here; elsewhere a no-op.
+    solidcraft_bookmarks::init(settings.as_ref().map(|d| d.join("bookmarks")));
     if std::env::var_os("SOLIDCRAFT_SETTINGS_DIR").is_none() {
         adopt_legacy_settings();
     }

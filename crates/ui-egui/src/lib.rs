@@ -1967,6 +1967,11 @@ impl SolveApp {
             })
             .unwrap_or_default();
         self.home.forgotten = keys("recent_forgotten");
+        // The Mac App Store build starts access to the recent files through their bookmarks
+        // before anything reads them (thumbnails, Open Recent, reopening). A no-op elsewhere.
+        for path in &self.home.recent {
+            solidcraft_bookmarks::restore(std::path::Path::new(path));
+        }
         if let Some(s) = v.get("shortcut_box") {
             self.sbox.load(s);
         }
