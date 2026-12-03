@@ -2663,7 +2663,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             ))
         } else {
             let tol = (size * 2e-3).max(1e-3);
-            b.body.edges(tol).ok().map(|edges| (size, edges.into_iter().map(|e| e.points).collect(), Vec::new(), None))
+            b.body.edge_polylines(tol).ok().map(|edges| (size, edges, Vec::new(), None))
         };
         if let Some(shape) = shape {
             shapes.insert(i, shape);

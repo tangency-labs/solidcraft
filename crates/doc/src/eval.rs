@@ -22116,11 +22116,10 @@ fn runs_along(st: &ModelState, (bi, fi): (usize, usize), n: Vec3) -> bool {
 fn meets_footprint(st: &ModelState, (bi, fi): (usize, usize), plane: &Plane, regions: &[Region2]) -> bool {
     let Some(b) = st.bodies.get(bi) else { return false };
     let tol = (b.body.size() * 1e-4).max(1e-4);
-    let Ok(edges) = b.body.edges(tol) else { return true };
+    let Ok(edges) = b.body.edge_polylines(tol) else { return true };
     let own = kernel::face_edge_indices(&b.body, fi);
     let xy = |q: Vec2| [q.x, q.y];
-    let curves: Vec<Vec<[f64; 2]>> =
-        own.iter().filter_map(|e| edges.get(*e)).map(|e| e.points.iter().map(|q| xy(plane.to_local(*q))).collect()).collect();
+    let curves: Vec<Vec<[f64; 2]>> = own.iter().filter_map(|e| edges.get(*e)).map(|e| e.iter().map(|q| xy(plane.to_local(*q))).collect()).collect();
     let regions: Vec<Vec<Vec<[f64; 2]>>> =
         regions.iter().map(|r| r.loops().map(|l| l.polyline(1e-3).into_vec().into_iter().map(xy).collect()).collect()).collect();
     // Off the outline is farther than the wall's samples (`tol`) and the outline's (1e-3) can
