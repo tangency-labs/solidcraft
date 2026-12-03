@@ -292,6 +292,30 @@ fn end_plate_keys_turn_the_slots_switch_plate_and_delete_the_hole() {
     assert!(!k.canvas.window);
 }
 
+/// While a drag is under way R, Delete and the Escape that would close the window wait (the drag
+/// would put back what they did when it ends); closing the window drops its drag and typed value.
+#[test]
+fn end_plate_keys_wait_for_a_drag_and_closing_the_window_drops_its_drag() {
+    let mut k = EndPlate { params: params(), ..EndPlate::default() };
+    (k.canvas.window, k.canvas.sel) = (true, Some(0));
+    k.canvas.views[BIG].drag = Some(Drag { hit: Hit::Hole(0), work: k.params.clone(), grab: [0.0, 72.0] });
+    let before = k.params.clone();
+    for key in [Key::R, Key::Delete, Key::Escape, Key::Escape] {
+        act(&mut k, key);
+    }
+    assert_eq!(k.params, before);
+    assert!(k.canvas.window && k.canvas.sel.is_none() && k.canvas.views[BIG].drag.is_some());
+    // The close button.
+    k.canvas.views[BIG].edit = Some(("w", None, "100".into(), true));
+    close_window(&mut k.canvas);
+    assert!(!k.canvas.window && k.canvas.views[BIG].drag.is_none() && k.canvas.views[BIG].edit.is_none());
+    // Escape, once no drag is under way.
+    k.canvas.window = true;
+    k.canvas.views[BIG].edit = Some(("w", None, "100".into(), true));
+    act(&mut k, Key::Escape);
+    assert!(!k.canvas.window && k.canvas.views[BIG].edit.is_none());
+}
+
 /// A tube post with the editor open on its top, preview done.
 fn editor() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
@@ -462,4 +486,34 @@ fn end_plate_pick_of_an_end_that_does_not_fit_is_not_added() {
     d.pick(session, sel);
     assert_eq!(d.inputs[0].items, before);
     assert!(d.error.as_deref().is_some_and(|e| e.contains("not an end of the member")), "{:?}", d.error);
+}
+
+/// A value typed for a hole's dimension is that hole's: when another hole is selected before the
+/// value is taken, the value is dropped, not put on the other hole.
+#[test]
+fn end_plate_typed_hole_dimension_stays_with_its_hole() {
+    let mut h = editor();
+    let two = json!([{"x": "-30 mm", "y": "30 mm"}, {"x": "30 mm", "y": "-30 mm"}]);
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.params["holes"] = two.clone();
+        k.canvas.sel = Some(0);
+    }
+    h.frames_after_preview(3);
+    let (p, c, s) = canvas(&h, "two holes");
+    let view = View::of(&c.views[SMALL].cam.unwrap(), c.views[SMALL].rect.unwrap());
+    let ex = dims(&p, false, &s, &none(), Some(0), f64::from(view.scale)).into_iter().find(|d| d.key == "ex").unwrap();
+    let at = label_rect(&ex, &view).center();
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(canvas(&h, "typing").1.views[SMALL].edit.is_some(), "the click opens hole 1's value");
+    h.step(&json!({"key": "A", "ctrl": true})).unwrap();
+    h.step(&json!({"text": "5"})).unwrap();
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.canvas.sel = Some(1);
+    }
+    h.frames(2);
+    h.step(&json!({"key": "Tab"})).unwrap();
+    h.frames_after_preview(3);
+    let (p, ..) = canvas(&h, "after");
+    assert_eq!(p["holes"], two, "neither hole moves");
 }
