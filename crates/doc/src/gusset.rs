@@ -83,12 +83,14 @@ fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Resu
             return Err(invalid("gusset support face has too many loops"));
         }
         let mut loops = Vec::new();
+        // One budget for the big spline nets of all the face's loops.
+        let mut nets = solidcraft_kernel::projection::NET_WORK;
         for l in &face.loops {
             // A vertex loop (a pole) bounds no area.
             let solidcore_record::brep::Loop::Edges { edges } = l else { continue };
             let ids: Vec<usize> = edges.iter().map(|e| e.edge as usize).collect();
             let mut segs = Vec::new();
-            for pieces in body.body.planar_edges(&face_plane, &ids) {
+            for pieces in body.body.planar_edges_within(&face_plane, &ids, &mut nets) {
                 let pieces = pieces.ok_or_else(|| invalid("gusset support face has an edge that can't be read exactly"))?;
                 for piece in pieces {
                     let crate::kernel::PlanarPiece::Seg(seg) = piece else {
