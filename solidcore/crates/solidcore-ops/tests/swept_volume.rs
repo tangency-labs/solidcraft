@@ -438,3 +438,57 @@ fn what_has_no_exact_characteristic_is_refused_by_name() {
     let r = swept_volume(&drum, &Motion::Slide { by: [0.0; 3] });
     assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
 }
+
+/// A body placed by a screw about the z axis at `from` degrees, then everything it passes
+/// through to `to` degrees, rising `per_turn` a turn.
+fn screwed(body: &Body, from: f64, to: f64, per_turn: f64) -> Body {
+    body.transform(&affine::rotation([0.0; 3], [0.0, 0.0, 1.0], degrees(from)).unwrap())
+        .unwrap();
+    body.transform(&affine::translation([0.0, 0.0, per_turn * from / 360.0]).unwrap())
+        .unwrap();
+    swept_volume(
+        body,
+        &Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: degrees(to - from),
+            rise: per_turn * (to - from) / 360.0,
+        },
+    )
+    .unwrap()
+}
+
+/// swept/square-bar-screwed-through-rod: a square thread, π5²·20 − (20/6)·2π∫₄⁵ ρ w(ρ) dρ,
+/// w(ρ) = 2 + (6/π)·acos(4/ρ). Four turns: each face's prism is embedded, the faces along the
+/// axis being shorter along it (2) than the rise of a turn (6).
+#[test]
+fn a_square_bar_screwed_through_a_rod() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let bar = make_box([4.0, -8.0, -1.0], [8.0, 16.0, 2.0]).unwrap();
+    let swept = screwed(&bar, -90.0, 1350.0, 6.0);
+    matches(
+        "square thread",
+        &cut(rod, swept),
+        1_300.550_213_182_866_9,
+        821.167_155_563_891_5,
+    );
+}
+
+/// A screw that would need a cone's characteristic off its axis is refused by name.
+#[test]
+fn a_screw_off_a_cones_axis_is_refused_by_name() {
+    let bit = upright_revolution(5.0, &[[0.0, -2.0], [5.0, 3.0], [0.0, 3.0]]);
+    let r = swept_volume(
+        &bit,
+        &Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 1.0,
+        },
+    );
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("screwed")),
+        "{r:?}"
+    );
+}
