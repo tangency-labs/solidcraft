@@ -388,17 +388,22 @@ fn loops_cross(a: &Loop, b: &Loop) -> bool {
 }
 
 /// The corners of an opening's loop (the opening on its left) that a bit of radius `r` cannot
-/// cut: sharp ones, and rounds tighter than `r`.
-fn tight_corners(prims: &[Prim], r: f64) -> (usize, usize) {
+/// cut: sharp ones, and rounds tighter than `r`. A corner or round at a point `drawn` accepts
+/// follows an edge as it was drawn, and is not counted.
+fn tight_corners(prims: &[Prim], r: f64, drawn: &dyn Fn(Vec2) -> bool) -> (usize, usize) {
     let n = prims.len();
     let sharp = (0..n)
         .filter(|&k| {
             let (Some(p), Some(q)) = (prims.get(k), prims.get(ring_next(k, n))) else { return false };
             let (u, v) = (p.direction_at(p.end()), q.direction_at(q.start()));
-            u.cross(v).atan2(u.dot(v)) > MITER_MOST
+            u.cross(v).atan2(u.dot(v)) > MITER_MOST && !drawn(p.end())
         })
         .count();
-    let small = prims.iter().filter(|p| matches!(**p, Prim::Arc { r: at, sweep, .. } if sweep > MITER_MOST && at < r - ROUND_TOL)).count();
+    let small = prims
+        .iter()
+        .filter(|p| matches!(**p, Prim::Arc { r: at, sweep, .. } if sweep > MITER_MOST && at < r - ROUND_TOL))
+        .filter(|p| !(drawn(p.start()) && drawn(p.end())))
+        .count();
     (sharp, small)
 }
 
@@ -541,9 +546,13 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
         return Ok(out);
     };
     let (mut sharp, mut small) = (0, 0);
+    // Whether `x` lies on an edge that is trimmed freely, as it was drawn.
+    let drawn = |x: Vec2| {
+        region.prims.iter().zip(&region.keepout).any(|(p, &k)| (if k { keepout_clip } else { field_clip }) == Clip::Free && p.distance(x) <= RIM_TOL)
+    };
     let mut count = |pieces: &[(Vec<Prim>, f64)]| {
         for (prims, _) in pieces {
-            let (a, b) = tight_corners(prims, spec.corner_radius);
+            let (a, b) = tight_corners(prims, spec.corner_radius, &drawn);
             (sharp, small) = (sharp + a, small + b);
         }
     };
@@ -621,8 +630,6 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
         if clip == Clip::Whole {
             continue;
         }
-        // A cell that also meets a freely trimmed edge has corners that follow it as drawn.
-        let meets_free = hits.iter().any(|h| (if on_keepout(h) { keepout_clip } else { field_clip }) == Clip::Free);
         let cell = match &round {
             Some((core, r, prims, _)) => FreeCell::Rounded { core, r: *r, prims: prims.clone() },
             None => FreeCell::Polygon(&convex),
@@ -653,8 +660,7 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
             Some(pieces) => {
                 let area: f64 = pieces.iter().map(|p| p.1).sum();
                 if area > MIN_AREA {
-                    // Free trimming follows the edge as drawn: its corners are asked for.
-                    if spec.corner_radius > 0.0 && !meets_free {
+                    if spec.corner_radius > 0.0 {
                         count(&pieces);
                     }
                     push(&mut out, spec, (i, j, c), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
