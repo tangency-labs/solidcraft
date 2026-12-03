@@ -2882,6 +2882,8 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         mirror_outward: false,
         measure_from: Default::default(),
         hardware: None,
+        from_position: false,
+        position_in_component: false,
         far: None,
     }
 }
@@ -3438,6 +3440,8 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         hardware: None,
+        from_position: false,
+        position_in_component: false,
         far: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -3589,6 +3593,8 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         auto_thread_diameter: false,
         saved_drill_for: None,
         hardware: None,
+        from_position: false,
+        position_in_component: false,
         far: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -4633,7 +4639,7 @@ fn a_shortened_run_on_checks_its_first_piece() {
     }
     let vals = Default::default();
     let depth = Some("2".into());
-    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[]).unwrap();
+    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false).unwrap();
     assert!((reach.top - 0.125).abs() < 1e-6);
     assert_eq!(reach.above.len(), 1);
     let work = counted(|| {
@@ -9428,6 +9434,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 mirror_outward: false,
                 measure_from: Default::default(),
                 hardware: None,
+                from_position: false,
+                position_in_component: false,
                 face_as_drawn: false,
                 far: None,
             },
@@ -10327,6 +10335,8 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["arc".into()] }],
                 rail_fit: RailFit::Stretch,
                 centerline: None,
+                connectors: Vec::new(),
+                leave: [None, None],
             },
             None,
         )
@@ -10416,6 +10426,8 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rail_fit: RailFit::Stretch,
                 faced: true,
                 stays_surface: true,
+                connectors: Vec::new(),
+                leave: [None, None],
             },
             None,
         )
@@ -10995,6 +11007,76 @@ fn a_hole_at_an_apex_beside_another_bodys_face_is_decided_by_the_faces_with_a_no
     assert!((got + dir).len2() < 1e-18, "the block's top face mirrors the direction into the block: {got:?}");
 }
 
+/// Two circles of radius 10 (curves `c0` at z = 0 and `c1` at z = 40) lofted into `Loft`, with
+/// `connectors` and `leave` (#16528): the document and the loft's feature id.
+fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2]) -> (Document, u64, u64) {
+    let mut doc = Document::new("loft shape");
+    let xy = || PlaneRef::Origin { name: "XY".into() };
+    let s0 = add_circle_sketch(&mut doc, 0, xy(), Vec2::ZERO, 10.0, "c0");
+    let s1 = add_circle_sketch(&mut doc, 0, PlaneRef::Offset { base: Box::new(xy()), distance: "40 mm".into() }, Vec2::ZERO, 10.0, "c1");
+    let section = |sketch: u64| LoftSection { sketch: SketchId(sketch), profiles: ProfileSel::All, point: None, tip: Default::default() };
+    let loft = doc
+        .add_feature(
+            FeatureKind::Loft {
+                sections: vec![section(s0), section(s1)],
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                rails: Vec::new(),
+                rail_fit: RailFit::Scale,
+                centerline: None,
+                connectors,
+                leave,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(loft).unwrap().body_names = vec!["Loft".into()];
+    (doc, loft, s1)
+}
+
+/// A connector point on a curve of the circle loft's sections.
+fn on_curve(curve: &str, at: f64) -> LoftConnectorPoint {
+    LoftConnectorPoint { curve: curve.into(), at }
+}
+
+/// A loft connector names its sections' curves: when the curve one point names is deleted (the
+/// section's circle drawn again, under another id), the loft fails with the typed error that
+/// names the connector and the section, instead of dropping the connector (#16528).
+#[test]
+fn a_loft_connector_on_a_deleted_curve_fails_the_loft_naming_it() {
+    let connector = LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.25)] };
+    let (mut doc, loft, top) = circle_loft(vec![connector], [None, None]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let Some(FeatureKind::Sketch { sketch, .. }) = doc.feature_mut(top).map(|f| &mut f.kind) else { panic!("the top section is a sketch") };
+    sketch.remove_curves(&[0]);
+    sketch.add_circle(Vec2::ZERO, 10.0, None, Some("c2")).unwrap();
+    model.evaluate(&doc);
+    let error = model.result(loft).and_then(|r| r.error.clone()).unwrap_or_default();
+    let want = DocError::LoftConnectorLost { connector: 0, section: 1, what: "curve `c1`".into() }.to_string();
+    assert!(error.contains(&want), "{error}");
+}
+
+/// A loft without connectors or end angles saves exactly as lofts saved before them, keys and
+/// all, and reads back to the same text; one with them saves them and reads them back as they
+/// were (#16528).
+#[test]
+fn an_untouched_loft_saves_as_before_and_shape_control_reads_back() {
+    let (plain, _, _) = circle_loft(Vec::new(), [None, None]);
+    let text = plain.to_json();
+    assert!(!text.contains("\"connectors\"") && !text.contains("\"leave\""), "{text}");
+    assert_eq!(Document::from_json(&text).unwrap().to_json(), text);
+    let connectors = vec![LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.5)] }];
+    let leave = [Some(LoftEndLeave { angle: 20.0, strength: 1.5 }), None];
+    let (shaped, loft, _) = circle_loft(connectors.clone(), leave);
+    let reopened = Document::from_json(&shaped.to_json()).unwrap();
+    match &reopened.feature(loft).unwrap().kind {
+        FeatureKind::Loft { connectors: read, leave: read_leave, .. } => assert_eq!((read, read_leave), (&connectors, &leave)),
+        other => panic!("not a loft: {other:?}"),
+    }
+}
+
 /// #25459: bodies built in the root and moved into components with `BodyTransfer`
 /// (`component.move_bodies` / `component.from_bodies`), including chained transfers and
 /// component-local edits after the transfer, keep `Model::evaluate_shared` on its placement-only
@@ -11221,6 +11303,8 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     mirror_outward: false,
                     measure_from: Default::default(),
                     hardware: None,
+                    from_position: false,
+                    position_in_component: false,
                     face_as_drawn: false,
                     far: None,
                 },
@@ -11275,4 +11359,162 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
         assert!(model.evaluate_shared(&doc), "pattern across BodyTransfer into another component must fall back");
         assert_world_bit_exact(&doc, &model, "pattern across transfer");
     }
+}
+
+/// #25703: an Extrude Through All that names its target bodies reads only those bodies'
+/// bounds, so changing an unrelated body restores the cut instead of rebuilding it (including
+/// two-sided `through_all2` and a pattern replaying the cut). An untargeted Through All reads
+/// every body and still rebuilds when any body changes.
+#[test]
+fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_changes() {
+    let make_doc = |targets: Vec<BodyName>, through_all: bool, through_all2: bool, with_pattern: bool| {
+        let mut doc = Document::new("through-all-cache");
+        doc.set_param("L", "50 mm", None, None).unwrap();
+        doc.set_param("W", "20 mm", None, None).unwrap();
+        let mover = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(-200.0, 0.0, 0.0)),
+                    length: "L".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Mover"),
+            )
+            .unwrap();
+        doc.feature_mut(mover).unwrap().body_names = vec!["Mover".into()];
+        let block = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(0.0, -5.0, 0.0)),
+                    length: "30".into(),
+                    width: "W".into(),
+                    height: "20".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Block"),
+            )
+            .unwrap();
+        doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+        let mut sk = solidcraft_sketch::Sketch::new();
+        // Plane::XZ has x = +X, y = -Z, normal = +Y, so y in [-15, -5] maps to z in [5, 15].
+        let p0 = sk.add_point(Vec2::new(5.0, -15.0), None).unwrap();
+        let p1 = sk.add_point(Vec2::new(11.0, -15.0), None).unwrap();
+        let p2 = sk.add_point(Vec2::new(11.0, -5.0), None).unwrap();
+        let p3 = sk.add_point(Vec2::new(5.0, -5.0), None).unwrap();
+        for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
+            sk.add_curve(solidcraft_sketch::CurveKind::Line { a, b }, None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, Some("Sk")).unwrap();
+        let extent: Extent = serde_json::from_value(serde_json::json!({
+            "distance": if through_all { "1" } else { "5" },
+            "distance2": through_all2.then_some("1"),
+            "direction": if through_all2 { "positive" } else { "symmetric" },
+            "through_all": through_all,
+            "through_all2": through_all2,
+        }))
+        .unwrap();
+        let cut = doc
+            .add_feature(
+                FeatureKind::Extrude { sketch: SketchId(sketch), profiles: ProfileSel::All, extent, operation: Operation::Cut, targets, thin: None },
+                Some("Cut"),
+            )
+            .unwrap();
+        if with_pattern {
+            doc.add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(cut)],
+                    pattern: crate::PatternKind::Rectangular {
+                        dir1: Dir(Vec3::X),
+                        count1: "2".into(),
+                        spacing1: "12".into(),
+                        dir2: None,
+                        count2: None,
+                        spacing2: None,
+                        alignment: Default::default(),
+                        alignment2: Default::default(),
+                        reversed: false,
+                        reversed2: false,
+                        distance1: Default::default(),
+                        distance2: Default::default(),
+                        extent1: Default::default(),
+                        extent2: Default::default(),
+                        copy_at_end1: false,
+                        copy_at_end2: false,
+                        spacing_list1: Vec::new(),
+                        spacing_list2: Vec::new(),
+                    },
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    join: false,
+                },
+                Some("Pat"),
+            )
+            .unwrap();
+        }
+        doc
+    };
+
+    // 1. Targeted symmetric Through All cut: changing Mover restores Block, Sk, and Cut.
+    let mut doc = make_doc(vec![BodyName("Block".into())], true, false, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert!((volume(&model, "Block") - (30.0 * 20.0 * 20.0 - 6.0 * 10.0 * 20.0)).abs() < 1e-4);
+
+    for l in ["60 mm", "70 mm"] {
+        doc.set_param("L", l, None, None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!((model.last_recomputed, model.last_restored), (1, 3), "L={l}");
+        assert!((volume(&model, "Block") - (30.0 * 20.0 * 20.0 - 6.0 * 10.0 * 20.0)).abs() < 1e-4);
+    }
+
+    // Changing the targeted body Block must rebuild Block and Cut (Mover stays in the unchanged prefix).
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 1));
+    assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 6.0 * 10.0 * 30.0)).abs() < 1e-4);
+
+    // 2. Targeted two-sided Through All (`through_all2`): changing Mover restores Cut.
+    let mut doc = make_doc(vec![BodyName("Block".into())], false, true, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (1, 3), "through_all2 targeted");
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 1), "through_all2 target changed");
+
+    // 3. Untargeted Through All: reads all bodies' bounds, so changing Mover still rebuilds Cut.
+    let mut doc = make_doc(vec![], true, false, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 2), "untargeted through_all must rebuild");
+
+    // 4. Pattern replaying a targeted Through All cut: changing Mover restores Cut and Pat.
+    let mut doc = make_doc(vec![BodyName("Block".into())], true, false, true);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (1, 4), "pattern of targeted through_all");
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (3, 1), "pattern rebuilds when target changes");
+    assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
 }

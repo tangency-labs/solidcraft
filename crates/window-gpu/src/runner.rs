@@ -53,7 +53,8 @@ pub trait App {
     /// is up. Pop-out windows are egui viewports shown from here.
     fn ui(&mut self, ui: &mut egui::Ui, frame: &Frame<'_>);
 
-    /// Change the main window's input before its pass sees it.
+    /// Change the main window's input before its pass sees it. Not called for a logic pass alone
+    /// ([`Waker::run_logic`]), which reads no events.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw: &mut egui::RawInput) {}
 
     /// Whether a main-window event asks for a pass; `None` keeps egui-winit's answer.
@@ -695,6 +696,19 @@ fn windowless_input(id: ViewportId) -> egui::RawInput {
     raw
 }
 
+/// The app's logic alone, for the main window with `viewports`' info. egui's logic pass reads no
+/// events, so the app's input hook does not run: what it would add (the control channel's queued
+/// clicks and keys) waits for the next painted pass instead of being dropped here (#25780).
+fn logic_pass(
+    app: &mut (dyn App + '_),
+    ctx: &egui::Context,
+    render_state: Option<&RenderState>,
+    viewports: ViewportIdMap<ViewportInfo>,
+) -> egui::LogicOutput {
+    let raw = egui::RawInput { viewport_id: ViewportId::ROOT, viewports, ..Default::default() };
+    ctx.run_logic(&raw, |ctx| app.logic(ctx, &Frame { render_state }))
+}
+
 struct Runner<'a> {
     shared: Rc<RefCell<Shared>>,
     /// Made once the main window is up.
@@ -742,17 +756,16 @@ impl Runner<'_> {
         ctx.request_repaint();
     }
 
-    /// The app's logic alone, without painting: no input is taken, so the next pass still has it.
+    /// The app's logic alone, without painting: no input is taken or hooked, so the next pass
+    /// still has it.
     fn run_logic(&mut self, event_loop: &ActiveEventLoop) {
         let Some(app) = self.app.as_mut() else { return };
-        let (ctx, render_state, mut raw) = {
+        let (ctx, render_state, viewports) = {
             let shared = self.shared.borrow();
-            let mut raw = egui::RawInput { viewport_id: ViewportId::ROOT, ..Default::default() };
-            raw.viewports = shared.viewports.iter().map(|(id, v)| (*id, v.info.clone())).collect();
-            (shared.ctx.clone(), shared.painter.render_state(), raw)
+            let viewports = shared.viewports.iter().map(|(id, v)| (*id, v.info.clone())).collect();
+            (shared.ctx.clone(), shared.painter.render_state(), viewports)
         };
-        app.raw_input_hook(&ctx, &mut raw);
-        let output = ctx.run_logic(&raw, |ctx| app.logic(ctx, &Frame { render_state: render_state.as_ref() }));
+        let output = logic_pass(app.as_mut(), &ctx, render_state.as_ref(), viewports);
         let mut shared = self.shared.borrow_mut();
         if let Some(viewport) = shared.viewports.get_mut(&ViewportId::ROOT)
             && let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut())
@@ -1198,6 +1211,57 @@ mod tests {
         let applied = super::keep_pointer(logic.platform_output, &pointer);
         assert_eq!(applied.cursor_icon, egui::CursorIcon::Text, "the pointer stays the text cursor");
         assert_eq!(applied.commands, vec![egui::OutputCommand::CopyText("copied".into())], "the logic pass's copy still happens");
+    }
+
+    /// An app whose input hook adds the events queued for its next pass, as the control channel
+    /// queues a click, and which notes the events each UI pass reads.
+    #[derive(Default)]
+    struct QueuedInput {
+        queued: Vec<egui::Event>,
+        logic_runs: usize,
+        read: Vec<egui::Event>,
+    }
+
+    impl super::App for QueuedInput {
+        fn logic(&mut self, _ctx: &egui::Context, _frame: &super::Frame<'_>) {
+            self.logic_runs += 1;
+        }
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &super::Frame<'_>) {
+            self.read.extend(ui.input(|i| i.events.clone()));
+        }
+        fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+            raw.events.append(&mut self.queued);
+        }
+    }
+
+    /// #25780: a control request between frames runs a logic pass. That pass read no input, yet
+    /// the app's input hook ran on it and took the queued click, so no pass ever saw the click.
+    /// The queued events reach the next painted pass.
+    #[test]
+    fn a_logic_pass_leaves_queued_input_for_the_next_painted_pass() {
+        use super::App;
+        let ctx = egui::Context::default();
+        let at = egui::pos2(20.0, 30.0);
+        let click = vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ];
+        let mut app = QueuedInput { queued: click.clone(), ..Default::default() };
+
+        let _ = super::logic_pass(&mut app, &ctx, None, Default::default());
+        assert_eq!(app.logic_runs, 1, "the logic pass runs the app's logic");
+
+        // The main window's next pass, as `Runner::paint` runs it.
+        let mut input = egui::RawInput::default();
+        app.raw_input_hook(&ctx, &mut input);
+        let output = ctx.run_ui(input, |ui| {
+            let frame = super::Frame { render_state: None };
+            app.logic(ui.ctx(), &frame);
+            app.ui(ui, &frame);
+        });
+        super::set_aside(output, None);
+        assert_eq!(app.read, click, "the painted pass reads the click queued before the logic pass");
     }
 
     #[test]

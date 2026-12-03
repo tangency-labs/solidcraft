@@ -514,6 +514,23 @@ const EDGE_RELIEF: [&str; 3] = ["corner_relief", "corner_relief_shape", "bend_re
 /// The edge flange's inputs that set where its ends stand on its edge.
 const SET_BACKS: [&str; 4] = ["start_setback", "end_setback", "start_extension", "end_extension"];
 
+/// Resolves an explicit `body` parameter for a sheet edge feature (`sheet.flange`, `sheet.hem`,
+/// `sheet.path_flange`) to its definition body name and refuses bodies outside `s.active_component`
+/// (#25467). Hidden or inactive sibling/parent components never take part.
+fn sheet_body_in_active_component(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
+    let Some(given) = str_(p, "body") else { return Ok(None) };
+    let st = s.model.state();
+    let name = if st.body(given).is_some() { given.to_string() } else { s.own_body_name(given).unwrap_or_else(|| given.to_string()) };
+    if let Some(mb) = st.body(&name) {
+        let owner = s.doc.model_body_component(mb);
+        if !s.doc.component_within(owner, s.active_component) {
+            let comp = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
+            return Err(bad(cmd, format!("`{name}` belongs to inactive component '{comp}': activate '{comp}' first")));
+        }
+    }
+    Ok(Some(name))
+}
+
 fn flange(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.flange";
     let nested = p.get("base").filter(|b| b.is_object());
@@ -631,7 +648,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             if s.model.state().surface_sheets.is_empty() {
                 return Err(no_sheet_body(cmd));
             }
-            let body = str_(p, "body").map(str::to_string);
+            let body = sheet_body_in_active_component(s, p, cmd)?;
             // The corner relief these flanges make, in place of the rule's; null is not given.
             let corner_relief_shape = match p.get("corner_relief_shape").filter(|v| !v.is_null()) {
                 Some(v) => Some(
@@ -891,6 +908,7 @@ const HOLE_SHAPE_KEYS: &[&str] = &[
     "cb_depth",
     "cs_diameter",
     "cs_angle",
+    "head_clearance",
     "far",
     "tip_angle",
     "bridge",
@@ -1011,6 +1029,7 @@ fn hem(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(g) = &gap {
         check_expr(s, g, Kind::Length, cmd, "gap")?;
     }
+    let body = sheet_body_in_active_component(s, p, cmd)?;
     add_feature(
         s,
         p,
@@ -1019,7 +1038,7 @@ fn hem(s: &mut Session, p: &Value) -> Result<Value> {
             length,
             gap,
             flip: bool_(p, "flip").unwrap_or(false),
-            body: str_(p, "body").map(BodyName::from),
+            body: body.map(BodyName),
         },
     )
 }
@@ -1185,11 +1204,8 @@ fn path_flange(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(r) = &radius {
         check_expr(s, r, Kind::Length, cmd, "radius")?;
     }
-    add_feature(
-        s,
-        p,
-        FeatureKind::SheetPath { edge: Position(edge), sketch: SketchId(sketch), curves, radius, body: str_(p, "body").map(BodyName::from) },
-    )
+    let body = sheet_body_in_active_component(s, p, cmd)?;
+    add_feature(s, p, FeatureKind::SheetPath { edge: Position(edge), sketch: SketchId(sketch), curves, radius, body: body.map(BodyName) })
 }
 
 fn tab(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1739,10 +1755,11 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
     }
     // Press-in hardware: what each mounting hole is for, where it is in the flat (as read).
     let hardware: Vec<FlatHardware> = sk
-        .hardware_holes()
+        .hardware_copies()
         .into_iter()
-        .map(|h| FlatHardware {
+        .map(|(h, copy)| FlatHardware {
             feature: h.feature,
+            copy,
             kind: kind_param(h.kind),
             thread: h.thread.clone(),
             length: h.length,
