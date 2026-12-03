@@ -1332,7 +1332,9 @@ impl<O: ClassObject> CurveClassification<O> {
         };
         // Check the final proposed tolerance before either write, including tolerance
         // inherited from the source. Use the entire edge interval, not the imprint span.
-        let proposed = new_tolerance.unwrap_or(edge_zone_tol_3d).max(src_zone_tol_3d);
+        let proposed = new_tolerance
+            .unwrap_or(edge_zone_tol_3d)
+            .max(src_zone_tol_3d);
         if proposed > edge_zone_tol_3d {
             let curve = super::p3::edge_curve(a.geometry(), e)?
                 .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::EdgeWithoutCurve))?;
