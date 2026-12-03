@@ -1302,7 +1302,9 @@ impl SurfaceSheet {
                     continue;
                 }
                 let Some(region) = self.sheet.panels.get(e.panel).map(|p| &p.region) else { continue };
-                if let Some(slit) = solidcraft_feature_sheet_metal::flat::inside_corner_slit(&region.outer, &region.holes, v, from_e, from_f, gap, spread, depth) {
+                if let Some(slit) =
+                    solidcraft_feature_sheet_metal::flat::inside_corner_slit(&region.outer, &region.holes, v, from_e, from_f, gap, spread, depth)
+                {
                     slits.push((e.panel, v, slit));
                 }
             }
