@@ -8075,3 +8075,148 @@ fn opposing_opening_tubes_refuse_when_their_original_rails_meet() {
         }
     }
 }
+
+/// Regression test for #15480: a full-turn revolved diameter adapter (two cylinders joined by a
+/// G1-tangent cubic Bézier spline) must allow offsetting all three lateral walls together (+3 mm
+/// and -3 mm) and performing an outside shell (walls +3 mm minus open caps pushed +7 mm), both
+/// directly after `revolve` (`SurfOfRevolution` wall) and after a record round-trip (`BSpline` ->
+/// `OffsetSurface` wall, as SolidCraft passes between features).
+#[test]
+fn revolved_spline_adapter_outside_shell_and_wall_offset() {
+    use crate::boolean::{boolean, BooleanOp};
+    use crate::check::CheckLevel;
+    use crate::sweep::{revolve, Curve};
+    all_fixes();
+
+    let p0 = [25.0_f64, 20.0];
+    let p1 = [25.000_000_000_008_5_f64, 31.040_685_563_571_63];
+    let p2 = [15.0_f64, 44.959_314_436_428_37];
+    let p3 = [15.0_f64, 60.0];
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [-p0[0], 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [-p0[0], 0.0, 0.0],
+            end: [-p0[0], 0.0, p0[1]],
+        },
+        Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [-p0[0], 0.0, p0[1], 1.0],
+                [-p1[0], 0.0, p1[1], 1.0],
+                [-p2[0], 0.0, p2[1], 1.0],
+                [-p3[0], 0.0, p3[1], 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        Curve::Line {
+            start: [-p3[0], 0.0, p3[1]],
+            end: [-p3[0], 0.0, 80.0],
+        },
+        Curve::Line {
+            start: [-p3[0], 0.0, 80.0],
+            end: [0.0, 0.0, 80.0],
+        },
+        Curve::Line {
+            start: [0.0, 0.0, 80.0],
+            end: [0.0, 0.0, 0.0],
+        },
+    ];
+
+    // Independent mathematical volume oracle: exact cylinders + fine frustum integral of the
+    // exact parallel curve `(r(t), z(t)) + d * n(t)` along the cubic Bézier transition.
+    let expected_volume = |d: f64| -> f64 {
+        let v_cyl = PI * ((25.0 + d).powi(2) * 20.0 + (15.0 + d).powi(2) * 20.0);
+        let steps = 4000_usize;
+        let eval_off = |i: usize| -> (f64, f64) {
+            let t = i as f64 / steps as f64;
+            let u = 1.0 - t;
+            let r = u.powi(3) * p0[0]
+                + 3.0 * u.powi(2) * t * p1[0]
+                + 3.0 * u * t.powi(2) * p2[0]
+                + t.powi(3) * p3[0];
+            let z = u.powi(3) * p0[1]
+                + 3.0 * u.powi(2) * t * p1[1]
+                + 3.0 * u * t.powi(2) * p2[1]
+                + t.powi(3) * p3[1];
+            let dr = 3.0
+                * (u.powi(2) * (p1[0] - p0[0])
+                    + 2.0 * u * t * (p2[0] - p1[0])
+                    + t.powi(2) * (p3[0] - p2[0]));
+            let dz = 3.0
+                * (u.powi(2) * (p1[1] - p0[1])
+                    + 2.0 * u * t * (p2[1] - p1[1])
+                    + t.powi(2) * (p3[1] - p2[1]));
+            let ds = dr.hypot(dz);
+            (r + d * (dz / ds), z - d * (dr / ds))
+        };
+        let mut v_spline = 0.0;
+        let mut prev = eval_off(0);
+        for i in 1..=steps {
+            let cur = eval_off(i);
+            v_spline +=
+                (PI / 3.0) * (cur.1 - prev.1) * (prev.0 * prev.0 + prev.0 * cur.0 + cur.0 * cur.0);
+            prev = cur;
+        }
+        v_cyl + v_spline
+    };
+
+    let want_base = expected_volume(0.0);
+    let want_outer = expected_volume(3.0);
+    let want_shell = want_outer - want_base;
+
+    let body_raw = revolve(&profile, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+    let (rec, _) = body_raw.to_record().unwrap();
+    let (body_rt, _) = Body::from_record(&rec, true).unwrap();
+
+    for (label, body) in [("raw", &body_raw), ("roundtrip", &body_rt)] {
+        let o = order(body);
+        let mut walls = Vec::new();
+        let mut caps = Vec::new();
+        {
+            let b = body.lock();
+            for (idx, &f) in o.faces.iter().enumerate() {
+                let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                if matches!(s.kind(), solidcore::surface::surface::SurfaceKind::Plane(_)) {
+                    caps.push(idx);
+                } else {
+                    walls.push(idx);
+                }
+            }
+        }
+        assert_eq!(walls.len(), 3, "{label}");
+        assert_eq!(caps.len(), 2, "{label}");
+
+        let outer = body.copy().unwrap();
+        let oo = order(&outer);
+        offset_faces(&outer, &oo, &walls, 3.0)
+            .unwrap_or_else(|e| panic!("{label} walls +3: {e:?}"));
+        assert!(outer.is_manifold_solid().unwrap(), "{label} outer manifold");
+        let outer_vol = outer.volume(1e-8).unwrap();
+        assert!(
+            (outer_vol - want_outer).abs() < 1e-2,
+            "{label} outer vol {outer_vol} vs {want_outer}"
+        );
+
+        let cavity = body.copy().unwrap();
+        let oc = order(&cavity);
+        offset_faces(&cavity, &oc, &caps, 7.0).unwrap_or_else(|e| panic!("{label} caps +7: {e:?}"));
+
+        let shelled = boolean(outer, cavity, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label} subtract: {e:?}"))
+            .expect("outside shell produced empty body");
+        assert!(
+            shelled.is_manifold_solid().unwrap(),
+            "{label} shell manifold"
+        );
+        let report = shelled.check(CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{label} check: {}", report.text);
+        let shell_vol = shelled.volume(1e-8).unwrap();
+        assert!(
+            (shell_vol - want_shell).abs() < 1e-2,
+            "{label} shell vol {shell_vol} vs {want_shell}"
+        );
+    }
+}
