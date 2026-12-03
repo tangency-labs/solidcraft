@@ -1764,6 +1764,33 @@ fn a_fillet_radius_within_rounding_of_a_side_is_still_the_quarter_disc() {
     }
 }
 
+/// A radius past a side by less than the sketch's end-join tolerance (1e-4 mm) spends the side;
+/// past by more, it is refused. The quarter disc then has a radius within 1e-4 of 40, so its area
+/// is within pi / 2 * 40 * 1e-4 = 6.3e-3 mm^2 of pi * 40^2 / 4.
+#[test]
+fn a_fillet_radius_inside_the_join_tolerance_past_a_side_spends_it() {
+    let want = std::f64::consts::PI * 40.0 * 40.0 / 4.0;
+    let slack = std::f64::consts::FRAC_PI_2 * 40.0 * 1e-4;
+    for radius in [40.0 + 1e-5, 40.0 + 5e-5, 40.0 + 9e-5] {
+        let mut s = new_sketch();
+        let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+        let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": radius}));
+        assert_eq!(f["sketch"]["solved"], true, "{radius}: {f}");
+        let sk = sketch(&s);
+        assert_eq!(non_construction_counts(&sk), (2, 1), "{radius}: two lines and one arc, no sliver");
+        let area = profiles(&s);
+        assert_eq!(area.len(), 1, "{radius}: {area:?}");
+        assert!((area[0] - want).abs() <= slack, "{radius}: {area:?}");
+    }
+    for radius in [40.0 + 2e-4, 40.0 + 1e-3] {
+        let mut s = new_sketch();
+        let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+        let err =
+            s.execute("sketch.fillet", &json!({"a": l[0], "b": l[1], "radius": radius})).expect_err("past the join tolerance is refused").to_string();
+        assert!(err.contains("too large"), "{radius}: {err}");
+    }
+}
+
 /// At a 120 degree corner a radius whose tangent point lands on the far end of the shorter side
 /// spends that side only; the profile keeps its area less the corner the round takes.
 #[test]
