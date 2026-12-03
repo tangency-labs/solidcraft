@@ -1989,7 +1989,7 @@ impl Kernel {
     /// A file's translation builds every trim of every face it reads, and proving each one
     /// cost many times the translation (a 561-part assembly opened in 126 s instead of
     /// 20 s). Its trims are then raised as before #18166. A panic instead drops the kernel
-    /// (solidcraft-smlib's `call_on` never reuses a kernel a panic interrupted), so no
+    /// (`solidcore_ops::isolated`'s `call_on` never reuses a kernel a panic interrupted), so no
     /// kernel keeps sampled trims past the import.
     ///
     /// Do not call this outside file import: https://github.com/tangency-labs/solidcore/issues/3368
