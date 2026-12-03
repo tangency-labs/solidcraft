@@ -91,6 +91,26 @@ fn a_tool_that_misses_is_refused() {
     assert_eq!(s.doc.features.len(), n);
 }
 
+/// #15583: with several faces picked, the faces the tool crosses are split and those it misses
+/// (here the box's ends, parallel to the plane) are left whole, with a warning naming them; a
+/// tool that misses every picked face is still refused.
+#[test]
+fn faces_the_tool_misses_are_left_whole_beside_those_it_splits() {
+    let mut s = boxed();
+    let plane = json!({"origin": [20, 0, 0], "normal": [1, 0, 0]});
+    let r = run(&mut s, "solid.split_face", json!({"faces": [[10, 15, 20], [40, 15, 10], [0, 15, 10]], "body": "B", "plane": plane}));
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("does not cross 2 of the 3 picked faces"), "{r}");
+    assert!(warning.contains("(40.000, 15.000, 10.000)") && warning.contains("(0.000, 15.000, 10.000)"), "{warning}");
+    let (f, v) = faces_volume(&mut s, "B");
+    assert_eq!(f, 7, "only the top is split");
+    assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
+    let n = s.doc.features.len();
+    let ends = json!({"faces": [[40, 15, 10], [0, 15, 10]], "body": "B", "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}});
+    assert!(s.execute("solid.split_face", &ends).is_err_and(|e| e.to_string().contains("does not cross")));
+    assert_eq!(s.doc.features.len(), n);
+}
+
 #[test]
 fn export_keeps_split_faces_through_later_features() {
     let mut s = boxed();
