@@ -192,6 +192,7 @@ mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
+mod swept_volume;
 pub use foot_blend::foot_blend_body;
 mod tangent_edge;
 mod text;
@@ -564,6 +565,7 @@ pub use route::sweep_helix;
 pub use route::sweep_helix_radial;
 pub use route::sweep_point_path_with;
 pub use route::sweep_with;
+pub use route::swept_volume;
 pub use route::tessellate;
 pub use route::thicken;
 pub use route::threads;

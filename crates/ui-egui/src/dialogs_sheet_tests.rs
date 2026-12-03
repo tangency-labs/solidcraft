@@ -1411,9 +1411,18 @@ fn split_flange_keeps_its_bindings_when_the_panel_narrows() {
             assert_eq!(h.ctx.memory(|m| m.focused()), Some(*previous_focus), "resizing keeps the active endpoint");
         }
         h.step(&json!({"widget":"Segment 1 from"})).unwrap();
+        let body = rect("dialog:body:viewport");
+        let edge_to_end = rect("dialog:flange:edge:1").union(rect("dialog:widget:Segment 1 to"));
+        h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":body.center().y - edge_to_end.center().y,"unit":"point"}));
+        for _ in 0..120 {
+            if !h.ctx.input(|input| input.is_scrolling()) {
+                break;
+            }
+            h.frame();
+        }
         let from = rect("dialog:widget:Segment 1 from");
         let to = rect("dialog:widget:Segment 1 to");
-        assert!(rect("dialog:body:viewport").contains(from.center()), "{name}: {from:?}");
+        assert!(body.contains_rect(from.union(to)), "{name}: both endpoints must be visible after scrolling: {from:?}, {to:?}, {body:?}");
         assert!(rect("dialog:flange:edge:1").top() < rect("dialog:Edge 1 height").top());
         assert!(rect("dialog:Edge 1 height").bottom() <= rect("dialog:heading:Segment 1").top());
         assert!(rect("dialog:heading:Segment 1").bottom() <= from.top());
