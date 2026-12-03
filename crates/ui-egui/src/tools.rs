@@ -1094,11 +1094,13 @@ pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidc
         "sketch.constraint.horizontal"
         | "sketch.constraint.vertical"
         | "sketch.constraint.horizontal_vertical"
-        | "sketch.constraint.parallel"
-        | "sketch.constraint.perpendicular"
         | "sketch.constraint.collinear"
         | "sketch.constraint.midpoint"
         | "sketch.constraint.polygon" => is_line_curve(sketch, id),
+        // The wire solver relates a drawn 3D line to another line (`relation_3d`).
+        "sketch.constraint.parallel" | "sketch.constraint.perpendicular" => {
+            is_line_curve(sketch, id) || sketch.is_some_and(|sk| sk.is_drawn_line(id))
+        }
         "sketch.constraint.concentric" => sketch
             .and_then(|sk| sk.curve_index(id).and_then(|ci| sk.shape(ci)))
             .is_some_and(|sh| !matches!(sh, solidcraft_engine::sketch::Shape::Line { .. })),
