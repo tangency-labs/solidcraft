@@ -13473,16 +13473,15 @@ fn single_hole_position(
     Ok(ss.plane.to_world(p.pos))
 }
 
-/// A hole's (#37) or a cylinder's (#6380) reference edges; none for any other feature.
+/// A hole's (#37), a cylinder's (#6380) or a cone's (#24230) reference edges; none for any other
+/// feature.
 fn hole_references(f: &Feature) -> &[crate::HoleReference] {
     match &f.kind {
-        FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } => references,
+        FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => references,
         _ => &[],
     }
 }
 
-/// Where a cylinder stands: its base, or with reference edges (#6380) at their distances in the
-/// plane of the flat face at its base, square to its axis.
 /// A box's lowest corner from its stored point and sides: the point itself, or the box's centre
 /// when it was placed by its centre (#14487).
 fn box_low_corner(at: Vec3, size: Vec3, centred: bool) -> Vec3 {
@@ -13502,6 +13501,8 @@ fn turned_box(b: kernel::Body, pivot: Vec3, turn: Option<&crate::Mat>) -> Result
     Ok(kernel::transform_matrix(&b, about)?)
 }
 
+/// Where a cylinder (or a cone, #24230) stands: its base, or with reference edges (#6380) at their
+/// distances in the plane of the flat face at its base, square to its axis.
 fn cylinder_base(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, base: &crate::PointExpr, axis: Vec3) -> Result<Vec3> {
     let at = point(vals, base)?;
     with_references(vals, st, f, at, -axis, true)
@@ -16520,13 +16521,16 @@ fn feature_tools_with_constructor(
         FeatureKind::Torus { center, major, minor, .. } => {
             Ok(unnamed(vec![kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?]))
         }
-        FeatureKind::Cone { base, axis, radius, top_radius, height, .. } => Ok(vec![more::cone(
-            point(vals, base)?,
-            direction(vals, axis, "axis")?,
-            val(vals, radius, Kind::Length)?,
-            val(vals, top_radius, Kind::Length)?,
-            val(vals, height, Kind::Length)?,
-        )?]),
+        FeatureKind::Cone { base, axis, radius, top_radius, height, .. } => {
+            let axis = direction(vals, axis, "axis")?;
+            Ok(vec![more::cone(
+                cylinder_base(vals, st, f, base, axis)?,
+                axis,
+                val(vals, radius, Kind::Length)?,
+                val(vals, top_radius, Kind::Length)?,
+                val(vals, height, Kind::Length)?,
+            )?])
+        }
         FeatureKind::Hole { .. } => Ok(hole_feature_tools(doc, vals, st, f)?.into_iter().map(|tool| tool.traced).collect()),
         // A pattern's or mirror's copy of a Combine combines a copy of its tools.
         FeatureKind::Combine { .. } => combine_copy_tools(doc, vals, f, st),
@@ -24714,10 +24718,11 @@ fn eval_feature_kind(
             let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
             apply_op(doc, st, f, vec![b], *operation, &[])
         }
-        FeatureKind::Cone { base, axis, radius, top_radius, height, operation } => {
+        FeatureKind::Cone { base, axis, radius, top_radius, height, operation, .. } => {
             let (radius, top_radius, height) =
                 (val(vals, radius, Kind::Length)?, val(vals, top_radius, Kind::Length)?, val(vals, height, Kind::Length)?);
-            let tool = more::cone(point(vals, base)?, direction(vals, axis, "axis")?, radius, top_radius, height)?;
+            let axis = direction(vals, axis, "axis")?;
+            let tool = more::cone(cylinder_base(vals, st, f, base, axis)?, axis, radius, top_radius, height)?;
             apply_traced(doc, st, f, vec![tool], *operation, &[])
         }
         FeatureKind::Combine { target, tools, operation, keep_tools, offset, offset_edges, offset_faces, offset_radius, placement } => {
