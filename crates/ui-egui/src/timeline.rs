@@ -963,7 +963,7 @@ pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<Str
     }
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
-        Some(tr!(app, "ui.import_warning_status", count = &w.len().to_string(), warning = w.first().and_then(Value::as_str).unwrap_or("")))
+        Some(tr!(app, "ui.import_warning_status", count = &w.len().to_string(), warning = &crate::i18n::tr_diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))))
     })
 }
 

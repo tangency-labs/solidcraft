@@ -1661,7 +1661,7 @@ fn an_opened_files_import_warnings_are_said_on_the_web_as_on_the_desktop() {
     let units = json!({"units": "mm"});
     web.app.open_path_with(&path, units.as_object().unwrap()).unwrap();
     assert_eq!(web.app.session.model.state().bodies.len(), 1);
-    assert_eq!(web.app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((warned, false)));
+    assert_eq!(web.app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((warned.as_str(), false)));
 
     let mut desktop = Win::new();
     desktop.app.open_path_async_with_options(&path, units);
@@ -1672,7 +1672,7 @@ fn an_opened_files_import_warnings_are_said_on_the_web_as_on_the_desktop() {
         assert!(std::time::Instant::now() < deadline, "the open finishes");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert_eq!(desktop.app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((warned, false)));
+    assert_eq!(desktop.app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((warned.as_str(), false)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2101,7 +2101,12 @@ fn opening_a_saved_link_cycle_in_the_background_warns_and_keeps_the_model() {
     let (text, _, is_error) = desktop.app.status.as_ref().expect("opening the design warns about the cycle");
     let diagnostic = text.to_ascii_lowercase();
     assert!(!is_error && diagnostic.contains("cycl") && diagnostic.contains("a.sc") && diagnostic.contains("b.sc"), "{text}");
-    assert!(!diagnostic.starts_with(&tr!("ui.import_warning_status", count = "1", warning = "").to_ascii_lowercase()), "a design-open warning must be identified as such: {text}");
+    // Reject the import-warning wrapper for every count: render it with a marker in place of
+    // the count, then check its longest count-free wording is absent from this status.
+    let marker = "\u{1}";
+    let rendered = tr!("ui.import_warning_status", count = marker, warning = "").to_ascii_lowercase();
+    let fixed = rendered.split(marker).filter(|s| !s.is_empty()).max_by_key(|s| s.len()).expect("a count-free phrase in the wrapper");
+    assert!(!diagnostic.contains(fixed), "a design-open warning must be identified as such: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

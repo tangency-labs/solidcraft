@@ -74,6 +74,7 @@ pub fn run(app: &mut SolveApp, f: &UrdfExport) -> Result<(), String> {
 /// The export's status. What the URDF leaves out (a free coupled joint, a body without
 /// collision) is said, each warning in the output.
 fn report(app: &mut SolveApp, path: &str, r: &Value) {
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let shown = crate::display_user_path(path);
     let warnings: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     match warnings.first() {
