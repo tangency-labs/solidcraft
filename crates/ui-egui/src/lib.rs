@@ -2347,7 +2347,12 @@ impl SolveApp {
                     if let Some(w) = v.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty()) {
                         use i18n::LocaleNames as _;
                         let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
-                        let status = tr!(language, "ui.import_warning_status", count = &w.len().to_string(), warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or("")));
+                        let status = tr!(
+                            language,
+                            "ui.import_warning_status",
+                            count = &w.len().to_string(),
+                            warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))
+                        );
                         self.set_status(status, false);
                     }
                 }
