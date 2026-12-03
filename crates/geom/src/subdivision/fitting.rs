@@ -782,7 +782,7 @@ mod tests {
             du.cross(dv).normalized().unwrap()
         };
         let quadball = super::super::primitives::Parameters { kind: "quadball".into(), dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
-        let ridged = super::super::primitive("box", 40.0, 2).unwrap().extrude_faces(&[0], solidcore_record::Vec3::Z * 8.0).unwrap();
+        let ridged = super::super::primitive("box", 40.0, 2).unwrap().extrude_faces(&[0], super::Vec3::Z * 8.0).unwrap();
         for (name, cage) in [("box", super::super::primitive("box", 40.0, 1).unwrap()), ("quadball", quadball), ("extruded box", ridged)] {
             let fit = cage.fit_patches(0.02).unwrap();
             assert_eq!(fit.patches.len(), cage.faces.len());
