@@ -57,6 +57,14 @@ pub fn region_place(region: &Region2, p: Vec2) -> Result<solidcraft_kernel_api::
     })
 }
 
+/// A certified lower bound of how far `region`'s outer loop reaches from `from` along `along`
+/// (its support along a direction); `None` where the kernel has no bound. solidcore's
+/// ([`solidcraft_kernel_api::Regions::region_reach_lower`]).
+#[must_use]
+pub fn region_reach_lower(region: &Region2, from: Vec2, along: solidcraft_kernel_api::PlaneDirection) -> Option<f64> {
+    solidcraft_kernel_api::Regions::region_reach_lower(&crate::backend::Solidcore, region, from, along)
+}
+
 /// Every planar face of `body` lying in `plane` within `tolerance`, with its outward unit normal
 /// and its regions in the plane's coordinates, in the record's face order. solidcore's
 /// ([`solidcore_ops::prism::planar_faces_on`]); the face index is the body's own.
@@ -239,11 +247,11 @@ struct Regions {
 }
 
 mod sheets {
-    use solidcore_ops::isolated::{BooleanOp, Brep};
     use solidcore_record::Loop2;
     use solidcore_record::Vec3;
     use solidcore_record::brep::Loop;
     use solidcore_record::brep::Surface;
+    use solidcraft_smlib::{BooleanOp, Brep};
 
     use super::*;
     use crate::prism_curve::{Run, projected};

@@ -1438,6 +1438,163 @@ fn prism_with_two_bowed_edges(
     rec
 }
 
+/// The STEP reader's covered edge can exceed the body's width limit even though
+/// the curve and trims fit a smaller tube. The width of that tube is measured on
+/// the stored geometry; a larger bow at the very same edge must still be refused.
+#[test]
+fn an_imported_edge_tightens_only_when_its_whole_gap_fits() {
+    // The check's limit is 1000 times the body's zone. A displaced vertex
+    // elsewhere exposes a different gap once Test 59 passes.
+    let limit = TOLS.body * 500.0;
+    for (bow, vertex_gap, fits) in [
+        (0.75 * limit, 0.0, true),
+        (1.25 * limit, 0.0, false),
+        (0.75 * limit, 3e-4, false),
+    ] {
+        let mut rec = with_vertex_gap(
+            box_with_a_bowed_top_edge(bow, TOLS),
+            [10.0, 10.0, 0.0],
+            [0.0, 0.0, vertex_gap],
+        );
+        let e = rec
+            .edges
+            .iter_mut()
+            .find(|e| matches!(e.curve, Curve::Spline { .. }))
+            .unwrap();
+        e.tolerance = 4.0 * limit;
+        for v in e.vertices {
+            rec.vertices[v as usize].tolerance = e.tolerance;
+        }
+        let (body, order) = Body::from_record(&rec, true).unwrap();
+        assert!(failed(&body).contains(&59));
+        let (out, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+        assert_eq!(out.is_some(), fits, "{report:?}");
+        if vertex_gap > 0.0 {
+            assert_eq!(report.tightened_edges, 1);
+            assert!(report.after.as_ref().is_some_and(|c| !c.is_valid()));
+        }
+        if let Some(out) = out {
+            let (before, _) = body.to_record().unwrap();
+            let (saved, _) = out.body.to_record().unwrap();
+            assert_eq!(saved.tolerance, TOLS.body);
+            assert_eq!(saved.faces, before.faces);
+            assert_eq!(
+                saved.edges.iter().map(|e| &e.curve).collect::<Vec<_>>(),
+                before.edges.iter().map(|e| &e.curve).collect::<Vec<_>>()
+            );
+            let e = saved
+                .edges
+                .iter()
+                .find(|e| matches!(e.curve, Curve::Spline { .. }))
+                .unwrap();
+            assert!(bow <= e.tolerance / 2.0 && e.tolerance / 2.0 < limit);
+            let (read, _) = Body::from_record(&saved, true).unwrap();
+            assert!(failed(&read).is_empty());
+            assert_eq!((report.tightened_edges, report.tightened_vertices), (1, 2));
+            assert_eq!(report.largest_bound, 0.0);
+        }
+    }
+}
+
+/// A trim end on an unchanged neighbour can need the original vertex width even
+/// when its 3D edge meets the vertex exactly and the wide edge fits a smaller tube.
+#[test]
+fn tightening_an_edge_keeps_a_vertex_that_still_covers_a_neighbours_trim() {
+    let limit = TOLS.body * 500.0;
+    let bow = 0.25 * limit;
+    for longer_support in [false, true] {
+        let mut rec = box_with_a_bowed_top_edge(bow, TOLS);
+        let e = rec
+            .edges
+            .iter_mut()
+            .find(|e| matches!(e.curve, Curve::Spline { .. }))
+            .unwrap();
+        e.tolerance = 4.0 * limit;
+        for v in e.vertices {
+            rec.vertices[v as usize].tolerance = e.tolerance;
+        }
+        let v = e.vertices[0];
+        let [guarded, clear] = e.vertices.map(|i| rec.vertices[i as usize].point);
+        let original_radius = rec.vertices[v as usize].tolerance / 2.0;
+        let other = rec
+            .edges
+            .iter_mut()
+            .find(|e| e.vertices.contains(&v) && matches!(e.curve, Curve::Line { .. }))
+            .unwrap();
+        let end = usize::from(other.vertices[1] == v);
+        // The record accepts a relative difference between edge and pcurve parameters.
+        // Give both a large parameter origin so a longer trim is representable.
+        let base = 1e7;
+        if longer_support {
+            let Curve::Line { start, end } = other.curve else {
+                unreachable!()
+            };
+            other.interval = [base, base + 1.0];
+            other.curve = Curve::Spline {
+                knots: vec![base, base, base + 1.0, base + 1.0],
+                points: vec![start, end],
+            };
+        }
+        for (n, u) in other.uses.iter().enumerate() {
+            let Loop::Edges { edges } = &mut rec.faces[u.face as usize].loops[u.r#loop as usize]
+            else {
+                unreachable!()
+            };
+            let Curve2::Spline { points, knots } = &mut edges[u.position as usize].pcurve else {
+                unreachable!()
+            };
+            if longer_support {
+                for t in knots.iter_mut() {
+                    *t += base;
+                }
+                // Only this use is off at the active end; both its natural ends are exact.
+                if n == 0 {
+                    if end == 0 {
+                        knots[..2].fill(base - 0.001);
+                    } else {
+                        knots[2..].fill(base + 1.001);
+                    }
+                }
+            } else if n == 0 {
+                // Move the natural trim end inward so it stays inside the face domain.
+                let opposite = points[1 - end];
+                for (coordinate, target) in points[end].iter_mut().zip(opposite) {
+                    *coordinate += (target - *coordinate) * (limit / 10.0);
+                }
+            }
+        }
+        let (body, order) = Body::from_record(&rec, true).unwrap();
+        let (out, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+        let Some(out) = out else {
+            panic!("expected the healed body, longer_support={longer_support}: {report:?}");
+        };
+        let radius_at = |point| {
+            out.record
+                .vertices
+                .iter()
+                .find(|v| v.point == point)
+                .unwrap()
+                .tolerance
+                / 2.0
+        };
+        let guarded_radius = radius_at(guarded);
+        let clear_radius = radius_at(clear);
+        assert_eq!(
+            guarded_radius, original_radius,
+            "longer_support={longer_support}"
+        );
+        assert!(
+            (bow..limit).contains(&clear_radius),
+            "clear endpoint radius {clear_radius}, longer_support={longer_support}"
+        );
+        assert_eq!(
+            (report.tightened_edges, report.tightened_vertices),
+            (1, 1),
+            "{report:?}"
+        );
+    }
+}
+
 /// SMLib's healer (`Fix_TolSizes`, run by `Body::from_record(rec, false)`) gives an edge
 /// `1.1 g - 1e-5` for a sampled edge/face gap `g`. An imported edge whose gap is under the limit
 /// the pointer check holds an edge to (1000 times the body's 1e-5, `SmBrep` test 59), but over

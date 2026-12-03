@@ -63,7 +63,7 @@
 //! whose operation names the function.
 //!
 //! ```
-//! use crate::involute::{External, Fit, hub_for, spline_pair};
+//! use solidcraft_feature_shaft_spline::involute::{External, Fit, hub_for, spline_pair};
 //!
 //! // A splined shaft: 20 teeth of module 1.5 with 30 degree flanks, cut by a round-tipped rack.
 //! let shaft = External {
@@ -93,7 +93,7 @@
 //! let gaps = spline_pair(&shaft, &fit, 1e-6)?.through_a_cycle(4, 0.5)?;
 //! let least = gaps.least.map(|g| g.distance).unwrap_or(f64::NAN);
 //! assert!((least - 0.06 * 30f64.to_radians().cos() / 2.0).abs() < 1e-5);
-//! # Ok::<(), Refused>(())
+//! # Ok::<(), solidcraft_feature_shaft_spline::Refused>(())
 //! ```
 //!
 //! Not upstream: SolidCraft's tooth outlines, kernel primitives because they compute geometry any

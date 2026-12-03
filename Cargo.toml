@@ -22,6 +22,7 @@ craft-plugin-wasm = { path = "crates/craft-plugin-wasm" }
 craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
 solidcraft-math = { path = "crates/math" }
+solidcraft-smlib = { path = "crates/smlib" }
 solidcraft-profile = { path = "crates/profile" }
 solidcraft-feature-sheet-metal = { path = "crates/feature-sheet-metal" }
 solidcraft-feature-drawing = { path = "crates/feature-drawing" }
@@ -80,7 +81,7 @@ solidcraft-control = { path = "crates/control" }
 solidcraft-control-egui = { path = "crates/control-egui" }
 solidcraft-derive = { path = "crates/derive" }
 solidcraft-3dx-client = { path = "crates/threedx-client" }
-# The Rust port of NVIDIA's SMLib (Apache-2.0), the B-rep kernel behind crates/kernel. Vendored with
+# The Rust port of NVIDIA's SMLib (Apache-2.0), the B-rep kernel behind crates/smlib. Vendored with
 # `git subtree` at solidcore: that tree is the source of truth, and
 # .github/workflows/solidcore-mirror.yml pushes changes in it back to its own repository (#13153).
 solidcore = { path = "solidcore/crates/solidcore" }
@@ -164,15 +165,6 @@ gltf = { version = "1.4", default-features = false, features = ["names"] }
 # The computer's name in a design's "open elsewhere" lock file (MIT OR Apache-2.0; already in the
 # tree through x11rb).
 gethostname = "1"
-
-# FreeCAD and Rhino import (Apache-2.0, pure Rust; native and browser builds).
-# Pinned: its IR and codec APIs change between minor versions. Open formats only: no default
-# features, so cadmpeg's codecs for commercial formats (f3d, sldprt, inventor, catia, creo, nx)
-# and its ShapeManager/ACIS `sat` codec are not compiled in. `step` is the writer we restate through;
-# `iges` writes IGES when "Export STEP and IGES with cadmpeg" is on (no IGES import route).
-cadmpeg-core = "=0.6.12"
-cadmpeg-ir = "=0.6.12"
-cadmpeg-registry = { version = "=0.6.12", default-features = false, features = ["fcstd", "iges", "rhino", "step", "usd"] }
 
 # fonts (sketch text outlines; MIT OR Apache-2.0, pure Rust)
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "variable-fonts"] }
@@ -341,6 +333,8 @@ opt-level = 3
 [profile.web-release.package.solidcraft-geom]
 opt-level = 3
 [profile.web-release.package.solidcraft-math]
+opt-level = 3
+[profile.web-release.package.solidcraft-smlib]
 opt-level = 3
 [profile.web-release.package.solidcraft-render]
 opt-level = 3

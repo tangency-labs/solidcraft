@@ -435,6 +435,17 @@ feature's `error` in `timeline`, and then exits with status 1 for the same reaso
 failing features on stderr; `eval --allow-errors` exits with status 0, for a design you are
 inspecting because it fails.
 
+A body the kernel cannot measure is left out of every total, so the totals are not the whole part:
+with no other body they read as an empty part, and with a body that does measure they hold that
+body's share alone. `run` and `eval` name those bodies on stderr and exit with status 1, as they do
+for a failing feature; `eval` names a failing feature and an unmeasurable body together when a
+design has both. The JSON is unchanged: `run`'s measurement report still lists them in
+`unmeasured_bodies`, each with a `reason`, and each one still carries its own `error` in `bodies`;
+`eval`'s report gives the bodies, so there you read that `error` on the body itself.
+`--allow-errors` exits with status 0 for a design you are checking despite that. A body that is
+simply open, enclosing no volume, is not one of these: it is counted in
+`total.open_bodies_skipped` and the run succeeds.
+
 A mesh `--out` that cannot mesh one body still writes the others. Each body left out is named
 on its own line on stderr, with the reason, even with `--quiet`.
 
