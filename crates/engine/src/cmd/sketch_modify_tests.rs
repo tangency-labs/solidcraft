@@ -1797,6 +1797,38 @@ fn a_fillet_spending_a_side_of_an_obtuse_corner_keeps_the_profile_closed() {
     assert!((area[0] - want).abs() <= 1e-6 * want, "{area:?}, want {want}");
 }
 
+/// At a 60 degree corner a radius whose tangent point lands on the far end of the shorter side
+/// spends that side only, and the round stays inside the corner.
+#[test]
+fn a_fillet_spending_a_side_of_an_acute_corner_keeps_the_profile_closed() {
+    // Corner at the origin; the sides run along +x and at 60 degrees. Half the corner angle is
+    // 30 degrees, so a radius r puts the tangent points d = r / tan(30) = r sqrt(3) from it.
+    let half = std::f64::consts::FRAC_PI_6;
+    let r = 10.0_f64;
+    let d = r / half.tan();
+    let (la, lb) = (d, 50.0);
+    let (ux, uy) = (0.5_f64, 3.0_f64.sqrt() / 2.0);
+    let a = [la, 0.0];
+    let b = [lb * ux, lb * uy];
+    let mut s = new_sketch();
+    let l = ids(&run(&mut s, "sketch.line", json!({"points": [a, [0.0, 0.0], b, a]}))["curves"]);
+    assert_eq!(l.len(), 3, "{l:?}");
+    let before = profiles(&s)[0];
+    let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": r}));
+    assert_eq!(f["sketch"]["solved"], true, "{f}");
+    let sk = sketch(&s);
+    let (lines, arcs) = non_construction_counts(&sk);
+    assert_eq!((lines, arcs), (2, 1), "the short side is spent: {:?}", line_lengths(&sk));
+    let area = profiles(&s);
+    assert_eq!(area.len(), 1, "{area:?}");
+    // The kite of the two tangent points around the centre, less the sector that stays:
+    // r d - r^2 (pi - 2 half) / 2. An arc flipped to the outside would add area instead.
+    let kite = r * d;
+    let sector = 0.5 * r * r * (std::f64::consts::PI - 2.0 * half);
+    let want = before - (kite - sector);
+    assert!((area[0] - want).abs() <= 1e-6 * want, "{area:?}, want {want}");
+}
+
 /// A radius just past a side is refused, and the message names the largest radius that side allows.
 #[test]
 fn a_fillet_just_past_a_side_names_the_largest_radius() {
