@@ -8895,6 +8895,7 @@ fn live_navigation_shows_the_model_until_pixels_match_the_camera() {
     assert!(!live::has_picture(&h.app), "a held drag shows the model even at the original camera angle");
     h.app.cam.yaw += 0.3;
     assert!(!live::has_picture(&h.app), "navigation is handled after the Live tick; never paint the old angle for that frame");
+    assert!(!live::picking_current(&h.app), "a hidden old-camera capture is still ineligible for picking");
     live::advance(&mut h.app, &h.ctx, 2.0);
     assert!(!live::has_picture(&h.app), "a new request alone has no pixels");
     live::hold_navigation(&mut h.app);
@@ -8909,6 +8910,33 @@ fn live_navigation_shows_the_model_until_pixels_match_the_camera() {
     assert!(live::has_picture(&h.app), "explicit Pause still shows the captured image");
     h.app.run("view.render_live", json!({"paused":false})).unwrap();
     assert!(!live::has_picture(&h.app));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_navigation_uses_the_shaded_preview_with_custom_environment_lighting() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    live::advance(&mut h.app, &h.ctx, 1.0);
+    wait_live_complete(&mut h, 1.3);
+    // Start with a captured image; legacy lighting settings are not valid for a new image job.
+    h.app.render_workspace.view.draft.environment_rotation = 45.0;
+    h.app.render_workspace.view.draft.environment_intensity = 0.5;
+    h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: Some(egui_wgpu::wgpu::TextureFormat::Depth24PlusStencil8),
+        samples: 1,
+        tess: false,
+        oit: false,
+        edges: false,
+    });
+    h.app.render_workspace.host = Some(host_executor(4096, true, 1).unwrap());
+    sync_backend(&mut h.app);
+    h.app.cam.yaw += 0.3;
+    live::hold_navigation(&mut h.app);
+    let rect = h.app.viewport.rect.unwrap();
+    let frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&mut h.app, ui));
+    assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Callback(cb)
+        if cb.callback.downcast_ref::<egui_wgpu::Callback>().and_then(|cb| cb.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>()).is_some())));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

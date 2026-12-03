@@ -3727,11 +3727,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let input_rect = if app.preferences.render_legacy_image_defaults { rect } else { viewport };
     let response = ui.interact(input_rect, ui.scope_id().with("render_preview"), Sense::click_and_drag());
     if !environment::ring_input(app, ui, rect, &response) {
+        let camera_before_input = app.cam;
         let input = crate::navigation::handle(app, ui, input_rect, &response, crate::navigation::NavCaps::RENDER);
-        if app.viewport.trackpad_gesture || (input.mode.is_some() && ui.input(|i| i.pointer.any_down())) {
+        if app.cam != camera_before_input || app.viewport.trackpad_gesture || (input.mode.is_some() && ui.input(|i| i.pointer.any_down())) {
             live::hold_navigation(app);
         }
-        let geometry_current = !live::has_picture(app) || live::picking_current(app);
+        let geometry_current = live::picking_current(app);
         let image_inside = input.inside && input.hover.is_some_and(|point| rect.contains(point));
         // The wheel, the trackpad and the pinch move the view under a pointer that stays
         // where it is: the face under it keeps its highlight while the view moves (#2130).
@@ -3845,7 +3846,9 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         }
         let ppp = ui.ctx().pixels_per_point();
         let setup = &app.render_workspace.view.draft;
+        let framing_preview = image.is_none() && live::waiting_for_picture(app);
         if !feedback
+            && !framing_preview
             && ((app.render_workspace.view.method == ImageMethod::Raster && setup.exposure_ev != 0.0)
                 || setup.environment_rotation != 0.0
                 || setup.environment_intensity != 1.0)

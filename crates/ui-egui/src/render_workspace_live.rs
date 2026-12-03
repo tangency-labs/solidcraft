@@ -588,10 +588,16 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, rect: Rect) {
 pub(crate) fn has_picture(app: &SolveApp) -> bool {
     let state = &app.render_workspace.live;
     enabled(app)
-        && state
-            .picture
-            .as_ref()
-            .is_some_and(|picture| app.render_workspace.view.live_paused || (state.held_camera != Some(app.cam) && picture.camera == app.cam))
+        && state.picture.as_ref().is_some_and(|picture| {
+            // Outside a navigation gesture, keep the last observed request on screen until
+            // the next tick observes the camera change. Picking still checks the camera now.
+            app.render_workspace.view.live_paused
+                || (state.held_camera.is_none() && (picture.generation == state.generation || picture.camera == app.cam))
+        })
+}
+/// The model on the Live canvas is a framing aid until the renderer supplies the lighting.
+pub(super) fn waiting_for_picture(app: &SolveApp) -> bool {
+    enabled(app) && !app.render_workspace.view.live_paused && !has_picture(app)
 }
 /// Describe the image that is actually painted, including a retained previous capture.
 /// The selected draft method cannot rename pixels produced by another executor.
