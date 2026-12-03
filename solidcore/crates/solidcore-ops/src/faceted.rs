@@ -8,6 +8,8 @@
 //! to its requested accuracy, at a cost that grows with the faces' count: seconds for a mesh of
 //! a few thousand facets, which Convert Mesh rebuilds as such a body.
 
+use std::fmt::Write as _;
+
 use solidcore::geom::assert_array::AssertReport;
 use solidcore::math::Point3;
 use solidcore::query::poly::{PolyBrep, PolyEdgeId};
@@ -24,16 +26,17 @@ use crate::session;
 pub fn format_validity_failure(body: &solidcore::Brep, report: &AssertReport) -> String {
     let mut message = format!("{}: {}", report.name, report.format_log_message());
     if let Some(face) = reported_face(report) {
-        message.push_str(&format!(" (rebuilt face {}", u64::from(face.index()) + 1));
+        let _ = write!(message, " (rebuilt face {}", u64::from(face.index()) + 1);
         if let Some(point) = face::p4::vertices(body, face, None, false, None)
             .ok()
             .and_then(|vertices| vertices.first().copied())
             .and_then(|vertex| vertex::point(body, vertex).ok())
         {
-            message.push_str(&format!(
+            let _ = write!(
+                message,
                 ", boundary vertex ({:.6}, {:.6}, {:.6}) mm",
                 point.x, point.y, point.z
-            ));
+            );
         }
         message.push(')');
     }
