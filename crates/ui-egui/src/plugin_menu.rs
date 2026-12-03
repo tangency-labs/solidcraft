@@ -3313,7 +3313,14 @@ fn body(
                     let before = input.clone();
                     let mut row_edited = false;
                     let tip = field.tip.clone();
-                    ui.add_enabled_ui(field.enabled, |ui| {
+                    // The row's ids come from the field, not from the lines drawn above it: the
+                    // preview error coming or going used to give every field below new ids, and
+                    // the field being typed in or dragged lost the keyboard or the drag.
+                    let scope = egui::UiBuilder::new().scope_id(egui::Id::unique(("plugin_dialog_field", id, &field.key)));
+                    ui.scope_builder(scope, |ui| {
+                        if !field.enabled {
+                            ui.disable();
+                        }
                         let mut row = |ui: &mut egui::Ui| {
                             if let Input::Selection(items) = input {
                                 let slot = picker.as_ref().and_then(|_| dialog.picker_fields.iter().position(|key| key == &field.key));
