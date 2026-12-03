@@ -193,7 +193,6 @@ fn shell_open_faces(b: &Body, sb: &Brep, order: Option<&Order>, open: &[Vec3]) -
 
 /// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the selected faces.
 pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
-    b.require_brep("shell")?;
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
@@ -510,26 +509,36 @@ fn faces_under(b: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
     Ok(out)
 }
 
-/// One point on each face `faces` of `b`: its largest triangle's centroid dropped onto the face, as
-/// SMLib takes the nearest face and a chord's centroid can be nearer a neighbour (#21721).
+/// A point inside each face `faces` of `b`, on the face itself: SMLib's own
+/// (`SmFace::CalculateAnInternalPoint`), as SMLib takes the face nearest each point (#21721).
 fn face_points(b: &Body, faces: &[usize]) -> Result<Vec<Vec3>> {
-    let chord = (b.size() * 1e-3).max(1e-3);
-    let mesh = b.mesh(&crate::MeshTolerance::chord(chord))?;
+    let (sb, order) = smlib_body_ordered(b)?;
+    let inside: Vec<Vec3> = sb
+        .face_points()
+        .map_err(|e| failed("offset faces", "a point inside each face", e))?
+        .into_iter()
+        .map(|p| Vec3::new(p[0], p[1], p[2]))
+        .collect();
+    let reach = exact_pick_reach(b);
     faces
         .iter()
-        .map(|f| {
-            mesh.triangles
-                .iter()
-                .zip(&mesh.tri_face)
-                .filter(|(_, t)| **t as usize == *f)
-                .filter_map(|(t, _)| mesh.tri(t))
-                .max_by(|x, y| area(x).total_cmp(&area(y)))
-                .map(|[p, q, s]| (p + q + s) * (1.0 / 3.0))
-                .ok_or_else(|| KernelError::Failed(format!("offset faces: face {f} has no triangles")))
-                .and_then(|c| {
-                    b.point_lies_on_face(*f, c, 2.0 * chord)?
-                        .ok_or_else(|| KernelError::Failed(format!("offset faces: no point of face {f} near its largest triangle")))
-                })
+        .map(|&f| {
+            let at = match &order {
+                Some(o) if o.faces.is_empty() => inside.get(f).copied(),
+                Some(o) => o.faces.iter().position(|c| *c == f).and_then(|i| inside.get(i).copied()),
+                // Numbered apart from its record: the point that lies on face `f`.
+                None => {
+                    let mut found = None;
+                    for p in &inside {
+                        if b.face_within(*p, reach)? == Some(f) {
+                            found = Some(*p);
+                            break;
+                        }
+                    }
+                    found
+                }
+            };
+            at.ok_or_else(|| KernelError::Failed(format!("offset faces: face {f} has no point inside it")))
         })
         .collect()
 }
