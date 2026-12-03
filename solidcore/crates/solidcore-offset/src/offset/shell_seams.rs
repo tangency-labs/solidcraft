@@ -80,6 +80,7 @@
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::is_zero;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -403,32 +404,45 @@ fn placement_with(
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return leave(Leave::NotAClosedCone);
     };
-    let rev = match surface.kind() {
-        SurfaceKind::Cone(c) if !matches!(clearance, Clearance::TorusRims(_)) => c.rev(),
+    let (rev, allow_open_rev) = match surface.kind() {
+        SurfaceKind::Cone(c) if !matches!(clearance, Clearance::TorusRims(_)) => (c.rev(), false),
+        SurfaceKind::SurfOfRevolution(r) if clearance == Clearance::Features => {
+            (r.as_ref(), r.anal_uv_domain.u_interval().length() > 180.0)
+        }
+        SurfaceKind::SurfOfRevolution(r)
+            if matches!(clearance, Clearance::TorusRims(_))
+                && r.anal_uv_domain.u_interval().length() <= 180.0 =>
+        {
+            (r.as_ref(), true)
+        }
         SurfaceKind::Torus(t)
             if matches!(clearance, Clearance::TorusRims(_))
                 && t.major_radius() > t.minor_radius() =>
         {
-            t.base()
+            (t.base(), false)
         }
         _ => return leave(Leave::NotAClosedCone),
     };
-    if rev.anal_uv_domain.u_interval().length() < 360.0 {
+    let u_ivl = rev.anal_uv_domain.u_interval();
+    let was_open_rev = u_ivl.length() < 360.0;
+    if was_open_rev && !allow_open_rev {
         return leave(Leave::NotAClosedCone);
     }
+    let seam_min = if was_open_rev { 0.0 } else { u_ivl.min() };
     let position = *rev.position();
     let sweep = if rev.swap_uv() {
         SurfParamType::V
     } else {
         SurfParamType::U
     };
-    let surface = surface.clone();
+    let mut surface = surface.clone();
     let Some(fu) = face2::upward_faceuse(b, f)? else {
         return leave(Leave::NotABand);
     };
     let mut seam: Option<EdgeId> = None;
     let mut windows: Vec<(f64, f64)> = Vec::new();
     let mut rim = false;
+    let mut loop_edges: Vec<(Vec<EdgeId>, Vec<EdgeId>)> = Vec::new();
     for lu in b.faceuse(fu)?.loopuses.clone() {
         let mut edges: Vec<EdgeId> = Vec::new();
         let mut seams = Vec::new();
@@ -457,65 +471,92 @@ fn placement_with(
                 seams.push(e);
             }
         }
-        if seams.is_empty() {
-            // an inner loop: the angles it covers
-            match covered(k, b, &position, &edges)? {
-                Ok(w) => windows.push(w),
-                Err(why) => return leave(why),
-            }
-            continue;
-        }
-        // the seam's loop: seams, closed rims, and rims a feature breaks (a notch cut into
-        // the rim). The rim's pieces lie on one parallel (a circle about the axis) and only
-        // run along the rim; every other edge is the feature's, and it and its vertices are
-        // windows the seam keeps clear of, as an inner loop is, a seam's end on the feature
-        // included (module docs: a seam's end on a notch's dip, its offset just above the
-        // notch's offset floor, breaks the merge of the offset faces).
-        let mut ends: Vec<VertexId> = Vec::new();
-        for &e in &seams {
-            let (s, z) = edge::start_end_vertices(b, e)?;
-            let (Some(s), Some(z)) = (s, z) else {
-                return leave(Leave::NotABand);
-            };
-            ends.extend([s, z]);
-        }
-        for &e in &edges {
-            if seams.contains(&e) {
+        seam = seam.or_else(|| seams.first().copied());
+        loop_edges.push((edges, seams));
+    }
+    let now = if let Some(seam) = seam {
+        for (edges, seams) in loop_edges {
+            if seams.is_empty() {
+                // an inner loop: the angles it covers
+                match covered(k, b, &position, &edges)? {
+                    Ok(w) => windows.push(w),
+                    Err(why) => return leave(why),
+                }
                 continue;
             }
-            let (s, z) = edge::start_end_vertices(b, e)?;
-            let (Some(s), Some(z)) = (s, z) else {
-                return leave(Leave::NotABand);
-            };
-            if s == z {
-                continue;
+            // the seam's loop: seams, closed rims, and rims a feature breaks (a notch cut into
+            // the rim). The rim's pieces lie on one parallel (a circle about the axis) and only
+            // run along the rim; every other edge is the feature's, and it and its vertices are
+            // windows the seam keeps clear of, as an inner loop is, a seam's end on the feature
+            // included (module docs: a seam's end on a notch's dip, its offset just above the
+            // notch's offset floor, breaks the merge of the offset faces).
+            let mut ends: Vec<VertexId> = Vec::new();
+            for &e in &seams {
+                let (s, z) = edge::start_end_vertices(b, e)?;
+                let (Some(s), Some(z)) = (s, z) else {
+                    return leave(Leave::NotABand);
+                };
+                ends.extend([s, z]);
             }
-            if clearance == Clearance::Holes {
-                return leave(Leave::NotABand);
-            }
-            match on_a_parallel(k, b, &position, e)? {
-                Some(true) => continue,
-                Some(false) => {}
-                None => return leave(Leave::LoopNotEnclosed),
-            }
-            rim = true;
-            for v in [s, z] {
-                if ends.contains(&v) {
+            for &e in &edges {
+                if seams.contains(&e) {
                     continue;
                 }
-                let Some(a) = angle_about(&position, b.vertex(v)?.point) else {
-                    return leave(Leave::LoopNotEnclosed);
+                let (s, z) = edge::start_end_vertices(b, e)?;
+                let (Some(s), Some(z)) = (s, z) else {
+                    return leave(Leave::NotABand);
                 };
-                windows.push((a, 0.0));
-            }
-            match covered_in_pieces(k, b, &position, e)? {
-                Ok(w) => windows.extend(w),
-                Err(why) => return leave(why),
+                if s == z {
+                    continue;
+                }
+                if clearance == Clearance::Holes {
+                    return leave(Leave::NotABand);
+                }
+                match on_a_parallel(k, b, &position, e)? {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => return leave(Leave::LoopNotEnclosed),
+                }
+                rim = true;
+                for v in [s, z] {
+                    if ends.contains(&v) {
+                        continue;
+                    }
+                    let Some(a) = angle_about(&position, b.vertex(v)?.point) else {
+                        return leave(Leave::LoopNotEnclosed);
+                    };
+                    windows.push((a, 0.0));
+                }
+                match covered_in_pieces(k, b, &position, e)? {
+                    Ok(w) => windows.extend(w),
+                    Err(why) => return leave(why),
+                }
             }
         }
-        seam = seam.or_else(|| seams.first().copied());
-    }
-    let Some(seam) = seam else {
+        let Some(from) = edge::start_end_vertices(b, seam)?.0 else {
+            return leave(Leave::NotABand);
+        };
+        let Some(now) = angle_about(&position, b.vertex(from)?.point) else {
+            return leave(Leave::NotABand);
+        };
+        now
+    } else if clearance != Clearance::Holes {
+        // An open-arc (non-band) face on a closed periodic cone/cylinder/ring-torus: it has no
+        // seam edge, but one of its boundary edges can lie on or near the surface's 0°/360° seam
+        // and cross it when offset inward (e.g. a 270° corner lobe whose concave box-wall edge
+        // sits on u = 0°). Turning the surface's seam into the middle of the unused angular gap
+        // keeps the offset clear of the seam without creating a seam edge on the face.
+        for (edges, _) in loop_edges {
+            for e in edges {
+                match covered_in_pieces(k, b, &position, e)? {
+                    Ok(w) => windows.extend(w),
+                    Err(why) => return leave(why),
+                }
+            }
+        }
+        rim = true;
+        seam_min.to_radians().rem_euclid(TURN)
+    } else {
         return leave(Leave::NotABand);
     };
     if windows.is_empty() || (matches!(clearance, Clearance::TorusRims(_)) && !rim) {
@@ -524,23 +565,28 @@ fn placement_with(
     let Some(gap) = widest_gap(&mut windows) else {
         return leave(Leave::NoGap);
     };
-    let Some(from) = edge::start_end_vertices(b, seam)?.0 else {
-        return leave(Leave::NotABand);
-    };
-    let Some(now) = angle_about(&position, b.vertex(from)?.point) else {
-        return leave(Leave::NotABand);
-    };
+    if was_open_rev {
+        if let SurfaceKind::SurfOfRevolution(r) = surface.kind_mut() {
+            let v_ivl = r.anal_uv_domain.v_interval();
+            let full = Extent2d::from_bounds(0.0, v_ivl.min(), 360.0, v_ivl.max());
+            r.adjust_step_uv_domain(k, &full)?;
+        }
+    }
     // Prefer the middle of the clear gap. Only if another torus would have that chart,
     // try the middle of either half of the same gap, still outside every feature window.
     for (i, fraction) in [0.5, 0.25, 0.75].into_iter().enumerate() {
         let by = (gap.0 + fraction * gap.1 - now).rem_euclid(TURN);
-        if by.min(TURN - by) <= 1.0e-3 * TURN {
-            if i == 0 {
+        let placed = if by.min(TURN - by) <= 1.0e-3 * TURN {
+            if was_open_rev && i == 0 {
+                surface.clone()
+            } else if i == 0 {
                 return leave(Leave::AlreadyClear);
+            } else {
+                continue;
             }
-            continue;
-        }
-        let placed = turned_by(k, &surface, &position, by)?;
+        } else {
+            turned_by(k, &surface, &position, by)?
+        };
         if matches!((clearance, placed.kind()), (Clearance::TorusRims(wall), SurfaceKind::Torus(t))
             if torus_chart_in_use(k, b, f, t, wall)?)
         {
@@ -837,5 +883,63 @@ mod tests {
         let not_restored = seams_back(&mut k, &mut b, &cleared.turned).unwrap();
         assert!(not_restored.is_empty(), "{not_restored:?}");
         assert!(on_cone(&b, side, &input));
+    }
+
+    /// SolidCraft #14376: a 270° corner cylinder lobe at `(-15, +15)` has no seam edge, yet its
+    /// concave box-wall boundary sits right on `u = 0°/360°`. `Clearance::Holes` leaves it alone,
+    /// while `Clearance::Features` turns its seam into the middle of the unused 90° quadrant
+    /// (315°), after which it reports `AlreadyClear` and `seams_back` restores the original chart.
+    #[test]
+    fn an_open_arc_corner_cylinder_turns_its_seam_into_the_unused_gap() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let box_body = create_box(&mut k, Point3::new(-15.0, -15.0, 0.0), 30.0, 30.0, 12.0).unwrap();
+        let lobe = create_cylinder(&mut k, Point3::new(-15.0, 15.0, 0.0), 5.0, 6.0).unwrap();
+        let mut part = boolean_union(&mut k, box_body, lobe).unwrap();
+        part.refresh_cached_topology();
+
+        let cyl_face = bp1::faces(&part, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| on_cylinder(&part, f, 5.0))
+            .unwrap();
+        let input = part.face(cyl_face).unwrap().surface.clone().unwrap();
+
+        // Holes-only clearance leaves a seam-less open-arc face untouched.
+        let holes = seams_clear_of_loops(&mut k, &mut part, &[], Clearance::Holes).unwrap();
+        assert!(holes.turned.is_empty());
+        assert!(on_cone(&part, cyl_face, &input));
+
+        // Feature clearance turns its seam into the unused 90° quadrant (around 315°).
+        let cleared = seams_clear_of_loops(&mut k, &mut part, &[], Clearance::Features).unwrap();
+        assert_eq!(cleared.turned.len(), 1);
+        assert!(cleared.not_cleared.is_empty(), "{:?}", cleared.not_cleared);
+        assert!(!on_cone(&part, cyl_face, &input));
+        let Some(SurfaceKind::Cone(turned)) = part
+            .face(cyl_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .map(Surface::kind)
+        else {
+            panic!("expected cone after turn");
+        };
+        let x = turned.rev().position().x_axis();
+        let angle = x.y.atan2(x.x).rem_euclid(2.0 * crate::math::PI);
+        let want = 1.75 * crate::math::PI; // 315°
+        assert!(
+            (angle - want).abs() < 1e-3,
+            "turned seam angle {angle} vs expected {want}"
+        );
+        assert!(matches!(
+            placement(&k, &mut part, cyl_face).unwrap(),
+            Placement::Leave(Leave::AlreadyClear)
+        ));
+
+        let not_restored = seams_back(&mut k, &mut part, &cleared.turned).unwrap();
+        assert!(not_restored.is_empty(), "{not_restored:?}");
+        assert!(on_cone(&part, cyl_face, &input));
     }
 }
