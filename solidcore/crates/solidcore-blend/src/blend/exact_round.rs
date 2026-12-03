@@ -717,13 +717,13 @@ impl CornerFace {
                 Some(0.5 * (lo + hi))
             };
             // the side's parameter at each span's ends, and each span's linear fractional map
-            let mut at = Vec::with_capacity(spans + 1);
+            let mut at = Vec::new();
             at.push(if same_point(s0, start, size) {
                 0.0
             } else {
                 1.0
             });
-            let mut ratios = Vec::with_capacity(spans);
+            let mut ratios = Vec::new();
             for i in 0..spans {
                 let h = span(i)?;
                 let p_end = if i + 1 == spans {
@@ -756,7 +756,7 @@ impl CornerFace {
             };
             // weights: w0 = 1, each next its span's ratio times the one before
             let mut w = 1.0;
-            let mut homogeneous = Vec::with_capacity(spans + 1);
+            let mut homogeneous = Vec::new();
             for (i, &p) in at.iter().enumerate() {
                 if i > 0 {
                     w *= *ratios.get(i - 1)?;
