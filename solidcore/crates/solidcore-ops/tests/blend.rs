@@ -8977,6 +8977,71 @@ fn a_round_where_a_sphere_meets_a_face_through_its_poles_builds() {
     }
 }
 
+/// What a chamfer `d` of the rim of a sphere of radius `r` centred on a plate's face adds as a
+/// nub (or takes off as a socket), measured along both faces, by Pappus about the axis square
+/// to the face. In a half-plane through that axis (rho along the face, the edge at
+/// E = (r, 0)) the chamfer's line runs from F1 = (r + d, 0) on the face to F2 = (r cos t,
+/// r sin t), t = d / r round the sphere; the section is the triangle E F1 F2 less the circle's
+/// segment between E and F2, which the sphere already holds. Its moment about the axis is the
+/// triangle's area times its centroid's rho, (r + r + d + r cos t) / 3, less the segment's,
+/// the sector's r^3 sin t / 3 less the triangle O E F2's (r^2 sin t / 2) (r + r cos t) / 3:
+/// r^3 sin t (1 - cos t) / 6. A socket mirrors the section across the face.
+fn sphere_on_plane_chamfer(r: f64, d: f64) -> f64 {
+    let t = d / r;
+    let (s, c) = det::sin_cos(t);
+    let triangle = 0.5 * d * r * s * (2.0 * r + d + r * c) / 3.0;
+    let segment = r * r * r * s * (1.0 - c) / 6.0;
+    2.0 * PI * (triangle - segment)
+}
+
+/// A chamfer of a sphere's rim where the sphere is centred on a plate's face through its
+/// poles (square to x or y), as a nub and as a socket: the rim is split at the poles, so every
+/// edge of it ends at one, where the sphere's parameters pinch and the edge's binormal on the
+/// sphere is found by stepping off the vertex. Its chamfer is still measured along the faces
+/// (the face square to the sphere's turn about the face's normal, an exact section) and builds
+/// one valid solid that adds or takes off the closed form ([`sphere_on_plane_chamfer`]) of the
+/// whole rim, which no end of an edge at a pole changes.
+#[test]
+fn a_chamfer_of_a_rim_through_a_spheres_poles_is_measured_along_the_sphere() {
+    all_fixes();
+    let (r, d) = (10.0, 1.0);
+    let ring = sphere_on_plane_chamfer(r, d);
+    for axis in [0, 1] {
+        for (op, side) in NUB_AND_SOCKET {
+            let case = format!("face square to axis {axis}, plate on {side}, {op:?}");
+            let b = sphere_on_plate(r, axis, side, &[], op);
+            let edges = circle_edges(&b, r, axis, |_| true);
+            assert!(edges.len() > 1, "{case}: the rim is not split at the poles");
+            let before = b.volume(RIM_VOLUME_ACCURACY).unwrap();
+            blend(
+                &b,
+                Blend::Chamfer,
+                &edges,
+                &vec![d; edges.len()],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{case}: the chamfer does not build: {e:?}"));
+            assert!(b.is_manifold_solid().unwrap(), "{case}");
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let after = b.volume(RIM_VOLUME_ACCURACY).unwrap();
+            let want = if op == solidcore_ops::BooleanOp::Union {
+                ring
+            } else {
+                -ring
+            };
+            // to 1e-8 of the change: the six cases come within 2e-9 of it, though not all
+            // within the integration's 1e-12
+            assert!(
+                (after - before - want).abs() <= 1e-8 * want.abs(),
+                "{case}: the volume changed by {}, not {want}",
+                after - before
+            );
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#21941: one edge of a sphere's rim rounded alone, where the sphere
 /// is centred on a plate's face square to x or y, as a nub or a socket. The rim is split at the
 /// poles and where it crosses the sphere's seam, so each edge is a quarter or a half of it, and
