@@ -23,6 +23,7 @@ pub mod crash;
 mod crash_symbols;
 pub mod drawing_balloon_paper;
 pub mod drawing_dimension_paper;
+pub mod drawing_hardware_callout;
 pub mod drawing_note_paper;
 pub mod drawing_picture;
 pub mod drawing_pictures;
@@ -3478,6 +3479,7 @@ impl Session {
 
     /// Variant of [`Session::settle_value_edit`] that returns the joint solver report from the refresh.
     pub(crate) fn settle_value_edit_with_joints(&mut self, solved_before: &SketchValues) -> Result<Option<solidcraft_doc::joints::Solution>> {
+        let before = self.active_sketch.zip(self.doc.marker).map(|_| self.model.state());
         // The solved geometry each sketch had before the edit, for the shrink/fling checks
         // after the refresh below (the same checks `settle` runs on an edit's own solve).
         let solved_geometry: std::collections::BTreeMap<u64, solidcraft_sketch::Sketch> =
@@ -3592,7 +3594,50 @@ impl Session {
             self.forget_dirty_answer();
             self.model.adopt_solved_sketches(Arc::make_mut(&mut self.doc));
         }
+        if let Some(before) = before {
+            self.keep_legacy_extrude_profiles(&before);
+        }
         Ok(solved)
+    }
+
+    /// A dimension edit can renumber the regions of the open sketch. Preserve old Extrude
+    /// selections when the sides of their curves identify the same picks in both solves.
+    /// Only update extrudes after the marker, which will evaluate when the sketch closes.
+    fn keep_legacy_extrude_profiles(&mut self, before: &ModelState) {
+        use solidcraft_doc::{FeatureKind, ProfileSel, capture_profile_selection, profile_selection_indices};
+
+        let Some((sketch, marker)) = self.active_sketch.zip(self.doc.marker) else { return };
+        let after = self.model.state();
+        let (Some(before), Some(after)) = (before.sketch(sketch), after.sketch(sketch)) else { return };
+        if !before.report.keeps_orientation() || !after.report.keeps_orientation() || own_values(&before.sketch) == own_values(&after.sketch) {
+            return;
+        }
+        let picks: Vec<_> = self
+            .doc
+            .features
+            .iter()
+            .skip(marker)
+            .filter_map(|feature| {
+                let FeatureKind::Extrude { sketch: source, profiles: ProfileSel::Indices { indices }, .. } = &feature.kind else { return None };
+                // The reported regression covers multiple picks. Single picks can also renumber and need separate coverage.
+                if source.0 != sketch || indices.len() < 2 || feature.suppressed {
+                    return None;
+                }
+                let selection = capture_profile_selection(before, indices).ok()?;
+                if !matches!(selection, ProfileSel::SidedCurves { .. }) {
+                    return None;
+                }
+                let new_indices = profile_selection_indices(after, &selection).ok()?;
+                (new_indices.len() == indices.len() && new_indices.as_slice() != indices.as_slice()).then_some((feature.id, selection))
+            })
+            .collect();
+        for (id, selection) in picks {
+            if let Some(feature) = self.doc_mut().feature_mut(id)
+                && let FeatureKind::Extrude { profiles, .. } = &mut feature.kind
+            {
+                *profiles = selection;
+            }
+        }
     }
 
     /// Install the host's validated live view registry without orphaning the current edit.
@@ -3851,6 +3896,10 @@ impl Session {
             }
             e => e,
         });
+        // A sketch nobody edits keeps no group open, however its edit ended: in the same step.
+        if outermost && r.is_ok() && self.replacements == replacements {
+            cmd::close_unedited(self);
+        }
         // A value typed as `name = expression` defines the user parameter `name` (#4071), in the
         // same undo step; a refused definition fails the command, which leaves the design as it was.
         let r = match r {
@@ -4304,6 +4353,8 @@ impl Session {
         }
         self.clear_selection();
         self.prune_sheet_sketch_edit();
+        // A sketch nobody edits now keeps no group open.
+        cmd::close_unedited(self);
         if self.render_only_change(&before) {
             self.refresh_render(&before.doc);
         } else if self.visibility_only_change(&before) {

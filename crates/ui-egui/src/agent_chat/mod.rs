@@ -249,6 +249,16 @@ pub struct Pill {
     pub context: Context,
 }
 
+/// A quoted excerpt from an Assistant reply, kept beside the composer or on a sent/queued
+/// message so the box and transcript show a compact pill while hover and sending carry the full
+/// quoted text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotePill {
+    pub id: u32,
+    pub label: String,
+    pub full_text: String,
+}
+
 /// The viewer: the pictures of one message, and the one shown.
 #[derive(Clone, Debug)]
 pub struct Gallery {
@@ -298,6 +308,8 @@ pub enum Item {
         context: Context,
         /// The names of the files that went with it.
         files: Vec<String>,
+        /// Quoted passages from Assistant replies referenced by quote pills in `text`.
+        quotes: Vec<QuotePill>,
     },
     Agent {
         thought: bool,
@@ -437,16 +449,33 @@ pub struct Pending {
     pub context: Context,
     /// The files attached to it (they go with it).
     pub files: Vec<attach::Attachment>,
+    /// Quoted passages from Assistant replies referenced by quote pills in `text`.
+    pub quotes: Vec<QuotePill>,
 }
 
 impl Pending {
     /// After its text was edited: the marks that still stand for a group are numbered 1, 2, 3 again,
     /// a mark of no group is plain text, and the picks of a mark that was taken out are dropped, as
-    /// in the message box.
+    /// in the message box. Quote pills follow the same rule.
     fn regroup(&mut self) {
         let (text, order) = pills::renumber(&self.text, &self.context.groups);
         self.text = text;
         self.context = std::mem::take(&mut self.context).regrouped(&order);
+        let old_quotes = std::mem::take(&mut self.quotes);
+        let known: Vec<(u32, String)> = old_quotes.iter().map(|q| (q.id, q.label.clone())).collect();
+        let (text, quote_order) = pills::renumber_quotes(&self.text, &known);
+        self.text = text;
+        self.quotes = quote_order
+            .into_iter()
+            .enumerate()
+            .filter_map(|(n, old)| {
+                old_quotes.iter().find(|q| q.id == old).map(|q| QuotePill {
+                    id: u32::try_from(n + 1).unwrap_or(u32::MAX),
+                    label: q.label.clone(),
+                    full_text: q.full_text.clone(),
+                })
+            })
+            .collect();
     }
 }
 
@@ -574,6 +603,13 @@ pub struct AgentChat {
     pub pills: Vec<Pill>,
     /// The number the next pill gets.
     next_pill: u32,
+    /// Quoted excerpts from Assistant replies for the next message, each marked in `input`.
+    pub quotes: Vec<QuotePill>,
+    /// The number the next quote pill gets.
+    next_quote: u32,
+    /// Transient UI state for the floating Quote button over selected Assistant reply text.
+    #[cfg(not(target_arch = "wasm32"))]
+    quote_anchor: panel::QuoteAnchor,
     /// Where in the box (character) the pick being made goes; the end when unknown.
     pick_at: Option<usize>,
     /// Put the caret here (character) in the box on the next frame.
@@ -821,6 +857,11 @@ impl AgentChat {
         }
         // Hit regions must be measured again for the incoming conversation.
         self.panel_rect = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.quote_anchor.clear();
+            other.quote_anchor.clear();
+        }
         self.keyboard_owned = false;
         self.all_selected = false;
         self.drop_rect = None;
@@ -1942,8 +1983,8 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
         if let Some(at) = at.filter(|&at| matches!(chat.items.get(at), Some(Item::User { .. }))) {
             chat.remove_item(at);
         }
-        // The text already carries the selection, so there is no context to show again.
-        chat.pending.insert(0, Pending { text, image, context: Context::default(), files });
+        // The text already carries the selection and quotes, so there is no context to show again.
+        chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new() });
     }
     if !chat.pending.is_empty() {
         chat.stopped = true;
@@ -2314,6 +2355,108 @@ fn place_pills(chat: &mut AgentChat, text: String) -> (String, Context) {
     (text, context)
 }
 
+/// Insert a quoted excerpt from an Assistant reply at the start of the composer as a compact
+/// quote pill, clear any active label selection, and focus the composer so the user can type
+/// immediately after it.
+pub fn quote_selection(app: &mut SolveApp, ctx: &egui::Context, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+    let chat = &mut app.agent_chat;
+    #[cfg(not(target_arch = "wasm32"))]
+    chat.quote_anchor.clear();
+    chat.next_quote = chat.next_quote.max(chat.quotes.iter().map(|q| q.id).max().unwrap_or(0)) + 1;
+    let id = chat.next_quote;
+    let label = pills::quote_label(trimmed);
+    let known: Vec<u32> = chat.quotes.iter().map(|q| q.id).collect();
+    let at = pills::leading_quote_insert_pos(&chat.input, &known);
+    let marker = pills::quote_marker(id, &label);
+    chat.caret_to = Some(pills::insert(&mut chat.input, at, &marker));
+    chat.input_chars = chat.input.chars().count();
+    chat.quotes.push(QuotePill { id, label, full_text: trimmed.to_string() });
+    #[cfg(not(target_arch = "wasm32"))]
+    ctx.memory_mut(|m| m.request_focus(panel::input_id()));
+    ctx.request_repaint();
+}
+
+/// The quote pills still in `text`, renumbered 1, 2, 3 in reading order, and their corresponding
+/// [`QuotePill`] records. Deleted quote pills are dropped; markers still in `chat.input` stay.
+fn place_quotes(chat: &mut AgentChat, text: String) -> (String, Vec<QuotePill>) {
+    let quotes = std::mem::take(&mut chat.quotes);
+    let known: Vec<(u32, String)> = quotes.iter().map(|q| (q.id, q.label.clone())).collect();
+    let (text, order) = pills::renumber_quotes(&text, &known);
+    let kept: Vec<QuotePill> = order
+        .into_iter()
+        .enumerate()
+        .filter_map(|(n, old)| {
+            quotes.iter().find(|q| q.id == old).map(|q| QuotePill {
+                id: u32::try_from(n + 1).unwrap_or(u32::MAX),
+                label: q.label.clone(),
+                full_text: q.full_text.clone(),
+            })
+        })
+        .collect();
+    let in_box = pills::quote_spans(&chat.input);
+    chat.quotes = quotes.into_iter().filter(|q| in_box.iter().any(|s| s.id == q.id)).collect();
+    (text, kept)
+}
+
+fn blockquote(full_text: &str) -> String {
+    full_text.trim().lines().map(|line| if line.trim().is_empty() { ">".to_string() } else { format!("> {line}") }).collect::<Vec<_>>().join("\n")
+}
+
+/// Expand quote pills in `text` into Markdown blockquotes for the backend prompt while leaving
+/// selection pill markers (`«n: …»`) intact for [`context::with_context`].
+pub(super) fn format_prompt_with_quotes(text: &str, quotes: &[QuotePill]) -> String {
+    if quotes.is_empty() {
+        return text.to_string();
+    }
+    let spans: Vec<(pills::Span, &QuotePill)> =
+        pills::quote_spans(text).into_iter().filter_map(|span| quotes.iter().find(|q| q.id == span.id).map(|q| (span, q))).collect();
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut cursor = 0;
+    let mut all_leading = true;
+    for (span, _) in &spans {
+        if chars.get(cursor..span.start).is_none_or(|slice| slice.iter().any(|c| !c.is_whitespace())) {
+            all_leading = false;
+            break;
+        }
+        cursor = span.end;
+    }
+    if all_leading {
+        let blockquotes = spans.iter().map(|(_, q)| blockquote(&q.full_text)).collect::<Vec<_>>().join("\n\n");
+        let rest: String = chars.get(cursor..).unwrap_or_default().iter().collect();
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return blockquotes;
+        }
+        return format!("{blockquotes}\n\n{rest}");
+    }
+    let mut blockquotes = Vec::with_capacity(spans.len());
+    let mut body = String::new();
+    let mut at = 0;
+    for (span, q) in &spans {
+        body.extend(chars.get(at..span.start).unwrap_or_default());
+        body.push_str(&format!("[Quote {}]", q.id));
+        let bq = blockquote(&q.full_text);
+        if spans.len() > 1 {
+            blockquotes.push(format!("> [{}]\n{bq}", q.id));
+        } else {
+            blockquotes.push(bq);
+        }
+        at = span.end;
+    }
+    body.extend(chars.get(at..).unwrap_or_default());
+    let blockquotes = blockquotes.join("\n\n");
+    let body = body.trim();
+    if body.is_empty() { blockquotes } else { format!("{blockquotes}\n\n{body}") }
+}
+
 /// Send what the user typed: now if the agent is ready, queued behind the running message if it
 /// is working, else once it is ready (starting it if needed).
 pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
@@ -2344,6 +2487,7 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     // The selection is read now, when the user sends, not when a queued message finally goes.
     // What was picked goes first, then what is selected (without what was picked twice).
     let (text, mut context) = place_pills(&mut app.agent_chat, text);
+    let (text, quotes) = place_quotes(&mut app.agent_chat, text);
     if *app.agent_chat.attach_selection {
         let mut selected = context::describe_selection(&mut app.session);
         // A pick that is also selected stays one item, under its pill, marked as attached too.
@@ -2358,22 +2502,32 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     if app.agent_chat.state() == State::Busy {
         let chat = &mut app.agent_chat;
         let files = std::mem::take(&mut chat.attachments);
-        chat.pending.push(Pending { text, image, context, files });
+        chat.pending.push(Pending { text, image, context, files, quotes });
         return;
     }
     let files = std::mem::take(&mut app.agent_chat.attachments);
     // Messages left waiting by Stop go first, in one prompt with this one.
     if !app.agent_chat.pending.is_empty() {
-        app.agent_chat.pending.push(Pending { text, image, context, files });
+        app.agent_chat.pending.push(Pending { text, image, context, files, quotes });
         send_queue(app, ctx, false);
         return;
     }
-    submit(app, ctx, text, image, context, files, false);
+    submit(app, ctx, text, image, context, files, quotes, false);
 }
 
 /// Put `text` in the conversation and send it with its files (`interrupted`: the agent is told it
 /// cut in on its previous step).
-fn submit(app: &mut SolveApp, ctx: &egui::Context, text: String, image: bool, context: Context, files: Vec<attach::Attachment>, interrupted: bool) {
+#[allow(clippy::too_many_arguments)]
+fn submit(
+    app: &mut SolveApp,
+    ctx: &egui::Context,
+    text: String,
+    image: bool,
+    context: Context,
+    files: Vec<attach::Attachment>,
+    quotes: Vec<QuotePill>,
+    interrupted: bool,
+) {
     // Attached pictures show as thumbnails with the viewer, as the view's picture does; the other
     // files are listed by name.
     let pictures = files
@@ -2389,12 +2543,15 @@ fn submit(app: &mut SolveApp, ctx: &egui::Context, text: String, image: bool, co
         pictures,
         context: context.clone(),
         files: files.iter().filter(|f| !f.is_picture()).map(|f| f.name.clone()).collect(),
+        quotes: quotes.clone(),
     });
     app.agent_chat.chips_version += 1;
     // The message's place in the conversation: its picture is kept there when it is taken.
     let at = app.agent_chat.items.len().checked_sub(1);
-    // The agent gets the selection as text after the message; the conversation shows chips.
-    let text = context::with_context(&text, &context);
+    // The agent gets the quoted text as blockquotes and the selection as text after the message;
+    // the conversation shows compact pills and chips.
+    let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
+    let text = context::with_context(&prompt, &context);
     match app.agent_chat.state() {
         State::Ready => start_turn_with(app, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE)),
         s => {
@@ -2421,14 +2578,20 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     let image = all.iter().any(|p| p.image);
     let mut files = Vec::new();
     let mut context = Context::default();
+    let mut quotes = Vec::new();
     let mut texts = Vec::new();
     for p in all {
-        // Each message's pills are numbered from 1: the later ones follow the earlier ones' numbers.
+        // Each message's pills and quotes are numbered from 1: the later ones follow the earlier ones' numbers.
         let by = context.last_group();
+        let quote_by = quotes.iter().map(|q: &QuotePill| q.id).max().unwrap_or(0);
         files.extend(p.files);
         context.merge(p.context.shifted(by));
+        for q in p.quotes {
+            quotes.push(QuotePill { id: q.id.saturating_add(quote_by), label: q.label, full_text: q.full_text });
+        }
         if !p.text.trim().is_empty() {
-            texts.push(pills::shift(&p.text, by));
+            let shifted = pills::shift(&p.text, by);
+            texts.push(pills::shift_quotes(&shifted, quote_by));
         }
     }
     // One message carries at most MAX_FILES files (MAX_ON_MESSAGE to a coding agent, of which the
@@ -2440,7 +2603,7 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     }
     let text = texts.join("\n\n");
     let text: String = text.chars().take(MAX_PROMPT).collect();
-    submit(app, ctx, text, image, context, files, interrupted);
+    submit(app, ctx, text, image, context, files, quotes, interrupted);
 }
 
 /// The files that fit on one message, in order, and the names of those that don't: past `max` in
@@ -3722,13 +3885,19 @@ fn after_turn_background(
     let image = all.iter().any(|p| p.image);
     let mut files = Vec::new();
     let mut context = Context::default();
+    let mut quotes = Vec::new();
     let mut texts = Vec::new();
     for p in all {
         let by = context.last_group();
+        let quote_by = quotes.iter().map(|q: &QuotePill| q.id).max().unwrap_or(0);
         files.extend(p.files);
         context.merge(p.context.shifted(by));
+        for q in p.quotes {
+            quotes.push(QuotePill { id: q.id.saturating_add(quote_by), label: q.label, full_text: q.full_text });
+        }
         if !p.text.trim().is_empty() {
-            texts.push(pills::shift(&p.text, by));
+            let shifted = pills::shift(&p.text, by);
+            texts.push(pills::shift_quotes(&shifted, quote_by));
         }
     }
     let (files, left) = within_caps(files, max);
@@ -3750,10 +3919,12 @@ fn after_turn_background(
         pictures,
         context: context.clone(),
         files: files.iter().filter(|f| !f.is_picture()).map(|f| f.name.clone()).collect(),
+        quotes: quotes.clone(),
     });
     chat.chips_version += 1;
     let at = chat.items.len().checked_sub(1);
-    let text = context::with_context(&text, &context);
+    let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
+    let text = context::with_context(&prompt, &context);
     let view_png = image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
     start_turn_with_on(chat, session, None, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE), view_png);
 }
@@ -4435,7 +4606,9 @@ pub fn status(app: &SolveApp) -> Value {
         .items
         .iter()
         .map(|i| match i {
-            Item::User { text, image, pictures, context, files } => json!({"user": text, "image": image, "pictures": pictures.len(), "files": files, "context": context.items.iter().map(|i| json!({"label": i.label, "detail": i.detail})).collect::<Vec<_>>(), "context_omitted": context.omitted}),
+            Item::User { text, image, pictures, context, files, quotes } => {
+                json!({"user": text, "image": image, "pictures": pictures.len(), "files": files, "quotes": quotes.iter().map(|q| json!({"id": q.id, "label": q.label, "fullText": q.full_text})).collect::<Vec<_>>(), "context": context.items.iter().map(|i| json!({"label": i.label, "detail": i.detail})).collect::<Vec<_>>(), "context_omitted": context.omitted})
+            }
             Item::Agent { thought, text } => json!({"agent": text, "thought": thought}),
             Item::Tool { id, title, kind, status, input, output } => {
                 json!({"tool": id, "title": title, "kind": kind, "status": status.map(|s| format!("{s:?}")), "input": input, "output": output})
@@ -4510,6 +4683,10 @@ pub fn status(app: &SolveApp) -> Value {
         // What the box holds, and what the pill marks in it stand for.
         state.insert("input".into(), json!(c.input));
         state.insert("pills".into(), Value::Array(c.pills.iter().map(|p| json!({"id": p.id, "label": p.label, "items": p.context.items.iter().map(|i| json!({"label": i.label, "detail": i.detail})).collect::<Vec<_>>()})).collect::<Vec<_>>()));
+        state.insert(
+            "quotes".into(),
+            Value::Array(c.quotes.iter().map(|q| json!({"id": q.id, "label": q.label, "fullText": q.full_text})).collect::<Vec<_>>()),
+        );
         // The same items as one list, as `picked` gave them before the pills (for scripts that read it).
         let picked: Vec<Value> = c.pills.iter().flat_map(|p| &p.context.items).map(|i| json!({"label": i.label, "detail": i.detail})).collect();
         state.insert("picked".into(), Value::Array(picked));

@@ -1550,7 +1550,7 @@ impl Dialog {
                     at: None,
                     refs: Default::default(),
                 },
-                crate::hole_refs::cylinder_inputs(),
+                crate::hole_refs::cylinder_inputs("solid.cylinder"),
             ),
             "solid.sphere" => Dialog::new(
                 Kind::Primitive {
@@ -1584,7 +1584,7 @@ impl Dialog {
                     at: None,
                     refs: Default::default(),
                 },
-                vec![],
+                crate::hole_refs::cylinder_inputs("solid.cone"),
             ),
             "solid.coil" => Dialog::new(
                 Kind::Primitive {
@@ -1985,9 +1985,17 @@ impl Dialog {
     }
 
     /// Make the first single input still empty (after the filled ones) active. Coil's Axis is
-    /// optional and stays unvisited, so another profile click replaces the profile.
+    /// optional and stays unvisited, so another profile click replaces the profile. A Hole's or
+    /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
+    /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
+    /// either, so the Face pick stays active.
     fn advance(&mut self) {
-        let optional = |index: usize| index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
+        let circled = (0..self.inputs.len()).any(|index| crate::hole_refs::hidden_input(self, index));
+        let optional = |index: usize| {
+            (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
+                || crate::hole_refs::hidden_input(self, index)
+                || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == EXTRUDE_TARGETS)
+        };
         if let Some(i) = self.inputs.iter().enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
             self.active = i;
         } else {
@@ -9575,7 +9583,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 crate::primitive_placement::params(s, cmd, &d.extra, &mut p);
                 // A cylinder edited away from its face (an axis of expressions that isn't square
                 // to it now, #18822) keeps its reference edges, never none.
-                if *cmd == "solid.cylinder"
+                if crate::hole_refs::stands(cmd)
                     && let Some((id, _)) = d.editing
                     && let Some(references) = cylinder_references_now(s, id)
                 {
@@ -10805,12 +10813,41 @@ fn pt3(v: Vec3) -> Value {
     json!([v.x, v.y, v.z])
 }
 
-/// The reference edges of cylinder `id`, as OK sends them when the window didn't place it on its
+/// A cylinder (or cone, #24230) being edited that stands on a flat face (a base of numbers there,
+/// square to it): placed there, so it can take reference edges of that face (#6380), with its own
+/// picked again. Not the picks a selection made when the window opened.
+fn stand_on_face(
+    app: &SolveApp,
+    d: &mut Dialog,
+    f: &solidcraft_engine::doc::Feature,
+    base: &solidcraft_engine::doc::PointExpr,
+    axis: &solidcraft_engine::doc::DirExpr,
+    references: &[solidcraft_engine::doc::HoleReference],
+) {
+    let s = &app.session;
+    let [x, y, z] = base.clone().map(|c| c.parse::<f64>().ok());
+    if let (Some(x), Some(y), Some(z)) = (x, y, z)
+        && let Some(face @ Sel::Face { .. }) = face_sel(s, Vec3::new(x, y, z))
+        && let Sel::Face { body, index, .. } = &face
+        && let Some(now) = axis_now(s, &pt_expr(axis))
+        && planar_face(s, body, *index)
+            .is_some_and(|(_, n)| solidcraft_kernel::affine::distance_along([0.0; 3], [n.x, n.y, n.z], [now.x, now.y, now.z]) > 1.0 - 1e-9)
+        && let Kind::Primitive { at, .. } = &mut d.kind
+    {
+        *at = Some((Vec3::new(x, y, z), Some(now)));
+        if let Some(inp) = d.inputs.first_mut() {
+            inp.items = vec![face];
+        }
+        crate::hole_refs::restore(s, d, references, &f.edge_names, app.preferences.length_decimals);
+    }
+}
+
+/// The reference edges of cylinder (or cone) `id`, as OK sends them when the window didn't place it on its
 /// face: each edge found by its name where it is now, as `hole_refs::restore` finds them (else
 /// at its saved point), with its saved distance. `None` when it has none.
 fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
     let f = s.doc.feature(id)?;
-    let FeatureKind::Cylinder { base, axis, references, .. } = &f.kind else { return None };
+    let (FeatureKind::Cylinder { base, axis, references, .. } | FeatureKind::Cone { base, axis, references, .. }) = &f.kind else { return None };
     if references.is_empty() {
         return None;
     }
@@ -11364,24 +11401,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             };
             d.extra.insert("base".into(), pt_expr(base));
             d.extra.insert("axis".into(), pt_expr(axis));
-            // Standing on a flat face (a base of numbers there, square to it): placed there, so it
-            // can take reference edges of that face (#6380), with its own picked again. Not the
-            // picks a selection made when the window opened.
-            d.inputs = crate::hole_refs::cylinder_inputs();
-            let [x, y, z] = base.clone().map(|c| c.parse::<f64>().ok());
-            if let (Some(x), Some(y), Some(z)) = (x, y, z)
-                && let Some(face @ Sel::Face { .. }) = face_sel(s, Vec3::new(x, y, z))
-                && let Sel::Face { body, index, .. } = &face
-                && let Some(now) = axis_now(s, &pt_expr(axis))
-                && planar_face(s, body, *index).is_some_and(|(_, n)| n.dot(now) > 1.0 - 1e-9)
-                && let Kind::Primitive { at, .. } = &mut d.kind
-            {
-                *at = Some((Vec3::new(x, y, z), Some(now)));
-                if let Some(inp) = d.inputs.first_mut() {
-                    inp.items = vec![face];
-                }
-                crate::hole_refs::restore(s, &mut d, references, &f.edge_names, app.preferences.length_decimals);
-            }
+            d.inputs = crate::hole_refs::cylinder_inputs("solid.cylinder");
+            stand_on_face(app, &mut d, &f, base, axis, references);
             d
         }
         FeatureKind::Sphere { center, radius, operation } => {
@@ -11529,7 +11550,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Cone { base, axis, radius, top_radius, height, operation } => {
+        FeatureKind::Cone { base, axis, radius, top_radius, height, operation, references } => {
             let mut d = start("solid.cone")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.cone",
@@ -11544,6 +11565,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             };
             d.extra.insert("base".into(), pt_expr(base));
             d.extra.insert("axis".into(), pt_expr(axis));
+            // Standing on a flat face, as a cylinder does (#24230).
+            d.inputs = crate::hole_refs::cylinder_inputs("solid.cone");
+            stand_on_face(app, &mut d, &f, base, axis, references);
             d
         }
         FeatureKind::BoundaryFill { tools, planes, cells, operation, remove_tools } => {
