@@ -2295,12 +2295,12 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
 
 /// SMLib's side of this module.
 mod imp {
-    use solidcore_ops::isolated::sweeps::{Affine, Curve, Ends, SweepFrame};
-    use solidcore_ops::isolated::{Brep as SmBrep, CheckLevel};
+    use solidcraft_smlib::sweeps::{Affine, Curve, Ends, SweepFrame};
+    use solidcraft_smlib::{Brep as SmBrep, CheckLevel};
 
     use super::*;
 
-    fn sm(what: &'static str) -> impl Fn(solidcore_ops::isolated::Error) -> KernelError {
+    fn sm(what: &'static str) -> impl Fn(solidcraft_smlib::Error) -> KernelError {
         move |e| KernelError::smlib(format!("SMLib {what}"), e)
     }
 
@@ -2392,7 +2392,7 @@ mod imp {
 
     pub(super) fn extruded(base: &Plane, chain: &[Numbered], n: Vec3, distance: f64) -> Result<Brep> {
         checked(
-            &SmBrep::extrude(&curves(base, chain)?, a3(n), distance, 0.0, solidcore_ops::isolated::sweeps::DraftCorner::default(), false)
+            &SmBrep::extrude(&curves(base, chain)?, a3(n), distance, 0.0, solidcraft_smlib::sweeps::DraftCorner::default(), false)
                 .map_err(sm("surface extrude"))?,
             "surface extrude",
         )
