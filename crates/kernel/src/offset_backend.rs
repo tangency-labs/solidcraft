@@ -394,17 +394,24 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
 /// moved faces; the skin in front stays its offset. `h` as it was when a skin's side can't be
 /// told or a source face lacks a skin on either side.
 fn behind_keeps_source(result: &Body, input: &Body, h: History, distance: f64) -> History {
-    // Exact geometry only: a point of the skin face (the kernel's closest point to the body's
-    // box centre), the source face's closest point to it, and the source face's normal there.
+    // Exact geometry only, all from the kernel: a point of the skin face (its closest point to
+    // the result's box centre), the source face's closest point to that and its normal there,
+    // and which of the two rays from there along the normal reaches the skin, `distance` away.
     let Ok(bounds) = result.exact_bounds() else { return h };
     let centre = (bounds.min + bounds.max) * 0.5;
     let side = |i: usize, face: usize| -> Option<bool> {
         let s = result.closest_to_point(&[i], &[], [centre.x, centre.y, centre.z]).ok()??.to;
         let q = input.closest_to_point(&[face], &[], s).ok()??.to;
-        let (s, q) = (Vec3::from(s), Vec3::from(q));
-        let n = input.face_normal_at(face, q).ok()??;
-        let along = (s - q).dot(n);
-        (along.is_finite() && along.abs() >= distance / 2.0).then_some(along < 0.0)
+        let n = input.face_normal_at(face, Vec3::from(q)).ok()??;
+        let reaches = |d: Vec3| -> Option<bool> {
+            let hits = result.face_hits_by_ray(q, [d.x, d.y, d.z]).ok()?;
+            Some(hits.iter().any(|hit| hit.face == i && hit.distance >= distance / 2.0))
+        };
+        match (reaches(n)?, reaches(-n)?) {
+            (false, true) => Some(true),
+            (true, false) => Some(false),
+            _ => None,
+        }
     };
     let mut behind: Vec<Option<usize>> = vec![None; h.faces.len()];
     let mut sides: BTreeMap<usize, [usize; 2]> = BTreeMap::new();
