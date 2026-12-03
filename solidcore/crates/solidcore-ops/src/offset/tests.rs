@@ -6133,7 +6133,11 @@ mod drafts {
     /// new surface), and the bodies are the drafted cylinder, pi (100 h - 10 s h^2 + s^2 h^3 / 3)
     /// = 11951.391778173, and the drafted block, a^2 h - 2 a s h^2 + (4/3) s^2 h^3 =
     /// 15216.984626593 (h = 50, a = 20). The notch comes off first and stays off; the frustum,
-    /// whose side passes only the notch's top, is the test above.
+    /// whose side passes only the notch's top, is the test above. So does a ledge: a 30 x 20 x 10
+    /// block less a 0.02 x 0.02 strip along the top of its x = 30 side, that side drafted the
+    /// same way, comes in 9.98 s = 0.523 at the ledge, past it, and the body is the block with
+    /// that side drafted to its top, 6000 - 20 s h^2 / 2 = 6000 - 1000 s = 5947.592220717
+    /// (h = 10).
     #[test]
     #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
     fn a_cylinder_and_a_block_drafted_in_past_a_notch_in_their_rims_build_to_their_closed_forms() {
@@ -6169,6 +6173,20 @@ mod drafts {
             let got = volume(&b);
             assert!(rel(got, want) < 1e-9, "{part}: {got} vs {want}");
         }
+        let ledge = crate::boolean::boolean(
+            make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap(),
+            make_box([29.98, -1.0, 9.98], [1.0, 22.0, 1.0]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let o = order(&ledge);
+        let x30 = side(&ledge, &o, 0, 30.0);
+        draft(&ledge, &o, &[x30], [0.0; 3], Z, Z, THREE).unwrap();
+        assert!(ledge.is_manifold_solid().unwrap());
+        let want = 6000.0 - 1000.0 * s;
+        assert!((want - 5947.592220717).abs() < 1e-8, "{want}");
+        assert!(rel(volume(&ledge), want) < 1e-9, "{}", volume(&ledge));
     }
 
     /// A finite radial removal leaves an overhang above the fixed top plane and
