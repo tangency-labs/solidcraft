@@ -2119,7 +2119,7 @@ struct FlatBead {
 impl FlatDrawing {
     /// The loops in the order they are written, each with the pass it is in and the layer of its
     /// role (before `layers: single` puts everything on layer 0).
-    fn layout(&self, o: &DxfOptions) -> Vec<(Pass, &solidcore_record::Loop2, String)> {
+    fn layout(&self, o: &DxfOptions) -> Vec<(Pass, &solidcraft_kernel::api::record::Loop2, String)> {
         let (regions, pockets, letters) = (&self.regions, &self.pockets, &self.letters);
         let pocket_layer = |p: &solidcraft_doc::sheet::SheetPocket| {
             let side = if p.z0 == 0.0 {
@@ -2145,7 +2145,7 @@ impl FlatDrawing {
                 probe.is_some_and(|p| regions.iter().enumerate().any(|(i, other)| i != j && other.outer.contains(p)))
             })
             .collect();
-        let mut loops: Vec<(Pass, &solidcore_record::Loop2, String)> = Vec::new();
+        let mut loops: Vec<(Pass, &solidcraft_kernel::api::record::Loop2, String)> = Vec::new();
         for (j, r) in regions.iter().enumerate() {
             for (k, lp) in std::iter::once(&r.outer).chain(&r.holes).enumerate() {
                 // A letter's cut contour is a marking; a piece whose outer contour is the sheet's own
