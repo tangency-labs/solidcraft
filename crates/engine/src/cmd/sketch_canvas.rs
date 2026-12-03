@@ -583,7 +583,7 @@ fn frame_in_sketch(s: &Session, c: &Canvas, sketch: u64, cmd: &str) -> Result<[V
 
 /// [`frame_in_sketch`]'s corners, or `None` when the image does not lie on the sketch's plane.
 fn corners_in_sketch(s: &Session, c: &Canvas, sketch: u64, cmd: &str) -> Result<Option<[Vec2; 3]>> {
-    use solidcraft_kernel::services::affine;
+    use solidcraft_kernel::affine;
     let (vals, _) = s.doc.param_values();
     let state = s.model.state();
     let ss = state.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch being edited has not been solved; finish or repair it first"))?;
@@ -782,6 +782,116 @@ mod tests {
         }
         s.execute("timeline.suppress", &json!({"feature": "Block", "suppressed": false})).unwrap();
         check(&s, 14.0);
+    }
+
+    /// Renaming a body keeps the canvases and decals on its faces, through undo, redo and
+    /// reopening; they go on following the face under the new name.
+    #[test]
+    fn face_canvases_follow_a_body_rename() {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("parameters.add", json!({"name": "height", "expression": "10 mm"})),
+            ("solid.box", json!({"length": 40, "width": 30, "height": "height", "body_name": "Plate"})),
+            ("canvas.decal", json!({"path": png(40, 20), "face": [20, 15, 10], "name": "Decal", "width": 20})),
+            ("canvas.insert", json!({"path": png(40, 20), "plane": {"face": [20, 15, 10]}, "offset": 2, "name": "Offset", "width": 20})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
+        let check = |s: &Session, body: &str, height: f64| {
+            let (vals, _) = s.doc.param_values();
+            let state = s.model.state();
+            assert_eq!(s.doc.canvases.len(), 2);
+            for canvas in &s.doc.canvases {
+                let plane = s.doc.canvas_plane(&vals, canvas, &state).unwrap_or_else(|e| panic!("{}: {e}", canvas.name));
+                let expected = if canvas.name == "Offset" { height + 2.0 } else { height };
+                assert!((plane.origin.z - expected).abs() < 1e-9, "{}: {:?}", canvas.name, plane.origin);
+                let anchor = solidcraft_doc::face_anchor::plane_face_anchor(&canvas.plane).unwrap();
+                assert_eq!(anchor.target.body, body, "{}", canvas.name);
+            }
+        };
+        check(&s, "Plate", 10.0);
+        s.execute("body.rename", &json!({"body": "Plate", "name": "Board"})).unwrap();
+        check(&s, "Board", 10.0);
+        s.execute("edit.undo", &json!({})).unwrap();
+        check(&s, "Plate", 10.0);
+        s.execute("edit.redo", &json!({})).unwrap();
+        check(&s, "Board", 10.0);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "Board", 10.0);
+        s.execute("parameters.change", &json!({"name": "height", "expression": "14 mm"})).unwrap();
+        check(&s, "Board", 14.0);
+    }
+
+    /// A body cut in two keeps a canvas on each piece when the body is renamed: the piece split off
+    /// keeps its name, and its canvas stays on it.
+    #[test]
+    fn a_canvas_on_a_split_off_piece_stays_on_it_through_a_body_rename() {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"})),
+            ("canvas.decal", json!({"path": png(40, 20), "face": [0, 15, 5], "name": "Left", "width": 8})),
+            ("canvas.decal", json!({"path": png(40, 20), "face": [40, 15, 5], "name": "Right", "width": 8})),
+            ("solid.box", json!({"length": 10, "width": 40, "height": 20, "corner": [15, -5, -5], "body_name": "Tool"})),
+            ("solid.combine", json!({"target": "Plate", "tools": ["Tool"], "operation": "cut"})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
+        assert_eq!(s.model.state().bodies.len(), 2, "the slot goes right through");
+        let check = |s: &Session| {
+            let (vals, _) = s.doc.param_values();
+            let state = s.model.state();
+            for (canvas, x) in s.doc.canvases.iter().zip([0.0, 40.0]) {
+                let plane = s.doc.canvas_plane(&vals, canvas, &state).unwrap_or_else(|e| panic!("{}: {e}", canvas.name));
+                assert!((plane.origin.x - x).abs() < 1e-9, "{}: {:?}", canvas.name, plane.origin);
+            }
+        };
+        check(&s);
+        s.execute("body.rename", &json!({"body": "Plate", "name": "Board"})).unwrap();
+        check(&s);
+        let on = |body: &str| {
+            s.doc.canvases.iter().filter(|c| solidcraft_doc::face_anchor::plane_face_anchor(&c.plane).unwrap().target.body == body).count()
+        };
+        assert_eq!((on("Board"), on("Plate")), (1, 1), "only the canvas on the renamed body itself changes");
+        s.execute("edit.undo", &json!({})).unwrap();
+        check(&s);
+        s.execute("edit.redo", &json!({})).unwrap();
+        check(&s);
+    }
+
+    /// A piece a join split off a body is named after it, so a canvas on the piece follows the
+    /// body's rename.
+    #[test]
+    fn a_canvas_on_a_piece_a_join_splits_off_follows_the_body_rename() {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("parameters.add", json!({"name": "d", "expression": "60 mm"})),
+            ("sketch.create", json!({"plane": "XY"})),
+            ("sketch.rectangle.two_point", json!({"p0": [-50, -50], "p1": [50, 50]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 10})),
+            ("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"})),
+            ("sketch.create", json!({"plane": "Mid"})),
+            ("sketch.circle.center", json!({"center": [70, 0], "radius": "d/2"})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 30, "direction": "symmetric", "operation": "join"})),
+            ("canvas.decal", json!({"path": png(40, 20), "face": [70, 0, 20], "width": 8})),
+            // The cylinder touches the slab along a line alone: a body of its own.
+            ("parameters.change", json!({"name": "d", "expression": "40 mm"})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
+        let check = |s: &Session, body: &str| {
+            let state = s.model.state();
+            let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+            assert_eq!(names, [body.to_string(), format!("{body} (1)")]);
+            let (vals, _) = s.doc.param_values();
+            let plane = s.doc.canvas_plane(&vals, &s.doc.canvases[0], &state).unwrap_or_else(|e| panic!("{body}: {e}"));
+            assert!((plane.origin.z - 20.0).abs() < 1e-9, "{body}: {:?}", plane.origin);
+        };
+        check(&s, "Body1");
+        s.execute("body.rename", &json!({"body": "Body1", "name": "Board"})).unwrap();
+        check(&s, "Board");
+        s.execute("edit.undo", &json!({})).unwrap();
+        check(&s, "Body1");
     }
 
     #[test]

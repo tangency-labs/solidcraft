@@ -11,6 +11,7 @@ use crate::drawing::view::{View, ViewKind, ViewPlace};
 use crate::drawing_view::{ViewDirection, ViewOverrides};
 use crate::format::DRAWING;
 use crate::ids::IdSource;
+use crate::persistent_name::MAX_NAME_LEN;
 
 const SEED: u64 = 4896;
 /// The body every reference here is on, and the feature that made it.
@@ -44,7 +45,9 @@ fn measured() -> (Drawing, [u64; 3]) {
         place: ViewPlace::At([150.0, 150.0]),
         settings,
         reference_shown_percent: 0.0,
+        centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     let kinds = [
         DimensionKind::Linear {
@@ -159,16 +162,23 @@ fn the_dimensions_rules_are_kept_on_reading() {
     let nothing = ids::encode(99);
     let on = format!("it is on view {nothing}, which the drawing doesn't have");
     assert_eq!(refused(&d, |v| dim(v, &linear_id)["view"] = json!(nothing)), rule(&linear_id, &on));
-    // Names: of the body, an edge and a corner's edges, 1 to 512 bytes without control characters.
+    // Names: the body's 1 to 512 bytes, an edge's and a corner's edges' 1 to `MAX_NAME_LEN` (an
+    // edge is named after two or more faces, whose names can each take 512 bytes, #24361), without
+    // control characters.
     let names = "a name in a reference is 1 to 512 bytes, without control characters";
+    let edge_names = format!("an edge's name in a reference is 1 to {MAX_NAME_LEN} bytes, without control characters");
     let body = |name: &str| refused(&d, |v| dim(v, &length_id)["kind"]["length"]["edge"]["body"] = json!(name));
     let edge_name = |name: &str| refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["b"]["name"] = json!(name));
     let corner_edge = |name: &str| refused(&d, |v| dim(v, &linear_id)["kind"]["linear"]["a"]["edges"][1] = json!(name));
     for fits in ["x".repeat(512), "é".repeat(256), "F1:front|F1:top".into()] {
         assert_eq!([body(&fits), edge_name(&fits), corner_edge(&fits)], ["read", "read", "read"], "{} bytes", fits.len());
     }
-    for broken in ["x".repeat(513), "é".repeat(256) + "a", "x".repeat(1_000_000), String::new(), "two\nlines".into(), "nul\0".into()] {
-        let expected = [rule(&length_id, names), rule(&angle_id, names), rule(&linear_id, names)];
+    for long in ["x".repeat(513), "é".repeat(256) + "a", "x".repeat(MAX_NAME_LEN)] {
+        let expected = [rule(&length_id, names), "read".into(), "read".into()];
+        assert_eq!([body(&long), edge_name(&long), corner_edge(&long)], expected, "{} bytes", long.len());
+    }
+    for broken in ["x".repeat(MAX_NAME_LEN + 1), String::new(), "two\nlines".into(), "nul\0".into()] {
+        let expected = [rule(&length_id, names), rule(&angle_id, &edge_names), rule(&linear_id, &edge_names)];
         assert_eq!([body(&broken), edge_name(&broken), corner_edge(&broken)], expected, "{} bytes", broken.len());
     }
     // A corner is where 2 to 16 named edges meet.
@@ -297,7 +307,8 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
     let radius = Drawing::from_json(&v.to_string()).unwrap();
     assert_eq!(radius.dimension(id).map(|r| &r.kind), Some(&radial(false)));
     assert_eq!(dim(&mut file(&radius), &radial_id)["kind"]["radial"].get("diameter"), None, "a radius, not written");
-    let names = format!("damaged drawing: dimension {radial_id}: a name in a reference is 1 to 512 bytes, without control characters");
+    let names =
+        format!("damaged drawing: dimension {radial_id}: an edge's name in a reference is 1 to {MAX_NAME_LEN} bytes, without control characters");
     assert_eq!(refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["edge"]["name"] = json!("")), names);
     assert!(refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["reading"] = json!("true")).starts_with("damaged drawing: "));
 }
@@ -484,6 +495,23 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
         assert_eq!(changed("path", json!([0])), rule("an occurrence path is at most 64 occurrences, none of them 0"));
         assert!(changed("edges", json!(["F4:boss"])).starts_with("damaged drawing: "), "{key}: a face has no edges");
     }
+}
+
+/// An inch length shows the places it is asked for. 38.1 mm is 1.5 in (38.1 / 25.4 =
+/// 1.5000000000000002), so 0, 1, 2 and 3 places read "2", "1.5", "1.50" and "1.500". 80 mm is
+/// 80 / 25.4 = 3.1496062992125986 in: two places round it to "3.15", four keep "3.1496".
+#[test]
+fn an_inch_length_shows_the_decimals_it_asks_for() {
+    let inch_and_a_half = 38.1;
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 0), "2");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 1), "1.5");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 2), "1.50");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 3), "1.500");
+    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "Ø1.5");
+    assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 2), "3.15");
+    assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 4), "3.1496");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 0), "38");
+    assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 1), "38.1");
 }
 
 /// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).

@@ -2,13 +2,15 @@
 //! twist over the path's length, the profile's scale at the end, and guide rails with how they
 //! reshape the profile. Loft and Surface Loft take the same guide rails (#201).
 
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
-use crate::ui_kit::{choice_row, expr_row, expr_row_positive};
+use crate::tool_form::Field;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::{Expr, Mat, RailFit, SweepOrientation, SweepRail};
+use solidcraft_engine::doc::{Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::kernel::MAX_LOFT_RAILS;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::SolveApp;
 use crate::selection::{AXES, CURVES, EDGES, SelInput};
@@ -88,10 +90,74 @@ pub fn direction_input() -> SelInput {
     SelInput::new("Direction", AXES | EDGES, false)
 }
 
+/// The guide rail rows' labels, in order: a loft takes up to [`MAX_LOFT_RAILS`] rails.
+const RAIL_LABELS: &[&str] = &[
+    "Rail",
+    "Second Rail",
+    "Rail 3",
+    "Rail 4",
+    "Rail 5",
+    "Rail 6",
+    "Rail 7",
+    "Rail 8",
+    "Rail 9",
+    "Rail 10",
+    "Rail 11",
+    "Rail 12",
+    "Rail 13",
+    "Rail 14",
+    "Rail 15",
+    "Rail 16",
+];
+
+/// The input that picks rail `k`'s curves (from 0), in order along the rail; optional.
+pub fn rail_input(k: usize) -> SelInput {
+    SelInput::new(RAIL_LABELS.get(k).copied().unwrap_or("Rail"), CURVES, true)
+}
+
 /// The inputs that pick a sweep's guide rails: the first rail's curves and the second's, in order
 /// along each rail; both optional.
 pub fn rail_inputs() -> [SelInput; 2] {
-    [SelInput::new("Rail", CURVES, true), SelInput::new("Second Rail", CURVES, true)]
+    [rail_input(0), rail_input(1)]
+}
+
+/// Keeps a loft's rail rows (the inputs from `first` on) as one list that grows as rails are picked
+/// (#12185): two rows at least, one more once the last row has a pick, up to [`MAX_LOFT_RAILS`]
+/// rows, and at most one empty row at the end beyond the first two.
+pub fn grow_rails(inputs: &mut Vec<SelInput>, first: usize) {
+    while inputs.len() < first + 2 {
+        inputs.push(rail_input(inputs.len() - first));
+    }
+    while inputs.len() > first + 2 && inputs[inputs.len() - 1].items.is_empty() && inputs[inputs.len() - 2].items.is_empty() {
+        inputs.pop();
+    }
+    if inputs.last().is_some_and(|input| !input.items.is_empty()) && inputs.len() - first < MAX_LOFT_RAILS {
+        inputs.push(rail_input(inputs.len() - first));
+    }
+}
+
+/// Sets the rail rows from `first` on to the stored rails' picks, adding a row for each rail past
+/// the rows there are (#12185); [`grow_rails`] then settles the empty rows.
+pub fn fill_rails(inputs: &mut Vec<SelInput>, first: usize, rails: impl IntoIterator<Item = Vec<Sel>>) {
+    for (k, items) in rails.into_iter().enumerate() {
+        if inputs.len() <= first + k {
+            inputs.push(rail_input(k));
+        }
+        inputs[first + k].items = items;
+    }
+}
+
+/// [`grow_rails`] for a Loft or Surface Loft dialog, keeping its active row and its open list on
+/// rows that still exist (#12185). Other dialogs are left alone.
+pub fn grow_loft_rails(d: &mut crate::dialogs::Dialog) {
+    if !matches!(d.kind, crate::dialogs::Kind::Loft { .. } | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Loft { .. })) {
+        return;
+    }
+    grow_rails(&mut d.inputs, 1);
+    d.active = d.active.min(d.inputs.len() - 1);
+    if d.listed.is_some_and(|i| i >= d.inputs.len()) {
+        d.listed = None;
+    }
 }
 
 /// The path picked as a chain of a body's edges: the body and a point on each edge (#2216).
@@ -133,35 +199,43 @@ pub fn profile_sketch(items: &[Sel], active: Option<u64>) -> Option<u64> {
     sketch
 }
 
-/// A feature's stored rails as the rail inputs' selections (`active`: the sketch being edited).
-pub fn rail_sels(rails: &[SweepRail], active: Option<u64>) -> [Vec<Sel>; 2] {
-    let sels =
-        |i: usize| rails.get(i).map(|r| r.curves.iter().map(|id| crate::selection::curve_pick(id, r.sketch.0, active)).collect()).unwrap_or_default();
-    [sels(0), sels(1)]
+/// A feature's stored rails as one selection per rail (`active`: the sketch being edited).
+pub fn rail_sels(rails: &[SweepRail], active: Option<u64>) -> Vec<Vec<Sel>> {
+    let pick = |r: &SweepRail, entry: &PathEntry| {
+        let (sketch, id) = entry.split(r.sketch);
+        crate::selection::curve_pick(id, sketch.0, active)
+    };
+    rails.iter().map(|r| r.curves.iter().map(|entry| pick(r, entry)).collect()).collect()
 }
 
 /// The option rows; true when Enter was pressed in a field.
-pub fn rows(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str) -> bool {
-    rows_with(ui, o, id, |_| {})
+pub fn rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) -> bool {
+    rows_with(host, o, id, |_| {})
 }
 
 /// [`rows`] with extra rows between the orientation and the collapsed Advanced section, so the
 /// feature's own rows (such as its operation) stay above the section.
-pub fn rows_with(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str, between: impl FnOnce(&mut egui::Ui)) -> bool {
-    let mut enter = false;
-    choice_row(ui, "Orientation", &format!("{id}_orient"), &mut o.orientation, &ORIENTATIONS);
-    between(ui);
-    crate::ui_kit::section(ui, id, "Advanced", false, |ui| {
-        enter |= expr_row(ui, "Twist", &mut o.twist);
-        enter |= expr_row_positive(ui, "End Scale", &mut o.scale);
-        rail_fit_row(ui, id, &mut o.rail_fit);
-    });
-    enter
+pub fn rows_with<H: ToolBody>(host: &mut H, o: &mut SweepOpts, id: &str, between: impl FnOnce(&mut H)) -> bool {
+    render(host, [Field::choice(&format!("{id}_orient"), "Orientation", &mut o.orientation, &ORIENTATIONS)]);
+    between(host);
+    render(
+        host,
+        [Field::section(
+            id,
+            "Advanced",
+            false,
+            vec![
+                Field::expr("twist", "Twist", &mut o.twist, ""),
+                Field::positive("end_scale", "End Scale", &mut o.scale, ""),
+                Field::choice(&format!("{id}_rail_fit"), "Rail Fit", &mut o.rail_fit, &RAIL_FITS),
+            ],
+        )],
+    )
 }
 
 /// The Rail Fit row: `fit` an index into [`RAIL_FITS`].
-pub fn rail_fit_row(ui: &mut egui::Ui, id: &str, fit: &mut usize) {
-    choice_row(ui, "Rail Fit", &format!("{id}_rail_fit"), fit, &RAIL_FITS);
+pub fn rail_fit_row(host: &mut impl ToolBody, id: &str, fit: &mut usize) {
+    render(host, [Field::choice(&format!("{id}_rail_fit"), "Rail Fit", fit, &RAIL_FITS)]);
 }
 
 /// A stored rail fit as an index into [`RAIL_FITS`].
@@ -169,16 +243,70 @@ pub fn rail_fit_index(fit: RailFit) -> usize {
     usize::from(fit == RailFit::Stretch)
 }
 
+/// What a loft's rail rows pick, in combo order: guide rails through the sections' outlines,
+/// or the centerline the loft follows (#20229).
+const RAIL_TYPES: [&str; 2] = ["Guide", "Centerline"];
+
+/// The Rail Type row of the Loft dialog: `rail_type` an index into [`RAIL_TYPES`].
+pub fn rail_type_row(host: &mut impl ToolBody, id: &str, rail_type: &mut usize) {
+    render(host, [Field::choice(&format!("{id}_rail_type"), "Rail Type", rail_type, &RAIL_TYPES)]);
+}
+
+/// The index into [`RAIL_TYPES`] of a loft that has a centerline, or has none.
+pub fn rail_type_index(centerline: bool) -> usize {
+    usize::from(centerline)
+}
+
+/// Whether the rail type (an index into [`RAIL_TYPES`]) is the centerline.
+pub fn is_centerline(rail_type: usize) -> bool {
+    rail_type == 1
+}
+
+/// Turns the `rails` that [`rail_params`] added to `p` into the loft's `centerline`: the one
+/// chain picked. A centerline has no fit.
+pub fn rails_as_centerline(p: &mut Value) -> Result<(), String> {
+    let Some(params) = p.as_object_mut() else { return Ok(()) };
+    params.remove("rail_fit");
+    let picked = match params.remove("rails") {
+        Some(Value::Array(picked)) => picked,
+        _ => Vec::new(),
+    };
+    match <[Value; 1]>::try_from(picked) {
+        Ok([chain]) => {
+            params.insert("centerline".into(), chain);
+            Ok(())
+        }
+        Err(picked) if picked.is_empty() => Err("pick the centerline's curves in the Rail row".into()),
+        Err(_) => Err("a centerline is one chain of curves: clear the other rail rows".into()),
+    }
+}
+
 /// The picked rails (each in the sketch its curves are in) and the fit (`fit`, an index into
-/// [`RAIL_FITS`]), added to `p`; whether any rail was picked.
-pub fn rail_params(app: &SolveApp, fit: usize, rails: [&[Sel]; 2], p: &mut Value) -> Result<bool, String> {
+/// [`RAIL_FITS`]), added to `p`; whether any rail was picked. A rail picked in several sketches
+/// (#15267) is in its first curve's sketch, and each curve of another sketch is given with that
+/// sketch.
+pub fn rail_params(app: &SolveApp, fit: usize, rails: &[&[Sel]], p: &mut Value) -> Result<bool, String> {
     let mut given = Vec::new();
-    for sels in rails {
+    for sels in rails.iter().copied() {
         let curves: Vec<String> = sels.curve_ids();
         if curves.is_empty() {
             continue;
         }
-        let sketch = crate::dialogs::picks_sketch(app, sels, None).ok_or("each rail's curves must be in one sketch")?;
+        // The curves of one sketch are looked up together, as before: an id two sketches share
+        // is the one of the sketch that holds the whole rail.
+        if let Some(sketch) = crate::dialogs::picks_sketch(app, sels, None) {
+            given.push(json!({"sketch": sketch, "curves": curves}));
+            continue;
+        }
+        let mut pieces: Vec<(&String, u64)> = Vec::new();
+        for sel in sels {
+            let Sel::SketchCurve { id, .. } = sel else { continue };
+            let sketch = crate::dialogs::picks_sketch(app, std::slice::from_ref(sel), None).ok_or("each rail's curves must be in one sketch")?;
+            pieces.push((id, sketch));
+        }
+        let Some(&(_, sketch)) = pieces.first() else { continue };
+        let curves: Vec<Value> =
+            pieces.into_iter().map(|(id, sk)| if sk == sketch { json!(id) } else { json!({"sketch": sk, "curve": id}) }).collect();
         given.push(json!({"sketch": sketch, "curves": curves}));
     }
     if given.is_empty() {
@@ -195,7 +323,7 @@ pub fn rail_params(app: &SolveApp, fit: usize, rails: [&[Sel]; 2], p: &mut Value
 /// scale when they change anything; with rails picked, the rails (each in the sketch its curves
 /// are in) and the fit instead. `picked` is the direction input's selection, `rails` the rail
 /// inputs'.
-pub fn params(app: &SolveApp, o: &SweepOpts, picked: Option<&Sel>, rails: [&[Sel]; 2], p: &mut Value) -> Result<(), String> {
+pub fn params(app: &SolveApp, o: &SweepOpts, picked: Option<&Sel>, rails: &[&[Sel]], p: &mut Value) -> Result<(), String> {
     // Rails set the profile's turn and size: the other options don't apply.
     if rail_params(app, o.rail_fit, rails, p)? {
         return Ok(());

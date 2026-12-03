@@ -8,7 +8,7 @@
 //! [`crate::sheet_surface_fold::solid`]). In the flat the blank stays flat: the flat pattern lists
 //! the bead, and the DXF draws it.
 //!
-//! The bead's geometry is the kernel's (`solidcore::develop::bead`, through `solidcraft_develop`):
+//! The bead's geometry is the kernel's (`solidcraft_feature_sheet_metal::flat::bead`, through `solidcraft_feature_sheet_metal`):
 //! its section, its faces in space, its footprint and its outline in the flat. This module keeps
 //! the bead on its panel, finds the panel, checks what lies on it and words the kernel's refusals.
 //!
@@ -18,8 +18,9 @@
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_develop::prelude::*;
-use solidcraft_develop::{Bead, BeadAgainst, BeadFace, BeadOutline, BeadPart, BeadRefusal, BeadSection, Fold, FormEdge, FormSurface, Surface};
+use solidcraft_feature_sheet_metal::{
+    Bead, BeadAgainst, BeadFace, BeadOutline, BeadPart, BeadRefusal, BeadSection, Fold, FormEdge, FormSurface, Surface,
+};
 use solidcraft_kernel::{EdgeSpec, FaceSpec, SurfSpec};
 
 use crate::sheet_surface::Piece;
@@ -83,7 +84,7 @@ impl SurfaceBead {
     /// Its footprint in its panel's chart, as a loop, on a sheet `t` thick; none where its section
     /// does not fit (the sheet's build refuses it, saying why).
     pub(crate) fn footprint_loop(&self, t: f64) -> Option<Loop2> {
-        let [p0, p1, p2, p3] = solidcraft_develop::bead_footprint(&self.record(), t).ok()?;
+        let [p0, p1, p2, p3] = solidcraft_feature_sheet_metal::bead_footprint(&self.record(), t).ok()?;
         Some(Loop2 { segs: vec![Seg2::Line { a: p0, b: p1 }, Seg2::Line { a: p1, b: p2 }, Seg2::Line { a: p2, b: p3 }, Seg2::Line { a: p3, b: p0 }] })
     }
 
@@ -97,7 +98,7 @@ impl SurfaceBead {
                 self.depth, self.width, self.end_length
             ),
             BeadRefusal::Angle { angle } => format!("a bead's flanks need an angle between 0° and 90° (got {:.3}°)", angle.to_degrees()),
-            BeadRefusal::Radius => format!("a bead's radii must be at least {} mm", solidcraft_develop::MIN_BEAD_RADIUS),
+            BeadRefusal::Radius => format!("a bead's radii must be at least {} mm", solidcraft_feature_sheet_metal::MIN_BEAD_RADIUS),
             BeadRefusal::GentleBend { rise } => format!(
                 "a bead's gentlest bend rises only {rise:e} mm, too little to build: make its flanks or its end ramps steeper, or its radii larger"
             ),
@@ -163,8 +164,7 @@ pub(crate) fn forms(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], fold: &Fold)
     for (bead, b) in sk.beads.iter().enumerate() {
         sk.check_bead(b, pieces, fold, None, &mut Vec::new())?;
         let form = fold.bead_form(&b.record(), t).map_err(|why| b.refused(why))?;
-        let [c0, c1, c2, c3] = form.open;
-        let open = vec![Seg2::Line { a: c0, b: c1 }, Seg2::Line { a: c1, b: c2 }, Seg2::Line { a: c2, b: c3 }, Seg2::Line { a: c3, b: c0 }];
+        let open = open_loop(form.open);
         let faces = form
             .faces
             .into_iter()
@@ -188,6 +188,25 @@ pub(crate) fn forms(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], fold: &Fold)
         out.push(Form { bead, panel: b.panel, open, centre: form.centre, faces });
     }
     Ok(out)
+}
+
+/// The footprint in the flat of each of `sk`'s beads on `fold`, the sheet's fold (as its form
+/// leaves its panel's cell open, see [`Form::open`]): what the holes of a perforation cut into the
+/// solid keep clear of (#732), folded or laid flat.
+pub(crate) fn footprints(sk: &SurfaceSheet, fold: &Fold) -> Result<Vec<Region2>> {
+    let t = sk.sheet.thickness;
+    sk.beads
+        .iter()
+        .map(|b| {
+            let form = fold.bead_form(&b.record(), t).map_err(|why| b.refused(why))?;
+            Ok(Region2 { outer: Loop2 { segs: open_loop(form.open) }, holes: Vec::new() })
+        })
+        .collect()
+}
+
+/// A footprint's four corners as the loop its cell's hole runs.
+fn open_loop([c0, c1, c2, c3]: [Vec2; 4]) -> Vec<Seg2> {
+    vec![Seg2::Line { a: c0, b: c1 }, Seg2::Line { a: c1, b: c2 }, Seg2::Line { a: c2, b: c3 }, Seg2::Line { a: c3, b: c0 }]
 }
 
 impl SurfaceSheet {
@@ -220,7 +239,7 @@ impl SurfaceSheet {
                 continue;
             }
             let Some((qa, qb, far)) = fold.line_in_chart(i, t, origin, normal, a, b) else { continue };
-            if solidcraft_develop::segment_in_region(&panel.region, qa, qb) == Some(true) {
+            if solidcraft_feature_sheet_metal::segment_in_region(&panel.region, qa, qb) == Some(true) {
                 return Ok((i, qa, qb, far));
             }
         }
@@ -232,7 +251,7 @@ impl SurfaceSheet {
     /// limits.
     pub(crate) fn check_new_bead(&self, b: &SurfaceBead, margin: f64, notes: &mut Vec<String>) -> Result<()> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
-        let pieces = crate::sheet_surface::pieces(&dev, &mut crate::sheet::FlatWork::new())?;
+        let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut crate::sheet::FlatWork::new())?.geometry;
         let fold = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
         self.check_bead(b, &pieces, &fold, Some(margin), notes)
     }
@@ -255,7 +274,7 @@ impl SurfaceSheet {
             return Err(DocError::Invalid("not supported yet: a bead on a rolled or free-form panel".into()));
         }
         let bead = b.record();
-        let against = |l: &Loop2, near: f64| solidcraft_develop::bead_against(&bead, t, l, near).map_err(|why| b.refused(why));
+        let against = |l: &Loop2, near: f64| solidcraft_feature_sheet_metal::bead_against(&bead, t, l, near).map_err(|why| b.refused(why));
         // What lies in the flat, moved into the panel's chart: a planar panel's chart and the
         // flat differ by a rigid move, which moves every curve exactly.
         let back = fold.placement(b.panel).map(|m| m.inverse()).ok_or_else(|| DocError::Invalid("a bead's panel has no place in the flat".into()))?;
@@ -307,6 +326,11 @@ impl SurfaceSheet {
                     BeadAgainst::Clear => {}
                     BeadAgainst::Inside if on_island => {}
                     _ => return Ok(Some("a recess")),
+                }
+            }
+            for c in self.countersinks.iter().filter(|c| c.panel == b.panel) {
+                if against(&c.outer_loop(), near)? != BeadAgainst::Clear {
+                    return Ok(Some("a countersink"));
                 }
             }
             Ok(None)

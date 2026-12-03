@@ -2,7 +2,7 @@
 //! or a circle's or an arc's radius or diameter; pick a second for the distance between the two, or
 //! the angle between two lines that aren't parallel. A cylinder seen side on shows no circle: one of
 //! its two outline lines, or both, gives its diameter. Once the picks say what it measures, the
-//! dimension follows the pointer until a click on the sheet places it, horizontal, vertical or
+//! dimension follows the pointer until a click on the sheet, or Enter, places it, horizontal, vertical or
 //! aligned by where the pointer is ([`linear_axis`], the sketch tool's rule) and
 //! an angle in the sector the pointer is in ([`in_sector`]). A click on another
 //! edge of the same view while one is picked takes it as the second pick.
@@ -10,15 +10,16 @@
 //! A drawing's dimensions are reference dimensions: each measures the view as it shows the model
 //! and never drives it. The preview is `drawing.dimension.add` itself, dry run with the pointer as
 //! its place (`line_through_mm`, or a radius's `text_to_mm`), so it is laid out as the placed one will be; the click adds the
-//! same thing. Esc drops the picks, then leaves the tool, through the workspace's own Esc.
+//! same thing, and Enter adds it where the preview is ([`place_preview`]). Esc drops the picks, then leaves the tool,
+//! through the workspace's own Esc.
 use serde_json::{Value, json};
-use solidcore_record::{Seg2, Vec2, Vec3};
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
     doc::{drawing::dimension::EdgePick, ids},
     drawing_scene,
     geom::{Seg2Geom, Vec2Geom},
 };
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 
@@ -44,7 +45,59 @@ pub(super) struct Draft {
     revision: u64,
     view: u64,
     picks: Vec<Picked>,
+    /// A straight edge picked alone makes the body's overall width or height, rounded corners
+    /// included, not the edge's own length: set by a double-click on the edge or the panel's option.
+    overall: bool,
     preview: Option<Preview>,
+}
+
+/// What the pointer did on the sheet this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Clicks {
+    /// A click that isn't the second of a double-click.
+    pub clicked: bool,
+    /// A double-click.
+    pub double: bool,
+}
+
+impl Clicks {
+    /// The frame's clicks from egui's two answers. A user's double-click is two frames: the first
+    /// click only `clicked`, the second `clicked` and `double_clicked` both, which is the
+    /// double-click alone, not another click for the tool to place something with.
+    pub(crate) fn of_frame(clicked: bool, double_clicked: bool) -> Clicks {
+        Clicks { clicked: clicked && !double_clicked, double: double_clicked }
+    }
+
+    /// Whether this frame offers the overall size option (a hint at the panel's checkbox): a
+    /// double-click, on a draft that offers it, on the edge it picked (`on_picked_edge` is only asked
+    /// when the rest holds). It sets nothing.
+    pub(crate) fn offers_overall(self, offers: bool, on_picked_edge: impl FnOnce() -> bool) -> bool {
+        self.double && offers && on_picked_edge()
+    }
+}
+
+impl Draft {
+    /// Whether the picks are one straight edge that runs across or up the sheet, the only thing an
+    /// overall size is asked of: a slanted edge is not offered it, since it would measure the edge.
+    fn offers_overall(&self) -> bool {
+        matches!(self.picks.as_slice(), [one] if matches!(one.shape, Shape::Straight([a, b]) if overall_direction(a, b).is_some()))
+    }
+
+    /// Asks for the body's overall size (or the edge's own length) when [`Draft::offers_overall`].
+    fn set_overall(&mut self, on: bool) {
+        if self.offers_overall() {
+            self.overall = on;
+            self.preview = None;
+        }
+    }
+}
+
+/// Sets the open draft's overall size option, as the panel's checkbox does. Whether the draft offers it.
+pub(crate) fn set_overall(app: &mut SolveApp, on: bool) -> bool {
+    app.drawing_workspace.dimension.as_mut().is_some_and(|draft| {
+        draft.set_overall(on);
+        draft.offers_overall()
+    })
 }
 
 /// What a click would pick where the pointer is, looked up once for each place the pointer rests:
@@ -93,6 +146,9 @@ struct Preview {
     at: Vec2,
     /// The dimension alone on its sheet, as the sheet will draw it once placed.
     marks: Option<crate::drawing_sheet_page::Marks>,
+    /// Why the engine won't place it here, when it won't (#20181): the panel says so before the
+    /// click, where the preview would otherwise just be missing.
+    refused: Option<String>,
 }
 
 /// What a stroke drawn on paper is: one line (its pieces on one line, as hidden-line removal
@@ -186,11 +242,20 @@ impl Picked {
         self.body == other.body && self.of == other.of && self.path == other.path && (!self.is_outline() || self.stroke == other.stroke)
     }
 
-    /// One end of a straight edge as a corner, by its point in the design's frame.
+    /// One end of a straight edge as a corner: named by the edges of this body that meet there
+    /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
+    /// start point if no unique edge set names an end, or to the circle's centre when the edge is
+    /// a round edge seen edge-on (#25581).
     fn end(&self, app: &SolveApp) -> Option<Value> {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        let [start, _]: [Vec3; 2] = app.session.doc.edge_line(&app.session.model, &pick, &self.path).ok()?;
-        Some(json!({"point": [start.x, start.y, start.z], "path": self.path}))
+        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
+            let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
+            return Some(json!({"edges": edges, "path": self.path}));
+        }
+        if let Ok([start, _]) = app.session.doc.edge_line(&app.session.model, &pick, &self.path) {
+            return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
+        }
+        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
     }
 }
 
@@ -239,15 +304,42 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
 
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let picked = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| !draft.picks.is_empty());
-    let key = if picked { "ui.drawing_dimension_tool.place" } else { "ui.drawing_dimension_tool.pick" };
+    let refused = refusal(app).map(str::to_owned);
+    let key = match (picked, &refused) {
+        (true, Some(_)) => "ui.drawing_dimension_tool.refused",
+        (true, None) => "ui.drawing_dimension_tool.place",
+        (false, _) => "ui.drawing_dimension_tool.pick",
+    };
+    let text = match &refused {
+        Some(reason) => solidcraft_ui_text::format(key, &[("reason", reason)]),
+        None => solidcraft_ui_text::tr_by_id(key).to_owned(),
+    };
+    // The option is for a lone straight edge: what it picks stays the edge's own length without it.
+    let straight = app.drawing_workspace.dimension.as_ref().is_some_and(Draft::offers_overall);
+    let mut overall = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.overall);
     let close = super::inset(ui, |ui| {
-        ui_kit::text(ui, solidcraft_ui_text::tr(key), ui_kit::Text::Note(key));
+        ui_kit::text(ui, &text, ui_kit::Text::Note(key));
+        if straight && ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.overall"), &mut overall).changed() {
+            set_overall(app, overall);
+        }
         ui.separator();
-        ui_kit::button(ui, solidcraft_ui_text::tr("ui.cancel"), Button::Normal).clicked()
+        ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked()
     });
     if close {
         close_panel(app);
     }
+}
+
+/// Why the dimension can't go where the pointer is, as the engine says, while it can't (#20181).
+pub(crate) fn refusal(app: &SolveApp) -> Option<&str> {
+    app.drawing_workspace.dimension.as_ref()?.preview.as_ref()?.refused.as_deref()
+}
+
+/// The engine's reason without the command's name in front, in the user's language where known.
+fn reason(error: &solidcraft_engine::EngineError) -> String {
+    let text = error.to_string();
+    let prefix = format!("invalid parameters for `{COMMAND}`: ");
+    crate::i18n::tr_diagnostic(text.strip_prefix(&prefix).unwrap_or(&text))
 }
 
 /// Whether the tool has picked something for the dimension it is making.
@@ -270,10 +362,37 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option
     Ok(Some((hit.view, Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path })))
 }
 
+/// The overall size of the body of a lone straight edge, when the draft asks for it: along the edge,
+/// as the view shows it, so the end edge of a plate with rounded corners gives the plate's width. An
+/// edge that is neither across nor up the sheet (slanted) has none.
+fn overall_kind(draft: &Draft) -> Option<Value> {
+    let [one] = draft.picks.as_slice() else { return None };
+    let Shape::Straight([a, b]) = one.shape else { return None };
+    if !draft.overall {
+        return None;
+    }
+    let direction = overall_direction(a, b)?;
+    Some(json!({"overall": {"body": one.body, "path": one.path, "direction": direction}}))
+}
+
+/// Which way an overall size along the straight edge from `a` to `b` on paper reads: `horizontal` for an
+/// edge across the sheet, `vertical` for one up it, none for a slanted one. The same tolerance as a
+/// picked edge's straightness ([`PARALLEL`]).
+pub(crate) fn overall_direction(a: Vec2, b: Vec2) -> Option<&'static str> {
+    let run = b - a;
+    if run.y.abs() <= PARALLEL * run.x.abs().max(1.0) {
+        Some("horizontal")
+    } else if run.x.abs() <= PARALLEL * run.y.abs().max(1.0) {
+        Some("vertical")
+    } else {
+        None
+    }
+}
+
 /// What `drawing.dimension.add` takes for the picks with the text at `at`, or `None` when they make
 /// no dimension.
 fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
-    let kind = kind_for(app, &draft.picks, at)?;
+    let kind = overall_kind(draft).or_else(|| kind_for(app, &draft.picks, at))?;
     // A radius's text goes where the pointer is, its leader turned to it; the others' line or arc
     // passes through the pointer, their text on it, as a sketch dimension's line does.
     let drag = if kind.get("radial").is_some() { "text_to_mm" } else { "line_through_mm" };
@@ -286,8 +405,38 @@ fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
 /// group from the same layout, at its paper size, so the preview is what the click places.
 fn preview(app: &mut SolveApp, draft: &Draft, at: Vec2) -> Option<Preview> {
     let params = params_for(app, draft, at)?;
-    let scene = solidcraft_engine::cmd::drawing_dimension_preview(&app.session, &params).ok();
-    Some(Preview { at, marks: scene.map(|scene| crate::drawing_sheet_page::Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM)) })
+    Some(match solidcraft_engine::cmd::drawing_dimension_preview(&app.session, &params) {
+        Ok(scene) => Preview { at, marks: Some(crate::drawing_sheet_page::Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM)), refused: None },
+        Err(error) => Preview { at, marks: None, refused: Some(reason(&error)) },
+    })
+}
+
+/// Adds the dimension the picks make with its text at `at`, as a click there does; on a refusal the
+/// status bar says why and the picks stay. Whether it was added.
+fn place(app: &mut SolveApp, draft: &Draft, at: Vec2) -> bool {
+    let Some(params) = params_for(app, draft, at) else {
+        app.set_status(tr!("ui.drawing_dimension_tool.measures_nothing"), true);
+        return false;
+    };
+    // `run` puts a refusal's reason in the status bar itself.
+    app.run(COMMAND, params).is_ok()
+}
+
+/// Enter (#22661): places the dimension where its preview is, the place the tool last laid it out,
+/// as a click there would. Whether the tool took the key: only while a preview of the picks shows
+/// on the drawing's open sheet, as of this revision; otherwise Enter is left to the rest of the app.
+pub(crate) fn place_preview(app: &mut SolveApp) -> bool {
+    let revision = app.session.revision;
+    let sheet = crate::drawing_sheet_page::active_sheet(app);
+    let Some(draft) = app.drawing_workspace.dimension.take() else { return false };
+    let Some(at) = draft.preview.as_ref().map(|p| p.at).filter(|_| Some(draft.sheet) == sheet && draft.revision == revision) else {
+        app.drawing_workspace.dimension = Some(draft);
+        return false;
+    };
+    if !place(app, &draft, at) {
+        app.drawing_workspace.dimension = Some(draft);
+    }
+    true
 }
 
 /// Paints a picked edge's stroke, so the picks show.
@@ -322,9 +471,21 @@ fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64,
     hit
 }
 
-pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicked: bool) {
+pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicks: Clicks) {
+    let Clicks { clicked, .. } = clicks;
     let revision = app.session.revision;
     let mut draft = app.drawing_workspace.dimension.take().filter(|draft| draft.sheet == sheet && draft.revision == revision);
+    // A double-click on the lone picked straight edge only offers the overall size, pointing to the
+    // panel's option: placing stays what it was, the edge's own length, until the option is ticked.
+    if let Some(d) = &draft
+        && let [only] = d.picks.as_slice()
+        && clicks.offers_overall(
+            d.offers_overall(),
+            || matches!(pick(app, sheet, point, band), Ok(Some((view, ref hit))) if view == d.view && hit.same(only)),
+        )
+    {
+        app.set_status(tr!("ui.drawing_dimension_tool.overall_hint"), false);
+    }
     if clicked {
         let more = draft.as_ref().is_none_or(|draft| draft.picks.len() < 2);
         let hit = if more {
@@ -342,25 +503,30 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         // tilted circle) has no dimension the engine measures: say so rather than pick it.
         let hit = match hit {
             Some((_, picked)) if picked.shape == Shape::Other && !picked.is_outline() => {
-                app.set_status(solidcraft_ui_text::tr("ui.drawing_dimension_tool.curve"), true);
+                app.set_status(tr!("ui.drawing_dimension_tool.curve"), true);
                 None
             }
             hit => hit,
         };
         match (&mut draft, hit) {
             // A first pick, or another edge of the same view as the first.
-            (None, Some((view, picked))) => draft = Some(Draft { sheet, revision, view, picks: vec![picked], preview: None }),
+            (None, Some((view, picked))) => draft = Some(Draft { sheet, revision, view, picks: vec![picked], overall: false, preview: None }),
             (Some(d), Some((view, picked))) if view == d.view && !d.picks.iter().any(|p| p.same(&picked)) => {
-                d.picks.push(picked);
-                d.preview = None;
+                // A second pick that makes no dimension with the first is refused with a reason,
+                // rather than taken and then a place on the sheet asked for in vain (#20181).
+                let mut picks = d.picks.clone();
+                picks.push(picked);
+                if kind_for(app, &picks, point).is_some() {
+                    d.picks = picks;
+                    d.preview = None;
+                } else {
+                    app.set_status(tr!("ui.drawing_dimension_tool.measures_nothing"), true);
+                }
             }
             // Anywhere else: the dimension the picks make goes where the pointer is.
             (Some(d), _) => {
-                if let Some(params) = params_for(app, d, point) {
-                    match app.run(COMMAND, params) {
-                        Ok(_) => draft = None,
-                        Err(error) => app.set_status(error, true),
-                    }
+                if place(app, d, point) {
+                    draft = None;
                 }
             }
             (None, None) => {}
@@ -410,6 +576,8 @@ pub(crate) fn picked_shapes(app: &SolveApp) -> Vec<Shape> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_kernel::api::record::Vec3;
+
     use super::*;
 
     /// A box with a 6 mm hole through it inside component Block, and a front view of it.
@@ -458,5 +626,143 @@ mod tests {
             let kind = kind_for(&app, &picks, Vec2::new(30.0, 5.0)).unwrap();
             add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
         }
+    }
+
+    /// Dimensioning across edges whose corners touch another body names each corner by its body's
+    /// edges instead of a bare point, avoiding "is a corner of more than one body" (#25108).
+    #[test]
+    fn touching_bodies_at_a_shared_corner_can_be_dimensioned() {
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Lower", "operation": "new"}))
+            .unwrap();
+        s.execute("solid.hole", &json!({"position": [10, 0, 5], "direction": [0, 1, 0], "diameter": 4, "targets": ["Lower"]})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 15, "corner": [0, 0, 10], "body_name": "Upper", "operation": "new"}))
+            .unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()
+            ["view"]
+            .clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+
+        // Sanity: a bare point at the shared corner is indeed refused as ambiguous.
+        let bare = add(&mut app, &view, json!({"linear": {"a": [0, 0, 10], "b": [0, 0, 25], "direction": "vertical"}})).unwrap_err();
+        assert!(bare.contains("is a corner of more than one body"), "{bare}");
+
+        let edge_on = |app: &SolveApp, body: &str, on: &dyn Fn(Vec3) -> bool| -> usize {
+            let state = app.session.model.state();
+            let mesh = state.body(body).unwrap().mesh();
+            mesh.edges.iter().position(|line| line.iter().all(|p| on(*p))).unwrap()
+        };
+        let pick = |body: &str, index: usize, shape| Picked { body: body.into(), of: Of::Edge(index), path: Vec::new(), shape, stroke: Vec::new() };
+        let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
+
+        let upper_seam = edge_on(&app, "Upper", &|p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9);
+        let upper_top = edge_on(&app, "Upper", &|p| p.y.abs() < 1e-9 && (p.z - 25.0).abs() < 1e-9);
+        let lower_seam = edge_on(&app, "Lower", &|p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9);
+        let lower_bot = edge_on(&app, "Lower", &|p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9);
+        let hole_rim = edge_on(&app, "Lower", &|p| p.y.abs() < 1e-9 && ((p.x - 10.0).hypot(p.z - 5.0) - 2.0).abs() < 1e-6);
+
+        for (picks, want_value) in [
+            ([pick("Upper", upper_seam, line(10.0)), pick("Upper", upper_top, line(25.0))], 15.0),
+            ([pick("Lower", lower_bot, line(0.0)), pick("Lower", lower_seam, line(10.0))], 10.0),
+            ([pick("Lower", hole_rim, Shape::Round(Vec2::new(10.0, 5.0))), pick("Lower", lower_seam, line(10.0))], 5.0),
+        ] {
+            let kind = kind_for(&app, &picks, Vec2::new(30.0, 12.0)).unwrap();
+            let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+            assert!((value - want_value).abs() < 1e-6, "got {value}, expected {want_value}: {added}");
+        }
+    }
+
+    /// Touching component occurrences sharing a world corner can also be dimensioned across (#25108).
+    #[test]
+    fn touching_component_occurrences_at_a_shared_corner_can_be_dimensioned() {
+        let mut s = solidcraft_engine::Session::default();
+        let occ1 = s.execute("component.create", &json!({"name": "Board"})).unwrap()["occurrence"].as_u64().unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Board", "operation": "new"}))
+            .unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        let occ2 = s.execute("occurrence.copy", &json!({"component": "Board", "translate": [0, 0, 10]})).unwrap()["occurrence"].as_u64().unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()
+            ["view"]
+            .clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+
+        let state = app.session.model.state();
+        let mesh = state.body("Board").unwrap().mesh();
+        let seam = mesh.edges.iter().position(|l| l.iter().all(|p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9)).unwrap();
+        let top = mesh.edges.iter().position(|l| l.iter().all(|p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9)).unwrap();
+        let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
+        let picks = [
+            Picked { body: "Board".into(), of: Of::Edge(seam), path: vec![occ2], shape: line(10.0), stroke: Vec::new() },
+            Picked { body: "Board".into(), of: Of::Edge(top), path: vec![occ2], shape: line(20.0), stroke: Vec::new() },
+        ];
+        let _ = occ1;
+        let kind = kind_for(&app, &picks, Vec2::new(30.0, 15.0)).unwrap();
+        let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+        assert!((value - 10.0).abs() < 1e-6, "got {value}, expected 10.0: {added}");
+    }
+
+    /// A round edge seen edge-on (such as a boss's top rim in a front view) can be dimensioned
+    /// against a parallel edge (distance = 18 mm), another parallel edge-on rim (12 mm), a
+    /// perpendicular edge (90° angle), and a face-on hole's centre (15 mm) (#25581).
+    #[test]
+    fn round_edge_seen_edge_on_can_be_dimensioned_against_another_edge() {
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.box", &json!({"length": 80, "width": 50, "height": 6, "body_name": "Plate"})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 12, "height": 12, "base": [40, 25, 6], "operation": "join", "targets": ["Plate"]})).unwrap();
+        s.execute(
+            "solid.cylinder",
+            &json!({"radius": 1.5, "height": 52, "base": [15, -1, 3], "axis": "Y", "operation": "cut", "targets": ["Plate"]}),
+        )
+        .unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()
+            ["view"]
+            .clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+
+        let edge_on = |app: &SolveApp, on: &dyn Fn(Vec3) -> bool| -> usize {
+            let state = app.session.model.state();
+            let mesh = state.body("Plate").unwrap().mesh();
+            mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| on(*p))).unwrap()
+        };
+        let picked = |index: usize, shape| Picked { body: "Plate".into(), of: Of::Edge(index), path: Vec::new(), shape, stroke: Vec::new() };
+
+        let plate_bottom = edge_on(&app, &|p| p.y.abs() < 1e-6 && p.z.abs() < 1e-6);
+        let plate_left = edge_on(&app, &|p| p.x.abs() < 1e-6 && p.y.abs() < 1e-6);
+        let boss_top = edge_on(&app, &|p| (p.z - 18.0).abs() < 1e-6 && ((p.x - 40.0).hypot(p.y - 25.0) - 12.0).abs() < 1e-4);
+        let boss_base = edge_on(&app, &|p| (p.z - 6.0).abs() < 1e-6 && ((p.x - 40.0).hypot(p.y - 25.0) - 12.0).abs() < 1e-4);
+        let front_hole = edge_on(&app, &|p| p.y.abs() < 1e-6 && ((p.x - 15.0).hypot(p.z - 3.0) - 1.5).abs() < 1e-4);
+
+        let horiz = |x0: f64, x1: f64, z: f64| Shape::Straight([Vec2::new(x0, z), Vec2::new(x1, z)]);
+        let vert = |x: f64, z0: f64, z1: f64| Shape::Straight([Vec2::new(x, z0), Vec2::new(x, z1)]);
+
+        for (picks, at, want_value) in [
+            ([picked(plate_bottom, horiz(0.0, 80.0, 0.0)), picked(boss_top, horiz(28.0, 52.0, 18.0))], Vec2::new(90.0, 9.0), 18.0),
+            ([picked(boss_base, horiz(28.0, 52.0, 6.0)), picked(boss_top, horiz(28.0, 52.0, 18.0))], Vec2::new(90.0, 12.0), 12.0),
+            ([picked(plate_left, vert(0.0, 0.0, 6.0)), picked(boss_top, horiz(28.0, 52.0, 18.0))], Vec2::new(15.0, 12.0), 90.0),
+            ([picked(front_hole, Shape::Round(Vec2::new(15.0, 3.0))), picked(boss_top, horiz(28.0, 52.0, 18.0))], Vec2::new(90.0, 10.0), 15.0),
+        ] {
+            let kind = kind_for(&app, &picks, at).unwrap_or_else(|| panic!("no kind for {picks:?}"));
+            let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+            assert!((value - want_value).abs() < 1e-6, "got {value}, expected {want_value}: {added}");
+        }
+
+        // End-to-end: picking the drawn boss rim and plate bottom directly on the sheet via HLR
+        // classifies the rim as straight and places the 18 mm height dimension.
+        let sheet = app.session.doc.drawings[0].sheets[0].id;
+        // View centre at (200, 150) at 1:1 maps the part's box centre (40, 9) to (200, 150):
+        // plate bottom z=0 is at y = 141, boss top z=18 is at y = 159.
+        let (_, picked_rim) = pick(&mut app, sheet, Vec2::new(200.0, 159.0), 2.0).unwrap().expect("boss top rim hit on sheet");
+        let (_, picked_bottom) = pick(&mut app, sheet, Vec2::new(200.0, 141.0), 2.0).unwrap().expect("plate bottom hit on sheet");
+        assert!(matches!(picked_rim.shape, Shape::Straight(_)), "edge-on rim draws straight: {:?}", picked_rim.shape);
+        let kind = kind_for(&app, &[picked_bottom, picked_rim], Vec2::new(260.0, 150.0)).expect("sheet picks make a linear dimension");
+        let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let value = added["value"].as_f64().unwrap();
+        assert!((value - 18.0).abs() < 1e-6, "got {value}, expected 18.0: {added}");
     }
 }

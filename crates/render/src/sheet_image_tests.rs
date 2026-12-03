@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat, RgbaImage};
-use solidcore_record::Vec2;
+use solidcraft_kernel_api::record::Vec2;
 
 use super::*;
 

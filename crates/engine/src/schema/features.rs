@@ -16,23 +16,27 @@ use super::check::whole;
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDir, AxisDirExpr, AxisLine, CombineOperation, ConventionParam, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation,
-    FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromPoint, GeoRefParam, IdOrName,
-    LengthExpr, NumberExpr, OperationParam, PathList, PatternAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam,
-    ScaleFactors, SketchRef, StringList, ThinSideParam, ToPoint, TouchingParam, feature_common, present,
+    AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
+    FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
+    NumberExpr, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3,
+    ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
+    feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
 
-/// Add a box primitive.
+/// Add a box primitive. Its corner or centre and its sizes are in world coordinates, also while a
+/// moved component is active: the box goes into that component. In a component turned by other
+/// than quarter turns its sizes lie along the component's own axes; without `corner` or `center`
+/// it sits at the component's origin, along its axes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BoxParams {
-    /// Size along X.
+    /// Size along the world X axis.
     pub length: LengthExpr,
-    /// Size along Y.
+    /// Size along the world Y axis.
     pub width: LengthExpr,
-    /// Size along Z.
+    /// Size along the world Z axis.
     pub height: LengthExpr,
     /// The box's minimum corner. Default: the origin. When both `corner` and `center` are given,
     /// `corner` is used.
@@ -67,6 +71,31 @@ pub struct BoxParams {
     /// Names for the new bodies, in order.
     #[serde(default)]
     pub body_names: Option<StringList>,
+}
+
+/// Create complementary fingers on intersecting pairs of selected plates.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct FingerJointParams {
+    /// Two to 32 distinct body names in processing order. Default: the selected bodies.
+    #[serde(default)]
+    pub bodies: Option<StringList>,
+    /// The number of alternating finger/slot pairs, producing 2 * count + 1 segments. Default: 3.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 64))]
+    pub count: Option<u64>,
+    /// The gap between complementary fingers, as a length expression. Default: 0 mm.
+    #[serde(default)]
+    pub clearance: Option<LengthExpr>,
+    /// Start and end with fingers instead of slots. Default: false.
+    #[serde(default)]
+    pub inverted: Option<bool>,
+    /// Additional length for each end segment, as a length expression. Default: 0 mm.
+    #[serde(default)]
+    pub edge_offset: Option<LengthExpr>,
+    /// The feature's name in the timeline.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// Extrude sketch profiles (or a planar body face) into a solid.
@@ -122,9 +151,14 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub extent: Option<ExtentKeyword>,
     /// Draft angle of the side walls (positive: outward, so the far end is larger along the
-    /// extrusion direction; negative: inward, so the far end is smaller).
+    /// extrusion direction; negative: inward, so the far end is smaller). With `direction:
+    /// symmetric` it drafts both halves from the start plane; with `distance2`, the first side.
     #[serde(default)]
     pub taper: Option<AngleExpr>,
+    /// With `distance2`: the second side's draft angle, from the start plane the same way
+    /// (positive: that side's far end is larger). Default: `taper`.
+    #[serde(default)]
+    pub taper2: Option<AngleExpr>,
     /// Which way to extrude. Default: positive.
     #[serde(default)]
     pub direction: Option<DirectionParam>,
@@ -133,6 +167,18 @@ pub struct ExtrudeParams {
     /// and `distance2` along it. A negative distance only turns its own side over.
     #[serde(default)]
     pub distance2: Option<LengthExpr>,
+    /// Two Sides: the second side runs through everything in the way instead of `distance2`.
+    #[serde(default)]
+    pub through_all2: Option<bool>,
+    /// Two Sides: the second side extrudes up to this vertex, point or face parallel to the
+    /// sketch (To Object for the second side) instead of `distance2`. A curved or slanted face is
+    /// not supported yet and is refused.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "ToPoint")]
+    pub to2: Option<ToPoint>,
+    /// How far past `to2` to go.
+    #[serde(default)]
+    pub to_offset2: Option<LengthExpr>,
     /// Start this far from the sketch plane, along its normal.
     #[serde(default)]
     pub start_offset: Option<LengthExpr>,
@@ -144,25 +190,33 @@ pub struct ExtrudeParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ConventionParam")]
     pub convention: Option<ConventionParam>,
-    /// Extrude up to this face, vertex or point (To Object).
+    /// Extrude up to this face, vertex or point (To Object), or up to a plane or a construction
+    /// point, followed when it moves.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "ToPoint")]
-    pub to: Option<ToPoint>,
+    #[schemars(with = "ToObject")]
+    pub to: Option<ToObject>,
     /// How far past `to` to go.
     #[serde(default)]
     pub to_offset: Option<LengthExpr>,
-    /// On a Join To Object, leave the body the `to` pick is on as its own body, so the join
-    /// changes only the bodies in `targets`. Needs a Join with `to`. Default: a call that names
-    /// its targets leaves that body apart; a call that names none takes it too.
+    /// On a Join To Object, leave the bodies the `to` and `to2` picks are on as their own
+    /// bodies, so the join changes only the bodies in `targets`. Needs a Join with `to` or `to2`.
+    /// Default: a call that names its targets leaves those bodies apart; a call that names none
+    /// takes them too.
     // `skip_serializing_if` keeps schemars from writing `default: null`, which `bool` refuses.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub to_body_apart: Option<bool>,
-    /// Start at this face or point (From Object). On a flat face at a slant the start follows the
-    /// face, and a distance moves it along the extrusion.
+    /// With `to` a face: carry the face's surface on past its edges (a plane without end; a
+    /// cylinder, cone, sphere or torus along its surface), so a profile wider than the face, or
+    /// over a bore in it, ends on it instead of being refused. Default: false.
+    #[serde(default)]
+    pub extend_to_face: Option<bool>,
+    /// Start at this face or point (From Object), or at a plane or a construction point,
+    /// followed when it moves. On a flat face or a plane at a slant the start follows its slope,
+    /// and a distance moves it along the extrusion.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "FromPoint")]
-    pub from: Option<FromPoint>,
+    #[schemars(with = "FromObject")]
+    pub from: Option<FromObject>,
     /// How the extrusion combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<ExtrudeOperation>,
@@ -231,6 +285,11 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RevolveConventionParam")]
     pub convention: Option<RevolveConventionParam>,
+    /// Join pieces of the same circular profile. Default: true. Set false to keep the face and
+    /// edge layout of Revolve features saved before arc joining.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub join_profile_arcs: Option<bool>,
     /// Turn until this face, vertex or point (To Object). Takes the place of `angle`, `angle2`
     /// and `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -302,7 +361,8 @@ pub struct NoticeAction {
     pub params: Value,
 }
 
-/// Add a cylinder primitive.
+/// Add a cylinder primitive. `base` and `axis` are in world coordinates, also while a moved
+/// component is active: the cylinder goes into that component.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CylinderParams {
@@ -327,7 +387,9 @@ pub struct CylinderParams {
     pub axis: Option<AxisDirExpr>,
     /// Up to two straight edges of the face it stands on, each `{edge: [x, y, z], distance: expr}`
     /// (as `solid.hole`'s): the base centre goes that far from each edge's line, in the face's
-    /// plane, and follows the edges. With a numeric `base` only.
+    /// plane, and follows the edges. Or one circle or arc edge square to the axis,
+    /// `{circle: [x, y, z], offset?: [x, y]}`: the base centre goes on its centre, moved by the
+    /// offset. With a numeric `base` only.
     #[serde(default)]
     #[schemars(with = "Option<Vec<serde_json::Value>>")]
     pub references: Option<serde_json::Value>,
@@ -420,10 +482,19 @@ pub struct ConeParams {
     #[schemars(with = "PointExpr3")]
     pub base: Option<PointExpr3>,
     /// The direction `height` is measured along: from the base towards the top when `height` is
-    /// positive. Default: Z.
+    /// positive. X, Y, Z or `[x, y, z]`, each a number or an expression with no unit
+    /// (`["0", "-sin(t)", "-cos(t)"]`), which the cone follows as the parameters change. A
+    /// parameter added as a plain number is a length: divide it by its unit (`"n / 1 mm"`).
+    /// Default: Z.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "AxisDir")]
-    pub axis: Option<AxisDir>,
+    #[schemars(with = "AxisDirExpr")]
+    pub axis: Option<AxisDirExpr>,
+    /// Placed as `solid.cylinder` is: up to two straight edges of the face it stands on, each
+    /// `{edge: [x, y, z], distance: expr}`, or one `{circle: [x, y, z], offset?: [x, y]}` whose
+    /// centre it takes. With a numeric `base` only.
+    #[serde(default)]
+    #[schemars(with = "Option<Vec<serde_json::Value>>")]
+    pub references: Option<serde_json::Value>,
     /// How the cone combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
@@ -436,14 +507,25 @@ pub struct ConeParams {
     pub common: FeatureCommon,
 }
 
-/// Add a solid tube along a path of sketch curves.
+/// Add a solid tube along a path of sketch curves, or along a chain of a body's edges.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PipeParams {
-    /// The sketch holding the path, by id or name.
-    pub path_sketch: SketchRef,
-    /// The path's curve ids, in order along the path.
-    pub path: StringList,
+    /// The sketch holding the path, by id or name. Not needed when the path is a body's edges.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchRef")]
+    pub path_sketch: Option<SketchRef>,
+    /// The path's curve ids, in order along the path. Not needed when the path is a body's edges.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "StringList")]
+    pub path: Option<StringList>,
+    /// The name of the body whose edges are the path, instead of a sketch's curves.
+    #[serde(default, deserialize_with = "path_body_opt", skip_serializing_if = "Option::is_none")]
+    pub path_body: Option<String>,
+    /// The points on that body's edges that are the path, 1 to 1000.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PathEdgePoints")]
+    pub path_edges: Option<PathEdgePoints>,
     /// The tube's outside diameter.
     pub diameter: LengthExpr,
     /// The wall thickness, for a hollow tube: above 0 and less than half `diameter`. Default:
@@ -703,6 +785,28 @@ pub struct CombineParams {
     /// Keep the tool bodies as they are. Default: false (the combine uses them up).
     #[serde(default)]
     pub keep_tools: Option<bool>,
+    /// A cut only: how far each tool is grown along its faces' outward normals before it cuts
+    /// (negative: shrunk, for a press fit), so the cut leaves that clearance round it. The tool
+    /// bodies themselves are not changed. Default: 0.
+    #[serde(default)]
+    pub offset: Option<LengthExpr>,
+    /// With `offset`: what the grown tool's convex edges become. Default: sharp.
+    #[serde(default)]
+    pub offset_edges: Option<OffsetEdgesParam>,
+    /// With `offset`: points on the tool faces that move; the other faces, and tools with none
+    /// of them, cut as they are. Default: every face of every tool.
+    #[serde(default)]
+    pub offset_faces: Option<ToolFacesParam>,
+    /// With `offset_edges: round`: the radius of the rounds. Default: the offset's size.
+    #[serde(default)]
+    pub offset_radius: Option<LengthExpr>,
+    /// Where the one tool goes against the target: 1 to 32 assembly constraints between a
+    /// reference on the target and one on the tool. The boolean uses a copy of the tool moved to
+    /// where they put it, worked out again on every rebuild; the tool body stays where it is.
+    /// Needs exactly one tool. Default: the tool is combined where it is.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 32))]
+    pub placement: Option<Vec<super::joints::CombineConstraintParam>>,
     /// Move the result into a new component, made for it. Default: false.
     #[serde(default)]
     pub new_component: Option<bool>,
@@ -801,6 +905,9 @@ pub struct CombineResult {
     /// With `new_component`: the id of the component the result went into.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<u64>,
+    /// With `placement`: how many degrees of freedom the rules leave the tool (0: fully placed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dof: Option<usize>,
 }
 
 /// Add a construction plane parallel to `base`: `offset` away along its normal, or through a
@@ -823,15 +930,19 @@ pub struct OffsetPlaneParams {
     pub common: PlaneCommon,
 }
 
-/// Add a construction plane: `base` turned by `angle` about an axis.
+/// Add a construction plane: `base` turned by `angle` about an axis, or a plane through one line
+/// turned about it.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneAtAngleParams {
-    /// The plane to turn.
-    pub base: PlaneOrFace,
+    /// The plane to turn. Omitted with a body edge as `axis`: a flat face that meets the edge, so
+    /// the plane goes through the edge and `angle` is measured from that face (#20233). Omitted with
+    /// a sketch line as `axis`: the plane goes through the line, square to its sketch at 0 (#17274).
+    #[serde(default)]
+    pub base: Option<PlaneOrFace>,
     /// The axis it turns about. A picked edge's or face's axis points the way its largest
-    /// component is positive.
-    pub axis: AxisLine,
+    /// component is positive. A sketch line `{sketch, curve}` only with no `base`.
+    pub axis: PlaneAxis,
     /// How far to turn, counterclockwise looking back along `axis`'s direction.
     pub angle: AngleExpr,
     /// Use only the axis direction (projected onto `base`), not the axis as a full line.
@@ -842,6 +953,11 @@ pub struct PlaneAtAngleParams {
     /// Omit to use the base plane's origin. `null` counts as not given.
     #[serde(default)]
     pub pivot: Option<GeoRefParam>,
+    /// Bring `base` onto the axis first (moved along its normal, tilted when the axis is not
+    /// parallel to it), so the plane goes through the whole axis even when it is off the base.
+    /// Not with `direction_only`. Default false: `base` turns about the axis where it is.
+    #[serde(default)]
+    pub through_axis: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }
@@ -856,13 +972,18 @@ pub struct MirrorParams {
     /// The features to mirror, by name. Read when `bodies` lists none.
     #[serde(default)]
     pub features: Option<NameList>,
-    /// The bodies to mirror, by name as the viewport shows them: a further instance's copy goes
-    /// where that instance is.
+    /// The bodies to mirror, by name as the viewport shows them (or explicitly qualified as
+    /// `NAME (Occ:1)`): a further instance's copy goes where that instance is.
     #[serde(default)]
     pub bodies: Option<NameList>,
-    /// The plane to mirror across. The mirror follows a construction plane, and an explicit
-    /// plane's origin given as length expressions.
-    pub plane: PlaneParam,
+    /// Optional per-body occurrence paths from the root (`[]` for a root body), one per entry in
+    /// `bodies`, matching the stored feature definition (`timeline.inspect` / `timeline.edit`).
+    /// Omit to resolve placements from `bodies` names.
+    #[serde(default)]
+    pub placements: Option<Vec<Vec<u64>>>,
+    /// The plane to mirror across. A picked planar face, construction plane or an explicit
+    /// plane's origin given as length expressions is followed on rebuild.
+    pub plane: PlaneOrFace,
     /// Join each copy to its original. Default: false.
     #[serde(default)]
     pub combine: Option<bool>,
@@ -1093,6 +1214,13 @@ fn pattern_reversed2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternCircularParams {
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1102,6 +1230,9 @@ pub struct PatternCircularParams {
     /// The components to place more of, by id or name. The reply then lists the new occurrences.
     #[serde(default)]
     pub components: Option<NameList>,
+    /// Exact component placement paths from the root to place again.
+    #[serde(default)]
+    pub occurrences: Option<Vec<Vec<u64>>>,
     /// The axis to turn about. The coordinates of `{origin, dir}`'s origin may also be length
     /// expressions, which the pattern follows.
     pub axis: PatternAxis,
@@ -1118,6 +1249,21 @@ pub struct PatternCircularParams {
     #[serde(default, deserialize_with = "reversed_flag", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub reversed: Option<bool>,
+    /// Join the bodies copied from and their copies where they touch or overlap, so a part
+    /// patterned from one piece is one body at any count; copies that touch nothing stay bodies of
+    /// their own (#21625). Default: false, every copy a body of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<bool>,
+    /// Entire placements to omit, using public instance numbers (2 is the first copy) or saved placement steps.
+    #[serde(default, deserialize_with = "skipped_pattern_instances", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "skipped_pattern_instances_schema")]
+    pub skip: Option<Vec<solidcraft_doc::PatternAddress>>,
+    /// Individually omitted copies as [instance, source feature name or ID, zero-based member].
+    /// The original is 1 and cannot be skipped; the first copy is 2. For bodies the source is 0.
+    /// Saved placement steps and stable member identities can be sent back unchanged.
+    #[serde(default, deserialize_with = "skipped_pattern_members", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "skipped_pattern_members_schema")]
+    pub skip_members: Option<Value>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1128,8 +1274,15 @@ pub struct PatternCircularParams {
 #[serde(untagged)]
 pub enum PatternResult {
     /// With `features` or `bodies`.
-    Feature(Box<FeatureResult>),
-    /// With `components`.
+    Feature {
+        #[serde(flatten)]
+        result: Box<FeatureResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name_template: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name_start: Option<u64>,
+    },
+    /// /// With `components` or `occurrences`.
     Components {
         /// The new occurrences' ids.
         occurrences: Vec<u64>,
@@ -1173,8 +1326,8 @@ pub struct MoveParams {
     /// Non-zero rotation direction in world coordinates. Default: world Z when `origin` is given,
     /// else the moved body's component's Z, which is world Z for bodies at the root.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "Point3")]
-    pub axis: Option<Point3>,
+    #[schemars(with = "Direction3")]
+    pub axis: Option<Direction3>,
     /// The edge or round face of the model the turn was picked on, `{edge|face: [x,y,z], body?}`:
     /// the move keeps turning about it where it is, when an earlier step moves the body
     /// (#17974). `axis` gives the turn's sense, and with `origin` the line used when the edge
@@ -1198,8 +1351,23 @@ pub struct MoveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub copy: Option<bool>,
+    /// Construction features (names or feature ids) moved with the bodies, such as a Center Pole
+    /// held by fixed points.
+    #[serde(default)]
+    pub carry: Option<Vec<ConstructionRef>>,
+    /// Construction features (names or feature ids) built on the bodies but left where they are.
+    #[serde(default)]
+    pub leave: Option<Vec<ConstructionRef>>,
     #[serde(flatten, deserialize_with = "super::feature_common")]
     pub common: super::FeatureCommon,
+}
+
+/// A construction feature, by name or by feature id.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConstructionRef {
+    Name(String),
+    Id(u64),
 }
 
 /// Body features, component copies, or repeated placements moved together.
@@ -1243,7 +1411,7 @@ impl JsonSchema for PatternDir {
         // The bounds are `params::finite`'s.
         let c = json!({"type": "number", "exclusiveMinimum": -1e9, "exclusiveMaximum": 1e9});
         json_schema!({
-            "description": "A direction: [x, y, z] or {\"x\", \"y\", \"z\"}. Only its direction counts; the spacing sets the step.",
+            "description": "A direction: [x, y, z] or {\"x\", \"y\", \"z\"}. The vector's length does not change the step.",
             "anyOf": [
                 {"type": "array", "items": c, "minItems": 3, "maxItems": 3},
                 {"type": "object", "properties": {"x": c, "y": c, "z": c}, "required": ["x", "y", "z"]}
@@ -1257,11 +1425,68 @@ fn rectangular_required(schema: &mut Schema) {
     require(schema, "dir1");
 }
 
+fn skipped_pattern_instances<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<solidcraft_doc::PatternAddress>>, D::Error> {
+    crate::params::pattern_skip(&Value::deserialize(d)?).map(Some).map_err(|error| D::Error::custom(whole(error)))
+}
+
+fn pattern_placement_schema() -> Value {
+    let coordinate = json!({"type":"integer", "minimum":0, "maximum":crate::params::MAX_PATTERN_SKIP - 1});
+    let step = |source| {
+        json!({
+            "type":"array", "minItems":3, "maxItems":3,
+            "prefixItems":[source, coordinate, coordinate],
+            "not":{"prefixItems":[{}, {"enum":[0]}, {"enum":[0]}]}
+        })
+    };
+    json!({"anyOf":[
+        {"type":"integer", "minimum":2, "maximum":crate::params::MAX_PATTERN_SKIP},
+        {"type":"array", "minItems":1, "maxItems":crate::params::MAX_PATTERN_STEPS,
+         "prefixItems":[step(json!({"enum":[0]}))], "items":step(json!({"type":"integer","minimum":1}))}
+    ]})
+}
+
+fn skipped_pattern_instances_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type":"array", "maxItems":crate::params::MAX_PATTERN_SKIP, "items":pattern_placement_schema()})
+}
+
+fn skipped_pattern_members<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let value = Value::deserialize(d)?;
+    crate::params::pattern_skip_members(&value).map_err(|error| D::Error::custom(whole(error)))?;
+    Ok(Some(value))
+}
+
+fn skipped_pattern_members_schema(_: &mut SchemaGenerator) -> Schema {
+    let id = json!({"type":"integer", "minimum":0});
+    let name = json!({"type":"string", "minLength":1, "maxLength":4096});
+    let stable = |kind, mut properties: serde_json::Map<String, Value>, mut required: Vec<&str>| {
+        properties.insert("type".into(), json!({"enum":[kind]}));
+        required.push("type");
+        json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
+    };
+    let member = json!({"anyOf":[
+        {"type":"integer", "minimum":0, "maximum":crate::params::MAX_PATTERN_MEMBERS - 1},
+        stable("single", serde_json::Map::new(), vec![]),
+        stable("sketch_point", serde_json::Map::from_iter([("sketch".into(),id.clone()),("point".into(),name.clone())]), vec!["sketch","point"]),
+        stable("profile", serde_json::Map::from_iter([("sketch".into(),id.clone()),("curves".into(),json!({"type":"array", "items":name,"minItems":1,"maxItems":crate::params::MAX_STRING_LIST}))]), vec!["sketch","curves"]),
+        stable("body", serde_json::Map::from_iter([("body".into(),name.clone()),("path".into(),json!({"type":"array", "items":id,"maxItems":64}))]), vec!["body","path"])
+    ]});
+    json_schema!({"type":"array", "maxItems":crate::params::MAX_PATTERN_MEMBERS,
+        "items":{"type":"array","minItems":3,"maxItems":3,"prefixItems":[pattern_placement_schema(),
+            {"anyOf":[{"type":"integer","minimum":0}, name]}, member]}})
+}
+
 /// Copy features, bodies or components in a row, or a grid with a second direction. Give one of
 /// `features`, `bodies` or `components`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1271,6 +1496,9 @@ pub struct PatternRectangularParams {
     /// The components to place more of, by id or name. The reply then lists the new occurrences.
     #[serde(default)]
     pub components: Option<NameList>,
+    /// Exact component placement paths from the root to place again.
+    #[serde(default)]
+    pub occurrences: Option<Vec<Vec<u64>>>,
     // `dir1` is optional in the type and required in the schema: left out, the handler refuses
     // the call with its own message ("`dir1` must be [x, y, z]"), which the check would otherwise
     // replace with "`dir1` is required". `count1` and `spacing1` are read as `dir1`; the
@@ -1299,8 +1527,24 @@ pub struct PatternRectangularParams {
     /// The step between neighbours along the second direction.
     #[serde(default)]
     pub spacing2: Option<LengthExpr>,
-    /// Where the original sits along the first direction. Default: right, the original at the
-    /// start.
+    /// First direction's final position from a straight edge, planar face or plane. Also give `count1`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GeoRefParam")]
+    pub reference1: Option<GeoRefParam>,
+    /// Nonnegative length to leave before `reference1`. Defaults to zero.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "LengthExpr")]
+    pub offset1: Option<LengthExpr>,
+    /// Second direction's final position from geometry. Also give `dir2` and `count2`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GeoRefParam")]
+    pub reference2: Option<GeoRefParam>,
+    /// Nonnegative length to leave before `reference2`. Defaults to zero.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "LengthExpr")]
+    pub offset2: Option<LengthExpr>,
+    /// Where the original sits along the first direction. Default: right,
+    /// the original at the start.
     #[serde(default, deserialize_with = "pattern_alignment", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "super::sketch_modify::alignment_schema")]
     pub alignment: Option<solidcraft_sketch::PatternAlignment>,
@@ -1319,7 +1563,7 @@ pub struct PatternRectangularParams {
     /// What sets the first direction's copies: `count_spacing` (the default: `count1` and
     /// `spacing1`), `count_extent` (`count1` and `extent1`; the spacing is the extent divided by
     /// one less than the count) or `spacing_extent` (`spacing1` and `extent1`; as many copies as
-    /// fit, none past the extent's end).
+    /// fit, none past the extent's end) or `count_list` (`count1` and `spacing_list1`).
     #[serde(default, deserialize_with = "pattern_distance1")]
     pub distance1: Option<PatternDistanceParam>,
     /// What sets the second direction's copies, as `distance1`.
@@ -1339,6 +1583,30 @@ pub struct PatternRectangularParams {
     /// As `copy_at_end1`, along the second direction.
     #[serde(default, deserialize_with = "copy_at_end2")]
     pub copy_at_end2: Option<bool>,
+    /// `count_list`: the gaps between neighbours along the first direction, each greater than
+    /// zero, used in turn and from the start again: `[10, 20, 30]` with a count of 5 puts the
+    /// copies at 10, 30, 60 and 70. Centred, the list runs out from the original on both sides.
+    #[serde(default, deserialize_with = "spacing_list1")]
+    pub spacing_list1: Option<Vec<LengthExpr>>,
+    /// As `spacing_list1`, along the second direction.
+    #[serde(default, deserialize_with = "spacing_list2")]
+    pub spacing_list2: Option<Vec<LengthExpr>>,
+    /// Join the bodies copied from and their copies where they touch or overlap, so a part
+    /// patterned from one piece is one body at any count; copies that touch nothing stay bodies of
+    /// their own (#21625). Default: false, every copy a body of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<bool>,
+    /// One-based copy numbers to leave out. The original (1) always remains.
+    #[serde(default, deserialize_with = "skipped_pattern_instances", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "skipped_pattern_instances_schema")]
+    pub skip: Option<Vec<solidcraft_doc::PatternAddress>>,
+
+    /// Individually omitted copies as [instance, source feature name or ID, zero-based member].
+    /// The original is 1 and cannot be skipped; the first copy is 2. For bodies the source is 0.
+    /// Saved placement steps and stable member identities can be sent back unchanged.
+    #[serde(default, deserialize_with = "skipped_pattern_members", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "skipped_pattern_members_schema")]
+    pub skip_members: Option<Value>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1350,6 +1618,7 @@ pub enum PatternDistanceParam {
     CountSpacing,
     CountExtent,
     SpacingExtent,
+    CountList,
 }
 
 /// A distance type under `key`, with the handler's message; `null` is read as left out.
@@ -1358,7 +1627,7 @@ fn distance_at<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<Patt
         Value::Null => Ok(None),
         v => serde_json::from_value(v)
             .map(Some)
-            .map_err(|_| D::Error::custom(whole(format!("`{key}` must be count_spacing, count_extent or spacing_extent")))),
+            .map_err(|_| D::Error::custom(whole(format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list")))),
     }
 }
 
@@ -1385,6 +1654,24 @@ fn copy_at_end1<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Erro
 
 fn copy_at_end2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     copy_at_end_at(d, "copy_at_end2")
+}
+
+/// A spacing list under `key`, with the handler's message; `null` is read as left out.
+fn spacing_list_at<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<Vec<LengthExpr>>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        v => serde_json::from_value(v)
+            .map(Some)
+            .map_err(|_| D::Error::custom(whole(format!("`{key}` must be a list of spacings, each a number or an expression")))),
+    }
+}
+
+fn spacing_list1<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<LengthExpr>>, D::Error> {
+    spacing_list_at(d, "spacing_list1")
+}
+
+fn spacing_list2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<LengthExpr>>, D::Error> {
+    spacing_list_at(d, "spacing_list2")
 }
 
 /// The most curves a pattern path lists, as `features::pattern_path` reads it.
@@ -1444,16 +1731,22 @@ impl JsonSchema for PathOrientationParam {
 }
 
 fn path_required(schema: &mut Schema) {
-    for key in ["path", "count"] {
-        require(schema, key);
-    }
+    require(schema, "count");
 }
 
-/// Copy features, bodies or components along a chain of sketch curves. Give one of `features`,
-/// `bodies` or `components`, and `spacing` or `distance`. One undo step.
+/// Copy features, bodies or components along a chain of sketch curves, or along a chain of a body's
+/// edges. Give one of `features`, `bodies` or `components`, the path (`path_sketch` and `path`, or
+/// `path_body` and `path_edges`), and `spacing` or `distance`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_required)]
 pub struct PatternPathParams {
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1463,7 +1756,11 @@ pub struct PatternPathParams {
     /// The components to place more of, by id or name. The reply then lists the new occurrences.
     #[serde(default)]
     pub components: Option<NameList>,
-    /// The sketch holding the path, by id or name. Required, unless given as `sketch`.
+    /// Exact component placement paths from the root to place again.
+    #[serde(default)]
+    pub occurrences: Option<Vec<Vec<u64>>>,
+    /// The sketch holding the path, by id or name, also given as `sketch`. Not needed when the
+    /// path is a body's edges.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "SketchRef")]
     pub path_sketch: Option<SketchRef>,
@@ -1471,11 +1768,18 @@ pub struct PatternPathParams {
     #[serde(default, deserialize_with = "path_sketch_alias")]
     #[schemars(with = "SketchRef")]
     pub sketch: Option<SketchRef>,
-    // Optional in the type, required in the schema: left out, `null` or empty, the handler
-    // refuses the call with its own message.
+    // Optional: the path is these curves or `path_edges`; with neither, the handler refuses the
+    // call with its own message.
     #[serde(default, deserialize_with = "path_curves")]
     #[schemars(schema_with = "path_curves_schema")]
     pub path: Option<NameList>,
+    /// The name of the body whose edges are the path, instead of a sketch's curves.
+    #[serde(default, deserialize_with = "path_body_opt", skip_serializing_if = "Option::is_none")]
+    pub path_body: Option<String>,
+    /// The points on that body's edges that are the path, 1 to 1000.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PathEdgePoints")]
+    pub path_edges: Option<PathEdgePoints>,
     // Optional in the type, required in the schema, for the handler's message (as `count1`).
     /// How many, the original included: a whole number or an expression that gives one.
     #[serde(default, deserialize_with = "present")]
@@ -1502,6 +1806,16 @@ pub struct PatternPathParams {
     /// Run along the path from its other end. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// Entire placements to omit, using public instance numbers (2 is the first copy) or saved placement steps.
+    #[serde(default, deserialize_with = "skipped_pattern_instances", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "skipped_pattern_instances_schema")]
+    pub skip: Option<Vec<solidcraft_doc::PatternAddress>>,
+    /// Individually omitted copies as [instance, source feature name or ID, zero-based member].
+    /// The original is 1 and cannot be skipped; the first copy is 2. For bodies the source is 0.
+    /// Saved placement steps and stable member identities can be sent back unchanged.
+    #[serde(default, deserialize_with = "skipped_pattern_members", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "skipped_pattern_members_schema")]
+    pub skip_members: Option<Value>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1598,6 +1912,14 @@ fn faces_and_neutral_required(schema: &mut Schema) {
     require(schema, "neutral");
 }
 
+fn neutral_plane<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PlaneParam>, D::Error> {
+    let v = Value::deserialize(d)?;
+    match super::types::plane_problem_named(&v, "neutral") {
+        Some(why) => Err(D::Error::custom(why)),
+        None => Ok(Some(PlaneParam(v))),
+    }
+}
+
 /// Tilt faces by an angle about where they meet a neutral plane, so the part comes out of its
 /// mould along the pull direction. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1609,19 +1931,425 @@ pub struct DraftParams {
     pub faces: Option<FaceRefs>,
     /// The draft angle.
     pub angle: AngleExpr,
-    // As `faces`. The handler names this key `plane` in its messages, and so does `PlaneParam`.
     /// The neutral plane: the faces keep their size where they cross it.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "neutral_plane")]
     #[schemars(with = "PlaneParam")]
     pub neutral: Option<PlaneParam>,
     /// The pull direction, [x, y, z]. Default: the neutral plane's normal.
     #[serde(default)]
-    pub pull: Option<Point3>,
+    pub pull: Option<Direction3>,
     /// The body the faces are on, by name. Default: the body at each face.
     #[serde(default)]
     pub body: Option<String>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// The most faces one Thread feature takes, as `solid.thread` reads `faces`.
+const MAX_THREAD_FACES: usize = 1024;
+
+/// The handler's reading of one Thread face pick: a point, or an object with a `point`.
+fn thread_point(v: &Value) -> Option<solidcore_record::Vec3> {
+    crate::params::vec3(v).or_else(|| v.get("point").and_then(crate::params::vec3))
+}
+
+/// Thread's `face`: a point on a cylindrical face, `[x, y, z]`, `{x, y, z}` or `{point}`, read as
+/// the handler reads it, with its message.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThreadFacePoint(pub solidcore_record::Vec3);
+
+impl<'de> Deserialize<'de> for ThreadFacePoint {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        thread_point(&Value::deserialize(d)?)
+            .map(ThreadFacePoint)
+            .ok_or_else(|| D::Error::custom(whole("`face` must be a point [x, y, z] on a cylindrical face")))
+    }
+}
+
+impl JsonSchema for ThreadFacePoint {
+    fn schema_name() -> Cow<'static, str> {
+        "ThreadFacePoint".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<Point3>();
+        json_schema!({
+            "description": "A point on the cylindrical face to thread, in mm: [x, y, z], {\"x\", \"y\", \"z\"} or {\"point\": [x, y, z]}. Give it or `faces`.",
+            "anyOf": [point, {"type": "object", "properties": {"point": point}, "required": ["point"]}]
+        })
+    }
+}
+
+/// Thread's `faces`: 1 to 1024 entries `{body, point}`, read as the handler reads them, with its
+/// messages. Whether a body exists, and whether the faces share a component, stay the handler's to
+/// check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadFaces(pub Vec<Value>);
+
+impl<'de> Deserialize<'de> for ThreadFaces {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let entries = v
+            .as_array()
+            .filter(|entries| !entries.is_empty() && entries.len() <= MAX_THREAD_FACES)
+            .ok_or_else(|| D::Error::custom(whole("`faces` must contain between 1 and 1024 points on cylindrical faces")))?;
+        if entries.iter().any(|e| thread_point(e).is_none()) {
+            return Err(D::Error::custom(whole("`faces` must be finite points [x, y, z] on cylindrical faces")));
+        }
+        if entries.iter().any(|e| e.get("body").and_then(Value::as_str).is_none()) {
+            return Err(D::Error::custom(whole("each entry of `faces` must be {body, point}")));
+        }
+        Ok(ThreadFaces(entries.clone()))
+    }
+}
+
+impl JsonSchema for ThreadFaces {
+    fn schema_name() -> Cow<'static, str> {
+        "ThreadFaces".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<Point3>();
+        json_schema!({
+            "description": "The cylindrical faces to thread with the same options, 1 to 1024, each {\"body\", \"point\"}: the body's exact world name or an unambiguous definition name, and a point on the face in mm. Every body must belong to the same component. An automatic size fits each face on its own. Not with `face`.",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_THREAD_FACES,
+            "items": {
+                "type": "object",
+                "properties": {"body": {"type": "string"}, "point": point},
+                "required": ["body", "point"]
+            }
+        })
+    }
+}
+
+/// A word Thread reads with an exact match (no trimming, case counts), with the handler's message
+/// for any other text. A value that isn't text, which the handler reads as left out, is refused.
+fn thread_word<'de, D: Deserializer<'de>>(d: D, words: &[&str], unknown: impl Fn(&str) -> String) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(s) if words.contains(&s.as_str()) => Ok(Some(s)),
+        Value::String(s) => Err(D::Error::custom(whole(unknown(&s)))),
+        _ => Err(D::Error::custom(format!("must be one of {}", words.join(", ")))),
+    }
+}
+
+fn thread_hand<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    thread_word(d, &["right", "left", "both"], |h| format!("unknown hand `{h}` (right, left or both)"))
+}
+
+fn thread_hand_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Which way the thread turns: right, left, or both (a right- and a left-handed groove crossing, as on a reversing screw). Default: right.",
+        "type": ["string", "null"],
+        "enum": ["right", "left", "both", null]
+    })
+}
+
+fn thread_steep_flank<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    thread_word(d, &["start", "end"], |h| format!("unknown steep_flank `{h}` (start or end)"))
+}
+
+fn thread_steep_flank_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "For buttress threads only, the series buttress_metric and buttress_inch and a custom thread of the S or Butt profile (refused with any other thread): which end of the thread the steep flank of the screw's teeth faces, start or end. Default: end, the way the thread's axis points.",
+        "type": ["string", "null"],
+        "enum": ["start", "end", null]
+    })
+}
+
+fn thread_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    thread_word(d, &["none", "start", "both"], |t| match t {
+        "chamfer" => "tip `chamfer` is now `both` (every free end) or `start` (the end the thread starts from)".to_string(),
+        t => format!("unknown tip `{t}` (none, start or both)"),
+    })
+}
+
+fn thread_tip_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). Default: none.",
+        "type": ["string", "null"],
+        "enum": ["none", "start", "both", null]
+    })
+}
+
+fn thread_extent<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    thread_word(d, &["full", "length", "up_to"], |e| format!("unknown extent `{e}` (full, length or up_to)"))
+}
+
+fn thread_extent_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "How far the thread runs: full (the whole face, with no `length` or `up_to`), length (needs `length`) or up_to (needs `up_to`). Default: length when `length` is given, up_to when `up_to` is, else full.",
+        "type": ["string", "null"],
+        "enum": ["full", "length", "up_to", null]
+    })
+}
+
+/// Thread's `series`, as the handler reads it (`cmd::threads::series_named`: a series key or the
+/// catalogue's name for one; trimmed, any case), with the handler's message for a name it doesn't
+/// know. Blank text is left out, as the handler leaves it out; a value that isn't text, which the
+/// handler reads as left out, is refused.
+fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(s) if s.trim().is_empty() => Ok(None),
+        Value::String(s) if crate::cmd::threads::series_named(&s).is_some() => Ok(Some(s)),
+        Value::String(s) => Err(D::Error::custom(whole(crate::cmd::threads::unknown_series(&s)))),
+        _ => Err(D::Error::custom("must be a thread series' id or name")),
+    }
+}
+
+fn thread_series_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "The thread's series, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, custom) or the catalogue's name for it (`UNC`, `Whitworth BSW`, `ISO metric coarse (M)`, `Custom`); matching ignores case and surrounding spaces. Without a designation the face is sized from the series' catalogue sizes; with one, the designation must name a thread of the series. custom is a thread off the standards' lists, made from its designation alone (`Custom 10x1.5x60`, `Custom Tr20x2.5`): it lists no sizes, so it needs one. Blank text is the same as left out. Default: the series `designation` names, else iso_metric_coarse.",
+        "type": ["string", "null"]
+    })
+}
+
+/// A key Thread reads as true or false only, refusing anything else (`null` too) with the
+/// handler's message.
+fn thread_bool<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(format!("`{key}` must be a boolean")))),
+    }
+}
+
+fn single_face_selection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    thread_bool(d, "single_face_selection")
+}
+
+fn continuous_flanks<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    thread_bool(d, "continuous_flanks")
+}
+
+/// Thread's `starts`, a whole number from 1 to 8, with the handler's message. `null` is left out.
+fn thread_starts<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        v => v
+            .as_u64()
+            .filter(|n| (1..=8).contains(n))
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| D::Error::custom(whole("`starts` must be a whole number from 1 to 8"))),
+    }
+}
+
+/// Thread's `ease_out`, as `runout_param` reads it: a length (a number or an expression),
+/// `"standard"` or `"short"`; 0 is none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadRunoutParam(pub Value);
+
+impl<'de> Deserialize<'de> for ThreadRunoutParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let ok = matches!(&v, Value::String(t) if t == "standard" || t == "short") || crate::params::expr(&json!({ "v": v }), "v").is_some();
+        if ok { Ok(ThreadRunoutParam(v)) } else { Err(D::Error::custom(whole("`ease_out` must be a length, \"standard\" or \"short\""))) }
+    }
+}
+
+impl JsonSchema for ThreadRunoutParam {
+    fn schema_name() -> Cow<'static, str> {
+        "ThreadRunout".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let length = generator.subschema_for::<LengthExpr>();
+        json_schema!({
+            "description": "Modelled threads: the inner end, away from where the thread starts, fades out over this length (it may be shorter than a turn), its section moving out of the material as it turns. standard is 2.5 pitches and short 1.25 pitches (ISO 3508). It lies past the full-form length, up to a shoulder's clearance; at a free end it lies inside the face. 0 or left out: the groove stops square, ending in its own profile. The start never fades: it runs off its free end, plain or chamfered (`tip`).",
+            "anyOf": [{"type": "string", "enum": ["standard", "short"]}, length]
+        })
+    }
+}
+
+/// Thread's `up_to`: a point (`[x, y, z]` or `{x, y, z}`), or else a plane as
+/// `features::plane_param` reads it, with its message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadUpTo(pub Value);
+
+impl<'de> Deserialize<'de> for ThreadUpTo {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if crate::params::vec3(&v).is_some() {
+            return Ok(ThreadUpTo(v));
+        }
+        match super::types::plane_problem_named(&v, "plane") {
+            Some(why) => Err(D::Error::custom(why)),
+            None => Ok(ThreadUpTo(v)),
+        }
+    }
+}
+
+impl JsonSchema for ThreadUpTo {
+    fn schema_name() -> Cow<'static, str> {
+        "ThreadUpTo".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<Point3>();
+        let plane = generator.subschema_for::<PlaneParam>();
+        json_schema!({
+            "description": "Where the thread ends: a point in mm, such as on a shoulder face (the thread runs to its place along the axis), or a plane (the thread runs to where the plane crosses the axis). Not with `length`.",
+            "anyOf": [point, plane]
+        })
+    }
+}
+
+/// Put a cosmetic or modelled thread on cylindrical faces: a shaft's (external) or a hole's
+/// (internal). Cosmetic: the model is unchanged and `model.threads` lists the thread. Modelled
+/// (`modeled: true`): the face is set to the thread's own size first (a shaft's to its major
+/// diameter, a hole's to its minor: the middle of the class's limits with a class, else the basic
+/// size; a taper thread's shaft thinner than its pipe is set to the pipe and its hole wider than
+/// its tap drill to the drill, so its crests follow its taper), so a 6.2 mm shaft threaded M6 is
+/// an M6 shaft, and the thread's profile is cut into the body there. A face that can't be set to
+/// the size is refused, saying why. Past a free end the groove runs out a pitch into the air (or through a
+/// chamfer). At a shoulder, a head or a blind hole's bottom it stops with its section clear of it.
+/// One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ThreadParams {
+    #[serde(default)]
+    pub face: Option<ThreadFacePoint>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ThreadFaces")]
+    pub faces: Option<ThreadFaces>,
+    /// True: the Thread came from a single face picked on its own, and keeps replacing that one
+    /// face when it is edited. Needs exactly one entry in `faces`. Default: false.
+    #[serde(default, deserialize_with = "single_face_selection", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub single_face_selection: Option<bool>,
+    #[serde(default, deserialize_with = "thread_series")]
+    #[schemars(schema_with = "thread_series_schema")]
+    pub series: Option<String>,
+    /// Gone: always refused, with a note. Give `series` instead: a series key such as
+    /// `iso_metric_coarse` or `unc`, or the catalogue's name for one.
+    #[serde(default)]
+    pub form: Option<Value>,
+    /// The thread's tolerance class: one the thread service gives the thread on the face's side (a
+    /// shaft's `6g` or `2A`, a hole's `6H` or `2B`). A modelled thread is made at the middle of its
+    /// tolerances; a cosmetic one carries it for drawings.
+    /// A class the designation writes after the size (`1/4-20 UNC-2A`) is its class too; given
+    /// both, they must agree. Blank text is the same as left out. Needs `designation`.
+    #[serde(default)]
+    pub class: Option<String>,
+    /// The size, as the thread service reads it, of any series, kept as given: metric "M8", "M8x1",
+    /// a custom "M7x0.9", "M16xPh3P1.5" (lead 3, pitch 1.5), "M8x1-LH" (left-handed); Unified
+    /// "1/4-20 UNC", "1/4-20 UNC-2A" (with its class), "#10-32 UNF"; Whitworth
+    /// "1/4 BSW" (or "1/4-20 BSW"), "7/32 BSF", "2BA"; pipe "G 1/2", "R 1/2" (external taper),
+    /// "Rc 1/2" (internal taper), "Rp 1/2" (internal parallel), "1/2-14 NPT", "Pg 9"; power
+    /// "Tr20x4", "Tr40x14(P7)", "1/2-10 ACME", "1/2-10 Stub ACME", "S20x4", "2.5-8 BUTT"; the
+    /// knuckle thread "Rd 40 x 1/6", cosmetic only (its round form is no polygon to cut); a custom
+    /// thread off the standards' lists (series `custom`): `Custom <d>x<P>x<angle>` in mm and
+    /// degrees for a V (ISO 68-1's V at 20 to 90°), or `Custom <symbol><d>x<P>` in mm for `Tr`
+    /// (30°), `Acme` (29°), `S` (3°/30° buttress), `Butt` (7°/45° buttress) or `Square`, in any
+    /// case: "Custom 10x1.5x60", "Custom Tr20x2.5". Blank text is the same as left out.
+    /// Also accepts a text parameter name or a text expression, as in sketch.text
+    /// (`size_name` or `'M' + number(size, 0)`). A designation the thread service reads takes
+    /// precedence. The expression is saved and evaluated on every rebuild, including configuration
+    /// changes; an unknown evaluated designation is refused with its evaluated text. Default: the size of the series
+    /// that fits the face, from its catalogue sizes: a shaft the size whose major diameter is
+    /// nearest, a hole the size whose major diameter it is (a 12 mm hole is M12), else the size
+    /// whose drill is nearest; past the series' largest size, the sizes its family lists beyond it
+    /// at their coarsest pitch, ISO 261's for ISO metric (a 100 mm shaft is M100x6); a face past
+    /// every size is refused (a custom thread has none: it needs its designation).
+    #[serde(default)]
+    pub designation: Option<String>,
+    /// How many grooves, each a turn's starts-th further round: the lead is starts times the
+    /// pitch. A whole number from 1 to 8. A designation that gives the lead gives the starts.
+    /// Default: 1.
+    #[serde(default, deserialize_with = "thread_starts")]
+    #[schemars(with = "Option<u32>", range(min = 1, max = 8))]
+    pub starts: Option<u32>,
+    #[serde(default, deserialize_with = "thread_hand")]
+    #[schemars(schema_with = "thread_hand_schema")]
+    pub hand: Option<String>,
+    #[serde(default, deserialize_with = "thread_steep_flank")]
+    #[schemars(schema_with = "thread_steep_flank_schema")]
+    pub steep_flank: Option<String>,
+    #[serde(default, deserialize_with = "thread_tip")]
+    #[schemars(schema_with = "thread_tip_schema")]
+    pub tip: Option<String>,
+    /// A chamfered end's angle to the axis, on any thread, cosmetic or modelled: a shaft's tip, a
+    /// hole's countersunk entry. Default: 45 deg. Only with `tip: start` or `both`.
+    #[serde(default)]
+    pub chamfer_angle: Option<AngleExpr>,
+    /// A chamfered end's depth, radial: on a shaft from the major diameter, in a hole from the
+    /// minor. Default for a metric shaft: down to the external minor diameter d3 = d - 1.226869 P
+    /// (ISO 724), the largest ISO 4753 allows; for every other thread as far past its root in
+    /// proportion to its depth (1.226869 / 1.082532 of it). Only with `tip: start` or `both`.
+    #[serde(default)]
+    pub chamfer_depth: Option<LengthExpr>,
+    /// Gone: always refused, with a note. A thread's start runs off its free end, plain or
+    /// chamfered (`tip: start`); fade the inner end with `ease_out`.
+    #[serde(default)]
+    pub ease_in: Option<Value>,
+    #[serde(default)]
+    pub ease_out: Option<ThreadRunoutParam>,
+    #[serde(default, deserialize_with = "thread_extent")]
+    #[schemars(schema_with = "thread_extent_schema")]
+    pub extent: Option<String>,
+    /// How far the thread runs, from where it starts (the end it starts at, or `offset` in from it).
+    /// Not with `up_to`.
+    #[serde(default)]
+    pub length: Option<LengthExpr>,
+    /// How far in from the end it starts at (`from`) the thread starts, leaving that much of the face
+    /// plain; `length` and `up_to` are measured from there. 0 or more, shorter than the face; not
+    /// with `tip: start` or a taper pipe thread. Default: 0, the thread starts at that end.
+    #[serde(default)]
+    pub offset: Option<LengthExpr>,
+    #[serde(default)]
+    pub up_to: Option<ThreadUpTo>,
+    /// A point near the end of the face the thread starts at, in mm. Default: the face's only free
+    /// end (the one with no material past it); else the end the `face` point lies within a third of
+    /// the face of. A pick in the middle of a face whose ends are alike is refused.
+    #[serde(default)]
+    pub from: Option<ThreadFromPoint>,
+    /// True: set the face to the thread's own size and cut the thread into the body there, the
+    /// thread service's groove of its series, at the middle of the class with one (a knuckle thread
+    /// is refused: its round form is no polygon). False: a cosmetic thread, which leaves the model
+    /// as it is. Default: false.
+    #[serde(default)]
+    pub modeled: Option<bool>,
+    /// False keeps the older construction: half-turn faces, and the groove cut before the chamfer.
+    /// Default: true.
+    #[serde(default, deserialize_with = "continuous_flanks", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub continuous_flanks: Option<bool>,
+    /// True: an automatic size keeps the rule of designs saved before a hole was sized by its
+    /// nominal diameter (a 12 mm hole is M14). Set on those threads, so they stay as they were when
+    /// edited. Ignored with a `designation`. Default: false.
+    #[serde(default)]
+    pub old_auto_size: Option<bool>,
+    // Not `FeatureCommon`: a thread makes no body, so `body_name` and `body_names` would do nothing.
+    // `participants` stays because `timeline.redefine` passes a feature's own back.
+    /// The feature's name in the timeline.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The bodies taking part, which every feature records; each an existing body or `*`. A
+    /// thread finds its faces by their points (and the bodies `faces` names), whatever this lists.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+}
+
+/// What `solid.thread` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ThreadFeatureResult {
+    /// The new feature's id.
+    pub feature: u64,
+    /// The new feature's name.
+    pub name: String,
+    /// The cosmetic thread as `model.threads` lists it (the first face's, with `faces`), or `null`
+    /// for a modelled thread.
+    pub thread: Option<super::inspect::ModelThread>,
+    /// With `faces`: each face's cosmetic thread, in the order given (empty for a modelled thread).
+    /// Left out with `face`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<Vec<super::inspect::ModelThread>>,
+    /// A warning from the evaluation, such as a groove that could not be run down to a shoulder.
+    /// Left out when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What a feature command returns.
@@ -1648,6 +2376,9 @@ pub struct FeatureResult {
     /// nothing in one body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<FeatureNotice>,
+    /// An informational message when a hole's start moved to the first face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// How long the feature took to evaluate, in milliseconds.
     pub ms: Option<f64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

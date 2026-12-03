@@ -1798,6 +1798,7 @@ fn run_rust_op_in(
                 wrap_in_offsets(k, b, &faces, d)?;
             }
             let (s, _) = status(bp3::turn_to_nurbs(k, b, &mut env))?;
+            crate::dump::body(k, "uv_trims", b);
             out.push(s);
             for e in edges {
                 put_curve(&mut out, must(b.edge(e))?.curve.as_ref())?;
@@ -2133,7 +2134,7 @@ mod tests {
     }
 
     /// The `nurbs_off_*` cases the exact surface extension moves (land-me/split-ext;
-    /// plan/findings/surface.exact-extension--difftest-cases-moved-2026-11-05.md), measured
+    /// finding `surface.exact-extension--difftest-cases-moved-2026-11-05`), measured
     /// independently of the C++. `TurnToNURBS` approximates each offset face surface (cubic,
     /// chord length, ten B-rep tolerances) and extends it, G1, by 2% of its box diagonal past
     /// each side; the C++ fitted that extension to an estimated parameter reach, so only the

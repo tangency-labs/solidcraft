@@ -47,7 +47,7 @@ pub(super) fn open_github(draft: &mut Draft, ctx: &egui::Context, path: &str) {
         if !copy_needed {
             copy_screenshot(draft, ctx);
             // The window's note names the GitHub form; the issue's own wording says "this box".
-            draft.note = solidcraft_ui_text::tr("ui.report_screenshot_copied").to_string();
+            draft.note = tr!("ui.report_screenshot_copied").to_string();
             ctx.open_url(egui::OpenUrl::new_tab(url));
             draft.opened_github = true;
             return;
@@ -65,7 +65,7 @@ pub(super) fn open_github(draft: &mut Draft, ctx: &egui::Context, path: &str) {
                     draft.note = solidcraft_ui_text::format(key, &[("file", path)]);
                 }
                 Err(error) => {
-                    draft.note = solidcraft_ui_text::format("ui.report_screenshot_save_failed", &[("error", &super::limited(&error, 1000))]);
+                    draft.note = tr!("ui.report_screenshot_save_failed", error = &super::limited(&error, 1000));
                 }
             }
         }
@@ -117,14 +117,14 @@ fn restore_answers(app: &mut SolveApp, draft: &mut Draft, ui: &mut Ui) {
         ui.scroll_to_cursor(Some(egui::Align::Min));
         draft.focus_requested = true;
     }
-    ui_kit::text(ui, solidcraft_ui_text::tr("ui.report_saved_answers"), ui_kit::Text::Note("saved-answers"));
+    ui_kit::text(ui, tr!("ui.report_saved_answers"), ui_kit::Text::Note("saved-answers"));
     ui.horizontal_wrapped(|ui| {
-        if ui_kit::button(ui, solidcraft_ui_text::tr("ui.report_restore_answers"), ui_kit::Button::Normal).clicked()
+        if ui_kit::button(ui, tr!("ui.report_restore_answers"), ui_kit::Button::Normal).clicked()
             && let Some(answers) = app.issue_report.earlier.take()
         {
             answers.restore(draft);
         }
-        if ui_kit::button(ui, solidcraft_ui_text::tr("ui.report_discard_answers"), ui_kit::Button::Normal).clicked() {
+        if ui_kit::button(ui, tr!("ui.report_discard_answers"), ui_kit::Button::Normal).clicked() {
             app.issue_report.earlier = None;
             draft.focus_requested = false;
         }
@@ -189,6 +189,40 @@ fn screenshot(app: &mut SolveApp, draft: &mut Draft, ui: &mut Ui) -> bool {
     }
     retake |= screenshot_actions(app, draft, ui);
     retake
+}
+
+/// The design saved as one `.json` file to attach to the report (#6878): maintainers otherwise ask
+/// for it in a comment. A copy: the open design keeps its own file.
+fn design(app: &mut SolveApp, draft: &mut Draft, ui: &mut Ui) {
+    ui_kit::text(ui, tr_label("Design (optional)"), ui_kit::Text::Heading("Design (optional)"));
+    ui_kit::text(
+        ui,
+        tr_label("Reports are public: attach the design only if it can be shared. Drag the saved file into the GitHub draft."),
+        ui_kit::Text::Note("design"),
+    );
+    if ui_kit::button(ui, tr_label("Save design…"), ui_kit::Button::Enabled(app.services.pick_save.is_some())).clicked() {
+        draft.design_note.clear();
+        app.pick_save(&format!("{}.json", design_file_stem(&app.session.doc.name)), &["json"], |app, path| {
+            let Some(path) = path else { return };
+            let result = app.run("file.export", serde_json::json!({"path": path, "format": "json"}));
+            if let Some(draft) = app.issue_report.draft.as_mut() {
+                draft.design_note = match result {
+                    Ok(_) => "Design saved. Drag the .json file into the GitHub draft to attach it.".into(),
+                    Err(e) => format!("Could not save the design: {e}"),
+                };
+            }
+        });
+    }
+    if !draft.design_note.is_empty() {
+        ui_kit::text(ui, tr_label(&draft.design_note), ui_kit::Text::Note("design_note"));
+    }
+}
+
+/// A file name for the design: its name with characters file systems refuse replaced.
+pub(super) fn design_file_stem(name: &str) -> String {
+    let stem: String = name.trim().chars().map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).take(80).collect();
+    let stem = stem.trim_matches(['.', ' ']);
+    if stem.is_empty() { "solidcraft-design".into() } else { stem.into() }
 }
 
 /// Returns whether to retake the screenshot and whether the user closed the form.
@@ -337,6 +371,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
                             draft.opened_github = false;
                         }
                         retake = screenshot(app, draft, ui);
+                        design(app, draft, ui);
                         ui_kit::text(
                             ui,
                             tr_label("App/system information and command settings are included. Review private details before sharing."),

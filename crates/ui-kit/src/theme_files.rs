@@ -94,16 +94,16 @@ pub struct ThemeFile {
     /// Conditional value tables, applied in file order with later entries winning by key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<Overlay>,
-    /// Whether the Accent preference applies over this theme's colours (default: no).
+    /// The theme opts out of the accent option (`{"id": "accent", "type": "none"}`): its accent colours are final.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub accepts_accent: bool,
+    pub accent_off: bool,
     /// Levels newer than [`REQUIREMENTS_LEVEL`] disable options and overlays.
     #[serde(default = "default_requirements_level", skip_serializing_if = "is_default_requirements_level")]
     pub requires: u64,
 }
 
 /// Theme option/overlay format level understood by this app.
-pub const REQUIREMENTS_LEVEL: u64 = 2;
+pub const REQUIREMENTS_LEVEL: u64 = 3;
 pub const MAX_OPTIONS: usize = 16;
 pub const MAX_OVERLAYS: usize = 32;
 pub const STANDARD_OPTIONS: [&str; 4] = ["opacity", "blur", "tab_colours", "tab_fade_ms"];
@@ -129,7 +129,7 @@ impl Default for ThemeFile {
             tabs: BTreeMap::new(),
             options: Vec::new(),
             overlays: Vec::new(),
-            accepts_accent: false,
+            accent_off: false,
             requires: default_requirements_level(),
         }
     }
@@ -142,6 +142,11 @@ pub enum OptionValue {
     Bool(bool),
     Choice(String),
     Num(f32),
+    /// A Custom accent: a hue in degrees and a vividness in percent.
+    Accent {
+        hue: f32,
+        vividness: f32,
+    },
 }
 
 /// Localized text belongs to the theme, with English as the fallback.
@@ -171,6 +176,8 @@ pub enum OptionKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unit: Option<String>,
     },
+    /// The accent: curated swatches and an optional Custom hue and vividness ([`crate::theme_accent`]).
+    Accent(crate::theme_accent::AccentSpec),
 }
 
 /// Explicit theme-local continuous effects; custom option ids and ordering remain authored.
@@ -295,6 +302,10 @@ impl ThemeFile {
             return Err("option effects require `requires` of at least 2".into());
         }
         let overlays = if self.needs_newer() { Vec::new() } else { parse_overlays(source.get("overlays"), &options)? };
+        self.accent_off |= !self.needs_newer() && accent_opt_out(source.get("options"));
+        if (self.accent_off || options.iter().any(|o| matches!(o.kind, OptionKind::Accent(_)))) && self.requires <= REQUIREMENTS_LEVEL {
+            self.requires = self.requires.max(3);
+        }
         self.options = options;
         self.overlays = overlays;
         Ok(())
@@ -473,9 +484,10 @@ macro_rules! theme_keys {
         #[allow(dead_code)]
         fn every_colour_has_a_key(t: &Tokens) {
             // Not colours: the hover lift is a grey step, the analysis colours belong to shaders.
+            // Not a theme's: the view's middle colour is only ever the user's own (#9230).
             let Tokens {
                 $($one: _,)* $($many: _,)*
-                hover_face_lift: _, analysis: _, icons: _, borders: _,
+                hover_face_lift: _, viewport_middle: _, analysis: _, icons: _, borders: _,
                 file_action_height: _, file_back_height: _, file_recovery_icon: _, file_grid_gap: _,
                 file_nav_width: _, file_nav_height: _, file_tile_height: _, file_tile_icon: _, file_recent_height: _,
                 file_sample_image_height: _, file_content_inset_x: _, file_content_inset_y: _, file_section_gap: _, font_start_title: _,
@@ -501,7 +513,7 @@ theme_keys! {
         file_dim, file_recovery_well, file_background, file_surface, file_border, file_image_tint, file_rail, file_rail_ink, file_rail_hover,
         file_primary, file_primary_ink, file_primary_border, file_recovery, file_recovery_ink, file_recovery_border,
         app_bar, toolbar, panel, panel_header, border, text, text_dim, accent, accent_soft, sketch_accent, error, warning,
-        icon, timeline, hover, sel_face, sel_edge, sel_edge_rim, hover_edge, hover_edge_halo, sel_profile,
+        icon, timeline, hover, sel_face, sel_edge, sel_edge_rim, hover_edge, hover_edge_halo, hover_edge_lit, sel_profile,
         sel_profile_edge, hover_profile, hover_profile_edge, sel_vertex, origin_plane, origin_plane_edge, origin_plane_hover,
         origin_point, axis_x, axis_y, axis_z, construction_plane, construction_geom, body, body_edge, isoparm, manipulator, joint_manipulator,
         joint_axis, preview_add, preview_new, preview_sketch, preview_cut, navigator_face, navigator_border, navigator_text, navigator_hover, viewport_top,
@@ -509,13 +521,14 @@ theme_keys! {
         sketch_point, sketch_point_free, dialog_bg, dialog_border, chip, section_cap,
         profile_fill, glyph_bg, glyph_edge, glyph_text, overlay, rubber_band, app_bar_text, app_bar_hover, timeline_item,
         timeline_item_error, timeline_marker, field, box_window, box_crossing, sketch_projected, sketch_lost,
-        sketch_construction, sketch_centerline, bend_up, bend_down, paper_white, paper_ink, paper_blueprint, paper_blueprint_ink, paper_prussian_blue, paper_prussian_blue_ink, paper_dark, paper_dark_ink, interference, comb_envelope, comb_teeth,
+        sketch_construction, sketch_centerline, sketch_group, bend_up, bend_down, paper_white, paper_ink, paper_blueprint, paper_blueprint_ink, paper_prussian_blue, paper_prussian_blue_ink, paper_dark, paper_dark_ink, interference, comb_envelope, comb_teeth,
         sketch_ink, sketch_soft, surface_fill, surface_ink, surface_soft, mesh_fill, mesh_ink, mesh_soft, form_fill, form_tab_ink, form_soft, sheet_fill, sheet_ink, sheet_soft, render_fill, render_ink, render_soft, tab_on_fill_dark,
         app_bar_separator, surface_accent, mesh_accent, form_accent, render_accent, on_accent, agent_ok, agent_busy, app_bar_hover_subtle,
         app_bar_hover_button, app_bar_hover_strong, app_bar_tab_active,
         form_ink, form_dim, form_primary, form_primary_fill, form_error, form_error_fill, form_success, form_success_fill, dialog_body, dialog_footer, dialog_rule, control_fill, control_border, dialog_label, selected_ink, selected_bg,
+        card_fill,
     ],
-    many: [continuity, logo, library_highlights, section_hatch],
+    many: [continuity, logo, library_highlights, section_hatch, paper_lines, paper_dark_lines],
     icons: [highlight, agent, marker_halo],
 }
 
@@ -553,7 +566,7 @@ pub fn colors_of(v: &Value, len: usize) -> Result<Vec<Color32>, String> {
 
 // The application mark now has three faces and no outline. Older theme exports and
 // saved preferences carry a fourth, retired outline colour; keep their face colours.
-fn colors_for_key(key: &str, value: &Value, len: usize) -> Result<Vec<Color32>, String> {
+pub(crate) fn colors_for_key(key: &str, value: &Value, len: usize) -> Result<Vec<Color32>, String> {
     if key == "logo"
         && len == 3
         && let Value::Array(colors) = value
@@ -607,13 +620,16 @@ fn read_value(v: &Value, unknown: UnknownTabs) -> Result<ThemeFile, String> {
         None => default_requirements_level(),
         Some(value) => value.as_u64().ok_or("`requires` must be a nonnegative integer")?,
     };
-    let accepts_accent = match v.get("accepts_accent") {
-        None => false,
-        Some(value) => value.as_bool().ok_or("`accepts_accent` must be true or false")?,
-    };
     let layer = parse_layer(v)?;
     let tabs = parse_tabs(v.get("tabs"), unknown)?;
     let options = if requires > REQUIREMENTS_LEVEL { Vec::new() } else { parse_options(v.get("options"))? };
+    let accent_off = requires <= REQUIREMENTS_LEVEL && accent_opt_out(v.get("options"));
+    // An accent entry is understood from level 3: an older app disables the options instead of misreading them.
+    let requires_final = if requires <= REQUIREMENTS_LEVEL && (accent_off || options.iter().any(|o| matches!(o.kind, OptionKind::Accent(_)))) {
+        requires.max(3)
+    } else {
+        requires
+    };
     if requires < 2 && options.iter().any(|option| option.effect.is_some()) {
         return Err("option effects require `requires` of at least 2".into());
     }
@@ -629,8 +645,8 @@ fn read_value(v: &Value, unknown: UnknownTabs) -> Result<ThemeFile, String> {
         tabs,
         options,
         overlays,
-        accepts_accent,
-        requires,
+        accent_off,
+        requires: requires_final,
     })
 }
 
@@ -776,6 +792,9 @@ fn option_text(v: Option<&Value>, key: &str, max: usize) -> Result<OptionText, S
 fn parse_option(v: &Value) -> Result<OptionDef, String> {
     let id = v.get("id").and_then(Value::as_str).filter(|id| valid_option_id(id)).ok_or("`id` must match [a-z][a-z0-9_]{0,31}")?;
     let kind = v.get("type").and_then(Value::as_str).ok_or("`type` must be bool, choice or range")?;
+    if id == crate::theme_accent::ACCENT && kind == "accent" {
+        return parse_accent_option(v);
+    }
     let reserved = STANDARD_OPTIONS.contains(&id);
     let effect = match v.get("effect") {
         None => None,
@@ -889,12 +908,53 @@ fn parse_option(v: &Value) -> Result<OptionDef, String> {
     })
 }
 
+/// `{"id": "accent", "type": "accent", ...}`: the keys it may carry and a checked declaration.
+fn parse_accent_option(v: &Value) -> Result<OptionDef, String> {
+    const KEYS: [&str; 13] =
+        ["id", "type", "label", "help", "section", "advanced", "swatches", "custom", "default", "reach", "recipe", "pin", "floors"];
+    if let Some(key) = v.as_object().and_then(|o| o.keys().find(|k| !KEYS.contains(&k.as_str()))) {
+        return Err(format!("`accent` has an unknown field {key}"));
+    }
+    let spec: crate::theme_accent::AccentSpec = serde_json::from_value(v.clone()).map_err(|e| format!("`accent`: {e}"))?;
+    spec.validate()?;
+    let section = v
+        .get("section")
+        .map(|v| v.as_str().filter(|s| s.chars().count() <= 24).map(str::to_string).ok_or("`section` must be a string of at most 24 characters"))
+        .transpose()?;
+    let advanced = v.get("advanced").map(|v| v.as_bool().ok_or("`advanced` must be bool")).transpose()?.unwrap_or(false);
+    Ok(OptionDef {
+        id: crate::theme_accent::ACCENT.into(),
+        effect: None,
+        kind: OptionKind::Accent(spec),
+        label: option_text(v.get("label"), "label", 40)?,
+        help: option_text(v.get("help"), "help", 160)?,
+        parent: None,
+        advanced,
+        section,
+    })
+}
+
+/// Whether one options entry (or a list of them) is `{"id": "accent", "type": "none"}`.
+fn is_accent_none(entry: &Value) -> bool {
+    entry.get("id").and_then(Value::as_str) == Some("accent") && entry.get("type").and_then(Value::as_str) == Some("none")
+}
+
+fn accent_opt_out(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_array).is_some_and(|entries| entries.iter().any(is_accent_none))
+}
+
 fn parse_options(v: Option<&Value>) -> Result<Vec<OptionDef>, String> {
     let Some(v) = v else { return Ok(Vec::new()) };
     let values = v.as_array().filter(|v| v.len() <= MAX_OPTIONS).ok_or("`options` must be an array of at most 16 entries")?;
     let mut options = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
     for (position, value) in values.iter().enumerate() {
+        if is_accent_none(value) {
+            if value.as_object().is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "id" | "type"))) {
+                return Err(format!("`options[{}]`: an accent of type none has no other fields", position + 1));
+            }
+            continue;
+        }
         let option = parse_option(value).map_err(|e| format!("`options[{}]`: {e}", position + 1))?;
         if !ids.insert(option.id.clone()) {
             return Err(format!("`options.id` duplicates {}", option.id));
@@ -940,6 +1000,12 @@ fn parse_condition(v: &Value, options: &[OptionDef]) -> Result<Condition, String
                 eq.as_str().filter(|id| values.iter().any(|v| v.id == *id)).ok_or("`when.eq` must name a choice in `values`")?.into(),
             ),
             OptionKind::Range { .. } => OptionValue::Num(option_number(v, "eq").map_err(|e| format!("`when`: {e}"))?),
+            OptionKind::Accent(spec) => OptionValue::Num(
+                option_number(v, "eq")
+                    .ok()
+                    .filter(|n| n.fract() == 0.0 && *n >= 0.0 && (*n as usize) < spec.swatch_list().len())
+                    .ok_or("`when.eq` on an accent must be a swatch position")?,
+            ),
         };
         return Ok(Condition::Eq { opt: opt.into(), eq });
     }
@@ -996,8 +1062,47 @@ fn usable_options(theme: &ThemeFile) -> Vec<OptionDef> {
     if theme.needs_newer() || theme.options.len() > MAX_OPTIONS {
         return Vec::new();
     }
-    let options = serde_json::to_value(&theme.options).ok().and_then(|v| parse_options(Some(&v)).ok()).unwrap_or_default();
-    if theme.requires < 2 && options.iter().any(|option| option.effect.is_some()) { Vec::new() } else { options }
+    let mut options: Vec<OptionDef> = serde_json::to_value(&theme.options).ok().and_then(|v| parse_options(Some(&v)).ok()).unwrap_or_default();
+    if theme.requires < 2 && options.iter().any(|option| option.effect.is_some()) {
+        return Vec::new();
+    }
+    // Every theme has the accent unless it opts out or has its own option of that id.
+    if wants_implicit_accent(theme) {
+        options.push(crate::theme_accent::implicit_def().clone());
+    }
+    options
+}
+
+/// Whether the app's default accent option is added: not for a theme that opted out or whose own option uses the id.
+fn wants_implicit_accent(theme: &ThemeFile) -> bool {
+    !theme.accent_off && !theme.needs_newer() && !theme.options.iter().any(|o| o.id == crate::theme_accent::ACCENT)
+}
+
+/// The accent declaration a theme has: its own, or the app's default; `None` when it opted out.
+pub fn accent_spec(theme: &ThemeFile) -> Option<crate::theme_accent::AccentSpec> {
+    usable_options(theme).into_iter().find_map(|o| match o.kind {
+        OptionKind::Accent(spec) if o.id == crate::theme_accent::ACCENT => Some(spec),
+        _ => None,
+    })
+}
+
+/// The built-in Light and Dark as theme files with no colours of their own: their palette is their base, exactly,
+/// and they carry the accent option every theme has by default. `id` is `"dark"` or `"light"`.
+pub fn mode_file(id: &str) -> Option<&'static ThemeFile> {
+    static FILES: OnceLock<[ThemeFile; 2]> = OnceLock::new();
+    let files = FILES.get_or_init(|| {
+        let make = |id: &str, name: &str, base| ThemeFile { id: id.into(), name: name.into(), base, ..ThemeFile::default() };
+        [make("dark", "Dark", Base::Dark), make("light", "Light", Base::Light)]
+    });
+    files.iter().find(|f| f.id == id)
+}
+
+/// The theme's tokens (before the accent) with the accent its saved value chooses.
+fn with_chosen_accent(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>, tokens: Tokens) -> Tokens {
+    let Some(spec) = accent_spec(theme) else { return tokens };
+    let (values, _) = effective_values(theme, saved);
+    let Some(value) = values.get(crate::theme_accent::ACCENT) else { return tokens };
+    crate::theme_accent::choose(&spec, value, &tokens, theme.base.is_dark()).tokens
 }
 
 impl OptionDef {
@@ -1006,6 +1111,7 @@ impl OptionDef {
             OptionKind::Bool { default } => OptionValue::Bool(*default),
             OptionKind::Choice { default, .. } => OptionValue::Choice(default.clone()),
             OptionKind::Range { default, .. } => OptionValue::Num(*default),
+            OptionKind::Accent(spec) => spec.default_value(true),
         }
     }
 }
@@ -1041,6 +1147,13 @@ pub fn effective_values(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>
                 notice = Some(OptionNoticeKind::NonFinite);
                 option.default_value()
             }
+            (OptionKind::Accent(spec), value @ (OptionValue::Num(_) | OptionValue::Accent { .. })) => {
+                let (value, changed) = spec.normalize(value, theme.base.is_dark());
+                if changed {
+                    notice = Some(OptionNoticeKind::Clamped);
+                }
+                value
+            }
             _ => {
                 notice = Some(OptionNoticeKind::WrongType);
                 option.default_value()
@@ -1062,6 +1175,12 @@ pub fn ordered_options(theme: &ThemeFile) -> Vec<&OptionDef> {
     }
     let options = theme.options.get(..theme.options.len().min(MAX_OPTIONS)).unwrap_or_default();
     let mut ordered: Vec<&OptionDef> = Vec::new();
+    // The accent leads the theme's own options: the theme's own entry, or the app's default.
+    if let Some(own) = options.iter().find(|o| o.id == crate::theme_accent::ACCENT && matches!(o.kind, OptionKind::Accent(_))) {
+        ordered.push(own);
+    } else if wants_implicit_accent(theme) {
+        ordered.push(crate::theme_accent::implicit_def());
+    }
     for id in ["opacity", "blur", "tab_colours"] {
         let mut next = options.iter().find(|o| o.id == id);
         for _ in 0..MAX_OPTIONS {
@@ -1113,9 +1232,19 @@ pub fn resolve_with(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>) ->
     resolve_for_tab(theme, saved, None)
 }
 
+/// The theme's tokens with its options at their defaults but no accent chosen: the colours the accent row's own swatch shows.
+pub fn resolve_plain(theme: &ThemeFile) -> Tokens {
+    resolve_for_tab_plain(theme, &BTreeMap::new(), None)
+}
+
 /// Resolve a tab and its base/overlays in one pass. Providers run last so opacity also protects
 /// tab-authored panels. Restored/direct Rust values are revalidated before they affect tokens.
 pub fn resolve_for_tab(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>, tab: Option<&str>) -> Tokens {
+    // The accent resolves last, whatever order the options are listed in.
+    with_chosen_accent(theme, saved, resolve_for_tab_plain(theme, saved, tab))
+}
+
+fn resolve_for_tab_plain(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>, tab: Option<&str>) -> Tokens {
     let Some(Merged { file: merged, options, values }) = merge(theme, saved) else {
         return resolve_base(theme);
     };
@@ -1193,7 +1322,26 @@ fn merge(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>) -> Option<Mer
 /// this version cannot read.
 pub fn resolve_icon_palette(theme: &ThemeFile, saved: &BTreeMap<String, OptionValue>) -> Option<Palette> {
     let merged = merge(theme, saved);
-    parse_icon_palette(&merged.as_ref().map_or(theme, |m| &m.file).icon_palette).unwrap_or_default()
+    let mut table = merged.as_ref().map_or(theme, |m| &m.file).icon_palette.clone();
+    // A chosen accent: the swatch's own icon colours, and the icons' base ramp in the accent's shades.
+    let mut accent = None;
+    let mut swatch_icons = false;
+    if let Some(spec) = accent_spec(theme)
+        && let Some(value) = effective_values(theme, saved).0.get(crate::theme_accent::ACCENT).cloned()
+    {
+        let chosen = crate::theme_accent::choose(&spec, &value, &resolve_for_tab_plain(theme, saved, None), theme.base.is_dark());
+        table.extend(chosen.icon_palette.clone());
+        accent = chosen.color.filter(|_| chosen.reach.has(solidcraft_theme::Reach::ICONS));
+        swatch_icons = !chosen.icon_palette.is_empty();
+    }
+    let palette = parse_icon_palette(&table).unwrap_or_default();
+    let Some(accent) = accent else { return palette };
+    let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+    let mut palette = palette.unwrap_or_default();
+    if !swatch_icons {
+        palette.accents[0] = Some(Tokens::accent_ramp(accent).map(rgb));
+    }
+    Some(palette)
 }
 
 /// A colour the saved preferences hold that this version cannot read is skipped safely.
@@ -1237,6 +1385,9 @@ pub fn resolve_base(theme: &ThemeFile) -> Tokens {
     }
     // A file that sets no colours is its base palette, exactly.
     if !theme.colors.is_empty() {
+        if !theme.colors.contains_key("card_fill") {
+            t.card_fill = t.derived_card_fill();
+        }
         solidcraft_theme::file_view_from_theme(&mut t, theme.base.is_dark(), |k| theme.colors.contains_key(k));
     }
     t
@@ -1308,11 +1459,15 @@ pub fn export_file(theme: &ThemeFile) -> Value {
         if !theme.overlays.is_empty() {
             obj.insert("overlays".into(), json!(theme.overlays));
         }
-        if theme.accepts_accent {
-            obj.insert("accepts_accent".into(), json!(true));
+        let uses_accent = theme.accent_off || theme.options.iter().any(|o| matches!(o.kind, OptionKind::Accent(_)));
+        if theme.accent_off {
+            let mut entries = obj.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
+            entries.push(json!({"id": "accent", "type": "none"}));
+            obj.insert("options".into(), Value::Array(entries));
         }
-        if !is_default_requirements_level(&theme.requires) {
-            obj.insert("requires".into(), json!(theme.requires));
+        let requires = if uses_accent { theme.requires.max(3) } else { theme.requires };
+        if !is_default_requirements_level(&requires) {
+            obj.insert("requires".into(), json!(requires));
         }
     }
     value
@@ -1614,6 +1769,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn card_fill_defaults_and_theme_file_colours() {
+        // A theme with dialog colours of its own (Blueprint's navy) and no card_fill gets a fill derived from them.
+        let navy = from_value(&json!({"format":FORMAT,"name":"Navy","base":"dark",
+            "colors":{"dialog_bg":"#0c223c","dialog_body":"#112d4b","form_ink":"#c3e6f6"}}))
+        .unwrap();
+        for t in [Tokens::light(), Tokens::dark(), resolve(&navy)] {
+            assert_ne!(t.dialog_bg.blend(t.card_fill), t.dialog_bg);
+            assert!(t.card_fill.a() > 0 && t.card_fill.a() < 255);
+        }
+        let mut file = json!({"format":FORMAT,"name":"Cards","base":"dark","colors":{"card_fill":"#12345680"}});
+        assert_eq!(resolve(&from_value(&file).unwrap()).card_fill, parse_color("#12345680").unwrap());
+        file["colors"]["card_fill"] = json!("#nothex");
+        assert!(from_value(&file).is_err());
+    }
+
+    #[test]
     fn option_definitions_reject_bad_keys_and_hostile_numbers() {
         let mut cases = vec![
             (json!([{"id":"Bad","type":"bool","default":true}]), "id"),
@@ -1745,7 +1916,10 @@ mod tests {
             ("style".into(), OptionValue::Choice("cool".into())),
             ("amount".into(), OptionValue::Num(4.25)),
         ]);
-        assert_eq!(effective_values(&theme, &saved), (saved, Vec::new()), "step is a UI increment, not quantization");
+        // Every theme also has the accent option, at its default.
+        let mut expected = saved.clone();
+        expected.insert("accent".into(), OptionValue::Num(0.0));
+        assert_eq!(effective_values(&theme, &saved), (expected, Vec::new()), "step is a UI increment, not quantization");
     }
 
     #[test]

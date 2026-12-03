@@ -318,6 +318,7 @@ fn host_retains_the_existing_popped_assistant_window_path() {
             image: false,
             context: Default::default(),
             files: Vec::new(),
+            quotes: Vec::new(),
         });
         h.frames(2);
         let pending = h.app.agent_chat.pending.clone();
@@ -465,7 +466,7 @@ fn actual_tabs_preset_raw_widget_drag_retains_the_inactive_editor_identity_and_d
         let source_id = SectionId::new("specimen-section-0").unwrap();
         let destination_id = SectionId::new("specimen-section-1").unwrap();
         let body = h.app.universal_panel_frame().unwrap().layout.sections.iter().find(|section| section.instance == editor).unwrap().body.unwrap();
-        let draft_label = h.app.tr("ui.panel_fixture.draft").to_string();
+        let draft_label = h.app.tr_by_id("ui.panel_fixture.draft").to_string();
         let mut edit_at = None;
         for _ in 0..8 {
             let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
@@ -994,7 +995,8 @@ fn actual_host_document_switch_and_lost_pointer_cancel_pending_drag() {
         } else {
             h.frame_with(vec![egui::Event::PointerGone]);
         }
-        panel_host_pointer(&mut h, drop, false);
+        // Let go outside the window: empty canvas inside it floats the panel.
+        panel_host_pointer(&mut h, egui::pos2(-20.0, -20.0), false);
         h.frames(2);
         assert!(h.app.universal_panel_frame().unwrap().preview.is_none());
         assert_eq!(h.app.panel_runtime().unwrap().layout().layout(), &before);
@@ -1066,7 +1068,34 @@ fn universal_host_scenarios_drive_real_shared_actions_and_leave_the_fixture_disa
         for (index, step) in steps.as_array().unwrap().iter().enumerate() {
             let action_before =
                 (step["params"]["command"] == "panel.action").then(|| crate::panel_runtime::inspect_host_specimen(&mut h.app).unwrap());
-            h.step(step).unwrap_or_else(|reason| panic!("{name}: step {index}: {reason}"));
+            // The shared-actions scenario moves specimen-0 through all four zones. Its
+            // action labels are shared by other panels: select the actual fixture controls
+            // by instance rather than the first accessible widget with the same label.
+            use crate::panel_runtime::{HostControlTarget, HostPointerTarget, HostSharedAction};
+            use solidcraft_engine::panels::{InstanceId, Zone};
+            let instance = InstanceId::new("specimen-0").unwrap();
+            let widget = step["widget"].as_str();
+            let zone = match widget {
+                Some("Floating") => Some(Zone::Floating),
+                Some("Right") => Some(Zone::Right),
+                Some("Bottom") => Some(Zone::Bottom),
+                Some("Left") => Some(Zone::Left),
+                _ => None,
+            };
+            if name == "shared actions" && widget == Some("Panel actions") {
+                panel_host_semantic_click(&mut h, HostControlTarget::Pointer(HostPointerTarget::Menu { instance }));
+            } else if name == "shared actions"
+                && let Some(zone) = zone
+            {
+                panel_host_semantic_click(&mut h, HostControlTarget::Shared { instance: instance.clone(), action: HostSharedAction::Move(zone) });
+                assert_eq!(
+                    h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone(),
+                    zone,
+                    "{name}: step {index}: the move must land the fixture in the selected zone"
+                );
+            } else {
+                h.step(step).unwrap_or_else(|reason| panic!("{name}: step {index}: {reason}"));
+            }
             if let Some(action_before) = action_before {
                 let after = crate::panel_runtime::inspect_host_specimen(&mut h.app).unwrap();
                 let applies = |value: &serde_json::Value| {
@@ -1686,7 +1715,10 @@ fn a_host_keeps_the_design_and_gives_it_back_with_its_timeline() {
     assert_eq!(kept["ok"], true, "{kept}");
     let kept = &kept["result"];
     assert_eq!((kept["format"].as_str(), kept["dirty"].as_bool()), (Some("json"), Some(true)));
-    assert_eq!(kept["revision"], h.call("document.revision", json!({}))["result"]["revision"], "the revision that follows the design");
+    let now = h.call("document.revision", json!({}))["result"].clone();
+    assert_eq!(kept["revision"], now["revision"], "the revision that follows the design");
+    // Which design was read (#25218): the id `document.revision` gives for it.
+    assert!(kept["document_id"].is_string() && kept["document_id"] == now["document_id"], "{} {now}", kept["document_id"]);
     let text = kept["text"].as_str().unwrap().to_string();
     let timeline = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
     let before = timeline(&h);
@@ -1794,6 +1826,37 @@ fn sketch_status_shows_in_the_panel_and_not_over_the_view() {
     }
 }
 
+/// Tile and mode chrome only tells views apart (`ui_kit::disambiguates`): with one view, sketching
+/// draws no green frame round the view, no "Model · Sketch1" label and no "Editing" pill, and the
+/// view's tab keeps its own name and colour. Overlay removed by owner decision.
+#[test]
+fn a_single_view_shows_no_tile_or_sketch_mode_chrome() {
+    fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            shape => out.push(shape),
+        }
+    }
+    for mode in [LayoutMode::Docked, LayoutMode::Floating] {
+        let mut h = Harness::new();
+        h.call("ui.set", json!({"layout":mode}));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        assert_eq!(crate::view_windows::strip_views(&h.app).len(), 1, "{mode:?}: one view");
+        assert!(!crate::ui_kit::disambiguates(1) && crate::ui_kit::disambiguates(2));
+        let texts = painted_texts(&h);
+        assert!(!texts.iter().any(|t| t == "Editing" || t.contains(" · Sketch1")), "{mode:?}: no sketch label or pill: {texts:?}");
+        let t = solidcraft_theme::Tokens::get();
+        let mut shapes = Vec::new();
+        h.shapes.iter().for_each(|s| walk(&s.shape, &mut shapes));
+        let frame = shapes.iter().find(|shape| {
+            matches!(shape, egui::Shape::Rect(rect) if rect.stroke.color == t.sketch_accent && rect.rect.width() > 300.0 && rect.rect.height() > 200.0)
+        });
+        assert!(frame.is_none(), "{mode:?}: no green frame round the view: {frame:?}");
+        assert!(rect_of(&format!("view:title:{}", h.app.docs.views.active().id)).is_none(), "{mode:?}: no view name pill");
+    }
+}
+
 #[test]
 fn status_bar_names_what_is_edited_and_the_sketch_state() {
     use crate::status_bar::SketchState;
@@ -1860,7 +1923,7 @@ fn status_bar_units_open_the_units_menu_above_the_bar_and_change_units_in_one_un
     let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_string()).collect();
     assert_eq!(labels, crate::prefs::UNITS);
     // The list opens above the bar, inside the window.
-    let list = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_context_menu"))).unwrap();
+    let list = crate::ui_kit::Menu::level_rect(&h.ctx, egui::Id::unique("sc_context_menu"), 0).unwrap();
     assert!(list.bottom() <= button.top() + 0.5 && list.top() >= 0.0, "{list:?} {button:?}");
     assert_eq!(h.app.session.undo.len(), undo, "opening the menu changes nothing");
     h.call("ui.menuPick", json!({"item":"in"}));
@@ -2028,8 +2091,8 @@ fn status_bar_mouse_mapping_opens_the_mappings_and_picks_one_as_the_preferences_
     let button = rect_of("status:navigation").unwrap();
     assert!(rect_of("status:bar").unwrap().contains_rect(button));
     assert!(button.right() < rect_of("status:units").unwrap().left(), "the mapping sits left of the units");
-    assert_eq!(crate::status_bar::contents(&h.app).navigation, "Fusion");
-    assert!(painted_texts(&h).iter().any(|t| t == "Fusion"));
+    assert_eq!(crate::status_bar::contents(&h.app).navigation, "Fusion (Middle pan, Shift orbit)");
+    assert!(painted_texts(&h).iter().any(|t| t == "Fusion (Middle pan, Shift orbit)"));
     h.step(&json!({"click":{"handle":"status:navigation"}})).unwrap();
     h.settle();
     assert_eq!(h.app.menu.target, Target::Navigation);
@@ -2037,8 +2100,12 @@ fn status_bar_mouse_mapping_opens_the_mappings_and_picks_one_as_the_preferences_
     let menu = crate::context_menu::items(&h.app, &Target::Navigation);
     let labels: Vec<_> = menu.iter().map(|item| item.label.as_str()).collect();
     assert_eq!(labels, crate::prefs::NAV_PRESETS.iter().map(|preset| preset.translated_label()).collect::<Vec<_>>());
-    assert_eq!(menu.iter().filter(|item| item.shortcut == "current").map(|item| item.label.as_str()).collect::<Vec<_>>(), ["Fusion"]);
-    let list = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_context_menu"))).unwrap();
+    assert!(labels.contains(&"Onshape (Right-drag orbit)"));
+    assert_eq!(
+        menu.iter().filter(|item| item.shortcut == "current").map(|item| item.label.as_str()).collect::<Vec<_>>(),
+        ["Fusion (Middle pan, Shift orbit)"]
+    );
+    let list = crate::ui_kit::Menu::level_rect(&h.ctx, egui::Id::unique("sc_context_menu"), 0).unwrap();
     assert!(list.bottom() <= button.top() + 0.5 && list.top() >= 0.0, "{list:?} {button:?}");
     // Each mapping, picked from the menu, sets what Preferences › Navigation sets for it.
     for preset in crate::prefs::NAV_PRESETS {
