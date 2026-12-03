@@ -1293,7 +1293,7 @@ pub(super) fn edit_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
 
 /// The windows besides Extrude whose Name row is shown while the feature is made (#18668).
 pub(super) fn names_when_new(kind: &Kind) -> bool {
-    matches!(kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror { .. } | Kind::OffsetFaces { .. } | Kind::Hole { .. })
+    matches!(kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Hole { .. })
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body): empty names it as the
