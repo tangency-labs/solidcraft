@@ -1728,6 +1728,75 @@ fn a_fillet_radius_equal_to_the_short_side_removes_only_that_side() {
     }
 }
 
+/// A spent side leaves a construction copy of its line, which keeps the arc tangent to that
+/// direction so a later solve cannot flip it to the outside three-quarter arc. An ordinary
+/// fillet leaves none; neither leaves a virtual corner point behind.
+#[test]
+fn a_spent_side_leaves_only_construction_copies_that_hold_the_arc_tangent() {
+    let counts = |radius: f64| {
+        let mut s = new_sketch();
+        let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+        run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": radius}));
+        let sk = sketch(&s);
+        let construction = sk.curves.iter().filter(|c| c.construction).count();
+        let virtual_corner = sk.points.iter().any(|p| p.id.starts_with("corner"));
+        (sk.points.len(), sk.curves.len(), construction, virtual_corner)
+    };
+    assert_eq!(counts(5.0), (7, 5, 0, false), "an ordinary round: four lines and an arc");
+    assert_eq!(counts(40.0), (6, 5, 2, false), "a spent round: two lines, the arc and one construction copy per spent side");
+}
+
+/// A radius a hair either side of a side still spends it: the quarter disc, with no sliver line.
+#[test]
+fn a_fillet_radius_within_rounding_of_a_side_is_still_the_quarter_disc() {
+    for radius in [39.99999999, 40.0 + 1e-9] {
+        let mut s = new_sketch();
+        let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+        let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": radius}));
+        assert_eq!(f["sketch"]["solved"], true, "{radius}: {f}");
+        let sk = sketch(&s);
+        assert_eq!(non_construction_counts(&sk), (2, 1), "{radius}: two lines and one arc, no sliver");
+        assert!(line_lengths(&sk).iter().all(|len| *len > 39.0), "{radius}: {:?}", line_lengths(&sk));
+        let area = profiles(&s);
+        assert_eq!(area.len(), 1, "{radius}: {area:?}");
+        let want = std::f64::consts::PI * 40.0 * 40.0 / 4.0;
+        assert!((area[0] - want).abs() <= 1e-6 * want, "{radius}: {area:?}");
+    }
+}
+
+/// At a 120 degree corner a radius whose tangent point lands on the far end of the shorter side
+/// spends that side only; the profile keeps its area less the corner the round takes.
+#[test]
+fn a_fillet_spending_a_side_of_an_obtuse_corner_keeps_the_profile_closed() {
+    // Corner at the origin; the sides run along +x and at 120 degrees. Half the corner angle is
+    // 60 degrees, so a radius r puts the tangent points d = r / tan(60) = r / sqrt(3) from it.
+    let half = std::f64::consts::FRAC_PI_3;
+    let r = 30.0_f64;
+    let d = r / half.tan();
+    let (la, lb) = (d, 50.0);
+    let (ux, uy) = (-0.5_f64, 3.0_f64.sqrt() / 2.0);
+    let a = [la, 0.0];
+    let b = [lb * ux, lb * uy];
+    // A triangle on the corner, a, b, with the long side's far end closing it.
+    let mut s = new_sketch();
+    let l = ids(&run(&mut s, "sketch.line", json!({"points": [a, [0.0, 0.0], b, a]}))["curves"]);
+    assert_eq!(l.len(), 3, "{l:?}");
+    let before = profiles(&s)[0];
+    let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": r}));
+    assert_eq!(f["sketch"]["solved"], true, "{f}");
+    let sk = sketch(&s);
+    let (lines, arcs) = non_construction_counts(&sk);
+    assert_eq!((lines, arcs), (2, 1), "the short side is spent: {:?}", line_lengths(&sk));
+    let area = profiles(&s);
+    assert_eq!(area.len(), 1, "{area:?}");
+    // The corner the round takes off: kite of the two tangent points around the centre, less the
+    // sector of the circle that stays.
+    let kite = r * d;
+    let sector = 0.5 * r * r * (std::f64::consts::PI - 2.0 * half);
+    let want = before - (kite - sector);
+    assert!((area[0] - want).abs() <= 1e-6 * want, "{area:?}, want {want}");
+}
+
 /// A radius just past a side is refused, and the message names the largest radius that side allows.
 #[test]
 fn a_fillet_just_past_a_side_names_the_largest_radius() {

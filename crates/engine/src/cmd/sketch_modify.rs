@@ -3162,7 +3162,9 @@ fn retarget_line_direction(kind: &mut ConstraintKind, from: usize, to: usize) {
 }
 
 /// Construction copy of `line` on its own points, so a fillet arc can stay tangent to that
-/// direction after the stub is deleted. Direction constraints move onto the copy.
+/// direction after the stub is deleted. Direction constraints move onto the copy. It stays in the
+/// sketch: without it the arc is tangent only to the perpendicular side at its far end, which the
+/// solver satisfies equally well by the outside three-quarter arc.
 fn spent_line_support(sk: &mut Sketch, line: usize, cmd: &str) -> Result<usize> {
     let Some(CurveKind::Line { a, b }) = sk.curves.get(line).map(|c| c.kind.clone()) else {
         return Err(bad(cmd, "degenerate line"));
@@ -3198,8 +3200,6 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
             _ => None,
         }
     }
-    // Unit directions this close to parallel (sine of the angle between them) count as tangent.
-    const TANGENT_SIN: f64 = 1e-4;
     // A non-construction curve that already ends at `far` tangent to `line`.
     fn tangent_continuation(sk: &Sketch, line: usize, far: usize) -> Option<usize> {
         let dir = end_direction(sk, line, far)?;
@@ -3215,7 +3215,7 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
             if a != far && b != far {
                 return false;
             }
-            end_direction(sk, i, far).is_some_and(|t| dir.cross(t).abs() <= TANGENT_SIN)
+            end_direction(sk, i, far).is_some_and(|t| dir.cross(t).abs() <= solidcraft_sketch::TANGENT_ANGLE_TOL)
         })
     }
     refuse_spatial_corner(sk, p, cmd)?;
@@ -3256,7 +3256,13 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
     let tol = solidcraft_sketch::ENDPOINT_JOIN_TOL;
     if d > len_a + tol || d > len_b + tol {
         let largest = len_a.min(len_b) * half.tan();
-        return Err(bad(cmd, format!("the radius is too large for that corner (the largest radius is {} mm)", plain_millimetres(largest))));
+        return Err(bad(
+            cmd,
+            format!(
+                "the radius is too large for that corner (it needs {d:.3} mm of each line; the largest radius is {} mm)",
+                plain_millimetres(largest)
+            ),
+        ));
     }
     let (spent_a, spent_b) = (d + tol >= len_a, d + tol >= len_b);
     // A spent line is cut just short of its far end, and the stub is removed below.
