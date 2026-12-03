@@ -14055,3 +14055,93 @@ fn two_distance_and_angle_chamfers_on_revolved_plane_cone_edge() {
         );
     }
 }
+
+/// SolidCraft #25576 (the case #19679 left): a sphere r 2 cut flat at z = 1.2 (its rim a circle
+/// r 1.6), a notch r 0.19 from z = -0.4 up through the rim, its axis at 1.6 (cos a, sin a), then
+/// R0.22 on the rim (every edge it is split into) and on the notch's edge on the flat, the notch
+/// built as SolidCraft's cylinder is (its circle from 0.6131 rad). Before the notch the body is a solid of
+/// revolution about z, so where the notch lies along the rim cannot change the result: turned
+/// by t about z, the part is the first one turned by t. At a = 6.805 degrees the notch's side
+/// lies beside the sphere's seam meridian and the round failed ("failure to calculate
+/// intersection of fillet surface with side face"); 20 and 45 degrees further on it built, both
+/// to 29.823861188 (0.53.0 and main 23ccfa4da2). All three build valid, to that volume and to
+/// each other's.
+#[test]
+#[ignore = "#25576: the notch beside the seam fails in the side-face intersection"]
+#[allow(clippy::disallowed_methods)] // the test's turn of the picks, not ops geometry
+fn a_cut_sphere_s_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere() {
+    all_fixes();
+    // the notch as SolidCraft's `solid.cylinder` makes it: its circle from SEAM_ANGLE
+    // (0.6131 rad) about +z, extruded up
+    let notch = |axis: [f64; 2]| {
+        let circle = Curve::Arc {
+            center: [axis[0], axis[1], -0.4],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 0.19,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        };
+        extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            1.6,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let mut volumes = Vec::new();
+    for turn in [20.0_f64, 45.0, 0.0] {
+        // the issue's own coordinates at no turn, the same turned about z otherwise
+        let (c, s) = if turn == 0.0 {
+            (1.0, 0.0)
+        } else {
+            let t = turn.to_radians();
+            (det::cos(t), det::sin(t))
+        };
+        let at = |[x, y]: [f64; 2]| [c * x - s * y, s * x + c * y];
+        let axis = at([1.588_729_631_161_595, 0.189_573_624_402_610_83]);
+        let pick = at([1.400_067_987_461_155_7, 0.167_061_756_504_800_82]);
+        let sphere = solidcore_ops::make_sphere([0.0; 3], 2.0).unwrap();
+        let cut = solidcore_ops::boolean::boolean(
+            sphere,
+            make_box([-3.0, -3.0, 1.2], [6.0, 6.0, 2.0]).unwrap(),
+            solidcore_ops::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let part =
+            solidcore_ops::boolean::boolean(cut, notch(axis), solidcore_ops::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        // the rim, whatever edges it is split into (each one rounded, as SolidCraft's fillet
+        // takes the rim's smooth chain), and the notch's edge on the flat
+        let mut edges = vec![edge_at(&part, [pick[0], pick[1], 1.2])];
+        for k in 0..12 {
+            let phi = f64::from(k) * PI / 6.0 + 0.1;
+            let p = [1.6 * det::cos(phi), 1.6 * det::sin(phi)];
+            // clear of the notch, which spans 0.19 about its axis
+            if (p[0] - axis[0]).hypot(p[1] - axis[1]) < 0.3 {
+                continue;
+            }
+            let e = edge_at(&part, [p[0], p[1], 1.2]);
+            if !edges.contains(&e) {
+                edges.push(e);
+            }
+        }
+        blend(&part, Blend::Round, &edges, &[0.22], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("turned {turn}: {e:?}"));
+        assert!(
+            part.check(CheckLevel::All).unwrap().is_valid(),
+            "turned {turn}"
+        );
+        let v = volume(&part);
+        assert!((v - 29.823_861_188).abs() < 1e-6, "turned {turn}: {v}");
+        volumes.push(v);
+    }
+    for v in &volumes {
+        assert!(rel(*v, volumes[0]) < 1e-9, "{volumes:?}");
+    }
+}
