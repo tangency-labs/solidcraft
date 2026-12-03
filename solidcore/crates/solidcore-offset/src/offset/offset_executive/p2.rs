@@ -1443,6 +1443,18 @@ impl OffsetExecutive {
             } else {
                 None
             };
+            // (not upstream, #25732) a feature standing on an opened face that overhangs a face
+            // tangent to it would be held only along a curve: refused by name, before the offset
+            if options.offset.distance < 0.0 && !faces.is_empty() {
+                if let Some(at) = super::overhang::overhang_on_opening(kernel, original, faces)? {
+                    return Err(failed(
+                        OP_SHELL,
+                        OffsetFailure::ShellFeatureOverhangsRound {
+                            at: [at.x, at.y, at.z],
+                        },
+                    ));
+                }
+            }
             let source = match unpinched.as_mut() {
                 Some(copy) => copy,
                 None => &mut *original,
