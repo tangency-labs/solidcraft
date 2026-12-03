@@ -13,12 +13,13 @@ use solidcore::mass::integrator::properties::no_unsure_region;
 use solidcore::math::Vec3;
 use solidcore::query::poly::{PolyBrep, PolyEdgeId};
 use solidcore::query::poly_properties::poly_brep_compute_volume;
-use solidcore::topology::brep::{is_manifold_solid, validation::CheckLevel, validation::check_brep};
+use solidcore::topology::brep::is_manifold_solid;
+use solidcore::topology::brep::validation::{CheckLevel, check_brep};
 use solidcore::{Brep, Result};
 
 use super::geometry::{MeshPlane, normalize};
 use super::topology::{self, Face, Region, Side};
-use super::{TriMesh, invalid, native};
+use super::{ReconstructionError, TriMesh, invalid, native};
 
 const COPLANAR: f64 = 1e-7;
 type Owners = BTreeMap<(u32, u32), usize>;
@@ -35,7 +36,7 @@ fn sides([a, b, c]: [u32; 3]) -> [(u32, u32); 3] {
 }
 
 /// Retain the original triangle shell, sharing the source's exact edge topology.
-pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
+pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> std::result::Result<Brep, ReconstructionError> {
     let mut touching = BTreeMap::<(u32, u32), Vec<usize>>::new();
     let mut owner = Owners::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
@@ -149,13 +150,7 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
     }
     let rebuilt = polygonal_volume(k, &polygons, &shells)?;
     let mut body = topology::build(k, faces, &shells, &regions)?;
-    let check = check_brep(k, &mut body, CheckLevel::Level0)?;
-    if !is_manifold_solid(&body)?
-        || !matches!(check.pointers, solidcore::topology::brep::validation::PointerCheck::Passed)
-        || check.assert_valid != Some(true)
-    {
-        return Err(invalid("faceted solid did not pass validity checks"));
-    }
+    validate(k, &mut body)?;
     no_unsure_region(&body)?;
     let original = mesh.volume();
     if !original.is_finite()
@@ -164,9 +159,29 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
         || rebuilt <= 0.
         || (rebuilt - original).abs() > original.abs() * 1e-6 + COPLANAR * det::powi(mesh.size(), 2)
     {
-        return Err(invalid("faceted volume differs from the source mesh"));
+        return Err(invalid("faceted volume differs from the source mesh").into());
     }
     Ok(body)
+}
+
+fn validate(k: &mut Kernel, body: &mut Brep) -> std::result::Result<(), ReconstructionError> {
+    let check = check_brep(k, body, CheckLevel::Level0)?;
+    if !is_manifold_solid(body)? {
+        return Err(ReconstructionError::FacetedValidity { check: "rebuilt facets do not form a manifold solid", detail: None });
+    }
+    let (stage, reports) = if !check.pointers.is_passed() || check.assert_valid.is_none() {
+        ("faceted solid failed topology validation", &check.pointer_reports)
+    } else if check.assert_valid == Some(false) {
+        ("faceted solid failed geometry validation", &check.reports)
+    } else {
+        return Ok(());
+    };
+    let detail = reports
+        .reports()
+        .iter()
+        .find(|report| !report.ok && !report.is_warning())
+        .map(|report| solidcore_ops::faceted::format_validity_failure(body, report));
+    Err(ReconstructionError::FacetedValidity { check: stage, detail })
 }
 
 /// The kernel's exact polygonal volume primitive, on the produced face loops. Faceted

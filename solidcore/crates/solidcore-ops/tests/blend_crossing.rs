@@ -10,6 +10,8 @@
 //! refused naming the size at which they meet there (SolidCraft #21345). And chamfers ending
 //! either side of a short wall, their bands overlapping near both free ends, built in turns
 //! (SolidCraft #19967).
+//! And rounds on both edges of a boss's side wall as high as the radius, each band the whole
+//! wall, refused and not built open (SolidCraft #20532).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 use solidcore::math::det;
 
@@ -1209,6 +1211,57 @@ fn rounds_converging_onto_a_rounded_cap_name_no_size_below_one_that_builds() {
                 );
             }
             other => panic!("r {r}: {other:?}"),
+        }
+    }
+}
+
+/// A disc r 20, 10 high, with a boss r 10, 1 high, on top and a bore r 6 through both, and the
+/// edges at the boss wall's foot and top.
+fn boss_on_disc() -> (Body, Vec<usize>) {
+    let disc = make_cylinder([0.0; 3], 20.0, 10.0).unwrap();
+    let boss = make_cylinder([0.0, 0.0, 10.0], 10.0, 1.0).unwrap();
+    let joined = boolean(disc, boss, BooleanOp::Union).unwrap().unwrap();
+    let bore = make_cylinder([0.0; 3], 6.0, 11.0).unwrap();
+    let part = boolean(joined, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let edges = vec![
+        edge_at(&part, [0.0, -10.0, 10.0]),
+        edge_at(&part, [0.0, -10.0, 11.0]),
+    ];
+    (part, edges)
+}
+
+/// Both rounds of the 1 high boss wall at once: their bands on the wall meet at r 0.5. From
+/// there to the wall's height they are refused naming 0.5; at the wall's height each rail lies
+/// on the other round's edge, and the two are still refused, not built as an open body.
+#[test]
+fn rounds_as_high_as_a_boss_wall_on_both_its_edges_are_refused() {
+    all_fixes();
+    let (part, edges) = boss_on_disc();
+    let c = part.copy().unwrap();
+    blend(&c, Blend::Round, &edges, &[0.5], &[], Corners::Filled).unwrap();
+    assert!(c.check(CheckLevel::All).unwrap().is_valid());
+    for r in [0.6, 0.99, 0.999_99] {
+        let c = part.copy().unwrap();
+        match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
+            Err(Error::TooLarge {
+                size,
+                why: Some(RoomReason::BandsOverlap),
+                ..
+            }) if (size - 0.5).abs() < 1e-9 => {}
+            other => panic!("{r}: {other:?}"),
+        }
+    }
+    for r in [1.0, 1.000_01] {
+        let c = part.copy().unwrap();
+        match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
+            Err(
+                Error::NoRoom
+                | Error::TooLarge {
+                    why: Some(RoomReason::BandsOverlap),
+                    ..
+                },
+            ) => {}
+            other => panic!("{r}: {other:?}"),
         }
     }
 }
