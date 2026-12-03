@@ -3440,9 +3440,10 @@ impl<O: LoopObject> HealData<O> {
     /// them, the `reset` faces at the raised body's and every other face at least at it; an edge
     /// the step would keep at or past the size class's limit (`kept`) needs its bound.
     ///
-    /// `None` where the raise would break its invariant: **under a raise, no edge holds a
-    /// tolerance at or past the size class's limit that is not its certified bound**. It is
-    /// checked on the very tolerance the edge branch will assign each edge.
+    /// `None` where an edge that needs its certified bound does not hold one under the raised
+    /// limit ([`EdgeBranch::raise_holds`]). So **under a raise, no edge holds a tolerance at or
+    /// past the size class's limit that is not its certified bound**, and no edge that needs one
+    /// falls back to its sampled formula below it.
     ///
     /// # Errors
     ///
@@ -3456,7 +3457,6 @@ impl<O: LoopObject> HealData<O> {
         class: f64,
     ) -> Result<Option<std::collections::BTreeMap<EdgeId, f64>>> {
         let face_reset = zone_tol3d(k, raised);
-        let class_limit = LARGE_SMALL_SIZE_RATIO * class;
         let mut out = std::collections::BTreeMap::new();
         for &(e, edge_edge, edge_face, kept) in remeasured {
             let mut max_face_tol = zone_tol3d(k, 0.0);
@@ -3479,7 +3479,7 @@ impl<O: LoopObject> HealData<O> {
                 class,
                 kept,
             )?;
-            if branch.tolerance >= class_limit && !branch.certified {
+            if !branch.raise_holds() {
                 return Ok(None);
             }
             out.insert(e, branch.tolerance);
@@ -3978,6 +3978,18 @@ struct EdgeBranch {
     certified: bool,
 }
 
+impl EdgeBranch {
+    /// Whether a raise may leave the edge as the branch makes it: it needs no certified bound,
+    /// or it holds one under the raised limit. An edge that needs one and has none (no bound,
+    /// or one past the raised limit) keeps the size class: its fallback, the sampled formula, is
+    /// no bound. Since an edge whose formula reaches the size class's limit at the body's
+    /// tolerance needs a bound, this also keeps every tolerance a raise leaves at or past that
+    /// limit a certified bound.
+    fn raise_holds(&self) -> bool {
+        !self.needs_bound || self.certified
+    }
+}
+
 /// What `Fix_TolSizes`'s edge branch makes of edge `e` (its gaps and the largest tolerance of its
 /// faces given), at body tolerance `body` within the size class whose tolerance is `class`:
 /// [`edge_formula_tolerance`] at `body`, unless the edge needs the certified bound of its gap.
@@ -4176,6 +4188,31 @@ mod tests {
         fn from_loop(_l: LoopId) -> Self {
             H
         }
+    }
+
+    /// #21097 review of #25838: a raise holds only where every edge that needs its certified bound
+    /// holds one under the raised limit. A kept edge read at the size class's limit (1e-2) whose
+    /// formula lies a hair under it needs its bound; where none can be had, the edge branch falls
+    /// back to its sampled formula at the raised body, 0.00998, under the limit, so no tolerance
+    /// past the limit would be uncertified, but the edge would drop from its read tolerance to a
+    /// sample. The raise is refused for it, as for one whose bound passes the raised limit. An
+    /// edge that needs no bound, or holds one, keeps the raise.
+    #[test]
+    fn a_raise_holds_only_where_every_edge_that_needs_a_bound_holds_one() {
+        let branch = |tolerance, needs_bound, covered: Option<f64>, certified| EdgeBranch {
+            tolerance,
+            needs_bound,
+            covered,
+            certified,
+        };
+        // kept at the limit, no bound to be had: the sampled formula under the limit
+        assert!(!branch(0.009_98, true, None, false).raise_holds());
+        // a bound past the raised limit (3.03e-2): the formula stands
+        assert!(!branch(0.0331, true, Some(0.031), false).raise_holds());
+        // the bound held
+        assert!(branch(0.0091, true, Some(0.0091), true).raise_holds());
+        // no bound needed: a sample under the limit, as without a raise
+        assert!(branch(0.005, false, None, false).raise_holds());
     }
 
     #[test]
