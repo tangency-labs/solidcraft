@@ -5,7 +5,6 @@
 //! sheet can't keep is refused, and the sheet stays as it was.
 
 use solidcraft_derive::json;
-use solidcraft_develop::prelude::*;
 use std::f64::consts::{PI, SQRT_2};
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
@@ -707,7 +706,7 @@ impl Flanged {
     /// The sheet with `cuts` drawn on `panel` built: its volume, and the sheet.
     fn cut_on(&self, panel: usize, cuts: Vec<Region2>) -> solidcraft_doc::Result<(f64, solidcraft_doc::SurfaceSheet)> {
         let mut sheet = self.sheet.clone();
-        sheet.sheet.cuts.extend(cuts.into_iter().map(|region| solidcraft_develop::Cut { panel, region }));
+        sheet.sheet.cuts.extend(cuts.into_iter().map(|region| solidcraft_feature_sheet_metal::Cut { panel, region }));
         let body = sheet.build()?;
         Ok((solidcraft_kernel::measure_mass(&body).map_or(f64::NAN, |m| m.volume), sheet))
     }
