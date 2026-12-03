@@ -3845,8 +3845,8 @@ fn export_to(
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
     // smallest angle or the chord tolerance, as the reply's warnings.
     let mut warnings = Vec::new();
-    // An exact file states its faces as proved: the blends built with Certify Geometry off are
-    // proved first, and those the proof cannot hold are written as built, with a warning.
+    // With Certify Geometry on, the blends are proved before the file is written ([`prove_for_export`]);
+    // off, the bodies are written as built.
     let proof_notes = if format == Format::Step { prove_for_export(s, bodies)? } else { Vec::new() };
     // A design with components exports as a STEP assembly; otherwise bodies as placed.
     let bytes = if format == Format::Design {
@@ -3888,17 +3888,22 @@ fn write_export_reply(path: &str, format: Format, bytes: &[u8], mut warnings: Ve
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// Proves the blend faces of the bodies an exact export writes (`bodies`, or every body) that were
-/// built with Certify Geometry off ([`solidcraft_kernel::Body::prove`]): one warning
-/// for each body with faces the proof could not hold, written as they were built. Nothing is
-/// refused: the geometry is what was built either way.
+/// For a design with Certify Geometry on: proves the unchecked blend faces of the bodies an exact
+/// export writes (`bodies`, or every body) ([`solidcraft_kernel::Body::prove`], which answers at
+/// once for a body with none), with one warning for each body with faces the proof could not
+/// hold, written as they were built. Nothing is refused: the geometry is what was built either
+/// way. With the setting off (the default) nothing is proved and the bodies are written as
+/// built, as other CAD programs write theirs; a check on request (`diagnostics.validation` with
+/// `prove`) still proves them.
 fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
+    if !s.doc.certify_geometry {
+        return Ok(Vec::new());
+    }
     let state = s.model.state();
     let mut notes = Vec::new();
     for b in state.bodies.iter().filter(|b| bodies.is_empty() || bodies.contains(&b.name)) {
-        if b.body.unchecked_faces().is_empty() {
-            continue;
-        }
+        #[cfg(test)]
+        EXPORT_PROOFS.with(|n| n.set(n.get() + 1));
         let proof = b.body.prove(None).map_err(|e| EngineError::Other(format!("{}: {e}", b.name)))?;
         let unchecked = proof.count(solidcraft_kernel::rigor::Certainty::Unchecked);
         if unchecked > 0 {
@@ -3909,6 +3914,12 @@ fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
         }
     }
     Ok(notes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many bodies an export on this thread asked [`solidcraft_kernel::Body::prove`] about.
+    static EXPORT_PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn skipped_from_warnings(warnings: &[String]) -> Vec<String> {
@@ -5375,6 +5386,58 @@ Shape { geometry Box { size 2 2 2 } }",
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A STEP export follows the design's Certify Geometry. Off (the default), the round of a
+    /// spline-sided extrusion, built by sampling and marked unchecked, is written as built: no
+    /// export asks for a proof (`file.export`, `file.export_step`, and with `face_names`), and the
+    /// faces stay unchecked for a check on request to prove. On, the export proves the bodies it
+    /// writes before writing them.
+    #[test]
+    fn step_export_proves_the_bodies_only_with_certify_geometry_on() {
+        let script = [
+            ("sketch.create", json!({"plane": "XY"})),
+            ("sketch.line", json!({"points": [[0, 0], [60, 0]]})),
+            ("sketch.line", json!({"points": [[60, 0], [60, 20]]})),
+            ("sketch.spline.fit_point", json!({"points": [[60, 20], [45, 30], [30, 20], [15, 10], [0, 20]]})),
+            ("sketch.line", json!({"points": [[0, 20], [0, 0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 20, "body_name": "S"})),
+            ("solid.fillet", json!({"edges": [[30, 20, 20]], "radius": 2})),
+        ];
+        let marked = |s: &Session| s.model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum::<usize>();
+        solidcraft_kernel::rigor::following_designs(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rounded.step");
+            let mut s = Session::default();
+            for (c, p) in &script {
+                s.execute(c, p).unwrap();
+            }
+            assert!(!s.doc.certify_geometry, "a new design: off");
+            let unchecked = marked(&s);
+            assert!(unchecked > 0, "built off, the round is marked");
+            let face = s.execute("model.faces", &json!({"body": "S"})).unwrap()["faces"][0]["name"].as_str().unwrap().to_string();
+            let exports = [
+                ("file.export", json!({"path": path})),
+                ("file.export_step", json!({"path": path})),
+                ("file.export_step", json!({"path": path, "face_names": {"S": {(face.as_str()): "end"}}})),
+            ];
+            let proofs = |s: &mut Session, cmd: &str, p: &Value| {
+                let before = EXPORT_PROOFS.with(std::cell::Cell::get);
+                let _ = std::fs::remove_file(&path);
+                let reply = s.execute(cmd, p).unwrap();
+                assert!(path.is_file(), "{cmd} writes the file: {reply}");
+                EXPORT_PROOFS.with(std::cell::Cell::get) - before
+            };
+            for (cmd, p) in &exports {
+                assert_eq!(proofs(&mut s, cmd, p), 0, "Certify Geometry off: {cmd} {p} writes the bodies as built, proving nothing");
+            }
+            assert_eq!(marked(&s), unchecked, "the faces stay unchecked for a check on request");
+            s.execute("document.certify_geometry", &json!({"on": true})).unwrap();
+            for (cmd, p) in &exports {
+                assert_eq!(proofs(&mut s, cmd, p), 1, "Certify Geometry on: {cmd} {p} proves the one body first");
+            }
+        });
     }
 
     /// `solids: face` writes one named ASCII STL solid per B-rep face, named by the face's

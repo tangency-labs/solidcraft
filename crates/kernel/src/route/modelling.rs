@@ -685,6 +685,18 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
     }
 }
 
+/// [`split_faces_with_map`], except that a listed face the tool misses is left whole and named
+/// in the third value instead of refusing the split; a tool that misses them all is refused. A
+/// body a held kernel keeps is split as by [`split_faces_with_map`], every listed face or none.
+pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    if let Some(made) = held_one(body, OpKind::Split, |k, h| k.split_faces(h, &body.held_face_ids(faces)?, &held_tool(tool, h)?)) {
+        return made.and_then(|b| split_map(&b).map(|map| (b, map, Vec::new())));
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::splitface::split_faces_where_crossed(body, faces, tool),
+    }
+}
+
 /// [`split_faces_with_map`] without the map.
 pub fn split_faces(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Body> {
     split_faces_with_map(body, faces, tool).map(|(b, _)| b)
@@ -899,6 +911,61 @@ pub fn loft_regions_joined(sections: &[(Plane, Region2)], joins: &[bool]) -> Res
 /// [`loft_regions_joined`].
 pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
     crate::build::loft_with_rails_joined(sections, joins, rails, fit)
+}
+
+/// [`loft_regions_joined`] with its shape control (#16528): connectors on the outlines (refused
+/// on sections with holes) and how it leaves its first section and arrives at its last. A plain
+/// [`crate::LoftShape`] is [`loft_regions_joined`].
+pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &crate::LoftShape) -> Result<Body> {
+    crate::build::loft_regions_shaped(sections, joins, shape)
+}
+
+/// [`loft_with_rails_joined`] with its shape control, as [`loft_regions_shaped`]; with rails the
+/// rails also turn the sections' pairing (each rail's point on a section pairs with its point on
+/// the next), and an end angle or strength is refused.
+pub fn loft_with_rails_shaped(
+    sections: &[(Plane, Loop2)],
+    joins: &[bool],
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    shape: &crate::LoftShape,
+) -> Result<Body> {
+    crate::build::loft_with_rails_shaped(sections, joins, rails, fit, shape)
+}
+
+/// What the solid loft [`loft_regions_shaped`] builds through the outlines `sections` (no holes,
+/// no rails) does where it leaves its first section given and arrives at its last, with no end
+/// condition (#16528): the frames at the middle of each end section's first curve as the loft's
+/// skin takes it (after matching), from the same curves the loft is built through. `joins` and
+/// `shape` as the loft takes them (its connectors change the curves).
+pub fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &crate::LoftShape) -> Result<[crate::LoftEndFrame; 2]> {
+    crate::build::loft_end_frames(sections, joins, shape)
+}
+
+/// [`loft_end_frames`] for the surface loft [`crate::loft_sheet_shaped`] builds through
+/// `sections` (`rails` and `fit` as it takes them).
+pub fn loft_sheet_end_frames(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    shape: &crate::LoftShape,
+) -> Result<[crate::LoftEndFrame; 2]> {
+    crate::surfaces::loft_sheet_end_frames(sections, joins, rails, fit, shape)
+}
+
+/// The connectors a loft through `sections` (all closed loops, or all open chains, in the order
+/// given) shows with `shape`'s connectors and `rails`: every connector given and every pair of
+/// vertices its matching finds by itself, each with its point on every section as given. What
+/// the app draws as the loft's connector dots. `joins[s]` says which segments of section `s`
+/// come from the drawn curve of the segment before them.
+pub fn loft_shown(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    shape: &crate::LoftShape,
+) -> Result<Vec<crate::LoftShown>> {
+    crate::surfaces::loft_shown(sections, joins, rails, shape)
 }
 
 /// A solid from a planar loop of straight segments to an apex point off its plane (a pyramid).

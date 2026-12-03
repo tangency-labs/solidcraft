@@ -11,14 +11,14 @@
 use crate::blend::fillet_section::interval::Ivl;
 
 /// `a × b`, enclosed.
-pub(crate) fn cross(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
+pub fn cross(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
     let [ax, ay, az] = a;
     let [bx, by, bz] = b;
     [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
 }
 
 /// `a · b`, enclosed.
-pub(crate) fn dot(a: [Ivl; 3], b: [Ivl; 3]) -> Ivl {
+pub fn dot(a: [Ivl; 3], b: [Ivl; 3]) -> Ivl {
     let [ax, ay, az] = a;
     let [bx, by, bz] = b;
     ax * bx + ay * by + az * bz
@@ -31,7 +31,7 @@ pub(crate) fn square(x: Ivl) -> Ivl {
 }
 
 /// `|a|`, enclosed with nonnegative squared components.
-pub(crate) fn norm(a: [Ivl; 3]) -> Ivl {
+pub fn norm(a: [Ivl; 3]) -> Ivl {
     let [x, y, z] = a;
     (square(x) + square(y) + square(z)).sqrt()
 }

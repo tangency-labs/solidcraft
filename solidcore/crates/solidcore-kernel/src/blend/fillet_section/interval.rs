@@ -17,7 +17,7 @@ use crate::geom::certified::next_up;
 
 /// `std::min(a, b)`: `(b < a) ? b : a` (a NaN `a` is kept).
 #[inline]
-pub(crate) fn cmin(a: f64, b: f64) -> f64 {
+pub fn cmin(a: f64, b: f64) -> f64 {
     if b < a {
         b
     } else {
@@ -27,7 +27,7 @@ pub(crate) fn cmin(a: f64, b: f64) -> f64 {
 
 /// `std::max(a, b)`: `(a < b) ? b : a` (a NaN `a` is kept).
 #[inline]
-pub(crate) fn cmax(a: f64, b: f64) -> f64 {
+pub fn cmax(a: f64, b: f64) -> f64 {
     if a < b {
         b
     } else {

@@ -104,7 +104,7 @@
 //!   (`m_apUserPointer`, not modelled by [`TsectPnt`]).
 
 use crate::blend::blend_corner::on_face::{bezier_pieces, pieces_rounding, Hom};
-use crate::blend::fillet_standard_solver::p1::FilletLaw;
+use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Failure, Result, SolidError};
