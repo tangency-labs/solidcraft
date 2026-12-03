@@ -1835,7 +1835,7 @@ pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
         tr!(app, "plugin_import.failed_title")
     };
     let reason = refusal.reason();
-    let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique("sc_import_refusal"), "status_warning", &title)
+    let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique("sc_import_refusal"), "status_warning", title)
         .tone(crate::ui_kit::Tone::Warning)
         .actions(tr!(app, "ui.heading_ok"), "", None)
         .show(ctx, true, |ui| {
