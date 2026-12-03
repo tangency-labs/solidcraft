@@ -2995,7 +2995,13 @@ fn between_faces<O: ClassObject + SolutionObject>(
 /// 1e-5 deep, a boss's offset wall against its side's), and that decided a dip at the
 /// tolerance either way. Where the point does not drop square (it falls past the surface's
 /// extension: curves that bend apart barely, the model's deepest point far off), the model's
-/// value stands. "Within" is read
+/// value stands. It stands as well (solidcraft#16806) where the point lies on the other side
+/// of the surface by more than `tol`: the curve has come back through the surface before the
+/// model's deepest point, so the point is not in the dip and its height measures none (the
+/// offset edge along a loft's rim against the offset of the next wall, tangent to it at the
+/// rim: the curve crosses on a cubic, three times within 0.1, and runs on to the far side,
+/// 1e-4 past the surface where the model put a dip of 8e-5; read as a depth of zero, that
+/// crossing was a touch and the offset's loops stayed open). "Within" is read
 /// as every contact site reads it ([`within_contact_tol`]), so a dip of exactly `tol` is a
 /// touch: a boss overhanging its face's edge by the contact tolerance joins with one touching
 /// vertex there, and the offsets of its wall and of the side dip into each other by that much.
@@ -3065,7 +3071,9 @@ fn passes_through(
     // its height there on the side the curve dips to is the depth; where it does not (a curve
     // and surface that bend apart so little that the model puts the deepest point past the
     // surface's extension, its drop landing on the side of the domain), nothing measures it
-    // and the model's value stands
+    // and the model's value stands; so it does where the point lies past the surface on the
+    // other side by more than `tol` (the curve is back through the surface before the model's
+    // deepest point: the point is not in the dip)
     let ivl = curve.natural_interval();
     let t_dip = (t - g1 / (g2 * speed2.sqrt()))
         .max(ivl.min())
@@ -3088,7 +3096,10 @@ fn passes_through(
         let height = away.dot(normal);
         if (away - normal * height).length() <= tol {
             // the dip lies on the side `-g2` points to along the crossing's normal
-            depth = (-g2.signum() * away.dot(n)).max(0.0);
+            let under = -g2.signum() * away.dot(n);
+            if under >= -tol {
+                depth = under.max(0.0);
+            }
         }
     }
     let size = pv.first().ok_or_else(short)?.max_dimension();
@@ -10511,6 +10522,40 @@ mod tests {
         assert!(!passes_through(&k, &dipping, at(tol), &plane, &domain, uv, tol).unwrap());
         let deeper = over_the_plane(-1.1 * tol, -1.0 / 3.0, true);
         assert!(passes_through(&k, &deeper, at(1.1 * tol), &plane, &domain, uv, tol).unwrap());
+    }
+
+    /// solidcraft#16806: a curve that crosses a surface on a cubic passes through it. The cubic
+    /// `z = 2e-3 x + 1.5e-2 x^2 - x^3 / 2` crosses the plane at 0 and again at -0.05 and 0.08,
+    /// and runs on to opposite sides (0.51 over it at x = -1, 0.48 under it at x = 1). At 0 the
+    /// jet's model puts a dip of `g1^2 / (2 g2)` = 6.7e-5 under the plane at x = -0.067, where
+    /// the curve is 8.1e-5 over it: that point is in no dip, and read as a depth of zero it made
+    /// the crossing a touch. The model's value stands there, and the curve passes through.
+    #[test]
+    fn a_curve_crossing_on_a_cubic_passes_through_a_surface() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
+        let domain = about_the_curves();
+        let tol = 1e-5;
+        let z = |x: f64| 2e-3 * x + 1.5e-2 * x * x - x * x * x / 2.0;
+        let dz = |x: f64| 2e-3 + 3e-2 * x - 1.5 * x * x;
+        // the cubic over x = -1 to 1 (t = 0 to 1) as one Bezier span
+        let pw = vec![
+            CPoint::new(-1.0, 0.0, z(-1.0), NOW),
+            CPoint::new(-1.0 / 3.0, 0.0, z(-1.0) + dz(-1.0) * 2.0 / 3.0, NOW),
+            CPoint::new(1.0 / 3.0, 0.0, z(1.0) - dz(1.0) * 2.0 / 3.0, NOW),
+            CPoint::new(1.0, 0.0, z(1.0), NOW),
+        ];
+        let nl = NlCurve::new(pw, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        let cubic = Curve::from(BSplineCurve::from_nurb(nl, 3, false));
+        assert!(cubic.evaluate_point(&k, 0.5).unwrap().z.abs() < 1e-12);
+        // the model's deepest point, s = -g1 / g2 = -0.067 from the crossing: over the plane
+        let at_dip = cubic.evaluate_point(&k, 0.5 - 1.0 / 30.0).unwrap();
+        assert!((at_dip.z - 8.1e-5).abs() < 1e-6, "{}", at_dip.z);
+        let uv = Point2::new(0.0, 0.0);
+        assert!(passes_through(&k, &cubic, 0.5, &plane, &domain, uv, tol).unwrap());
     }
 
     /// The crossing test uses only the second-order jet. An implicit offset keeps
