@@ -15,15 +15,18 @@ mod cell_grid;
 mod curves;
 mod dxf;
 pub(crate) mod exchange;
+mod foot_blend;
 mod frames;
 mod hatch;
 mod hole_stacks;
+mod lines;
 mod mesh;
 mod modelling;
 #[cfg(feature = "backend-occt")]
 mod occt;
 mod planar;
 mod points;
+mod probe;
 mod profiles;
 mod projection;
 mod query;

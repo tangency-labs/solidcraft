@@ -72,10 +72,15 @@ pub struct Recess {
     pub depth: f64,
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 /// A conical countersink cut into a flat panel of a sheet made from surfaces: centred at `center`
 /// (in the panel's chart), opening at `outer_radius` on the panel's own face (the sheet's surface)
-/// or on its other face when `far`, tapering at half angle `half_angle` (radians) to `depth` into
-/// the thickness (at most the thickness, where the cone meets its bore or exits the other face).
+/// or on its other face when `far`, optionally recessed by a cylindrical pocket `head_clearance` deep
+/// from that face, tapering at half angle `half_angle` (radians) to `depth` into the thickness
+/// (at most `t - head_clearance`, where the cone meets its bore or exits the other face).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Countersink {
     /// Index of the planar panel in `SurfaceSheet::sheet.panels`.
@@ -85,12 +90,15 @@ pub struct Countersink {
     /// Opens on the panel's far face (one thickness into the material) when `true`, else on the
     /// sheet's surface (`z = 0`).
     pub far: bool,
-    /// Opening radius on the entry face, in mm.
+    /// Opening radius of the cone (and head-clearance cylinder, if any) in mm.
     pub outer_radius: f64,
     /// Half of the included countersink angle, in radians (`0 < half_angle < π/2`).
     pub half_angle: f64,
-    /// Depth of the conical wall into the thickness from the entry face, in mm (`0 < depth <= t`).
+    /// Depth of the conical wall into the thickness from the cone's start, in mm (`0 < depth <= t - head_clearance`).
     pub depth: f64,
+    /// Cylindrical pocket depth from the entry face before the cone begins, in mm (`>= 0`).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub head_clearance: f64,
 }
 
 impl Countersink {
@@ -165,12 +173,19 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
         z_max: f64,
         faces: Vec<usize>,
     }
+    struct CylGroup {
+        center: Vec2,
+        radius: f64,
+        z_min: f64,
+        z_max: f64,
+    }
     let mut out = OnPanel::default();
     let inv = frame.inverse();
     let size = b.size();
     let sag = (size * 1e-4).max(1e-4);
     let z_tol = tol * 10.0;
     let mut cone_groups: Vec<ConeGroup> = Vec::new();
+    let mut cyl_groups: Vec<CylGroup> = Vec::new();
     for f in 0..q.record().faces.len() {
         match face_surface(b, f) {
             Some(FaceSurface::Plane { normal, .. }) => {
@@ -271,25 +286,85 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                     cone_groups.push(ConeGroup { center, far, outer_radius, half_angle, z_min, z_max, faces: vec![f] });
                 }
             }
+            Some(FaceSurface::Cylinder { origin, axis, radius }) if !own.is_empty() => {
+                let a = inv.vector(axis.vec());
+                if Vec2::new(a.x, a.y).len() * size > tol || !(radius.is_finite() && radius > tol) {
+                    continue;
+                }
+                let Some(face) = q.record().faces.get(f) else { continue };
+                let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+                let mut pts_3d = Vec::new();
+                for l in &face.loops {
+                    let Bounds::Edges { edges } = l else { continue };
+                    for oe in edges {
+                        let Some(pts) = q.edge_points(oe.edge as usize, sag) else { continue };
+                        for (_, p) in pts {
+                            let loc = inv.point(p);
+                            z_min = z_min.min(loc.z);
+                            z_max = z_max.max(loc.z);
+                            pts_3d.push(p);
+                        }
+                    }
+                }
+                if !(z_min.is_finite() && z_max.is_finite()) || pts_3d.is_empty() || z_min < -z_tol || z_max > t + z_tol {
+                    continue;
+                }
+                let origin_loc = inv.point(origin);
+                let center = Vec2::new(origin_loc.x, origin_loc.y);
+                let concave = pts_3d.iter().find_map(|p| {
+                    let uv = q.face_uv(f, *p, z_tol)?;
+                    let n = inv.vector(q.face_normal(f, uv)?);
+                    let loc = inv.point(*p);
+                    let radial = Vec2::new(loc.x - center.x, loc.y - center.y);
+                    Some(radial.x * n.x + radial.y * n.y < -0.5 * radius)
+                });
+                if concave != Some(true) {
+                    continue;
+                }
+                if let Some(group) = cyl_groups.iter_mut().find(|g| g.center.dist(center) <= z_tol && (g.radius - radius).abs() <= z_tol) {
+                    group.z_min = group.z_min.min(z_min);
+                    group.z_max = group.z_max.max(z_max);
+                } else {
+                    cyl_groups.push(CylGroup { center, radius, z_min, z_max });
+                }
+            }
             _ => continue,
         }
     }
     for g in cone_groups {
-        let opens = if g.far { (t - g.z_max).abs() <= z_tol } else { g.z_min.abs() <= z_tol };
-        if !opens {
-            continue;
-        }
-        let raw_depth = if g.far { t - g.z_min } else { g.z_max };
-        let depth = if (t - raw_depth).abs() <= z_tol { t } else { raw_depth.clamp(0.0, t) };
+        let raw_hc = if g.far { (t - g.z_max).max(0.0) } else { g.z_min.max(0.0) };
+        let (head_clearance, outer_radius, raw_depth) = if raw_hc <= z_tol {
+            (0.0, g.outer_radius, if g.far { t - g.z_min } else { g.z_max })
+        } else {
+            let r_top = g.outer_radius - raw_hc * g.half_angle.tan();
+            if r_top <= tol {
+                continue;
+            }
+            let has_pocket = cyl_groups.iter().any(|c| {
+                c.center.dist(g.center) <= z_tol
+                    && (c.radius - r_top).abs() <= z_tol
+                    && if g.far {
+                        (t - c.z_max).abs() <= z_tol && c.z_min <= g.z_max + z_tol
+                    } else {
+                        c.z_min.abs() <= z_tol && c.z_max >= g.z_min - z_tol
+                    }
+            });
+            if !has_pocket {
+                continue;
+            }
+            (raw_hc, r_top, g.z_max - g.z_min)
+        };
+        let avail = (t - head_clearance).max(0.0);
+        let depth = if (avail - raw_depth).abs() <= z_tol { avail } else { raw_depth.clamp(0.0, avail) };
         if depth <= z_tol {
             continue;
         }
-        let inner_radius = g.outer_radius - depth * g.half_angle.tan();
+        let inner_radius = outer_radius - depth * g.half_angle.tan();
         if inner_radius <= tol {
             continue;
         }
         out.countersinks
-            .push((Countersink { panel: 0, center: g.center, far: g.far, outer_radius: g.outer_radius, half_angle: g.half_angle, depth }, g.faces));
+            .push((Countersink { panel: 0, center: g.center, far: g.far, outer_radius, half_angle: g.half_angle, depth, head_clearance }, g.faces));
     }
     Ok(out)
 }
@@ -526,6 +601,7 @@ fn same_countersinks(a: &[Countersink], b: Vec<&Countersink>, tol: f64) -> bool 
                     && (x.outer_radius - y.outer_radius).abs() <= tol
                     && (x.half_angle - y.half_angle).abs() <= 1e-6
                     && (x.depth - y.depth).abs() <= tol
+                    && (x.head_clearance - y.head_clearance).abs() <= tol
             })
         })
 }
@@ -552,26 +628,39 @@ fn disjoint(list: Vec<Region2>, tol: f64) -> std::result::Result<Vec<Region2>, S
 /// sum of their conical depths reaches `t`, `k_a |p - c_a| + k_b |p - c_b| <= k_a R_a + k_b R_b - t`
 /// with `k = 1 / tan(half_angle)`. Exact circle when coaxial, exact 4-conic ellipse when their
 /// half-angles match, and a smooth fitted closed oval otherwise.
-fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64) -> Option<Region2> {
+fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64) -> std::result::Result<Vec<Region2>, String> {
     let (tan_a, tan_b) = (a.half_angle.tan(), b.half_angle.tan());
     if !(tan_a > 0.0 && tan_b > 0.0 && tan_a.is_finite() && tan_b.is_finite()) {
-        return None;
+        return Ok(Vec::new());
     }
-    if a.depth + b.depth <= t + tol {
-        return None;
+    if a.head_clearance + a.depth + b.head_clearance + b.depth <= t + tol {
+        return Ok(Vec::new());
     }
     let d = a.center.dist(b.center);
     if d >= a.outer_radius + b.outer_radius - tol {
-        return None;
+        return Ok(Vec::new());
     }
     let (ka, kb) = (1.0 / tan_a, 1.0 / tan_b);
-    let rhs = ka * a.outer_radius + kb * b.outer_radius - t;
+    let rhs = ka * a.outer_radius + kb * b.outer_radius + a.head_clearance + b.head_clearance - t;
     if rhs <= tol {
-        return None;
+        return Ok(Vec::new());
     }
+    let clip = |mut regions: Vec<Region2>| -> std::result::Result<Vec<Region2>, String> {
+        for c in [a, b] {
+            if c.head_clearance > 0.0 && !regions.is_empty() {
+                let disc = Region2 { outer: c.outer_loop(), holes: Vec::new() };
+                regions = planar_regions_boolean(&regions, std::slice::from_ref(&disc), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(regions)
+    };
     if d <= tol {
-        let r = rhs / (ka + kb);
-        return (r > tol).then(|| Region2 { outer: Loop2::circle(a.center, r), holes: Vec::new() });
+        let r = (rhs / (ka + kb)).min(if a.head_clearance > 0.0 { a.outer_radius } else { f64::INFINITY }).min(if b.head_clearance > 0.0 {
+            b.outer_radius
+        } else {
+            f64::INFINITY
+        });
+        return Ok(if r > tol { vec![Region2 { outer: Loop2::circle(a.center, r), holes: Vec::new() }] } else { Vec::new() });
     }
     let u = (b.center - a.center) * (1.0 / d);
     let v = Vec2::new(-u.y, u.x);
@@ -579,11 +668,11 @@ fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64
         let semi_major = rhs / (2.0 * ka);
         let semi_focal = 0.5 * d;
         if semi_major <= semi_focal + tol {
-            return None;
+            return Ok(Vec::new());
         }
         let semi_minor = (semi_major * semi_major - semi_focal * semi_focal).max(0.0).sqrt();
         if semi_minor <= tol {
-            return None;
+            return Ok(Vec::new());
         }
         let mid = (a.center + b.center) * 0.5;
         let w = std::f64::consts::FRAC_1_SQRT_2;
@@ -603,18 +692,18 @@ fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64
             ],
         }
         .ccw();
-        return Some(Region2 { outer, holes: Vec::new() });
+        return clip(vec![Region2 { outer, holes: Vec::new() }]);
     }
     // General Cartesian oval `ka |p - c_a| + kb |p - c_b| <= rhs`: strictly convex. Solve its
     // exact interval along the line joining `c_a` and `c_b`, then sample rays around the midpoint.
     let (f0, fd) = (kb * d, ka * d);
     if f0 >= rhs - tol && fd >= rhs - tol {
-        return None;
+        return Ok(Vec::new());
     }
     let x_min = if f0 < rhs { (kb * d - rhs) / (ka + kb) } else { (kb * d - rhs) / (kb - ka) };
     let x_max = if fd < rhs { (rhs + kb * d) / (ka + kb) } else { (rhs - kb * d) / (ka - kb) };
     if !(x_max - x_min > tol) {
-        return None;
+        return Ok(Vec::new());
     }
     let origin = a.center + u * (0.5 * (x_min + x_max));
     let r_hi = (x_max - x_min) + d + a.outer_radius + b.outer_radius;
@@ -635,12 +724,12 @@ fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64
         }
         pts.push(origin + dir * (0.5 * (lo + hi)));
     }
-    let first = pts.first().copied()?;
+    let Some(first) = pts.first().copied() else { return Ok(Vec::new()) };
     pts.push(first);
-    let (Some(head), Some(tail)) = (pts.get(..=N / 2), pts.get(N / 2..)) else { return None };
+    let (Some(head), Some(tail)) = (pts.get(..=N / 2), pts.get(N / 2..)) else { return Ok(Vec::new()) };
     let mut segs = curve_through(head);
     segs.extend(curve_through(tail));
-    (!segs.is_empty()).then(|| Region2 { outer: Loop2 { segs }.ccw(), holes: Vec::new() })
+    if segs.is_empty() { Ok(Vec::new()) } else { clip(vec![Region2 { outer: Loop2 { segs }.ccw(), holes: Vec::new() }]) }
 }
 
 /// Union of the 2D breakthrough regions where opposing countersinks on one panel of thickness `t`
@@ -649,9 +738,7 @@ pub(crate) fn opposing_breakthrough(countersinks: &[Countersink], t: f64, tol: f
     let mut regions = Vec::new();
     for a in countersinks.iter().filter(|c| !c.far) {
         for b in countersinks.iter().filter(|c| c.far) {
-            if let Some(r) = opposing_breakthrough_pair(a, b, t, tol) {
-                regions.push(r);
-            }
+            regions.extend(opposing_breakthrough_pair(a, b, t, tol)?);
         }
     }
     disjoint(regions, tol)
@@ -1451,7 +1538,18 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
             continue;
         }
         match cut(&sk, &was, &now, weigh, drawn) {
-            Ok((cut, built)) => out.push((i, Absorbed::Read(Box::new(cut), built))),
+            Ok((cut, built)) => {
+                let drilled_tip = matches!(
+                    &f.kind,
+                    FeatureKind::Hole { hole: crate::HoleKind::Drilled { .. } | crate::HoleKind::Counterbore { tip_angle: Some(_), .. }, .. }
+                ) && cut.countersinks.iter().filter(|c| c.head_clearance > 0.0).count()
+                    > sk.countersinks.iter().filter(|c| c.head_clearance > 0.0).count();
+                if drilled_tip {
+                    out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {NOT_SQUARE}: not supported yet (a drill point)", sk.body, f.name))));
+                } else {
+                    out.push((i, Absorbed::Read(Box::new(cut), built)));
+                }
+            }
             Err(e) => {
                 let why = e.starts_with(NOT_SQUARE).then(|| outline_edge(&sk.body, f)).flatten();
                 out.push((i, Absorbed::Refused(why.unwrap_or_else(|| format!("`{}`: what {} cut {e}", sk.body, f.name)))));

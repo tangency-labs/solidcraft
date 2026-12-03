@@ -261,6 +261,61 @@ fn corners_more_open_than_the_largest_angle_are_skipped() {
     assert!(wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &square_only).unwrap().is_ok());
 }
 
+#[test]
+fn wall_chords_of_square_corner_reliefs() {
+    // A square corner, walls along +x and +y, a 3 mm bit (R = 1.5).
+    let chord = |c: Vec3, d: Vec3| wall_chord(c, d, R).unwrap();
+    let near = |(n, f): (f64, f64), want: (f64, f64)| close(n, want.0, 1e-12) && close(f, want.1, 1e-12);
+    // Normal: the centre on the bisector through the corner, a chord r√2 on each wall.
+    let normal = (Vec3::X + Vec3::Y) * (R * FRAC_1_SQRT_2);
+    assert!(near(chord(normal, Vec3::X), (0.0, R * SQRT_2)));
+    assert!(near(chord(normal, Vec3::Y), (0.0, R * SQRT_2)));
+    // T-bone on the x wall: a chord 2r on it, and the y wall only touched.
+    let tbone = Vec3::X * R;
+    assert!(near(chord(tbone, Vec3::X), (0.0, 2.0 * R)));
+    assert!(near(chord(tbone, Vec3::Y), (0.0, 0.0)));
+    assert!(bites(tbone, Vec3::X, R));
+    assert!(!bites(tbone, Vec3::Y, R));
+    // A circle off the corner: the stretch starts past it.
+    assert!(near(chord(Vec3::new(5.0, 0.9, 0.0), Vec3::X), (3.8, 6.2)));
+    // A circle clear of the wall's line, or wholly behind the corner, misses the wall.
+    assert_eq!(wall_chord(Vec3::Y * (2.0 * R), Vec3::X, R), None);
+    assert_eq!(wall_chord(Vec3::X * (-3.0 * R), Vec3::X, R), None);
+    assert_eq!(wall_chord(Vec3::X * f64::NAN, Vec3::X, R), None);
+}
+
+#[test]
+fn corner_centres_of_a_square_slot_corner() {
+    // The slot corner of the Tab and Slot fixture: walls 10.2 mm along +x and 6.2 mm along +y.
+    let centre = |a: Vec3, b: Vec3, axis: Vec3, la: f64, lb: f64, style: Style| {
+        let o = Options { max_angle: FRAC_PI_2, ..opts(style) };
+        corner_centre(a, b, axis, la, lb, &o).unwrap().unwrap()
+    };
+    let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+    let t = |side| Style::TBone { side };
+    let half = R * FRAC_1_SQRT_2;
+    assert!(close3(centre(x, y, z, 10.2, 6.2, Style::Normal), Vec3::new(half, half, 0.0)));
+    assert!(close3(centre(x, y, z, 10.2, 6.2, t(Side::Longer)), x * R));
+    assert!(close3(centre(x, y, z, 10.2, 6.2, t(Side::Shorter)), y * R));
+    // Given the other way round, the same walls bite the same.
+    assert!(close3(centre(y, x, z, 6.2, 10.2, t(Side::Longer)), x * R));
+    // Equal walls: Longer takes the wall from which the void turns counter-clockwise about up,
+    // whatever the order of the walls or the way the axis points; Shorter the other.
+    for axis in [z, -z] {
+        assert!(close3(centre(x, y, axis, 6.2, 6.2, t(Side::Longer)), x * R));
+        assert!(close3(centre(y, x, axis, 6.2, 6.2, t(Side::Longer)), x * R));
+        assert!(close3(centre(x, y, axis, 6.2, 6.2, t(Side::Shorter)), y * R));
+    }
+    // The next corner of a counter-clockwise square (walls +y and −x) bites a quarter turn on.
+    assert!(close3(centre(y, -x, z, 6.2, 6.2, t(Side::Longer)), y * R));
+    // Skips and refusals pass through.
+    let o = Options { max_angle: FRAC_PI_2, ..opts(Style::Normal) };
+    let (a, b) = walls(FRAC_PI_2 + 0.01);
+    assert_eq!(corner_centre(a, b, z, 1.0, 1.0, &o).unwrap(), Err(Skip::TooOpen));
+    let bad = Options { radius: 0.0, ..o };
+    assert!(corner_centre(x, y, z, 1.0, 1.0, &bad).is_err());
+}
+
 /// A face along an edge for [`edge_corner`] and [`edge_relief`], with no sides.
 fn face(outward: Vec3, left: bool) -> Wall<'static> {
     Wall { outward, left, sides: &[] }
@@ -533,4 +588,17 @@ fn a_relief_stops_short_of_a_tilted_blind_floor() {
     };
     assert_eq!(c.base.z, 4.0);
     assert_eq!(c.height, 6.0 + R);
+}
+
+/// Review of PR 24576: the chord comes from the centre's distance from the wall's line, so a
+/// centre far from the corner keeps it (h² − (|c|² − r²) loses it to cancellation), a circle
+/// tangent within rounding touches the wall, and one wholly behind the corner still misses it.
+#[test]
+fn a_far_circle_keeps_its_chord_and_a_tangent_one_touches() {
+    let far = 134_217_728.0; // 2^27
+    assert_eq!(wall_chord(Vec3::X * far, Vec3::X, 1.0), Some((far - 1.0, far + 1.0)));
+    let touch = wall_chord(Vec3::new(4.0, 1.0 + f64::EPSILON, 0.0), Vec3::X, 1.0);
+    assert_eq!(touch, Some((4.0, 4.0)));
+    assert_eq!(wall_chord(Vec3::new(4.0, 1.0 + 1e-9, 0.0), Vec3::X, 1.0), None);
+    assert_eq!(wall_chord(Vec3::X * -far, Vec3::X, 1.0), None);
 }
