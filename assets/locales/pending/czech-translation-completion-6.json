@@ -1051,7 +1051,7 @@
     "ui.tab_slot.summary_relief": "Odlehčení {relief} pro frézu {diameter}",
     "hole.class_band": "Třída {class}: díra {low} až {high} mm",
     "hole.class_band_inch": "Třída {class}: díra {low} až {high} mm ({low_in} až {high_in} in)",
-    "hole.drill_range_minor": "Tuto velikost neuvádí žádná tabulka vrtáků: vrták odpovídá maloměru vnitřního závitu, {drill} mm (na užším konci kuželového závitu). Přijímá se vrták od {low} do {high} mm.",
+    "hole.drill_range_minor": "Tuto velikost neuvádí žádná tabulka vrtáků: vrták odpovídá malému průměru vnitřního závitu, {drill} mm (na užším konci kuželového závitu). Přijímá se vrták od {low} do {high} mm.",
     "hole.no_drill": "Norma pro tuto velikost neuvádí vrták",
     "thread.class": "Třída",
     "thread.cosmetic_only": "Oblý profil oblého závitu se do modelu nikdy nevyřezává: může být jen kosmetický.",
