@@ -157,7 +157,7 @@ mod tests {
     /// The saved chart is found again on the body: the same chart coordinates mean the same point
     /// and the same region, and a body that is gone is Lost rather than a stale chart.
     #[test]
-    fn a_saved_chart_is_found_again_on_the_body() {
+    fn a_saved_chart_is_found_again_and_its_sketch_solves_in_it() {
         use crate::document::{FeatureKind, Operation};
         use solidcore_record::Vec3;
 
@@ -199,5 +199,24 @@ mod tests {
         let mut stale = saved.clone();
         stale.target.body = "Body9".into();
         assert!(matches!(doc.surface_attachment(&stale, &state), SurfaceAttachment::Lost { .. }));
+
+        // A sketch on that wall solves in the chart and lifts to millimetres on the cylinder.
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let a = sketch.add_point(solidcore_record::Vec2::new(0.0, 0.0), Some("a")).expect("a point");
+        let b = sketch.add_point(solidcore_record::Vec2::new(3.0, 1.0), Some("b")).expect("a point");
+        sketch.add_line_pts(a, b, Some("l")).expect("a line");
+        doc.add_feature(FeatureKind::SurfaceSketch { surface: saved, sketch }, None)
+            .expect("a surface sketch feature");
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let solved = state.surface_sketches.first().expect("a solved surface sketch");
+        assert!(solved.report.solved(), "{:?}", solved.report.status);
+        let line = solved.lines.first().expect("a lifted line");
+        assert!(line.len() >= 2, "{line:?}");
+        for point in line {
+            let radius = (point[0] * point[0] + point[1] * point[1]).sqrt();
+            assert!((radius - 5.0).abs() < 1e-6, "not on the wall: {point:?}");
+        }
     }
 }
