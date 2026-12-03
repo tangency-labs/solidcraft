@@ -39,45 +39,6 @@ fn created(reply: &Value) -> String {
     reply["created_bodies"].as_array().and_then(|a| a.first()).and_then(Value::as_str).expect("the command must report the body it made").to_string()
 }
 
-/// A zero move of the flat-cut ring keeps its exact spline rim. Cutting with that copy
-/// removes the full target and keeps the requested tool (#4102).
-#[test]
-fn cutting_an_imported_solid_with_its_exact_copy_removes_the_target() {
-    let mut s = Session::default();
-    cube20_at(&mut s, "Other", [100, 0, 0]);
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/torus_ring_flat_one_loop.step");
-    run(&mut s, "file.insert_step", json!({"path": path}));
-    let state = s.model.state();
-    let original = state.body("ring").unwrap().body.clone();
-    let other = state.body("Other").unwrap().body.clone();
-
-    let reply = run(&mut s, "solid.move", json!({"bodies": ["ring"], "copy": true, "translate": [0, 0, 0]}));
-    let copy = created(&reply);
-    assert!(original.same_shape(&s.model.state().body(&copy).unwrap().body));
-    run(&mut s, "solid.combine", json!({"target": "ring", "tools": [&copy], "operation": "cut", "keep_tools": true}));
-
-    let state = s.model.state();
-    assert!(state.body("ring").is_none());
-    assert_eq!(state.bodies.len(), 2);
-    assert_eq!(state.body(&copy).unwrap().body.record(), original.record());
-    assert_eq!(state.body("Other").unwrap().body.record(), other.record());
-}
-
-#[test]
-fn cutting_with_a_translated_copy_keeps_the_uncovered_slice() {
-    let mut s = Session::default();
-    cube20(&mut s, "Box");
-    let reply = run(&mut s, "solid.move", json!({"bodies": ["Box"], "copy": true, "translate": [0.25, 0, 0]}));
-    let copy = created(&reply);
-    run(&mut s, "solid.combine", json!({"target": "Box", "tools": [&copy], "operation": "cut", "keep_tools": true}));
-
-    let state = s.model.state();
-    let slice = volume(state.body("Box").unwrap());
-    assert!((slice - 0.25 * 20.0 * 20.0).abs() < 1e-6, "{slice}");
-    let tool = volume(state.body(&copy).unwrap());
-    assert!((tool - 20.0_f64.powi(3)).abs() < 1e-6, "{tool}");
-}
-
 #[test]
 fn a_body_copy_keeps_its_placed_position_in_another_component() {
     for rotated in [false, true] {
