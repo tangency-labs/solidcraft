@@ -11,6 +11,9 @@ use crate::{Error, Result};
 
 pub use crate::prism::{PlanarPiece, PlanarSpline};
 
+/// The certificate work an edge's exact projection may take before it is not read.
+const EDGE_WORK: usize = 262_144;
+
 fn kernel_spline(s: &PlanarSpline) -> solidcore::prism::read::PlanarSpline {
     solidcore::prism::read::PlanarSpline {
         degree: s.degree,
@@ -150,6 +153,7 @@ pub fn project_edges(
                     .map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))
             };
             let ends = [at(edge.vertices[0])?, at(edge.vertices[1])?];
+            let mut work = EDGE_WORK;
             project_curve(
                 edge.parameters(),
                 edge.interval,
@@ -157,10 +161,50 @@ pub fn project_edges(
                 ends,
                 plane,
                 tol,
-                &mut 262_144,
+                &mut work,
             )
         })
         .collect()
+}
+
+/// The part of `curve` over the record's parameter `interval`, whose end points are `ends`,
+/// projected on `plane` exactly ([`project_curve`] within an edge's work budget) as sketch
+/// geometry ([`crate::conic_projection::classify_pieces`] within `limit` and `max_coord`).
+/// `None` when the projection is not certified within the budget.
+///
+/// # Errors
+/// Those of [`crate::conic_projection::classify_pieces`].
+pub fn projected_part(
+    curve: &Curve,
+    interval: [f64; 2],
+    ends: [Vec3; 2],
+    plane: &Plane,
+    tol: f64,
+    limit: usize,
+    max_coord: f64,
+) -> Result<Option<Vec<crate::conic_projection::Projection>>> {
+    let mut work = EDGE_WORK;
+    let Some(pieces) = project_curve(curve, interval, true, ends, plane, tol, &mut work) else {
+        return Ok(None);
+    };
+    crate::conic_projection::classify_pieces(plane, &pieces, limit, max_coord).map(Some)
+}
+
+/// `s` cut exactly, in order along it, at its interior knot nearest each of `at` within `tol`
+/// times (1 + its size) ([`kernel::split_planar_at`]); `None` when none of them cuts it. A sketch
+/// saved with a projected edge in pieces keeps the pieces where they were.
+///
+/// # Errors
+/// Refuses malformed data and a tolerance not finite and positive.
+pub fn split_spline_at(
+    s: &PlanarSpline,
+    at: &[solidcore_record::Vec2],
+    tol: f64,
+) -> Result<Option<Vec<PlanarSpline>>> {
+    let at: Vec<_> = at.iter().copied().map(convert::vec2).collect();
+    kernel::split_planar_at(&kernel_spline(s), &at, tol)
+        .map(|pieces| pieces.map(|p| p.into_iter().map(record_spline).collect()))
+        .map_err(crate::error::status)
 }
 
 /// Whether an edge can be read in a plane parallel to the target, before cylinder recognition.
@@ -185,13 +229,14 @@ pub fn has_parallel_projection(
     let Ok(curve) = convert::curve(edge.parameters()) else {
         return false;
     };
+    let mut work = EDGE_WORK;
     kernel::has_parallel_projection(
         &curve,
         edge.interval,
         [a, b],
         &convert::plane(plane),
         tol,
-        &mut 262_144,
+        &mut work,
     )
 }
 

@@ -329,8 +329,27 @@ offset) strays.
 until λ E_l and the law's term meet the tolerance asked. A wall is cut at the law's angles, and at
 every half turn when any profile line runs along the axis, since that line sweeps an exact
 cylinder face (`cylinder_piece`) that cannot turn on itself; that cylinder keeps no definition
-(`screw-cylinder`). The stations are the wall's knots across the turns: double inside, triple at
+(`screw-cylinder`). A profile curve on the axis sweeps no face: its wall is left out, and the walls
+and caps beside it meet along the axis (#23809). A profile that crosses the axis on a plane through it is refused (`refuse_crossing`): its two sides' coils meet along the axis alone where the sweep starts and ends, which no solid holds. The stations are the wall's knots across the turns: double inside, triple at
 the ends. A wall's first and last stations are the caps' points by construction.
+
+**Turns that meet** (`sweep::screw::overlap`, `sweep_meeting_turns`). When the section is wider
+than the pitch, a turn passes through its neighbours, so the walls of the turns cannot all be
+complete sheets. The section is compared with its own copies moved by whole pitches along the
+axis. The crossings of its boundary with each copy's boundary are found in the section's half-plane
+(2D curve against curve, each crossing polished to rounding), and each stretch between crossings
+is classed against each copy as outside it, inside its material, or on its boundary with the
+material on the same side or on opposite sides. A stretch of one turn is part of the union's
+boundary when no copy in the turns before or after it covers it; where two turns share a stretch
+with the material on one side, the earlier turn owns it. The union's walls are these exposed
+stretches, cut into slabs at the two cap half-planes (the angles whole multiples of a turn from
+either end), so each slab's walls are the same surface as its whole-turn shifts and the helix
+edges meet across slabs with no T-junction. Each exposed stretch is one face (a cylinder piece for
+an axial line), and the caps are the stretches that bound the union at each end. A sweep with a
+radial law whose turns meet is refused with that reason. A section whose turns touch along a line
+(no overlap, a coincident boundary with a third sheet on one side only) is refused: it is not a
+solid. The walls of the union keep the index of the profile curve their stretch comes from
+(`screw_sweep_walls`). Nothing is clipped and no boolean runs inside the sweep.
 
 **Offsets from the definition ([#2724](https://github.com/tangency-labs/solidcore/issues/2724),
 open).** A screw motion moves a screw surface onto itself and an offset along the normal commutes

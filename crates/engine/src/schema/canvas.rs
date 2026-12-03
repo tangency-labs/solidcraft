@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::check::whole;
 use super::frame::SketchSolve;
 use super::motion::require;
-use super::types::{LengthExpr, Point2, Point3};
+use super::types::{Direction3, LengthExpr, Point2, Point3};
 use crate::params;
 
 /// Place an image on a plane as a reference to trace, kept in the design. Give the image file as
@@ -332,14 +332,26 @@ pub struct CanvasToSketchParams {
     /// A point on the canvas's plane, in mm, [x, y] (as `canvas.calibrate` takes them). Given, only
     /// the region of the picture around that point is traced: every pixel joined to it whose colour
     /// is within `tolerance` of the colour there, instead of the drawing told from the background.
-    /// Refused when the point is off the image or the region is none of it or all of it.
+    /// A list of points traces the regions of all of them together, as one sketch (touching regions
+    /// make one outline). Refused when a point is off the image or the region is none of it or all of it.
     #[serde(default)]
-    pub at: Option<Point2>,
+    pub at: Option<TracePoints>,
     /// With `at`: how far a pixel's colour may differ from the colour at `at` and still be part of
     /// the region, from 0 (the same colour only) to 100 (any colour). Default: 20.
     #[serde(default)]
     #[schemars(range(min = 0.0, max = 100.0))]
     pub tolerance: Option<f64>,
+}
+
+/// `at` of `canvas.to_sketch`: one point, or a list of points (1 to 64) whose regions are traced
+/// together.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TracePoints {
+    /// One point, [x, y].
+    One(Point2),
+    /// Several points.
+    Many(#[schemars(length(min = 1, max = 64))] Vec<Point2>),
 }
 
 /// A key that is left out, `null`, or parses as `T`: `null` is the same as leaving it out, as
@@ -496,16 +508,19 @@ impl JsonSchema for CanvasPlane {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         plane_schema(
             &point,
+            &direction,
             json!({"anyOf": [point, {"type": "null"}]}),
             "A plane: XY, XZ or YZ (or Top, Front or Right; any case), a construction plane's name or feature id, a picked planar face {\"face\": [x, y, z], \"body\"?, \"index\"?, \"path\"?, \"fixed\"?}, or an explicit plane {\"origin\"?, \"x_dir\", \"y_dir\"}: two directions [x, y, z] that aren't parallel and an origin in mm, numbers only (default: the origin).",
         )
     }
 }
 
-/// The schema of a plane with the given `origin` schema and description.
-pub(super) fn plane_schema(point: &Schema, origin: Value, description: &str) -> Schema {
+/// The schema of a plane with the given `origin` schema and description: `point` is a picked
+/// face's point and `direction` the explicit plane's `x_dir` and `y_dir`.
+pub(super) fn plane_schema(point: &Schema, direction: &Schema, origin: Value, description: &str) -> Schema {
     json_schema!({
         "description": description,
         "anyOf": [
@@ -514,7 +529,7 @@ pub(super) fn plane_schema(point: &Schema, origin: Value, description: &str) -> 
             face_pick(point),
             {
                 "type": "object",
-                "properties": {"origin": origin, "x_dir": point, "y_dir": point},
+                "properties": {"origin": origin, "x_dir": direction, "y_dir": direction},
                 "required": ["x_dir", "y_dir"],
                 "not": {"required": ["face"]}
             }

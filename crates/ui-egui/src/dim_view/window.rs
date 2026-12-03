@@ -150,10 +150,10 @@ pub(crate) fn parameter_changes(
 
 thread_local! {
     static EXISTING: RefCell<Option<Existing>> = const { RefCell::new(None) };
-    /// Where the open window sits, for which parameter, and the frame it was last drawn in. It
-    /// stays where it opened while it is open, so its arrows stay under the pointer while the
-    /// stepped value moves the dimension's text.
-    static ANCHOR: RefCell<Option<(String, u64, Pos2)>> = const { RefCell::new(None) };
+    /// Where the open window sits, for which opening of it ([`super::Edit`]'s `opened`), and the
+    /// frame it was last drawn in. It stays where it opened while it is open, so its arrows stay
+    /// under the pointer while the stepped value moves the dimension's text.
+    static ANCHOR: RefCell<Option<(u64, u64, Pos2)>> = const { RefCell::new(None) };
 }
 
 /// Whether the open window is under `p`: the wheel there steps its value, so the camera under it
@@ -239,19 +239,19 @@ pub(super) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let state = app.session.world_state().ok();
     let changes = after.and_then(|after| crate::preview::sketch_changes(state.as_ref().and_then(|state| state.sketch(sketch)), &after));
     let mut budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
-    let curves = changes.map_or(0, |changes| crate::preview::paint_sketch(&changes, painter, proj, &mut budget));
+    let curves = changes.map_or(0, |changes| crate::preview::paint_sketch(&changes, painter, proj, &mut budget, None));
     crate::scenario::publish_count("dimwin:preview_curves", curves as f64);
 }
 
 /// Where the window goes: where it already is while it stays open, else under the dimension's
 /// text `at` (over it where the view has no room below); always inside the view's free area.
 /// `size` is the window's as drawn last frame.
-fn place(app: &SolveApp, ctx: &egui::Context, param: &str, at: Pos2, size: egui::Vec2) -> Pos2 {
+fn place(app: &SolveApp, ctx: &egui::Context, opened: u64, at: Pos2, size: egui::Vec2) -> Pos2 {
     let frame = ctx.cumulative_frame_nr();
     let view = app.viewport.layout.as_ref().map(|layout| layout.drawable).filter(|r| r.is_finite() && r.is_positive());
     ANCHOR.with(|anchor| {
         let mut anchor = anchor.borrow_mut();
-        let open = anchor.as_ref().filter(|(open, drawn, _)| open == param && drawn.saturating_add(1) >= frame).map(|x| x.2);
+        let open = anchor.as_ref().filter(|(open, drawn, _)| *open == opened && drawn.saturating_add(1) >= frame).map(|x| x.2);
         let mut pos = open.unwrap_or_else(|| {
             let gap = Tokens::get().space_12;
             let below = Pos2::new(at.x - size.x * 0.5, at.y + gap);
@@ -261,7 +261,7 @@ fn place(app: &SolveApp, ctx: &egui::Context, param: &str, at: Pos2, size: egui:
             pos.x = pos.x.clamp(rect.left(), (rect.right() - size.x).max(rect.left()));
             pos.y = pos.y.clamp(rect.top(), (rect.bottom() - size.y).max(rect.top()));
         }
-        *anchor = Some((param.to_string(), frame, pos));
+        *anchor = Some((opened, frame, pos));
         pos
     })
 }
@@ -312,7 +312,9 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
     let arrows = 2.0 * (t.form_close_size - t.space_4) + t.space_2;
     let width = window_width(ctx, &e.expr, !rows.is_empty(), arrows);
     let guess = egui::vec2(width + t.space_6 * 2.0, t.control_height * 2.0 + t.space_6 * 3.0);
-    let anchor = place(app, ctx, &e.param, at, last.map_or(guess, |r| r.size()));
+    let anchor = place(app, ctx, e.opened, at, last.map_or(guess, |r| r.size()));
+    super::own_moved(ctx, e.opened);
+    super::note_shown(ctx);
     // A click on the window (an arrow) takes the keyboard from its field, as any click away does;
     // the field takes it back instead of closing.
     let on_window = ctx.input(|i| {
@@ -321,24 +323,34 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
     let mut answer: Option<bool> = None;
     let mut escaped = false;
     let mut by = 0.0;
+    let mut grabbed = false;
     Container::new(ctx, Surface::Canvas).area(area).fixed_pos(anchor).order(egui::Order::Foreground).show(ctx, |ui| {
         Container::popup_frame(ui.style()).fill(t.dialog_body).inner_margin(t.space_6).show(ui, |ui| {
             crate::ui_kit::scope(ui, |ui| {
                 ui.set_width(width);
                 // The parameter's name, then the check and the cross.
                 let (title, _) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::hover());
-                let name = solidcraft_ui_text::format("dialog.dimension_name", &[("name", &e.param)]);
+                let name = tr!("dialog.dimension_name", name = &e.param);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(title).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                    crate::ui_kit::text(ui, &name, crate::ui_kit::Text::Inline)
-                        .backing_on_hover_text(solidcraft_ui_text::tr("dialog.dimension_insert_hint"));
+                    crate::ui_kit::text(ui, &name, crate::ui_kit::Text::Inline).backing_on_hover_text(tr!("dialog.dimension_insert_hint"));
                 });
                 let side = t.control_height;
                 let cancel = Rect::from_min_size(egui::pos2(title.right() - side, title.top()), egui::vec2(side, side));
                 let ok = cancel.translate(egui::vec2(-(side + t.space_2), 0.0));
-                if button(ui, ok, "dimwin:ok", solidcraft_ui_text::tr("ui.heading_ok"), "finish") {
+                // Short of the check and the cross, which keep their clicks.
+                let (dragged, held) = super::grip(ui, title.with_max_x(ok.left() - t.space_2));
+                if dragged != egui::Vec2::ZERO {
+                    ANCHOR.with(|a| {
+                        if let Some(open) = a.borrow_mut().as_mut() {
+                            open.2 += dragged;
+                        }
+                    });
+                }
+                grabbed = held;
+                if button(ui, ok, "dimwin:ok", tr!("ui.heading_ok"), "finish") {
                     answer = Some(true);
                 }
-                if button(ui, cancel, "dimwin:cancel", solidcraft_ui_text::tr("ui.cancel"), "close") {
+                if button(ui, cancel, "dimwin:cancel", tr!("ui.cancel"), "close") {
                     answer = Some(false);
                     escaped = true;
                 }
@@ -365,7 +377,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                             if can_step {
                                 solidcraft_ui_text::format(id, &[("step", &step_text)])
                             } else {
-                                solidcraft_ui_text::tr("dialog.dimension_step_expression").to_string()
+                                tr!("dialog.dimension_step_expression").to_string()
                             }
                         };
                         let up = crate::ui_kit::compact_button(ui, crate::ui_kit::MOVE_UP, &tip("dialog.dimension_step_up"), can_step, false);
@@ -399,11 +411,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 // The user parameters the value names, each in its own field (#16319).
                 let row_state = parameter_fields(app, ui, id, width, e, &rows, row_error.is_some());
                 if !rows.is_empty() {
-                    crate::ui_kit::text(
-                        ui,
-                        solidcraft_ui_text::tr("dialog.dimension_parameters_note"),
-                        crate::ui_kit::Text::Note("dimension_parameters_note"),
-                    );
+                    crate::ui_kit::text(ui, tr!("dialog.dimension_parameters_note"), crate::ui_kit::Text::Note("dimension_parameters_note"));
                 }
                 if let Some(error) = &row_error {
                     crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_parameter_error", true));
@@ -429,7 +437,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     Some(true)
                 } else if in_row && !left_click_outside {
                     None
-                } else if e.fresh > 0 || on_window || by != 0.0 || (lost_or_outside_press && press_on_reference) {
+                } else if e.fresh > 0 || on_window || grabbed || by != 0.0 || (lost_or_outside_press && press_on_reference) {
                     if !r.has_focus() {
                         r.request_focus();
                     }
@@ -516,7 +524,7 @@ fn parameter_fields(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, width: f32,
         let r = ui
             .scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = t.space_4;
-                crate::ui_kit::text(ui, &solidcraft_ui_text::format("dialog.dimension_parameter", &[("name", name)]), crate::ui_kit::Text::Inline);
+                crate::ui_kit::text(ui, &tr!("dialog.dimension_parameter", name = name), crate::ui_kit::Text::Inline);
                 let field = egui::vec2(ui.available_width().max(t.space_24), t.control_height);
                 let r = ui.allocate_ui(field, |ui| crate::ui_kit::cell_editor(ui, field_id, &mut text, "", invalid && changed)).inner;
                 crate::expression_complete::complete(ui, &r, &mut text);

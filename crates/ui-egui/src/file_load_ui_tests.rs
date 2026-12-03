@@ -306,6 +306,8 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
         h.step(&json!({"choose_file": "plate.solidcraft"})).unwrap();
         h.app.start("component.insert_design");
         h.frames(2);
+        // OK in its options panel inserts it.
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
     };
 
     // Held before the plate's third feature: the window draws, saying what it reads.
@@ -315,12 +317,12 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
     assert!(h.app.file_load.busy(), "Insert Design reads the design off the window thread");
     until(&mut h, &|app| app.file_load.features().is_some_and(|(done, total)| done >= 2 && total == 3));
     assert!(h.app.file_load.busy(), "Insert Design is still reading the plate");
-    assert!(h.widget(solidcraft_ui_text::tr("file_load.inserting")).is_some(), "the overlay says a file is going in");
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("file_load.inserting")).is_some(), "the overlay says a file is going in");
     assert!(h.widget("plate.solidcraft…").is_some(), "and names the design being read");
     assert_eq!(h.app.file_load.features(), Some((2, 3)), "and the plate's rebuild progress, held before its third feature");
     assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &design), "the design waits");
     // Cancel on the overlay keeps the design as it was.
-    let [x, y] = h.widget(solidcraft_ui_text::tr("ui.cancel")).expect("the overlay's Cancel");
+    let [x, y] = h.widget(solidcraft_ui_text::tr_by_id("ui.cancel")).expect("the overlay's Cancel");
     let at = pos2(x as f32, y as f32);
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
     for event in [Event::PointerMoved(at), button(true), button(false)] {
@@ -335,7 +337,7 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
     // Run through, it brings the plate in as a linked component and says so.
     insert(&mut h);
     until(&mut h, &|app| app.file_load.idle());
-    assert!(h.widget(solidcraft_ui_text::tr("file_load.inserting")).is_none(), "the overlay goes once it is done");
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("file_load.inserting")).is_none(), "the overlay goes once it is done");
     assert_eq!(links(&mut h.app), 1, "the plate is a linked component");
     near(&mut h.app, 1000.0 + plate);
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Inserted plate"));
@@ -380,7 +382,7 @@ fn reloading_a_point_cloud_runs_off_the_window_thread() {
     let design = h.app.session.doc.clone();
     let (started, release) = hold(&mut h);
     // Frame by frame: a scenario step would wait for the file operation it starts.
-    let [x, y] = h.widget(solidcraft_ui_text::tr("ui.point_cloud_reload")).expect("the card offers a reload");
+    let [x, y] = h.widget(solidcraft_ui_text::tr_by_id("ui.point_cloud_reload")).expect("the card offers a reload");
     let at = pos2(x as f32, y as f32);
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
     for event in [Event::PointerMoved(at), button(true), button(false)] {
@@ -1674,6 +1676,195 @@ fn an_opened_files_import_warnings_are_said_on_the_web_as_on_the_desktop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Use the engine's original component, including its existing unsupported, invalid-input and
+/// trap cases: the refusal requires no new WIT variant or importer rebuild.
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn importer_window(tag: &str, input: &[u8], message: &str) -> (crate::scenario::Harness, String) {
+    let mut h = crate::scenario::Harness::new();
+    let dir = h.dir.join(tag);
+    let plugin = dir.join("plugins/sample");
+    std::fs::create_dir_all(&plugin).unwrap();
+    let (package, version) = solidcraft_engine::plugin::API.split_once('@').unwrap();
+    let fixture = include_str!("../../engine/src/plugin/importer_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("the model has no solids", message)
+        .replace("i32.const 3104", "i32.const 4096")
+        .replace("i32.const 23", &format!("i32.const {}", message.len()));
+    std::fs::write(plugin.join("importer.wasm"), wat::parse_str(fixture).unwrap()).unwrap();
+    std::fs::write(
+        plugin.join("plugin.json"),
+        json!({
+            "id":"sample", "name":"Sample Importer", "version":"1", "capabilities":["formats@0.1"],
+            "runtime":{"module":"importer.wasm", "commands":[],
+                "entries":[{"name":"convert", "kind":"importer", "extensions":["smp"]}],
+                "limits":{"fuel":10000000,"memory_mib":2,"deadline_ms":5000}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    h.app.session.plugin_state.plugins_dir = Some(dir.join("plugins"));
+    let path = dir.join("refused.smp");
+    std::fs::write(&path, input).unwrap();
+    (h, path.to_string_lossy().into_owned())
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn finish_import(h: &mut crate::scenario::Harness) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !h.app.file_load.idle() || h.app.file_picker_busy() {
+        assert!(std::time::Instant::now() < deadline, "import finished");
+        h.frames(1);
+        std::thread::yield_now();
+    }
+    h.frames(4);
+}
+
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn importer_refusal_from_file_open_and_drop_shows_an_acknowledgeable_dialog() {
+    for dropped in [false, true] {
+        let (mut h, path) = importer_window(if dropped { "drop" } else { "open" }, b"U", "the model has no solids");
+        let before = h.app.session.doc.to_json();
+        if dropped {
+            h.app.drop_path(&path);
+        } else {
+            h.step(&json!({"choose_file":path})).unwrap();
+            h.app.start("doc.open");
+        }
+        finish_import(&mut h);
+        assert_eq!(h.app.session.doc.to_json(), before);
+        assert!(h.widget("Sample Importer").is_some(), "the refusal names the plugin in the dialog");
+        assert!(h.widget("the model has no solids").is_some(), "the plugin's message is visible");
+        if !dropped {
+            let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/plugin-import-refusal");
+            h.ctx = crate::fonts::test_context();
+            h.ctx.enable_accesskit();
+            solidcraft_theme::apply(&h.ctx);
+            let mut textures = std::collections::HashMap::new();
+            let mut output = egui::FullOutput::default();
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            for _ in 0..8 {
+                output = h.ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true, ..Default::default() }, |ui| {
+                    h.app.logic(ui.ctx());
+                    h.app.ui(ui);
+                });
+                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+            }
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::ui_kit::test_raster(&h.ctx, output.shapes, output.pixels_per_point, bounds, &textures).save(dir.join("dialog.png")).unwrap();
+        }
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        h.frames(3);
+        assert!(h.widget("the model has no solids").is_none(), "OK dismisses the refusal");
+    }
+}
+
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn programmatic_importer_refusals_open_no_dialog() {
+    let (mut h, path) = importer_window("quiet-programmatic", b"U", "the model has no solids");
+    let before = h.app.session.doc.to_json();
+    let (reply, _) = h.call_queued("engine.execute", json!({"command":"doc.open","params":{"path":path}}));
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["plugin_error"], json!({"kind":"unsupported","plugin":"Sample Importer","reason":"the model has no solids"}));
+    h.frames(3);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert!(h.widget("the model has no solids").is_none(), "no dialog shows the refusal");
+    assert!(crate::scenario::handle_at("dialog:OK").is_none());
+}
+
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn importer_refusal_from_home_can_be_acknowledged_without_leaving_home() {
+    let (mut h, path) = importer_window("home-refusal", b"U", "the model has no solids");
+    h.app.home.open = true;
+    h.step(&json!({"choose_file":path})).unwrap();
+    h.app.start("doc.open");
+    finish_import(&mut h);
+    assert!(h.app.home.open);
+    assert!(h.widget("Sample Importer").is_some());
+    assert!(h.widget("the model has no solids").is_some());
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.frames(3);
+    assert!(h.app.home.open);
+    assert!(h.widget("the model has no solids").is_none());
+    assert!(crate::scenario::handle_at("dialog:OK").is_none());
+}
+
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn queued_importer_refusals_each_wait_for_acknowledgement() {
+    let (mut h, first) = importer_window("queued-refusals", b"U", "the model has no solids");
+    h.app.home.open = false;
+    let second = h.dir.join("second.smp");
+    std::fs::write(&second, b"U").unwrap();
+    h.app.open_path_async(&first);
+    h.app.open_path_async(&second.to_string_lossy());
+    finish_import(&mut h);
+    assert!(h.widget("the model has no solids").is_some());
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("the model has no solids").is_some(), "the second refusal still needs acknowledgement");
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("the model has no solids").is_none());
+    assert!(crate::scenario::handle_at("dialog:OK").is_none());
+}
+
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn importer_traps_and_plain_failures_stay_in_the_status_line() {
+    for (tag, input, message) in [("trap", b"T", "it stopped on an error inside the plugin"), ("plain", b"I", "the model has no solids")] {
+        let (mut h, path) = importer_window(tag, input, "the model has no solids");
+        h.app.open_path_async(&path);
+        finish_import(&mut h);
+        let status = h.app.status.as_ref().unwrap();
+        assert!(status.0.contains("Sample Importer could not open refused.smp"), "{status:?}");
+        assert!(status.0.contains(message), "{status:?}");
+        assert!(status.2);
+        assert!(crate::scenario::handle_at("dialog:OK").is_none());
+    }
+}
+
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn importer_refusal_from_a_programmatic_open_never_opens_a_dialog() {
+    let (mut h, path) = importer_window("programmatic", b"U", "the model has no solids");
+    let reply = h.app.open_path_answered(&path);
+    finish_import(&mut h);
+    let reply = reply.try_recv().unwrap();
+    assert_eq!(reply["ok"], false);
+    assert!(reply["error"].as_str().unwrap().contains("the model has no solids"));
+    assert_eq!(reply["plugin_error"], json!({"kind":"unsupported","plugin":"Sample Importer","reason":"the model has no solids"}));
+    assert!(crate::scenario::handle_at("dialog:OK").is_none());
+    let (reply, _) = h.call_queued("engine.execute", json!({"command":"doc.open","params":{"path":path}}));
+    assert_eq!(reply["ok"], false);
+    assert!(reply["error"].as_str().unwrap().contains("the model has no solids"));
+    assert_eq!(reply["plugin_error"], json!({"kind":"unsupported","plugin":"Sample Importer","reason":"the model has no solids"}));
+    assert!(crate::scenario::handle_at("dialog:OK").is_none());
+    assert!(h.app.run("doc.open", json!({"path":path})).unwrap_err().contains("the model has no solids"));
+    h.frames(3);
+    assert!(crate::scenario::handle_at("dialog:OK").is_none());
+}
+
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn importer_refusal_renders_the_plugins_message_as_plain_text() {
+    let message = "Open in [the plugin](https://example.test/help); {plugin} <b>details</b>";
+    let (mut h, path) = importer_window("plain-text", b"U", message);
+    h.app.home.open = false;
+    h.app.open_path_async(&path);
+    finish_import(&mut h);
+    assert!(h.widget(message).is_some(), "markup and placeholders are kept verbatim");
+    let tree = h.output.accesskit_update.as_ref().unwrap();
+    assert!(!tree.nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::Link), "the message never becomes a link");
+    assert!(crate::scenario::handle_at("dialog:OK").is_some());
+    assert!(crate::scenario::handle_at("dialog:Cancel").is_none());
+}
+
 /// The existing original importer fixture copies the input file into a design. Check the exact
 /// options bytes at the guest boundary so accidental memory injection fails the open.
 #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1869,4 +2060,68 @@ fn removing_an_importer_forgets_every_entry_and_preferences_cancel_cannot_restor
     restored.load_prefs(&h.app.prefs());
     assert!(!restored.preferences.plugin_importer_options.contains_key("sample"));
     assert_eq!(restored.preferences.plugin_importer_options["other"]["convert"].values["size"], 4);
+}
+
+#[test]
+fn importer_folder_prompt_is_reserved_for_interactive_opens() {
+    use crate::file_load::{Kind, Request};
+    let interactive = Request::new("assembly.smp", Kind::Open);
+    assert!(crate::file_load::interactive_import_prompt(&interactive));
+    let mut programmatic = Request::new("assembly.smp", Kind::Open);
+    programmatic.reply = Some(std::sync::mpsc::channel().0);
+    assert!(!crate::file_load::interactive_import_prompt(&programmatic));
+}
+
+#[test]
+fn opening_a_saved_link_cycle_in_the_background_warns_and_keeps_the_model() {
+    let dir = scratch("open-link-cycle");
+    let (a, b, c) = (dir.join("a.sc"), dir.join("b.sc"), dir.join("c.sc"));
+    let mut part = Session::default();
+    part.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
+    part.execute("file.save", &json!({"path": b})).unwrap();
+    let mut assembly = Session::default();
+    assembly.execute("component.insert_design", &json!({"path": b})).unwrap();
+    assembly.execute("file.save", &json!({"path": a})).unwrap();
+    let mut outer = Session::default();
+    outer.execute("component.insert_design", &json!({"path": a})).unwrap();
+    outer.execute("file.save", &json!({"path": c})).unwrap();
+    // Copy a saved design with a relative link to A into B, closing A → B → A on disk.
+    std::fs::copy(&c, &b).unwrap();
+
+    let mut desktop = Win::new();
+    desktop.app.open_path_async(&a.to_string_lossy());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while desktop.app.file_load.busy() || desktop.app.session.model.state().bodies.is_empty() {
+        desktop.frame(vec![]);
+        assert!(std::time::Instant::now() < deadline, "the open finishes");
+        std::thread::yield_now();
+    }
+    assert_eq!(desktop.app.session.model.state().bodies.len(), 1);
+    assert!(desktop.app.dialog.is_none());
+    let (text, _, is_error) = desktop.app.status.as_ref().expect("opening the design warns about the cycle");
+    let diagnostic = text.to_ascii_lowercase();
+    assert!(!is_error && diagnostic.contains("cycl") && diagnostic.contains("a.sc") && diagnostic.contains("b.sc"), "{text}");
+    assert!(!diagnostic.starts_with("imported with"), "a design-open warning must be identified as such: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The statuses of Open Linked Design that name the linked file show the file name as it is in
+/// German: a file named like an engine sentence is not translated, while the reason is.
+#[test]
+fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+    let stitch = crate::i18n::tr_diagnostic(sentence);
+    assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+    let mut app = SolveApp::new(Session::default(), Default::default());
+    app.preferences.language = "de".into();
+    let file = format!("{sentence}sc");
+    let said = |app: &SolveApp| app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+    crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": false}));
+    assert_eq!(said(&app), format!("Linked design not found: {file}"));
+    assert!(!said(&app).contains(&stitch), "{}", said(&app));
+    crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": null, "reason": "not allowed"}));
+    assert_eq!(said(&app), format!("{file}: {}", crate::i18n::tr_diagnostic("not allowed")));
+    assert!(!said(&app).contains(&stitch), "{}", said(&app));
 }

@@ -4,6 +4,317 @@ use solidcraft_kernel::measure;
 use solidcraft_sketch::{ConstraintKind, Sketch};
 
 use crate::*;
+#[cfg(test)]
+mod weld_tests {
+    use super::*;
+    fn record() -> crate::weld::WeldRecord {
+        crate::weld::WeldRecord {
+            id: 42,
+            number: 1,
+            label: None,
+            settings: crate::weld::WeldSettings::default(),
+            symbol: Some(solidcraft_feature_weld::symbol_drawing::Weld {
+                arrow_side: Some(solidcraft_feature_weld::symbol_drawing::WeldSide {
+                    kind: solidcraft_feature_weld::symbol_drawing::Kind::Fillet,
+                    size: Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(3.)),
+                    length_mm: None,
+                    intermittent: None,
+                    contour: None,
+                }),
+                other_side: None,
+                all_round: false,
+                field: true,
+                tail: None,
+            }),
+        }
+    }
+    #[test]
+    fn weld_graphics_round_trip_and_old_design_default() {
+        let mut doc = Document::new("Welds");
+        doc.welds.push(record());
+        let text = serde_json::to_string(&doc).unwrap();
+        let back = crate::format::read(&text).unwrap();
+        assert_eq!(back.welds, doc.welds);
+        assert!(back.next_item_id().unwrap() > 42);
+        let old = crate::format::read(&serde_json::to_string(&Document::new("Old")).unwrap()).unwrap();
+        assert!(old.welds.is_empty());
+    }
+    #[test]
+    fn weld_butt_full_penetration_round_trip() {
+        let mut weld = record();
+        weld.settings.weld_type = "butt".into();
+        weld.settings.size = [("h".into(), 1.)].into_iter().collect();
+        weld.settings.face = "flat".into();
+        weld.settings.process = Some("135".into());
+        let symbol = weld.symbol.as_mut().unwrap();
+        symbol.tail = Some("135".into());
+        let side = symbol.arrow_side.as_mut().unwrap();
+        side.kind = solidcraft_feature_weld::symbol_drawing::Kind::SingleVButt;
+        side.size = None;
+        side.contour = Some(solidcraft_feature_weld::symbol_drawing::Contour::Flush);
+        let mut doc = Document::new("Butt");
+        doc.welds.push(weld);
+        let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back.welds, doc.welds);
+        assert!(back.welds[0].settings.density.is_none());
+    }
+    #[test]
+    fn weld_settings_validate_names_sizes_and_spans() {
+        use crate::weld::{WeldSettings, WeldSpans};
+        let settings = WeldSettings::default();
+        assert!(settings.validate().is_ok());
+        assert_eq!(settings.size.keys().map(String::as_str).collect::<Vec<_>>(), ["a"]);
+        for (field, value) in [
+            ("weld_type", "groove"),
+            ("process", "MAG"),
+            ("process", ""),
+            ("process", "1234"),
+            ("process", "１２"),
+            ("side", "left"),
+            ("ends", "round"),
+            ("spot_look", "unknown"),
+            ("reference_plane", "0"),
+            ("face", "unknown"),
+            ("symbol_standard", "jis"),
+            ("groove", "double_v"),
+            ("penetration", "unknown"),
+            ("root", "unknown"),
+            ("tack_mode", "unknown"),
+        ] {
+            let mut raw = serde_json::to_value(&settings).unwrap();
+            raw[field] = serde_json::json!(value);
+            let bad: WeldSettings = serde_json::from_value(raw).unwrap();
+            assert!(bad.validate().is_err(), "{field}={value}");
+        }
+        // T50: every butt root, and a backing strip's face only with a backing root on a butt weld
+        let face = crate::weld::WeldPick { point: None, edge: None, face: Some([0., -8., 60.]), body: Some("strip".into()), index: Some(3) };
+        for root in crate::weld::ROOTS {
+            let mut butt = settings.clone();
+            (butt.weld_type, butt.size, butt.root) = ("butt".into(), [("h".into(), 8.)].into_iter().collect(), (*root).into());
+            assert!(butt.validate().is_ok(), "{root}");
+            butt.picks.insert("backing".into(), vec![face.clone()]);
+            assert_eq!(butt.validate().is_ok(), crate::weld::BACKING_ROOTS.contains(root), "backing pick with {root}");
+        }
+        let mut butt = settings.clone();
+        (butt.weld_type, butt.size, butt.root) = ("butt".into(), [("h".into(), 8.)].into_iter().collect(), "backing_removable".into());
+        for picks in [vec![face.clone(), face.clone()], vec![crate::weld::WeldPick { edge: Some([0.; 3]), face: None, ..face.clone() }]] {
+            butt.picks.insert("backing".into(), picks);
+            assert!(butt.validate().is_err());
+        }
+        let mut fillet = settings.clone();
+        fillet.picks.insert("backing".into(), vec![face]);
+        fillet.root = "backing_permanent".into();
+        assert!(fillet.validate().is_err());
+        for typ in crate::weld::TYPES {
+            let mut settings = settings.clone();
+            settings.weld_type = (*typ).into();
+            for key in crate::weld::SIZE_KEYS {
+                settings.size = [((*key).into(), 1.)].into_iter().collect();
+                if *typ == "butt" {
+                    settings.penetration = if *key == "s" { "partial" } else { "full" }.into();
+                }
+                if *typ == "tack" {
+                    settings.size.insert("l".into(), 5.);
+                    settings.tack_mode = if *key == "n" { "count" } else { "pitch" }.into();
+                    if *key != "n" {
+                        settings.size.insert("e".into(), 40.);
+                    }
+                }
+                assert_eq!(settings.validate().is_ok(), crate::weld::size_keys(typ).contains(key), "{typ}/{key}");
+            }
+        }
+        for (count, length_mm, pitch_mm, valid) in [
+            (1, 1., 1., true),
+            (10000, 1., 2., true),
+            (0, 1., 2., false),
+            (10001, 1., 2., false),
+            (2, 0., 2., false),
+            (2, 1., -1., false),
+            (2, f64::NAN, 2., false),
+            (2, 1., f64::INFINITY, false),
+        ] {
+            let settings = WeldSettings { spans: Some(WeldSpans { count, length_mm, pitch_mm }), ..Default::default() };
+            assert_eq!(settings.validate().is_ok(), valid);
+        }
+    }
+    #[test]
+    fn weld_data_fields_validate_round_trip_and_stay_out_of_older_saves() {
+        use crate::weld::{WeldNdt, WeldSettings};
+        let plain = serde_json::to_value(WeldSettings::default()).unwrap();
+        for key in ["position", "quality", "wps", "ndt", "tail_text", "filler"] {
+            assert!(plain.get(key).is_none(), "{key} is not saved while empty");
+        }
+        let full = WeldSettings {
+            process: Some("522+15".into()),
+            position: Some("PH".into()),
+            quality: Some("ISO 13919-2-B".into()),
+            wps: Some("WPS-017 rev 2".into()),
+            ndt: Some(WeldNdt { methods: [("VT".into(), 100.), ("UT".into(), 10.)].into_iter().collect(), note: Some("to ISO 17640".into()) }),
+            tail_text: Some("see note 4".into()),
+            filler: Some("ISO 14341-A G 42 4 M21 3Si1".into()),
+            ..Default::default()
+        };
+        full.validate().unwrap();
+        let back: WeldSettings = serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
+        for (p, ok) in [
+            ("135", true),
+            ("13", true),
+            ("131-D", true),
+            ("522+15", true),
+            ("522+131-D", true),
+            ("1234", false),
+            ("131-", false),
+            ("131-d", false),
+            ("+15", false),
+            ("135+", false),
+        ] {
+            assert_eq!(crate::weld::process_valid(p), ok, "{p}");
+        }
+        let bad = |f: fn(&mut WeldSettings)| {
+            let mut s = WeldSettings::default();
+            f(&mut s);
+            s.validate().is_err()
+        };
+        assert!(bad(|s| s.position = Some("PL".into())));
+        assert!(bad(|s| s.quality = Some("ISO 5817-A".into())));
+        assert!(bad(|s| s.quality = Some("ISO 9999-C".into())));
+        assert!(bad(|s| s.wps = Some(" ".into())));
+        assert!(bad(|s| s.tail_text = Some("two\nlines".into())));
+        assert!(bad(|s| s.filler = Some("x".repeat(129))));
+        assert!(bad(|s| s.ndt = Some(WeldNdt::default())));
+        assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("XR".into(), 10.)].into_iter().collect(), note: None })));
+        assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 0.)].into_iter().collect(), note: None })));
+        assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 100.5)].into_iter().collect(), note: None })));
+        assert!(!bad(|s| s.ndt = Some(WeldNdt { methods: Default::default(), note: Some("visual only".into()) })));
+    }
+    #[test]
+    fn weld_numbers_renumber_in_creation_order_and_labels_stay_unique() {
+        use crate::weld::{next_number, renumber, set_label, set_number};
+        let mut welds: Vec<_> =
+            [(7, 5), (3, 9), (12, 2)].into_iter().map(|(id, number)| crate::weld::WeldRecord { id, number, ..record() }).collect();
+        assert_eq!(next_number(&welds), Some(10));
+        renumber(&mut welds);
+        assert_eq!(welds.iter().map(|w| (w.id, w.number)).collect::<Vec<_>>(), [(7, 2), (3, 1), (12, 3)]);
+        assert!(set_number(&mut welds, 7, 1).is_err(), "W1 is taken");
+        assert!(set_number(&mut welds, 7, 0).is_err());
+        set_number(&mut welds, 7, 12).unwrap();
+        assert_eq!(welds[0].name(), "W12");
+        set_label(&mut welds, 7, Some("A-12".into())).unwrap();
+        assert_eq!((welds[0].name(), welds[0].number), ("A-12".into(), 12));
+        for taken in ["A-12", "W3", "W3 ", " W3", " A-1", "seventeen bytes!!", ""] {
+            assert!(set_label(&mut welds, 3, Some(taken.into())).is_err(), "{taken}");
+        }
+        set_label(&mut welds, 7, None).unwrap();
+        assert_eq!(welds[0].name(), "W12");
+        assert!(set_number(&mut welds, 99, 50).is_err());
+        let mut doc = Document::new("Welds");
+        doc.welds = welds;
+        doc.welds[1].label = Some("Root".into());
+        let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back.welds, doc.welds);
+        let mut value = serde_json::to_value(&doc).unwrap();
+        value["welds"][2]["label"] = serde_json::json!("Root");
+        assert!(crate::format::read(&value.to_string()).is_err(), "labels are unique in a saved design");
+        value["welds"][2]["label"] = serde_json::json!("W4");
+        assert!(crate::format::read(&value.to_string()).is_err(), "a label never reads as another number");
+    }
+    #[test]
+    fn weld_graphics_refuse_hostile_saved_records() {
+        let mut doc = Document::new("Welds");
+        doc.welds.push(record());
+        for (path, bad) in [
+            (vec!["id"], serde_json::json!(0)),
+            (vec!["number"], serde_json::json!(0)),
+            (vec!["settings", "weld_type"], serde_json::json!("unknown")),
+            (vec!["settings", "size", "a"], serde_json::json!(-1)),
+            (vec!["settings", "process"], serde_json::json!(7)),
+            (vec!["symbol", "arrow_side", "size", "mm"], serde_json::json!(0)),
+        ] {
+            let mut value = serde_json::to_value(&doc).unwrap();
+            let mut target = &mut value["welds"][0];
+            for key in path {
+                target = &mut target[key];
+            }
+            *target = bad;
+            assert!(crate::format::read(&value.to_string()).is_err());
+        }
+        let mut value = serde_json::to_value(&doc).unwrap();
+        value["welds"] = serde_json::json!([record(), record()]);
+        assert!(crate::format::read(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn weld_choices_and_new_sizes_round_trip_without_changing_legacy_defaults() {
+        use crate::weld::WeldSettings;
+        let legacy: WeldSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.symbol_standard, "iso2553_2019_a");
+        assert_eq!((&*legacy.groove, &*legacy.penetration, &*legacy.root, &*legacy.tack_mode), ("v", "full", "as_welded", "pitch"));
+        for standard in crate::weld::SYMBOL_STANDARDS {
+            let mut r = record();
+            r.settings.symbol_standard = (*standard).into();
+            r.settings.root_gap = Some(0.);
+            r.settings.size.extend([("z1".into(), 4.), ("z2".into(), 6.), ("s".into(), 5.)]);
+            let back: crate::weld::WeldRecord = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+            assert_eq!(back, r);
+        }
+        for (mode, sizes) in [("pitch", vec![("l", 5.), ("e", 40.)]), ("count", vec![("l", 5.), ("n", 4.)]), ("points", vec![("l", 5.)])] {
+            let settings = WeldSettings {
+                weld_type: "tack".into(),
+                tack_mode: mode.into(),
+                size: sizes.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+                ..Default::default()
+            };
+            settings.validate().unwrap();
+            let back: WeldSettings = serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+            assert_eq!(back, settings);
+        }
+        let layered =
+            WeldSettings { weld_type: "butt".into(), size: [("h".into(), 1.)].into_iter().collect(), passes: vec![1, 2, 3], ..Default::default() };
+        layered.validate().unwrap();
+        let back: WeldSettings = serde_json::from_value(serde_json::to_value(&layered).unwrap()).unwrap();
+        assert_eq!(back, layered);
+        assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("passes").is_none(), "no layout saves no passes");
+        for (weld_type, passes) in [("spot", vec![1]), ("butt", vec![0]), ("butt", vec![1; 21])] {
+            let size = if weld_type == "spot" { ("d".into(), 5.) } else { ("h".into(), 1.) };
+            let settings = WeldSettings { weld_type: weld_type.into(), size: [size].into_iter().collect(), passes, ..Default::default() };
+            assert!(settings.validate().is_err(), "{settings:?}");
+        }
+        for n in [0., -1., 1.5, f64::NAN, f64::INFINITY] {
+            let settings = WeldSettings {
+                weld_type: "tack".into(),
+                tack_mode: "count".into(),
+                size: [("l".into(), 5.), ("n".into(), n)].into_iter().collect(),
+                ..Default::default()
+            };
+            assert!(settings.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn weld_tolerances_are_left_out_of_files_until_set_and_replace_the_silent_band() {
+        use crate::weld::WeldSettings;
+        use crate::weld_tolerance::{Deviation, Joint, Level, Sizes};
+        let plain = WeldSettings::default();
+        assert!(serde_json::to_value(&plain).unwrap().get("tolerances").is_none(), "files without it read as before");
+        let sizes = Sizes { t: 10.0, reach: Some(6.0), ..Sizes::default() };
+        let iso = plain.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap();
+        assert!(iso.silent > 1.34 && iso.silent < 1.35, "{}", iso.silent);
+        let aws = WeldSettings { symbol_standard: "aws_a2_4_2020".into(), ..Default::default() };
+        assert_eq!(aws.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap().silent, 1.6);
+        let mine = WeldSettings { tolerances: [("gap".into(), 0.5)].into_iter().collect(), ..Default::default() };
+        mine.validate().unwrap();
+        let band = mine.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap();
+        assert_eq!(band.silent, 0.5);
+        assert_eq!(band.refused_past, iso.refused_past, "the user's value moves the silent band only");
+        let back: WeldSettings = serde_json::from_value(serde_json::to_value(&mine).unwrap()).unwrap();
+        assert_eq!(back, mine);
+        for (key, value) in [("gaps", 0.5), ("gap", -0.1), ("gap", f64::NAN), ("tilt", 1e6)] {
+            let bad = WeldSettings { tolerances: [(key.into(), value)].into_iter().collect(), ..Default::default() };
+            assert!(bad.validate().is_err(), "{key} {value}");
+        }
+    }
+}
 
 fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
@@ -92,6 +403,25 @@ fn component_lookup_refuses_duplicate_names_and_keeps_explicit_ids() {
     assert_eq!(named.resolve_component("Design").unwrap(), Some(0));
 }
 
+#[test]
+fn model_parameters_respect_the_document_limit() {
+    for named in [false, true] {
+        let mut doc = Document::new("At the limit");
+        doc.params = (0..MAX_PARAMS - 1)
+            .map(|i| Param { name: format!("p{i}"), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: false })
+            .collect();
+        let create = |doc: &mut Document, name: &str| {
+            if named { doc.new_named_model_param(name, "2 mm", "mm") } else { doc.new_model_param("2 mm", "mm") }
+        };
+        create(&mut doc, "dim").unwrap();
+        let before = doc.clone();
+        assert_eq!(doc.params.len(), MAX_PARAMS);
+        assert!(create(&mut doc, "other").unwrap_err().to_string().contains("too many parameters"));
+        assert_eq!(doc, before);
+        assert_eq!(Document::from_json(&doc.to_json()).unwrap().params.len(), MAX_PARAMS);
+    }
+}
+
 /// 40 x 30 rectangle with its width and height driven by `width` / d2.
 fn plate_doc() -> (Document, u64) {
     let mut doc = Document::new("plate");
@@ -106,9 +436,9 @@ fn plate_doc() -> (Document, u64) {
     sk.add_constraint(Horizontal { l: l[2] }, None).unwrap();
     sk.add_constraint(Vertical { l: l[1] }, None).unwrap();
     sk.add_constraint(Vertical { l: l[3] }, None).unwrap();
-    let d1 = doc.new_model_param("width", "mm");
+    let d1 = doc.new_model_param("width", "mm").unwrap();
     sk.add_constraint(Length { l: l[0], value: 40.0 }, Some(d1)).unwrap();
-    let d2 = doc.new_model_param("30 mm", "mm");
+    let d2 = doc.new_model_param("30 mm", "mm").unwrap();
     sk.add_constraint(Length { l: l[1], value: 30.0 }, Some(d2)).unwrap();
     let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
     doc.add_feature(
@@ -125,15 +455,27 @@ fn plate_doc() -> (Document, u64) {
                 symmetric_offset: false,
                 through_all: false,
                 second_follows_first: false,
+                through_all_to_corner: false,
+                through_all_by_direction: false,
                 taper: None,
+                taper2: None,
                 corner: Default::default(),
                 to: None,
                 to_offset: None,
                 from: None,
                 to_body_apart: false,
+                through_all2: false,
+                to2: None,
+                to_offset2: None,
                 from_level: false,
+                pick_clamped: false,
+                from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
+                to_ref: None,
+                from_ref: None,
+                extend_to_face: false,
+                to_snapped_face: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -235,15 +577,27 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 symmetric_offset: false,
                 through_all: false,
                 second_follows_first: false,
+                through_all_to_corner: false,
+                through_all_by_direction: false,
                 taper: None,
+                taper2: None,
                 corner: Default::default(),
                 to: None,
                 to_offset: None,
                 from: None,
                 to_body_apart: false,
+                through_all2: false,
+                to2: None,
+                to_offset2: None,
                 from_level: false,
+                pick_clamped: false,
+                from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
+                to_ref: None,
+                from_ref: None,
+                extend_to_face: false,
+                to_snapped_face: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -350,6 +704,7 @@ fn set_back_restores_everything_when_states_share_bodies() {
                 height: height.into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -458,6 +813,64 @@ fn a_sketch_whose_face_point_is_on_no_face_warns() {
     assert!((z - 20.0).abs() < 1e-9, "the sketch stays on the plane of the nearest face, not at z {z}");
 }
 
+/// A sketch saved on a face by a name worked out from geometry (an Align that kept no history
+/// guessed it, #20308) finds no face once that face has its exact name (#22919). Where the saved
+/// point still lies on a flat face on the sketch's own plane and the feature and side that made the
+/// named face still make one, the plane is the same, and the sketch opens on it with a note; a face
+/// that moved off that plane, a point on no face, a name whose root is gone and a name saved
+/// before format 14 still ask for the face to be picked again.
+#[test]
+fn a_sketch_on_a_face_saved_by_a_guessed_name_stays_on_the_same_plane() {
+    use solidcraft_geom::prelude::*;
+
+    // The plate is 40 x 30 mm, 20 mm tall: its top face is at z = 20.
+    let sketch_on = |picked_z: f64, at: Vec3, name: &str| {
+        let (mut doc, _) = plate_doc();
+        let top = Plane::new(Vec3::new(0.0, 0.0, picked_z), Vec3::X, Vec3::Y).unwrap();
+        let mut sk = Sketch::new();
+        let a = sk.add_point(Vec2::new(1.0, 1.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(3.0, 3.0), None).unwrap();
+        sk.add_line_pts(a, b, None).unwrap();
+        let plane = PlaneRef::Face { plane: top, at, name: Some(name.into()), anchor: None };
+        let id = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, Some("On top")).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        let result = m.result(id).unwrap().clone();
+        let z = m.state().sketches.iter().find(|s| s.feature == id).map(|s| s.plane.origin.z);
+        (result, z)
+    };
+    // The top face's own name told apart by a move no face has: what its root names (the
+    // feature and the side that made it) is still there.
+    let top = {
+        let (doc, _) = plate_doc();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        naming::face_names_at(&m.state(), &[Vec3::new(10.0, 10.0, 20.0)]).pop().unwrap()
+    };
+    let guessed = format!("{top}@F99.1");
+    let guessed = guessed.as_str();
+    let (result, z) = sketch_on(20.0, Vec3::new(10.0, 10.0, 20.0), guessed);
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let warning = result.warning.unwrap_or_default();
+    assert!(warning.contains("has a new name; the sketch stays on the same plane"), "{warning}");
+    assert!(z.is_some_and(|z| (z - 20.0).abs() < 1e-9), "{z:?}");
+    let lost = |result: &FeatureResult, name: &str| result.error.as_deref().and_then(reselect_parts) == Some(("On top", name));
+    // Picked on a plane 5 mm under the top face: the sketch would move, so the face under the
+    // point is not taken for it.
+    let (result, _) = sketch_on(15.0, Vec3::new(10.0, 10.0, 20.0), guessed);
+    assert!(lost(&result, guessed), "{result:?}");
+    // The point is on no face.
+    let (result, _) = sketch_on(20.0, Vec3::new(60.0, 60.0, 20.0), guessed);
+    assert!(lost(&result, guessed), "{result:?}");
+    // A name whose root no face has any more (its sketch curve deleted and drawn again) is lost.
+    let (result, _) = sketch_on(20.0, Vec3::new(10.0, 10.0, 20.0), "F7:side:l47@F9.1");
+    assert!(lost(&result, "F7:side:l47@F9.1"), "{result:?}");
+    // A name saved before format 14 is never found by its point.
+    let legacy = format!("{}{guessed}", naming::LEGACY_MARK);
+    let (result, _) = sketch_on(20.0, Vec3::new(10.0, 10.0, 20.0), &legacy);
+    assert!(lost(&result, &legacy), "{result:?}");
+}
+
 /// Rolling the marker back must not discard unchanged results just because the bounded cache
 /// evicted them. Opening an earlier feature and returning to the end otherwise rebuilds it all.
 #[test]
@@ -495,6 +908,7 @@ fn rolling_a_large_unchanged_timeline_forward_reuses_its_geometry() {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -707,6 +1121,133 @@ fn a_pattern_reads_the_bodies_its_source_cuts() {
     doc.set_param("w", "4 mm", None, None).unwrap();
     m.evaluate(&doc);
     assert_eq!(summary(&m.state()), from_scratch(&doc));
+}
+
+/// The cap the pattern tests share: a disc with a conical hollow in its top, a bore through it
+/// clear of the hollow, a post in the hollow up to the hollow's wall joined to the disc, and a
+/// circular pattern that holds the bore and the post. The post's own join takes the face its To
+/// Object points at, so a copy of it has to be built where the post was built (#14305).
+fn cap_with_a_pattern(doc: &mut Document, component: u64) {
+    // A disc with a conical hollow in its top.
+    add_in(
+        doc,
+        component,
+        "Body1",
+        serde_json::json!({"type": "cylinder", "base": ["0", "0", "0"], "axis": [0.0, 0.0, 1.0], "radius": "20", "height": "20", "operation": "new_body"}),
+    );
+    add_in(
+        doc,
+        component,
+        "Hollow",
+        serde_json::json!({"type": "cone", "base": ["0", "0", "20"], "axis": [0.0, 0.0, -1.0], "radius": "5", "top_radius": "0", "height": "10", "operation": "cut"}),
+    );
+    // A bore through the disc, clear of the hollow.
+    let mut sk = Sketch::new();
+    sk.add_circle(Vec2::new(15.0, 0.0), 1.0, None, None).unwrap();
+    let bore_sketch =
+        doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some("Bore sketch")).unwrap();
+    add_in(
+        doc,
+        component,
+        "Bore",
+        serde_json::json!({"type": "extrude", "sketch": bore_sketch, "profiles": {"type": "all"}, "extent": {"distance": "30", "through_all": true}, "operation": "cut"}),
+    );
+    // A post in the hollow, up to the hollow's conical wall, joined to the disc.
+    let mut sk = Sketch::new();
+    sk.add_circle(Vec2::new(3.0, 0.0), 0.6, None, None).unwrap();
+    let post_sketch = doc
+        .add_feature(
+            FeatureKind::Sketch {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "18".into() },
+                sketch: sk,
+            },
+            Some("Post sketch"),
+        )
+        .unwrap();
+    add_in(
+        doc,
+        component,
+        "Post",
+        serde_json::json!({"type": "extrude", "sketch": post_sketch, "profiles": {"type": "all"}, "extent": {"convention": "total_distance", "direction": "negative", "distance": "4", "to": [3.0, 0.0, 14.0]}, "operation": "join", "targets": ["Body1"]}),
+    );
+    for f in doc.features.iter_mut().filter(|f| f.name == "Body1") {
+        f.body_names = vec!["Body1".into()];
+    }
+    let bore = doc.find_feature("Bore").map_or(0, |f| f.id);
+    let post = doc.find_feature("Post").map_or(0, |f| f.id);
+    add_in(
+        doc,
+        component,
+        "Pattern",
+        serde_json::json!({"type": "pattern", "features": [bore, post], "pattern": {"type": "circular", "origin": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "count": "4", "angle": "360 deg"}}),
+    );
+}
+
+/// The cap's pattern: the post stands at radius 3 and the bore is cut at radius 15, each at the
+/// four places a circular pattern round the Z axis puts them. The post is read in the hollow it
+/// stands in (17 mm above the base) and the bore in the disc it goes through (10 mm above it).
+fn assert_pattern_posts_and_bores(body: &crate::kernel::Body) {
+    for (x, y) in [(3.0, 0.0), (0.0, 3.0), (-3.0, 0.0), (0.0, -3.0)] {
+        assert!(body.contains(Vec3::new(x, y, 17.0)), "the post stands at ({x}, {y}, 17)");
+    }
+    for (x, y) in [(15.0, 0.0), (0.0, 15.0), (-15.0, 0.0), (0.0, -15.0)] {
+        assert!(!body.contains(Vec3::new(x, y, 10.0)), "the bore is cut at ({x}, {y}, 10)");
+    }
+}
+
+/// A pattern that holds several features builds with all of them (#14305): the bore it holds is
+/// cut at each of its copies, and the post it holds stands at each of its copies. The copy of a
+/// feature that points at a face with its To Object is built where the feature was built, so the
+/// face that the feature's own join took is still there and the copy is that feature's own tool,
+/// moved.
+#[test]
+fn a_pattern_that_holds_several_features_builds_with_all_of_them() {
+    let mut doc = Document::new("cap with a pattern of several features");
+    cap_with_a_pattern(&mut doc, 0);
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    assert_eq!(summary(&m.state()), from_scratch(&doc));
+    // One body: the disc with the hollow in it, the four bores the pattern cut and the four
+    // posts it added.
+    let st = m.state();
+    assert_eq!(st.bodies.len(), 1);
+    // The post stands at each of the four places the pattern puts it and the bore is cut at each
+    // of its four places: a pattern that copies the bores alone leaves the posts out.
+    assert_pattern_posts_and_bores(&st.bodies[0].body);
+}
+
+/// The same pattern in a document with two components: a cold rebuild prefetches each component's
+/// chain in parallel, and a pattern's copies are built against the model as it was before the
+/// feature they copy ran, there as in the sequential loop (#14305).
+///
+/// The prefetch runs here (the document has two components and the evaluation is cold), and it
+/// stops before the pattern: a pattern whose source points at a face with its To Object reads
+/// bodies it cannot name, so it is no relative change and the parallel chain does not take it
+/// (`Feature::reads` in `crates/doc/src/eval.rs`). The sequential loop evaluates the pattern,
+/// against the states its copies are built on, and gives the model the user sees.
+#[test]
+fn a_pattern_in_a_component_of_many_builds_with_all_of_its_features() {
+    let mut doc = Document::new("two components with a pattern of several features");
+    let cap = doc.add_component(Some("Cap"), 0).unwrap();
+    let other = doc.add_component(Some("Other"), 0).unwrap();
+    cap_with_a_pattern(&mut doc, cap);
+    // A second component, so the document has more than one and the prefetch runs.
+    add_in(
+        &mut doc,
+        other,
+        "Block",
+        serde_json::json!({"type": "box", "corner": ["100", "0", "0"], "length": "10", "width": "10", "height": "10", "operation": "new_body"}),
+    );
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    // The same model as an evaluation without the prefetch gives.
+    assert_eq!(summary(&m.state()), from_scratch(&doc));
+    let st = m.state();
+    assert_eq!(st.bodies.len(), 2);
+    // The same posts and bores as in a document with one component: the pattern copies them all.
+    assert_pattern_posts_and_bores(&st.body("Body1").unwrap().body);
 }
 
 /// A cut of several bodies cuts again only those that changed: the rod, which `w` does not
@@ -1188,8 +1729,8 @@ fn a_round_is_not_kept_without_the_note_of_a_body_added_by_its_pick() {
 fn block_with_a_refused_join() -> Document {
     let mut doc = Document::new("refused join");
     boxed(&mut doc, 0, "Before", -60.0, &["Before"]);
-    let step: std::sync::Arc<str> = include_str!("../../../tests/step-regressions/block_edge_off_its_face.step").into();
-    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None };
+    let step: std::sync::Arc<str> = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
     let block = doc.add_feature(kind, Some("Block")).unwrap();
     doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
     let join = serde_json::json!({"type": "box", "corner": [15.0, 25.0, 5.0], "length": "10", "width": "10", "height": "10", "operation": "join"});
@@ -1675,7 +2216,7 @@ fn a_coil_follows_its_sketch() {
     doc.add_feature(
         FeatureKind::Coil {
             base: point_expr(Vec3::new(0.0, 0.0, 0.0)),
-            axis: Dir(Vec3::Z),
+            axis: crate::dir_expr(Vec3::Z),
             axis_ref: None,
             reversed: false,
             sketch: Some(crate::SketchId(sketch)),
@@ -1745,15 +2286,27 @@ fn box_fillet_cut_timeline() {
                 symmetric_offset: false,
                 through_all: false,
                 second_follows_first: false,
+                through_all_to_corner: false,
+                through_all_by_direction: false,
                 taper: None,
+                taper2: None,
                 corner: Default::default(),
                 to: None,
                 to_offset: None,
                 from: None,
                 to_body_apart: false,
+                through_all2: false,
+                to2: None,
+                to_offset2: None,
                 from_level: false,
+                pick_clamped: false,
+                from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
+                to_ref: None,
+                from_ref: None,
+                extend_to_face: false,
+                to_snapped_face: false,
             },
             operation: Operation::Cut,
             targets: vec![],
@@ -1789,6 +2342,7 @@ fn errors_are_reported_not_fatal() {
             angle2: None,
             symmetric: false,
             convention: Default::default(),
+            join_profile_arcs: false,
             to: None,
         },
         None,
@@ -1818,6 +2372,7 @@ fn errors_are_reported_not_fatal() {
             height: "1".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         },
         None,
     )
@@ -1890,6 +2445,258 @@ fn a_body_reads_the_material_its_mass_is_computed_with() {
     }
 }
 
+/// An older design's parameters and feature inputs named after what are now units (#4811) are
+/// renamed to the first free `<name>_param…`; what uses them follows as the older build read
+/// it, and the comment says why without losing what it said.
+#[test]
+fn parameters_named_after_units_are_renamed_as_an_older_build_read_them() {
+    let mut doc = Document::new("old");
+    let id = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "4".into(),
+                height: "2".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    // Names no build lets you choose now, as an older design could have them.
+    doc.feature_mut(id).unwrap().param_names[0] = "deg".into();
+    doc.param_comments.insert("deg".into(), "tilt".into());
+    doc.params.push(Param { name: "mm".into(), expr: "3".into(), unit: String::new(), comment: "x".repeat(4096), model: false });
+    doc.set_param("mm_param", "1", Some(""), None).unwrap();
+    doc.params.push(Param { name: "turn".into(), expr: "deg / 2 + mm".into(), unit: "mm".into(), comment: String::new(), model: false });
+    doc.favorites.insert("mm".into());
+    // An equation curve's formula too: `2 mm * t` was 2 × the parameter `mm` times t.
+    let mut sketch = Sketch::new();
+    let (x, y) = (Some("t".to_string()), "2 mm * t".to_string());
+    let (start, end) = ("0".to_string(), "1".to_string());
+    sketch.equations.push(solidcraft_sketch::EquationCurve {
+        curve: "c1".into(),
+        x,
+        y,
+        start,
+        end,
+        tolerance: 0.01,
+        variable_unit: Default::default(),
+        radians_trig: false,
+    });
+    let curve = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    let names = ["mm".to_string(), "deg".into(), "mm".into(), "width".into()];
+    doc.rename_unit_word_params(&names).unwrap();
+    let FeatureKind::Sketch { sketch, .. } = &doc.feature(curve).unwrap().kind else { panic!("a sketch") };
+    assert_eq!(sketch.equations[0].y, "2 mm_param2 * t");
+    assert_eq!(doc.feature(id).unwrap().param_names[0], "deg_param");
+    assert!(doc.param("mm").is_none() && doc.param("mm_param2").is_some(), "the next free name");
+    assert_eq!(doc.param("turn").map(|p| p.expr.as_str()), Some("deg_param / 2 + mm_param2"));
+    assert_eq!(doc.param_values().0["turn"].v, 8.0);
+    assert!(doc.favorites.contains("mm_param2"));
+    assert_eq!(doc.param_comments.get("deg_param").map(String::as_str), Some("tilt (renamed from `deg`, which is now a unit)"));
+    assert_eq!(doc.param("mm_param2").map(|p| p.comment.len()), Some(4096), "a comment at its longest keeps its text");
+    assert!(doc.param_values().1.is_empty(), "{:?}", doc.param_values().1);
+}
+
+/// Text parameters' names are taken too: a new `dN` name and a renamed parameter skip them.
+#[test]
+fn new_and_renamed_names_skip_text_parameters() {
+    let mut doc = Document::new("names");
+    doc.set_text_param("d1", "label", None).unwrap();
+    doc.set_text_param("mm_param", "label", None).unwrap();
+    assert_eq!(doc.next_d_name(), "d2");
+    doc.params.push(Param { name: "mm".into(), expr: "3".into(), unit: String::new(), comment: String::new(), model: false });
+    doc.rename_unit_word_params(&["mm".to_string()]).unwrap();
+    assert!(doc.param("mm").is_none() && doc.param("mm_param2").is_some());
+}
+
+#[test]
+fn copy_lineage_resolves_seed_material_and_respects_overrides() {
+    let mut doc = Document::new("copy lineage");
+    let seed_id = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(seed_id).unwrap().body_names = vec!["Seed".into()];
+    let pat_id = doc
+        .add_feature(
+            FeatureKind::Pattern {
+                body_name_template: None,
+                body_name_start: None,
+                features: Vec::new(),
+                pattern: PatternKind::Rectangular {
+                    dir1: crate::points::Dir(Vec3::X),
+                    count1: "3".into(),
+                    spacing1: "20 mm".into(),
+                    dir2: None,
+                    count2: None,
+                    spacing2: None,
+                    alignment: Default::default(),
+                    alignment2: Default::default(),
+                    reversed: false,
+                    reversed2: false,
+                    distance1: Default::default(),
+                    distance2: Default::default(),
+                    extent1: None,
+                    extent2: None,
+                    copy_at_end1: false,
+                    copy_at_end2: false,
+                    spacing_list1: Vec::new(),
+                    spacing_list2: Vec::new(),
+                },
+                bodies: vec!["Seed".into()],
+                placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
+                join: false,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(pat_id).unwrap().body_names = vec!["Seed (2)".into(), "Seed (3)".into()];
+    let mir_id = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["Seed (2)".into()],
+                combine: false,
+                placements: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(mir_id).unwrap().body_names = vec!["Seed (2) (2)".into()];
+
+    doc.materials.insert("Seed".into(), "Steel".into());
+    assert!(!doc.has_copy_material_lineage("Seed"));
+    assert_eq!(doc.copy_seed_body("Seed (2)"), Some("Seed"));
+    assert_eq!(doc.copy_seed_body("Seed (3)"), Some("Seed"));
+    assert_eq!(doc.copy_seed_body("Seed (2) (2)"), Some("Seed (2)"));
+    assert!(doc.has_copy_material_lineage("Seed (2)"));
+    for body in ["Seed", "Seed (2)", "Seed (3)", "Seed (2) (2)"] {
+        assert_eq!(doc.body_material(body), "Steel", "{body}");
+        assert!((doc.density(body) - 7.85).abs() < 1e-9, "{body}");
+    }
+
+    // Explicit override on an intermediate copy wins for itself and its downstream copies,
+    // and survives even if the seed temporarily acquires the same material and changes again.
+    doc.materials.insert("Seed (2)".into(), "Copper".into());
+    assert_eq!(doc.body_material("Seed (2)"), "Copper");
+    assert_eq!(doc.body_material("Seed (2) (2)"), "Copper");
+    assert_eq!(doc.body_material("Seed (3)"), "Steel");
+    doc.materials.insert("Seed".into(), "Copper".into());
+    doc.materials.insert("Seed".into(), "Aluminum".into());
+    assert_eq!(doc.body_material("Seed (2)"), "Copper");
+    assert_eq!(doc.body_material("Seed (2) (2)"), "Copper");
+    assert_eq!(doc.body_material("Seed (3)"), "Aluminum");
+
+    // Explicit Default on a copy stops lineage inheritance instead of falling back to the seed.
+    doc.materials.insert("Seed (3)".into(), DEFAULT_MATERIAL.into());
+    assert_eq!(doc.resolved_body_material("Seed (3)"), Some(DEFAULT_MATERIAL));
+    assert_eq!(doc.body_material("Seed (3)"), DEFAULT_MATERIAL);
+    assert!((doc.density("Seed (3)") - DEFAULT_DENSITY).abs() < 1e-9);
+
+    // Multi-seed joined pattern: unmerged copies inherit unanimous seed material, do not guess
+    // when seeds disagree, and respect an explicit Default override.
+    let join_id = doc
+        .add_feature(
+            FeatureKind::Pattern {
+                body_name_template: None,
+                body_name_start: None,
+                features: Vec::new(),
+                pattern: PatternKind::Rectangular {
+                    dir1: crate::points::Dir(Vec3::X),
+                    count1: "2".into(),
+                    spacing1: "30 mm".into(),
+                    dir2: None,
+                    count2: None,
+                    spacing2: None,
+                    alignment: Default::default(),
+                    alignment2: Default::default(),
+                    reversed: false,
+                    reversed2: false,
+                    distance1: Default::default(),
+                    distance2: Default::default(),
+                    extent1: None,
+                    extent2: None,
+                    copy_at_end1: false,
+                    copy_at_end2: false,
+                    spacing_list1: Vec::new(),
+                    spacing_list2: Vec::new(),
+                },
+                bodies: vec!["A".into(), "B".into()],
+                placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
+                join: true,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(join_id).unwrap().body_names = vec!["A (2)".into()];
+    assert_eq!(doc.copy_seed_body("A (2)"), None);
+    assert!(doc.has_copy_material_lineage("A (2)"));
+    doc.materials.insert("A".into(), "Steel".into());
+    doc.materials.insert("B".into(), "Steel".into());
+    assert_eq!(doc.body_material("A (2)"), "Steel");
+    doc.materials.insert("B".into(), "Brass".into());
+    assert_eq!(doc.body_material("A (2)"), DEFAULT_MATERIAL);
+    doc.materials.insert("B".into(), "Steel".into());
+    doc.materials.insert("A (2)".into(), DEFAULT_MATERIAL.into());
+    assert_eq!(doc.body_material("A (2)"), DEFAULT_MATERIAL);
+
+    // Combined Mirror: single-seed unmerged lump inherits its seed; multi-seed unmerged lumps
+    // inherit unanimously when every seed shares the same material.
+    let single_mir_id = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["A".into()],
+                combine: true,
+                placements: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(single_mir_id).unwrap().body_names = vec!["A_mir".into()];
+    assert_eq!(doc.copy_seed_body("A_mir"), Some("A"));
+    assert_eq!(doc.body_material("A_mir"), "Steel");
+
+    let multi_mir_id = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "XZ".into() },
+                bodies: vec!["A".into(), "B".into()],
+                combine: true,
+                placements: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(multi_mir_id).unwrap().body_names = vec!["AB_mir".into()];
+    assert_eq!(doc.copy_seed_body("AB_mir"), None);
+    assert!(doc.has_copy_material_lineage("AB_mir"));
+    assert_eq!(doc.body_material("AB_mir"), "Steel");
+    doc.materials.insert("B".into(), "Brass".into());
+    assert_eq!(doc.body_material("AB_mir"), DEFAULT_MATERIAL);
+}
+
 #[test]
 fn primitives_and_combine() {
     let mut doc = Document::new("p");
@@ -1901,6 +2708,7 @@ fn primitives_and_combine() {
             height: "10".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         },
         None,
     )
@@ -1917,8 +2725,21 @@ fn primitives_and_combine() {
         None,
     )
     .unwrap();
-    doc.add_feature(FeatureKind::Combine { target: "Body1".into(), tools: vec!["Body2".into()], operation: Operation::Cut, keep_tools: false }, None)
-        .unwrap();
+    doc.add_feature(
+        FeatureKind::Combine {
+            target: "Body1".into(),
+            tools: vec!["Body2".into()],
+            operation: Operation::Cut,
+            keep_tools: false,
+            offset: None,
+            offset_edges: OffsetEdges::Sharp,
+            offset_faces: Vec::new(),
+            offset_radius: None,
+            placement: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
     let mut m = Model::new();
     m.evaluate(&doc);
     assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
@@ -1958,6 +2779,10 @@ fn hostile_expressions_never_panic() {
         "in",
         "nan",
         "9999999999999999999999",
+        "g",
+        "kg",
+        "m³",
+        "mm²",
     ];
     let mut state: u64 = 0x9e3779b97f4a7c15;
     let mut next = || {
@@ -2458,6 +3283,7 @@ fn empty_boolean_targets_without_overlap_keep_plain_message() {
                     height: "1".into(),
                     operation,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -2472,7 +3298,7 @@ fn empty_boolean_targets_without_overlap_keep_plain_message() {
 /// A box of `size` at `corner`, made with `operation`.
 fn cube(doc: &mut Document, corner: Vec3, size: [f64; 3], operation: Operation) -> u64 {
     let [length, width, height] = size.map(|x| Expr::new(x.to_string()));
-    doc.add_feature(FeatureKind::Box { corner: point_expr(corner), length, width, height, operation, centred: false }, None).unwrap()
+    doc.add_feature(FeatureKind::Box { corner: point_expr(corner), length, width, height, operation, centred: false, turn: None }, None).unwrap()
 }
 
 /// The bodies of `doc` evaluated, by name with their volumes and pieces, and how feature
@@ -2527,6 +3353,11 @@ fn a_combine_leaves_out_a_tool_whose_feature_is_suppressed() {
                 tools: vec!["Body2".into(), "Body3".into()],
                 operation: Operation::Join,
                 keep_tools: false,
+                offset: None,
+                offset_edges: OffsetEdges::Sharp,
+                offset_faces: Vec::new(),
+                offset_radius: None,
+                placement: Vec::new(),
             },
             None,
         )
@@ -2594,15 +3425,27 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 symmetric_offset: false,
                 through_all: false,
                 second_follows_first: false,
+                through_all_to_corner: false,
+                through_all_by_direction: false,
                 taper: None,
+                taper2: None,
                 corner: Default::default(),
                 to: None,
                 to_offset: None,
                 from: None,
                 to_body_apart: false,
+                through_all2: false,
+                to2: None,
+                to_offset2: None,
                 from_level: false,
+                pick_clamped: false,
+                from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
+                to_ref: None,
+                from_ref: None,
+                extend_to_face: false,
+                to_snapped_face: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -2611,7 +3454,17 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
     )
     .unwrap();
     doc.add_feature(
-        FeatureKind::Combine { target: "Body1".into(), tools: vec!["Body2".into()], operation: Operation::Join, keep_tools: false },
+        FeatureKind::Combine {
+            target: "Body1".into(),
+            tools: vec!["Body2".into()],
+            operation: Operation::Join,
+            keep_tools: false,
+            offset: None,
+            offset_edges: OffsetEdges::Sharp,
+            offset_faces: Vec::new(),
+            offset_radius: None,
+            placement: Vec::new(),
+        },
         None,
     )
     .unwrap();
@@ -2625,8 +3478,11 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 tool_plane: false,
                 tool_sheet: Default::default(),
                 tool_faces: Vec::new(),
+                tool_bodies: Vec::new(),
                 sketch: None,
                 line: None,
+                curves: Vec::new(),
+                extend: true,
             },
             None,
         )
@@ -2662,6 +3518,11 @@ fn a_join_splits_off_only_what_touches_along_an_edge() {
                 tools: vec!["Body3".into(), "Body2".into()],
                 operation: Operation::Join,
                 keep_tools: false,
+                offset: None,
+                offset_edges: OffsetEdges::Sharp,
+                offset_faces: Vec::new(),
+                offset_radius: None,
+                placement: Vec::new(),
             },
             None,
         )
@@ -2824,6 +3685,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
             height: "10".into(),
             centred: false,
             operation: Operation::NewBody,
+            turn: None,
         },
         None,
     )
@@ -2933,6 +3795,7 @@ fn browser_pruning_cuts_bad_parents_and_drops_stale_and_repeated_entries() {
         parent: 0,
         name: "Part".into(),
         transform: IDENTITY,
+        base_transform: None,
         grounded: false,
         expressed_moves: Vec::new(),
         bom_type: None,
@@ -3008,6 +3871,7 @@ fn browser_data_survives_a_save_and_old_designs_read_unchanged() {
             parent: 0,
             name: format!("P{id}"),
             transform: IDENTITY,
+            base_transform: None,
             grounded: false,
             bom_type: None,
             expressed_moves: Vec::new(),
@@ -3087,15 +3951,27 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             symmetric_offset: false,
             through_all: false,
             second_follows_first: false,
+            through_all_to_corner: false,
+            through_all_by_direction: false,
             taper: None,
+            taper2: None,
             corner: Default::default(),
             to: None,
             to_offset: None,
             from: None,
             to_body_apart: false,
+            through_all2: false,
+            to2: None,
+            to_offset2: None,
             from_level: false,
+            pick_clamped: false,
+            from_curved_level: false,
             picked_placements: Vec::new(),
             one_sided_direction: None,
+            to_ref: None,
+            from_ref: None,
+            extend_to_face: false,
+            to_snapped_face: false,
         },
         operation: Operation::NewBody,
         targets: vec![],
@@ -3190,6 +4066,201 @@ fn a_sketch_on_the_construction_plane_of_another_component_lies_on_it() {
     close(crate::apply_point(&m, end), want.origin + want.x * 10.0 + want.y * 5.0, "line end");
 }
 
+/// An extrude To Object on the construction plane of another component ends where that
+/// component puts the plane, not where the plane's numbers fall in the extrude's own, placed
+/// component (#8527, as #11734 for sketches).
+#[test]
+fn an_extrude_to_the_construction_plane_of_another_component_ends_on_it() {
+    let (mut doc, sketch) = plate_doc();
+    let owner = doc.add_component(Some("Owner"), 0).unwrap();
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    doc.occurrences.iter_mut().find(|o| o.component == part).unwrap().transform = rigid(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let offset = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "25 mm".into() };
+    let plane = doc.add_feature(FeatureKind::ConstructionPlane { plane: offset }, Some("Target")).unwrap();
+    doc.feature_mut(plane).unwrap().component = owner;
+    // The plane comes first in the timeline, then the sketch and the extrude of the part.
+    let at = doc.features.iter().position(|f| f.id == plane).unwrap();
+    let moved = doc.features.remove(at);
+    doc.features.insert(0, moved);
+    let extrude = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Extrude { .. })).unwrap().id;
+    doc.feature_mut(sketch).unwrap().component = part;
+    let f = doc.feature_mut(extrude).unwrap();
+    f.component = part;
+    let FeatureKind::Extrude { extent, .. } = &mut f.kind else { panic!("an extrude") };
+    extent.to = Some(crate::FacePick(Vec3::new(0.0, 0.0, 25.0)));
+    extent.to_ref =
+        Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: plane.into(), placement: None } }));
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    // The part sits 10 mm up, so the plane at 25 mm is 15 mm above its sketch.
+    let body = &model.state().bodies[0];
+    assert!(rel(measure(&body.body).unwrap().volume, 1200.0 * 15.0) < 1e-9, "{}", measure(&body.body).unwrap().volume);
+}
+
+/// Freeze the persisted v6 face-role encoding independently of display-mesh fields and serde layout.
+#[test]
+fn reconstructed_mesh_roles_keep_the_versioned_binary_identity() {
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap();
+    let positions = [Vec3::new(0., -0., 0.), Vec3::X, Vec3::Y];
+    use solidcraft_kernel::mesh::ReconstructionKind::{Analytic, Faceted};
+    for (kind, digest) in [
+        (Analytic, "2b85ddcdb826582a9d392dd981499209eb69c06ae3f6ebacaca0c02a4e29a278"),
+        (Faceted, "3cbe2d7ca4e75f8b65845f9d84844cfe94e5236c8235692f6badf053aa649856"),
+    ] {
+        let traced = crate::lineage::reconstructed_tool(body.clone(), &positions, &[[0, 1, 2]], 0.01, kind);
+        let lineage = traced.lineage.unwrap();
+        let crate::lineage::Operand::Made(roles) = lineage.operands[0].as_ref() else { panic!("made faces") };
+        assert_eq!(roles.len(), 6);
+        for (face, names) in roles.iter().enumerate() {
+            assert_eq!(names, &[format!("mesh:{digest}:face:{face}")]);
+        }
+    }
+}
+
+/// Old conversion metadata is readable, but every saved design replays the same converter.
+#[test]
+fn saved_mesh_conversion_modes_replay_the_current_converter() {
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
+    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = Document::new("saved conversion");
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "box.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: mesh.triangles.iter().flatten().copied().collect(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        None,
+    )
+    .unwrap();
+    let conversion = doc.add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into() }, None).unwrap();
+    let mut expected = None;
+    for obsolete in [
+        serde_json::json!({}),
+        serde_json::json!({"reconstruction":"legacy_prism"}),
+        serde_json::json!({"reconstruction":"analytic_v1"}),
+        serde_json::json!({"reconstruction":"analytic_v1_geometry_names"}),
+        serde_json::json!({"source_bound_names":false}),
+        serde_json::json!({"source_bound_names":true}),
+    ] {
+        let mut saved = serde_json::json!({"type":"mesh_convert","body":"Mesh","tolerance":"0.01 mm"});
+        saved.as_object_mut().unwrap().extend(obsolete.as_object().unwrap().clone());
+        doc.feature_mut(conversion).unwrap().kind = serde_json::from_value(saved).unwrap();
+        let canonical = serde_json::to_value(&doc.feature(conversion).unwrap().kind).unwrap();
+        assert!(canonical.get("reconstruction").is_none() && canonical.get("source_bound_names").is_none());
+        for replay in [&doc, &Document::from_json(&doc.to_json()).unwrap()] {
+            let mut model = Model::new();
+            model.evaluate(replay);
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+            let state = model.state();
+            let body = state.body("Mesh").unwrap();
+            assert!((measure(&body.body).unwrap().volume - 6000.).abs() < 1e-6);
+            assert_eq!(body.feature, conversion);
+            let faces = crate::naming::face_names(body).as_ref().clone();
+            assert!(faces.iter().all(|name| name.contains(":mesh:")));
+            let names = (faces, crate::naming::edge_names(body));
+            if let Some(expected) = &expected {
+                assert_eq!(&names, expected);
+            } else {
+                expected = Some(names);
+            }
+        }
+    }
+}
+
+/// A saved conversion uses the current analytic geometry; an obsolete wall attachment reports a normal broken reference.
+#[test]
+fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() {
+    use solidcraft_geom::prelude::*;
+    let root3 = 3f64.sqrt();
+    let outline = [
+        Vec2::new(-4., -3.),
+        Vec2::new(4., -3.),
+        Vec2::new(4., 3.),
+        Vec2::new(2., 3.),
+        Vec2::new(root3, 2.),
+        Vec2::new(1., 3. - root3),
+        Vec2::new(0., 1.),
+        Vec2::new(-1., 3. - root3),
+        Vec2::new(-root3, 2.),
+        Vec2::new(-2., 3.),
+        Vec2::new(-4., 3.),
+    ];
+    let source = solidcraft_kernel::extrude_planar_regions(
+        &solidcore_record::Plane::XY,
+        &[solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&outline), holes: vec![] }],
+        0.,
+        5.,
+    )
+    .unwrap();
+    let mesh = source.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = Document::new("legacy polygon notch");
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "polygon-notch.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: mesh.triangles.iter().flatten().copied().collect(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        None,
+    )
+    .unwrap();
+    let conversion = doc
+        .add_feature(serde_json::from_value(serde_json::json!({"type":"mesh_convert","body":"Mesh","tolerance":"0.1 mm"})).unwrap(), None)
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    {
+        let st = model.state();
+        let body = st.body("Mesh").unwrap();
+        assert_eq!(body.body.face_count(), 8);
+        assert_eq!(measure(&body.body).unwrap().merged.face_types.get("cylinder"), Some(&1));
+        assert!((measure(&body.body).unwrap().volume - (240. - 10. * std::f64::consts::PI)).abs() < 1e-6);
+        assert!(crate::naming::face_names(body).iter().all(|name| name.contains(":mesh:")));
+    }
+    // The former polygon converter used these planar walls. This stored planar face no longer
+    // exists on the reconstructed cylinder, so replay must report the ordinary reference error.
+    let old = ModelBody::new("Mesh".into(), source, conversion);
+    let faces = crate::naming::face_names(&old);
+    let (face, spot) = crate::naming::face_spots(&old)
+        .into_iter()
+        .enumerate()
+        .find_map(|(i, spot)| {
+            let spot = spot?;
+            let solidcraft_kernel::FaceSurface::Plane { normal, .. } = spot.surface? else { return None };
+            (normal.z.abs() < 1e-8 && spot.point.x.abs() < 1.99 && spot.point.y > 0.9 && spot.point.y < 2.99).then_some((i, spot))
+        })
+        .unwrap();
+    let solidcraft_kernel::FaceSurface::Plane { normal, .. } = spot.surface.unwrap() else { panic!("planar wall") };
+    let plane = solidcore_record::Plane::from_normal(spot.point, normal.vec()).unwrap();
+    let sketch = doc
+        .add_feature(
+            FeatureKind::Sketch {
+                plane: PlaneRef::Face { plane, at: spot.point, name: Some(faces[face].clone()), anchor: None },
+                sketch: Sketch::new(),
+            },
+            None,
+        )
+        .unwrap();
+    for replay in [&doc, &Document::from_json(&doc.to_json()).unwrap()] {
+        let mut cold = Model::new();
+        cold.evaluate(replay);
+        assert!(cold.result(conversion).unwrap().error.is_none());
+        assert!(cold.result(sketch).unwrap().error.is_some(), "obsolete polygon wall must request reattachment");
+    }
+}
+
 #[test]
 fn thread_additional_faces_preserve_old_single_face_serialization() {
     let old = serde_json::json!({"type":"thread", "face":[3.0,0.0,5.0]});
@@ -3214,6 +4285,63 @@ fn thread_additional_faces_round_trip_without_moving_legacy_face_name_slots() {
 }
 
 #[test]
+fn transform_face_mirror_replays_the_resolved_pick_and_reflects_the_pivot_and_turn() {
+    let mut doc = Document::new("Mirrored walls");
+    let block = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(-5.0, -5.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let right = naming::face_names_at(&model.state(), &[Vec3::new(5.0, 0.0, 5.0)]);
+    assert!(!right[0].is_empty());
+    let seed = doc
+        .add_feature(
+            FeatureKind::TransformFace {
+                // The right face was picked before the block grew wider.
+                face: Vec3::new(4.0, 0.0, 5.0).into(),
+                body: "Block".into(),
+                translate: point_expr(Vec3::X),
+                rotate_axis: Vec3::Y.into(),
+                origin: Some(point_expr(Vec3::new(5.0, 0.0, 0.0))),
+                angle: Some("45 deg".into()),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(seed).unwrap().face_names = right;
+    doc.add_feature(
+        FeatureKind::Mirror {
+            features: vec![seed.into()],
+            plane: PlaneRef::Origin { name: "YZ".into() },
+            bodies: vec![],
+            combine: false,
+            placements: vec![],
+        },
+        None,
+    )
+    .unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 1);
+    // The walls are x = ±(6 + z): widths 12 and 32 at the two ends, 10 mm apart.
+    let volume = measure(&st.body("Block").unwrap().body).unwrap().volume;
+    assert!(rel(volume, 2200.0) < 1e-9, "{volume}");
+}
+
+#[test]
 fn thread_target_body_identities_follow_face_slots_and_reference_remapping() {
     let mut kind: FeatureKind = serde_json::from_value(serde_json::json!({
         "type":"thread", "face":[3,0,2],
@@ -3234,6 +4362,24 @@ fn thread_target_body_identities_follow_face_slots_and_reference_remapping() {
     assert_eq!(saved["target_bodies"], serde_json::json!(["Renamed", "B", "Renamed"]));
     let reopened: FeatureKind = serde_json::from_value(saved).unwrap();
     assert_eq!(reopened, kind);
+}
+
+/// Surface Fillet and Chamfer name and find each pick on its own body (#769): `a` on `a.body`,
+/// `b` on `b.body`, never on another body with a face at the same point.
+#[test]
+fn surface_fillet_and_chamfer_scope_each_face_slot_to_its_body() {
+    for kind in ["surface_fillet", "surface_chamfer"] {
+        let kind: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": kind, "a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 0, 5]},
+            "radius": "2 mm", "distance": "2 mm"
+        }))
+        .unwrap();
+        assert_eq!(kind.face_points(), vec![Vec3::new(0.0, 5.0, 0.0), Vec3::new(0.0, 0.0, 5.0)]);
+        assert_eq!([kind.face_slot_body(0), kind.face_slot_body(1), kind.face_slot_body(2)], [Some("A"), Some("B"), None]);
+    }
+    // Other kinds keep their own rule: a thread's slot is its target body, the rest none.
+    let thread: FeatureKind = serde_json::from_value(serde_json::json!({"type": "thread", "face": [3, 0, 2], "target_bodies": ["T"]})).unwrap();
+    assert_eq!(thread.face_slot_body(0), Some("T"));
 }
 
 #[test]
@@ -3277,6 +4423,1638 @@ fn a_closed_control_spline_design_saves_and_reopens_unchanged() {
     let mut model = Model::new();
     model.evaluate(&reopened);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+}
+
+#[test]
+fn an_old_cell_grid_has_no_sketched_cell_and_is_saved_as_it_was() {
+    // A design from before the sketched cell (#21722): a built-in shape and a size, none of the
+    // sketched cell's fields. It reads with them all absent and writes none of them back.
+    let old = serde_json::json!({
+        "type": "cell_grid", "sketch": 1, "profiles": {"type": "all"}, "shape": "square",
+        "size": "10", "web": "2", "clip": "whole", "depth": "1.5"
+    });
+    let kind: FeatureKind = serde_json::from_value(old.clone()).unwrap();
+    let FeatureKind::CellGrid { size, cell_sketch, pitch_x, pitch_y, stagger, cell_angle, flip, cell_origin_x, cell_origin_y, .. } = &kind else {
+        panic!("a cell grid");
+    };
+    assert!(size.is_some() && cell_sketch.is_none() && pitch_x.is_none() && pitch_y.is_none());
+    assert!(stagger.is_none() && cell_angle.is_none() && !flip && cell_origin_x.is_none() && cell_origin_y.is_none());
+    let saved = serde_json::to_value(&kind).unwrap();
+    for key in ["cell_sketch", "pitch_x", "pitch_y", "stagger", "cell_angle", "flip", "cell_origin_x", "cell_origin_y"] {
+        assert!(saved.get(key).is_none(), "{key} in {saved}");
+    }
+    assert_eq!(saved.get("size"), old.get("size"));
+    // A sketched cell has no size, and keeps its layout through a save.
+    let sketched = serde_json::json!({
+        "type": "cell_grid", "sketch": 1, "profiles": {"type": "all"}, "web": "2", "depth": "1.5",
+        "cell_sketch": 2, "pitch_x": "20", "pitch_y": "20", "stagger": "0.5", "flip": true
+    });
+    let kind: FeatureKind = serde_json::from_value(sketched.clone()).unwrap();
+    let saved = serde_json::to_value(&kind).unwrap();
+    for key in ["cell_sketch", "pitch_x", "pitch_y", "stagger", "flip"] {
+        assert_eq!(saved.get(key), sketched.get(key), "{key}");
+    }
+    assert!(saved.get("size").is_none());
+    assert_eq!(kind.input_sketches(), vec![1, 2], "deleting the cell's sketch deletes the grid");
+}
+
+/// #17752: a Hole may name the press-in hardware it is the mounting hole of. It is saved only when
+/// set (a hole without it saves as before), with the kind as its name, and an older design reads
+/// with none. The hardware's length is an expression a parameter rename follows.
+#[test]
+fn a_hole_saves_its_press_in_hardware_only_when_set() {
+    let plain = serde_json::json!({"type": "hole", "position": [0, 0, 0], "direction": [0, 0, 1], "diameter": "4.25 mm", "hole": {"type": "simple"}});
+    let kind: FeatureKind = serde_json::from_value(plain.clone()).unwrap();
+    let FeatureKind::Hole { hardware, .. } = &kind else { panic!("not a hole") };
+    assert_eq!(*hardware, None);
+    assert!(serde_json::to_value(&kind).unwrap().get("hardware").is_none(), "a hole without hardware saves no key");
+
+    let mut with = plain;
+    with["hardware"] = serde_json::json!({"kind": "flush_nut", "thread": "M4", "part": "flush-nut.m4"});
+    let kind: FeatureKind = serde_json::from_value(with.clone()).unwrap();
+    let FeatureKind::Hole { hardware: Some(h), .. } = &kind else { panic!("hardware lost") };
+    assert_eq!((h.kind, h.thread.as_str(), h.part.as_str()), (crate::hardware_catalog::HardwareKind::FlushNut, "M4", "flush-nut.m4"));
+    assert!(h.length.is_none());
+    // Saved as it was read: the hardware object is the same, and has no length key when it has none.
+    assert_eq!(serde_json::to_value(&kind).unwrap()["hardware"], with["hardware"]);
+
+    // A stud's length is an expression: the feature's inputs name it, so a parameter rename reaches it.
+    with["hardware"] = serde_json::json!({"kind": "stud", "thread": "M3", "length": "pin_len", "part": "stud.m3"});
+    let kind: FeatureKind = serde_json::from_value(with).unwrap();
+    assert!(kind.inputs().iter().any(|(label, e, _)| *label == "Hardware length" && e == "pin_len"), "{:?}", kind.inputs());
+}
+
+fn mat_close(a: &Mat, b: &Mat, tol: f64) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < tol)
+}
+
+#[test]
+fn capture_position_serde_round_trip_and_legacy_compatibility() {
+    let mut doc = Document::new("capture serde");
+    let comp = doc.add_component(Some("Part"), 0).unwrap();
+    let occ_id = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+    let base = rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z, 0.25);
+    let occ = doc.occurrences.iter_mut().find(|o| o.id == occ_id).unwrap();
+    occ.base_transform = Some(base);
+    occ.transform = rigid(Vec3::new(11.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z, 0.25);
+
+    let rot90 = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
+    let kind = FeatureKind::CapturePosition {
+        moves: vec![
+            CapturedOccurrenceMove {
+                occurrence: occ_id,
+                space: MoveSpace::World,
+                translate: ["10 mm".into(), "0".into(), "0".into()],
+                origin: Some(["1".into(), "2".into(), "3".into()]),
+                rotate_axis: Some([0.0, 0.0, 1.0]),
+                angle: Some("45 deg".into()),
+                rotation: None,
+                path: Some(vec![occ_id]),
+            },
+            CapturedOccurrenceMove {
+                occurrence: occ_id,
+                space: MoveSpace::Local,
+                translate: ["5 mm".into(), "0".into(), "0".into()],
+                origin: None,
+                rotate_axis: None,
+                angle: None,
+                rotation: Some(rot90),
+                path: None,
+            },
+        ],
+        joints: vec![CapturedJoint { joint: 99, values: vec![0.5], exprs: vec![Some("theta".into())] }],
+    };
+    assert_eq!(kind.type_name(), "CapturePositionFeature");
+    assert_eq!(kind.kind_key(), "capture_position");
+    assert_eq!(FeatureKind::type_name_to_kind_key("CapturePositionFeature"), Some("capture_position"));
+    assert_eq!(kind.base_name(), "CapturePosition");
+
+    doc.add_feature(kind, None).unwrap();
+    let json = doc.to_json();
+    let reopened = Document::from_json(&json).expect("CapturePosition design should reopen");
+    assert_eq!(reopened.occurrences.iter().find(|o| o.id == occ_id).unwrap().base_transform, Some(base));
+    assert_eq!(reopened.features[0].kind, doc.features[0].kind);
+
+    // Legacy design without CapturePosition or base_transform.
+    let mut legacy_doc = Document::new("legacy");
+    legacy_doc.add_component(Some("LegacyPart"), 0).unwrap();
+    let legacy_json = legacy_doc.to_json();
+    let legacy_val: serde_json::Value = serde_json::from_str(&legacy_json).unwrap();
+    assert!(legacy_val["occurrences"][0].get("base_transform").is_none());
+    let legacy_loaded = Document::from_json(&legacy_json).unwrap();
+    assert!(!legacy_loaded.has_capture_position_timeline());
+    let mut model = Model::new();
+    model.evaluate(&legacy_loaded);
+    assert!(model.resolved_occurrences().is_empty());
+
+    // Hostile format decode rejections: non-rigid base_transform, translation in `rotation`, deep path.
+    let mut bad_base: serde_json::Value = serde_json::from_str(&json).unwrap();
+    bad_base["occurrences"][0]["base_transform"] = serde_json::json!([[2, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]);
+    assert!(Document::from_json(&bad_base.to_string()).is_err());
+
+    let mut bad_rot: serde_json::Value = serde_json::from_str(&json).unwrap();
+    bad_rot["features"][0]["moves"][1]["rotation"][3][0] = serde_json::json!(12.0);
+    assert!(Document::from_json(&bad_rot.to_string()).is_err());
+}
+
+#[test]
+fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
+    let mut doc = Document::new("capture params");
+    let a = doc.add_component(Some("A"), 0).unwrap();
+    let b = doc.add_component(Some("B"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == a).unwrap().id;
+    let occ_b = doc.occurrences.iter().find(|o| o.component == b).unwrap().id;
+
+    for (name, expr, unit) in [
+        ("dx", "10 mm", "mm"),
+        ("dy", "0 mm", "mm"),
+        ("dz", "0 mm", "mm"),
+        ("ox", "5 mm", "mm"),
+        ("oy", "0 mm", "mm"),
+        ("oz", "0 mm", "mm"),
+        ("ang", "30 deg", "deg"),
+        ("j_ang", "15 deg", "deg"),
+    ] {
+        doc.add_user_param(name, expr, Some(unit), None).unwrap();
+    }
+    doc.params.push(Param { name: "model_keep".into(), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: true });
+
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    doc.assembly.joints.push(crate::joints::Joint {
+        id: 77,
+        name: "Rev1".into(),
+        kind: crate::joints::JointKind::Revolute,
+        a: crate::joints::JointOrigin { occurrence: occ_a, ..origin.clone() },
+        b: crate::joints::JointOrigin { occurrence: occ_b, ..origin },
+        values: vec![0.0],
+        limits: vec![None],
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: None,
+    });
+
+    let mut kind = FeatureKind::CapturePosition {
+        moves: vec![CapturedOccurrenceMove {
+            occurrence: occ_b,
+            space: MoveSpace::Local,
+            translate: ["dx + model_keep".into(), "dy".into(), "dz".into()],
+            origin: Some(["ox".into(), "oy".into(), "oz".into()]),
+            rotate_axis: Some([0.0, 0.0, 1.0]),
+            angle: Some("ang".into()),
+            rotation: None,
+            path: None,
+        }],
+        joints: vec![CapturedJoint { joint: 77, values: vec![0.0], exprs: vec![Some("j_ang".into())] }],
+    };
+
+    // transform_geometry must leave MoveSpace origin untouched.
+    let before_kind = kind.clone();
+    kind.transform_geometry(&rigid(Vec3::new(50.0, 60.0, 70.0), Vec3::ZERO, Vec3::Z, 0.5));
+    assert_eq!(kind, before_kind);
+
+    let cap_id = doc.add_feature(kind, None).unwrap();
+
+    for used in ["dx", "ox", "ang", "j_ang"] {
+        assert!(!doc.param_users(used).is_empty(), "{used} should report param_users");
+        assert!(doc.remove_param(used).is_err(), "{used} should block deletion");
+        assert_eq!(doc.features_using_param(used), vec![cap_id], "{used} should list CapturePosition");
+    }
+
+    // Rename both move and joint parameter references.
+    assert!(doc.rename_param("dx", "dx_renamed").unwrap() >= 1);
+    assert!(doc.rename_param("ox", "ox_renamed").unwrap() >= 1);
+    assert!(doc.rename_param("j_ang", "j_ang_renamed").unwrap() >= 1);
+
+    doc.prune_model_params();
+    assert!(doc.param("model_keep").is_some(), "model param referenced by CapturePosition stays preserved");
+
+    if let FeatureKind::CapturePosition { moves, joints } = &doc.feature(cap_id).unwrap().kind {
+        assert_eq!(moves[0].translate[0].as_ref(), "dx_renamed + model_keep");
+        assert_eq!(moves[0].origin.as_ref().unwrap()[0].as_ref(), "ox_renamed");
+        assert_eq!(joints[0].exprs[0].as_deref(), Some("j_ang_renamed"));
+    } else {
+        panic!("expected CapturePosition");
+    }
+}
+
+#[test]
+fn capture_position_timeline_isolates_earlier_features_and_re_evaluates_on_parameter_change() {
+    let mut doc = Document::new("timeline isolation #20644");
+    let owner = doc.add_component(Some("Owner"), 0).unwrap();
+    let mover = doc.add_component(Some("Mover"), 0).unwrap();
+    let occ_mover = doc.occurrences.iter().find(|o| o.component == mover).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_mover).unwrap().base_transform = Some(IDENTITY);
+    doc.add_user_param("dx", "100 mm", Some("mm"), None).unwrap();
+
+    // Feature 0: construction plane in Owner (Offset XZ by 60 mm -> world origin (0, -60, 0) or (0, 60, 0)).
+    let plane_id = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XZ".into() }), distance: "60 mm".into() },
+            },
+            Some("OwnerPlane"),
+        )
+        .unwrap();
+    doc.feature_mut(plane_id).unwrap().component = owner;
+
+    let make_sketch = || {
+        let mut sk = Sketch::new();
+        let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        sk.add_line_pts(p0, p1, None).unwrap();
+        FeatureKind::Sketch { plane: PlaneRef::Construction { feature: plane_id.into(), placement: None }, sketch: sk }
+    };
+
+    // Feature 1 (before CapturePosition): SketchBefore in Mover.
+    let sketch_before = doc.add_feature(make_sketch(), Some("SketchBefore")).unwrap();
+    doc.feature_mut(sketch_before).unwrap().component = mover;
+
+    // Feature 2: CapturePosition moves Mover by [dx, 0, 0].
+    let cap_id = doc
+        .add_feature(
+            FeatureKind::CapturePosition {
+                moves: vec![CapturedOccurrenceMove {
+                    occurrence: occ_mover,
+                    space: MoveSpace::Local,
+                    translate: ["dx".into(), "0".into(), "0".into()],
+                    origin: None,
+                    rotate_axis: None,
+                    angle: None,
+                    rotation: None,
+                    path: None,
+                }],
+                joints: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+
+    // Feature 3 (after CapturePosition): SketchAfter in Mover on the same Owner plane.
+    let sketch_after = doc.add_feature(make_sketch(), Some("SketchAfter")).unwrap();
+    doc.feature_mut(sketch_after).unwrap().component = mover;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    let st = model.state();
+    let before_origin = st.sketch(sketch_before).unwrap().plane.origin;
+    let after_origin = st.sketch(sketch_after).unwrap().plane.origin;
+    assert!((before_origin.x - 0.0).abs() < 1e-6, "SketchBefore saw Mover at base IDENTITY: {before_origin:?}");
+    assert!((after_origin.x + 100.0).abs() < 1e-6, "SketchAfter saw Mover at x=100, so plane x=-100 in Mover frame: {after_origin:?}");
+    assert!((model.resolved_occurrences()[&occ_mover][3][0] - 100.0).abs() < 1e-9);
+
+    // Changing dx must recompute CapturePosition + SketchAfter while keeping SketchBefore cached.
+    doc.set_param("dx", "45 mm", Some("mm"), None).unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(model.last_recomputed, 2, "only CapturePosition and SketchAfter should recompute, got {}", model.last_recomputed);
+    let st2 = model.state();
+    assert!((st2.sketch(sketch_before).unwrap().plane.origin.x - 0.0).abs() < 1e-6);
+    assert!((st2.sketch(sketch_after).unwrap().plane.origin.x + 45.0).abs() < 1e-6);
+    assert!((model.resolved_occurrences()[&occ_mover][3][0] - 45.0).abs() < 1e-9);
+
+    // Verify no_cache=true and refingerprint_from parity.
+    let mut fresh = Model::new();
+    fresh.no_cache = true;
+    fresh.evaluate(&doc);
+    assert_eq!(fresh.resolved_occurrences(), model.resolved_occurrences());
+    assert_eq!(fresh.state().sketch(sketch_after).unwrap().plane.origin, st2.sketch(sketch_after).unwrap().plane.origin);
+    let expected_fps: Vec<u64> = model.results.iter().map(|r| r.fingerprint).collect();
+    model.refingerprint_from(&doc, 0);
+    let refp_fps: Vec<u64> = model.results.iter().map(|r| r.fingerprint).collect();
+    assert_eq!(refp_fps, expected_fps, "refingerprint_from(0) must match evaluate fingerprints");
+    let mut model_mid = model.clone();
+    model_mid.refingerprint_from(&doc, 2);
+    let mid_fps: Vec<u64> = model_mid.results.iter().map(|r| r.fingerprint).collect();
+    assert_eq!(mid_fps, expected_fps, "refingerprint_from(2) must match evaluate fingerprints");
+    let _ = cap_id;
+}
+
+#[test]
+fn capture_position_suppression_rollback_reorder_deletion_and_errors() {
+    let mut doc = Document::new("timeline ops");
+    let owner = doc.add_component(Some("Owner"), 0).unwrap();
+    let mover = doc.add_component(Some("Mover"), 0).unwrap();
+    let occ_mover = doc.occurrences.iter().find(|o| o.component == mover).unwrap().id;
+    let base = rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_mover).unwrap().base_transform = Some(base);
+
+    let plane_id = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XZ".into() }), distance: "10 mm".into() },
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(plane_id).unwrap().component = owner;
+
+    let cap1 = doc
+        .add_feature(
+            FeatureKind::CapturePosition {
+                moves: vec![CapturedOccurrenceMove {
+                    occurrence: occ_mover,
+                    space: MoveSpace::Local,
+                    translate: ["20 mm".into(), "0".into(), "0".into()],
+                    origin: None,
+                    rotate_axis: None,
+                    angle: None,
+                    rotation: None,
+                    path: None,
+                }],
+                joints: vec![CapturedJoint { joint: 1, values: vec![1.25], exprs: Vec::new() }],
+            },
+            None,
+        )
+        .unwrap();
+
+    let mut sk = Sketch::new();
+    let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let p1 = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    sk.add_line_pts(p0, p1, None).unwrap();
+    let sk_after = doc
+        .add_feature(FeatureKind::Sketch { plane: PlaneRef::Construction { feature: plane_id.into(), placement: None }, sketch: sk }, None)
+        .unwrap();
+    doc.feature_mut(sk_after).unwrap().component = mover;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!((model.resolved_occurrences()[&occ_mover][3][0] - 25.0).abs() < 1e-9);
+    assert_eq!(model.resolved_joints().get(&1).map(|j| j.values.clone()), Some(vec![1.25]));
+
+    // Suppress CapturePosition -> reverts to base_transform (5.0) and clears resolved_joints.
+    doc.feature_mut(cap1).unwrap().suppressed = true;
+    model.evaluate(&doc);
+    assert!((model.resolved_occurrences()[&occ_mover][3][0] - 5.0).abs() < 1e-9);
+    assert!(model.resolved_joints().is_empty());
+    assert!((model.state().sketch(sk_after).unwrap().plane.origin.x + 5.0).abs() < 1e-6);
+
+    // Unsuppress -> re-applies CapturePosition (25.0).
+    doc.feature_mut(cap1).unwrap().suppressed = false;
+    model.evaluate(&doc);
+    assert!((model.resolved_occurrences()[&occ_mover][3][0] - 25.0).abs() < 1e-9);
+    assert_eq!(model.resolved_joints().get(&1).map(|j| j.values.clone()), Some(vec![1.25]));
+
+    // Rollback marker before CapturePosition -> reverts to base_transform (5.0).
+    let cap_idx = doc.feature_index(cap1).unwrap();
+    doc.marker = Some(cap_idx);
+    model.evaluate(&doc);
+    assert!((model.resolved_occurrences()[&occ_mover][3][0] - 5.0).abs() < 1e-9);
+    assert!(model.resolved_joints().is_empty());
+
+    // Roll forward past CapturePosition -> restores from rolled_results and re-applies (25.0).
+    doc.marker = None;
+    model.evaluate(&doc);
+    assert!((model.resolved_occurrences()[&occ_mover][3][0] - 25.0).abs() < 1e-9);
+    assert_eq!(model.resolved_joints().get(&1).map(|j| j.values.clone()), Some(vec![1.25]));
+
+    // Add a second non-commutative CapturePosition (90 deg rotation about world/parent origin),
+    // then reorder the two CapturePosition features and verify non-commutative result changes.
+    let cap2 = doc
+        .add_feature(
+            FeatureKind::CapturePosition {
+                moves: vec![CapturedOccurrenceMove {
+                    occurrence: occ_mover,
+                    space: MoveSpace::Local,
+                    translate: ["0".into(), "0".into(), "0".into()],
+                    origin: Some(["0".into(), "0".into(), "0".into()]),
+                    rotate_axis: Some([0.0, 0.0, 1.0]),
+                    angle: Some("90 deg".into()),
+                    rotation: None,
+                    path: None,
+                }],
+                joints: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    model.evaluate(&doc);
+    // Order (cap1: +20x, cap2: rot90): base=(5,0,0) -> (25,0,0) -> rot90 => (0, 25, 0).
+    let t_order1 = model.resolved_occurrences()[&occ_mover];
+    assert!((t_order1[3][0] - 0.0).abs() < 1e-6 && (t_order1[3][1] - 25.0).abs() < 1e-6, "order1: {:?}", t_order1[3]);
+
+    // Reorder: cap2 before cap1 -> base=(5,0,0) -> rot90 => (0,5,0) -> +20x => (20, 5, 0).
+    let i1 = doc.feature_index(cap1).unwrap();
+    let i2 = doc.feature_index(cap2).unwrap();
+    doc.features.swap(i1, i2);
+    model.evaluate(&doc);
+    let t_order2 = model.resolved_occurrences()[&occ_mover];
+    assert!((t_order2[3][0] - 20.0).abs() < 1e-6 && (t_order2[3][1] - 5.0).abs() < 1e-6, "order2: {:?}", t_order2[3]);
+
+    // Delete both CapturePosition features -> reverts to base_transform (5,0,0).
+    doc.features.retain(|f| f.id != cap1 && f.id != cap2);
+    model.evaluate(&doc);
+    assert!(mat_close(&model.resolved_occurrences()[&occ_mover], &base, 1e-9));
+
+    // Atomic error: move 1 is valid, move 2 references an unknown parameter -> neither applies!
+    doc.add_feature(
+        FeatureKind::CapturePosition {
+            moves: vec![
+                CapturedOccurrenceMove {
+                    occurrence: occ_mover,
+                    space: MoveSpace::Local,
+                    translate: ["100 mm".into(), "0".into(), "0".into()],
+                    origin: None,
+                    rotate_axis: None,
+                    angle: None,
+                    rotation: None,
+                    path: None,
+                },
+                CapturedOccurrenceMove {
+                    occurrence: occ_mover,
+                    space: MoveSpace::Local,
+                    translate: ["missing_param".into(), "0".into(), "0".into()],
+                    origin: None,
+                    rotate_axis: None,
+                    angle: None,
+                    rotation: None,
+                    path: None,
+                },
+            ],
+            joints: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.last().unwrap().error.is_some());
+    assert!(mat_close(&model.resolved_occurrences()[&occ_mover], &base, 1e-9), "atomic failure must not apply partial moves");
+}
+
+#[test]
+fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
+    let mut doc = Document::new("world space nested");
+    let parent_comp = doc.add_component(Some("Parent"), 0).unwrap();
+    let child_comp = doc.add_component(Some("Child"), parent_comp).unwrap();
+    let occ_parent = doc.occurrences.iter().find(|o| o.component == parent_comp).unwrap().id;
+    let occ_child = doc.occurrences.iter().find(|o| o.component == child_comp).unwrap().id;
+
+    // Parent rotated +90 deg around Z; child starts at local (0, 0, 0).
+    let parent_rot = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_parent).unwrap().base_transform = Some(parent_rot);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_child).unwrap().base_transform = Some(IDENTITY);
+
+    // Move child +10 mm in World X -> in Parent's +90 deg Z-rotated local frame, World +X is Local -Y.
+    doc.add_feature(
+        FeatureKind::CapturePosition {
+            moves: vec![CapturedOccurrenceMove {
+                occurrence: occ_child,
+                space: MoveSpace::World,
+                translate: ["10 mm".into(), "0".into(), "0".into()],
+                origin: None,
+                rotate_axis: None,
+                angle: None,
+                rotation: None,
+                path: Some(vec![occ_parent, occ_child]),
+            }],
+            joints: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let child_local = model.resolved_occurrences()[&occ_child];
+    let child_world = mat_mul(&parent_rot, &child_local);
+    assert!((child_world[3][0] - 10.0).abs() < 1e-9 && child_world[3][1].abs() < 1e-9, "world={:?}", child_world[3]);
+    assert!(child_local[3][0].abs() < 1e-9 && (child_local[3][1] + 10.0).abs() < 1e-9, "local={:?}", child_local[3]);
+
+    // Test Occurrence::adjust_base_for_direct_move with non-commutative rotation + translation.
+    let base_before = rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.3);
+    let cap_delta = rigid(Vec3::new(0.0, 5.0, 0.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
+    let old_resolved = mat_mul(&cap_delta, &base_before);
+    let direct_shift = rigid(Vec3::new(3.0, -4.0, 2.0), Vec3::ZERO, Vec3::Y, 0.4);
+    let new_resolved = mat_mul(&direct_shift, &old_resolved);
+
+    let mut test_occ = Occurrence {
+        id: 500,
+        component: 1,
+        parent: 0,
+        name: "Test:1".into(),
+        transform: old_resolved,
+        base_transform: Some(base_before),
+        grounded: false,
+        bom_type: None,
+        expressed_moves: Vec::new(),
+    };
+    test_occ.adjust_base_for_direct_move(&old_resolved, &new_resolved);
+    let replayed = mat_mul(&cap_delta, &test_occ.base_transform.unwrap());
+    assert!(mat_close(&replayed, &new_resolved, 1e-9), "replayed={replayed:?}, want={new_resolved:?}");
+
+    // Test `rotation` fallback matrix + `CapturedJoint::exprs` re-evaluation on parameter change.
+    let mut rot_doc = Document::new("rotation and joint exprs");
+    let ca = rot_doc.add_component(Some("CA"), 0).unwrap();
+    let cb = rot_doc.add_component(Some("CB"), 0).unwrap();
+    let oa = rot_doc.occurrences.iter().find(|o| o.component == ca).unwrap().id;
+    let ob = rot_doc.occurrences.iter().find(|o| o.component == cb).unwrap().id;
+    rot_doc.occurrences.iter_mut().find(|o| o.id == ob).unwrap().base_transform = Some(IDENTITY);
+    rot_doc.add_user_param("j_theta", "30 deg", Some("deg"), None).unwrap();
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    rot_doc.assembly.joints.push(crate::joints::Joint {
+        id: 11,
+        name: "Rev".into(),
+        kind: crate::joints::JointKind::Revolute,
+        a: crate::joints::JointOrigin { occurrence: oa, ..origin.clone() },
+        b: crate::joints::JointOrigin { occurrence: ob, ..origin },
+        values: vec![0.0],
+        limits: vec![None],
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: None,
+    });
+    let rot90 = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
+    rot_doc
+        .add_feature(
+            FeatureKind::CapturePosition {
+                moves: vec![CapturedOccurrenceMove {
+                    occurrence: ob,
+                    space: MoveSpace::Local,
+                    translate: ["5 mm".into(), "0".into(), "0".into()],
+                    origin: None,
+                    rotate_axis: None,
+                    angle: None,
+                    rotation: Some(rot90),
+                    path: None,
+                }],
+                joints: vec![CapturedJoint { joint: 11, values: vec![0.0], exprs: vec![Some("j_theta".into())] }],
+            },
+            None,
+        )
+        .unwrap();
+
+    let mut rot_model = Model::new();
+    rot_model.evaluate(&rot_doc);
+    assert!(rot_model.results.iter().all(|r| r.error.is_none()), "{:?}", rot_model.results);
+    let mut expected_rot = rot90;
+    expected_rot[3] = [5.0, 0.0, 0.0, 1.0];
+    assert!(mat_close(&rot_model.resolved_occurrences()[&ob], &expected_rot, 1e-9));
+    let jv1 = rot_model.resolved_joints()[&11].values[0];
+    assert!((jv1 - 30.0_f64.to_radians()).abs() < 1e-9, "got {jv1}");
+
+    rot_doc.set_param("j_theta", "60 deg", Some("deg"), None).unwrap();
+    rot_model.evaluate(&rot_doc);
+    let jv2 = rot_model.resolved_joints()[&11].values[0];
+    assert!((jv2 - 60.0_f64.to_radians()).abs() < 1e-9, "got {jv2}");
+}
+
+#[test]
+fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sketch_links() {
+    let mut doc = Document::new("cache invalidation coverage");
+    let comp_a = doc.add_component(Some("CompA"), 0).unwrap();
+    let comp_b = doc.add_component(Some("CompB"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == comp_a).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().base_transform = Some(IDENTITY);
+    doc.add_user_param("dx", "10 mm", Some("mm"), None).unwrap();
+
+    // Cylinder in CompA at local origin (radius 5, height 10) -> axis at (0,0,z) in CompA.
+    let cyl_a = doc
+        .add_feature(
+            FeatureKind::Cylinder {
+                base: point_expr(Vec3::ZERO),
+                axis: point_expr(Vec3::Z),
+                radius: "5 mm".into(),
+                height: "10 mm".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("CylA"),
+        )
+        .unwrap();
+    doc.feature_mut(cyl_a).unwrap().component = comp_a;
+
+    // Construction plane & axis & point owned by CompA.
+    let plane_a = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "3 mm".into() },
+            },
+            Some("PlaneA"),
+        )
+        .unwrap();
+    doc.feature_mut(plane_a).unwrap().component = comp_a;
+
+    let axis_a = doc
+        .add_feature(
+            FeatureKind::ConstructionAxis {
+                def: crate::construct::AxisDef::TwoPoints {
+                    a: crate::construct::GeoRef::Point { p: Vec3::new(0.0, 0.0, 0.0) },
+                    b: crate::construct::GeoRef::Point { p: Vec3::new(0.0, 10.0, 0.0) },
+                },
+            },
+            Some("AxisA"),
+        )
+        .unwrap();
+    doc.feature_mut(axis_a).unwrap().component = comp_a;
+
+    let pt_a = doc
+        .add_feature(
+            FeatureKind::ConstructionPoint {
+                def: crate::construct::PointDef::At { point: crate::construct::GeoRef::Point { p: Vec3::new(2.0, 3.0, 4.0) } },
+            },
+            Some("PointA"),
+        )
+        .unwrap();
+    doc.feature_mut(pt_a).unwrap().component = comp_a;
+
+    // Box in CompB (will be rotated around CompA's cylinder axis via Move { rotate_about: Some(...) }).
+    let box_b = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: crate::point_expr(Vec3::new(0.0, 0.0, 0.0)),
+                length: "2 mm".into(),
+                width: "2 mm".into(),
+                height: "2 mm".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BoxB"),
+        )
+        .unwrap();
+    doc.feature_mut(box_b).unwrap().component = comp_b;
+    doc.feature_mut(box_b).unwrap().body_names = vec!["BodyB".into()];
+
+    // Evaluate once at dx=10 to capture persistent face name of CylA.
+    let cap_id = doc
+        .add_feature(
+            FeatureKind::CapturePosition {
+                moves: vec![CapturedOccurrenceMove {
+                    occurrence: occ_a,
+                    space: MoveSpace::Local,
+                    translate: ["dx".into(), "0".into(), "0".into()],
+                    origin: None,
+                    rotate_axis: None,
+                    angle: None,
+                    rotation: None,
+                    path: None,
+                }],
+                joints: Vec::new(),
+            },
+            Some("CapA"),
+        )
+        .unwrap();
+
+    let mut prep = Model::new();
+    prep.evaluate(&doc);
+    assert!(prep.results.iter().all(|r| r.error.is_none()), "{:?}", prep.results);
+    let prep_st = prep.state();
+    let cyl_body = prep_st.bodies.iter().find(|b| b.feature == cyl_a).unwrap();
+    let cyl_face_name = crate::naming::face_names(cyl_body)
+        .iter()
+        .enumerate()
+        .find(|(fi, _)| matches!(solidcraft_kernel::face_surface(&cyl_body.body, *fi), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+        .map(|(_, n)| n.clone())
+        .expect("cylinder face name");
+
+    // 1) ConstructionAxis on named cylinder face of CompA (authored in CompB).
+    let ax_named = doc
+        .add_feature(
+            FeatureKind::ConstructionAxis {
+                def: crate::construct::AxisDef::ThroughFace {
+                    face: crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()) },
+                },
+            },
+            Some("AxNamed"),
+        )
+        .unwrap();
+    doc.feature_mut(ax_named).unwrap().component = comp_b;
+
+    // 2) ConstructionAxis referencing AxisA (foreign construction axis) & ConstructionPoint referencing PointA (foreign construction point).
+    let ax_foreign = doc
+        .add_feature(
+            FeatureKind::ConstructionAxis {
+                def: crate::construct::AxisDef::TwoPoints {
+                    a: crate::construct::GeoRef::ConstructPoint { name: "PointA".into() },
+                    b: crate::construct::GeoRef::Point { p: Vec3::new(0.0, 0.0, 20.0) },
+                },
+            },
+            Some("AxForeign"),
+        )
+        .unwrap();
+    doc.feature_mut(ax_foreign).unwrap().component = comp_b;
+
+    let pt_named = doc
+        .add_feature(
+            FeatureKind::ConstructionPoint {
+                def: crate::construct::PointDef::At {
+                    point: crate::construct::GeoRef::Snap {
+                        of: Box::new(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()) }),
+                        kind: crate::construct::SnapAt::Centre,
+                        at: Vec3::new(10.0, 0.0, 10.0),
+                        end: Some(1),
+                    },
+                },
+            },
+            Some("PtNamed"),
+        )
+        .unwrap();
+    doc.feature_mut(pt_named).unwrap().component = comp_b;
+
+    let pt_foreign = doc
+        .add_feature(
+            FeatureKind::ConstructionPoint {
+                def: crate::construct::PointDef::At { point: crate::construct::GeoRef::ConstructPoint { name: "PointA".into() } },
+            },
+            Some("PtForeign"),
+        )
+        .unwrap();
+    // Root component triggers world_state in construction_state.
+    doc.feature_mut(pt_foreign).unwrap().component = 0;
+
+    // 3) Move { rotate_about: Some(GeoRef::Face { .. }) } turning BodyB around CompA's cylinder axis.
+    let move_about = doc
+        .add_feature(
+            FeatureKind::Move {
+                bodies: vec!["BodyB".into()],
+                translate: ["0".into(), "0".into(), "0".into()],
+                rotate_axis: Some(Dir(Vec3::Z)),
+                rotate_about: Some(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name) }),
+                origin: Some(crate::point_expr(Vec3::new(10.0, 0.0, 0.0))),
+                angle: Some("90 deg".into()),
+                copy: false,
+                carry: Vec::new(),
+                leave: Vec::new(),
+                copy_frames: Vec::new(),
+            },
+            Some("MoveAbout"),
+        )
+        .unwrap();
+    doc.feature_mut(move_about).unwrap().component = comp_b;
+
+    // 4) Sketch in CompB projecting LinkSource::Plane { name: "PlaneA" } and LinkSource::Axis { name: "AxisA" }.
+    let mut sk = Sketch::new();
+    let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    sk.add_line_pts(p0, p1, None).unwrap();
+    sk.add_link(
+        solidcraft_sketch::LinkKind::Project,
+        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        &[solidcraft_sketch::LinkGeom::Line(Vec2::new(13.0, -5.0), Vec2::new(13.0, 5.0))],
+    )
+    .unwrap();
+    sk.add_link(
+        solidcraft_sketch::LinkKind::Project,
+        solidcraft_sketch::LinkSource::Axis { name: "AxisA".into() },
+        &[solidcraft_sketch::LinkGeom::Line(Vec2::new(10.0, -5.0), Vec2::new(10.0, 5.0))],
+    )
+    .unwrap();
+    let sk_links = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some("SkLinks")).unwrap();
+    doc.feature_mut(sk_links).unwrap().component = comp_b;
+
+    // Evaluate cached model at dx = 10 mm, then mutate dx -> 40 mm.
+    let mut cached = Model::new();
+    cached.evaluate(&doc);
+    assert!(cached.results.iter().all(|r| r.error.is_none()), "{:?}", cached.results);
+
+    doc.set_param("dx", "40 mm", Some("mm"), None).unwrap();
+    cached.evaluate(&doc);
+
+    let mut cold = Model::new();
+    cold.no_cache = true;
+    cold.evaluate(&doc);
+    assert!(cold.results.iter().all(|r| r.error.is_none()), "{:?}", cold.results);
+
+    for (rc, rf) in cached.results.iter().zip(&cold.results) {
+        assert_eq!(rc.error, rf.error, "error mismatch on {}", rc.name);
+    }
+    assert_eq!(
+        cached.state().construct.iter().find(|c| c.feature == ax_named).map(|c| &c.geom),
+        cold.state().construct.iter().find(|c| c.feature == ax_named).map(|c| &c.geom),
+        "ConstructionAxis on named face must invalidate"
+    );
+    assert_eq!(
+        cached.state().construct.iter().find(|c| c.feature == ax_foreign).map(|c| &c.geom),
+        cold.state().construct.iter().find(|c| c.feature == ax_foreign).map(|c| &c.geom),
+        "ConstructionAxis on foreign construction point must invalidate"
+    );
+    assert_eq!(
+        cached.state().construct.iter().find(|c| c.feature == pt_named).map(|c| &c.geom),
+        cold.state().construct.iter().find(|c| c.feature == pt_named).map(|c| &c.geom),
+        "ConstructionPoint on named face must invalidate"
+    );
+    assert_eq!(
+        cached.state().construct.iter().find(|c| c.feature == pt_foreign).map(|c| &c.geom),
+        cold.state().construct.iter().find(|c| c.feature == pt_foreign).map(|c| &c.geom),
+        "ConstructionPoint in root referencing foreign point must invalidate"
+    );
+    let cached_bounds = solidcraft_geom::MeshGeom::bounds(&*cached.state().body("BodyB").unwrap().mesh());
+    let cold_bounds = solidcraft_geom::MeshGeom::bounds(&*cold.state().body("BodyB").unwrap().mesh());
+    assert!(
+        cached_bounds.min.dist(cold_bounds.min) < 1e-6 && cached_bounds.max.dist(cold_bounds.max) < 1e-6,
+        "Move rotate_about must invalidate: cached={cached_bounds:?} cold={cold_bounds:?}"
+    );
+    let cached_st = cached.state();
+    let cold_st = cold.state();
+    let cached_sk = cached_st.sketch(sk_links).unwrap();
+    let cold_sk = cold_st.sketch(sk_links).unwrap();
+    assert_eq!(cached_sk.sketch.curves.len(), cold_sk.sketch.curves.len());
+    for (cp, qp) in cached_sk.sketch.points.iter().zip(&cold_sk.sketch.points) {
+        assert!(solidcraft_geom::Vec2Geom::dist(cp.pos, qp.pos) < 1e-9, "linked sketch point mismatch: {:?} vs {:?}", cp.pos, qp.pos);
+    }
+    let _ = cap_id;
+}
+
+#[test]
+fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
+    let mut doc = Document::new("model cache & adopt");
+    let comp_a = doc.add_component(Some("A"), 0).unwrap();
+    let comp_b = doc.add_component(Some("B"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == comp_a).unwrap().id;
+    let occ_b = doc.occurrences.iter().find(|o| o.component == comp_b).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().base_transform = Some(IDENTITY);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().transform = rigid(Vec3::new(99.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    doc.add_user_param("dx", "25 mm", Some("mm"), None).unwrap();
+    doc.add_user_param("j_ang", "30 deg", Some("deg"), None).unwrap();
+
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    doc.assembly.joints.push(crate::joints::Joint {
+        id: 1,
+        name: "Rev".into(),
+        kind: crate::joints::JointKind::Revolute,
+        a: crate::joints::JointOrigin { occurrence: occ_a, ..origin.clone() },
+        b: crate::joints::JointOrigin { occurrence: occ_b, ..origin },
+        values: vec![0.0],
+        limits: vec![None],
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: None,
+    });
+
+    let plane_a = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "5 mm".into() },
+            },
+            Some("PlaneA"),
+        )
+        .unwrap();
+    doc.feature_mut(plane_a).unwrap().component = comp_a;
+
+    doc.add_feature(
+        FeatureKind::CapturePosition {
+            moves: vec![CapturedOccurrenceMove {
+                occurrence: occ_a,
+                space: MoveSpace::Local,
+                translate: ["dx".into(), "0".into(), "0".into()],
+                origin: None,
+                rotate_axis: None,
+                angle: None,
+                rotation: None,
+                path: None,
+            }],
+            joints: vec![CapturedJoint { joint: 1, values: vec![0.0], exprs: vec![Some("j_ang".into())] }],
+        },
+        None,
+    )
+    .unwrap();
+
+    // Downstream sketch in CompB projecting PlaneA (so changing dx moves the linked sketch geometry).
+    let mut sk = Sketch::new();
+    let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    sk.add_line_pts(p0, p1, None).unwrap();
+    sk.add_link(
+        solidcraft_sketch::LinkKind::Project,
+        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        &[solidcraft_sketch::LinkGeom::Line(Vec2::new(30.0, -5.0), Vec2::new(30.0, 5.0))],
+    )
+    .unwrap();
+    let sk_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some("SkB")).unwrap();
+    doc.feature_mut(sk_id).unwrap().component = comp_b;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert!(model.is_current(&doc), "Model::is_current must return true right after Model::evaluate");
+
+    // Save & adopt round-trip without recomputing.
+    let saved = model.saved(&doc).expect("Model::saved must succeed when base_transform != transform");
+    let mut adopted = Model::adopt(&doc, &saved).expect("Model::adopt must succeed");
+    assert_eq!(adopted.resolved_occurrences(), model.resolved_occurrences());
+    assert_eq!(adopted.resolved_joints(), model.resolved_joints());
+    assert!(adopted.is_current(&doc));
+    adopted.evaluate(&doc);
+    assert_eq!(adopted.last_recomputed, 0, "adopted model must not recompute");
+
+    // Changing joint kind invalidates CapturePosition cleanly.
+    let mut doc_slider = doc.clone();
+    doc_slider.assembly.joints[0].kind = crate::joints::JointKind::Slider;
+    model.evaluate(&doc_slider);
+    assert!(model.last_recomputed >= 1, "joint kind change must recompute CapturePosition, got {}", model.last_recomputed);
+    // Restore original Revolute doc for adopt_solved_sketches test.
+    model.evaluate(&doc);
+
+    // Mutate dx so the linked sketch re-solves, then adopt_solved_sketches.
+    doc.set_param("dx", "55 mm", Some("mm"), None).unwrap();
+    model.evaluate(&doc);
+    assert!(model.is_current(&doc));
+    assert_eq!(model.adopt_solved_sketches(&mut doc), 1);
+    assert!(model.is_current(&doc), "is_current must remain true after adopt_solved_sketches");
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 0, "evaluate after adopt_solved_sketches must not recompute");
+}
+
+#[test]
+fn capture_position_evaluate_shared_updates_resolved_occurrences_when_base_transform_changes() {
+    let mut doc = Document::new("evaluate_shared base_transform");
+    let comp = doc.add_component(Some("Part"), 0).unwrap();
+    let occ = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ).unwrap().base_transform = Some(IDENTITY);
+    let box_id = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: crate::point_expr(Vec3::ZERO),
+                length: "10 mm".into(),
+                width: "10 mm".into(),
+                height: "10 mm".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(box_id).unwrap().component = comp;
+
+    let doc1 = std::sync::Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc1));
+    assert!((model.resolved_occurrences()[&occ][3][0] - 0.0).abs() < 1e-9);
+
+    let mut doc2 = (*doc1).clone();
+    doc2.occurrences.iter_mut().find(|o| o.id == occ).unwrap().base_transform = Some(rigid(Vec3::new(99.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    let doc2 = std::sync::Arc::new(doc2);
+    assert!(model.evaluate_shared(&doc2), "evaluate_shared must not skip when has_capture_position_timeline is true");
+    assert!((model.resolved_occurrences()[&occ][3][0] - 99.0).abs() < 1e-9);
+}
+
+#[test]
+fn capture_position_hardening_joint_values_and_clipboard_remap() {
+    let mut doc = Document::new("hardening");
+    let comp = doc.add_component(Some("Part"), 0).unwrap();
+    let occ = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ).unwrap().base_transform = Some(IDENTITY);
+
+    let cap_id = doc
+        .add_feature(
+            FeatureKind::CapturePosition {
+                moves: vec![CapturedOccurrenceMove {
+                    occurrence: occ,
+                    space: MoveSpace::World,
+                    translate: ["1 mm".into(), "0".into(), "0".into()],
+                    origin: None,
+                    rotate_axis: None,
+                    angle: None,
+                    rotation: None,
+                    path: Some(vec![occ]),
+                }],
+                joints: vec![CapturedJoint { joint: 1, values: vec![0.5], exprs: Vec::new() }],
+            },
+            None,
+        )
+        .unwrap();
+
+    // format::decode rejects oversized values / exprs (> 64) and out-of-range values.
+    let json = doc.to_json();
+    let mut too_many_vals: serde_json::Value = serde_json::from_str(&json).unwrap();
+    too_many_vals["features"][0]["joints"][0]["values"] = serde_json::json!(vec![0.0; 65]);
+    assert!(Document::from_json(&too_many_vals.to_string()).is_err());
+
+    let mut too_many_exprs: serde_json::Value = serde_json::from_str(&json).unwrap();
+    too_many_exprs["features"][0]["joints"][0]["exprs"] = serde_json::json!(vec![Option::<String>::None; 65]);
+    assert!(Document::from_json(&too_many_exprs.to_string()).is_err());
+
+    let mut too_big_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    too_big_val["features"][0]["joints"][0]["values"] = serde_json::json!([1e10]);
+    assert!(Document::from_json(&too_big_val.to_string()).is_err());
+
+    // In-memory eval_captured_joint rejects NaN/out-of-range values even when exprs is empty.
+    let mut bad_doc = doc.clone();
+    if let FeatureKind::CapturePosition { joints, .. } = &mut bad_doc.feature_mut(cap_id).unwrap().kind {
+        joints[0].values = vec![f64::NAN];
+    }
+    let mut bad_model = Model::new();
+    bad_model.evaluate(&bad_doc);
+    assert!(bad_model.result(cap_id).and_then(|r| r.error.as_ref()).is_some());
+
+    // Feature::remap_clone remaps m.occurrence and m.path when occurrences map is populated.
+    let mut cloned = doc.feature(cap_id).unwrap().clone();
+    let mut occ_map = std::collections::BTreeMap::new();
+    occ_map.insert(occ, 777);
+    let source_roots = std::collections::BTreeSet::new();
+    let placements = crate::ClonePlacements { occurrences: &occ_map, source_roots: &source_roots, root_path: &[], doc: &doc, same_document: true };
+    cloned.remap_clone(&Default::default(), &Default::default(), &Default::default(), &Default::default(), Some(&placements)).unwrap();
+    if let FeatureKind::CapturePosition { moves, .. } = &cloned.kind {
+        assert_eq!(moves[0].occurrence, 777);
+        assert_eq!(moves[0].path.as_deref(), Some([777].as_slice()));
+    } else {
+        panic!("expected CapturePosition");
+    }
+}
+
+#[test]
+fn capture_position_moved_component_sketch_same_and_foreign_axis_links_match_cold_eval() {
+    let mut doc = Document::new("same and foreign axis link parity");
+    let comp_a = doc.add_component(Some("CompA"), 0).unwrap();
+    let comp_b = doc.add_component(Some("CompB"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == comp_a).unwrap().id;
+    let occ_b = doc.occurrences.iter().find(|o| o.component == comp_b).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().base_transform = Some(IDENTITY);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_b).unwrap().base_transform = Some(IDENTITY);
+    doc.add_user_param("dx", "10 mm", Some("mm"), None).unwrap();
+    doc.add_user_param("bx", "5 mm", Some("mm"), None).unwrap();
+    doc.add_user_param("by", "5 mm", Some("mm"), None).unwrap();
+
+    // CompB owns a ConstructionAxis at local x = 5 along Y.
+    let ax_b = doc
+        .add_feature(
+            FeatureKind::ConstructionAxis {
+                def: crate::construct::AxisDef::TwoPoints {
+                    a: crate::construct::GeoRef::Point { p: Vec3::new(5.0, 0.0, 0.0) },
+                    b: crate::construct::GeoRef::Point { p: Vec3::new(5.0, 10.0, 0.0) },
+                },
+            },
+            Some("AxB"),
+        )
+        .unwrap();
+    doc.feature_mut(ax_b).unwrap().component = comp_b;
+
+    doc.add_feature(
+        FeatureKind::CapturePosition {
+            moves: vec![
+                CapturedOccurrenceMove {
+                    occurrence: occ_a,
+                    space: MoveSpace::Local,
+                    translate: ["dx".into(), "0".into(), "0".into()],
+                    origin: None,
+                    rotate_axis: None,
+                    angle: None,
+                    rotation: None,
+                    path: None,
+                },
+                CapturedOccurrenceMove {
+                    occurrence: occ_b,
+                    space: MoveSpace::Local,
+                    translate: ["bx".into(), "by".into(), "0".into()],
+                    origin: None,
+                    rotate_axis: None,
+                    angle: None,
+                    rotation: None,
+                    path: None,
+                },
+            ],
+            joints: Vec::new(),
+        },
+        Some("MoveParts"),
+    )
+    .unwrap();
+
+    let make_sketch = |doc: &mut Document, link_source: solidcraft_sketch::LinkSource, name: &str| {
+        let mut sk = Sketch::new();
+        let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        sk.add_line_pts(p0, p1, None).unwrap();
+        sk.add_link(
+            solidcraft_sketch::LinkKind::Project,
+            link_source,
+            &[solidcraft_sketch::LinkGeom::Line(Vec2::new(0.0, -5.0), Vec2::new(0.0, 5.0))],
+        )
+        .unwrap();
+        let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some(name)).unwrap();
+        doc.feature_mut(id).unwrap().component = comp_b;
+        id
+    };
+
+    let sk_same_axis = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: "AxB".into() }, "SkSameAxis");
+    let sk_same_datum = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: format!("o:{occ_b}/origin/Y") }, "SkSameDatum");
+    let sk_foreign_datum = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: format!("o:{occ_a}/origin/Y") }, "SkForeignDatum");
+
+    let mut cached = Model::new();
+    cached.evaluate(&doc);
+    assert!(cached.results.iter().all(|r| r.error.is_none()), "{:?}", cached.results);
+
+    for (dx, bx, by, expected_foreign_x) in
+        [("10 mm", "5 mm", "5 mm", 5.0), ("40 mm", "35 mm", "35 mm", 5.0), ("55 mm", "10 mm", "20 mm", 45.0), ("10 mm", "5 mm", "5 mm", 5.0)]
+    {
+        doc.set_param("dx", dx, Some("mm"), None).unwrap();
+        doc.set_param("bx", bx, Some("mm"), None).unwrap();
+        doc.set_param("by", by, Some("mm"), None).unwrap();
+        cached.evaluate(&doc);
+        assert!(cached.is_current(&doc));
+
+        let mut cold = Model::new();
+        cold.no_cache = true;
+        cold.evaluate(&doc);
+        assert!(cold.results.iter().all(|r| r.error.is_none()), "{:?}", cold.results);
+
+        let cached_st = cached.state();
+        let cold_st = cold.state();
+        for (sk_id, expected_link_x) in [(sk_same_axis, 5.0), (sk_same_datum, 0.0), (sk_foreign_datum, expected_foreign_x)] {
+            let cs = cached_st.sketch(sk_id).unwrap();
+            let fs = cold_st.sketch(sk_id).unwrap();
+            assert_eq!(cs.sketch.points.len(), fs.sketch.points.len(), "point count mismatch on {sk_id}");
+            for (cp, fp) in cs.sketch.points.iter().zip(&fs.sketch.points) {
+                assert!(
+                    solidcraft_geom::Vec2Geom::dist(cp.pos, fp.pos) < 1e-9,
+                    "cache mismatch on sketch {sk_id} ({dx}, {bx}, {by}): cached={:?} cold={:?}",
+                    cp.pos,
+                    fp.pos
+                );
+            }
+            let link_id = &cs.sketch.links[0].id;
+            for &pi in &cs.sketch.link_points(link_id) {
+                let x = cs.sketch.points[pi].pos.x;
+                assert!((x - expected_link_x).abs() < 1e-9, "sketch {sk_id} expected x={expected_link_x}, got {x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn capture_position_nested_same_occurrence_reorder_local_vs_world_multi_instance() {
+    let mut doc = Document::new("nested same occ reorder");
+    let parent_comp = doc.add_component(Some("Parent"), 0).unwrap();
+    let child_comp = doc.add_component(Some("Child"), parent_comp).unwrap();
+    let occ_p1 = doc.occurrences.iter().find(|o| o.component == parent_comp).unwrap().id;
+    let occ_c = doc.occurrences.iter().find(|o| o.component == child_comp).unwrap().id;
+    let occ_p2 = doc.add_occurrence(parent_comp, 0, rigid(Vec3::new(0.0, 50.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0)).unwrap();
+
+    // Rotate occ_p1 +90 deg around Z; occ_p2 stays unrotated at (0, 50, 0); child starts at local (5, 0, 0).
+    let p1_rot = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
+    let c_base = rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_p1).unwrap().base_transform = Some(p1_rot);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_c).unwrap().base_transform = Some(c_base);
+
+    // CP1: World translation (+10, 0, 0) along occ_p1 path -> in occ_p1's +90Z frame, World +X = Local -Y.
+    let cp1 = doc
+        .add_feature(
+            FeatureKind::CapturePosition {
+                moves: vec![CapturedOccurrenceMove {
+                    occurrence: occ_c,
+                    space: MoveSpace::World,
+                    translate: ["10 mm".into(), "0".into(), "0".into()],
+                    origin: None,
+                    rotate_axis: None,
+                    angle: None,
+                    rotation: None,
+                    path: Some(vec![occ_p1, occ_c]),
+                }],
+                joints: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    // CP2: Local 90 deg rotation about Z around origin (0, 0, 0).
+    let cp2 = doc
+        .add_feature(
+            FeatureKind::CapturePosition {
+                moves: vec![CapturedOccurrenceMove {
+                    occurrence: occ_c,
+                    space: MoveSpace::Local,
+                    translate: ["0".into(), "0".into(), "0".into()],
+                    origin: Some(["0".into(), "0".into(), "0".into()]),
+                    rotate_axis: Some([0.0, 0.0, 1.0]),
+                    angle: Some("90 deg".into()),
+                    rotation: None,
+                    path: None,
+                }],
+                joints: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    // Order (CP1 -> CP2): local (5, 0, 0) + world (+10,0,0)->local (0,-10,0) = (5, -10, 0), then local rot90Z -> (10, 5, 0).
+    let t1 = model.resolved_occurrences()[&occ_c];
+    assert!((t1[3][0] - 10.0).abs() < 1e-6 && (t1[3][1] - 5.0).abs() < 1e-6, "order1 local={:?}", t1[3]);
+    let w1_p1 = mat_mul(&p1_rot, &t1);
+    assert!((w1_p1[3][0] + 5.0).abs() < 1e-6 && (w1_p1[3][1] - 10.0).abs() < 1e-6, "order1 world p1={:?}", w1_p1[3]);
+    let _ = occ_p2;
+
+    // Reorder (CP2 -> CP1): local (5, 0, 0) -> local rot90Z => (0, 5, 0), then world (+10,0,0)->local (0,-10,0) => (0, -5, 0).
+    let i1 = doc.feature_index(cp1).unwrap();
+    let i2 = doc.feature_index(cp2).unwrap();
+    doc.features.swap(i1, i2);
+    model.evaluate(&doc);
+    let t2 = model.resolved_occurrences()[&occ_c];
+    assert!(t2[3][0].abs() < 1e-6 && (t2[3][1] + 5.0).abs() < 1e-6, "order2 local={:?}", t2[3]);
+}
+
+#[test]
+fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joints() {
+    let mut doc = Document::new("#20644 multi-feature isolation");
+    let comp_a = doc.add_component(Some("CompA"), 0).unwrap();
+    let comp_b = doc.add_component(Some("CompB"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == comp_a).unwrap().id;
+    let occ_b = doc.occurrences.iter().find(|o| o.component == comp_b).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().grounded = true;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_b).unwrap().base_transform = Some(IDENTITY);
+
+    // BoxA at [0..10, 0..10, 0..10], BoxB at [20..30, 0..10, 0..10].
+    let box_a = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: crate::point_expr(Vec3::ZERO),
+                length: "10 mm".into(),
+                width: "10 mm".into(),
+                height: "10 mm".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BoxA"),
+        )
+        .unwrap();
+    doc.feature_mut(box_a).unwrap().component = comp_a;
+    doc.feature_mut(box_a).unwrap().body_names = vec!["BodyA".into()];
+
+    let box_b = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: crate::point_expr(Vec3::new(20.0, 0.0, 0.0)),
+                length: "10 mm".into(),
+                width: "10 mm".into(),
+                height: "10 mm".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BoxB"),
+        )
+        .unwrap();
+    doc.feature_mut(box_b).unwrap().component = comp_b;
+    doc.feature_mut(box_b).unwrap().body_names = vec!["BodyB".into()];
+
+    // Pre-capture ToObject Extrude in CompA up to BodyB's x=20 face (y=2..8, z=2..8, extruded +X from x=10 to x=20 -> length 10).
+    let mut sk = Sketch::new();
+    let p0 = sk.add_point(Vec2::new(2.0, 2.0), None).unwrap();
+    let p1 = sk.add_point(Vec2::new(8.0, 2.0), None).unwrap();
+    let p2 = sk.add_point(Vec2::new(8.0, 8.0), None).unwrap();
+    let p3 = sk.add_point(Vec2::new(2.0, 8.0), None).unwrap();
+    sk.add_line_pts(p0, p1, None).unwrap();
+    sk.add_line_pts(p1, p2, None).unwrap();
+    sk.add_line_pts(p2, p3, None).unwrap();
+    sk.add_line_pts(p3, p0, None).unwrap();
+    let sk_to = doc
+        .add_feature(
+            FeatureKind::Sketch {
+                plane: PlaneRef::Placed { origin: crate::point_expr(Vec3::new(10.0, 0.0, 0.0)), x_dir: Vec3::Y, y_dir: Vec3::Z },
+                sketch: sk,
+            },
+            Some("SkTo"),
+        )
+        .unwrap();
+    doc.feature_mut(sk_to).unwrap().component = comp_a;
+
+    let ext_to = doc
+        .add_feature(
+            FeatureKind::Extrude {
+                sketch: sk_to.into(),
+                profiles: ProfileSel::All,
+                extent: Extent {
+                    convention: crate::ExtrudeConvention::LegacyPerSide,
+                    distance: "1 mm".into(),
+                    direction: Direction::Positive,
+                    distance2: None,
+                    start_offset: None,
+                    symmetric_offset: false,
+                    through_all: false,
+                    through_all_to_corner: false,
+                    through_all_by_direction: false,
+                    second_follows_first: false,
+                    taper: None,
+                    taper2: None,
+                    corner: None,
+                    to: Some(crate::FacePick(Vec3::new(20.0, 5.0, 5.0))),
+                    to_offset: None,
+                    from: None,
+                    from_level: false,
+                    pick_clamped: false,
+                    from_curved_level: false,
+                    to_body_apart: true,
+                    through_all2: false,
+                    to2: None,
+                    to_offset2: None,
+                    picked_placements: Vec::new(),
+                    one_sided_direction: None,
+                    to_ref: None,
+                    from_ref: None,
+                    extend_to_face: false,
+                    to_snapped_face: false,
+                },
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                thin: None,
+            },
+            Some("ToObj"),
+        )
+        .unwrap();
+    doc.feature_mut(ext_to).unwrap().component = comp_a;
+    doc.feature_mut(ext_to).unwrap().body_names = vec!["BodyTo".into()];
+
+    // Pre-capture Mirror & Pattern of BodyB at pre-capture pose (YZ plane / +Y 20 mm).
+    let mirror_pre = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["BodyB".into()],
+                combine: false,
+                placements: vec![vec![occ_b]],
+            },
+            Some("MirrorPre"),
+        )
+        .unwrap();
+    doc.feature_mut(mirror_pre).unwrap().body_names = vec!["MirroredPre".into()];
+
+    let pattern_pre = doc
+        .add_feature(
+            FeatureKind::Pattern {
+                body_name_template: None,
+                body_name_start: None,
+                features: Vec::new(),
+                pattern: PatternKind::Rectangular {
+                    dir1: crate::points::Dir(Vec3::Y),
+                    count1: "2".into(),
+                    spacing1: "20 mm".into(),
+                    dir2: None,
+                    count2: None,
+                    spacing2: None,
+                    alignment: Default::default(),
+                    alignment2: Default::default(),
+                    reversed: false,
+                    reversed2: false,
+                    distance1: Default::default(),
+                    distance2: Default::default(),
+                    extent1: None,
+                    extent2: None,
+                    copy_at_end1: false,
+                    copy_at_end2: false,
+                    spacing_list1: Vec::new(),
+                    spacing_list2: Vec::new(),
+                },
+                bodies: vec!["BodyB".into()],
+                placements: vec![vec![occ_b]],
+                components: Vec::new(),
+                occurrences: Vec::new(),
+                join: false,
+            },
+            Some("PatternPre"),
+        )
+        .unwrap();
+    doc.feature_mut(pattern_pre).unwrap().body_names = vec!["PatPre1".into()];
+
+    // Pre-capture face-anchored ConstructionPlane on BodyB top face (z=10).
+    let plane_pre = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Face {
+                    plane: <Plane as solidcraft_geom::PlaneGeom>::new(Vec3::new(25.0, 5.0, 10.0), Vec3::X, Vec3::Y).unwrap(),
+                    at: Vec3::new(25.0, 5.0, 10.0),
+                    name: None,
+                    anchor: None,
+                },
+            },
+            Some("PlanePre"),
+        )
+        .unwrap();
+
+    // CapturePosition moves occ_b by (+10, 0, +15).
+    doc.add_feature(
+        FeatureKind::CapturePosition {
+            moves: vec![CapturedOccurrenceMove {
+                occurrence: occ_b,
+                space: MoveSpace::Local,
+                translate: ["10 mm".into(), "0".into(), "15 mm".into()],
+                origin: None,
+                rotate_axis: None,
+                angle: None,
+                rotation: None,
+                path: None,
+            }],
+            joints: Vec::new(),
+        },
+        Some("CaptureB"),
+    )
+    .unwrap();
+
+    // Also verify joint-driven occurrence #20644 isolation: CompJ joined via Slider to CompA with base_values=[0] -> captured=[20].
+    let comp_j = doc.add_component(Some("CompJ"), 0).unwrap();
+    let occ_j = doc.occurrences.iter().find(|o| o.component == comp_j).unwrap().id;
+    let box_j = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: crate::point_expr(Vec3::new(0.0, 40.0, 0.0)),
+                length: "10 mm".into(),
+                width: "10 mm".into(),
+                height: "10 mm".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BoxJ"),
+        )
+        .unwrap();
+    doc.feature_mut(box_j).unwrap().component = comp_j;
+    doc.feature_mut(box_j).unwrap().body_names = vec!["BodyJ".into()];
+
+    let j_origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    doc.assembly.joints.push(crate::joints::Joint {
+        id: 88,
+        name: "SlideJ".into(),
+        kind: crate::joints::JointKind::Slider,
+        a: crate::joints::JointOrigin {
+            occurrence: occ_a,
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            ..j_origin.clone()
+        },
+        b: crate::joints::JointOrigin {
+            occurrence: occ_j,
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            ..j_origin
+        },
+        values: vec![20.0],
+        limits: vec![None],
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: Some(vec![20.0]),
+        base_values: Some(vec![0.0]),
+        base_exprs: Vec::new(),
+        constraint: None,
+    });
+    // Pre-capture feature in timeline (at index before CaptureJ) reading BodyJ's position via ConstructionPlane.
+    let plane_j_pre = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Face {
+                    plane: <Plane as solidcraft_geom::PlaneGeom>::new(Vec3::new(5.0, 45.0, 10.0), Vec3::X, Vec3::Y).unwrap(),
+                    at: Vec3::new(5.0, 45.0, 10.0),
+                    name: None,
+                    anchor: None,
+                },
+            },
+            Some("PlaneJPre"),
+        )
+        .unwrap();
+    let cap_j = doc
+        .add_feature(
+            FeatureKind::CapturePosition { moves: Vec::new(), joints: vec![CapturedJoint { joint: 88, values: vec![20.0], exprs: Vec::new() }] },
+            Some("CaptureJ"),
+        )
+        .unwrap();
+    let _ = (occ_a, cap_j);
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    // Pre-capture ToObject stayed at x=[10..20] (volume 360), Mirror stayed at [-30..-20], Pattern stayed at [20..30], PlanePre stayed at z=10, PlaneJPre stayed at z=10.
+    let to_vol = solidcraft_kernel::measure(&model.state().body("BodyTo").unwrap().body).unwrap().volume;
+    assert!((to_vol - 360.0).abs() < 1e-4, "ToObject leaked post-capture pose: {to_vol}");
+    let mir_bounds = solidcraft_kernel::measure(&model.state().body("MirroredPre").unwrap().body).unwrap().bbox;
+    assert!((mir_bounds.min.x + 30.0).abs() < 1e-4 && (mir_bounds.max.x + 20.0).abs() < 1e-4, "{mir_bounds:?}");
+    let pat_bounds = solidcraft_kernel::measure(&model.state().body("PatPre1").unwrap().body).unwrap().bbox;
+    assert!((pat_bounds.min.x - 20.0).abs() < 1e-4 && (pat_bounds.min.y - 20.0).abs() < 1e-4, "{pat_bounds:?}");
+    let plane_z = model
+        .state()
+        .construct
+        .iter()
+        .find_map(|c| {
+            (c.feature == plane_pre).then_some(&c.geom).and_then(|g| match g {
+                crate::construct::ConstructGeom::Plane(p) => Some(p.origin.z),
+                _ => None,
+            })
+        })
+        .unwrap();
+    assert!((plane_z - 10.0).abs() < 1e-6, "PlanePre z leaked: {plane_z}");
+    let plane_j_z = model
+        .state()
+        .construct
+        .iter()
+        .find_map(|c| {
+            (c.feature == plane_j_pre).then_some(&c.geom).and_then(|g| match g {
+                crate::construct::ConstructGeom::Plane(p) => Some(p.origin.z),
+                _ => None,
+            })
+        })
+        .unwrap();
+    assert!((plane_j_z - 10.0).abs() < 1e-6, "PlaneJPre z leaked: {plane_j_z}");
+    assert!((model.resolved_occurrences()[&occ_j][3][2] - 20.0).abs() < 1e-6);
+}
+
+#[test]
+fn capture_position_hostile_format_decode_bounds_rejected() {
+    let mut doc = Document::new("hostile bounds");
+    let comp = doc.add_component(Some("Part"), 0).unwrap();
+    let occ = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ).unwrap().base_transform = Some(IDENTITY);
+    doc.assembly.joints.push(crate::joints::Joint {
+        id: 1,
+        name: "J1".into(),
+        kind: crate::joints::JointKind::Slider,
+        a: crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        b: crate::joints::JointOrigin::new(occ, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        values: vec![0.0],
+        limits: vec![None],
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: Some(vec![0.0]),
+        base_exprs: Vec::new(),
+        constraint: None,
+    });
+    doc.add_feature(
+        FeatureKind::CapturePosition {
+            moves: vec![CapturedOccurrenceMove {
+                occurrence: occ,
+                space: MoveSpace::World,
+                translate: ["1 mm".into(), "0".into(), "0".into()],
+                origin: None,
+                rotate_axis: Some([0.0, 0.0, 1.0]),
+                angle: None,
+                rotation: None,
+                path: Some(vec![occ]),
+            }],
+            joints: vec![CapturedJoint { joint: 1, values: vec![0.5], exprs: Vec::new() }],
+        },
+        None,
+    )
+    .unwrap();
+    let base: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+
+    // 1. path.len() > MAX_PLACEMENT_DEPTH + 1
+    let mut bad_path = base.clone();
+    bad_path["features"][0]["moves"][0]["path"] = serde_json::json!(vec![occ; crate::MAX_PLACEMENT_DEPTH + 2]);
+    assert!(Document::from_json(&bad_path.to_string()).is_err());
+
+    // 2. moves.len() > MAX_PLACEMENTS and joints.len() > MAX_PLACEMENTS
+    let mut too_many_moves = base.clone();
+    let mv = too_many_moves["features"][0]["moves"][0].clone();
+    too_many_moves["features"][0]["moves"] = serde_json::Value::Array(vec![mv; crate::MAX_PLACEMENTS + 1]);
+    assert!(Document::from_json(&too_many_moves.to_string()).is_err());
+
+    let mut too_many_joints = base.clone();
+    let cj = too_many_joints["features"][0]["joints"][0].clone();
+    too_many_joints["features"][0]["joints"] = serde_json::Value::Array(vec![cj; crate::MAX_PLACEMENTS + 1]);
+    assert!(Document::from_json(&too_many_joints.to_string()).is_err());
+
+    // 3. j.base_values.len() > 64, j.base_exprs.len() > 64, out-of-range j.base_values
+    let mut bad_base_vals = base.clone();
+    bad_base_vals["assembly"]["joints"][0]["base_values"] = serde_json::json!(vec![0.0; 65]);
+    assert!(Document::from_json(&bad_base_vals.to_string()).is_err());
+
+    let mut bad_base_exprs = base.clone();
+    bad_base_exprs["assembly"]["joints"][0]["base_exprs"] = serde_json::json!(vec!["0 mm"; 65]);
+    assert!(Document::from_json(&bad_base_exprs.to_string()).is_err());
+
+    let mut huge_base_val = base.clone();
+    huge_base_val["assembly"]["joints"][0]["base_values"] = serde_json::json!([1e10]);
+    assert!(Document::from_json(&huge_base_val.to_string()).is_err());
+
+    // 4. Non-rigid rotation in CapturePosition move
+    let mut bad_rot = base.clone();
+    bad_rot["features"][0]["moves"][0]["rotation"] =
+        serde_json::json!([[2.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    assert!(Document::from_json(&bad_rot.to_string()).is_err());
 }
 
 /// An extrude with a start offset names its parallel caps top#1 (lower) and top#2 (upper),
@@ -3324,16 +6102,28 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         start_offset: Some("4".into()),
                         symmetric_offset: false,
                         through_all: false,
+                        through_all_to_corner: false,
+                        through_all_by_direction: false,
                         second_follows_first: false,
                         taper: None,
+                        taper2: None,
                         corner: Default::default(),
                         to: None,
                         to_offset: None,
                         from: None,
                         to_body_apart: false,
+                        through_all2: false,
+                        to2: None,
+                        to_offset2: None,
                         from_level: false,
+                        pick_clamped: false,
+                        from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
+                        to_ref: None,
+                        from_ref: None,
+                        extend_to_face: false,
+                        to_snapped_face: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -3392,4 +6182,683 @@ fn asymmetric_profile_and_old_designs_preserve_face_names() {
     for (i, name) in names.iter().enumerate() {
         assert!(!name.is_empty(), "face {i} has valid name");
     }
+}
+
+/// [`SharedRecords`] serialises identically to raw [`solidcraft_kernel::ImportRecords`],
+/// short-circuits [`PartialEq`] on [`std::sync::Arc::ptr_eq`], and produces the exact same
+/// SHA-256 payload digest as [`crate::config::payload_digest`] on [`solidcraft_kernel::records_text`].
+#[test]
+fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
+    let body = solidcraft_kernel::RecordBody {
+        name: "Tri".into(),
+        path: vec!["Root".into(), "Tri".into()],
+        instance: Some("Tri:1".into()),
+        color: Some([0.25, 0.5, 0.75]),
+        paint: None,
+        hidden: false,
+        placement: None,
+        brep: None,
+        face_origin: Vec::new(),
+        mesh: Some(solidcraft_kernel::RecordMesh {
+            positions: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+            triangles: vec![[0, 1, 2]],
+        }),
+        copy_of: None,
+        sheet: false,
+    };
+    let raw = solidcraft_kernel::ImportRecords::new(vec![body.clone()], Vec::new(), vec!["note".into()], "FreeCAD".into());
+    let shared = SharedRecords::new(raw.clone());
+
+    // Streaming SHA-256 matches `config::payload_digest(&records_text(&raw))` bit-for-bit.
+    let text = solidcraft_kernel::records_text(&raw).unwrap();
+    assert_eq!(shared.digest().unwrap().sha256, crate::config::payload_digest(&text));
+
+    // Wire format inside `FeatureKind::Import` is identical to raw `ImportRecords` JSON.
+    let kind = FeatureKind::Import {
+        file: "tri.FCStd".into(),
+        step: "".into(),
+        components: Vec::new(),
+        skip: Vec::new(),
+        records: Some(shared.clone()),
+        body_index: None,
+    };
+    let encoded = serde_json::to_value(&kind).unwrap();
+    assert_eq!(encoded["records"], serde_json::to_value(&raw).unwrap());
+    let decoded: FeatureKind = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, kind);
+
+    // `Document` equality short-circuits via `SharedRecords` `Arc::ptr_eq`, even with NaN data.
+    let mut nan_body = body;
+    nan_body.mesh =
+        Some(solidcraft_kernel::RecordMesh { positions: vec![[f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], triangles: vec![[0, 1, 2]] });
+    let nan_raw = solidcraft_kernel::ImportRecords::new(vec![nan_body], Vec::new(), Vec::new(), String::new());
+    let mut doc = Document::new("NaN records");
+    doc.add_feature(
+        FeatureKind::Import {
+            file: "nan.FCStd".into(),
+            step: "".into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: Some(SharedRecords::new(nan_raw.clone())),
+            body_index: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(doc, doc.clone(), "cloning shares the Arc so Document::eq short-circuits");
+
+    let mut separate = doc.clone();
+    if let FeatureKind::Import { records, .. } = &mut separate.features[0].kind {
+        *records = Some(SharedRecords::new(nan_raw));
+    }
+    assert_ne!(doc, separate, "distinct Arcs fall back to value comparison where NaN != NaN");
+}
+
+/// [`Document::painted`] and [`Document::painted_for_link`] resolve body colours, opacities,
+/// look names, imported face paints and authored face overrides identically to per-body lookups
+/// across root and child components.
+#[test]
+fn painted_with_faces_matches_per_body_appearance_resolution() {
+    use crate::appearance::{FaceLook, Look};
+
+    let mut doc = Document::new("Painted");
+    let comp_a = doc.add_component(Some("CompA"), 0).unwrap();
+    let comp_b = doc.add_component(Some("CompB"), 0).unwrap();
+
+    let add_box = |doc: &mut Document, comp: u64, x: f64| {
+        let kind: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "box",
+            "corner": [x, 0.0, 0.0],
+            "length": "10",
+            "width": "10",
+            "height": "10",
+            "operation": "new_body"
+        }))
+        .unwrap();
+        let id = doc.add_feature(kind, None).unwrap();
+        doc.feature_mut(id).unwrap().component = comp;
+    };
+
+    add_box(&mut doc, 0, 0.0);
+    add_box(&mut doc, comp_a, 20.0);
+    add_box(&mut doc, comp_b, 40.0);
+    add_box(&mut doc, 0, 60.0);
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let mut state = (*model.state()).clone();
+    assert_eq!(state.bodies.len(), 4);
+
+    let name0 = state.bodies[0].name.clone();
+    let name1 = state.bodies[1].name.clone();
+    let name2 = state.bodies[2].name.clone();
+    let name3 = state.bodies[3].name.clone();
+
+    // Give body 3 imported colour + face paint so both authored and imported paths are exercised.
+    let imported_paint = solidcraft_kernel::Paint {
+        opacity: 0.65,
+        faces: vec![
+            solidcraft_kernel::FacePaint { face: 0, color: [0.1, 0.2, 0.3], opacity: 0.9, name: Some("ImpFace0".into()) },
+            solidcraft_kernel::FacePaint { face: 1, color: [0.4, 0.5, 0.6], opacity: 0.8, name: None },
+        ],
+        name: Some("ImpBody".into()),
+        layer: None,
+    };
+    state.bodies[3].body = state.bodies[3].body.clone().with_color(Some([0.2, 0.3, 0.4])).with_paint(Some(imported_paint));
+
+    // Body 0: explicit body look + two overrides on face 0 (later wins) + one on face 1.
+    doc.appearances.bodies.insert(name0.clone(), Look::custom([10, 20, 30], 0.8));
+    // Component A (owns body 1): named component look.
+    doc.appearances.components.insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None });
+    // Body 2 (in comp_b): physical material fallback.
+    doc.materials.insert(name2.clone(), "Copper".into());
+
+    let f0_names = crate::naming::face_names(&state.bodies[0]);
+    let f0_pts = state.bodies[0].body.faces(0.01).unwrap();
+    let f1_names = crate::naming::face_names(&state.bodies[1]);
+    let f1_pts = state.bodies[1].body.faces(0.01).unwrap();
+    let f3_names = crate::naming::face_names(&state.bodies[3]);
+    let f3_pts = state.bodies[3].body.faces(0.01).unwrap();
+
+    doc.appearances.faces.push(FaceLook {
+        body: name0.clone(),
+        point: f0_pts[0].centroid,
+        look: Look::custom([255, 0, 0], 1.0),
+        name: Some(f0_names[0].clone()),
+        strict_name: false,
+        certificate: None,
+    });
+    doc.appearances.faces.push(FaceLook {
+        body: name0.clone(),
+        point: f0_pts[1].centroid,
+        look: Look::custom([0, 255, 0], 0.7),
+        name: Some(f0_names[1].clone()),
+        strict_name: false,
+        certificate: None,
+    });
+    // Overwrite face 0 on body 0 with a later override to verify last-write-wins ordering.
+    doc.appearances.faces.push(FaceLook {
+        body: name0.clone(),
+        point: f0_pts[0].centroid,
+        look: Look::custom([0, 0, 255], 0.5),
+        name: Some(f0_names[0].clone()),
+        strict_name: false,
+        certificate: None,
+    });
+    doc.appearances.faces.push(FaceLook {
+        body: name1.clone(),
+        point: f1_pts[0].centroid,
+        look: Look::custom([200, 100, 50], 1.0),
+        name: Some(f1_names[0].clone()),
+        strict_name: false,
+        certificate: None,
+    });
+    doc.appearances.faces.push(FaceLook {
+        body: name3.clone(),
+        point: f3_pts[0].centroid,
+        look: Look::custom([250, 240, 10], 0.4),
+        name: Some(f3_names[0].clone()),
+        strict_name: false,
+        certificate: None,
+    });
+
+    for authored in [true, false] {
+        let out = if authored { doc.painted(&state) } else { doc.painted_for_link(&state) };
+        assert_eq!(out.bodies.len(), state.bodies.len());
+        for (orig, got) in state.bodies.iter().zip(&out.bodies) {
+            let expected_color = doc.body_color(orig);
+            let expected_face_colors = if authored { doc.face_colors(orig) } else { doc.imported_face_colors(orig) };
+            let expected_faces: Vec<solidcraft_kernel::FacePaint> = expected_face_colors
+                .into_iter()
+                .map(|(face, l)| solidcraft_kernel::FacePaint { face, color: l.rgb(), opacity: l.opacity as f32, name: l.file_name() })
+                .collect();
+            let expected_opacity = doc.model_body_opacity(orig) as f32;
+            let expected_name = expected_color.and_then(|_| doc.model_display_look(orig)).and_then(|l| l.file_name());
+            let expected_layer = doc.model_body_folder(orig);
+            let expected_paint =
+                solidcraft_kernel::Paint { opacity: expected_opacity, faces: expected_faces, name: expected_name, layer: expected_layer };
+            assert_eq!(got.body.color(), expected_color, "body {} (authored={authored})", orig.name);
+            assert_eq!(got.body.paint(), Some(&expected_paint), "body {} paint (authored={authored})", orig.name);
+        }
+    }
+
+    // Sanity-check precedence and authored-vs-link behaviour directly.
+    let painted = doc.painted(&state);
+    let linked = doc.painted_for_link(&state);
+    let b0_faces = &painted.bodies[0].body.paint().unwrap().faces;
+    assert_eq!(b0_faces.len(), 2);
+    assert_eq!(b0_faces.iter().find(|f| f.face == 0).unwrap().color, [0.0, 0.0, 1.0]);
+    assert_eq!(painted.bodies[1].body.paint().unwrap().name.as_deref(), Some("Aluminum - Satin"));
+    assert!(painted.bodies[2].body.color().is_some());
+    assert_eq!(painted.bodies[3].body.paint().unwrap().faces.iter().find(|f| f.face == 0).unwrap().color, Look::custom([250, 240, 10], 0.4).rgb());
+    assert_eq!(
+        linked.bodies[3].body.paint().unwrap().faces.iter().find(|f| f.face == 0).unwrap().color,
+        Look::imported([26, 51, 77], 0.9, Some("ImpFace0")).rgb()
+    );
+}
+
+/// #14426: a named driven sketch dimension is exposed as a read-only parameter to downstream
+/// features and parameters, recomputes downstream geometry when the driving sketch changes, and
+/// participates in incremental caching and `.sc` JSON serialization.
+#[test]
+fn driven_dimension_parameter_drives_downstream_feature_and_recomputes_on_geometry_change() {
+    let (mut doc, s) = plate_doc();
+    let cid = {
+        let sk = doc.sketch_mut(s).unwrap();
+        let p0 = match sk.curves[0].kind {
+            solidcraft_sketch::CurveKind::Line { a, .. } => a,
+            _ => panic!("expected first rectangle side to be a line"),
+        };
+        let p2 = match sk.curves[1].kind {
+            solidcraft_sketch::CurveKind::Line { b, .. } => b,
+            _ => panic!("expected second rectangle side to be a line"),
+        };
+        let cid = sk.add_constraint(ConstraintKind::Distance { p: p0, q: p2, value: 50.0 }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
+            c.driven = true;
+        }
+        cid
+    };
+    doc.set_driven_dimension_param(s, &cid, Some("diag")).unwrap();
+    doc.set_param("half_diag", "diag / 2", Some("mm"), None).unwrap();
+    let extrude_id = doc.features[1].id;
+    if let FeatureKind::Extrude { extent, .. } = &mut doc.feature_mut(extrude_id).unwrap().kind {
+        extent.distance = "half_diag".into();
+    }
+
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    assert!(m.is_current(&doc));
+    assert!((m.state().driven_params().get("diag").unwrap().v - 50.0).abs() < 1e-6);
+    assert!(rel(measure(&m.state().bodies[0].body).unwrap().volume, 40.0 * 30.0 * 25.0) < 1e-6);
+
+    // Unchanged document reuses every cached result.
+    m.evaluate(&doc);
+    assert_eq!((m.last_recomputed, m.last_restored), (0, 0));
+
+    // Changing upstream `width` updates `diag` and forces the downstream extrude to recompute.
+    doc.set_param("width", "60 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    assert!(m.is_current(&doc));
+    assert_eq!(m.last_recomputed, 2);
+    let expected_diag = (60.0_f64.powi(2) + 30.0_f64.powi(2)).sqrt();
+    assert!((m.state().driven_params().get("diag").unwrap().v - expected_diag).abs() < 1e-6);
+    assert!(rel(measure(&m.state().bodies[0].body).unwrap().volume, 60.0 * 30.0 * (expected_diag / 2.0)) < 1e-6);
+
+    // Reverting `width` restores both features cleanly from the cache.
+    doc.set_param("width", "40 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert_eq!((m.last_recomputed, m.last_restored), (0, 2));
+    assert!(rel(measure(&m.state().bodies[0].body).unwrap().volume, 40.0 * 30.0 * 25.0) < 1e-6);
+
+    // Serialization preserves `driven_param`, and legacy JSON without `driven_param` still loads.
+    let json = doc.to_json();
+    assert!(json.contains("\"driven_param\":\"diag\"") || json.contains("\"driven_param\": \"diag\""));
+    let reopened = Document::from_json(&json).unwrap();
+    assert!(reopened.is_driven_param("diag"));
+    let mut legacy_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    fn strip_driven_param(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(map) => {
+                map.remove("driven_param");
+                for child in map.values_mut() {
+                    strip_driven_param(child);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    strip_driven_param(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    strip_driven_param(&mut legacy_val);
+    let legacy = serde_json::to_string(&legacy_val).unwrap();
+    let legacy_doc = Document::from_json(&legacy).unwrap();
+    assert!(!legacy_doc.is_driven_param("diag"));
+}
+
+/// #14426: driven dimension parameters are strictly read-only and cannot be referenced by the
+/// sketch that defines them or by any feature earlier in the timeline.
+#[test]
+fn driven_dimension_parameter_rejects_self_and_forward_references_and_edits() {
+    let (mut doc, s1) = plate_doc();
+    let cid = {
+        let sk = doc.sketch_mut(s1).unwrap();
+        let p0 = match sk.curves[0].kind {
+            solidcraft_sketch::CurveKind::Line { a, .. } => a,
+            _ => panic!("expected line"),
+        };
+        let p2 = match sk.curves[1].kind {
+            solidcraft_sketch::CurveKind::Line { b, .. } => b,
+            _ => panic!("expected line"),
+        };
+        let cid = sk.add_constraint(ConstraintKind::Distance { p: p0, q: p2, value: 50.0 }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
+            c.driven = true;
+        }
+        cid
+    };
+    doc.set_driven_dimension_param(s1, &cid, Some("diag")).unwrap();
+
+    // Read-only protection across every mutation entry point.
+    assert!(doc.set_param("diag", "10 mm", None, None).unwrap_err().to_string().contains("read-only"));
+    assert!(doc.change_param("diag", "10 mm", None, None).unwrap_err().to_string().contains("read-only"));
+    assert!(doc.change_params_atomic(&[("diag".into(), "10 mm".into())]).unwrap_err().to_string().contains("read-only"));
+    assert!(doc.remove_param("diag").unwrap_err().to_string().contains("driven dimension"));
+    assert!(doc.import_params(r#"[{"name":"diag","expression":"10 mm","unit":"mm"}]"#).unwrap_err().to_string().contains("read-only"));
+
+    // Self-reference through `width` (which drives `Sketch1`) is rejected before commit.
+    let self_err = doc.set_param("width", "diag", None, None).unwrap_err().to_string();
+    assert!(self_err.contains("circular reference"), "{self_err}");
+
+    // Even if a saved file bypasses authoring checks, evaluation fails cleanly without looping.
+    let mut bad_self = doc.clone();
+    if let Some(p) = bad_self.params.iter_mut().find(|p| p.name == "width") {
+        p.expr = "diag".into();
+    }
+    let mut m = Model::new();
+    m.evaluate(&bad_self);
+    let s1_err = m.result(s1).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(s1_err.contains("circular reference"), "{s1_err}");
+
+    // Add a later sketch `Sketch2` exposing `late_dim`, then test forward-reference rejection.
+    let mut sk2 = Sketch::new();
+    let a = sk2.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let b = sk2.add_point(Vec2::new(25.0, 0.0), None).unwrap();
+    let l = sk2.add_line_pts(a, b, None).unwrap();
+    let c2 = sk2.add_constraint(ConstraintKind::Length { l, value: 25.0 }, None).unwrap();
+    if let Some(c) = sk2.constraints.iter_mut().find(|c| c.id == c2) {
+        c.driven = true;
+    }
+    let s2 = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk2 }, None).unwrap();
+    doc.set_driven_dimension_param(s2, &c2, Some("late_dim")).unwrap();
+
+    let fwd_err = doc.set_param("width", "late_dim", None, None).unwrap_err().to_string();
+    assert!(fwd_err.contains("forward reference"), "{fwd_err}");
+
+    let mut bad_fwd = doc.clone();
+    let extrude_id = bad_fwd.features[1].id;
+    if let FeatureKind::Extrude { extent, .. } = &mut bad_fwd.feature_mut(extrude_id).unwrap().kind {
+        extent.distance = "late_dim".into();
+    }
+    let mut m2 = Model::new();
+    m2.evaluate(&bad_fwd);
+    let ext_err = m2.result(extrude_id).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(ext_err.contains("forward reference"), "{ext_err}");
+}
+
+/// #11138, #9913: a dimension of the sketch that defines a driven dimension may use it, when it
+/// doesn't move what the driven dimension measures: the sketch settles on the value measured in
+/// the same rebuild. One that moves it would depend on itself: refused as a circular reference.
+#[test]
+fn driven_dimension_parameter_drives_another_dimension_of_its_own_sketch() {
+    let (mut doc, s) = plate_doc();
+    let (cid, slot) = {
+        let sk = doc.sketch_mut(s).unwrap();
+        let (p0, p2) = match (&sk.curves[0].kind, &sk.curves[1].kind) {
+            (solidcraft_sketch::CurveKind::Line { a, .. }, solidcraft_sketch::CurveKind::Line { b, .. }) => (*a, *b),
+            _ => panic!("expected the rectangle's lines"),
+        };
+        let cid = sk.add_constraint(ConstraintKind::Distance { p: p0, q: p2, value: 50.0 }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
+            c.driven = true;
+        }
+        // A line apart from the rectangle.
+        let a = sk.add_point(Vec2::new(60.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(70.0, 0.0), None).unwrap();
+        (cid, sk.add_line_pts(a, b, None).unwrap())
+    };
+    doc.set_driven_dimension_param(s, &cid, Some("diag")).unwrap();
+    let half = doc.new_model_param("diag / 2", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: slot, value: 10.0 }, Some(half.clone())).unwrap();
+    doc.check_driven_timeline().unwrap();
+    let length = |m: &Model| {
+        let state = m.state();
+        let sk = &state.sketch(s).unwrap().sketch;
+        sk.constraints.iter().find(|c| c.param.as_deref() == Some(half.as_str())).and_then(|c| c.kind.value()).unwrap()
+    };
+
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    assert!((length(&m) - 25.0).abs() < 1e-6, "{}", length(&m));
+    m.evaluate(&doc);
+    assert_eq!((m.last_recomputed, m.last_restored), (0, 0), "nothing changed, nothing is built again");
+
+    // A wider plate: the diagonal and the line follow in one rebuild.
+    doc.set_param("width", "60 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    let diag = (60.0_f64.powi(2) + 30.0_f64.powi(2)).sqrt();
+    assert!((length(&m) - diag / 2.0).abs() < 1e-6, "{} != {}", length(&m), diag / 2.0);
+
+    // Saved and opened again, it builds the same.
+    let reopened = Document::from_json(&doc.to_json()).unwrap();
+    let mut m2 = Model::new();
+    m2.evaluate(&reopened);
+    assert!((length(&m2) - diag / 2.0).abs() < 1e-6, "{}", length(&m2));
+
+    // The rectangle's height from the diagonal would depend on itself: refused, and a saved file
+    // that does it fails cleanly instead of looping.
+    let height = doc
+        .sketch(s)
+        .unwrap()
+        .constraints
+        .iter()
+        .find(|c| matches!(c.kind, ConstraintKind::Length { value, .. } if (value - 30.0).abs() < 1e-9))
+        .and_then(|c| c.param.clone())
+        .unwrap();
+    let e = doc.change_param(&height, "diag * 0.5", None, None).unwrap_err().to_string();
+    assert!(e.contains("circular reference"), "{e}");
+    let mut bad = doc.clone();
+    if let Some(p) = bad.params.iter_mut().find(|p| p.name == height) {
+        p.expr = "diag * 0.5".into();
+    }
+    let mut m3 = Model::new();
+    m3.evaluate(&bad);
+    let e = m3.result(s).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(e.contains("circular reference"), "{e}");
+}
+
+/// #18815: a design with a failing feature still keeps a partial model cache for all valid
+/// upstream and independent features; reopening adopts those cached states, re-evaluates only
+/// the failing feature (`last_recomputed == 1`), and reproduces the exact error and final state.
+#[test]
+fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() {
+    // Case 1: valid upstream -> failing middle feature -> valid independent downstream feature.
+    let mut doc = Document::new("Partial cache");
+    let upstream = boxed(&mut doc, 0, "Upstream", 0.0, &["UpstreamBody"]);
+    add_in(
+        &mut doc,
+        0,
+        "Broken",
+        serde_json::json!({
+            "type": "box",
+            "corner": [50.0, 0.0, 0.0],
+            "length": "0",
+            "width": "10",
+            "height": "10",
+            "operation": "new_body",
+        }),
+    );
+    let broken = doc.find_feature("Broken").unwrap().id;
+    let downstream = boxed(&mut doc, 0, "Downstream", 100.0, &["DownstreamBody"]);
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.result(upstream).unwrap().error.is_none());
+    assert!(model.result(broken).unwrap().error.is_some(), "Broken must fail evaluation");
+    assert!(model.result(downstream).unwrap().error.is_none());
+    assert_eq!(model.state().bodies.len(), 2);
+
+    let saved = model.saved(&doc).expect("valid features keep a partial model cache");
+    let features = saved.records["features"].as_array().unwrap();
+    assert!(features[0].get("state").is_some() && features[0].get("errored").is_none());
+    assert!(features[1].get("state").is_none() && features[1].get("errored") == Some(&serde_json::json!(true)));
+    assert!(features[2].get("state").is_some() && features[2].get("errored").is_none());
+    assert_eq!(saved.final_state().unwrap().bodies.len(), 2);
+
+    // Thinning also works on a partial cache that carries an errored feature.
+    let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1024)]).collect();
+    let (thinned, _, _) = saved.thinned(&pieces, 0).expect("thinning a partial cache succeeds");
+    assert_eq!(thinned.final_state().unwrap().bodies.len(), 2);
+
+    let adopted = Model::adopt(&doc, &saved).expect("partial cache adopts cleanly");
+    assert_eq!(adopted.last_recomputed, 1, "only the failing feature is re-evaluated on open");
+    assert_eq!(adopted.result(upstream).unwrap().ms, model.result(upstream).unwrap().ms);
+    assert_eq!(adopted.result(downstream).unwrap().ms, model.result(downstream).unwrap().ms);
+    assert_eq!(adopted.result(broken).unwrap().error, model.result(broken).unwrap().error);
+    same_as_opened(&adopted, &doc, "partial cache around a failing middle feature");
+
+    // Case 2: failing feature is the last feature in the timeline.
+    let mut tail_doc = Document::new("Tail error");
+    let base = boxed(&mut tail_doc, 0, "Base", 0.0, &["BaseBody"]);
+    add_in(
+        &mut tail_doc,
+        0,
+        "TailBroken",
+        serde_json::json!({
+            "type": "box",
+            "corner": [50.0, 0.0, 0.0],
+            "length": "0",
+            "width": "10",
+            "height": "10",
+            "operation": "new_body",
+        }),
+    );
+    let tail_broken = tail_doc.find_feature("TailBroken").unwrap().id;
+    let mut tail_model = Model::new();
+    tail_model.evaluate(&tail_doc);
+    let tail_saved = tail_model.saved(&tail_doc).expect("valid upstream feature keeps a partial cache");
+    assert_eq!(tail_saved.final_state().unwrap().bodies.len(), 1);
+    let tail_pieces: Vec<Vec<(usize, usize)>> = (0..tail_saved.bodies.len()).map(|i| vec![(i, 1024)]).collect();
+    let (tail_thin, _, _) = tail_saved.thinned(&tail_pieces, 0).expect("thinning a tail-error partial cache succeeds");
+    assert_eq!(tail_thin.final_state().unwrap().bodies.len(), 1);
+    let tail_adopted = Model::adopt(&tail_doc, &tail_saved).expect("tail-error partial cache adopts cleanly");
+    assert_eq!(tail_adopted.last_recomputed, 1, "only the failing tail feature is re-evaluated");
+    assert_eq!(tail_adopted.result(base).unwrap().ms, tail_model.result(base).unwrap().ms);
+    assert_eq!(tail_adopted.result(tail_broken).unwrap().error, tail_model.result(tail_broken).unwrap().error);
+    same_as_opened(&tail_adopted, &tail_doc, "partial cache before a failing tail feature");
+
+    // Case 3: when every non-skipped feature fails, no cache is saved.
+    let mut all_bad = Document::new("All failed");
+    add_in(
+        &mut all_bad,
+        0,
+        "OnlyBroken",
+        serde_json::json!({
+            "type": "box",
+            "corner": [0.0, 0.0, 0.0],
+            "length": "0",
+            "width": "10",
+            "height": "10",
+            "operation": "new_body",
+        }),
+    );
+    let mut all_bad_model = Model::new();
+    all_bad_model.evaluate(&all_bad);
+    assert!(all_bad_model.saved(&all_bad).is_none());
+}
+
+/// The vertices of the only body of `doc`, sorted, as exact boundary points.
+fn box_vertices(doc: &Document) -> Vec<[f64; 3]> {
+    let mut model = Model::new();
+    model.evaluate(doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let state = model.state();
+    let body = state.bodies.first().expect("a body");
+    let record = solidcraft_kernel::brep_record(&body.body).expect("a B-rep record");
+    let mut v: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v
+}
+
+fn assert_same_points(actual: &[[f64; 3]], expected: &[[f64; 3]], what: &str) {
+    let mut actual = actual.to_vec();
+    actual.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut expected = expected.to_vec();
+    expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(actual.len(), expected.len(), "{what}: {actual:?}");
+    for (a, e) in actual.iter().zip(&expected) {
+        assert!((0..3).all(|i| (a[i] - e[i]).abs() < 1e-9), "{what}: {actual:?} vs {expected:?}");
+    }
+}
+
+/// A box feature of `size` at `corner`, turned by `turn` about the corner.
+fn turned_box_doc(corner: Vec3, size: [f64; 3], turn: Option<Mat>) -> Document {
+    let [length, width, height] = size.map(|x| Expr::new(x.to_string()));
+    let mut doc = Document::new("mirrored box");
+    doc.add_feature(
+        FeatureKind::Box { corner: point_expr(corner), length, width, height, operation: Operation::NewBody, centred: false, turn },
+        None,
+    )
+    .unwrap();
+    doc
+}
+
+/// The same document with its box feature's geometry mapped by `m`, as a move into a placed
+/// component does.
+fn mapped_by(doc: &Document, m: &Mat) -> Document {
+    let mut out = doc.clone();
+    out.features.iter_mut().for_each(|f| f.kind.transform_geometry(m));
+    out
+}
+
+/// The mirror across the plane x = `at`: x -> 2·at - x.
+fn mirror_x(at: f64) -> Mat {
+    let mut m = IDENTITY;
+    m[0][0] = -1.0;
+    m[3][0] = 2.0 * at;
+    m
+}
+
+fn box_turn(doc: &Document) -> Option<Mat> {
+    match &doc.features[0].kind {
+        FeatureKind::Box { turn, .. } => *turn,
+        _ => None,
+    }
+}
+
+/// A box at (5, 0, 0) of size (2, 3, 4) mirrored across the YZ plane (x -> -x) lies at x in
+/// [-7, -5]: the mirrored solid, not the unmoved [5, 7]. Its corner moves to (-7, 0, 0): the
+/// mirrored box's lowest corner, M(P) + 2·(A·e_x) = (-5, 0, 0) + 2·(-1, 0, 0).
+#[test]
+fn a_box_moved_through_a_mirror_lies_on_the_mirrored_side() {
+    let doc = turned_box_doc(Vec3::new(5.0, 0.0, 0.0), [2.0, 3.0, 4.0], None);
+    let mirrored = mapped_by(&doc, &mirror_x(0.0));
+    let mut expected = Vec::new();
+    for x in [-7.0, -5.0] {
+        for y in [0.0, 3.0] {
+            for z in [0.0, 4.0] {
+                expected.push([x, y, z]);
+            }
+        }
+    }
+    assert_same_points(&box_vertices(&mirrored), &expected, "mirrored across x = 0");
+    assert_eq!(box_turn(&mirrored), None, "the mirrored box is square to the axes again");
+}
+
+/// An already turned box, off the origin, mirrored across x = 3 (not through the origin).
+/// P = (5, 1, 0), size (2, 3, 4), turned 90 degrees about Z: R·e_x = (0, 1, 0), R·e_y = (-1, 0, 0),
+/// R·e_z = e_z. Its vertices are P + R·u = (5 - u_y, 1 + u_x, u_z): x in {5, 2}, y in {1, 3},
+/// z in {0, 4}. The mirror x -> 6 - x gives x in {1, 4}: the 8 points {1, 4} x {1, 3} x {0, 4}.
+/// The same turn by 30 degrees is checked against M(P + R·u) for each of the 8 corners u.
+#[test]
+fn a_turned_box_mirrored_about_a_plane_off_the_origin_keeps_its_vertices_mirrored() {
+    let quarter: Mat = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let thirty = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 30.0_f64.to_radians());
+    for (turn, name) in [(quarter, "90 degrees"), (thirty, "30 degrees")] {
+        let corner = Vec3::new(5.0, 1.0, 0.0);
+        let doc = turned_box_doc(corner, [2.0, 3.0, 4.0], Some(turn));
+        let mut expected = Vec::new();
+        for ux in [0.0, 2.0] {
+            for uy in [0.0, 3.0] {
+                for uz in [0.0, 4.0] {
+                    let world = corner + apply_vector(&turn, Vec3::new(ux, uy, uz));
+                    expected.push([6.0 - world.x, world.y, world.z]);
+                }
+            }
+        }
+        if name == "90 degrees" {
+            let by_hand: Vec<[f64; 3]> =
+                [1.0, 4.0].iter().flat_map(|&x| [1.0, 3.0].iter().flat_map(move |&y| [0.0, 4.0].iter().map(move |&z| [x, y, z]))).collect();
+            assert_same_points(&expected, &by_hand, "hand derivation");
+        }
+        let mirror = mirror_x(3.0);
+        let mirrored = mapped_by(&doc, &mirror);
+        let stored = box_turn(&mirrored);
+        let det = stored.map_or(1.0_f64, |t| crate::assembly::linear_determinant(&t));
+        assert!((det - 1.0).abs() < 1e-9, "{name}: the stored turn is a proper rotation, det {det}");
+        assert_same_points(&box_vertices(&mirrored), &expected, name);
+        // Undo: the same mirror again is the original.
+        assert_same_points(&box_vertices(&mapped_by(&mirrored, &mirror)), &box_vertices(&doc), &format!("{name}, mirrored back"));
+        // Save and reopen.
+        let reopened = Document::from_json(&mirrored.to_json()).unwrap();
+        assert_same_points(&box_vertices(&reopened), &expected, &format!("{name}, reopened"));
+    }
+}
+
+/// A centred box mirrors about its centre (which moves to M(centre)); a turn without a
+/// reflection still turns the box about its moved corner as before.
+#[test]
+fn a_box_moved_through_a_turn_still_turns_about_its_corner() {
+    let doc = turned_box_doc(Vec3::new(5.0, 0.0, 0.0), [2.0, 3.0, 4.0], None);
+    // A quarter turn about Z through the origin: (x, y, z) -> (-y, x, z).
+    let turned = mapped_by(&doc, &rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2));
+    // Corner (5, 0, 0) -> (0, 5, 0); edges (2,0,0),(0,3,0) -> (0,2,0),(-3,0,0): x in [-3, 0], y in [5, 7].
+    let mut expected = Vec::new();
+    for x in [-3.0, 0.0] {
+        for y in [5.0, 7.0] {
+            for z in [0.0, 4.0] {
+                expected.push([x, y, z]);
+            }
+        }
+    }
+    assert_same_points(&box_vertices(&turned), &expected, "a quarter turn");
+    assert!(box_turn(&turned).is_some());
 }

@@ -1,9 +1,9 @@
 //! A dome on a planar face of a body (#19532): the face raised along its outward normal into a
 //! cap of height `height` whose outline is the face's own edges. The cap is built by the kernel
-//! ([`solidcore::topology::brep::dome`]); here the face goes and the cap is sewn onto the edges
+//! ([`crate::dome`]); here the face goes and the cap is sewn onto the edges
 //! it leaves open, so the body stays closed.
 
-pub use solidcore::topology::brep::dome::{DomeRefusal, DomeShape};
+pub use solidcore::error::dome::{DomeRefusal, DomeShape};
 
 use solidcore::topology::Brep;
 

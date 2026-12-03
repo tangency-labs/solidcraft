@@ -4,10 +4,11 @@
 //! would overlap are refused, and the body becomes its folded sheet. Shells and bent sections,
 //! sheet metal already, are Recognize's (`recognize`), which reads one side of them.
 
+use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 use solidcore_record::{Region2, Seg2, Vec3};
-use solidcraft_doc::sheet::ReliefShape;
+use solidcraft_doc::sheet::{BendReliefShape, ReliefShape};
 use solidcraft_doc::{ConvertRule, SheetFaces, SurfaceConversion, convert_surfaces};
 use solidcraft_geom::Aabb3;
 
@@ -61,7 +62,7 @@ fn area(c: &SurfaceConversion) -> f64 {
     c.flat().unwrap_or_else(|e| panic!("{e}")).iter().map(|r| r.area()).sum()
 }
 
-/// A body's volume, integrated on its exact faces (to `solidcraft_smlib::MEASURE_ACCURACY`), so
+/// A body's volume, integrated on its exact faces (to `solidcore_ops::isolated::MEASURE_ACCURACY`), so
 /// however its faces happen to be split it measures alike.
 fn fine_volume(b: &solidcraft_kernel::Body) -> f64 {
     solidcraft_kernel::measure_mass(b).map_or(f64::NAN, |m| m.volume)
@@ -82,6 +83,7 @@ const TEST: ConvertRule = ConvertRule {
     corner_relief_size: 8.0,
     relief_width: 2.0,
     relief_depth: 1.0,
+    bend_relief: BendReliefShape::Rectangular,
 };
 
 /// A channel whose bends are modeled with the rule's radius, one thickness inside: recognized
@@ -309,7 +311,7 @@ fn a_thin_block_converts_to_six_panels_parted_by_rips() {
     rule(&mut s, "Foil", t, TEST.k_factor, t, gap);
     thin_block(&mut s);
     let c = convert(&s, "Block", ConvertRule { thickness: t, bend_radius: t, gap, ..TEST }, &[], &[], false).unwrap_or_else(|e| panic!("{e}"));
-    let ripped = c.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_develop::JointKind::Rip(_))).count();
+    let ripped = c.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_))).count();
     assert_eq!((c.sheet.panels.len(), ripped, c.development.zones.len(), c.development.pieces.len()), (6, 12, 0, 6));
     assert!(c.thickness == t && c.own_thickness.is_none(), "the rule's thickness, none read off the body");
     let cut = t + gap / SQRT_2;
@@ -368,6 +370,20 @@ fn a_whole_thin_block_under_a_thick_rule_is_refused_naming_its_sides() {
     let rule = ConvertRule { thickness: 0.6, bend_radius: 0.6, gap: 0.1, ..TEST };
     let e = convert(&s, "Block", rule, &[], &[], false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.matches("the panel from the face at").count() == 4 && e.contains("leave it no material"), "{e}");
+}
+
+/// A plate is sheet metal already (#22938): Convert of the whole plate 199 x 85 x 2 under the
+/// default rule, 2.5 thick, is refused by its four sides, each 2 tall and mitred in 2.5 from both
+/// its long edges, as any thin block under a thicker rule is. The refusal says the body is sheet
+/// metal 2 thick already, as Recognize reads it, and points to Recognize; nothing is made.
+#[test]
+fn a_plate_converted_whole_is_refused_pointing_to_recognize() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 199, "width": 85, "height": 2, "body_name": "Plate"}));
+    let e = s.execute("sheet.convert", &json!({"body": "Plate"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.matches("the panel from the face at").count() == 4 && e.contains("leave it no material"), "{e}");
+    assert!(e.contains("The body is sheet metal 2.000 mm thick already: Recognize it instead"), "{e}");
+    assert!(s.model.state().surface_sheets.is_empty());
 }
 
 /// The shapes of corner relief a rule can ask for.
@@ -675,6 +691,7 @@ fn a_tombstone_rips_along_its_round_as_along_its_sides() {
         corner_relief_size: 10.0,
         relief_width: 0.1,
         relief_depth: 1.25,
+        bend_relief: BendReliefShape::Rectangular,
     };
     let outside = tombstone_body("Outside", 27.5, -23.0, 0.0, 36.0);
     let inside = tombstone_body("Inside", 25.0, -20.5, 2.5, 33.5);
@@ -954,7 +971,9 @@ fn flanges_meeting_at_a_corner_close_it_as_converting_the_same_metal_does() {
 /// How many rips the sheet made from surfaces has.
 fn rips(s: &Session) -> usize {
     let st = s.model.state();
-    st.surface_sheets.first().map_or(0, |k| k.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_develop::JointKind::Rip(_))).count())
+    st.surface_sheets
+        .first()
+        .map_or(0, |k| k.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_))).count())
 }
 
 /// Four flanges round a plate make a tray (#6748), each corner closed: the same as a box 100 x

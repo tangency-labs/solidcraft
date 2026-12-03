@@ -1,0 +1,24 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-shaft-spline"
+description = "SolidCraft shaft splines: teeth, hubs and the round-face seat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+solidcraft-geom = { workspace = true }
+solidcraft-kernel = { workspace = true }
+solidcraft-kernel-api = { workspace = true }
+solidcraft-math = { workspace = true }
+cad-values = { workspace = true }
+serde = { workspace = true }
+solidcore-record = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -30,6 +30,102 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::{KernelError, Result};
 
+mod rechart;
+
+/// Rebuild one singular subdivision chart on its original exact rim. This is
+/// deliberately separate from exact generic NURBS sheet construction.
+pub(crate) fn rechart_tensor(
+    body: &Body,
+    source: &solidcraft_geom::bspline::NurbsSurface,
+    wires: &[Vec<[f64; 2]>],
+    tolerance: f64,
+) -> Result<(Body, f64)> {
+    rechart_tensor_at_depth(body, source, wires, tolerance, 0)
+}
+
+fn rechart_tensor_at_depth(
+    body: &Body,
+    source: &solidcraft_geom::bspline::NurbsSurface,
+    wires: &[Vec<[f64; 2]>],
+    tolerance: f64,
+    depth: usize,
+) -> Result<(Body, f64)> {
+    let [wire] = wires else {
+        return Err(KernelError::Invalid("recharting a singular subdivision patch requires one simple exterior trim".into()));
+    };
+    let trim = solidcore_ops::form_fill::rechart::trim(wire).map_err(|error| KernelError::Invalid(error.to_string()))?;
+    let (domain, rectangular) = (trim.domain, trim.rectangular);
+    if rectangular && let Some(sheet) = rechart::pole_atlas(source, domain)? {
+        return Ok((sheet, 0.0));
+    }
+    if depth == 0 && rectangular {
+        // Small exact restrictions make the new corner chart both more accurate
+        // and cheaper than exhausting a large, potentially folded single fit.
+        return partition_tensor(source, tolerance, depth, domain);
+    }
+    let record = body.record();
+    let [face] = record.faces.as_slice() else { return Err(KernelError::Invalid("recharting requires one source face".into())) };
+    let [b::Loop::Edges { edges: rim }] = face.loops.as_slice() else { return Err(KernelError::Invalid("recharting requires one edge loop".into())) };
+    let chain = rim.iter().map(|edge_use| (edge_use.edge as usize, edge_use.forward)).collect::<Vec<_>>();
+    let pieces = loop_pieces(record, &chain)?;
+    let edges = pieces.iter().map(|piece| iso_edge(record, piece)).collect::<Result<Vec<_>>>()?;
+    let boundary_uv = |k: usize, t: f64| {
+        let piece = pieces.get(k)?;
+        let edge = record.edges.get(piece.edge)?;
+        let edge_use = rim.iter().find(|edge_use| edge_use.edge as usize == piece.edge)?;
+        let t = on_record(edge.interval[0], edge.interval[1], piece.interval, piece.forward, t);
+        crate::curves::pcurve_eval(&edge_use.pcurve, t)
+    };
+    let attempted = rechart::fit(source, &edges, wire, &boundary_uv, tolerance).and_then(|(fill, deviation)| {
+        let sheet = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
+        checked_rechart(&sheet)?;
+        Ok((sheet, deviation))
+    });
+    let error = match attempted {
+        Ok(result) => return Ok(result),
+        Err(error) => error,
+    };
+    // A triangle/pole chart may fold on a twisted rectangular region. Partition
+    // that region along exact source isocurves; regular restricted children stay
+    // exact, and only a child still containing a singular corner is refitted.
+    // This changes the atlas rather than moving a check to hide a singularity.
+    if depth >= 3 || !rectangular {
+        return Err(error);
+    }
+    partition_tensor(source, tolerance, depth, domain)
+}
+
+fn partition_tensor(source: &solidcraft_geom::bspline::NurbsSurface, tolerance: f64, depth: usize, domain: [[f64; 2]; 2]) -> Result<(Body, f64)> {
+    let domains = solidcore_ops::form_fill::rechart::quarters(domain).map_err(|error| KernelError::Invalid(error.to_string()))?;
+    let mut sheets = Vec::with_capacity(4);
+    let mut deviation = 0.0_f64;
+    for domain in domains {
+        let cropped = rechart::restricted(source, domain)?;
+        let boundaries = [solidcore_ops::form_fill::rechart::rectangle(domain).to_vec()];
+        let exact = crate::nurbs_region_sheet(&cropped, &boundaries)?;
+        let (sheet, distance) = if checked_rechart(&exact).is_ok() {
+            (exact, 0.0)
+        } else {
+            rechart_tensor_at_depth(&exact, &cropped, &boundaries, tolerance, depth + 1)?
+        };
+        sheets.push(sheet);
+        deviation = deviation.max(distance);
+    }
+    let sheet = crate::stitch(&sheets.iter().collect::<Vec<_>>(), 1e-7)?;
+    checked_rechart(&sheet)?;
+    Ok((sheet, deviation))
+}
+
+fn checked_rechart(sheet: &Body) -> Result<()> {
+    let native =
+        solidcore_ops::isolated::Brep::from_record(sheet.record(), true).map_err(|e| KernelError::smlib("recharted subdivision sheet", e))?;
+    let checked = native.check(solidcore_ops::isolated::CheckLevel::All).map_err(|e| KernelError::smlib("recharted subdivision sheet", e))?;
+    if !checked.is_valid() {
+        return Err(KernelError::Invalid(format!("recharted subdivision sheet failed native validation: {checked}")));
+    }
+    Ok(())
+}
+
 /// How far (degrees) a G1 … G4 patch's normal may turn from its neighbour's along the loop.
 pub const PATCH_ANGLE_TOL_DEG: f64 = 0.05;
 
@@ -101,6 +197,59 @@ pub fn patch_edges_with(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<Bo
     patch_edges_report(body, at, spec).map(|(b, _)| b)
 }
 
+/// [`patch_edges_with`] on a loop whose picks may lie on several surfaces (each surface of a ring
+/// made by separate blends, #23659). `bodies[0]` is the body the patch names; the others are the
+/// surfaces a pick may also lie on. When some pick lies on an edge of another surface and not of
+/// the first, those surfaces and the first are sewn together (tolerance 0) and the loop is filled
+/// on that; otherwise, or with per-edge continuity (whose edges are the first body's), on the first.
+pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<Body> {
+    let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
+    if spec.edges.is_empty()
+        && let Some(owners) = loop_owners(bodies, at)
+    {
+        let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
+        let joined = crate::surfaces::stitch(&parts, 0.0)?;
+        return patch_edges_with(&joined, at, spec);
+    }
+    patch_edges_with(first, at, spec)
+}
+
+/// How far from an edge of `body` a pick may lie and still be that edge's: the features before
+/// the patch may build the edge a little away from where it was when the design was saved.
+fn pick_reach(body: &Body) -> f64 {
+    body.size() * 0.05 + 1e-6
+}
+
+/// The bodies (indices into `bodies`, the first among them) holding the edges picked at `at`,
+/// when some pick is on another body than the first; `None` when every pick is on the first, or
+/// one is on none (the fill then reports it).
+///
+/// A pick on an edge of the first body is the first body's. Any other pick is the body's whose
+/// edge comes nearest it, within the reach the fill itself finds a pick's edge in on that body
+/// ([`pick_reach`]), the first body among them: a loop across several surfaces follows its edges
+/// as far as a loop on one surface does when an earlier feature builds them a little elsewhere.
+fn loop_owners(bodies: &[&Body], at: &[Vec3]) -> Option<Vec<usize>> {
+    // The distance from `p` to the nearest edge's polyline, drawn within `tol`.
+    let nearest = |b: &Body, p: Vec3, tol: f64| b.nearest_edge(p, tol).ok().flatten().map(|(_, d)| d);
+    let drawn = |b: &Body| (b.size() * 1e-4).max(1e-6);
+    let first = bodies.first()?;
+    let mut owners = vec![0];
+    for p in at {
+        // A pick within ten times the drawing tolerance of an edge's polyline lies on that edge.
+        let tol = drawn(first);
+        if nearest(first, *p, tol).is_some_and(|d| d <= tol * 10.0) {
+            continue;
+        }
+        // The first of the nearest wins a tie, so the first body before any other.
+        let within = |(k, b): (usize, &&Body)| nearest(b, *p, drawn(b)).filter(|d| *d <= pick_reach(b)).map(|d| (k, d));
+        let (k, _) = bodies.iter().enumerate().filter_map(within).min_by(|a, b| a.1.total_cmp(&b.1))?;
+        if !owners.contains(&k) {
+            owners.push(k);
+        }
+    }
+    (owners.len() > 1).then_some(owners)
+}
+
 /// [`patch_edges_with`] and what the fill achieved.
 pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
     if at.is_empty() || at.len() > 10_000 {
@@ -121,10 +270,10 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     }
     body.require_brep("patch")?;
     let record = crate::native::brep_record(body)?;
-    let chain = picked_loop(&record, at, body.size() * 0.05 + 1e-6)?;
+    let chain = picked_loop(&record, at, pick_reach(body))?;
     let mut orders = vec![spec.continuity; chain.len()];
     for (p, g) in &spec.edges {
-        let e = nearest_edge(&record, *p, body.size() * 0.05 + 1e-6).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let e = nearest_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         let k = chain.iter().position(|c| c.0 == e).ok_or_else(|| KernelError::Invalid("a continuity pick is not on an edge of the loop".into()))?;
         if let Some(slot) = orders.get_mut(k) {
             *slot = *g;
@@ -510,8 +659,7 @@ pub fn patch_edges_crowned(body: &Body, at: &[Vec3], crown: f64) -> Result<Body>
 /// What `crate::patch_edges` makes with `crown` 0.
 pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
     let record = crate::native::brep_record(body)?;
-    let reach = body.size() * 0.05 + 1e-6;
-    let chain = picked_loop(&record, at, reach)?;
+    let chain = picked_loop(&record, at, pick_reach(body))?;
     let mut sides = Vec::with_capacity(chain.len());
     for &(e, forward) in &chain {
         sides.push(Side::new(&record, e, forward)?);
@@ -797,7 +945,7 @@ fn patch_body(body: &Body, record: &b::Brep, chain: &[(usize, bool)], surface: b
     }
     let mut made = assemble(Parts { vertices, edges, faces: vec![PartFace { surface, forward: true, loops: vec![uses] }], tolerance: tol }, false)?;
     hold_gap(&mut made.brep, tol);
-    let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| KernelError::smlib("patch: SMLib", e))?;
+    let smlib = solidcore_ops::isolated::Brep::from_record(&made.brep, true).map_err(|e| KernelError::smlib("patch: SMLib", e))?;
     let (patch, order) = crate::native::body_from_smlib_ordered(&smlib)?;
     // The patch's edges in its own order, each from the loop edge it is.
     let Some(order) = order else { return Ok(patch) };
@@ -922,7 +1070,7 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
     }
     let mut made = assemble(Parts { vertices, edges, faces, tolerance: tol }, false)?;
     hold_gap(&mut made.brep, tol);
-    let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| KernelError::smlib("patch: SMLib", e))?;
+    let smlib = solidcore_ops::isolated::Brep::from_record(&made.brep, true).map_err(|e| KernelError::smlib("patch: SMLib", e))?;
     let (sheet, order) = crate::native::body_from_smlib_ordered(&smlib)?;
     let Some(order) = order else { return Ok(sheet) };
     let place = |list: &[usize], c: usize| if list.is_empty() { Some(c) } else { list.get(c).copied() };
@@ -1306,7 +1454,7 @@ mod tests {
             faces.push(PartFace { surface, forward: true, loops: vec![uses] });
         }
         let made = assemble(Parts { vertices, edges, faces, tolerance: 1e-6 }, false).unwrap();
-        crate::native::body_from_smlib(&solidcraft_smlib::Brep::from_record(&made.brep, true).unwrap()).unwrap()
+        crate::native::body_from_smlib(&solidcore_ops::isolated::Brep::from_record(&made.brep, true).unwrap()).unwrap()
     }
 
     #[test]
@@ -1435,7 +1583,7 @@ mod tests {
             v.point[0] += 2e-5;
             v.tolerance = v.tolerance.max(1e-4);
         }
-        let imported = crate::native::body_from_smlib(&solidcraft_smlib::Brep::from_record(&moved, true).unwrap()).unwrap();
+        let imported = crate::native::body_from_smlib(&solidcore_ops::isolated::Brep::from_record(&moved, true).unwrap()).unwrap();
         let (fill, got) = fill_rim(&imported, &rim);
         check_volume("imported", &solid, &fill, &corners, got);
     }
@@ -1667,6 +1815,44 @@ mod tests {
             let e = patch_edges_crowned(&open, &rim, crown).unwrap_err();
             assert!(e.to_string().contains("crown must be between -0.9 and 3"), "crown {crown}: {e}");
         }
+    }
+
+    /// A loop across two surfaces follows its edges as far as a loop on one surface does. Two
+    /// L-shaped walls 5 high whose top edges close the square 0..10 × 0..10 at z = 5; each wall's
+    /// corners span 10 × 10 × 5, so its size is 15 and a pick finds an edge within 0.05 × 15 =
+    /// 0.75 of it. The picks are the middles of the top edges moved 0.3 into the square, as they
+    /// would be had a feature before the patch built the walls 0.3 further out since the design
+    /// was saved: the walls are sewn for the fill and the patch is the square's plane, of area
+    /// 10 × 10 = 100, on the four top edges. A pick 1 from the nearest edge is past the reach of
+    /// every wall and is refused by name, as on one surface.
+    #[test]
+    fn a_loop_across_two_surfaces_follows_edges_that_moved_within_the_picks_reach() {
+        let line = |a: [f64; 2], b: [f64; 2]| solidcore_record::Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        let wall = |corners: [[f64; 2]; 3]| {
+            let chain = vec![line(corners[0], corners[1]), line(corners[1], corners[2])];
+            crate::extrude_sheet(&Plane::XY, &[chain], 0.0, 5.0).unwrap()
+        };
+        let (first, second) = (wall([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]), wall([[10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]));
+        assert!((first.size() - 15.0).abs() < 1e-12 && (second.size() - 15.0).abs() < 1e-12, "{} {}", first.size(), second.size());
+        let spec = super::PatchSpec::default();
+        let square = |lid: &Body| {
+            assert!(lid.is_surface());
+            assert_eq!(lid.face_count(), 1, "one face");
+            assert!(matches!(first_surface(lid), b::Surface::Plane { .. }), "the square's plane");
+            assert_eq!(record(lid).edges.len(), 4, "the four top edges");
+            let area = measure(lid).unwrap().area;
+            assert!((area - 100.0).abs() < 1e-9, "the square's area: {area}");
+        };
+        let moved = [Vec3::new(5.0, 0.3, 5.0), Vec3::new(9.7, 5.0, 5.0), Vec3::new(5.0, 9.7, 5.0), Vec3::new(0.3, 5.0, 5.0)];
+        square(&super::patch_edges_across(&[&first, &second], &moved, &spec).unwrap());
+        // The same loop asked of the other wall first, and picked on the edges themselves.
+        square(&super::patch_edges_across(&[&second, &first], &moved, &spec).unwrap());
+        let on = [Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0), Vec3::new(5.0, 10.0, 5.0), Vec3::new(0.0, 5.0, 5.0)];
+        square(&super::patch_edges_across(&[&first, &second], &on, &spec).unwrap());
+        // Past the reach of both walls: no edge there.
+        let far = [Vec3::new(5.0, 1.0, 5.0), moved[1], moved[2], moved[3]];
+        let e = super::patch_edges_across(&[&first, &second], &far, &spec).unwrap_err();
+        assert!(e.to_string().contains("no edge at [5, 1, 5]"), "{e}");
     }
 }
 

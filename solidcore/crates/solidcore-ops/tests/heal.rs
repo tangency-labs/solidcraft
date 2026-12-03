@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 
+use solidcore::math::det;
 use solidcore_ops::check::CheckLevel;
 use solidcore_ops::Body;
 use solidcore_record::brep::{
@@ -426,7 +427,7 @@ fn failed(body: &Body) -> Vec<u32> {
 /// edges): the heal grew no tolerance.
 fn no_tolerance_grew(before: &Record, after: &Record, moved: f64) {
     let dist = |a: [f64; 3], b: [f64; 3]| {
-        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        (det::powi(a[0] - b[0], 2) + det::powi(a[1] - b[1], 2) + det::powi(a[2] - b[2], 2)).sqrt()
     };
     for v in &after.vertices {
         let near: Vec<f64> = before
@@ -726,7 +727,7 @@ fn a_block_notched_twice_the_tolerance_deep_is_valid() {
             assert_eq!(failed(&body), [0_u32; 0], "{case}");
             // the block's six faces and the notch's three, with the front face in two
             assert_eq!(body.counts().unwrap(), [10, 24, 16], "{case}");
-            let notch = 50.0_f64.powi(3) - body.volume(1e-9).unwrap();
+            let notch = det::powi(50.0_f64, 3) - body.volume(1e-9).unwrap();
             let want = 10.0 * 50.0 * depth;
             assert!(
                 (notch - want).abs() <= 1e-6 * want,
@@ -1123,6 +1124,42 @@ fn a_sliver_wider_than_its_tolerance_or_losing_the_larger_tolerance_is_not_colla
     assert_eq!(outcomes, ["collapsed", "would grow"]);
 }
 
+/// #21915: the sliver collapse never swallows a cancellation. A counting token first counts
+/// the polls of collapsing the squeezed riser, `whole`; a token cancelled at each poll in turn
+/// then stops the collapse with `Cancelled`, the zero-area test's polls among them, instead of
+/// reporting the riser refused as `NotZeroArea` (or any other answer).
+#[test]
+fn the_sliver_collapse_stops_on_a_cancel_at_any_poll() {
+    use solidcore::heal::tolerance_defects::{collapse_coincident_two_edge_faces, Healed};
+    use solidcore::kernel::CancelToken;
+    use solidcore::topology::brep::p3::edit_brep;
+    let collapse = |token: CancelToken| {
+        let mut k = solidcore::Kernel::default();
+        let (mut b, ..) = squeezed_riser(&mut k);
+        k.set_cancel_token(token);
+        edit_brep(&mut k, &mut b, |k, b, scope| {
+            let mut healed = Healed::default();
+            collapse_coincident_two_edge_faces(k, b, scope.env, &mut healed)?;
+            Ok(healed)
+        })
+    };
+    let probe = CancelToken::after_polls(u64::MAX);
+    let healed = collapse(probe.clone()).unwrap();
+    assert_eq!(healed.collapsed.len(), 1, "{healed:?}");
+    let whole = probe.polls().unwrap();
+    assert!(whole >= 2, "the collapse polls {whole} times");
+    let answered: Vec<_> = (1..=whole)
+        .filter_map(|n| match collapse(CancelToken::after_polls(n)) {
+            Err(e) if e.is_cancelled() => None,
+            other => Some((n, format!("{other:?}"))),
+        })
+        .collect();
+    assert!(
+        answered.is_empty(),
+        "of {whole} polls, a cancel at these did not stop the collapse: {answered:?}"
+    );
+}
+
 /// The squeeze's clusters are found under the kernel's token: a cancelled heal stops there too,
 /// before the squeeze's own edge limit is checked; not cancelled, the hair step's riser ends
 /// squeeze to their targets.
@@ -1274,15 +1311,20 @@ fn a_squeeze_whose_neighbour_misses_a_vertex_is_refused() {
 /// top face's straight pcurve is the curve's foot at every parameter, and the front face's
 /// pcurve is the same quadratic in that plane's parameters.
 fn box_with_a_bowed_top_edge(bow: f64, tols: Tols) -> Record {
+    slab_with_a_bowed_top_edge(bow, 10.0, tols)
+}
+
+/// [`box_with_a_bowed_top_edge`] with the box `depth` deep (its back face at y = `depth`).
+fn slab_with_a_bowed_top_edge(bow: f64, depth: f64, tols: Tols) -> Record {
     let corners = [
         [0.0, 0.0, 0.0],
         [10.0, 0.0, 0.0],
-        [10.0, 10.0, 0.0],
-        [0.0, 10.0, 0.0],
+        [10.0, depth, 0.0],
+        [0.0, depth, 0.0],
         [0.0, 0.0, 10.0],
         [10.0, 0.0, 10.0],
-        [10.0, 10.0, 10.0],
-        [0.0, 10.0, 10.0],
+        [10.0, depth, 10.0],
+        [0.0, depth, 10.0],
     ];
     let cycles: [&[usize]; 6] = [
         &[0, 3, 2, 1],
@@ -1293,7 +1335,15 @@ fn box_with_a_bowed_top_edge(bow: f64, tols: Tols) -> Record {
         &[3, 0, 4, 7],
     ];
     let mut rec = polyhedron(&corners, &cycles, tols);
-    let (p, q) = (corners[4], corners[5]);
+    bow_edge(&mut rec, corners[4], corners[5], bow);
+    rec
+}
+
+/// Bows the line edge from `p` to `q` (one of constant y and z, along x) into a quadratic
+/// B-spline in its face of constant y, its middle control point `2 bow` along z from the edge's
+/// midpoint (`bow` signed): its gap to its face of constant z is `|bow|`, at its middle. That face's
+/// pcurve is the straight foot, the other face's the quadratic in its parameters.
+fn bow_edge(rec: &mut Record, p: [f64; 3], q: [f64; 3], bow: f64) {
     let e = rec
         .edges
         .iter()
@@ -1352,6 +1402,39 @@ fn box_with_a_bowed_top_edge(bow: f64, tols: Tols) -> Record {
         };
         edges[u.position as usize].pcurve = pcurve;
     }
+}
+
+/// A prism along x, 10 long and 10 high, whose cross-section is `bottom_depth` deep (in y) at its
+/// foot z = 0 and `top_depth` at z = 10, its back face the plane between; its front top edge
+/// bowed up by `top_bow` and its front bottom edge down by `bottom_bow` ([`bow_edge`]).
+fn prism_with_two_bowed_edges(
+    top_bow: f64,
+    bottom_bow: f64,
+    bottom_depth: f64,
+    top_depth: f64,
+    tols: Tols,
+) -> Record {
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, bottom_depth, 0.0],
+        [0.0, bottom_depth, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, top_depth, 10.0],
+        [0.0, top_depth, 10.0],
+    ];
+    let cycles: [&[usize]; 6] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[0, 1, 5, 4],
+        &[1, 2, 6, 5],
+        &[2, 3, 7, 6],
+        &[3, 0, 4, 7],
+    ];
+    let mut rec = polyhedron(&corners, &cycles, tols);
+    bow_edge(&mut rec, corners[4], corners[5], top_bow);
+    bow_edge(&mut rec, corners[0], corners[1], -bottom_bow);
     rec
 }
 
@@ -1360,8 +1443,9 @@ fn box_with_a_bowed_top_edge(bow: f64, tols: Tols) -> Record {
 /// the pointer check holds an edge to (1000 times the body's 1e-5, `SmBrep` test 59), but over
 /// 0.91 of it, was given a tolerance the check refuses, and its end vertices with it (test 82).
 /// Its tolerance is now the certified bound of the gap, which is the bow: covered, and under the
-/// limit. Where the formula stays under the limit nothing changes, and a gap past the limit is
-/// still refused.
+/// limit. Where the formula stays under the limit nothing changes, the body's tolerance with it.
+/// A gap past the limit is
+/// [`an_edge_whose_gap_is_past_the_check_limit_raises_the_body_tolerance_to_hold_it`].
 #[test]
 fn an_edge_whose_gap_is_under_the_check_limit_heals_to_a_tolerance_under_it() {
     let limit = 1000.0 * 1e-5;
@@ -1380,6 +1464,7 @@ fn an_edge_whose_gap_is_under_the_check_limit_heals_to_a_tolerance_under_it() {
     let bow = 0.95 * limit;
     let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(bow, TOLS), false).unwrap();
     assert_eq!(failed(&body), Vec::<u32>::new());
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
     let zone = zone_of(&body, bow);
     assert!(bow <= zone && zone < limit, "zone {zone}");
     // the bound's own scale is a hundredth of the limit
@@ -1389,15 +1474,775 @@ fn an_edge_whose_gap_is_under_the_check_limit_heals_to_a_tolerance_under_it() {
     let bow = 0.5 * limit;
     let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(bow, TOLS), false).unwrap();
     assert_eq!(failed(&body), Vec::<u32>::new());
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
     let zone = zone_of(&body, bow);
     let formula = 1.1 * bow - 1e-5;
     assert!(
         (zone - formula).abs() <= 1e-3 * formula,
         "zone {zone}, formula {formula}"
     );
+}
 
-    // 1.05 of the limit: the gap itself is past it, and the check still refuses the edge
-    let bow = 1.05 * limit;
-    let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(bow, TOLS), false).unwrap();
+/// #21097: a 1 m box read with every tolerance 2e-5 (a zone of 1e-5, as a file stating 2e-5
+/// gives) and no gap. The heal sets the body's tolerance to its size class's, 1e-4 for a longest
+/// edge between 500 and 50 000 (validity-and-tolerances.md §7.2 step 2), but judged its faces,
+/// edges and vertices against the 1e-5 it was read with: none was re-measured, so all stayed
+/// under 0.99 of the body's and the pointer check refused them (`SmBrep` tests 6, 60 and 83).
+/// Every local tolerance is now at least the body's (§5.1, invariant 5): the formula floors each
+/// at 1e-4, a gapless box needs no more, and the check passes.
+#[test]
+fn a_large_box_read_at_a_tolerance_under_its_size_class_heals_to_one_band() {
+    let s = 1000.0;
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [s, 0.0, 0.0],
+        [s, s, 0.0],
+        [0.0, s, 0.0],
+        [0.0, 0.0, s],
+        [s, 0.0, s],
+        [s, s, s],
+        [0.0, s, s],
+    ];
+    let cycles: [&[usize]; 6] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[0, 1, 5, 4],
+        &[1, 2, 6, 5],
+        &[2, 3, 7, 6],
+        &[3, 0, 4, 7],
+    ];
+    let tols = Tols {
+        body: 2e-5,
+        edge: 2e-5,
+        vertex: 2e-5,
+    };
+    let (body, _) = Body::from_record(&polyhedron(&corners, &cycles, tols), false).unwrap();
+    assert_eq!(failed(&body), Vec::<u32>::new());
+    assert_eq!(body.tolerance().unwrap(), 1e-4);
+    let (healed, _) = body.to_record().unwrap();
+    for t in healed
+        .edges
+        .iter()
+        .map(|e| e.tolerance)
+        .chain(healed.vertices.iter().map(|v| v.tolerance))
+    {
+        assert!(t / 2.0 >= 1e-4, "{t}");
+    }
+}
+
+/// #21097: an imported edge whose enclosed gap is past the limit the pointer check holds an edge
+/// to (1000 times the body's tolerance, `SmBrep` test 59). The heal gave the body its size class's
+/// tolerance, 1e-5 for this 10 mm box, whatever the edge needed, and the check refused the edge
+/// and its end vertices (test 82). The body's tolerance now holds the edge: the certified bound
+/// of the edge's gap over 990 (the check's 1% margin under the limit), so the edge's tolerance is
+/// the bound and under the limit.
+///
+/// The bowed edge's gap to the top face is the bow (`box_with_a_bowed_top_edge`), and its
+/// certified bound is within the bound's own scale (a hundredth of the size class's limit, 1e-4)
+/// above it. So for a bow `g` the body's tolerance is between `g / 990` and `(g + 1e-4) / 990`,
+/// the edge's zone between `g` and `g + 1e-4`, and the check passes. 1.05 of the limit and #21097's
+/// 0.0125 both. Every other entity is at least the body's tolerance (invariant 5).
+#[test]
+fn an_edge_whose_gap_is_past_the_check_limit_raises_the_body_tolerance_to_hold_it() {
+    for bow in [1.05 * 1e-2, 0.0125] {
+        let rec = box_with_a_bowed_top_edge(bow, TOLS);
+        let (body, _) = Body::from_record(&rec, false).unwrap();
+        assert_eq!(failed(&body), Vec::<u32>::new(), "bow {bow}");
+        let body_tol = body.tolerance().unwrap();
+        assert!(
+            bow / 990.0 <= body_tol && body_tol <= (bow + 1e-4) / 990.0,
+            "bow {bow}: body {body_tol}"
+        );
+        let (healed, _) = body.to_record().unwrap();
+        let zone = healed
+            .edges
+            .iter()
+            .find(|e| matches!(&e.curve, Curve::Spline { points, .. } if points.len() == 3))
+            .unwrap()
+            .tolerance
+            / 2.0;
+        assert!(
+            bow <= zone && zone <= bow + 1e-4 && zone < 1000.0 * body_tol,
+            "bow {bow}: zone {zone}, body {body_tol}"
+        );
+        for t in healed
+            .edges
+            .iter()
+            .map(|e| e.tolerance)
+            .chain(healed.vertices.iter().map(|v| v.tolerance))
+        {
+            assert!(
+                t / 2.0 >= body_tol,
+                "bow {bow}: {t} under the body's {body_tol}"
+            );
+        }
+    }
+}
+
+/// #21097 review: a raised body tolerance lifts the check's limit, and the check proves no vertex
+/// ball clear below it, but the bowed edge's end vertices take the edge's tolerance, past the size
+/// class's limit (1e-2). In a slab 0.01 deep, the back face, which those vertices do not bound,
+/// lies 0.01 from each, inside the 0.0125 ball #21097's bow gives them. The heal raised the body
+/// and the check passed a ball that reaches the back face (validity-and-tolerances.md §8: "A tube
+/// must stay clear of what it does not bound"). The raise now needs every such ball proved clear:
+/// this body keeps its size class's 1e-5 and the check refuses the edge, as before the raise. A
+/// slab 0.1 deep leaves the back face outside the ball, and the body is raised as in
+/// [`an_edge_whose_gap_is_past_the_check_limit_raises_the_body_tolerance_to_hold_it`].
+#[test]
+fn a_raise_whose_end_vertex_balls_would_reach_a_face_they_do_not_bound_is_not_taken() {
+    let bow = 0.0125;
+    let (body, _) = Body::from_record(&slab_with_a_bowed_top_edge(bow, 0.01, TOLS), false).unwrap();
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
     assert!(failed(&body).contains(&59), "{:?}", failed(&body));
+
+    let (body, _) = Body::from_record(&slab_with_a_bowed_top_edge(bow, 0.1, TOLS), false).unwrap();
+    assert_eq!(failed(&body), Vec::<u32>::new());
+    let body_tol = body.tolerance().unwrap();
+    assert!(
+        bow / 990.0 <= body_tol && body_tol <= (bow + 1e-4) / 990.0,
+        "body {body_tol}"
+    );
+}
+
+/// #21097 review: with two edges past the size class's limit, the larger sets the raise and the
+/// smaller keeps its own formula under the raised limit, not its certified bound. The prism's top
+/// edge bows 0.03 and raises the body to about 3.03e-5, a limit of about 0.0303. Its bottom edge
+/// bows 0.018: its bound is about 0.018, but its formula `1.1 g - def` is about 0.0198, under the
+/// raised limit, so it takes 0.0198 and its end vertices are floored at it. The back face is
+/// 0.019 behind those vertices (the prism is 0.019 deep at its foot, 0.1 at its top, where the
+/// top edge's 0.03 balls clear it). A ball proved at the bound, 0.018, clears the back face, and
+/// the heal raised the body; the ball the vertices got, 0.0198, reaches it, and the check, whose
+/// limit the raise lifted past it, passed it (validity-and-tolerances.md §8). The proof is now made
+/// at the tolerance the step gives: the body keeps its size class's 1e-5 and the check refuses
+/// the edges, as before the raise. At a foot 0.03 deep the body is raised and the check passes.
+#[test]
+fn a_raise_proves_each_end_vertex_ball_at_the_tolerance_its_edge_gets_under_it() {
+    let rec = prism_with_two_bowed_edges(0.03, 0.018, 0.019, 0.1, TOLS);
+    let (body, _) = Body::from_record(&rec, false).unwrap();
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
+    assert!(failed(&body).contains(&59), "{:?}", failed(&body));
+
+    let rec = prism_with_two_bowed_edges(0.03, 0.018, 0.03, 0.1, TOLS);
+    let (body, _) = Body::from_record(&rec, false).unwrap();
+    assert_eq!(failed(&body), Vec::<u32>::new());
+    let body_tol = body.tolerance().unwrap();
+    assert!(
+        (0.03 / 990.0..=(0.03 + 1e-4) / 990.0).contains(&body_tol),
+        "body {body_tol}"
+    );
+}
+
+/// #21097 review: a vertex is re-measured only where its tolerance was judged bad, by equality to
+/// its gap formula. A gapless corner read at its size class's tolerance (a zone of 1e-5, a record's
+/// 2e-5) is judged right; the raise lifts it to exactly the body's tolerance, so it is not below
+/// the body either, and it kept that while the bowed edge it ends took 0.0125: a vertex under its
+/// edge (validity-and-tolerances.md §9 invariant 5). The ends of the edges a raised body's step
+/// sets are now re-measured where they are below them, and the formula floors them at the edge.
+#[test]
+fn a_raised_edge_s_end_vertices_read_at_the_size_class_tolerance_are_floored_at_it() {
+    let tols = Tols {
+        vertex: 2e-5,
+        ..TOLS
+    };
+    let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(0.0125, tols), false).unwrap();
+    assert_eq!(failed(&body), Vec::<u32>::new());
+    assert!(body.tolerance().unwrap() > 1e-5);
+    let (healed, _) = body.to_record().unwrap();
+    for e in &healed.edges {
+        for &v in &e.vertices {
+            let t = healed.vertices[v as usize].tolerance;
+            assert!(
+                t >= e.tolerance,
+                "vertex {v}: {t} under its edge's {}",
+                e.tolerance
+            );
+        }
+    }
+}
+
+/// #21097 review: the heal can be called on a list of vertices, edges and faces
+/// (`topology::brep::p1::heal_brep`), and `Fix_TolSizes` measures and proves only those. A
+/// vertex the list leaves out was not proved clear: the prism (top edge bowed 0.03, foot 0.015
+/// deep, top 0.1) with its corner at the origin read at a zone of 0.02, past the size class's
+/// limit (1e-2) and under the 0.0303 limit the raise gives the check, whose ball reaches the back
+/// face 0.015 away. Healed with every vertex but that one, the body was raised to about 3.03e-5,
+/// and the check, which proves no ball below its limit, would pass that vertex. A raise is now
+/// taken only when the targets are the whole body: on that list the body keeps its size class's
+/// 1e-5. Healed whole, the same body is raised (the corner is re-measured at its formula).
+#[test]
+fn a_heal_on_part_of_the_body_does_not_raise_its_tolerance() {
+    use solidcore::heal::face_props::HealerOpType;
+    use solidcore::topology::brep::p1::heal_brep;
+    let mut rec = prism_with_two_bowed_edges(0.03, 0.0, 0.015, 0.1, TOLS);
+    let corner = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == [0.0, 0.0, 0.0])
+        .unwrap();
+    rec.vertices[corner].tolerance = 0.04;
+    let heal = |part: bool| {
+        let mut k = solidcore::Kernel::default();
+        let (mut b, order) = solidcore_convert::brep::to_kernel(&mut k, &rec, true).unwrap();
+        let vertices: Vec<_> = b
+            .vertex_list()
+            .iter()
+            .copied()
+            .filter(|&v| !part || v != order.vertices[corner])
+            .collect();
+        let edges = b.edge_list().to_vec();
+        let faces = b.face_list().to_vec();
+        heal_brep(
+            &mut k,
+            &mut b,
+            HealerOpType::All,
+            Some(&vertices),
+            Some(&edges),
+            Some(&faces),
+            false,
+        )
+        .unwrap();
+        b.tolerance()
+    };
+    assert_eq!(heal(true), 1e-5);
+    let whole = heal(false);
+    assert!(
+        (0.03 / 990.0..=(0.03 + 1e-4) / 990.0).contains(&whole),
+        "whole body: {whole}"
+    );
+}
+
+/// #21097: past the clamp the read puts on a stored zone tolerance (1e-4 of the vertices' size,
+/// validity-and-tolerances.md §7.1; 1e-3 for this box, whose farthest coordinate is 10) the
+/// body's tolerance is not raised: a bow of 1 needs `1 / 990 = 1.01e-3`. The body keeps its size
+/// class's 1e-5 and the check refuses the edge, as before.
+#[test]
+fn an_edge_whose_gap_needs_a_body_tolerance_past_the_read_clamp_is_left_to_the_check() {
+    let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(1.0, TOLS), false).unwrap();
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
+    assert!(failed(&body).contains(&59), "{:?}", failed(&body));
+}
+
+#[test]
+fn a_trusted_cube_with_a_gapped_corner_is_reported() {
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ];
+    let cycles: [&[usize]; 6] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[0, 1, 5, 4],
+        &[2, 3, 7, 6],
+        &[1, 2, 6, 5],
+        &[0, 4, 7, 3],
+    ];
+    let gap_of = |gap: f64, corner_tol: Option<f64>, edge_tol: Option<f64>| {
+        let mut r = with_vertex_gap(
+            polyhedron(&corners, &cycles, TOLS),
+            [10.0, 0.0, 0.0],
+            [0.0, 0.0, gap],
+        );
+        let c = r
+            .vertices
+            .iter()
+            .position(|v| v.point == [10.0, 0.0, gap])
+            .unwrap() as u32;
+        if let Some(t) = corner_tol {
+            r.vertices[c as usize].tolerance = t;
+        }
+        if let Some(t) = edge_tol {
+            for e in r.edges.iter_mut().filter(|e| e.vertices.contains(&c)) {
+                e.tolerance = t;
+            }
+        }
+        let (body, _) = Body::from_record(&r, true).unwrap();
+        failed(&body)
+    };
+    // The gap is inside half the corner's 1e-3 tolerance.
+    assert!(gap_of(2e-4, None, None).is_empty());
+    // A 3e-4 corner leaves a 2e-4 gap over its 1.5e-4 limit: the four vertex/edge and
+    // vertex/face gap tests report it.
+    assert_eq!(
+        gap_of(2e-4, Some(3e-4), None),
+        vec![0, 0, 0, 1, 1, 2, 2, 2, 3]
+    );
+    // Where the edge curve's end is farther than the vertex and edge tolerances allow, the
+    // pointer check reports test 61 before the tolerance pass runs.
+    assert_eq!(gap_of(2e-4, Some(1e-5), Some(1e-5)), vec![61, 61, 61]);
+    assert_eq!(gap_of(2e-3, None, None), vec![61, 61, 61]);
+    // An edge tolerance wide enough for the curve end lets the tolerance pass report the
+    // 2e-3 gap itself.
+    assert_eq!(
+        gap_of(2e-3, Some(1e-3), Some(3e-3)),
+        vec![0, 0, 0, 1, 1, 2, 2, 2, 3]
+    );
+}
+
+/// A block `size` wide on a square base whose top is a ridge `ridge` long along x at half its
+/// width, `size / 2` high: two trapezoids meet at the ridge, two triangles end it. The ridge is
+/// an edge between two large faces, and no face is small.
+fn ridge_block(size: f64, ridge: f64, tols: Tols) -> Record {
+    let (m, h) = (0.5 * size, 0.5 * size);
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [size, 0.0, 0.0],
+        [size, size, 0.0],
+        [0.0, size, 0.0],
+        [m - 0.5 * ridge, m, h],
+        [m + 0.5 * ridge, m, h],
+    ];
+    let cycles: [&[usize]; 5] = [
+        &[0, 3, 2, 1], // bottom
+        &[0, 1, 5, 4], // front
+        &[2, 3, 4, 5], // back
+        &[1, 2, 5],    // right
+        &[3, 0, 4],    // left
+    ];
+    polyhedron(&corners, &cycles, tols)
+}
+
+/// The healer's degenerate-edge test is certified against the edge's own tolerance (#17738): on
+/// a 0.1 block read with tolerances of 1e-6 (a record holds twice the zone: 5e-7), a ridge 4.5e-6
+/// long is longer than its tolerance (5e-7 as read, 1e-6 once the healer has set the body's from
+/// its size class), so it is a real edge and the healed body is the record's. The sampled test
+/// read the context's approximation tolerance (5e-6), called the ridge degenerate and squeezed it
+/// into one end, which left the four edges at the other 4.5e-6 off their vertex.
+#[test]
+fn the_healer_keeps_an_edge_longer_than_its_tolerance() {
+    let tols = Tols {
+        body: 1e-6,
+        edge: 1e-6,
+        vertex: 1e-6,
+    };
+    let rec = ridge_block(0.1, 4.5e-6, tols);
+    let (trusted, _) = Body::from_record(&rec, true).unwrap();
+    assert_eq!(failed(&trusted), [0u32; 0]);
+    // an untrusted record is healed as it is built; its order is known only when the healer
+    // left its topology as it was
+    let (healed, _) = Body::from_record(&rec, false).unwrap();
+    assert_eq!(healed.counts().unwrap(), [5, 9, 6]);
+    assert_eq!(failed(&healed), [0u32; 0]);
+    // the healer sets the body's tolerance from its size class; no edge or vertex was grown
+    // past it to cover a squeeze
+    let (after, _) = healed.to_record().unwrap();
+    assert!(
+        after.edges.iter().all(|e| e.tolerance <= after.tolerance)
+            && after
+                .vertices
+                .iter()
+                .all(|v| v.tolerance <= after.tolerance),
+        "{after:?}"
+    );
+}
+
+/// The hair step's riser end edges, `step` long, as the healer's edge cache lists them as
+/// degenerate, and the B-rep with its record order.
+fn degenerate_riser_ends(
+    k: &mut solidcore::Kernel,
+    step: f64,
+) -> (
+    solidcore::topology::Brep,
+    solidcore::heal::heal_data::p2::HealData<solidcore::EntityRef>,
+) {
+    use solidcore::heal::face_props::HealerOpType;
+    use solidcore::heal::heal_data::p2::HealData;
+    use solidcore::topology::brep::p1;
+    let (mut b, _) =
+        solidcore_convert::brep::to_kernel(k, &hair_step_box(step, TOLS), true).unwrap();
+    let (vs, es, fs) = (
+        p1::vertices(&b, None).unwrap(),
+        p1::edges(&b, None).unwrap(),
+        p1::faces(&b, None).unwrap(),
+    );
+    assert_eq!((fs.len(), es.len(), vs.len()), (8, 18, 12));
+    let mut h = HealData::<solidcore::EntityRef>::with_targets(&vs, &es, &fs);
+    h.cache_edge_props(k, &mut b, HealerOpType::CacheEdgeprops)
+        .unwrap();
+    (b, h)
+}
+
+/// The healer's degenerate-edge step on the hair step (#17738), whose edges' tolerance is 5e-4
+/// (half the record's 1e-3). The riser's two end edges, 3e-4 long, lie within that tolerance of
+/// their midpoints (the certified bound), so the cache lists them, though the sampled test read
+/// only the context's approximation tolerance (5e-6) and listed none. Each is squeezed into its
+/// midpoint and the four edges that met its vertices are re-ended there: every edge's curve ends
+/// at its vertices, not at the vertex removed, and no tolerance grows. End edges 7.5e-4 long, a
+/// half longer than their tolerance, are real edges, though they too lie within it of their
+/// midpoints: the cache lists none.
+#[test]
+fn the_healer_squeezes_an_edge_within_its_tolerance_and_re_ends_its_neighbours() {
+    use solidcore::heal::face_props::HealerOpType;
+    use solidcore::topology::{brep::p1, edge, vertex};
+    let mut k = solidcore::Kernel::default();
+    let (_, long) = degenerate_riser_ends(&mut k, 7.5e-4);
+    assert!(long.bad_edge_props_degen_edges.prob_array.is_empty());
+
+    let (mut b, mut h) = degenerate_riser_ends(&mut k, 3e-4);
+    assert_eq!(h.bad_edge_props_degen_edges.prob_array.len(), 2);
+    let tol_of = |b: &solidcore::topology::Brep| {
+        (
+            p1::edges(b, None)
+                .unwrap()
+                .into_iter()
+                .map(|e| (e, edge::tolerance(b, e).unwrap()))
+                .collect::<HashMap<_, _>>(),
+            p1::vertices(b, None)
+                .unwrap()
+                .into_iter()
+                .map(|v| (v, vertex::tolerance(b, v).unwrap()))
+                .collect::<HashMap<_, _>>(),
+        )
+    };
+    let (edge_tol, vertex_tol) = tol_of(&b);
+    assert!(
+        edge_tol.values().all(|&t| (t - 5e-4).abs() <= 1e-15),
+        "{edge_tol:?}"
+    );
+    h.fix_degen_edges(&mut k, &mut b, HealerOpType::FixDegenEdges)
+        .unwrap();
+    let (vs, es) = (
+        p1::vertices(&b, None).unwrap(),
+        p1::edges(&b, None).unwrap(),
+    );
+    assert_eq!((es.len(), vs.len()), (16, 10));
+    // the survivors sit at the riser ends' midpoints
+    for x in [0.0, 10.0] {
+        let mid = solidcore::math::Point3::new(x, 5.0, 10.0 + 1.5e-4);
+        assert!(
+            vs.iter()
+                .any(|&v| vertex::point(&b, v).unwrap().distance(mid) <= 1e-12),
+            "no vertex at {mid:?}"
+        );
+    }
+    for &e in &es {
+        let (Some(s), Some(t)) = edge::start_end_vertices(&b, e).unwrap() else {
+            panic!("{e:?} without its vertices")
+        };
+        let c = edge::curve(&b, e).unwrap().unwrap();
+        let iv = edge::interval(&b, e).unwrap();
+        for (at, v) in [(iv.min(), s), (iv.max(), t)] {
+            let gap = c
+                .evaluate_point(&k, at)
+                .unwrap()
+                .distance(vertex::point(&b, v).unwrap());
+            assert!(gap <= 1e-12, "{e:?} ends {gap} off its vertex");
+        }
+    }
+    // every edge and vertex kept has the tolerance it was read with, or less
+    let (edge_after, vertex_after) = tol_of(&b);
+    for (e, t) in edge_after {
+        assert!(t <= edge_tol[&e], "{e:?}: {t} from {}", edge_tol[&e]);
+    }
+    for (v, t) in vertex_after {
+        assert!(t <= vertex_tol[&v], "{v:?}: {t} from {}", vertex_tol[&v]);
+    }
+}
+
+fn box_corners(w: f64, d: f64, h: f64) -> [[f64; 3]; 8] {
+    [
+        [0.0, 0.0, 0.0],
+        [w, 0.0, 0.0],
+        [w, d, 0.0],
+        [0.0, d, 0.0],
+        [0.0, 0.0, h],
+        [w, 0.0, h],
+        [w, d, h],
+        [0.0, d, h],
+    ]
+}
+
+const BOX_CYCLES: &[&[usize]] = &[
+    &[0, 3, 2, 1],
+    &[4, 5, 6, 7],
+    &[0, 1, 5, 4],
+    &[1, 2, 6, 5],
+    &[2, 3, 7, 6],
+    &[3, 0, 4, 7],
+];
+
+fn bad_gap_failed(body: &Body) -> Vec<String> {
+    body.check(CheckLevel::All)
+        .unwrap()
+        .text
+        .lines()
+        .filter(|l| l.contains("SmBrep::Test #"))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn repair_bad_gaps_covers_lifted_edge_to_zero_failures() {
+    let mut rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-5,
+            edge: 1e-5,
+            vertex: 1e-5,
+        },
+    );
+    // Lift edge 0 (between corners 0 and 3) by 3e-4 mm off z=0 and x=0 faces so Test #4 and #0/#2 fail.
+    let Curve::Line { start, end } = &mut rec.edges[0].curve else {
+        panic!("expected line")
+    };
+    start[2] += 3.0e-4;
+    end[2] += 3.0e-4;
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    assert!(
+        !bad_gap_failed(&body).is_empty(),
+        "expected Bad Gap failures"
+    );
+    let before_vol = body.volume(1e-6).unwrap();
+
+    let (repaired, report) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2).unwrap();
+    let healed = repaired.expect("expected repaired body");
+    assert!(report.kept);
+    assert!(report.grown_edges >= 1);
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    let after_vol = healed.body.volume(1e-6).unwrap();
+    assert!(
+        (after_vol - before_vol).abs() < 1e-3,
+        "{after_vol} vs {before_vol}"
+    );
+}
+
+#[test]
+fn repair_bad_gaps_recenters_displaced_vertex_and_covers_spread_ends() {
+    // 1. Displaced vertex -> re-centered cleanly.
+    let mut rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-5,
+            edge: 1e-5,
+            vertex: 1e-5,
+        },
+    );
+    // 0.015 mm fails `Body::check` on main and after #19593, and stays within `max_gap = 0.2` mm.
+    rec.vertices[0].point[0] += 1.5e-2;
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (repaired, report) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2).unwrap();
+    assert!(repaired.is_some(), "{report:?}");
+    assert!(report.kept && report.moved_vertices >= 1);
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+
+    // 2. Spread edge ends at a vertex (cannot collapse to zero by moving alone) -> vertex tolerance grown.
+    let mut rec2 = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-5,
+            edge: 1e-5,
+            vertex: 1e-5,
+        },
+    );
+    let mut moved_curve = false;
+    for e in &mut rec2.edges {
+        if e.vertices[0] == 0 {
+            if let Curve::Line { start, .. } = &mut e.curve {
+                start[0] += 2.0e-4;
+                moved_curve = true;
+                break;
+            }
+        } else if e.vertices[1] == 0 {
+            if let Curve::Line { end, .. } = &mut e.curve {
+                end[0] += 2.0e-4;
+                moved_curve = true;
+                break;
+            }
+        }
+    }
+    assert!(moved_curve);
+    let (body2, order2) = Body::from_record(&rec2, true).unwrap();
+    let (repaired2, report2) = solidcore_ops::heal::repair_bad_gaps(&body2, &order2, 0.2).unwrap();
+    assert!(repaired2.is_some());
+    assert!(report2.kept && report2.grown_vertices >= 1);
+    assert!(report2.after.as_ref().unwrap().is_valid(), "{report2:?}");
+}
+
+#[test]
+fn repair_bad_gaps_refuses_excessive_short_edge_or_reaching_gaps() {
+    // 1. Gap > max_gap
+    let mut rec_over = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-3,
+            edge: 1e-3,
+            vertex: 1e-3,
+        },
+    );
+    if let Curve::Line { start, end } = &mut rec_over.edges[0].curve {
+        start[2] += 0.35;
+        end[2] += 0.35;
+    }
+    let (body_over, order_over) = Body::from_record(&rec_over, true).unwrap();
+    let (res_over, rep_over) =
+        solidcore_ops::heal::repair_bad_gaps(&body_over, &order_over, 0.2).unwrap();
+    assert!(res_over.is_none());
+    assert!(
+        !rep_over.kept
+            && rep_over
+                .refused
+                .iter()
+                .any(|r| r.contains("could not be certified within repair limit")),
+        "{rep_over:?}"
+    );
+
+    // 2. Exceeds 1000x ratio limit (body = 1e-6 -> edge limit = 1e-3, gap = 2e-3)
+    let mut rec_ratio = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-6,
+            edge: 1e-6,
+            vertex: 1e-6,
+        },
+    );
+    if let Curve::Line { start, end } = &mut rec_ratio.edges[0].curve {
+        start[2] += 2.0e-3;
+        end[2] += 2.0e-3;
+    }
+    let (body_ratio, order_ratio) = Body::from_record(&rec_ratio, true).unwrap();
+    let (res_ratio, rep_ratio) =
+        solidcore_ops::heal::repair_bad_gaps(&body_ratio, &order_ratio, 0.2).unwrap();
+    assert!(res_ratio.is_none());
+    assert!(!rep_ratio.kept && rep_ratio.refused.iter().any(|r| r.contains("ratio limit")));
+
+    // 3. Thin plate where edge tube reaches opposite face (`z=6e-4` is `4e-4` from `z=1e-3` top face)
+    let mut rec_thin = polyhedron(
+        &box_corners(10.0, 10.0, 1.0e-3),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-5,
+            edge: 1e-5,
+            vertex: 1e-5,
+        },
+    );
+    if let Curve::Line { start, end } = &mut rec_thin.edges[0].curve {
+        start[2] += 6.0e-4;
+        end[2] += 6.0e-4;
+    }
+    let (body_thin, order_thin) = Body::from_record(&rec_thin, true).unwrap();
+    let (res_thin, rep_thin) =
+        solidcore_ops::heal::repair_bad_gaps(&body_thin, &order_thin, 0.2).unwrap();
+    assert!(res_thin.is_none());
+    assert!(
+        !rep_thin.kept
+            && rep_thin
+                .refused
+                .iter()
+                .any(|r| r.contains("non-incident topology"))
+    );
+
+    // 4. Short vertical edge whose length (1.5e-4) < needed tolerance (2e-4) -> ExceedsEdgeLength
+    let mut rec_short = polyhedron(
+        &box_corners(10.0, 10.0, 1.5e-4),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-4,
+            edge: 1e-4,
+            vertex: 1e-4,
+        },
+    );
+    let v_edge = rec_short
+        .edges
+        .iter_mut()
+        .find(|e| match e.curve {
+            Curve::Line { start, end } => (start[2] - end[2]).abs() > 1.0e-5,
+            _ => false,
+        })
+        .expect("vertical edge");
+    if let Curve::Line { start, end } = &mut v_edge.curve {
+        start[0] -= 2.0e-4;
+        end[0] -= 2.0e-4;
+    }
+    let (body_short, order_short) = Body::from_record(&rec_short, true).unwrap();
+    let (res_short, rep_short) =
+        solidcore_ops::heal::repair_bad_gaps(&body_short, &order_short, 0.2).unwrap();
+    assert!(res_short.is_none());
+    assert!(
+        !rep_short.kept && rep_short.refused.iter().any(|r| r.contains("edge length")),
+        "{rep_short:?}"
+    );
+
+    // 5. Clean body untouched
+    let rec_clean = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-5,
+            edge: 1e-5,
+            vertex: 1e-5,
+        },
+    );
+    let (body_clean, order_clean) = Body::from_record(&rec_clean, true).unwrap();
+    let (res_clean, rep_clean) =
+        solidcore_ops::heal::repair_bad_gaps(&body_clean, &order_clean, 0.2).unwrap();
+    assert!(res_clean.is_none() && !rep_clean.kept);
+}
+
+#[test]
+fn repair_bad_gaps_returns_cancelled_when_stopped() {
+    let mut rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-5,
+            edge: 1e-5,
+            vertex: 1e-5,
+        },
+    );
+    rec.vertices[0].point[0] += 3.0e-4;
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let res = solidcore_ops::cancel::within(&token, || {
+        solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2)
+    });
+    assert!(matches!(res, Err(solidcore_ops::Error::Cancelled)));
+}
+
+#[test]
+fn repair_bad_gaps_rejects_invalid_face_order() {
+    let rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-5,
+            edge: 1e-5,
+            vertex: 1e-5,
+        },
+    );
+    let (body, mut order) = Body::from_record(&rec, true).unwrap();
+
+    // Missing face
+    let mut partial = order.clone();
+    partial.faces.pop();
+    assert!(matches!(
+        solidcore_ops::heal::repair_bad_gaps(&body, &partial, 0.2),
+        Err(solidcore_ops::Error::Argument)
+    ));
+
+    // Duplicate face (even if length matches or differs)
+    let mut dup = order.clone();
+    dup.faces[1] = dup.faces[0];
+    assert!(matches!(
+        solidcore_ops::heal::repair_bad_gaps(&body, &dup, 0.2),
+        Err(solidcore_ops::Error::Argument)
+    ));
+
+    // Out-of-range / non-existent face id
+    order.faces[0] = solidcore::topology::FaceId::from_index(999);
+    assert!(matches!(
+        solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2),
+        Err(solidcore_ops::Error::Argument)
+    ));
 }

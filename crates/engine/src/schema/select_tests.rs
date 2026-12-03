@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     EdgeLoopParams, ParallelEdgesParams, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult, SelectFilterParams,
@@ -11,6 +12,7 @@ use crate::{Sel, Session};
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<SelectSetParams>(), &["add", "items"]);
+    assert_keys(input_schema_for::<super::BoundaryParams>(), &["add", "body", "faces", "holes"]);
     assert_keys(input_schema_for::<SelectClearParams>(), &[]);
     assert_keys(input_schema_for::<SelectFilterParams>(), &["mode"]);
     assert_keys(input_schema_for::<EdgeLoopParams>(), &["add", "body", "edge", "face"]);

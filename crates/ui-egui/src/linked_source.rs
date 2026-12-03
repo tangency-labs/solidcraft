@@ -8,6 +8,52 @@ use serde_json::{Value, json};
 
 use crate::SolveApp;
 
+/// What Insert Design asks of `component.insert_design` for a design that has components of
+/// its own, from its options panel (`dialogs_insert_design`): keep them as components inside the
+/// linked one (`keep`), and bring its joints too (`flexible`), which needs them. One component is
+/// what the command does when it is not told, so nothing is asked for it.
+pub(crate) fn insert_design_options(keep: bool, flexible: bool) -> Vec<(&'static str, bool)> {
+    match (keep, flexible) {
+        (false, _) => Vec::new(),
+        (true, true) => vec![("structure", true), ("flexible", true)],
+        (true, false) => vec![("structure", true)],
+    }
+}
+
+/// The switch the menu of `occurrence`, an occurrence of linked component `component`, offers
+/// for how the link keeps its design: keep its components when it keeps none, else make this
+/// occurrence flexible or rigid again (each occurrence is one or the other on its own). `None`
+/// for a link that keeps its design's components and found none: there is nothing to switch.
+///
+/// A link that keeps none is always offered the switch. What it holds does not say whether its
+/// design has components (an assembly of one part has one body, and a part can have several),
+/// and a menu reads no file to find out. The command does, and says when the design has none
+/// ([`change_mode`]).
+pub(crate) fn link_mode_item(doc: &solidcraft_engine::doc::Document, component: u64, occurrence: u64) -> Option<(&'static str, serde_json::Value)> {
+    let link = doc.links.get(&component)?;
+    Some(match link.tree.as_ref() {
+        None => ("Keep Its Components", json!({"component": component, "structure": true})),
+        Some(tree) if tree.components.is_empty() || occurrence == 0 => return None,
+        Some(tree) => {
+            let flexible = tree.flexible.contains_key(&occurrence);
+            (if flexible { "Make Rigid" } else { "Make Flexible" }, json!({"component": component, "occurrence": occurrence, "flexible": !flexible}))
+        }
+    })
+}
+
+/// Change how a link keeps its design, from its menu (Keep Its Components, Make Flexible, Make
+/// Rigid), and put what the command has to say in the status line: with a linked design that
+/// has no components of its own, or no joints, nothing else shows what happened.
+pub(crate) fn change_mode(app: &mut SolveApp, params: Value) {
+    let Ok(result) = app.run("component.link_mode", params) else { return };
+    let warnings: Vec<&str> = result["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).collect();
+    if !warnings.is_empty() {
+        let text = warnings.join("; ");
+        app.session.echo(text.clone());
+        app.set_status(text, true);
+    }
+}
+
 /// Relink Source for the selection, which must name exactly one linked component, through
 /// its browser rows or placements.
 pub(crate) fn start_selected(app: &mut SolveApp) {
@@ -26,7 +72,7 @@ pub(crate) fn start_selected(app: &mut SolveApp) {
     {
         start(app, *component, None);
     } else {
-        app.set_status(app.tr("ui.relink_select_one").to_string(), true);
+        app.set_status(tr!(app, "ui.relink_select_one").to_string(), true);
     }
 }
 
@@ -211,6 +257,9 @@ pub(crate) fn note_unread(app: &mut SolveApp) {
 /// one run, so they come in as one undo step (#9743); one that cannot be read holds up no other,
 /// keeps its bodies and is tried again next time.
 pub(crate) fn update_changed(app: &mut SolveApp) {
+    if app.docs.keep_saved_links_on_open {
+        return;
+    }
     let now = disk_stamps(app);
     // Links met here for the first time: those whose files changed since the design last read
     // them (#9739) are read again too.
@@ -256,10 +305,16 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
         }
     }
     let may_read = |c: &u64| !outside.contains(c) || allowed.contains(c);
+    // A file an importer plugin reads waits for Update Links: this reads without being asked, and
+    // running a plugin's code takes the user's go.
+    let by_plugin = |c: &u64| app.session.doc.links.get(c).is_some_and(|l| l.importer.is_some());
     let changed: Vec<u64> = now
         .iter()
         .filter(|(c, s)| {
-            s.is_some() && may_read(c) && (app.docs.link_stamps.iter().any(|(k, was)| k == c && was != s) || (first.contains(c) && stale.contains(c)))
+            s.is_some()
+                && may_read(c)
+                && !by_plugin(c)
+                && (app.docs.link_stamps.iter().any(|(k, was)| k == c && was != s) || (first.contains(c) && stale.contains(c)))
         })
         .map(|(c, _)| *c)
         .collect();
@@ -276,13 +331,63 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
     if changed.is_empty() || app.file_load.room() == 0 {
         return;
     }
-    read(app, changed);
+    read_unasked(app, changed);
+}
+
+/// Remember the links in `after` that `before` did not have, or that name another file now, as
+/// brought in within `scope`: a model that reaches files only through the app inserted or relinked
+/// them, so they are read again later within its folders, as links a plugin brings in are
+/// (`solidcraft_engine::plugin::link_read_scope`).
+pub(crate) fn remember_links_brought_in(
+    before: &std::collections::BTreeMap<u64, solidcraft_engine::doc::DesignLink>,
+    after: &std::collections::BTreeMap<u64, solidcraft_engine::doc::DesignLink>,
+    scope: &solidcraft_engine::io::vfs::PathScope,
+) {
+    for (c, link) in after {
+        if before.get(c).is_none_or(|was| was.path != link.path) {
+            solidcraft_engine::plugin::remember_link_scope(&link.path, scope.clone());
+        }
+    }
 }
 
 /// Read `components`, links of the shown design, again off the window thread (Update Links for
-/// those alone).
+/// those alone), as the user asked to (Load in the linked-folders question).
 pub(crate) fn read(app: &mut SolveApp, components: Vec<u64>) {
+    begin_read(app, components, None);
+}
+
+/// [`read`], for the reads the design makes by itself (its tab came back, it was just opened):
+/// within the folders of the program that opened the design, if one did. Otherwise a link a
+/// plugin inserted is read within the folders that plugin could read, on its own.
+fn read_unasked(app: &mut SolveApp, components: Vec<u64>) {
+    let (mut plain, mut scoped) = (Vec::new(), Vec::new());
+    for c in components {
+        let plugin = app
+            .docs
+            .link_scope
+            .is_none()
+            .then(|| app.session.doc.links.get(&c).and_then(|l| solidcraft_engine::plugin::link_read_scope(&l.path)))
+            .flatten();
+        match plugin {
+            Some(scope) => scoped.push((vec![c], scope)),
+            None => plain.push(c),
+        }
+    }
+    if !plain.is_empty() {
+        let scope = app.docs.link_scope.clone();
+        begin_read(app, plain, scope);
+    }
+    for (components, scope) in scoped {
+        begin_read(app, components, Some(scope));
+    }
+}
+
+/// One Update Links run for `components`, within `scope` when given (otherwise the caller's own).
+fn begin_read(app: &mut SolveApp, components: Vec<u64>, scope: Option<solidcraft_engine::io::vfs::PathScope>) {
     let mut request = crate::file_load::Request::new("", crate::file_load::Kind::UpdateLinks);
+    if scope.is_some() {
+        request.scope = scope;
+    }
     request.options.insert("components".into(), json!(components));
     // A linked design saved without the bodies of its own links reads them no further than this
     // design's folder and its own: the user allowed those two, not what the design names.
@@ -410,7 +515,7 @@ pub fn show_copies(app: &mut SolveApp, ctx: &egui::Context) {
         crate::ui_kit::Confirm::new(egui::Id::unique("sc_link_copies"), "help", solidcraft_ui_text::tr_label("Link Identical Copies"))
             .actions("Link", "Keep", None)
             .show(ctx, true, |ui| {
-                let text = solidcraft_ui_text::format("ui.link_copies_text", &[("name", &name)]);
+                let text = tr!("ui.link_copies_text", name = &name);
                 crate::ui_kit::text(ui, &text, crate::ui_kit::Text::Report("copies", false));
                 for (id, copy) in &c.copies {
                     crate::ui_kit::text(ui, &format!("  • {copy}"), crate::ui_kit::Text::Report(&format!("copy:{id}"), false));
@@ -458,6 +563,193 @@ mod tests {
             let result = path.clone();
             Box::pin(async move { result })
         }));
+    }
+
+    /// How Insert Design asks for a design that has components, from its panel's two options.
+    #[test]
+    fn insert_design_takes_how_a_linked_design_comes_in_from_its_options() {
+        assert_eq!(insert_design_options(false, false), [], "both off: one component, which is what the command does untold");
+        assert_eq!(insert_design_options(false, true), [], "one component has no joints to bring");
+        assert_eq!(insert_design_options(true, true), [("structure", true), ("flexible", true)]);
+        assert_eq!(insert_design_options(true, false), [("structure", true)], "its components kept, rigid");
+    }
+
+    /// Insert Design's options panel (#5526): a picked design waits in it, both options off;
+    /// Flexible is greyed until Keep its components is ticked; Cancel inserts nothing; OK inserts
+    /// with what was ticked, as `structure` and `flexible`.
+    #[test]
+    fn insert_designs_panel_asks_how_a_picked_design_comes_in() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.clone();
+        let plate = dir.join("plate.solidcraft");
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        part.execute("file.save", &json!({"path": plate})).unwrap();
+        // The unit: the plate twice, the second on a slider from the first.
+        let mut design = Session::default();
+        design.execute("component.insert_design", &json!({"path": plate})).unwrap();
+        design.execute("component.insert_design", &json!({"path": plate, "reuse": true, "translate": [40, 0, 0]})).unwrap();
+        let origin = |occurrence: &str| json!({"occurrence": occurrence, "point": [0, 0, 0], "z": [0, 0, 1]});
+        design
+            .execute("joint.create", &json!({"type": "slider", "name": "Slide", "flip": true, "a": origin("plate:1"), "b": origin("plate:2")}))
+            .unwrap();
+        design.execute("file.save", &json!({"path": dir.join("unit.solidcraft")})).unwrap();
+        let panel = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| d.kind.clone()) {
+            Some(crate::dialogs::Kind::InsertDesign(f)) => Some(f),
+            _ => None,
+        };
+        let pick = |h: &mut crate::scenario::Harness| {
+            h.step(&json!({"choose_file": "unit.solidcraft"})).unwrap();
+            h.app.start("component.insert_design");
+            h.frames(3);
+        };
+        let click = |h: &mut crate::scenario::Harness, handle: &str| {
+            h.step(&json!({"click": {"handle": handle}})).unwrap();
+            h.frames(2);
+        };
+        // Picked: the panel waits, both off, and nothing is read yet.
+        pick(&mut h);
+        let f = panel(&h).expect("the options panel");
+        assert!(f.path.ends_with("unit.solidcraft") && !f.keep && !f.flexible, "{f:?}");
+        assert!(!h.app.file_load.busy() && h.app.session.doc.links.is_empty());
+        // Flexible is greyed until the components are kept.
+        click(&mut h, "dialog:insert_design:flexible");
+        assert!(!panel(&h).unwrap().flexible, "greyed while the design comes in as one component");
+        // Cancel inserts nothing.
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        assert!(panel(&h).is_none() && h.app.session.doc.links.is_empty(), "nothing inserted");
+        // Both ticked, OK: a linked subassembly whose occurrence is flexible.
+        pick(&mut h);
+        click(&mut h, "dialog:insert_design:keep");
+        click(&mut h, "dialog:insert_design:flexible");
+        let f = panel(&h).unwrap();
+        assert!(f.keep && f.flexible, "{f:?}");
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(panel(&h).is_none());
+        let tree = h.app.session.doc.links.values().find_map(|link| link.tree.clone()).expect("the link keeps its design's components");
+        assert!(!tree.components.is_empty() && !tree.flexible.is_empty(), "kept and flexible: {tree:?}");
+        assert!(h.app.insert_design_keeps_components, "remembered for a paste");
+        // OK with both off: one linked component, as the command makes it untold.
+        pick(&mut h);
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.links.values().filter(|link| link.tree.is_none()).count(), 1, "one component");
+        assert!(!h.app.insert_design_keeps_components);
+    }
+
+    /// A linked design that has components (#5526): its menu switches it between rigid and
+    /// flexible, and a component it gave opens the design it is changed in.
+    #[test]
+    fn a_linked_assemblys_menu_makes_it_flexible_and_rigid_again() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-link-mode-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (plate, unit) = (folder.join("plate.sc"), folder.join("unit.sc"));
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        part.execute("file.save", &json!({"path": plate})).unwrap();
+        // The unit: the plate twice, the second on a slider from the first. An occurrence is
+        // flexible by the joints it has from its linked design, so the unit needs one.
+        let mut design = Session::default();
+        design.execute("component.insert_design", &json!({"path": plate})).unwrap();
+        design.execute("component.insert_design", &json!({"path": plate, "reuse": true, "translate": [40, 0, 0]})).unwrap();
+        let origin = |occurrence: &str| json!({"occurrence": occurrence, "point": [0, 0, 0], "z": [0, 0, 1]});
+        design
+            .execute("joint.create", &json!({"type": "slider", "name": "Slide", "flip": true, "a": origin("plate:1"), "b": origin("plate:2")}))
+            .unwrap();
+        design.execute("file.save", &json!({"path": unit})).unwrap();
+
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let linked = app.run("component.insert_design", json!({"path": unit, "structure": true})).unwrap()["component"].as_u64().unwrap();
+        let own = app.run("component.insert_design", json!({"path": plate, "translate": [50, 0, 0]})).unwrap()["component"].as_u64().unwrap();
+        let switch =
+            |app: &SolveApp, id: u64| context_menu::entries(app, &Target::Component { id }).into_iter().find(|i| i.id == "component.link_mode");
+        let flexible = |app: &SolveApp| app.session.doc.links.get(&linked).and_then(|link| link.tree.as_ref()).map(|tree| !tree.flexible.is_empty());
+        // The unit keeps its plate as a component: rigid as it comes in, and it can be made flexible.
+        let item = switch(&app, linked).unwrap();
+        assert_eq!((item.label.as_str(), flexible(&app)), ("Make Flexible", Some(false)));
+        assert!(item.enabled && item.icon == "chain", "the link icon, as the other link commands have: {:?}", item.icon);
+        context_menu::run_item(&mut app, &item, egui::Pos2::ZERO);
+        assert_eq!(flexible(&app), Some(true));
+        let item = switch(&app, linked).unwrap();
+        assert_eq!(item.label, "Make Rigid");
+        context_menu::run_item(&mut app, &item, egui::Pos2::ZERO);
+        assert_eq!(flexible(&app), Some(false));
+        // Each occurrence has its own switch: a second one made flexible leaves the first rigid.
+        let first = app.session.doc.occurrences.iter().find(|o| o.component == linked).map(|o| o.id).unwrap();
+        let second = app.run("component.insert_design", json!({"path": unit, "reuse": true, "translate": [0, 80, 0]})).unwrap()["occurrence"]
+            .as_u64()
+            .unwrap();
+        let on = |app: &SolveApp, occurrence: u64| {
+            context_menu::entries(app, &Target::Occurrence { path: vec![occurrence] }).into_iter().find(|i| i.id == "component.link_mode").unwrap()
+        };
+        let item = on(&app, second);
+        assert_eq!(item.params, Some(json!({"component": linked, "occurrence": second, "flexible": true})));
+        context_menu::run_item(&mut app, &item, egui::Pos2::ZERO);
+        let flexible_now: Vec<u64> = app.session.doc.links[&linked].tree.as_ref().unwrap().flexible.keys().copied().collect();
+        assert_eq!(flexible_now, [second]);
+        assert_eq!((on(&app, first).label.as_str(), on(&app, second).label.as_str()), ("Make Flexible", "Make Rigid"));
+        let item = on(&app, second);
+        context_menu::run_item(&mut app, &item, egui::Pos2::ZERO);
+        assert_eq!(flexible(&app), Some(false));
+        // A link that keeps no components is offered to keep them, whatever it holds: the menu
+        // reads no file, so it does not know that this one's design is a part.
+        assert_eq!(switch(&app, own).unwrap().label, "Keep Its Components");
+        // The plate inside the unit is the unit's design's: its menu opens that design, and
+        // it cannot be moved on its own.
+        let kept = app.session.doc.components.iter().find(|c| app.session.doc.link_keeping_component(c.id) == Some(linked)).map(|c| c.id).unwrap();
+        let items = context_menu::entries(&app, &Target::Component { id: kept });
+        let open = items.iter().find(|i| i.id == "ui.openLinkedDesign").unwrap();
+        assert_eq!(open.params, Some(json!({"component": linked})));
+        assert!(items.iter().all(|i| i.id != "ui.editInPlace" && i.id != "component.link_mode"));
+        assert!(!items.iter().find(|i| i.id == "ui.moveOccurrence").unwrap().enabled, "held where the unit's design has it");
+        // A link that keeps the design in one component offers to keep its components.
+        app.run("component.link_mode", json!({"component": linked, "structure": false})).unwrap();
+        assert_eq!(switch(&app, linked).unwrap().label, "Keep Its Components");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Keep Its Components is offered on every link that keeps none: what a link holds does not
+    /// say whether its design has components. An assembly of one part, one body in all, takes
+    /// the offer and keeps its part. A part is told that its design has none, and its link then
+    /// keeps what the design has, so the offer is not made again.
+    #[test]
+    fn keep_its_components_is_offered_whatever_the_link_holds() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-keep-components-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (plate, unit) = (folder.join("plate.sc"), folder.join("unit.sc"));
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        part.execute("file.save", &json!({"path": plate})).unwrap();
+        // The unit: an assembly of the one plate.
+        let mut design = Session::default();
+        design.execute("component.insert_design", &json!({"path": plate})).unwrap();
+        design.execute("file.save", &json!({"path": unit})).unwrap();
+
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let linked = app.run("component.insert_design", json!({"path": unit})).unwrap()["component"].as_u64().unwrap();
+        let own = app.run("component.insert_design", json!({"path": plate, "translate": [50, 0, 0]})).unwrap()["component"].as_u64().unwrap();
+        let switch =
+            |app: &SolveApp, id: u64| context_menu::entries(app, &Target::Component { id }).into_iter().find(|i| i.id == "component.link_mode");
+        let kept = |app: &SolveApp, id: u64| app.session.doc.links.get(&id).and_then(|link| link.tree.as_ref()).map(|tree| tree.components.len());
+        // Each link holds one body and keeps no components.
+        assert_eq!((kept(&app, linked), kept(&app, own)), (None, None));
+        // The unit has a component to keep.
+        let item = switch(&app, linked).unwrap();
+        assert_eq!(item.label, "Keep Its Components");
+        context_menu::run_item(&mut app, &item, egui::Pos2::ZERO);
+        assert_eq!(kept(&app, linked), Some(1));
+        // The plate has none: the status line says so.
+        let item = switch(&app, own).unwrap();
+        assert_eq!(item.label, "Keep Its Components");
+        context_menu::run_item(&mut app, &item, egui::Pos2::ZERO);
+        assert!(app.status.as_ref().is_some_and(|(s, _, _)| s.contains("no components of its own")), "{:?}", app.status);
+        assert_eq!(kept(&app, own), Some(0));
+        assert!(switch(&app, own).is_none(), "asked once: the link keeps what its design has from now on");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -580,9 +872,15 @@ mod tests {
         let find =
             |app: &SolveApp, id: u64| context_menu::entries(app, &Target::Component { id }).into_iter().find(|i| i.id == "ui.extractComponent");
         assert!(find(&app, 0).is_none());
-        // Not offered while the component can't go: here, moved without Capture Position
+        assert!(find(&app, component).is_some_and(|i| i.enabled && i.tip.is_none()));
+        // Shown but off while the component can't go, saying why (#18623): here, moved without
+        // Capture Position
         app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [5, 0, 0], "capture": false})).unwrap();
-        assert!(find(&app, component).is_none());
+        let off = find(&app, component).unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.tip.as_deref(), Some("Capture or revert the moved components first"));
+        context_menu::run_item(&mut app, &off, egui::Pos2::ZERO);
+        assert!(!app.file_picker_busy(), "a disabled entry asks for no file");
         app.run("component.revert_position", json!({})).unwrap();
         // In Relink Source's place in the Component flyout, right below New Component
         let rows = context_menu::items(&app, &Target::Component { id: component });
@@ -1266,6 +1564,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The folders the opener was limited to, then a link folder of the saved design `a/case`
+    /// made a link to a folder outside them, where its part changed (`a/b` → `elsewhere`).
+    #[cfg(unix)]
+    fn design_whose_link_moved_outside(name: &str) -> (std::path::PathBuf, std::path::PathBuf, solidcraft_engine::io::vfs::PathScope) {
+        let root = std::env::temp_dir().join(format!("solidcraft-links-scope-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        let part = root.join("a").join("b").join("part.solidcraft");
+        save_part(&part, [10.0, 20.0, 30.0], false);
+        let case = root.join("a").join("case.solidcraft");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.run("component.insert_design", json!({"path": part})).unwrap();
+        app.run("file.save", json!({"path": case})).unwrap();
+        drop(app);
+        std::fs::rename(root.join("a").join("b"), root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("a").join("b")).unwrap();
+        save_part(&part, [10.0, 20.0, 30.0], true);
+        let scope = solidcraft_engine::io::vfs::PathScope::new([root.join("a").canonicalize().unwrap()]);
+        (root, case, scope)
+    }
+
+    /// A design an MCP client (or an agent program) opened, which always sends its folders,
+    /// updates its changed links by itself as one the user opened does: no folder limit, refusal
+    /// or error status afterwards, since such a client has the machine already.
+    #[cfg(unix)]
+    #[test]
+    fn a_design_an_mcp_client_opened_updates_its_links_quietly() {
+        let (root, case, scope) = design_whose_link_moved_outside("mcp");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let mut request = crate::file_load::Request::new(&case.to_string_lossy(), crate::file_load::Kind::Open);
+        request.reply = Some(std::sync::mpsc::channel().0);
+        request.scope = Some(scope);
+        crate::file_load::begin_request(&mut app, request).unwrap();
+        settle(&mut app);
+        assert!(app.docs.link_scope.is_none(), "an MCP client's folders end with its open");
+        assert!((volume(&app) - 6250.0).abs() < 1e-6, "the changed link is read: {}", volume(&app));
+        assert!(!app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", app.status);
+        // So does a design an MCP client puts in the tab with a command of its own.
+        let _ = solidcraft_engine::io::vfs::scoped(Some(solidcraft_engine::io::vfs::PathScope::new([root.join("a")])), || {
+            app.run("doc.open", json!({"path": case}))
+        });
+        assert!(app.docs.link_scope.is_none(), "an MCP client's command leaves no folders behind");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A design a model that reaches files only through the app (an endpoint's model in the agent
+    /// chat) opened reads its links by itself within that model's folders: a link whose file now
+    /// resolves outside them is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn links_read_by_themselves_stay_within_an_endpoint_models_folders() {
+        let (root, case, scope) = design_whose_link_moved_outside("endpoint");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let mut request = crate::file_load::Request::new(&case.to_string_lossy(), crate::file_load::Kind::Open);
+        request.reply = Some(std::sync::mpsc::channel().0);
+        request.scope = Some(scope.clone());
+        request.app_only = true;
+        crate::file_load::begin_request(&mut app, request).unwrap();
+        settle(&mut app);
+        assert!(app.docs.link_scope.is_some(), "the design keeps the model's folders");
+        assert!((volume(&app) - 6000.0).abs() < 1e-6, "the file outside the folders is not read: {}", volume(&app));
+        // The same model putting a design in the tab with a command of its own keeps them too.
+        app.docs.app_only_caller = true;
+        let _ = solidcraft_engine::io::vfs::scoped(Some(scope), || app.run("doc.open", json!({"path": case})));
+        app.docs.app_only_caller = false;
+        assert!(app.docs.link_scope.is_some(), "the model's own command keeps its folders");
+        // A design the user opens in that tab (the Browser runs `doc.open` in it) reads its links
+        // as the user's: the model's folders went with the design it opened.
+        app.run("doc.open", json!({"path": case})).unwrap();
+        assert!(app.docs.link_scope.is_none(), "the folders of the caller that opened the last design stay with it");
+        // The same design opened by the user reads it.
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        crate::file_load::begin_request(&mut app, crate::file_load::Request::new(&case.to_string_lossy(), crate::file_load::Kind::Open)).unwrap();
+        settle(&mut app);
+        assert!(app.docs.link_scope.is_none());
+        assert!((volume(&app) - 6250.0).abs() < 1e-6, "{}", volume(&app));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A link a plugin inserted is read by itself later within the folders that plugin could read:
+    /// once its file resolves outside them, the design the user opened leaves it as it was.
+    #[cfg(unix)]
+    #[test]
+    fn links_a_plugin_inserted_are_read_within_its_folders() {
+        let root = std::env::temp_dir().join(format!("solidcraft-links-plugin-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        let part = root.join("a").join("b").join("part.solidcraft");
+        save_part(&part, [10.0, 20.0, 30.0], false);
+        let case = root.join("a").join("case.solidcraft");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.run("component.insert_design", json!({"path": part})).unwrap();
+        app.run("file.save", json!({"path": case})).unwrap();
+        drop(app);
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": case})).unwrap();
+        let link = opened.doc.links.values().next().unwrap().path.clone();
+        // As the plugin host records it when a plugin inserts the link, reading only `a/b`.
+        solidcraft_engine::plugin::remember_link_scope(
+            &link,
+            solidcraft_engine::io::vfs::PathScope::new([root.join("a").join("b").canonicalize().unwrap()]),
+        );
+        std::fs::rename(root.join("a").join("b"), root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("a").join("b")).unwrap();
+        save_part(&part, [10.0, 20.0, 30.0], true);
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        crate::file_load::begin_request(&mut app, crate::file_load::Request::new(&case.to_string_lossy(), crate::file_load::Kind::Open)).unwrap();
+        settle(&mut app);
+        assert!(app.docs.link_scope.is_none(), "the user opened it");
+        assert!((volume(&app) - 6000.0).abs() < 1e-6, "the file outside the plugin's folders is not read: {}", volume(&app));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn cancelling_a_close_all_reads_what_the_tab_left_in_front_missed() {
         let (assembly, folder, plate, _) = two_links("cancelled");
@@ -1422,11 +1833,39 @@ mod tests {
         export(30);
         crate::documents::switch(&mut app, 0);
         let prompt = app.link_folders_prompt.first().cloned().expect("asked about the folder on tab return");
-        assert_eq!(prompt.folders, std::slice::from_ref(&folder));
+        // The prompt names the folder as the link spells it. On macOS the temporary folder is
+        // reached through a link (`/var` is `/private/var`), so the same folder is compared.
+        let asked: Vec<String> = prompt.folders.iter().map(|f| engine_folder(std::path::Path::new(f))).collect();
+        assert_eq!(asked, std::slice::from_ref(&folder));
         assert!(app.file_load.idle(), "the file is not read while the question is open");
         assert!((volume(&app) - 1000.0).abs() < 1e-6, "nothing is read before the answer: {}", volume(&app));
         assert_eq!(app.session.execute("component.links", &json!({})).unwrap()["links"][0]["changed"], true);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_link_read_by_an_importer_plugin_waits_for_update_links_on_tab_return() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-importer-links-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("bracket.step");
+        let export = |length| {
+            let mut part = Session::default();
+            part.execute("solid.box", &json!({"length": length, "width": 10, "height": 10})).unwrap();
+            part.execute("file.export", &json!({"path": source})).unwrap();
+        };
+        export(10);
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let linked = app.run("file.insert_step", json!({"path": source})).unwrap()["component"].as_u64().unwrap();
+        let named = solidcraft_engine::doc::LinkImporter { format: "smp.convert".into(), ..Default::default() };
+        app.session.doc_mut().links.get_mut(&linked).unwrap().importer = Some(named);
+        // Its folder is allowed, so that only the plugin's turn is left to wait for.
+        app.session.plugin_state.link_folders.push(folder.clone());
+        crate::documents::open_tab(&mut app, Session::default()).unwrap();
+        export(20);
+        crate::documents::switch(&mut app, 0);
+        assert!(app.file_load.idle(), "no plugin runs on its own when the tab comes back");
+        assert_eq!(app.session.execute("component.links", &json!({})).unwrap()["links"][0]["changed"], true);
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

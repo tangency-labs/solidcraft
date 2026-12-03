@@ -112,7 +112,20 @@ form_case!(scale, "sketch.scale", ["Factor"]);
 form_case!(offset, "sketch.offset", ["Direction", "Distance", "Instances"]);
 form_case!(mirror, "sketch.mirror", []);
 form_case!(move_copy, "sketch.move", ["Position", "Angle"]);
-form_case!(rectangular_pattern, "sketch.pattern.rectangular", ["Quantity", "Spacing", "Alignment", "Quantity 2", "Spacing 2", "Alignment 2"]);
+form_case!(
+    rectangular_pattern,
+    "sketch.pattern.rectangular",
+    [
+        "ui.pattern_distance_type",
+        "ui.quantity",
+        "ui.spacing",
+        "pattern.alignment",
+        "ui.pattern_distance_type_2",
+        "ui.quantity_2",
+        "ui.spacing_2",
+        "pattern.alignment_2"
+    ]
+);
 form_case!(circular_pattern, "sketch.pattern.circular", ["Quantity", "Total angle", "Alignment"]);
 form_case!(fillet, "sketch.fillet", ["Radius"]);
 form_case!(chamfer_equal, "sketch.chamfer.equal_distance", ["Chamfer Type", "Distance"]);
@@ -174,7 +187,7 @@ fn equation_curve_window_gives_the_variable_its_ranges_unit() {
     *start = "a".into();
     *end = "3 * a".into();
     h.settle();
-    let handle = format!("dialog:{}", solidcraft_ui_text::tr("ui.equation_variable_unit"));
+    let handle = format!("dialog:{}", solidcraft_ui_text::tr_by_id("ui.equation_variable_unit"));
     h.step(&json!({"click": {"handle": handle}})).unwrap();
     h.settle();
     let Some(Kind::SketchModify(Mod::Equation { range_unit, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("no equation window") };
@@ -224,7 +237,7 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
     h.frames(4);
 
     let d = h.app.dialog.as_ref().expect("Intersect opens an options dialog");
-    assert!(matches!(d.kind, Kind::SketchIntersect { bodies: true, projection_link: true }));
+    assert!(matches!(d.kind, Kind::SketchIntersect { bodies: true, projection_link: true, construction: false }));
     assert_eq!(d.inputs[0].accept, super::BODIES);
     assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Post".into() }]);
     assert!(scenario::rect_of("dialog:row:ui.sketch_intersect_geometry").is_some());
@@ -248,7 +261,10 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(
         apply_commands(&h.app, d).unwrap(),
-        vec![("sketch.intersect".into(), json!({"strict_occurrence_references":false,"refs":[{"body":"Post"}],"projection_link":false}))]
+        vec![(
+            "sketch.intersect".into(),
+            json!({"strict_occurrence_references":false,"refs":[{"body":"Post"}],"projection_link":false,"construction":false})
+        )]
     );
     // A model edge is cut with the plane too (#10484).
     let d = h.app.dialog.as_mut().unwrap();
@@ -258,7 +274,7 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
         cmds,
         vec![(
             "sketch.intersect".into(),
-            json!({"strict_occurrence_references":false,"refs":[{"edge":[0.0,0.0,10.0],"body":"Post"}],"projection_link":false})
+            json!({"strict_occurrence_references":false,"refs":[{"edge":[0.0,0.0,10.0],"body":"Post"}],"projection_link":false,"construction":false})
         )]
     );
 }
@@ -289,7 +305,7 @@ fn intersect_dialog_takes_a_line_of_another_sketch() {
         cmds,
         vec![(
             "sketch.intersect".into(),
-            json!({"strict_occurrence_references":false,"refs":[{"sketch":rectangle,"curve":id}],"projection_link":true})
+            json!({"strict_occurrence_references":false,"refs":[{"sketch":rectangle,"curve":id}],"projection_link":true,"construction":false})
         )]
     );
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
@@ -337,7 +353,7 @@ fn project_dialog_keeps_geometry_targets_and_can_project_whole_bodies_unlinked()
     h.frames(4);
 
     let d = h.app.dialog.as_ref().expect("Project opens an options dialog");
-    assert!(matches!(d.kind, Kind::SketchProject { bodies: true, projection_link: true }));
+    assert!(matches!(d.kind, Kind::SketchProject { bodies: true, projection_link: true, construction: false }));
     assert_eq!(d.inputs[0].accept, super::BODIES);
     assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Plate".into() }]);
     assert!(scenario::handle_at("dialog:Selection Filter").is_some());
@@ -360,7 +376,10 @@ fn project_dialog_keeps_geometry_targets_and_can_project_whole_bodies_unlinked()
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(
         apply_commands(&h.app, d).unwrap(),
-        vec![("sketch.project".into(), json!({"strict_occurrence_references":false,"refs":[{"body":"Plate"}],"projection_link":false}))]
+        vec![(
+            "sketch.project".into(),
+            json!({"strict_occurrence_references":false,"refs":[{"body":"Plate"}],"projection_link":false,"construction":false})
+        )]
     );
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     h.settle();
@@ -374,11 +393,12 @@ fn project_dialog_keeps_geometry_targets_and_can_project_whole_bodies_unlinked()
 
 /// Project takes a point of another sketch (#13246): a point on XY, a sketch on a plane above
 /// it, and a click on the point in the Project dialog picks it, where it used to do nothing.
+/// The point sits where the Project panel does not cover it.
 #[test]
 fn project_dialog_takes_a_point_of_another_sketch_13246() {
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-    h.app.run("sketch.point", json!({"point":[30,20],"id":"pt"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[30,-20],"id":"pt"})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let first = h.app.session.doc.features.last().unwrap().id;
     h.app.run("sketch.create", json!({"plane":"XY","offset":20})).unwrap();
@@ -390,13 +410,16 @@ fn project_dialog_takes_a_point_of_another_sketch_13246() {
     // The sketch's own point is not something Project takes.
     h.step(&json!({"click":{"world":[-30,10,20]}})).unwrap();
     assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "{:?}", h.app.dialog.as_ref().unwrap().inputs[0].items);
-    h.step(&json!({"click":{"world":[30,20,0]}})).unwrap();
+    h.step(&json!({"click":{"world":[30,-20,0]}})).unwrap();
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs[0].items, vec![Sel::ExternalSketchPoint { sketch: first, id: "pt".into() }], "the point is picked");
     let cmds = apply_commands(&h.app, d).unwrap();
     assert_eq!(
         cmds,
-        vec![("sketch.project".into(), json!({"strict_occurrence_references":false,"refs":[{"sketch":first,"point":"pt"}],"projection_link":true}))]
+        vec![(
+            "sketch.project".into(),
+            json!({"strict_occurrence_references":false,"refs":[{"sketch":first,"point":"pt"}],"projection_link":true,"construction":false})
+        )]
     );
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     h.settle();
@@ -404,9 +427,42 @@ fn project_dialog_takes_a_point_of_another_sketch_13246() {
     let state = h.app.session.world_state().unwrap();
     let sk = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
     assert!(
-        sk.sketch.points.iter().any(|p| p.id != "origin" && (p.pos.x - 30.0).abs() < 1e-6 && (p.pos.y - 20.0).abs() < 1e-6),
+        sk.sketch.points.iter().any(|p| p.id != "origin" && (p.pos.x - 30.0).abs() < 1e-6 && (p.pos.y + 20.0).abs() < 1e-6),
         "the point is projected"
     );
+}
+
+/// #25300: a sketch on a face projects the face's edges, so a click on one of those edges in
+/// Project landed on the sketch's own projected line, and so did a pre-selected line. Project
+/// can't take the sketch's own geometry, so OK sent nothing. Now the pre-selected line is left
+/// out and the click falls through to the body's edge under the line.
+#[test]
+fn project_takes_the_body_edge_under_the_sketchs_own_projected_line_25300() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Body1"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":{"face":[20,15,20]},"project_edges":true})).unwrap();
+    h.app.run("view.home", json!({})).unwrap();
+    h.settle();
+    let sketch = h.app.session.active_sketch.expect("the sketch is open");
+    let own = {
+        let state = crate::open_meshing::session_world(&h.app.session);
+        state.sketch(sketch).and_then(|ss| ss.sketch.curves.first().map(|c| c.id.clone())).expect("the face's edges are projected")
+    };
+    h.app.session.selection = vec![Sel::SketchCurve { id: own, sketch: None }];
+    h.app.start("sketch.project");
+    h.settle();
+    let d = h.app.dialog.as_ref().expect("Project opens its dialog");
+    assert!(d.inputs[0].items.is_empty(), "the sketch's own line is not taken: {:?}", d.inputs[0].items);
+    // The middle of the top face's front edge, where the projected line lies on it.
+    h.step(&json!({"click":{"world":[20,0,20]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(
+        matches!(d.inputs[0].items.as_slice(), [Sel::Edge { body, .. }] if body == "Body1"),
+        "the body's edge is picked: {:?}",
+        d.inputs[0].items
+    );
+    let cmds = apply_commands(&h.app, d).expect("OK has a command to send");
+    assert_eq!(cmds[0].0, "sketch.project");
 }
 
 /// Project's Geometry field takes a named construction point and makes a linked point of it
@@ -427,7 +483,10 @@ fn project_dialog_takes_a_construction_point() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(
         apply_commands(&h.app, d).unwrap(),
-        vec![("sketch.project".into(), json!({"strict_occurrence_references":false,"refs":[{"point":"Point1"}],"projection_link":true}))]
+        vec![(
+            "sketch.project".into(),
+            json!({"strict_occurrence_references":false,"refs":[{"point":"Point1"}],"projection_link":true,"construction":false})
+        )]
     );
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     h.settle();
@@ -504,6 +563,34 @@ fn sketch_panel_finish_row_follows_dialog_buttons() {
             assert!(first.bottom() <= finish.top(), "bottom: Finish {finish:?} below its first option {first:?}");
         }
         assert!(scenario::handle_at("sketch_palette:finish").is_some(), "{placement}: the handle stays");
+    }
+}
+
+/// Cancel Sketch (#19961) sits beside Finish Sketch, left of it as Cancel sits left of OK in every
+/// dialog footer, and follows Dialog buttons with it; the footer keeps its two rows and no row
+/// covers another or the options.
+#[test]
+fn sketch_panel_cancel_sits_beside_finish_and_follows_dialog_buttons() {
+    for (placement, on_top) in [("top", true), ("bottom", false)] {
+        let mut h = fixture();
+        h.call("ui.prefs", json!({"dialog_buttons": placement}));
+        h.settle();
+        let rect = |name: &str| scenario::rect_of(name).unwrap_or_else(|| panic!("{placement}: no {name}"));
+        let (finish, look, slice, cancel) =
+            (rect("sketch_palette:finish"), rect("sketch_palette:look_at"), rect("sketch_palette:slice"), rect("sketch_palette:cancel"));
+        let first = rect("sketch_palette:toggle:show_constraints");
+        assert_eq!((cancel.top(), cancel.bottom()), (finish.top(), finish.bottom()), "{placement}: Cancel shares Finish's row");
+        assert!(cancel.right() <= finish.left(), "{placement}: Cancel {cancel:?} left of Finish {finish:?}");
+        assert!((cancel.width() - finish.width()).abs() < 1.0, "{placement}: equal halves {cancel:?} {finish:?}");
+        assert!(finish.bottom() <= look.top(), "{placement}: rows {finish:?} {look:?}");
+        assert!(look.right() <= slice.left() && (slice.top(), slice.bottom()) == (look.top(), look.bottom()), "{placement}: Look At | Slice");
+        if on_top {
+            assert!(look.bottom() <= first.top(), "top: Look At {look:?} above the first option {first:?}");
+        } else {
+            let palette = h.app.viewport.palette_rect.unwrap();
+            assert!(first.bottom() <= finish.top(), "bottom: options {first:?} above Finish {finish:?}");
+            assert!(look.bottom() <= palette.bottom(), "bottom: Look At {look:?} inside the panel {palette:?}");
+        }
     }
 }
 
@@ -657,17 +744,17 @@ fn rectangular_pattern_quantity_arrows_keep_both_directions_within_the_copy_limi
         other => panic!("not a sketch pattern window: {other:?}"),
     };
     let (one, _) = counts(&h);
-    h.step(&json!({"click":{"handle":"dialog:Quantity 2 up"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity_2 up"}})).unwrap();
     assert_eq!(counts(&h), (one.clone(), "2".into()));
     if let Some(Kind::SketchModify(Mod::PatternRect { count, count2, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
         (*count, *count2) = ("250".into(), "2".into());
     }
     h.frames(2);
     // 250 × 2 is the 500 copies a sketch pattern makes at most.
-    h.step(&json!({"click":{"handle":"dialog:Quantity up"}})).unwrap();
-    h.step(&json!({"click":{"handle":"dialog:Quantity 2 up"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity up"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity_2 up"}})).unwrap();
     assert_eq!(counts(&h), ("250".into(), "2".into()));
-    h.step(&json!({"click":{"handle":"dialog:Quantity down"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity down"}})).unwrap();
     assert_eq!(counts(&h), ("249".into(), "2".into()));
 }
 
@@ -1187,4 +1274,248 @@ fn project_link_tools_are_a_session_option_in_the_project_panel() {
     h.step(&json!({"click":{"handle":"project:link-tools"}})).unwrap();
     assert!(!h.app.ui.project_link_tools);
     assert_eq!(h.app.session.doc.to_json(), before);
+}
+
+/// The Project dialog provides a Construction option to project references as construction geometry.
+#[test]
+fn project_dialog_has_construction_option_to_project_as_construction() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Plate".into() }];
+    h.app.start("sketch.project");
+    h.frames(4);
+
+    let d = h.app.dialog.as_ref().expect("Project opens an options dialog");
+    assert!(matches!(d.kind, Kind::SketchProject { bodies: true, projection_link: true, construction: false }));
+    assert!(scenario::rect_of("dialog:row:Construction").is_some(), "Construction row exists");
+
+    // Toggle Construction on
+    h.step(&json!({"click":{"handle":"dialog:Construction"}})).unwrap();
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::SketchProject { construction: true, .. }));
+
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(
+        apply_commands(&h.app, d).unwrap(),
+        vec![(
+            "sketch.project".into(),
+            json!({"strict_occurrence_references":false,"refs":[{"body":"Plate"}],"projection_link":true,"construction":true})
+        )]
+    );
+
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+
+    let sketch = h.app.session.active_sketch.expect("Project leaves the sketch active");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(!sk.curves.is_empty(), "projected curves exist");
+    assert!(sk.curves.iter().all(|c| c.construction), "all projected curves are construction");
+
+    // Because all projected curves are construction, no profiles are formed for extrusion.
+    let inspect = h.app.session.execute("sketch.inspect", &json!({"sketch": sketch})).unwrap();
+    assert_eq!(inspect["profiles"].as_array().map(Vec::len), Some(0), "no profile created from construction lines");
+}
+
+/// If the project_construction preference is on, the Project dialog defaults Construction to on,
+/// and toggling it off projects as normal geometry.
+#[test]
+fn project_dialog_respects_session_construction_and_allows_toggling_off() {
+    let mut h = Harness::new();
+    h.app.session.project_construction = true;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Plate".into() }];
+    h.app.start("sketch.project");
+    h.frames(4);
+
+    let d = h.app.dialog.as_ref().expect("Project opens an options dialog");
+    assert!(matches!(d.kind, Kind::SketchProject { construction: true, .. }), "starts with construction true");
+
+    // Toggle Construction off
+    h.step(&json!({"click":{"handle":"dialog:Construction"}})).unwrap();
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::SketchProject { construction: false, .. }));
+
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+
+    let sketch = h.app.session.active_sketch.expect("Project leaves the sketch active");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(!sk.curves.is_empty());
+    assert!(sk.curves.iter().all(|c| !c.construction), "curves are normal geometry");
+    let inspect = h.app.session.execute("sketch.inspect", &json!({"sketch": sketch})).unwrap();
+    assert_eq!(inspect["profiles"].as_array().map(Vec::len), Some(1), "normal geometry forms a profile");
+}
+
+/// The Intersect dialog also provides a Construction option.
+#[test]
+fn intersect_dialog_has_construction_option() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Post"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Post".into() }];
+    h.app.start("sketch.intersect");
+    h.frames(4);
+
+    let d = h.app.dialog.as_ref().expect("Intersect opens an options dialog");
+    assert!(matches!(d.kind, Kind::SketchIntersect { construction: false, .. }));
+    assert!(scenario::rect_of("dialog:row:Construction").is_some());
+
+    h.step(&json!({"click":{"handle":"dialog:Construction"}})).unwrap();
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::SketchIntersect { construction: true, .. }));
+
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(
+        apply_commands(&h.app, d).unwrap(),
+        vec![(
+            "sketch.intersect".into(),
+            json!({"strict_occurrence_references":false,"refs":[{"body":"Post"}],"projection_link":true,"construction":true})
+        )]
+    );
+
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+
+    let sketch = h.app.session.active_sketch.expect("Intersect leaves sketch active");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(!sk.curves.is_empty());
+    assert!(sk.curves.iter().all(|c| c.construction));
+}
+
+/// Project's Geometry filter offers Tangent chain: ticked, one pick of a rounded block's top edge
+/// brings its whole smooth outline, and OK projects all of it. The Bodies filter has no edges to
+/// chain, so it shows no switch, and going back to Geometry starts unticked.
+#[test]
+fn project_tangent_chain_projects_the_smooth_outline() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "B"})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[0, 0, 5], [40, 0, 5], [0, 20, 5], [40, 20, 5]], "radius": 4, "tangent_chain": false})).unwrap();
+    let world = crate::open_meshing::session_world(&h.app.session);
+    let b = world.body("B").unwrap();
+    // The straight top front edge: every point of it at y = 0, z = 10.
+    let index = b.mesh().edges.iter().position(|e| e.len() > 1 && e.iter().all(|p| p.y.abs() < 1e-6 && (p.z - 10.0).abs() < 1e-6)).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 30})).unwrap();
+    h.settle();
+    h.app.start("sketch.project");
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, Some(false), "Geometry offers the switch, off");
+    let pick = Sel::Edge { body: "B".into(), index, point: solidcore_record::Vec3::new(20.0, 0.0, 10.0) };
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick.clone());
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 8, "{:?}", h.app.dialog.as_ref().unwrap().inputs[0].items);
+    // Bodies: no switch; back to Geometry: the switch again, unticked and empty.
+    h.step(&json!({"click":{"handle":"dialog:Selection Filter"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Selection Filter:Bodies"}})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, None);
+    h.step(&json!({"click":{"handle":"dialog:Selection Filter"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Selection Filter:Geometry"}})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, Some(false));
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+    // Ticked again, one pick, OK: the sketch gets the whole outline.
+    h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick);
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 8);
+    h.app.status = None;
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let (text, _, error) = h.app.status.clone().expect("Project says what it added");
+    assert!(!error && text.contains("8 curves"), "{text}");
+}
+
+/// When the Sketch Palette is in Construction mode, Project starts with Construction ticked.
+/// Unticking it projects normal geometry without changing the palette's Construction mode.
+#[test]
+fn project_dialog_starts_with_construction_from_palette_and_override_produces_normal() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    crate::sketch_palette::set_mode(&mut h.app, 1);
+    h.app.session.selection = vec![Sel::Body { name: "Plate".into() }];
+    h.app.start("sketch.project");
+    h.frames(4);
+
+    let d = h.app.dialog.as_ref().expect("Project opens an options dialog");
+    assert!(matches!(d.kind, Kind::SketchProject { construction: true, .. }), "starts ticked in Construction mode");
+
+    // Unticking Construction overrides this projection only; the palette stays in Construction mode.
+    h.step(&json!({"click":{"handle":"dialog:Construction"}})).unwrap();
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::SketchProject { construction: false, .. }));
+    assert_eq!(crate::sketch_palette::mode(&h.app), 1, "palette stays in Construction mode");
+
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+
+    let sketch = h.app.session.active_sketch.expect("Project leaves the sketch active");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(!sk.curves.is_empty(), "projected curves exist");
+    assert!(sk.curves.iter().all(|c| !c.construction), "explicitly unticked Construction makes normal curves");
+    assert_eq!(crate::sketch_palette::mode(&h.app), 1, "palette still in Construction mode after OK");
+    crate::sketch_palette::set_mode(&mut h.app, 0);
+}
+
+/// Switching the Sketch Palette line mode while Project or Intersect is open updates the
+/// dialog's Construction checkbox to match.
+#[test]
+fn project_and_intersect_dialogs_follow_palette_line_mode_changes() {
+    for (cmd, body) in [("sketch.project", "Plate"), ("sketch.intersect", "Post")] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":body})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+        crate::sketch_palette::set_mode(&mut h.app, 1);
+        h.app.session.selection = vec![Sel::Body { name: body.into() }];
+        h.app.start(cmd);
+        h.frames(4);
+
+        let is_construction = |app: &crate::SolveApp| match &app.dialog.as_ref().unwrap().kind {
+            Kind::SketchProject { construction, .. } | Kind::SketchIntersect { construction, .. } => *construction,
+            other => panic!("unexpected dialog {other:?}"),
+        };
+        assert!(is_construction(&h.app), "{cmd}: starts ticked when palette is Construction");
+
+        crate::sketch_palette::set_mode(&mut h.app, 0);
+        assert!(!is_construction(&h.app), "{cmd}: unticks when palette switches to Normal");
+
+        crate::sketch_palette::set_mode(&mut h.app, 1);
+        assert!(is_construction(&h.app), "{cmd}: ticks when palette switches back to Construction");
+
+        crate::sketch_palette::set_mode(&mut h.app, 0);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+
+        let sketch = h.app.session.active_sketch.expect("sketch stays active");
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        assert!(!sk.curves.is_empty(), "{cmd}: curves created");
+        assert!(sk.curves.iter().all(|c| !c.construction), "{cmd}: Normal mode produces normal curves");
+    }
+}
+
+/// Centerline mode still turns projected lines into centerlines (#9945), although the Project
+/// dialog always sends its Construction checkbox.
+#[test]
+fn project_in_centerline_mode_makes_centerlines() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    crate::sketch_palette::set_mode(&mut h.app, 2);
+    h.app.session.selection = vec![Sel::Body { name: "Plate".into() }];
+    h.app.start("sketch.project");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+
+    let sketch = h.app.session.active_sketch.expect("Project leaves the sketch active");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(!sk.curves.is_empty(), "projected curves exist");
+    assert!(sk.curves.iter().all(|c| c.centerline), "Centerline mode makes the projected lines centerlines: {:?}", sk.curves);
+    crate::sketch_palette::set_mode(&mut h.app, 0);
 }
