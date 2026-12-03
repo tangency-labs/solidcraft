@@ -356,7 +356,7 @@ fn winding(
         let (la, lb, lc) = (dot(a, a).sqrt(), dot(b, b).sqrt(), dot(c, c).sqrt());
         let over = dot(a, cross(b, c));
         let under = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
-        sum += 2.0 * over.atan2(under);
+        sum += 2.0 * det::atan2(over, under);
     }
     Ok(sum / (4.0 * std::f64::consts::PI))
 }
