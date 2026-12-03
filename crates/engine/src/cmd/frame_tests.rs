@@ -11191,6 +11191,11 @@ fn end_plate_refusal_says_why_a_pick_would_be_left_out() {
     assert!(other.contains("I-Beam") && other.contains("Rect Tube"), "{other}");
     assert!(refusal(&s, None, &[], &side).unwrap().contains("not an end of the member"));
     assert!(refusal(&s, None, std::slice::from_ref(&top), &top).unwrap().contains("picked twice"));
+    // In one pass (Apply to N), each pick that fits counts as picked for the ones after it.
+    let all = crate::cmd::end_plate_refusals(&s, None, &[], &[top.clone(), bottom.clone(), top.clone(), beam_top.clone()]);
+    assert_eq!(all[..2], [None, None], "{all:?}");
+    assert!(all[2].as_deref().is_some_and(|w| w.contains("picked twice")), "{all:?}");
+    assert!(all[3].as_deref().is_some_and(|w| w.contains("I-Beam")), "{all:?}");
     // An end another type has; the type being edited may take its own ends again.
     let id = run(&mut s, "frame.end_plate", json!({"faces": [top.clone()], "direction": "outward"}))["feature"].as_u64().unwrap();
     assert!(refusal(&s, None, &[], &top).unwrap().contains("already has EP-1"));

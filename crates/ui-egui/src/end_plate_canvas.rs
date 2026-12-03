@@ -803,7 +803,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     let section = section(k.inspect.as_ref());
     let vals = app.session.doc.evaluation_values();
     let width = ui.available_width();
-    let edit = edit_plate_button(app, ui, width, k.canvas.window);
+    // Open only while the window was drawn: with no room for it, the button still says Edit Plate….
+    let open = k.canvas.window && k.canvas.window_rect.is_some();
+    let edit = edit_plate_button(app, ui, width, open);
     let (rect, response) = ui.allocate_exact_size(vec2(width, width.clamp(240.0, 420.0)), Sense::click());
     k.canvas.preview = Some(rect);
     let view = View::of(&fitted(rect, &k.params, &section, &vals), rect);
@@ -817,7 +819,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
         let at = rect.left_top() + vec2(t.space_8, t.space_8);
         painter.text(at, egui::Align2::LEFT_TOP, label, FontId::monospace(t.font_small), t.dimension);
     }
-    if edit && k.canvas.window {
+    if edit && open {
         close_window(&mut k.canvas);
     } else if response.on_hover_cursor(CursorIcon::PointingHand).clicked() || edit {
         k.canvas.window = true;
@@ -903,7 +905,10 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
                 status_line(ui, &summary(app, k, &vals), StatusTone::Dim);
             });
         });
-        k.canvas.below = Some(bottom.response.rect.height() + ui.spacing().item_spacing.y);
+        // Kept through a drag, so a note appearing mid-drag doesn't rescale the sketch under it.
+        if k.canvas.big.drag.is_none() {
+            k.canvas.below = Some(bottom.response.rect.height() + ui.spacing().item_spacing.y);
+        }
         // The window is as high as it was given, so the width it took from that height holds
         // (nothing left once the sketch has taken the rest).
         ui.add_space(ui.available_height().max(0.0));

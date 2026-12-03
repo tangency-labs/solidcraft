@@ -981,3 +981,29 @@ fn end_plate_click_on_a_lit_end_of_a_rebuilt_member_picks_it() {
     assert!(matches!(&items[1], Sel::Face { body, index, .. } if body == "Post" && *index == design), "{items:?}");
     assert!(crate::dialogs_end_plate::lit_ends(&h.app).is_empty(), "nothing left to light");
 }
+
+/// While the inspect reply is from before a pick (the preview is still computing), an end picked
+/// since still lights there under the preview's number for it: Apply doesn't count it, and a
+/// click on Apply leaves it picked.
+#[test]
+fn end_plate_apply_on_a_stale_inspect_keeps_the_picked_end() {
+    let mut h = editor_on(1, [18.5, 0.0, 0.0]);
+    let stale = h.app.preview.report.clone();
+    let top = solidcraft_kernel::api::Vec3::new(18.5, 0.0, 300.0);
+    h.app.fit_view();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [top.x, top.y, top.z]}})).unwrap();
+    h.frames_after_preview(30);
+    let picked = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
+    assert_eq!(picked.len(), 2, "{picked:?}");
+    // The reply from before the pick comes back, as it does while the next one computes.
+    h.app.preview.report = stale;
+    h.frames(2);
+    assert_eq!(crate::dialogs_end_plate::lit_ends(&h.app).len(), 1, "the stale reply lights the top");
+    let counted = ends_and_button(&h, "Apply to 0").1;
+    let at = h.widget("Apply to 0").or_else(|| h.widget("Apply to 1")).expect("Apply");
+    h.step(&json!({"click": at})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap(), picked, "the top stays picked");
+    assert_eq!(counted, Some(false), "the picked top is not counted");
+}

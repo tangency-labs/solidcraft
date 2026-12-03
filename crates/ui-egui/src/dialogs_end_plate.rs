@@ -250,19 +250,23 @@ fn plates_row(ui: &mut egui::Ui, label: &str, names: &[String], open: &mut bool)
 pub(crate) fn refused_end(s: &solidcraft_engine::Session, k: &EndPlate, inputs: &[SelInput], sel: &Sel) -> Option<String> {
     let Sel::Face { body, index, point } = sel else { return None };
     let picked = crate::selection::items(inputs, 0);
-    if picked.iter().any(|p| matches!(p, Sel::Face { body: b, index: i, .. } if b == body && i == index)) {
+    if picked.iter().any(|p| is_face(p, body, *index)) {
         return None;
     }
-    let face = |body: &String, index: &usize, point: &solidcraft_kernel::api::Vec3| json!({"face": point, "body": body, "index": index});
-    let picks: Vec<Value> = picked
-        .iter()
-        .filter_map(|p| match p {
-            Sel::Face { body, index, point } => Some(face(body, index, point)),
-            _ => None,
-        })
-        .collect();
-    let why = solidcraft_engine::cmd::end_plate_refusal(s, k.feature, &picks, &face(body, index, point))?;
+    let picks: Vec<Value> = picked.iter().filter_map(face_pick).collect();
+    let why = solidcraft_engine::cmd::end_plate_refusal(s, k.feature, &picks, &json!({"face": point, "body": body, "index": index}))?;
     Some(tr!("ui.end_plate.pick_refused", reason = &why).to_string())
+}
+
+/// A face pick as `frame.end_plate`'s `faces` take one; none for any other pick.
+fn face_pick(sel: &Sel) -> Option<Value> {
+    let Sel::Face { body, index, point } = sel else { return None };
+    Some(json!({"face": point, "body": body, "index": index}))
+}
+
+/// Whether `sel` is the face `body`'s face `index` (wherever on it the pick landed).
+fn is_face(sel: &Sel, body: &str, index: usize) -> bool {
+    matches!(sel, Sel::Face { body: b, index: i, .. } if b == body && *i == index)
 }
 
 /// An end the view lights: its body, its face's index as the preview built the design, and a
@@ -277,7 +281,7 @@ fn fitting_faces(inspect: &Value, picked: &[Sel]) -> Vec<LitEnd> {
             let point = [f["point"].get(0)?.as_f64()?, f["point"].get(1)?.as_f64()?, f["point"].get(2)?.as_f64()?];
             Some((f["body"].as_str()?.to_string(), usize::try_from(f["index"].as_u64()?).ok()?, point))
         })
-        .filter(|(body, index, _)| !picked.iter().any(|s| matches!(s, Sel::Face { body: b, index: i, .. } if b == body && i == index)))
+        .filter(|(body, index, _)| !picked.iter().any(|s| is_face(s, body, *index)))
         .collect()
 }
 
@@ -307,17 +311,20 @@ fn design_face(app: &SolveApp, body: &str, index: usize, point: solidcraft_kerne
 fn ends_buttons(app: &SolveApp, ui: &mut egui::Ui, k: &EndPlate, inputs: &mut [SelInput], undo: &mut crate::dialog_drag_undo::DragUndo) {
     let picked = crate::selection::items(inputs, 0);
     let room = solidcraft_engine::doc::end_plate::MAX_ENDS.saturating_sub(picked.len());
+    // Numbered as the design numbers them; while the reply is from before the last pick, an end
+    // picked since can still be lit under the preview's number, so picked ends are dropped here.
     let lit: Vec<Sel> = k
         .inspect
         .as_ref()
         .map(|i| fitting_faces(i, picked))
         .unwrap_or_default()
         .into_iter()
-        .take(room)
         .filter_map(|(body, index, [x, y, z])| {
             let point = solidcraft_kernel::api::Vec3::new(x, y, z);
             Some(Sel::Face { index: design_face(app, &body, index, point)?, body, point })
         })
+        .filter(|sel| !matches!(sel, Sel::Face { body, index, .. } if picked.iter().any(|p| is_face(p, body, *index))))
+        .take(room)
         .collect();
     let counts = [lit.len(), picked.len().saturating_sub(1)];
     let labels = [
@@ -337,11 +344,22 @@ fn ends_buttons(app: &SolveApp, ui: &mut egui::Ui, k: &EndPlate, inputs: &mut [S
         clicked[i] = ui.add_enabled_ui(counts[i] > 0, |ui| crate::ui_kit::button_at(ui, id, rect, label, Button::Normal).clicked()).inner;
     }
     if clicked[0] {
-        for sel in lit {
-            if refused_end(&app.session, k, inputs, &sel).is_none()
-                && let Some(input) = inputs.first_mut()
-            {
-                input.toggle(crate::viewport::picked_selection(&app.session, &sel));
+        // One pass by the engine's rules, each end that fits counted picked for the next.
+        let picks: Vec<Value> = picked.iter().filter_map(face_pick).collect();
+        let tried: Vec<Value> = lit.iter().filter_map(face_pick).collect();
+        let refusals = solidcraft_engine::cmd::end_plate_refusals(&app.session, k.feature, &picks, &tried);
+        if let Some(input) = inputs.first_mut() {
+            for (sel, why) in lit.iter().zip(refusals) {
+                if why.is_some() {
+                    continue;
+                }
+                // Only ever added: an end already in stays (a toggle would take it out).
+                for p in crate::viewport::picked_selection(&app.session, sel) {
+                    let Sel::Face { body, index, .. } = &p else { continue };
+                    if !input.items.iter().any(|x| is_face(x, body, *index)) {
+                        input.items.push(p);
+                    }
+                }
             }
         }
         undo.picked();

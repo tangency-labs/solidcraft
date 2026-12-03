@@ -174,6 +174,12 @@ fn fit(
 /// rules `frame.end_plate` fits ends by; none when it fits. A new type takes its profile and cut
 /// from the first of `picked` that fits, else from `pick` itself.
 pub fn end_plate_refusal(s: &Session, feature: Option<u64>, picked: &[Value], pick: &Value) -> Option<String> {
+    end_plate_refusals(s, feature, picked, std::slice::from_ref(pick)).pop().flatten()
+}
+
+/// [`end_plate_refusal`] for each of `picks` (at most [`end_plate::MAX_ENDS`]) in turn, as if
+/// each one that fits were picked before the next: Apply to N's picks, in one pass.
+pub fn end_plate_refusals(s: &Session, feature: Option<u64>, picked: &[Value], picks: &[Value]) -> Vec<Option<String>> {
     let cmd = "frame.end_plate";
     let vals = s.doc.evaluation_values();
     let taken = taken_ends(s, feature);
@@ -189,10 +195,25 @@ pub fn end_plate_refusal(s: &Session, feature: Option<u64>, picked: &[Value], pi
             sides.push((end.member, normal));
         }
     }
-    match super::sketch::face::capture(s, pick, cmd) {
-        Ok(plane) => fit(s, &vals, &taken, &sides, variant.as_ref(), plane).err(),
-        Err(e) => Some(e.to_string()),
+    let mut out = Vec::new();
+    for pick in picks.iter().take(end_plate::MAX_ENDS) {
+        let plane = match super::sketch::face::capture(s, pick, cmd) {
+            Ok(plane) => plane,
+            Err(e) => {
+                out.push(Some(e.to_string()));
+                continue;
+            }
+        };
+        match fit(s, &vals, &taken, &sides, variant.as_ref(), plane) {
+            Ok((end, fr, normal)) => {
+                variant.get_or_insert(fr.variant);
+                sides.push((end.member, normal));
+                out.push(None);
+            }
+            Err(why) => out.push(Some(why)),
+        }
     }
+    out
 }
 
 fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {

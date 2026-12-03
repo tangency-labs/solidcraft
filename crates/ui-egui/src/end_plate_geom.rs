@@ -560,8 +560,14 @@ pub(crate) fn resize(params: &mut Value, face: bool, to: &Plate, vals: &Vals) ->
         *params = out;
         return Some(true);
     }
+    // The farthest any side or the chamfer moves (mm): halving stops once a step moves nothing by
+    // half the 0.0001 mm the fields are written to (`mm`), so the size it stops at reads exact.
+    let span = changed.iter().map(|(_, a, b)| (b - a).abs()).fold((to.corner - from.corner).abs(), f64::max);
     let (mut lo, mut hi) = (0.0, 1.0);
     for _ in 0..24 {
+        if (hi - lo) * span < 5e-5 {
+            break;
+        }
         let mid = (lo + hi) / 2.0;
         if at(mid).is_some() {
             lo = mid;
