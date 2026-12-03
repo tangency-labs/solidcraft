@@ -582,7 +582,7 @@ type Split = Vec<Vec<(Cutter, Traced)>>;
 /// tool itself), so only over their overlap; a tool or cut the kernel can't make leaves the piece as it was. One piece
 /// left is a notch, in `made` as before; two or more, a split: the first from its line's drawn start stays in `made`,
 /// and the others come back in order along it, each with the tube cut at its start; a piece wholly inside the tool is
-/// gone, and so is one an earlier tube split off wholly past the member's line (it sticks out of the frame). The cut faces are named `overlap:<tube>:face:<k>`. Every override in `overrides` listed in `pending` (an
+/// gone, and so is one an earlier tube split off wholly past the member's line (it sticks out of the frame), unless every piece is. The cut faces are named `overlap:<tube>:face:<k>`. Every override in `overrides` listed in `pending` (an
 /// overlap's, [`overlap_overrides`]) must name two members that overlap.
 fn resolve_overlaps(
     made: &mut [Option<Traced>],
@@ -696,6 +696,7 @@ fn resolve_overlaps(
         }
         // A piece wholly past its line's start or end that an earlier tube split off is what a corner or a fit
         // built on through that tube and out of it: it sticks out of the frame, and is gone as one wholly inside is.
+        // When every piece lies past, all are kept: the member is never dropped whole this way.
         if pieces.len() > 1 && by.iter().any(|c| matches!(c, Cutter::Earlier(_))) {
             // Wholly before the line's start, or wholly past its end: nothing of it past the start towards the end,
             // or past the end back towards the start.
