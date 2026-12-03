@@ -517,6 +517,8 @@ pub enum Error {
     },
     /// A datum construction refused, and why: its typed refusal ([`crate::datum::DatumRefusal`]).
     Datum(crate::datum::DatumRefusal),
+    /// A development refused, and why: the kernel's reason and the record face it reads ([`crate::develop::DevelopRefusal`]).
+    Develop(crate::develop::DevelopRefusal),
 }
 
 /// What failed, as stable data: the same failure always gives the same code, compared as plain
@@ -634,6 +636,7 @@ impl Error {
             Error::Profile(..) => "Profile",
             Error::Datum(..) => "Datum",
             Error::Declined { kind, .. } => kind,
+            Error::Develop(..) => "Develop",
             Error::Degenerate => "Degenerate",
             Error::UnsureRegion { .. } => "UnsureRegion",
             Error::DraftCornerRefused { .. } => "DraftCornerRefused",
@@ -1241,6 +1244,7 @@ impl std::fmt::Display for Error {
             Error::Status(s) => write!(f, "solidcore failed (status {s})"),
             Error::Dome(refusal) => write!(f, "{refusal}"),
             Error::Datum(refusal) => write!(f, "{refusal}"),
+            Error::Develop(refusal) => write!(f, "{refusal}"),
             Error::Refused { operation, reason } => write!(f, "{operation}: {reason}"),
             Error::Argument => write!(f, "invalid argument"),
             Error::Empty => write!(f, "the result is empty"),
@@ -1530,6 +1534,12 @@ fn typed(e: SolidError) -> Error {
     if let Some(d) = e.datum_failure() {
         return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
     }
+    if let Some(d) = e.develop_failure() {
+        return Error::Develop(crate::develop::DevelopRefusal {
+            face: None,
+            why: *d,
+        });
+    }
     match e {
         SolidError::InvalidInput { operation, reason } => Error::Refused { operation, reason },
         SolidError::NotConverged { .. } => Error::Status(SM_ERR_NOT_CONVERGING),
@@ -1653,5 +1663,22 @@ mod datum_tests {
         )
         .into_error();
         assert_eq!(status(e), Error::Datum(DatumRefusal::ParallelPlanes));
+    }
+
+    #[test]
+    fn a_development_refusal_arrives_typed() {
+        use solidcore::develop::DevelopFailure;
+        let e = Failure::new(
+            "develop::test",
+            Reason::Develop(DevelopFailure::NotExactClass),
+        )
+        .into_error();
+        assert_eq!(
+            status(e),
+            Error::Develop(crate::develop::DevelopRefusal {
+                face: None,
+                why: DevelopFailure::NotExactClass,
+            })
+        );
     }
 }

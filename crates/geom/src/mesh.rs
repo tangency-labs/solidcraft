@@ -117,6 +117,12 @@ pub type BoxedTriangle = ([Vec3; 3], Aabb3);
 /// Most grid cells one triangle is filed under; a larger one is tested against every triangle.
 const MAX_CELLS_PER_TRIANGLE: usize = 64;
 
+/// The distance within which an exported mesh's vertices are welded (STL, 3MF and OBJ alike), for
+/// a mesh of characteristic size (bounding box diagonal) `size`.
+pub fn weld_distance(size: f64) -> f64 {
+    (size * 1e-6).max(1e-7)
+}
+
 /// Calls `test` on pairs of triangles, one from `a` and one from `b`, whose boxes come within
 /// `gap` of each other (each such pair once), until it returns true, and says whether it did.
 /// The cost follows the number of close pairs, not `a.len() * b.len()`: `b` is filed in a sparse

@@ -70,8 +70,14 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
     }
     // The window's saves keep the bodies' display meshes, so a file browser can show the model
     // in 3D (Quick Look on macOS, #19328). An explicit `preview` wins.
+    // The window's saves compress the saved model at the design's own level, else as Preferences
+    // says, or as the organization's policy set that preference (#19988). An explicit
+    // `cache_level` wins. Nothing is shown.
+    let level =
+        solidcraft_engine::io::saved_model_level(None, app.session.doc.metadata.cache_level(), Some(app.preferences.saved_model_compression.level()));
     if let Some(given) = params.as_object_mut() {
         given.entry("preview").or_insert(Value::Bool(true));
+        given.entry("cache_level").or_insert(Value::from(level));
     }
     if app.services.persist_design.is_some() {
         return match start_host(app, command, params, None, None) {
@@ -626,6 +632,46 @@ mod tests {
         };
         assert!(saved(&mut h, "With meshes.sc", json!({})));
         assert!(!saved(&mut h, "Plain.sc", json!({"preview": false})));
+    }
+
+    /// #19988: the window's saves compress the saved model as "Saved model compression" says, a
+    /// `cache_level` given to the save wins over it, and no save says anything about compression.
+    #[test]
+    fn window_saves_compress_the_saved_model_as_the_preference_says() {
+        use crate::prefs::SavedModelCompression as Compression;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for i in 0..12 {
+            h.app.run("solid.box", json!({"length": 10 + i, "width": 20, "height": 5, "corner": [40 * i, 0, 0], "operation": "new"})).unwrap();
+        }
+        h.frames(2);
+        let saved = |h: &mut crate::scenario::Harness, name: &str, choice: Compression, extra: Value| {
+            h.app.preferences.saved_model_compression = choice;
+            let path = h.dir.join(name);
+            let mut params = json!({"path": path.to_string_lossy()});
+            if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                params.extend(extra.clone());
+            }
+            super::start(&mut h.app, "file.save_as", params);
+            super::tick(&mut h.app, true);
+            let said = h.app.status.as_ref().map(|status| status.0.to_lowercase()).unwrap_or_default();
+            assert!(!said.contains("compress") && !said.contains("level"), "{said}");
+            assert!(h.app.dialog.is_none(), "a save asks nothing");
+            std::fs::metadata(&path).unwrap().len()
+        };
+        let fastest = saved(&mut h, "Part a.sc", Compression::Fastest, json!({}));
+        let balanced = saved(&mut h, "Part b.sc", Compression::Balanced, json!({}));
+        let smallest = saved(&mut h, "Part c.sc", Compression::Smallest, json!({}));
+        assert!(fastest > balanced && balanced >= smallest, "{fastest} {balanced} {smallest}");
+        let asked = saved(&mut h, "Part d.sc", Compression::Smallest, json!({"cache_level": 1}));
+        assert!(asked > balanced, "the save's own level wins: {asked} against {balanced}");
+        // A design with a level of its own keeps it whatever the preference says, and a save
+        // that names a level still wins.
+        h.app.run("document.metadata.set", json!({"key": "cache_level", "value": 1})).unwrap();
+        let own = saved(&mut h, "Part e.sc", Compression::Smallest, json!({}));
+        assert!(own > balanced, "the design's own level, not the preference: {own} against {balanced}");
+        let over = saved(&mut h, "Part f.sc", Compression::Fastest, json!({"cache_level": 9}));
+        assert!(over < own, "the save's own level wins over the design's: {over} against {own}");
     }
 
     /// #6003: an agent's `engine.script` that arrives while the window's Save is being written
