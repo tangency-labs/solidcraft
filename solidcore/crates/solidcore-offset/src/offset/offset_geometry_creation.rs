@@ -3114,7 +3114,7 @@ fn passes_through(
             // (where a point between is not measured, the crossing reads as a touch, as it
             // did before the dip was measured: the model is known to be wrong here)
             let shallow = |d: f64| within_contact_tol(d, tol, size);
-            depth = dip_between(t, t_dip, shallow, &under_at)?.unwrap_or(0.0);
+            depth = dip_between(t, t_dip, shallow, under_at)?.unwrap_or(0.0);
         }
     }
     Ok(!within_contact_tol(depth, tol, size))
