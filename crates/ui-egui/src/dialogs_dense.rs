@@ -1980,7 +1980,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, host, k, &d.inputs),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Intent(k) => enter |= crate::dialogs_intent::rows(app, host, k),
-        Kind::CapturePosition(k) => enter |= crate::dialogs_capture::rows(app, host, k),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
