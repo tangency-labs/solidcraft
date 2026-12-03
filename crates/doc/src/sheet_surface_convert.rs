@@ -5496,7 +5496,7 @@ mod tests {
     use std::f64::consts::PI;
 
     use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-    use solidcraft_geom::PlaneGeom;
+    use solidcraft_geom::{PlaneGeom, Seg2Geom};
 
     use super::extent_across;
 
@@ -5759,6 +5759,48 @@ mod tests {
         let region =
             Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)]), holes: Vec::new() };
         crate::SurfaceSheet::base("Plate", "Rule", &rule, solidcore_record::Plane::XY, region, &[], 1).unwrap().0
+    }
+
+    #[test]
+    fn a_large_sketch_skips_mapping_sheet_walls_with_no_name_sources() {
+        let mut sheet = review_source_plate();
+        let panel = sheet.sheet.panels[0].name.clone();
+        let outline = Loop2::polygon(&[Vec2::new(2.0, 2.0), Vec2::new(4.0, 2.0), Vec2::new(4.0, 4.0), Vec2::new(2.0, 4.0)]);
+        let drawn = Region2 { outer: outline.clone(), holes: Vec::new() };
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        for edge in &outline.segs {
+            sketch.add_line(edge.start(), edge.end(), None, None, None).unwrap();
+        }
+        for i in 0..2000 {
+            let y = 15.0 + f64::from(i);
+            sketch.add_line(Vec2::new(0.0, y), Vec2::new(2.0, y), None, None, None).unwrap();
+        }
+        let mut solved = crate::SolvedSketch {
+            feature: 2,
+            name: "Large sketch".into(),
+            plane: super::Plane::XY,
+            report: solidcraft_sketch::solve(&mut sketch),
+            sketch,
+            profiles: Vec::new(),
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        let mappings = std::cell::Cell::new(0);
+        sheet.name_hole(&panel, &outline, 3, &solved, std::slice::from_ref(&drawn), &|p| {
+            mappings.set(mappings.get() + 1);
+            p
+        });
+        assert_eq!(mappings.get(), 0);
+        let hole = &sheet.holes[0];
+        let expected: Vec<_> = outline.segs.iter().map(|edge| (*edge, String::new(), None)).collect();
+        assert_eq!(hole.segs, expected);
+
+        solved.sketch.curves.truncate(outline.segs.len());
+        sheet.name_hole(&panel, &outline, 4, &solved, std::slice::from_ref(&drawn), &|p| p);
+        for ((edge, name, source), curve) in sheet.holes[1].segs.iter().zip(&solved.sketch.curves) {
+            assert_eq!(name, &curve.id);
+            assert_eq!(source, &Some(*edge));
+        }
     }
 
     #[test]
