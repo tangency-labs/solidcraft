@@ -581,11 +581,12 @@ fn prepare_body(
     left_out: &[usize],
 ) -> Option<Made> {
     let Some(record) = record else { return Some(Made::Fallback(Fallback::MeshBody)) };
-    Some(match hlr::prepare_cancellable(record, opts, cancel) {
+    Some(match hlr::prepare_unless_freeform(record, opts, cancel) {
         Err(HlrError::Cancelled) => return None,
         Err(_) => Made::Fallback(Fallback::Unread),
-        Ok(def) if !(def.report.freeform_faces.is_empty() && def.report.unsupported_trims.is_empty()) => Made::Fallback(Fallback::Unsupported),
-        Ok(mut def) => {
+        Ok(None) => Made::Fallback(Fallback::Unsupported),
+        Ok(Some(def)) if !(def.report.freeform_faces.is_empty() && def.report.unsupported_trims.is_empty()) => Made::Fallback(Fallback::Unsupported),
+        Ok(Some(mut def)) => {
             def.omit_edges(left_out.iter().copied());
             if let Some(omit) = omit {
                 def.omit_edges(omit.omitted.iter().copied());

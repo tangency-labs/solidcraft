@@ -1,20 +1,16 @@
-//! What `crates/io` still reads from cadmpeg beside [`crate::import`], until it moves behind this
-//! crate's API or leaves (RFC 0021 §4), so a file is decoded and its bodies read in one place:
+//! What `crates/io` still reads from cadmpeg beside [`crate::import`] and [`crate::export`], until
+//! RFC 0021's steps 4 and 5 remove it:
 //!
-//! - [`decode`]: the decoded model, for the FreeCAD history rebuild and the OpenUSD mesh import,
-//!   which read it themselves, and [`says_y_up`] for the latter.
-//! - [`write_body`]: a record written into a CADIR model, for the export that builds its own model
-//!   until it moves behind this crate's API (#24807).
-//!
-//! [`decode`], [`says_y_up`] and [`write_body`] are the only functions here that name a cadmpeg
-//! type.
 //! - [`restate_as_step`]: a FreeCAD or Rhino file as STEP text, the route those files take by
 //!   default until RFC step 4 reads them straight to records.
-//! - [`step_records`]: a STEP file read with cadmpeg's STEP decoder, until #24810 leaves STEP to
+//! - [`step_records`]: a STEP file read with cadmpeg's STEP decoder, until step 5 leaves STEP to
 //!   SolidCraft's own reader.
+//! - [`export_step`] and [`step_needs`]: a model written as STEP by cadmpeg's STEP writer, until
+//!   step 5.
 //!
-//! The module is hidden from the documentation and goes when its last caller does. None of it is
-//! guarded: each caller in `crates/io` guards its call.
+//! [`restate_as_step`] and [`step_records`] are the only functions here that name a cadmpeg type
+//! inside. The module is hidden from the documentation and goes when its last caller does. None of
+//! it is guarded: each caller in `crates/io` guards its call.
 
 use cadmpeg_ir::codec::DecodeResult;
 use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
@@ -22,30 +18,11 @@ use cadmpeg_ir::document::CadIr;
 
 use crate::records;
 
-pub use solidcore_cadir::Written;
-
 /// `bytes` (a file called `name`, extension `ext`) decoded with the codec cadmpeg detects from the
 /// bytes, else the one the extension names, if it is one of `codecs` (cadmpeg codec ids), under
 /// decode caps scaled with the size limit `max_bytes`. Returns the codec id and the whole model.
-pub fn decode(name: &str, ext: &str, bytes: &[u8], codecs: &[&str], max_bytes: u64) -> Result<(String, DecodeResult), String> {
+fn decode(name: &str, ext: &str, bytes: &[u8], codecs: &[&str], max_bytes: u64) -> Result<(String, DecodeResult), String> {
     crate::decode::decode(name, ext, bytes, codecs, max_bytes).map_err(|e| e.to_string())
-}
-
-/// Whether the OpenUSD layer cadmpeg decoded into `ir` says Y is up: anything but `Z`, as OpenUSD
-/// has it (Y when the layer says nothing).
-pub fn says_y_up(ir: &CadIr) -> bool {
-    crate::decode::says_y_up(ir)
-}
-
-/// `record` appended to `model` as one body named `name`, its ids `<id_prefix>:<kind>#<key>`
-/// (`solidcore-cadir`'s writer). A record CADIR cannot hold is refused with solidcore's words.
-pub fn write_body(
-    model: &mut cadmpeg_ir::document::Model,
-    record: &solidcraft_kernel::api::record::brep::Brep,
-    id_prefix: &str,
-    name: Option<&str>,
-) -> Result<Written, String> {
-    solidcore_cadir::write_body(model, record, id_prefix, name).map_err(|e| e.to_string())
 }
 
 /// A FreeCAD or Rhino file (`name`, its extension `.fcstd` or `.3dm`) restated as STEP AP214 by
@@ -128,4 +105,16 @@ pub fn step_records(name: &str, bytes: &[u8], system: &str, max_bytes: u64) -> R
     let (records, warnings, _) =
         records::records_of(name, &codec, ir, &report, bytes, max_bytes, &|_| system.to_string(), true, false).map_err(|e| e.to_string())?;
     Ok((records, warnings))
+}
+
+/// `model` written as a STEP AP242 file by cadmpeg's STEP writer, as [`crate::export`] writes the
+/// other formats.
+pub fn export_step(model: &crate::ExportModel, options: &crate::ExportOptions) -> Result<crate::Exported, crate::ExchangeError> {
+    solidcraft_kernel::guard("cadmpeg STEP export", || Ok(crate::export_write::write(model, crate::export_write::Target::Step, options)))
+        .unwrap_or_else(|e| Err(crate::ExchangeError::Internal(e.to_string())))
+}
+
+/// What [`export_step`] reads of a model with `options`.
+pub fn step_needs(options: &crate::ExportOptions) -> crate::ExportNeeds {
+    crate::export_write::needs(crate::export_write::Target::Step, options)
 }

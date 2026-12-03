@@ -2,7 +2,8 @@
 //! Plastic Rules and Assign Plastic Rule. Values left empty take the body's plastic rule.
 
 use crate::dialogs::put;
-use crate::ui_kit::{choice_row, expr_row, hint_row};
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::Field;
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
@@ -12,7 +13,7 @@ use solidcraft_engine::doc::plastic::PlasticRule;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, combo, face_sel, field, form_row, shown_expr};
+use crate::dialogs::{Kind, face_sel, shown_expr};
 use crate::selection::{BODIES, FACES, PLANAR_FACES, SelInput, SelectionExt as _, point_value as pt};
 
 crate::dialog_descriptor::dialog_descriptors! {
@@ -42,12 +43,13 @@ crate::dialog_descriptor::dialog_descriptors! {
         Rest("plastic.rest", "REST", [("Position", PLANAR_FACES, false)],
             FeatureKind::Rest { width, length, height, draft, thickness, .. }) {
             round: bool = true => length.is_none(),
-            width: String = "10 mm".into() => shown_expr(width, ValueKind::Length),
+            diameter: String = "10 mm".into() => if length.is_none() { shown_expr(width, ValueKind::Length) } else { "10 mm".into() },
+            width: String = "10 mm".into() => if length.is_some() { shown_expr(width, ValueKind::Length) } else { "10 mm".into() },
             length: String = "15 mm".into() => length.as_deref().map(|l| shown_expr(l, ValueKind::Length)).unwrap_or_else(|| "15 mm".into()),
             height: String = "2 mm".into() => shown_expr(height, ValueKind::Length),
             draft: String = String::new() => shown_expr(&s(draft), ValueKind::Angle),
             thickness: String = String::new() => shown_expr(&s(thickness), ValueKind::Length),
-        } => json!({"width": width, "height": height});
+        } => json!({"width": if *round { diameter } else { width }, "height": height});
         ; custom {
             SnapFit {
                 hook: usize,
@@ -135,12 +137,6 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     Some((crate::length_input::defaults(&app.session.doc, Kind::Plastic(pl)), inputs))
 }
 
-/// A value row whose empty value means "from the rule" (or another default).
-fn opt_field(ui: &mut egui::Ui, label: &str, v: &mut String, unit: &str, hint: &str) -> bool {
-    let hint = format!("{unit}, {}", solidcraft_ui_text::tr_label(hint));
-    hint_row(ui, label, v, &hint)
-}
-
 /// Directions across a face (with normal `n`) a snap fit's catch can point: two axes and their
 /// opposites, named after the world axis they run along.
 pub fn hook_dirs(n: Vec3) -> Vec<(String, Vec3)> {
@@ -161,82 +157,112 @@ fn face_normal(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec3> {
 }
 
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInput]) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[SelInput]) -> bool {
     let mut enter = false;
+    let unit = crate::length_input::unit(&app.session.doc);
+    let inherited = |unit: &str, fallback: &str| format!("{unit}, {}", solidcraft_ui_text::tr_label(fallback));
     match k {
         Pl::Boss { diameter, height, hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset } => {
-            enter |= expr_row(ui, "Diameter", diameter);
-            enter |= expr_row(ui, "Height", height);
-            crate::ui_kit::section(ui, "boss_options", "Options", true, |ui| {
-                enter |= opt_field(ui, "Hole Diameter", hole_diameter, crate::length_input::unit(&app.session.doc), "no hole");
-                enter |= opt_field(ui, "Hole Depth", hole_depth, crate::length_input::unit(&app.session.doc), "to the face");
-            });
-            crate::ui_kit::section(ui, "boss_advanced", "Advanced", false, |ui| {
-                enter |= opt_field(ui, "Draft Angle", draft, "deg", "from the rule");
-                enter |= opt_field(ui, "Root Fillet", fillet, crate::length_input::unit(&app.session.doc), "none");
-                enter |= expr_row(ui, "Ribs", ribs);
-                if app.session.doc.eval(ribs, ValueKind::Unitless).is_ok_and(|n| n >= 1.0) {
-                    enter |= expr_row(ui, "  Rib Thickness", rib_thickness);
-                    enter |= expr_row(ui, "  Rib Length", rib_length);
-                    enter |= expr_row(ui, "  Rib Offset", rib_offset);
-                }
-            });
+            let hole_hint = inherited(unit, "no hole");
+            let depth_hint = inherited(unit, "to the face");
+            let draft_hint = inherited("deg", "from the rule");
+            let fillet_hint = inherited(unit, "none");
+            let has_ribs = app.session.doc.eval(ribs, ValueKind::Unitless).is_ok_and(|n| n >= 1.0);
+            let mut advanced = vec![
+                Field::expr("draft", "Draft Angle", draft, &draft_hint),
+                Field::expr("fillet", "Root Fillet", fillet, &fillet_hint),
+                Field::expr("ribs", "Ribs", ribs, ""),
+            ];
+            if has_ribs {
+                advanced.extend([
+                    Field::expr("rib_thickness", "Rib Thickness", rib_thickness, unit),
+                    Field::expr("rib_length", "Rib Length", rib_length, unit),
+                    Field::expr("rib_offset", "Rib Offset", rib_offset, unit),
+                ]);
+            }
+            enter |= render(
+                host,
+                [
+                    Field::expr("diameter", "Diameter", diameter, unit),
+                    Field::expr("height", "Height", height, unit),
+                    Field::section(
+                        "boss_options",
+                        "Options",
+                        true,
+                        vec![
+                            Field::expr("hole_diameter", "Hole Diameter", hole_diameter, &hole_hint),
+                            Field::expr("hole_depth", "Hole Depth", hole_depth, &depth_hint),
+                        ],
+                    ),
+                    Field::section("boss_advanced", "Advanced", false, advanced),
+                ],
+            );
         }
         Pl::Lip { groove, width, height, gap, outside } => {
-            form_row(ui, "Type", |ui| {
-                let mut ty = usize::from(*groove);
-                combo(ui, "pl_lip", &["Lip", "Groove"], &mut ty);
-                *groove = ty == 1;
-            });
-            form_row(ui, "Rim Edge", |ui| {
-                let mut side = usize::from(*outside);
-                combo(ui, "pl_side", &["Inside", "Outside"], &mut side);
-                *outside = side == 1;
-            });
-            enter |= expr_row(ui, "Width", width);
-            enter |= expr_row(ui, "Height", height);
+            let mut kind = usize::from(*groove);
+            let mut side = usize::from(*outside);
+            enter |= render(
+                host,
+                [
+                    Field::choice("pl_lip", "Type", &mut kind, &["Lip", "Groove"]),
+                    Field::choice("pl_side", "Rim Edge", &mut side, &["Inside", "Outside"]),
+                    Field::expr("width", "Width", width, unit),
+                    Field::expr("height", "Height", height, unit),
+                ],
+            );
+            *groove = kind == 1;
+            *outside = side == 1;
             if *groove {
-                enter |= opt_field(ui, "Clearance", gap, crate::length_input::unit(&app.session.doc), "from the rule");
+                enter |= render(host, [Field::expr("gap", "Clearance", gap, &inherited(unit, "from the rule"))]);
             }
         }
         Pl::SnapFit { hook, length, thickness, width, catch_depth, catch_length, base_height, new_body } => {
             let dirs = face_normal(app, inputs).map(hook_dirs).unwrap_or_default();
-            if !dirs.is_empty() {
-                let names: Vec<&str> = dirs.iter().map(|(n, _)| n.as_str()).collect();
-                choice_row(ui, "Catch Direction", "pl_hook", hook, &names);
+            let names: Vec<_> = dirs.iter().map(|(name, _)| name.as_str()).collect();
+            let mut fields = Vec::new();
+            if !names.is_empty() {
+                fields.push(Field::choice("pl_hook", "Catch Direction", hook, &names));
             }
-            enter |= expr_row(ui, "Length", length);
-            enter |= expr_row(ui, "Thickness", thickness);
-            enter |= expr_row(ui, "Width", width);
-            enter |= expr_row(ui, "Catch Depth", catch_depth);
-            enter |= expr_row(ui, "Catch Length", catch_length);
-            enter |= opt_field(ui, "Base Height", base_height, crate::length_input::unit(&app.session.doc), "at the face");
-            form_row(ui, "Body", |ui| {
-                let mut op = usize::from(*new_body);
-                combo(ui, "pl_snap_body", &["Join", "New Body"], &mut op);
-                *new_body = op == 1;
-            });
+            let mut op = usize::from(*new_body);
+            let base_hint = inherited(unit, "at the face");
+            fields.extend([
+                Field::expr("length", "Length", length, unit),
+                Field::expr("thickness", "Thickness", thickness, unit),
+                Field::expr("width", "Width", width, unit),
+                Field::expr("catch_depth", "Catch Depth", catch_depth, unit),
+                Field::expr("catch_length", "Catch Length", catch_length, unit),
+                Field::expr("base_height", "Base Height", base_height, &base_hint),
+                Field::choice("pl_snap_body", "Body", &mut op, &["Join", "New Body"]),
+            ]);
+            enter |= render(host, fields);
+            *new_body = op == 1;
         }
-        Pl::Rest { round, width, length, height, draft, thickness } => {
-            form_row(ui, "Shape", |ui| {
-                let mut sh = usize::from(!*round);
-                combo(ui, "pl_rest", &["Round", "Rectangular"], &mut sh);
-                *round = sh == 0;
-            });
-            enter |= expr_row(ui, if *round { "Diameter" } else { "Width" }, width);
-            if !*round {
-                enter |= expr_row(ui, "Length", length);
-            }
-            enter |= expr_row(ui, "Height", height);
-            crate::ui_kit::section(ui, "rest_advanced", "Advanced", false, |ui| {
-                enter |= opt_field(ui, "Draft Angle", draft, "deg", "from the rule");
-                enter |= opt_field(ui, "Wall Thickness", thickness, crate::length_input::unit(&app.session.doc), "solid");
-            });
+        Pl::Rest { round, diameter, width, length, height, draft, thickness } => {
+            let mut shape = usize::from(!*round);
+            enter |= render(host, [Field::choice("pl_rest", "Shape", &mut shape, &["Round", "Rectangular"])]);
+            *round = shape == 0;
+            let mut fields = if *round {
+                vec![Field::expr("diameter", "Diameter", diameter, unit)]
+            } else {
+                vec![Field::expr("width", "Width", width, unit), Field::expr("length", "Length", length, unit)]
+            };
+            let draft_hint = inherited("deg", "from the rule");
+            let wall_hint = inherited(unit, "solid");
+            fields.extend([
+                Field::expr("height", "Height", height, unit),
+                Field::section(
+                    "rest_advanced",
+                    "Advanced",
+                    false,
+                    vec![Field::expr("draft", "Draft Angle", draft, &draft_hint), Field::expr("thickness", "Wall Thickness", thickness, &wall_hint)],
+                ),
+            ]);
+            enter |= render(host, fields);
         }
         Pl::Rules { pick, name, values, active, loaded } => {
             let rules = app.session.doc.plastic_rules();
             crate::rule_editor::rule_editor! {
-                ui, "pl_rules", rules, pick, name, active, loaded;
+                host, "pl_rules", rules, pick, name, active, loaded;
                 new_name: format!("Plastic Rule{}", app.session.doc.plastic.rules.len() + 1),
                 load: {
                     let base = rules.get(*pick).or(rules.first()).cloned();
@@ -257,9 +283,11 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInpu
                     let keys = rule_keys();
                     for (i, v) in values.iter_mut().enumerate() {
                         let label = if i == 0 { "Material".to_string() } else { keys.get(i - 1).map(|k| label_of(k)).unwrap_or_default() };
-                        form_row(ui, &label, |ui| {
-                            enter |= if i == 0 { crate::ui_kit::text_field(ui, v, "Material").0 } else { field(ui, v) };
-                        });
+                        if i == 0 {
+                            enter |= render(host, [Field::text("material", &label, v, "")]);
+                        } else if let Some(key) = keys.get(i - 1) {
+                            enter |= render(host, [Field::expr(key, &label, v, "")]);
+                        }
                     }
                 }
             }
@@ -268,7 +296,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInpu
             let mut names: Vec<String> = vec!["(no rule)".into()];
             names.extend(app.session.doc.plastic_rules().into_iter().map(|r| r.name));
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            choice_row(ui, "Rule", "pl_assign", rule, &refs);
+            enter |= render(host, [Field::choice("pl_assign", "Rule", rule, &refs)]);
         }
     }
     enter
