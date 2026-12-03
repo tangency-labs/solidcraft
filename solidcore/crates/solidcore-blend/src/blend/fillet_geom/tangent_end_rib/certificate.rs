@@ -1068,7 +1068,7 @@ impl Rib<'_, '_> {
         let start = self.start.get().min(LEVELS);
         let mut ends = vec![a, b];
         for _ in 0..start {
-            let mut next = Vec::with_capacity(2 * ends.len());
+            let mut next = Vec::new();
             for pair in ends.windows(2) {
                 self.kernel.check_cancelled(OP)?;
                 let [l, r] = pair else { continue };
