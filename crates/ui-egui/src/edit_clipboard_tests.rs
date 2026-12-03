@@ -1088,3 +1088,49 @@ fn a_second_placements_body_copies_but_is_not_cut() {
     let (there, copy) = (world.body(&seen).unwrap().mesh().bounds(), world.body("Cube (2)").expect("the copy").mesh().bounds());
     assert!(there.min.dist(copy.min) < 1e-6 && there.max.dist(copy.max) < 1e-6, "{there:?} vs {copy:?}");
 }
+
+/// T-4331: Ctrl+Shift+V on a part copied from inside a linked subassembly pastes one new copy,
+/// however many logic passes follow. A control or agent request between painted frames runs the
+/// app's logic on the last frame's input (#743); each one pasted another copy, so the app pasted
+/// without end while requests kept coming and recovery saved every copy.
+#[test]
+fn paste_new_from_a_linked_subassembly_pastes_once_however_many_logic_passes_follow() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-paste-new-linked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (plate, unit) = (dir.join("plate.sc"), dir.join("unit.sc"));
+    let mut part = solidcraft_engine::Session::default();
+    part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    part.execute("file.save", &json!({"path": plate})).unwrap();
+    let mut design = solidcraft_engine::Session::default();
+    design.execute("component.insert_design", &json!({"path": plate})).unwrap();
+    design.execute("file.save", &json!({"path": unit})).unwrap();
+
+    let mut h = Harness::new();
+    let inserted = h.app.run("component.insert_design", json!({"path": unit, "structure": true})).unwrap();
+    let (linked, unit_occurrence) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+    let inner = h.app.session.doc.occurrences.iter().find(|o| o.parent == linked).expect("the plate inside the linked unit").id;
+    select(&mut h.app, json!({"type": "occurrence", "path": [unit_occurrence, inner]}));
+    assert!(super::copy(&mut h.app), "{:?}", h.app.status);
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames(2);
+    let top_level = |h: &Harness| h.app.session.doc.occurrences.iter().filter(|o| o.parent == 0).count();
+    let before = top_level(&h);
+
+    let keys = egui::Modifiers { ctrl: true, shift: true, command: true, ..Default::default() };
+    let press = |pressed| egui::Event::Key { key: egui::Key::V, physical_key: None, pressed, repeat: false, modifiers: keys };
+    h.frame_with_modifiers(vec![press(true), press(false)], keys);
+    assert_eq!(top_level(&h), before + 1, "Ctrl+Shift+V pastes one new copy: {:?}", h.app.status);
+    assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| !error && text.starts_with("Pasted a new copy")), "{:?}", h.app.status);
+
+    // Requests between frames, as a connected AI app or the agent chat sends them.
+    let viewports = h.ctx.input(|i| i.raw.viewports.clone());
+    for _ in 0..20 {
+        let raw = egui::RawInput { viewports: viewports.clone(), ..Default::default() };
+        let _ = h.ctx.run_logic(&raw, |ctx| h.app.logic(ctx));
+    }
+    assert_eq!(top_level(&h), before + 1, "a logic pass reads no key the frame before it already ran");
+    h.frames(3);
+    assert_eq!(top_level(&h), before + 1);
+    let _ = std::fs::remove_dir_all(dir);
+}

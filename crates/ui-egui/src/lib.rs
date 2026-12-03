@@ -1212,6 +1212,8 @@ pub struct SolveApp {
     pub synthetic_mods: egui::Modifiers,
     /// A click that came in the same frame as typing before it, held for the next frame.
     held_click: Vec<egui::Event>,
+    /// The input time of the pass whose input [`Self::logic`] last read ([`Self::forget_input_read_before`]).
+    input_read_at: Option<u64>,
     control_click: control_click::ControlClick,
     /// The platform's pointers with their source kept (mouse, pen, eraser, touch), followed from
     /// frame to frame (`input_sources`, docs/input-sources.md).
@@ -1555,6 +1557,7 @@ impl SolveApp {
             synthetic_primary_press: false,
             synthetic_mods: egui::Modifiers::default(),
             held_click: Vec::new(),
+            input_read_at: None,
             control_click: control_click::ControlClick::default(),
             pointers: input_sources::Pointers::default(),
             tip_pressing: None,
@@ -5244,6 +5247,7 @@ impl SolveApp {
 
     /// Per-frame logic before layout.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        let fresh_input = self.forget_input_read_before(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         pattern_skip::update(self, ctx);
         params_dialog::install_expressions(ctx);
@@ -5288,7 +5292,7 @@ impl SolveApp {
         edit_in_place::tick(self);
         browser_links::refresh(self, ctx);
         let typing = ctx.egui_wants_keyboard_input();
-        if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1) || (i.key_pressed(egui::Key::BrowserBack) && !typing)) {
+        if fresh_input && ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1) || (i.key_pressed(egui::Key::BrowserBack) && !typing)) {
             edit_in_place::back(self);
         }
         if self.saving.is_some() || self.verifying.is_some() || self.edit_in_place.refreshing() || self.insert_read.is_some() {
@@ -5380,6 +5384,26 @@ impl SolveApp {
         }
         let watch = self.design_watch;
         control::publish_design(self, watch);
+    }
+
+    /// Whether this pass brings input [`Self::logic`] has not read yet. A logic pass (a control
+    /// channel or agent request between painted frames, #743) runs `logic` on the input of the last
+    /// painted pass, which egui's `run_logic` leaves as it was. Its keys, pastes and dropped files
+    /// were acted on in that pass, so they are dropped here before any shortcut reads them again:
+    /// Ctrl+Shift+V pasted a new copy on every request until the app was killed (T-4331). A layout
+    /// re-pass has the same time too; egui gave its input to the first pass, so nothing is lost.
+    /// Pointer state can't be emptied this way: what reads clicks in `logic` checks the result.
+    fn forget_input_read_before(&mut self, ctx: &egui::Context) -> bool {
+        let time = ctx.input(|i| i.time).to_bits();
+        if self.input_read_at.replace(time) != Some(time) {
+            return true;
+        }
+        ctx.input_mut(|i| {
+            i.events.clear();
+            i.raw.events.clear();
+            i.raw.dropped_files.clear();
+        });
+        false
     }
 
     /// Input for another viewport of the same app. Shared jobs are serviced by the root window.
