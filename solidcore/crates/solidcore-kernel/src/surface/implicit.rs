@@ -2387,13 +2387,14 @@ fn not_form() -> SolidError {
 /// with the same affine map, keeping its NURBS points and matching the surface interval.
 /// With `about_axis` (the form) the sweep's angles are read off the form's end meridians
 /// about the same axis ([`sweep_about`]) instead of kept from the recognised circle, and the
-/// generator is turned with them: it lies at the angle 0 of its frame
-/// ([`Cone::new_bounded`]), and [`Cone::make_nurb`] turns it from there to the sweep's start,
-/// so a generator left at the first meridian while the sweep starts at that meridian's angle
-/// in the support's frame was turned twice (solidcore#3512: a label whose face starts at 180
-/// degrees of its frame got a converter that read the form 180 degrees off). A placement off
-/// the axis, or turned about it against the form's parametrisation, is still refused by
-/// `evaluates_as`.
+/// generator is turned back by the whole quarters of the frame's grid the sweep starts at: it
+/// lies at the angle 0 of its frame ([`Cone::new_bounded`]), and [`Cone::make_nurb`] turns it
+/// from there to the sweep's start, so a generator left at the first meridian while the sweep
+/// starts at that meridian's angle in the support's frame was turned twice (solidcore#3512: a
+/// label whose face starts at 180 degrees of its frame got a converter that read the form 180
+/// degrees off). A label's own form starts on its frame's quarter grid ([`crate::eval::form`]);
+/// a form that does not (the label turned about its axis against it, #2588) keeps the rest of
+/// the turn, and `evaluates_as` refuses it, as it refuses a placement off the axis.
 fn on_axis_from(
     k: &Kernel,
     rev: &mut crate::surface::surf_of_revolution::SurfOfRevolution,
@@ -2432,10 +2433,12 @@ fn on_axis_from(
     rev.position = placement;
     // the generator stood on the first meridian: `cone_conventions_on` reads its cone with x
     // there and the sweep from `d.u_min()` = 0. That meridian stands at `u0` in the support's
-    // frame, so the generator goes to the support's angle 0 (no turn within `EFF_ZERO`
-    // degrees, `create_generator_from_angle`)
+    // frame; the label's own form starts on the frame's quarter grid, so the generator goes
+    // back by the whole quarters of `u0` (none for a sweep starting within half a quarter of
+    // the x axis), and stands at the support's angle 0 exactly where the form is the label's
     if about_axis.is_some() {
-        rev.gen_curve = Some(rev.create_generator_from_angle(k, d.u_min() - u0)?);
+        let quarters = ((u0 - d.u_min()) / 90.0).round();
+        rev.gen_curve = Some(rev.create_generator_from_angle(k, -90.0 * quarters)?);
     }
     match rev
         .gen_curve
