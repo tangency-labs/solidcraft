@@ -107,7 +107,7 @@ impl Tokens {
             form_primary_fill: Color32::from_rgb(35, 110, 173),
             form_error: Color32::from_rgb(161, 52, 44),
             form_error_fill: Color32::from_rgb(252, 239, 237),
-            form_success: Color32::from_rgb(0x2E, 0x8C, 0x40),
+            form_success: Color32::from_rgb(39, 107, 44),
             form_success_fill: Color32::from_rgb(229, 242, 230),
             control_radius: 6,
             form_label_width: 70.0,
