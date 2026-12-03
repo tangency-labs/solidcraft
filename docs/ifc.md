@@ -107,7 +107,7 @@ An `IfcBlock` starts at its placed corner and extends along its positive local a
 - Solids that lie in each other (a duct fitting given as overlapping boxes) are each kept whole; the body's volume is then their sum, not their union's.
 - An element its openings cut apart is a body for each piece; written out and opened again it is one body of the same shape: a file has no word for which of an element's shapes go together.
 - Only the end of an opening along its sweep is carried out past the face it all but reaches; an outline that ends a hair short of an edge of the element is cut as the file gives it, and leaves a sliver that thin.
-- A solid with another taken away that is no prism (`IfcBooleanResult` with a faceted body) is worked out by SolidCore's source-facet subtraction, not its B-rep Boolean operations; where the two have faces in one plane that overlap in part, the result may stay open.
+- A solid with another taken away that is no prism (`IfcBooleanResult` with a faceted body) is worked out by the IFC crate's source-facet subtraction (`../crates/ifc/src/faceted_exchange/difference.rs`), not the kernel's B-rep Boolean operations; where the two have faces in one plane that overlap in part, the result may stay open.
 - Some half-space-clipped profiles remain open in both import modes even when the source describes a closed solid. These meshes have no reported volume or mass.
 - Of an element made of constituents (`IfcMaterialConstituentSet`: a window's frame and glazing) the first one's material is the element's.
 - Spaces, zones, grids and annotations are not imported.
