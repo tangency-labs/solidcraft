@@ -77,7 +77,12 @@ pub(crate) fn from_ops_edit(result: &Brep, edit: solidcore_ops::history::History
 /// Build a [`Body`] from `record` carrying the exact history of a SolidCore single-operand edit
 /// (`edit`, relative to `operand`), marking any single-parent faces in `retrimmed` as modified
 /// and propagating `operand`'s construction face sources through the history.
-pub(crate) fn body_from_ops_edit(record: Brep, edit: solidcore_ops::history::History, retrimmed: &BTreeSet<usize>, operand: &Body) -> crate::Result<Body> {
+pub(crate) fn body_from_ops_edit(
+    record: Brep,
+    edit: solidcore_ops::history::History,
+    retrimmed: &BTreeSet<usize>,
+    operand: &Body,
+) -> crate::Result<Body> {
     use crate::history::BodyHistory as _;
 
     let history = from_ops_edit(&record, edit, retrimmed);
