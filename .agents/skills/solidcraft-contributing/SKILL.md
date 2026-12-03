@@ -96,7 +96,7 @@ The PR workflow in detail: `.agents/skills/solidcraft-file-pr/SKILL.md` (writing
   name both commits. `main` must fail the way the issue says. The branch must pass, with the
   measured value. Put the rows in Validation: `Reported | Check | main <sha> | branch <sha>`.
   Write `Fixes #N` only when every row passes; otherwise write `Refs #N` and say what is left.
-  Run the rows again after a rebase that changed code.
+  Run the rows again after a rebase or a merge of `main` that changed code.
 - **A second look before ready.** Before you mark the PR ready, a reviewer that did not write the
   change reads the whole diff and the rows above: a person, or a fresh agent session that has not
   seen the author's reasoning. Say in Validation who reviewed which commit.
