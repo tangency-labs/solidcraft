@@ -303,6 +303,7 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             follow_frame: _,
             // Reads only where the patterned bodies sit, which the caller requires to be local.
             from_seed: _,
+            straight_spacing: _,
         } => match path_body {
             Some(body) => body_owned_by(doc, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),
