@@ -4139,13 +4139,9 @@ mod tests {
             h.app.run("solid.extrude", serde_json::json!({"sketch": "Disc", "distance": "40 mm", "operation": "new", "name": "Depth"})).unwrap();
             h.frames(4);
             h.step(&serde_json::json!({"call": "ui.editFeature", "params": {"feature": "Depth"}})).unwrap();
-            for (fov, back) in [
-                (0.0, solidcore_record::Vec3::new(1.0, -1.0, 1.0)),
-                (0.6, solidcore_record::Vec3::new(1.0, -0.25, 0.35)),
-                (0.0, solidcore_record::Vec3::new(-0.3, -1.0, 0.45)),
-            ] {
+            for (fov, back) in [(0.0, Vec3::new(1.0, -1.0, 1.0)), (0.6, Vec3::new(1.0, -0.25, 0.35)), (0.0, Vec3::new(-0.3, -1.0, 0.45))] {
                 let mut cam = h.app.cam.looking_from(back);
-                cam.target = solidcore_record::Vec3::ZERO;
+                cam.target = Vec3::ZERO;
                 cam.distance = 180.0;
                 cam.fov = fov;
                 h.app.cam = cam;
