@@ -4364,6 +4364,55 @@ fn faces_smaller_than_a_coarse_tolerance_read() {
     assert!(rel(m.area, area) < 1e-3, "area {} vs {area}", m.area);
 }
 
+/// Knot insertion leaves a rational quarter-cylinder unchanged. A ball as wide as
+/// the quarter-cylinder rounds its top edge into an octant of the sphere (#431).
+#[test]
+fn a_top_fillet_at_the_radius_of_an_imported_spline_corner_builds() {
+    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+    use std::fmt::Write as _;
+
+    let (cx, cy) = (300.0, 8.0);
+    let block = box_solid(Vec3::new(cx - 9.0, cy - 11.0, 0.0), Vec3::new(cx + 1.0, cy + 1.0, 10.0)).unwrap();
+    let rounded = fillet(&block, &[Vec3::new(cx + 1.0, cy + 1.0, 5.0)], 1.0).unwrap();
+    let text = step_export(&[&rounded], "corner").unwrap();
+
+    // The quadratic quarter-circle's three homogeneous poles are (0,1,1), (k,k,k)
+    // and (1,0,1), k = cos(pi/4). Knot insertion gives each new pole by evaluating
+    // the symmetric bilinear form of the original arc at two successive knots.
+    let mut points = String::new();
+    let mut rows = Vec::new();
+    let mut weights = Vec::new();
+    for (i, span) in [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0].windows(2).enumerate() {
+        let (u, v) = (span[0], span[1]);
+        let a = (1.0 - u) * (1.0 - v);
+        let b = FRAC_1_SQRT_2 * ((1.0 - u) * v + u * (1.0 - v));
+        let c = u * v;
+        let w = a + b + c;
+        let (x, y) = (cx + (b + c) / w, cy + (a + b) / w);
+        let top = 900000 + 2 * i;
+        let bottom = top + 1;
+        writeln!(points, "#{top}=CARTESIAN_POINT('',({x:?},{y:?},10.0));").unwrap();
+        writeln!(points, "#{bottom}=CARTESIAN_POINT('',({x:?},{y:?},0.0));").unwrap();
+        rows.push(format!("(#{top},#{bottom})"));
+        weights.push(format!("({w:?},{w:?})"));
+    }
+    let wall = text.lines().find(|line| line.contains("=CYLINDRICAL_SURFACE(")).unwrap();
+    let (id, _) = wall.split_once('=').unwrap();
+    let spline = format!(
+        "{id}=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,1,1,1,3),(2,2),(0.,0.25,0.5,0.75,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE());",
+        rows.join(","),
+        weights.join(",")
+    );
+    let imported = step_import(&stating(&text.replace(wall, &spline), &points)).unwrap();
+    let edges = [Vec3::new(cx + 1.0, cy - 5.5, 10.0), Vec3::new(cx + FRAC_1_SQRT_2, cy + FRAC_1_SQRT_2, 10.0), Vec3::new(cx - 4.5, cy + 1.0, 10.0)];
+    let top = fillet(&imported.bodies[0].body, &edges, 1.0).unwrap();
+    // The straight rounds remove corners of cross-section 1 - pi/4 along 10, 9 and 11 mm.
+    // The meeting of the three rounds leaves a sphere octant in the quarter cylinder's top 1 mm.
+    let expected = 1200.0 - 30.0 * (1.0 - PI / 4.0) - PI / 12.0;
+    let actual = measure(&top).unwrap().volume;
+    assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+}
+
 /// `cylinder_spline_rims` (tests/step-regressions): a cylinder of radius 10 and height 5 whose
 /// rims are closed rational cubic splines of two pieces, each an exact half circle, with no seam
 /// edge. A piece reaching half a turn about the axis was taken to reach every angle, so the wall

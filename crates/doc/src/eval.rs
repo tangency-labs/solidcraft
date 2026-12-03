@@ -974,8 +974,10 @@ fn fillet_fitted(
         Ok((b, gone)) => Ok((b, None, gone)),
         // SMLib's refusal already computes the largest fitting radius from the cause's own
         // geometry (never by retrying builds): return it directly instead of running a search,
-        // dropping any unusable 0 mm fit note (#10849, #4282, #20685).
-        Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Exact => Err(kernel::KernelError::TooLarge(without_unusable_fit(&why))),
+        // dropping any fit note naming a radius at or above the one just refused (#431).
+        Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Exact => {
+            Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
+        }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => match kernel::fillet_max_each(body, edges, r, turn)? {
             // Built at the radius asked for after all (the groups apart): nothing reduced.
             Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
@@ -1105,7 +1107,7 @@ fn with_largest_fit(
     search: impl FnOnce() -> std::result::Result<kernel::FitSearch, kernel::KernelError>,
 ) -> kernel::KernelError {
     if EVAL_VALIDATION.get() == kernel::Validation::Off {
-        return kernel::KernelError::TooLarge(without_unusable_fit(&why));
+        return kernel::KernelError::TooLarge(without_unusable_fit(&why, f64::INFINITY));
     }
     match search() {
         Ok(kernel::FitSearch { found: Some((largest, _)), .. }) if kernel::names_largest_fit(&why) => {
@@ -1143,11 +1145,14 @@ fn no_size_builds(tried: &str, failure: String) -> kernel::KernelError {
     kernel::KernelError::Failed(format!("{tried}: {failure}"))
 }
 
-/// `why` without the largest size that fits it names when that size is not one a blend can
-/// have ([`kernel::named_fit`] takes none from it): solidcore can refuse a round as too large
-/// and name 0 mm as the largest that fits, which no round is. `why` itself otherwise.
-fn without_unusable_fit(why: &str) -> String {
-    if kernel::names_largest_fit(why) && kernel::named_fit(why).is_none() { kernel::without_fit_note(why) } else { why.to_owned() }
+/// Drop the fit note unless it names a positive size below `limit`. Use infinity when
+/// only the validity of the size is known. Leave the refusal's reason intact.
+fn without_unusable_fit(why: &str, limit: f64) -> String {
+    if kernel::names_largest_fit(why) && !kernel::named_fit(why).is_some_and(|size| size < limit) {
+        kernel::without_fit_note(why)
+    } else {
+        why.to_owned()
+    }
 }
 
 /// The warning of a fillet whose radius `asked` was reduced to `used` (per edge).
@@ -9328,12 +9333,23 @@ mod largest_fit_tests {
     fn a_fit_of_zero_is_not_named() {
         let why = "the fillet is larger than the faces beside its edges allow, at the edge at (0.099, 25.193, 20.000): \
                    the rolling ball does not fit a face it rolls on; the largest radius that fits is 0 mm";
-        let e = without_unusable_fit(why);
+        let e = without_unusable_fit(why, f64::INFINITY);
         assert!(!e.contains("that fits is"), "{e}");
         assert!(e.ends_with("the rolling ball does not fit a face it rolls on"), "{e}");
-        assert_eq!(without_unusable_fit(WHY), WHY);
+        assert_eq!(without_unusable_fit(WHY, f64::INFINITY), WHY);
         let plain = "the fillet is larger than the faces beside its edges allow";
-        assert_eq!(without_unusable_fit(plain), plain);
+        assert_eq!(without_unusable_fit(plain, f64::INFINITY), plain);
+    }
+
+    #[test]
+    fn a_fit_at_or_above_the_refused_radius_is_not_named() {
+        let why = "the fillet is larger than the faces beside its edges allow";
+        for fit in [1.0, 1.001] {
+            let error = format!("{why}; {}", kernel::largest_fit_note("radius", fit));
+            assert_eq!(without_unusable_fit(&error, 1.0), why);
+        }
+        let smaller = format!("{why}; {}", kernel::largest_fit_note("radius", 0.999));
+        assert_eq!(without_unusable_fit(&smaller, 1.0), smaller);
     }
 }
 
@@ -23901,11 +23917,13 @@ fn eval_feature_kind(
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mut picked: Vec<usize> = Vec::new();
+            let mut picked_at = Vec::new();
             for p in faces {
                 let fi = crate::appearance::face_index_at(&mb, p.0)
                     .ok_or_else(|| DocError::Invalid(format!("Split Face: no face of {} at {}", mb.name, p.0)))?;
                 if !picked.contains(&fi) {
                     picked.push(fi);
+                    picked_at.push(p.0);
                 }
             }
             let split_tool = match (tool, sketch) {
@@ -23949,7 +23967,21 @@ fn eval_feature_kind(
                 }
                 (None, None) => kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?),
             };
-            let (nb, from) = kernel::split_faces_with_map(&mb.body, &picked, &split_tool)?;
+            // A picked face the tool misses is left whole, with a warning, as long as the tool
+            // crosses one of them (#15583).
+            let (nb, from, missed) = kernel::split_faces_where_crossed(&mb.body, &picked, &split_tool)?;
+            if !missed.is_empty() {
+                let at: Vec<String> = picked
+                    .iter()
+                    .zip(&picked_at)
+                    .filter(|(fi, _)| missed.contains(fi))
+                    .map(|(_, p)| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z))
+                    .collect();
+                append_warning(
+                    warning,
+                    format!("the tool does not cross {} of the {} picked faces, left whole: at {}", missed.len(), picked.len(), at.join(", ")),
+                );
+            }
             let pieces = split_piece_roles(&nb, &from, &picked, &split_tool);
             let nb = Traced::step(nb, &[&mb.traced()]).with_pieces(pieces);
             if let Some(slot) = st.bodies.get_mut(i) {

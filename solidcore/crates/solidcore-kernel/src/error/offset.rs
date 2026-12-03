@@ -269,12 +269,15 @@ pub enum OffsetFailure {
     /// surface meets a neighbour's new surface, pass over each other, so keeping the face
     /// would turn it inside out. Decided in closed form where
     /// the three surfaces are planes, cylinders and cones about one axis, before anything
-    /// changes. `largest` is how far the faces could move before the band closes: the
+    /// changes. Also used for a planar shell opening whose opposing edge-tube rails
+    /// meet: each rail advances by the wall thickness, so its largest wall is half
+    /// their original separation. The same cylinder may border both rails.
+    /// `largest` is how far the faces could move before the band closes: the
     /// fraction of the move at which its two edges meet, times the move (#19904).
     FaceCloses {
         /// The face that closes, of the operation's input.
         face: FaceId,
-        /// The faces across its two edges, of the operation's input.
+        /// The faces across its two edges, of the operation's input (possibly the same face).
         beside: [FaceId; 2],
         /// How far the faces could move before it closes.
         largest: f64,
