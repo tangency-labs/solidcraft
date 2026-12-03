@@ -667,11 +667,15 @@ impl SurfaceSheet {
     ) {
         let small = (self.thickness * 1e-3).max(1e-6);
         let curves = crate::config::ExactSketchCurves::new(ss);
-        // Each drawn segment, and where the chart has it, running the way it was drawn: a mirrored
-        // chart must not turn it round, or the wall's pieces would be ordered backward.
-        let in_chart = crate::sheet_surface_convert::rigid_seg(chart);
-        let mapped: Vec<(&Seg2, Seg2)> =
-            drawn.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).map(|d| (d, in_chart(d))).collect();
+        // A sketch above the naming limit has no candidates. Keep the unnamed walls without
+        // mapping and comparing the entire sketch again for each hole.
+        let mapped: Vec<(&Seg2, Seg2)> = if curves.has_analytic_candidates() {
+            // Preserve the drawn segment's direction in a mirrored chart for ordering the walls.
+            let in_chart = crate::sheet_surface_convert::rigid_seg(chart);
+            drawn.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).map(|d| (d, in_chart(d))).collect()
+        } else {
+            Vec::new()
+        };
         let segs = hole
             .segs
             .iter()
