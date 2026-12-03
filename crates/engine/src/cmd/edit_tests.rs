@@ -3564,6 +3564,47 @@ fn remove_history_keeps_references_to_the_body_faces() {
     assert!(names.contains(&painted), "{painted} is a face of the base: {names:?}");
 }
 
+/// Remove History still rewrites an unsorted legacy multi-face edge name (`B|A`) when its faces
+/// move to the frozen base feature, rather than letting canonical re-sorting block the rename.
+#[test]
+fn remove_history_rewrites_unsorted_legacy_edge_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "On Top"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Block", "edge": [5, 0, 10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Reverse the two face tokens of the projected edge name to simulate an unsorted legacy name.
+    let sketch_id = s.doc.find_feature("On Top").unwrap().id;
+    let mut doc = (*s.doc).clone();
+    let reversed = {
+        let f = doc.feature_mut(sketch_id).unwrap();
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut f.kind else { panic!("expected sketch") };
+        let link = sketch.links.first_mut().expect("projected edge link");
+        let name = link.edge_name.as_deref().expect("edge name");
+        let (a, b) = name.split_once('|').expect("two-face edge name");
+        assert!(a < b, "starting name should be sorted: {name}");
+        let unsorted = format!("{b}|{a}");
+        link.edge_name = Some(unsorted.clone());
+        unsorted
+    };
+    *s.doc_mut() = doc;
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert_eq!(out["broken"], json!([]), "{out}");
+    let base_id = out["feature"].as_u64().unwrap();
+    let f = s.doc.feature(sketch_id).unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { panic!("expected sketch") };
+    let updated = sketch.links.first().and_then(|l| l.edge_name.as_deref()).expect("rewritten edge name");
+    assert_ne!(updated, reversed, "unsorted legacy edge name must be rewritten");
+    let parts: Vec<&str> = updated.split('|').collect();
+    assert_eq!(parts.len(), 2, "two-face edge name: {updated}");
+    assert!(parts[0] <= parts[1], "rewritten edge name must be canonically sorted: {updated}");
+    let prefix = format!("F{base_id}:");
+    assert!(parts.iter().all(|p| p.starts_with(&prefix)), "faces moved to frozen base F{base_id}: {updated}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+}
+
 /// A sketch on the body's face that comes before the body's last features keeps the features
 /// before it, which made its face: only the features after it go, and the sketch still builds the
 /// other body.

@@ -4,7 +4,7 @@
 //! and the planar angle and curve helpers placement reads. Every value is plain numbers or the
 //! record's (`solidcore_record`), so the application holds no kernel type.
 
-use cad_values::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::Backend;
 
@@ -15,6 +15,43 @@ pub type Matrix = [[f64; 4]; 4];
 /// A quad offset from its own plane on both sides: its unit normal, its corners moved along the
 /// normal and its corners moved against it ([`Affine::offset_quad`]).
 pub type OffsetQuad = ([f64; 3], [[f64; 3]; 4], [[f64; 3]; 4]);
+
+/// Where a closed loop lies against another ([`Affine::loop_placement`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopPlacement {
+    /// Farther than the distance from the other loop everywhere, and held by it.
+    Inside,
+    /// Farther than the distance from the other loop everywhere, and not held by it.
+    Outside,
+    /// Along the other loop everywhere, within the distance.
+    Coincident,
+    /// Within the distance of the other loop in places, but not along it everywhere.
+    Crossing,
+}
+
+/// A planar loop's signed area with the bound the kernel proves on its rounding
+/// ([`Affine::loop_signed_area`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoopArea {
+    /// The area as computed: positive for a loop running counter-clockwise.
+    pub value: f64,
+    /// The bound on its error.
+    pub bound: f64,
+}
+
+impl LoopArea {
+    /// Its sign where the bound decides it: `Some(true)` positive, `Some(false)` negative.
+    #[must_use]
+    pub fn sign(&self) -> Option<bool> {
+        if self.value > self.bound {
+            Some(true)
+        } else if self.value < -self.bound {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
 
 /// Numbers a placement call refuses, in the kernel's words: a number not finite, an axis of no
 /// length, a map that is not regular.
@@ -64,6 +101,16 @@ pub trait Affine: Backend {
     fn then(&self, first: &Matrix, second: &Matrix) -> Result<Matrix, AffineRefused>;
     /// The map that undoes `matrix`.
     fn inverse(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused>;
+    /// The map that undoes `matrix` by the kernel's own inversion, without [`Affine::inverse`]'s
+    /// check that the map is regular first: a nearly singular map the inversion accepts is inverted.
+    fn inverse_unchecked(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused>;
+    /// The solution of `A x = right` for a banded `size` by `size` matrix of half-width `band`
+    /// (`rows`: `size` rows of `2 * band + 1` numbers, row `i` holding `A[i][j]` at `j - i + band`,
+    /// the cells outside the matrix ignored), by LU decomposition. The equations are scaled so
+    /// that the kernel's least pivot stands for the share `least_pivot` of the largest diagonal
+    /// number, and every pivot must be at least that and positive. `None` for no unknowns, a number
+    /// not finite, sizes that disagree, or a matrix not positive definite to within that share.
+    fn solve_banded(&self, size: usize, band: usize, rows: &[f64], right: &[f64], least_pivot: f64) -> Option<Vec<f64>>;
     /// `point` under `matrix`.
     fn apply_point(&self, matrix: &Matrix, point: [f64; 3]) -> [f64; 3];
     /// The translation that brings `from` to `to`.
@@ -107,6 +154,19 @@ pub trait Affine: Backend {
     /// The dot product of `point - origin` with `direction`: the distance from `origin` along a
     /// unit `direction` (a longer one scales it by its length); negative behind `origin`.
     fn distance_along(&self, origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64;
+    /// A proved lower bound, at most 0, of `(p - at) . (dx, dy)` over the outer outline of
+    /// `region`: the control hulls of its segments and the supporting circles of its arcs, in
+    /// outward-rounded interval arithmetic.
+    ///
+    /// # Errors
+    /// [`AffineRefused`]: a number not finite, or a segment the bound does not cover.
+    fn region_inward_bound(&self, region: &Region2, at: Vec2, dx: f64, dy: f64) -> Result<f64, AffineRefused>;
+    /// As `region_inward_bound` along the direction `(x . radial, y . radial)`, each dot product
+    /// taken in interval arithmetic so the bound holds for the rounding of its components.
+    ///
+    /// # Errors
+    /// As `region_inward_bound`.
+    fn region_inward_bound_dotted(&self, region: &Region2, at: Vec2, x: [f64; 3], y: [f64; 3], radial: [f64; 3]) -> Result<f64, AffineRefused>;
     /// How far the box from `min` to `max` reaches from `origin` along `direction`, `[low,
     /// high]`.
     fn span_along(&self, min: [f64; 3], max: [f64; 3], origin: [f64; 3], direction: [f64; 3]) -> Result<[f64; 2], AffineRefused>;
@@ -173,6 +233,25 @@ pub trait Affine: Backend {
     /// Whether `lp` holds `p` by the even-odd rule, decided exactly: `None` when `p` is on the
     /// loop or within rounding of it.
     fn loop_holds(&self, lp: &Loop2, p: Vec2) -> Option<bool>;
+    /// Where the closed loop `a` lies against `b` (both in one frame), two loops within `tol`
+    /// of each other counting as meeting. `None` for a loop with a segment other than a line
+    /// or an arc, an empty loop, a `tol` that is not positive and finite, or a placement the
+    /// kernel cannot decide.
+    fn loop_placement(&self, a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement>;
+    /// The signed area of the closed loop `lp` with a proved bound on its rounding. A malformed
+    /// segment is refused, in the kernel's words.
+    fn loop_signed_area(&self, lp: &Loop2) -> Result<LoopArea, AffineRefused>;
+    /// Whether the closed loop `lp` of lines and arcs crosses or touches itself anywhere but
+    /// where its neighbouring pieces join, pieces within `tol` counting as meeting. `None` for a
+    /// loop with another kind of segment or a `tol` that is not positive and finite.
+    fn loop_crosses_itself(&self, lp: &Loop2, tol: f64) -> Option<bool>;
+    /// The parameters along the segment from `a` to `b` (0 at `a`, 1 at `b`) of those of
+    /// `points` that lie on it within `tol`, in order along it.
+    fn points_along_segment(&self, a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<f64>;
+    /// How far `region` reaches along the unit `d`: its least and greatest coordinates along
+    /// it, each within `eps`. `None` for a `d` that is not of unit length, an `eps` that is
+    /// not positive and finite, or a malformed region.
+    fn region_extent_along(&self, region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)>;
     /// How far `p` is from `seg`, exactly, for a line or a circular arc: the foot clamped to a
     /// line's ends; on an arc the radial distance where `p` is within its angles, else the
     /// distance to the nearer end. `None` for a free-form segment or a point that is no number.

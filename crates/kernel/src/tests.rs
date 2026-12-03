@@ -3525,7 +3525,7 @@ fn loft_through_sections_whose_match_is_past_the_skins_bound_builds() {
     let given: Vec<_> = secs.iter().map(|(p, l)| solidcore_ops::sweep::LoftSection { plane: *p, segs: l.segs.clone() }).collect();
     let matched: Vec<usize> = solidcore_ops::sweep::match_loft_sections(&given, 20_000).unwrap().unwrap().iter().map(|m| m.segs.len()).collect();
     assert_eq!(matched, vec![8203, 8203], "the 200 lone vertices cut the other section");
-    assert!(matched.iter().sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES);
+    assert!(matched.iter().sum::<usize>() > solidcore_ops::isolated::sweeps::MAX_CURVES);
     let m = measure(&loft(&secs).unwrap()).unwrap();
     assert!(rel(m.volume, 40.0 * 0.001 * 10.0) < 1e-9, "{}", m.volume);
     assert!(m.bbox.min.dist(Vec3::ZERO) < 1e-9 && m.bbox.max.dist(Vec3::new(40.0, 0.001, 10.0)) < 1e-9, "{:?}", m.bbox);
@@ -3578,7 +3578,7 @@ fn a_box_cut_round_a_small_hole_of_a_long_plate_keeps_the_hole() {
 #[test]
 fn a_stopped_job_does_not_decide_which_face_a_refusal_names() {
     let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-    let why = solidcraft_smlib::Error::Argument;
+    let why = solidcore_ops::isolated::Error::Argument;
     let plain = crate::body::Refusal::of(body.record(), &why);
     assert_eq!(plain.face, None, "every face of a box is taken on its own");
     let stop = crate::Stop::new();
