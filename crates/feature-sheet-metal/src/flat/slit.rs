@@ -19,6 +19,7 @@
 use super::{Anchor, Rigid2};
 use cad_values::Vec2;
 use cad_values::{Loop2, Seg2};
+use solidcraft_kernel::affine::loop_holds;
 use solidcraft_math::prelude::*;
 
 /// A corner of a panel's outline this close (mm) to the line square to its anchor at the bend's
@@ -88,7 +89,7 @@ pub fn inside_corner_slit(outer: &Loop2, holes: &[Loop2], corner: Vec2, a: Vec2,
     let between = (u + w).normalized()?;
     // A point just inside the angle, a millionth of the shorter edge in from the corner.
     let probe = corner + between * ((a - corner).len().min((b - corner).len()) * 1e-6);
-    let held = outer.holds(probe)? && !holes.iter().map(|h| h.holds(probe)).collect::<Option<Vec<bool>>>()?.contains(&true);
+    let held = loop_holds(outer, probe)? && !holes.iter().map(|h| loop_holds(h, probe)).collect::<Option<Vec<bool>>>()?.contains(&true);
     if held {
         return None;
     }
