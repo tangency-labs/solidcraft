@@ -2230,26 +2230,29 @@ impl Sketch {
             return poly.windows(2).filter(|w| w[0].dist(w[1]) > 1e-12).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
         }
         match cu.kind {
-            CurveKind::Line { a, b } => match (self.point(a), self.point(b)) {
-                (Some(a), Some(b)) => vec![Seg2::Line { a, b }],
-                _ => Vec::new(),
-            },
             CurveKind::Circle { c, r } => match self.point(c) {
                 Some(c) => solidcraft_kernel::api::record::Loop2::circle(c, r).segs,
                 None => Vec::new(),
             },
-            CurveKind::Arc { c, a, b } => match (self.point(c), self.point(a), self.point(b)) {
-                (Some(c), Some(pa), Some(pb)) => {
-                    let start = (pa - c).angle();
-                    let mut sweep = (pb - c).angle() - start;
-                    while sweep <= 1e-12 {
-                        sweep += std::f64::consts::TAU;
-                    }
-                    vec![Seg2::Arc { center: c, radius: c.dist(pa), start, sweep }]
+            _ => self.line_or_arc_seg(ci).into_iter().collect(),
+        }
+    }
+
+    /// The one segment of a line or an arc, without building a list ([`Sketch::segs`] for any
+    /// curve).
+    pub fn line_or_arc_seg(&self, ci: usize) -> Option<Seg2> {
+        match self.curves.get(ci)?.kind {
+            CurveKind::Line { a, b } => Some(Seg2::Line { a: self.point(a)?, b: self.point(b)? }),
+            CurveKind::Arc { c, a, b } => {
+                let (c, pa, pb) = (self.point(c)?, self.point(a)?, self.point(b)?);
+                let start = (pa - c).angle();
+                let mut sweep = (pb - c).angle() - start;
+                while sweep <= 1e-12 {
+                    sweep += std::f64::consts::TAU;
                 }
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
+                Some(Seg2::Arc { center: c, radius: c.dist(pa), start, sweep })
+            }
+            _ => None,
         }
     }
 
