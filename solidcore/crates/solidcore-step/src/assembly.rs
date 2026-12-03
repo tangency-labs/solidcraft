@@ -51,7 +51,11 @@ mod tracked;
 mod wound;
 
 /// Most control points in one direction of a schema spline.
-pub(crate) const MAX_SPLINE_POINTS: usize = 4096;
+pub(crate) const MAX_SPLINE_POINTS: usize = solidcore_record::brep::MAX_SPLINE_CONTROLS;
+/// Control points one part of a wound edge's pcurve is held to. Half of the `4_096` cap this
+/// split was written against. The record cap is higher now; the split stays, so a coarse file
+/// still cuts a long helix where the tighter pcurve fit needs it.
+const WOUND_PCURVE_PART: usize = 2_048;
 /// Highest schema spline degree.
 pub(crate) const MAX_SPLINE_DEGREE: usize = 16;
 /// The largest tolerance (mm) an edge or vertex is given: SMLib takes none larger (smlib.h's
@@ -2448,7 +2452,7 @@ impl<'t> Assembly<'t> {
 
     /// Split each spline edge of a face that winds round its axis (a thread's helix, round it
     /// dozens of times) whose pcurve there ([`wound::pcurve`]) would take more control points than
-    /// a spline holds: into the fewest parts of at most half that many each, at ends of its pieces
+    /// [`WOUND_PCURVE_PART`]: into the fewest parts of at most that many each, at ends of its pieces
     /// spread evenly along it, so each part's pcurve fits with room to spare. The parts share
     /// their new vertices with every face the edge bounds. Returns how many edges were split. A
     /// pcurve that cannot be made is left for the face's own pcurves to refuse.
@@ -2475,7 +2479,7 @@ impl<'t> Assembly<'t> {
                 }
                 let Ok(ends) = wound::piece_ends(&label, &edge.curve, edge.interval, edge.pcurve_tolerance) else { continue };
                 let pieces = ends.len().saturating_sub(1);
-                let half = MAX_SPLINE_POINTS >> 1;
+                let half = WOUND_PCURVE_PART;
                 let parts = wound::points_of(pieces).saturating_add(half.saturating_sub(1)).checked_div(half).unwrap_or(0);
                 if parts < 2 {
                     continue;
@@ -3013,15 +3017,22 @@ fn largest_loop(sizes: &[Option<(f64, f64)>]) -> Option<usize> {
 /// The signed area a closed loop of pcurves encloses in (u, v), integrated along the curves, and
 /// an estimate of the integration's error: half of the integral of `(u - u0) dv - (v - v0) du`
 /// (Green), with `(u0, v0)` the loop's first point. Each edge is integrated knot span by knot span
-/// (the curve is smooth within a span) by an adaptive eight-point Gauss–Legendre rule: a piece is
-/// halved until its halves agree with it, so a rational arc is measured to rounding however its
+/// (the curve is smooth within a span) by an eight-point Gauss–Legendre rule, exact on a polynomial
+/// span of degree at most [`GREEN_EXACT_DEGREE`] (halved once, the halves' disagreement its rounding
+/// error), adaptive on a rational one: a piece is halved until its halves agree with it, so a rational arc is measured to rounding however its
 /// parameter runs, and where the halving budget ends first the disagreement left is the reported
 /// error. Halves agree once they differ by rounding: relative to the piece, or to `scale` (the
 /// loop's rough area, [`loop_area`]) for a piece that adds little. A gap between one edge's end
 /// and the next edge's start (within the file's tolerance) is closed by a straight chord. `None`
 /// for a malformed pcurve. Only call it on a loop [`loop_area`] found closed.
 fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option<(f64, f64)> {
+    loop_area_pieces(l, pcs, scale).map(|(area, _)| area)
+}
+
+/// [`loop_area_integrated`] and the pieces of curve it integrated (each by one eight-point rule).
+fn loop_area_pieces(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option<((f64, f64), usize)> {
     let floor = 1e-15 * scale;
+    let mut pieces = 0usize;
     let ends = |c: &Curve2, forward: bool| -> Option<([f64; 2], [f64; 2])> {
         let [a, b] = c.interval()?;
         let (p, q) = (solidcore_ops::pcurve::eval(c, a)?, solidcore_ops::pcurve::eval(c, b)?);
@@ -3035,9 +3046,22 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
     let mut previous_end: Option<[f64; 2]> = None;
     for (&(_, forward), c) in l.iter().zip(pcs) {
         let [t0, t1] = c.interval()?;
+        // the kernel's form once for the edge: each point converted again would copy the whole
+        // curve, and a fitted pcurve of thousands of spans is evaluated thousands of times
+        let kc = solidcore_convert::curve2(c);
         let knots = match c {
             Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. } => knots,
         };
+        // A polynomial piece of degree p has a Green integrand of degree 2p - 1, which the
+        // eight-point rule takes exactly up to p = 8: its halves differ from it by rounding alone,
+        // which halving again only repeats (where the evaluations round, down to the depth or the
+        // budget). One halving then, its disagreement the error; a rational piece is refined as
+        // before.
+        let exact = match c {
+            Curve2::Spline { knots, points } => knots.len().checked_sub(points.len() + 1).is_some_and(|p| p <= GREEN_EXACT_DEGREE),
+            Curve2::RationalSpline { .. } => false,
+        };
+        let depth = if exact { 0 } else { GREEN_DEPTH };
         let mut breaks = vec![t0];
         breaks.extend(knots.iter().copied().filter(|k| *k > t0 && *k < t1));
         breaks.push(t1);
@@ -3045,8 +3069,9 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
         let mut edge = 0.0;
         for span in breaks.windows(2) {
             let (a, b) = (*span.first()?, *span.get(1)?);
-            let whole = green_piece(c, origin, a, b)?;
-            let (value, e) = green_adaptive(c, origin, [a, b], whole, floor, GREEN_DEPTH, &mut budget)?;
+            let whole = green_piece(&kc, origin, a, b)?;
+            pieces += 1;
+            let (value, e) = green_adaptive(&kc, origin, [a, b], whole, floor, depth, &mut budget)?;
             edge += value;
             error += e;
         }
@@ -3058,23 +3083,27 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
         previous_end = Some(end);
     }
     twice += cross(previous_end?, origin);
-    (twice.is_finite() && error.is_finite()).then_some((0.5 * twice, 0.5 * error))
+    let pieces = pieces + (GREEN_BUDGET - budget);
+    (twice.is_finite() && error.is_finite()).then_some(((0.5 * twice, 0.5 * error), pieces))
 }
 
 /// Most halvings of one piece in [`loop_area_integrated`].
 const GREEN_DEPTH: u32 = 40;
+/// The highest degree of a polynomial pcurve whose Green integrand (degree `2p - 1`) the
+/// eight-point Gauss–Legendre rule of [`green_piece`] integrates exactly (degree 15).
+const GREEN_EXACT_DEGREE: usize = 8;
 /// Most pieces [`loop_area_integrated`] integrates for one loop.
 const GREEN_BUDGET: usize = 100_000;
 
 /// `(u - u0) v' - (v - v0) u'` of `c` over `[a, b]` by eight-point Gauss–Legendre.
-fn green_piece(c: &Curve2, origin: [f64; 2], a: f64, b: f64) -> Option<f64> {
+fn green_piece(c: &solidcore::eval::Curve2, origin: [f64; 2], a: f64, b: f64) -> Option<f64> {
     const NODES: &[f64] = &[0.1834346424956498, 0.525532409916329, 0.7966664774136267, 0.9602898564975363];
     const WEIGHTS: &[f64] = &[0.362683783378362, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
     let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
     let mut sum = 0.0;
     for (x, w) in NODES.iter().zip(WEIGHTS) {
         for t in [mid - half * x, mid + half * x] {
-            let (p, d) = solidcore_ops::pcurve::eval_d1(c, t)?;
+            let (p, d) = solidcore::eval::pcurve::eval_d1(c, t)?;
             sum += w * half * ((p[0] - origin[0]) * d[1] - (p[1] - origin[1]) * d[0]);
         }
     }
@@ -3084,7 +3113,15 @@ fn green_piece(c: &Curve2, origin: [f64; 2], a: f64, b: f64) -> Option<f64> {
 /// [`green_piece`] over `[a, b]` (`whole` its value there) refined by halving until the halves
 /// agree with the whole to rounding (relative, or within `floor`), at most `depth` times and within
 /// `budget` pieces: the value, and the disagreement left where the refining ended early.
-fn green_adaptive(c: &Curve2, origin: [f64; 2], [a, b]: [f64; 2], whole: f64, floor: f64, depth: u32, budget: &mut usize) -> Option<(f64, f64)> {
+fn green_adaptive(
+    c: &solidcore::eval::Curve2,
+    origin: [f64; 2],
+    [a, b]: [f64; 2],
+    whole: f64,
+    floor: f64,
+    depth: u32,
+    budget: &mut usize,
+) -> Option<(f64, f64)> {
     let m = 0.5 * (a + b);
     let (left, right) = (green_piece(c, origin, a, m)?, green_piece(c, origin, m, b)?);
     *budget = budget.saturating_sub(2);
@@ -3601,6 +3638,10 @@ pub fn spline_surface(
 ) -> R<BSurface> {
     let nu = points.len();
     let nv = points.first().map_or(0, Vec::len);
+    let net = solidcore::eval::MAX_EVAL_POINTS.min(crate::read::MAX_CTRL);
+    if nu.checked_mul(nv).is_none_or(|n| n > net) {
+        return Err(unsupported(format!("a B-spline surface with {nu} × {nv} control points")));
+    }
     check_spline(u_degree, u_knots.len(), nu)?;
     check_spline(v_degree, v_knots.len(), nv)?;
     check_values(u_degree, nu, &u_knots, std::iter::empty(), std::iter::empty())?;
@@ -3696,7 +3737,11 @@ pub(crate) fn clamped(degree: usize, knots: Vec<f64>, homogeneous: Vec<[f64; 4]>
     let repeats = |at: &[f64], x: Option<f64>| x.is_some_and(|x| at.iter().all(|k| *k == x));
     match (knots.get(..=p), knots.get(n..), lo, hi) {
         (Some(head), Some(tail), Some(a), Some(z)) if !(repeats(head, lo) && repeats(tail, hi)) => {
-            solidcore::eval::pcurve::segment(p, &knots, &homogeneous, a, z).map_err(|e| e.to_string())
+            let (knots, controls) = solidcore::eval::pcurve::segment(p, &knots, &homogeneous, a, z).map_err(|e| e.to_string())?;
+            if controls.len() > MAX_SPLINE_POINTS {
+                return Err(unsupported(format!("a B-spline with {} control points", controls.len())));
+            }
+            Ok((knots, controls))
         }
         _ => Ok((knots, homogeneous)),
     }

@@ -303,6 +303,7 @@ pub mod panel_runtime;
 pub mod params_dialog;
 pub mod parts_library;
 pub(crate) mod pattern_components;
+mod pattern_skip;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -458,6 +459,7 @@ pub mod timeline_left;
 mod timeline_scope;
 pub mod titlebar;
 pub mod tool_cursor;
+mod tool_form;
 pub mod tool_modifiers;
 pub mod toolbar;
 pub mod toolbar_custom;
@@ -2348,7 +2350,15 @@ impl SolveApp {
                 // as other imports' warnings do (#16190).
                 "sketch.insert_svg" | "sketch.insert_dxf" => {
                     if let Some(w) = v.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty()) {
-                        self.set_status(format!("imported with {} warning(s): {}", w.len(), w.first().and_then(Value::as_str).unwrap_or("")), false);
+                        use i18n::LocaleNames as _;
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        let status = tr!(
+                            language,
+                            "ui.import_warning_status",
+                            count = &w.len().to_string(),
+                            warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))
+                        );
+                        self.set_status(status, false);
                     }
                 }
                 // A linked design that couldn't be read keeps its bodies without history: say which and why.
@@ -3853,46 +3863,6 @@ impl SolveApp {
             }
             return;
         }
-        // Vertex Chamfer cuts the corners selected in the viewport, by the distance Chamfer opens
-        // with; started with none selected, it says so instead of the command's "`vertices` must
-        // be a list of 1...1000 points" (#24590). The corners are kept as points, as picked.
-        if id == "solid.vertex_chamfer" {
-            let mut bodies: Vec<&str> = Vec::new();
-            let mut vertices = Vec::new();
-            for s in &self.session.selection {
-                if let solidcraft_engine::Sel::Vertex { body, point } = s {
-                    if !bodies.contains(&body.as_str()) {
-                        bodies.push(body.as_str());
-                    }
-                    vertices.push(*point);
-                }
-            }
-            if vertices.is_empty() {
-                let hint = tr!(self, "ui.vertex_chamfer_needs_vertices").to_owned();
-                self.set_status(hint, true);
-                self.restore_command_tab();
-                return;
-            }
-            if bodies.len() > 1 {
-                self.set_status("Select vertices from one body only for Vertex Chamfer.", true);
-                self.restore_command_tab();
-                return;
-            }
-            if vertices.len() > 1000 {
-                self.set_status(format!("Vertex Chamfer takes at most 1000 vertices ({} selected).", vertices.len()), true);
-                self.restore_command_tab();
-                return;
-            }
-            let body = bodies.first().copied().unwrap_or_default();
-            let mut params = json!({ "vertices": vertices, "distance": dialogs::length_default(&self.session, "1") });
-            if !body.is_empty() {
-                params["body"] = json!(body);
-            }
-            if self.run(id, params).is_err() {
-                self.restore_command_tab();
-            }
-            return;
-        }
         // Change Part Size with no standard part selected (its dialog had nothing to open on).
         if id == "parts.resize" {
             dialogs_part_size::needs_a_part(self);
@@ -5259,6 +5229,7 @@ impl SolveApp {
     /// Per-frame logic before layout.
     pub fn logic(&mut self, ctx: &egui::Context) {
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
+        pattern_skip::update(self, ctx);
         params_dialog::install_expressions(ctx);
         ui_kit::set_viewport_half_height(ctx, self.cam.half_height());
         // The orbit's wrap setting covers label drags too; a synthetic drag (control channel,
@@ -6255,7 +6226,6 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "select.mode",
     "sketch.toggle_diameter",
     "sketch.toggle_driven",
-    "solid.vertex_chamfer",
     "tab.view.move_to_window",
     "view.ambient_occlusion",
     "view.angle_readout",
