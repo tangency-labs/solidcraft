@@ -648,12 +648,14 @@ fn roll_solver_surface(
 
 /// The ball's sections of `solver` at each of `ts` along `curve`, its filleted edge's curve
 /// (each solved from the one before as its fallback guess), or `None` where one is not found
-/// or is not the ball of radii `offsets` there ([`is_ball_at`]).
+/// or is not the ball of radii `offsets` there ([`is_ball_at`], each rail's contact read past
+/// its base's domain where `past_domain` says).
 fn sections(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
     offsets: &[f64; 2],
+    past_domain: [bool; 2],
     curve: &Curve,
     ts: &[f64],
 ) -> Result<Option<Vec<TsectPnt>>> {
@@ -679,7 +681,7 @@ fn sections(
         else {
             return Ok(None);
         };
-        if !is_ball_at(k, target, solver, offsets, curve, t, &section)? {
+        if !is_ball_at(k, target, solver, offsets, past_domain, curve, t, &section)? {
             return Ok(None);
         }
         out.push(section);
@@ -696,13 +698,18 @@ fn sections(
 /// round about as wide as the ball, as on #2652's twisted disc); the section it returns then
 /// misses the plane and the radius, and nothing is judged from it.
 ///
+/// Each rail's contact is read as [`contact_at`] reads it, past its base's domain where
+/// `past_domain` says.
+///
 /// # Errors
 /// Those of the evaluations.
+#[allow(clippy::too_many_arguments)]
 fn is_ball_at(
     k: &Kernel,
     target: &Brep,
     solver: &mut SolverObject,
     offsets: &[f64; 2],
+    past_domain: [bool; 2],
     curve: &Curve,
     t: f64,
     section: &TsectPnt,
@@ -726,7 +733,12 @@ fn is_ball_at(
         let Some(slot) = solver.base().surface(rail)? else {
             return Ok(false);
         };
-        let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
+        let contact = contact_at(
+            k,
+            &slot.surface.surface,
+            uv,
+            past_domain.get(rail) == Some(&true),
+        )?;
         *centre = crate::blend::fillet_solver::p2::eval_offset(k, solver.base_mut(), rail, uv)?;
         let radius = offsets.get(rail).map_or(f64::NAN, |o| o.abs());
         let miss = ((*centre - contact).length() - radius).abs();
@@ -736,6 +748,39 @@ fn is_ball_at(
     }
     let [c0, c1] = centres;
     Ok((c0 - c1).length() <= tol && (c0 - point).dot(normal).abs() <= tol)
+}
+
+/// A rail's contact: its offset surface's base point at `uv`, read past the base's domain as
+/// the offset is extended. Where the rail may roll onto a sharp far edge (`onto_edge`) every
+/// way: a ball held past the sharp end of its face touches the base's extension there.
+/// Otherwise only round a closed direction, where past the seam the base is itself; in an open
+/// direction `uv` is held to the domain, so a contact past the surface's end is read at the end
+/// and a ball touching the extension there misses it ([`is_ball_at`]). That extension is no
+/// face of the body: a round of a chain can touch an open round's extension a hair past the
+/// smooth edge it ends at, where the next round of the chain crosses back onto the round itself;
+/// rolled onto the face beyond, its rail would end at that round, which the acceptance
+/// ([`rail_within_face`]) refuses, while the trace on the extension builds it (#26014).
+///
+/// # Errors
+/// Those of the domain and the evaluation.
+fn contact_at(
+    k: &Kernel,
+    offset: &crate::surface::offset_surface::OffsetSurface,
+    uv: Point2,
+    onto_edge: bool,
+) -> Result<Point3> {
+    let mut at = uv;
+    if !onto_edge {
+        let domain = offset.base_surface().natural_uv_domain_with_nurb(k)?;
+        let [periodic_u, periodic_v] = offset.is_periodic();
+        if periodic_u == 0 {
+            at.x = at.x.max(domain.min().x).min(domain.max().x);
+        }
+        if periodic_v == 0 {
+            at.y = at.y.max(domain.min().y).min(domain.max().y);
+        }
+    }
+    offset.base_point_extending_for_call(k, at)
 }
 
 /// How `uv` on `face`'s surface classifies against the face, within `tolerance`: in it, on its
@@ -868,6 +913,9 @@ struct Sides {
     candidates: [Vec<Rollover>; 2],
     /// Whether each side's contact lies off its face at every section.
     wholly_off: [bool; 2],
+    /// Whether each side may roll onto a sharp far edge, so its contact is read past its
+    /// base's domain ([`is_ball_at`]).
+    onto: [bool; 2],
 }
 
 /// Whether the non-tangent edge `e` is convex on its material side, so the round may roll onto it.
@@ -1047,7 +1095,7 @@ fn sides_wholly_off(
         else {
             return Ok(None);
         };
-        if !is_ball_at(k, on, solver, &inputs.offsets, &curve, t, &section)? {
+        if !is_ball_at(k, on, solver, &inputs.offsets, onto, &curve, t, &section)? {
             return Ok(None);
         }
         for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
@@ -1076,6 +1124,7 @@ fn sides_wholly_off(
         ts,
         candidates,
         wholly_off,
+        onto,
     }))
 }
 
@@ -1254,7 +1303,23 @@ fn carried_rolled(
         let surface = surface.clone_for_evaluation()?;
         roll_solver_surface(k, solver.base_mut(), rail, &surface, *rollover, None)?;
     }
-    let Some(rolled) = sections(k, target, solver, &inputs.offsets, &sides.curve, &sides.ts)?
+    // a rolled side's contact is on the face beyond, past its domain only on an edge's pipe; an
+    // unrolled side's as the probe read it
+    let mut past_domain = sides.onto;
+    for (past, rollover) in past_domain.iter_mut().zip(&rollovers) {
+        if let Some(r) = rollover {
+            *past = r.onto_edge;
+        }
+    }
+    let Some(rolled) = sections(
+        k,
+        target,
+        solver,
+        &inputs.offsets,
+        past_domain,
+        &sides.curve,
+        &sides.ts,
+    )?
     else {
         return Ok(false);
     };
