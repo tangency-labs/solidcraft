@@ -1394,7 +1394,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return super::component_link::insert_design(s, &Value::Object(mapped));
         }
-        let design = Path::new(path)
+        let design = std::path::Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| ["sc", "solidcraft", "json"].iter().any(|d| e.eq_ignore_ascii_case(d)));
@@ -1404,7 +1404,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             if design {
                 message.to_string()
             } else {
-                match Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
+                match std::path::Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
                     Some(ext) => format!(
                         "No installed importer plugin reads .{ext} files; install an importer plugin that reads it, for example from the Workshop (then Insert Part or Insert Design take it)"
                     ),
