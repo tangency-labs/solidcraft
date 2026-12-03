@@ -2980,6 +2980,26 @@ fn a_picked_fillet_and_the_end_it_ends_on_move_together() {
     );
 }
 
+/// A round picked with both faces it rolls on moves as a face, as an outside Shell moves
+/// every wall: the three offsets are tangent again, the fillet's on its own axis. The fillet
+/// of [`l_prism_with_a_concave_fillet`] (radius 10, axis y = 40, z = 30), the step z = 20 and
+/// the wall y = 30, by +2: the step at z = 22, the wall at y = 32 and the fillet of radius
+/// 10 - 2 = 8 about the same axis. The section is 60 x 40 less 28 x 18, plus the fillet's
+/// (1 - pi/4) 8², along 100; the same 9 faces, 21 edges and 14 vertices.
+#[test]
+fn a_picked_fillet_moves_with_both_faces_it_rolls_on_about_its_own_axis() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    let (step, wall) = ([50.0, 50.0, 20.0], [50.0, 30.0, 35.0]);
+    moved_to(
+        &b,
+        &[on_the_concave_fillet(), step, wall],
+        2.0,
+        100.0 * (60.0 * 40.0 - 28.0 * 18.0 + (1.0 - PI / 4.0) * 8.0 * 8.0),
+        [9, 21, 14],
+    );
+}
+
 /// A picked round whose new radius would be zero is refused as an offset that collapses,
 /// naming the face, the distance and the radius it reaches: the fillet of
 /// [`l_prism_with_a_concave_fillet`] (radius 10) by -10 (into the body) has the radius

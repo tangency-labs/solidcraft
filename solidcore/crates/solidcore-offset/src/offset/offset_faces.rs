@@ -2260,7 +2260,9 @@ impl OffsetFacesExecutive {
     /// constant chord, and one that cannot be taken off and put back (rails in pieces, a
     /// section that is no circle or of higher continuity, a variable radius, too small to put
     /// back, or one [`Self::recognised`] cannot read). Only a face proven a clean round takes
-    /// the round's path.
+    /// the round's path. A clean round picked with both faces it rolls on (an outside Shell
+    /// moves every wall) moves as a face too: the three offsets are tangent again, the round's
+    /// on its own axis.
     ///
     /// # Errors
     ///
@@ -2302,6 +2304,17 @@ impl OffsetFacesExecutive {
                 continue;
             };
             if round.solver != FilletSolverType::ConstRadius {
+                others.push(f);
+                continue;
+            }
+            // a round picked with both faces it rolls on (an outside Shell moves every wall)
+            // moves as a face: the offsets of two faces and of a round tangent to both are
+            // tangent again, the round's offset on its own axis at the radius r ± d
+            let mut rolls_on = Vec::with_capacity(2);
+            for rail in round.rails.iter().flatten() {
+                rolls_on.push(face_across(b, *rail, f)?);
+            }
+            if rolls_on.iter().all(|s| s.is_some_and(|s| faces.contains(&s))) {
                 others.push(f);
                 continue;
             }
