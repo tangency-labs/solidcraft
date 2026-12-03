@@ -113,7 +113,8 @@ the code runs:
 `Geometry` (level 1) and `All` (level 2, the slow geometric tests); each failed test is one line
 `<type>::Test #<n> <name>: <message>`, and warnings (`SmBrep` test 21) are not failures. Every
 operation's result in ops passes `finish` (`solidcore-ops/src/body.rs`): a result with no faces is
-`Error::Empty`, and a solid input whose result fails `is_outward_solid` is `Error::NotSolid`. A
+`Error::Empty`, and a solid input whose result fails `is_outward_solid` is
+`Error::NotSolidBecause`, naming the test it fails. A
 boolean's result is checked with `is_outward_touching_solids` instead, which allows solids that touch
 along an edge or at a vertex, and the boolean returns `None` for an empty result
 ([booleans.md](booleans.md) §3).
@@ -286,7 +287,16 @@ make the UV trim curves (and adjust edge and vertex tolerances to the gaps they 
 **`Fix_TolSizes`** (`heal/heal_data/p2.rs`, `fix_tol_sizes`):
 1. The model size is the longest target edge's length (50 when there is none), snapped to the
    centre of its size class (50 for 0.5 to 500, 5000 up to 5e4, 0.05 down to 0.005, and so on).
-2. The body's tolerance is that class's zone tolerance.
+2. The body's tolerance is that class's zone tolerance, raised where an edge this step
+   re-measures would reach the pointer check's limit (1000 times the body's tolerance, §5.1) to
+   hold that edge's enclosed gap: the largest certified bound of such an edge's edge/face gap, with
+   the formula's other terms, over 990, the check's 1% margin under the limit. The raise is taken
+   only when every edge at the limit has a certified bound (§8: a bound must be a bound), when it
+   stays within §7.1's read clamp (1e-4 of the vertices' size), and when every vertex the raised
+   body leaves at or past the size class's limit, the end vertices of a raised edge among them, is
+   proved clear at the tolerance it gets (§8: a tube must stay clear of what it does not bound);
+   the check proves no ball clear below the raised limit, so the step proves it. Otherwise the
+   class's tolerance stands and the check refuses the edges past the limit.
 3. Every face whose tolerance differs from the computed one takes the body's tolerance.
 4. Every edge whose tolerance differs from the one its gaps call for (`bad_small_zone_tol_3d` or
    `bad_large_zone_tol_3d`, either direction past `EFF_ZERO`) is re-measured with the formula of

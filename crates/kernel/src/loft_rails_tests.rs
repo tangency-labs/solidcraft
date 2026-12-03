@@ -1,7 +1,8 @@
 //! Guide rails on lofts (#201), checked against analytic solids: a rail bulging out from a loft
 //! between two equal circles makes the solid of revolution of the rail, a stretching rail widens
 //! squares one way only, two rails carry the sections between them, a sheet loft of lines follows
-//! its rail; and rails the loft cannot follow are refused.
+//! its rail, six rails around a cylinder make their solid of revolution, six rails carry a square
+//! into a slot; and rails the loft cannot follow are refused.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -29,6 +30,11 @@ fn bulge(z: f64) -> f64 {
     (PI * z / 40.0).sin()
 }
 
+/// A rail at angle `a` about the z axis, `r(z)` out from it, from z = 0 to z = 40.
+fn around(a: f64, r: impl Fn(f64) -> f64) -> Vec<Vec3> {
+    (0..=80).map(|i| f64::from(i) * 0.5).map(|z| Vec3::new(r(z) * a.cos(), r(z) * a.sin(), z)).collect()
+}
+
 /// A rail in the XZ plane at `x(z)`, from z = 0 to z = 40.
 fn rail(x: impl Fn(f64) -> f64) -> Vec<Vec3> {
     (0..=80).map(|i| f64::from(i) * 0.5).map(|z| Vec3::new(x(z), 0.0, z)).collect()
@@ -45,9 +51,23 @@ fn volume(b: &crate::Body) -> f64 {
 
 /// How far `p` is from the nearest face's surface of the body.
 fn off(b: &crate::Body, p: Vec3) -> f64 {
+    off_faces(b, p, |_| true)
+}
+
+/// How far `p` is from the nearest curved face's surface of the body: a loft's walls, its planar
+/// caps left out.
+pub(crate) fn off_walls(b: &crate::Body, p: Vec3) -> f64 {
+    use solidcore_record::brep as rb;
+    off_faces(b, p, |s| !matches!(s, rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. }))
+}
+
+/// How far `p` is from the nearest surface of the body's faces that `keep` takes (by the face's
+/// own surface, its NURBS where it has one).
+fn off_faces(b: &crate::Body, p: Vec3, keep: impl Fn(&solidcore_record::brep::Surface) -> bool) -> f64 {
     b.record()
         .faces
         .iter()
+        .filter(|f| keep(f.nurbs.as_ref().unwrap_or(&f.surface)))
         .filter_map(|f| {
             let s = solidcraft_geom::brep::eval::SurfaceEval::new(&f.surface).ok()?;
             let uv = s.project(p, None, f64::INFINITY)?;
@@ -203,7 +223,8 @@ fn a_line_section_drawn_in_a_rails_plane_still_takes_the_rail() {
 }
 
 /// Rails the loft cannot follow are refused, saying why: one that starts off the first section,
-/// one that stops short of the last, three rails, and one up the middle of a sheet loft's lines.
+/// one that stops short of the last, two of three rails on one point, seventeen rails, a third
+/// rail off a section, and one up the middle of a sheet loft's lines.
 #[test]
 fn rails_the_loft_cannot_follow_are_refused() {
     let sections = [(at(0.0), circle(10.0)), (at(40.0), circle(10.0))];
@@ -215,11 +236,70 @@ fn rails_the_loft_cannot_follow_are_refused() {
     let short: Vec<Vec3> = rail(|_| 10.0).into_iter().filter(|p| p.z <= 30.0).collect();
     let m = refused(&[short]);
     assert!(m.contains("does not reach section 2"), "{m}");
-    assert!(refused(&[rail(|_| 10.0), rail(|_| -10.0), rail(|_| 10.0)]).contains("one or two"));
+    let m = refused(&[rail(|_| 10.0), rail(|_| -10.0), rail(|_| 10.0)]);
+    assert!(m.contains("the guide rails meet a section at the same point"), "{m}");
+    let many: Vec<Vec<Vec3>> = (0..17).map(|k| around(f64::from(k) * 2.0 * PI / 17.0, |_| 10.0)).collect();
+    let m = refused(&many);
+    assert!(m.contains("1…16"), "{m}");
+    // With three or more, solidcore words the refusal (the rail is not numbered).
+    let m = refused(&[around(0.0, |_| 10.0), around(2.0, |_| 10.0), around(4.0, |_| 12.0)]);
+    assert!(m.contains("a guide rail crosses a section's plane away from its curves"), "{m}");
     let line = vec![Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) }];
     match loft_sheet_with_rails(&[(at(0.0), line.clone()), (at(40.0), line)], &[rail(|_| 0.0)], RailFit::Scale) {
         Err(KernelError::Invalid(m)) => assert!(m.contains("middle"), "{m}"),
         other => panic!("{other:?}"),
+    }
+}
+
+/// Six rails around a loft between equal circles, all bulging out to radius 15 halfway up: the
+/// rails' solid of revolution (as one rail makes it), and every rail on the loft.
+#[test]
+fn six_rails_around_a_cylinder_make_their_solid_of_revolution() {
+    let want = 4500.0 * PI + 8000.0;
+    let sections = [(at(0.0), circle(10.0)), (at(40.0), circle(10.0))];
+    let rails: Vec<Vec<Vec3>> = (0..6).map(|k| around(f64::from(k) * PI / 3.0, |z| 10.0 + 5.0 * bulge(z))).collect();
+    let b = loft_with_rails(&sections, &rails, RailFit::Scale).unwrap();
+    assert!(close(volume(&b), want, 1e-3), "volume {} vs {want}", volume(&b));
+    for (k, r) in rails.iter().enumerate() {
+        let worst = r.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+        assert!(worst < 1e-3, "rail {} is {worst} mm off the loft", k + 1);
+    }
+}
+
+/// A 40 mm square into an 18 × 6 mm slot, guided by six rails (from its corners and the middles
+/// of two sides, each bowing out 3 mm on the way): the loft passes within 0.01 mm of every rail.
+#[test]
+fn six_rails_carry_a_square_into_a_slot() {
+    let slot = Loop2::polygon(&[Vec2::new(-9.0, -3.0), Vec2::new(9.0, -3.0), Vec2::new(9.0, 3.0), Vec2::new(-9.0, 3.0)]);
+    let sections = [(at(0.0), square(20.0)), (at(40.0), slot)];
+    let ends = [
+        ((20.0, 20.0), (9.0, 3.0)),
+        ((-20.0, 20.0), (-9.0, 3.0)),
+        ((-20.0, -20.0), (-9.0, -3.0)),
+        ((20.0, -20.0), (9.0, -3.0)),
+        ((0.0, 20.0), (0.0, 3.0)),
+        ((0.0, -20.0), (0.0, -3.0)),
+    ];
+    let rails: Vec<Vec<Vec3>> = ends
+        .iter()
+        .map(|&((x0, y0), (x1, y1))| {
+            (0..=80)
+                .map(|i| {
+                    let z = f64::from(i) * 0.5;
+                    let f = z / 40.0;
+                    let (x, y) = (x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
+                    let out = Vec2::new(x, y).normalized().unwrap_or(Vec2::ZERO) * (3.0 * bulge(z));
+                    Vec3::new(x + out.x, y + out.y, z)
+                })
+                .collect()
+        })
+        .collect();
+    let b = loft_with_rails(&sections, &rails, RailFit::Scale).unwrap();
+    let m = measure(&b).unwrap();
+    assert!(m.volume > 0.0 && m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - 40.0).abs() < 1e-9, "{m:?}");
+    for (k, r) in rails.iter().enumerate() {
+        let worst = r.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+        assert!(worst < 0.01, "rail {} is {worst} mm off the loft", k + 1);
     }
 }
 
@@ -290,6 +370,100 @@ fn sections_of_an_arc_and_a_line_take_rails() {
     assert!(m.bbox.max.y > 15.0 - 1e-2 && m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - 40.0).abs() < 1e-9, "{:?}", m.bbox);
 }
 
+/// Sections whose curves differ in kind take three or more rails (#12512): the half-disc of the
+/// test above to its rectangle, guided by four straight rails (the arc's top, its two shoulders
+/// and the line's middle, each to the rectangle's edge). Every rail is within 0.01 mm of the loft.
+#[test]
+fn sections_of_an_arc_and_a_line_take_four_rails() {
+    let half = Loop2 {
+        segs: vec![
+            Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: PI },
+            Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+        ],
+    };
+    let rect = Loop2::polygon(&[Vec2::new(-20.0, -10.0), Vec2::new(20.0, -10.0), Vec2::new(20.0, 10.0), Vec2::new(-20.0, 10.0)]);
+    let sections = [(at(0.0), half), (at(40.0), rect)];
+    let c = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let ends = [((0.0, 10.0), (0.0, 10.0)), ((c, c), (c, 10.0)), ((-c, c), (-c, 10.0)), ((5.0, 0.0), (5.0, -10.0))];
+    let rails: Vec<Vec<Vec3>> = ends
+        .iter()
+        .map(|&((x0, y0), (x1, y1))| {
+            (0..=80)
+                .map(|i| {
+                    let f = f64::from(i) / 80.0;
+                    Vec3::new(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, 40.0 * f)
+                })
+                .collect()
+        })
+        .collect();
+    let b = loft_with_rails(&sections, &rails, RailFit::Scale).unwrap();
+    let m = measure(&b).unwrap();
+    let worst = rails.iter().flatten().map(|p| off(&b, *p)).fold(0.0, f64::max);
+    assert!(worst < 1e-2, "a rail is {worst} mm off the loft");
+    assert!(m.volume > 40.0 * 50.0 * PI && m.volume < 40.0 * 800.0, "volume {}", m.volume);
+    assert!(m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - 40.0).abs() < 1e-9, "{:?}", m.bbox);
+}
+
+/// A cubic section and an arc section, guided by three rails (from the cubic's ends and its top to
+/// the arc's ends and top): the cubic is not a line, so it may not take the arc's weights. Either
+/// the loft is refused as curves that do not pair, or it passes through the drawn cubic.
+#[test]
+fn a_cubic_section_and_an_arc_section_take_three_rails() {
+    let bow = Loop2 {
+        segs: vec![
+            cubics(&[[[-10.0, 0.0], [-5.0, 12.0], [5.0, 12.0], [10.0, 0.0]]]).remove(0),
+            Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(-10.0, 0.0) },
+        ],
+    };
+    let half = Loop2 {
+        segs: vec![
+            Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: PI },
+            Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+        ],
+    };
+    let sections = [(at(0.0), bow), (at(40.0), half)];
+    let ends = [((-10.0, 0.0), (-10.0, 0.0)), ((10.0, 0.0), (10.0, 0.0)), ((0.0, 9.0), (0.0, 10.0))];
+    let rails: Vec<Vec<Vec3>> = ends
+        .iter()
+        .map(|&((x0, y0), (x1, y1))| {
+            (0..=80)
+                .map(|i| {
+                    let f = f64::from(i) / 80.0;
+                    Vec3::new(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, 40.0 * f)
+                })
+                .collect()
+        })
+        .collect();
+    match loft_with_rails(&sections, &rails, RailFit::Scale) {
+        Err(KernelError::Invalid(m)) => assert!(m.contains("do not pair"), "{m}"),
+        Err(e) => panic!("{e:?}"),
+        Ok(b) => {
+            for i in 0..=50 {
+                let t = f64::from(i) / 50.0;
+                let s = 1.0 - t;
+                let x = s * s * s * -10.0 + 3.0 * s * s * t * -5.0 + 3.0 * s * t * t * 5.0 + t * t * t * 10.0;
+                let y = 3.0 * s * s * t * 12.0 + 3.0 * s * t * t * 12.0;
+                // The cap at z = 0 is planar and holds the cubic whatever the loft's curved faces
+                // do there, so only the curved faces count.
+                let worst = b
+                    .record()
+                    .faces
+                    .iter()
+                    .filter(|f| {
+                        !matches!(f.surface, solidcore_record::brep::Surface::Plane { .. } | solidcore_record::brep::Surface::PlaneThrough { .. })
+                    })
+                    .filter_map(|f| {
+                        let s = solidcraft_geom::brep::eval::SurfaceEval::new(&f.surface).ok()?;
+                        let uv = s.project(Vec3::new(x, y, 0.0), None, f64::INFINITY)?;
+                        Some(s.point(uv)?.dist(Vec3::new(x, y, 0.0)))
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                assert!(worst < 2e-5, "the drawn cubic at t = {t} is {worst} mm off the loft's curved faces");
+            }
+        }
+    }
+}
+
 /// A square lofted to the same square with a vertex in the middle of its top side, along a
 /// straight rail up that vertex (scaled to fit): the vertex splits the first square's top side
 /// where it lines up, so every station is the square and the loft is the 20 x 20 x 40 box. (When
@@ -326,7 +500,7 @@ fn arcs_of_different_turns_take_rails() {
 /// A section on the plane through the origin with axes `x` and `y` (normal x × y), with no curves:
 /// enough for the normals.
 fn facing(x: Vec3, y: Vec3) -> crate::loft_rails::Section {
-    crate::loft_rails::Section { plane: Plane { origin: Vec3::ZERO, x, y }, curves: Vec::new(), numbers: Vec::new() }
+    crate::loft_rails::Section { plane: Some(Plane { origin: Vec3::ZERO, x, y }), curves: Vec::new(), numbers: Vec::new(), segs: Vec::new() }
 }
 
 /// The sections' oriented normals, with the loft's direction `d(v)` at each section.
@@ -495,4 +669,487 @@ fn control_box(b: &crate::Body) -> (Vec3, Vec3) {
         }
     }
     (lo, hi)
+}
+
+/// A rail to the apex of a loft to a point (#20985), from the section at z = 0 to (0, 0, 30), at
+/// `x(z)` in the XZ plane.
+fn rail_to_apex(x: impl Fn(f64) -> f64) -> Vec<Vec3> {
+    (0..=60).map(|i| f64::from(i) * 0.5).map(|z| Vec3::new(if z >= 30.0 { 0.0 } else { x(z) }, 0.0, z)).collect()
+}
+
+/// A circle of radius 20 lofted to a point 30 mm above its centre along a straight rail up the
+/// cone's side changes nothing: the cone, π r² h / 3 = 4000π, the base as drawn.
+#[test]
+fn a_straight_rail_to_the_apex_leaves_the_cone() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let r = rail_to_apex(|z| 20.0 * (1.0 - z / 30.0));
+    let b = crate::loft_to_point_with_rails(&at(0.0), &circle(20.0), apex, std::slice::from_ref(&r), RailFit::Scale).unwrap();
+    let want = 4000.0 * PI;
+    assert!(close(volume(&b), want, 1e-4), "volume {} vs {want}", volume(&b));
+    let m = measure(&b).unwrap();
+    assert!(m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - 30.0).abs() < 1e-6, "{:?}", m.bbox);
+    let worst = r.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+    assert!(worst < 1e-3, "the rail is {worst} mm off the loft");
+}
+
+/// A rail curving in to the apex, r = 20 (1 − (z/30)²), makes the rail's solid of revolution:
+/// π∫₀³⁰ r² dz = 12000π ∫₀¹ (1 − t²)² dt = 6400π.
+#[test]
+fn a_curved_rail_to_the_apex_makes_the_solid_of_revolution_of_the_rail() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let r = rail_to_apex(|z| 20.0 * (1.0 - (z / 30.0).powi(2)));
+    let b = crate::loft_to_point_with_rails(&at(0.0), &circle(20.0), apex, std::slice::from_ref(&r), RailFit::Scale).unwrap();
+    let want = 6400.0 * PI;
+    assert!(close(volume(&b), want, 1e-3), "volume {} vs {want}", volume(&b));
+    let worst = r.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+    assert!(worst < 1e-2, "the rail is {worst} mm off the loft");
+}
+
+/// Two straight rails up opposite corners of a square of half side 10 to the point 30 mm up: the
+/// pyramid, 20² · 30 / 3 = 4000. The rails meet at the apex, which is where they have to.
+#[test]
+fn two_rails_to_the_apex_of_a_pyramid() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let edge = |s: f64| -> Vec<Vec3> {
+        (0..=60).map(|i| f64::from(i) / 60.0).map(|t| Vec3::new(s * 10.0 * (1.0 - t), s * 10.0 * (1.0 - t), 30.0 * t)).collect()
+    };
+    let b = crate::loft_to_point_with_rails(&at(0.0), &square(10.0), apex, &[edge(1.0), edge(-1.0)], RailFit::Scale).unwrap();
+    assert!(close(volume(&b), 4000.0, 1e-4), "volume {}", volume(&b));
+}
+
+/// A rail that ends beside the apex does not reach the point the loft goes to: refused.
+#[test]
+fn a_rail_that_misses_the_apex_is_refused() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let r: Vec<Vec3> = (0..=60).map(|i| f64::from(i) * 0.5).map(|z| Vec3::new(20.0 - z * 0.5, 0.0, z)).collect();
+    let e = crate::loft_to_point_with_rails(&at(0.0), &circle(20.0), apex, &[r], RailFit::Scale).unwrap_err();
+    assert!(matches!(e, KernelError::Invalid(_)), "{e:?}");
+}
+
+/// A square of half side 10 lofted to a point 30 up along a rail from the middle of one side
+/// curving in as x = 10 (1 − t²), t = z / 30. Stretching widens each section only across to the
+/// rail: 2 · 10 (1 − t²) by 2 · 10 (1 − t), volume 12000 ∫₀¹ (1 − t²)(1 − t) dt = 5000. Scaling
+/// grows it both ways: (2 · 10 (1 − t²))², volume 12000 ∫₀¹ (1 − t²)² dt = 6400.
+#[test]
+fn a_stretching_rail_to_the_apex_widens_one_way_and_a_scaling_one_both() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let r = rail_to_apex(|z| 10.0 * (1.0 - (z / 30.0).powi(2)));
+    for (fit, want) in [(RailFit::Stretch, 5000.0), (RailFit::Scale, 6400.0)] {
+        let b = crate::loft_to_point_with_rails(&at(0.0), &square(10.0), apex, std::slice::from_ref(&r), fit).unwrap();
+        assert!(close(volume(&b), want, 1e-3), "{fit:?}: volume {} vs {want}", volume(&b));
+        let m = measure(&b).unwrap();
+        assert!((m.bbox.max.y - 10.0).abs() < 1e-6 && (m.bbox.max.z - 30.0).abs() < 1e-6, "{fit:?}: {:?}", m.bbox);
+    }
+}
+
+/// A closed loop of two cubic Béziers lofted to a point along a straight rail from one of its
+/// points to the apex: the rail lies on the cone over the loop, so the loft is that cone, the
+/// loft to the point without rails (exact ruled walls), area × h / 3.
+#[test]
+fn a_spline_profile_follows_a_straight_rail_to_the_apex() {
+    let apex = Vec3::new(0.0, 0.0, 30.0);
+    let (a, b) = (Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0));
+    let lp = Loop2 {
+        segs: vec![
+            Seg2::Cubic { p0: a, p1: Vec2::new(-10.0, 12.0), p2: Vec2::new(10.0, 12.0), p3: b },
+            Seg2::Cubic { p0: b, p1: Vec2::new(10.0, -12.0), p2: Vec2::new(-10.0, -12.0), p3: a },
+        ],
+    };
+    let r: Vec<Vec3> = (0..=60).map(|i| f64::from(i) / 60.0).map(|t| Vec3::new(10.0 * (1.0 - t), 0.0, 30.0 * t)).collect();
+    let railed = crate::loft_to_point_with_rails(&at(0.0), &lp, apex, &[r], RailFit::Scale).unwrap();
+    let plain = crate::loft_to_point(&at(0.0), &lp, apex).unwrap();
+    let (v, want) = (volume(&railed), volume(&plain));
+    assert!(close(v, want, 1e-6), "railed {v} vs plain {want}");
+}
+
+/// Surface loft through curved 3D sketch sections (and mixed planar + 3D sections) with 1, 2,
+/// and 3 guide rails (#15367): both Scale and Stretch follow every section and guide rail.
+#[test]
+fn loft_sheet_space_follows_one_two_and_three_rails() {
+    use crate::{PathPiece, PointPath, SpaceLoftSection, loft_sheet_space_with_rails};
+
+    let s1 = SpaceLoftSection::Space(PointPath {
+        pieces: vec![PathPiece::Spline {
+            fit: vec![
+                Vec3::new(-40.0, 0.0, -4.0),
+                Vec3::new(-20.0, 0.0, -1.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(20.0, 0.0, -1.0),
+                Vec3::new(40.0, 0.0, -4.0),
+            ],
+            reversed: false,
+        }],
+    });
+    let s2 = SpaceLoftSection::Space(PointPath {
+        pieces: vec![PathPiece::Spline {
+            fit: vec![
+                Vec3::new(-40.0, 40.0, -4.0),
+                Vec3::new(-20.0, 40.0, -1.0),
+                Vec3::new(0.0, 40.0, 0.0),
+                Vec3::new(20.0, 40.0, -1.0),
+                Vec3::new(40.0, 40.0, -4.0),
+            ],
+            reversed: false,
+        }],
+    });
+    let rail_pts = |x0: f64, x_mid: f64, z0: f64, z_mid: f64| -> Vec<Vec3> {
+        (0..=40)
+            .map(|i| {
+                let t = f64::from(i) / 40.0;
+                let b = (PI * t).sin();
+                Vec3::new(x0 + (x_mid - x0) * b, 40.0 * t, z0 + (z_mid - z0) * b)
+            })
+            .collect()
+    };
+    let r_right = rail_pts(40.0, 55.0, -4.0, -4.0);
+    let r_left = rail_pts(-40.0, -50.0, -4.0, -4.0);
+    let r_mid = rail_pts(0.0, 0.0, 0.0, 6.0);
+
+    // 1 rail: Scale and Stretch.
+    for fit in [RailFit::Scale, RailFit::Stretch] {
+        let b = loft_sheet_space_with_rails(&[s1.clone(), s2.clone()], std::slice::from_ref(&r_right), fit).unwrap();
+        assert!(b.is_surface());
+        let worst = r_right.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+        assert!(worst < 0.05, "1 rail {fit:?}: worst {worst}");
+        assert!(off(&b, Vec3::new(0.0, 0.0, 0.0)) < 1e-4);
+        assert!(off(&b, Vec3::new(0.0, 40.0, 0.0)) < 1e-4);
+    }
+
+    // 2 rails: Scale and Stretch.
+    for fit in [RailFit::Scale, RailFit::Stretch] {
+        let b = loft_sheet_space_with_rails(&[s1.clone(), s2.clone()], &[r_left.clone(), r_right.clone()], fit).unwrap();
+        assert!(b.is_surface());
+        for (idx, r) in [&r_left, &r_right].iter().enumerate() {
+            let worst = r.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+            assert!(worst < 0.05, "2 rails {fit:?} rail {idx}: worst {worst}");
+        }
+    }
+
+    // 3 rails (solidcore 3..=16 rails path).
+    let b3 = loft_sheet_space_with_rails(&[s1.clone(), s2.clone()], &[r_left.clone(), r_mid.clone(), r_right.clone()], RailFit::Scale).unwrap();
+    assert!(b3.is_surface());
+    for (idx, r) in [&r_left, &r_mid, &r_right].iter().enumerate() {
+        let worst = r.iter().map(|p| off(&b3, *p)).fold(0.0, f64::max);
+        assert!(worst < 0.05, "3 rails rail {idx}: worst {worst}");
+    }
+
+    // Mixed planar + 3D sections with 2 rails.
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let flat = SpaceLoftSection::Planar { plane: xz, segs: vec![Seg2::Line { a: Vec2::new(-40.0, -4.0), b: Vec2::new(40.0, -4.0) }] };
+    let mixed = loft_sheet_space_with_rails(&[flat, s2], &[r_left.clone(), r_right.clone()], RailFit::Scale).unwrap();
+    assert!(mixed.is_surface());
+    for (idx, r) in [&r_left, &r_right].iter().enumerate() {
+        let worst = r.iter().map(|p| off(&mixed, *p)).fold(0.0, f64::max);
+        assert!(worst < 0.05, "mixed rail {idx}: worst {worst}");
+    }
+}
+
+/// The largest angle (degrees) between the normals either side of any interior knot line of
+/// `b`'s spline faces, and between the normals of two faces where they meet: where a loft's
+/// walls crease. A smooth B-spline surface can turn a corner only on a knot line.
+fn worst_crease(b: &crate::Body) -> f64 {
+    let (inside, evals) = knot_creases(b);
+    edge_creases(b, &evals).max(inside)
+}
+
+/// The largest angle (degrees) between the normals either side of any interior knot line of
+/// `b`'s spline faces (its planar faces skipped), and each face's surface.
+pub(crate) fn knot_crease(b: &crate::Body) -> f64 {
+    knot_creases(b).0
+}
+
+/// The unit normal of `e` at (u, v), by solidcore's normal of a surface's partials.
+fn surface_normal(e: &solidcraft_geom::brep::eval::SurfaceEval, u: f64, v: f64) -> Option<Vec3> {
+    e.derivs(u, v).and_then(|(_, du, dv)| solidcore_ops::form_curves::selection_normal(du, dv))
+}
+
+fn normal_angle(a: Vec3, b: Vec3) -> f64 {
+    a.dot(b).abs().min(1.0).acos().to_degrees()
+}
+
+fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcraft_geom::brep::eval::SurfaceEval>) {
+    use solidcore_record::brep as rb;
+    use solidcraft_geom::brep::eval::SurfaceEval;
+    let (normal, angle) = (surface_normal, normal_angle);
+    let mut worst = 0.0f64;
+    let mut evals = Vec::new();
+    for f in &b.record().faces {
+        let s = f.nurbs.as_ref().unwrap_or(&f.surface);
+        if matches!(s, rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. }) {
+            continue;
+        }
+        let (uk, vk, rows, cols) = match s {
+            rb::Surface::Spline { u_knots, v_knots, points } => (u_knots, v_knots, points.len(), points[0].len()),
+            rb::Surface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.len(), homogeneous[0].len()),
+            other => panic!("a loft face that is not a spline: {other:?}"),
+        };
+        let e = SurfaceEval::new(s).unwrap();
+        let range = |k: &Vec<f64>, n: usize| (k[k.len() - n - 1], k[n]);
+        let (u0, u1) = range(uk, rows);
+        let (v0, v1) = range(vk, cols);
+        for (knots, lo, hi, across) in [(uk, u0, u1, (v0, v1)), (vk, v0, v1, (u0, u1))] {
+            let mut lines: Vec<f64> = knots.iter().copied().filter(|k| *k > lo && *k < hi).collect();
+            lines.dedup();
+            let eps = 1e-7 * (hi - lo);
+            // Each knot line with the knots (or ends) either side of it: its probes stay in the
+            // two spans that meet there, however short, at most half way across each.
+            let bounds: Vec<f64> = std::iter::once(lo).chain(lines.iter().copied()).chain(std::iter::once(hi)).collect();
+            for w in bounds.windows(3) {
+                let &[before, k, after] = w else { continue };
+                let (below, above) = (k - eps.min(0.5 * (k - before)), k + eps.min(0.5 * (after - k)));
+                for j in 1..64 {
+                    let t = across.0 + (across.1 - across.0) * f64::from(j) / 64.0;
+                    let (a, c) = if std::ptr::eq(knots, uk) { ((below, t), (above, t)) } else { ((t, below), (t, above)) };
+                    if let (Some(na), Some(nc)) = (normal(&e, a.0, a.1), normal(&e, c.0, c.1)) {
+                        worst = worst.max(angle(na, nc));
+                    }
+                }
+            }
+        }
+        // A closed wall's seam: where its two ends in one direction are one curve, the normals at
+        // the two ends.
+        for (lo, hi, across, along_u) in [(u0, u1, (v0, v1), true), (v0, v1, (u0, u1), false)] {
+            let at = |x: f64, t: f64| if along_u { (x, t) } else { (t, x) };
+            let ts: Vec<f64> = (1..32).map(|j| across.0 + (across.1 - across.0) * f64::from(j) / 32.0).collect();
+            let closed = ts.iter().all(|&t| {
+                let (a, b) = (at(lo, t), at(hi, t));
+                matches!((e.point([a.0, a.1]), e.point([b.0, b.1])), (Some(p), Some(q)) if p.dist(q) < 1e-6)
+            });
+            if closed {
+                for &t in &ts {
+                    let (a, b) = (at(lo, t), at(hi, t));
+                    if let (Some(na), Some(nb)) = (normal(&e, a.0, a.1), normal(&e, b.0, b.1)) {
+                        worst = worst.max(angle(na, nb));
+                    }
+                }
+            }
+        }
+        evals.push(e);
+    }
+    (worst, evals)
+}
+
+/// The largest angle (degrees) between the normals of two of the surfaces `evals` where an edge
+/// of `b` lies on both.
+fn edge_creases(b: &crate::Body, evals: &[solidcraft_geom::brep::eval::SurfaceEval]) -> f64 {
+    let (normal, angle) = (surface_normal, normal_angle);
+    let mut worst = 0.0f64;
+    // Where two faces meet: each edge's points with the normals of the faces they lie on.
+    for edge in &b.record().edges {
+        let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+        let Ok(c) = solidcraft_geom::brep::eval::CurveEval::new(curve) else { continue };
+        for j in 1..32 {
+            let t = edge.interval[0] + (edge.interval[1] - edge.interval[0]) * f64::from(j) / 32.0;
+            let Some(p) = c.point(t) else { continue };
+            let ns: Vec<Vec3> = evals
+                .iter()
+                .filter_map(|e| {
+                    let uv = e.project(p, None, 1e-3)?;
+                    (e.point(uv)?.dist(p) < 1e-3).then(|| normal(e, uv[0], uv[1])).flatten()
+                })
+                .collect();
+            for (i, a) in ns.iter().enumerate() {
+                for c in &ns[i + 1..] {
+                    worst = worst.max(angle(*a, *c));
+                }
+            }
+        }
+    }
+    worst
+}
+
+/// The bow, middle and stern sections of a 10 m hull half (the reporter's design, #17014): the
+/// bow one cubic of a control point spline, the middle a fit point spline through four points
+/// (three spans), the stern one through three (two spans), on the planes x = 0, 5000 and 10000
+/// mm. The sheer and the keel, fit point splines through three points each, are its rails.
+const HULL_BOW: [[[f64; 2]; 4]; 1] =
+    [[[73.46852648625567, 1200.0], [55.963416745851866, -59.9165686106924], [49.436456481958885, -160.0], [0.0, -160.0]]];
+const HULL_MID: [[[f64; 2]; 4]; 3] = [
+    [
+        [0.0, -598.2672636640214],
+        [223.18523582208115, -598.267263663996],
+        [446.3704716441623, -598.2672636639707],
+        [677.7819068022229, -566.2054570569107],
+    ],
+    [
+        [677.7819068022229, -566.2054570569107],
+        [870.6172209512551, -539.488330718556],
+        [1069.164726315147, -490.5078039259713],
+        [1217.1323203107595, -396.47147747198653],
+    ],
+    [[1217.1323203107595, -396.47147747198653], [1649.999999999049, -121.37552342306236], [1649.9999999995246, 539.3122382884688], [1650.0, 1200.0]],
+];
+const HULL_STERN: [[[f64; 2]; 4]; 2] = [
+    [[0.0, 0.0], [597.0850021228213, 1.7053025658242404e-10], [1194.1700042456423, 3.410605131648481e-10], [1403.0067277448377, 341.9896159153306]],
+    [[1403.0067277448377, 341.9896159153306], [1527.878325104152, 546.4785051492572], [1513.939162552076, 873.2392525746286], [1500.0, 1200.0]],
+];
+const HULL_SHEER: [[[f64; 3]; 4]; 2] = [
+    [
+        [0.0, 73.46852648625567, 1200.0],
+        [1646.1718182804846, 746.8477244249918, 1200.0],
+        [3292.3436365609696, 1420.2269223637281, 1200.0],
+        [5000.0, 1650.0, 1200.0],
+    ],
+    [
+        [5000.0, 1650.0, 1200.0],
+        [6629.350027062898, 1869.2365971752206, 1200.0],
+        [8314.675013531449, 1684.6182985876103, 1200.0],
+        [10000.0, 1500.0, 1200.0],
+    ],
+];
+const HULL_KEEL: [[[f64; 3]; 4]; 2] = [
+    [[0.0, 0.0, -160.0], [1627.7635723078345, 0.0, -388.7205147027603], [3255.5271446156685, 0.0, -617.4410294055206], [4880.0, 0.0, -600.0]],
+    [[4880.0, 0.0, -600.0], [6589.094991330999, 0.0, -581.650431460377], [8294.5474956655, 0.0, -290.8252157301885], [10000.0, 0.0, 0.0]],
+];
+
+/// Each of the hull's sections is one drawn spline: every span after the first joins the one
+/// before.
+fn hull_joins() -> Vec<Vec<bool>> {
+    hull_sections().iter().map(|(_, segs)| (0..segs.len()).map(|i| i > 0).collect()).collect()
+}
+
+fn hull_sections() -> Vec<(Plane, Vec<Seg2>)> {
+    let station = |x: f64| Plane { origin: Vec3::new(x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    vec![(station(0.0), cubics(&HULL_BOW)), (station(5000.0), cubics(&HULL_MID)), (station(10000.0), cubics(&HULL_STERN))]
+}
+
+/// A surface loft through sections drawn as one spline each is one face, as smooth as its
+/// sections, with its rails and without (#17014): each spline's spans are one curve for the loft.
+/// Before, the spans paired one by one (the bow's one span halved to match), the skin creased
+/// between the sections where their spans' speed ratios differ, and the hull came out in three
+/// faces meeting at 10.5° and 16.7°.
+#[test]
+fn a_loft_through_one_spline_a_section_is_one_smooth_face() {
+    let sections = hull_sections();
+    let rails = [cubic_rail(&HULL_SHEER), cubic_rail(&HULL_KEEL)];
+    for rails in [&rails[..], &[]] {
+        let b = crate::loft_sheet_with_rails_joined(&sections, &hull_joins(), rails, RailFit::Scale).unwrap();
+        let crease = worst_crease(&b);
+        eprintln!("rails {}: {} faces, worst crease {crease:.3e} deg", rails.len(), b.face_count());
+        assert_eq!(b.face_count(), 1, "{} rails", rails.len());
+        assert!(crease < 1e-3, "{} rails: the walls crease by {crease}°", rails.len());
+        for r in rails {
+            let worst = r.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+            assert!(worst < 1.0, "a rail is {worst} mm off the loft");
+        }
+    }
+}
+
+/// The number of distinct interior knots of `b`'s spline faces, in both directions: the knot
+/// lines of a loft's walls.
+fn knot_lines(b: &crate::Body) -> usize {
+    use solidcore_record::brep as rb;
+    let distinct = |k: &[f64]| {
+        let (lo, hi) = (k[0], k[k.len() - 1]);
+        let mut v: Vec<f64> = k.iter().copied().filter(|x| *x > lo && *x < hi).collect();
+        v.dedup();
+        v.len()
+    };
+    b.record()
+        .faces
+        .iter()
+        .map(|f| match f.nurbs.as_ref().unwrap_or(&f.surface) {
+            rb::Surface::Spline { u_knots, v_knots, .. } | rb::Surface::RationalSpline { u_knots, v_knots, .. } => {
+                distinct(u_knots) + distinct(v_knots)
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The sketch's fit point spline through `points`, open with natural ends or closed
+/// (`periodic`), chord-length parametrised, as its cubic Bézier spans: the kernel's fit
+/// (`crate::curves::fit_beziers`), which the sketch's spline is.
+pub(crate) fn fit_cubics(points: &[Vec2], periodic: bool) -> Vec<Seg2> {
+    // A closed fit takes its first point again at the end.
+    let q: Vec<Vec2> = if periodic { points.iter().chain(points.first()).copied().collect() } else { points.to_vec() };
+    crate::curves::fit_beziers(&q, periodic).unwrap().into_iter().map(|[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 }).collect()
+}
+
+/// Every piece after the first of each section joins the one before: one drawn curve each.
+fn all_joined(sections: &[(Plane, Vec<Seg2>)]) -> Vec<Vec<bool>> {
+    sections.iter().map(|(_, segs)| (0..segs.len()).map(|i| i > 0).collect()).collect()
+}
+
+/// Sections alike to a millionth (#17014's review: half of a circle of radius 15 and half of
+/// one of radius 20 made a millionth flatter, seven fit points each, the second's chords equal to
+/// about 1e-7 where the first's are equal): their joint knots fall some 1e-8 apart, which would
+/// put control points closer than the kernel holds them apart; they share one knot instead, and
+/// the loft builds as one face.
+#[test]
+fn sections_alike_within_a_millionth_share_their_knots_and_build() {
+    let round = [[0.0, 5.0], [7.5, 7.009618943], [12.990381057, 12.5], [15.0, 20.0], [12.990381057, 27.5], [7.5, 32.990381057], [0.0, 35.0]];
+    let flatter =
+        [[0.0, 2e-05], [10.0, 2.679509245], [17.320508076, 10.00001], [20.0, 20.0], [17.320508076, 29.99999], [10.0, 37.320490755], [0.0, 39.99998]];
+    let pts = |p: &[[f64; 2]]| p.iter().map(|q| Vec2::new(q[0], q[1])).collect::<Vec<_>>();
+    let sections = [(at(0.0), fit_cubics(&pts(&round), false)), (at(60.0), fit_cubics(&pts(&flatter), false))];
+    let b = crate::loft_sheet_with_rails_joined(&sections, &all_joined(&sections), &[], RailFit::Scale).unwrap();
+    assert_eq!(b.face_count(), 1);
+    // One knot line at each of the five inner fit points, shared by both sections.
+    assert_eq!(knot_lines(&b), 5);
+}
+
+/// Two cubics meeting tangent at the origin of a section plane, along the direction `ang` in it,
+/// `la` and `lb` long, bending by `bend` (the design study's shapes).
+fn tangent_cubics(ang: f64, la: f64, lb: f64, bend: f64) -> Vec<Seg2> {
+    let t = Vec2::new(ang.cos(), ang.sin());
+    let n = Vec2::new(-ang.sin(), ang.cos());
+    let a0 = t * -la + n * (bend * la);
+    let b1 = t * lb + n * (bend * lb);
+    vec![
+        Seg2::Cubic { p0: a0, p1: a0 + (t - n * (1.5 * bend)) * (la / 3.0), p2: t * (-la / 3.0), p3: Vec2::ZERO },
+        Seg2::Cubic { p0: Vec2::ZERO, p1: t * (lb / 3.0), p2: b1 - (t + n * (1.5 * bend)) * (lb / 3.0), p3: b1 },
+    ]
+}
+
+/// A line `a` long, a quarter arc of radius `r` and a line `b` long, each drawn on its own,
+/// meeting tangent, turned by `ang` in the section plane.
+fn line_arc_line(ang: f64, a: f64, r: f64, b: f64) -> Vec<Seg2> {
+    let turn = |p: Vec2| Vec2::new(ang.cos() * p.x - ang.sin() * p.y, ang.sin() * p.x + ang.cos() * p.y);
+    let e = Vec2::new(a + r, r);
+    vec![
+        Seg2::Line { a: turn(Vec2::ZERO), b: turn(Vec2::new(a, 0.0)) },
+        Seg2::Arc { center: turn(Vec2::new(a, r)), radius: r, start: ang - std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 },
+        Seg2::Line { a: turn(e), b: turn(e + Vec2::new(0.0, b)) },
+    ]
+}
+
+/// Tangent joints between separately drawn curves (#17014, the third part): two cubics turned
+/// another way in each of three sections, and a line, a quarter arc and a line, turned, of other
+/// proportions in each. Each section is tangent at its joints, each with its own speed ratio, so
+/// the walls creased between the sections (some 27° and 25° in the design study). Each run
+/// either side is reparametrised to one ratio (and an arc's weights made stationary at the joint,
+/// without which the second still creases); the walls still meet at an edge there, now without
+/// turning.
+#[test]
+fn tangent_joints_between_drawn_curves_do_not_crease() {
+    let station = |k: f64| Plane { origin: Vec3::new(60.0 * k, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let cubics = [(0.0, 30.0, 20.0, 0.3), (0.5, 15.0, 40.0, 0.2), (-0.4, 25.0, 10.0, 0.4)];
+    let lal = [(0.0, 30.0, 5.0, 20.0), (0.4, 20.0, 15.0, 25.0), (-0.3, 40.0, 2.0, 10.0)];
+    let cubic_sections: Vec<(Plane, Vec<Seg2>)> =
+        cubics.iter().enumerate().map(|(k, c)| (station(k as f64), tangent_cubics(c.0, c.1, c.2, c.3))).collect();
+    // The second section's arc drawn as one arc held in two halves: a run of two spans.
+    let lal_sections: Vec<(Plane, Vec<Seg2>)> = lal
+        .iter()
+        .enumerate()
+        .map(|(k, c)| {
+            let mut segs = line_arc_line(c.0, c.1, c.2, c.3);
+            if k == 1 {
+                let (a, b) = segs[1].split_half();
+                segs.splice(1..2, [a, b]);
+            }
+            (station(k as f64), segs)
+        })
+        .collect();
+    let lal_joins: Vec<Vec<bool>> = lal_sections.iter().map(|(_, s)| (0..s.len()).map(|i| s.len() == 4 && i == 2).collect()).collect();
+    let cubic_joins: Vec<Vec<bool>> = cubic_sections.iter().map(|(_, s)| vec![false; s.len()]).collect();
+    for (sections, joins, walls) in [(cubic_sections, cubic_joins, 2), (lal_sections, lal_joins, 3)] {
+        let b = crate::loft_sheet_with_rails_joined(&sections, &joins, &[], RailFit::Scale).unwrap();
+        // A wall per drawn curve: the joints stay edges.
+        assert_eq!(b.face_count(), walls);
+        // The crease measure's own floor is some 1e-5° (normals a breath either side of a knot
+        // line, or at a projected point, on a curved wall).
+        let crease = worst_crease(&b);
+        assert!(crease < 1e-3, "the walls crease by {crease}°");
+    }
 }

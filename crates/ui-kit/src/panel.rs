@@ -69,7 +69,7 @@ fn header_actions(
         vec2(t.form_close_size, t.form_close_size),
     );
     if closeable {
-        let close = icon_button_at(ui, close_rect, "close", "Close");
+        let close = icon_button_at(ui, close_rect, "close", "ui.close");
         solidcraft_ui_registry::publish_handle("dialog:close", close.rect.center());
         if close.clicked() {
             on_close();
@@ -176,7 +176,7 @@ impl<'a> TopHeader<'a> {
             solidcraft_ui_registry::publish_handle("dialog:close", cancel_rect.center());
         } else {
             let close_rect = target(right);
-            let response = icon_button_at(ui, close_rect, "close", "Close");
+            let response = icon_button_at(ui, close_rect, "close", "ui.close");
             solidcraft_ui_registry::publish_handle("dialog:close", response.rect.center());
             if response.clicked() {
                 *close = true;
@@ -259,7 +259,7 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str, names:
         egui::pos2(rect.right() - (t.space_16 + t.space_4), rect.center().y),
         vec2(t.form_close_size, t.form_close_size),
     );
-    let close = super::icon_button_at(ui, close_rect, "close", solidcraft_ui_text::tr_label("Close"));
+    let close = super::icon_button_at(ui, close_rect, "close", solidcraft_ui_text::tr_label("ui.close"));
     solidcraft_ui_registry::publish_target(names.close, close.rect);
     if close.clicked() {
         action = Some(InspectorAction::Close);
@@ -268,12 +268,11 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str, names:
     {
         let mut more_ui = ui.new_child(egui::UiBuilder::new().id_salt("inspector_more").max_rect(more_rect));
         let ui = &mut more_ui;
-        super::Menu::text(ui, "…", |ui| {
-            if super::MenuItem::new(names.remove, names.remove_label, "").show(ui).clicked() {
-                action = Some(InspectorAction::Remove);
-                ui.close();
-            }
-        });
+        let more = super::text_button(ui, "\u{2026}", true);
+        let items = [super::Item::action(names.remove, names.remove_label, "")];
+        if super::Menu::button_items(&more, &items).is_some() {
+            action = Some(InspectorAction::Remove);
+        }
     }
     let badge_width = ui.painter().layout_no_wrap(kind.to_owned(), crate::type_face::semibold(t.font_small), t.form_ink).size().x + t.space_16;
     let badge = egui::Rect::from_center_size(
@@ -652,15 +651,12 @@ impl<'a> Panel<'a> {
                     .interact(grip_rect, ui.scope_id().with("workspace_grip"), egui::Sense::click_and_drag())
                     .on_hover_cursor(egui::CursorIcon::Grab);
                 solidcraft_ui_registry::publish_target(&format!("{}:grip", options.id), grip.rect);
-                super::Menu::context(&grip, |ui| {
-                    let (target, label) = if left { ("right", "Move to right side") } else { ("left", "Move to left side") };
-                    let item = super::MenuItem::new(options.move_command, label, "").show(ui);
-                    solidcraft_ui_registry::publish_target(&format!("{}:move_side", options.id), item.rect);
-                    if item.clicked() {
-                        move_side = Some(target);
-                        ui.close();
-                    }
-                });
+                let (target, label) = if left { ("right", "Move to right side") } else { ("left", "Move to left side") };
+                let mut item = super::Item::action(options.move_command, label, "");
+                item.aliases.push(format!("{}:move_side", options.id));
+                if super::Menu::context_items(&grip, &[item]).is_some() {
+                    move_side = Some(target);
+                }
                 header(ui, &options);
                 solidcraft_ui_registry::publish_rect(&format!("{}:header", options.id), band);
                 if grip.dragged() {
@@ -702,7 +698,7 @@ impl<'a> Panel<'a> {
                 card.y_range(),
             );
             let resize =
-                ui.interact(rail, ui.scope_id().with("workspace_resize"), egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                ui.interact(rail, ui.scope_id().with("workspace_resize"), egui::Sense::DRAG).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
             solidcraft_ui_registry::publish_target(&format!("{}:resize", options.id), rail);
             if resize.dragged() && !options.compact {
                 let delta = ui.input(|i| i.pointer.delta().x) * if left { 1.0 } else { -1.0 };
@@ -935,9 +931,36 @@ impl<'a> Panel<'a> {
         heading: FeatureOptions<'_>,
         disabled: bool,
         valid: bool,
-        mut collapsed: Option<&mut bool>,
+        collapsed: Option<&mut bool>,
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
     ) -> (bool, super::Action) {
+        self.feature_contents(ui, heading, disabled, valid, collapsed, (body, None::<fn(&mut Ui)>))
+    }
+
+    /// Feature card with an explicit left footer control. Keeps the bottom action row together
+    /// even when the general dialog preference places actions at the top.
+    pub fn feature_with_left(
+        &self,
+        ui: &mut Ui,
+        heading: FeatureOptions<'_>,
+        disabled: bool,
+        valid: bool,
+        body: impl FnOnce(&mut Ui) -> ComputeStatus,
+        left: impl FnOnce(&mut Ui),
+    ) -> (bool, super::Action) {
+        self.feature_contents(ui, heading, disabled, valid, None, (body, Some(left)))
+    }
+
+    fn feature_contents(
+        &self,
+        ui: &mut Ui,
+        heading: FeatureOptions<'_>,
+        disabled: bool,
+        valid: bool,
+        mut collapsed: Option<&mut bool>,
+        contents: (impl FnOnce(&mut Ui) -> ComputeStatus, Option<impl FnOnce(&mut Ui)>),
+    ) -> (bool, super::Action) {
+        let (body, left) = contents;
         let card = |ui: &mut Ui| {
             let t = Tokens::get();
             let min = ui.cursor().min;
@@ -948,7 +971,7 @@ impl<'a> Panel<'a> {
                 crate::frame::drag_dock(ui, band, heading.drag_key, heading.moved, self.bounded_anchor(ui.ctx()) - heading.docked);
             }
             let mut close = false;
-            let top = if DialogButtons::current(ui.ctx()) == DialogButtons::Top {
+            let top = if left.is_none() && DialogButtons::current(ui.ctx()) == DialogButtons::Top {
                 Some(TopHeader::new(ui, self.ok, heading.apply_label, self.cancel, collapsed.as_deref_mut(), &mut close))
             } else {
                 if let Some(collapsed) = collapsed.as_deref_mut() {
@@ -997,11 +1020,42 @@ impl<'a> Panel<'a> {
                                 .show(ui, body)
                                 .inner
                         });
+                    // egui's `inner_rect` is the room the body may take; a body that shrinks to
+                    // short content is shown at its content's height (#23917).
+                    let shown =
+                        if self.body_height.is_none() { scroll.inner_rect.height().min(scroll.content_size.y) } else { scroll.inner_rect.height() };
                     ui.ctx().data_mut(|d| {
-                        d.insert_temp(self.id.with("body_height"), scroll.inner_rect.height());
+                        d.insert_temp(self.id.with("body_height"), shown);
                         let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                         d.insert_temp(self.id.with("body_scrollbar"), scrolls.then_some(scroll.inner_rect));
                     });
+                    // Content running on past either end of the viewport fades out into the card, so a
+                    // field cut by the header or the footer reads as "scroll for more" rather than as a
+                    // clipped dialog.
+                    let (view, offset) = (scroll.inner_rect, scroll.state.clamped_offset().y);
+                    let band = t.space_24.min(view.height() / 2.0);
+                    let edges = [
+                        (offset > 0.5, view.top(), view.top() + band, self.frame.fill, egui::Color32::TRANSPARENT),
+                        (
+                            offset + view.height() < scroll.content_size.y - 0.5,
+                            view.bottom() - band,
+                            view.bottom(),
+                            egui::Color32::TRANSPARENT,
+                            self.frame.fill,
+                        ),
+                    ];
+                    for (more, top, bottom, top_colour, bottom_colour) in edges {
+                        if more {
+                            let mut mesh = egui::Mesh::default();
+                            mesh.colored_vertex(egui::pos2(view.left(), top), top_colour);
+                            mesh.colored_vertex(egui::pos2(view.right(), top), top_colour);
+                            mesh.colored_vertex(egui::pos2(view.right(), bottom), bottom_colour);
+                            mesh.colored_vertex(egui::pos2(view.left(), bottom), bottom_colour);
+                            mesh.add_triangle(0, 1, 2);
+                            mesh.add_triangle(0, 2, 3);
+                            ui.painter().add(mesh);
+                        }
+                    }
                     solidcraft_ui_registry::publish_count("dialog:body:content_height", f64::from(scroll.content_size.y));
                     solidcraft_ui_registry::publish_count("dialog:body:scroll_y", f64::from(scroll.state.clamped_offset().y));
                     solidcraft_ui_registry::publish_rect("dialog:body:viewport", scroll.inner_rect);
@@ -1024,6 +1078,9 @@ impl<'a> Panel<'a> {
                 valid && !state.applying,
                 super::Footer { apply: heading.apply_label, status: state.text.as_deref(), corners: Some(corners), ..Default::default() },
                 |ui| {
+                    if let Some(left) = left {
+                        left(ui);
+                    }
                     if state.busy {
                         let (rect, _) = ui.allocate_exact_size(vec2(t.space_16, ui.available_height()), egui::Sense::hover());
                         egui::Spinner::new().size(t.space_14).paint_at(ui, rect);
@@ -1101,7 +1158,7 @@ impl<'a> Panel<'a> {
 }
 
 /// System window built on Panel's shared floating card: 40 pt header, bounded content,
-/// optional page list, and 48 pt actions with a left slot. Existing IDs and editor policies
+/// optional page list, and a footer with a left slot. Existing IDs and editor policies
 /// survive the migration. All geometry and colours derive from Tokens.
 pub struct Window<'a> {
     id: egui::Id,
@@ -1122,6 +1179,7 @@ pub struct Window<'a> {
     page_padding: egui::Margin,
     page_chrome: bool,
     left_slot: bool,
+    wrap_actions: bool,
     page_header_in_titlebar: bool,
 }
 
@@ -1147,6 +1205,7 @@ impl<'a> Window<'a> {
             page_padding: egui::Margin::same(Tokens::get().space_16 as i8),
             page_chrome: false,
             left_slot: false,
+            wrap_actions: false,
             page_header_in_titlebar: false,
         }
     }
@@ -1167,6 +1226,13 @@ impl<'a> Window<'a> {
     /// leaves the primary action out.
     pub fn actions(mut self, ok: &'a str, cancel: &'a str, apply: Option<&'a str>) -> Self {
         (self.ok, self.cancel, self.apply) = (ok, cancel, apply);
+        self
+    }
+
+    /// Stack the footer actions if their labels do not fit in a row. Windows with a separate
+    /// pinned left slot retain the single-row footer.
+    pub fn wrap_actions(mut self) -> Self {
+        self.wrap_actions = true;
         self
     }
 
@@ -1270,11 +1336,16 @@ impl<'a> Window<'a> {
             if !self.page_header_in_titlebar {
                 header_impl(ui, (self.icon, self.page_chrome.then_some(t.form_primary)), self.title, None, self.closeable, || close = true);
             }
+            let stacked_height = if self.wrap_actions && !self.left_slot {
+                super::actions::stacked_footer_height(ui, self.ok, self.cancel, self.apply, valid)
+            } else {
+                None
+            };
+            let footer_height = stacked_height.unwrap_or(t.form_footer_height);
             egui::Frame::NONE.inner_margin(if self.body_padding { t.space_12 } else { 0.0 }).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = t.form_gap_y;
                 if self.body_padding {
-                    let height =
-                        (dimension(ui.ctx().content_rect().height()) - t.form_header_height - t.form_footer_height - t.space_24 * 2.0).max(0.0);
+                    let height = (dimension(ui.ctx().content_rect().height()) - t.form_header_height - footer_height - t.space_24 * 2.0).max(0.0);
                     // Offer the body all the room the screen leaves, not just the height the card
                     // had last frame: a card first laid out on a tiny page (a browser canvas not
                     // sized yet) would otherwise keep a body of no height, its buttons hidden (#9472).
@@ -1297,12 +1368,13 @@ impl<'a> Window<'a> {
             let action = if self.ok.is_empty() && self.cancel.is_empty() && self.apply.is_none() && !self.left_slot {
                 super::Action::None
             } else {
-                super::actions::footer_with_left(
+                super::actions::draw_footer(
                     ui,
                     self.ok,
                     self.cancel,
                     valid,
                     super::Footer { apply: self.apply, nothing_to_apply: self.nothing_to_apply, ..Default::default() },
+                    stacked_height,
                     left,
                 )
             };
@@ -1513,9 +1585,16 @@ fn page_list_sized<S>(
                     ui.add_space(t.space_8);
                     let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.space_24), egui::Sense::hover());
                     let rect = rect.shrink2(vec2(t.space_10, 0.0));
-                    paint_text(ui, rect, &solidcraft_ui_text::tr(group).to_uppercase(), crate::type_face::semibold(t.font_small), t.form_dim, true);
+                    paint_text(
+                        ui,
+                        rect,
+                        &solidcraft_ui_text::tr_by_id(group).to_uppercase(),
+                        crate::type_face::semibold(t.font_small),
+                        t.form_dim,
+                        true,
+                    );
                 }
-                let label = solidcraft_ui_text::tr(page.label);
+                let label = solidcraft_ui_text::tr_by_id(page.label);
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.control_height + t.space_4), egui::Sense::click());
                 if response.clicked() {
@@ -1531,7 +1610,8 @@ fn page_list_sized<S>(
                 if on || response.hovered() || response.has_focus() {
                     ui.painter().rect_filled(rect, t.control_radius, if on { t.selected_bg } else { t.hover });
                 }
-                let ink = if on { t.form_primary } else { t.form_ink };
+                // On SolidCraft 95 and CGA the primary colour is the selected fill: the selection ink reads instead.
+                let ink = if on { super::layout::selection_ink(&t) } else { t.form_ink };
                 let icon =
                     egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_10 + t.space_8, rect.center().y), vec2(t.space_16, t.space_16));
                 match page.icon {

@@ -75,10 +75,10 @@ fn command_of(id: &str) -> Option<&'static solidcraft_engine::CommandSpec> {
 pub fn name_in(language: Locale, raw: &str) -> String {
     let id = tool_of(raw);
     if let Some(c) = solidcraft_engine::agent_tools::tool_command(id).and_then(solidcraft_engine::find_command) {
-        return language.label(c.label).to_string();
+        return language.command(c.id, c.label).to_string();
     }
     if let Some(c) = command_of(id) {
-        return language.label(c.label).to_string();
+        return language.command(c.id, c.label).to_string();
     }
     let methods = METHOD_MESSAGES.iter().find(|(m, _)| *m == id).map(|(_, message)| (*message).to_string());
     // The channel's own methods ("engine.batch") read as the tool they are.
@@ -106,7 +106,7 @@ fn batch_of(language: Locale, names: &[String], more: bool) -> String {
     if more {
         list.push_str(", …");
     }
-    language.format("ui.agent_tool.batch_of", &[("names", &list)])
+    tr!(language, "ui.agent_tool.batch_of", names = &list)
 }
 
 /// A title an approval or permission card carries (`batch: solid.fillet, solid.chamfer (+2)`,

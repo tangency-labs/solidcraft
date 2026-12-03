@@ -13,33 +13,66 @@ use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, edge_faces};
 
 /// A face made from all of profile segments `numbers` (in any order, repeats allowed).
-pub(crate) fn profile<'a>(numbers: impl IntoIterator<Item = &'a usize>) -> FaceProv {
+pub fn profile<'a>(numbers: impl IntoIterator<Item = &'a usize>) -> FaceProv {
     let numbers: BTreeSet<usize> = numbers.into_iter().copied().collect();
     generated(numbers.into_iter().map(|segment| FaceOrigin::Profile { segment }).collect())
 }
 
 /// A face of operand `operand` and how this one relates to it.
-pub(crate) fn from_face(operand: usize, face: usize, change: Change) -> FaceProv {
+pub fn from_face(operand: usize, face: usize, change: Change) -> FaceProv {
     FaceProv { origins: vec![FaceOrigin::Face { operand, face }], change }
 }
 
 /// Every face of the one operand (with `count` faces) but `except`, kept as it is, in order:
 /// the faces a builder carries over unchanged when it rebuilds a body around one face.
-pub(crate) fn kept_except(count: usize, except: usize) -> impl Iterator<Item = FaceProv> {
+pub fn kept_except(count: usize, except: usize) -> impl Iterator<Item = FaceProv> {
     (0..count).filter(move |i| *i != except).map(|i| from_face(0, i, Change::Kept))
 }
 
 /// A start (`end == false`) or end cap.
-pub(crate) fn cap(end: bool) -> FaceProv {
+pub fn cap(end: bool) -> FaceProv {
     generated(vec![FaceOrigin::Cap { end }])
 }
 
 /// A face new to the operation, made from `origins`.
-pub(crate) fn generated(origins: Vec<FaceOrigin>) -> FaceProv {
+pub fn generated(origins: Vec<FaceOrigin>) -> FaceProv {
     FaceProv { origins, change: Change::Generated }
 }
 
 pub(crate) use solidcore_record::brep::history::mark_shared_split;
+
+/// A SolidCore edit of one operand, in record order. A retained face whose trim
+/// changed is modified even when it still has a single parent.
+pub(crate) fn from_ops_edit(result: &Brep, edit: solidcore_ops::history::History, retrimmed: &BTreeSet<usize>) -> History {
+    use solidcore_ops::history::{Change as OpsChange, FaceOrigin as OpsOrigin};
+
+    let faces = edit
+        .faces
+        .into_iter()
+        .map(|f| {
+            let change = match f.change {
+                OpsChange::Kept if matches!(f.origins.as_slice(), [OpsOrigin::Face(i)] if retrimmed.contains(i)) => Change::Modified,
+                OpsChange::Kept => Change::Kept,
+                OpsChange::Modified => Change::Modified,
+                OpsChange::Split => Change::Split,
+                OpsChange::Merged => Change::Merged,
+                OpsChange::Generated => Change::Generated,
+            };
+            let origins = f
+                .origins
+                .into_iter()
+                .map(|origin| match origin {
+                    OpsOrigin::Face(face) => FaceOrigin::Face { operand: 0, face },
+                    OpsOrigin::OffsetOf(face) => FaceOrigin::Offset { operand: 0, face },
+                    OpsOrigin::AlongEdge(edge) => FaceOrigin::Edge { operand: 0, edge },
+                })
+                .collect();
+            FaceProv { change, origins }
+        })
+        .collect();
+    let edges: Vec<_> = edit.edges.into_iter().map(|e| pieces_of(0, e)).collect();
+    of_faces(result, 1, faces, &edges)
+}
 
 /// The origins of a result edge that is (a piece of, or the moved) edges `edges` of operand
 /// `operand`.
@@ -75,7 +108,7 @@ pub(crate) fn of_faces(result: &Brep, operands: usize, mut faces: Vec<FaceProv>,
 /// gives (none where the faces could not be followed, `None`, or the history does not describe
 /// the body: an operation whose history could not be recorded still gives its result).
 pub(crate) fn attach(body: Body, counts: &[(usize, usize)], faces: Option<Vec<FaceProv>>, edges: &[Vec<EdgeOrigin>]) -> Body {
-    let history = faces.map(|faces| of_faces(body.record(), counts.len(), faces, edges));
+    let history = faces.map(|faces| of_faces(body.kernel_record(), counts.len(), faces, edges));
     body.with_checked_history(history, counts)
 }
 

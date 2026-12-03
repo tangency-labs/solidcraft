@@ -5,14 +5,15 @@
 //! arcs and points (free-form curves as polylines); the flat pattern's drawing, with ELLIPSE and SPLINE, is
 //! [`crate::write_dxf_file`].
 
-use solidcore_ops::import_geometry::{scale_point, scale_value};
-use solidcore_record::{MAX_BEZIER_DEGREE, Vec2};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{MAX_BEZIER_DEGREE, Vec2};
+use solidcraft_kernel::dxf::import::{scale_point, scale_value};
 
 use crate::sketch2d::{Geom2, MAX_DRAWING_BYTES, MAX_ENTITIES, bulge_arc};
 // Shared X2 model; the partial reader below consumes the real metadata API.
 use crate::{DxfEntityWeight, DxfFile, DxfLayerId, DxfLinetype, DxfShape, DxfStandardWeight, IoError, Result};
 
+mod binary;
 mod source_import;
 mod text_entity;
 mod text_value;
@@ -29,8 +30,9 @@ impl ParsedDxf {
         if text.len() > MAX_DRAWING_BYTES {
             return Err(IoError::Invalid("the DXF file is too large".into()));
         }
+        // A binary DXF is read from its bytes (`dxf_text_from_bytes`); its text alone has lost them.
         if text.starts_with("AutoCAD Binary DXF") {
-            return Err(IoError::Invalid("binary DXF is not supported; save as ASCII DXF".into()));
+            return Err(IoError::Invalid("a binary DXF is read from its file, not as text: give its path".into()));
         }
         // A DWG renamed or picked as a drawing would otherwise read as "no ENTITIES section".
         if crate::is_dwg(text.as_bytes()) {
@@ -66,16 +68,44 @@ fn pairs(text: &str) -> Vec<(i32, String)> {
     parse_pairs(text).pairs
 }
 
+/// Millimetres per drawing unit for every `$INSUNITS` code the DXF reference lists. 0
+/// (unitless) is taken as millimetres; a code the reference does not list is `None`.
+fn insunits_mm(code: i32) -> Option<f64> {
+    const US_SURVEY_FOOT: f64 = 1_200_000.0 / 3937.0;
+    Some(match code {
+        0 | 4 => 1.0,
+        1 => 25.4,
+        2 => 304.8,
+        3 => 1_609_344.0,
+        5 => 10.0,
+        6 => 1000.0,
+        7 => 1e6,
+        8 => 25.4e-6,
+        9 => 0.0254,
+        10 => 914.4,
+        11 => 1e-7,
+        12 => 1e-6,
+        13 => 1e-3,
+        14 => 100.0,
+        15 => 1e4,
+        16 => 1e5,
+        17 => 1e12,
+        // The astronomical unit (IAU 2012), the Julian light year and the parsec, in millimetres.
+        18 => 149_597_870_700_000.0,
+        19 => 9.460_730_472_580_8e18,
+        20 => 3.085_677_581_491_367e19,
+        21 => US_SURVEY_FOOT,
+        22 => US_SURVEY_FOOT / 12.0,
+        23 => US_SURVEY_FOOT * 3.0,
+        24 => US_SURVEY_FOOT * 5280.0,
+        _ => return None,
+    })
+}
+
 fn units_scale(p: &[(i32, String)]) -> f64 {
-    // $INSUNITS: 1 in, 2 ft, 4 mm, 5 cm, 6 m, 0 unitless (taken as mm).
+    // $INSUNITS; a missing or unlisted code is taken as millimetres.
     let i = p.iter().position(|(c, v)| *c == 9 && v == "$INSUNITS");
-    match i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()) {
-        Some(1) => 25.4,
-        Some(2) => 304.8,
-        Some(5) => 10.0,
-        Some(6) => 1000.0,
-        _ => 1.0,
-    }
+    i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()).and_then(insunits_mm).unwrap_or(1.0)
 }
 
 #[derive(Default)]
@@ -171,7 +201,7 @@ fn read_layered(parsed: ParsedDxf) -> Result<DxfFile<DxfShape>> {
     layered_array_integer_fields(&p, start)?;
     let k = layered_units_scale(&p)?;
     let mut work = 0;
-    let (mut file, handles) = if let Some(tables) = layered_section_start(&p, "TABLES")? {
+    let (mut file, handles, styles) = if let Some(tables) = layered_section_start(&p, "TABLES")? {
         layered_integer_fields(&p, tables, &[70, 71, 72, 73, 74, 75, 76, 77, 78])?;
         layered_neutral_viewport_underflow(layered_section_body(&p, tables)?)?;
         let records = section(&p, tables)?;
@@ -181,6 +211,7 @@ fn read_layered(parsed: ParsedDxf) -> Result<DxfFile<DxfShape>> {
         layered_tables(&[], k, &mut work)?
     };
     let mut geometry_bytes = 0;
+    let mut noted = std::collections::BTreeSet::new();
 
     for entity in section(&p, start)? {
         layered_work(&mut work)?;
@@ -208,6 +239,12 @@ fn read_layered(parsed: ParsedDxf) -> Result<DxfFile<DxfShape>> {
         }
         let layer = selected.ok_or_else(|| IoError::Invalid("DXF entity references an undeclared layer".into()))?;
         let geometry = if matches!(entity.kind.as_str(), "TEXT" | "MTEXT") {
+            let style = layered_text(&entity, 7)?;
+            if let Some((declared, font)) = styles.font_note(style)?
+                && noted.insert(declared.to_ascii_uppercase())
+            {
+                file.push_warning(format!("text style {declared} uses the font {font}, which is not carried over; its text keeps the default font"));
+            }
             text_entity::read_text_entity(&entity, k, MAX_DRAWING_BYTES, MAX_DRAWING_BYTES, &mut geometry_bytes, &mut work)?
         } else {
             layered_geometry(&entity, k, file.layer(layer)?.linetype(), &mut geometry_bytes, &mut work)?
@@ -313,9 +350,8 @@ fn layered_units_scale(p: &[(i32, String)]) -> Result<f64> {
         let Some((70, value)) = header.get(index + 1) else {
             return Err(IoError::Invalid("invalid DXF INSUNITS field".into()));
         };
-        match value.parse::<i16>() {
-            Ok(0 | 1 | 2 | 4 | 5 | 6) => {}
-            _ => return Err(IoError::Invalid("not supported yet: this DXF INSUNITS value".into())),
+        if value.parse::<i16>().ok().and_then(|code| insunits_mm(i32::from(code))).is_none() {
+            return Err(IoError::Invalid("this DXF INSUNITS value is not a unit the DXF reference lists".into()));
         }
     }
     // The existing helper owns the actual conversion factors; missing or
@@ -550,9 +586,18 @@ fn layered_polyline(entity: &Ent, k: f64, linetype: DxfLinetype, bytes: &mut usi
     // file counters before scanning values to select either representation.
     layered_array_budget::<Vec2>(count, bytes, work)?;
     let nonzero_bulge = entity.f.iter().any(|(code, value)| *code == 42 && *value != 0.0);
-    if flags == 129 || nonzero_bulge {
-        if !matches!(flags, 128 | 129) {
-            return Err(IoError::Invalid("not supported yet: bulged/closed DXF polyline requires flag128/129".into()));
+    // Flag 128 (the linetype pattern runs on through the vertices) matters only for a patterned
+    // linetype. On a continuous layer, a closed (flag 1) or bulged polyline without it is the
+    // same drawing, so it reads as flag 128/129 does.
+    let continuous = linetype == DxfLinetype::Continuous;
+    if flags & !129 != 0 {
+        return Err(IoError::Invalid("invalid layered DXF polyline flags".into()));
+    }
+    if flags & 1 == 1 || nonzero_bulge {
+        if flags & 128 == 0 && !continuous {
+            return Err(IoError::Invalid(
+                "not supported yet: a patterned DXF polyline whose dashes restart at every vertex (flag 128 not set)".into(),
+            ));
         }
         layered_array_count(entity, 10, count)?;
         layered_array_count(entity, 20, count)?;
@@ -569,13 +614,13 @@ fn layered_polyline(entity: &Ent, k: f64, linetype: DxfLinetype, bytes: &mut usi
             .checked_add(extra)
             .filter(|total| *total <= MAX_DRAWING_BYTES)
             .ok_or_else(|| IoError::Invalid("layered DXF geometry byte budget exceeded".into()))?;
-        let closed = flags == 129;
+        let closed = flags & 1 == 1;
         return Ok(DxfShape::BulgedPolyline { vertices: layered_bulged_vertices(entity, count, k, closed)?, closed });
     }
     // All-zero/open records keep the prior Polyline representation and flags.
     // Its wire cannot retain the original variant or signed-zero bulge bits.
-    if flags != 128 && !(flags == 0 && linetype == DxfLinetype::Continuous) {
-        return Err(IoError::Invalid("not supported yet: closed DXF polyline or unrepresented per-segment dash restart".into()));
+    if flags != 128 && !(flags == 0 && continuous) {
+        return Err(IoError::Invalid("not supported yet: a patterned DXF polyline whose dashes restart at every vertex (flag 128 not set)".into()));
     }
     layered_array_count(entity, 10, count)?;
     layered_array_count(entity, 20, count)?;
@@ -671,11 +716,29 @@ fn layered_bulged_vertices(entity: &Ent, count: usize, k: f64, closed: bool) -> 
 
 fn layered_spline(entity: &Ent, k: f64, bytes: &mut usize, work: &mut usize) -> Result<DxfShape> {
     let degree = layered_count(entity, 71, 1, MAX_BEZIER_DEGREE)?;
+    if layered_number(entity, 73)?.unwrap_or(0.0) == 0.0 && layered_number(entity, 74)?.is_some_and(|fit| fit > 0.0) {
+        return Err(IoError::Invalid("not supported yet: a DXF spline given by fit points only, without control points".into()));
+    }
     let controls = layered_count(entity, 73, degree + 1, MAX_ENTITIES)?;
     let knots = layered_count(entity, 72, 1, MAX_ENTITIES)?;
     let flags = layered_count(entity, 70, 0, 31)?;
-    if !matches!(flags, 0 | 4 | 8 | 12) || layered_number(entity, 74)?.unwrap_or(0.0) != 0.0 {
-        return Err(IoError::Invalid("not supported yet: closed/periodic/linear/fit-point DXF spline".into()));
+    // The degree, knots, control points and weights give the curve. The closed, periodic, planar
+    // and linear flags describe that curve. Fit points, tangents and tolerances are what it was
+    // made from, so they are read past. A spline given only by fit points has no curve here
+    // (`layered_count` on 73 refuses it).
+    let fit = layered_number(entity, 74)?.unwrap_or(0.0);
+    if !(fit >= 0.0 && fit.fract() == 0.0 && fit <= MAX_ENTITIES as f64) {
+        return Err(IoError::Invalid("invalid layered DXF spline fit point count".into()));
+    }
+    // Read past, but only when it is whole: as many fit points as said, each tangent with both
+    // components or none.
+    layered_array_count(entity, 11, fit as usize)?;
+    layered_array_count(entity, 21, fit as usize)?;
+    for (x, y) in [(12, 22), (13, 23)] {
+        let (nx, ny) = (entity.f.iter().filter(|(code, _)| *code == x).count(), entity.f.iter().filter(|(code, _)| *code == y).count());
+        if nx > 1 || nx != ny || entity.s.iter().any(|(code, _)| *code == x || *code == y) {
+            return Err(IoError::Invalid("invalid layered DXF spline end tangent".into()));
+        }
     }
     if controls.checked_add(degree).and_then(|n| n.checked_add(1)) != Some(knots) {
         return Err(IoError::Invalid("invalid layered DXF spline knot/control count".into()));
@@ -695,36 +758,29 @@ fn layered_spline(entity: &Ent, k: f64, bytes: &mut usize, work: &mut usize) -> 
     if rational {
         layered_array_budget::<f64>(controls, bytes, work)?;
     }
-    // The current DxfShape contract is a clamped B-spline. Validate its knot
-    // domain and multiplicities on borrowed values before allocating copies.
-    let first = entity.get(40).ok_or_else(|| IoError::Invalid("missing spline start knot".into()))?;
-    let last = entity
-        .f
-        .iter()
-        .rev()
-        .find(|(code, _)| *code == 40)
-        .map(|(_, value)| *value)
-        .ok_or_else(|| IoError::Invalid("missing spline end knot".into()))?;
-    if first >= last {
+    // The current DxfShape contract is a clamped B-spline over the knot domain
+    // [knot[degree], knot[controls]]. Validate the domain and multiplicities on
+    // borrowed values before allocating copies.
+    let knot_at = |at: usize| entity.f.iter().filter(|(code, _)| *code == 40).nth(at).map(|(_, value)| *value);
+    let lo = knot_at(degree).ok_or_else(|| IoError::Invalid("missing spline start knot".into()))?;
+    let hi = knot_at(controls).ok_or_else(|| IoError::Invalid("missing spline end knot".into()))?;
+    if lo >= hi {
         return Err(IoError::Invalid("empty DXF spline knot domain".into()));
     }
     let mut previous = None;
     let mut repeats = 0usize;
+    let mut clamped = true;
     for (index, value) in entity.f.iter().filter(|(code, _)| *code == 40).map(|(_, value)| *value).enumerate() {
         if previous.is_some_and(|old| old > value) {
             return Err(IoError::Invalid("decreasing DXF spline knots".into()));
         }
         if index <= degree {
-            if value != first {
-                return Err(IoError::Invalid("not supported yet: unclamped DXF spline start".into()));
-            }
+            clamped &= value == lo;
         } else if index >= controls {
-            if value != last {
-                return Err(IoError::Invalid("not supported yet: unclamped DXF spline end".into()));
-            }
+            clamped &= value == hi;
         } else {
             repeats = if previous == Some(value) { repeats + 1 } else { 1 };
-            if value <= first || value >= last || repeats > degree {
+            if value <= lo || value >= hi || repeats > degree {
                 return Err(IoError::Invalid("not supported yet: excess DXF spline knot multiplicity".into()));
             }
         }
@@ -733,8 +789,30 @@ fn layered_spline(entity: &Ent, k: f64, bytes: &mut usize, work: &mut usize) -> 
     let ctrl = layered_points(entity, controls, k)?;
     let knot_values = layered_values(entity, 40, knots)?;
     let weights = if rational { Some(layered_values(entity, 41, controls)?) } else { None };
+    // An unclamped (open or periodic) knot vector is clamped to its domain by knot insertion:
+    // the same curve, exact up to rounding.
+    let (knot_values, ctrl, weights) =
+        if clamped { (knot_values, ctrl, weights) } else { clamp_spline(degree, &knot_values, &ctrl, weights.as_deref(), work)? };
     // degree was checked against MAX_BEZIER_DEGREE (9), not clamped to7.
     Ok(DxfShape::Spline { degree: degree as u8, knots: knot_values, ctrl, weights })
+}
+
+/// The B-spline clamped to its domain (`crate::dxf_out::clamped_spline`), its work charged first.
+fn clamp_spline(
+    degree: usize,
+    knots: &[f64],
+    ctrl: &[Vec2],
+    weights: Option<&[f64]>,
+    work: &mut usize,
+) -> Result<(Vec<f64>, Vec<Vec2>, Option<Vec<f64>>)> {
+    // Each of at most 2·degree insertions touches at most degree + 1 control points.
+    *work = degree
+        .checked_mul(2)
+        .and_then(|n| n.checked_mul(degree + 1))
+        .and_then(|n| work.checked_add(n))
+        .filter(|n| *n <= MAX_WORK)
+        .ok_or_else(|| IoError::Invalid("the layered DXF drawing is too complex".into()))?;
+    crate::dxf_out::clamped_spline(degree, knots, ctrl, weights)
 }
 
 /// Exact parameter storage for the existing DxfShape::Ellipse contract.
@@ -749,12 +827,12 @@ fn layered_ellipse(entity: &Ent, k: f64) -> Result<DxfShape> {
     let ratio = layered_required(entity, 40)?;
     let t0 = layered_required(entity, 41)?;
     let t1 = layered_required(entity, 42)?;
-    match solidcore_ops::import_geometry::ellipse_support(c, major, ratio) {
-        solidcore_ops::import_geometry::EllipseSupport::Valid => {}
-        solidcore_ops::import_geometry::EllipseSupport::InvalidMajor => {
+    match solidcraft_kernel::dxf::import::ellipse_support(c, major, ratio) {
+        solidcraft_kernel::dxf::import::EllipseSupport::Valid => {}
+        solidcraft_kernel::dxf::import::EllipseSupport::InvalidMajor => {
             return Err(IoError::Invalid("invalid or degenerate layered DXF ellipse support".into()));
         }
-        solidcore_ops::import_geometry::EllipseSupport::CollapsedMinor => {
+        solidcraft_kernel::dxf::import::EllipseSupport::CollapsedMinor => {
             return Err(IoError::Invalid("DXF ellipse minor axis collapses in the represented units".into()));
         }
     }
@@ -853,7 +931,9 @@ fn layered_entity_fields(entity: &Ent) -> Result<()> {
             "ELLIPSE" => matches!(code, 10 | 20 | 11 | 21 | 40 | 41 | 42),
             "ARC" => matches!(code, 10 | 20 | 40 | 50 | 51),
             "LWPOLYLINE" => matches!(code, 10 | 20 | 38 | 42 | 43 | 70 | 90),
-            "SPLINE" => matches!(code, 10 | 20 | 40 | 41 | 70 | 71 | 72 | 73 | 74),
+            // Fit points (11/21), end tangents (12/22, 13/23) and tolerances (42-44) are what
+            // the curve was made from; they are read past.
+            "SPLINE" => matches!(code, 10 | 20 | 11 | 21 | 12 | 22 | 32 | 13 | 23 | 33 | 40 | 41 | 42 | 43 | 44 | 70 | 71 | 72 | 73 | 74),
             _ => false,
         };
         if geometry || matches!(code, 5 | 8 | 30 | 31 | 39 | 67 | 100 | 210 | 220 | 230 | 330 | 370) {
@@ -1019,10 +1099,11 @@ fn layered_plot_styles(pairs: &[(i32, String)], layers: &[Ent], work: &mut usize
 
 /// Validate the real tables and resolve layer0 BEFORE constructing a file or
 /// minting its handles. No late setter or parallel layer representation.
-fn layered_tables(records: &[Ent], k: f64, work: &mut usize) -> Result<(DxfFile<DxfShape>, Vec<DxfLayerId>)> {
+fn layered_tables(records: &[Ent], k: f64, work: &mut usize) -> Result<(DxfFile<DxfShape>, Vec<DxfLayerId>, LayeredTextStyles)> {
     let mut table = None;
     let mut types = LayeredLinetypes::default();
     let mut neutral = std::collections::BTreeSet::new();
+    let mut styles = LayeredTextStyles::default();
     // Definitions may follow their layer references in the file. Validate
     // their real patterns first instead of guessing a style from its name.
     for record in records {
@@ -1040,7 +1121,7 @@ fn layered_tables(records: &[Ent], k: f64, work: &mut usize) -> Result<(DxfFile<
             }
             "LTYPE" if table == Some("LTYPE") => layered_linetype_definition(record, k, &mut types)?,
             "LAYER" if table == Some("LAYER") => {}
-            "STYLE" if table == Some("STYLE") => layered_neutral_table_record(record, "STYLE", &mut neutral, work)?,
+            "STYLE" if table == Some("STYLE") => styles.declare(record, work)?,
             "BLOCK_RECORD" if table == Some("BLOCK_RECORD") => {}
             "VPORT" if table == Some("VPORT") => layered_neutral_table_record(record, "VPORT", &mut neutral, work)?,
             "APPID" if table == Some("APPID") => layered_neutral_table_record(record, "APPID", &mut neutral, work)?,
@@ -1084,8 +1165,83 @@ fn layered_tables(records: &[Ent], k: f64, work: &mut usize) -> Result<(DxfFile<
         }
         layered_declare_layer(record, &types, &mut file, &mut handles)?;
     }
-    Ok((file, handles))
+    Ok((file, handles, styles))
 }
+
+/// The declared text styles. A style may name any font, but one whose fields would change the
+/// geometry (a fixed height, a width factor, an oblique angle, backwards or upside-down flags)
+/// is still refused, as ignoring it would move the text. The font is not carried: the text keeps
+/// the default one, and the file's warnings say so once per style.
+#[derive(Debug, Default)]
+struct LayeredTextStyles(std::collections::BTreeMap<String, (String, Option<String>)>);
+
+impl LayeredTextStyles {
+    fn declare(&mut self, record: &Ent, work: &mut usize) -> Result<()> {
+        let error = |why: &str| IoError::Invalid(format!("not supported yet: layered DXF STYLE: {why}"));
+        let fields = record.f.len().checked_add(record.s.len()).ok_or_else(|| error("field count overflow"))?;
+        *work = work.checked_add(fields).filter(|n| *n <= MAX_WORK).ok_or_else(|| error("work budget exceeded"))?;
+        let name = layered_text(record, 2)?
+            .filter(|n| !n.is_empty() && n.len() <= 255 && !n.chars().any(char::is_control))
+            .ok_or_else(|| error("invalid style name"))?;
+        if self.0.len() >= MAX_TEXT_STYLES || self.0.insert(name.to_ascii_uppercase(), (name.to_string(), None)).is_some() {
+            return Err(error("duplicate declaration or too many styles"));
+        }
+        if layered_number(record, 70)?.unwrap_or(0.0) != 0.0 {
+            return Err(error("nonzero record flags"));
+        }
+        for code in record.f.iter().map(|(code, _)| *code).chain(record.s.iter().map(|(code, _)| *code)) {
+            if !matches!(code, 2 | 3 | 4 | 5 | 40 | 41 | 42 | 50 | 70 | 71 | 100 | 330) {
+                return Err(error("unsupported record field"));
+            }
+        }
+        for code in [5, 330] {
+            if let Some(handle) = layered_text(record, code)?
+                && (handle.is_empty() || handle.len() > 16 || !handle.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(error("invalid handle"));
+            }
+        }
+        let mut classes = record.s.iter().filter(|(code, _)| *code == 100).map(|(_, value)| value.as_str());
+        if let Some(first) = classes.next()
+            && (first != "AcDbSymbolTableRecord" || classes.next() != Some("AcDbTextStyleTableRecord") || classes.next().is_some())
+        {
+            return Err(error("unsupported subclass declarations"));
+        }
+        for (code, neutral) in [(40, 0.0), (41, 1.0), (50, 0.0), (71, 0.0)] {
+            if layered_number(record, code).map_err(|cause| error(&cause.to_string()))?.unwrap_or(neutral) != neutral {
+                return Err(error("nonneutral inherited text style field"));
+            }
+        }
+        if layered_number(record, 42)?.is_some_and(|value| !value.is_finite() || value <= 0.0) {
+            return Err(error("invalid last-used text height"));
+        }
+        let font = layered_text(record, 3)?.unwrap_or("").trim();
+        let big = layered_text(record, 4)?.unwrap_or("").trim();
+        if font.len() > 1024 || big.len() > 1024 || font.chars().chain(big.chars()).any(char::is_control) {
+            return Err(error("invalid font file name"));
+        }
+        let named = !(font.is_empty() || font.eq_ignore_ascii_case("txt")) || !big.is_empty();
+        if named && let Some(entry) = self.0.get_mut(&name.to_ascii_uppercase()) {
+            entry.1 = Some(if big.is_empty() { font.to_string() } else { format!("{font} {big}") });
+        }
+        Ok(())
+    }
+
+    /// The warning for a text in `style`, or an error for a style that was never declared.
+    /// `None` for the default `Standard` style when no record declares it.
+    fn font_note(&self, style: Option<&str>) -> Result<Option<(&str, &str)>> {
+        let name = style.filter(|n| !n.is_empty()).unwrap_or("Standard");
+        match self.0.get(&name.to_ascii_uppercase()) {
+            Some((declared, Some(font))) => Ok(Some((declared, font))),
+            Some(_) => Ok(None),
+            None if name.eq_ignore_ascii_case("Standard") => Ok(None),
+            None => Err(IoError::Invalid("layered DXF text references an undeclared STYLE".into())),
+        }
+    }
+}
+
+/// How many text styles a file may declare.
+const MAX_TEXT_STYLES: usize = 4096;
 
 /// Explicit neutral declarations emitted by the current single Out backend.
 /// They do not change imported WCS geometry or introduce styles/defaults.
@@ -1107,7 +1263,6 @@ fn layered_neutral_table_record(
         "VPORT" => ("*Active", "AcDbViewportTableRecord"),
         "APPID" => ("ACAD", "AcDbRegAppTableRecord"),
         "DIMSTYLE" => ("Standard", "AcDbDimStyleTableRecord"),
-        "STYLE" => ("Standard", "AcDbTextStyleTableRecord"),
         _ => return Err(error("unknown record class")),
     };
     if !layered_text(record, 2)?.is_some_and(|actual| actual.eq_ignore_ascii_case(name)) {
@@ -1119,8 +1274,7 @@ fn layered_neutral_table_record(
     for code in record.f.iter().map(|(code, _)| *code).chain(record.s.iter().map(|(code, _)| *code)) {
         let metadata = matches!(code, 2 | 70 | 100 | 330) || (kind == "DIMSTYLE" && code == 105) || (kind != "DIMSTYLE" && code == 5);
         let viewport = kind == "VPORT" && matches!(code,10..=17|20..=27|36|37|40..=44|50|51|71..=78);
-        let style = kind == "STYLE" && matches!(code, 3 | 4 | 40 | 41 | 42 | 50 | 71);
-        if !metadata && !viewport && !style {
+        if !metadata && !viewport {
             return Err(error("unsupported record field"));
         }
     }
@@ -1138,27 +1292,6 @@ fn layered_neutral_table_record(
         && (first != "AcDbSymbolTableRecord" || classes.next() != Some(subclass) || classes.next().is_some())
     {
         return Err(error("unsupported subclass declarations"));
-    }
-    if kind == "STYLE" {
-        // An omitted TEXT group7 still uses STANDARD. Ignoring a nonneutral
-        // definition would therefore change geometry despite refusing explicit
-        // style references in text_entity. Only the current Out's neutral
-        // default style is admitted until styles become represented records.
-        for (code, neutral) in [(40, 0.0), (41, 1.0), (50, 0.0), (71, 0.0)] {
-            if layered_number(record, code).map_err(|cause| error(&cause.to_string()))?.unwrap_or(neutral) != neutral {
-                return Err(error("nonneutral inherited text style field"));
-            }
-        }
-        if layered_text(record, 3)? != Some("txt") || layered_text(record, 4)?.is_some_and(|font| !font.is_empty()) {
-            return Err(error("unrepresented font or bigfont definition"));
-        }
-        // Last-used height is display metadata, not a TEXT scale when the
-        // entity has its required positive height. Keep only its finite,
-        // positive neutral domain; do not apply it to authored geometry.
-        if layered_number(record, 42)?.is_some_and(|value| !value.is_finite() || value <= 0.0) {
-            return Err(error("invalid last-used text height"));
-        }
-        return Ok(());
     }
     if kind != "VPORT" {
         return Ok(());
@@ -1226,15 +1359,19 @@ fn layered_linetype_definition(record: &Ent, k: f64, types: &mut LayeredLinetype
     } else {
         return Err(IoError::Invalid("not supported yet: custom DXF linetype".into()));
     };
-    if !expected.is_empty() && k != 1.0 {
-        return Err(IoError::Invalid("not supported yet: non-millimetre patterned DXF linetype".into()));
-    }
     if layered_number(record, 70)?.unwrap_or(0.0) != 0.0
         || layered_required(record, 72)? != 65.0
         || layered_required(record, 73)? != expected.len() as f64
     {
         return Err(IoError::Invalid("not supported yet: noncanonical DXF linetype definition".into()));
     }
+    // The canonical patterns are in millimetres; the file's own patterns are in its units
+    // (the writer converts them, so a non-millimetre file holds the millimetre values over k).
+    // Millimetre files keep the exact canonical values; the others agree to the file's
+    // 1e-9 length grid.
+    let close = |got: f64, want: f64| {
+        if k == 1.0 { got == want } else { (got - want).abs() <= 1e-8 }
+    };
     // Public canonical decimal lengths, not a recomputation whose binary sum
     // may differ from the decimal field emitted by Out's fixed precision.
     let total = if name.eq_ignore_ascii_case("DASHED") {
@@ -1244,12 +1381,13 @@ fn layered_linetype_definition(record: &Ent, k: f64, types: &mut LayeredLinetype
     } else {
         0.0
     };
-    if layered_required(record, 40)? != total {
+    if !close(layered_required(record, 40)?, total / k) {
         return Err(IoError::Invalid("not supported yet: noncanonical DXF linetype length".into()));
     }
     let mut patterns = record.f.iter().filter(|(code, _)| *code == 49).map(|(_, value)| *value);
     for value in expected {
-        if patterns.next() != Some(*value) {
+        let got = patterns.next().ok_or_else(|| IoError::Invalid("not supported yet: noncanonical DXF linetype pattern".into()))?;
+        if !close(got, *value / k) {
             return Err(IoError::Invalid("not supported yet: noncanonical DXF linetype pattern".into()));
         }
     }
@@ -1335,6 +1473,10 @@ pub fn read_dxf(text: &str) -> Result<Vec<Geom2>> {
     read_dxf_file_with_profile(text, DxfReadProfile::SketchImport)?.sketch_geometry()
 }
 
+/// The DXF file's bytes as text for [`read_dxf`] and [`read_dxf_file`]: a binary DXF read into
+/// its ASCII groups, any other file as text.
+pub use binary::dxf_text_from_bytes;
+
 /// Borrow record boundaries from the already admitted token stream. Both
 /// entity admission and serialization tests use these same boundaries.
 struct RecordSlices<'a> {
@@ -1372,7 +1514,10 @@ fn section(p: &[(i32, String)], start: usize) -> Result<Vec<Ent>> {
     for (kind, fields) in RecordSlices::new(p, start, "ENDSEC") {
         ents.push(Ent { kind: kind.to_string(), ..Default::default() });
         if ents.len() > MAX_ENTITIES {
-            return Err(IoError::Invalid("too many entities".into()));
+            return Err(IoError::Invalid(format!(
+                "the drawing has more than {} entities: simplify it in its own program, or split it across files",
+                crate::sketch2d::MAX_ENTITIES
+            )));
         }
         let Some(e) = ents.last_mut() else { continue };
         for (c, v) in fields {
@@ -2149,7 +2294,16 @@ mod tests {
             let file = read_dxf_file(&text).unwrap();
             assert_eq!(file.entities()[0].geometry(), &DxfShape::Circle { c: Vec2::new(millimetres, 0.0), r: millimetres });
         }
-        for value in ["3", "7", "1.0", "nan", "32768"] {
+        // Every other unit the DXF reference lists reads too, in the layered reader and the sketch
+        // import; codes the reference does not list are still refused.
+        for (unit, millimetres) in [("3", 1_609_344.0), ("7", 1e6), ("9", 0.0254), ("13", 1e-3), ("21", 1_200_000.0 / 3937.0)] {
+            let text = format!(
+                "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{unit}\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n10\n1\n20\n0\n40\n1\n0\nENDSEC\n0\nEOF\n"
+            );
+            assert_eq!(read_dxf_file(&text).unwrap().entities()[0].geometry(), &DxfShape::Circle { c: Vec2::new(millimetres, 0.0), r: millimetres });
+            assert_eq!(read_dxf(&text).unwrap(), vec![Geom2::Circle(Vec2::new(millimetres, 0.0), millimetres)], "{unit}");
+        }
+        for value in ["25", "-1", "1.0", "nan", "32768"] {
             let text = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{value}\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n");
             assert!(read_dxf_file(&text).is_err(), "{value}");
         }
@@ -2505,6 +2659,53 @@ mod tests {
     }
 
     #[test]
+    fn sketch_import_places_reversed_ocs_circles_in_world_xy() {
+        let dxf = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n5\n0\nENDSEC\n",
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nCIRCLE\n10\n-4\n20\n2\n40\n1\n210\n0\n220\n0\n230\n-1\n",
+            "0\nCIRCLE\n10\n-6\n20\n3\n40\n2\n230\n-1\n",
+            "0\nCIRCLE\n10\n-8\n20\n4\n40\n3\n230\n1\n",
+            "0\nCIRCLE\n10\n-9\n20\n5\n40\n4\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let geometry = read_dxf(dxf).unwrap();
+        assert_eq!(geometry.len(), 4);
+        for (shape, (x, y, radius)) in geometry.iter().zip([(40.0, 20.0, 10.0), (60.0, 30.0, 20.0), (-80.0, 40.0, 30.0), (-90.0, 50.0, 40.0)]) {
+            assert!(matches!(shape, Geom2::Circle(c, r) if *c == Vec2::new(x, y) && *r == radius), "{shape:?}");
+        }
+    }
+
+    /// A sketch takes MTEXT's text, not its formatting codes; TEXT keeps its backslashes.
+    #[test]
+    fn sketch_import_reads_formatted_mtext_as_its_text() {
+        let mtext = |value: &str| {
+            format!(
+                "0\nSECTION\n2\nENTITIES\n0\nMTEXT\n10\n1\n20\n2\n40\n3\n1\n{value}\n0\nTEXT\n10\n0\n20\n0\n40\n1\n1\n{value}\n0\nENDSEC\n0\nEOF\n"
+            )
+        };
+        let texts = |value: &str| -> Vec<String> {
+            read_dxf(&mtext(value)).unwrap().into_iter().filter_map(|g| if let Geom2::Text { text, .. } = g { Some(text) } else { None }).collect()
+        };
+        assert_eq!(
+            texts("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d"),
+            vec!["Hello x/y\n50\u{b0}".to_string(), "{\\fArial|b1;Hello} \\Sx^y;\n50%%d".to_string()]
+        );
+        // A code the decoder does not take is left as it was read before.
+        assert_eq!(texts("\\Hbad\\Pnext")[0], "\\Hbad\nnext");
+        // The layered reader reads the same text.
+        let file = read_dxf_file(
+            &mtext("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d").replace("0\nTEXT\n10\n0\n20\n0\n40\n1\n1\n{\\fArial|b1;Hello} \\Sx^y;\\P50%%d\n", ""),
+        )
+        .unwrap();
+        assert!(
+            matches!(file.entities()[0].geometry(), DxfShape::Text { text, .. } | DxfShape::AlignedText { text, .. } if text == "Hello x/y\n50\u{b0}"),
+            "{:?}",
+            file.entities()[0].geometry()
+        );
+    }
+
+    #[test]
     fn existing_input_byte_cap_is_inclusive_before_parsing() {
         let prefix = "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n999\n";
         let mut text = format!("{prefix}{}\n", " ".repeat(MAX_DRAWING_BYTES - prefix.len() - 1));
@@ -2666,10 +2867,11 @@ mod tests {
             ("72\n6\n", "72\n7\n"),
             ("73\n3\n", "73\n2\n"),
             ("72\n6\n", "72\n6\n72\n6\n"),
-            ("70\n12\n", "70\n13\n"),
-            ("70\n12\n", "70\n14\n"),
-            ("70\n12\n", "70\n28\n"),
+            // Closed (13), periodic (14) and linear (28) flags used to be refused;
+            // the knots and controls give the curve, so they are read now (see
+            // `layered_splines_read_closed_periodic_unclamped_and_fitted_forms`).
             ("70\n12\n", ""),
+            ("74\n0\n", "74\n0\n12\n1\n22\n1\n12\n2\n22\n2\n"),
             ("74\n0\n", "74\n1\n"),
             ("41\n0.5\n", "41\n0\n"),
             ("41\n0.5\n", "41\n-1\n"),
@@ -2690,16 +2892,73 @@ mod tests {
     #[test]
     fn layered_spline_refuses_decreasing_unclamped_empty_or_excess_endpoint_knots() {
         let text = original_rational_spline_input();
+        // The unclamped start (2,2,3,...) and end (...,5,5,6) used to be refused;
+        // they are clamped to their domain now (`layered_splines_read_closed_periodic_unclamped_and_fitted_forms`).
         for knots in [
             "40\n2\n40\n1\n40\n2\n40\n5\n40\n5\n40\n5\n",
-            "40\n2\n40\n2\n40\n3\n40\n5\n40\n5\n40\n5\n",
-            "40\n2\n40\n2\n40\n2\n40\n5\n40\n5\n40\n6\n",
             "40\n2\n40\n2\n40\n2\n40\n2\n40\n2\n40\n2\n",
             "40\nnan\n40\n2\n40\n2\n40\n5\n40\n5\n40\n5\n",
         ] {
             let changed = text.replacen("40\n2\n40\n2\n40\n2\n40\n5\n40\n5\n40\n5\n", knots, 1);
             assert!(read_dxf_file(&changed).is_err());
         }
+    }
+
+    #[test]
+    fn layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128() {
+        // The slot of `round_trip_and_polyline_bulges`, flag 1 (closed) without 128, in inches.
+        let dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n4\n70\n1\n10\n0\n20\n0\n10\n2\n20\n0\n42\n1\n10\n2\n20\n1\n10\n0\n20\n1\n42\n1\n0\nENDSEC\n0\nEOF\n";
+        let file = read_dxf_file(dxf).unwrap();
+        let v = |x: f64, y: f64, bulge: f64| crate::DxfVertex { at: Vec2::new(x * 25.4, y * 25.4), bulge };
+        assert_eq!(
+            file.entities()[0].geometry(),
+            &DxfShape::BulgedPolyline { vertices: vec![v(0.0, 0.0, 0.0), v(2.0, 0.0, 1.0), v(2.0, 1.0, 0.0), v(0.0, 1.0, 1.0)], closed: true }
+        );
+        // Open with a bulge, flag 0; and closed without bulges.
+        let open = dxf.replacen("70\n1\n10", "70\n0\n10", 1).replacen("42\n1\n0\nENDSEC", "0\nENDSEC", 1);
+        assert!(matches!(read_dxf_file(&open).unwrap().entities()[0].geometry(), DxfShape::BulgedPolyline { closed: false, .. }));
+        let square = dxf.replace("42\n1\n", "");
+        assert!(
+            matches!(read_dxf_file(&square).unwrap().entities()[0].geometry(), DxfShape::BulgedPolyline { closed: true, vertices } if vertices.len() == 4)
+        );
+        // Flags other than 1 and 128 are not polyline flags.
+        assert!(read_dxf_file(&dxf.replacen("70\n1\n10", "70\n3\n10", 1)).unwrap_err().to_string().contains("flags"));
+    }
+
+    #[test]
+    fn layered_splines_read_closed_periodic_unclamped_and_fitted_forms() {
+        // A uniform quadratic B-spline over (0,0), (2,2), (4,0) with knots 0..5 has the domain
+        // [2, 3]; on it the curve is the Bezier arc from the midpoint of the first leg over (2,2)
+        // to the midpoint of the second: controls (1,1), (2,2), (3,1), knots 2,2,2,3,3,3.
+        let open = |flags: &str, extra: &str| {
+            format!(
+                "0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n{flags}\n71\n2\n72\n6\n73\n3\n{extra}40\n0\n40\n1\n40\n2\n40\n3\n40\n4\n40\n5\n10\n0\n20\n0\n10\n2\n20\n2\n10\n4\n20\n0\n0\nENDSEC\n0\nEOF\n"
+            )
+        };
+        for (flags, extra) in [
+            ("8", "74\n0\n"),
+            ("11", ""),
+            ("10", ""),
+            ("24", ""),
+            ("8", "74\n2\n11\n1\n21\n1\n11\n3\n21\n1\n12\n1\n22\n1\n13\n1\n23\n-1\n42\n1e-10\n43\n1e-10\n44\n1e-10\n"),
+        ] {
+            let file = read_dxf_file(&open(flags, extra)).unwrap_or_else(|e| panic!("{flags} {extra}: {e}"));
+            let DxfShape::Spline { degree: 2, knots, ctrl, weights: None } = file.entities()[0].geometry() else {
+                panic!("{:?}", file.entities()[0].geometry())
+            };
+            assert_eq!(knots, &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0], "{flags}");
+            let want = [Vec2::new(1.0, 1.0), Vec2::new(2.0, 2.0), Vec2::new(3.0, 1.0)];
+            assert!(ctrl.len() == 3 && ctrl.iter().zip(want).all(|(a, b)| a.dist(b) < 1e-12), "{flags}: {ctrl:?}");
+        }
+        // Rational: the weights come along (equal weights stay equal; the curve is the same).
+        let rational = open("12", "").replace("10\n0\n20\n0\n", "41\n2\n41\n2\n41\n2\n10\n0\n20\n0\n");
+        let file = read_dxf_file(&rational).unwrap();
+        let DxfShape::Spline { ctrl, weights: Some(w), .. } = file.entities()[0].geometry() else { panic!() };
+        assert!(w.iter().all(|w| (w - 2.0).abs() < 1e-12) && ctrl[0].dist(Vec2::new(1.0, 1.0)) < 1e-12, "{w:?} {ctrl:?}");
+        // A spline given by fit points only has no control points to read.
+        let fitted =
+            "0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n8\n71\n3\n72\n0\n73\n0\n74\n3\n11\n0\n21\n0\n11\n1\n21\n1\n11\n2\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        assert!(read_dxf_file(fitted).unwrap_err().to_string().contains("fit points only"));
     }
 
     #[test]
@@ -3259,16 +3518,19 @@ mod tests {
 
     #[test]
     fn parent_text_work_budget_is_shared_across_the_whole_actual_file() {
-        // Each entity charges1750 encoded +750 decoded bytes plus the parent
-        // entity/layer visits. Under existing MAX_WORK800000,319 fit,320 do not.
-        // Input is below1MiB: no giant resource fixture or counter injection.
+        // Each entity charges 1750 encoded + 750 decoded bytes plus the parent entity/layer
+        // visits. The budget is the whole file's, not one entity's: about 1,600 such texts fit
+        // in it ([`MAX_WORK`]), and a file with 200 more does not.
         let encoded = "\\U+4E2D".repeat(250);
         let entity = format!("0\nTEXT\n10\n0\n20\n0\n11\n1\n21\n2\n40\n1\n72\n1\n1\n{encoded}\n");
-        let accepted_input = format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", entity.repeat(319));
+        // 2,500 work units each, plus the two visits: 1/2600th of the budget fits, 1/2400th does not.
+        let fits = MAX_WORK / 2_600;
+        let many = MAX_WORK / 2_400;
+        let accepted_input = format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", entity.repeat(fits));
         let file = read_dxf_file(&accepted_input).unwrap();
-        assert_eq!(file.entities().len(), 319);
+        assert_eq!(file.entities().len(), fits);
         assert!(matches!(file.entities().last().unwrap().geometry(), DxfShape::Text { text, .. } if text == &"中".repeat(250)));
-        let refused_input = format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", entity.repeat(320));
+        let refused_input = format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", entity.repeat(many));
         let before = refused_input.clone();
         assert!(read_dxf_file(&refused_input).unwrap_err().to_string().contains("budget"));
         assert_eq!(refused_input, before);
@@ -3292,7 +3554,6 @@ mod tests {
             ("11\n1\n", ""),
             ("21\n2\n", "21\nnan\n"),
             ("40\n1\n", "40\n0\n"),
-            ("1\nA\n", "1\nA\n7\nSTANDARD\n"),
             ("1\nA\n", "1\nA\n7\nCustom\n"),
             ("1\nA\n", "1\nA\n6\nByLayer\n"),
             ("1\nA\n", "1\nA\n230\n-1\n"),
@@ -3415,7 +3676,9 @@ mod tests {
                     closed: true
                 }
             );
-            assert!(read_dxf_file(&text.replacen("70\n129\n", "70\n1\n", 1)).is_err());
+            // Flag 1 without 128 used to be refused. On a continuous layer it is the same drawing
+            // as 129 (`layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128`).
+            assert_eq!(read_dxf_file(&text.replacen("70\n129\n", "70\n1\n", 1)).unwrap().entities()[0].geometry(), file.entities()[0].geometry());
             assert!(read_dxf_file(&text.replacen("70\n129\n", "70\n128\n", 1)).is_err());
             assert!(read_dxf_file(&text.replacen("10\n2\n", "10\n-2\n", 1)).is_err());
         }
@@ -3470,9 +3733,9 @@ mod tests {
             ("90\n2\n", "90\n2\n90\n2\n"),
             ("90\n2\n", "90\n2.0000000000000001\n"),
             ("90\n2\n", "90\n2147483648\n"),
+            // Flags 0 and 1 used to be refused. On this continuous layer they read now
+            // (`layered_closed_and_bulged_polylines_on_a_continuous_layer_read_without_flag_128`).
             ("70\n128\n", ""),
-            ("70\n128\n", "70\n0\n"),
-            ("70\n128\n", "70\n1\n"),
             ("70\n128\n", "70\n130\n"),
             ("70\n128\n", "70\n128\n70\n128\n"),
             ("70\n128\n", "70\n128.0000000000000001\n"),
@@ -3725,12 +3988,31 @@ mod tests {
     }
 
     #[test]
+    fn source_polyline_projection_charges_even_coincident_segments() {
+        for closed in [false, true] {
+            let text = format!(
+                "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n3\n70\n{}\n10\n0\n20\n0\n10\n0\n20\n0\n10\n0\n20\n0\n0\nENDSEC\n0\nEOF\n",
+                usize::from(closed)
+            );
+            let mut file = read_dxf_file_with_profile(&text, DxfReadProfile::SketchImport).unwrap();
+            let cost = 1 + if closed { 3 } else { 2 };
+            file.set_source_work(MAX_WORK - cost);
+            assert!(file.sketch_geometry().unwrap().is_empty());
+            file.set_source_work(MAX_WORK - cost + 1);
+            assert!(file.sketch_geometry().unwrap_err().to_string().contains("too complex"));
+        }
+    }
+
+    #[test]
     fn source_insert_checks_aggregate_variable_payload_before_first_expanded_array_clone() {
+        // 1,000 points a copy, and as many copies as the copy budget takes plus 1,000: the
+        // payload of all of them is past the budget.
+        let copies = MAX_WORK / 1_000 + 1_000;
         let mut text = String::from("0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nBIG\n0\nSPLINE\n71\n3\n");
         for i in 0..1000 {
             text.push_str(&format!("10\n{i}\n20\n0\n"));
         }
-        text.push_str("0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nBIG\n70\n1000\n0\nENDSEC\n0\nEOF\n");
+        text.push_str(&format!("0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nBIG\n70\n{copies}\n0\nENDSEC\n0\nEOF\n"));
         let file = read_dxf_file_with_profile(&text, DxfReadProfile::SketchImport).unwrap();
         assert!(matches!(file.source_block("BIG").unwrap().entities()[0].geometry(),DxfShape::SourceSpline { ctrl,.. } if ctrl.len()==1000));
         assert!(file.sketch_geometry().unwrap_err().to_string().contains("INSERT copied payload exceeds work budget"));
@@ -3900,6 +4182,50 @@ mod tests {
         assert!(layered_tables(&records, 1.0, &mut work).unwrap_err().to_string().contains("work budget exceeded"));
     }
 
+    /// A file whose texts name declared styles reads; a style's font is not carried, so each
+    /// such style is reported once, however many texts use it.
+    fn styled_text_file(style_fields: &str, text_style: &str, texts: usize) -> String {
+        let mut source = DxfFile::new().unwrap();
+        source.push(source.default_layer(), DxfShape::Text { at: Vec2::new(2.0, 3.0), height: 1.0, angle_deg: 0.0, text: "A".into() }, None).unwrap();
+        let original = crate::write_dxf_file(&source).unwrap();
+        let style_at = original.find("0\nSTYLE\n").unwrap();
+        let end = style_at + original[style_at..].find("0\nENDTAB\n").unwrap();
+        let mut text = format!("{}{}{}", &original[..end], style_fields, &original[end..]);
+        let entity_at = text.find("0\nTEXT\n").unwrap();
+        let entity_end = entity_at + text[entity_at..].find("0\nENDSEC\n").unwrap();
+        let entity = text[entity_at..entity_end].to_string();
+        let styled = format!("{}7\n{text_style}\n", entity);
+        text.replace_range(entity_at..entity_end, &styled.repeat(texts));
+        text
+    }
+
+    #[test]
+    fn texts_in_declared_styles_with_any_font_read_and_warn_once_per_style() {
+        let arial = "0\nSTYLE\n2\nArial\n70\n0\n40\n0.0\n41\n1.0\n50\n0.0\n71\n0\n3\narial.ttf\n4\n\n";
+        let file = read_dxf_file(&styled_text_file(arial, "Arial", 2)).unwrap();
+        assert_eq!(file.entities().len(), 2);
+        assert_eq!(file.warnings().len(), 1, "{:?}", file.warnings());
+        assert!(file.warnings()[0].contains("Arial") && file.warnings()[0].contains("arial.ttf"), "{:?}", file.warnings());
+        let plain = read_dxf_file(&styled_text_file("", "Standard", 1)).unwrap();
+        assert_eq!(plain.entities().len(), 1);
+        assert!(plain.warnings().is_empty());
+    }
+
+    #[test]
+    fn a_standard_style_with_another_font_and_a_style_nobody_declared() {
+        let mut source = DxfFile::new().unwrap();
+        source.push(source.default_layer(), DxfShape::Text { at: Vec2::new(2.0, 3.0), height: 1.0, angle_deg: 0.0, text: "A".into() }, None).unwrap();
+        let original = crate::write_dxf_file(&source).unwrap();
+        let changed = original.replacen("3\ntxt\n", "3\nOtherFont.ttf\n", 1);
+        let file = read_dxf_file(&changed).unwrap();
+        assert_eq!(file.entities().len(), 1);
+        assert_eq!(file.warnings().len(), 1);
+        let missing = styled_text_file("", "Nowhere", 1);
+        assert!(read_dxf_file(&missing).unwrap_err().to_string().contains("undeclared STYLE"));
+        let wide = "0\nSTYLE\n2\nArial\n70\n0\n40\n0.0\n41\n2.0\n50\n0.0\n71\n0\n3\narial.ttf\n4\n\n";
+        assert!(read_dxf_file(&styled_text_file(wide, "Arial", 1)).is_err(), "a width factor would move the text");
+    }
+
     /// TEXT without explicit group7 still inherits STANDARD. Exercise real Out
     /// bytes, not a synthetic metadata reader, and keep SketchImport's legacy
     /// projection unchanged while the strict profile refuses lost semantics.
@@ -3924,9 +4250,6 @@ mod tests {
             ("50\n0.0\n", "50\n15.0\n"),
             ("71\n0\n", "71\n2\n"),
             ("70\n0\n", "70\n1\n"),
-            ("3\ntxt\n", "3\nOtherFont.ttf\n"),
-            ("4\n\n", "4\nbigfont.shx\n"),
-            ("2\nStandard\n", "2\nCustom\n"),
             ("41\n1.0\n", "41\n1.0\n41\n1.0\n"),
             ("50\n0.0\n", "50\n1e-400\n"),
             ("40\n0.0\n", "40\n1e-400\n"),
@@ -4031,7 +4354,11 @@ mod tests {
         assert_eq!(reread.entities()[0].geometry(), owned.entities()[0].geometry());
 
         let inches = write_dxf_drawing_units(&[], &entities, 1).unwrap();
-        assert!(read_dxf_file(&inches).unwrap_err().to_string().contains("non-millimetre patterned DXF linetype"));
+        let owned_inches = read_dxf_file(&inches).unwrap();
+        assert!(
+            matches!(owned_inches.entities()[0].geometry(), DxfShape::Polyline { points } if points == &[Vec2::ZERO, Vec2::new(50.8, 0.0)]),
+            "{owned_inches:?}"
+        );
         assert!(matches!(&read_dxf(&inches).unwrap()[..], [Geom2::Line(a, b)] if *a == Vec2::ZERO && *b == Vec2::new(50.8, 0.0)));
 
         let simple_inches = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n2\n21\n0\n0\nENDSEC\n0\nEOF\n";

@@ -1,7 +1,7 @@
 //! Body lookup, planar records and linear mip chains. The quality policy packs
 //! original RGBA8 source texels and linear RGBA16_UNORM mip tails.
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_render::job::{
     CancelToken, ErrorCode, JobError, Result,
     textures::{BaseColorMode, RuntimeTextures, TextureMap, normal_direction_variance, unit_normal_texel},

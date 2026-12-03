@@ -3,6 +3,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::config::NameList;
+
 /// One world-space ray.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -14,7 +16,7 @@ pub struct PickRay {
 }
 
 /// The rays to answer, and the app's pixel parameters, which only the running app can answer.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewPickParams {
     /// World rays, answered in order.
@@ -23,6 +25,11 @@ pub struct ViewPickParams {
     /// Every body each ray meets, nearest first, not only the nearest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all: Option<bool>,
+    /// Only these bodies, by name, of the bodies shown, as `inspect.clearance` names them; a
+    /// name that is no body is refused. Default (or `null`): every shown body. An empty list
+    /// names none, so the rays (or pixels) meet no body. Headless and in the running app alike.
+    #[serde(default)]
+    pub bodies: Option<NameList>,
     /// Screenshot pixels: answered only by the running app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixels: Option<Vec<[f64; 2]>>,
@@ -44,12 +51,16 @@ pub struct ViewPickParams {
     /// Ghosted bodies: the running app's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_ghosted: Option<bool>,
+    /// Pick visible point-cloud points too (default: only when `cloud_radius` or `point_px` is
+    /// given, so a call that names neither keeps its earlier answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clouds: Option<bool>,
     /// Perpendicular radius (mm) around a world ray for picking point-cloud points (default 1 mm;
-    /// 0 disables point-cloud picks for rays).
+    /// 0 disables point-cloud picks for rays). Giving it turns `clouds` on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_radius: Option<f64>,
     /// Screen-space radius (points) around a pixel for picking point-cloud points: the running
-    /// app's.
+    /// app's. Giving it turns `clouds` on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point_px: Option<f64>,
 }
@@ -64,4 +75,11 @@ pub struct ViewPickResult {
     pub frame: String,
     /// One entry per ray.
     pub hits: Vec<Value>,
+    /// Bodies skipped because ray casting failed on them (at most one entry per body).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
+
+#[cfg(test)]
+#[path = "view_pick_tests.rs"]
+mod tests;
