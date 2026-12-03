@@ -891,7 +891,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
             return None;
         }
     };
-    let scope = match crate::control::request_scope(app, &req.params) {
+    let scope = match crate::control::request_scope_for_control(&app.session, &req) {
         Ok(scope) => scope,
         Err(e) => {
             let _ = req.reply.send(json!({"ok": false, "error": e}));

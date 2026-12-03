@@ -781,7 +781,7 @@ pub(crate) fn offload_control(
     if request.refuse_cancelled_chat() {
         return None;
     }
-    let scope = match crate::control::request_scope(app, &request.params) {
+    let scope = match crate::control::request_scope_for_control(&app.session, &request) {
         Ok(scope) => scope,
         Err(error) => {
             let _ = request.reply.send(serde_json::json!({"ok":false,"error":error}));

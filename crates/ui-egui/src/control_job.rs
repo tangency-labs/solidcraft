@@ -571,21 +571,25 @@ impl Steps {
 /// run here.
 fn evaluate_ahead(
     app: &SolveApp,
+    method: &str,
     request: &Value,
+    in_chat_turn: bool,
     ticket: &Ticket,
     commands: Vec<(String, Value)>,
 ) -> Option<(Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>)> {
-    evaluate_ahead_for(&app.session, &app.preferences.language, request, ticket, commands)
+    evaluate_ahead_for(&app.session, &app.preferences.language, method, request, in_chat_turn, ticket, commands)
 }
 
 fn evaluate_ahead_for(
     session: &solidcraft_engine::Session,
     language: &str,
+    method: &str,
     request: &Value,
+    in_chat_turn: bool,
     ticket: &Ticket,
     commands: Vec<(String, Value)>,
 ) -> Option<(Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>)> {
-    let scope = crate::control::request_scope_for_session(session, request).ok()?;
+    let scope = crate::control::request_scope_for_request(session, method, request, in_chat_turn).ok()?;
     let ahead = session.ahead();
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands);
@@ -614,7 +618,7 @@ fn begin_ahead_for(
     commands: Vec<(String, Value)>,
     tries: u8,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
-    let (rx, kept, steps) = evaluate_ahead_for(session, language, &req.params, &req.ticket, commands.clone())?;
+    let (rx, kept, steps) = evaluate_ahead_for(session, language, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands.clone())?;
     Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept }, rx, steps))
 }
 
@@ -677,7 +681,7 @@ impl SolveApp {
                 return;
             }
         };
-        let scope = match crate::control::request_scope(self, &req.params) {
+        let scope = match crate::control::request_scope_for_control(&self.session, &req) {
             Ok(scope) => scope,
             Err(error) => {
                 let _ = req.reply.send(json!({"ok":false,"error":error}));
@@ -837,17 +841,25 @@ impl Ahead {
     /// Start evaluating the design changes of the `request` (`method`: an `engine.execute` or an
     /// `engine.batch`) the pointer acts out; `None` when it just runs once the pointer is there
     /// (not computed off the window thread, or nothing to compute).
-    pub(crate) fn begin(app: &SolveApp, method: &str, request: &Value, ticket: &Ticket) -> Option<Ahead> {
+    pub(crate) fn begin(app: &SolveApp, req: &ControlRequest) -> Option<Ahead> {
         app.apply_off_thread?;
         if !app.preferences.agent_off_thread || app.file_load_holds() || app.file_picker.is_some() {
             return None;
         }
-        Self::start(app, request, ticket, ahead_commands(method, request), 0)
+        Self::start(app, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, ahead_commands(&req.method, &req.params), 0)
     }
 
-    fn start(app: &SolveApp, request: &Value, ticket: &Ticket, commands: Vec<(String, Value)>, tries: u8) -> Option<Ahead> {
+    fn start(
+        app: &SolveApp,
+        method: &str,
+        request: &Value,
+        in_chat_turn: bool,
+        ticket: &Ticket,
+        commands: Vec<(String, Value)>,
+        tries: u8,
+    ) -> Option<Ahead> {
         let label = label(app, &commands.first()?.0);
-        let (done, kept, steps) = evaluate_ahead(app, request, ticket, commands.clone())?;
+        let (done, kept, steps) = evaluate_ahead(app, method, request, in_chat_turn, ticket, commands.clone())?;
         let (doc, revision) = (app.session.doc.clone(), app.session.revision);
         Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries })
     }
@@ -858,8 +870,8 @@ impl Ahead {
     }
 
     /// Computed again for the design as it is now, off the window thread.
-    pub(crate) fn restart(&self, app: &SolveApp, request: &Value, ticket: &Ticket) -> Option<Ahead> {
-        let again = Self::start(app, request, ticket, self.commands.clone(), self.tries + 1)?;
+    pub(crate) fn restart(&self, app: &SolveApp, method: &str, request: &Value, in_chat_turn: bool, ticket: &Ticket) -> Option<Ahead> {
+        let again = Self::start(app, method, request, in_chat_turn, ticket, self.commands.clone(), self.tries + 1)?;
         ticket.computing(false);
         Some(Ahead { started: self.started, ..again })
     }
@@ -1063,7 +1075,7 @@ impl SolveApp {
                 }
                 return None;
             }
-            let scope = match crate::control::request_scope(self, &req.params) {
+            let scope = match crate::control::request_scope_for_control(&self.session, &req) {
                 Ok(scope) => scope,
                 Err(e) => {
                     let _ = req.reply.send(json!({"ok":false,"error":e}));
@@ -1186,7 +1198,7 @@ impl SolveApp {
     /// there: at once when it is done within the app's wait, otherwise once it is in. `None`: it
     /// is taken care of; `Some`: it runs here (no threads).
     fn answer_on_a_copy_into(&mut self, req: ControlRequest, id: &'static str, params: Value, target: JobTarget) -> Option<ControlRequest> {
-        let Ok(scope) = crate::control::request_scope(self, &req.params) else { return Some(req) };
+        let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
@@ -1964,7 +1976,7 @@ fn answer_on_a_copy_for(
     apply_off_thread: Option<std::time::Duration>,
     #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
 ) -> Option<ControlRequest> {
-    let Ok(scope) = crate::control::request_scope_for_session(&slot.session, &req.params) else { return Some(req) };
+    let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
     let mut copy = if id == "drawing.scene" { slot.session.scratch_as_shown() } else { slot.session.scratch() };
     if let Some(level) = level {
@@ -2036,7 +2048,7 @@ fn offload_background_chat_control(
             slot.jobs.chat_jobs.held.push_back(req);
             return None;
         }
-        let scope = match crate::control::request_scope_for_session(&slot.session, &req.params) {
+        let scope = match crate::control::request_scope_for_control(&slot.session, &req) {
             Ok(scope) => scope,
             Err(e) => {
                 let _ = req.reply.send(json!({"ok": false, "error": e}));

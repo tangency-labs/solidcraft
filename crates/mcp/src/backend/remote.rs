@@ -136,6 +136,9 @@ impl Remote {
             if !scope.design_roots().is_empty() {
                 o.insert("design_folders".into(), json!(scope.design_roots().iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>()));
             }
+            if scope.follows_open_design() {
+                o.insert("allow_open_design".into(), json!(true));
+            }
         }
         params
     }
