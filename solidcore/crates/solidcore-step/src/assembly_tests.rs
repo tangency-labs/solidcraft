@@ -1847,7 +1847,7 @@ fn a_grooved_cone_with_apex_cap_and_band_in_one_face_splits_and_closes() {
     assert_eq!(solid.brep.faces.len(), 6, "5 input faces become 6 after splitting the cone into cap + band");
     // Volume = cone(0..4) + cylinder(r=2, h=2) + frustum(r=6..10, h=4).
     let pi = std::f64::consts::PI;
-    let expected = (pi / 3.0) * (4.0_f64.powi(3) + 4.0 * (36.0 + 60.0 + 100.0)) + pi * rg * rg * 2.0;
+    let expected = (pi / 3.0) * (64.0 + 4.0 * (36.0 + 60.0 + 100.0)) + pi * rg * rg * 2.0;
     let vol = volume(&solid);
     assert!((vol - expected).abs() <= 1e-6 * expected, "volume {vol} vs expected {expected}");
 }
@@ -1917,11 +1917,11 @@ fn invalid_multi_band_loop_layouts_are_refused() {
         let mut asm = Assembly::new(1e-6, None);
         let (e0, a0) = add_circle_edge(&mut asm, 1, 10.0, 0.0, 0.0);
         // Plane z = 5 + 0.2 * x cuts cylinder r = 10 in an ellipse with z in [3, 7].
-        let s = (1.0_f64 + 0.04).sqrt();
+        let s = det::sqrt(1.04_f64);
         let ex = [1.0 / s, 0.0, 0.2 / s];
         let ey = [0.0, 1.0, 0.0];
         let v_ell = asm.add_vertex([10.0, 0.0, 7.0]).unwrap();
-        let ell = BCurve::Ellipse { frame: Frame { origin: [0.0, 0.0, 5.0], x_axis: ex, y_axis: ey }, major: 10.0 * s, minor: 10.0 };
+        let ell = BCurve::Ellipse { frame: Frame { origin: [0.0, 0.0, 5.0], x_axis: ex, y_axis: ey }, radii: [10.0 * s, 10.0] };
         let (e1, a1) = asm.add_edge(2, ell, [0.0, std::f64::consts::TAU], [v_ell, v_ell]).unwrap();
         let (e2, a2) = add_circle_edge(&mut asm, 3, 10.0, 6.0, 0.0);
         let (e3, a3) = add_circle_edge(&mut asm, 4, 10.0, 10.0, 0.0);
