@@ -15,7 +15,7 @@
 //! `Sil` runs `CreateSilhouetteCurves` on an unwrapped B-spline or plane (translated first
 //! by `Transform` when asked) and records every 3D and UV curve in full; the
 //! `upstream_sil_adv.json` fixtures are the `prog_test` `my_test_sil_adv` faces
-//! (`harness/fixturegen/sil_adv.py`), and `silNNNN` cases come from their own seed stream.
+//! (`fixtures/surface.surface_p1/upstream_sil_adv.py`), and `silNNNN` cases come from their own seed stream.
 //!
 //! `DomCont` calls `GetDomainWithContinuity` (UB-83: upstream reads a null cache unless
 //! one was made first; the port's reads none). `history` runs real calls before it: the
@@ -25,7 +25,7 @@
 //! those histories, half of them at points off the surface domain, where the end-knot
 //! discontinuities clamp the domain. Upstream's answer there depends on the history (its
 //! arrays are empty until the tree is built); the port's must not, so every
-//! `domhistNNNN` expectation is the answer without history (`plan/findings/`, "surface
+//! `domhistNNNN` expectation is the answer without history (finding "surface
 //! cache history"); the harness checks it on every run: a case with history also queries
 //! a fresh surface without history and fails on any difference. The `history` values
 //! (their meaning changed with #20054; before, they seeded the modelled tree state):
@@ -1213,7 +1213,7 @@ fn gen_sil(rng: &mut Rng) -> Result<Inputs, HarnessError> {
     let d = surf_domain(&surf)?;
     let size = surf_size(&surf)?;
     // tiny surfaces split their surface cache past MAX_SUBDIVISION_NODES on the Rust side
-    // (an InvalidInput where upstream subdivides on; plan/findings.md, surface.surface_cache_p3)
+    // (an InvalidInput where upstream subdivides on; finding surface.surface_cache_p3)
     if size < 1e-2 {
         return Err(harness("sil: surface too small for the Rust subdivision bound"));
     }
@@ -1273,7 +1273,7 @@ pub const DOM_HIST_CASES: usize = 96;
 fn gen_dom_hist(rng: &mut Rng) -> Result<Inputs, HarnessError> {
     let surf = gen_surf(rng);
     // tiny surfaces split their surface cache past MAX_SUBDIVISION_NODES on the Rust side
-    // (an InvalidInput where upstream subdivides on; plan/findings.md, surface.surface_cache_p3)
+    // (an InvalidInput where upstream subdivides on; finding surface.surface_cache_p3)
     if surf_size(&surf)? < 1e-2 {
         return Err(harness("domhist: surface too small for the Rust subdivision bound"));
     }

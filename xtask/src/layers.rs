@@ -61,6 +61,19 @@ pub const TABLE: &[(&str, Class)] = &[
     ("sketch", Class::Layer(1)),
     // sheet development: solidcore's (solidcore-ops' develop and query) with SolidCraft's wording of its refusals
     ("develop", Class::Layer(1)),
+    // feature maths that left solidcore, one crate a feature area: below the kernel adapter, whose interface families call them
+    ("features-cam", Class::Layer(1)),
+    ("features-cell-grid", Class::Layer(1)),
+    ("features-drawing", Class::Layer(1)),
+    ("features-fabrication", Class::Layer(1)),
+    ("features-frames", Class::Layer(1)),
+    ("features-holes", Class::Layer(1)),
+    ("features-shaft-spline", Class::Layer(1)),
+    ("mesh-fit", Class::Layer(1)),
+    // emboss, lip and dome: built through the kernel adapter, so above it in the same layer
+    ("features-plastic", Class::Layer(1)),
+    // weld beads and weld symbol marks: geom draws the mark, so the crate sits with it
+    ("features-weld", Class::Layer(0)),
     // the B-rep kernel, solidcore (the Rust port of NVIDIA's SMLib, ADR 0002); only the kernel uses it
     ("smlib", Class::Layer(1)),
     // STEP (ISO 10303) exchange structure and geometry, no modelling backend
@@ -138,7 +151,10 @@ pub const TABLE: &[(&str, Class)] = &[
 /// server's tests draw screenshots with them. The kernel reads and writes STEP through `step`.
 /// Sketch and sheet development reach solidcore's services through the kernel, its adapter. The
 /// exchange snapshot reads designs and meshes bodies through io. io reads the CAD formats cadmpeg
-/// decodes through `crates/cadmpeg` (RFC 0021).
+/// decodes through `crates/cadmpeg` (RFC 0021). The feature crates: geom draws the weld symbol mark;
+/// the kernel adapter's interface families call the feature crates below it; emboss, lip and dome
+/// build through the adapter and sheet development; machinability reads hole stacks and the
+/// round-face seat a frame's conversions.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel-services", "geom"],
     &["gpu", "ui-egui"],
@@ -149,6 +165,18 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "develop"],
     &["io", "exchange"],
     &["cadmpeg", "io"],
+    &["features-weld", "geom"],
+    &["features-cell-grid", "kernel"],
+    &["features-drawing", "kernel"],
+    &["features-fabrication", "kernel"],
+    &["features-frames", "kernel"],
+    &["features-holes", "kernel"],
+    &["features-shaft-spline", "kernel"],
+    &["mesh-fit", "kernel"],
+    &["features-holes", "features-fabrication"],
+    &["features-frames", "features-shaft-spline"],
+    &["kernel", "features-plastic"],
+    &["develop", "features-plastic"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
@@ -544,7 +572,7 @@ pub fn read_public(root: &std::path::Path) -> Result<String, String> {
 /// Package names that are solidcore's, whichever way they come in. Anything else from
 /// tangency-labs/solidcore is caught by its source (`Dep::from_solidcore`).
 pub fn is_solidcore_name(name: &str) -> bool {
-    name == "solidcore" || name.starts_with("solidcore-") || name == "ssi" || name.starts_with("step-") || name == "nurbs-grid-mesh"
+    name == "solidcore" || name.starts_with("solidcore-") || name.starts_with("step-")
 }
 
 /// The seam rule: SolidCraft crosses into solidcore only through the public crates ([`SEAM_PUBLIC`]). Every other
@@ -1127,7 +1155,7 @@ mod tests {
             assert!(e[0].contains("crates/smlib") && e[0].contains("`solidcore`"), "{}", e[0]);
             assert!(e[0].contains("call solidcore-ops or solidcore-tess instead (solidcore docs/layers.md") && e[0].contains("solidcore_ops::Order"));
         }
-        for dep in ["solidcore-convert", "solidcore-ssi", "ssi", "step-import", "step-reader", "nurbs-grid-mesh"] {
+        for dep in ["solidcore-convert", "solidcore-ssi", "solidcore-ssi-core", "step-import", "step-reader"] {
             assert_eq!(seam_check(&[seam_crate(dep, Normal, false)], "", PUB).len(), 1, "{dep}");
         }
         // a solidcore crate with a name this list does not know, found by where it comes from

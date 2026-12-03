@@ -18,22 +18,13 @@ crates/doc/src/config_certificates.rs:lineage_frame cross,dot,normalized
 crates/doc/src/config_certificates.rs:same_oriented_plane dot
 crates/doc/src/config_certificates.rs:split_on_purpose dot
 crates/doc/src/config_styles.rs:Document::configuration_face_indices dot,normalized
-crates/doc/src/construct.rs:as_circle cross,dot,normalized
-crates/doc/src/construct.rs:as_line normalized
 crates/doc/src/construct.rs:closest_point_on_polyline dot
-crates/doc/src/construct.rs:edge_circle dot
 crates/doc/src/construct.rs:edge_point_at_pick dot,normalized
 crates/doc/src/construct.rs:face_axis_ends cross,dot
-crates/doc/src/construct.rs:facing cross,dot,normalized
 crates/doc/src/construct.rs:lies_on_mesh closest_on_triangle
-crates/doc/src/construct.rs:line_line dot
-crates/doc/src/construct.rs:line_plane dot
 crates/doc/src/construct.rs:plane dot
-crates/doc/src/construct.rs:plane_plane cross,dot,normalized
-crates/doc/src/construct.rs:resolve_axis normalized
 crates/doc/src/construct.rs:resolve_geo_plane cross,dot,normalized
 crates/doc/src/construct.rs:straight_direction normalized
-crates/doc/src/construct.rs:surface_normal dot,normalized
 crates/doc/src/document.rs:AlignFrame::resolve normalized
 crates/doc/src/document.rs:Document::resolve_plane_in cross,dot,normalized
 crates/doc/src/document.rs:MeshData::eq triangles
@@ -52,6 +43,8 @@ crates/doc/src/drawing/dimension.rs:Lookup::on_plane normalized
 crates/doc/src/drawing/dimension.rs:OnCylinder::covers atan2,cross,dot
 crates/doc/src/drawing/dimension.rs:OnCylinder::ends dot
 crates/doc/src/drawing/dimension.rs:OnPlane::ends cross,dot
+crates/doc/src/drawing/dimension.rs:as_circle cross,dot,normalized
+crates/doc/src/drawing/dimension.rs:as_line normalized
 crates/doc/src/drawing/dimension.rs:check_direction normalized
 crates/doc/src/drawing/dimension.rs:face_corners triangles
 crates/doc/src/drawing/dimension.rs:one_circle dot
@@ -242,6 +235,7 @@ crates/doc/src/joints_reach.rs:Quat::to_zyz atan2,hypot
 crates/doc/src/joints_reach.rs:ball_turn_between atan2
 crates/doc/src/lineage.rs:order_legacy_family closest_on_triangle,triangles
 crates/doc/src/name_lookup.rs:face_triangles triangles
+crates/doc/src/name_lookup.rs:hole_entry_face dot
 crates/doc/src/name_lookup.rs:incircle cross
 crates/doc/src/name_lookup.rs:nearest_on_face triangles
 crates/doc/src/naming.rs:FaceIndex::new triangles
@@ -926,38 +920,12 @@ crates/kernel/src/continuity.rs:across cross
 crates/kernel/src/continuity.rs:station dot,normalized
 crates/kernel/src/curvature_comb.rs:iso_comb cross,dot,normalized
 crates/kernel/src/delete_face.rs:close cross,dot
-crates/kernel/src/delete_face.rs:heal_selection cross,dot
 crates/kernel/src/draft_corners.rs:carrier normalized
 crates/kernel/src/draft_corners.rs:continued cross,dot
 crates/kernel/src/draft_corners.rs:draft_corners atan2,cross,dot
 crates/kernel/src/draft_corners.rs:right normalized
 crates/kernel/src/draft_corners.rs:run atan2,cross,dot
 crates/kernel/src/draft_corners.rs:tangent cross,dot,normalized
-crates/kernel/src/emboss.rs:OnForm::of atan2,cross,dot,normalized
-crates/kernel/src/emboss.rs:OnForm::on atan2,dot
-crates/kernel/src/emboss.rs:Wrap::exact_piece cross,dot,normalized (emboss wrap: wrapped_loop's flat side wall moved out unchanged, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss.rs:Wrap::fitted dot
-crates/kernel/src/emboss.rs:complete_wall dot
-crates/kernel/src/emboss.rs:cylinder_emboss_anchor dot,normalized
-crates/kernel/src/emboss.rs:emboss_anchor dot,normalized
-crates/kernel/src/emboss.rs:emboss_impl atan2,cross,dot
-crates/kernel/src/emboss.rs:emboss_project_face cross,dot,normalized
-crates/kernel/src/emboss.rs:face_axial_bounds dot,hypot
-crates/kernel/src/emboss.rs:infer_cylinder_emboss dot
-crates/kernel/src/emboss.rs:newell cross,normalized
-crates/kernel/src/emboss.rs:on_wall atan2,dot
-crates/kernel/src/emboss.rs:profile_interval_overlaps dot
-crates/kernel/src/emboss.rs:rectangular_wall cross,dot
-crates/kernel/src/emboss.rs:span dot
-crates/kernel/src/emboss.rs:validate_profiles cross
-crates/kernel/src/emboss.rs:wall_angles cross,dot
-crates/kernel/src/emboss.rs:wall_sector dot
-crates/kernel/src/emboss/chain.rs:Chain::build cross,dot (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss/chain.rs:Chain::coords dot (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss/chain.rs:Chain::flat_piece cross,dot,normalized (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss/chain.rs:Chain::outline dot (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss/flat.rs:line_ends dot,normalized (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss/flat.rs:tangent_flats dot,normalized (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
 crates/kernel/src/face_flux.rs:face_flux cross,dot
 crates/kernel/src/fair.rs:Net::fair solve
 crates/kernel/src/fill.rs:Beside::across cross,normalized
@@ -974,13 +942,6 @@ crates/kernel/src/helix.rs:sweep_helix_mesh normalized,triangles
 crates/kernel/src/iges_in.rs:Tr::arc atan2
 crates/kernel/src/iges_in.rs:Tr::curve_parts atan2
 crates/kernel/src/iso.rs:iso_record cross
-crates/kernel/src/lip.rs:Piece::at cross
-crates/kernel/src/lip.rs:face_at cross,dot,normalized,triangles
-crates/kernel/src/lip.rs:piece_edge cross,normalized
-crates/kernel/src/lip.rs:pieces cross,dot
-crates/kernel/src/lip.rs:raise_band cross
-crates/kernel/src/lip.rs:turn dot
-crates/kernel/src/lip.rs:wall cross,normalized
 crates/kernel/src/loft_blend.rs:Blend::new normalized
 crates/kernel/src/loft_blend.rs:Blend::shape normalized
 crates/kernel/src/loft_blend.rs:section_frames cross,dot,normalized
@@ -1206,7 +1167,6 @@ crates/ui-egui/src/dialogs.rs:face_sel_on triangles
 crates/ui-egui/src/dialogs.rs:facing dot
 crates/ui-egui/src/dialogs.rs:feature_of_face triangles
 crates/ui-egui/src/dialogs.rs:flip_toward_viewer dot
-crates/ui-egui/src/dialogs.rs:for_feature dot
 crates/ui-egui/src/dialogs.rs:is_straight_edge cross,normalized
 crates/ui-egui/src/dialogs.rs:near_plane dot
 crates/ui-egui/src/dialogs.rs:object_target dot
