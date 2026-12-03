@@ -1624,7 +1624,9 @@ pub mod install;
 #[cfg(test)]
 mod install_tests;
 // The updater's behaviour, in a build that has it: the store build (`mas`) leaves it out.
-#[cfg(all(test, not(feature = "mas")))]
+// (Two attributes: clippy counts a module as tests only under a plain `cfg(test)`.)
+#[cfg(test)]
+#[cfg(not(feature = "mas"))]
 mod tests;
 // What the store build leaves out, and that every other build keeps it.
 #[cfg(test)]
