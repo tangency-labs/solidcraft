@@ -6812,6 +6812,30 @@ fn countersunk_block(base: f64) -> Body {
     )
 }
 
+/// [`countersunk_block`] with the cone cut turned `turn` degrees about the hole's axis before
+/// it is cut: the same body, the cone's seam at another angle than the cylinders'.
+#[allow(clippy::disallowed_methods)] // the turn places the test body, not ops geometry
+fn countersunk_block_turned(base: f64, turn: f64) -> Body {
+    let cut = |a: Body, tool: Body| {
+        crate::boolean::boolean(a, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let b = make_box([-20.0, -15.0, -3.0], [40.0, 30.0, 16.0]).unwrap();
+    let b = cut(b, make_cylinder([0.0, 0.0, -5.0], 2.0, 20.0).unwrap());
+    let b = cut(b, make_cylinder([0.0, 0.0, -3.0], 4.0, 4.5).unwrap());
+    let cone = crate::make_cone([0.0, 0.0, 1.5], base, 2.0, 2.0).unwrap();
+    let (s, c) = det::sin_cos(turn.to_radians());
+    cone.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    cut(b, cone)
+}
+
 /// The countersunk block's volume: the block less the hole, the well beside the hole and
 /// the frustum beside the hole, `19200 - 16 pi 4 - 4.5 pi (16 - 4) - (2 pi (R² + 2R + 4) / 3 - 8 pi)`.
 fn countersunk_volume(base: f64) -> f64 {
@@ -6859,7 +6883,10 @@ fn a_countersinks_cone_moves_into_the_material_over_the_well() {
 /// refused as unsound, though the well's wall is still a band 4.5 - δ√2 high, 0.26 at 3 and
 /// 0.0027 at 3.18 (#21188).
 /// Moved 3.5, past the foot, the well's wall between the cone and the block's underside
-/// closes at 4.5 / √2 and is refused, naming it.
+/// closes at 4.5 / √2 and is left out (#19904): the cone meets the underside z = -3 directly,
+/// at r = R = 8.5 - δ√2 = 3.55, and the hole at z = 3.5 - δ√2, so it is a frustum from R down
+/// to 2 over its height R - 2 (45°): `19200 - 64 pi - (pi (R - 2) / 3 (R² + 2R + 4) - 4 pi (R - 2))`,
+/// one face (the well's) fewer.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_countersinks_cone_moves_off_the_material_past_its_apex_over_the_hole() {
@@ -6892,68 +6919,95 @@ fn a_countersinks_cone_moves_off_the_material_past_its_apex_over_the_hole() {
         b.check_solid().unwrap();
     }
     // past the well's foot the well's wall, between the cone and the block's underside,
-    // closes: refused before anything changes, naming the well and 4.5 / √2
+    // closes at 4.5 / √2 and is left out: the cone breaks out through the underside
     let b = countersunk_block(4.0);
     let o = order(&b);
+    let faces = o.faces.len();
     let cone = countersink_cone(&b, &o, 4.0);
-    let well = through(&b, &o, [0.0, 4.0, 0.0]);
-    match offset_faces(&b, &o, &[cone], 3.5) {
-        Err(Error::OffsetRefused {
-            face: named,
-            why: crate::OffsetRefusal::FaceCloses { largest },
-        }) => {
-            assert_eq!(named, Some(well));
-            let room = 4.5 / 2.0_f64.sqrt();
-            assert!((largest - room).abs() < 1e-9, "{largest} vs {room}");
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(rel(volume(&b), countersunk_volume(4.0)) < 1e-12);
+    let delta = 3.5;
+    offset_faces(&b, &o, &[cone], delta).unwrap();
+    let r = 8.5 - delta * 2.0_f64.sqrt();
+    let h = r - 2.0;
+    let expected = 19200.0 - 64.0 * PI - (PI * h / 3.0 * (r * r + 2.0 * r + 4.0) - 4.0 * PI * h);
+    assert!(
+        rel(volume(&b), expected) < 1e-9,
+        "{} vs {expected}",
+        volume(&b)
+    );
+    b.check_solid().unwrap();
+    assert_eq!(order(&b).faces.len(), faces - 1);
 }
 
 /// With the cone's base r 3.99 a ring 0.01 wide lies at z = 1.5 between the cone (semi-angle
-/// θ, tan θ = 1.99 / 2) and the well r 4 (#19904). Moved into the material by δ, the cone meets
-/// the ring's plane at r = 3.99 + δ / cos θ: the ring closes at δ = 0.01 cos θ, and moved 2
-/// the cone meets that plane at r 6.81, past the well, where keeping the ring would turn it
-/// inside out. The move is refused before anything changes, naming the ring and 0.01 cos θ
-/// (it was refused late, as a body that fails its check). Moved the other way the cone meets
+/// θ, tan θ = 1.99 / 2) and the well r 4 (#19904). Moved off the material by δ the cone meets
 /// the hole r 2 at z = 3.5 - δ / sin θ and the ring's plane at r = 3.99 - δ / cos θ: the cone
-/// itself closes at δ = 2 sin θ, so +2 is refused naming the cone and 2 sin θ (it was refused
-/// for a reach with no certified bound). Moved +4 the same: the cone closes at the same
-/// 2 sin θ, at r 2, though by the end of the move its crossing with the ring's plane,
+/// itself closes at δ = 2 sin θ = 1.99 cos θ, so +2 is refused naming the cone and 2 sin θ: past
+/// it there is no face left to move. Moved +4 the same: the cone closes at the same 2 sin θ, at
+/// r 2, though by the end of the move its crossing with the ring's plane,
 /// r = 3.99 - 4 / cos θ = -1.65, has passed the axis.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-fn a_ring_beside_a_countersinks_cone_that_the_move_closes_is_refused_naming_it() {
+fn a_ringed_countersinks_cone_moved_past_its_own_closing_is_refused_naming_it() {
     all_fixes();
     let side = (1.99_f64 * 1.99 + 4.0).sqrt();
-    let (sin, cos) = (1.99 / side, 2.0 / side);
-    for (distance, closes, largest) in [
-        (-2.0, "ring", 0.01 * cos),
-        (2.0, "cone", 2.0 * sin),
-        (4.0, "cone", 2.0 * sin),
-    ] {
+    let sin = 1.99 / side;
+    for distance in [2.0, 4.0] {
         let b = countersunk_block(3.99);
         let o = order(&b);
         let cone = countersink_cone(&b, &o, 3.99);
-        let ring = through(&b, &o, [0.0, 3.995, 1.5]);
         let before = volume(&b);
         assert!(rel(before, countersunk_volume(3.99)) < 1e-12);
-        let face = if closes == "ring" { ring } else { cone };
         match offset_faces(&b, &o, &[cone], distance) {
             Err(Error::OffsetRefused {
                 face: named,
                 why: crate::OffsetRefusal::FaceCloses { largest: room },
             }) => {
-                assert_eq!(named, Some(face), "{closes}");
+                assert_eq!(named, Some(cone), "{distance}");
                 assert!(
-                    (room - largest).abs() < 1e-9,
-                    "{closes}: {room} vs {largest}"
+                    (room - 2.0 * sin).abs() < 1e-9,
+                    "{distance}: {room} vs {}",
+                    2.0 * sin
                 );
             }
-            other => panic!("{closes}: {other:?}"),
+            other => panic!("{distance}: {other:?}"),
         }
         assert!(rel(volume(&b), before) < 1e-12);
+    }
+}
+
+/// The ringed countersink's cone moved δ into the material past 0.01 cos θ, where the ring
+/// between it and the well closes (#19904): the ring is left out and the cone meets the well's
+/// wall directly, as a countersink without a ring does. The moved cone
+/// `r = 3.99 + δ / cos θ - tan θ (z - 1.5)` meets the well r 4 at
+/// `z_m = 1.5 + (δ / cos θ - 0.01) / tan θ` and the hole r 2 a height `2 / tan θ` above, so
+/// the block loses the hole, the annulus r 2 to 4 up to `z_m` and the frustum r 4 to 2 above it
+/// less its core: `19200 - 64 pi - 12 pi (z_m + 3) - (16 / 3) pi (2 / tan θ)`, one face (the
+/// ring) fewer. Before, every move past 0.01 cos θ = 0.0071 was refused naming the ring.
+/// The same with the cone cut turned 35° about the axis, so its seam meets the ring at
+/// another angle than the well's seam does (as SolidCraft's own countersink cut leaves them):
+/// the ring's two edges have their vertices at different angles, and the edge where the cone
+/// meets the well runs between both seams.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_ring_beside_a_countersinks_cone_that_the_move_closes_is_left_out() {
+    all_fixes();
+    let side = (1.99_f64 * 1.99 + 4.0).sqrt();
+    let (cos, tan) = (2.0 / side, 1.99 / 2.0);
+    for (delta, turn) in [(0.5, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 35.0), (1.0, 35.0)] {
+        let b = countersunk_block_turned(3.99, turn);
+        let o = order(&b);
+        let faces = o.faces.len();
+        let cone = countersink_cone(&b, &o, 3.99);
+        offset_faces(&b, &o, &[cone], -delta).unwrap();
+        let z_m = 1.5 + (delta / cos - 0.01) / tan;
+        let expected = 19200.0 - 64.0 * PI - 12.0 * PI * (z_m + 3.0) - 16.0 / 3.0 * PI * 2.0 / tan;
+        assert!(
+            rel(volume(&b), expected) < 1e-9,
+            "{delta}, {turn}°: {} vs {expected}",
+            volume(&b)
+        );
+        b.check_solid().unwrap();
+        assert_eq!(order(&b).faces.len(), faces - 1, "{delta}, {turn}°");
     }
 }
 
@@ -7846,6 +7900,180 @@ fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
         lo < got && got < hi,
         "volume {got:.4} outside [{lo:.4}, {hi:.4}] (sharp tee shelled {sharp:.4})"
     );
+}
+
+/// A block `size` with a slot `width` wide cut through it from top to bottom, from `slot`
+/// (its low corner in x and y) out through the block's far side in y, and the top edge of
+/// one of the slot's walls, through `edge`, chamfered by `chamfer`.
+fn slotted_block_with_a_chamfer(
+    size: [f64; 3],
+    slot: [f64; 2],
+    width: f64,
+    edge: [f64; 3],
+    chamfer: f64,
+) -> Body {
+    let cut = make_box(
+        [slot[0], slot[1], -1.0],
+        [width, size[1] - slot[1] + 1.0, size[2] + 2.0],
+    )
+    .unwrap();
+    let b = crate::boolean::boolean(
+        make_box([0.0; 3], size).unwrap(),
+        cut,
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let picked = [edge_at(&b, edge)];
+    blend(
+        &b,
+        Blend::Chamfer,
+        &picked,
+        &[chamfer],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    b
+}
+
+/// solidcraft#17130: an inward shell thicker than a small chamfer can survive. A chamfer of
+/// c between two faces at a right angle is c √2 wide and its inset narrows by 2 t tan 22.5°,
+/// so it closes at t = c √2 / (2 tan 22.5°) = c / (2 - √2), 0.854 for c = 0.5. Past that the
+/// chamfer has no inset: the wall's and the top's insets meet in a sharp edge and the cavity
+/// is the unchamfered body's. The outside keeps the chamfer, a prism of c² / 2 by its length.
+///
+/// First body: 37.5 x 37.5 x 7.5 with a slot 10 wide from (12.5, 20), 17.5 long, the top edge
+/// of its wall x = 22.5 chamfered 0.5; open at the bottom. Its volume is
+/// (37.5² - 10 17.5) 7.5 - 0.125 17.5 = 9232.1875, and the cavity at a wall of t is the
+/// profile inset by t, (37.5 - 2t)² - (10 + 2t) 17.5, times 7.5 - t: 4824.875 at 2 and
+/// 6826.625 at 1.
+///
+/// Second body: 20 x 40 x 15 with a slot 7.5 wide from (5, 20), 20 long, the top edge of its
+/// wall x = 5 chamfered 0.5; open at the side x = 20. Its volume is
+/// (20 40 - 7.5 20) 15 - 0.125 20 = 9747.5, and the cavity at t is
+/// ((20 - t)(40 - 2t) - (7.5 + 2t) 20)(15 - 2t): 4598 at 2 and 6916 at 1.
+///
+/// Either shell has the outside's 11 faces, 27 edges and 18 vertices and a cavity of 9 faces
+/// (7 or 8 walls, a floor or none, a ceiling) with 24 edges and 16 vertices: an eight-sided
+/// prism, of which one face is the opening.
+#[test]
+fn a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity() {
+    all_fixes();
+    for (t, first, second) in [(2.0, 4824.875, 4598.0), (1.0, 6826.625, 6916.0)] {
+        let b = slotted_block_with_a_chamfer(
+            [37.5, 37.5, 7.5],
+            [12.5, 20.0],
+            10.0,
+            [22.5, 28.75, 7.5],
+            0.5,
+        );
+        assert!(rel(volume(&b), 9232.1875) < 1e-12, "{}", volume(&b));
+        let o = order(&b);
+        let open = through(&b, &o, [17.0, 17.5, 0.0]);
+        shell(&b, &o, &[open], -t).unwrap();
+        let want = 9232.1875 - first;
+        assert!(rel(volume(&b), want) < 1e-9, "{t}: {} {want}", volume(&b));
+        assert_eq!(b.counts().unwrap(), [20, 51, 34], "{t}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{t}");
+
+        let b = slotted_block_with_a_chamfer(
+            [20.0, 40.0, 15.0],
+            [5.0, 20.0],
+            7.5,
+            [5.0, 30.0, 15.0],
+            0.5,
+        );
+        assert!(rel(volume(&b), 9747.5) < 1e-12, "{}", volume(&b));
+        let o = order(&b);
+        let open = through(&b, &o, [20.0, 20.0, 7.5]);
+        shell(&b, &o, &[open], -t).unwrap();
+        let want = 9747.5 - second;
+        assert!(rel(volume(&b), want) < 1e-9, "{t}: {} {want}", volume(&b));
+        assert_eq!(b.counts().unwrap(), [20, 51, 34], "{t}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{t}");
+    }
+}
+
+/// solidcraft#17130, where the strips that close meet each other: the 30 x 20 x 10 block with
+/// its four top edges chamfered 0.5, shelled closed with a wall of 2. The chamfers take the
+/// frame between the top and the top inset by s, s from 0 to c:
+/// ∫ (600 - (30 - 2s)(20 - 2s)) ds = 50 c² - 4 c³ / 3. None of them has an inset, so the
+/// cavity is the plain block's, 26 x 16 x 6 with 6 faces, 12 edges and 8 vertices, inside
+/// the outside's 10 faces, 20 edges and 12 vertices.
+#[test]
+fn a_closed_shell_thicker_than_the_chamfers_round_a_top_has_a_plain_cavity() {
+    all_fixes();
+    let b = block();
+    let picked = [
+        edge_at(&b, [15.0, 0.0, 10.0]),
+        edge_at(&b, [15.0, 20.0, 10.0]),
+        edge_at(&b, [0.0, 10.0, 10.0]),
+        edge_at(&b, [30.0, 10.0, 10.0]),
+    ];
+    blend(&b, Blend::Chamfer, &picked, &[0.5], &[], Corners::Filled).unwrap();
+    let body = ABC - (50.0 * 0.25 - 4.0 * 0.125 / 3.0);
+    assert!(rel(volume(&b), body) < 1e-12, "{}", volume(&b));
+    shell(&b, &order(&b), &[], -2.0).unwrap();
+    let want = body - 26.0 * 16.0 * 6.0;
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [16, 32, 20]);
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+}
+
+/// solidcraft#17130, where the strip that closes is not the chamfer: a 10 x 30 x 10 block
+/// with both long top edges chamfered 4.5, which leaves a top 1 wide between two faces at
+/// 45° to it. Its inset narrows by 2 t tan 22.5° and closes at t = 1.207, so at a wall of 2
+/// the two chamfers' insets meet in a ridge. In section the cavity is bounded by x = 2,
+/// x = 8, z = 2 and the chamfers' insets x + z = 15.5 - 2 √2 and z - x = 5.5 - 2 √2, which
+/// leave the walls at z = 7.5 - 2 √2 and meet at x = 5, z = 10.5 - 2 √2, under the top's
+/// inset z = 8: a rectangle 6 by 5.5 - 2 √2 under a triangle 6 wide and 3 high,
+/// 42 - 12 √2, over a length of 26. The body is (100 - 4.5²) 30 = 2392.5. The cavity has 7 faces (floor, two
+/// walls, two slopes, two ends), 15 edges and 10 vertices, inside the outside's 8, 18 and 12.
+#[test]
+fn a_shell_thicker_than_a_top_between_two_chamfers_ends_in_a_ridge() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 30.0, 10.0]).unwrap();
+    let picked = [
+        edge_at(&b, [0.0, 15.0, 10.0]),
+        edge_at(&b, [10.0, 15.0, 10.0]),
+    ];
+    blend(&b, Blend::Chamfer, &picked, &[4.5], &[], Corners::Filled).unwrap();
+    assert!(rel(volume(&b), 2392.5) < 1e-12, "{}", volume(&b));
+    shell(&b, &order(&b), &[], -2.0).unwrap();
+    let want = 2392.5 - 26.0 * (42.0 - 12.0 * std::f64::consts::SQRT_2);
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [15, 33, 22]);
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+}
+
+/// solidcraft#17130, the face that must stay: a 20 x 30 x 10 block with both long sides
+/// drafted inward by atan 0.3 about its base, so the section is 20 wide at the bottom and 14
+/// at the top. The bottom lies between two faces that lean towards each other, with convex
+/// edges, but it is no chamfer of their wedge (their ridge is 33.3 above the bottom, on the
+/// far side of the body), and its inset bounds the cavity. Shelled closed by 2, the cavity's
+/// section is between z = 2 and z = 8 with half-width 10 - 0.3 z - 2 √1.09 (a side's inset
+/// moves 2 / cos of the draft across): ∫ 2 (10 - 0.3 z - 2 √1.09) dz = 102 - 24 √1.09, over
+/// a length of 26. The body is (20 + 14) / 2 · 10 · 30 = 5100. Two six-faced solids: 12
+/// faces, 24 edges, 16 vertices.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_base_between_two_sides_leaning_together_keeps_its_inset() {
+    all_fixes();
+    let b = make_box([-10.0, 0.0, 0.0], [20.0, 30.0, 10.0]).unwrap();
+    let o = order(&b);
+    let sides = [
+        through(&b, &o, [-10.0, 15.0, 5.0]),
+        through(&b, &o, [10.0, 15.0, 5.0]),
+    ];
+    let z = [0.0, 0.0, 1.0];
+    super::draft(&b, &o, &sides, [0.0; 3], z, z, 0.3_f64.atan()).unwrap();
+    assert!(rel(volume(&b), 5100.0) < 1e-9, "{}", volume(&b));
+    shell(&b, &order(&b), &[], -2.0).unwrap();
+    let want = 5100.0 - 26.0 * (102.0 - 24.0 * 1.09_f64.sqrt());
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [12, 24, 16]);
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
 /// #24852: the inset circle no longer reaches the opening. The cavity boundary is

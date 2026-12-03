@@ -183,7 +183,7 @@ job (§5.1).
 | `OffsetFailure::WallsMeetAcross` | an inset's two opposite planar walls meet: their faces are exactly twice the distance apart across material, capped by a protrusion (a square boss inset by half its width), while the body keeps a cavity; or, in an unmerged inset (the merge alone changes topology, keeping the cavity's regions), a point of an offset face is closer than the distance to an opposite planar face, so the two insets crossed (a floor under a blind hole thinner than two walls); the points tested, both ways round, are each face's interior point, its vertices and the middles of its edges cut where, seen along the normal, they meet the other face's boundary, classified on the exact trims, within a budget past which nothing is refused | the face, the distance and `largest`, half the narrowest such gap | in the extended inset but the local operation: the meeting before the faces are offset, the crossing on the built faces before the stitch | `offset_executive/p2.rs`, `refuse_meeting_planar_insets`, `refuse_crossing_planar_insets` |
 | `OffsetFailure::WallsTouch`, `LoopsCross` | an offset face's loops touch or cross | the face | per their flags | `error/offset.rs` |
 | `OffsetFailure::EdgeVanishes` | a vertex moves to or past its edge's end and the edge cannot be squeezed out | the original edge, or the face when available | during loop-gap closure | `offset_executive/step_gaps.rs` |
-| `OffsetFailure::FaceCloses` | in a local operation, a band bounded by two faces (a ring, or a cone between a ring and a hole) whose surface and its two neighbours' are planes, cylinders and cones about one axis would close: its two sides, where the meridians of the new surfaces cross, pass over each other | the face, its two neighbours and the largest move, the fraction of the move at which the edges meet times the move | before the executive, decided in closed form | `topology/brep/local_operation.rs`, `closing_band` |
+| `OffsetFailure::FaceCloses` | in a local operation, a band bounded by two faces (a ring, or a cone between a ring and a hole) whose surface and its two neighbours' are planes, cylinders and cones about one axis would close: its two sides, where the meridians of the new surfaces cross, pass over each other; a band that does not move is left out instead (§5.1), so this is a moved face that closes itself, a band whose sides do not split into matching arcs, or a second event once a band is gone | the face, its two neighbours and the largest move, the fraction of the move at which the edges meet times the move | before the executive, decided in closed form | `topology/brep/local_operation.rs`, `closing_band` |
 | `OffsetFailure::LoopGapUncertified` | the loop-gap solve could not establish a boundary within tolerance: neither the straight segment across the gap nor the face's section by a plane offset face holding both ends was proved to lie on the face (the section is not sought where the gap's input vertex is not known; a failed intersection is kept as the cause) | the original input face, when available | always | `offset_executive/step_gaps.rs` |
 
 The loop-gap search's own failures are defects, not refusals (class `stage_failed`, status `SM_ERR`): the gaps are in the offset loops the kernel built, so the input is not what fails (#21059).
@@ -340,8 +340,8 @@ S3–S5 or change the existing refusal for exactly meeting planes.
 
 The executive also takes out a face whose offset is empty because its neighbours' offsets
 overtake it (a face eliminated by the offset, one of the changes of topology a shell meets
-[6]), for one shape so far
-(`offset_executive/empty_lens.rs`): a face of one loop of two edges (a lens, such as a notch's
+[6]), for two shapes so far.
+The first (`offset_executive/empty_lens.rs`) is a face of one loop of two edges (a lens, such as a notch's
 ceiling where it breaks out through a curved wall), each edge shared with one other face, its
 two vertices of those three faces only. Its offset is bounded by the two curves its neighbours'
 offsets cut on it, which meet at the offsets of its two vertices; where neither curve's trim
@@ -351,6 +351,46 @@ faces' extensions and the region between them is empty. The lens's offset faces 
 and its two edges' offsets on the neighbours mated across it, as a collapsed round's are: the
 neighbours' offsets meet directly where the lens was, the edges between them at its two
 vertices running on into each other along one curve.
+
+The second shape is a plane strip between two plane faces, a chamfer
+(`offset_executive/eliminated_strip.rs`): a plane face of one loop of four edges, two opposite
+edges of it (its rails) convex and on two plane faces N1 and N2 that both move and are not
+parallel, the three planes parallel to one direction. Its inset is the part of its plane between
+the lines its neighbours' insets cut on it, which move towards each other at a constant rate:
+the edge event of a straight skeleton's wavefront [14]. With unit outward normals
+n = a n1 + b n2, a and b both positive (n between n1 and n2: the ridge of N1 and N2 is outside
+the strip, as for a chamfer, not on the far side of the body, as for a base between two flanks
+leaning together), the ridge N1' ∩ N2' stands
+h(d) = a n1 · (o1 − o) + b n2 · (o2 − o) − d (a + b − 1) outside the strip's inset (o, o1, o2
+points of the three planes), and the strip is eliminated where h(d) is at most the body's
+tolerance, so that the cavity passes the strip's inset by no more than that: for a chamfer of c
+between faces at a right angle, from d = c / (2 − √2). It runs in an inset that extends its
+convex edges (a shell, an inward solid offset), not in a local operation or a rounded offset.
+This is decided from the three planes before any face is offset. The strip
+then joins the collapsed faces: it gets no offset face, its rails are mated across it as a
+collapsed round's tangent edges are, and its end edges are squeezed out, so N1' and N2' meet in
+the edge they would have had without the chamfer
+(`a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity`,
+`solidcore-ops/src/offset/tests.rs`). Between parallel faces (a rib's top) there is no such
+edge, and that event is the walls meeting across the rib.
+
+The third shape is a band a local operation closes, a face between two faces whose three
+surfaces are planes, cylinders and cones about one axis (a ring between a countersink's cone and
+the well below it): in the half-plane through the axis each is a line, a moved face's line moves
+parallel to itself, and the band's length is linear in the move, so it closes at the fraction of
+the move found in closed form before the executive runs (`closing_band`,
+`topology/brep/local_operation.rs`, the same event as [14] in that section). A band that does
+not move itself is handed to the executive (`set_eliminated_bands`). Its edges on each
+neighbour are arcs of circles about the axis; each side is first split where the other has a
+vertex (each neighbour's seam meets the band at its own angle), so the arcs come in opposite
+pairs over the same angles (`band_pairs`). The band joins the collapsed faces with those arcs as
+its rails (across a rail is the opposite rail's use on the same face use, `other_band_rail`),
+none of its edges is kept, and a neighbour is extended as far as the other neighbour's new
+surface meets it across the band (`local_extension_reach_across`, `reach.rs`). The neighbours
+then meet directly, as if the band had never been there
+(`a_ring_beside_a_countersinks_cone_that_the_move_closes_is_left_out`). A moved face that closes
+itself, sides that do not come out in matching arcs, and a second event once a band is gone are
+still refused as `FaceCloses`.
 
 ### 5.2 Mitres and the reach, as they run today
 
