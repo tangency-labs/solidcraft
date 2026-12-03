@@ -1846,18 +1846,15 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ExtendResult { moved: out, sketch: info, param_warnings: Vec::new() })
 }
 
-/// Grow line `ci` past the end `aim` names, to `aim.hit`: a new line when that end is joined to
-/// other geometry or held by a constraint, otherwise the end itself moves there if the solver
-/// lets it.
+/// Grow line `ci` past the end `aim` names, to `aim.hit`. The line itself lengthens when the
+/// solver can put that end there, including when another curve shares the end or the end is
+/// coincident with another curve's point (#25534). A point that has to stay is left behind and
+/// the line takes a new end. A new line is added only when the end cannot move and nothing on
+/// the line itself explains why.
 fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
     let end = aim.end;
     let (q, cutter, stop) = (aim.hit, aim.cutter, aim.stop);
-    let neighbors: Vec<_> = sk.curves.iter().enumerate().filter(|(i, c)| *i != ci && c.spline_guide_owner().is_none() && uses(c, end)).collect();
-
-    // The end joined to other geometry stays where it is: add a line from it.
-    if !neighbors.is_empty() {
-        return add_line_extension(sk, end, q, stop, cutter);
-    }
+    let neighbors = sk.curves.iter().enumerate().any(|(i, c)| i != ci && c.spline_guide_owner().is_none() && uses(c, end));
 
     // An end that is only held on curves (a coincident to an edge) lets go of them, so the line
     // itself runs on (#25266). When the solve can't put it there, nothing is released.
@@ -1872,35 +1869,27 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
     }
 
     // An end that is fixed, or held on a point no curve uses, leaves that point where it is and
-    // the line takes a new end (#25266).
-    if held_by_a_point(sk, end) {
-        let mut detached = sk.clone();
-        let new = detached.add_point(q, None)?;
-        if let Some(line) = detached.curves.get_mut(ci) {
-            line.kind.map_points(&|p| if p == end { new } else { p });
-        }
-        // An id naming this line's own end goes on naming it: the point left behind takes the
-        // new one.
-        let named_for_line = detached
-            .points
-            .get(end)
-            .zip(detached.curves.get(ci))
-            .is_some_and(|(p, line)| p.id.strip_prefix(line.id.as_str()).is_some_and(|role| role == ".start" || role == ".end"));
-        if named_for_line {
-            let ids = detached.points.get(end).zip(detached.points.get(new)).map(|(a, b)| (a.id.clone(), b.id.clone()));
-            if let Some((own, fresh)) = ids {
-                if let Some(p) = detached.points.get_mut(end) {
-                    p.id = fresh;
-                }
-                if let Some(p) = detached.points.get_mut(new) {
-                    p.id = own;
-                }
-            }
-        }
-        if let Some(moved) = move_end(&mut detached, new, q, stop, cutter)? {
-            *sk = detached;
+    // the line takes a new end (#25266). Another curve that shares the point keeps it.
+    if held_by_a_point(sk, end)
+        && let Some(moved) = detach_line_end(sk, ci, end, q, stop, cutter)?
+    {
+        return Ok(moved);
+    }
+
+    // A corner shared with another curve, or coincident with a point that curve uses, moves
+    // when that point can come along (#25534). When it cannot, the line still takes a new end
+    // and the old point stays. A dimension on the line itself is named instead of a second line.
+    if neighbors || coincident_with_a_used_point(sk, end) {
+        if let Some(moved) = move_cluster(sk, end, q, stop, cutter)? {
             return Ok(moved);
         }
+        if let Some(moved) = detach_line_end(sk, ci, end, q, stop, cutter)? {
+            return Ok(moved);
+        }
+        if let Some(why) = constraint_on_the_line(sk, ci) {
+            return Err(bad("sketch.extend", format!("{why} holds this end, so the line cannot extend")));
+        }
+        return add_line_extension(sk, end, q, stop, cutter);
     }
 
     // An end held by a constraint, or lying on a circle or arc, stays where it is too: the
@@ -1927,6 +1916,106 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
         Some(moved) => Ok(moved),
         None => add_line_extension(sk, end, q, stop, cutter),
     }
+}
+
+/// Give line `ci` a new end at `q` and leave `end` where it is, with whatever holds it and
+/// whichever other curves use it. `None` when the line itself cannot reach `q`.
+fn detach_line_end(sk: &mut Sketch, ci: usize, end: usize, q: Vec2, stop: Option<usize>, cutter: Option<usize>) -> Result<Option<String>> {
+    let mut detached = sk.clone();
+    let new = detached.add_point(q, None)?;
+    if let Some(line) = detached.curves.get_mut(ci) {
+        line.kind.map_points(&|p| if p == end { new } else { p });
+    }
+    // An id naming this line's own end goes on naming it: the point left behind takes the new one.
+    let named_for_line = detached
+        .points
+        .get(end)
+        .zip(detached.curves.get(ci))
+        .is_some_and(|(p, line)| p.id.strip_prefix(line.id.as_str()).is_some_and(|role| role == ".start" || role == ".end"));
+    if named_for_line {
+        let ids = detached.points.get(end).zip(detached.points.get(new)).map(|(a, b)| (a.id.clone(), b.id.clone()));
+        if let Some((own, fresh)) = ids {
+            if let Some(p) = detached.points.get_mut(end) {
+                p.id = fresh;
+            }
+            if let Some(p) = detached.points.get_mut(new) {
+                p.id = own;
+            }
+        }
+    }
+    if let Some(moved) = move_end(&mut detached, new, q, stop, cutter)? {
+        *sk = detached;
+        return Ok(Some(moved));
+    }
+    Ok(None)
+}
+
+/// Whether `end` is coincident with a point that some curve uses. That point can move with the
+/// end when its own constraints allow it.
+fn coincident_with_a_used_point(sk: &Sketch, end: usize) -> bool {
+    let roots = coincident_points(sk);
+    let Some(mine) = roots.get(end).copied() else { return false };
+    roots.iter().enumerate().any(|(i, root)| *root == mine && i != end && sk.curves.iter().any(|c| uses(c, i)))
+}
+
+/// Move `end` and every point coincident with it to `q`. Other points stay. `None` when the
+/// solver cannot put the end there.
+fn move_cluster(sk: &mut Sketch, end: usize, q: Vec2, stop: Option<usize>, cutter: Option<usize>) -> Result<Option<String>> {
+    let roots = coincident_points(sk);
+    let mine = roots.get(end).copied().unwrap_or(end);
+    let cluster: Vec<usize> = roots.iter().enumerate().filter(|(_, root)| **root == mine).map(|(i, _)| i).collect();
+    // A fixed, linked or pierced point in the cluster has to stay. Moving the whole cluster
+    // would carry it along, because a locked point is a constant at wherever it sits when the
+    // solve starts. Leave every point, and the caller gives the line a new end (#25534).
+    let locked = sk.locked_points();
+    if cluster.iter().any(|i| locked.get(*i).copied().unwrap_or(false)) {
+        return Ok(None);
+    }
+    let mut attempt = sk.clone();
+    for i in &cluster {
+        if let Some(pt) = attempt.points.get_mut(*i) {
+            pt.pos = q;
+        }
+    }
+    if let Some(stop) = stop {
+        if !cluster.contains(&stop) {
+            add_c(&mut attempt, ConstraintKind::Coincident { p: end, q: stop })?;
+        }
+    } else if let Some(cutter) = cutter {
+        pin(&mut attempt, end, cutter)?;
+    }
+    let before = sk.points.iter().map(|p| p.pos).collect::<Vec<_>>();
+    let hold = solidcraft_sketch::Hold {
+        points: (0..attempt.points.len()).filter(|i| !cluster.contains(i)).collect(),
+        radii: (0..attempt.curves.len()).collect(),
+    };
+    let moved = solidcraft_sketch::solve_with(&mut attempt, &hold, None, solidcraft_sketch::Analysis::StatusOnly, None).ok()
+        && attempt.point(end).is_some_and(|point| point.dist(q) <= TOL)
+        && attempt.points.iter().enumerate().all(|(i, point)| cluster.contains(&i) || before.get(i).is_some_and(|was| point.pos.dist(*was) <= TOL));
+    if moved {
+        *sk = attempt;
+        return Ok(Some(sk.points.get(end).map(|x| x.id.clone()).unwrap_or_default()));
+    }
+    Ok(None)
+}
+
+/// A constraint on line `ci` that stops the line itself from lengthening, in words a person
+/// can read. A constraint that only holds the old point is left out: the line can leave that
+/// point behind.
+fn constraint_on_the_line(sk: &Sketch, ci: usize) -> Option<&'static str> {
+    for c in &sk.constraints {
+        let phrase = match c.kind {
+            ConstraintKind::Length { l, .. } if l == ci => Some("a length dimension"),
+            ConstraintKind::Equal { a, b } if a == ci || b == ci => Some("an Equal constraint"),
+            ConstraintKind::Midpoint { l, .. } if l == ci => Some("a Midpoint constraint"),
+            ConstraintKind::LineAngle { l, .. } if l == ci => Some("an angle dimension"),
+            _ => None,
+        };
+        if let Some(phrase) = phrase {
+            return Some(phrase);
+        }
+    }
+    None
 }
 
 /// Whether point `end` stays put for its own sake: it is fixed, or coincident with points no

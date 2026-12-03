@@ -313,6 +313,29 @@
         </enum>
       </elements>
     </policy>
+    <policy name="SavedModelCompression" class="Both" displayName="$(string.SavedModelCompression)" explainText="$(string.SavedModelCompression_Explain)" presentation="$(presentation.SavedModelCompression)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
+      <elements>
+        <enum id="SavedModelCompression" valueName="SavedModelCompression" required="true">
+          <item displayName="$(string.SavedModelCompression_fastest)">
+            <value>
+              <string>fastest</string>
+            </value>
+          </item>
+          <item displayName="$(string.SavedModelCompression_balanced)">
+            <value>
+              <string>balanced</string>
+            </value>
+          </item>
+          <item displayName="$(string.SavedModelCompression_smallest)">
+            <value>
+              <string>smallest</string>
+            </value>
+          </item>
+        </enum>
+      </elements>
+    </policy>
     <policy name="DxfOrigin" class="Both" displayName="$(string.DxfOrigin)" explainText="$(string.DxfOrigin_Explain)" presentation="$(presentation.DxfOrigin)" key="Software\Policies\SolidCraft">
       <parentCategory ref="SolidCraft" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />

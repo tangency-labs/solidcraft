@@ -1525,3 +1525,57 @@ Nothing changed in what is drawn: the sheet exported as SVG from both builds has
 
 Painting was measured too and left alone: with the views drawn, a frame of the sheet page took
 about 3 ms at any zoom.
+
+## A view drawn again: nothing prepared or projected twice for one model (2026-12-03, #25781)
+
+On the same design, changing the base view's scale still took 3.5 s after the change above: the
+view and the two projected from it were drawn from nothing. Two things were thrown away that a view
+drawn again can use:
+
+1. **The prepared bodies went once the sheet was drawn.** They now stay with the drawing, without
+   the meshes, which are most of the bytes (and without the bodies themselves past 200,000 faces;
+   what `hlr` can't draw stays known either way).
+2. **`hlr` drew each scene again.** A scene's hidden lines do not depend on the view's scale or on
+   what the view shows of them (hidden lines, tangent edges' style), only on its bodies, where they
+   stand, and the direction of sight. What `hlr` drew is kept by those (up to 400,000 lines over
+   all scenes), and a view asking for a scene again takes it.
+
+Neither helped until a third thing was fixed: on an assembly, any change to the design gives the
+model a new state, a scale change too, and everything kept was kept for the old one. What is kept
+is now carried to the new state body by body: a body the new state holds unchanged (the same
+display cell under the same name) stays prepared, and a scene stays when every body in it does.
+So a model change prepares only the bodies it changed.
+
+Changing the base view's scale between 1:4 and 1:5, three views redrawn each time, builds run in
+turn (Apple M2 Max, `profiling` builds, display on, load average 17 to 45, 6 runs each):
+
+| | main | views share (above) | this change |
+|---|---:|---:|---:|
+| scale changed, three views redrawn | 8.9 s (8.2 to 10.6) | 3.5 s (3.5 to 3.6) | 0.68 s (0.65 to 0.83) |
+
+A fresh sheet takes what it took (3.7 s in these runs for both). What a scale change still does is
+mesh the bodies drawn from their mesh at the new chord and project them.
+
+The sheets exported as SVG at 1:4, 1:2 and 1:5 after the changes have the same paths from both
+builds.
+
+## A command that reads a drawn sheet draws nothing again (2026-12-03, #25781)
+
+`drawing.export`, `drawing.print`, `drawing.scene` and `drawing.scene.hit` read a sheet by building
+it: every view was drawn again, although the window had just drawn the same views from the same
+model and kept them. On the design above, each export of the sheet the window showed took 5 s. The
+build now takes a view from the provider cache when the cache holds it as it draws now (the same
+model state, or one that shows the same, and the same view settings), and draws only the others.
+A view's job draws as the build does, so the lines are the same.
+
+The sheet with four views, drawn in the window, then read by command (Apple M2 Max, `profiling`
+builds, 2 rounds of each build in turn):
+
+| | Before | After |
+|---|---:|---:|
+| `drawing.export` to SVG (6 runs) | 5.0 s (5.0 to 5.4) | 0.05 s (0.03 to 0.06) |
+| `drawing.export` to PDF (2 runs) | 5.0 s | 0.05 s |
+| `drawing.scene` (2 runs) | 5.0 s (4.9 to 5.1) | 0.05 s |
+
+The SVG has the same paths from both builds (object ids left out, as each run makes new ones). A
+sheet no window has drawn is built as before.
