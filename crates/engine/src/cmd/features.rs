@@ -328,7 +328,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("hole")
         .key("H")
         .params(concat!(
-            "position: [x,y,z] on a face of a body (numbers, or length expressions the hole follows; a position on no face is refused: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
+            "position: [x,y,z] (numbers, or length expressions the hole follows) on a face of a body: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing; an outside position with a direction and a depth or to moves along the direction to the first face hit, and depths including cb_depth are measured from that face (the reply says how far it moved); a position on no face is otherwise refused; from_position?: bool (default false; start at position itself, measuring depths from there, with no run-on above it; give a direction, and omit to; refused when position is already on a face) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
             "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is kept: the hole removes nothing and says so; ignored with sketch points unless single); ",
@@ -1472,6 +1472,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         removed_bodies: owned(removed),
         warning,
         notice,
+        note: r.as_ref().and_then(solidcraft_doc::FeatureResult::hole_start_note),
         ms: r.map(|r| r.ms),
         param_warnings: Vec::new(),
     };
@@ -1802,6 +1803,9 @@ fn body_reachable(s: &Session, body_name: &str, path: &[u64]) -> Result<()> {
 /// (#7520): a face of another body in the same plane, a hidden one the hole leaves alone, would
 /// otherwise take the name of the face that was picked. Over every body, as before, elsewhere.
 fn hole_face_names(s: &Session, p: &Value, kind: &FeatureKind) -> Result<Vec<String>> {
+    if matches!(kind, FeatureKind::Hole { from_position: true, .. } | FeatureKind::Hole { position_in_component: true, .. }) {
+        return Ok(Vec::new());
+    }
     let st = s.model.state();
     let all = solidcraft_doc::face_point_names(&s.doc, &st, kind, s.active_component)?;
     let drilled = string_list_or_default(p, "participants");
@@ -2415,7 +2419,7 @@ pub(super) fn hole_direction_changed(s: &Session, stored: &solidcraft_doc::DirEx
 
 /// The direction `d` gives with the parameters now, each component a number without a unit;
 /// `key` names it in a refusal. One that uses no parameter is kept as numbers, normalized.
-fn dir_expr_now(s: &Session, d: solidcraft_doc::DirExpr, key: &str, cmd: &str) -> Result<(solidcraft_doc::DirExpr, Vec3)> {
+pub(super) fn dir_expr_now(s: &Session, d: solidcraft_doc::DirExpr, key: &str, cmd: &str) -> Result<(solidcraft_doc::DirExpr, Vec3)> {
     let mut now = [0.0; 3];
     for ((slot, e), axis) in now.iter_mut().zip(&d).zip(["x", "y", "z"]) {
         // A parameter added as a plain number is a length, which a direction can't take as it is.
@@ -5626,20 +5630,65 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (_, Some(x)) => x,
         (None, None) => return Err(bad(cmd, "`position` must be [x, y, z], numbers or length expressions (or give `sketch` and `points`)")),
     };
-    // A hole starts on a face: a point off every face (past a body's edge) would drill a hole
-    // nobody picked, and cutting across an edge that way is slow. Measuring from the position
-    // (#21556) lets it lie off the face, above it or inside the body: the hole still starts at the
-    // face its axis meets, `direction` saying which way it points.
-    if points.is_none() && measure_from == solidcraft_doc::HoleMeasure::EntryFace && !super::face::on_a_face(s, position) {
-        return Err(bad(
-            cmd,
-            format!("`position` [{}, {}, {}] is not on a face of a body; pick a point on the face to drill", position.x, position.y, position.z),
-        ));
+    let from_position = match p.get("from_position") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`from_position` must be a boolean"))?,
+    };
+    if from_position {
+        if p.get("to").is_some() {
+            return Err(bad(cmd, "`from_position` cannot be combined with `to`"));
+        }
+        if points.is_some() || !references.is_empty() {
+            return Err(bad(cmd, "`from_position` needs `position` without sketch points or reference edges"));
+        }
     }
-    // The bodies a pick on the placed model met (#18057): another part with a face at the same
-    // point in its own frame only (two leaves of a hinge, one turned) is not the one picked, so
-    // neither its face nor its body is taken. Read before reference edges move the position.
+    let depth = expr(p, "depth");
+    // A depth that is given but not read (a number past the range of numeric parameters, or a
+    // bad text) is never "no depth": that would drill through all, or call the position off the
+    // part.
+    if depth.is_none()
+        && let Some(given) = p.get("depth").filter(|v| !v.is_null() && !v.as_str().is_some_and(|t| t.trim().is_empty()))
+    {
+        return Err(bad(cmd, format!("`depth` {}", expr_problem(Some(given)))));
+    }
+    // Read a pick before reference edges move it. A point that has no body frame can coincide
+    // with an unrelated body's face in the definition state; look at placed geometry instead.
     let picked = if points.is_none() { picked_bodies(s, position) } else { None };
+    let can_snap = p.get("direction").is_some_and(|v| !v.is_null()) && (depth.is_some() || p.get("to").is_some());
+    let world_position = || {
+        if crate::frames::mapped() { solidcraft_doc::apply_point(&s.active_component_frame(), position) } else { position }
+    };
+    let unbound_world = if can_snap && picked.is_none() && references.is_empty() {
+        crate::frames::picked_world(position, 0).or_else(|| (at.is_some() && crate::frames::placed(s)).then(world_position))
+    } else {
+        None
+    };
+    // On a face, in the air or inside: decided on the exact faces, never the display mesh, whose
+    // reach grows with the part (a start 6 mm over a 2 m plate would count as on its top), and on
+    // the placed bodies where the position is in the world: a moved component's body is not where
+    // its definition puts it, and another component's body can be there instead.
+    let off_face = !from_position
+        && points.is_none()
+        && match unbound_world {
+            Some(world) => super::face::bodies_on_boundary(&*s.world_state()?, world).is_empty(),
+            // A pick on a placed body reaches here in that body's frame; where it was picked is
+            // the world point. A point not picked on a face is in the active component's frame.
+            None => !solidcraft_doc::on_a_face_exactly(&*s.world_state()?, crate::frames::picked_world(position, 0).unwrap_or_else(world_position)),
+        };
+    // A hole measured from its position (`measure_from`) keeps its own rule: the start is snapped
+    // onto the face its axis meets and the depths are counted from the position.
+    let position_in_component = from_position
+        || (measure_from == solidcraft_doc::HoleMeasure::EntryFace && points.is_none() && picked.is_none() && (off_face || unbound_world.is_some()));
+    let no_face = || {
+        bad(cmd, format!("`position` [{}, {}, {}] is not on a face of a body; pick a point on the face to drill", position.x, position.y, position.z))
+    };
+    // A pick off the part with the legacy implicit through-all extent remains a refusal.
+    // With an explicit extent and direction, evaluation can trace the axis to the first face. A
+    // hole measured from its position (`measure_from`) may lie off the face, above it or inside
+    // the body: it still starts at the face its axis meets, `direction` saying which way.
+    if off_face && !can_snap && measure_from == solidcraft_doc::HoleMeasure::EntryFace {
+        return Err(no_face());
+    }
     // Ordinary sketch-point holes use the sketch normal and ignore this input.
     let supplied_direction = match p.get("direction").filter(|v| !v.is_null()) {
         Some(v) => match hole_direction_param(s, v, cmd) {
@@ -5653,6 +5702,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (None, Some((sp, _, d))) if !sp.single => (solidcraft_doc::dir_expr(*d), *d),
         (d, _) => match d {
             Some(d) => d,
+            None if from_position => {
+                let on_face = !super::face::bodies_on_boundary(&*s.world_state()?, world_position()).is_empty();
+                let why = if on_face { "`position` is already on a face. Omit `from_position`" } else { "`from_position` needs `direction`" };
+                return Err(bad(cmd, why));
+            }
             None => {
                 // Into the face the position lies on: against the outward normal of the face
                 // nearest it (planar or curved), as it faces out of its own body. A hole that
@@ -5711,7 +5765,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         let given = s.doc.eval(&diameter, Kind::Length).map_err(|e| bad(cmd, format!("`diameter`: {e}")))?;
         tapped.check_drill(given, thread_class.as_deref()).map_err(|e| bad(cmd, e))?;
     }
-    let depth = expr(p, "depth");
     if let Some(d) = &depth {
         check_expr(s, d, Kind::Length, cmd, "depth")?;
     }
@@ -5799,7 +5852,16 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     }
     let far = hole_far_seat(s, cmd, p, &kind)?;
     let to = match p.get("to") {
-        Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`to` must be a point [x, y, z] on the face to drill to"))?),
+        Some(v) => {
+            let point = vec3(v).ok_or_else(|| bad(cmd, "`to` must be a point [x, y, z] on the face to drill to"))?;
+            let point = if position_in_component && crate::frames::mapped() {
+                let inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "invalid hole component frame"))?;
+                solidcraft_doc::apply_point(&inverse, point)
+            } else {
+                point
+            };
+            Some(point)
+        }
         None => None,
     };
     let mut p = p.clone();
@@ -5808,12 +5870,16 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         // The bodies to drill, as `targets` (like an extrude's): its participants.
         if !targets.is_empty() {
             p["participants"] = json!(targets);
+        } else if position_in_component && let Some(body) = str_(&p, "body") {
+            p["participants"] = json!([body]);
         } else if let Some(body) = points.as_ref().filter(|(sp, _, _)| !sp.single).and_then(|(sp, _, _)| sketch_face_body(s, sp.sketch.0)) {
             // Holes at the points of a sketch on a body's face drill that body (#2882): a body
             // further along, past the face, doesn't take them. Stored, so recomputes and
             // reopening keep the same scope.
             p["participants"] = json!([body]);
         } else if points.is_none()
+            && !off_face
+            && !position_in_component
             && let Some(body) = body_of_other_component_at(s, position, picked.as_deref())
         {
             // A hole picked on a body of another component (a moved one, shown where it is
@@ -5827,6 +5893,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // Select Other, or hidden with the dialog open): it is the one the hole is for.
             if !shown.is_empty()
                 && points.is_none()
+                && !position_in_component
                 && let Some(body) = hidden_body_picked_at(s, position, &shown)
             {
                 shown.push(body);
@@ -5836,13 +5903,15 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             }
         }
     }
-    add_feature(
+    let reply = add_feature(
         s,
         &p,
         FeatureKind::Hole {
             position: FacePick(position),
             at,
             direction: direction_exprs,
+            from_position,
+            position_in_component,
             diameter,
             depth,
             hole: kind,
@@ -5869,7 +5938,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             hardware,
             far,
         },
-    )
+    )?;
+    if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
+        return Err(no_face());
+    }
+    Ok(reply)
 }
 
 /// A hole's seat on its far side, where it comes out of the part (#17908): `far` as

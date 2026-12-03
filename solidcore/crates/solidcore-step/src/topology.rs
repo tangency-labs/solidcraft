@@ -2057,7 +2057,9 @@ fn map_edge(curve: &Curve, ps: P3, pe: P3, same_sense: bool, closed: bool, full:
             if points.windows(2).any(|w| w.first() == w.get(1)) {
                 return Err("a polyline with a repeated point".into());
             }
-            if !(2..=MAX_SPLINE_POINTS * 16).contains(&points.len()) {
+            // The ceiling a polyline had when a spline held 4096 points. The spline cap does not raise it.
+            const MAX_POLYLINE_POINTS: usize = 65_536;
+            if !(2..=MAX_POLYLINE_POINTS).contains(&points.len()) {
                 return Err(unsupported(format!("a polyline of {} points", points.len())));
             }
             open_or_closed(BCurve::Polyline { points: points.clone() }, ps, pe, same_sense, closed, tol)

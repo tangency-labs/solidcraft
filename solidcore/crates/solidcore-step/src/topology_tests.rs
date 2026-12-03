@@ -6714,6 +6714,103 @@ fn whole_turn_cone_faces_close_on_their_seam_beside_a_quarter_line() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A drafted cone wall round 285° of its axis, closed across the rest by a ruled patch: its
+/// side edge at one end of the turn bulges 3° into the gap mid-way down (each side edge a cubic
+/// spline on the cone). The file's frame puts the wall across five quarters, so its frame is
+/// turned to where the wall starts: the bulge, not a vertex. The seam there touched that edge,
+/// whose fitted pcurve ([`Fitted`], as SMLib fits it) reaches past it: the check failed the face
+/// (an edge near its seam; in SolidCraft the loop came out a turn past the form, 1371 mm³). The
+/// same file with its cone's frame in the gap needs no turn.
+#[test]
+fn a_cone_face_whose_turned_frame_starts_inside_an_edge_keeps_its_loop_on_its_form() {
+    let text = include_str!("../tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step");
+    let read = |angle: f64| {
+        let r = read_solids_with(&p21::parse(&cone_frames_turned(text, angle)).unwrap(), &Fitted);
+        assert!(r.failures.is_empty(), "frame turned {angle}: {:?}", r.failures);
+        assert_eq!(r.solids.len(), 1, "frame turned {angle}");
+        let s = &r.solids[0];
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "frame turned {angle}: {report}");
+        body.mass_properties(1e-6).unwrap().volume
+    };
+    let (turned, in_gap) = (read(0.0), read((-130f64).to_radians()));
+    assert!((turned - in_gap).abs() < 1e-5 * in_gap, "{turned} vs {in_gap}");
+    assert!((in_gap - 3114.0).abs() < 1.0, "{in_gap}");
+}
+
+/// The same wall without the bulge (it starts at its rim vertex), its file's tolerance 0.01 mm:
+/// its form is a whole closed turn, and the frame turn put the seam through that vertex, along
+/// the side edge leaving it to within the edges' tolerance for a stretch. SMLib's check failed
+/// the face (SmFace test 31, a seam within it that no edge marks). The turn now puts the seam in
+/// the middle of the gap, as the file's frame in the gap does.
+#[test]
+fn a_cone_face_starting_at_a_vertex_on_a_whole_turn_form_gets_its_seam_in_its_gap() {
+    let text = include_str!("../tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step");
+    let read = |angle: f64| {
+        let r = read_solids_with(&p21::parse(&cone_frames_turned(text, angle)).unwrap(), &Fitted);
+        assert!(r.failures.is_empty(), "frame turned {angle}: {:?}", r.failures);
+        assert_eq!(r.solids.len(), 1, "frame turned {angle}");
+        let s = &r.solids[0];
+        let cone = s.brep.faces.iter().find(|f| matches!(f.surface, BSurface::Cone { .. })).unwrap();
+        let [u0, u1] = cone.domain[0];
+        assert!(u0 > 0.2 && u1 < 3.8, "frame turned {angle}: the seam touches the face, domain u {u0}..{u1}");
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "frame turned {angle}: {report}");
+        body.mass_properties(1e-6).unwrap().volume
+    };
+    let (turned, in_gap) = (read(0.0), read((-130f64).to_radians()));
+    assert!((turned - in_gap).abs() < 1e-5 * in_gap, "{turned} vs {in_gap}");
+    assert!((in_gap - 3099.6).abs() < 1.0, "{in_gap}");
+}
+
+/// A kernel fitting each missing pcurve as SMLib does, through points of its edge projected onto
+/// the face's form one after another: a C1 cubic through 256 of them (Catmull-Rom), whose control
+/// points reach a little past the curve where it turns, as a fitted spline's do.
+struct Fitted;
+
+impl Trims for Fitted {
+    fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        const N: usize = 256;
+        let on = SurfaceEval::new(face.nurbs.unwrap_or(face.surface)).map_err(|m| m.to_string())?;
+        let mut out = Vec::new();
+        for l in &face.loops {
+            let mut pcs = Vec::new();
+            for u in l {
+                if let Some(pc) = &u.pcurve {
+                    pcs.push(pc.clone());
+                    continue;
+                }
+                let e = face.edges.get(u.edge as usize).ok_or("edge")?;
+                let eval = CurveEval::new(e.nurbs.unwrap_or(e.curve)).map_err(|m| m.to_string())?;
+                let [t0, t1] = e.interval;
+                let mut p: Vec<[f64; 2]> = Vec::with_capacity(N + 1);
+                for i in 0..=N {
+                    let q = eval.point(t0 + (t1 - t0) * i as f64 / N as f64).ok_or("a point")?;
+                    p.push(on.project(q, p.last().copied(), f64::INFINITY).ok_or("a projection")?);
+                }
+                // Each piece's inner control points along the chord between its ends' neighbours.
+                let mut points = vec![p[0]];
+                let mut knots = vec![t0; 4];
+                for i in 0..N {
+                    let (before, after) = (p[i.saturating_sub(1)], p[(i + 2).min(N)]);
+                    points.push(std::array::from_fn(|d| p[i][d] + (p[i + 1][d] - before[d]) / 6.0));
+                    points.push(std::array::from_fn(|d| p[i + 1][d] - (after[d] - p[i][d]) / 6.0));
+                    points.push(p[i + 1]);
+                    let t = t0 + (t1 - t0) * (i + 1) as f64 / N as f64;
+                    knots.extend(if i + 1 == N { [t1; 4].to_vec() } else { vec![t; 3] });
+                }
+                pcs.push(Curve2::Spline { knots, points });
+            }
+            out.push(pcs);
+        }
+        Ok(out)
+    }
+}
+
 #[test]
 fn a_solid_is_read_finer_while_its_shortest_edge_is_under_twice_the_stated_tolerance() {
     // A cube 10 x 20 x 30: its shortest edge is 10 mm, so a stated tolerance of 5 mm or less
@@ -6944,4 +7041,225 @@ fn an_inside_out_outer_shell_is_read_facing_out() {
     let s = one_solid(&w.file(&[solid]));
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
     assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
+}
+
+/// Clamped knot vector of `degree` over `count` control points: multiplicity `degree + 1` at each end.
+fn clamped_knots(count: usize, degree: usize) -> Vec<f64> {
+    let mut knots = Vec::with_capacity(count + degree + 1);
+    let end = (count - degree) as f64;
+    knots.extend(std::iter::repeat_n(0.0, degree + 1));
+    for i in 1..count - degree {
+        knots.push(i as f64);
+    }
+    knots.extend(std::iter::repeat_n(end, degree + 1));
+    knots
+}
+
+/// Distinct knots and multiplicities of a clamped degree-2 spline, as a STEP knot list writes them.
+fn degree2_step_knots(count: usize) -> (String, String) {
+    let distinct = count - 1;
+    let mut mults = String::new();
+    let mut knots = String::new();
+    for k in 0..distinct {
+        if k > 0 {
+            mults.push(',');
+            knots.push(',');
+        }
+        let m = if k == 0 || k + 1 == distinct { 3 } else { 1 };
+        let _ = write!(mults, "{m}");
+        let _ = write!(knots, "{k}");
+    }
+    (mults, knots)
+}
+
+/// One open degree-2 B-spline on the line from the origin along x, `count` control points a millimetre apart.
+/// An open line does not close a shell, so the curve is the file's only geometry item.
+fn step_degree2_line(count: usize) -> (p21::Exchange, u64) {
+    let mut w = W::default();
+    for i in 0..count {
+        w.pt([i as f64, 0.0, 0.0]);
+    }
+    let mut refs = String::new();
+    for i in 1..=count {
+        if i > 1 {
+            refs.push(',');
+        }
+        let _ = write!(refs, "#{i}");
+    }
+    let (mults, knots) = degree2_step_knots(count);
+    let curve = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,({refs}),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.)"));
+    (w.file(&[curve]), curve)
+}
+
+/// The record curve of [`step_degree2_line`]: the parsed B-spline, then the same knot expansion an edge uses.
+fn map_step_spline(count: usize) -> Result<BCurve, String> {
+    let (ex, id) = step_degree2_line(count);
+    let geom = crate::read::Reader::new(&ex, crate::read::Units { len: 1.0, ang: 1.0 }).curve(id)?;
+    let crate::geom::Curve::BSpline(b) = geom.as_ref() else {
+        return Err("parsed curve is not a B-spline".into());
+    };
+    if b.points.len() != count {
+        return Err(format!("parsed curve kept {} control points", b.points.len()));
+    }
+    let knots = super::full_knots(&b.knots, &b.multiplicities, b.points.len(), b.degree)?;
+    crate::assembly::spline_curve(b.degree, knots, &b.points, b.weights.as_deref())
+}
+
+fn spline_controls(curve: &BCurve) -> usize {
+    match curve {
+        BCurve::Spline { points, .. } => points.len(),
+        BCurve::RationalSpline { homogeneous, .. } => homogeneous.len(),
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_spline_at_the_record_cap_imports_and_one_past_it_is_refused() {
+    let at_cap = map_step_spline(131_072);
+    let past = map_step_spline(131_073);
+    let mut problems = String::new();
+    match at_cap.as_ref().map(spline_controls) {
+        Ok(131_072) => {}
+        Ok(n) => {
+            let _ = write!(problems, "at the cap kept {n} controls; ");
+        }
+        Err(e) => {
+            let _ = write!(problems, "at the cap: {e}; ");
+        }
+    }
+    match &past {
+        Err(e) if e.contains("131073") || e.contains("131_073") => {}
+        Err(e) => {
+            let _ = write!(problems, "one past: {e}");
+        }
+        Ok(c) => {
+            let _ = write!(problems, "one past imported {} controls", spline_controls(c));
+        }
+    }
+    assert!(problems.is_empty(), "{problems}");
+}
+
+/// A quadratic open strip, 10 mm wide: two long degree-2 edges, two short lines, one 5001 by 2 spline surface.
+fn quadratic_open_strip(count: usize) -> p21::Exchange {
+    let mut w = W::default();
+    let width = 10.0;
+    let mut low = Vec::with_capacity(count);
+    let mut high = Vec::with_capacity(count);
+    for i in 0..count {
+        let x = i as f64;
+        low.push(w.pt([x, 0.0, 0.0]));
+        high.push(w.pt([x, width, 0.0]));
+    }
+    let (mults, knots) = degree2_step_knots(count);
+    let curve = |w: &mut W, ids: &[u64]| {
+        w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,({}),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.)", list(ids)))
+    };
+    let (bottom_c, top_c) = (curve(&mut w, &low), curve(&mut w, &high));
+    let (x0, x1) = (0.0, (count - 1) as f64);
+    let (p00, p10, p11, p01) = ([x0, 0.0, 0.0], [x1, 0.0, 0.0], [x1, width, 0.0], [x0, width, 0.0]);
+    let (v00, v10, v11, v01) = (w.vertex(p00), w.vertex(p10), w.vertex(p11), w.vertex(p01));
+    let bottom = w.add(format!("EDGE_CURVE('',#{v00},#{v10},#{bottom_c},.T.)"));
+    let top = w.add(format!("EDGE_CURVE('',#{v01},#{v11},#{top_c},.T.)"));
+    let far = w.line_edge((v10, p10), (v11, p11), true, width);
+    let near = w.line_edge((v00, p00), (v01, p01), true, width);
+    let uses = [w.oe(bottom, true), w.oe(far, true), w.oe(top, false), w.oe(near, false)];
+    let bound = w.bound(&uses, true, true);
+    let rows = low.iter().zip(&high).map(|(a, b)| format!("(#{a},#{b})")).collect::<Vec<_>>().join(",");
+    let surface =
+        w.add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',2,1,({rows}),.UNSPECIFIED.,.F.,.F.,.F.,({mults}),(2,2),({knots}),(0.,1.),.UNSPECIFIED.)"));
+    let face = w.face(&[bound], surface, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('strip',(#{shell}))"));
+    w.file(&[model])
+}
+
+#[test]
+fn a_spline_strip_above_4096_control_points_imports_with_every_point() {
+    let count = 2 * 2500 + 1;
+    let s = one_solid(&quadratic_open_strip(count));
+    assert!(s.sheet);
+    assert_eq!(s.brep.faces.len(), 1);
+    let BSurface::Spline { points, .. } = &s.brep.faces[0].surface else { panic!("the face is not a spline surface") };
+    assert_eq!((points.len(), points[0].len()), (5001, 2));
+}
+
+#[test]
+fn a_spline_surface_of_520_by_520_control_points_is_refused() {
+    let n = 520;
+    let knots = clamped_knots(n, 1);
+    let net: Vec<Vec<[f64; 3]>> = (0..n).map(|i| (0..n).map(|j| [i as f64, j as f64, 0.0]).collect()).collect();
+    match crate::assembly::spline_surface([1, 1], [knots.clone(), knots], &net, None) {
+        Err(err) => assert!(err.contains("520") && err.contains("control points"), "{err}"),
+        Ok(_) => panic!("a 520 by 520 net was accepted"),
+    }
+}
+
+#[test]
+fn a_closed_spline_at_the_record_cap_refuses_a_knot_inserted_off_a_knot() {
+    let count = 131_072;
+    let degree = 2;
+    let mut points = Vec::with_capacity(count);
+    let turns = (count - 1) as f64;
+    for i in 0..count - 1 {
+        let t = std::f64::consts::TAU * (i as f64) / turns;
+        points.push([10.0 * det::cos(t), 10.0 * det::sin(t), 0.0]);
+    }
+    let first = points[0];
+    points.push(first);
+    let curve = BCurve::Spline { knots: clamped_knots(count, degree), points };
+    let err = crate::kernel::restart_curve(&curve, 0.500123456).unwrap_err();
+    assert!(err.contains("control points"), "{err}");
+}
+
+/// A closed clamped spline of `count` points (the first point repeated last) of `degree`.
+fn closed_clamped_circle(count: usize, degree: usize) -> BCurve {
+    let turns = (count - 1) as f64;
+    let mut points: Vec<[f64; 3]> = (0..count - 1)
+        .map(|i| {
+            let t = std::f64::consts::TAU * (i as f64) / turns;
+            [10.0 * det::cos(t), 10.0 * det::sin(t), 0.0]
+        })
+        .collect();
+    points.push(points[0]);
+    BCurve::Spline { knots: clamped_knots(count, degree), points }
+}
+
+/// Restarting off a knot cuts the curve at the seam into a tail over [start, end] and a head over
+/// [0, start]. With the knots 0, 1, 2, ... and the seam in the first span, the tail keeps all
+/// `count - degree - 1` interior knots and gains `degree + 1` at the seam, so it has `count`
+/// points; the head has no interior knot, so `degree + 1`; they share the seam point. The curve
+/// restarted has `count + degree` points. A record never holds one past the cap: the count is
+/// refused by the same message as an imported curve's, before any record is made.
+#[test]
+fn a_restart_that_grows_a_spline_past_the_record_cap_is_refused_with_its_count() {
+    for degree in [2, 3, 16] {
+        let grown = 131_072 + degree;
+        let curve = closed_clamped_circle(131_072, degree);
+        let err = crate::kernel::restart_curve(&curve, 0.500123456).unwrap_err();
+        assert_eq!(err, format!("a B-spline with {grown} control points"), "degree {degree}");
+    }
+    // One point short of that growth lands on the cap exactly, and is a record.
+    for degree in [2, 3] {
+        let curve = closed_clamped_circle(131_072 - degree, degree);
+        match crate::kernel::restart_curve(&curve, 0.500123456) {
+            Ok(BCurve::Spline { points, .. }) => assert_eq!(points.len(), 131_072, "degree {degree}"),
+            other => panic!("degree {degree}: {other:?}"),
+        }
+    }
+}
+
+/// Clamping an unclamped spline cuts it to [knots[degree], knots[count]], inserting a knot to full
+/// multiplicity at each end. The cut keeps the `count - degree - 1` knots between its ends at
+/// most, and adds `degree + 1`, so it never has more than `count` points: a spline within the cap
+/// stays within it, and one past the cap is refused with its count.
+#[test]
+fn clamping_never_grows_a_spline_past_the_record_cap() {
+    let degree = 2;
+    let uniform = |count: usize| (0..count + degree + 1).map(|i| i as f64).collect::<Vec<_>>();
+    let points = |count: usize| (0..count).map(|i| [i as f64, (i % 7) as f64, 0.0, 1.0]).collect::<Vec<_>>();
+    let (knots, controls) = crate::assembly::clamped(degree, uniform(131_072), points(131_072)).unwrap();
+    assert_eq!(controls.len(), 131_072);
+    assert_eq!(knots.len(), 131_072 + degree + 1);
+    let err = crate::assembly::clamped(degree, uniform(131_073), points(131_073)).unwrap_err();
+    assert!(err.contains("a B-spline with 131073 control points"), "{err}");
 }
