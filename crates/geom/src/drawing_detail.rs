@@ -81,6 +81,20 @@ impl Shape {
         })
     }
 
+    /// The shape as curves, one closed counter-clockwise loop: a circle as two half turns from its
+    /// rightmost point, a rectangle as four lines from its lowest-left corner.
+    pub fn path(&self) -> Vec<Seg2> {
+        match *self {
+            Shape::Circle { centre, radius } => {
+                vec![Seg2::Arc { center: centre, radius, start: 0.0, sweep: PI }, Seg2::Arc { center: centre, radius, start: PI, sweep: PI }]
+            }
+            Shape::Rectangle(b) => {
+                let corners = [b.min, Vec2::new(b.max.x, b.min.y), b.max, Vec2::new(b.min.x, b.max.y)];
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect()
+            }
+        }
+    }
+
     /// Whether the mapped bounds have positive area and lie within the paper coordinate limits.
     fn on_paper(&self) -> bool {
         let b = self.bounds();
@@ -200,19 +214,9 @@ impl Detail {
         self.outline
     }
 
-    /// The outline as curves on the parent's paper, one closed counter-clockwise loop: a circle
-    /// as two half turns from its rightmost point, a rectangle as four lines from its lowest-left
-    /// corner.
+    /// The outline as curves on the parent's paper ([`Shape::path`]).
     pub fn outline(&self) -> Vec<Seg2> {
-        match self.outline {
-            Shape::Circle { centre, radius } => {
-                vec![Seg2::Arc { center: centre, radius, start: 0.0, sweep: PI }, Seg2::Arc { center: centre, radius, start: PI, sweep: PI }]
-            }
-            Shape::Rectangle(b) => {
-                let corners = [b.min, Vec2::new(b.max.x, b.min.y), b.max, Vec2::new(b.min.x, b.max.y)];
-                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect()
-            }
-        }
+        self.outline.path()
     }
 
     /// The boundary on the detail's paper: the shape its geometry is cut to.
