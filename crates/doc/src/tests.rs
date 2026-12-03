@@ -7274,3 +7274,37 @@ fn a_box_moved_through_a_turn_still_turns_about_its_corner() {
     assert_same_points(&box_vertices(&turned), &expected, "a quarter turn");
     assert!(box_turn(&turned).is_some());
 }
+
+#[test]
+fn default_feature_kind_covers_unique_prefixes_and_message_ids() {
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    for &kind in crate::DefaultFeatureKind::ALL {
+        let prefix = kind.prefix();
+        assert!(!prefix.is_empty());
+        assert!(seen.insert(prefix), "duplicate prefix {prefix}");
+        if kind == crate::DefaultFeatureKind::Sketch {
+            assert_eq!(kind.message_id(), "browser.sketch_name");
+        } else {
+            assert_eq!(kind.message_id(), format!("feature_name.{prefix}"));
+        }
+        if let Some(fb) = kind.fallback_ui_id() {
+            assert!(fb.contains('.'), "fallback id for {prefix} must be a catalog message key, got {fb:?}");
+        }
+    }
+    let sketch = FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: solidcraft_sketch::Sketch::new() };
+    assert_eq!(sketch.base_name(), "Sketch");
+    assert_eq!(sketch.base_name_id(), "browser.sketch_name");
+    let groove = FeatureKind::Lip {
+        face: crate::FacePick(Vec3::ZERO),
+        width: "1".into(),
+        height: "1".into(),
+        groove: true,
+        gap: None,
+        outside: false,
+        body: None,
+    };
+    assert_eq!(groove.base_name(), "Groove");
+    assert_eq!(groove.base_name_id(), "feature_name.Groove");
+    assert_eq!(groove.default_name_kind().fallback_ui_id(), None);
+}
