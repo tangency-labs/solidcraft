@@ -662,7 +662,10 @@ fn measure(
     // the mouth) closes the hole at its start, and the ray, starting inside it, would read its
     // far face as the hole's depth.
     let mouth = start + direction * below;
-    if matches!(extent, Extent::Through)
+    // The bore was empty just after the feature, so with no later feature adding material the
+    // mouth is not in material and nothing is read (the exact point test is left out).
+    if may_add
+        && matches!(extent, Extent::Through)
         && bore_bodies_and(after, &bore, lumps)
             .iter()
             .any(|b| matches!(b.body.classify_point(mouth), Ok(PointClass::Inside | PointClass::OnBoundary)))
