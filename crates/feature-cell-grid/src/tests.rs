@@ -3245,3 +3245,15 @@ fn a_snap_inset_is_refused_with_voronoi_cells() {
     // An inset of 0 is no inset.
     assert!(plan(&field, &voronoi(5, 0.6, Clip::Snap)).is_ok());
 }
+
+/// #25863: a cell that also meets a freely trimmed field edge is not counted for its corners.
+#[test]
+fn a_voronoi_cell_trimmed_freely_at_the_field_is_not_warned_of_for_a_snapped_keepout() {
+    // A 10 mm strip: the cells that meet the keep-out in its middle meet the strip's edges too.
+    let hole = Loop2 { segs: vec![Seg2::Arc { center: v(20.0, 5.0), radius: 3.0, start: 0.0, sweep: std::f64::consts::TAU }] };
+    let field = [rect(0.0, 0.0, 40.0, 10.0), hole];
+    let spec = CellGridSpec { corner_radius: 1.0, keepout_clip: Some(Clip::Snap), ..voronoi(0, 0.5, Clip::Free) };
+    let plan = run(&field, &spec);
+    // 4 corners are at cells that meet the keep-out alone; counting the mixed cells made it 16.
+    assert!(plan.warnings.iter().any(|w| w.starts_with("4 corners are sharp")), "{:?}", plan.warnings);
+}

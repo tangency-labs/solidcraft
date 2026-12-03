@@ -621,6 +621,8 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
         if clip == Clip::Whole {
             continue;
         }
+        // A cell that also meets a freely trimmed edge has corners that follow it as drawn.
+        let meets_free = hits.iter().any(|h| (if on_keepout(h) { keepout_clip } else { field_clip }) == Clip::Free);
         let cell = match &round {
             Some((core, r, prims, _)) => FreeCell::Rounded { core, r: *r, prims: prims.clone() },
             None => FreeCell::Polygon(&convex),
@@ -652,7 +654,7 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
                 let area: f64 = pieces.iter().map(|p| p.1).sum();
                 if area > MIN_AREA {
                     // Free trimming follows the edge as drawn: its corners are asked for.
-                    if spec.corner_radius > 0.0 && clip != Clip::Free {
+                    if spec.corner_radius > 0.0 && !meets_free {
                         count(&pieces);
                     }
                     push(&mut out, spec, (i, j, c), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
