@@ -121,7 +121,9 @@ fn full_revolution_refuses_crossing_profiles_but_keeps_axis_contacts() {
                 let result =
                     create_rotational_sweep(&mut k, &refs, Point3::ZERO, Vec3::Z, angle, cap);
                 if inner < 0.0 {
-                    let error = result.err().expect("overlapping full turn must be refused");
+                    let Err(error) = result else {
+                        panic!("overlapping full turn must be refused")
+                    };
                     assert!(
                         error.to_string().contains("crosses the revolution axis"),
                         "{error}"
@@ -146,7 +148,7 @@ fn full_revolution_refuses_crossing_profiles_but_keeps_axis_contacts() {
                     false,
                 )
                 .err()
-                .expect("crossing open profile must be refused");
+                .unwrap_or_else(|| panic!("crossing open profile must be refused"));
                 assert!(error.to_string().contains("crosses the revolution axis"));
             }
         }
