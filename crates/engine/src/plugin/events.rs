@@ -125,7 +125,7 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
             let mut manifest = package.manifest.clone();
             let Some(runtime) = manifest.runtime.as_mut() else { continue };
             // These independent budgets never borrow time/fuel from the action that notified us.
-            runtime.limits.fuel = runtime.limits.fuel.min(1_000_000);
+            runtime.limits.fuel = runtime.limits.fuel.min(FIXED_ENTRY_FUEL);
             runtime.limits.memory_mib = runtime.limits.memory_mib.min(16);
             runtime.limits.deadline_ms = runtime.limits.deadline_ms.min(100);
             runtime.limits.stack_kib = Some(runtime.limits.stack_kib.unwrap_or(512).min(512));

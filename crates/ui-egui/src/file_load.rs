@@ -2551,6 +2551,7 @@ mod tests {
                 reason: "none of the assembly's parts could be found or read".into(),
             },
             requested_limits: None,
+            fixed_budget: false,
         };
         let failure = LoadFailure::from(solidcraft_engine::EngineError::PluginFailed(Box::new(failure)));
         let refusal = failure.refusal.expect("the refusal keeps the plugin's message for the window");

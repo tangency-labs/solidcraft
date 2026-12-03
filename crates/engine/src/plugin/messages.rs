@@ -97,6 +97,9 @@ pub struct PluginFailure {
     pub error: HostError,
     /// The explicitly declared manifest limits, when present.
     pub requested_limits: Option<serde_json::Value>,
+    /// A fuel stop at [`super::FIXED_ENTRY_FUEL`], which neither the preference nor the manifest's
+    /// request can raise, so the message says the budget is fixed rather than what to raise.
+    pub fixed_budget: bool,
 }
 
 /// `id`'s text in this thread's language, or its English when no catalog has it.
@@ -169,6 +172,9 @@ impl PluginFailure {
             }
             HostError::OverCeiling { limit, requested, allowed } if limit == "deadline_ms" => {
                 say("plugin_error.time_ceiling", &[("requested", &number(*requested)), ("allowed", &number(*allowed))])
+            }
+            HostError::Exhausted { limit, allowed } if self.fixed_budget && limit == "fuel" => {
+                say("plugin_error.fuel_fixed_budget", &[("allowed", &grouped(*allowed))])
             }
             HostError::Exhausted { limit, allowed } => {
                 let key = match limit.as_str() {
@@ -250,18 +256,22 @@ pub(crate) fn named_with_limits(
     named_for(plugin, file, exporting, requested_limits)
 }
 
-/// Like [`named_with_limits`] for an entry with a fixed budget (a design listener or a workspace
-/// hook): running out of fuel names that budget, since neither Max plugin fuel nor an install
-/// approval raises it.
+/// Like [`named_with_limits`] for a design listener or workspace hook, whose fuel is capped at
+/// [`super::FIXED_ENTRY_FUEL`]. A stop at that cap, by an entry that asked for at least that much,
+/// says the budget is fixed, since neither Max plugin fuel nor the manifest can raise it. A stop
+/// at a lower budget (the preference or a smaller request bound it) keeps the ordinary advice.
+/// The error stays a plugin failure either way.
 pub(crate) fn named_fixed_budget(plugin: &str, requested_limits: Option<serde_json::Value>) -> impl Fn(crate::EngineError) -> crate::EngineError {
-    let name = plugin.to_string();
+    let requested = requested_limits.as_ref().and_then(|limits| limits.get("fuel")).and_then(serde_json::Value::as_u64);
+    let asked = requested.unwrap_or(craft_plugin::Limits::default().fuel);
     let rest = named_for(plugin, None, false, requested_limits);
-    move |error| match error {
-        crate::EngineError::Plugin(HostError::Exhausted { limit, allowed }) if limit == "fuel" => {
-            let reason = say("plugin_error.fuel_fixed_budget", &[("allowed", &grouped(allowed))]);
-            crate::EngineError::Other(say("plugin_error.failed", &[("plugin", &name), ("reason", &reason)]))
+    move |error| match rest(error) {
+        crate::EngineError::PluginFailed(mut failure) => {
+            failure.fixed_budget = asked >= super::FIXED_ENTRY_FUEL
+                && matches!(&failure.error, HostError::Exhausted { limit, allowed } if limit == "fuel" && *allowed == super::FIXED_ENTRY_FUEL);
+            crate::EngineError::PluginFailed(failure)
         }
-        error => rest(error),
+        other => other,
     }
 }
 
@@ -279,6 +289,7 @@ fn named_for(
             exporting,
             error,
             requested_limits: requested_limits.clone(),
+            fixed_budget: false,
         })),
         e @ (crate::EngineError::Other(_) | crate::EngineError::Feature(_)) => {
             let text = e.to_string();

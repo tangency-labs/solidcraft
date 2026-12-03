@@ -926,9 +926,13 @@ pub fn adopt_panel_updates(session: &mut Session, updates: PanelUpdates) {
     }
 }
 
+/// The most fuel a design listener or workspace hook runs on, whatever it asks for or Max plugin
+/// fuel allows.
+pub(crate) const FIXED_ENTRY_FUEL: u64 = 1_000_000;
+
 fn workspace_hook_limits(requested: &Limits, ceilings: HostLimits) -> Limits {
     Limits {
-        fuel: requested.fuel.min(1_000_000).min(ceilings.max_fuel),
+        fuel: requested.fuel.min(FIXED_ENTRY_FUEL).min(ceilings.max_fuel),
         memory_mib: requested.memory_mib.min(32).min(ceilings.max_memory_mib),
         deadline_ms: requested.deadline_ms.min(ui::WORKSPACE_HOOK_DEADLINE_MS),
         host_calls: requested.host_calls.min(ceilings.max_host_calls),

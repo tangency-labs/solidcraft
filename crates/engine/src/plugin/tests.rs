@@ -274,7 +274,14 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
                 json!({"plugin":"sample","grant":"fuel","approve":tools::APPROVE}),
             ),
         ] {
-            let failure = PluginFailure { requested_limits: None, plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
+            let failure = PluginFailure {
+                requested_limits: None,
+                fixed_budget: false,
+                plugin: "Sample".into(),
+                file: file.map(String::from),
+                exporting: false,
+                error,
+            };
             let original = failure.text();
             let explained = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure))).to_string();
             assert!(explained.starts_with(&original), "{explained}");
@@ -287,7 +294,14 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
             let unchanged = explain_named(&session, &manifest, "make", error.clone().into());
             assert!(matches!(&unchanged, EngineError::Plugin(actual) if actual == &error));
             assert!(structured_tool_error(&unchanged.to_string()).is_none());
-            let failure = PluginFailure { requested_limits: None, plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
+            let failure = PluginFailure {
+                requested_limits: None,
+                fixed_budget: false,
+                plugin: "Sample".into(),
+                file: file.map(String::from),
+                exporting: false,
+                error,
+            };
             let original = failure.text();
             let unchanged = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure)));
             assert!(matches!(unchanged, EngineError::PluginFailed(_)));
@@ -1323,6 +1337,7 @@ fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
     for allowed in [1, 50, 5000] {
         let failure = PluginFailure {
             requested_limits: None,
+            fixed_budget: false,
             plugin: "Sample".into(),
             file: None,
             exporting: false,
@@ -1342,6 +1357,7 @@ fn limit_stop_advice_identifies_the_budget_that_must_change() {
         for requested in [50, 100, 150] {
             let failure = PluginFailure {
                 requested_limits: Some(json!({(limit): requested})),
+                fixed_budget: false,
                 plugin: "Sample".into(),
                 file: None,
                 exporting: false,
@@ -1360,6 +1376,7 @@ fn limit_stop_advice_identifies_the_budget_that_must_change() {
 fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     let failure = |file: &str, reason: &str| PluginFailure {
         requested_limits: None,
+        fixed_budget: false,
         plugin: "Sample".into(),
         file: Some(file.into()),
         exporting: false,
@@ -1418,6 +1435,7 @@ mod native {
             let package = read_package(&fixture.path()).unwrap();
             let failure = PluginFailure {
                 requested_limits: package.requested_limits,
+                fixed_budget: false,
                 plugin: "Sample".into(),
                 file: None,
                 exporting: false,
@@ -7007,7 +7025,8 @@ fn user_storage_stale_commits_conflict_without_losing_keys_and_can_be_retried() 
         let error = second.commit_transaction().unwrap_err();
         assert_eq!(error, HostError::UserStorageConflict { plugin: "gears".into() });
         assert_eq!(serde_json::to_value(&error).unwrap(), json!({"kind":"user_storage_conflict", "plugin":"gears"}));
-        let message = PluginFailure { requested_limits: None, plugin: "Gears".into(), file: None, exporting: false, error }.text();
+        let message =
+            PluginFailure { requested_limits: None, fixed_budget: false, plugin: "Gears".into(), file: None, exporting: false, error }.text();
         assert!(message.starts_with("Gears:"), "{message}");
         assert!(message.contains("Retry the plugin run"), "{message}");
         assert!(std::sync::Arc::ptr_eq(&original, &second.session.doc));
