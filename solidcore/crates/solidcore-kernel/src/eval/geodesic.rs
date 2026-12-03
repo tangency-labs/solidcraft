@@ -22,6 +22,14 @@ const SEEDS: [f64; 5] = [0.0, 0.4, -0.4, 0.8, -0.8];
 /// The distance tolerance a free function uses, in millimetres.
 pub const DEFAULT_TOLERANCE: f64 = 1e-6;
 const PARAM_TOL: f64 = 1e-9;
+/// Steps a knot line may cut a geodesic into, per step planned.
+const MAX_CUTS: usize = 8;
+/// The copies of a knot looked at from a point on, its copy at or behind included.
+const KNOT_COPIES: u32 = 4;
+/// A knot this close to a step's start is behind it, not on its way.
+const CUT_MARGIN: f64 = 1e-9;
+/// The most periods a way may lie from a knot on a periodic parameter.
+const MAX_TURNS: f64 = 1_048_576.0;
 
 /// Why a geodesic or an intrinsic length cannot be had.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -82,6 +90,9 @@ pub struct GeodesicSolver<'a> {
     surface: &'a SurfaceEval,
     domain: Domain,
     tolerance: f64,
+    /// The surface's knots along u and v (none for an analytic surface): the lines where its
+    /// second derivatives jump, which a step must not straddle.
+    knots: [Vec<f64>; 2],
 }
 
 impl<'a> GeodesicSolver<'a> {
@@ -93,10 +104,15 @@ impl<'a> GeodesicSolver<'a> {
         } else {
             DEFAULT_TOLERANCE
         };
+        let knots = match surface {
+            SurfaceEval::Eval(super::spline::EvalSurface::Nurbs(n), _) => n.knots().clone(),
+            _ => [Vec::new(), Vec::new()],
+        };
         Self {
             surface,
             domain: surface.domain(),
             tolerance,
+            knots,
         }
     }
 
@@ -211,6 +227,56 @@ impl<'a> GeodesicSolver<'a> {
         ])
     }
 
+    /// The fraction of the way from `x0` to `x1` where the first knot of `axis` lies, and its
+    /// value there (on a periodic parameter the knots' copies a whole period on count too).
+    fn knot_on_way(&self, x0: f64, x1: f64, axis: usize, reach: f64) -> Option<(f64, f64)> {
+        let dx = x1 - x0;
+        if dx == 0.0 || !dx.is_finite() {
+            return None;
+        }
+        let far = x0 + reach * dx;
+        let period = self.domain.period.get(axis).copied().flatten().unwrap_or(0.0);
+        let knots = self.knots.get(axis)?;
+        let mut best: Option<(f64, f64)> = None;
+        let mut take = |at: f64| {
+            let f = (at - x0) / dx;
+            if f > CUT_MARGIN && f <= reach && best.is_none_or(|(b, _)| f < b) {
+                best = Some((f, at));
+            }
+        };
+        for &kn in knots {
+            if period > 0.0 {
+                let (from, to) = ((x0 - kn) / period, (far - kn) / period);
+                #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+                if !(from.abs() <= MAX_TURNS && to.abs() <= MAX_TURNS) {
+                    return None;
+                }
+                let (start, step) = if dx > 0.0 { (from.floor(), 1.0) } else { (from.ceil(), -1.0) };
+                for i in 0..KNOT_COPIES {
+                    let f = (kn + (start + step * f64::from(i)) * period - x0) / dx;
+                    take(kn + (start + step * f64::from(i)) * period);
+                    if f > CUT_MARGIN && f <= reach {
+                        break;
+                    }
+                }
+            } else {
+                take(kn);
+            }
+        }
+        best
+    }
+
+    /// The first knot a step from `s` to `next` crosses, as its fraction of the step, its axis and
+    /// the knot's value.
+    fn first_knot(&self, s: [f64; 4], next: [f64; 4], reach: f64) -> Option<(f64, usize, f64)> {
+        let u = self.knot_on_way(s[0], next[0], 0, reach).map(|(f, at)| (f, 0, at));
+        let v = self.knot_on_way(s[1], next[1], 1, reach).map(|(f, at)| (f, 1, at));
+        match (u, v) {
+            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+            (a, b) => a.or(b),
+        }
+    }
+
     fn integrate(
         &self,
         start: [f64; 4],
@@ -226,11 +292,7 @@ impl<'a> GeodesicSolver<'a> {
             let [b0, b1, b2, b3] = r;
             [a0 + b0 * f, a1 + b1 * f, a2 + b2 * f, a3 + b3 * f]
         };
-        let mut s = start;
-        let mut samples = Vec::new();
-        let [u0, v0, _, _] = s;
-        samples.push([u0, v0]);
-        for _ in 0..steps {
+        let step = |s: [f64; 4], h: f64| -> Result<[f64; 4], GeodesicError> {
             let k1 = self.rate(s)?;
             let k2 = self.rate(add(s, k1, 0.5 * h))?;
             let k3 = self.rate(add(s, k2, 0.5 * h))?;
@@ -246,9 +308,37 @@ impl<'a> GeodesicSolver<'a> {
             {
                 *x += h / 6.0 * (a + 2.0 * b + 2.0 * c + d);
             }
-            s = next;
-            let [u, v, _, _] = s;
-            samples.push([u, v]);
+            Ok(next)
+        };
+        let mut s = start;
+        let mut samples = vec![[start[0], start[1]]];
+        let mut left = length;
+        let most = steps.saturating_mul(MAX_CUTS);
+        for _ in 0..most {
+            if !(left > CUT_MARGIN * h) {
+                break;
+            }
+            let hh = h.min(left);
+            let next = step(s, hh)?;
+            // A step across a knot line (where the surface's second derivatives jump, as at a
+            // rational circle's quarters and a periodic surface's seam) is cut there: the rule's
+            // order holds only where the geodesic equation is smooth over the step.
+            let cut = self.first_knot(s, next, (left / hh).min(1.5));
+            let (advance, landed) = match cut {
+                Some((f, axis, at)) => {
+                    let to = (f * hh).min(left);
+                    let mut part = step(s, to)?;
+                    part[axis] = at;
+                    (to, part)
+                }
+                None => (hh, next),
+            };
+            if !(advance > CUT_MARGIN * h) {
+                break;
+            }
+            s = landed;
+            left = (left - advance).max(0.0);
+            samples.push([s[0], s[1]]);
         }
         Ok((samples, s))
     }
@@ -574,6 +664,38 @@ mod tests {
             origin: [0.0, 0.0, 0.0],
             x_axis: [1.0, 0.0, 0.0],
             y_axis: [0.0, 1.0, 0.0],
+        }
+    }
+
+    /// A revolution's second derivatives are not closed form, so the solver reads them by
+    /// differences. This is a cone of profile (radius 1, height 0) to (radius 2, height 1) and
+    /// its meridian: the geodesic down v at u = 0 has length sqrt(1 + 1) and does not drift in u.
+    /// With S_uv read from S_v differences (S_vv twice) the path bends away from the meridian.
+    #[test]
+    fn a_revolutions_meridian_is_its_profile_length() {
+        use crate::eval::spline::{EvalCurve, EvalSurface};
+        let profile = EvalCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![[1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 1.0, 1.0]],
+        );
+        let surface = EvalSurface::Revolved {
+            profile,
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            swap: true,
+        };
+        let eval = SurfaceEval::Eval(
+            surface,
+            Domain { range: [Some((0.0, std::f64::consts::TAU)), Some((0.0, 1.0))], period: [Some(std::f64::consts::TAU), None] },
+        );
+        let solver = GeodesicSolver::new(&eval, 1e-9);
+        let geodesic = solver.geodesic([0.0, 0.0], [0.0, 1.0]).expect("a meridian");
+        let two = 2.0_f64.sqrt();
+        assert!((geodesic.length - two).abs() <= 1e-6, "length {}", geodesic.length);
+        for sample in &geodesic.samples {
+            assert!(sample[0].abs() <= 1e-6, "drifted in u: {sample:?}");
         }
     }
 

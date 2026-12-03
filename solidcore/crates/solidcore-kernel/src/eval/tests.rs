@@ -2235,6 +2235,8 @@ fn a_surfaces_metric_is_the_first_fundamental_form() {
     assert!(near(m.angle((1.0, 0.0), (0.0, 1.0)), FRAC_PI_2));
     assert!(plane.metric(f64::NAN, 0.0).is_none());
     assert!(m.angle((0.0, 0.0), (1.0, 0.0)).is_nan());
+}
+
 #[test]
 fn attachment_residuals_keep_derivatives_of_the_point_and_the_moving_curve() {
     use super::constraint::{self as k, Dual, Num, V};
