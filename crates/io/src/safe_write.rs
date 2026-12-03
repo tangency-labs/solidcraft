@@ -341,6 +341,20 @@ fn document_portal_subpath(_path: &Path) -> Option<&Path> {
 /// grant exposes the real directory one level below that parent. Files created directly
 /// in the synthetic parent can appear under temporary names on the host.
 pub fn is_document_portal_grant_parent(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+        grant_parent_path(path) || path.canonicalize().is_ok_and(|resolved| grant_parent_path(&resolved))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn grant_parent_path(path: &Path) -> bool {
     document_portal_subpath(path).is_some_and(|relative| {
         let mut components = relative.components();
         matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
