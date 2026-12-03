@@ -1764,14 +1764,15 @@ fn a_fillet_radius_within_rounding_of_a_side_is_still_the_quarter_disc() {
     }
 }
 
-/// A radius past a side by less than the sketch's end-join tolerance (1e-4 mm) spends the side;
-/// past by more, it is refused. The quarter disc then has a radius within 1e-4 of 40, so its area
-/// is within pi / 2 * 40 * 1e-4 = 6.3e-3 mm^2 of pi * 40^2 / 4.
+/// A radius within the sketch's end-join tolerance (1e-4 mm) of a side, short or past, spends the
+/// side. Further short, the side keeps a stub; further past, the radius is refused. The quarter
+/// disc then has a radius within 1e-4 of 40, so its area is within pi / 2 * 40 * 1e-4 = 6.3e-3 mm^2
+/// of pi * 40^2 / 4.
 #[test]
-fn a_fillet_radius_inside_the_join_tolerance_past_a_side_spends_it() {
+fn a_fillet_radius_within_the_join_tolerance_of_a_side_spends_it() {
     let want = std::f64::consts::PI * 40.0 * 40.0 / 4.0;
     let slack = std::f64::consts::FRAC_PI_2 * 40.0 * 1e-4;
-    for radius in [40.0 + 1e-5, 40.0 + 5e-5, 40.0 + 9e-5] {
+    for radius in [40.0 - 9e-5, 40.0 - 5e-5, 40.0 + 1e-5, 40.0 + 5e-5, 40.0 + 9e-5] {
         let mut s = new_sketch();
         let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
         let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": radius}));
@@ -1782,6 +1783,11 @@ fn a_fillet_radius_inside_the_join_tolerance_past_a_side_spends_it() {
         assert_eq!(area.len(), 1, "{radius}: {area:?}");
         assert!((area[0] - want).abs() <= slack, "{radius}: {area:?}");
     }
+    // 2e-4 short of each side: both sides keep a 2e-4 stub, so four lines and the arc.
+    let mut s = new_sketch();
+    let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
+    run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 40.0 - 2e-4}));
+    assert_eq!(non_construction_counts(&sketch(&s)), (4, 1), "{:?}", line_lengths(&sketch(&s)));
     for radius in [40.0 + 2e-4, 40.0 + 1e-3] {
         let mut s = new_sketch();
         let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}))["curves"]);
