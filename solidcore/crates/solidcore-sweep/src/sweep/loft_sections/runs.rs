@@ -58,7 +58,7 @@
 //! Deviations: none. Sizes are bounded by [`MAX_DEGREE`] and [`MAX_SPANS`].
 
 use crate::error::{Result, SolidError};
-use crate::math::{det, Vec3};
+use crate::math::{Vec3, det};
 use crate::nurbs::crv_basic::Curve as NCurve;
 use crate::nurbs::math::{CPoint, NOW};
 
@@ -513,11 +513,7 @@ fn speed(s: &[H], t: f64) -> f64 {
         (point(m) - point(a)) * (a[3] / m[3] * p / t)
     };
     let v = d.length();
-    if v.is_finite() {
-        v
-    } else {
-        0.0
-    }
+    if v.is_finite() { v } else { 0.0 }
 }
 
 /// A Bézier span split at `t` by de Casteljau's construction on its homogeneous points.
@@ -1846,7 +1842,7 @@ mod tests {
         use crate::curve::curve::Curve;
         use crate::nurbs::b_spline_curve::BSplineCurve;
         use crate::sweep::api_surfaces::create_skin_primitive;
-        use crate::topology::brep::validation::{check_brep, CheckLevel};
+        use crate::topology::brep::validation::{CheckLevel, check_brep};
         let data: &[(f64, &[[f64; 2]], &[[f64; 2]])] = &[
             (
                 0.0,
@@ -3252,5 +3248,53 @@ mod tests {
         let disagreement =
             |l: usize, r: usize| joint_disagreement(&runs, &one_loop(l, r + 1), false);
         assert!(disagreement(2, 4) < 1e-9, "{}", disagreement(2, 4));
+    }
+
+    /// Nearby section knots are distinct parameters, not interchangeable fit points.
+    /// Inserting their union must preserve both curves at the *same* parameter,
+    /// including derivatives (moving the breaks only preserves the outline).
+    #[test]
+    fn nearby_fit_knots_keep_their_parameterisation() {
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [4.0, 1.0, 0.0],
+        ];
+        let mut shifted = points;
+        shifted[1][0] += 1e-8;
+        let sections: Vec<_> = [points, shifted]
+            .iter()
+            .map(|pts| RunSection {
+                pieces: fit(pts),
+                joins: vec![false, true, true],
+            })
+            .collect();
+        let originals: Vec<_> = sections
+            .iter()
+            .map(|s| {
+                let c = chain(s, &[0, 1, 2]).unwrap();
+                let total: f64 = c.widths.iter().sum();
+                let mut sum = 0.0;
+                let breaks: Vec<_> = c
+                    .widths
+                    .iter()
+                    .take(2)
+                    .map(|w| {
+                        sum += w;
+                        sum / total
+                    })
+                    .collect();
+                bspline(&c, &breaks).unwrap()
+            })
+            .collect();
+        let runs = loft_runs(&sections, false, true).unwrap();
+        for (original, section) in originals.iter().zip(&runs) {
+            assert_eq!(section.len(), 1);
+            for j in 0..=40 {
+                let u = j as f64 / 40.0;
+                assert!(at(original, u).distance(at(&section[0].curve, u)) < 1e-12);
+            }
+        }
     }
 }
