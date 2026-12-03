@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.frame.end_plate": "Endplate Connector",
+    "cmd.frame.end_plate.inspect": "Inspect Endplate Connector",
+    "help.frame.end_plate": "Defines a bolted end plate once, as a type, and adds it to every frame member end you pick, with an optional face plate. Use it for the many identical end plates of a steel frame."
+  },
+  "ja": {
+    "cmd.frame.end_plate": "エンドプレート接合",
+    "cmd.frame.end_plate.inspect": "エンドプレート接合を確認",
+    "help.frame.end_plate": "ボルト留めのエンドプレートを1つのタイプとして定義し、選んだフレーム部材の端すべてに追加します。必要に応じてフェースプレートも付けます。鉄骨フレームの多数の同じエンドプレートに使います。"
+  },
+  "zh": {
+    "cmd.frame.end_plate": "端板连接",
+    "cmd.frame.end_plate.inspect": "检查端板连接",
+    "help.frame.end_plate": "将螺栓连接的端板定义为一个类型，并添加到所选的每个框架构件端部，可选配面板。用于钢框架中大量相同的端板。"
+  },
+  "de": {
+    "cmd.frame.end_plate": "Kopfplattenanschluss",
+    "cmd.frame.end_plate.inspect": "Kopfplattenanschluss prüfen",
+    "help.frame.end_plate": "Legt eine verschraubte Kopfplatte einmal als Typ fest und setzt sie an jedes gewählte Ende eines Rahmenprofils, wahlweise mit Gegenplatte. Für die vielen gleichen Kopfplatten eines Stahlrahmens."
+  },
+  "ko": {
+    "cmd.frame.end_plate": "엔드 플레이트 연결",
+    "cmd.frame.end_plate.inspect": "엔드 플레이트 연결 검사",
+    "help.frame.end_plate": "볼트 체결 엔드 플레이트를 한 번 타입으로 정의하고, 선택한 모든 프레임 부재 끝에 추가합니다. 필요하면 페이스 플레이트도 넣습니다. 철골 프레임의 많은 동일한 엔드 플레이트에 사용합니다."
+  },
+  "ar": {
+    "cmd.frame.end_plate": "وصلة صفيحة طرفية",
+    "cmd.frame.end_plate.inspect": "فحص وصلة صفيحة طرفية",
+    "help.frame.end_plate": "يعرّف صفيحة طرفية مثبتة بالبراغي مرة واحدة كنوع، ويضيفها إلى كل طرف تختاره من أعضاء الإطار، مع صفيحة مقابلة اختيارية. استخدمه للصفائح الطرفية المتماثلة الكثيرة في إطار فولاذي."
+  },
+  "he": {
+    "cmd.frame.end_plate": "חיבור לוח קצה",
+    "cmd.frame.end_plate.inspect": "בדיקת חיבור לוח קצה",
+    "help.frame.end_plate": "מגדיר לוח קצה מוברג פעם אחת, כסוג, ומוסיף אותו לכל קצה של רכיב מסגרת שבוחרים, עם לוח נגדי אופציונלי. השתמשו בו ללוחות הקצה הזהים הרבים של מסגרת פלדה."
+  },
+  "vi": {
+    "cmd.frame.end_plate": "Liên kết tấm đầu",
+    "cmd.frame.end_plate.inspect": "Kiểm tra liên kết tấm đầu",
+    "help.frame.end_plate": "Định nghĩa một tấm đầu bắt bu lông một lần dưới dạng một kiểu, rồi thêm nó vào mọi đầu thanh khung bạn chọn, có thể kèm tấm đối diện. Dùng cho nhiều tấm đầu giống nhau của một khung thép."
+  }
+}

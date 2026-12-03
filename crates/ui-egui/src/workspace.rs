@@ -1039,7 +1039,12 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "SHEET METAL", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },
     // A frame starts from a sketch of its lines; its profile sizes are often parameters.
     Section { tab: "WELDMENTS", panel: "SKETCH", promoted: 1, ids: &["sketch.create"] },
-    Section { tab: "WELDMENTS", panel: "CREATE", promoted: 4, ids: &["frame.member", "weld.create", "frame.end_cap", "frame.plate", "frame.gusset"] },
+    Section {
+        tab: "WELDMENTS",
+        panel: "CREATE",
+        promoted: 4,
+        ids: &["frame.member", "weld.create", "frame.end_cap", "frame.plate", "frame.end_plate", "frame.gusset"],
+    },
     Section { tab: "WELDMENTS", panel: "MODIFY", promoted: 1, ids: &["frame.rotate_member", "frame.trim"] },
     Section { tab: "WELDMENTS", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },
 ];
@@ -1390,7 +1395,11 @@ pub fn frame_body(app: &crate::SolveApp) -> Option<String> {
     let made_by = app.session.doc.feature(body.feature)?;
     matches!(
         made_by.kind,
-        FeatureKind::FrameMember { .. } | FeatureKind::FrameEndCap { .. } | FeatureKind::FramePlate { .. } | FeatureKind::FrameGusset { .. }
+        FeatureKind::FrameMember { .. }
+            | FeatureKind::FrameEndCap { .. }
+            | FeatureKind::FramePlate { .. }
+            | FeatureKind::FrameEndPlate { .. }
+            | FeatureKind::FrameGusset { .. }
     )
     .then(|| body.name.clone())
 }

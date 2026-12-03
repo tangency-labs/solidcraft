@@ -1564,14 +1564,18 @@ pub(crate) fn frame_ghosting(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, crate::dialogs::Kind::Frame(m) if m.ghost))
 }
 
-/// A frame member or End Cap body while [`frame_ghosting`]: drawn see-through in the body
-/// colour, and picked only by its vertices and centreline ends, so a click on its faces reaches
-/// what is behind. Its own state, not [`body_faded`] (outside the active component), which also
+/// A frame member, End Cap or Endplate Connector body while [`frame_ghosting`]: drawn
+/// see-through in the body colour, and picked only by its vertices and centreline ends, so a
+/// click on its faces reaches what is behind. Its own state, not [`body_faded`] (outside the active component), which also
 /// decides component fading, marquee scoping and `view.pick`'s `include_ghosted`.
 pub(crate) fn frame_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
     use solidcraft_engine::doc::FeatureKind;
     frame_ghosting(app)
-        && app.session.doc.feature(body.feature).is_some_and(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameEndCap { .. }))
+        && app
+            .session
+            .doc
+            .feature(body.feature)
+            .is_some_and(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameEndCap { .. } | FeatureKind::FrameEndPlate { .. }))
 }
 
 /// How the view can show what an Isolate hid, with each choice's id and label (#8120).
