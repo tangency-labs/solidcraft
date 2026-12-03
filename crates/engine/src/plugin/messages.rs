@@ -23,6 +23,10 @@ pub const MESSAGES: &[(&str, &str)] = &[
         "This plugin used all {allowed} ms of guest time allowed.{request} Raise Preferences › Plugins › Max plugin guest time (ms).",
     ),
     (
+        "plugin_error.fuel_fixed_budget",
+        "This plugin's listener or workspace-hook entry used all {allowed} fuel. These entries have a fixed budget that no setting can raise. Ask the plugin author to make the entry do less work.",
+    ),
+    (
         "plugin_error.fuel_stopped",
         "This plugin used all {allowed} fuel allowed.{request} Raise Preferences › Plugins › Max plugin fuel, or approve its request when you install it.",
     ),
@@ -244,6 +248,21 @@ pub(crate) fn named_with_limits(
     requested_limits: Option<serde_json::Value>,
 ) -> impl Fn(crate::EngineError) -> crate::EngineError {
     named_for(plugin, file, exporting, requested_limits)
+}
+
+/// Like [`named_with_limits`] for an entry with a fixed budget (a design listener or a workspace
+/// hook): running out of fuel names that budget, since neither Max plugin fuel nor an install
+/// approval raises it.
+pub(crate) fn named_fixed_budget(plugin: &str, requested_limits: Option<serde_json::Value>) -> impl Fn(crate::EngineError) -> crate::EngineError {
+    let name = plugin.to_string();
+    let rest = named_for(plugin, None, false, requested_limits);
+    move |error| match error {
+        crate::EngineError::Plugin(HostError::Exhausted { limit, allowed }) if limit == "fuel" => {
+            let reason = say("plugin_error.fuel_fixed_budget", &[("allowed", &grouped(allowed))]);
+            crate::EngineError::Other(say("plugin_error.failed", &[("plugin", &name), ("reason", &reason)]))
+        }
+        error => rest(error),
+    }
 }
 
 fn named_for(

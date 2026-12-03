@@ -145,7 +145,9 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
                 approval: package.approval.clone(),
                 component: package.component.clone(),
             };
-            let result = run(&mut scratch, invocation, &listener.entry, &event)
+            let named = messages::named_fixed_budget(&package.manifest.name, invocation.requested_limits.clone());
+            let result = run_package(&mut scratch, invocation, &listener.entry, &event, None, false)
+                .map_err(named)
                 .and_then(|reply| publish_listener(session, &scratch, &id, &listener.entry, reply.result).map_err(EngineError::from));
             match result {
                 Ok(()) => {

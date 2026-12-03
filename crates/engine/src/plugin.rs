@@ -906,7 +906,7 @@ pub fn run_workspace_hook(
         result.view = None;
         Ok((result, updates))
     })();
-    result.map_err(messages::named_with_limits(&name, None, false, requested_limits))
+    result.map_err(messages::named_fixed_budget(&name, requested_limits))
 }
 
 /// Apply the panel changes a workspace hook made, to the live session. Only the plugin's own
