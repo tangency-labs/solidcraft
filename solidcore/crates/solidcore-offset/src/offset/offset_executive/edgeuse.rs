@@ -1363,6 +1363,17 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn strip_rails(&self, face: Handle) -> Option<[Handle; 2]> {
+        match face.object {
+            Object::Topology(Arena::Original, EntityRef::Face(f)) => {
+                self.inner.eliminated_strips.get(&f).map(|rails| {
+                    rails.map(|e| Handle::topology(Arena::Original, EntityRef::Edge(e)))
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn offset_edgeuse(&self, original: Handle) -> Option<Handle> {
         match original.object {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self
@@ -1385,10 +1396,29 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn note_dropped_end(&mut self, original: Handle, vertex: Handle) {
+        if let (
+            Object::Topology(Arena::Original, EntityRef::Edgeuse(u)),
+            Object::Topology(Arena::Original, EntityRef::Vertex(v)),
+        ) = (original.object, vertex.object)
+        {
+            self.inner.dropped_ends.insert((u, v));
+        }
+    }
+
     fn is_kept_pinch(&self, vertex: Handle) -> bool {
         match vertex.object {
             Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {
                 self.inner.kept_pinches.contains(&v)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_open_lens_vertex(&self, vertex: Handle) -> bool {
+        match vertex.object {
+            Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {
+                self.inner.open_lens_vertices.contains(&v)
             }
             _ => false,
         }

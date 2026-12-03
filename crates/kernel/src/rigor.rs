@@ -145,12 +145,12 @@ impl crate::Body {
     }
 
     /// The body's SMLib form made from its record, its unchecked faces taken as built.
-    pub(crate) fn smlib_import(&self) -> solidcore_ops::isolated::Result<solidcore_ops::isolated::Brep> {
+    pub(crate) fn smlib_import(&self) -> solidcraft_smlib::Result<solidcraft_smlib::Brep> {
         let fast = self.unchecked_faces();
         if !fast.is_empty() {
             CARRIED.with(|c| c.set(true));
         }
-        solidcore_ops::isolated::Brep::from_record_unchecked(self.record(), true, &fast)
+        solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast)
     }
 
     /// Proves the body's unchecked faces, `faces` of them (record face indices) or every one,
@@ -185,8 +185,8 @@ impl crate::Body {
             }
         }
         crate::guard("prove unchecked faces", || {
-            let fresh = solidcore_ops::isolated::Brep::from_record_unchecked(self.record(), true, &fast)
-                .map_err(|e| crate::KernelError::smlib("SMLib", e))?;
+            let fresh =
+                solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast).map_err(|e| crate::KernelError::smlib("SMLib", e))?;
             let proofs = fresh.prove_unchecked(Some(&asked)).map_err(|e| crate::KernelError::smlib("SMLib", e))?;
             Ok(Proved { faces: proofs.into_iter().map(|(f, p)| (f, certainty(p))).collect() })
         })
@@ -262,5 +262,32 @@ mod tests {
         let volume = |b: &crate::Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
         let (a, b) = (volume(&proved), volume(&fast));
         assert!((a - b).abs() < 1e-6 * a, "the same round: {a} vs {b}");
+    }
+
+    /// A shell of a square-to-circle loft (its twisted sides B-splines, so each wall is a net
+    /// of their offset): built fast, the walls' nets are sampled, not proved, and come back
+    /// unchecked; the body goes in again on a certified thread with them taken as built, and
+    /// proving it gives each a certainty. Built certified, nothing is unchecked. Both are the
+    /// same shell, to the sheets' tolerance.
+    #[test]
+    fn a_shell_built_fast_has_its_walls_unchecked_taken_and_proved_on_request() {
+        use solidcore_record::{Loop2, Plane, Vec2, Vec3};
+        use solidcraft_geom::PlaneGeom as _;
+        let sq = Loop2::polygon(&[Vec2::new(-20.0, -20.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0)]);
+        let loft = crate::loft(&[(Plane::XY, sq), (Plane::XY.offset(40.0), Loop2::circle(Vec2::ZERO, 10.0))]).unwrap();
+        let top = Vec3::new(0.0, 0.0, 40.0);
+        let proved = crate::shell(&loft, &[top], 1.0).unwrap();
+        assert!(proved.unchecked_faces().is_empty(), "built certified");
+        let fast = with_rigor(Rigor::Fast, || crate::shell(&loft, &[top], 1.0)).unwrap();
+        let unchecked = fast.unchecked_faces();
+        assert!(!unchecked.is_empty(), "the walls' sampled nets come back unchecked");
+        assert!(fast.smlib().is_ok(), "a certified thread takes the body: {:?}", fast.smlib_refusal());
+        let proof = fast.prove(None).unwrap();
+        assert_eq!(proof.faces.iter().map(|(f, _)| *f).collect::<Vec<_>>(), unchecked, "each unchecked face is looked at");
+        assert!(proof.count(Certainty::Unchecked) == 0, "every sampled wall proves: {proof:?}");
+        use solidcraft_geom::MeshGeom as _;
+        let volume = |b: &crate::Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
+        let (a, b) = (volume(&proved), volume(&fast));
+        assert!((a - b).abs() < 1e-6 * a, "the same shell: {a} vs {b}");
     }
 }

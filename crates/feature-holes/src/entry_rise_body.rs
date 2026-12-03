@@ -4,7 +4,7 @@ use crate::entry_rise as k;
 use cad_values::Vec3;
 use solidcraft_geom::PlaneGeom;
 
-use solidcraft_kernel::{Body, FaceLabel, FaceSurface, PointClass};
+use solidcraft_kernel::{Body, FaceLabel, FaceSurface, PointClass, probe};
 
 fn arr(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
@@ -54,7 +54,7 @@ pub fn prism_min_height(height: f64, position: Vec3, base: Vec3, axis: Vec3, low
 /// re-entry height found.
 #[must_use]
 pub fn entry_lump_reentry(body: &Body, origin: Vec3, normal: Vec3, reach: f64, top: f64, slack: f64) -> Option<f64> {
-    solidcraft_kernel::query::material_reentry_along(body, arr(origin), arr(normal), reach, top, slack).ok().flatten()
+    probe::probe(body, "entry_lump_reentry", |p| k::entry_lump_reentry(p, arr(origin), arr(normal), reach, top, slack)).ok().flatten()
 }
 
 fn entry_face_outward_normal(body: &Body, face: usize, foot: Vec3, fallback: Option<[f64; 3]>) -> Option<[f64; 3]> {
@@ -150,7 +150,19 @@ fn curved_entry_rise(
     let (d0, r_reach) = k::effective_reach(arr(position), arr(foot), arr(normal), reach);
     let max_h = k::max_box_rise(bb, arr(foot), arr(normal), tol);
     let rise_from_foot = if body.ops_body().is_some() {
-        solidcraft_kernel::query::face_rise_in_cylinder(body, face, arr(foot), face_n, arr(normal), r_reach, tol).ok().flatten().unwrap_or(0.0)
+        let spline_rise = body.record().faces.get(face).and_then(|rec| {
+            let eval = probe::surface_eval(&rec.surface)?;
+            probe::probe(body, "spline_face_entry_rise", |p| {
+                k::spline_face_entry_rise(&eval, p, face, rec.domain, arr(foot), face_n, arr(normal), r_reach, tol)
+            })
+            .ok()
+            .flatten()
+        });
+        match spline_rise {
+            Some(r) => r,
+            None => probe::probe(body, "ray_face_entry_rise", |p| k::ray_curved_entry_rise_in_brep(p, face, arr(foot), arr(normal), r_reach))
+                .unwrap_or(0.0),
+        }
     } else {
         held_ray_curved_entry_rise(body, face, foot, normal, r_reach)
     };

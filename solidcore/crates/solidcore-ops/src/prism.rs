@@ -768,6 +768,14 @@ pub fn loop_area(lp: &Loop2) -> std::result::Result<kp::Area, String> {
     convert::loop2(lp).signed_area().map_err(|e| e.to_string())
 }
 
+/// The point a fraction `t` of the way along `seg`'s parameter (an arc's angle, a Bézier's own
+/// parameter), exactly as the kernel evaluates it ([`kp::Seg2::point_at`]): a point that is no
+/// number for a malformed segment.
+#[must_use]
+pub fn segment_point(seg: &Seg2, t: f64) -> Vec2 {
+    convert::record_vec2(convert::seg2(seg).point_at(t))
+}
+
 /// The signed area of `region`, its loops' summed, with a proved bound on its rounding
 /// ([`kp::Region2::signed_area`]).
 ///
@@ -901,6 +909,26 @@ pub fn region_place(region: &Region2, p: Vec2) -> Result<RegionPlace> {
 #[must_use]
 pub fn segment_distance(seg: &Seg2, p: Vec2) -> Option<f64> {
     convert::seg2(seg).distance_to(convert::vec2(p))
+}
+
+/// The points where the lines or circles carrying `a` and `b` cross
+/// ([`solidcore::prism::placement::crossings`]): none for parallel lines or circles that miss,
+/// two for a line through a circle or two circles that meet in two places.
+#[must_use]
+pub fn segment_crossings(a: &Seg2, b: &Seg2) -> Vec<Vec2> {
+    solidcore::prism::placement::crossings(&convert::seg2(a), &convert::seg2(b))
+        .into_iter()
+        .map(|c| Vec2::new(c.x, c.y))
+        .collect()
+}
+
+/// The least distance between the closed loops `a` and `b` (in one frame), zero where they cross
+/// or touch within `tol` ([`kp::Loop2::nearest`]). `None` where the kernel does not decide: a
+/// loop of other than lines and arcs, an empty or oversized loop, or a `tol` that is not
+/// positive and finite.
+#[must_use]
+pub fn loop_distance(a: &Loop2, b: &Loop2, tol: f64) -> Option<f64> {
+    convert::loop2(a).nearest(&convert::loop2(b), tol)
 }
 
 /// Whether the circles `a` and `b` (centre and radius) are one hole: their centres and their radii

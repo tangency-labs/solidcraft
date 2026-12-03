@@ -1566,8 +1566,13 @@ mod tests {
         assert_eq!(tabs.len(), 2, "{tabs:?}");
         assert!(tabs.iter().all(|t| t.skip.is_none()), "{tabs:?}");
         let far = |t: &TabPlan| s.slot_thickness_under(p, &t.slot.outer, TOL).unwrap();
-        assert_eq!(far(tabs[0]), FarSide::Thickness(12.0));
-        assert_eq!(far(tabs[1]), FarSide::Thickness(6.0));
+        // The thickness is read off the cut body's vertices, so it is exact to rounding.
+        let thickness = |t: &TabPlan| match far(t) {
+            FarSide::Thickness(h) => h,
+            other => panic!("{other:?}"),
+        };
+        assert!((thickness(tabs[0]) - 12.0).abs() < 1e-9, "{}", thickness(tabs[0]));
+        assert!((thickness(tabs[1]) - 6.0).abs() < 1e-9, "{}", thickness(tabs[1]));
         let want = 43200.0 + 780.0 + 420.0;
         assert!((v(&cut.tab_plate) - want).abs() < 1e-6, "{}", v(&cut.tab_plate));
         let want = 144000.0 - 10.2 * 6.2 * 18.0;

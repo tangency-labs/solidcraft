@@ -1,5 +1,6 @@
 use super::*;
-use solidcraft_geom::{EPS, prelude::*};
+use solidcraft_math::EPS;
+use solidcraft_math::prelude::*;
 
 #[test]
 fn diameter_twenty_and_paper_overshoot_at_both_scales() {

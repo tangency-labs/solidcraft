@@ -278,6 +278,10 @@ pub struct OffsetExecutive {
     /// surface was offset by along its own NURB normal (the offset distance, negated where
     /// the offset face use is opposite its face), for [`OffsetFailure::Collapses`]'s radius.
     pub(super) collapsed_displacements: Vec<(FaceId, f64)>,
+    /// Not upstream (solidcraft#17130): those of [`Self::collapsed_faces`] that are plane
+    /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
+    /// rails: the edges their neighbours' offsets are mated across.
+    pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
     /// Not upstream (solidcraft#16983): the offset faces with an edge whose offset is
     /// inverted (its neighbours' offsets crossed over it; `TrimmedEdge`), which
     /// `resolve_crossing_loops` resolves when they have one loop.
@@ -298,9 +302,23 @@ pub struct OffsetExecutive {
     /// either end (the trim took the drop of both its vertices): where both edges of a
     /// face of two edges are such, the face's offset is empty (`eliminate_empty_lenses`).
     pub(super) unreached_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (#24625): the source uses whose mated offset had for its end at the
+    /// vertex only the vertex's drop (no neighbour's offset bounds it there), with the vertex.
+    pub(super) dropped_ends: BTreeSet<(EdgeuseId, VertexId)>,
     /// Not upstream: the original faces of two edges whose offset is empty, their
     /// neighbours' offsets mated across them (`eliminate_empty_lenses`).
     pub(super) eliminated_lenses: BTreeSet<FaceId>,
+    /// Not upstream (#24625): the ends of the edges where an open face's tangent step and
+    /// another neighbour part (`open_lens`): an edge of the open face's neighbours between two
+    /// of them runs on across the edge, its offset the whole of its closed curve.
+    pub(super) open_lens_vertices: BTreeSet<VertexId>,
+    /// Not upstream (#24625): each of those edges, with its open face and its two neighbours
+    /// (`rebuild_around_open_lenses`).
+    pub(super) open_lens_rings: Vec<(EdgeId, FaceId, [FaceId; 2])>,
+    /// Not upstream (#24625): the source use pairs of the open face's tangent edges beside
+    /// such an edge: their step is built with the stretch across it, once they are all known,
+    /// not piece by piece.
+    pub(super) open_lens_steps: Vec<(EdgeuseId, EdgeuseId)>,
     /// Not upstream (#24992): the vertices where a moved face's boundary touches itself that
     /// a local operation keeps whole, the walls of both sides meeting the face's new surface at
     /// one point (`split_moved_face_pinches`); each offset edge ends there at the vertex's drop.
@@ -370,6 +388,7 @@ impl OffsetExecutive {
             crossing_edgeuses: BTreeSet::new(),
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
+            eliminated_strips: BTreeMap::new(),
             inverted_faces: BTreeSet::new(),
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
@@ -377,6 +396,10 @@ impl OffsetExecutive {
             mated_edgeuses: BTreeSet::new(),
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),
+            dropped_ends: BTreeSet::new(),
+            open_lens_vertices: BTreeSet::new(),
+            open_lens_rings: Vec::new(),
+            open_lens_steps: Vec::new(),
             kept_pinches: BTreeSet::new(),
             local_faces: Vec::new(),
             local_surfaces: Vec::new(),
@@ -666,6 +689,35 @@ impl OffsetExecutive {
         self.collapsed_faces.contains(&face)
     }
 
+    /// Not upstream: whether original edge use `edgeuse`, on a collapsed face, is one of
+    /// the face's rails, the edges its neighbours' offsets are mated across (the others are
+    /// its ends): a tangent edge of a round, a recorded rail of a plane strip
+    /// ([`Self::eliminated_strips`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and the tangency test.
+    pub(super) fn is_collapsed_rail(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        edgeuse: EdgeuseId,
+    ) -> Result<bool> {
+        if let Some(rails) =
+            eu::face(original, edgeuse)?.and_then(|f| self.eliminated_strips.get(&f))
+        {
+            return Ok(eu::edge(original, edgeuse)?.is_some_and(|e| rails.contains(&e)));
+        }
+        eu2::is_tangent_sector(
+            kernel,
+            original,
+            edgeuse,
+            self.tangency_tol_degrees(),
+            false,
+            true,
+        )
+    }
+
     /// Not upstream (WR-346, `GetEdgeuseAcrossCollapsedFace`): the original edge use
     /// beyond a collapsed face, seen from its edge use `edgeuse`. Across a rail (a
     /// tangent edge of a four-sided round) it is the radial of the opposite rail; across
@@ -694,8 +746,7 @@ impl OffsetExecutive {
             Some(face) if self.is_collapsed_face(face) => {}
             _ => return Ok(None),
         }
-        let tan_tol_deg = self.tangency_tol_degrees();
-        let next = if eu2::is_tangent_sector(kernel, original, edgeuse, tan_tol_deg, false, true)? {
+        let next = if self.is_collapsed_rail(kernel, original, edgeuse)? {
             let loopuse = present(eu::loopuse(original, edgeuse)?, EU_NO_LOOPUSE)?;
             let uses = eu::loopuse_edgeuses(original, loopuse)?;
             if uses.len() == 4 {
@@ -706,9 +757,7 @@ impl OffsetExecutive {
                 // another collapsed round (a seam's split, a corner's mitre) is not one
                 let mut rails = Vec::new();
                 for &u in &uses {
-                    if u == edgeuse
-                        || !eu2::is_tangent_sector(kernel, original, u, tan_tol_deg, false, true)?
-                    {
+                    if u == edgeuse || !self.is_collapsed_rail(kernel, original, u)? {
                         continue;
                     }
                     let beyond = match eu::radial(original, u)? {
@@ -779,6 +828,11 @@ impl OffsetExecutive {
     }
 
     /// Temporarily lends ownership to another executive part, without copying topology.
+    /// The offset B-rep, to edit in place.
+    pub(super) fn offset_brep_mut(&mut self) -> Option<&mut Brep> {
+        self.offset_brep.as_mut()
+    }
+
     pub(super) fn take_offset_brep(&mut self) -> Option<Brep> {
         self.offset_brep.take()
     }
@@ -1245,8 +1299,10 @@ impl OffsetExecutive {
             else {
                 continue;
             };
+            // (with "Certify geometry" off the net is sampled, not proved: the shell's and the
+            // thicken's sheets are its main cost)
             let (approximation, _) =
-                certified_offset_surface(kernel, offset, approximation_tol_3d)?;
+                offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified())?;
             // remember face/surface pair
             fix.push((f, approximation));
         }
@@ -1440,8 +1496,110 @@ impl OffsetExecutive {
                 &mut delete_faces,
             )?;
         }
+        self.inverted_cell_faces(
+            kernel,
+            original,
+            result,
+            &mut original_cache,
+            &mut delete_faces,
+        )?;
         // All candidates are gathered in first-seen order, without duplicates.
         Ok(Some(delete_faces))
+    }
+
+    /// Not upstream (#25013): the faces of the cells the merge keeps on the wrong side of an
+    /// inset, at an edge of more than two faces. Where a face's offset splits (a band
+    /// between two sides whose insets meet again across it), the pieces of the sides past the
+    /// line where they now meet bound a cell outside the inset, a few thousandths of a
+    /// millimetre across: its edges lie about the wall from the
+    /// input, so the distance test above keeps them, and the cell's faces meet the sides'
+    /// faces along that line. A face of the inset has one side at least the wall inside the
+    /// input; one of such a cell has neither: each side is nearer the input's boundary than the
+    /// wall. Each face at an edge of more than two faces is tested so, at a point within it
+    /// (the middle of its edges' middles) a step either side along its normal. (The band's
+    /// piece between them is gone before the merge: `crossing_loops` keeps only the pieces of
+    /// its loop that wind the right way.) Faces of more than two faces' edges only, so an
+    /// offset whose edges each have two faces is as before.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations, the normals and the point solves on `original`.
+    fn inverted_cell_faces(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        result: &mut Brep,
+        original_cache: &mut Option<(BrepCache, OriginalKeys)>,
+        delete_faces: &mut Vec<FaceId>,
+    ) -> Result<()> {
+        if !self.inset {
+            return Ok(());
+        }
+        let mut at_joins: Vec<FaceId> = Vec::new();
+        for e in crate::topology::brep::p1::edges(result, None)? {
+            let faces = edge::faces(result, e, None)?;
+            if faces.len() > 2 {
+                for f in faces {
+                    if !at_joins.contains(&f) {
+                        at_joins.push(f);
+                    }
+                }
+            }
+        }
+        if at_joins.is_empty() {
+            return Ok(());
+        }
+        let wall = self.offset_distance.abs();
+        let tol = result.tolerance().max(original.tolerance());
+        let step = 100.0 * tol;
+        let mut excess: Vec<FaceId> = Vec::new();
+        for f in at_joins {
+            if delete_faces.contains(&f) {
+                continue;
+            }
+            let Some(at) = face_middle(kernel, result, f)? else {
+                continue;
+            };
+            let Some(fu) = result.face(f)?.faceuse else {
+                continue;
+            };
+            let Some(normal) =
+                crate::query::api_queries::face_normal_at_point(kernel, result, f, at, tol, fu)?
+            else {
+                continue;
+            };
+            let mut inside_either = false;
+            for side in [at + normal.value * step, at - normal.value * step] {
+                // as above: the solve runs with the original's editing disabled
+                original.set_editing_enabled(false);
+                let (cache, keys) = &*match &mut *original_cache {
+                    Some(made) => made,
+                    empty => empty.insert(make_original_brep_cache(kernel, original)?),
+                };
+                let solutions = solve_original_brep_point(kernel, original, cache, keys, side)?;
+                original.set_editing_enabled(true);
+                let nearest = solutions
+                    .as_slice()
+                    .iter()
+                    .map(|s| s.start.solution_value.abs())
+                    .fold(f64::INFINITY, f64::min);
+                if nearest >= wall - step / 2.0 {
+                    inside_either = true;
+                }
+            }
+            if !inside_either {
+                excess.push(f);
+            }
+        }
+        if excess.is_empty() {
+            return Ok(());
+        }
+        for f in excess {
+            if !delete_faces.contains(&f) {
+                delete_faces.push(f);
+            }
+        }
+        Ok(())
     }
 
     /// Builds a closing ruled side wall, or succeeds without work for null/ambiguous mappings.
@@ -3544,6 +3702,24 @@ pub fn certified_offset_surface(
     offset: &OffsetSurface,
     tolerance: f64,
 ) -> Result<(Surface, f64)> {
+    offset_sheet_surface(kernel, offset, tolerance, false)
+}
+
+/// [`certified_offset_surface`], or with `sampled` (a shell or a thicken with "Certify geometry"
+/// off, [`Kernel::uncertified`]) the net refined by sampling the exact offset instead of proving
+/// it (`sheets::sampled_offset`), its sampled bound stated and the sheet marked unproved
+/// ([`solidcore::surface::offset_definition::sampled_sheet_surface`]); a net sampling does not
+/// settle is the certified one, as [`certified_offset_surface`] builds it.
+///
+/// # Errors
+///
+/// Those of [`certified_offset_surface`].
+fn offset_sheet_surface(
+    kernel: &Kernel,
+    offset: &OffsetSurface,
+    tolerance: f64,
+    sampled: bool,
+) -> Result<(Surface, f64)> {
     // get SmOffsetSurface base (use extended surface if there is one)
     let base = offset
         .extended_base_surface()
@@ -3558,12 +3734,22 @@ pub fn certified_offset_surface(
         "the base's B-spline form has no NURB, though `with_nurb` makes it from the \
          surface's own exact definition where it is missing",
     )?;
-    let made = crate::offset::construction::sheets::certified_offset(
-        kernel,
-        base_nurb,
-        offset.offset_distance(),
-        tolerance,
-    )?;
+    let (made, unproved) = if sampled {
+        crate::offset::construction::sheets::sampled_offset(
+            kernel,
+            base_nurb,
+            offset.offset_distance(),
+            tolerance,
+        )?
+    } else {
+        let made = crate::offset::construction::sheets::certified_offset(
+            kernel,
+            base_nurb,
+            offset.offset_distance(),
+            tolerance,
+        )?;
+        (made, false)
+    };
     // the sheet keeps its definition: the base it was certified on, offset by the distance. Its
     // bound is the one a reader proves from the stored numbers, so a written sheet reads back with
     // the bound it was stored with.
@@ -3573,6 +3759,16 @@ pub fn certified_offset_surface(
     let net =
         crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface.clone(), false);
     let distance = offset.offset_distance();
+    if unproved {
+        // the bound sampled, stated as it is: nothing proved to remember
+        let sheet = crate::surface::offset_definition::sampled_sheet_surface(
+            made.surface,
+            base_surface,
+            distance,
+            made.bound,
+        )?;
+        return Ok((sheet, made.bound));
+    }
     // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
     // not proved again on the sheet
     let bound = if kernel.uncertified() {
@@ -4051,6 +4247,24 @@ pub(super) fn solve_original_brep_point(
             (result, _) => return result,
         }
     }
+}
+
+/// A point within face `f` of `b`: the middle of its edges' middles, where that lies on
+/// the face's surface within the B-rep's tolerance (a flat face's, or a sliver's); `None`
+/// for a face without edges.
+fn face_middle(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Vec3>> {
+    let mut sum = Vec3::new(0.0, 0.0, 0.0);
+    let mut count = 0.0_f64;
+    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        let primary = present(eu::primary_edgeuse(b, e)?, EDGE_NO_EDGEUSE)?;
+        let point = eu3::normalized_evaluate(k, b, primary, 0.5, false, false, true)?.point;
+        sum += point;
+        count += 1.0;
+    }
+    if count == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(sum * (1.0 / count)))
 }
 
 fn collect_excess_faces(

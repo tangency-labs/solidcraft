@@ -10,6 +10,7 @@
 //! Not upstream. Deviations: none. No recursion; at most 1000 path pieces.
 
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::PlaneDirection;
 // The outward-rounded interval of the bend-clearance bound: the kernel's, until the router
 // offers the bound.
 use solidcraft_math::prelude::*;
@@ -47,19 +48,13 @@ fn point_ok(p: Vec3) -> bool {
     finite(p) && p.x.abs().max(p.y.abs()).max(p.z.abs()) <= 1e9
 }
 
-// The same normalisation and operation order as the former evaluator (geom's EPS = 1e-9).
-fn unit(v: Vec3) -> Option<Vec3> {
-    let length = v.length();
-    (length > 1e-9 && length.is_finite()).then(|| v / length)
-}
-
 impl Piece {
     /// The exact line from `a` to `b`.
     ///
     /// # Errors
     /// [`Refusal::Line`] for a collapsed line or invalid coordinates.
     pub fn line(a: Vec3, b: Vec3) -> Result<Self, Refusal> {
-        let t = unit(b - a).filter(|_| a.distance(b) > MIN_LENGTH).ok_or(Refusal::Line)?;
+        let t = (b - a).normalized().filter(|_| a.distance(b) > MIN_LENGTH).ok_or(Refusal::Line)?;
         if !point_ok(a) || !point_ok(b) {
             return Err(Refusal::Line);
         }
@@ -71,7 +66,7 @@ impl Piece {
     /// # Errors
     /// [`Refusal::Arc`] if its data disagree or are not finite.
     pub fn arc(a: Vec3, b: Vec3, center: Vec3, axis: Vec3, angle: f64) -> Result<Self, Refusal> {
-        let k = unit(axis).ok_or(Refusal::Arc)?;
+        let k = axis.normalized().ok_or(Refusal::Arc)?;
         let radius = a.distance(center);
         if !point_ok(a)
             || !point_ok(b)
@@ -91,8 +86,8 @@ impl Piece {
         {
             return Err(Refusal::Arc);
         }
-        let t0 = unit(k.cross(a - center)).ok_or(Refusal::Arc)?;
-        let t1 = unit(k.cross(b - center)).ok_or(Refusal::Arc)?;
+        let t0 = k.cross(a - center).normalized().ok_or(Refusal::Arc)?;
+        let t1 = k.cross(b - center).normalized().ok_or(Refusal::Arc)?;
         Ok(Self { a, b, t0, t1, segment: Segment::Arc { a, center, axis: k, angle } })
     }
 
@@ -225,9 +220,9 @@ pub fn member_axes(d: Vec3, angle: f64) -> Option<(Vec3, Vec3)> {
     if !angle.is_finite() {
         return None;
     }
-    let d = unit(d)?;
+    let d = d.normalized()?;
     let up = Vec3::Z - d * Vec3::Z.dot(d);
-    let (x, y) = match unit(up).filter(|_| up.length() > VERTICAL_TOLERANCE) {
+    let (x, y) = match up.normalized().filter(|_| up.length() > VERTICAL_TOLERANCE) {
         Some(y) => (y.cross(d), y),
         None => (Vec3::X, d.cross(Vec3::X)),
     };
@@ -242,9 +237,9 @@ pub fn member_axes(d: Vec3, angle: f64) -> Option<(Vec3, Vec3)> {
 pub fn section_plane(first: &Piece, at: Vec2, turn: f64) -> Result<Plane, Refusal> {
     let (x, y) = member_axes(first.t0, turn).ok_or(Refusal::Frame)?;
     let origin = first.a - x * at.x - y * at.y;
-    let x = unit(x).ok_or(Refusal::Frame)?;
-    let n = unit(x.cross(y)).ok_or(Refusal::Frame)?;
-    let y = unit(n.cross(x)).ok_or(Refusal::Frame)?;
+    let x = x.normalized().ok_or(Refusal::Frame)?;
+    let n = x.cross(y).normalized().ok_or(Refusal::Frame)?;
+    let y = n.cross(x).normalized().ok_or(Refusal::Frame)?;
     if !finite(origin) {
         return Err(Refusal::Frame);
     }
@@ -272,10 +267,10 @@ pub fn terminal_planes(path: &[Piece], at: Vec2, turn: f64) -> Result<[Plane; 2]
             y = rotate(y, axis, angle);
         }
     }
-    let axis = unit(last.t1).ok_or(Refusal::Frame)?;
-    x = unit(x - axis * x.dot(axis)).ok_or(Refusal::Frame)?;
+    let axis = last.t1.normalized().ok_or(Refusal::Frame)?;
+    x = (x - axis * x.dot(axis)).normalized().ok_or(Refusal::Frame)?;
     // Retain the transported handedness, with the terminal normal along travel.
-    let up = unit(axis.cross(x)).ok_or(Refusal::Frame)?;
+    let up = axis.cross(x).normalized().ok_or(Refusal::Frame)?;
     if up.dot(y) <= 0.0 {
         return Err(Refusal::Frame);
     }
@@ -286,6 +281,16 @@ pub fn terminal_planes(path: &[Piece], at: Vec2, turn: f64) -> Result<[Plane; 2]
     }
     let end = Plane { origin, x, y };
     Ok([start, end])
+}
+
+/// How far `region` reaches in from `at` along `along`, as the kernel bounds it from below
+/// ([`solidcraft_kernel::region_reach_lower`]), never above zero.
+///
+/// # Errors
+/// [`Refusal::Profile`] when the kernel has no certified bound.
+fn section_inward(region: &Region2, at: Vec2, along: PlaneDirection) -> Result<f64, Refusal> {
+    let lo = solidcraft_kernel::region_reach_lower(region, at, along).ok_or(Refusal::Profile)?;
+    Ok(lo.min(0.0))
 }
 
 /// Prove the section stays clear of every bend axis using circular support bounds and
@@ -303,13 +308,12 @@ pub fn check_bend_clearance(path: &[Piece], region: &Region2, at: Vec2, turn: f6
     }
     let (mut x, mut y) = member_axes(first.t0, turn).ok_or(Refusal::Frame)?;
     // Validate the section even for a path without bends.
-    solidcraft_kernel::affine::region_inward_bound(region, at, 1.0, 0.0).map_err(|_| Refusal::Profile)?;
+    section_inward(region, at, PlaneDirection::Plane(Vec2::new(1.0, 0.0)))?;
     for (i, p) in path.iter().enumerate() {
         if let Segment::Arc { center, axis, angle, .. } = p.segment {
-            let radial = unit(p.a - center).ok_or(Refusal::Arc)?;
-            let inward =
-                solidcraft_kernel::affine::region_inward_bound_dotted(region, at, [x.x, x.y, x.z], [y.x, y.y, y.z], [radial.x, radial.y, radial.z])
-                    .map_err(|_| Refusal::Profile)?;
+            let radial = (p.a - center).normalized().ok_or(Refusal::Arc)?;
+            let along = PlaneDirection::Projected { x: [x.x, x.y, x.z], y: [y.x, y.y, y.z], onto: [radial.x, radial.y, radial.z] };
+            let inward = section_inward(region, at, along)?;
             if p.a.distance(center) + inward <= MIN_LENGTH + 2e-3 {
                 return Err(Refusal::Bend(i));
             }
