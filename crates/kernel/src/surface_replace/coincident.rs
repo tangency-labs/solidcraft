@@ -126,8 +126,8 @@ fn difference(a: &Body, b: &Body, counts: &[(usize, usize)]) -> Result<Option<Bo
     let (sb, ob) = crate::native::smlib_body_ordered(b)?;
     let ta = sa.tagged(0).map_err(failed)?;
     let tb = sb.tagged(1).map_err(failed)?;
-    let Some(result) = ta.boolean2d(&tb, solidcore_ops::isolated::BooleanOp::Subtract).map_err(failed)? else { return Ok(None) };
-    let check = result.check(solidcore_ops::isolated::CheckLevel::All).map_err(failed)?;
+    let Some(result) = ta.boolean2d(&tb, solidcraft_smlib::BooleanOp::Subtract).map_err(failed)? else { return Ok(None) };
+    let check = result.check(solidcraft_smlib::CheckLevel::All).map_err(failed)?;
     if !check.is_valid() {
         return Err(KernelError::Failed(format!("Form planar wall difference: {check}")));
     }

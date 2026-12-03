@@ -10,6 +10,7 @@ build = "build.rs"
 [dependencies]
 solidcore = { path = "../solidcore" }
 # The `ssi` engine of --ssi-corpus (a surface/surface intersection of its own, not a port).
+solidcore-ssi-core = { path = "../solidcore-ssi-core" }
 # The `solidcore-ssi` engine of --ssi-corpus (`ssi` behind the port's inputs and output).
 solidcore-ssi = { path = "../solidcore-ssi" }
 # The STEP reader of --step-corpus: the record's Part 21 parser and neutral model, and solidcore-step-export's
