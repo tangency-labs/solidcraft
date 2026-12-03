@@ -2995,13 +2995,16 @@ fn between_faces<O: ClassObject + SolutionObject>(
 /// 1e-5 deep, a boss's offset wall against its side's), and that decided a dip at the
 /// tolerance either way. Where the point does not drop square (it falls past the surface's
 /// extension: curves that bend apart barely, the model's deepest point far off), the model's
-/// value stands. It stands as well (solidcraft#16806) where the point lies on the other side
-/// of the surface by more than `tol`: the curve has come back through the surface before the
-/// model's deepest point, so the point is not in the dip and its height measures none (the
+/// value stands. Where the point lies on the other side of the surface by more than `tol`
+/// (solidcraft#16806), the curve has come back through the surface before the model's deepest
+/// point: the point is not in the dip, and the dip is measured between the crossing and that
+/// point instead ([`dip_between`]), as deep as the curve gets under the surface there. The
 /// offset edge along a loft's rim against the offset of the next wall, tangent to it at the
-/// rim: the curve crosses on a cubic, three times within 0.1, and runs on to the far side,
-/// 1e-4 past the surface where the model put a dip of 8e-5; read as a depth of zero, that
-/// crossing was a touch and the offset's loops stayed open). "Within" is read
+/// rim, crosses on a cubic, three times within 0.1: it is 2.4e-5 under the surface before it
+/// comes back and runs on, 1e-4 past it where the model put a dip of 8e-5, and passes
+/// through; read as a depth of zero, that crossing was a touch and the offset's loops stayed
+/// open. A curve that comes back from 4e-6 under the surface touches it, however far over it
+/// the curve is where the model put its dip. "Within" is read
 /// as every contact site reads it ([`within_contact_tol`]), so a dip of exactly `tol` is a
 /// touch: a boss overhanging its face's edge by the contact tolerance joins with one touching
 /// vertex there, and the offsets of its wall and of the side dip into each other by that much.
@@ -3071,39 +3074,113 @@ fn passes_through(
     // its height there on the side the curve dips to is the depth; where it does not (a curve
     // and surface that bend apart so little that the model puts the deepest point past the
     // surface's extension, its drop landing on the side of the domain), nothing measures it
-    // and the model's value stands; so it does where the point lies past the surface on the
-    // other side by more than `tol` (the curve is back through the surface before the model's
-    // deepest point: the point is not in the dip)
+    // and the model's value stands
     let ivl = curve.natural_interval();
     let t_dip = (t - g1 / (g2 * speed2.sqrt()))
         .max(ivl.min())
         .min(ivl.max());
-    let dip = curve.evaluate_point(k, t_dip)?;
-    let dropped = surface.drop_point::<NoObject>(
-        k,
-        dip,
-        domain,
-        &DropPointOptions {
-            guess_uv: Some(uv),
-            ..DropPointOptions::default()
-        },
-    )?;
-    let mut depth = g1 * g1 / (2.0 * g2.abs());
-    if dropped.success {
+    // the height of the curve's point at `at` under the surface: on the side `-g2` points to
+    // along the crossing's normal, the side the curve dips to
+    let under_at = |at: f64| -> Result<Option<f64>> {
+        let point = curve.evaluate_point(k, at)?;
+        let dropped = surface.drop_point::<NoObject>(
+            k,
+            point,
+            domain,
+            &DropPointOptions {
+                guess_uv: Some(uv),
+                ..DropPointOptions::default()
+            },
+        )?;
+        if !dropped.success {
+            return Ok(None);
+        }
         let foot = surface.evaluate_point(k, dropped.result_uv)?;
         let normal = surface.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left)?;
-        let away = dip - foot;
+        let away = point - foot;
         let height = away.dot(normal);
-        if (away - normal * height).length() <= tol {
-            // the dip lies on the side `-g2` points to along the crossing's normal
-            let under = -g2.signum() * away.dot(n);
-            if under >= -tol {
-                depth = under.max(0.0);
+        Ok(((away - normal * height).length() <= tol).then(|| -g2.signum() * away.dot(n)))
+    };
+    let size = pv.first().ok_or_else(short)?.max_dimension();
+    let mut depth = g1 * g1 / (2.0 * g2.abs());
+    if let Some(under) = under_at(t_dip)? {
+        if under >= -tol {
+            depth = under.max(0.0);
+        } else {
+            // over the surface by more than `tol` where the model put the deepest point: the
+            // curve is back through the surface before it, and the dip lies between the two
+            let shallow = |d: f64| within_contact_tol(d, tol, size);
+            if let Some(measured) = dip_between(t, t_dip, shallow, &under_at)? {
+                depth = measured;
             }
         }
     }
-    let size = pv.first().ok_or_else(short)?.max_dimension();
     Ok(!within_contact_tol(depth, tol, size))
+}
+
+/// How deep the dip between `from` and `to` is: `under` is a curve's height under a surface
+/// at a parameter (none where nothing measures it), zero at `from`, where the curve goes
+/// under the surface towards `to`, and below zero at `to`, where it is over the surface
+/// again. The stretch is halved towards `from` until a point lies under the surface; from
+/// that point, between `from` and the last point over the surface, a golden section search
+/// climbs to the deepest point. It stops at the first height that is not `shallow`: the dip
+/// is deeper than the caller's tolerance, and how deep no longer matters.
+///
+/// Zero where no point of the halving lies under the surface (no dip that 52 halvings of
+/// the stretch show); none where a point is not measured.
+///
+/// # Errors
+///
+/// Those of `under`.
+fn dip_between(
+    from: f64,
+    to: f64,
+    shallow: impl Fn(f64) -> bool,
+    under: impl Fn(f64) -> Result<Option<f64>>,
+) -> Result<Option<f64>> {
+    // (3 - sqrt 5) / 2: the golden section of an interval
+    const SECTION: f64 = 0.381_966_011_250_105;
+    let (mut step, mut over) = (to - from, to);
+    let mut found = None;
+    for _ in 0..52 {
+        step *= 0.5;
+        let Some(height) = under(from + step)? else {
+            return Ok(None);
+        };
+        if height > 0.0 {
+            found = Some((from + step, height));
+            break;
+        }
+        over = from + step;
+    }
+    let Some((mut at, mut deepest)) = found else {
+        return Ok(Some(0.0));
+    };
+    // `at` lies under the surface between `near` and `far`, neither of which does
+    let (mut near, mut far) = (from, over);
+    for _ in 0..64 {
+        if !shallow(deepest) {
+            break;
+        }
+        let outwards = (far - at).abs() > (at - near).abs();
+        let probe = at + SECTION * (if outwards { far } else { near } - at);
+        let Some(height) = under(probe)? else {
+            return Ok(None);
+        };
+        if height > deepest {
+            if outwards {
+                near = at;
+            } else {
+                far = at;
+            }
+            (at, deepest) = (probe, height);
+        } else if outwards {
+            far = probe;
+        } else {
+            near = probe;
+        }
+    }
+    Ok(Some(deepest))
 }
 
 /// The offset geometry creator (`SmOffsetGeometryCreation`).
@@ -10529,7 +10606,8 @@ mod tests {
     /// and runs on to opposite sides (0.51 over it at x = -1, 0.48 under it at x = 1). At 0 the
     /// jet's model puts a dip of `g1^2 / (2 g2)` = 6.7e-5 under the plane at x = -0.067, where
     /// the curve is 8.1e-5 over it: that point is in no dip, and read as a depth of zero it made
-    /// the crossing a touch. The model's value stands there, and the curve passes through.
+    /// the crossing a touch. Between the two the curve is 3.3e-5 under the plane (at -0.03),
+    /// deeper than the tolerance: it passes through.
     #[test]
     fn a_curve_crossing_on_a_cubic_passes_through_a_surface() {
         use crate::nurbs::crv_basic::Curve as NlCurve;
@@ -10556,6 +10634,61 @@ mod tests {
         assert!((at_dip.z - 8.1e-5).abs() < 1e-6, "{}", at_dip.z);
         let uv = Point2::new(0.0, 0.0);
         assert!(passes_through(&k, &cubic, 0.5, &plane, &domain, uv, tol).unwrap());
+    }
+
+    /// solidcraft#16806: a curve that comes back from under a surface within the tolerance
+    /// touches it, wherever the jet's model puts its dip. The quartic
+    /// `z = (-60 x^2 + x / 2 + 1 / 512)^2 - (1 / 512)^2`, here from x = -1/8 to 1/8, crosses the
+    /// plane at 0 with slope 1/512 and is under it only from -0.0049 to 0, at most `(1 / 512)^2`
+    /// = 3.8e-6 (and as much again between 0.0083 and 0.0133); it ends 1.0 and 0.76 over the
+    /// plane. At 0 the model puts a dip of `g1^2 / (2 g2)` = 6.1e-5 at x = -1/16, where the
+    /// curve is 0.07 over the plane. The dip that is measured is 3.8e-6 deep: a touch.
+    #[test]
+    fn a_curve_back_from_a_dip_within_the_tolerance_touches_a_surface() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
+        let domain = about_the_curves();
+        let tol = 1e-5;
+        // x = (2 t - 1) / 8: the quartic is `(p0 + p1 t + p2 t^2)^2 - c^2` in t
+        let (p0, p1, p2, c) = (-511.0 / 512.0, 3.875, -3.75, 1.0 / 512.0);
+        let a = [
+            p0 * p0 - c * c,
+            2.0 * p0 * p1,
+            p1 * p1 + 2.0 * p0 * p2,
+            2.0 * p1 * p2,
+            p2 * p2,
+        ];
+        // its Bezier ordinates over t = 0 to 1
+        let z = [
+            a[0],
+            a[0] + a[1] / 4.0,
+            a[0] + a[1] / 2.0 + a[2] / 6.0,
+            a[0] + 3.0 * a[1] / 4.0 + a[2] / 2.0 + a[3] / 4.0,
+            a[0] + a[1] + a[2] + a[3] + a[4],
+        ];
+        let pw = vec![
+            CPoint::new(-0.125, 0.0, z[0], NOW),
+            CPoint::new(-0.0625, 0.0, z[1], NOW),
+            CPoint::new(0.0, 0.0, z[2], NOW),
+            CPoint::new(0.0625, 0.0, z[3], NOW),
+            CPoint::new(0.125, 0.0, z[4], NOW),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let nl = NlCurve::new(pw, 4, knots).unwrap();
+        let quartic = Curve::from(BSplineCurve::from_nurb(nl, 3, false));
+        assert!(quartic.evaluate_point(&k, 0.5).unwrap().z.abs() < 1e-12);
+        // the model's deepest point, x = -1/16: over the plane
+        let at_dip = quartic.evaluate_point(&k, 0.25).unwrap();
+        assert!((at_dip.z - 0.0695).abs() < 1e-4, "{}", at_dip.z);
+        // the deepest point of the dip, where `p0 + p1 t + p2 t^2` is zero
+        let t_low = (p1 - (p1 * p1 - 4.0 * p0 * p2).sqrt()) / (-2.0 * p2);
+        let low = quartic.evaluate_point(&k, t_low).unwrap();
+        assert!((low.x + 0.0029).abs() < 1e-4 && (low.z + c * c).abs() < 1e-12);
+        let uv = Point2::new(0.0, 0.0);
+        assert!(!passes_through(&k, &quartic, 0.5, &plane, &domain, uv, tol).unwrap());
     }
 
     /// The crossing test uses only the second-order jet. An implicit offset keeps
