@@ -171,6 +171,81 @@ fn a_label_with_its_origin_elsewhere_on_the_axis_keeps_its_numbers() {
     assert_eq!((&r.surface, r.nurbs.as_ref()), (&lower, Some(&net)));
 }
 
+/// solidcore#3512: a cylinder or cone face whose angles do not start at its frame's x axis (a
+/// STEP face from 180 to 360 degrees of its surface, or across its frame's 180 degrees) keeps
+/// its label on the form `form::surface` makes for it, which starts at the quarter of the
+/// frame's grid the face starts in. The label's own numbers are proved on the form and the
+/// face goes back to the record as the same label on the same form. The kernel's reading of
+/// the form starts its angles at the form's first meridian; carried onto the label's frame
+/// unturned, the surface was off the form by up to the diameter, and the label was dropped.
+/// The NIST ctc_01 STEP file lost 51 of its 61 cylinder and cone labels so.
+#[test]
+fn a_label_whose_face_starts_past_its_frames_x_axis_keeps_its_numbers() {
+    let k = k();
+    let turned = Frame {
+        origin: [-160.0, 45.0, 0.0],
+        x_axis: [0.877_582_561_890_370_8, -0.479_425_538_604_206_9, 0.0],
+        y_axis: [-0.479_425_538_604_206_9, -0.877_582_561_890_370_8, 0.0],
+    };
+    let labels = [
+        Record::Cylinder {
+            frame: frame(),
+            radius: 3.0,
+        },
+        Record::Cylinder {
+            frame: turned.clone(),
+            radius: 12.5,
+        },
+        Record::Cone {
+            frame: turned,
+            radius_at_origin: 10.0,
+            half_angle: 0.25,
+        },
+    ];
+    for label in &labels {
+        for angles in [
+            [PI, 2.0 * PI],
+            [0.75 * PI, 1.25 * PI],
+            [0.6 * PI, 1.4 * PI],
+            [1.5 * PI, 1.9 * PI],
+            [0.5 * PI, 2.0 * PI],
+        ] {
+            let (net, d) = form::surface(label, [angles, [0.0, 5.0]]).unwrap();
+            let f = face_surface(&k, label, Some(&net), d, &[]).unwrap();
+            assert!(
+                matches!(f.surface.kind(), SurfaceKind::Cone(_)),
+                "{label:?} over {angles:?}: label dropped, {:?}",
+                f.surface.kind()
+            );
+            let r = record_face(&k, &f.surface, &f.uv_domain).unwrap();
+            assert_eq!(r.nurbs.as_ref(), Some(&net), "{label:?} over {angles:?}");
+            match (&r.surface, label) {
+                (
+                    Record::Cone {
+                        frame,
+                        radius_at_origin,
+                        half_angle,
+                    },
+                    Record::Cone {
+                        frame: f0,
+                        radius_at_origin: r0,
+                        half_angle: a0,
+                    },
+                ) => {
+                    assert_eq!((frame, radius_at_origin), (f0, r0), "{angles:?}");
+                    // the kernel holds the angle in degrees: to degrees and back is two
+                    // roundings of products by rounded constants, each within 2 eps relative
+                    assert!(
+                        (half_angle - a0).abs() <= 4.0 * f64::EPSILON * a0,
+                        "{angles:?}: {half_angle} for {a0}"
+                    );
+                }
+                (got, want) => assert_eq!(got, want, "{angles:?}"),
+            }
+        }
+    }
+}
+
 /// A small cylinder far from the origin (a 1.8 mm hole at (150, 150)) is proved on its form:
 /// the form's points are held to the rounding at 150, which the proof's bound includes.
 #[test]
