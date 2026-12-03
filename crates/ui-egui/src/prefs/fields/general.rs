@@ -87,6 +87,9 @@ macro_rules! general_preferences {
             show_home_on_startup: bool = true, PAGE_GENERAL;
             /// Slicers that can load a file into the window that is already open do so (default on).
             slicer_single_instance: bool = true, 0;
+            /// Update checks offer release candidates and other pre-releases too (#25433). Off (the
+            /// default): stable releases only, as before.
+            update_prereleases: bool = false, 0;
         }
     };
 }

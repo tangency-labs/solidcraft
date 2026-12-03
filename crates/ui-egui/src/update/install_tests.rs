@@ -79,6 +79,7 @@ fn release_with(assets: &[(&str, usize)]) -> Release {
         page: "https://github.com/bherbruck/solidcraft/releases/tag/v9.9.9".into(),
         assets: assets.iter().map(|(n, size)| Asset { name: n.to_string(), url: format!("{BASE}{n}"), size: *size as u64 }).collect(),
         from_feed: false,
+        prerelease: false,
     }
 }
 

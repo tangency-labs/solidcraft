@@ -33,6 +33,9 @@ use solidcraft_theme::Tokens;
 pub const REPO: &str = "tangency-labs/solidcraft";
 /// The one request an update check makes.
 pub const LATEST_API: &str = "https://api.github.com/repos/tangency-labs/solidcraft/releases/latest";
+/// The one request a check on the pre-release stream makes instead: the ten newest releases,
+/// pre-releases included (about 1.5 MB today, inside [`MAX_RELEASE_BYTES`]).
+pub const RELEASES_API: &str = "https://api.github.com/repos/tangency-labs/solidcraft/releases?per_page=10";
 /// Where Download goes when no package fits this installation.
 pub const RELEASES_PAGE: &str = "https://github.com/tangency-labs/solidcraft/releases/latest";
 /// Release pages and assets must be on GitHub, under this repository. The repository moved to the
@@ -88,7 +91,7 @@ pub fn parse_version(v: &str) -> Option<semver::Version> {
 /// release, not as something before it: it is offered only a strictly newer stable release.
 pub fn comparable(v: &semver::Version) -> semver::Version {
     let mut v = v.clone();
-    if v.pre.as_str().starts_with("nightly") {
+    if is_nightly(&v) {
         v.pre = semver::Prerelease::EMPTY;
     }
     v.build = semver::BuildMetadata::EMPTY;
@@ -107,10 +110,31 @@ pub fn release_notes_url(version: &str, release_build: bool) -> String {
     }
 }
 
+/// A nightly build's version (`0.9.0-nightly.20261014.36.1`).
+fn is_nightly(v: &semver::Version) -> bool {
+    v.pre.as_str().starts_with("nightly")
+}
+
 /// `latest` (a release tag) is a stable release newer than the `current` build.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     let (Some(latest), Some(current)) = (parse_version(latest), parse_version(current)) else { return false };
     latest.pre.is_empty() && latest > comparable(&current)
+}
+
+/// Which releases an update check offers (Preferences ▸ General, Include pre-releases).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stream {
+    /// Stable releases only, as always.
+    #[default]
+    Stable,
+    /// Release candidates and the releases GitHub flags as pre-releases too; never a nightly.
+    PreRelease,
+}
+
+/// The stream this copy checks: pre-releases when the person asked for them, unless the
+/// organization's feed (policy `UpdateFeedUrl`) decides what is offered.
+pub fn stream(app: &SolveApp) -> Stream {
+    if app.preferences.update_prereleases && app.policy.update_feed_url().is_none() { Stream::PreRelease } else { Stream::Stable }
 }
 
 /// This build's version: the release workflow's `SOLIDCRAFT_VERSION` (with any nightly suffix)
@@ -509,6 +533,8 @@ pub struct Release {
     pub assets: Vec<Asset>,
     /// Answered by the organization's update feed (policy `UpdateFeedUrl`), not by GitHub.
     pub from_feed: bool,
+    /// GitHub flags it as a pre-release (a release candidate, or a version tag published early).
+    pub prerelease: bool,
 }
 
 impl Release {
@@ -516,6 +542,32 @@ impl Release {
     /// there, but the answer comes from the network).
     pub fn parse(json: &[u8]) -> Result<Release, FetchError> {
         Self::parse_as(json, false)
+    }
+
+    /// A `releases` list (the pre-release stream): its highest release, pre-releases included.
+    /// Drafts and nightlies are passed over, as is an entry that isn't a release; each one kept
+    /// is checked as [`Release::parse`] checks its one release.
+    pub fn parse_list(json: &[u8]) -> Result<Release, FetchError> {
+        let list: Vec<Value> = Self::read(json)?;
+        list.iter()
+            .filter_map(|v| Self::from_value(v, false, true).ok())
+            .filter_map(|r| Some((parse_version(&r.tag)?, r)))
+            .filter(|(version, _)| !is_nightly(version))
+            .max_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, r)| r)
+            .ok_or_else(|| FetchError::Failed("GitHub's release list has no release to offer".into()))
+    }
+
+    /// This release is offered to the `current` build on `stream`: on the stable stream a newer
+    /// stable release ([`is_newer`]); on the pre-release stream any newer release but a nightly.
+    pub fn newer_on(&self, current: &str, stream: Stream) -> bool {
+        match stream {
+            Stream::Stable => !self.prerelease && is_newer(&self.tag, current),
+            Stream::PreRelease => {
+                let (Some(latest), Some(current)) = (parse_version(&self.tag), parse_version(current)) else { return false };
+                !is_nightly(&latest) && comparable(&latest) > comparable(&current)
+            }
+        }
     }
 
     /// The answer of an organization's own update feed (policy `UpdateFeedUrl`): the same shape,
@@ -531,13 +583,24 @@ impl Release {
     }
 
     fn parse_as(json: &[u8], custom: bool) -> Result<Release, FetchError> {
-        let ours = |url: &str| if custom { url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")) } else { is_release_url(url) };
+        Self::from_value(&Self::read(json)?, custom, false)
+    }
+
+    /// A release answer, within [`MAX_RELEASE_BYTES`].
+    fn read<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T, FetchError> {
         if json.len() > MAX_RELEASE_BYTES {
             return Err(FetchError::Failed("release response is too large".into()));
         }
-        let v: Value = serde_json::from_slice(json).map_err(|e| FetchError::Failed(format!("unexpected answer from GitHub: {e}")))?;
+        serde_json::from_slice(json).map_err(|e| FetchError::Failed(format!("unexpected answer from GitHub: {e}")))
+    }
+
+    /// One release of an answer. A draft is refused; so is a pre-release unless `prerelease`
+    /// allows it (the pre-release stream).
+    fn from_value(v: &Value, custom: bool, prerelease: bool) -> Result<Release, FetchError> {
+        let ours = |url: &str| if custom { url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")) } else { is_release_url(url) };
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-        if v.get("draft").and_then(Value::as_bool).unwrap_or(false) || v.get("prerelease").and_then(Value::as_bool).unwrap_or(false) {
+        let flagged = v.get("prerelease").and_then(Value::as_bool).unwrap_or(false);
+        if v.get("draft").and_then(Value::as_bool).unwrap_or(false) || (flagged && !prerelease) {
             return Err(FetchError::Failed("the latest release is a prerelease".into()));
         }
         let tag = s("tag_name");
@@ -573,6 +636,7 @@ impl Release {
             page,
             assets,
             from_feed: false,
+            prerelease: flagged,
         })
     }
 
@@ -636,8 +700,8 @@ impl Memo {
     }
 
     /// The Update button shows for `release`.
-    pub fn offers(&self, release: &Release, current: &str, now: f64) -> bool {
-        is_newer(&release.tag, current) && !same_version(&self.skipped, &release.tag) && now >= self.remind_after
+    pub fn offers(&self, release: &Release, current: &str, now: f64, stream: Stream) -> bool {
+        release.newer_on(current, stream) && !same_version(&self.skipped, &release.tag) && now >= self.remind_after
     }
 
     pub fn skip(&mut self, release: &Release) {
@@ -741,7 +805,7 @@ impl Updater {
 /// The Update button shows.
 pub fn offered(app: &SolveApp) -> Option<&Release> {
     let r = app.updater.release.as_ref()?;
-    app.preferences.update.offers(r, current_version(), unix_now()).then_some(r)
+    app.preferences.update.offers(r, current_version(), unix_now(), stream(app)).then_some(r)
 }
 
 /// Checks may run here: a release build with the host's HTTP client, or a test feed, unless the
@@ -816,8 +880,10 @@ pub fn check_now(app: &mut SolveApp, ctx: &egui::Context) {
 /// Fetch the same bounded feed for automatic checks and an explicit installation. With the
 /// organization's `feed_url` (policy `UpdateFeedUrl`) only that feed is asked; when it fails for
 /// any reason (down, unusable answer, no `SHA256SUMS.txt`) the check fails with one log line and
-/// GitHub is never asked. The next check tries the feed again.
-fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>, feed_url: Option<&str>) -> Result<Release, FetchError> {
+/// GitHub is never asked. The next check tries the feed again. Otherwise `stream` picks GitHub's
+/// one request: the latest release, or the list with pre-releases (the test `feed` file stands in
+/// for either answer).
+fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>, feed_url: Option<&str>, stream: Stream) -> Result<Release, FetchError> {
     if let (None, Some(url), Some(get)) = (feed, feed_url, http) {
         return get(url)
             .and_then(|body| Release::parse_feed(&body))
@@ -831,10 +897,13 @@ fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>, feed_url: Option<&s
             file.take(MAX_RELEASE_BYTES as u64 + 1).read_to_end(&mut body).map_err(|e| FetchError::Failed(e.to_string()))?;
             body
         }
-        (None, Some(get)) => get(LATEST_API)?,
+        (None, Some(get)) => get(if stream == Stream::PreRelease { RELEASES_API } else { LATEST_API })?,
         (None, None) => return Err(FetchError::Failed("no network client".into())),
     };
-    Release::parse(&body)
+    match stream {
+        Stream::Stable => Release::parse(&body),
+        Stream::PreRelease => Release::parse_list(&body),
+    }
 }
 
 fn start(app: &mut SolveApp, ctx: &egui::Context, manual: bool) {
@@ -844,7 +913,8 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, manual: bool) {
     let feed = app.updater.feed.clone();
     let http = app.services.http_get.clone();
     let feed_url = app.policy.update_feed_url().map(str::to_string);
-    let fetch = move || fetch_latest(feed.as_deref(), http.as_ref(), feed_url.as_deref());
+    let stream = stream(app);
+    let fetch = move || fetch_latest(feed.as_deref(), http.as_ref(), feed_url.as_deref(), stream);
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = ctx.clone();
@@ -878,7 +948,8 @@ fn poll(app: &mut SolveApp) {
     app.preferences.update.checked_every(unix_now(), &result, interval);
     match result {
         Ok(release) => {
-            let newer = is_newer(&release.tag, current_version());
+            let stream = stream(app);
+            let newer = release.newer_on(current_version(), stream);
             app.updater.status = if newer { Status::Idle } else { Status::UpToDate };
             if newer && manual {
                 // Asked for: offer it even if it was skipped or put off. check_now already
@@ -886,7 +957,9 @@ fn poll(app: &mut SolveApp) {
                 app.preferences.update.skipped.clear();
                 app.preferences.update.remind_after = 0.0;
             }
-            if app.updater.job.is_none() && app.updater.release.as_ref().is_none_or(|known| !is_newer(&known.tag, &release.tag)) {
+            // A release found earlier stays while it is still newer on this stream (a pre-release
+            // found before the box was turned off is replaced).
+            if app.updater.job.is_none() && app.updater.release.as_ref().is_none_or(|known| !known.newer_on(&release.tag, stream)) {
                 app.updater.release = Some(release);
             }
         }
@@ -1093,7 +1166,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut also_download = false;
     let (closed, answer) =
         ui_kit::Window::new(id, "update", tr!("update.title")).cards(1.7).actions(ok, cancel, apply).wrap_actions().show(ctx, true, |ui| {
-            ui_kit::text(ui, &tr!("update.available", version = release.version()), ui_kit::Text::Report("available", false));
+            ui_kit::text(ui, &available_text(&release), ui_kit::Text::Report("available", false));
             ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
             ui_kit::list_frame(ui, "release_notes", |ui| {
                 ui.set_width(ui.available_width());
@@ -1260,7 +1333,7 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
             let (status, warning) = match (&app.updater.status, offered_or_newer(app)) {
                 (Status::Checking, _) => (tr!("update.checking").to_string(), false),
                 (Status::Failed(e), _) => (tr!("update.failed", error = e), true),
-                (_, Some(v)) => (tr!("update.available", version = &v), false),
+                (_, Some(r)) => (available_text(r), false),
                 (Status::UpToDate, None) => (tr!("update.up_to_date").to_string(), false),
                 (Status::Idle, None) => (String::new(), false),
             };
@@ -1305,7 +1378,15 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         }
     }
-    if let Some(v) = offered_or_newer(app)
+    // Check now asks too, so the box works with automatic checks off. An organization's feed
+    // decides what it offers: no box while one is set.
+    if app.policy.update_feed_url().is_none() {
+        ui.add_enabled_ui(can, |ui| {
+            let check = ui_kit::checkbox(ui, tr!("update.include_prereleases"), &mut app.preferences.update_prereleases);
+            crate::scenario::publish_target("prefs:update_prereleases", check.rect);
+        });
+    }
+    if let Some(v) = offered_or_newer(app).map(|r| r.version().to_string())
         && offered(app).is_none()
         && ui_kit::button(ui, tr!("update.show", version = &v), ui_kit::Button::Normal).clicked()
     {
@@ -1313,9 +1394,18 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The newer version found, if any (offered or skipped).
-fn offered_or_newer(app: &SolveApp) -> Option<String> {
-    app.updater.release.as_ref().filter(|r| is_newer(&r.tag, current_version())).map(|r| r.version().to_string())
+/// The newer release found, if any (offered or skipped).
+fn offered_or_newer(app: &SolveApp) -> Option<&Release> {
+    app.updater.release.as_ref().filter(|r| r.newer_on(current_version(), stream(app)))
+}
+
+/// "SolidCraft 0.55.0 is available", saying so when it is a pre-release.
+fn available_text(release: &Release) -> String {
+    if release.prerelease {
+        tr!("update.available_prerelease", version = release.version())
+    } else {
+        tr!("update.available", version = release.version())
+    }
 }
 
 // ---- release notes ----------------------------------------------------------------------------

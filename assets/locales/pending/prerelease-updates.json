@@ -1,0 +1,34 @@
+{
+  "en": {
+    "update.available_prerelease": "SolidCraft {version} (pre-release) is available",
+    "update.include_prereleases": "Include pre-releases"
+  },
+  "ar": {
+    "update.available_prerelease": "SolidCraft {version} (إصدار تجريبي) متاح",
+    "update.include_prereleases": "تضمين الإصدارات التجريبية"
+  },
+  "de": {
+    "update.available_prerelease": "SolidCraft {version} (Vorabversion) ist verfügbar",
+    "update.include_prereleases": "Vorabversionen einbeziehen"
+  },
+  "he": {
+    "update.available_prerelease": "SolidCraft {version} (גרסת טרום־הפצה) זמין",
+    "update.include_prereleases": "כולל גרסאות טרום־הפצה"
+  },
+  "ja": {
+    "update.available_prerelease": "SolidCraft {version}（プレリリース）が利用できます",
+    "update.include_prereleases": "プレリリースを含める"
+  },
+  "ko": {
+    "update.available_prerelease": "SolidCraft {version}(사전 릴리스) 사용 가능",
+    "update.include_prereleases": "사전 릴리스 포함"
+  },
+  "vi": {
+    "update.available_prerelease": "Đã có phiên bản SolidCraft {version} (bản phát hành trước)",
+    "update.include_prereleases": "Bao gồm bản phát hành trước"
+  },
+  "zh": {
+    "update.available_prerelease": "SolidCraft {version}（预发布版）已发布",
+    "update.include_prereleases": "包括预发布版本"
+  }
+}
