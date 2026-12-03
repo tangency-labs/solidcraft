@@ -617,7 +617,8 @@ fn uv_drop_key(
 /// The edge-side prefix of a [`FitGapMemo`] digest: kernel state, `xsect_tol`, edge
 /// interval, and edge curve. `None` when the memo is off or the curve has no digest.
 fn fit_gap_edge_digest(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Digest>> {
-    let Some(kernel) = crate::curve::curve::p5::CurveMemoKey::of_kernel(k) else {
+    // (not the Boolean flag: no evaluation or drop the gap sample makes reads it)
+    let Some(kernel) = crate::curve::curve::p5::CurveMemoKey::of_kernel_outside_boolean(k) else {
         return Ok(None);
     };
     let edge = b.edge(e)?;
@@ -6056,5 +6057,14 @@ mod tests {
         let fit_child = fit_tolerance(&k_child, &mut b, e).unwrap();
         assert_eq!(k_child.work_counters.fit_gap_calcs(), 0);
         assert_eq!(fit_child.to_bits(), fit_exact.to_bits());
+
+        // A kernel inside a Boolean (tangency-labs/solidcore#3521) finds the gaps its operand's
+        // check measured: the gap sample never reads the Boolean flag.
+        let mut k_boolean = Kernel::default();
+        k_boolean.caches.fit_gap_memo = std::sync::Arc::clone(&k.caches.fit_gap_memo);
+        k_boolean.context.set_doing_boolean(true);
+        let fit_boolean = fit_tolerance(&k_boolean, &mut b, e).unwrap();
+        assert_eq!(k_boolean.work_counters.fit_gap_calcs(), 0);
+        assert_eq!(fit_boolean.to_bits(), fit_exact.to_bits());
     }
 }

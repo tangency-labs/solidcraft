@@ -6,6 +6,8 @@
 //! along a tab's two top edges, the outer one's tangent chain running on round a ring's top edge
 //! to meet the inner one at a corner (SolidCraft #21749). And rounds of one radius either side of
 //! a notch in a chamfered edge, on one cylinder, built in turns (SolidCraft #24996).
+//! And rounds on a roof's two slopes, converging onto a hair-thin cap their rails run on to,
+//! refused naming the size at which they meet there (SolidCraft #21345).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 use solidcore::math::det;
 
@@ -1055,6 +1057,156 @@ fn rounds_either_side_of_a_notch_in_one_chamfered_edge_build() {
                 "gap {gap}, {} rounds: took {took}, want {want}",
                 picked.len()
             );
+        }
+    }
+}
+
+/// The roof of SolidCraft #21345: a 10 high prism on the hexagon (-45, 0) (45, 0) (45, 13)
+/// (w, 70) (-w, 70) (-45, 13), its two slopes converging onto a cap 2w wide at y = 70 (a
+/// pentagon for w = 0), with the four edges along its slopes.
+fn roof(w: f64) -> (Body, Vec<usize>) {
+    let mut corners = vec![
+        (-45.0, 0.0),
+        (45.0, 0.0),
+        (45.0, 13.0),
+        (w, 70.0),
+        (-w, 70.0),
+        (-45.0, 13.0),
+    ];
+    corners.dedup();
+    let n = corners.len();
+    let sides: Vec<Curve> = (0..n)
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % n]);
+            Curve::Line {
+                start: [a.0, a.1, 0.0],
+                end: [b.0, b.1, 0.0],
+            }
+        })
+        .collect();
+    let body = extrude(
+        &sides,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let edges = [(-1.0, 0.0), (-1.0, 10.0), (1.0, 0.0), (1.0, 10.0)]
+        .iter()
+        .map(|&(s, z)| edge_at(&body, [s * (45.0 + w) / 2.0, 41.5, z]))
+        .collect();
+    (body, edges)
+}
+
+/// The length of the roof's slope from (45, 13) to (w, 70).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn roof_slope(w: f64) -> f64 {
+    ((45.0 - w) * (45.0 - w) + 57.0 * 57.0).sqrt()
+}
+
+/// Rounds on the roof's slopes, whose cap is 2w = 0.0158 wide (the issue's): each rail runs on
+/// past its edge's end onto the cap, and the two first meet at the cap's middle (0, 70), at the
+/// radius w cos(theta) = 57 w / hypot(45 - w, 57) = 0.0061957732, the distance from that point to
+/// either slope. Every size above it is refused as the bands overlap, naming that size; it
+/// builds (0.0062 built on main, 0.0063 did not). Main named 0.905673 at 2, where its stations
+/// along the edges last overlapped, and no size at 0.9 and below. A wide cap (w = 2) names its
+/// own 2 cos(theta) = 1.59663 at 3, which also builds; and a hair below the issue's size, 0.006,
+/// builds as on main, giving up the closed form 4 L r^2 (1 - pi/4) for the slopes' length L.
+#[test]
+fn rounds_converging_onto_a_hair_thin_cap_name_the_size_their_bands_meet_at() {
+    all_fixes();
+    let meet = |w: f64| 57.0 * w / roof_slope(w);
+    let thin = 45.0 * 0.01 / 57.01;
+    assert!((meet(thin) - 0.006_195_773_2).abs() < 1e-10);
+    for (w, radii) in [(thin, &[2.0, 0.9, 0.5, 0.1, 0.01][..]), (2.0, &[3.0][..])] {
+        let (body, edges) = roof(w);
+        let fit = meet(w);
+        let mut named = Vec::new();
+        for &r in radii {
+            let c = body.copy().unwrap();
+            let before = volume(&c);
+            match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
+                Err(Error::TooLarge {
+                    size,
+                    kind: FitKind::Radius,
+                    why: Some(RoomReason::BandsOverlap),
+                    ..
+                }) => {
+                    assert!(
+                        (size - fit).abs() <= 1e-6 * fit,
+                        "w {w} r {r}: {size} vs {fit}"
+                    );
+                    named.push(size);
+                }
+                other => panic!("w {w} r {r}: {other:?}"),
+            }
+            assert_eq!(volume(&c).to_bits(), before.to_bits(), "w {w} r {r}");
+        }
+        for size in &named {
+            assert!((size - named[0]).abs() <= 1e-9 * fit, "w {w}: {named:?}");
+        }
+        let c = body.copy().unwrap();
+        blend(&c, Blend::Round, &edges, &[named[0]], &[], Corners::Filled).unwrap();
+        assert!(c.check(CheckLevel::All).unwrap().is_valid(), "w {w}");
+        assert!(volume(&c) < volume(&body), "w {w}");
+    }
+    let (body, edges) = roof(thin);
+    let c = body.copy().unwrap();
+    blend(&c, Blend::Round, &edges, &[0.006], &[], Corners::Filled).unwrap();
+    assert!(c.check(CheckLevel::All).unwrap().is_valid());
+    let removed = volume(&body) - volume(&c);
+    let closed = 4.0 * roof_slope(thin) * 0.006 * 0.006 * (1.0 - std::f64::consts::FRAC_PI_4);
+    assert!(
+        (removed - closed).abs() < 0.01 * closed,
+        "{removed} vs {closed}"
+    );
+}
+
+/// The issue's control: the slopes meet at an apex (a pentagon), and rounds of 2 on them build
+/// (11 faces), their edges sharing the apex.
+#[test]
+fn rounds_meeting_at_a_roof_apex_build() {
+    all_fixes();
+    let (body, edges) = roof(0.0);
+    let c = body.copy().unwrap();
+    blend(&c, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
+    assert!(c.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(kernel_copy(&c).1.face_list().len(), 11);
+    let v = volume(&c);
+    assert!((v - 37_100.642).abs() < 1e-3, "{v}");
+}
+
+/// The issue's roof with its two cap edges rounded too. The slopes' rails now meet the caps'
+/// rounds before they run on to the cap, so the cap's middle is no limit: 0.016 builds, and a
+/// refusal of all six together (0.02) names no size below it. At 0.5 ops rounds the slopes in a
+/// pass of their own, where the cap edges are sharp, and names the size that pass allows; it
+/// builds.
+#[test]
+fn rounds_converging_onto_a_rounded_cap_name_no_size_below_one_that_builds() {
+    all_fixes();
+    let (body, mut edges) = roof(45.0 * 0.01 / 57.01);
+    edges.push(edge_at(&body, [0.0, 70.0, 0.0]));
+    edges.push(edge_at(&body, [0.0, 70.0, 10.0]));
+    let builds = 0.016;
+    let c = body.copy().unwrap();
+    blend(&c, Blend::Round, &edges, &[builds], &[], Corners::Filled).unwrap();
+    assert!(c.check(CheckLevel::All).unwrap().is_valid());
+    for r in [0.02, 0.5] {
+        let c = body.copy().unwrap();
+        match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
+            Err(Error::NoRoom) => {}
+            Err(Error::TooLarge { size, .. }) => {
+                assert!(r > 0.1 || size >= builds, "r {r}: {size}");
+                let c = body.copy().unwrap();
+                blend(&c, Blend::Round, &edges, &[size], &[], Corners::Filled).unwrap();
+                assert!(
+                    c.check(CheckLevel::All).unwrap().is_valid(),
+                    "r {r}: {size}"
+                );
+            }
+            other => panic!("r {r}: {other:?}"),
         }
     }
 }
