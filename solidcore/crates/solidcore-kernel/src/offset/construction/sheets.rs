@@ -1081,7 +1081,7 @@ pub fn boundary_lies_on_quadric(
         }
     } else if !matches!(
         q,
-        Implicit::Sphere { .. } | Implicit::Cone { tan_angle, .. } if *tan_angle == 0.0
+        Implicit::Sphere { .. } | Implicit::Cone { tan_angle: 0.0, .. }
     ) {
         return Ok(false);
     }
@@ -1176,8 +1176,8 @@ fn shifted_quadric(
             origin,
             axis,
             radius,
-            tan_angle,
-        } if tan_angle == 0.0 => {
+            tan_angle: 0.0,
+        } => {
             let r = radius + shift;
             (r.is_finite() && positive(r)).then_some(Implicit::Cone {
                 origin,
@@ -1366,9 +1366,9 @@ fn quadric_boundary_normal(
         Implicit::Cone {
             origin,
             axis,
-            tan_angle,
+            tan_angle: 0.0,
             ..
-        } if tan_angle == 0.0 => {
+        } => {
             let oc = [w.scale(origin.x), w.scale(origin.y), w.scale(origin.z)];
             let dx = sub3(p, &oc, b)?;
             let a = [
@@ -4879,7 +4879,7 @@ mod tests {
             0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
         ];
         let kv = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-        let s = Nurb::new(net, 2, 3, ku, kv).unwrap();
+        let s = Nurb::new(net, 2, 3, ku.clone(), kv).unwrap();
         let cyl = |radius: f64| Implicit::Cone {
             origin: Vec3::ZERO,
             axis: Vec3::Z,

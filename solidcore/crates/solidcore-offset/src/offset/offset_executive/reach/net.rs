@@ -987,7 +987,11 @@ impl Net {
     ///
     /// A cancel.
     pub(super) fn jet_as_built(&self, u: Ivl, v: Ivl, near: Vec3) -> Result<Option<Jet>> {
-        let about = self.centred(near);
+        self.jet_as_built_about(u, v, self.centred(near))
+    }
+
+    /// [`Net::jet_as_built`] with an explicit centring point `about`.
+    fn jet_as_built_about(&self, u: Ivl, v: Ivl, about: Option<Vec3>) -> Result<Option<Jet>> {
         let (Some(us), Some(vs)) = (self.parts(0, u.lo, u.hi), self.parts(1, v.lo, v.hi)) else {
             return Ok(None);
         };
@@ -2415,9 +2419,6 @@ fn section_quadric_boundary_meets(
     if !(span > 0.0 && side_dist <= 1e-2 * span) {
         return Ok(None);
     }
-    let Some((f_pt, _, _)) = net.at(start_u, start_v)? else {
-        return Ok(None);
-    };
     let fixed_ivl = Ivl::from(fixed);
     let eval_at = |s: f64| -> Result<Option<(Vec3, Vec3)>> {
         let (u, v) = if along_u { (s, fixed) } else { (fixed, s) };
@@ -2431,8 +2432,10 @@ fn section_quadric_boundary_meets(
         } else {
             (fixed_ivl, s)
         };
+        let about =
+            (near.x.is_finite() && near.y.is_finite() && near.z.is_finite()).then_some(near);
         Ok(net
-            .jet_near(u, v, near)?
+            .jet_as(u, v, Form::Either, about)?
             .map(|j| (j.p, if along_u { j.su } else { j.sv })))
     };
     let at = |y: [f64; 1]| -> Result<Linearised<1>> {
@@ -2453,11 +2456,40 @@ fn section_quadric_boundary_meets(
     let Some((x, _)) = eval_at(s_root)? else {
         return Ok(None);
     };
-    // Guard against a root far from the foot (or an edge point off the end of the net whose
-    // foot clamped onto the certified side).
+    // Guard against snapping an edge point to a distant branch or past the end of the net:
+    // on a tangent boundary of a cylinder or sphere (or bare cone), the offset intersection
+    // point `x` coincides with the closest point `q_foot` of `mp` on `q`.
+    let q_foot = match *q {
+        Implicit::Sphere { centre, radius } => {
+            let d = mp - centre;
+            let len2 = d.dot(d);
+            if !len2.is_finite() || len2 <= 0.0 {
+                return Ok(None);
+            }
+            centre + d * (radius / sqrt(len2))
+        }
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle: 0.0,
+        } => {
+            let d = mp - origin;
+            let z = d.dot(axis);
+            let rv = d - axis * z;
+            let r2 = rv.dot(rv);
+            if !r2.is_finite() || r2 <= 0.0 {
+                return Ok(None);
+            }
+            origin + axis * z + rv * (radius / sqrt(r2))
+        }
+        Implicit::Cone { .. } if net.offset.is_none() => mp,
+        _ => return Ok(None),
+    };
     let near_tol = (10.0 * net.tolerance).max(1e-4);
-    let d_abs = net.offset.unwrap_or(0.0).abs();
-    if !((x - f_pt).len() <= near_tol && (x - mp).len() <= d_abs + near_tol) {
+    let dq = x - q_foot;
+    let d2 = dq.dot(dq);
+    if !d2.is_finite() || d2 > near_tol * near_tol {
         return Ok(None);
     }
     let Some((_, j)) = at([s_root])? else {
@@ -2494,10 +2526,11 @@ fn section_quadric_boundary_meets(
         return Ok(None);
     };
     let fs = bs + ds;
+    let about_x = (x.x.is_finite() && x.y.is_finite() && x.z.is_finite()).then_some(x);
     let built = if along_u {
-        net.jet_as_built(fs, fixed_ivl, x)?
+        net.jet_as_built_about(fs, fixed_ivl, about_x)?
     } else {
-        net.jet_as_built(fixed_ivl, fs, x)?
+        net.jet_as_built_about(fixed_ivl, fs, about_x)?
     };
     if built.is_none() {
         return Ok(None);

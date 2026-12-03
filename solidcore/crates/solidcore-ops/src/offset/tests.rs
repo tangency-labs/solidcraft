@@ -8565,7 +8565,18 @@ fn revolved_spline_adapter_outside_shell_and_wall_offset() {
 
         let inner_cavity = inner.copy().unwrap();
         let oic = order(&inner_cavity);
-        offset_faces(&inner_cavity, &oic, &caps, 7.0)
+        let mut inner_caps = Vec::new();
+        {
+            let b = inner_cavity.lock();
+            for (idx, &f) in oic.faces.iter().enumerate() {
+                let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                if matches!(s.kind(), solidcore::surface::surface::SurfaceKind::Plane(_)) {
+                    inner_caps.push(idx);
+                }
+            }
+        }
+        assert_eq!(inner_caps.len(), 2, "{label} inner caps");
+        offset_faces(&inner_cavity, &oic, &inner_caps, 7.0)
             .unwrap_or_else(|e| panic!("{label} inner caps +7: {e:?}"));
         let inward_shelled = boolean(body.copy().unwrap(), inner_cavity, BooleanOp::Subtract)
             .unwrap_or_else(|e| panic!("{label} inward subtract: {e:?}"))
