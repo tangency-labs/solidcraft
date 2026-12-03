@@ -1493,12 +1493,21 @@ impl Document {
     /// saved the design read it (`2 g` was 2 × `g`, not 2 grams), and its comment says why. No
     /// value changes. A listed name that isn't reserved now, or that nothing has, is left alone.
     pub(crate) fn rename_unit_word_params(&mut self, names: &[String]) -> Result<()> {
+        self.rename_unit_params_with(names, expr::rename_word)
+    }
+
+    /// Recover names from readers that already recognised unit literals.
+    pub(crate) fn recover_unit_word_params(&mut self, names: &[String]) -> Result<()> {
+        self.rename_unit_params_with(names, expr::rename_reference)
+    }
+
+    fn rename_unit_params_with(&mut self, names: &[String], rename: fn(&str, &str, &str) -> String) -> Result<()> {
         for old in names {
             if !expr::is_reserved(old) || !self.name_taken(old) {
                 continue;
             }
             let new = self.free_name(&format!("{old}_param"));
-            self.rename_param_with(old, &new, expr::rename_word)?;
+            self.rename_param_with(old, &new, rename)?;
             let note = format!("renamed from `{old}`, which is now a unit");
             let had = self.param_comment(&new);
             let comment = if had.is_empty() { note } else { format!("{had} ({note})") };

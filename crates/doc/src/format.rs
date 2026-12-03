@@ -681,7 +681,7 @@ pub fn read(s: &str) -> Result<Document> {
         let d: Document =
             stream::with_streaming_features(|| crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES))
                 .map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-        return finish_decode(d, drawings, Vec::new(), &[]);
+        return finish_decode(d, drawings, Vec::new(), &[], &[]);
     }
     let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
         .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
@@ -887,9 +887,10 @@ pub(crate) fn decode(
     let legacy_wires = legacy_wire_spaces(&v, version);
     DESIGN.upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
+    let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
     validate_design_value(&v)?;
     let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    finish_decode(d, drawings, legacy_wires, &unit_words)
+    finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 
 fn finish_decode(
@@ -897,6 +898,7 @@ fn finish_decode(
     drawings: Vec<crate::drawing::Drawing>,
     legacy_wires: Vec<(usize, usize)>,
     unit_words: &[String],
+    recovered: &[String],
 ) -> Result<Document> {
     check_typed_numbers(&d)?;
     settle_links(&mut d);
@@ -1141,6 +1143,7 @@ fn finish_decode(
     mint_plate_keys(&mut d)?;
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, unit_words)?;
+    d.recover_unit_word_params(recovered)?;
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
     }
@@ -2194,24 +2197,28 @@ mod tests {
         let mut doc = Document::new("resaved legacy parameters");
         doc.set_param("old_ml", "12 mm", None, None).unwrap();
         doc.set_param("ml_param", "7 mm", None, None).unwrap();
-        doc.set_param("twice", "2 * old_ml", None, None).unwrap();
-        // Keep all existing format markers, especially mass-volume-and-area-units, but omit
-        // the repair marker to represent a file saved by an affected reader.
+        doc.set_param("twice", "2 * ml", None, None).unwrap();
+        doc.set_param("capacity", "50 ml", None, None).unwrap();
+        // Format 70 already recognises these units but predates recovery. This fixture
+        // remains older than recovery after the pending change is folded.
         let mut file: Value = serde_json::from_str(&doc.to_json().replace("old_ml", "ml")).unwrap();
-        file["format_pending"].as_array_mut().unwrap().retain(|v| v.as_str() != Some("recover-unit-word-parameters"));
+        file["format"] = Value::from("solidcraft/70");
+        file.as_object_mut().unwrap().remove("format_pending");
         let mut opened = read(&file.to_string()).unwrap();
         assert!(opened.param("ml").is_none());
         assert_eq!(opened.param_values().0["ml_param"].v, 7.0);
         assert_eq!(opened.param_values().0["ml_param2"].v, 12.0);
-        assert_eq!(opened.param_values().0["twice"].v, 24.0);
+        assert_eq!(opened.param_values().0["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
+        assert_eq!(opened.param("capacity").unwrap().expr, "50 ml");
+        assert_eq!(opened.param_values().0["capacity"], doc.param_values().0["capacity"]);
         opened.set_param("ml_param2", "20 mm", None, None).unwrap();
-        assert_eq!(opened.param_values().0["twice"].v, 40.0);
+        assert_eq!(opened.param_values().0["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
         opened.rename_param("ml_param2", "ml_len").unwrap();
         opened.set_param("new_length", "ml_len", None, None).unwrap();
         let (values, errors) = opened.param_values();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(values["new_length"].v, 20.0);
-        assert_eq!(values["twice"].v, 40.0);
+        assert_eq!(values["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
         assert_eq!(read(&opened.to_json()).unwrap(), opened);
     }
 
