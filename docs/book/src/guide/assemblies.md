@@ -142,8 +142,9 @@ becomes linked to that file, as **Insert Design** makes it. Its placements and t
 rest of the assembly stay. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
 A component can leave when nothing outside uses its sketches or changes its bodies, none of its
-sketches sits on a body of another component, no bodies were moved into or out of it, and none of
-its subcomponents is joined to the rest of the design.
+sketches attaches to a face of, or projects, a body outside the component and its subcomponents,
+no bodies were moved into or out of it, and none of its subcomponents is joined to the rest of the
+design.
 When it can't, the menu shows Extract greyed out, and hovering it says why.
 
 **Joints** (`joint.create`, J) connect two components by joint origins that snap to faces, edges,

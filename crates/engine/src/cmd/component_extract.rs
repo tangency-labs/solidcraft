@@ -2021,7 +2021,7 @@ mod tests {
         let base = run(&mut s, "component.create", json!({"name": "Base"}))["occurrence"].as_u64().unwrap();
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Body1"}));
         run(&mut s, "component.activate", json!({"component": 0}));
-        run(&mut s, "component.create", json!({"name": "Bracket"}));
+        let bracket = run(&mut s, "component.create", json!({"name": "Bracket"}))["component"].as_u64().unwrap();
         run(&mut s, "sketch.create", json!({"plane": {"face": [10, 10, 20], "path": [base]}}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
         run(&mut s, "sketch.finish", json!({}));
@@ -2030,6 +2030,8 @@ mod tests {
         let before = serde_json::to_value(&*s.doc).unwrap();
         let err = s.execute("component.extract", &json!({"component": "Bracket", "path": file})).unwrap_err().to_string();
         assert!(err.contains("Sketch1") && err.contains("Body1") && err.contains("Base"), "{err}");
+        // The component menu's disabled entry asks the same question (#18623): this is its text.
+        assert_eq!(s.extract_refusal(bracket).as_deref(), Some("Sketch1 sits on Body1 of Base, which stays outside Bracket"));
         assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
         assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
