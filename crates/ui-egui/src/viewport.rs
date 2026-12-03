@@ -4696,10 +4696,9 @@ pub fn origin_planes(app: &SolveApp) -> Vec<(&'static str, Vec3, [Vec3; 4])> {
         return Vec::new();
     }
     // While the Origin is hidden, a dialog picking a plane brings the planes back: then every
-    // plane; otherwise only those not hidden one by one. Project is the exception (#10778):
-    // its pick takes planes too, but each line a plane gives, an axis already gives, so a
-    // hidden Origin stays hidden for it.
-    let reveal = !app.origin_shown() && app.picking_plane() && !app.picking_project_geometry();
+    // plane; otherwise only those not hidden one by one. Project (#10778) and Measure (#25368)
+    // are the exceptions: their picks take planes too, but a hidden Origin stays hidden for them.
+    let reveal = !app.origin_shown() && app.picking_plane() && !app.keeps_hidden_origin_planes();
     if !app.origin_shown() && !reveal {
         return Vec::new();
     }
@@ -24605,6 +24604,25 @@ mod grid_plane_tests {
         app.dialog = None;
         app.start("sketch.create");
         assert_eq!(origin_planes(&app).len(), 3, "Create Sketch still offers every origin plane");
+    }
+
+    /// #25368: Measure started in a sketch keeps the Sketch tab, the open sketch and hidden
+    /// origin planes as they were; closing it leaves the user in the sketch.
+    #[test]
+    fn measure_in_a_sketch_keeps_the_tab_the_sketch_and_hidden_origin_planes() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("solid.box", json!({"length":40,"width":40,"height":40})).unwrap();
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        app.set_origin_shown(false);
+        app.ui.tab = "SKETCH".into();
+        app.start("inspect.measure");
+        assert!(app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Measure { .. })), "Measure opens");
+        assert_eq!(app.ui.tab, "SKETCH", "the ribbon stays on the Sketch tab");
+        assert!(app.session.active_sketch.is_some(), "the sketch stays open");
+        assert!(app.picking_plane(), "Measure's pick still takes planes");
+        assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden");
+        app.dialog = None;
+        assert!(app.session.active_sketch.is_some(), "closing Measure leaves the user in the sketch");
     }
 
     /// A view from the top, orthographic, 800 × 600, its middle at `target`, `distance` away.
