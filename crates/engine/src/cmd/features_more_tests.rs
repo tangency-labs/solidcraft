@@ -5666,6 +5666,45 @@ fn every_dome_refusal_is_a_command_error_and_changes_nothing() {
     assert!(ball.model.results.iter().all(|f| f.error.is_none()), "{:?}", ball.model.results);
 }
 
+/// #25861: doming one face of a cylinder or box leaves every other flat face attachable for
+/// `body.print_face` and `sketch.create`, and keeps a print face set before the dome alive.
+#[test]
+fn a_dome_keeps_other_flat_faces_attachable_for_print_face_and_sketch() {
+    // 1. Cylinder domed on its bottom: top face accepts both print_face and an attached sketch.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"name":"Foot","body_name":"Foot","base":[0,0,0],"diameter":26,"height":14,"operation":"new_body"}));
+    run(&mut s, "solid.dome", json!({"name":"Dome","body":"Foot","face":[0,0,0],"height":3}));
+    run(&mut s, "body.print_face", json!({"body":"Foot","point":[8,5,14]}));
+    run(&mut s, "sketch.create", json!({"name":"Top","plane":{"face":[8,5,14]}}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    // 2. Print face set on the top face BEFORE doming the bottom stays live (not lost).
+    let mut pre = Session::default();
+    run(&mut pre, "solid.cylinder", json!({"name":"Foot","body_name":"Foot","base":[0,0,0],"diameter":26,"height":14,"operation":"new_body"}));
+    run(&mut pre, "body.print_face", json!({"body":"Foot","point":[8,5,14]}));
+    run(&mut pre, "solid.dome", json!({"name":"Dome","body":"Foot","face":[0,0,0],"height":3}));
+    let pf = run(&mut pre, "body.print_faces", json!({"bodies":["Foot"]}));
+    assert_eq!(pf["bodies"][0]["status"], "set", "{pf}");
+    assert_eq!(pf["all_set"], true, "{pf}");
+
+    // 3. Print face set on the domed face itself BEFORE doming becomes lost cleanly.
+    let mut on_domed = Session::default();
+    run(&mut on_domed, "solid.cylinder", json!({"name":"Foot","body_name":"Foot","base":[0,0,0],"diameter":26,"height":14,"operation":"new_body"}));
+    run(&mut on_domed, "body.print_face", json!({"body":"Foot","point":[0,0,0]}));
+    run(&mut on_domed, "solid.dome", json!({"name":"Dome","body":"Foot","face":[0,0,0],"height":3}));
+    let pf_lost = run(&mut on_domed, "body.print_faces", json!({"bodies":["Foot"]}));
+    assert_eq!(pf_lost["bodies"][0]["status"], "lost", "{pf_lost}");
+
+    // 4. Box domed on its bottom: both the top face and a side face accept print_face and sketch.
+    let mut bx = Session::default();
+    run(&mut bx, "solid.box", json!({"name":"Box","body_name":"Box","length":40,"width":30,"height":20,"operation":"new_body"}));
+    run(&mut bx, "solid.dome", json!({"name":"Dome","body":"Box","face":[20,15,0],"height":4}));
+    run(&mut bx, "body.print_face", json!({"body":"Box","point":[20,15,20]}));
+    run(&mut bx, "body.print_face", json!({"body":"Box","point":[20,0,10]}));
+    run(&mut bx, "sketch.create", json!({"name":"Side","plane":{"face":[20,0,10]}}));
+    run(&mut bx, "sketch.finish", json!({}));
+}
+
 /// A 3° draft on a pocket wall whose vertical corners carry 4 mm rounds drafts the wall with the
 /// rounds following, or refuses and says what to do; never a bare kernel status. With sharp
 /// corners it builds; with the rounds it is "SMLib failed (status 1001)" today

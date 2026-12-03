@@ -2,6 +2,8 @@
 //! cap. The cap is built and sewn onto the body by solidcore-ops ([`crate::ops::dome`]); here
 //! its refusals become the kernel's own error.
 
+use std::collections::BTreeSet;
+
 use crate::ops::dome::DomeShape;
 
 use solidcraft_kernel::body::Body;
@@ -17,10 +19,10 @@ pub fn dome(b: &Body, face: usize, height: f64, shape: DomeShape, reverse: bool)
     b.require_brep("dome")?;
     let form = b.ops_body().ok_or_else(|| KernelError::Failed("dome: the kernel could not take the body".into()))?;
     let (ops, order) = &*form;
-    let raised = crate::ops::dome::dome(ops, order, face, height, shape, reverse).map_err(|e| match e {
+    let (raised, edit) = crate::ops::dome::dome_with_history(ops, order, face, height, shape, reverse).map_err(|e| match e {
         solidcore_ops::Error::Dome(refusal) => KernelError::Dome(refusal),
         e => KernelError::Failed(format!("dome: {e}")),
     })?;
     let (record, _) = raised.to_record().map_err(|e| KernelError::Failed(format!("dome: {e}")))?;
-    Body::from_record(record)
+    solidcraft_kernel::record::body_from_ops_edit(record, edit, &BTreeSet::new(), b)
 }
