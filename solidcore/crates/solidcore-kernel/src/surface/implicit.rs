@@ -2385,13 +2385,15 @@ fn not_form() -> SolidError {
 /// axial rounding in either the height datum or span. The original converted heights
 /// determine their order for inside-out surfaces. The generator line is reparameterised
 /// with the same affine map, keeping its NURBS points and matching the surface interval.
-/// With `about_axis` (the form) the sweep's angles are read off the form's end meridians about the same axis ([`sweep_about`]) instead of kept
-/// from the recognised circle, and the generator is turned with them: it lies at the angle 0
-/// of its frame ([`Cone::new_bounded`]), and [`Cone::make_nurb`] turns it from there to the
-/// sweep's start, so a generator left at the first meridian while the sweep starts at that
-/// meridian's angle in the support's frame was turned twice (solidcore#3512: a label whose
-/// face starts at 180 degrees of its frame got a converter that read the form 180 degrees
-/// off). A placement off the axis or turned about it is still refused by `evaluates_as`.
+/// With `about_axis` (the form) the sweep's angles are read off the form's end meridians
+/// about the same axis ([`sweep_about`]) instead of kept from the recognised circle, and the
+/// generator is turned with them: it lies at the angle 0 of its frame
+/// ([`Cone::new_bounded`]), and [`Cone::make_nurb`] turns it from there to the sweep's start,
+/// so a generator left at the first meridian while the sweep starts at that meridian's angle
+/// in the support's frame was turned twice (solidcore#3512: a label whose face starts at 180
+/// degrees of its frame got a converter that read the form 180 degrees off). A placement off
+/// the axis, or turned about it against the form's parametrisation, is still refused by
+/// `evaluates_as`.
 fn on_axis_from(
     k: &Kernel,
     rev: &mut crate::surface::surf_of_revolution::SurfOfRevolution,
@@ -2428,9 +2430,10 @@ fn on_axis_from(
     };
     rev.anal_uv_domain = Extent2d::from_bounds(u0, lo, u1, hi);
     rev.position = placement;
-    // the first meridian stood at the angle `d.u_min()` of the old frame, whose angle 0 the
-    // generator is on, and stands at `u0` in the support's: the generator goes to the
-    // support's angle 0 (no turn within `SM_EFF_ZERO` degrees)
+    // the generator stood on the first meridian: `cone_conventions_on` reads its cone with x
+    // there and the sweep from `d.u_min()` = 0. That meridian stands at `u0` in the support's
+    // frame, so the generator goes to the support's angle 0 (no turn within `EFF_ZERO`
+    // degrees, `create_generator_from_angle`)
     if about_axis.is_some() {
         rev.gen_curve = Some(rev.create_generator_from_angle(k, d.u_min() - u0)?);
     }

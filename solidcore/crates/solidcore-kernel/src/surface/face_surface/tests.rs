@@ -245,7 +245,8 @@ fn a_label_whose_face_starts_past_its_frames_x_axis_keeps_its_numbers() {
                 ) => {
                     assert_eq!((frame, radius_at_origin), (f0, r0), "{angles:?}");
                     // the kernel holds the angle in degrees: to degrees and back is two
-                    // roundings of products by rounded constants, each within 2 eps relative
+                    // products by rounded constants, each within eps (2u) relative, so the
+                    // round trip is within 2 eps; 4 eps leaves a factor 2
                     assert!(
                         (half_angle - a0).abs() <= 4.0 * f64::EPSILON * a0,
                         "{angles:?}: {half_angle} for {a0}"
