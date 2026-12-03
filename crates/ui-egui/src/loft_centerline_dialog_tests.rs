@@ -1,0 +1,92 @@
+//! The Loft dialog's centerline (#20229): with Rail Type set to Centerline, the curves picked in
+//! the Rail row reach `solid.loft` as its centerline, and editing the loft brings them back.
+use crate::dialogs::Kind;
+use crate::scenario::Harness;
+use serde_json::json;
+use solidcraft_engine::Sel;
+use solidcraft_engine::doc::{FeatureKind, SketchId, SweepRail};
+
+/// Circles of radius 5 `Start` about (20, 0, 0) and `End` about (0, 20, 0), each on a plane
+/// square to the quarter circle `bend` of radius 20 between their middles, drawn in `Path` on
+/// XY; the sketches' ids.
+fn setup(h: &mut Harness) -> (u64, u64, u64) {
+    for (name, origin, x_dir) in [("Start", [20, 0, 0], [1, 0, 0]), ("End", [0, 20, 0], [0, 1, 0])] {
+        h.app.run("sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": [0, 0, 1]}})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let half = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Path"})).unwrap();
+    h.app.run("sketch.arc.three_point", json!({"start": [20, 0], "end": [0, 20], "through": [half, half], "id": "bend"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let id = |h: &Harness, n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    (id(h, "Start"), id(h, "End"), id(h, "Path"))
+}
+
+fn ok(h: &mut Harness) {
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?} {:?}", h.app.dialog.as_ref().map(|d| &d.error), h.app.session.log);
+}
+
+#[test]
+fn a_centerline_picked_in_the_loft_dialog_is_kept_through_an_edit() {
+    let mut h = Harness::new();
+    let (start, end, path) = setup(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Rail Type").is_some() && h.widget("Rail Fit").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch: start, index: 0 }, Sel::Profile { sketch: end, index: 0 }];
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "bend".into(), sketch: Some(path) }];
+    let Kind::Loft { rail_type, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *rail_type = 1;
+    h.frames(2);
+    assert!(h.widget("Rail Fit").is_none(), "a centerline has no fit");
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let stored = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { centerline, rails, .. } => (centerline.clone(), rails.clone()),
+        k => panic!("{k:?}"),
+    };
+    let centerline = Some(SweepRail { sketch: SketchId(path), curves: vec!["bend".into()] });
+    assert_eq!(stored(&h), (centerline.clone(), Vec::new()));
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[1].items, vec![Sel::SketchCurve { id: "bend".into(), sketch: Some(path) }]);
+    assert!(matches!(d.kind, Kind::Loft { rail_type: 1, .. }), "{:?}", d.kind);
+    ok(&mut h);
+    assert_eq!(stored(&h), (centerline, Vec::new()));
+}
+
+/// A centerline is one chain: with the type set to Centerline and no curves picked, or curves in
+/// two rail rows, the inputs make no loft: OK is not offered, Enter says what to pick, and the
+/// dialog stays open with the design as it was.
+#[test]
+fn a_centerline_needs_exactly_one_rail_row() {
+    let mut h = Harness::new();
+    let (start, end, path) = setup(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch: start, index: 0 }, Sel::Profile { sketch: end, index: 0 }];
+    let Kind::Loft { rail_type, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *rail_type = 1;
+    let features = h.app.session.doc.features.len();
+    h.frames(2);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    let error = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.error.clone());
+    assert!(error(&h).is_some_and(|e| e.contains("pick the centerline's curves")), "{:?}", error(&h));
+    let bend = Sel::SketchCurve { id: "bend".into(), sketch: Some(path) };
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![bend.clone()];
+    d.inputs[2].items = vec![bend];
+    h.frames(2);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    assert!(error(&h).is_some_and(|e| e.contains("one chain of curves")), "{:?}", error(&h));
+    assert!(h.app.dialog.is_some());
+    assert_eq!(h.app.session.doc.features.len(), features);
+}

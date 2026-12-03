@@ -1,7 +1,8 @@
 //! A pattern of a suppressed feature has nothing to copy (#42): its copies go too, and the
 //! pattern says so.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
