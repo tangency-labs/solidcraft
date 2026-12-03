@@ -768,6 +768,14 @@ pub fn loop_area(lp: &Loop2) -> std::result::Result<kp::Area, String> {
     convert::loop2(lp).signed_area().map_err(|e| e.to_string())
 }
 
+/// The point a fraction `t` of the way along `seg`'s parameter (an arc's angle, a Bézier's own
+/// parameter), exactly as the kernel evaluates it ([`kp::Seg2::point_at`]): a point that is no
+/// number for a malformed segment.
+#[must_use]
+pub fn segment_point(seg: &Seg2, t: f64) -> Vec2 {
+    convert::record_vec2(convert::seg2(seg).point_at(t))
+}
+
 /// The signed area of `region`, its loops' summed, with a proved bound on its rounding
 /// ([`kp::Region2::signed_area`]).
 ///
