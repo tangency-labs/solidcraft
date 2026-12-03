@@ -5,7 +5,7 @@
   Intune's import takes no combo boxes and wants every namespace it references uploaded first, so
   this file uses none of either. The target namespace never changes; a new policy raises revision.
 -->
-<policyDefinitions xmlns="http://www.microsoft.com/GroupPolicy/PolicyDefinitions" revision="1.8" schemaVersion="1.0">
+<policyDefinitions xmlns="http://www.microsoft.com/GroupPolicy/PolicyDefinitions" revision="1.10" schemaVersion="1.0">
   <policyNamespaces>
     <target prefix="solidcraft" namespace="TangencyLabs.Policies.SolidCraft" />
   </policyNamespaces>
@@ -32,6 +32,13 @@
         <decimal value="0" />
       </disabledValue>
     </policy>
+    <policy name="UpdateCheckInterval" class="Both" displayName="$(string.UpdateCheckInterval)" explainText="$(string.UpdateCheckInterval_Explain)" presentation="$(presentation.UpdateCheckInterval)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
+      <elements>
+        <decimal id="UpdateCheckInterval" valueName="UpdateCheckInterval" required="true" minValue="1" maxValue="168" />
+      </elements>
+    </policy>
     <policy name="UsageStatistics" class="Both" displayName="$(string.UsageStatistics)" explainText="$(string.UsageStatistics_Explain)" presentation="$(presentation.UsageStatistics)" key="Software\Policies\SolidCraft" valueName="UsageStatistics">
       <parentCategory ref="SolidCraft" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_46" />
@@ -47,6 +54,13 @@
       <supportedOn ref="SUPPORTED_SolidCraft_0_44" />
       <elements>
         <text id="OrganizationName" valueName="OrganizationName" maxLength="64" required="true" />
+      </elements>
+    </policy>
+    <policy name="UpdateFeedUrl" class="Both" displayName="$(string.UpdateFeedUrl)" explainText="$(string.UpdateFeedUrl_Explain)" presentation="$(presentation.UpdateFeedUrl)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
+      <elements>
+        <text id="UpdateFeedUrl" valueName="UpdateFeedUrl" maxLength="2048" required="true" />
       </elements>
     </policy>
     <policy name="DefaultUnits" class="Both" displayName="$(string.DefaultUnits)" explainText="$(string.DefaultUnits_Explain)" presentation="$(presentation.DefaultUnits)" key="Software\Policies\SolidCraft">
@@ -194,6 +208,13 @@
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <elements>
         <text id="ThemeFile" valueName="ThemeFile" maxLength="4096" required="true" />
+      </elements>
+    </policy>
+    <policy name="SettingsProfile" class="Both" displayName="$(string.SettingsProfile)" explainText="$(string.SettingsProfile_Explain)" presentation="$(presentation.SettingsProfile)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
+      <elements>
+        <text id="SettingsProfile" valueName="SettingsProfile" maxLength="4096" required="true" />
       </elements>
     </policy>
     <policy name="AllowEasyPrint" class="Both" displayName="$(string.AllowEasyPrint)" explainText="$(string.AllowEasyPrint_Explain)" presentation="$(presentation.AllowEasyPrint)" key="Software\Policies\SolidCraft" valueName="AllowEasyPrint">

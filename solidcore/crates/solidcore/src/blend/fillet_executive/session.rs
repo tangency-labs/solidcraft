@@ -452,6 +452,10 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::bands_crossing_past_ends`]): their target edges, two by two. Set where
     /// those crossings were the check's only refusal; empty otherwise.
     bands_crossing_past_ends: Vec<EdgeId>,
+    /// (not upstream, #24996) The pairs of blends one of whose rails lies on the other's
+    /// run-on past a free end of the other's edge, which the band check passed
+    /// ([`FilletSession::run_ons_along_rails`]): their target edges, two by two.
+    run_ons_along_rails: Vec<EdgeId>,
 }
 
 impl SessionObjects<'_> {
@@ -2090,6 +2094,7 @@ impl<'target> FilletSession<'target> {
                 band_cut_cache: None,
                 knife_chamfers: Vec::new(),
                 bands_crossing_past_ends: Vec::new(),
+                run_ons_along_rails: Vec::new(),
             },
             _gn_scope: gn_scope,
         })
@@ -3545,6 +3550,18 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn bands_crossing_past_ends(&self) -> &[EdgeId] {
         &self.objects.bands_crossing_past_ends
+    }
+
+    /// Not upstream (#24996): the pairs of blends, two by two, one of whose rails lies on the
+    /// other's run-on (the part its trace extends past a free end of its edge, for the merge to
+    /// cut), as on collinear edges either side of a notch rounded at one radius: the two blends
+    /// are one surface there. The band check passes them, and most merge as one; where both
+    /// run-ons cut the faces at an end along one curve, the merge cannot relate it twice and
+    /// the session fails. Neither band reaches the other, so built one after the other they
+    /// take off what both together do.
+    #[must_use]
+    pub fn run_ons_along_rails(&self) -> &[EdgeId] {
+        &self.objects.run_ons_along_rails
     }
 
     /// Not upstream (#10876): the session is the blend corner's Roll-over's second pass, the
@@ -5091,7 +5108,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         k: &mut Kernel,
         solver: FilletObject,
         only: Option<FilletObject>,
-    ) -> Result<Option<(f64, crate::blend::fillet_executive::FitKind)>> {
+    ) -> Result<Option<crate::blend::fillet_executive::p3::FaceFit<FilletObject>>> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
         };
@@ -5105,7 +5122,18 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             .get_mut(id.0 as usize)
             .and_then(Option::as_mut)
             .ok_or_else(|| invalid("solver is not live in this session"))?;
-        fit_size::largest_size_on_its_faces(k, self.target, current, only)
+        Ok(
+            fit_size::largest_size_on_its_faces(k, self.target, current, only)?.map(|f| {
+                crate::blend::fillet_executive::p3::FaceFit {
+                    size: f.size,
+                    kind: f.kind,
+                    face: f.face.map(|face| {
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
+                    }),
+                    at: f.at,
+                }
+            }),
+        )
     }
 
     fn creation_corner_leaves_face(
@@ -7181,12 +7209,15 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         // a band's run: the run's edges with which of their ends are its ends, and its box
         type Run = (Vec<(usize, [bool; 2])>, Option<Extent3d>);
         self.bands_crossing_past_ends.clear();
+        self.run_ons_along_rails.clear();
         let (rails, edges, rolled_off, tol) = band_rails(self, k, solvers)?;
         let apart = 10.0 * tol;
         // Not the fork's (#22798): the pairs whose bands cross only past a free end of the
         // band's own edge (below), two by two; refused only once every other test passed,
         // and noted for the caller, which can build such a pair one blend after the other
         let mut crossing: Vec<EdgeId> = Vec::new();
+        // (#24996) the pairs whose rails lie on each other's run-ons, noted for the caller
+        let mut run_ons: Vec<EdgeId> = Vec::new();
         // Not the fork's (#18823): a band lies beside its edge and, past the edge's ends, beside
         // the edges its edge runs on into tangentially, up to the sections its corners placed.
         // Where a tangent chain's blends meet, their shared section crosses the chain where a
@@ -7627,6 +7658,38 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                                     || on_rail.parameter >= kept_b.max()
                                     || band_ends_b.iter().any(|&q| (r - q).length() <= tol))
                             {
+                                // Not the fork's (#24996): past a free end of edge `b`, rail
+                                // `a`'s kept part lies on rail `b`'s run-on, the part the trace
+                                // extends past the edge's end for the merge to cut. The two
+                                // blends are one surface there (two rounds of one radius on
+                                // collinear edges, as either side of a notch in one edge): in
+                                // one merge, blend `b`'s extended face overlaps blend `a`'s, and
+                                // both cut the faces at `a`'s end along one curve, which the
+                                // merge cannot relate twice. Neither band reaches the other, so
+                                // the two built one after the other take off what both together
+                                // do: noted for the caller, which builds them so where the merge
+                                // fails; not refused, as most such pairs merge as one.
+                                if past_end.is_some()
+                                    && (r - p).length() <= tol
+                                    && matches!(
+                                        past_free_end(
+                                            k,
+                                            edge_curves.get(b),
+                                            corner_ends.get(b).map_or(&[][..], Vec::as_slice),
+                                            p,
+                                            tol,
+                                        ),
+                                        Ok(true)
+                                    )
+                                {
+                                    let pair = [edge_a, edge_b];
+                                    let noted = run_ons
+                                        .chunks(2)
+                                        .any(|c| c == pair || c == [edge_b, edge_a]);
+                                    if !noted {
+                                        run_ons.extend(pair);
+                                    }
+                                }
                                 continue; // past the section that ends the band
                             }
                             if let Some([q0, q1]) = past_end {
@@ -7805,6 +7868,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 }
             }
         }
+        self.run_ons_along_rails = run_ons;
         if crossing.is_empty() {
             return Ok(true);
         }

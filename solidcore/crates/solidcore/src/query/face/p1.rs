@@ -629,8 +629,26 @@ pub fn calculate_bounding_box_in(
     if tight {
         return tight_face_box(k, lb, f);
     }
-    let b = lb.get();
+    loose_face_box(k, lb.get(), f, None)
+}
 
+/// Loose face bounding box reusing edge loose boxes already computed by
+/// [`crate::query::brep::calculate_tight_bounding_box`].
+pub(crate) fn calculate_bounding_box_with_edges(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edge_boxes: &std::collections::HashMap<EdgeId, Extent3d>,
+) -> Result<Extent3d> {
+    loose_face_box(k, b, f, Some(edge_boxes))
+}
+
+fn loose_face_box(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edge_boxes: Option<&std::collections::HashMap<EdgeId, Extent3d>>,
+) -> Result<Extent3d> {
     let mut face_box = Extent3d::new();
 
     let surface = fp2::surface(b, f)?
@@ -650,7 +668,13 @@ pub fn calculate_bounding_box_in(
 
         // Now load the Edge Tree
         for e in topology_traverser::face_edges(b, f)? {
-            if let Some(curve) = edge::curve(b, e)? {
+            if let Some(&cached) = edge_boxes.and_then(|map| map.get(&e)) {
+                if b.edge(e)?.curve.is_some() {
+                    let mut e_box = cached;
+                    e_box.expand_absolute(edge::tolerance(b, e)?);
+                    face_box = face_box.union(&e_box);
+                }
+            } else if let Some(curve) = edge::curve(b, e)? {
                 let mut e_box = curve
                     .calculate_bounding_box(k, &edge::interval(b, e)?, NORMAL_BOX, true)?
                     .normal
