@@ -597,7 +597,7 @@ pub fn cached_view_boundary(s: &Session, drawing: u64, view: u64) -> Option<Aabb
 /// says why; the sheet is refused only when it can't be drawn at all. This writes nothing to the
 /// provider cache: [`as_shown`] records an automatic drawing's views ([`record_built`]).
 pub fn build(s: &Session, drawing: &Drawing, sheet: u64) -> Result<SheetScene> {
-    Ok(built_sheet(s, drawing, sheet)?.scene)
+    Ok(built_sheet(s, drawing, sheet, false)?.scene)
 }
 
 /// One view [`build`] drew, in the shape [`finish_view`] keeps it.
@@ -621,9 +621,22 @@ struct BuiltSheet {
     recorded: Vec<RecordedView>,
 }
 
-fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64) -> Result<BuiltSheet> {
+/// [`build`]'s sheet. With `kept`, a view the provider cache holds as it draws now, from the model
+/// as it is, is taken as it was last drawn instead of being drawn again: a command that reads a
+/// sheet the window has drawn projects nothing (#25781). The lines are the ones drawing it again
+/// would give, as a view's job draws as [`build`] does. A view whose reason was replaced since it
+/// was drawn is drawn again, so the read says all that drawing it says.
+fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64, kept: bool) -> Result<BuiltSheet> {
     let record = sheet_of(drawing, sheet)?;
     let on = views_on(s, drawing, sheet)?;
+    // The views kept are of the design as it places its parts, with no move pending.
+    let cache = Some(&s.drawing_scenes).filter(|cache| kept && s.pending_moves.is_empty() && cache.drawing == Some(drawing.id));
+    let standing = cache.and_then(|_| s.world_state().ok());
+    let last_drawn = |id: u64, view: &DrawnView, choice: &Choice| {
+        let (cache, state) = (cache?, standing.as_ref()?);
+        let entry = cache.views.get(&id).filter(|entry| !entry.retold)?;
+        (choice.is_placed() && cache.fresh(id, state, view)).then(|| (entry.drawn.clone(), entry.shows.clone()))
+    };
     // Where the design places its parts, as the provider draws them.
     let from_copy = !s.pending_moves.is_empty();
     let copy = from_copy.then(|| designed(s));
@@ -644,7 +657,14 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64) -> Result<BuiltSheet>
         let (lines, shows) = match sessions.drawing(&choice) {
             Ok((from, failing)) => {
                 let shown = shown.entry(choice.clone()).or_insert_with(|| crate::drawing_view::shown(from));
-                (draw(from, failing, shown, prepared.entry(choice.clone()).or_default(), *id, view), SourceKey::of(shown))
+                match last_drawn(*id, view, &choice) {
+                    Some(kept) => kept,
+                    None => {
+                        #[cfg(test)]
+                        built_views::count();
+                        (draw(from, failing, shown, prepared.entry(choice.clone()).or_default(), *id, view), SourceKey::of(shown))
+                    }
+                }
             }
             Err(why) => (draw(s, &[], &Err(why), &mut PreparedBodies::default(), *id, view), None),
         };
@@ -749,6 +769,25 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64) -> Result<BuiltSheet>
     Ok(BuiltSheet { scene, recorded })
 }
 
+/// Counts the views [`built_sheet`] draws on this thread, for tests of what it takes from the cache.
+#[cfg(test)]
+pub(crate) mod built_views {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DRAWN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
+    }
+
+    /// The views drawn since the last ask.
+    pub(crate) fn take() -> usize {
+        DRAWN.with(|drawn| drawn.replace(0))
+    }
+}
+
 /// Keeps what an automatic [`build`] drew in the cache [`standing`] reads, as [`finish_view`] keeps a
 /// view a job drew: its lines, what they show, its centre annotations, and its dimensions and notes.
 /// `drawing.status` stays a read: the views really were drawn from this model, and the sheet page
@@ -768,7 +807,7 @@ fn record_built(s: &mut Session, d: &Drawing, recorded: Vec<RecordedView>) {
             cache.serial = cache.serial.wrapping_add(1);
             let serial = cache.serial;
             let pixels = cache.views.remove(&id).map(|e| e.pixels).unwrap_or_default();
-            cache.views.insert(id, Entry { state: state.clone(), shows, view, drawn, marks, serial, pixels });
+            cache.views.insert(id, Entry { state: state.clone(), shows, view, drawn, marks, serial, pixels, retold: false });
         }
         let Some(view_serial) = cache.views.get(&id).map(|e| e.serial) else { continue };
         cache.serial = cache.serial.wrapping_add(1);
@@ -780,7 +819,12 @@ fn record_built(s: &mut Session, d: &Drawing, recorded: Vec<RecordedView>) {
 /// deferred drawing, what its last [`update`] allows, with what that leaves behind listed.
 pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> {
     if d.updates == Updates::Automatic {
-        let built = built_sheet(s, d, sheet)?;
+        // The cache is brought to the model as it is first, so a view that still shows the same
+        // is read from it and not drawn again.
+        if let (Ok(on), Ok(state)) = (views_on(s, d, sheet), s.world_state()) {
+            catch_up(s, d, on.iter().map(|(id, ..)| *id), &state);
+        }
+        let built = built_sheet(s, d, sheet, true)?;
         record_built(s, d, built.recorded);
         return Ok(built.scene);
     }
@@ -2368,8 +2412,9 @@ pub struct Cache {
     shown: Option<(Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>)>,
     /// The bodies the views out of date have prepared for their exact lines, and the meshes they
     /// drew the others from, lent from each view's job to the next while views wait, so a sheet's
-    /// views prepare each body once (#25781). Dropped with the last of them: they are only of use
-    /// to a view still to draw.
+    /// views prepare each body once (#25781). Once no view waits the meshes go
+    /// ([`PreparedBodies::rest`]); the rest serves a view drawn again from the same model state, at
+    /// another scale or in another style, until the model changes.
     prepared: Option<Box<PreparedBodies>>,
     last: Option<Assembled>,
     /// The world state a deferred drawing may draw from: its last [`update`].
@@ -2508,6 +2553,10 @@ struct Entry {
     serial: u64,
     /// Its pictures' pixels, by source, carried over from its last drawing until drawn again.
     pixels: BTreeMap<u64, Pixels>,
+    /// Its reason was replaced when it took a model state that shows the same
+    /// ([`keep_what_shows_the_same`]): what drawing it said besides (a section's uncut parts, a
+    /// hatch left out) is no longer in it, so a command's read draws it again for its words.
+    retold: bool,
 }
 
 /// One picture's pixels as [`step`] drew them, centred on its view as its lines are, or why it
@@ -3368,8 +3417,10 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
     if let Some((id, view, _)) = on.iter().find(|(id, view, _)| !s.drawing_scenes.fresh(*id, state, view)) {
         return Some(Next::View(*id, view));
     }
-    // No view left to draw: nothing would borrow the prepared bodies.
-    s.drawing_scenes.prepared = None;
+    // No view left to draw: the meshes go, and what a view drawn again can still use stays.
+    if let Some(prepared) = &mut s.drawing_scenes.prepared {
+        prepared.rest();
+    }
     let stale = s.drawing_scenes.stale_dimensions(d, on, state, &Lettering::of(s, d), s.revision);
     if !stale.is_empty() {
         return Some(Next::Dimensions(stale));
@@ -3596,10 +3647,11 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
             Err(why) => (designed(s), Some(why), None, None),
         }
     };
-    // Bodies prepared for another world state are of no use to any view now. A view of another
-    // state of the design borrows none, and leaves them for the next view that can.
-    let lent = if placed { s.drawing_scenes.prepared.take().filter(|prepared| prepared.is_of(&state)) } else { None };
-    let prepared = lent.unwrap_or_default();
+    // What was prepared of another world state serves this one as far as its bodies are the same
+    // ([`PreparedBodies::carry`]). A view of another state of the design borrows none, and leaves
+    // them for the next view that can.
+    let mut prepared = if placed { s.drawing_scenes.prepared.take() } else { None }.unwrap_or_default();
+    prepared.carry(&state);
     let ticket = Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, lettering };
     ViewJob { copy, refused, later, placed, drawing: d.clone(), ticket, shown, prepared }
 }
@@ -3658,7 +3710,7 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let serial = cache.serial;
     // Its last pictures show, stale, until they are drawn again.
     let pixels = cache.views.remove(&ticket.view).map(|e| e.pixels).unwrap_or_default();
-    let entry = Entry { state: ticket.state.clone(), shows, view: ticket.resolved, drawn, marks, serial, pixels };
+    let entry = Entry { state: ticket.state.clone(), shows, view: ticket.resolved, drawn, marks, serial, pixels, retold: false };
     cache.views.insert(ticket.view, entry);
     cache.keep_dimensions(dimensions, lines, &ticket.state, serial, &ticket.lettering, ticket.revision);
     #[cfg(test)]
@@ -3797,7 +3849,7 @@ fn keep_what_shows_the_same(s: &mut Session, on: impl Iterator<Item = u64> + Clo
             // A new reason is a new drawing of the view, so the sheet is assembled again.
             if entry.drawn.why != why {
                 cache.serial += 1;
-                (entry.serial, entry.drawn.why) = (cache.serial, why);
+                (entry.serial, entry.drawn.why, entry.retold) = (cache.serial, why, true);
             }
         }
     }

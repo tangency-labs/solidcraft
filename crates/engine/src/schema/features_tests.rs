@@ -481,6 +481,33 @@ fn combine_check_takes_what_the_schema_allows() {
     }
 }
 
+/// #17274: Plane at Angle's contract takes a call with no `base` and one line (a straight edge or a
+/// sketch line), as well as the two-pick forms it took before: each call's check finds no issue
+/// exactly when the call matches the schema. Whether the line bounds a flat face, or a sketch
+/// reference names a line, is the handler's to check.
+#[test]
+fn plane_at_angle_check_takes_one_line_without_a_base() {
+    let schema = input_schema_for::<PlaneAtAngleParams>();
+    let schema = schema.as_value();
+    for (p, takes) in [
+        (json!({"axis": {"sketch": 1, "curve": "l1"}, "angle": 30}), true),
+        (json!({"base": null, "axis": {"sketch": "Sketch1", "curve": "l1"}, "angle": "30 deg", "name": "P"}), true),
+        (json!({"axis": {"type": "sketch_curve", "sketch": 1, "curve": "l1"}, "angle": 30}), true),
+        (json!({"axis": {"edge": [1, 2, 3]}, "angle": 30}), true),
+        (json!({"base": "XY", "axis": "X", "angle": 30}), true),
+        (json!({"base": "XY", "axis": {"sketch": 1, "curve": "l1"}, "angle": 30}), true),
+        (json!({"axis": {"sketch": 1}, "angle": 30}), false),
+        (json!({"axis": {"sketch": 1, "point": "p1"}, "angle": 30}), false),
+        (json!({"axis": {"sketch": true, "curve": "l1"}, "angle": 30}), false),
+        (json!({"axis": {"sketch": 1, "curve": "l1"}}), false),
+        (json!({"angle": 30}), false),
+    ] {
+        let issues = crate::schema::issues("construct.plane.at_angle", &p);
+        assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");
+        assert_eq!(conforms(schema, schema, &p), takes, "{p}");
+    }
+}
+
 /// #12917: Combine replies with `CombineResult`, with the keys it gave before, in each of its
 /// forms: a join, a cut keeping its tool, an intersect, a join into one body, and a join into a
 /// new component (which adds the component's id). In Warn, without warnings, so its contract
