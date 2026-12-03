@@ -551,9 +551,18 @@ fn heal_ring_groove(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeS
 /// gap by extending the neighbours. The result's history is over `[body]`.
 pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "delete_faces");
-    heal_selection(body, faces).map_err(|e| match &e {
-        KernelError::Invalid(m) if m.ends_with(OPEN_GAP) => open_gap_with_faces_to_add(body, faces).unwrap_or(e),
-        _ => e,
+    let refused = match heal_selection(body, faces) {
+        Ok(healed) => return Ok(healed),
+        Err(e @ KernelError::Internal(_)) => return Err(e),
+        Err(e) => e,
+    };
+    // Only a refusal asks the heals below, so no selection healed above changes.
+    if let Ok(Some(healed)) = guard("delete face", || heal_by_cone(body, faces)) {
+        return Ok(healed);
+    }
+    Err(match &refused {
+        KernelError::Invalid(m) if m.ends_with(OPEN_GAP) => open_gap_with_faces_to_add(body, faces).unwrap_or(refused),
+        _ => refused,
     })
 }
 
@@ -988,9 +997,15 @@ fn heal_by_wedge(
     if !matches!(checked_locally(body, &result), Ok(None)) {
         return Ok(None);
     }
-    let Some(history) = result.history().cloned() else { return Ok(None) };
     // The wedge's faces lie on the neighbours' planes: their pieces are those neighbours.
-    let neighbour = |g: usize| side_of.get(g).and_then(|&s| w.faces.get(s).copied().flatten());
+    on_neighbours(body, result, |g| side_of.get(g).and_then(|&s| w.faces.get(s).copied().flatten()))
+}
+
+/// The result of a boolean of `body` with a tool whose faces lie on faces of `body`, its history
+/// over `[body]` alone: a piece of the tool's face `g` is a piece of `body`'s face `neighbour(g)`,
+/// or new where that is `None`. `None` where the result has no history.
+fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize) -> Option<usize>) -> Result<Option<Body>> {
+    let Some(history) = result.history().cloned() else { return Ok(None) };
     let map = |o: FaceOrigin| match o {
         FaceOrigin::Face { operand: 1, face } => neighbour(face).map(|face| FaceOrigin::Face { operand: 0, face }),
         o if operand_of(&o).is_some_and(|op| op != 0) => None,
@@ -1032,6 +1047,106 @@ fn heal_by_wedge(
         })
         .collect();
     Ok(Some(result.with_history(History { operands: 1, faces, edges }, &[body])?))
+}
+
+/// Run a hole's chamfer on to its apex where the hole's wall is deleted (with its floor, for a
+/// blind hole): the chamfer's cone has nothing left to stop at, so the hole becomes a cone to a
+/// point, or a conical through hole where the apex lies past the underside. Like
+/// [`heal_by_wedge`] this is a boolean: the plug between the wall and the cone run on
+/// ([`solidcore_ops::cone_plug::plug`], which checks the shape and gives the profile) is turned
+/// about the cone's axis and added to the body, which trims it against every other face of the
+/// part. Asked only once the plain heal has refused, so no selection the plain heal takes
+/// changes. `None` where the selection is not that shape, or the boolean or its check fails.
+fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
+    use solidcore_ops::cone_plug::{Cone, Cylinder, EndPlane, plug};
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let rec = crate::native::brep_record(body)?;
+    let del: BTreeSet<usize> = faces.iter().copied().collect();
+    let arr = |p: Vec3| [p.x, p.y, p.z];
+    let mut edge_faces: HashMap<u32, Vec<usize>> = HashMap::new();
+    for f in 0..rec.faces.len() {
+        for e in crate::offset::face_edges(&rec, f) {
+            edge_faces.entry(e).or_default().push(f);
+        }
+    }
+    let (mut walls, mut ends) = (Vec::new(), Vec::new());
+    for &f in &del {
+        match surf_of(&rec, f) {
+            Some(Surf::Cylinder { o, a, r, convex: false }) => walls.push(Cylinder { o: arr(o), a: arr(a), r }),
+            Some(Surf::Plane { n, d }) => ends.push(EndPlane { n: arr(n), d, kept: false }),
+            _ => return Ok(None),
+        }
+    }
+    // The faces beside the deleted ones: the chamfer's cone at the rim, planes at the far end.
+    let (mut cones, mut rims, mut cone_faces, mut end_faces) = (Vec::new(), Vec::new(), BTreeSet::new(), BTreeSet::new());
+    for &f in &del {
+        for e in crate::offset::face_edges(&rec, f) {
+            for &g in edge_faces.get(&e).into_iter().flatten().filter(|g| !del.contains(g)) {
+                match surf_of(&rec, g) {
+                    Some(Surf::Cone { v, a, half, convex }) => {
+                        if cone_faces.insert(g) {
+                            cones.push(Cone { v: arr(v), a: arr(a), half, convex });
+                        }
+                        rims.extend(crate::heal::edge_points(&rec, e).into_iter().map(arr));
+                    }
+                    Some(Surf::Plane { n, d }) => {
+                        if end_faces.insert(g) {
+                            ends.push(EndPlane { n: arr(n), d, kept: true });
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        }
+    }
+    // Where the faces at the far end reach: their edges other than the wall's.
+    let reach: Vec<[f64; 3]> = end_faces
+        .iter()
+        .flat_map(|&g| crate::offset::face_edges(&rec, g))
+        .filter(|e| !edge_faces.get(e).is_some_and(|fs| fs.iter().any(|f| del.contains(f))))
+        .flat_map(|e| crate::heal::edge_points(&rec, e))
+        .map(arr)
+        .collect();
+    let tol = body.size().max(1e-9) * 1e-6;
+    let Some(p) = plug(&cones, &rims, &walls, &ends, &reach, tol) else { return Ok(None) };
+    if body.classify_point(Vec3::from(p.middle))? != crate::PointClass::OnBoundary {
+        return Ok(None);
+    }
+    if body.classify_point(Vec3::from(p.inside))? != crate::PointClass::Outside {
+        return Ok(None);
+    }
+    let past = if p.beyond_air { crate::PointClass::Outside } else { crate::PointClass::Inside };
+    for q in &p.beyond {
+        if body.classify_point(Vec3::from(*q))? != past {
+            return Ok(None);
+        }
+    }
+    let Some(plane) = Plane::new(Vec3::from(p.origin), Vec3::from(p.x), Vec3::from(p.axis)) else { return Ok(None) };
+    let outline: Vec<Vec2> = p.profile.iter().map(|&[rho, h]| Vec2::new(rho, h)).collect();
+    let region = Region2 { outer: Loop2::polygon(&outline), holes: vec![] };
+    let Ok(Some(tool)) = crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).map(|mut b| b.pop()) else {
+        return Ok(None);
+    };
+    let Ok(Some(result)) = crate::boolean(body, &tool, crate::BoolOp::Union) else { return Ok(None) };
+    // The plug must be all air: where it reaches other material of the part (a pin's tip under
+    // an overhang), the union would join them.
+    let (Some(before), Some(after), Some(plug_volume)) = (body.volume_at(0.0), result.volume_at(0.0), tool.volume_at(0.0)) else {
+        return Ok(None);
+    };
+    if ((after - before) - plug_volume).abs() > 1e-6 * plug_volume + 1e-9 * before {
+        return Ok(None);
+    }
+    if !matches!(checked_locally(body, &result), Ok(None)) {
+        return Ok(None);
+    }
+    // The plug's cone lies on the chamfer's, its end on the face the wall ended on.
+    let tool_rec = crate::native::brep_record(&tool)?;
+    let (cone_face, end_face) = (cone_faces.first().copied(), end_faces.first().copied());
+    on_neighbours(body, result, |g| match surf_of(&tool_rec, g) {
+        Some(Surf::Cone { .. }) => cone_face,
+        Some(Surf::Plane { .. }) => end_face,
+        _ => None,
+    })
 }
 
 /// A selection of curved faces the planar healer refuses (`refused`) because a neighbour is
@@ -2662,17 +2777,20 @@ mod tests {
         (0..record.faces.len()).filter(|i| matches!(crate::offset::surf_of(&record, *i), Some(crate::offset::Surf::Cylinder { .. }))).collect()
     }
 
-    /// The wall under a hole's chamfer is no chamfer: it keeps the curved-neighbour refusal.
+    /// The wall under a hole's chamfer is no chamfer, so the fillet removal still refuses it; the
+    /// chamfer's cone then runs on to its apex: the hole becomes a cone to a point, 4 deep.
     #[test]
-    fn deleting_the_wall_under_a_hole_chamfer_is_still_refused() {
+    fn deleting_the_wall_under_a_hole_chamfer_runs_the_chamfer_to_a_point() {
         let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
         let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 3.0, 7.0).unwrap();
         let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
         let chamfered = chamfer(&holed, &[Vec3::new(23.0, 15.0, 5.0)], 1.0).unwrap();
         let wall = cylinder_faces(&chamfered);
         assert_eq!(wall.len(), 1, "{wall:?}");
-        let e = delete_faces(&chamfered, &wall).unwrap_err().to_string();
-        assert!(e.contains("to remove a tangent chain of rounds, select all the round faces"), "{e}");
+        let e = super::heal_selection(&chamfered, &wall).unwrap_err().to_string();
+        assert!(e.contains(NO_ROUND), "{e}");
+        let pointed = delete_faces(&chamfered, &wall).unwrap();
+        cone_hole(&pointed, 6000.0 - 64.0 * std::f64::consts::PI / 3.0, &chamfered);
     }
 
     /// The wall of a boss under its top chamfer is no chamfer either: the boss does not become a cone.
@@ -2688,18 +2806,135 @@ mod tests {
         assert!(e.contains("to remove a tangent chain of rounds, select all the round faces"), "{e}");
     }
 
-    /// The wall of a wide hole under its chamfer is no chamfer either, though the chamfer's cone
-    /// would reach the bottom (at r 6): it keeps the curved-neighbour refusal.
+    /// The wall of a wide hole under its chamfer: the chamfer's cone runs on past the bottom (its
+    /// apex 6 under it), so the hole goes through as a cone, r 11 at the top and r 6 at the bottom.
     #[test]
-    fn deleting_the_wall_under_a_wide_hole_chamfer_is_still_refused() {
+    fn deleting_the_wall_under_a_wide_hole_chamfer_gives_a_conical_through_hole() {
         let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
         let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 10.0, 7.0).unwrap();
         let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
         let chamfered = chamfer(&holed, &[Vec3::new(30.0, 15.0, 5.0)], 1.0).unwrap();
         let wall = cylinder_faces(&chamfered);
         assert_eq!(wall.len(), 1, "{wall:?}");
-        let e = delete_faces(&chamfered, &wall).unwrap_err().to_string();
-        assert!(e.contains("to remove a tangent chain of rounds, select all the round faces"), "{e}");
+        let through = delete_faces(&chamfered, &wall).unwrap();
+        cone_hole(&through, 6000.0 - 1115.0 * std::f64::consts::PI / 3.0, &chamfered);
+    }
+
+    /// Checks a hole whose chamfer ran on as a cone: `volume`, the plate's six faces and the
+    /// cone, sound, and no edge wider than in `was`.
+    fn cone_hole(b: &crate::Body, volume: f64, was: &crate::Body) {
+        let v = b.volume_at(1e-3).unwrap();
+        assert!((v - volume).abs() < 1e-6 * volume, "{v} vs {volume}");
+        assert_eq!(b.face_count(), 7);
+        assert_eq!(cone_faces(b, false).len(), 1);
+        assert!(cylinder_faces(b).is_empty());
+        assert_eq!(b.unmeshed_faces(), 0);
+        assert!(widest_edge_tolerance(b) <= widest_edge_tolerance(was), "{}", widest_edge_tolerance(b));
+        sound(b);
+        // the cone run on is the chamfer, grown
+        let (cone, chamfer) = (cone_faces(b, false)[0], cone_faces(was, false)[0]);
+        let origins = &b.history().unwrap().faces[cone].origins;
+        assert!(origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: chamfer }), "{origins:?}");
+    }
+
+    /// A plate 10 high with a hole `depth` deep from the top (through when `None`): r 3, or with
+    /// a counterbore r 5.5 down to z 3.5 over a bore of radius `under` when that is given; the
+    /// top edge chamfered by `c`.
+    fn holed_plate(depth: Option<f64>, under: Option<f64>, c: f64) -> crate::Body {
+        let mut b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let bottom = depth.map_or(-1.0, |d| 10.0 - d);
+        let bore = cylinder(Vec3::new(20.0, 15.0, bottom), Vec3::Z, under.unwrap_or(3.0), 11.0 - bottom).unwrap();
+        b = boolean(&b, &bore, BoolOp::Cut).unwrap().unwrap();
+        let mut rim = 23.0;
+        if under.is_some() {
+            let wide = cylinder(Vec3::new(20.0, 15.0, 3.5), Vec3::Z, 5.5, 7.5).unwrap();
+            b = boolean(&b, &wide, BoolOp::Cut).unwrap().unwrap();
+            rim = 25.5;
+        }
+        chamfer(&b, &[Vec3::new(rim, 15.0, 10.0)], c).unwrap()
+    }
+
+    /// A blind hole: its wall and floor together run the chamfer to a point 4 under the top. The
+    /// wall alone (its floor would stay as an end the plug cannot close against), or a floor
+    /// short of the apex (the cone would run on into the plate under it), keep the plain
+    /// refusal.
+    #[test]
+    fn a_blind_holes_wall_runs_its_chamfer_on_only_with_its_floor() {
+        let blind = holed_plate(Some(6.0), None, 1.0);
+        let wall = cylinder_faces(&blind);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let floor = faces_where(&blind, |p| (p.z - 4.0).abs() < 1e-6);
+        assert_eq!(floor.len(), 1, "{floor:?}");
+        let refused = |b: &crate::Body, faces: &[usize]| {
+            let plain = super::heal_selection(b, faces).map(|_| ()).map_err(|e| e.to_string());
+            assert!(plain.is_err());
+            assert_eq!(delete_faces(b, faces).map(|_| ()).map_err(|e| e.to_string()), plain);
+        };
+        refused(&blind, &wall);
+        let both: Vec<usize> = wall.iter().chain(&floor).copied().collect();
+        let pointed = delete_faces(&blind, &both).unwrap();
+        cone_hole(&pointed, 12000.0 - 64.0 * std::f64::consts::PI / 3.0, &blind);
+        let shallow = holed_plate(Some(2.0), None, 1.0);
+        let floor = faces_where(&shallow, |p| (p.z - 8.0).abs() < 1e-6);
+        let both: Vec<usize> = cylinder_faces(&shallow).into_iter().chain(floor).collect();
+        assert_eq!(both.len(), 2, "{both:?}");
+        refused(&shallow, &both);
+    }
+
+    /// A counterbore's wall under its chamfer ends on the step down to the bore, not on a face
+    /// across the whole hole: the plug's end would close the bore, so the plain refusal stands.
+    #[test]
+    fn a_chamfered_counterbores_wall_keeps_the_plain_refusal() {
+        // a wide step, and a narrow one (bore r 5.3 under the r 5.5 counterbore)
+        for bore in [3.0, 5.3] {
+            let counterbored = holed_plate(None, Some(bore), 0.5);
+            let wall: Vec<usize> =
+                cylinder_faces(&counterbored).into_iter().filter(|&f| faces_where(&counterbored, |p| p.z > 3.4).contains(&f)).collect();
+            assert_eq!(wall.len(), 1, "{bore}: {wall:?}");
+            let plain = super::heal_selection(&counterbored, &wall).map(|_| ()).map_err(|e| e.to_string());
+            assert!(plain.is_err());
+            assert_eq!(delete_faces(&counterbored, &wall).map(|_| ()).map_err(|e| e.to_string()), plain, "{bore}");
+        }
+    }
+
+    /// A plate `thick` high with a r 10 hole through it, its top edge chamfered by 1.
+    fn chamfered_hole(thick: f64) -> crate::Body {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, thick)).unwrap();
+        let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 10.0, thick + 2.0).unwrap();
+        let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        chamfer(&holed, &[Vec3::new(30.0, 15.0, thick)], 1.0).unwrap()
+    }
+
+    /// The plan's chamfered hole (r 10, chamfer 1): its wall alone in a 20 mm plate leaves the
+    /// plate less an 11 mm deep cone, in a 10 mm plate a conical through hole (r 1 at the
+    /// bottom); deleting that cone then gives the plain plate.
+    #[test]
+    fn deleting_a_chamfered_holes_wall_runs_the_cone_to_its_apex_and_the_cone_then_goes() {
+        use std::f64::consts::PI;
+        for (thick, volume) in [(20.0, 24000.0 - 121.0 * 11.0 * PI / 3.0), (10.0, 12000.0 - 1330.0 * PI / 3.0)] {
+            let chamfered = chamfered_hole(thick);
+            let pointed = delete_faces(&chamfered, &cylinder_faces(&chamfered)).unwrap();
+            cone_hole(&pointed, volume, &chamfered);
+            let plain = delete_faces(&pointed, &cone_faces(&pointed, false)).unwrap();
+            let v = plain.volume_at(1e-3).unwrap();
+            assert!((v - 1200.0 * thick).abs() < 1e-6 * 1200.0 * thick, "{thick}: {v}");
+            assert_eq!(plain.face_count(), 6, "{thick}");
+        }
+    }
+
+    /// The control: a rectangular pocket with its rim chamfered. Its walls are planes, so no cone
+    /// runs on: deleting a wall gives exactly what the plain heal gives.
+    #[test]
+    fn deleting_a_chamfered_pockets_wall_is_the_plain_heal() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let cut = box_solid(Vec3::new(11.0, 9.0, 5.0), Vec3::new(29.0, 21.0, 11.0)).unwrap();
+        let pocket = boolean(&plate, &cut, BoolOp::Cut).unwrap().unwrap();
+        let rim = [Vec3::new(20.0, 9.0, 10.0), Vec3::new(20.0, 21.0, 10.0), Vec3::new(11.0, 15.0, 10.0), Vec3::new(29.0, 15.0, 10.0)];
+        let chamfered = chamfer(&pocket, &rim, 1.0).unwrap();
+        let wall = faces_where(&chamfered, |p| (p.y - 9.0).abs() < 1e-6 && p.z > 4.99 && p.z < 9.01);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let outcome = |r: crate::Result<crate::Body>| r.map(|b| (b.face_count(), b.volume_at(1e-3).unwrap())).map_err(|e| e.to_string());
+        assert_eq!(outcome(delete_faces(&chamfered, &wall)), outcome(super::heal_selection(&chamfered, &wall)));
     }
 
     /// The body of the profile `(r, z)` turned about the z axis.
@@ -2854,17 +3089,20 @@ mod tests {
     }
 
     /// A thin sheet's countersink: the wall left (2 mm, a cylinder) is narrower than the chamfer
-    /// (4.2), but a cylinder beside a cone is the wall: it keeps the curved-neighbour refusal.
+    /// (4.2), but a cylinder beside a cone is the wall, so the fillet removal refuses it; the
+    /// countersink then runs on through the sheet, r 1 at the bottom.
     #[test]
-    fn deleting_the_wall_left_under_a_wider_hole_chamfer_is_refused() {
+    fn deleting_the_wall_left_under_a_wider_hole_chamfer_runs_the_countersink_through() {
         let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
         let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 3.0, 7.0).unwrap();
         let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
         let chamfered = chamfer(&holed, &[Vec3::new(23.0, 15.0, 5.0)], 3.0).unwrap();
         let wall = cylinder_faces(&chamfered);
         assert_eq!(wall.len(), 1, "{wall:?}");
-        let e = delete_faces(&chamfered, &wall).unwrap_err().to_string();
+        let e = super::heal_selection(&chamfered, &wall).unwrap_err().to_string();
         assert!(e.contains(NO_ROUND), "{e}");
+        let through = delete_faces(&chamfered, &wall).unwrap();
+        cone_hole(&through, 6000.0 - 215.0 * std::f64::consts::PI / 3.0, &chamfered);
     }
 
     /// A drafted post's chamfer over its drafted wall: two cones, so neither is told from the
