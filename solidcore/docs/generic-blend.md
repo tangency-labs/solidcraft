@@ -70,9 +70,11 @@ or a law r(t).
 - **Chamfer.** The same construction with the contacts at the setback distances, joined by the chord. The
   offsets are constant along an edge, converted from its sizes at one wedge; edges of one size on a
   tangent chain are one chamfer, so their rails meet: measured at the wedge of its edges between
-  planes, where the sizes then hold all along, else at the narrowest wedge of their middles, moved
-  up as far as unequal sizes need so that no station folds at the widest wedge, enclosed along
-  each edge. Where the wedge varies, those sizes hold at the reference wedge.
+  planes, where the sizes then hold all along, else at the narrowest of their wedges (on a closed
+  chain the narrowest along each edge, not at its middle, which its vertices, a closed face's seam,
+  place, #25530; on an open chain at the edges' middles), moved up as far
+  as unequal sizes need so that no station folds at the widest wedge, enclosed along each edge.
+  Where the wedge varies, those sizes hold at the reference wedge.
   A smooth chain can also connect planar edges with different wedges. Each planar strip keeps
   its requested setbacks. For equal setbacks the curved strips solve for the rolling radius
   at each pair of support feet. The local tangent planes give the radius from their wedge and
@@ -818,6 +820,14 @@ Each cause is decided from its own geometry, before the construction that it wou
 - **An open end of an overflow.** An overflow's open end whose end face does not cut the blend,
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).
+- **A closed edge's law ending at another radius.** A variable round of a closed edge ends twice at
+  its one vertex: with a ball of the law's radius at the edge's start and one of its radius at the
+  edge's end. Where the two balls are not one within the body's intersection tolerance (the Join's
+  test, §3.2), no round has both radii there, and it is refused before the trace, naming the edge
+  and both radii (`blend_refusal::law_ends_apart`). Each ball's centre stands its radius off the
+  same face, so the centres stand at least the radii's difference apart whatever the faces' angle:
+  a law refused has its balls apart, and one whose radii differ by less than the tolerance is
+  traced as any other. This refusal names no size: what builds is a law whose two ends agree.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 
