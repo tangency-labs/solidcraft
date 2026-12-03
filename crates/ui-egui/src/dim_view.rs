@@ -1924,7 +1924,8 @@ fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id)
     PAD_AT.set(Some((e.opened, rect)));
     // From the press to its release: the field gives up the keyboard when the press lands.
     let on_pad = ui.input(|i| {
-        (i.pointer.any_down() || i.pointer.any_released()) && [i.pointer.press_origin(), i.pointer.interact_pos()].iter().flatten().any(|p| rect.contains(*p))
+        (i.pointer.any_down() || i.pointer.any_released())
+            && [i.pointer.press_origin(), i.pointer.interact_pos()].iter().flatten().any(|p| rect.contains(*p))
     });
     if key == Some(crate::ui_kit::PadKey::Keyboard) {
         PAD_OFF.set(e.opened);
