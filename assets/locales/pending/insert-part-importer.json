@@ -1,0 +1,7 @@
+{
+  "en": {
+    "error.insert_part_importer_link": "link: false is not supported for importer files; insert a linked component, then use Break Link",
+    "error.insert_part_importer_parameter": "parameter `{parameter}` is not supported for importer files",
+    "error.insert_part_no_importer": "No installed importer plugin reads .{extension} files; install an importer plugin that reads it, for example from the Workshop (then Insert Part or Insert Design take it)"
+  }
+}

@@ -2156,3 +2156,17 @@ fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
     assert_eq!(said(&app), format!("{file}: {}", crate::i18n::tr_diagnostic("not allowed")));
     assert!(!said(&app).contains(&stitch), "{}", said(&app));
 }
+
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn insert_routing_uses_an_installed_importer() {
+    let mut source = solidcraft_engine::Session::default();
+    source.execute("solid.box", &json!({"length": 1, "width": 2, "height": 3})).unwrap();
+    let bytes = solidcraft_engine::io::write_design(&source.doc).unwrap();
+    let (mut h, path) = importer_window("insert-routing", &bytes, "unused");
+    let command = crate::file_load::insert_command(&path);
+    assert_eq!(command, "file.insert_step");
+    let result = h.app.session.execute(command, &json!({"path": path})).unwrap();
+    let component = result["component"].as_u64().unwrap();
+    assert_eq!(h.app.session.doc.links[&component].importer.as_ref().unwrap().format, "sample.convert");
+}

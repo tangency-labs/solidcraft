@@ -253,6 +253,8 @@ impl Request {
 }
 
 /// Route drawing files to the same commands as the sketch's Insert DXF and Insert SVG.
+// Unknown extensions deliberately use Insert Part: the engine resolves enabled importer
+// claims there, including ambiguity and the actionable no-importer refusal.
 pub(crate) fn insert_command(path: &str) -> &'static str {
     solidcraft_engine::cmd::drawing_import_command(path)
         .unwrap_or_else(|| if solidcraft_engine::io::is_mesh_path(path) { "file.insert_mesh" } else { "file.insert_step" })
