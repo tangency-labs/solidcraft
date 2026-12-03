@@ -378,6 +378,9 @@ fn get(out: &[Vec3], idx: usize) -> Result<Vec3> {
 /// end, where `u - u0 < 0`), which has a limit at the boundary: `G` in place of `N` in
 /// every formula of the regular path. `N`'s derivatives are those of the product
 /// (Leibniz), from the base's derivatives up to the order `hod + 2`.
+///
+/// Returns `false`, writing nothing, where `|Bu x Bv|` is not negligible against `G` over the
+/// inward `span`: the point is regular and keeps the normal of its actual tangents.
 #[allow(clippy::too_many_arguments)]
 fn collapsed_boundary_limit(
     k: &Kernel,
@@ -388,9 +391,10 @@ fn collapsed_boundary_limit(
     [base_u_side, base_v_side]: [Side; 2],
     only_upper_half: bool,
     (across_u, sign): (bool, f64),
+    span: f64,
     offset_distance: f64,
     out: &mut [Vec3],
-) -> Result<()> {
+) -> Result<bool> {
     const BINOMIAL: [[f64; 4]; 4] = [
         [1.0, 0.0, 0.0, 0.0],
         [1.0, 1.0, 0.0, 0.0],
@@ -449,6 +453,9 @@ fn collapsed_boundary_limit(
     if m_len < EFF_ZERO {
         return Err(SolidError::surface(OP_EVAL, SurfaceFailure::NoNormal));
     }
+    if d(1, 0)?.cross(d(0, 1)?).length() > 10.0 * EFF_ZERO * m_len * span {
+        return Ok(false);
+    }
     let n = c / m_len;
     put(out, 0, d(0, 0)? + offset_distance * n)?;
 
@@ -490,7 +497,7 @@ fn collapsed_boundary_limit(
     if hv >= 2 {
         put(out, 2, d(0, 2)? + offset_distance * nvv)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// `lHighestOffsetDeriv`: the highest total order an evaluation asks for (`None` on
@@ -1826,7 +1833,8 @@ impl OffsetSurface {
         //    cross-limit `N1`; and
         // 4. the limiting unit normal is constant along the collapsed boundary
         //    (`||dn/dt|| * span <= 10 * EFF_ZERO`), restricting this path to smooth common-tangent-
-        //    plane poles and leaving sharp cones / non-planar apexes on upstream's path.
+        //    plane poles; sharp cones and non-planar apexes take the limit along the evaluated
+        //    parameter line below (#13610).
         // Without this, falling through to `evaluate_1st_derivatives` on a smooth pole replaces
         // `m_len = |bu x bv|` with an arbitrary ~tol step-off norm and amplifies floating-point
         // noise in `cu`/`cv` into ~1e-5 garbage tangents, hiding the offset surface's pole from
@@ -2073,7 +2081,12 @@ impl OffsetSurface {
                 _ => None,
             };
             if let Some(across) = across {
-                return collapsed_boundary_limit(
+                let span = if across.0 {
+                    domain.x_length()
+                } else {
+                    domain.y_length()
+                };
+                if collapsed_boundary_limit(
                     k,
                     surface,
                     uv,
@@ -2082,9 +2095,12 @@ impl OffsetSurface {
                     [base_u_side, base_v_side],
                     only_upper_half,
                     across,
+                    span,
                     offset_distance,
                     out,
-                );
+                )? {
+                    return Ok(());
+                }
             }
         }
 
@@ -6030,6 +6046,26 @@ mod tests {
             "regular boundary point must keep +Z normal to ({}, 0, {d}), got {:?}",
             0.5 * a,
             ev_bdy[0][0]
+        );
+
+        // The same boundary 100 up, where `|S_u x S_v| = 100 a` falls under `tol` and the record
+        // flags `SS_VMIN`: the collapsed-side limit must not take it for a pole either.
+        let p_up = |u: f64, v: f64| CPoint::new(a * (1.0 - 2.0 * v) * u, 100.0 * v, 100.0, NOW);
+        let net_up = vec![
+            vec![p_up(0.0, 0.0), p_up(0.0, 1.0)],
+            vec![p_up(1.0, 0.0), p_up(1.0, 1.0)],
+        ];
+        let base_up = Surface::from(
+            BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &net_up, &knots, &knots).unwrap(),
+        );
+        let off_up = Surface::from(OffsetSurface::new(&k, d, base_up, true, SS_VMIN).unwrap());
+        let ev_up = off_up
+            .evaluate_simple(&k, Point2::new(0.5, 0.0), 0, 0, EvaluateFlags::default())
+            .unwrap();
+        assert!(
+            (ev_up[0][0] - Vec3::new(0.5 * a, 0.0, 100.0 + d)).length() < 1e-9,
+            "regular boundary point must keep +Z normal, got {:?}",
+            ev_up[0][0]
         );
     }
 }
