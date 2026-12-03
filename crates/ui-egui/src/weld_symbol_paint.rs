@@ -12,8 +12,8 @@ use solidcore_record::Seg2;
 use solidcraft_engine::geom::{
     Seg2Geom,
     paper::{Dashes, Item},
+    weld,
 };
-use solidcraft_feature_weld::symbol_drawing as weld;
 
 /// A uniform paper-to-screen placement, centred in a target rectangle.
 #[derive(Clone, Copy, Debug)]

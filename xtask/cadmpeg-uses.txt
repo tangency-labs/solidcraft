@@ -8,3 +8,4 @@ Cargo.toml -> cadmpeg-registry  #24807 the version pins move to crates/cadmpeg
 crates/io/Cargo.toml -> cadmpeg-core  #24808 io goes through crates/cadmpeg
 crates/io/Cargo.toml -> cadmpeg-ir  #24808 io goes through crates/cadmpeg
 crates/io/Cargo.toml -> cadmpeg-registry  #24808 io goes through crates/cadmpeg
+crates/kernel/Cargo.toml -> cadmpeg-ir  #24808 the kernel interface drops read_cadir and write_cadir

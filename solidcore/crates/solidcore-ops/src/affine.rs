@@ -259,11 +259,6 @@ pub fn inverse(matrix: &Matrix) -> Result<Matrix> {
     taken(map.inverse())
 }
 
-/// The kernel's inverse of `matrix`, without [`inverse`]'s check that the map is regular first.
-pub fn inverse_unchecked(matrix: &Matrix) -> Result<Matrix> {
-    taken(Transform { m: *matrix }.inverse())
-}
-
 /// The rigid or affine map that takes every source point to its supplied target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fit {
