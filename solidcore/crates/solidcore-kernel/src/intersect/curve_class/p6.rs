@@ -1616,13 +1616,12 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
     ) -> Result<MergeOutputs<O>> {
         pc.merge_into_object(self.k, src_point)
     }
-    /// `sm_ComputeFacePointClass` behind an adapter that only reads its B-reps (not
-    /// upstream, #24961: upstream has the one body, and its `SmFace::PointClassify` builds
-    /// the face's UV trim curves on it). The face is classified on a copy standing for its
-    /// B-rep ([`Brep::clone_standing_for_self`]: the same ids, the body left as it is), and
-    /// the classification comes back under the adapter's own handles. An adapter that
-    /// resolves no B-rep for the face keeps upstream's deferral
-    /// ([`compute_face_point_class`]).
+    /// Not upstream (#25013): a face the adapter resolves to its B-rep is classified on a
+    /// scratch copy that stands for that B-rep ([`Brep::clone_standing_for_self`]: the same
+    /// ids), since the classification builds the face's trimmed-surface cache, an edit a
+    /// read-only adapter does not make; the model is not touched. The offset's piecewise merge
+    /// classifies the ends of its lamina edges this way. A face it cannot resolve stays the
+    /// unported `SmFace::GetSurface`.
     fn compute_face_point_class(
         &mut self,
         point: Point3,
@@ -1631,15 +1630,17 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
         pc: &mut PointClassification<O>,
     ) -> Result<()> {
         let g = self.g;
-        let Some((b, EntityRef::Face(f))) = g.topology_entity(face) else {
+        let Some((brep, EntityRef::Face(f))) = g.topology_entity(face) else {
             return compute_face_point_class(point, src_zone_tol_3d, face, pc);
         };
         let mut ids = pc.map_objects(&mut |o| {
-            entity_of(g, o, "unresolved classification object").map(|(_, e)| e)
+            g.topology_entity(o)
+                .map(|(_, e)| e)
+                .ok_or_else(unresolved_mut)
         })?;
-        let mut copy = b.clone_standing_for_self()?;
-        compute_face_point_class_in(self.k, &mut copy, f, point, src_zone_tol_3d, &mut ids)?;
-        *pc = ids.map_objects(&mut |e| handle_in(g, b, e))?;
+        let mut scratch = brep.clone_standing_for_self()?;
+        compute_face_point_class_in(self.k, &mut scratch, f, point, src_zone_tol_3d, &mut ids)?;
+        *pc = ids.map_objects(&mut |e| g.topology_handle_in(brep, e).ok_or_else(unresolved_mut))?;
         Ok(())
     }
     fn set_do_filleting_geometry(
