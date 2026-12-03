@@ -8,6 +8,7 @@
 //! | Rust                               | Upstream (fork)                    |
 //! |------------------------------------|------------------------------------|
 //! | [`split_curves_at_singular_points`] | `sm_SplitCurvesAtSingularPoints`  |
+//! | [`end_curves_at_singular_points`] | (solidcore's, #25935: a curve stopped short ends at the singular point) |
 //! | `singular_sine` (private)          | `sm_SingularSine`                  |
 //! | `piece_deviation` (private)        | (solidcore's: certified piece deviation) |
 //! | `singular_point` (private)         | (solidcore's: the split at the singular point) |
@@ -831,6 +832,115 @@ pub(crate) fn split_curves_at_singular_points(
     Ok(())
 }
 
+/// Not the fork's (#25935): ends each crossing curve that stopped short of a singular point
+/// on that point. An intersection curve of two faces ends on a side of a domain, at a
+/// singular point (where the surfaces meet with parallel normals and branches of the
+/// intersection meet), or closes. A marcher cannot step onto a singular point, so a traced
+/// curve that runs into one stops a little before it, inside both domains: a ruling of a loft's
+/// wall lying in a plane that also holds the wall's top edge stopped 2e-5 below the point
+/// where the two meet, and the boolean found no vertex there (the loop left open). So at each
+/// end of a crossing curve that lies inside both domains (off each side by more than the
+/// trace's `uv_tol`), the singular point is solved from the end's UV points
+/// ([`singular_point`], within the tracer's node reach) and, where one solves and the end is
+/// not on it already, the curve's 3D and UV curves are made to end there ([`move_end`]). An
+/// end on a side of a domain is the curve's own end and stays. As for a split, the curve's
+/// deviation grows by the certified move ([`piece_deviation`]), and the curve is put back as
+/// it was when a move fails, its deviation cannot be bounded, or a moved UV curve is not
+/// proved inside its domain enlarged by `uv_tol` ([`uv_curve_in_domain`]).
+///
+/// # Errors
+///
+/// Those of the curve evaluations and of [`singular_point`] and [`uv_curve_in_domain`].
+#[allow(clippy::too_many_arguments)] // the fork's curve arrays, as the split's
+pub(crate) fn end_curves_at_singular_points(
+    k: &Kernel,
+    srf1: &Surface,
+    srf2: &Surface,
+    tol_3d: f64,
+    uv_domains: [Extent2d; 2],
+    size: f64,
+    curves_3d: &mut [Curve],
+    uv1_curves: &mut [Curve],
+    uv2_curves: &mut [Curve],
+    curve_types: &[TsectCurveType],
+    deviations: &mut [f64],
+) -> Result<()> {
+    let mut tracer = TangentTracer::new([srf1, srf2], uv_domains, tol_3d, size);
+    let reach = node_reach(tol_3d, size);
+    // the trace's domains, each enlarged by its `uv_tol` (as the split proves its pieces in)
+    let enlarged = uv_domains.map(|mut dom| {
+        let uv_tol = EFF_ZERO * (1.0 + dom.max_dimension());
+        (*dom.expand_absolute(uv_tol), uv_tol)
+    });
+    // whether a UV point lies inside its domain, off every side by more than `uv_tol`
+    let inside = |p: Point3, (dom, uv_tol): (Extent2d, f64)| {
+        let (lo, hi) = (dom.min(), dom.max());
+        p.x > lo.x + 2.0 * uv_tol
+            && p.x < hi.x - 2.0 * uv_tol
+            && p.y > lo.y + 2.0 * uv_tol
+            && p.y < hi.y - 2.0 * uv_tol
+    };
+    for ii in 0..curves_3d.len() {
+        let crossing = matches!(
+            curve_types.get(ii),
+            Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
+        );
+        let (Some(c3), Some(uv1), Some(uv2)) = (
+            curves_3d.get_mut(ii),
+            uv1_curves.get_mut(ii),
+            uv2_curves.get_mut(ii),
+        ) else {
+            continue;
+        };
+        if !crossing
+            || !matches!(c3.kind(), CurveKind::BSpline(_))
+            || c3.is_degenerate(k, EFF_ZERO, None)?
+        {
+            continue;
+        }
+        for start in [true, false] {
+            let ivl = c3.natural_interval();
+            let t = if start { ivl.min() } else { ivl.max() };
+            let (a, b) = (uv1.evaluate_point(k, t)?, uv2.evaluate_point(k, t)?);
+            if !(inside(a, enlarged[0]) && inside(b, enlarged[1])) {
+                continue;
+            }
+            let Some(node) = singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t, reach)? else {
+                continue;
+            };
+            if node.p == c3.evaluate_point(k, t)? {
+                continue;
+            }
+            let deviation = deviations
+                .get(ii)
+                .copied()
+                .ok_or_else(|| SolidError::invalid_input(OP, "deviations shorter than curves"))?;
+            // the move works on exact copies; the parents go back when it does not hold
+            let parent_3 = core::mem::replace(c3, c3.clone_for_evaluation()?);
+            let parent_uv1 = core::mem::replace(uv1, uv1.clone_for_evaluation()?);
+            let parent_uv2 = core::mem::replace(uv2, uv2.clone_for_evaluation()?);
+            let [u1, v1, u2, v2] = node.x;
+            let Point3 { x, y, z } = node.p;
+            let moved = move_end(c3, start, x, y, Some(z), None);
+            let ended = move_end(uv1, start, u1, v1, None, Some(uv_domains[0])).is_some()
+                && move_end(uv2, start, u2, v2, None, Some(uv_domains[1])).is_some()
+                && uv_curve_in_domain(k, uv1, &enlarged[0].0)?
+                && uv_curve_in_domain(k, uv2, &enlarged[1].0)?;
+            let grown = moved
+                .filter(|_| ended)
+                .and_then(|moved| piece_deviation(&parent_3, c3, deviation, moved));
+            if let (Some(grown), Some(d)) = (grown, deviations.get_mut(ii)) {
+                *d = grown;
+            } else {
+                *c3 = parent_3;
+                *uv1 = parent_uv1;
+                *uv2 = parent_uv2;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1099,25 +1209,22 @@ mod tests {
         assert!((tail[0] - 1.25).abs() < 1e-6, "{tail:?}");
     }
 
-    /// #19957: a crossing curve that passes a branch point a little off it, as a traced
-    /// approximation may, is split at the point, and both pieces end there. The surfaces are
-    /// the end faces of a 2 mm thickened ruled loft between a 100 mm line along x and one along
-    /// y 100 mm above it and of its copy turned -60 degrees about z, as bilinear patches (exact
-    /// saddles): z = -xy/100 over |x| <= 50, |y| <= 1, and the same turned. Both pass the origin
-    /// with the normal z and cross along two lines through it, at 15 and 105 degrees; within
-    /// about 0.02 of the origin they are within the tolerance 5e-6 of each other, so a traced
-    /// line may pass the origin anywhere in that disc. The curve is the line at 15 degrees
-    /// moved 1.2e-5 aside, as the marcher traced it in the strips' join. Split where the sine
-    /// of the normals is least along it, its pieces ended at the foot of the origin, 1.2e-5
-    /// away, and the other line's pieces elsewhere: no vertex held both and the join was
-    /// refused with the loop left open. Each end moves by its blend along its piece, so the
-    /// far ends stay. The 3D curve and the first UV curve are rational with the weights
-    /// `weight_3d` and `weight_uv1` on every control point (the same curves), or not
-    /// ([`NOW`]). Returns the pieces' deviations (the curve's was 1e-6).
-    fn split_beside_a_branch_point(weight_3d: f64, weight_uv1: f64) -> Vec<f64> {
+    /// The two saddles of [`split_beside_a_branch_point`], whose lines of intersection cross at
+    /// the origin (a branch point), and a traced line of theirs: the one at 15 degrees, moved
+    /// `side` aside, as a cubic on `knots` with r = 1 - t along it, with its UV curves on both
+    /// (parameter for parameter). The 3D curve and the first UV curve are rational with the
+    /// weights `weight_3d` and `weight_uv1` on every control point, or not ([`NOW`]).
+    /// Returns the strip, the turned strip, the 3D curve, its UV curves and the strip's domain
+    /// (both strips have it).
+    fn beside_a_branch_point(
+        k: &Kernel,
+        weight_3d: f64,
+        weight_uv1: f64,
+        side: f64,
+        knots: &[f64],
+    ) -> (Surface, Surface, Curve, Curve, Curve, Extent2d) {
         use crate::math::det;
         use crate::nurbs::b_spline_surface::BSplineSurface;
-        let k = Kernel::default();
         let turn = (-60.0_f64).to_radians();
         let (s, c) = det::sin_cos(turn);
         let saddle = |s: f64, c: f64| {
@@ -1133,8 +1240,8 @@ mod tests {
             )
         };
         let (strip, turned) = (saddle(0.0, 1.0), saddle(s, c));
-        // the line at 15 degrees through the origin, moved 1.2e-5 aside, from r = 1 to r = -1
-        let (d, side) = (15.0_f64.to_radians(), 1.2e-5);
+        // the line at 15 degrees through the origin, moved `side` aside, r = 1 - t
+        let d = 15.0_f64.to_radians();
         let at = |r: f64| {
             Vec3::new(
                 r * det::cos(d) - side * det::sin(d),
@@ -1145,17 +1252,16 @@ mod tests {
         // the parameters of a point of the strip's patch, and of the turned one's
         let uv = |p: Vec3| ((p.x + 50.0) / 100.0, (p.y + 1.0) / 2.0);
         let unturned = |p: Vec3| Vec3::new(c * p.x + s * p.y, -s * p.x + c * p.y, p.z);
-        // a cubic with interior knots, parameter t from 0 to 2 for r from 1 to -1, on the
-        // strip's saddle: x and y are affine in t and z = -xy/100 quadratic, so each control
-        // point is the polar form at its three knots (the Greville abscissa for x and y)
-        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0];
+        // a cubic on `knots` (r = 1 - t) on the strip's saddle: x and y are affine in t and
+        // z = -xy/100 quadratic, so each control point is the polar form at its three knots
+        // (the Greville abscissa for x and y)
         let (p0, p1) = (at(1.0), at(0.0));
         let (x1, y1) = (p1.x - p0.x, p1.y - p0.y);
         let net = |f: &dyn Fn(Vec3) -> CPoint| {
             let pw = knots
                 .windows(3)
                 .skip(1)
-                .take(7)
+                .take(knots.len() - 4)
                 .map(|w| {
                     let mean = (w[0] + w[1] + w[2]) / 3.0;
                     let pairs = (w[0] * w[1] + w[0] * w[2] + w[1] * w[2]) / 3.0;
@@ -1167,7 +1273,7 @@ mod tests {
                 .collect();
             Curve::from(BSplineCurve::from_gw_nurb(
                 3,
-                &Nurb::new(pw, 3, knots.clone()).unwrap(),
+                &Nurb::new(pw, 3, knots.to_vec()).unwrap(),
             ))
         };
         // homogeneous control points of weight `w` (none for `NOW`)
@@ -1189,20 +1295,45 @@ mod tests {
             CPoint::new(u, v, NOZ, NOW)
         });
         // the UV curves are the 3D curve's, parameter for parameter
-        for t in [0.3, 1.0, 1.7] {
-            let p = c3.evaluate_point(&k, t).unwrap();
+        let last = *knots.last().unwrap();
+        for t in [0.15 * last, 0.5 * last, 0.85 * last] {
+            let p = c3.evaluate_point(k, t).unwrap();
             for (srf, uvc) in [(&strip, &uv1), (&turned, &uv2)] {
-                let q = uvc.evaluate_point(&k, t).unwrap();
-                let on = srf.evaluate_point(&k, Point2::new(q.x, q.y)).unwrap();
+                let q = uvc.evaluate_point(k, t).unwrap();
+                let on = srf.evaluate_point(k, Point2::new(q.x, q.y)).unwrap();
                 // on the strip exactly, within 3e-7 of the turned saddle (the line is aside)
                 assert!(on.distance(p) < 1e-6, "{on:?} {p:?}");
             }
         }
+        let dom = strip.natural_uv_domain_with_nurb(k).unwrap();
+        (strip, turned, c3, uv1, uv2, dom)
+    }
+
+    /// #19957: a crossing curve that passes a branch point a little off it, as a traced
+    /// approximation may, is split at the point, and both pieces end there. The surfaces are
+    /// the end faces of a 2 mm thickened ruled loft between a 100 mm line along x and one along
+    /// y 100 mm above it and of its copy turned -60 degrees about z, as bilinear patches (exact
+    /// saddles): z = -xy/100 over |x| <= 50, |y| <= 1, and the same turned. Both pass the origin
+    /// with the normal z and cross along two lines through it, at 15 and 105 degrees; within
+    /// about 0.02 of the origin they are within the tolerance 5e-6 of each other, so a traced
+    /// line may pass the origin anywhere in that disc. The curve is the line at 15 degrees
+    /// moved 1.2e-5 aside, as the marcher traced it in the strips' join. Split where the sine
+    /// of the normals is least along it, its pieces ended at the foot of the origin, 1.2e-5
+    /// away, and the other line's pieces elsewhere: no vertex held both and the join was
+    /// refused with the loop left open. Each end moves by its blend along its piece, so the
+    /// far ends stay. The 3D curve and the first UV curve are rational with the weights
+    /// `weight_3d` and `weight_uv1` on every control point (the same curves), or not
+    /// ([`NOW`]). Returns the pieces' deviations (the curve's was 1e-6).
+    fn split_beside_a_branch_point(weight_3d: f64, weight_uv1: f64) -> Vec<f64> {
+        let k = Kernel::default();
+        let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0];
+        let (strip, turned, c3, uv1, uv2, dom) =
+            beside_a_branch_point(&k, weight_3d, weight_uv1, 1.2e-5, &knots);
+        let uv = |p: Vec3| ((p.x + 50.0) / 100.0, (p.y + 1.0) / 2.0);
         let (start, end) = (
             c3.evaluate_point(&k, 0.0).unwrap(),
             c3.evaluate_point(&k, 2.0).unwrap(),
         );
-        let dom = strip.natural_uv_domain_with_nurb(&k).unwrap();
         let mut curves_3d = vec![c3];
         let mut uv1_curves = vec![uv1];
         let mut uv2_curves = vec![uv2];
@@ -1272,6 +1403,67 @@ mod tests {
             deviations.iter().all(|d| (low..=high).contains(d)),
             "{deviations:?}"
         );
+    }
+
+    /// #25935: a crossing curve that the marcher stopped short of a branch point is made to end
+    /// on it. The line at 15 degrees of [`beside_a_branch_point`] (on the line, not aside), from
+    /// r = 1 to r = 2e-5, ends inside both strips' domains, 2e-5 from the origin where the two
+    /// lines of intersection cross: its end moves onto the origin, in 3D and in both UV curves,
+    /// its far end stays, and its deviation grows by the move. The same line to r = 0.5 ends
+    /// far from any singular point (the origin is beyond the tracer's node reach) and keeps
+    /// its end and its deviation.
+    #[test]
+    fn a_crossing_curve_stopped_short_of_a_branch_point_ends_on_it() {
+        let k = Kernel::default();
+        let stop = 1.0 - 2e-5;
+        let short = [0.0, 0.0, 0.0, 0.0, 0.5 * stop, stop, stop, stop, stop];
+        let half = [0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.5, 0.5, 0.5];
+        let (strip, turned, c3, uv1, uv2, dom) = beside_a_branch_point(&k, NOW, NOW, 0.0, &short);
+        let (_, _, far_3, far_uv1, far_uv2, _) = beside_a_branch_point(&k, NOW, NOW, 0.0, &half);
+        let ends = |c: &Curve| {
+            let ivl = c.natural_interval();
+            [
+                c.evaluate_point(&k, ivl.min()).unwrap(),
+                c.evaluate_point(&k, ivl.max()).unwrap(),
+            ]
+        };
+        let ([start, _], far_ends) = (ends(&c3), ends(&far_3));
+        let mut curves_3d = vec![c3, far_3];
+        let mut uv1_curves = vec![uv1, far_uv1];
+        let mut uv2_curves = vec![uv2, far_uv2];
+        let mut deviations = vec![1e-6, 1e-6];
+        end_curves_at_singular_points(
+            &k,
+            &strip,
+            &turned,
+            5e-6,
+            [dom; 2],
+            100.0,
+            &mut curves_3d,
+            &mut uv1_curves,
+            &mut uv2_curves,
+            &[TsectCurveType::Crossing; 2],
+            &mut deviations,
+        )
+        .unwrap();
+        let [a0, a1] = ends(&curves_3d[0]);
+        assert!(a1.length() < 1e-9, "{a1:?}");
+        assert!(a0.distance(start) < 1e-12, "{a0:?}");
+        // the origin is (0.5, 0.5) on both strips
+        for uvs in [&uv1_curves, &uv2_curves] {
+            let q = ends(&uvs[0])[1];
+            assert!(
+                (q.x - 0.5).abs() < 1e-9 && (q.y - 0.5).abs() < 1e-9,
+                "{q:?}"
+            );
+        }
+        assert!(deviations[0] >= 1e-6 + 2e-5 * 0.99, "{deviations:?}");
+        let [b0, b1] = ends(&curves_3d[1]);
+        assert!(
+            b0.distance(far_ends[0]) == 0.0 && b1.distance(far_ends[1]) == 0.0,
+            "{b0:?} {b1:?}"
+        );
+        assert_eq!(deviations[1], 1e-6);
     }
 
     /// A B-spline of dimension `dim` (2: a UV curve) and degree `p` through the
