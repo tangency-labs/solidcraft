@@ -56,6 +56,55 @@ pub fn checkbox(ui: &mut Ui, label: &str, value: &mut bool) -> Response {
     checkbox_indeterminate(ui, label, value, false)
 }
 
+/// A radio button of one `choice` among others for `value`: clicking it makes `value` that choice.
+/// Tokens: as [`checkbox`].
+pub fn radio<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choice: T) -> Response {
+    super::settings_search::note_unlabelled(ui, &[label]);
+    let t = Tokens::get();
+    let font = egui::FontId::proportional(t.font_label);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, t.form_ink);
+    let size = galley.size();
+    let diameter = t.space_14;
+    let gap = t.space_6;
+    let width = (diameter + gap + size.x).max(ui.spacing().interact_size.y).min(super::metrics::dimension(ui.available_width()));
+    let height = ui.spacing().interact_size.y.max(diameter).max(size.y);
+    let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
+    if response.clicked() && *value != choice {
+        *value = choice;
+        response.mark_changed();
+    }
+    let center = rect.left_center() + vec2(diameter / 2.0, 0.0);
+    let circle = egui::Rect::from_center_size(center, vec2(diameter, diameter));
+    let selected = *value == choice;
+    let border = if selected || response.hovered() || response.has_focus() { t.form_primary } else { t.control_border };
+    ui.painter().circle(
+        circle.center(),
+        diameter / 2.0,
+        if selected {
+            t.form_primary_fill
+        } else if response.hovered() {
+            t.hover
+        } else {
+            t.control_fill
+        },
+        egui::Stroke::new(1.0, border),
+    );
+    if selected {
+        ui.painter().circle_filled(circle.center(), diameter * 0.25, t.form_primary);
+    }
+    if response.has_focus() {
+        ui.painter().circle_stroke(circle.center(), diameter / 2.0 + t.space_2, egui::Stroke::new(1.0, t.form_primary));
+    }
+    ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)).galley(
+        pos2(circle.right() + gap, rect.center().y - size.y / 2.0),
+        galley,
+        t.form_ink,
+    );
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, label));
+    super::layout::publish_geometry(ui, &response);
+    response
+}
+
 /// A checkbox with a command's icon between the box and the label (Customize Toolbar, #11471).
 /// The icon is part of the target. Tokens: as [`checkbox`], plus space_16 for the icon.
 pub fn checkbox_icon(ui: &mut Ui, label: &str, icon: &str, value: &mut bool) -> Response {

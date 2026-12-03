@@ -502,6 +502,7 @@ fn go_to(s: &mut Session, snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         }
     }
     snap.doc = Session::refreshed_sheet_fill_history_document(&s.doc, &snap.doc, snap.part, cmd)?;
+    solidcraft_doc::ifc::keep_proxy_ids(&mut snap.doc, &s.doc, true);
     let same = Arc::ptr_eq(&s.doc, &snap.doc);
     let entering_sketch = s.active_sketch != snap.active_sketch;
     let moved = s.active_sketch != snap.active_sketch

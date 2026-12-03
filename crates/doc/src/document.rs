@@ -6387,6 +6387,14 @@ pub struct Document {
     /// copies the design does not copy a plugin's large files.
     #[serde(default, skip_serializing, deserialize_with = "crate::plugin_data::deserialize")]
     pub plugin_data: std::collections::BTreeMap<String, crate::blob::Blob>,
+    /// The building model of a design opened from an IFC file: what the file says beyond the
+    /// shape of its elements ([`crate::ifc`]).
+    #[serde(default, skip_serializing_if = "crate::ifc::IfcData::is_empty")]
+    pub ifc: crate::ifc::IfcData,
+    /// IFC identities allocated on export for bodies no imported element represents. Undo, redo
+    /// and checkpoints keep them for the objects they name ([`crate::ifc::keep_proxy_ids`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ifc_proxy_ids: std::collections::BTreeMap<String, solidcraft_ifc::GlobalId>,
 }
 
 /// The browser's view of a design: items and folders hidden or shown, sketch profiles and
@@ -6750,12 +6758,14 @@ impl Document {
             visibility: Visibility::default(),
             drawings: Vec::new(),
             plugin_data: Default::default(),
+            ifc: Default::default(),
+            ifc_proxy_ids: Default::default(),
         }
     }
 
     /// Rename body `old` to `new` where the design keeps things by body name outside its
-    /// features: materials, print faces, appearances, plastic rules, configuration columns, offsets, components and the
-    /// browser's groups and order. (The features are the rename command's to change.)
+    /// features: materials, print faces, appearances, plastic rules, configuration columns, offsets, components, the
+    /// browser's groups and order and the IFC elements. (The features are the rename command's to change.)
     ///
     /// A name the design numbered (`Body1`) is not used again after the rename: the design's
     /// counter starts over at every evaluation, so without this a design that is evaluated
@@ -6806,6 +6816,7 @@ impl Document {
         if let Some(c) = self.body_components.remove(old) {
             self.body_components.insert(new.to_string(), c);
         }
+        self.ifc.rename_body(old, new);
         let rename = |e: &mut BrowserEntry| {
             if e.is_item(old) {
                 *e = BrowserEntry::item(new);

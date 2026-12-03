@@ -5,8 +5,8 @@ Everything here starts from the **File** menu at the top left.
 <img class="dark-ui" src="../media/files/menu.png" alt="The File menu, numbered 1 to 5">
 <img class="light-ui" src="../media/files/menu.light.png" alt="The File menu, numbered 1 to 5">
 
-**1** Open a design (or a STEP, IGES or mesh file as a new one) · **2** Insert a file into the open
-design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSON ·
+**1** Open a design (or a STEP, IGES, IFC or mesh file as a new one) · **2** Insert a file into the open
+design · **3** Save · **4** Export: meshes, STEP, IFC, a DXF of the view, URDF, JSON ·
 **5** Design properties
 
 | Format | Read | Write |
@@ -15,6 +15,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | `.json` (self-contained plain JSON design) | yes | yes |
 | STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers) |
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
+| IFC2X3, IFC4, IFC4X3 (`.ifc`) | building elements as meshes, or solids where supported, with building structure and properties | whole model; supported native B-reps in IFC4/IFC4X3, meshes in IFC2X3 |
 | FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns), else solids and sketches, through cadmpeg | |
 | Rhino `.3dm` | solids, through cadmpeg | Rhino 8, through cadmpeg: bodies with flat faces and straight edges exact, others as meshes; names and colours (desktop only) |
 | 3MF, STL, OBJ | mesh bodies | yes |
@@ -25,6 +26,22 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | DXF, SVG | into a sketch | sketches and flat patterns as DXF |
 | Airfoil coordinates (`.dat`, Selig or Lednicer) | into a sketch, as one spline at the chord you set | |
 | PNG, JPEG | canvases and decals | |
+
+**File → Open** accepts IFC building models. **Elements → Mesh bodies** is the default;
+**Solids where possible** builds supported extrusions as editable solids and keeps the remaining
+geometry as meshes. The file opens as a new design, including when chosen through Insert, with
+storeys and elements arranged in components. Save as `.sc` to keep the imported geometry and
+building metadata without needing the original IFC file.
+
+**File → Export → CAD & 2D → Export IFC…** writes the entire design and lets you choose IFC4 (the default), IFC2X3
+or IFC4X3. IFC4 and IFC4X3 preserve supported native solids as advanced B-reps; a native solid
+that cannot be exported that way becomes a mesh with a warning naming the body and reason.
+IFC2X3 intentionally tessellates native solids, and mesh bodies remain meshes in every schema.
+Imported elements keep their GlobalIds. Unmapped bodies become proxies with identities saved
+in the design after a successful export; save the design to keep those identities across reopen
+and body renames. The commands `ifc.model`, `ifc.element` and `ifc.property.set` inspect and edit
+imported metadata. See [IFC import and export](../dev/ifc.md) for supported constructs,
+command examples and interoperability limits; support is not buildingSMART certification.
 
 **File → Export GLB…** (`file.export` with a `.glb` path) writes one binary glTF file for web viewers,
 renderers such as Blender, and game engines. Each body is a node named after it, where the design places

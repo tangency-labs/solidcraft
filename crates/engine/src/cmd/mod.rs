@@ -228,6 +228,7 @@ mod generator;
 #[cfg(test)]
 mod generator_tests;
 mod hole_callout;
+mod ifc;
 pub(crate) mod inspect;
 mod interference;
 pub(crate) mod joints;
@@ -783,6 +784,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(shaft_spline::COMMANDS.iter());
     v.extend(bom::COMMANDS.iter());
     v.extend(assembly_stability::COMMANDS.iter());
+    v.extend(ifc::COMMANDS.iter());
     v.extend(mass_properties::COMMANDS.iter());
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());

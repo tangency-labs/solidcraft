@@ -4,10 +4,20 @@
 //!
 //! Not upstream. No recursion. A circular sweep samples at most one revolution.
 
-use super::geometry::{Bounds, Placement};
-use crate::geom::extent3d::Extent3d;
-use crate::math::{circumcentre_2d, det, Vec2, Vec3};
+use super::geometry::{Bounds, Placement, signed_area};
+use super::math::{Vec2Math, Vec3Math};
+use solidcraft_kernel::api::{Vec2, Vec3};
 use std::f64::consts::TAU;
+
+/// Bounding box containing both boxes.
+pub fn union_bounds(a: Bounds, b: Bounds) -> Bounds {
+    (std::array::from_fn(|i| a.0[i].min(b.0[i])), std::array::from_fn(|i| a.1[i].max(b.1[i])))
+}
+
+/// The counterclockwise heading (radians) from global X.
+pub fn heading([x, y]: [f64; 2]) -> f64 {
+    y.atan2(x)
+}
 
 /// One profile or face boundary, without its closing vertex repeated.
 pub type Ring = Vec<[f64; 2]>;
@@ -18,19 +28,31 @@ pub type AxisMap = ([[f64; 3]; 3], [f64; 3]);
 /// Largest triangle set considered for recognition as a single planar-ended prism.
 pub const MAX_PRISM_FACES: usize = 4096;
 
-fn extent((low, high): Bounds) -> Extent3d {
-    Extent3d::from_points(low.into(), high.into())
+fn circumcentre_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<[f64; 2]> {
+    let (ab, ac) = (Vec2::from(b) - a.into(), Vec2::from(c) - a.into());
+    let denominator = 2. * (ab.x * ac.y - ab.y * ac.x);
+    if !denominator.is_finite() || denominator == 0. {
+        return None;
+    }
+    let ab2 = ab.x * ab.x + ab.y * ab.y;
+    let ac2 = ac.x * ac.x + ac.y * ac.y;
+    let centre = [a[0] + (ab2 * ac.y - ac2 * ab.y) / denominator, a[1] + (ab.x * ac2 - ac.x * ab2) / denominator];
+    centre.iter().all(|coordinate| coordinate.is_finite()).then_some(centre)
 }
 
-/// Bounding box containing both boxes.
-pub fn union_bounds(a: Bounds, b: Bounds) -> Bounds {
-    let b = extent(a).union(&extent(b));
-    (b.min.to_array(), b.max.to_array())
-}
-
-/// The counterclockwise heading (radians) from global X.
-pub fn heading([x, y]: [f64; 2]) -> f64 {
-    det::atan2(y, x)
+fn span_along(bounds: Bounds, origin: Vec3, axis: Vec3) -> [f64; 2] {
+    let (low, high) = bounds;
+    let mut span = [f64::INFINITY, f64::NEG_INFINITY];
+    for x in [low[0], high[0]] {
+        for y in [low[1], high[1]] {
+            for z in [low[2], high[2]] {
+                let distance = Vec3::new(x, y, z).distance_along(origin, axis);
+                span[0] = span[0].min(distance);
+                span[1] = span[1].max(distance);
+            }
+        }
+    }
+    span
 }
 
 fn unit(v: Vec3, minimum: f64) -> Option<Vec3> {
@@ -40,27 +62,15 @@ fn unit(v: Vec3, minimum: f64) -> Option<Vec3> {
 
 fn perpendicular(z: Vec3, reference: Option<Vec3>, minimum: f64) -> Vec3 {
     let square = |v: Vec3| unit(v.project_to_plane(z), minimum);
-    reference
-        .and_then(square)
-        .or_else(|| square(Vec3::X))
-        .or_else(|| square(Vec3::Y))
-        .unwrap_or(Vec3::X)
+    reference.and_then(square).or_else(|| square(Vec3::X)).or_else(|| square(Vec3::Y)).unwrap_or(Vec3::X)
 }
 
 /// Build a right-handed placement with Z along `normal`, and X along the projection of
 /// `reference`. Missing/degenerate directions fall back to coordinate axes.
-pub fn rigid_placement(
-    origin: [f64; 3],
-    normal: Option<[f64; 3]>,
-    reference: Option<[f64; 3]>,
-) -> Placement {
+pub fn rigid_placement(origin: [f64; 3], normal: Option<[f64; 3]>, reference: Option<[f64; 3]>) -> Placement {
     let z = normal.and_then(|v| unit(v.into(), 1e-9)).unwrap_or(Vec3::Z);
     let x = perpendicular(z, reference.map(Into::into), 1e-9);
-    Placement {
-        origin,
-        x_axis: x.to_array(),
-        z_axis: z.to_array(),
-    }
+    Placement { origin, x_axis: x.to_array(), z_axis: z.to_array() }
 }
 
 /// A circular curve's plane, oriented by its zero-angle direction.
@@ -75,34 +85,18 @@ impl CurvePlane<2> {
     /// The plane about `origin` whose first axis follows `reference`, or global X.
     pub fn planar(origin: [f64; 2], reference: [f64; 2]) -> Self {
         let length = Vec2::from(reference).length();
-        let [x, y] = if length.is_finite() && length > 1e-12 {
-            reference.map(|c| c / length)
-        } else {
-            [1.0, 0.0]
-        };
-        Self {
-            origin,
-            x: [x, y],
-            y: [-y, x],
-        }
+        let [x, y] = if length.is_finite() && length > 1e-12 { reference.map(|c| c / length) } else { [1.0, 0.0] };
+        Self { origin, x: [x, y], y: [-y, x] }
     }
 }
 
 impl CurvePlane<3> {
     /// Plane of a spatial curve. The projected reference direction is its first axis.
-    pub fn spatial(
-        origin: [f64; 3],
-        normal: Option<[f64; 3]>,
-        reference: Option<[f64; 3]>,
-    ) -> Self {
+    pub fn spatial(origin: [f64; 3], normal: Option<[f64; 3]>, reference: Option<[f64; 3]>) -> Self {
         let direction = |v: [f64; 3]| unit(v.into(), 1e-12);
         let z = normal.and_then(direction).unwrap_or(Vec3::Z);
         let x = perpendicular(z, reference.and_then(direction), 1e-12);
-        Self {
-            origin,
-            x: x.to_array(),
-            y: z.cross(x).to_array(),
-        }
+        Self { origin, x: x.to_array(), y: z.cross(x).to_array() }
     }
 }
 
@@ -138,32 +132,20 @@ impl<const N: usize> CurvePlane<N> {
 
     /// Sample a directed circular arc, including its ends. Equal angles describe a full
     /// turn. Huge trim parameters cannot request more than one revolution of chords.
-    pub fn arc(
-        &self,
-        radius: f64,
-        from: f64,
-        mut to: f64,
-        forward: bool,
-        circle_sides: u16,
-    ) -> Vec<[f64; N]> {
-        if forward && to <= from {
-            to += TAU;
-        } else if !forward && to >= from {
-            to -= TAU;
-        }
-        let span = to - from;
-        if !from.is_finite() || !span.is_finite() || circle_sides < 3 {
+    pub fn arc(&self, radius: f64, from: f64, to: f64, forward: bool, circle_sides: u16) -> Vec<[f64; N]> {
+        if !from.is_finite() || !to.is_finite() || circle_sides < 3 {
             return Vec::new();
         }
-        let to = from + span.abs().min(TAU).copysign(span);
+        let (from, to) = (from.rem_euclid(TAU), to.rem_euclid(TAU));
+        let span = if forward { (to - from).rem_euclid(TAU) } else { -(from - to).rem_euclid(TAU) };
+        let span = if span == 0. { if forward { TAU } else { -TAU } } else { span };
+        let to = from + span;
         let step = TAU / f64::from(circle_sides);
-        let steps = (((to - from).abs() / step - 1e-9).ceil() as u16)
-            .min(circle_sides)
-            .max(2);
+        let steps = (((to - from).abs() / step - 1e-9).ceil() as u16).min(circle_sides).max(2);
         (0..=steps)
             .map(|k| {
                 let t = from + (to - from) * f64::from(k) / f64::from(steps);
-                self.point([radius * det::cos(t), radius * det::sin(t)])
+                self.point([radius * f64::cos(t), radius * f64::sin(t)])
             })
             .collect()
     }
@@ -183,13 +165,7 @@ pub fn arc_through(a: [f64; 2], b: [f64; 2], c: [f64; 2], sides: u16) -> Ring {
     let bc = Vec2::from(c) - b.into();
     let forward = ab.x * bc.y - ab.y * bc.x > 0.0;
     let plane = CurvePlane::planar(centre, [1.0, 0.0]);
-    let mut points = plane.arc(
-        (Vec2::from(a) - centre.into()).length(),
-        plane.angle(a),
-        plane.angle(c),
-        forward,
-        sides,
-    );
+    let mut points = plane.arc((Vec2::from(a) - centre.into()).length(), plane.angle(a), plane.angle(c), forward, sides);
     if let Some(first) = points.first_mut() {
         *first = a;
     }
@@ -201,20 +177,13 @@ pub fn arc_through(a: [f64; 2], b: [f64; 2], c: [f64; 2], sides: u16) -> Ring {
 
 /// Three-point arc sampled in its own plane in space. A degenerate triple stays as given.
 pub fn spatial_arc_through(a: [f64; 3], b: [f64; 3], c: [f64; 3], sides: u16) -> Vec<[f64; 3]> {
-    let ab = Vec3::from(b) - a.into();
-    let ac = Vec3::from(c) - a.into();
+    let ab = Vec3::from(b) - Vec3::from(a);
+    let ac = Vec3::from(c) - Vec3::from(a);
     let (Some(x), Some(z)) = (unit(ab, 1e-12), unit(ab.cross(ac), 1e-12)) else {
         return vec![a, b, c];
     };
-    let plane = CurvePlane {
-        origin: a,
-        x: x.to_array(),
-        y: z.cross(x).to_array(),
-    };
-    let mut arc: Vec<_> = arc_through([0.0; 2], plane.coordinates(b), plane.coordinates(c), sides)
-        .into_iter()
-        .map(|p| plane.point(p))
-        .collect();
+    let plane = CurvePlane { origin: a, x: x.to_array(), y: z.cross(x).to_array() };
+    let mut arc: Vec<_> = arc_through([0.0; 2], plane.coordinates(b), plane.coordinates(c), sides).into_iter().map(|p| plane.point(p)).collect();
     if let Some(last) = arc.last_mut() {
         *last = c;
     }
@@ -231,23 +200,15 @@ pub struct ParametricLine<const N: usize> {
 impl ParametricLine<2> {
     /// A planar line, or `None` for a degenerate direction.
     pub fn planar(origin: [f64; 2], [dx, dy]: [f64; 2], magnitude: f64) -> Option<Self> {
-        let len = det::hypot(dx, dy);
-        (len.is_finite() && len > 1e-12).then(|| Self {
-            origin,
-            direction: [dx / len, dy / len],
-            magnitude,
-        })
+        let len = f64::hypot(dx, dy);
+        (len.is_finite() && len > 1e-12).then(|| Self { origin, direction: [dx / len, dy / len], magnitude })
     }
 }
 
 impl ParametricLine<3> {
     /// A spatial line, or `None` for a degenerate direction.
     pub fn spatial(origin: [f64; 3], direction: [f64; 3], magnitude: f64) -> Option<Self> {
-        Some(Self {
-            origin,
-            direction: unit(direction.into(), 1e-12)?.to_array(),
-            magnitude,
-        })
+        Some(Self { origin, direction: unit(direction.into(), 1e-12)?.to_array(), magnitude })
     }
 }
 
@@ -268,23 +229,13 @@ fn close<const N: usize>(a: &[f64; N], b: &[f64; N]) -> bool {
 
 /// Join sampled pieces without repeating a shared endpoint.
 pub fn append_piece<const N: usize>(chain: &mut Vec<[f64; N]>, piece: Vec<[f64; N]>) {
-    let skip = usize::from(
-        chain
-            .last()
-            .zip(piece.first())
-            .is_some_and(|(a, b)| close(a, b)),
-    );
+    let skip = usize::from(chain.last().zip(piece.first()).is_some_and(|(a, b)| close(a, b)));
     chain.extend(piece.into_iter().skip(skip));
 }
 
 /// Remove a closing point repeated within tolerance. A ring needs at least three points.
 pub fn open_ring(mut points: Ring) -> Option<Ring> {
-    if points.len() > 1
-        && points
-            .first()
-            .zip(points.last())
-            .is_some_and(|(a, b)| close(a, b))
-    {
+    if points.len() > 1 && points.first().zip(points.last()).is_some_and(|(a, b)| close(a, b)) {
         points.pop();
     }
     (points.len() >= 3).then_some(points)
@@ -308,17 +259,14 @@ pub fn circle_ring(radius: f64, sides: u16) -> Ring {
     (0..sides)
         .map(|i| {
             let t = f64::from(i) / f64::from(sides) * TAU;
-            [radius * det::cos(t), radius * det::sin(t)]
+            [radius * f64::cos(t), radius * f64::sin(t)]
         })
         .collect()
 }
 
 /// Concentric inner ring sharing the outer ring's sample positions.
 pub fn inner_circle_ring(outer: &[[f64; 2]], radius: f64, wall: f64) -> Ring {
-    outer
-        .iter()
-        .map(|p| p.map(|x| x * (radius - wall) / radius))
-        .collect()
+    outer.iter().map(|p| p.map(|x| x * (radius - wall) / radius)).collect()
 }
 
 /// Centred I section with square fillets.
@@ -362,16 +310,7 @@ pub fn c_profile(depth: f64, width: f64, t: f64, girth: f64) -> Ring {
 /// Centred plain channel opening toward +X.
 pub fn u_profile(depth: f64, width: f64, web: f64, flange: f64) -> Ring {
     let (hd, hw) = (depth / 2.0, width / 2.0);
-    vec![
-        [-hw, -hd],
-        [hw, -hd],
-        [hw, -hd + flange],
-        [-hw + web, -hd + flange],
-        [-hw + web, hd - flange],
-        [hw, hd - flange],
-        [hw, hd],
-        [-hw, hd],
-    ]
+    vec![[-hw, -hd], [hw, -hd], [hw, -hd + flange], [-hw + web, -hd + flange], [-hw + web, hd - flange], [hw, hd - flange], [hw, hd], [-hw, hd]]
 }
 
 /// A rigid placement inside a (possibly scaled or reflected) map, inside a rigid placement.
@@ -383,12 +322,7 @@ pub struct Frame {
 }
 
 /// A map's images of the coordinate axes. An omitted Y axis completes a right-handed frame.
-pub fn mapped_axes(
-    x: Option<[f64; 3]>,
-    y: Option<[f64; 3]>,
-    z: Option<[f64; 3]>,
-    scales: [f64; 3],
-) -> [[f64; 3]; 3] {
+pub fn mapped_axes(x: Option<[f64; 3]>, y: Option<[f64; 3]>, z: Option<[f64; 3]>, scales: [f64; 3]) -> [[f64; 3]; 3] {
     let normalized = |v: [f64; 3]| {
         let v = Vec3::from(v);
         unit(v, 1e-12).unwrap_or(v)
@@ -422,26 +356,13 @@ impl SweepImage {
 impl Frame {
     /// Rigid frame without an affine map.
     pub fn rigid(outer: Placement) -> Self {
-        Self {
-            outer,
-            axes: [Vec3::X, Vec3::Y, Vec3::Z],
-            origin: Vec3::ZERO,
-            inner: Placement::default(),
-        }
+        Self { outer, axes: [Vec3::X, Vec3::Y, Vec3::Z], origin: Vec3::ZERO, inner: Placement::default() }
     }
 
     /// Affine map (images of X, Y, Z and origin) between two rigid placements.
     pub fn mapped(outer: Placement, map: Option<AxisMap>, inner: Placement) -> Self {
-        let (axes, origin) = map.map_or(
-            ([Vec3::X, Vec3::Y, Vec3::Z], Vec3::ZERO),
-            |(axes, origin)| (axes.map(Vec3::from), origin.into()),
-        );
-        Self {
-            outer,
-            axes,
-            origin,
-            inner,
-        }
+        let (axes, origin) = map.map_or(([Vec3::X, Vec3::Y, Vec3::Z], Vec3::ZERO), |(axes, origin)| (axes.map(Vec3::from), origin.into()));
+        Self { outer, axes, origin, inner }
     }
 
     fn turn(&self, [u, v, w]: [f64; 3]) -> Vec3 {
@@ -455,8 +376,7 @@ impl Frame {
 
     /// Carry a point through the whole frame.
     pub fn point(&self, point: [f64; 3]) -> [f64; 3] {
-        self.outer
-            .transform_point(self.shift(self.inner.transform_point(point)))
+        self.outer.transform_point(self.shift(self.inner.transform_point(point)))
     }
 
     /// Fold the frame into one placement if it neither scales, shears nor reflects.
@@ -464,22 +384,13 @@ impl Frame {
         let [x, y, z] = self.axes;
         let unit = |v: Vec3| (v.length_squared() - 1.0).abs() < 1e-9;
         let square = x.dot(y).abs() < 1e-9 && y.dot(z).abs() < 1e-9 && z.dot(x).abs() < 1e-9;
-        let middle = Placement {
-            origin: self.origin.to_array(),
-            x_axis: x.to_array(),
-            z_axis: z.to_array(),
-        };
+        let middle = Placement { origin: self.origin.to_array(), x_axis: x.to_array(), z_axis: z.to_array() };
         (unit(x) && unit(y) && unit(z) && square && z.cross(x).dot(y) > 0.0)
             .then(|| Placement::compose(&self.outer, &Placement::compose(&middle, &self.inner)))
     }
 
     /// Map a sweep, keeping axial scales and reflections and refusing sheared or collapsed axes.
-    pub fn sweep(
-        &self,
-        position: &Placement,
-        direction: [f64; 3],
-        depth: f64,
-    ) -> Option<SweepImage> {
+    pub fn sweep(&self, position: &Placement, direction: [f64; 3], depth: f64) -> Option<SweepImage> {
         let local = Placement::compose(&self.inner, position);
         let [x, y, z] = [local.x_axis, local.y_axis(), local.z_axis].map(|v| self.turn(v));
         let [sx, sy, sz] = [x, y, z].map(Vec3::length);
@@ -491,11 +402,7 @@ impl Frame {
             return None;
         }
         let sy = if z.cross(x).dot(y) < 0.0 { -sy } else { sy };
-        let local = Placement {
-            origin: self.shift(local.origin),
-            x_axis: x.to_array(),
-            z_axis: z.to_array(),
-        };
+        let local = Placement { origin: self.shift(local.origin), x_axis: x.to_array(), z_axis: z.to_array() };
         let [dx, dy, dz] = direction;
         let stretched = Vec3::new(dx * sx, dy * sy, dz * sz);
         let stretch = stretched.length() / Vec3::from(direction).length().max(1e-12);
@@ -553,26 +460,15 @@ pub fn box_from_corners(positions: &[[f64; 3]]) -> Option<RightPrism> {
                     continue;
                 }
                 let spanned = (0..8u32).all(|mask| {
-                    let p = origin
-                        + a * f64::from(mask & 1)
-                        + b * f64::from(mask >> 1 & 1)
-                        + c * f64::from(mask >> 2 & 1);
+                    let p = origin + a * f64::from(mask & 1) + b * f64::from(mask >> 1 & 1) + c * f64::from(mask >> 2 & 1);
                     corners.iter().any(|&corner| near(corner, p))
                 });
                 if spanned {
-                    let (a, b) = if a.cross(b).dot(c) > 0.0 {
-                        (a, b)
-                    } else {
-                        (b, a)
-                    };
+                    let (a, b) = if a.cross(b).dot(c) > 0.0 { (a, b) } else { (b, a) };
                     return Some(RightPrism {
                         section: rectangle(0.0, 0.0, a.length(), b.length()),
                         depth: c.length(),
-                        placement: Placement {
-                            origin: origin.to_array(),
-                            x_axis: (a / a.length()).to_array(),
-                            z_axis: (c / c.length()).to_array(),
-                        },
+                        placement: Placement { origin: origin.to_array(), x_axis: (a / a.length()).to_array(), z_axis: (c / c.length()).to_array() },
                     });
                 }
             }
@@ -610,16 +506,8 @@ fn end_boundary(triangles: &[[u32; 3]]) -> Option<Vec<u32>> {
 /// Recover a straight single-outline prism from a closed, welded, outward-oriented mesh.
 /// Its cap vertices must share a plane, its side normals must be square to the axis, and
 /// its reconstructed volume must agree with the volume enclosed by the triangles.
-pub fn prism_from_faces(
-    positions: &[[f64; 3]],
-    triangles: &[[u32; 3]],
-    volume: f64,
-) -> Option<RightPrism> {
-    if triangles.is_empty()
-        || triangles.len() > MAX_PRISM_FACES
-        || !volume.is_finite()
-        || volume < 1e-6
-    {
+pub fn prism_from_faces(positions: &[[f64; 3]], triangles: &[[u32; 3]], volume: f64) -> Option<RightPrism> {
+    if triangles.is_empty() || triangles.len() > MAX_PRISM_FACES || !volume.is_finite() || volume < 1e-6 {
         return None;
     }
     let point = |index: u32| positions.get(index as usize).copied().map(Vec3::from);
@@ -656,11 +544,7 @@ pub fn prism_from_faces(
         };
         let level = |index| point(index).map(|p| way.dot(p));
         let (low, high) = (level(first_near[0])?, level(first_far[0])?);
-        let flat = |end: &[[u32; 3]], at: f64| {
-            end.iter()
-                .flatten()
-                .all(|&c| level(c).is_some_and(|l| (l - at).abs() < 1e-3))
-        };
+        let flat = |end: &[[u32; 3]], at: f64| end.iter().flatten().all(|&c| level(c).is_some_and(|l| (l - at).abs() < 1e-3));
         let depth = high - low;
         if depth < 1e-6 || !flat(&near, low) || !flat(&far, high) {
             continue;
@@ -669,9 +553,7 @@ pub fn prism_from_faces(
             continue;
         };
         let origin = point(*ring.first()?)?;
-        let seed = [Vec3::X, Vec3::Y, Vec3::Z]
-            .into_iter()
-            .min_by(|a, b| a.dot(way).abs().total_cmp(&b.dot(way).abs()))?;
+        let seed = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().min_by(|a, b| a.dot(way).abs().total_cmp(&b.dot(way).abs()))?;
         let x = unit(seed.project_to_plane(way), 1e-12)?;
         let y = way.cross(x);
         let projected: Vec<_> = ring
@@ -681,18 +563,12 @@ pub fn prism_from_faces(
                 Some(Vec3::new(relative.dot(x), relative.dot(y), 0.))
             })
             .collect::<Option<_>>()?;
-        let area = crate::geom::geom_utility::p1::polygon_area(&projected, Vec3::Z)
-            .ok()?
-            .abs();
+        let area = signed_area(&projected.iter().map(|point| [point.x, point.y]).collect::<Vec<_>>()).abs();
         if (area * depth - volume).abs() <= 1e-6 * volume + 1e-3 {
             return Some(RightPrism {
                 section: projected.iter().map(|p| [p.x, p.y]).collect(),
                 depth,
-                placement: Placement {
-                    origin: origin.to_array(),
-                    x_axis: x.to_array(),
-                    z_axis: way.to_array(),
-                },
+                placement: Placement { origin: origin.to_array(), x_axis: x.to_array(), z_axis: way.to_array() },
             });
         }
     }
@@ -703,10 +579,7 @@ impl HalfSpacePlane {
     /// Half space whose inward normal follows (or opposes) the plane's local Z.
     pub fn from_plane(plane: &Placement, reversed: bool) -> Self {
         let normal = Vec3::from(plane.z_axis);
-        Self {
-            origin: plane.origin.into(),
-            inward: if reversed { -normal } else { normal },
-        }
+        Self { origin: plane.origin.into(), inward: if reversed { -normal } else { normal } }
     }
 
     /// A finite slab covering the part of `bounds` on the chosen side of the plane,
@@ -716,35 +589,20 @@ impl HalfSpacePlane {
         let z = unit(if reverse { -self.inward } else { self.inward }, 1e-12)?;
         let seed = if z.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
         let x = unit(seed.project_to_plane(z), 1e-12)?;
-        let place = Placement {
-            origin: self.origin.to_array(),
-            x_axis: x.to_array(),
-            z_axis: z.to_array(),
-        };
-        let extent = extent(bounds);
+        let place = Placement { origin: self.origin.to_array(), x_axis: x.to_array(), z_axis: z.to_array() };
         let span = |axis| {
-            let [lo, hi] = extent.span_along(self.origin, axis);
+            let [lo, hi] = span_along(bounds, self.origin, axis);
             (lo - padding, hi + padding)
         };
         let ((x0, x1), (y0, y1), (_, depth)) = (span(x), span(z.cross(x)), span(z));
-        (depth > padding + 1e-6).then(|| RightPrism {
-            section: rectangle(x0, y0, x1, y1),
-            depth,
-            placement: place,
-        })
+        (depth > padding + 1e-6).then(|| RightPrism { section: rectangle(x0, y0, x1, y1), depth, placement: place })
     }
 
     /// Extrude a polygonal boundary over the extent of `bounds`. A plane parallel to its
     /// ends trims the extrusion directly; a slant still needs the opposite slab subtracted.
-    pub fn bounded_prism(
-        &self,
-        place: &Placement,
-        ring: &[[f64; 2]],
-        bounds: Bounds,
-        padding: f64,
-    ) -> Option<(RightPrism, bool)> {
+    pub fn bounded_prism(&self, place: &Placement, ring: &[[f64; 2]], bounds: Bounds, padding: f64) -> Option<(RightPrism, bool)> {
         let axis = Vec3::from(place.z_axis);
-        let [lo, hi] = extent(bounds).span_along(place.origin.into(), axis);
+        let [lo, hi] = span_along(bounds, place.origin.into(), axis);
         let (mut from, mut to) = (lo - padding, hi + padding);
         let lean = self.inward.dot(axis);
         let square = lean.abs() > 1.0 - 1e-9;
@@ -761,10 +619,7 @@ impl HalfSpacePlane {
                 RightPrism {
                     section: ring.to_vec(),
                     depth: to - from,
-                    placement: Placement {
-                        origin: place.transform_point([0.0, 0.0, from]),
-                        ..place.clone()
-                    },
+                    placement: Placement { origin: place.transform_point([0.0, 0.0, from]), ..place.clone() },
                 },
                 !square,
             )
@@ -777,15 +632,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arc_trims_wrap_in_the_requested_direction() {
+        let plane = CurvePlane::planar([0., 0.], [1., 0.]);
+        for forward in [true, false] {
+            let sign = if forward { 1. } else { -1. };
+            let arc = plane.arc(1., 2. * TAU, sign * TAU / 4., forward, 36);
+            assert_eq!(arc.len(), 10);
+            assert!(arc.iter().all(|p| p[0] >= -1e-12 && sign * p[1] >= -1e-12));
+            assert!((arc[9][1] - sign).abs() < 1e-12);
+            assert_eq!(plane.arc(1., 2. * TAU, 0., forward, 36).len(), 37);
+        }
+    }
+
+    #[test]
     fn a_spatial_arc_keeps_its_plane_and_chooses_the_side_through_the_middle_point() {
         let (a, b, c) = ([7., 3., 1.], [7., 1., 3.], [7., -1., 1.]);
         let points = spatial_arc_through(a, b, c, 20);
         assert_eq!((points.first(), points.last()), (Some(&a), Some(&c)));
         assert_eq!(points.len(), 11);
-        assert!((Vec3::from(points[5]) - b.into()).length() < 1e-12);
+        assert!((Vec3::from(points[5]) - Vec3::from(b)).length() < 1e-12);
         for [x, y, z] in points {
             assert!((x - 7.).abs() < 1e-12);
-            assert!((det::hypot(y - 1., z - 1.) - 2.).abs() < 1e-12 && z >= 1. - 1e-12);
+            assert!((f64::hypot(y - 1., z - 1.) - 2.).abs() < 1e-12 && z >= 1. - 1e-12);
         }
         let line = [[1., 2., 3.], [2., 4., 6.], [3., 6., 9.]];
         assert_eq!(spatial_arc_through(line[0], line[1], line[2], 20), line);
@@ -793,54 +661,24 @@ mod tests {
 
     #[test]
     fn nested_frames_keep_mirrored_sweep_points_and_refuse_shear() {
-        let inner = Placement {
-            origin: [4., -1., 5.],
-            ..Placement::default()
-        };
-        let outer = Placement {
-            origin: [8., 0., 3.],
-            x_axis: [0., 1., 0.],
-            ..Placement::default()
-        };
+        let inner = Placement { origin: [4., -1., 5.], ..Placement::default() };
+        let outer = Placement { origin: [8., 0., 3.], x_axis: [0., 1., 0.], ..Placement::default() };
         let map = mapped_axes(None, None, None, [2., -3., 5.]);
         let frame = Frame::mapped(outer.clone(), Some((map, [1., 2., 0.])), inner.clone());
         assert!(frame.as_placement().is_none());
-        let image = frame
-            .sweep(&Placement::default(), [0., 0., 1.], 4.)
-            .unwrap();
+        let image = frame.sweep(&Placement::default(), [0., 0., 1.], 4.).unwrap();
         let profile = image.ring(vec![[3., 2.]]);
         let [x, y] = profile[0];
-        assert_eq!(
-            image.placement.transform_point([x, y, image.depth]),
-            frame.point([3., 2., 4.])
-        );
+        assert_eq!(image.placement.transform_point([x, y, image.depth]), frame.point([3., 2., 4.]));
         let shear = [[1., 0., 0.], [0.2, 1., 0.], [0., 0., 1.]];
         let sheared = Frame::mapped(outer, Some((shear, [0.; 3])), inner);
-        assert!(sheared
-            .sweep(&Placement::default(), [0., 0., 1.], 4.)
-            .is_none());
+        assert!(sheared.sweep(&Placement::default(), [0., 0., 1.], 4.).is_none());
     }
 
     #[test]
     fn a_triangle_prism_needs_two_planar_ends_and_matching_volume() {
-        let points = [
-            [0., 0., 0.],
-            [2., 0., 0.],
-            [0., 3., 0.],
-            [0., 0., 4.],
-            [2., 0., 4.],
-            [0., 3., 4.],
-        ];
-        let faces = [
-            [0, 2, 1],
-            [3, 4, 5],
-            [0, 1, 4],
-            [0, 4, 3],
-            [1, 2, 5],
-            [1, 5, 4],
-            [2, 0, 3],
-            [2, 3, 5],
-        ];
+        let points = [[0., 0., 0.], [2., 0., 0.], [0., 3., 0.], [0., 0., 4.], [2., 0., 4.], [0., 3., 4.]];
+        let faces = [[0, 2, 1], [3, 4, 5], [0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4], [2, 0, 3], [2, 3, 5]];
         let prism = prism_from_faces(&points, &faces, 12.).unwrap();
         assert_eq!(prism.depth, 4.);
         assert_eq!(prism.section.len(), 3);
@@ -852,20 +690,13 @@ mod tests {
 
     #[test]
     fn a_bounded_half_space_uses_the_plane_to_trim_the_prism_end() {
-        let plane = Placement {
-            origin: [0., 0., 7.],
-            ..Placement::default()
-        };
+        let plane = Placement { origin: [0., 0., 7.], ..Placement::default() };
         let boundary = rectangle_ring(2., 6., 0.);
         let bounds = ([0., 0., 5.], [1., 1., 9.]);
-        let (p, needs_clip) = HalfSpacePlane::from_plane(&plane, true)
-            .bounded_prism(&Placement::default(), &boundary, bounds, 1.)
-            .unwrap();
+        let (p, needs_clip) = HalfSpacePlane::from_plane(&plane, true).bounded_prism(&Placement::default(), &boundary, bounds, 1.).unwrap();
         assert!(!needs_clip);
         assert_eq!(p.placement.origin, [0., 0., 4.]);
         assert_eq!(p.depth, 3.);
-        assert!(HalfSpacePlane::from_plane(&plane, false)
-            .slab(([0.; 3], [1.; 3]), false, 1.)
-            .is_none());
+        assert!(HalfSpacePlane::from_plane(&plane, false).slab(([0.; 3], [1.; 3]), false, 1.).is_none());
     }
 }

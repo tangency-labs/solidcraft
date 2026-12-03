@@ -63,6 +63,7 @@ pub mod hardware_catalog;
 mod history_names;
 pub mod hole_reference;
 pub mod ids;
+pub mod ifc;
 pub mod import_defects;
 mod inline_params;
 pub use format_offsets::linked_faces_selection_from_value;

@@ -68,6 +68,7 @@ solidcore-record = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
+solidcraft-ifc = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-feature-cam = { workspace = true }

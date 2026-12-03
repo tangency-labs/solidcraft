@@ -8,13 +8,14 @@
 //! cylinder, not a prism of many sides.
 
 use super::geometry::{Placement, ProfileExtrusion};
-use crate::math::det;
-use crate::Vec3;
+use super::math::Vec3Math;
+
+use solidcraft_kernel::api::Vec3;
 
 type V3 = [f64; 3];
 
 fn add(a: V3, b: V3) -> V3 {
-    (Vec3::from(a) + b.into()).to_array()
+    (Vec3::from(a) + Vec3::from(b)).to_array()
 }
 fn sub(a: V3, b: V3) -> V3 {
     (Vec3::from(a) - Vec3::from(b)).to_array()
@@ -23,10 +24,10 @@ fn scale(a: V3, k: f64) -> V3 {
     (Vec3::from(a) * k).to_array()
 }
 fn dot(a: V3, b: V3) -> f64 {
-    Vec3::from(a).dot(b.into())
+    Vec3::from(a).dot(Vec3::from(b))
 }
 fn cross(a: V3, b: V3) -> V3 {
-    Vec3::from(a).cross(b.into()).to_array()
+    Vec3::from(a).cross(Vec3::from(b)).to_array()
 }
 
 /// Why an interchange sweep cannot become an exact prism in the requested design.
@@ -47,6 +48,9 @@ pub enum SweepRefusal {
     /// The outer profile does not span an area.
     #[error("its profile has no area")]
     EmptyProfile,
+    /// A declared ring has missing or non-finite coordinates.
+    #[error("its profile contains an incomplete or non-finite ring")]
+    InvalidProfile,
     /// An opening's direction is not perpendicular to its profile.
     #[error("an opening is not extruded straight")]
     ObliqueOpening,
@@ -89,11 +93,7 @@ impl Frame {
         let across = placement.x_axis;
         let x = unit(sub(across, scale(z, dot(across, z))))?;
         let origin = placement.origin;
-        origin.iter().all(|c| c.is_finite()).then(|| Frame {
-            origin,
-            x,
-            y: cross(z, x),
-        })
+        origin.iter().all(|c| c.is_finite()).then(|| Frame { origin, x, y: cross(z, x) })
     }
 
     fn normal(&self) -> V3 {
@@ -166,11 +166,7 @@ impl Sweep {
 /// A straight extrusion as a prism: its profile, on the frame its placement gives, swept along
 /// that frame's normal (or against it, for one extruded downwards). `limit` is how far from the
 /// origin (mm) a solid may reach; the error says why the extrusion is no prism.
-pub fn prism(
-    extrusion: &ProfileExtrusion<'_>,
-    limit: f64,
-    circle_samples: usize,
-) -> Result<Sweep, SweepRefusal> {
+pub fn prism(extrusion: &ProfileExtrusion<'_>, limit: f64, circle_samples: usize) -> Result<Sweep, SweepRefusal> {
     let against = extrusion.is_straight().ok_or(SweepRefusal::Oblique)?;
     let depth = extrusion.depth_mm;
     if !(depth.is_finite() && depth > 1e-6) {
@@ -179,33 +175,38 @@ pub fn prism(
     let frame = Frame::of(extrusion.placement).ok_or(SweepRefusal::InvalidFrame)?;
     let (start, end) = if against { (-depth, 0.0) } else { (0.0, depth) };
     let normal = frame.normal();
-    let reach = |p: &[f64; 2], along: f64| {
-        add(frame.at(p), scale(normal, along))
-            .iter()
-            .all(|c| c.is_finite() && c.abs() <= limit)
-    };
-    if !extrusion
-        .profile
-        .iter()
-        .all(|p| reach(p, start) && reach(p, end))
-    {
+    let reach = |p: &[f64; 2], along: f64| add(frame.at(p), scale(normal, along)).iter().all(|c| c.is_finite() && c.abs() <= limit);
+    if !extrusion.profile.iter().all(|p| reach(p, start) && reach(p, end)) {
         return Err(SweepRefusal::OutsideDesign);
     }
     let analytic = |at| extrusion.analytic_rings.get(at).copied().unwrap_or(false);
-    let outer = ring(extrusion.profile, true, analytic(0), circle_samples)
-        .ok_or(SweepRefusal::EmptyProfile)?;
-    let holes = extrusion
+    let outer = ring(extrusion.profile, true, analytic(0), circle_samples)?.ok_or(SweepRefusal::EmptyProfile)?;
+    let holes: Vec<_> = extrusion
         .holes
         .iter()
         .enumerate()
-        .filter_map(|(at, hole)| ring(hole, false, analytic(at + 1), circle_samples))
+        .map(|(at, hole)| ring(hole, false, analytic(at + 1), circle_samples))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
         .collect();
-    Ok(Sweep {
-        frame,
-        start,
-        end,
-        regions: vec![Region { outer, holes }],
-    })
+    let fits = |ring: &Ring| match ring {
+        Ring::Polygon(points) => points.iter().all(|p| reach(p, start) && reach(p, end)),
+        Ring::Circle { centre, radius, .. } => {
+            let centre = frame.at(centre);
+            [start, end].into_iter().all(|along| {
+                let centre = add(centre, scale(normal, along));
+                centre.into_iter().zip(frame.x).zip(frame.y).all(|((c, x), y)| {
+                    let extent = radius * f64::hypot(x, y);
+                    c.is_finite() && extent.is_finite() && c.abs() + extent <= limit
+                })
+            })
+        }
+    };
+    if !std::iter::once(&outer).chain(&holes).all(fits) {
+        return Err(SweepRefusal::OutsideDesign);
+    }
+    Ok(Sweep { frame, start, end, regions: vec![Region { outer, holes }] })
 }
 
 /// The openings of `host` by the slab of space each is swept through (between the same two
@@ -241,20 +242,8 @@ pub fn slabs<'a>(
             };
             (from - slab.start).abs() < 1e-6 && (to - slab.end).abs() < 1e-6
         });
-        let at = same.unwrap_or_else(|| {
-            slabs.push(Sweep {
-                frame,
-                start,
-                end,
-                regions: Vec::new(),
-            });
-            slabs.len() - 1
-        });
-        let Some(slab) = slabs.get_mut(at) else {
-            continue;
-        };
         // Its profile on the slab's frame.
-        let onto = slab.frame;
+        let onto = same.and_then(|at| slabs.get(at)).map_or(frame, |slab| slab.frame);
         let place = |ring: &[[f64; 2]]| -> Vec<[f64; 2]> {
             ring.iter()
                 .map(|p| {
@@ -264,16 +253,24 @@ pub fn slabs<'a>(
                 .collect()
         };
         let analytic = |at| opening.analytic_rings.get(at).copied().unwrap_or(false);
-        let Some(outer) = ring(&place(opening.profile), true, analytic(0), circle_samples) else {
+        let Some(outer) = ring(&place(opening.profile), true, analytic(0), circle_samples)? else {
             continue;
         };
         let holes = opening
             .holes
             .iter()
             .enumerate()
-            .filter_map(|(at, hole)| ring(&place(hole), false, analytic(at + 1), circle_samples))
+            .map(|(at, hole)| ring(&place(hole), false, analytic(at + 1), circle_samples))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
             .collect();
-        slab.regions.push(Region { outer, holes });
+        let region = Region { outer, holes };
+        if let Some(at) = same {
+            slabs.get_mut(at).ok_or(SweepRefusal::InvalidOpeningFrame)?.regions.push(region);
+        } else {
+            slabs.push(Sweep { frame, start, end, regions: vec![region] });
+        }
     }
     for slab in &mut slabs {
         slab.reach_out(host);
@@ -286,70 +283,50 @@ pub fn slabs<'a>(
 fn extent(extrusion: &ProfileExtrusion<'_>, from: V3, across: V3) -> Option<(f64, f64)> {
     let frame = Frame::of(extrusion.placement)?;
     let depth = extrusion.depth_mm;
-    let (start, end) = if extrusion.is_straight()? {
-        (-depth, 0.0)
-    } else {
-        (0.0, depth)
-    };
+    let (start, end) = if extrusion.is_straight()? { (-depth, 0.0) } else { (0.0, depth) };
     let normal = frame.normal();
     let mut levels = extrusion.profile.iter().flat_map(|p| {
         let corner = sub(frame.at(p), from);
         [start, end].map(|along| dot(add(corner, scale(normal, along)), across))
     });
     let first = levels.next()?;
-    Some(levels.fold((first, first), |(low, high), level| {
-        (low.min(level), high.max(level))
-    }))
+    Some(levels.fold((first, first), |(low, high), level| (low.min(level), high.max(level))))
 }
 
 /// A closed polygon as a ring that turns counter-clockwise (or clockwise, for a hole), without
-/// points that repeat the one before; `None` for one that encloses no area. Only a ring with
-/// analytic source provenance may be reconstructed as a circle.
-fn ring(
-    points: &[[f64; 2]],
-    counter_clockwise: bool,
-    analytic: bool,
-    circle_samples: usize,
-) -> Option<Ring> {
+/// points that repeat the one before; `Ok(None)` for one that encloses no area.
+/// Incomplete or non-finite rings are refused. Only analytic source provenance permits a circle.
+fn ring(points: &[[f64; 2]], counter_clockwise: bool, analytic: bool, circle_samples: usize) -> Result<Option<Ring>, SweepRefusal> {
+    if points.len() < 3 || !points.iter().flatten().all(|x| x.is_finite()) {
+        return Err(SweepRefusal::InvalidProfile);
+    }
     let mut kept: Vec<[f64; 2]> = Vec::new();
     for p in points {
-        if !(p[0].is_finite() && p[1].is_finite()) {
-            return None;
-        }
-        if kept
-            .last()
-            .is_none_or(|last| det::hypot(last[0] - p[0], last[1] - p[1]) > SAME_POINT)
-        {
+        if kept.last().is_none_or(|last| f64::hypot(last[0] - p[0], last[1] - p[1]) > SAME_POINT) {
             kept.push(*p);
         }
     }
     // The last point joins the first: one that repeats it adds nothing.
-    while kept.len() > 1
-        && kept
-            .first()
-            .zip(kept.last())
-            .is_some_and(|(a, b)| det::hypot(a[0] - b[0], a[1] - b[1]) <= SAME_POINT)
-    {
+    while kept.len() > 1 && kept.first().zip(kept.last()).is_some_and(|(a, b)| f64::hypot(a[0] - b[0], a[1] - b[1]) <= SAME_POINT) {
         kept.pop();
     }
     if kept.len() < 3 {
-        return None;
+        return Ok(None);
     }
     if let Some((centre, radius)) = analytic.then(|| circle_of(&kept, circle_samples)).flatten() {
-        return Some(Ring::Circle {
-            centre,
-            radius,
-            counter_clockwise,
-        });
+        return Ok(Some(Ring::Circle { centre, radius, counter_clockwise }));
     }
     let area = super::geometry::signed_area(&kept);
-    if !area.is_finite() || area.abs() <= 5e-10 {
-        return None;
+    if !area.is_finite() {
+        return Err(SweepRefusal::InvalidProfile);
+    }
+    if area.abs() <= 5e-10 {
+        return Ok(None);
     }
     if (area > 0.0) != counter_clockwise {
         kept.reverse();
     }
-    Some(Ring::Polygon(kept))
+    Ok(Some(Ring::Polygon(kept)))
 }
 
 /// The circle a ring's points lie on, when they are that circle as the reader samples one
@@ -360,27 +337,16 @@ fn circle_of(points: &[[f64; 2]], circle_samples: usize) -> Option<([f64; 2], f6
     if count < 3 || count != circle_samples {
         return None;
     }
-    let middle = points
-        .iter()
-        .fold([0.0, 0.0], |sum, p| [sum[0] + p[0], sum[1] + p[1]])
-        .map(|c| c / count as f64);
-    let radius = points
-        .iter()
-        .map(|p| det::hypot(p[0] - middle[0], p[1] - middle[1]))
-        .sum::<f64>()
-        / count as f64;
+    let middle = points.iter().fold([0.0, 0.0], |sum, p| [sum[0] + p[0], sum[1] + p[1]]).map(|c| c / count as f64);
+    let radius = points.iter().map(|p| f64::hypot(p[0] - middle[0], p[1] - middle[1])).sum::<f64>() / count as f64;
     if !(radius.is_finite() && radius > 1e-6) {
         return None;
     }
     let near = radius * 1e-6;
-    let step = 2.0 * radius * det::sin(std::f64::consts::PI / count as f64);
-    let round = points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .all(|(p, next)| {
-            (det::hypot(p[0] - middle[0], p[1] - middle[1]) - radius).abs() <= near
-                && (det::hypot(next[0] - p[0], next[1] - p[1]) - step).abs() <= near
-        });
+    let step = 2.0 * radius * f64::sin(std::f64::consts::PI / count as f64);
+    let round = points.iter().zip(points.iter().cycle().skip(1)).all(|(p, next)| {
+        (f64::hypot(p[0] - middle[0], p[1] - middle[1]) - radius).abs() <= near && (f64::hypot(next[0] - p[0], next[1] - p[1]) - step).abs() <= near
+    });
     round.then_some((middle, radius))
 }
 
@@ -389,35 +355,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_holes_are_not_silently_filled() {
+        let placement = Placement::default();
+        let host = ProfileExtrusion {
+            profile: &[[0., 0.], [10., 0.], [10., 10.], [0., 10.]],
+            holes: &[],
+            analytic_rings: &[],
+            depth_mm: 1.,
+            direction: [0., 0., 1.],
+            placement: &placement,
+        };
+        for hole in [vec![[1., 1.], [2., 1.], [2., f64::NAN]], vec![[1., 1.], [2., 1.]]] {
+            let holes = [hole];
+            let opening = ProfileExtrusion { holes: &holes, ..host };
+            assert!(prism(&opening, 100., 36).is_err());
+            assert!(slabs(&host, [opening], 36).is_err());
+        }
+    }
+
+    #[test]
+    fn analytic_circle_extrema_must_fit_the_design() {
+        let placement = Placement::default();
+        let extrusion = ProfileExtrusion {
+            profile: &[[3., 4.], [-4., 3.], [-3., -4.], [4., -3.]],
+            holes: &[],
+            analytic_rings: &[true],
+            depth_mm: 1.,
+            direction: [0., 0., 1.],
+            placement: &placement,
+        };
+        assert_eq!(prism(&extrusion, 4.5, 4), Err(SweepRefusal::OutsideDesign));
+        assert!(prism(&extrusion, 5., 4).is_ok());
+    }
+
+    #[test]
+    fn zero_area_openings_do_not_leave_empty_slabs() {
+        let placement = Placement::default();
+        let host = ProfileExtrusion {
+            profile: &[[0., 0.], [10., 0.], [10., 10.], [0., 10.]],
+            holes: &[],
+            analytic_rings: &[],
+            depth_mm: 1.,
+            direction: [0., 0., 1.],
+            placement: &placement,
+        };
+        let opening = ProfileExtrusion { profile: &[[1., 1.], [2., 1.], [3., 1.]], ..host };
+        assert!(slabs(&host, [opening], 36).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_matching_polygon_needs_analytic_provenance_to_become_a_circle() {
         let points: Vec<_> = (0..12)
             .map(|k| {
                 let a = std::f64::consts::TAU * f64::from(k) / 12.;
-                [14. + 2. * det::cos(a), 20. + 2. * det::sin(a)]
+                [14. + 2. * f64::cos(a), 20. + 2. * f64::sin(a)]
             })
             .collect();
         let placement = Placement::default();
-        let literal = ProfileExtrusion {
-            profile: &points,
-            holes: &[],
-            analytic_rings: &[],
-            depth_mm: 6.,
-            direction: [0., 0., -1.],
-            placement: &placement,
-        };
+        let literal =
+            ProfileExtrusion { profile: &points, holes: &[], analytic_rings: &[], depth_mm: 6., direction: [0., 0., -1.], placement: &placement };
         let sweep = prism(&literal, 100., 12).unwrap();
         assert_eq!((sweep.start, sweep.end), (-6., 0.));
         assert!(matches!(sweep.regions[0].outer, Ring::Polygon(_)));
-        let analytic = ProfileExtrusion {
-            analytic_rings: &[true],
-            ..literal
-        };
+        let analytic = ProfileExtrusion { analytic_rings: &[true], ..literal };
         let circle = &prism(&analytic, 100., 12).unwrap().regions[0].outer;
         assert!(matches!(circle, Ring::Circle { radius, .. } if (*radius - 2.).abs() < 1e-12));
-        let oblique = ProfileExtrusion {
-            direction: [1., 0., 1.],
-            ..analytic
-        };
+        let oblique = ProfileExtrusion { direction: [1., 0., 1.], ..analytic };
         assert_eq!(prism(&oblique, 100., 12), Err(SweepRefusal::Oblique));
     }
 
@@ -425,36 +428,13 @@ mod tests {
     fn opposed_openings_on_the_same_slab_keep_their_placed_regions() {
         let placement = Placement::default();
         let ring = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
-        let host = ProfileExtrusion {
-            profile: &ring,
-            holes: &[],
-            analytic_rings: &[],
-            depth_mm: 10.,
-            direction: [0., 0., 1.],
-            placement: &placement,
-        };
-        let reverse = Placement {
-            origin: [5., 0., 10.],
-            z_axis: [0., 0., -1.],
-            ..placement.clone()
-        };
-        let openings = slabs(
-            &host,
-            [
-                host,
-                ProfileExtrusion {
-                    placement: &reverse,
-                    ..host
-                },
-            ],
-            36,
-        )
-        .unwrap();
+        let host =
+            ProfileExtrusion { profile: &ring, holes: &[], analytic_rings: &[], depth_mm: 10., direction: [0., 0., 1.], placement: &placement };
+        let reverse = Placement { origin: [5., 0., 10.], z_axis: [0., 0., -1.], ..placement.clone() };
+        let openings = slabs(&host, [host, ProfileExtrusion { placement: &reverse, ..host }], 36).unwrap();
         assert_eq!(openings.len(), 1);
         assert_eq!(openings[0].regions.len(), 2);
         assert_eq!((openings[0].start, openings[0].end), (0., 10.));
-        assert!(
-            matches!(&openings[0].regions[1].outer, Ring::Polygon(p) if p.contains(&[6., -1.]))
-        );
+        assert!(matches!(&openings[0].regions[1].outer, Ring::Polygon(p) if p.contains(&[6., -1.])));
     }
 }

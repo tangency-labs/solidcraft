@@ -152,6 +152,7 @@ mod i18n_painted_tests;
 mod i18n_ui_tests;
 pub mod icon_svg;
 pub mod icons;
+pub mod ifc_dialog;
 pub mod import_options;
 pub mod inference;
 pub mod input_sources;
@@ -960,6 +961,8 @@ pub struct SolveApp {
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
+    /// The IFC schema choice, when exporting a design to IFC.
+    pub ifc_export: Option<ifc_dialog::ExportDialog>,
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
@@ -1433,6 +1436,7 @@ impl SolveApp {
             design_properties: None,
             sketch_report: None,
             design_report: None,
+            ifc_export: None,
             bom: None,
             material_card_review: None,
             menu: context_menu::MenuState::default(),
@@ -4718,8 +4722,8 @@ impl SolveApp {
         });
     }
 
-    /// Open a chosen file; one whose format has import options (a STEP file, a KiCad board) asks
-    /// them first (`import_options`).
+    /// Open a chosen file; one whose format has import options (a STEP file, a KiCad board, an IFC
+    /// file) asks them first (`import_options`).
     pub fn open_chosen_file(&mut self, path: &str) {
         self.open_path_async(path);
     }
@@ -5705,6 +5709,7 @@ impl SolveApp {
         file_load::show(self, ui.ctx());
         // A file's import options are asked on Home too, where Open and Import start.
         import_options::show(self, ui.ctx());
+        ifc_dialog::show_export(self, ui.ctx());
         open_meshing::show(self, ui.ctx());
         documents::prompt(self, ui.ctx());
         open_elsewhere::show(self, ui.ctx());

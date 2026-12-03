@@ -1,10 +1,26 @@
 //! Operations on source facets in their original units.
 
-use super::geometry::{bounds_of, relative, Bounds};
-use crate::math::det;
+use crate::geom::extent3d::Extent3d;
 use crate::mesh_reduce::volume::Volume;
 use crate::Vec3;
 use std::collections::HashMap;
+
+/// Opposite corners of the axis-aligned bounding box, in source coordinates.
+pub type Bounds = ([f64; 3], [f64; 3]);
+
+fn bounds_of(points: impl IntoIterator<Item = [f64; 3]>) -> Option<Bounds> {
+    let mut points = points.into_iter();
+    let first = Vec3::from(points.next()?);
+    let mut extent = Extent3d::from_points(first, first);
+    for point in points {
+        extent.add_point(point.into());
+    }
+    Some((extent.min.to_array(), extent.max.to_array()))
+}
+
+fn relative(point: [f64; 3], origin: [f64; 3]) -> [f64; 3] {
+    (Vec3::from(point) - Vec3::from(origin)).to_array()
+}
 
 /// Why a source boundary cannot be processed.
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
@@ -46,7 +62,7 @@ pub fn weld(
         let [x, y, z] = at.map(|x| x.floor() as i64);
         let [a, b, c] = at.map(|x| if x - x.floor() < 0.5 { -1 } else { 1 });
         let mut found = None;
-        'near: for dx in [0, a] {
+        for dx in [0, a] {
             for dy in [0, b] {
                 for dz in [0, c] {
                     let (Some(i), Some(j), Some(k)) =
@@ -57,8 +73,8 @@ pub fn weld(
                     for &id in cells.get(&[i, j, k]).into_iter().flatten() {
                         let q = kept.get(id as usize).ok_or(Refusal::Invalid)?;
                         if Vec3::from(*q).distance_squared(p.into()) <= tolerance * tolerance {
-                            found = Some(id);
-                            break 'near;
+                            found = Some(found.map_or(id, |previous: u32| previous.min(id)));
+                            break;
                         }
                     }
                 }
@@ -110,9 +126,24 @@ impl Mesh {
         &self.positions
     }
 
+    /// Mutable access to the mesh's source corners.
+    pub fn positions_mut(&mut self) -> &mut Vec<[f64; 3]> {
+        &mut self.positions
+    }
+
     /// Its triangles, by the indices of their corners.
     pub fn triangles(&self) -> &[[u32; 3]] {
         &self.triangles
+    }
+
+    /// Mutable access to the mesh's source triangles.
+    pub fn triangles_mut(&mut self) -> &mut Vec<[u32; 3]> {
+        &mut self.triangles
+    }
+
+    /// Mutable access to the mesh's source corners and triangles together.
+    pub fn parts_mut(&mut self) -> (&mut Vec<[f64; 3]>, &mut Vec<[u32; 3]>) {
+        (&mut self.positions, &mut self.triangles)
     }
 
     /// Its corners and triangles, given up.
@@ -138,7 +169,7 @@ impl Mesh {
     /// site's origin, and out there a volume is a small difference of huge numbers, and any
     /// hair's-breadth gap in the surface is taken for cubic metres.
     pub fn volume_mm3(&self) -> f64 {
-        let Some(&from) = self.positions.first() else {
+        let Some([from, _, _]) = self.triangles.iter().find_map(|t| self.corners(*t)) else {
             return 0.0;
         };
         let mut volume = Volume::new(from.into());
@@ -211,7 +242,7 @@ impl Mesh {
             *ids.entry(p.map(|c| (c * 1000.0).round() as i64))
                 .or_insert(next)
         };
-        let mut edges: HashMap<(u32, u32), i32> = HashMap::new();
+        let mut edges: HashMap<(u32, u32), (u32, i32)> = HashMap::new();
         for t in &self.triangles {
             let Some([a, b, c]) = self.corners(*t) else {
                 return false;
@@ -228,10 +259,15 @@ impl Mesh {
                 } else {
                     ((to, from), -1)
                 };
-                *edges.entry(key).or_insert(0) += way;
+                let (count, net) = edges.entry(key).or_default();
+                *count += 1;
+                *net += way;
+                if *count > 2 {
+                    return false;
+                }
             }
         }
-        !edges.is_empty() && edges.values().all(|net| *net == 0)
+        !edges.is_empty() && edges.values().all(|&(count, net)| count == 2 && net == 0)
     }
 
     /// Add a face's points and triangles (indices over those points).
@@ -277,165 +313,48 @@ impl Mesh {
         (self.positions, self.triangles) = weld(&self.positions, &self.triangles, 1e-3)?;
         Ok(())
     }
-
-    /// A round bar of `radius` along `path`, closed at both ends: how a reinforcing bar or a
-    /// pipe swept along its centre line is meshed. The round is a polygon of `sides` corners on
-    /// the circle.
-    pub fn tube(path: &[[f64; 3]], radius: f64, sides: u32) -> Self {
-        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-        let add = |a: [f64; 3], b: [f64; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let unit = |v: [f64; 3]| {
-            let len = dot(v, v).sqrt();
-            (len > 1e-9).then(|| v.map(|c| c / len))
-        };
-        // Points that repeat give no direction.
-        let mut points: Vec<[f64; 3]> = Vec::new();
-        for p in path {
-            if points
-                .last()
-                .is_none_or(|last| unit(sub(*p, *last)).is_some())
-            {
-                points.push(*p);
-            }
-        }
-        let mut mesh = Self::default();
-        let (Some(&head), Some(&tail)) = (points.first(), points.last()) else {
-            return mesh;
-        };
-        if points.len() < 2 || sides < 3 || radius <= 0.0 {
-            return mesh;
-        }
-        // The round's corners are carried from point to point as offsets from the centre line,
-        // square to the leg they are on. At a bend they slide along the leg onto the plane that
-        // halves the bend (a mitre), so both legs keep their radius up to the corner.
-        let along = |i: usize| {
-            match (points.get(i), points.get(i + 1)) {
-                (Some(&from), Some(&to)) => unit(sub(to, from)),
-                _ => None,
-            }
-            .unwrap_or([0.0, 0.0, 1.0])
-        };
-        let first = along(0);
-        let seed = if first[2].abs() < 0.9 {
-            [0.0, 0.0, 1.0]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
-        let normal =
-            unit(sub(seed, first.map(|c| c * dot(seed, first)))).unwrap_or([1.0, 0.0, 0.0]);
-        let side = Vec3::from(first).cross(normal.into()).to_array();
-        let mut offsets: Vec<[f64; 3]> = (0..sides)
-            .map(|k| {
-                let angle = std::f64::consts::TAU * f64::from(k) / f64::from(sides);
-                let (c, s) = (radius * det::cos(angle), radius * det::sin(angle));
-                [
-                    c * normal[0] + s * side[0],
-                    c * normal[1] + s * side[1],
-                    c * normal[2] + s * side[2],
-                ]
-            })
-            .collect();
-        let count = points.len();
-        for (i, &centre) in points.iter().enumerate() {
-            if i > 0 && i + 1 < count {
-                let (before, after) = (along(i - 1), along(i));
-                let halving = unit(add(before, after)).unwrap_or(before);
-                let lean = dot(before, halving);
-                for offset in &mut offsets {
-                    // A bend sharper than a hairpin's gets no mitre: its point would reach far
-                    // out.
-                    let slide = if lean > 0.3 {
-                        dot(*offset, halving) / lean
-                    } else {
-                        0.0
-                    };
-                    let corner = sub(*offset, before.map(|c| c * slide));
-                    mesh.positions.push(add(centre, corner));
-                    *offset = sub(corner, after.map(|c| c * dot(corner, after)));
-                }
-            } else {
-                mesh.positions
-                    .extend(offsets.iter().map(|&offset| add(centre, offset)));
-            }
-        }
-        let ring = |i: usize, k: u32| (i as u32) * sides + k % sides.max(1);
-        for i in 0..count - 1 {
-            for k in 0..sides {
-                let (a, b, c, d) = (
-                    ring(i, k),
-                    ring(i, k + 1),
-                    ring(i + 1, k + 1),
-                    ring(i + 1, k),
-                );
-                mesh.triangles.push([a, b, c]);
-                mesh.triangles.push([a, c, d]);
-            }
-        }
-        let last = count - 1;
-        let start = mesh.positions.len() as u32;
-        let end = start + 1;
-        mesh.positions.push(head);
-        mesh.positions.push(tail);
-        for k in 0..sides {
-            mesh.triangles.push([start, ring(0, k + 1), ring(0, k)]);
-            mesh.triangles.push([end, ring(last, k), ring(last, k + 1)]);
-        }
-        mesh
-    }
-
-    /// A sampled annular tube, using the same transported rings as [`Mesh::tube`].
-    pub fn hollow_tube(
-        path: &[[f64; 3]],
-        radius: f64,
-        inner_radius: f64,
-        sides: u32,
-    ) -> Option<Self> {
-        if !radius.is_finite()
-            || !inner_radius.is_finite()
-            || inner_radius <= 0.0
-            || inner_radius >= radius
-        {
-            return None;
-        }
-        let mut outer = Self::tube(path, radius, sides);
-        let inner = Self::tube(path, inner_radius, sides);
-        let cap_triangles = 2 * sides as usize;
-        let walls = outer.triangles.len().checked_sub(cap_triangles)?;
-        let points = outer.positions.len().checked_sub(2)?;
-        if points < 2 * sides as usize || inner.positions.len() != outer.positions.len() {
-            return None;
-        }
-        outer.triangles.truncate(walls);
-        outer.positions.truncate(points);
-        let offset = u32::try_from(points).ok()?;
-        outer
-            .positions
-            .extend_from_slice(inner.positions.get(..points)?);
-        outer.triangles.extend(
-            inner
-                .triangles
-                .get(..walls)?
-                .iter()
-                .map(|&[a, b, c]| [a + offset, c + offset, b + offset]),
-        );
-        let last = offset.checked_sub(sides)?;
-        for k in 0..sides {
-            let next = (k + 1) % sides.max(1);
-            outer.triangles.extend([
-                [k, offset + next, next],
-                [k, offset + k, offset + next],
-                [last + k, last + next, offset + last + next],
-                [last + k, offset + last + next, offset + last + k],
-            ]);
-        }
-        Some(outer)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weld_prefers_source_order_across_neighbouring_cells() {
+        let pts = [[-0.1, 0., 0.], [1.1, 0., 0.], [0.5, 0., 0.], [0., 3., 0.]];
+        let (points, triangles) = weld(&pts, &[[2, 1, 3]], 1.).unwrap();
+        assert_eq!(points, [pts[0], pts[1], pts[3]]);
+        assert_eq!(triangles, [[0, 1, 2]]);
+    }
+
+    #[test]
+    fn balanced_edges_with_four_uses_are_not_closed() {
+        let points = vec![[0., 0., 0.], [10., 0., 0.], [0., 10., 0.], [0., 0., 10.]];
+        let faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        assert!(Mesh::new(points.clone(), faces.to_vec()).is_closed());
+        assert!(!Mesh::new(points, faces.repeat(2)).is_closed());
+    }
+
+    #[test]
+    fn volume_is_measured_from_a_corner_its_triangles_use() {
+        // The first point is one no triangle names, far off like a site's origin: measured from
+        // there, the volume would be a small difference of huge numbers.
+        let points = vec![
+            [1e9, 1e9, 1e9],
+            [0., 0., 0.],
+            [10., 0., 0.],
+            [0., 10., 0.],
+            [0., 0., 10.],
+        ];
+        let faces = vec![[1, 3, 2], [1, 2, 4], [1, 4, 3], [2, 3, 4]];
+        let mesh = Mesh::new(points, faces);
+        assert!(mesh.is_closed());
+        assert!(
+            (mesh.volume_mm3() - 1000. / 6.).abs() < 1e-9,
+            "{}",
+            mesh.volume_mm3()
+        );
+    }
 
     #[test]
     fn a_discarded_vertex_does_not_extend_the_weld_radius() {
@@ -444,53 +363,6 @@ mod tests {
         assert_eq!(points, [pts[0], pts[2], pts[3]]);
         assert_eq!(faces, [[0, 1, 2]]);
         assert_eq!(weld(&pts, &[[0, 1, 4]], 1.), Err(Refusal::Invalid));
-    }
-
-    #[test]
-    fn a_tube_is_closed_and_follows_its_path_round_a_bend() {
-        // Straight: the polygon's area times the length, whichever way it runs.
-        let area = |sides: u32, radius: f64| {
-            0.5 * f64::from(sides)
-                * radius
-                * radius
-                * det::sin(std::f64::consts::TAU / f64::from(sides))
-        };
-        for end in [
-            [0.0_f64, 0.0, 1000.0],
-            [1000.0, 0.0, 0.0],
-            [300.0, -400.0, 1200.0],
-        ] {
-            let length = Vec3::from(end).length();
-            let straight = Mesh::tube(&[[0.0; 3], end], 4.0, 8);
-            assert!(straight.is_closed());
-            assert!(
-                (straight.volume_mm3() - area(8, 4.0) * length).abs() < 1e-6,
-                "closed and outward towards {end:?}"
-            );
-        }
-        // Bent at a right angle: both legs keep their radius, and the bar reaches both ends.
-        let bent = Mesh::tube(&[[0.0; 3], [0.0, 0.0, 500.0], [300.0, 0.0, 500.0]], 4.0, 8);
-        let (low, high) = bent.bounds().unwrap();
-        assert!(low[2].abs() < 1e-9 && (high[0] - 300.0).abs() < 1e-9);
-        assert!(
-            (high[1] - low[1] - 8.0).abs() < 1.0,
-            "a bar 8 mm across: {}",
-            high[1] - low[1]
-        );
-        // Mitred, the legs lose nothing at the corner.
-        assert!(
-            (bent.volume_mm3() - area(8, 4.0) * 800.0).abs() < 1e-6,
-            "{}",
-            bent.volume_mm3()
-        );
-        // Hollow, the bore is taken out and the ends become rings.
-        let hollow = Mesh::hollow_tube(&[[0.0; 3], [0.0, 0.0, 1000.0]], 4.0, 3.0, 8).unwrap();
-        assert!(hollow.is_closed());
-        assert!((hollow.volume_mm3() - (area(8, 4.0) - area(8, 3.0)) * 1000.0).abs() < 1e-6);
-        assert_eq!(
-            Mesh::hollow_tube(&[[0.0; 3], [0.0, 0.0, 1.0]], 4.0, 4.0, 8),
-            None
-        );
     }
 
     #[test]

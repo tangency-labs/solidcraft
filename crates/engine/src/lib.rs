@@ -4312,7 +4312,8 @@ impl Session {
             ))
         };
         let i = self.checkpoints.iter().position(|c| c.id == id).ok_or_else(missing)?;
-        let Some(c) = self.checkpoints.drain(i..).next() else { return Err(missing()) };
+        let Some(mut c) = self.checkpoints.drain(i..).next() else { return Err(missing()) };
+        solidcraft_doc::ifc::keep_proxy_ids(&mut c.doc, &self.doc, false);
         let before = Snapshot::of(self, "");
         let restored_form = c.form.is_some_and(|form| {
             let restored = form.is_some() || self.forms_prototype.is_some();
@@ -5736,10 +5737,14 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         plugin_data,
         linked_bodies_left_out,
         container_generator,
+        ifc,
+        ifc_proxy_ids,
     } = a;
     *plugin_data == b.plugin_data
         && *linked_bodies_left_out == b.linked_bodies_left_out
         && *container_generator == b.container_generator
+        && *ifc == b.ifc
+        && *ifc_proxy_ids == b.ifc_proxy_ids
         && *render == b.render
         && *format == b.format
         && *format_pending == b.format_pending

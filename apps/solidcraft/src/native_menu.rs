@@ -36,10 +36,11 @@ const INSERTS: [(&str, FileAction); 3] = [
 ];
 
 /// File > Export entries.
-const EXPORTS: [(&str, FileAction); 9] = [
+const EXPORTS: [(&str, FileAction); 10] = [
     ("Export STL\u{2026}", FileAction::ExportMesh("stl")),
     ("Export 3MF\u{2026}", FileAction::ExportMesh("3mf")),
     ("Export STEP\u{2026}", FileAction::Export("step")),
+    ("ifc.export.menu", FileAction::Export("ifc")),
     ("Export Current View as DXF\u{2026}", FileAction::Command("file.export_view_dxf")),
     ("Export OBJ\u{2026}", FileAction::Export("obj")),
     ("Export URDF\u{2026}", FileAction::Export("urdf")),
@@ -293,6 +294,7 @@ mod tests {
         assert_eq!(id_of(&FileAction::Shortcuts), ("ui.prefs".to_string(), Some(json!({"open": "Shortcuts"}))));
         assert_eq!(id_of(&FileAction::AgentChat), ("ui.agent_chat".to_string(), Some(json!({"toggle": true}))));
         assert_eq!(entry_of("ui.file.export", Some(&json!({"format": "step"}))), Some(Entry::File(FileAction::Export("step"))));
+        assert_eq!(entry_of("ui.file.export", Some(&json!({"format": "ifc"}))), Some(Entry::File(FileAction::Export("ifc"))));
         for (id, params) in [
             ("ui.file.export", None),
             ("ui.file.export", Some(json!({"format": "dwg"}))),
@@ -355,12 +357,15 @@ mod tests {
         leaves(std::slice::from_ref(&bar.quit), &mut entries);
         leaves(&bar.menus, &mut entries);
         entries.retain(|i| i.id != "-");
-        // App menu 2 + Quit; File: New, New Drawing, Open, 1 recent, Clear, 3 inserts, Save, Save As,
-        // Revert, JSON, Verify Signature, 9 exports, Properties; Edit 2; Window 1; Help 7.
-        assert_eq!(entries.len(), 3 + 5 + 3 + 4 + 1 + 9 + 1 + 2 + 1 + 7, "{:?}", entries.iter().map(|i| &i.id).collect::<Vec<_>>());
-        for item in &entries {
-            assert!(entry_of(&item.id, item.params.as_ref()).is_some(), "`{}` {:?} runs nothing", item.id, item.params);
+        let mut actual: Vec<_> = entries
+            .iter()
+            .map(|item| entry_of(&item.id, item.params.as_ref()).unwrap_or_else(|| panic!("`{}` {:?} runs nothing", item.id, item.params)))
+            .collect();
+        for expected in actions().into_iter().map(Entry::File).chain(HELP.map(Entry::Help)) {
+            let i = actual.iter().position(|a| a == &expected).unwrap_or_else(|| panic!("missing menu entry: {expected:?}"));
+            actual.swap_remove(i);
         }
+        assert!(actual.is_empty(), "unexpected menu entries: {actual:?}");
         assert!(bar.menus.iter().all(|m| m.id.starts_with("menu.")), "menu ids are never actions");
     }
 

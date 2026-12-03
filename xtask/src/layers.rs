@@ -60,6 +60,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("profile", Class::Standalone),
     // a saved design's picture and summary for file browsers, read without the kernel (no workspace dependencies)
     ("design-preview", Class::Standalone),
+    // IFC exchange mapping: record parsing and the kernel adapter's source-geometry services.
+    ("ifc", Class::Layer(1)),
     ("sketch", Class::Layer(1)),
     // one crate a feature area: SolidCraft's own code on plain values and the shared maths, reaching the
     // kernel only through the adapter's router (above it in the same layer, INTRA_LAYER_ORDER)
@@ -151,6 +153,7 @@ pub const TABLE: &[(&str, Class)] = &[
 /// geom uses math and the kernel services. The GPU crate is used by the UI and the MCP server. The
 /// kernel adapter uses `step` and is used by sketch and by every feature crate. io is used by the
 /// exchange snapshot and uses cadmpeg. holes is used by fabrication, and sheet metal by plastic.
+/// The IFC mapper follows the kernel adapter.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["math", "geom"],
     &["kernel-services", "geom"],
@@ -159,6 +162,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["smlib", "kernel"],
     &["step", "kernel"],
     &["kernel", "sketch"],
+    &["kernel", "ifc"],
     &["io", "exchange"],
     &["cadmpeg", "io"],
     &["kernel", "feature-cell-grid"],

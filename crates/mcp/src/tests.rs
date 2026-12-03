@@ -5100,6 +5100,28 @@ fn open_takes_the_kicad_board_options_of_doc_open() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn open_rejects_brep_for_kicad() {
+    let mut headless = Headless::default();
+    headless.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    let mut s = Server::new(Box::new(headless));
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-kicad-brep-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let board = dir.join("board.kicad_pcb");
+    std::fs::write(
+        &board,
+        r#"(kicad_pcb (general (thickness 1.6))
+  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+  (segment (start 1 2) (end 10 2) (width 0.3) (layer "F.Cu") (net 1)))"#,
+    )
+    .unwrap();
+    let path = board.to_string_lossy();
+    let brep = raw_tool(&mut s, "open", json!({"path": path, "representation": "brep"}));
+    assert_eq!(brep["result"]["isError"], true, "{brep}");
+    assert!(brep.to_string().contains("not supported yet: B-rep KiCad imports"), "{brep}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An unknown argument is refused with the tool's real arguments listed.
 #[test]
 fn unknown_arguments_list_the_real_ones() {

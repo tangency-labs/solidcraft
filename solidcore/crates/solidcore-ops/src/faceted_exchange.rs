@@ -1,4 +1,4 @@
-//! Source-facet and swept-profile operations for file interchange.
+//! Source-facet operations for file interchange.
 
 pub use solidcore::faceted_exchange::*;
 

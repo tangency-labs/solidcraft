@@ -293,6 +293,7 @@ fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use crate::tr;
     use serde_json::{Value, json};
     use std::cell::RefCell;

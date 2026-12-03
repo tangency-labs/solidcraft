@@ -1199,8 +1199,8 @@ pub(crate) fn check_numbers_str(s: &str, noun: &'static str, depth: usize) -> Re
 }
 
 /// Zero-allocation `serde::Serializer` checking that every serialized float in a typed `Document`
-/// (outside top-level `metadata`, `components[*].metadata`, `links.<id>.inherited_metadata`, and
-/// `user_materials[*].physical_card`) is finite and within `±MAX_REAL`, and that nesting stays
+/// (outside top-level `metadata` and `ifc`, `components[*].metadata`, `links.<id>.inherited_metadata`,
+/// and `user_materials[*].physical_card`) is finite and within `±MAX_REAL`, and that nesting stays
 /// within depth 64.
 pub(crate) fn check_typed_design_numbers(doc: &crate::Document) -> Result<()> {
     doc.serialize(NumberCheckSerializer { depth: 0, mode: CheckMode::Root }).map_err(|e| e.0)
@@ -1339,6 +1339,7 @@ impl SerializeTupleVariant for SeqCheck {
 enum MapKeyTag {
     Normal,
     Metadata,
+    Ifc,
     Components,
     Links,
     InheritedMetadata,
@@ -1362,6 +1363,7 @@ impl Serializer for MapKeyProbe {
     fn serialize_str(self, v: &str) -> std::result::Result<MapKeyTag, CheckError> {
         Ok(match v {
             "metadata" => MapKeyTag::Metadata,
+            "ifc" => MapKeyTag::Ifc,
             "components" => MapKeyTag::Components,
             "links" => MapKeyTag::Links,
             "inherited_metadata" => MapKeyTag::InheritedMetadata,
@@ -1482,7 +1484,7 @@ impl MapCheck {
     fn child_mode(&self, tag: MapKeyTag) -> CheckMode {
         match (self.mode, tag) {
             (CheckMode::Skip, _) => CheckMode::Skip,
-            (CheckMode::Root, MapKeyTag::Metadata) => CheckMode::Skip,
+            (CheckMode::Root, MapKeyTag::Metadata | MapKeyTag::Ifc) => CheckMode::Skip,
             (CheckMode::Root, MapKeyTag::Components) => CheckMode::Components,
             (CheckMode::Component, MapKeyTag::Metadata) => CheckMode::Skip,
             (CheckMode::Root, MapKeyTag::Links) => CheckMode::Links,
@@ -1527,6 +1529,7 @@ impl SerializeStruct for MapCheck {
     fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> std::result::Result<(), CheckError> {
         let tag = match key {
             "metadata" => MapKeyTag::Metadata,
+            "ifc" => MapKeyTag::Ifc,
             "components" => MapKeyTag::Components,
             "links" => MapKeyTag::Links,
             "inherited_metadata" => MapKeyTag::InheritedMetadata,
