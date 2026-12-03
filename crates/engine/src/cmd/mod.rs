@@ -121,6 +121,8 @@ pub(crate) use features::axis_line_object;
 pub(crate) use features::axis_param;
 pub use features::clearance_diameter;
 pub use features::clearance_sizes;
+pub(crate) use features::copy_pairs_for;
+pub(crate) use features::copy_sources_of;
 pub(crate) use features::edge_ref_form;
 pub(crate) use features::explicit_plane;
 pub use features::extrude_reach;
