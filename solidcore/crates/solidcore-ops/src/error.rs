@@ -197,9 +197,14 @@ pub enum Error {
     },
     /// A planar profile the kernel refuses, and why (`solidcore::prism::profile::check_regions`).
     Profile(solidcore::prism::profile::ProfileRefusal),
-    /// A frame-stock path or its section the kernel refuses, including the curve index
-    /// when its exact path checks name one.
-    FrameMember(solidcore::error::frame_member::Refusal),
+    /// Input the caller's own checks declined, inside a guarded call ([`crate::session::run_declining`]):
+    /// `kind` names the refusal for failure codes, `words` say why.
+    Declined {
+        /// What kind of refusal it is, as failure codes name it.
+        kind: &'static str,
+        /// Why, in the caller's words.
+        words: String,
+    },
     /// The geometry has no value where one is needed (the kernel's `Degenerate`): a normal
     /// at a pole or an apex, a zero-length vector, a collapsed edge.
     Degenerate,
@@ -379,6 +384,10 @@ pub enum Error {
     },
     /// Ops was called from inside a kernel call or from the failure callback.
     Reentered,
+    /// Another call changed the body while this one built its result on a copy of it: the
+    /// result is not installed and the body stays as the other call left it. Nothing about the
+    /// body is refused; run the operation again on the body as it is now.
+    ChangedMeanwhile,
     /// A classification that needs one nearest point on a face's surface found `found` of them,
     /// also within 100 times the zone tolerance (the kernel's `IntersectFailure::NotOneFoot`,
     /// `compute_point_parameters`, `intersect/point_class.rs`): the point's place on the face is
@@ -624,7 +633,7 @@ impl Error {
             Error::DraftCutsThrough { .. } => "DraftCutsThrough",
             Error::Profile(..) => "Profile",
             Error::Datum(..) => "Datum",
-            Error::FrameMember(..) => "FrameMember",
+            Error::Declined { kind, .. } => kind,
             Error::Degenerate => "Degenerate",
             Error::UnsureRegion { .. } => "UnsureRegion",
             Error::DraftCornerRefused { .. } => "DraftCornerRefused",
@@ -647,6 +656,7 @@ impl Error {
             Error::OutOfFuel { .. } => "OutOfFuel",
             Error::DefinitionNotCertified { .. } => "DefinitionNotCertified",
             Error::Reentered => "Reentered",
+            Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
             Error::Record(..) => "Record",
@@ -1149,9 +1159,9 @@ pub enum FitKind {
     Scale,
     /// A chord round's width.
     Chord,
-    /// A bead's leg: from its joint to its toe (`solidcraft_features_weld::ops::bead`).
+    /// A bead's leg: from its joint to its toe (`solidcore_ops::bead`).
     Leg,
-    /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcraft_features_weld::ops::bead`).
+    /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcore_ops::bead`).
     Sagitta,
 }
 
@@ -1341,7 +1351,7 @@ impl std::fmt::Display for Error {
                         "free-form segments must be finite and of some length",
                 }
             ),
-            Error::FrameMember(reason) => reason.fmt(f),
+            Error::Declined { words, .. } => f.write_str(words),
             Error::Degenerate => write!(f, "degenerate geometry where a value is needed"),
             Error::UnsureRegion { region } => {
                 write!(f, "unsure whether region {region} is material")
@@ -1417,6 +1427,10 @@ impl std::fmt::Display for Error {
             Error::Reentered => write!(
                 f,
                 "solidcore-ops was called from inside a call or the failure callback"
+            ),
+            Error::ChangedMeanwhile => write!(
+                f,
+                "the body was changed by another call while this one was built: nothing was changed"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
             // one message for both: which a cut reaches first can differ by platform
