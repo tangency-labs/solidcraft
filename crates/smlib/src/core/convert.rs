@@ -2729,6 +2729,13 @@ fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: boo
 /// is refused instead of ray casting without end.
 const MAX_CONTAINMENT_TESTS: usize = 1 << 16;
 
+#[cfg(test)]
+thread_local! {
+    /// The containment tests ([`shell::is_inner_shell_of`]) made on this thread, for the tests
+    /// that a conversion keeping a given shell order makes none.
+    pub(crate) static CONTAINMENT_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `PutEnclosingShellsFirst` (capi `smlib_flat.cpp`): SMLib takes the first shell of every region
 /// but the infinite one as the shell that encloses the region, the others lying inside it
 /// (`SmBrep::AssertValid` test 12). The arrays may list a region's shells in any order, so the one
@@ -2778,6 +2785,8 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
                     continue;
                 }
                 tests += 1;
+                #[cfg(test)]
+                CONTAINMENT_TESTS.with(|c| c.set(c.get() + 1));
                 if tests > MAX_CONTAINMENT_TESTS {
                     return Err(bad("too many shells to order (SmShell::IsInnerShellOf)"));
                 }

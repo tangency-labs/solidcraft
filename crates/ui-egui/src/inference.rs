@@ -1103,10 +1103,12 @@ mod tests {
             arg: None,
         });
         let ctx = egui::Context::default();
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
             let painter = ui.ctx().layer_painter(egui::LayerId::background());
             show(&app, &painter, &proj);
         });
+        // Nothing is painted: drop the frame's texture changes.
+        output.textures_delta.clear();
         clear();
         let tk = solidcraft_theme::Tokens::view();
         let expected_stroke = Stroke::new(3.5, tk.sel_edge);

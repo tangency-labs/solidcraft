@@ -973,7 +973,7 @@ pub(crate) fn classify_interval_on_face(
 /// One interval of [`classify_free_curve_on_face`]: its parameter interval, the class of
 /// its interior, and the class of each end with the edge it lies on (`None` off an edge).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct FaceCurveRun {
+pub struct FaceCurveRun {
     /// `m_vInterval`.
     pub interval: Extent1d,
     /// `m_vStart`'s class and edge.
@@ -1001,7 +1001,7 @@ pub(crate) struct FaceCurveRun {
 /// # Errors
 ///
 /// Those of [`curve_on_classify_mut`].
-pub(crate) fn classify_free_curve_on_face(
+pub fn classify_free_curve_on_face(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
@@ -1581,12 +1581,7 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
 /// # Errors
 ///
 /// As [`calculate_an_internal_point`], but for a face with no interior interval.
-pub(crate) fn interior_line_samples(
-    k: &Kernel,
-    b: &mut Brep,
-    f: FaceId,
-    at: f64,
-) -> Result<Vec<Point3>> {
+pub fn interior_line_samples(k: &Kernel, b: &mut Brep, f: FaceId, at: f64) -> Result<Vec<Point3>> {
     interior_line_points(k, b, f, at, false)
 }
 
@@ -1646,8 +1641,9 @@ fn interior_line_points<B: QueryBrep>(
             };
 
             // classify the target UVLine (status ignored upstream; passed on as the fork,
-            // tangency-labs/smlib 6997962)
-            B::classify_uv_line(
+            // tangency-labs/smlib 6997962, except for a line whose image is one point, such
+            // as a sphere's pole row: dropping the face's vertices on it fails (#19189))
+            if let Err(e) = B::classify_uv_line(
                 k,
                 f,
                 &mut uv_objects,
@@ -1655,7 +1651,14 @@ fn interior_line_points<B: QueryBrep>(
                 end,
                 src_zone_tol_3d,
                 &mut classification,
-            )?;
+            ) {
+                if e.is_unported_or_cancelled()
+                    || !uv_line_collapses(k, uv_objects.brep(), f, start, end, src_zone_tol_3d)
+                {
+                    return Err(e);
+                }
+                continue;
+            }
 
             // when intervals were found in the face
             for ivl in classification.intervals() {
@@ -1699,6 +1702,37 @@ fn interior_line_points<B: QueryBrep>(
 
     // arrive here when no curve classify to face: none
     Ok(points)
+}
+
+/// Whether the UV line from `start` to `end` maps to one point of face `f`'s surface
+/// within `tol`, at least `base_is_degenerate_point`'s rounding floor; `false` when the
+/// surface or an evaluation is missing.
+fn uv_line_collapses(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    start: Point2,
+    end: Point2,
+    tol: f64,
+) -> bool {
+    use crate::geom::tol::ScaledZero;
+    let Some(surf) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
+        return false;
+    };
+    let Ok(p0) = surf.evaluate_point(k, start) else {
+        return false;
+    };
+    let tol = tol
+        .max(1000.0 * EFF_ZERO)
+        .max(p0.max_dimension().scaled_zero());
+    [1.0 / 3.0, 2.0 / 3.0, 1.0].into_iter().all(|t| {
+        let uv = Point2::new(
+            start.x + t * (end.x - start.x),
+            start.y + t * (end.y - start.y),
+        );
+        surf.evaluate_point(k, uv)
+            .is_ok_and(|p| p.distance(p0) <= tol)
+    })
 }
 
 /// The result of [`points_in_face`].
@@ -3367,7 +3401,7 @@ fn surface_stop(
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id; those of the copy.
-pub(crate) fn edgeuse_surface_copy(b: &Brep, eu: EdgeuseId) -> Result<Option<Surface>> {
+pub fn edgeuse_surface_copy(b: &Brep, eu: EdgeuseId) -> Result<Option<Surface>> {
     let Some(f) = eu1::face(b, eu)? else {
         return Ok(None);
     };
@@ -3386,7 +3420,7 @@ pub(crate) fn edgeuse_surface_copy(b: &Brep, eu: EdgeuseId) -> Result<Option<Sur
 /// # Errors
 /// [`SolidError::InvalidInput`] for a curve that is not a B-spline or line; those of the
 /// edit.
-pub(crate) fn edit_uv_end_point(
+pub fn edit_uv_end_point(
     k: &Kernel,
     curve: &mut Curve,
     uv: Point2,
@@ -5239,5 +5273,62 @@ mod tests {
         let k = Kernel::default();
         let mut cc: CurveClassification<H> = CurveClassification::new(&k);
         assert!(review_start_and_stop_on_seam_crv_classifies(&k, &NoGeometry, &mut cc).is_err());
+    }
+
+    /// The ball face of a block joined to a ball (#19189): its internal point and samples
+    /// lie on the ball outside the block, in place and on the snapshot.
+    #[test]
+    fn an_internal_point_of_a_ball_face_with_a_vertex_lies_on_the_ball() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+        use crate::surface::surface::SurfaceKind;
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 50.0, 50.0, 50.0).unwrap();
+        let centre = Point3::new(64.0, 25.0, 25.0);
+        let ball = create_sphere(&mut k, centre, 15.0).unwrap();
+        let mut b = boolean_union(&mut k, block, ball).unwrap();
+        let f = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                b.face(f)
+                    .unwrap()
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::Sphere(_)))
+            })
+            .unwrap();
+        let on_ball = |p: Point3| (p.distance(centre) - 15.0).abs() < 1e-6 && p.x > 50.0;
+        let snap = calculate_an_internal_point_snapshot(&k, &b, f).unwrap();
+        assert!(on_ball(snap), "{snap:?}");
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        assert!(on_ball(p), "{p:?}");
+        let samples = interior_line_samples(&k, &mut b, f, 0.5).unwrap();
+        assert!(
+            !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
+            "{samples:?}"
+        );
+    }
+
+    /// A whole ball's first constant-V line is its pole row, one point, on which the
+    /// classification cannot drop the ball's vertex (#19189). Its internal point and samples
+    /// come from the later lines, in place and on the snapshot.
+    #[test]
+    fn an_internal_point_of_a_whole_ball_passes_over_the_pole_row() {
+        use crate::primitive::api_primitives::create_sphere;
+        let mut k = Kernel::default();
+        let centre = Point3::new(64.0, 25.0, 25.0);
+        let mut b = create_sphere(&mut k, centre, 15.0).unwrap();
+        let f = b.face_list()[0];
+        let on_ball = |p: Point3| (p.distance(centre) - 15.0).abs() < 1e-6;
+        let snap = calculate_an_internal_point_snapshot(&k, &b, f).unwrap();
+        assert!(on_ball(snap), "{snap:?}");
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        assert!(on_ball(p), "{p:?}");
+        let samples = interior_line_samples(&k, &mut b, f, 0.5).unwrap();
+        assert!(
+            !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
+            "{samples:?}"
+        );
     }
 }

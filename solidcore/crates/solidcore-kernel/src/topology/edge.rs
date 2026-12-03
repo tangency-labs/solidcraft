@@ -2046,6 +2046,18 @@ fn cover_other_coincident_face(
     Ok((cover.max_dist, None, cover.merged_domain))
 }
 
+/// Whether the two faces' surfaces may go on to the cover test: both `extendable`
+/// (analytic, or planar within the test's tolerance), as upstream. Not upstream
+/// (tangency-labs/solidcraft#23831): under `cover_spline_by_analytic` also exactly one
+/// analytic surface beside one that is not, which the cover then takes as the only covering
+/// surface (`Surface::cover_other_coincident_surface_in`). The admission is that same
+/// one-analytic test: a planar B-spline beside a curved B-spline is extendable on one side
+/// only, yet neither is analytic, so the cover would let the curved spline cover too, and an
+/// extension of that spline is no surface of the part.
+fn may_cover(cover_spline_by_analytic: bool, analytic: [bool; 2], extendable: [bool; 2]) -> bool {
+    extendable == [true, true] || (cover_spline_by_analytic && analytic[0] != analytic[1])
+}
+
 /// `IsTopological`: whether this manifold edge can be removed by merging its two
 /// faces: the faces are tangent and coincident along the edge at three samples, the
 /// edge does not run along a seam of a closed surface, and either both sides are one
@@ -2326,15 +2338,16 @@ fn is_topological_with(
         let mut approx_tol = gain.approx(half_min);
 
         // Do this only for Analytic surfaces, because they are extendable.
+        let analytic = [surf1.is_analytic()?, surf2.is_analytic()?];
         let extendable = [
-            surf1.is_analytic()? || surf1.is_planar(k, approx_tol)?.is_planar,
-            surf2.is_analytic()? || surf2.is_planar(k, approx_tol)?.is_planar,
+            analytic[0] || surf1.is_planar(k, approx_tol)?.is_planar,
+            analytic[1] || surf2.is_planar(k, approx_tol)?.is_planar,
         ];
-        // Not upstream (tangency-labs/solidcraft#23831): under `cover_spline_by_analytic` one
-        // extendable face may cover the other (the cover then takes only it as the covering
-        // surface)
-        let one_extends = k.caches.cover_spline_by_analytic.get() && extendable.contains(&true);
-        if !(extendable == [true, true] || one_extends) {
+        if !may_cover(
+            k.caches.cover_spline_by_analytic.get(),
+            analytic,
+            extendable,
+        ) {
             return Ok(out);
         }
 
@@ -2724,6 +2737,7 @@ pub struct NotificationStores<'a> {
     /// The actual attribute store of the notified objects.
     pub attributes: &'a mut AttributeStore,
     /// The identity each topology entity is notified under.
+    /// The notification key of an entity.
     pub key_of: &'a dyn Fn(EntityRef) -> ObjectRef,
 }
 
@@ -2771,16 +2785,17 @@ enum NotifyContext<'a> {
 
 /// Reborrowed notification data shared by legacy and kernel-context algorithms.
 /// The kernel variant never retains a borrow of the kernel or its context.
-pub(crate) struct NotifyState<'a> {
+pub struct NotifyState<'a> {
     pub(crate) records: &'a mut crate::topology::topology::NotifyRecords,
     pub(crate) attributes: &'a mut AttributeStore,
-    pub(crate) key_of: &'a dyn Fn(EntityRef) -> ObjectRef,
+    /// The notification key of an entity.
+    pub key_of: &'a dyn Fn(EntityRef) -> ObjectRef,
     context: NotifyContext<'a>,
 }
 
 impl<'a> NotifyState<'a> {
     /// Reborrows the environment without changing its explicit context choice.
-    pub(crate) fn from_env(env: &'a mut NotifyEnv<'_>) -> Self {
+    pub fn from_env(env: &'a mut NotifyEnv<'_>) -> Self {
         Self {
             records: &mut *env.records,
             attributes: &mut *env.attributes,
@@ -2790,7 +2805,7 @@ impl<'a> NotifyState<'a> {
     }
 
     /// Uses these stores with the kernel passed to each notification boundary.
-    pub(crate) fn from_kernel_stores(stores: &'a mut NotificationStores<'_>) -> Self {
+    pub fn from_kernel_stores(stores: &'a mut NotificationStores<'_>) -> Self {
         Self {
             records: &mut *stores.records,
             attributes: &mut *stores.attributes,
@@ -2800,10 +2815,7 @@ impl<'a> NotifyState<'a> {
     }
 
     /// Changes only entity identity; data and context selection are reborrowed.
-    pub(crate) fn rekey<'b>(
-        &'b mut self,
-        key_of: &'b dyn Fn(EntityRef) -> ObjectRef,
-    ) -> NotifyState<'b> {
+    pub fn rekey<'b>(&'b mut self, key_of: &'b dyn Fn(EntityRef) -> ObjectRef) -> NotifyState<'b> {
         NotifyState {
             records: &mut *self.records,
             attributes: &mut *self.attributes,
@@ -2816,7 +2828,7 @@ impl<'a> NotifyState<'a> {
     }
 
     /// Binds a short-lived environment to the actual selected context.
-    pub(crate) fn with_env<T>(
+    pub fn with_env<T>(
         &mut self,
         kernel: &mut Kernel,
         run: impl FnOnce(&mut NotifyEnv<'_>) -> Result<T>,
@@ -2827,7 +2839,7 @@ impl<'a> NotifyState<'a> {
     /// Compatibility bridge for algorithms whose legacy API has no mutable kernel.
     /// Only the kernel-bound variant requires `kernel_context`; external `None`
     /// remains a genuine context-free notification, even when a kernel is supplied.
-    pub(crate) fn with_context<T>(
+    pub fn with_context<T>(
         &mut self,
         kernel_context: Option<&mut Context>,
         run: impl FnOnce(&mut NotifyEnv<'_>) -> Result<T>,
@@ -2849,7 +2861,7 @@ impl<'a> NotifyState<'a> {
     /// Like [`Self::with_env`] for an edit that also needs the kernel: a kernel-bound
     /// state lends the kernel context for the edit
     /// ([`Context::with_notification_context`]); an external one keeps its context.
-    pub(crate) fn with_kernel_env<T>(
+    pub fn with_kernel_env<T>(
         &mut self,
         kernel: &mut Kernel,
         run: impl FnOnce(&mut Kernel, &mut NotifyEnv<'_>) -> Result<T>,
@@ -3133,7 +3145,7 @@ pub fn set_curve(
 /// # Errors
 ///
 /// Those of [`set_curve`] and [`set_interval`].
-pub(crate) fn replace_3d_curve(
+pub fn replace_3d_curve(
     b: &mut Brep,
     e: EdgeId,
     curve: Option<Curve>,
@@ -3321,7 +3333,7 @@ pub fn blend_edgeuse_or_why(
 /// within half a degree of each other are tangent and a crease of 0.5 to 2 degrees is an
 /// edge the model means and is filleted (WR-621, the fork's 2e8758b; upstream's 88
 /// degrees refuses such a crease as tangent).
-pub(crate) const CREASE_ANGLE: f64 = 89.5;
+pub const CREASE_ANGLE: f64 = 89.5;
 
 /// A shell step-off keeps partial output only for an ordinary numerical failure.
 fn shell_step_off_status(status: Result<()>) -> Result<()> {
@@ -3462,18 +3474,29 @@ fn blend_edgeuse_unless(
     Ok(Ok(cur0))
 }
 
-#[cfg(test)]
-pub(crate) mod notification_test_support {
+#[cfg(any(test, feature = "test-support"))]
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    dead_code,
+    missing_docs,
+    reason = "test support: test code, built outside `cfg(test)` only for the unit tests of the layer crates above"
+)]
+pub mod notification_test_support {
     use super::*;
     use crate::geom::context::NotifyCallback;
     use std::sync::{Arc, Mutex};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct Event {
-        pub(crate) callback: &'static str,
-        pub(crate) operation: NotifyOperation,
-        pub(crate) caller: ObjectRef,
-        pub(crate) data: [Option<ObjectRef>; 3],
+    pub struct Event {
+        pub callback: &'static str,
+        pub operation: NotifyOperation,
+        pub caller: ObjectRef,
+        pub data: [Option<ObjectRef>; 3],
     }
 
     #[derive(Debug)]
@@ -3505,7 +3528,7 @@ pub(crate) mod notification_test_support {
         }
     }
 
-    pub(crate) fn install(context: &mut Context) -> Arc<Mutex<Vec<Event>>> {
+    pub fn install(context: &mut Context) -> Arc<Mutex<Vec<Event>>> {
         let events = Arc::new(Mutex::new(Vec::new()));
         context.set_user_notify_callback(Some(Box::new(Callback {
             name: "user",
@@ -3998,6 +4021,33 @@ mod tests {
             .unwrap();
         }
         (b, e, [eus[0], eus[1]], [v[0], v[1]])
+    }
+
+    #[test]
+    fn a_spline_beside_a_spline_never_covers_under_cover_spline_by_analytic() {
+        // [analytic, extendable] of each side: a plane or revolution, a planar B-spline,
+        // a curved B-spline
+        let analytic_surface = (true, true);
+        let planar_spline = (false, true);
+        let curved_spline = (false, false);
+        let admits =
+            |flag: bool, a: (bool, bool), b: (bool, bool)| may_cover(flag, [a.0, b.0], [a.1, b.1]);
+        for flag in [false, true] {
+            // as upstream: both extendable go on, whatever the flag
+            assert!(admits(flag, analytic_surface, analytic_surface));
+            assert!(admits(flag, analytic_surface, planar_spline));
+            assert!(admits(flag, planar_spline, planar_spline));
+            // two curved splines never
+            assert!(!admits(flag, curved_spline, curved_spline));
+        }
+        // the corner pass: an analytic face covers a cove's refitted spline, either order
+        assert!(admits(true, analytic_surface, curved_spline));
+        assert!(admits(true, curved_spline, analytic_surface));
+        assert!(!admits(false, analytic_surface, curved_spline));
+        // a planar B-spline beside a curved one is extendable on one side only, but neither
+        // is analytic, so neither would be the only covering surface
+        assert!(!admits(true, planar_spline, curved_spline));
+        assert!(!admits(true, curved_spline, planar_spline));
     }
 
     #[test]

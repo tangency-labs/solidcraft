@@ -822,6 +822,14 @@ impl AgentChat {
         self.turn.is_some()
     }
 
+    pub(crate) fn has_queued(&self) -> bool {
+        self.queued.is_some()
+    }
+
+    pub(crate) fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     pub(crate) fn target_tab(&self) -> Option<u64> {
         self.turn.as_ref().and_then(|t| t.target_tab)
     }

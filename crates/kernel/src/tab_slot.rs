@@ -3,8 +3,8 @@
 //! [`guard`], with the bodies made back into this crate's [`Body`]. Computes nothing itself.
 
 pub use solidcraft_features_fabrication::ops::plate_contact::{
-    Contact, JointSkip, Layout, MAX_TOOL_FACES, NearPair, PairSkip, Plane, SLOW_TOOL_FACES, SlotSkip, StretchPlan, StretchSkip, TabPlan, TabSkip,
-    TabSlotPlan, TabSlotSpec, ToolFaceCap, check_tool_faces, stretch_seed,
+    Contact, JointSkip, Layout, MAX_TOOL_FACES, NearPair, PairSkip, Plane, SLOW_TOOL_FACES, SlotRelief, SlotSkip, StretchPlan, StretchSkip, TabPlan,
+    TabSkip, TabSlotPlan, TabSlotSpec, ToolFaceCap, check_tool_faces, stretch_seed,
 };
 
 use solidcraft_features_fabrication::ops::plate_contact::PlateBody as _;
@@ -173,6 +173,7 @@ mod tests {
             seed: 0,
             width_jitter: 0.0,
             tip_chamfer: 0.0,
+            relief: None,
         }
     }
 

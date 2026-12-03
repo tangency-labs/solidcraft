@@ -77,7 +77,6 @@ use super::{
     SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER, SM_ERR_OFFSET_EDGE_VANISHES,
     SM_ERR_OFFSET_WALLS_TOUCH,
 };
-use crate::offset::offset_faces::OffsetFacesRefusal;
 use crate::topology::{EdgeId, EdgeuseId, FaceId, FaceuseId, ShellId, VertexId};
 
 /// Why an offset, shell, thicken or local operation is refused.
@@ -2010,7 +2009,7 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for an offset routine that fails with `failure`.
     #[must_use]
     #[track_caller]
-    pub(crate) fn offset(operation: &'static str, failure: OffsetFailure) -> Self {
+    pub fn offset(operation: &'static str, failure: OffsetFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 
@@ -2040,6 +2039,32 @@ impl crate::SolidError {
             _ => None,
         }
     }
+}
+
+/// Why [`OffsetFacesExecutive`](crate::offset::offset_faces::OffsetFacesExecutive) refused (`SmOffsetFacesRefusal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OffsetFacesRefusal {
+    /// `SM_OFR_NONE`: not refused (it succeeded, or failed for another reason: see the
+    /// status).
+    #[default]
+    None,
+    /// `SM_OFR_NO_ROOM`: a blend that follows a moved face no longer fits the faces it
+    /// rolls on.
+    NoRoom,
+    /// `SM_OFR_UNSUPPORTED`: a blend on a moved face SMLib cannot take off and put back as
+    /// it was.
+    Unsupported,
+    /// `SM_OFR_NOT_EXACT`: following a blend needs a surface or edge continued that SMLib
+    /// cannot continue exactly.
+    NotExact,
+    /// `SM_OFR_NO_EFFECT`: the local operation reported success but moved no face.
+    NoEffect,
+    /// Not in the fork (its `SER(eStat)` passes the fillet's status on untyped): the
+    /// blends were taken off and the faces moved, but putting the blends back failed in
+    /// the fillet executive for a reason other than room (a corner or a rollover it
+    /// cannot build, #2020). The reason carries the fillet's error comment; the status is
+    /// the fillet's. Also a put-back that left a closed solid open (`SM_ERR`, WR-212).
+    NotPutBack,
 }
 
 #[cfg(test)]
@@ -3352,6 +3377,31 @@ mod tests {
     #[test]
     fn the_offset_routines_build_no_bare_statuses() {
         super::super::bare_scan::assert_waiting("offset", 20, &[]);
+    }
+
+    /// The offset routines decide on what an error is, never on its status number: their
+    /// library code calls none of `sm_status`, `upstream_status` and `is_status_answer`
+    /// (RFC 0024 step 2d).
+    #[test]
+    fn the_offset_routines_read_no_status() {
+        use super::super::bare_scan::{is_ident, library_code, library_files};
+        let mut reads = Vec::new();
+        for (rel, text) in library_files("offset", 20) {
+            let code = library_code(&text);
+            for (i, line) in code.lines().enumerate() {
+                for name in ["sm_status", "upstream_status", "is_status_answer"] {
+                    let read = line.match_indices(name).any(|(at, _)| {
+                        let before = line.as_bytes().get(at.wrapping_sub(1)).copied();
+                        let after = line.as_bytes().get(at + name.len()).copied();
+                        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+                    });
+                    if read {
+                        reads.push(format!("{rel}:{}: {name}", i + 1));
+                    }
+                }
+            }
+        }
+        assert!(reads.is_empty(), "status reads: {reads:#?}");
     }
 
     /// The sites that build a offset phrase cause only fall:

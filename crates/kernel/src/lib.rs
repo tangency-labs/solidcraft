@@ -41,6 +41,7 @@ mod distance;
 pub mod dogbone;
 mod draft_corners;
 pub mod entry_rise;
+pub use solidcore_ops::endpoint_incidence;
 mod eval_geometry;
 pub mod exact;
 mod face_flux;
@@ -104,6 +105,7 @@ mod loft_rails;
 mod loft_rails_tests;
 #[cfg(test)]
 mod loft_region_tests;
+mod loft_shape;
 #[cfg(feature = "backend-loopback")]
 pub mod loopback;
 pub mod machinability;
@@ -137,6 +139,7 @@ pub use par::map_on_threads;
 pub use par::map_with_local_pools;
 #[cfg(test)]
 mod display_plan_tests;
+mod foot_blend;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
@@ -191,6 +194,7 @@ mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
 pub mod tab_slot;
+pub use foot_blend::foot_blend_body;
 mod tangent_edge;
 mod text;
 #[cfg(test)]
@@ -412,6 +416,10 @@ pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
+pub use loft_shape::{
+    LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
+    loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
+};
 pub use matchsurf::match_surface;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
@@ -473,7 +481,7 @@ pub use prism::PLANAR_FIT_TOL;
 pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
-pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history};
+pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history, region_place};
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
 pub use prism_curve::PlanarSpline;
@@ -532,13 +540,18 @@ pub use route::hatch;
 pub use route::held_kernel;
 pub use route::hole_stacks;
 pub use route::loft;
+pub use route::loft_end_frames;
 pub use route::loft_regions;
 pub use route::loft_regions_joined;
+pub use route::loft_regions_shaped;
+pub use route::loft_sheet_end_frames;
+pub use route::loft_shown;
 pub use route::loft_to_point;
 pub use route::loft_to_point_tangent;
 pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
+pub use route::loft_with_rails_shaped;
 pub use route::member_along;
 pub use route::member_axes;
 pub use route::member_axis;
@@ -765,6 +778,7 @@ pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::loft_section_closed;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
+pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_with_rails;
 pub use surfaces::loft_sheet_space_with_rails_joined;
 pub use surfaces::loft_sheet_space_with_rails_legacy_sides;

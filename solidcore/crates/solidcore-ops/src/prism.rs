@@ -17,6 +17,7 @@
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::boolean::api_brep::{boolean_2d, boolean_2d_with_edge_history, Boolean2dOutcome};
 use solidcore::boolean::edge_history::{BoundaryHistory, EdgeSources};
 use solidcore::error::Reason;
@@ -24,7 +25,7 @@ use solidcore::eval::Frame;
 use solidcore::kernel::{Kernel, Tolerances};
 use solidcore::primitive::api_trim_ops::{create_planar_faces, create_planar_faces_with_edges};
 use solidcore::primitive::primitive_creation::Boolean2d;
-use solidcore::prism::{bridge, extrude, fill, measure, profile as kp, read, sheet};
+use solidcore::prism::{bridge, extrude, fill, measure, profile as kp, reach, read, sheet};
 use solidcore::topology::EdgeId;
 use solidcore::Brep;
 use solidcore_convert as convert;
@@ -796,6 +797,79 @@ pub fn fitted_loop(points: &[Vec2], tolerance: f64, epsilon: f64) -> Result<Loop
 #[must_use]
 pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
     convert::loop2(lp).holds(convert::vec2(p))
+}
+
+/// The certified lower bound of how far `region`'s outer loop reaches from `from` along the plane
+/// direction `d`, taken exactly ([`solidcore::prism::reach::region_reach_lower`]: line ends, arc
+/// supporting circles, free-form control hulls, outward rounding). `None` for a value that is not
+/// finite, a conic whose weight is not finite and positive, or an empty loop.
+#[must_use]
+pub fn region_reach_lower(region: &Region2, from: Vec2, d: Vec2) -> Option<f64> {
+    reach::region_reach_lower(
+        &convert::region2(region),
+        convert::vec2(from),
+        Ivl::from(d.x),
+        Ivl::from(d.y),
+    )
+}
+
+/// [`region_reach_lower`] along the 3D direction `onto` as seen in the region's plane, whose axes
+/// are `x` and `y` ([`solidcore::prism::reach::projected_direction`]: each dot product enclosed
+/// with outward rounding).
+#[must_use]
+pub fn region_reach_lower_projected(
+    region: &Region2,
+    from: Vec2,
+    x: [f64; 3],
+    y: [f64; 3],
+    onto: [f64; 3],
+) -> Option<f64> {
+    let v = |a: [f64; 3]| solidcore::math::Vec3::new(a[0], a[1], a[2]);
+    let (dx, dy) = reach::projected_direction(v(x), v(y), v(onto));
+    reach::region_reach_lower(&convert::region2(region), convert::vec2(from), dx, dy)
+}
+
+/// Where a point lies against a planar region ([`region_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionPlace {
+    /// In the material: inside the outer loop and outside every hole.
+    Inside,
+    /// Outside the outer loop, or inside a hole.
+    Outside,
+    /// On a loop of the region, or within rounding of it, where inside and outside cannot be
+    /// told apart.
+    Boundary,
+}
+
+/// Where `p` lies against `region`, decided exactly by each loop's even–odd test
+/// ([`kp::Loop2::holds`]): inside the outer loop and in no hole is [`RegionPlace::Inside`]; on or
+/// within rounding of any loop the test reaches is [`RegionPlace::Boundary`].
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite; [`Error::Profile`] for a malformed
+/// segment.
+pub fn region_place(region: &Region2, p: Vec2) -> Result<RegionPlace> {
+    if !(p.x.is_finite() && p.y.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let k = convert::region2(region);
+    // A malformed segment would read as undecided below: refuse it as the area does.
+    k.signed_area()
+        .map_err(|_| Error::Profile(ProfileRefusal::FreeForm))?;
+    let at = convert::vec2(p);
+    match k.outer.holds(at) {
+        None => return Ok(RegionPlace::Boundary),
+        Some(false) => return Ok(RegionPlace::Outside),
+        Some(true) => {}
+    }
+    for hole in &k.holes {
+        match hole.holds(at) {
+            None => return Ok(RegionPlace::Boundary),
+            Some(true) => return Ok(RegionPlace::Outside),
+            Some(false) => {}
+        }
+    }
+    Ok(RegionPlace::Inside)
 }
 
 /// How far `p` is from `seg`, exactly, for a line or a circular arc ([`kp::Seg2::distance_to`]):
