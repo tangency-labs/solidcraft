@@ -1113,6 +1113,15 @@ impl<'t> Assembly<'t> {
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
         }
+        // A face between two edges that run alongside each other within the tolerance is left
+        // out, where the read's own pcurves take it so, decided before it is made.
+        let lenses = self.collapse_coincident_pairs(&mut shells)?;
+        if lenses > 0 {
+            notes.push(format!(
+                "{lenses} faces between two edges that lie within {} mm of each other left out, the two edges made one (SMLib's check fails such a face)",
+                self.tol
+            ));
+        }
         // Each face's pcurves; a face whose loops disagree with its same_sense is turned over.
         let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(self.faces.len());
         let mut face_forms: Vec<Option<BSurface>> = Vec::with_capacity(self.faces.len());

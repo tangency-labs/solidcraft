@@ -5174,3 +5174,59 @@ fn spline_variants_round_trip_after_deleting_guides_and_points() {
         }
     }
 }
+
+/// Curvature continuity (G2) between two cubic control point splines that share an end solves,
+/// for a tightly and a gently curved pair, and for one that starts tangent already. The pair
+/// turns through a fuselage outline 51 mm long; its second spline is free. The constraint asked
+/// for the whole curvature difference, along the tangent too, where both curves' measured
+/// curvatures differ by their finite step: the rows had no common zero, the solve stopped at
+/// 2e-6 (8e-6 at a tenth of the size) and the edit was refused as over-constrained.
+#[test]
+fn curvature_continuity_between_two_control_splines_solves_at_any_size() {
+    let user = [[0.0, 0.0], [13.5, -10.0], [42.5, -2.0], [51.0, 9.5], [58.5, 19.0], [61.0, 28.0], [61.0, 41.0]];
+    let mut tangent = user;
+    let l = 7.5f64.hypot(9.5) / 8.5f64.hypot(11.5);
+    tangent[4] = [51.0 + 8.5 * l, 9.5 + 11.5 * l];
+    for (what, scale, pts) in [("as drawn", 1.0, user), ("a tenth", 0.1, user), ("ten times", 10.0, user), ("tangent", 1.0, tangent)] {
+        let mut sk = Sketch::new();
+        let ids: Vec<usize> = pts.iter().map(|p| sk.add_point(v(p[0] * scale, p[1] * scale), None).unwrap()).collect();
+        let spline =
+            |pts: &[usize]| CurveKind::Spline { pts: pts.to_vec(), control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        let a = sk.add_curve(spline(&ids[..4]), None).unwrap();
+        let b = sk.add_curve(spline(&ids[3..]), None).unwrap();
+        for i in &ids[..4] {
+            sk.add_constraint(ConstraintKind::Fix { p: *i }, None).unwrap();
+        }
+        sk.add_constraint(ConstraintKind::Smooth { a, b }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert_eq!(rep.status, SolveStatus::Solved, "{what}: {rep:?}");
+        // Bezier ends: the tangent along the end legs; the signed curvature 2/3 of the next leg's
+        // reach across the end leg over the end leg squared. The solve matches the curvatures as
+        // measured with a finite step, a few parts in a million off these.
+        let p = |i: usize| sk.points[ids[i]].pos;
+        let (ta, tb) = ((p(3) - p(2)).normalized().unwrap(), (p(4) - p(3)).normalized().unwrap());
+        assert!(ta.cross(tb).abs() < 1e-9 && ta.dot(tb) > 0.0, "{what}: not tangent, {ta:?} {tb:?}");
+        let ka = 2.0 / 3.0 * ta.cross(p(1) - p(2)) / (p(3) - p(2)).len2();
+        let kb = 2.0 / 3.0 * tb.cross(p(5) - p(4)) / (p(4) - p(3)).len2();
+        assert!((ka - kb).abs() < 1e-5 * ka.abs().max(kb.abs()), "{what}: curvature {ka} vs {kb}");
+        for (i, q) in pts.iter().enumerate().take(4) {
+            assert!(p(i).dist(v(q[0] * scale, q[1] * scale)) < 1e-9, "{what}: the fixed spline moved");
+        }
+    }
+}
+
+/// Curvature continuity between two control point splines whose end legs at the joint have no
+/// length: neither has a tangent there, so there is no direction to measure the curvature across,
+/// and the constraint still asks for both components of the curvature difference. The second
+/// spline is the first turned half a turn about the joint, so their curvatures point opposite ways.
+#[test]
+fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvatures() {
+    let mut sk = Sketch::new();
+    let pts = [[-2.0, 1.0], [-1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [2.0, -1.0]];
+    let ids: Vec<usize> = pts.iter().map(|p| sk.add_point(v(p[0], p[1]), None).unwrap()).collect();
+    let spline = |pts: &[usize]| CurveKind::Spline { pts: pts.to_vec(), control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    let a = sk.add_curve(spline(&ids[..4]), None).unwrap();
+    let b = sk.add_curve(spline(&ids[3..]), None).unwrap();
+    let r = kind_residual(&sk, &ConstraintKind::Smooth { a, b });
+    assert!(r > CONSISTENT, "opposite curvatures at a joint without a tangent read as continuous: {r}");
+}

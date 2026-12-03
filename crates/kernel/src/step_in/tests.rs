@@ -9582,6 +9582,62 @@ impl Synthetic {
     }
 }
 
+/// The stepped block of #25731 at an uncertainty of 1e-5 mm, written by the issue's CC0 script
+/// (`tests/step-regressions/README.md`): the section (0,0) (10,0) (10,2) (5,2) (5,1) (0,1) in
+/// (y, z), extruded from x = 0 to 10, 15 mm² × 10 = 150 mm³. `stepped_block_plain.step` has one
+/// plain edge where the step face (y = 5) meets the lower top face (z = 1); in the lens files,
+/// between x = 4.9999 and 5, that edge is two edges between the same two vertices, a line the top
+/// face uses and an arc of radius R (in y = 5, over the top) the step face uses, and a face of the
+/// plane y = 5 between them: R = 0.8128 in `stepped_block_lens.step`, and in
+/// `stepped_block_wide_lens.step` R = (h² + s²) / 2s = 7.25e-5 for a sagitta s = 2e-5 over the
+/// half chord h = 5e-5.
+const STEPPED_BLOCK_PLAIN: &str = include_str!("../../../../tests/step-regressions/stepped_block_plain.step");
+const STEPPED_BLOCK_LENS: &str = include_str!("../../../../tests/step-regressions/stepped_block_lens.step");
+const STEPPED_BLOCK_WIDE_LENS: &str = include_str!("../../../../tests/step-regressions/stepped_block_wide_lens.step");
+
+/// #25731: a face between two edges on the same two vertices that lie within the file's
+/// uncertainty of each other (the arc bulges R − √(R² − h²) = 1.54e-9 mm off the line, h the
+/// half chord of 5e-5) imported as it was, and SMLib's check failed it (Face tests #33, #34), so
+/// every split of the body failed. It is left out as the file is read: the body is the plain
+/// block's, 8 faces and 150 mm³, its check passes, and it splits at y = 5 (into 5 × 1 × 10 = 50
+/// and 5 × 2 × 10 = 100 mm³), y = 2.5 (25 and 125), x = 2 (15 × 2 = 30 and 15 × 8 = 120),
+/// z = 1.5 (10 × 1.5 − 5 × 0.5 = 12.5 mm² × 10 = 125, and 25) and x = 4.99995, across the lens
+/// (15 × 4.99995 = 74.99925 and 15 × 5.00005 = 75.00075), as the plain block does. An arc bulging
+/// 2e-5, twice the uncertainty, bounds a face the check takes, and it is kept.
+#[test]
+fn a_face_between_two_coincident_edges_imports_as_the_plain_block_and_splits() {
+    let splits: [(Vec3, Vec3, [f64; 2]); 5] = [
+        (Vec3::new(0.0, 5.0, 0.0), Vec3::Y, [50.0, 100.0]),
+        (Vec3::new(0.0, 2.5, 0.0), Vec3::Y, [25.0, 125.0]),
+        (Vec3::new(2.0, 0.0, 0.0), Vec3::X, [30.0, 120.0]),
+        (Vec3::new(0.0, 0.0, 1.5), Vec3::Z, [25.0, 125.0]),
+        (Vec3::new(4.99995, 0.0, 0.0), Vec3::X, [74.99925, 75.00075]),
+    ];
+    for (what, text) in [("plain", STEPPED_BLOCK_PLAIN), ("lens", STEPPED_BLOCK_LENS)] {
+        let imp = step_import(text).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        let body = &imp.bodies[0].body;
+        let m = measure(body).unwrap();
+        assert_eq!(m.faces, 8, "{what}: {:?}", imp.warnings);
+        assert!((m.volume - 150.0).abs() < 1e-9, "{what}: {}", m.volume);
+        assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None, "{what}");
+        for (origin, normal, expected) in &splits {
+            let parts =
+                crate::split_by_plane(body, &Plane::from_normal(*origin, *normal).unwrap()).unwrap_or_else(|e| panic!("{what} at {origin:?}: {e}"));
+            let mut volumes: Vec<f64> = parts.iter().map(|p| measure(p).unwrap().volume).collect();
+            volumes.sort_by(f64::total_cmp);
+            assert_eq!(volumes.len(), 2, "{what} at {origin:?}");
+            for (got, want) in volumes.iter().zip(expected) {
+                assert!((got - want).abs() < 1e-9, "{what} at {origin:?}: {volumes:?} vs {expected:?}");
+            }
+        }
+    }
+    let wide = step_import(STEPPED_BLOCK_WIDE_LENS).unwrap();
+    let body = &wide.bodies[0].body;
+    assert_eq!(body.face_count(), 9, "{:?}", wide.warnings);
+    assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None);
+}
+
 /// An import store held in memory, counting its reads and hits ([`super::store`]).
 #[derive(Default)]
 struct MemoryStore {
