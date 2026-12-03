@@ -555,6 +555,7 @@ pub fn show_notice(ui: &mut egui::Ui, notice: &Notice) -> Option<NoticeChoice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Services;
 
     #[test]
     fn tearing_off_a_tab_stops_when_a_file_picker_refuses_the_switch() {
