@@ -59,6 +59,13 @@ impl MeshTolerance {
         MeshTolerance::chord((size * 2e-4).max(1e-3))
     }
 
+    /// The chord tolerance (mm) the planner applies for a body of size `size` (clamped at the
+    /// millionth-of-body floor).
+    #[must_use]
+    pub fn effective_chord(&self, size: f64) -> f64 {
+        self.rules(size).0
+    }
+
     /// The planner's chord tolerance and facet angle for a body of size `size`.
     pub(crate) fn rules(&self, size: f64) -> (f64, Option<Turn>) {
         let tol = if self.chord.is_finite() && self.chord > 0.0 {

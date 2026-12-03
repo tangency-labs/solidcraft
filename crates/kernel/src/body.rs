@@ -2745,6 +2745,23 @@ impl Body {
         self.meshes.as_deref().filter(|m| std::sync::Arc::ptr_eq(&m.record, self.record.arc()))
     }
 
+    /// The chord tolerance (mm) [`Body::mesh`] actually uses for `t` on this body.
+    ///
+    /// B-rep bodies clamp `t.chord` at the tessellator's floor for the body's size; stored mesh
+    /// bodies are returned as stored and report `t.chord` unchanged.
+    #[must_use]
+    pub fn effective_mesh_chord(&self, t: &MeshTolerance) -> f64 {
+        if self.is_mesh() {
+            return t.chord;
+        }
+        if let Some((shared, m)) = self.display_of.as_deref()
+            && crate::placement::Rigid::of_matrix(m).is_some()
+        {
+            return shared.original.effective_mesh_chord(t);
+        }
+        t.effective_chord(self.size())
+    }
+
     /// The plan [`Body::mesh`] evaluates: every face's triangulation in its own parameters, each
     /// edge sampled once so faces meet exactly. For an evaluator of its own (the GPU viewport);
     /// [`Body::mesh_of`] gives its mesh without planning again.

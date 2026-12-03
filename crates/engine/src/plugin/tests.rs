@@ -4440,6 +4440,33 @@ fn evaluated_mesh_count_only_and_max_triangles_on_stored_mesh_body() {
 }
 
 #[test]
+fn evaluated_mesh_reports_kernel_effective_tolerance_for_sub_floor_requests() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4, "body_name": "Box"})).unwrap();
+    let expected = {
+        let state = s.model.state();
+        let body = &state.body("Box").unwrap().body;
+        body.effective_mesh_chord(&solidcraft_kernel::MeshTolerance::chord(1e-12))
+    };
+    assert!(expected > 1e-12, "body floor should exceed 1e-12, got {expected}");
+
+    // Full transfer without max_triangles reports the effective tolerance applied by the kernel.
+    let full = s.execute("model.mesh", &json!({"body": "Box", "tolerance": 1e-12})).unwrap();
+    assert_eq!(full["tolerance"].as_f64().unwrap(), expected);
+    assert_eq!(full["triangle_count"], 12);
+
+    // count_only without max_triangles reports the same effective tolerance.
+    let counted = s.execute("model.mesh", &json!({"body": "Box", "tolerance": 1e-12, "count_only": true})).unwrap();
+    assert_eq!(counted["tolerance"].as_f64().unwrap(), expected);
+    assert_eq!(counted["triangle_count"], 12);
+
+    // Budgeted call whose first attempt succeeds reports the same effective tolerance.
+    let budgeted = s.execute("model.mesh", &json!({"body": "Box", "tolerance": 1e-12, "max_triangles": 100})).unwrap();
+    assert_eq!(budgeted["tolerance"].as_f64().unwrap(), expected);
+    assert_eq!(budgeted["triangle_count"], 12);
+}
+
+#[test]
 fn host_resource_policy_is_exact_user_state_and_never_design_data() {
     let defaults = HostLimits::default();
     assert_eq!((defaults.max_fuel, defaults.max_memory_mib), (100_000_000_000, 128));

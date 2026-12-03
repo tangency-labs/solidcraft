@@ -348,15 +348,16 @@ fn mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let state = s.model.state();
     let body = state.body(&p.body).ok_or_else(|| bad("model.mesh", "unknown body"))?;
     let component = body.component;
+    let effective_tolerance = body.body.effective_mesh_chord(&solidcraft_kernel::MeshTolerance::chord(p.tolerance));
 
     if p.count_only && p.max_triangles.is_none() {
-        let raw = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(p.tolerance))?;
+        let raw = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(effective_tolerance))?;
         let vertex_count = count_distinct_vertices(raw.positions.iter().map(|v| [v.x, v.y, v.z]), &raw.triangles)?;
         let result = MeshResult {
             body: p.body,
             component,
             frame: "component-local-mm".into(),
-            tolerance: p.tolerance,
+            tolerance: effective_tolerance,
             vertex_count,
             triangle_count: raw.triangles.len(),
             positions: Vec::new(),
@@ -380,14 +381,8 @@ fn mesh(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     let (tolerance, (positions, triangles)) = match p.max_triangles {
-        None => (p.tolerance, tessellate_within(p.tolerance, MESH_MAX_TRIANGLES)?),
-        Some(budget) => {
-            // Tessellation clamps chord tolerance to at least `body.size() * 1e-6`; start
-            // coarsening from at least that floor so sub-floor requests do not spend bracket steps
-            // below it.
-            let floor = body.body.size() * 1e-6;
-            search_tolerance_for_budget(p.tolerance, floor, body.body.is_mesh(), |tol| tessellate_within(tol, budget))?
-        }
+        None => (effective_tolerance, tessellate_within(effective_tolerance, MESH_MAX_TRIANGLES)?),
+        Some(budget) => search_tolerance_for_budget(effective_tolerance, body.body.is_mesh(), |tol| tessellate_within(tol, budget))?,
     };
     let vertex_count = positions.len();
     let triangle_count = triangles.len();
@@ -406,10 +401,10 @@ fn mesh(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(result).map_err(|e| bad("model.mesh", e.to_string()))
 }
 
-/// Find the finest chord tolerance `>= requested` for which `attempt` succeeds within budget (#25864).
-fn search_tolerance_for_budget<T>(requested: f64, floor: f64, fixed_mesh: bool, attempt: impl Fn(f64) -> Result<T>) -> Result<(f64, T)> {
-    let first_err = match attempt(requested) {
-        Ok(mesh) => return Ok((requested, mesh)),
+/// Find the finest chord tolerance `>= start` for which `attempt` succeeds within budget (#25864).
+fn search_tolerance_for_budget<T>(start: f64, fixed_mesh: bool, attempt: impl Fn(f64) -> Result<T>) -> Result<(f64, T)> {
+    let first_err = match attempt(start) {
+        Ok(mesh) => return Ok((start, mesh)),
         Err(err) if fixed_mesh => return Err(err),
         Err(err) => {
             // A non-budget kernel failure should not be masked by tolerance retries.
@@ -419,7 +414,6 @@ fn search_tolerance_for_budget<T>(requested: f64, floor: f64, fixed_mesh: bool, 
             err
         }
     };
-    let start = if floor.is_finite() && floor > 0.0 { requested.max(floor) } else { requested };
     let mut lo = start;
     let mut hi = start;
     let mut best: Option<(f64, T)> = None;
