@@ -8944,6 +8944,18 @@ impl Model {
         self.refingerprint_from(doc, 0);
     }
 
+    /// Each feature of `doc` with its own fingerprint, in timeline order: its definition and the
+    /// parameter values it reads, as the rebuild hashes them, but not the features before it,
+    /// where it stands in the timeline or the rollback marker. Two designs give a feature the same
+    /// fingerprint when a person left that feature as it was, even where it rebuilds because a
+    /// feature before it changed: a program that follows the design compares them to learn which
+    /// features were created, changed or deleted (#25222).
+    pub fn own_fingerprints(&self, doc: &Document) -> Vec<(u64, u64)> {
+        let vals = evaluation_values(doc).0;
+        let steps = ImportDigests::of(doc, &self.import_digests, self.heals());
+        doc.features.iter().map(|f| (f.id, fingerprint(doc, 0, f, &vals, false, &steps))).collect()
+    }
+
     /// Whether `self.results` currently holds `doc`'s fingerprints (same `Arc` address and digest).
     pub fn fingerprinted_for(&self, doc: &Arc<Document>) -> bool {
         self.fingerprinted.is_some_and(|(of, digest)| of == Arc::as_ptr(doc) as usize && digest == fingerprints_digest(&self.results))

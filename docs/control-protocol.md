@@ -952,6 +952,30 @@ closes or is saved (#21184):
 - Nothing sends these events for autosave or recovery files, exports, `document.saved` (which
   writes no file), or quitting the app, which closes the connection instead.
 
+A client that keeps its own copy of the design can ask which features changed, so that it reads
+only those (#25222). It subscribes with `{"changes": true}`, and each of its `design.changed`
+lines then also carries `features`:
+
+```text
+{"id":1,"method":"control.subscribe","params":{"changes":true},"token":"…"}
+→ {"id":1,"ok":true,"result":{"document_id":"18f3a0c2d4e5b6a7-1","revision":3}}
+{"event":"design.changed","params":{"document_id":"18f3a0c2d4e5b6a7-1","revision":4,"features":{"created":[12],"changed":[7],"deleted":[]}}}
+```
+
+- `created`, `changed` and `deleted` are feature ids, since the revision the connection was last
+  told of: created and changed in timeline order, deleted in the order the features had. Read
+  each named feature with `timeline.inspect`.
+- A feature is changed when its definition changed, or a parameter value it reads. A feature
+  that only rebuilds, because a feature before it changed, is not listed. Neither is a feature
+  that only moved in the timeline, nor a move of the rollback marker.
+- A line may carry three empty lists: the design changed in a way no feature definition shows,
+  such as what is shown or hidden.
+- `features` is null when the app does not know the changes: the line names another design (a
+  tab switched or a design opened), or the connection fell more than 64 revisions behind. The
+  client then reads the design again, for example with `document.export`.
+- An app older than this sends no `features`, whatever the client asked. A connection that did
+  not ask gets the lines as before.
+
 ### Example: driving a hinge and reading its angle (#17909)
 
 A local tool can set a joint's value and read it back, including after someone moves the joint

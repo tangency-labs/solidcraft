@@ -78,8 +78,21 @@ pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
     // The opened and closed events go first: a connection woken by the publish sends what is
     // posted by then, so they come ahead of this frame's `design.changed`.
     post_open_close(app, watch);
+    publish_revision(app, watch);
+}
+
+/// Publish the active design's id and revision on `watch`, with its features' own fingerprints
+/// while a connection asked for the features that changed and the watch lacks this revision's
+/// (#25222). The revision.
+fn publish_revision(app: &mut SolveApp, watch: &DocumentWatch) -> u64 {
     let revision = app.session.design_revision();
-    watch.publish(&app.session.document_id, revision);
+    let id = &app.session.document_id;
+    if watch.wants_features(id, revision) {
+        watch.publish_features(id, revision, app.session.model.own_fingerprints(&app.session.doc));
+    } else {
+        watch.publish(id, revision);
+    }
+    revision
 }
 
 /// Compares the open designs after one control request, so a design that one request opens and
@@ -935,9 +948,8 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
         // The connection already counts as subscribed (`DocumentWatch::join`), and its events start
         // from this answer: published first, so no event repeats it and none older follows.
         "control.subscribe" => {
-            let revision = app.session.design_revision();
             let watch = app.design_watch;
-            watch.publish(&app.session.document_id, revision);
+            let revision = publish_revision(app, watch);
             // The open designs are taken here too, so a tab opened before the next frame is reported.
             if app.open_designs_seen.is_none() {
                 app.open_designs_seen = Some(open_designs(app));
@@ -4087,6 +4099,44 @@ pub(crate) mod tests {
         assert!(now().is_some_and(|(other, _)| other != id), "{:?}", now());
         drop(counted);
         assert!(!WATCH.subscribed());
+    }
+
+    /// #25222: while a connection asked for the features that changed, each published revision
+    /// carries the features, and two revisions compare to what a person did between them. A box
+    /// whose width reads a parameter is changed when the parameter is; a cylinder after it, which
+    /// rebuilds but reads nothing that changed, is not.
+    #[test]
+    fn subscribed_frames_name_the_features_created_changed_and_deleted() {
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let mut h = crate::scenario::Harness::new();
+        // The subscribe answer publishes on the app's watch: this test's.
+        h.app.design_watch = &WATCH;
+        let counted = WATCH.join_with(true);
+        let subscribed = h.call("control.subscribe", json!({"changes": true}));
+        let id = subscribed["result"]["document_id"].as_str().unwrap().to_string();
+        let mut seen = (id, subscribed["result"]["revision"].as_u64().unwrap());
+        let mut step = |h: &mut crate::scenario::Harness, command: &str, params: Value| {
+            h.app.run(command, params).unwrap();
+            publish_design(&mut h.app, &WATCH);
+            let now = WATCH.current().unwrap();
+            let changes = WATCH.changes(&seen, &now).unwrap().to_json();
+            seen = now;
+            changes
+        };
+        let feature = |h: &crate::scenario::Harness, n: usize| h.app.session.doc.features[n].id;
+        let lists = |created: &[u64], changed: &[u64], deleted: &[u64]| json!({"created": created, "changed": changed, "deleted": deleted});
+
+        step(&mut h, "parameters.add", json!({"name": "w", "expression": "10", "unit": "mm"}));
+        let made = step(&mut h, "solid.box", json!({"length": 10, "width": "w", "height": 10}));
+        let block = feature(&h, 0);
+        assert_eq!(made, lists(&[block], &[], &[]));
+        let made = step(&mut h, "solid.cylinder", json!({"base": [40, 0, 0], "radius": 5, "height": 10}));
+        let cylinder = feature(&h, 1);
+        assert_eq!(made, lists(&[cylinder], &[], &[]));
+        assert_eq!(step(&mut h, "parameters.change", json!({"name": "w", "expression": "20"})), lists(&[], &[block], &[]));
+        assert_eq!(step(&mut h, "timeline.delete", json!({"feature": block})), lists(&[], &[], &[block]));
+        assert_eq!(step(&mut h, "edit.undo", json!({})), lists(&[block], &[], &[]), "undone: the box is back as it was");
+        drop(counted);
     }
 
     /// The control events `watch` holds from `cursor` on; `cursor` moves past them.

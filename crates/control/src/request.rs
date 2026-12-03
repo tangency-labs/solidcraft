@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -79,10 +79,15 @@ pub fn cancelled_chat_response() -> Value {
 /// (#6985): the window publishes them each frame while one is subscribed, and each such
 /// connection waits for them to move, then sends the app's change event (`Protocol::change_event`).
 /// It also keeps the one-off events the window posts (`post`), which such connections are sent
-/// in order, ahead of the change line of the same moment.
+/// in order, ahead of the change line of the same moment. While a connection asked for the
+/// features that changed (`control.subscribe {"changes": true}`, #25222), it also keeps each
+/// published revision's features with their own fingerprints (`publish_features`), so each such
+/// connection can be told what changed since the revision it last heard of.
 #[derive(Default)]
 pub struct DocumentWatch {
     subscribers: AtomicUsize,
+    /// The subscribed connections that asked for the features that changed.
+    change_subscribers: AtomicUsize,
     state: Mutex<WatchState>,
     moved: Condvar,
 }
@@ -90,6 +95,47 @@ pub struct DocumentWatch {
 /// The most one-off events a watch keeps. A connection further behind is told how many it missed
 /// (`events.dropped`), so that it reads the document again.
 pub const EVENT_LIMIT: usize = 256;
+
+/// The most published revisions whose features a watch keeps. A connection whose last revision
+/// fell out is told the changes are not known (`features: null`), so that it reads the design
+/// again.
+pub const FEATURES_LIMIT: usize = 64;
+
+/// A published revision's features: each feature's id with its own fingerprint, in timeline order.
+type Features = Arc<Vec<(u64, u64)>>;
+
+/// The features created, changed and deleted between two revisions of one design, by id: created
+/// and changed in timeline order, deleted in the order the older revision had them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeatureChanges {
+    pub created: Vec<u64>,
+    pub changed: Vec<u64>,
+    pub deleted: Vec<u64>,
+}
+
+impl FeatureChanges {
+    /// The changes from `before` to `after`: by id, a feature only `after` has is created, one
+    /// only `before` has is deleted, and one whose fingerprint differs is changed.
+    pub fn between(before: &[(u64, u64)], after: &[(u64, u64)]) -> FeatureChanges {
+        let old: std::collections::HashMap<u64, u64> = before.iter().copied().collect();
+        let new: std::collections::HashSet<u64> = after.iter().map(|(id, _)| *id).collect();
+        let mut changes = FeatureChanges::default();
+        for (id, fingerprint) in after {
+            match old.get(id) {
+                None => changes.created.push(*id),
+                Some(was) if was != fingerprint => changes.changed.push(*id),
+                Some(_) => {}
+            }
+        }
+        changes.deleted = before.iter().map(|(id, _)| *id).filter(|id| !new.contains(id)).collect();
+        changes
+    }
+
+    /// `{"created": [...], "changed": [...], "deleted": [...]}`.
+    pub fn to_json(&self) -> Value {
+        json!({"created": self.created, "changed": self.changed, "deleted": self.deleted})
+    }
+}
 
 /// What a [`DocumentWatch`] holds, under its lock.
 #[derive(Default)]
@@ -100,6 +146,9 @@ struct WatchState {
     events: VecDeque<(u64, Value)>,
     /// The sequence number the next posted event gets.
     next: u64,
+    /// The latest published revisions' features, oldest first, up to [`FEATURES_LIMIT`]: kept
+    /// only while a connection asked for them.
+    features: VecDeque<((String, u64), Features)>,
 }
 
 /// What a subscribed connection has not been sent yet: see [`DocumentWatch::next`].
@@ -121,7 +170,8 @@ impl DocumentWatch {
     pub const fn new() -> Self {
         DocumentWatch {
             subscribers: AtomicUsize::new(0),
-            state: Mutex::new(WatchState { design: None, events: VecDeque::new(), next: 0 }),
+            change_subscribers: AtomicUsize::new(0),
+            state: Mutex::new(WatchState { design: None, events: VecDeque::new(), next: 0, features: VecDeque::new() }),
             moved: Condvar::new(),
         }
     }
@@ -139,11 +189,52 @@ impl DocumentWatch {
     /// changes made faster than a connection sends them go out as one.
     pub fn publish(&self, document_id: &str, revision: u64) {
         let mut state = self.state();
+        self.publish_locked(&mut state, document_id, revision);
+    }
+
+    fn publish_locked(&self, state: &mut WatchState, document_id: &str, revision: u64) {
         if state.design.as_ref().is_some_and(|(id, r)| id == document_id && *r == revision) {
             return;
         }
         state.design = Some((document_id.to_string(), revision));
         self.moved.notify_all();
+    }
+
+    /// Whether the window should give the features of this revision ([`publish_features`]): a
+    /// connection asked for the features that changed, and the watch doesn't hold them yet.
+    ///
+    /// [`publish_features`]: DocumentWatch::publish_features
+    pub fn wants_features(&self, document_id: &str, revision: u64) -> bool {
+        self.change_subscribers.load(Ordering::Relaxed) > 0 && !self.state().features.iter().any(|((id, r), _)| id == document_id && *r == revision)
+    }
+
+    /// Publish the design as [`publish`] does, keeping `features`, each feature's id with its own
+    /// fingerprint in timeline order, as this revision's. Nothing is kept while no connection
+    /// asked for the features that changed.
+    ///
+    /// [`publish`]: DocumentWatch::publish
+    pub fn publish_features(&self, document_id: &str, revision: u64, features: Vec<(u64, u64)>) {
+        let mut state = self.state();
+        if self.change_subscribers.load(Ordering::Relaxed) > 0 && !state.features.iter().any(|((id, r), _)| id == document_id && *r == revision) {
+            state.features.push_back(((document_id.to_string(), revision), Arc::new(features)));
+            while state.features.len() > FEATURES_LIMIT {
+                state.features.pop_front();
+            }
+        }
+        self.publish_locked(&mut state, document_id, revision);
+    }
+
+    /// The features created, changed and deleted from revision `from` to revision `to` of one
+    /// design. `None` when they are two designs, or when the watch does not hold the features of
+    /// both revisions (never published with them, or fallen out of the kept ones).
+    pub fn changes(&self, from: &(String, u64), to: &(String, u64)) -> Option<FeatureChanges> {
+        if from.0 != to.0 {
+            return None;
+        }
+        let state = self.state();
+        let of = |revision: &(String, u64)| state.features.iter().find(|(r, _)| r == revision).map(|(_, f)| Arc::clone(f));
+        let (before, after) = (of(from)?, of(to)?);
+        Some(FeatureChanges::between(&before, &after))
     }
 
     /// Post a one-off event, `{"event": event, "params": params}`, to the subscribed connections.
@@ -171,9 +262,19 @@ impl DocumentWatch {
     /// Count a subscribed connection until the returned guard is dropped. Its events start at
     /// the first one posted after this call.
     pub fn join(&'static self) -> Subscriber {
+        self.join_with(false)
+    }
+
+    /// [`join`], for a connection that asked for the features that changed (`changes`) or not.
+    ///
+    /// [`join`]: DocumentWatch::join
+    pub fn join_with(&'static self, changes: bool) -> Subscriber {
+        if changes {
+            self.change_subscribers.fetch_add(1, Ordering::Relaxed);
+        }
         self.subscribers.fetch_add(1, Ordering::Relaxed);
         let from = self.state().next;
-        Subscriber { watch: self, from }
+        Subscriber { watch: self, from, changes }
     }
 
     /// Wait up to `wait` for the design to differ from `seen`, or for `stop`; the design then
@@ -202,6 +303,8 @@ impl DocumentWatch {
 pub struct Subscriber {
     watch: &'static DocumentWatch,
     from: u64,
+    /// Whether the connection asked for the features that changed.
+    changes: bool,
 }
 
 impl Subscriber {
@@ -210,13 +313,24 @@ impl Subscriber {
     pub fn from(&self) -> u64 {
         self.from
     }
+
+    /// Whether the connection asked for the features that changed (`control.subscribe
+    /// {"changes": true}`).
+    pub fn changes(&self) -> bool {
+        self.changes
+    }
 }
 
 impl Drop for Subscriber {
     fn drop(&mut self) {
         self.watch.subscribers.fetch_sub(1, Ordering::Relaxed);
+        let last_for_changes = self.changes && self.watch.change_subscribers.fetch_sub(1, Ordering::Relaxed) == 1;
         // Under the lock, so a connection about to wait sees its `stop` set before it does.
-        let _state = self.watch.state();
+        let mut state = self.watch.state();
+        // Nobody reads the kept features any more.
+        if last_for_changes {
+            state.features.clear();
+        }
         self.watch.moved.notify_all();
     }
 }
@@ -294,5 +408,40 @@ mod tests {
         });
         assert_eq!(got.events, vec![step(7)]);
         assert!(started.elapsed() < Duration::from_secs(5), "woke at the post, not at the timeout");
+    }
+
+    /// #25222: the features created, changed and deleted between any two kept revisions of one
+    /// design, however many revisions lie between them, and `None` where they are not known.
+    #[test]
+    fn changes_compare_the_kept_features_of_two_revisions() {
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let d = |r: u64| ("d-1".to_string(), r);
+        WATCH.publish_features("d-1", 1, vec![(1, 10), (2, 20)]);
+        assert!(!WATCH.wants_features("d-1", 1) && WATCH.changes(&d(1), &d(1)).is_none(), "nothing is kept without a subscriber");
+
+        let subscriber = WATCH.join_with(true);
+        assert!(subscriber.changes() && WATCH.wants_features("d-1", 1));
+        WATCH.publish_features("d-1", 1, vec![(1, 10), (2, 20)]);
+        assert!(!WATCH.wants_features("d-1", 1), "kept once");
+        // Feature 2 changed and 3 was made; then 1 was deleted and 4 was made and deleted again.
+        WATCH.publish_features("d-1", 2, vec![(1, 10), (2, 21), (3, 30)]);
+        WATCH.publish_features("d-1", 3, vec![(2, 21), (3, 30)]);
+        let changes = |c: &[u64], m: &[u64], x: &[u64]| FeatureChanges { created: c.to_vec(), changed: m.to_vec(), deleted: x.to_vec() };
+        assert_eq!(WATCH.changes(&d(1), &d(2)), Some(changes(&[3], &[2], &[])));
+        assert_eq!(WATCH.changes(&d(2), &d(3)), Some(changes(&[], &[], &[1])));
+        assert_eq!(WATCH.changes(&d(1), &d(3)), Some(changes(&[3], &[2], &[1])), "two revisions in one line");
+        // Undone back to the first revision's features: the line says nothing changed.
+        WATCH.publish_features("d-1", 4, vec![(1, 10), (2, 20)]);
+        assert_eq!(WATCH.changes(&d(1), &d(4)), Some(FeatureChanges::default()));
+        assert_eq!(WATCH.changes(&d(1), &("d-2".to_string(), 4)), None, "another design");
+        assert_eq!(WATCH.changes(&d(1), &d(9)), None, "a revision published without its features");
+        assert_eq!(WATCH.changes(&d(3), &d(4)).map(|c| c.to_json()), Some(json!({"created": [1], "changed": [2], "deleted": [3]})));
+
+        for r in 5..5 + FEATURES_LIMIT as u64 {
+            WATCH.publish_features("d-1", r, vec![(2, r)]);
+        }
+        assert_eq!(WATCH.changes(&d(1), &d(4 + FEATURES_LIMIT as u64)), None, "fallen out of the kept ones");
+        drop(subscriber);
+        assert!(!WATCH.wants_features("d-1", 99) && WATCH.changes(&d(5), &d(6)).is_none(), "cleared with the last subscriber");
     }
 }
