@@ -1404,10 +1404,12 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             if design {
                 message.to_string()
             } else {
-                format!(
-                    "No installed importer plugin reads .{} files; install an importer plugin that reads it, for example from the Workshop (then Insert Part or Insert Design take it)",
-                    Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default()
-                )
+                match Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
+                    Some(ext) => format!(
+                        "No installed importer plugin reads .{ext} files; install an importer plugin that reads it, for example from the Workshop (then Insert Part or Insert Design take it)"
+                    ),
+                    None => "No installed importer plugin reads files without an extension; install an importer plugin that reads it, for example from the Workshop".to_string(),
+                }
             },
         ));
     }
