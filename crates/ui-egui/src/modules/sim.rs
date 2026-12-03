@@ -329,23 +329,29 @@ pub(crate) fn render_sim_workspace_drawer(app: &mut SolveApp, ui: &mut egui::Ui,
 
                 for ws in SimWorkspace::ALL {
                     let is_current = ws == current_ws;
+                    let card_h = if ws == SimWorkspace::Model { 96.0 } else { 82.0 };
+                    let (card_rect, response) = ui.allocate_exact_size(vec2(width - 24.0, card_h), Sense::click());
+                    let is_hovered = response.hovered();
+
+                    if is_hovered {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+
                     let card_bg = if is_current {
                         if is_dark { Color32::from_rgb(32, 44, 56) } else { Color32::from_rgb(225, 235, 245) }
+                    } else if is_hovered {
+                        if is_dark { Color32::from_rgb(28, 38, 50) } else { Color32::from_rgb(235, 242, 250) }
                     } else {
                         if is_dark { Color32::from_rgb(20, 27, 36) } else { Color32::from_rgb(248, 250, 252) }
                     };
 
                     let card_stroke = if is_current {
                         egui::Stroke::new(1.5, accent_color)
+                    } else if is_hovered {
+                        egui::Stroke::new(1.0, accent_color)
                     } else {
                         egui::Stroke::new(1.0, border_color)
                     };
-
-                    let card_h = if ws == SimWorkspace::Model { 96.0 } else { 82.0 };
-                    let (card_rect, response) = ui.allocate_exact_size(vec2(width - 24.0, card_h), Sense::click());
-                    if response.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
 
                     ui.painter().rect_filled(card_rect, 6.0, card_bg);
                     ui.painter().rect_stroke(card_rect, 6.0, card_stroke, egui::StrokeKind::Inside);
@@ -391,7 +397,8 @@ pub(crate) fn render_sim_workspace_drawer(app: &mut SolveApp, ui: &mut egui::Ui,
                         });
                     });
 
-                    if response.clicked() {
+                    let row_clicked = response.clicked() || (is_hovered && ui.input(|i| i.pointer.primary_clicked()));
+                    if row_clicked {
                         app.ui.sim_state.workspace = ws;
                         app.ui.sim_state.tab = ws.tabs()[0];
                         app.ui.sim_state.drawer_open = false;
