@@ -27,15 +27,17 @@ fn edges([a, b, c]: Tri) -> [(u32, u32); 3] {
 pub fn orient(points: &[P], triangles: &mut [Tri]) -> Result<()> {
     solidcraft_kernel::services::faceted_exchange::orientation::orient(points, triangles)?;
     // Unlike mesh repair, IFC refuses a sheet with contradictory winding.
-    let mut uses: BTreeMap<_, (usize, isize)> = BTreeMap::new();
-    for &tri in triangles.iter() {
+    let mut uses: BTreeMap<_, Vec<(usize, bool)>> = BTreeMap::new();
+    for (i, &tri) in triangles.iter().enumerate() {
         for (a, b) in edges(tri) {
-            let (count, net) = uses.entry((a.min(b), a.max(b))).or_default();
-            *count += 1;
-            *net += if a < b { 1 } else { -1 };
+            uses.entry((a.min(b), a.max(b))).or_default().push((i, a < b));
         }
     }
-    if uses.values().any(|&(count, net)| count == 2 && net != 0) { Err(Refusal::Invalid) } else { Ok(()) }
+    if uses.values().any(|uses| matches!(uses.as_slice(), [(one, first), (other, second)] if one == other || first == second)) {
+        Err(Refusal::Invalid)
+    } else {
+        Ok(())
+    }
 }
 
 /// Discard fragments of insufficient doubled area after sewing their vertices.
@@ -350,6 +352,12 @@ mod tests {
             triangles.extend([[a, b, d], [a, d, c]]);
         }
         assert_eq!(orient(&points, &mut triangles), Err(Refusal::Invalid));
+    }
+
+    #[test]
+    fn repeating_a_corner_does_not_bypass_orientation_refusal() {
+        let points = [[0., 0., 0.], [1., 0., 0.]];
+        assert_eq!(orient(&points, &mut [[0, 1, 0]]), Err(Refusal::Invalid));
     }
 
     #[test]
