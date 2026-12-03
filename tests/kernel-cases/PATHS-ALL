@@ -2,11 +2,11 @@
 # (scripts/ci/kernel_rig_plan.py). One git pathspec glob a line, relative to the repository root:
 # `*` stays within a folder, `**` crosses folders. Each area's own sources are in <area>/PATHS.
 #
-# The kernel: solidcore's wrapper and the schema 4 record bridge.
-crates/smlib/**
 # The kernel itself, vendored in this repository (SolidCore): a change to its source reruns every
 # area, as a solidcore pin change did before it was vendored (#13153).
 solidcore/**
+# The kernel: solidcore's wrapper and the schema 4 record bridge.
+crates/smlib/**
 # SolidCraft's mesher and its plan evaluator, moved into it (RFC 0003, item 1.1; within the line
 # above, named so the move is visible here).
 solidcore/crates/solidcore-tess/src/mesher/**
