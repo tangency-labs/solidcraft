@@ -6035,34 +6035,31 @@ mod drafts {
 
     /// #18252: the report's other two parts, a Ø20 x 50 cylinder and a 20 x 20 x 50 block about
     /// the Z axis, each with the notch r 1.2 about (0, 10) from z = 40 up through its rim (on
-    /// the block, through its +Y top edge: half the disc), drafted 3 degrees about z = 0, the
-    /// cylinder's side and the block's four sides; and the frustum above drafted leaning out.
-    /// Drafted by +-3 degrees the cylinder is r = 10 -+ s z and the block's section
-    /// (20 -+ 2 s z)^2, s = tan 3 degrees. Leaning in, both are 10 - 40 s = 7.904 from the axis
-    /// at the notch's floor, inside its 8.8: the notch is passed whole, and the right bodies are
-    /// the drafted cylinder, pi (100 h - 10 s h^2 + s^2 h^3 / 3) = 11951.391778173 (h = 50), and
-    /// the drafted block, a^2 h - 2 a s h^2 + (4/3) s^2 h^3 = 15216.984626593 (a = 20). Leaning
-    /// out, both are 10 + 40 s = 12.096 from it at the floor, past the notch's 11.2: the notch is
-    /// left whole inside the top, and the right bodies are the drafted cylinder,
-    /// pi (100 h + 10 s h^2 + s^2 h^3 / 3), the drafted block, a^2 h + 2 a s h^2 + (4/3) s^2 h^3,
-    /// and the frustum leaning out (k = tan(atan(0.3) - 3 degrees), its top radius
-    /// 25 - 50 k = 12.812, past 11.2 from z = 40 to 50), each less the notch's whole disc,
-    /// pi 1.44 * 10: 20138.347563289, 25653.301548989 and 58045.321477400. Each needs the local
-    /// operation to drop the notch's edges on the top and to delete or close its wall, a change
-    /// of topology it does not make. So each draft is refused naming the drafted face and the
-    /// notch's wall, whose new surfaces are proved apart near the vertex where the wall, the
-    /// side and the top met, and the part is left as it was: the cylinder less the notch's
+    /// the block, through its +Y top edge: half the disc), and the frustum above, drafted
+    /// 3 degrees about z = 0 leaning out, the cylinder's and the frustum's side and the block's
+    /// four sides (leaning in, the cylinder and the block build: the test below). Drafted by
+    /// -3 degrees the cylinder is r = 10 + s z and the block's section (20 + 2 s z)^2,
+    /// s = tan 3 degrees: both are 10 + 40 s = 12.096 from the axis at the notch's floor, past
+    /// the notch's 11.2, so the notch is left whole inside the top, and the right bodies are the
+    /// drafted cylinder, pi (100 h + 10 s h^2 + s^2 h^3 / 3), the drafted block,
+    /// a^2 h + 2 a s h^2 + (4/3) s^2 h^3, and the frustum leaning out (k = tan(atan(0.3) -
+    /// 3 degrees), its top radius 25 - 50 k = 12.812, past 11.2 from z = 40 to 50), each less
+    /// the notch's whole disc, pi 1.44 * 10: 20138.347563289, 25653.301548989 and
+    /// 58045.321477400. Each needs the local operation to close the notch's wall inside the top,
+    /// a change of topology it does not make. So each draft is refused naming the drafted face
+    /// and the notch's wall, whose new surfaces are proved apart near the vertex where the wall,
+    /// the side and the top met, and the part is left as it was: the cylinder less the notch's
     /// overlap with it, 1000 pi less 10 times the two discs' shared area; the block less the
     /// half disc, 20000 - 7.2 pi. On the cylinder and the frustum the drafted cone and the
     /// notch's cylinder are apart near their edge's end (`SideMissesFace` from the edge); on the
-    /// block the drafted plane and the top meet on a line 10 -+ 50 s from the axis, 2.62 from
+    /// block the drafted plane and the top meet on a line 10 + 50 s from the axis, 2.62 from
     /// the notch's, which its r 1.2 wall misses, and the drafted plane is apart from the wall
     /// near the vertex (`SideMissesFace` from the corner, where the local operation went on
     /// and failed at a mate: "an offset edge's extended curve is cut at neither end").
-    /// Building them is #18252's open part.
     #[test]
     #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
-    fn a_cylinders_and_a_blocks_sides_drafted_past_a_notch_in_their_rims_are_refused_naming_it() {
+    fn a_cylinders_and_a_blocks_sides_drafted_out_past_a_notch_in_their_rims_are_refused_naming_it()
+    {
         all_fixes();
         let notched = |base: crate::Body| {
             let notch = make_cylinder([0.0, 10.0, 40.0], 1.2, 10.0).unwrap();
@@ -6072,12 +6069,9 @@ mod drafts {
         };
         let cylinder = PI * 100.0 * 50.0 - 10.0 * super::discs_overlap(10.0, 1.2, 10.0);
         let block = 20000.0 - 7.2 * PI;
-        for angle in [THREE, -THREE] {
+        {
+            let angle = -THREE;
             for part in ["cylinder", "block", "frustum"] {
-                if part == "frustum" && angle == THREE {
-                    // leaning in: the test above
-                    continue;
-                }
                 let b = notched(match part {
                     "cylinder" => make_cylinder([0.0; 3], 10.0, 50.0).unwrap(),
                     "block" => make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 50.0]).unwrap(),
@@ -6130,26 +6124,19 @@ mod drafts {
         }
     }
 
-    /// #18252: the report's three parts, each with a notch r 1.2 about (0, 10) from z = 40 up
-    /// through its rim, their sides drafted 3 degrees about z = 0, leaning in, build. The
-    /// frustum r 25 at z = 0 to r 10 at z = 50 drafts to r = 25 - k z, k = tan(atan(0.3) +
-    /// 3 degrees), inside the notch's 8.8 above z = 16.2 / k = 45.25: the notch is left as a
-    /// bite in the side between z = 40 and 45.25, and the body is the drafted frustum,
-    /// pi h / 3 (25^2 + 25 r + r^2) with r = 25 - 50 k, less the integral over z of the area
-    /// the side's section, a disc of radius 25 - k z, shares with the notch's (Simpson's rule
-    /// over 40 <= z <= 16.2 / k): 44645.6729051. The cylinder r 10 drafts to r = 10 - s z and
-    /// the 20 x 20 block, all four sides drafted, to (20 - 2 s z)^2, s = tan 3 degrees: both
-    /// are 10 - 40 s = 7.904 from the axis at the notch's floor, inside 8.8, so the notch is
-    /// passed whole and the bodies are the drafted cylinder, pi (100 h - 10 s h^2 + s^2 h^3 / 3)
+    /// #18252: the report's cylinder and block, each with a notch r 1.2 about (0, 10) from
+    /// z = 40 up through its rim (on the block, through its +Y top edge), their sides drafted
+    /// 3 degrees about z = 0, leaning in, build. The cylinder r 10 drafts to r = 10 - s z and
+    /// the 20 x 20 block, all four sides drafted, to (20 - 2 s z)^2, s = tan 3 degrees: both are
+    /// 10 - 40 s = 7.904 from the axis at the notch's floor, inside the notch's 8.8, so the
+    /// drafted side passes the notch whole (every point of its wall and floor is past the side's
+    /// new surface), and the bodies are the drafted cylinder, pi (100 h - 10 s h^2 + s^2 h^3 / 3)
     /// = 11951.391778173, and the drafted block, a^2 h - 2 a s h^2 + (4/3) s^2 h^3 =
-    /// 15216.984626593 (h = 50, a = 20). The notch's edges on the top go, and its wall is cut
-    /// back to where the drafted side meets it (on the frustum) or goes (on the others).
+    /// 15216.984626593 (h = 50, a = 20). The notch comes off first and stays off; the frustum,
+    /// whose side passes only the notch's top, is the test above.
     #[test]
-    #[ignore = "#18252: the build is not there yet (each draft is refused naming the notch's wall)"]
     #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
-    fn the_reports_parts_drafted_past_a_notch_in_their_rims_build_to_their_closed_forms() {
-        // tan(atan(0.3) + 3 degrees)
-        const K: f64 = 0.358_036_955_809_613_87;
+    fn a_cylinder_and_a_block_drafted_in_past_a_notch_in_their_rims_build_to_their_closed_forms() {
         all_fixes();
         let notched = |base: crate::Body| {
             let notch = make_cylinder([0.0, 10.0, 40.0], 1.2, 10.0).unwrap();
@@ -6158,33 +6145,12 @@ mod drafts {
                 .unwrap()
         };
         let (h, a, s) = (50.0, 20.0, TAN_THREE);
-        let top = 25.0 - h * K;
-        let frustum = PI * h / 3.0 * (25.0 * 25.0 + 25.0 * top + top * top);
-        let (z0, z1, n) = (40.0, 16.2 / K, 200_000);
-        let dz = (z1 - z0) / f64::from(n);
-        let mut bite = 0.0;
-        let mut odd = false;
-        for i in 0..=n {
-            let w = if i == 0 || i == n {
-                1.0
-            } else if odd {
-                4.0
-            } else {
-                2.0
-            };
-            odd = !odd;
-            bite += w * super::discs_overlap(25.0 - K * (z0 + f64::from(i) * dz), 1.2, 10.0);
-        }
-        let bite = bite * dz / 3.0;
-        let cone = frustum - bite;
-        assert!((cone - 44645.6729051).abs() < 1e-6, "{cone}");
         let cylinder = PI * (100.0 * h - 10.0 * s * h * h + s * s * h * h * h / 3.0);
         assert!((cylinder - 11951.391778173).abs() < 1e-8, "{cylinder}");
         let block = a * a * h - 2.0 * a * s * h * h + 4.0 / 3.0 * s * s * h * h * h;
         assert!((block - 15216.984626593).abs() < 1e-8, "{block}");
-        for (part, want) in [("frustum", cone), ("cylinder", cylinder), ("block", block)] {
+        for (part, want) in [("cylinder", cylinder), ("block", block)] {
             let b = notched(match part {
-                "frustum" => make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap(),
                 "cylinder" => make_cylinder([0.0; 3], 10.0, 50.0).unwrap(),
                 _ => make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 50.0]).unwrap(),
             });
@@ -6196,7 +6162,6 @@ mod drafts {
                     side(&b, &o, 1, -10.0),
                     side(&b, &o, 1, 10.0),
                 ],
-                "frustum" => vec![face(&b, &o, |bx| bx.max().x > 24.0 && bx.max().z > 49.0)],
                 _ => vec![face(&b, &o, |bx| bx.max().x > 9.9 && bx.max().z > 49.0)],
             };
             draft(&b, &o, &faces, [0.0; 3], Z, Z, THREE).unwrap_or_else(|e| panic!("{part}: {e}"));
