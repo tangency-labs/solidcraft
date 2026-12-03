@@ -1,5 +1,5 @@
 //! The router: which kernel runs each operation (`docs/design/kernel-layer.md`), one module per
-//! family of the interface ([`modelling`], [`cell_grid`], [`exchange`], [`frames`], [`projection`], [`affine`], [`curves`], [`develop`], [`points`], [`probe`], [`query`], [`holes`], [`planar`], [`hatch`], [`mesh`], [`tube_cope`], [`shaft_spline`], [`threads`], [`dxf`], [`sections`], [`tessellate`], [`runtime`], [`profiles`]).
+//! family of the interface ([`modelling`], [`cell_grid`], [`exchange`], [`frames`], [`projection`], [`affine`], [`curves`], [`develop`], [`points`], [`probe`], [`query`], [`holes`], [`nets`], [`planar`], [`hatch`], [`mesh`], [`tube_cope`], [`shaft_spline`], [`threads`], [`dxf`], [`sections`], [`tessellate`], [`runtime`], [`profiles`]).
 //!
 //! These are the application's entry points for the operations of the kernel interface
 //! ([`OpKind`]). Each asks [`which`] kernel runs it and calls that kernel's adapter. Which kernels
@@ -14,6 +14,7 @@ pub mod developables;
 pub mod dxf;
 pub mod hatch;
 pub mod held_kernel;
+pub mod nets;
 pub mod planar;
 pub mod points;
 pub mod probe;
