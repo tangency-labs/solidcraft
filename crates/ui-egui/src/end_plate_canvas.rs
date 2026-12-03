@@ -15,10 +15,14 @@ use crate::{
 };
 use egui::{FontId, Key, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::{DocError, expr};
+use solidcraft_engine::doc::{Document, expr};
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI};
+
+/// The design's values the type's expressions read ([`Document::evaluation_values`]).
+pub type Vals = BTreeMap<String, expr::Value>;
 
 /// Holes a type may have (the engine's cap).
 const MAX_HOLES: usize = 64;
@@ -114,18 +118,26 @@ pub struct Canvas {
 /// At most this many sketch edits go back.
 const KEPT: usize = 64;
 
-/// A length in mm: a number, or an expression without parameters.
-// ponytail: an expression naming a design parameter reads as missing here, so its plate or hole
-// isn't drawn; hand the document's values in if types start using parameters.
-fn num(v: Option<&Value>) -> Option<f64> {
+/// A length in mm: a number, or an expression of the design's parameters `vals`, read as the
+/// features read it.
+fn num(v: Option<&Value>, vals: &Vals) -> Option<f64> {
     let v = match v? {
         Value::Number(n) => n.as_f64(),
-        Value::String(s) => {
-            expr::eval_with(s, &|n| Err(DocError::Expr(format!("unknown parameter `{n}`")))).and_then(|v| v.to_kind(expr::Kind::Length)).ok()
-        }
+        Value::String(s) => Document::eval_as_features(vals, s, expr::Kind::Length).ok(),
         _ => None,
     }?;
     v.is_finite().then_some(v)
+}
+
+/// Whether the sketch may write over `v`: a number, or an expression of no parameters
+/// (`"40 mm"`). One naming a parameter is the user's, changed in the properties only.
+fn plain(v: &Value) -> bool {
+    num(Some(v), &Vals::new()).is_some()
+}
+
+/// Why a drag or a typed dimension leaves a field alone.
+fn driven() -> String {
+    tr!("error.end_plate_dim_expression").into()
 }
 
 /// The params block of the plate being edited: the face plate's only while there is one.
@@ -142,10 +154,11 @@ struct Plate {
     corner: f64,
 }
 
-fn plate(params: &Value, face: bool) -> Option<Plate> {
+fn plate(params: &Value, face: bool, vals: &Vals) -> Option<Plate> {
     let p = params.get(plate_key(params, face))?;
-    let corner = num(p.pointer("/chamfer/corner")).unwrap_or(0.0).max(0.0);
-    Some(Plate { x0: num(p.get("x0"))?, x1: num(p.get("x1"))?, y0: num(p.get("y0"))?, y1: num(p.get("y1"))?, corner })
+    let n = |key: &str| num(p.get(key), vals);
+    let corner = num(p.pointer("/chamfer/corner"), vals).unwrap_or(0.0).max(0.0);
+    Some(Plate { x0: n("x0")?, x1: n("x1")?, y0: n("y0")?, y1: n("y1")?, corner })
 }
 
 /// The plate's outline with its corners chamfered (the prototype's `octo`).
@@ -159,14 +172,16 @@ fn outline(p: &Plate) -> Vec<[f64; 2]> {
     }
 }
 
-/// The plate's hole radius and slot length (centre to centre), mm: the end plate's hole is the
-/// bolt's + 2 unless given, the face plate's its own (else the same), each with its own slot.
-fn hole_size(params: &Value, face: bool) -> (f64, f64) {
+/// The plate's hole radius and slot length (centre to centre), mm, as the engine sizes them: the
+/// end plate's hole is the bolt's + 2 unless given, the face plate's its own, else the end
+/// plate's; each with its own slot.
+fn hole_size(params: &Value, face: bool, vals: &Vals) -> (f64, f64) {
     let key = plate_key(params, face);
-    let bolt = num(params.get("bolt")).unwrap_or(16.0);
-    let d = num(params.get(key).and_then(|p| p.get("hole"))).unwrap_or(bolt + 2.0);
+    let bolt = num(params.get("bolt"), vals).unwrap_or(16.0);
+    let end = num(params.pointer("/plate/hole"), vals).unwrap_or(bolt + 2.0);
+    let d = if key == "face_plate" { num(params.pointer("/face_plate/hole"), vals).unwrap_or(end) } else { end };
     let slot = if key == "face_plate" { params.pointer("/face_plate/slot") } else { params.get("slot") };
-    ((d / 2.0).max(0.0), num(slot).unwrap_or(0.0).max(0.0))
+    ((d / 2.0).max(0.0), num(slot, vals).unwrap_or(0.0).max(0.0))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -177,10 +192,10 @@ struct Hole {
 }
 
 /// The type's holes, shared by both plates; one that doesn't read is none, so numbers stay.
-fn holes(params: &Value) -> Vec<Option<Hole>> {
+fn holes(params: &Value, vals: &Vals) -> Vec<Option<Hole>> {
     let all = params.get("holes").and_then(Value::as_array).into_iter().flatten().take(MAX_HOLES);
-    all.map(|h| Some(Hole { x: num(h.get("x"))?, y: num(h.get("y"))?, vertical: h.get("vertical").and_then(Value::as_bool).unwrap_or(false) }))
-        .collect()
+    let vertical = |h: &Value| h.get("vertical").and_then(Value::as_bool).unwrap_or(false);
+    all.map(|h| Some(Hole { x: num(h.get("x"), vals)?, y: num(h.get("y"), vals)?, vertical: vertical(h) })).collect()
 }
 
 /// The slot direction Slot Direction shows: the holes' (they all turn together), or `fallback`
@@ -243,8 +258,8 @@ fn hole_key(key: &str) -> Option<(usize, bool)> {
 /// `x0`, `x1`, `y0`, `y1`, the corner chamfer `cor` (when there is one), and each hole's
 /// position `hN.x` / `hN.y` from the nearest section edge its centre lines meet, else from the
 /// nearest plate edge, and `hN.nx` / `hN.ny` to the nearest other hole across and up or down.
-pub fn dims(params: &Value, face: bool, section: &[Vec<[f64; 2]>]) -> Vec<Dim> {
-    let Some(p) = plate(params, face) else { return Vec::new() };
+pub fn dims(params: &Value, face: bool, section: &[Vec<[f64; 2]>], vals: &Vals) -> Vec<Dim> {
+    let Some(p) = plate(params, face, vals) else { return Vec::new() };
     let d = |key: &str, value: f64, from: [f64; 2], to: [f64; 2]| Dim { key: key.into(), value, from, to };
     let mut out = vec![d("w", p.x1 - p.x0, [p.x0, p.y0], [p.x1, p.y0]), d("h", p.y1 - p.y0, [p.x0, p.y0], [p.x0, p.y1])];
     if let Some((lo, hi)) = bounds(section.iter().flatten().copied()) {
@@ -258,7 +273,7 @@ pub fn dims(params: &Value, face: bool, section: &[Vec<[f64; 2]>]) -> Vec<Dim> {
         out.push(d("cor", p.corner, [p.x0 + c, p.y0], [p.x0, p.y0 + c]));
     }
     let nearer = |at: f64, a: f64, b: f64| if (at - a).abs() <= (b - at).abs() { a } else { b };
-    let all = holes(params);
+    let all = holes(params, vals);
     for (n, h) in all.iter().enumerate() {
         let Some(h) = h else { continue };
         let ex = nearest_edge(section, true, h.x, h.y).unwrap_or_else(|| nearer(h.x, p.x0, p.x1));
@@ -293,8 +308,8 @@ fn crosses(section: &[Vec<[f64; 2]>], a: [f64; 2], b: [f64; 2]) -> bool {
 /// Set dimension `dim` to `value` (mm): `w` moves the right edge, `h` the bottom one (the top
 /// stays, as in the prototype), `x0`… the plate edge it names, `cor` sets the corner chamfer and
 /// a hole's moves that hole. A plate left under 1 mm, or a value out of range, is refused and
-/// the parameters stay as they were.
-pub fn apply_dim(params: &mut Value, face: bool, dim: &Dim, value: f64) -> Result<(), String> {
+/// the parameters stay as they were; so is one on a field an expression of parameters drives.
+pub fn apply_dim(params: &mut Value, face: bool, dim: &Dim, value: f64, vals: &Vals) -> Result<(), String> {
     let hole = hole_key(&dim.key);
     if !value.is_finite() || value.abs() > 1e6 {
         return Err(tr!("error.end_plate_dim_large").into());
@@ -305,26 +320,35 @@ pub fn apply_dim(params: &mut Value, face: bool, dim: &Dim, value: f64) -> Resul
     if (hole.is_some() || dim.key == "cor") && value < 0.0 {
         return Err(tr!("error.end_plate_dim_negative").into());
     }
-    let Some(p) = plate(params, face) else { return Err(tr!("error.end_plate_dim_positive").into()) };
+    let Some(p) = plate(params, face, vals) else { return Err(tr!("error.end_plate_dim_positive").into()) };
     let d = value - dim.value;
     let key = plate_key(params, face);
     let mut out = params.clone();
-    match (dim.key.as_str(), hole) {
+    let written = match (dim.key.as_str(), hole) {
         ("w", _) => put(&mut out, &format!("/{key}/x1"), p.x1 + d),
         ("h", _) => put(&mut out, &format!("/{key}/y0"), p.y0 - d),
         ("x0", _) => put(&mut out, &format!("/{key}/x0"), p.x0 - d),
         ("x1", _) => put(&mut out, &format!("/{key}/x1"), p.x1 + d),
         ("y0", _) => put(&mut out, &format!("/{key}/y0"), p.y0 - d),
         ("y1", _) => put(&mut out, &format!("/{key}/y1"), p.y1 + d),
-        ("cor", _) => set_field(&mut out, face, "corner", json!(mm(value))),
+        ("cor", _) => {
+            let free = out.pointer(&format!("/{key}/chamfer/corner")).is_none_or(plain);
+            if free {
+                set_field(&mut out, face, "corner", json!(mm(value)));
+            }
+            free
+        }
         (_, Some((i, y))) => {
             let axis = usize::from(y);
             let away = if dim.to[axis] < dim.from[axis] { -1.0 } else { 1.0 };
-            put(&mut out, &format!("/holes/{i}/{}", if y { "y" } else { "x" }), dim.from[axis] + away * value);
+            put(&mut out, &format!("/holes/{i}/{}", if y { "y" } else { "x" }), dim.from[axis] + away * value)
         }
         _ => return Err(tr!("error.end_plate_dim_large").into()),
+    };
+    if !written {
+        return Err(driven());
     }
-    if plate(&out, face).is_none_or(|q| q.x1 - q.x0 < 1.0 || q.y1 - q.y0 < 1.0) {
+    if plate(&out, face, vals).is_none_or(|q| q.x1 - q.x0 < 1.0 || q.y1 - q.y0 < 1.0) {
         return Err(tr!("error.end_plate_dim_positive").into());
     }
     *params = out;
@@ -358,13 +382,13 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 
 /// What `at` (screen) is on: a dimension's value, then a hole (the last drawn first), then a
 /// plate edge.
-pub fn hit(params: &Value, face: bool, view: &View, dims: &[Dim], at: Pos2) -> Option<Hit> {
+pub fn hit(params: &Value, face: bool, view: &View, dims: &[Dim], at: Pos2, vals: &Vals) -> Option<Hit> {
     if let Some(d) = dims.iter().find(|d| label_rect(d, view).contains(at)) {
         return Some(Hit::Dim(d.key.clone()));
     }
-    let (r, slot) = hole_size(params, face);
+    let (r, slot) = hole_size(params, face, vals);
     let reach = (r as f32 * view.scale).max(6.0) + 3.0;
-    for (i, h) in holes(params).iter().enumerate().rev() {
+    for (i, h) in holes(params, vals).iter().enumerate().rev() {
         if let Some(h) = h {
             let [a, b] = slot_ends(h, slot);
             if seg_dist(at, view.screen(a), view.screen(b)) < reach {
@@ -372,7 +396,7 @@ pub fn hit(params: &Value, face: bool, view: &View, dims: &[Dim], at: Pos2) -> O
             }
         }
     }
-    let p = plate(params, face)?;
+    let p = plate(params, face, vals)?;
     let (lo, hi) = (view.screen([p.x0, p.y0]), view.screen([p.x1, p.y1]));
     let in_y = at.y > hi.y - EDGE_TOL && at.y < lo.y + EDGE_TOL;
     let in_x = at.x > lo.x - EDGE_TOL && at.x < hi.x + EDGE_TOL;
@@ -380,20 +404,36 @@ pub fn hit(params: &Value, face: bool, view: &View, dims: &[Dim], at: Pos2) -> O
     sides.into_iter().find(|(inside, d, _)| *inside && d.abs() < EDGE_TOL).map(|(.., s)| Hit::Edge(s))
 }
 
+/// Whether a drag of `hit` would move a field an expression of parameters drives.
+fn drives_expression(params: &Value, face: bool, hit: &Hit) -> bool {
+    let key = plate_key(params, face);
+    let fields = match hit {
+        Hit::Hole(i) => vec![format!("/holes/{i}/x"), format!("/holes/{i}/y")],
+        Hit::Edge(Side::X0) => vec![format!("/{key}/x0")],
+        Hit::Edge(Side::X1) => vec![format!("/{key}/x1")],
+        Hit::Edge(Side::Y0) => vec![format!("/{key}/y0")],
+        Hit::Edge(Side::Y1) => vec![format!("/{key}/y1")],
+        Hit::Dim(_) => Vec::new(),
+    };
+    fields.iter().any(|ptr| params.pointer(ptr).is_some_and(|v| !plain(v)))
+}
+
 /// Move what a drag holds to `at` (plate mm), snapped to whole mm. An edge keeps the plate
-/// [`MIN_SIDE`] wide.
-fn drag_to(work: &mut Value, face: bool, hit: &Hit, at: [f64; 2]) {
+/// [`MIN_SIDE`] wide. An expression of parameters is never written over.
+fn drag_to(work: &mut Value, face: bool, hit: &Hit, at: [f64; 2], vals: &Vals) {
     let at = [at[0].round(), at[1].round()];
     if !at.iter().all(|v| v.is_finite() && v.abs() <= 1e6) {
         return;
     }
     match hit {
         Hit::Hole(i) => {
-            put(work, &format!("/holes/{i}/x"), at[0]);
-            put(work, &format!("/holes/{i}/y"), at[1]);
+            if !drives_expression(work, face, hit) {
+                put(work, &format!("/holes/{i}/x"), at[0]);
+                put(work, &format!("/holes/{i}/y"), at[1]);
+            }
         }
         Hit::Edge(side) => {
-            let Some(p) = plate(work, face) else { return };
+            let Some(p) = plate(work, face, vals) else { return };
             let (field, v) = match side {
                 Side::X0 => ("x0", at[0].min(p.x1 - MIN_SIDE)),
                 Side::X1 => ("x1", at[0].max(p.x0 + MIN_SIDE)),
@@ -407,10 +447,14 @@ fn drag_to(work: &mut Value, face: bool, hit: &Hit, at: [f64; 2]) {
     }
 }
 
-/// Write `x` mm at `ptr`, where there is a value already.
-fn put(v: &mut Value, ptr: &str, x: f64) {
-    if let Some(slot) = v.pointer_mut(ptr) {
-        *slot = json!(mm(x));
+/// Write `x` mm at `ptr`, where there is a value already and it is [`plain`]: whether it did.
+fn put(v: &mut Value, ptr: &str, x: f64) -> bool {
+    match v.pointer_mut(ptr) {
+        Some(slot) if plain(slot) => {
+            *slot = json!(mm(x));
+            true
+        }
+        _ => false,
     }
 }
 
@@ -512,12 +556,12 @@ pub fn claim_keys(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// The camera that fits both plates and the section into `rect`, with room for dimensions.
-fn fitted(rect: Rect, params: &Value, section: &[Vec<[f64; 2]>]) -> Camera {
+fn fitted(rect: Rect, params: &Value, section: &[Vec<[f64; 2]>], vals: &Vals) -> Camera {
     let mut cam = Camera::default();
     cam.set_view(solidcraft_viewport::StandardView::Top);
     cam.fov = 0.0;
     cam.up = solidcraft_viewport::UpAxis::Z;
-    let plates = [plate(params, false), plate(params, true)].into_iter().flatten().flat_map(|p| [[p.x0, p.y0], [p.x1, p.y1]]);
+    let plates = [plate(params, false, vals), plate(params, true, vals)].into_iter().flatten().flat_map(|p| [[p.x0, p.y0], [p.x1, p.y1]]);
     let (lo, hi) = bounds(section.iter().flatten().copied().chain(plates)).unwrap_or(([-100.0; 2], [100.0; 2]));
     let room = |side: f32| f64::from((side - 3.5 * OFF).max(20.0));
     let scale = (room(rect.width()) / (hi[0] - lo[0]).max(1.0)).min(room(rect.height()) / (hi[1] - lo[1]).max(1.0));
@@ -579,28 +623,36 @@ fn paint_dim(painter: &egui::Painter, view: &View, d: &Dim, ink: egui::Color32, 
 }
 
 /// Draw the sketch of `params` (the plate `face`), the hole `sel` and its dimensions picked out.
-fn paint(painter: &egui::Painter, view: &View, params: &Value, face: bool, section: &[Vec<[f64; 2]>], shown: &[Dim], sel: Option<usize>) {
+/// The parameters drawn: `params`, the plate `face`, read with the design's `vals`.
+struct Drawn<'a> {
+    params: &'a Value,
+    face: bool,
+    vals: &'a Vals,
+}
+
+fn paint(painter: &egui::Painter, view: &View, drawn: &Drawn, section: &[Vec<[f64; 2]>], shown: &[Dim], sel: Option<usize>) {
+    let Drawn { params, face, vals } = *drawn;
     let t = Tokens::get();
     let screen = |pts: Vec<[f64; 2]>| pts.into_iter().map(|q| view.screen(q)).collect::<Vec<_>>();
-    let all = holes(params);
+    let all = holes(params, vals);
     // The other plate under this one: its outline dashed, its holes dotted at its own size.
     if params.get("face_plate").is_some()
-        && let Some(o) = plate(params, !face)
+        && let Some(o) = plate(params, !face, vals)
     {
         painter.extend(Shape::dashed_line(&closed(screen(outline(&o))), Stroke::new(1.2, t.accent), 7.0, 4.0));
-        let (r, slot) = hole_size(params, !face);
+        let (r, slot) = hole_size(params, !face, vals);
         for h in all.iter().flatten() {
             painter.extend(Shape::dashed_line(&closed(screen(slot_outline(h, r, slot))), Stroke::new(1.2, t.text_dim), 2.0, 3.0));
         }
     }
-    if let Some(p) = plate(params, face) {
+    if let Some(p) = plate(params, face, vals) {
         let fill = t.accent.gamma_multiply(if face { 0.1 } else { 0.2 });
         painter.add(Shape::convex_polygon(screen(outline(&p)), fill, Stroke::new(1.5, t.accent)));
     }
     for l in section {
         painter.extend(Shape::dashed_line(&closed(screen(l.clone())), Stroke::new(1.5, t.sketch_construction), 6.0, 3.0));
     }
-    let (r, slot) = hole_size(params, face);
+    let (r, slot) = hole_size(params, face, vals);
     for (i, h) in all.iter().enumerate() {
         let Some(h) = h else { continue };
         let on = sel == Some(i);
@@ -625,6 +677,7 @@ fn paint(painter: &egui::Painter, view: &View, params: &Value, face: bool, secti
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     let t = Tokens::get();
     let section = section(k.inspect.as_ref());
+    let vals = app.session.doc.evaluation_values();
     let mut tool = usize::from(k.canvas.hole_tool);
     segmented(ui, &mut tool, &[tr!(app, "ui.select"), tr!(app, "ui.hole")], Default::default());
     k.canvas.hole_tool = tool == 1;
@@ -643,23 +696,29 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     for key in std::mem::take(&mut k.canvas.keys) {
         act(k, key);
     }
-    let count = holes(&k.params).len();
+    let count = holes(&k.params, &vals).len();
     k.canvas.sel = k.canvas.sel.filter(|&i| i < count);
     let shown = |params: &Value, face: bool, sel: Option<usize>| -> Vec<Dim> {
-        dims(params, face, &section).into_iter().filter(|d| hole_key(&d.key).is_none_or(|(i, _)| Some(i) == sel)).collect()
+        dims(params, face, &section, &vals).into_iter().filter(|d| hole_key(&d.key).is_none_or(|(i, _)| Some(i) == sel)).collect()
     };
-    let mut cam = k.canvas.cam.unwrap_or_else(|| fitted(rect, &k.params, &section));
+    let mut cam = k.canvas.cam.unwrap_or_else(|| fitted(rect, &k.params, &section, &vals));
     let mut view = View::of(&cam, rect);
     let before = shown(&k.params, k.face, k.canvas.sel);
     // A drag on a hole or an edge is the sketch's; any other goes to the navigation.
     if response.drag_started_by(PointerButton::Primary)
         && let Some(at) = ui.input(|i| i.pointer.press_origin())
-        && let Some(h @ (Hit::Hole(_) | Hit::Edge(_))) = hit(&k.params, k.face, &view, &before, at)
+        && let Some(h @ (Hit::Hole(_) | Hit::Edge(_))) = hit(&k.params, k.face, &view, &before, at, &vals)
     {
         if let Hit::Hole(i) = h {
             k.canvas.sel = Some(i);
         }
-        k.canvas.drag = Some((h, k.params.clone()));
+        // A field an expression of parameters drives stays as it is, and the sketch says why.
+        if drives_expression(&k.params, k.face, &h) {
+            k.canvas.error = Some(driven());
+        } else {
+            k.canvas.error = None;
+            k.canvas.drag = Some((h, k.params.clone()));
+        }
     }
     if k.canvas.drag.is_none() {
         navigate(app, ui, rect, &response, &mut cam);
@@ -670,7 +729,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     if let (Some((h, work)), Some(at)) = (&mut k.canvas.drag, pointer)
         && response.dragged()
     {
-        drag_to(work, k.face, h, view.plate(at));
+        drag_to(work, k.face, h, view.plate(at), &vals);
     }
     if !response.dragged()
         && let Some((_, work)) = k.canvas.drag.take()
@@ -682,7 +741,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
         && let Some(at) = pointer
     {
         k.canvas.error = None;
-        match hit(&k.params, k.face, &view, &before, at) {
+        match hit(&k.params, k.face, &view, &before, at, &vals) {
             Some(Hit::Dim(key)) => {
                 let value = before.iter().find(|d| d.key == key).map_or(0.0, |d| d.value);
                 k.canvas.edit = Some((key, fmt(value), false));
@@ -704,14 +763,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     let dims_now = shown(drawn, k.face, k.canvas.sel);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_sm, t.control_fill);
-    paint(&painter, &view, drawn, k.face, &section, &dims_now, k.canvas.sel);
+    paint(&painter, &view, &Drawn { params: drawn, face: k.face, vals: &vals }, &section, &dims_now, k.canvas.sel);
     if k.canvas.hole_tool
         && k.canvas.drag.is_none()
         && let Some(at) = response.hover_pos()
     {
         let [x, y] = view.plate(at);
         let ghost = Hole { x: x.round(), y: y.round(), vertical: vertical(&k.params, k.canvas.vertical) };
-        let (r, slot) = hole_size(&k.params, k.face);
+        let (r, slot) = hole_size(&k.params, k.face, &vals);
         let pts = closed(slot_outline(&ghost, r, slot).into_iter().map(|q| view.screen(q)).collect());
         painter.extend(Shape::dashed_line(&pts, Stroke::new(1.2, t.accent), 4.0, 3.0));
     }
@@ -736,7 +795,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
             if !escape {
                 let mut p = k.params.clone();
                 let applied =
-                    app.session.doc.eval(&text, expr::Kind::Length).map_err(|e| e.to_string()).and_then(|v| apply_dim(&mut p, k.face, d, v));
+                    app.session.doc.eval(&text, expr::Kind::Length).map_err(|e| e.to_string()).and_then(|v| apply_dim(&mut p, k.face, d, v, &vals));
                 k.canvas.error = applied.err();
                 commit(k, p, k.face);
             }

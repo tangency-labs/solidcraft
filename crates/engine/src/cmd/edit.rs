@@ -1942,6 +1942,16 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_source(&f.kind, &nf.kind, cmd)?;
+    // An Endplate Connector's mark, variant and ends are checked against the other types and the
+    // model by its command, so only a redefine changes them.
+    if let (
+        FeatureKind::FrameEndPlate { mark, variant, ends, .. },
+        FeatureKind::FrameEndPlate { mark: new_mark, variant: new_variant, ends: new_ends, .. },
+    ) = (&f.kind, &nf.kind)
+        && (mark != new_mark || variant != new_variant || ends != new_ends)
+    {
+        return Err(bad(cmd, "an Endplate Connector's mark, variant and ends change with timeline.redefine"));
+    }
     // A modelled thread of a design saved before modelled threads set their face to the thread's
     // size keeps its face as drawn until it is edited: an edit that changes the Thread or the
     // tapped Hole makes it as one made now, at the thread's size. No edit sets the mark.

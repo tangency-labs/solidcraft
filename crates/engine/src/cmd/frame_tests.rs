@@ -11301,8 +11301,6 @@ fn inspect_lists_section_and_checks() {
     let checks = r["checks"].as_array().unwrap();
     assert!(checks.iter().any(|c| c["level"] == "warn" && c["text"].as_str().unwrap().contains("edge")), "{checks:?}");
     assert_eq!(checks.last().unwrap()["text"], "These checks are placeholders; the standards rules come later");
-    let e = s.execute("frame.end_plate.inspect", &json!({"feature": id, "plate": "face"})).unwrap_err().to_string();
-    assert!(e.contains("EP-1 has no face plate"), "{e}");
     let e = s.execute("frame.end_plate.inspect", &json!({"feature": "Post member"})).unwrap_err().to_string();
     assert!(e.contains("not an Endplate Connector"), "{e}");
     // An L of tubes mitred at (600, 0): the member along x ends in a 45° cut about the profile's y.
@@ -11351,6 +11349,89 @@ fn end_plate_redefine_never_reuses_a_removed_ends_number() {
     assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2"]);
     redefine(&mut s, json!([top, bottom, top2]));
     assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2", "EP-1.4"]);
+}
+
+/// The mark of Endplate Connector `id`.
+fn end_plate_mark(s: &Session, id: u64) -> String {
+    match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::FrameEndPlate { mark, .. } => mark.clone(),
+        k => panic!("{k:?}"),
+    }
+}
+
+#[test]
+fn a_pasted_end_plate_takes_the_next_mark_and_can_be_redefined() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top], "name": "Plates"}))["feature"].clone();
+    run(&mut s, "timeline.copy", json!({"features": [id]}));
+    let copy = run(&mut s, "timeline.paste", json!({}))["pasted"][0]["id"].as_u64().unwrap();
+    // Picked now: the plates have cut the post back, so its faces are numbered afresh.
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    assert_eq!((end_plate_mark(&s, id.as_u64().unwrap()), end_plate_mark(&s, copy)), ("EP-1".to_string(), "EP-2".to_string()));
+    // Redefined with its own mark, as the editor once sent it: the copy's mark is its own.
+    let params = json!({"faces": [bottom], "mark": end_plate_mark(&s, copy)});
+    run(&mut s, "timeline.redefine", json!({"feature": copy, "command": "frame.end_plate", "params": params}));
+    assert_eq!(end_plate_mark(&s, copy), "EP-2");
+}
+
+#[test]
+fn a_cloned_end_plate_takes_the_next_mark() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Post path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 300]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Post path", "name": "Post member", "body_name": "Post", "profile": tube()}));
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top]}));
+    let new = run(&mut s, "component.paste_new", json!({"component": part, "translate": [100, 0, 0]}))["component"].as_u64().unwrap();
+    let marks: Vec<(u64, String)> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::FrameEndPlate { mark, .. } => Some((f.component, mark.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(marks, [(part, "EP-1".to_string()), (new, "EP-2".to_string())]);
+}
+
+#[test]
+fn end_plate_timeline_edit_leaves_mark_variant_and_ends_to_redefine() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top]}))["feature"].clone();
+    for set in [json!({"mark": "EP-9"}), json!({"ends": []})] {
+        let before = s.doc.to_json();
+        let e = s.execute("timeline.edit", &json!({"feature": id, "set": set})).unwrap_err().to_string();
+        assert!(e.contains("timeline.redefine"), "{set}: {e}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"plate.thickness": "12 mm"}}));
+}
+
+#[test]
+fn an_end_plate_on_a_coped_ends_set_back_face_is_refused() {
+    // v's coped bottom end sits on h's flat at y = 20, its slivers reaching down to y = 14 in h's
+    // radii: the flat is set back from the member's end, so no plate goes there. v's plain top
+    // end takes one.
+    let mut s = coped_or_not(true, true);
+    let st = s.model.state();
+    let v = st.body("V").unwrap();
+    let on = solidcraft_doc::appearance::faces_within(v, solidcore_record::Vec3::new(218.5, 20.0, 0.0), 1e-6);
+    let index = on.iter().copied().find(|i| v.body.planar_face(*i).is_some_and(|pl| pl.normal().y < -0.999));
+    let index = index.unwrap_or_else(|| panic!("no flat face at the coped end: {on:?}"));
+    let step = json!({"body": "V", "index": index, "face": [218.5, 20.0, 0.0]});
+    let before = s.doc.to_json();
+    let e = s.execute("frame.end_plate", &json!({"faces": [step]})).unwrap_err().to_string();
+    assert!(e.contains("not an end of the member"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    let top = face_pick(&s, "V", [218.5, 100.0, 0.0], [0.0, 1.0, 0.0]);
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top]}));
+    assert_eq!(r["left_out"], json!([]), "{r}");
 }
 
 #[test]

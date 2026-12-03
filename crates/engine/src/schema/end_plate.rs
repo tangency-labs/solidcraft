@@ -137,21 +137,10 @@ pub struct EndPlateResult {
     pub left_out: Vec<LeftOut>,
 }
 
-/// Which plate the editor shows.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PlateSide {
-    #[default]
-    End,
-    Face,
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InspectParams {
     pub feature: FeatureRef,
-    #[serde(default)]
-    pub plate: PlateSide,
 }
 
 /// One end of the type: its number and the end plate's body (none while the end is skipped).

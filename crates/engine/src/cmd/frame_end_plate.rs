@@ -3,7 +3,7 @@ use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::end_cap::Direction;
 use crate::schema::end_plate::{
-    ChamfersParams, EndPlateParams, EndPlateResult, InspectCheck, InspectEnd, InspectFit, InspectParams, InspectResult, LeftOut, PlateSide,
+    ChamfersParams, EndPlateParams, EndPlateResult, InspectCheck, InspectEnd, InspectFit, InspectParams, InspectResult, LeftOut,
 };
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -30,7 +30,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&INSPECT_CONTRACT)
         .output(output_schema_for::<InspectResult>)
-        .params("feature: id|name of an Endplate Connector; plate?: end|face (the plate the editor shows; face needs a face plate) → mark, variant (the profile and cut it fits), section: the profile's section on the end face in plate mm (outline first, then holes; from the first end that resolves), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text}], fitting: [{body, index, point}] (member end faces, as the design is now, that would fit and no Endplate Connector has yet; at most 256)"),
+        .params("feature: id|name of an Endplate Connector → mark, variant (the profile and cut it fits), section: the profile's section on the end face in plate mm (outline first, then holes; from the first end that resolves), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text}], fitting: [{body, index, point}] (member end faces, as the design is now, that would fit and no Endplate Connector has yet; at most 256)"),
 ];
 
 /// The highest end number a pick may give.
@@ -151,7 +151,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         Some(mark) if mark.chars().count() > 64 => return Err(bad(cmd, "the mark can be at most 64 characters")),
         Some(mark) if marks.iter().any(|m| m == mark) => return Err(bad(cmd, format!("another Endplate Connector is already {mark}"))),
         Some(mark) => mark.to_string(),
-        None => (1..).map(|n| format!("EP-{n}")).find(|m| !marks.contains(m)).unwrap_or_default(),
+        None => end_plate::next_mark(&s.doc),
     };
     let taken = taken_ends(s);
     let vals = s.doc.evaluation_values();
@@ -323,15 +323,12 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.end_plate.inspect";
-    let args: InspectParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    serde_json::from_value::<InspectParams>(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "no such feature"))?;
     let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, .. } = &f.kind else {
         return Err(bad(cmd, format!("{} is not an Endplate Connector", f.name)));
     };
-    if matches!(args.plate, PlateSide::Face) && face.is_none() {
-        return Err(bad(cmd, format!("{mark} has no face plate")));
-    }
     let doc_err = |e: solidcraft_doc::DocError| bad(cmd, e.to_string());
     let vals = s.doc.evaluation_values();
     let ep = end_plate::nums(&vals, plate, bolt, slot).map_err(doc_err)?;

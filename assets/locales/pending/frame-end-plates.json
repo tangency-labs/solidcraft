@@ -31,7 +31,8 @@
     "ui.end_plate.canvas_hint": "Drag holes and plate edges, click a dimension to type it. H: Hole tool on and off, R turns the slots, F switches plate, Del deletes the hole",
     "error.end_plate_dim_positive": "That dimension must be more than 0",
     "error.end_plate_dim_negative": "That dimension can't be negative",
-    "error.end_plate_dim_large": "That dimension is too large"
+    "error.end_plate_dim_large": "That dimension is too large",
+    "error.end_plate_dim_expression": "That dimension is driven by an expression: edit it in the properties"
   },
   "ja": {
     "cmd.frame.end_plate": "エンドプレート接合",
@@ -65,7 +66,8 @@
     "ui.end_plate.canvas_hint": "穴とプレートの辺をドラッグし、寸法をクリックして値を入力します。H: 穴ツールのオン/オフ、R: 長穴の向きを切替、F: プレートを切替、Del: 穴を削除",
     "error.end_plate_dim_positive": "その寸法は0より大きくしてください",
     "error.end_plate_dim_negative": "その寸法は負にできません",
-    "error.end_plate_dim_large": "その寸法は大きすぎます"
+    "error.end_plate_dim_large": "その寸法は大きすぎます",
+    "error.end_plate_dim_expression": "その寸法は式で決まっています。プロパティで編集してください"
   },
   "zh": {
     "cmd.frame.end_plate": "端板连接",
@@ -99,7 +101,8 @@
     "ui.end_plate.canvas_hint": "拖动孔和板边，单击尺寸以输入数值。H：开关孔工具，R：旋转槽孔，F：切换板，Del：删除孔",
     "error.end_plate_dim_positive": "该尺寸必须大于 0",
     "error.end_plate_dim_negative": "该尺寸不能为负",
-    "error.end_plate_dim_large": "该尺寸过大"
+    "error.end_plate_dim_large": "该尺寸过大",
+    "error.end_plate_dim_expression": "该尺寸由表达式驱动：请在属性中编辑"
   },
   "de": {
     "cmd.frame.end_plate": "Kopfplattenanschluss",
@@ -133,7 +136,8 @@
     "ui.end_plate.canvas_hint": "Bohrungen und Plattenkanten ziehen, auf ein Maß klicken, um es einzugeben. H schaltet das Bohrungswerkzeug ein und aus, R dreht die Langlöcher, F wechselt die Platte, Entf löscht die Bohrung",
     "error.end_plate_dim_positive": "Dieses Maß muss größer als 0 sein",
     "error.end_plate_dim_negative": "Dieses Maß darf nicht negativ sein",
-    "error.end_plate_dim_large": "Dieses Maß ist zu groß"
+    "error.end_plate_dim_large": "Dieses Maß ist zu groß",
+    "error.end_plate_dim_expression": "Dieses Maß wird von einem Ausdruck bestimmt: Bearbeiten Sie es in den Eigenschaften"
   },
   "ko": {
     "cmd.frame.end_plate": "엔드 플레이트 연결",
@@ -167,7 +171,8 @@
     "ui.end_plate.canvas_hint": "구멍과 플레이트 모서리를 끌고, 치수를 클릭해 값을 입력합니다. H: 구멍 도구 켜기/끄기, R: 슬롯 회전, F: 플레이트 전환, Del: 구멍 삭제",
     "error.end_plate_dim_positive": "그 치수는 0보다 커야 합니다",
     "error.end_plate_dim_negative": "그 치수는 음수일 수 없습니다",
-    "error.end_plate_dim_large": "그 치수가 너무 큽니다"
+    "error.end_plate_dim_large": "그 치수가 너무 큽니다",
+    "error.end_plate_dim_expression": "이 치수는 식으로 정해집니다. 속성에서 편집하세요"
   },
   "ar": {
     "cmd.frame.end_plate": "وصلة صفيحة طرفية",
@@ -201,7 +206,8 @@
     "ui.end_plate.canvas_hint": "اسحب الثقوب وحواف الصفيحة، وانقر على بُعد لكتابة قيمته. H تشغّل أداة الثقب وتوقفها، R تدير الشقوق، F تبدّل الصفيحة، Del تحذف الثقب",
     "error.end_plate_dim_positive": "يجب أن يكون هذا البُعد أكبر من 0",
     "error.end_plate_dim_negative": "لا يمكن أن يكون هذا البُعد سالبًا",
-    "error.end_plate_dim_large": "هذا البُعد كبير جدًا"
+    "error.end_plate_dim_large": "هذا البُعد كبير جدًا",
+    "error.end_plate_dim_expression": "هذا البُعد يحدده تعبير: عدّله في الخصائص"
   },
   "he": {
     "cmd.frame.end_plate": "חיבור לוח קצה",
@@ -235,7 +241,8 @@
     "ui.end_plate.canvas_hint": "גררו חורים וקצוות של הלוח, ולחצו על מידה כדי להקליד אותה. H מפעיל ומכבה את כלי החור, R מסובב את החריצים, F מחליף לוח, Del מוחק את החור",
     "error.end_plate_dim_positive": "המידה הזו חייבת להיות גדולה מ־0",
     "error.end_plate_dim_negative": "המידה הזו לא יכולה להיות שלילית",
-    "error.end_plate_dim_large": "המידה הזו גדולה מדי"
+    "error.end_plate_dim_large": "המידה הזו גדולה מדי",
+    "error.end_plate_dim_expression": "המידה הזו נקבעת על ידי ביטוי: ערכו אותה במאפיינים"
   },
   "vi": {
     "cmd.frame.end_plate": "Liên kết tấm đầu",
@@ -269,6 +276,7 @@
     "ui.end_plate.canvas_hint": "Kéo lỗ và cạnh tấm, nhấp vào một kích thước để nhập giá trị. H bật và tắt công cụ Lỗ, R xoay các lỗ ô van, F đổi tấm, Del xóa lỗ",
     "error.end_plate_dim_positive": "Kích thước đó phải lớn hơn 0",
     "error.end_plate_dim_negative": "Kích thước đó không được âm",
-    "error.end_plate_dim_large": "Kích thước đó quá lớn"
+    "error.end_plate_dim_large": "Kích thước đó quá lớn",
+    "error.end_plate_dim_expression": "Kích thước này do một biểu thức quyết định: hãy sửa nó trong phần thuộc tính"
   }
 }

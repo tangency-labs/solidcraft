@@ -391,10 +391,10 @@ pub fn preview(app: &SolveApp, k: &EndPlate, cmds: &mut Vec<(String, Value)>) {
 }
 
 pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
-    let FeatureKind::FrameEndPlate { mark, ends, plate, holes, bolt, slot, face, direction, .. } = kind else { return None };
+    let FeatureKind::FrameEndPlate { ends, plate, holes, bolt, slot, face, direction, .. } = kind else { return None };
     let (_, mut inputs) = start(app, "frame.end_plate")?;
+    // No mark: a redefine keeps the type's own.
     let mut params = json!({
-        "mark": mark,
         "plate": serde_json::to_value(plate).ok()?,
         "holes": serde_json::to_value(holes).ok()?,
         "bolt": bolt.to_string(),
@@ -546,5 +546,34 @@ mod tests {
         let mut p = json!({"bolt": "20 mm"});
         fill_plate(&mut p, &json!({"section": [[[-20.0, -30.0], [20.0, 30.0]]]}));
         assert_eq!(p["bolt"], "20 mm");
+    }
+
+    /// Editing a type sends no mark, so a type whose mark a pasted copy also had can still be
+    /// redefined: the redefine keeps its own.
+    #[test]
+    fn editing_an_end_plate_keeps_its_own_mark() {
+        let mut h = crate::scenario::Harness::new();
+        for (c, p) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Post path"})),
+            ("sketch.options", json!({"sketch_3d": true})),
+            ("sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 300]]})),
+            ("sketch.finish", json!({})),
+            (
+                "frame.member",
+                json!({"sketch": "Post path", "body_name": "Post", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}}),
+            ),
+        ] {
+            let r = h.call("engine.execute", json!({"command": c, "params": p}));
+            assert_eq!(r["ok"], true, "{c}: {r}");
+        }
+        let st = h.app.session.model.state();
+        let post = st.body("Post").unwrap();
+        let top = solidcraft_engine::doc::appearance::faces_within(post, solidcore_record::Vec3::new(18.5, 0.0, 300.0), 1e-6)[0];
+        let pick = json!({"face": [18.5, 0, 300], "body": "Post", "index": top});
+        let r = h.call("engine.execute", json!({"command": "frame.end_plate", "params": {"faces": [pick]}}));
+        assert_eq!(r["ok"], true, "{r}");
+        let f = h.app.session.doc.features.last().unwrap().clone();
+        let Some((Kind::EndPlate(k), ..)) = for_feature(&h.app, f.id, &f.kind) else { panic!("no editor for {}", f.name) };
+        assert!(k.params.get("mark").is_none(), "{}", k.params);
     }
 }

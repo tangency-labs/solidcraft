@@ -177,9 +177,9 @@ fn hole_loop(a: Vec2, b: Vec2, r: f64) -> Loop2 {
 /// plate's edge or each other, naming them by number from 1.
 pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
     let invalid = DocError::Invalid;
-    if [p.x0, p.x1, p.y0, p.y1, p.hole, p.slot, p.ch[0]].iter().any(|v| !v.is_finite()) || holes.iter().any(|h| !(h.x.is_finite() && h.y.is_finite()))
-    {
-        return Err(invalid("the plate's sizes and hole positions must be finite numbers".into()));
+    let sane = |v: &f64| v.is_finite() && v.abs() <= 1e6;
+    if ![p.x0, p.x1, p.y0, p.y1, p.hole, p.slot].iter().chain(&p.ch).all(sane) || !holes.iter().all(|h| sane(&h.x) && sane(&h.y)) {
+        return Err(invalid("the plate's sizes and hole positions must be finite numbers of at most 1000000 mm".into()));
     }
     let (w, h) = (p.x1 - p.x0, p.y1 - p.y0);
     if w < 1.0 || h < 1.0 {
@@ -248,7 +248,7 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
 /// The plate as a solid in plate coordinates: [`plate_region`] extruded from the face against
 /// the member (z = 0) to the outer face (z = `t`), with its edge chamfers (`ch[1]` on the
 /// outline at z = t, `ch[2]` at z = 0) and hole chamfers (`ch[3]`, `ch[4]` the same way). Refuses
-/// chamfers that are negative or add up to more than the plate's thickness.
+/// chamfers that are negative or add up to the plate's thickness or more.
 pub fn plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel::Body> {
     #[cfg(test)]
     PLATE_SOLIDS.set(PLATE_SOLIDS.get() + 1);
@@ -260,11 +260,12 @@ pub fn plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel:
     if [top, bottom, hole_top, hole_bottom].iter().any(|v| !(v.is_finite() && *v >= 0.0)) {
         return Err(invalid("Chamfers can't be negative".into()));
     }
-    if top + bottom > p.t {
-        return Err(invalid("The top and bottom edge chamfers add up to more than the plate thickness".into()));
+    // Chamfers meeting in the middle leave the plate's edge a knife edge the kernel can't make.
+    if top + bottom >= p.t - TOL {
+        return Err(invalid("The top and bottom edge chamfers add up to the plate thickness or more".into()));
     }
-    if hole_top + hole_bottom > p.t {
-        return Err(invalid("The top and bottom hole chamfers add up to more than the plate thickness".into()));
+    if hole_top + hole_bottom >= p.t - TOL {
+        return Err(invalid("The top and bottom hole chamfers add up to the plate thickness or more".into()));
     }
     let region = plate_region(p, holes)?;
     let mut bodies = solidcraft_kernel::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, p.t)?;
@@ -336,7 +337,7 @@ pub fn misfit(want: &Variant, got: &Variant) -> Option<String> {
         (Sketch { .. }, _) | (_, Sketch { .. }) => return Some("not supported yet: sketch profiles".into()),
         (Library { profile: w }, Library { profile: g }) => match (resolve(w), resolve(g)) {
             (Ok(w), Ok(g)) if w == g => {}
-            (Ok(w), Ok(g)) => return Some(format!("this end is a {}; the type is sketched on a {}", g.description(), w.description())),
+            (Ok(w), Ok(g)) => return Some(format!("this end's profile is {}; the type's is {}", g.description(), w.description())),
             (Err(e), _) | (_, Err(e)) => return Some(format!("the profile can't be worked out: {e}")),
         },
     }
@@ -445,6 +446,18 @@ pub fn end_frame(
     if n.dot(out) <= 1e-3 {
         return Err(invalid("the picked face is not an end of the member".into()));
     }
+    // Facing out but set back from the end (a notch's or a cope's step): the end's face reaches
+    // as far out as the member does.
+    let slack = 1e-3 * len.max(1.0);
+    let vertices: Vec<Vec3> =
+        (0..body.body.vertex_count()).filter_map(|i| body.body.vertex_point(i)).map(|v| crate::apply_point(&to_author, v)).collect();
+    let farthest = |on_face: bool| {
+        vertices.iter().filter(|v| !on_face || (**v - face.origin).dot(n).abs() < slack).map(|v| v.dot(out)).fold(f64::NEG_INFINITY, f64::max)
+    };
+    let member_far = farthest(false);
+    if member_far.is_finite() && !(farthest(true) >= member_far - slack) {
+        return Err(invalid("the picked face is not an end of the member".into()));
+    }
     let (tilt, tilt_axis, sign) = tilt_of(axis, n, sec.x, sec.y)?;
     if !(at.is_finite() && (-len / 2.0..=1.5 * len).contains(&at)) {
         return Err(lost());
@@ -551,6 +564,28 @@ fn cut_back(st: &ModelState, fr: &EndFrame, depth: f64) -> Result<(usize, ModelB
     Ok((i, mb.remade(crate::lineage::Traced::step(cut, &[&mb.traced(), &tool]))))
 }
 
+/// The lowest mark `EP-n` no Endplate Connector of `doc` has.
+pub fn next_mark(doc: &Document) -> String {
+    let taken = |m: &str| doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::FrameEndPlate { mark, .. } if mark == m));
+    (1u64..).map(|n| format!("EP-{n}")).find(|m| !taken(m)).unwrap_or_default()
+}
+
+/// Each Endplate Connector of `ids` (copies just pasted or cloned) whose mark another one has
+/// takes the next free mark, so every type keeps its own and the copy can be edited.
+pub fn fresh_marks(doc: &mut Document, ids: &[u64]) {
+    for &id in ids {
+        let Some(FeatureKind::FrameEndPlate { mark, .. }) = doc.feature(id).map(|f| &f.kind) else { continue };
+        let shared = doc.features.iter().any(|f| f.id != id && matches!(&f.kind, FeatureKind::FrameEndPlate { mark: m, .. } if m == mark));
+        if !shared {
+            continue;
+        }
+        let fresh = next_mark(doc);
+        if let Some(FeatureKind::FrameEndPlate { mark, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) {
+            *mark = fresh;
+        }
+    }
+}
+
 /// Builds the plates of a `FrameEndPlate` feature: each plate solid once per hand (see
 /// [`both_hands`]), then per end one placed copy (and the Inward cut). An end that is lost or no
 /// longer fits is skipped and named in `warning`; the feature fails only when every end is.
@@ -603,7 +638,8 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
             o.body == fr.body && o.plane.origin.dist(fr.plane.origin) < 1e-6 && (o.plane.normal() * f64::from(o.hand)).dot(out) > 1.0 - 1e-9
         };
         if let Some((_, other, _)) = fitted.iter().find(|(_, _, o)| same(o)) {
-            return Err(invalid(format!("an end is picked twice ({other} and {name})")));
+            skipped.push(format!("{name}: the same end as {other}"));
+            continue;
         }
         fitted.push((i, name, fr));
     }
@@ -716,11 +752,11 @@ fn plate_checks(p: &PlateNums, holes: &[HoleAt], d: f64, section: Option<&[Vec<[
     if cc > w.min(h) / 2.0 {
         out.push(line(Err, "The corner chamfer is more than half the plate's width or height"));
     }
-    if top + bottom > p.t {
-        out.push(line(Err, "The top and bottom edge chamfers add up to more than the plate thickness"));
+    if top + bottom >= p.t - TOL {
+        out.push(line(Err, "The top and bottom edge chamfers add up to the plate thickness or more"));
     }
-    if hole_top + hole_bottom > p.t {
-        out.push(line(Err, "The top and bottom hole chamfers add up to more than the plate thickness"));
+    if hole_top + hole_bottom >= p.t - TOL {
+        out.push(line(Err, "The top and bottom hole chamfers add up to the plate thickness or more"));
     }
     let r = p.hole / 2.0;
     let ends: Vec<(Vec2, Vec2)> = holes.iter().map(|h| slot_ends(h, p.slot.max(0.0))).collect();
@@ -887,7 +923,7 @@ mod tests {
         assert_eq!(
             levels_and_texts(&c),
             [
-                (CheckLevel::Err, "Face plate: The top and bottom edge chamfers add up to more than the plate thickness"),
+                (CheckLevel::Err, "Face plate: The top and bottom edge chamfers add up to the plate thickness or more"),
                 (CheckLevel::Info, "No holes yet: choose Hole and click in the sketch"),
                 (CheckLevel::Info, "These checks are placeholders; the standards rules come later"),
             ]
@@ -940,6 +976,9 @@ mod tests {
         assert!(bad(|p| p.ch[0] = 61.0));
         assert!(bad(|p| p.hole = 0.0));
         assert!(bad(|p| p.y1 = f64::NAN));
+        assert!(bad(|p| p.x1 = 2e6));
+        assert!(bad(|p| p.slot = 2e6));
+        assert!(bad(|p| p.ch[1] = 2e6));
         assert!(plate_region(&nums(0.0), &vec![at(0.0, 0.0, false); MAX_HOLES + 1]).is_err());
         // A chamfer of half the shorter side leaves a hexagon, not zero-length edges.
         let mut p = nums(0.0);
@@ -1002,10 +1041,12 @@ mod tests {
     #[test]
     fn chamfers_adding_past_the_thickness_are_refused() {
         let err = plate_solid(&square(6.0, 6.0), &[]).unwrap_err().to_string();
-        assert!(err.contains("add up to more than the plate thickness"), "{err}");
+        assert!(err.contains("add up to the plate thickness or more"), "{err}");
+        // Exactly the thickness leaves a knife edge: refused too.
+        assert!(plate_solid(&square(5.0, 5.0), &[]).is_err());
         let p = PlateNums { ch: [0.0, 0.0, 0.0, 6.0, 6.0], ..square(0.0, 0.0) };
         let err = plate_solid(&p, &[at(0.0, 0.0, false)]).unwrap_err().to_string();
-        assert!(err.contains("hole chamfers add up to more than the plate thickness"), "{err}");
+        assert!(err.contains("hole chamfers add up to the plate thickness or more"), "{err}");
         assert!(plate_solid(&PlateNums { t: f64::NAN, ..square(0.0, 0.0) }, &[]).is_err());
         assert!(plate_solid(&square(-1.0, 0.0), &[]).is_err());
     }
@@ -1369,6 +1410,35 @@ mod tests {
         model.evaluate(&doc);
         let err = model.results.iter().find(|r| r.id == fid).and_then(|r| r.error.clone()).unwrap();
         assert!(err.contains("EP-1.1 needs a longer member"), "{err}");
+    }
+
+    #[test]
+    fn an_end_listed_twice_is_skipped_and_the_others_kept() {
+        let (mut doc, st) = tube_doc();
+        let ends = vec![end_at(&doc, &st, "T", Vec3::X, 0.0, 1), end_at(&doc, &st, "T", Vec3::X, 0.0, 2), end_at(&doc, &st, "T", Vec3::X, 600.0, 3)];
+        let kind = connector(&doc, &st, ends, rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], None, crate::end_cap::Direction::Inward);
+        let fid = doc.add_feature(kind, None).unwrap();
+        let (warning, st) = run(&doc, fid);
+        let warning = warning.unwrap();
+        assert!(warning.contains("EP-1.2: the same end as EP-1.1"), "{warning}");
+        assert!(st.body("EP-1.1").is_some() && st.body("EP-1.2").is_none() && st.body("EP-1.3").is_some());
+    }
+
+    #[test]
+    fn next_mark_and_fresh_marks_keep_every_type_its_own() {
+        let (mut doc, st) = tube_doc();
+        assert_eq!(next_mark(&doc), "EP-1");
+        let ends = vec![end_at(&doc, &st, "T", Vec3::X, 0.0, 1)];
+        let kind = connector(&doc, &st, ends, rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], None, crate::end_cap::Direction::Outward);
+        let first = doc.add_feature(kind.clone(), None).unwrap();
+        let copies = [doc.add_feature(kind.clone(), None).unwrap(), doc.add_feature(kind, None).unwrap()];
+        fresh_marks(&mut doc, &copies);
+        let mark = |id: u64| match &doc.feature(id).unwrap().kind {
+            FeatureKind::FrameEndPlate { mark, .. } => mark.clone(),
+            k => panic!("{k:?}"),
+        };
+        assert_eq!([mark(first), mark(copies[0]), mark(copies[1])], ["EP-1", "EP-2", "EP-3"]);
+        assert_eq!(next_mark(&doc), "EP-4");
     }
 
     #[test]
