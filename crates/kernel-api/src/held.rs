@@ -16,6 +16,7 @@
 //! numbered as in the record the body exports, so a pick names the face the record has, should
 //! the record be made later (to store the pick, say).
 
+use serde::{Deserialize, Serialize};
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
 use solidcore_record::brep::{Curve, Surface};
 
@@ -243,6 +244,67 @@ pub enum Validity {
     Invalid(String),
 }
 
+/// What splits a body a kernel holds ([`HeldKernel::split_faces`], [`HeldKernel::split_body`],
+/// [`HeldKernel::trim_keep`]): [`crate::SplitTool`] with a tool body named the way the kernel
+/// names it, by its own face ids.
+#[derive(Clone, Copy, Debug)]
+pub enum HeldSplitTool<'a> {
+    /// A plane (unbounded).
+    Plane(crate::Plane),
+    /// The surface of face `face` (its id in [`HeldBody::topology`]) of `body`, a body the same
+    /// kernel holds, extended, as [`crate::SplitTool::Face`] says.
+    Face {
+        /// The body the face is on.
+        body: &'a dyn HeldBody,
+        /// The face, by the kernel's id.
+        face: u64,
+    },
+    /// Sketch curves (chains of segments in `plane`) swept along `along` (none: the plane's
+    /// normal), as [`crate::SplitTool::Curves`] says.
+    Curves {
+        /// The sketch plane.
+        plane: crate::Plane,
+        /// The chains of segments.
+        curves: &'a [Vec<crate::Seg2>],
+        /// The direction they are swept along.
+        along: Option<crate::Vec3>,
+    },
+    /// Curves in space, each swept along its own direction, as [`crate::SplitTool::Curves3d`]
+    /// says.
+    Curves3d {
+        /// The curves, each with its sweep direction.
+        wires: &'a [crate::SweptCurve],
+    },
+}
+
+/// How hard a kernel works to prove the geometry it builds: the design's "Certify geometry"
+/// setting. A kernel whose constructions approximate an exact definition (a blend's net, a corner
+/// patch, an offset sheet) either proves each approximation within its bound ([`Rigor::Certified`],
+/// the default) or decides it by sampling the definition, faster ([`Rigor::Fast`]), and reports
+/// the faces so built as [`Certainty::Unchecked`]. A kernel that has nothing to prove ignores it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rigor {
+    /// Sampled, not proved: several times faster where the proofs are the cost.
+    Fast,
+    /// Every approximation proved within its bound.
+    #[default]
+    Certified,
+}
+
+/// How sure a kernel is of one face's geometry: whether the bound of its approximation of the
+/// face's exact definition is proved ([`HeldBody::prove`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Certainty {
+    /// Proved within the bound it was built with (or exact, with nothing to approximate).
+    Proved,
+    /// Proved, within a looser bound than it was built with, which it now carries.
+    Checked,
+    /// Built with [`Rigor::Fast`]: its bound sampled, not proved.
+    Unchecked,
+}
+
 /// A held body in its kernel's own serialised form, for the model cache ([`HeldBody::store`]),
 /// which the router tags with the kernel's name. A build reads it back only through that kernel,
 /// and only from the same version of it; any other build replays the design's timeline.
@@ -421,8 +483,22 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The kernel's own full validity check of the body: what the router asks of a body a
-    /// feature keeps (the check at the end of a feature). `None`: the router checks the record.
-    fn check(&self) -> Option<Result<Validity, BackendError>> {
+    /// feature keeps (the check at the end of a feature). `faces`: the faces to check, by
+    /// [`HeldTopology`] id (`None`: the whole body; a kernel may check the whole body anyway).
+    /// `rigor`: the rigor the work runs at (the session's), as the kernel builds at it; the full
+    /// check runs either way, and nothing is refused for want of a proof ([`HeldBody::prove`]).
+    /// `None`: the router checks the record.
+    fn check(&self, _faces: Option<&[u64]>, _rigor: Rigor) -> Option<Result<Validity, BackendError>> {
+        None
+    }
+
+    /// Proves the faces the kernel built with [`Rigor::Fast`], `faces` of them by [`HeldTopology`]
+    /// id or every one: what an export, a check of the body on request and a feature run again
+    /// certified ask. Each face looked at, with its certainty after its proof
+    /// ([`Certainty::Proved`], [`Certainty::Checked`], or [`Certainty::Unchecked`] when it
+    /// cannot be proved: it is kept as built, never refused). Proving changes no geometry.
+    /// `None`: the kernel builds nothing it has to prove.
+    fn prove(&self, _faces: Option<&[u64]>) -> Option<Result<Vec<(u64, Certainty)>, BackendError>> {
         None
     }
 }
@@ -612,6 +688,48 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// `region` on `plane` swept along `helix`, held by this kernel, with its history over no
+    /// operands. `None`: the router runs solidcore's.
+    fn sweep_helix(
+        &self,
+        _plane: &crate::Plane,
+        _region: &crate::Region2,
+        _helix: &crate::Helix<'_>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A loft through closed planar `sections` with holes (each a region on its plane), held by
+    /// this kernel, with its history over no operands. `None`: the router runs solidcore's.
+    fn loft_regions(&self, _sections: &[(crate::Plane, crate::Region2)]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A loft from the loop `section` on `plane` to `apex` off it, guided by `rails` fitted as
+    /// `fit`, held by this kernel, with its history over no operands. `None`: the router runs
+    /// solidcore's.
+    fn loft_to_point(
+        &self,
+        _plane: &crate::Plane,
+        _section: &crate::Loop2,
+        _apex: crate::Vec3,
+        _rails: &[Vec<crate::Vec3>],
+        _fit: crate::RailFit,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// [`HeldKernel::loft_to_point`] closing in a dome: the walls reach `apex` tangent to the
+    /// plane through it parallel to the section's. `None`: the router runs solidcore's.
+    fn loft_to_point_tangent(
+        &self,
+        _plane: &crate::Plane,
+        _section: &crate::Loop2,
+        _apex: crate::Vec3,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A loft through `sections` (each a loop on its plane), guided by `rails` fitted as `fit`
     /// says, held by this kernel, with its history over no operands. `None`: the router runs
     /// solidcore's.
@@ -627,7 +745,8 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// `regions` on `plane` extruded from `start` to `end` along its normal, side faces as
     /// `sides` says: one body per region that stays apart, in the regions' order, each held by
     /// this kernel with its history over no operands (the side faces swept from the profile's
-    /// segments, the caps). `None`: the router runs solidcore's.
+    /// segments, numbered outer loop then holes, the caps), which the router names the faces'
+    /// construction sources by. `None`: the router runs solidcore's.
     fn extrude(
         &self,
         _plane: &crate::Plane,
@@ -677,6 +796,66 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _whole: bool,
         _sides: crate::RevolveSides<'_>,
     ) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// The faces `faces` (ids in `body`'s [`HeldBody::topology`]) of `body` (a body this kernel
+    /// holds) split where `tool` meets them; the solid is unchanged. Held by this kernel, with
+    /// its history over `[body]`: each piece of a split face Split from it, every other face
+    /// Kept (the router reads which face each piece came from there). `None`: the router runs
+    /// solidcore's.
+    fn split_faces(
+        &self,
+        _body: &dyn HeldBody,
+        _faces: &[u64],
+        _tool: &HeldSplitTool<'_>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `body` (a body this kernel holds) split into the closed parts on either side of `tool`,
+    /// those on its back first, each held by this kernel with its history over `[body]` (its
+    /// faces the body's or pieces of them, the section new); a body the tool misses or only nicks
+    /// comes back whole. `None`: the router runs solidcore's.
+    fn split_body(&self, _body: &dyn HeldBody, _tool: &HeldSplitTool<'_>) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// `body` split by the faces `faces` of `sheet` exactly as they are, never extended, `face`
+    /// giving the sides (ids in `sheet`'s topology; both bodies this kernel holds): the parts,
+    /// those on `face`'s back first, each with its history over `[body]`. Refused unless they cut
+    /// it into closed solids. `None`: the router runs solidcore's.
+    fn split_body_by_faces(
+        &self,
+        _body: &dyn HeldBody,
+        _sheet: &dyn HeldBody,
+        _face: u64,
+        _faces: &[u64],
+    ) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// `body` split by every face of the surface body `sheet` as it is, where that cuts it into
+    /// closed solids (`Ok(None)` where it does not), `face` (an id in `sheet`'s topology) giving
+    /// the sides. `None`: the router runs solidcore's.
+    fn split_body_by_sheet_where_it_cuts(
+        &self,
+        _body: &dyn HeldBody,
+        _sheet: &dyn HeldBody,
+        _face: u64,
+    ) -> Option<Result<Option<Vec<std::sync::Arc<dyn HeldBody>>>, BackendError>> {
+        None
+    }
+
+    /// The surface body `body` (a body this kernel holds) trimmed by `tool`, keeping what `keep`
+    /// says, held by this kernel with its history over `[body]` (each kept face the face it is a
+    /// piece of). `None`: the router runs solidcore's.
+    fn trim_keep(
+        &self,
+        _body: &dyn HeldBody,
+        _tool: &HeldSplitTool<'_>,
+        _keep: crate::TrimKeep<'_>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 

@@ -383,6 +383,13 @@ pub(crate) enum JobTarget {
 }
 
 impl ControlJob {
+    /// Stop a reviewed edit that the Assistant already handed to the background worker.
+    pub(crate) fn cancel_reviewed_edit(&self) {
+        if self.req.design_guard.is_some() {
+            self.req.ticket.cancel();
+        }
+    }
+
     fn poll(&self) -> Option<Option<Value>> {
         match self.done.try_recv() {
             Ok(r) => Some(r),
@@ -1300,7 +1307,7 @@ impl SolveApp {
             JobTarget::Chat => self.chat_jobs.job.as_ref(),
         };
         let Some(job) = job_ref else { return };
-        if job.req.refuse_cancelled_chat() {
+        if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut self.session, &job.req) {
             match target {
                 JobTarget::App => self.control_job = None,
                 JobTarget::Chat => self.chat_jobs.job = None,
@@ -1586,7 +1593,7 @@ impl SolveApp {
                     }
                 }
                 let Some(job) = &slot.jobs.chat_jobs.job else { continue };
-                if job.req.refuse_cancelled_chat() {
+                if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &job.req) {
                     slot.jobs.chat_jobs.job = None;
                     continue;
                 }
@@ -1765,7 +1772,7 @@ impl SolveApp {
                         break;
                     }
                     let Some(mut req) = slot.jobs.chat_jobs.held.pop_front() else { break };
-                    if req.refuse_cancelled_chat() {
+                    if req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &req) {
                         continue;
                     }
                     if let Err(error) = crate::plugins::normalize_request(&slot.session, &req.method, &mut req.params) {

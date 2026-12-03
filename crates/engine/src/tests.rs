@@ -62,7 +62,10 @@ mod weld_tests {
         assert_eq!(reply["number"], "W1");
         assert_eq!(s.doc.welds.len(), 1);
         assert_eq!(s.doc.welds[0].settings.size["a"], 6.35);
-        assert_eq!(s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size, Some(solidcraft_geom::weld::Size::Throat(6.35)));
+        assert_eq!(
+            s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size,
+            Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(6.35))
+        );
         assert!(s.doc.features.is_empty());
         assert!(s.model.state().bodies.is_empty());
         assert_eq!(s.execute("weld.create", &json!({"weld_type":"spot"})).unwrap()["number"], "W2");
@@ -1533,6 +1536,7 @@ fn hostile_params_never_panic() {
         "friction",
         "from",
         "gap",
+        "group",
         "head",
         "head_gap",
         "height",
@@ -1594,6 +1598,7 @@ fn hostile_params_never_panic() {
         "reference_style",
         "references",
         "refs",
+        "remove",
         "reverse",
         "rho",
         "scale",
@@ -1689,9 +1694,10 @@ fn hostile_params_never_panic() {
                                                 | "file.export_stl"
                                                 | "file.export_urdf"
                                                 | "file.export_urdf_options"
+                                                | "file.package"
                                         ))
                                 {
-                                    continue; // parameter, script and export files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, export and package files: covered by their own tests (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });
@@ -2111,16 +2117,21 @@ fn step_open_then_model_on_it() {
     run(&mut s, "solid.hole", json!({"position": at(28.0, 15.0, 20.0), "diameter": 6}));
     want -= PI * 9.0 * 20.0;
     assert!(rel(volume(&mut s), want) < 5e-4, "{} vs {want}", volume(&mut s));
-    // Modified imported faces no longer have an immutable construction certificate; the top
-    // attaches by its exact history name instead.
+    // The top face is modified by the fillet and hole but keeps its imported identity
+    // (FaceSource::Imported carried through booleans, #25067), so the sketch attaches by its
+    // imported certificate.
     let top = run(&mut s, "sketch.create", json!({"plane": {"face": at(10.0, 15.0, 20.0)}}))["sketch"].as_u64().unwrap();
-    assert!(matches!(
-        s.placed_document().sketch_face_attachment(top, &s.model),
-        doc::FaceAttachmentStatus::Healthy {
-            target: doc::config::ConfigFaceTarget { certificate: Some(doc::config::FaceCertificate::Lineage), .. },
-            ..
-        }
-    ));
+    let attachment = s.placed_document().sketch_face_attachment(top, &s.model);
+    assert!(
+        matches!(
+            attachment,
+            doc::FaceAttachmentStatus::Healthy {
+                target: doc::config::ConfigFaceTarget { certificate: Some(doc::config::FaceCertificate::Imported { .. }), .. },
+                ..
+            }
+        ),
+        "expected Imported certificate on modified imported top face, got {attachment:?}"
+    );
     let c = [x0 + 10.0, y0 + 15.0];
     // Sketch coordinates on the face are relative to the model origin projected onto it.
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [c[0] - 4.0, c[1] - 4.0], "p1": [c[0] + 4.0, c[1] + 4.0]}));
@@ -3402,6 +3413,7 @@ fn saved_section_with_a_bad_plane_is_not_shown() {
         origin: solidcore_record::Vec3::ZERO,
         normal,
         hidden: false,
+        slice: None,
     };
     for (name, planes) in [
         ("zero normal", vec![plane(1, solidcore_record::Vec3::ZERO)]),
@@ -4931,6 +4943,30 @@ fn split_body_pieces_are_shown_where_the_body_was() {
     assert!((a.min.x.min(b.min.x) - before.min.x).abs() < 1e-6 && (a.max.x.max(b.max.x) - before.max.x).abs() < 1e-6);
 }
 
+#[test]
+fn split_body_twice_and_join_keep_a_legacy_body_offset() {
+    let mut s = Session::default();
+    let (component, _) = block_in_component(&mut s);
+    let mut offset = crate::doc::IDENTITY;
+    offset[3][0] = 30.0;
+    s.doc_mut().body_offsets.insert("Block".into(), offset);
+    s.refresh();
+
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [34, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "solid.split_body", json!({"body": "Block (1)", "plane": {"origin": [32, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "solid.combine", json!({"target": "Block (1)", "tools": ["Block (1) (1)"], "operation": "join"}));
+
+    assert_eq!(body_components(&s), [("Block".to_string(), component), ("Block (1)".to_string(), component)]);
+    let world = s.world_state().unwrap();
+    for (name, xmin, xmax, volume) in [("Block", 34.0, 40.0, 600.0), ("Block (1)", 30.0, 34.0, 400.0)] {
+        let body = world.body(name).unwrap();
+        let bounds = body.mesh().bounds();
+        assert!((bounds.min.x - xmin).abs() < 1e-6 && (bounds.max.x - xmax).abs() < 1e-6, "{name}: {bounds:?}");
+        let measured = solidcraft_kernel::measure(&body.body).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-6, "{name}: {measured}");
+    }
+}
+
 /// Split Body of a body of two separate pieces joined into one (#6738): a plane through both
 /// pieces splits it, and each half keeps the half of both pieces. The reporter's flow: one
 /// sketch with two squares 20 mm across and 30 mm apart, both extruded 10 mm as New Body, then
@@ -6425,6 +6461,24 @@ fn extrude_from_a_sphere_warns_and_keeps_the_picked_level() {
     let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
     assert!(lo > 6.0 && (lo - 7.0).abs() < 1e-6 && (hi - 12.0).abs() < 1e-6, "{lo} {hi}");
     assert!((volume - 60.0).abs() < 1e-5, "{volume}");
+}
+
+/// A sketch touching a sphere can start an extrusion at either crossing of the centre line.
+/// The picked pole sets the start, including when that pole is on the sketch plane (#25881).
+#[test]
+fn extrude_from_a_sphere_touching_the_sketch_starts_on_the_picked_side() {
+    for sketch_z in [20.0, -20.0] {
+        for pick_z in [sketch_z, -sketch_z] {
+            let mut s = Session::default();
+            run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0,0,0], "body_name": "Ball"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": sketch_z, "name": "Disc"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0,0], "radius": 2}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Disc", "from": [0,0,pick_z], "distance": 5, "operation": "new", "body_name": "Post"}));
+            let (lo, hi, _) = z_span_and_volume(&mut s, "Post");
+            assert!((lo - pick_z).abs() < 1e-6 && (hi - (pick_z + 5.0)).abs() < 1e-6, "sketch {sketch_z}, pick {pick_z}: {lo} to {hi}");
+        }
+    }
 }
 
 /// The legacy level start is z = 18 - 7 = 11 across the rectangle, with
@@ -8532,6 +8586,53 @@ fn default_extrude_profiles_leave_the_gap_overlapping_loops_enclose() {
     let expected = 300.0 - (4.0 * 30.0 - 4.0 * 3.0);
     let actual = volume(&mut s);
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
+}
+
+/// BUG-32: one extrude with two separate profiles joined to a body gives both caps one name;
+/// painting the cap of one profile must leave the other cap alone.
+#[test]
+fn painting_one_cap_of_a_multi_profile_extrude_leaves_the_other_cap() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Base"}));
+    let top = {
+        let world = s.world_state().unwrap();
+        let face = world.body("Base").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| (f.centroid.z - 10.0).abs() < 1e-6).unwrap();
+        json!({"body": "Base", "index": face.index, "face": [face.centroid.x, face.centroid.y, face.centroid.z]})
+    };
+    run(&mut s, "sketch.create", json!({"plane": top}));
+    for (p0, p1) in [([10, 10], [30, 30]), ([60, 10], [80, 30])] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "join"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 20, 15]], "color": "#ffff00"}));
+    let st = s.world_state().unwrap();
+    let body = &st.bodies[0];
+    // Both caps share one face name; only the picked one is painted.
+    let painted: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(i, _)| i).collect();
+    assert_eq!(painted.len(), 1, "the other cap was painted too: {painted:?}");
+}
+
+/// A painted face that a later cut parts into pieces that share no edge keeps its colour on
+/// every piece: paint the top of a box, then cut a slot right across it.
+#[test]
+fn a_slot_cut_across_a_painted_top_leaves_both_halves_painted() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Base"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 20, 10]], "color": "#ffff00"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [45, -1, 5], "length": 10, "width": 42, "height": 10, "operation": "cut", "body_name": "Slot", "targets": ["Base"]}),
+    );
+    let st = s.world_state().unwrap();
+    let body = st.body("Base").unwrap();
+    let tops: Vec<usize> = body.body.faces(0.01).unwrap().into_iter().filter(|f| (f.centroid.z - 10.0).abs() < 1e-6).map(|f| f.index).collect();
+    assert_eq!(tops.len(), 2, "the slot parts the top in two");
+    let painted: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(i, _)| i).collect();
+    for top in tops {
+        assert!(painted.contains(&top), "half {top} of the top lost its colour: painted {painted:?}");
+    }
 }
 
 /// Nine 5 x 5 squares in a 3 x 3 grid, 3 apart, overlap their neighbours and together cover

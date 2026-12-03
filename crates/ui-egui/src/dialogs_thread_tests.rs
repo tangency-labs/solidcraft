@@ -700,7 +700,7 @@ fn thread_box_selection_keeps_one_face_until_explicit_add() {
         // Start/Up To inputs keep their existing single-selection contract.
         let Kind::Thread { options, .. } = &mut d.kind else { panic!("Thread") };
         options.extent = UP_TO_EXTENT;
-        sync_inputs(&mut d.inputs, &mut d.active, options, &h.app.session.doc);
+        sync_inputs(&mut d.inputs, &mut d.active, options, &h.app.session.doc, &mut Default::default());
         let up_to = d.inputs.iter().position(|i| i.label == UP_TO).unwrap();
         d.active = up_to;
         d.take_box(&h.app.session, picks[..2].to_vec(), false);

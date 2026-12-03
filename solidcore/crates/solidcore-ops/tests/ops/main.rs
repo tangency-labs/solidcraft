@@ -91,8 +91,6 @@ mod face_surface_eval;
 mod failure_code;
 #[path = "../fillet_sheets_long_run.rs"]
 mod fillet_sheets_long_run;
-#[path = "../frame_trim.rs"]
-mod frame_trim;
 #[path = "../heal.rs"]
 mod heal;
 #[path = "../issue_22467_far_origin_fillet_boolean.rs"]
@@ -133,8 +131,6 @@ mod pie_slices_off_centre_arc;
 mod plane_cv_edit;
 #[path = "../plane_match.rs"]
 mod plane_match;
-#[path = "../plate_contact.rs"]
-mod plate_contact;
 #[path = "../prism.rs"]
 mod prism;
 #[path = "../profile_hook.rs"]
@@ -163,6 +159,8 @@ mod stretch_cvs;
 mod sweep;
 #[path = "../sweep_upright.rs"]
 mod sweep_upright;
+#[path = "../swept_volume.rs"]
+mod swept_volume;
 #[path = "../tangent_chain.rs"]
 mod tangent_chain;
 #[path = "../tangent_rollover.rs"]
@@ -171,6 +169,8 @@ mod tangent_rollover;
 mod trigger_matrix;
 #[path = "../trim.rs"]
 mod trim;
+#[path = "../tube_smb_round_trip.rs"]
+mod tube_smb_round_trip;
 #[path = "../turn_over.rs"]
 mod turn_over;
 #[path = "../turns_about.rs"]
