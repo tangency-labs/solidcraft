@@ -381,6 +381,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// An imported mesh body rebuilt as editable faces (#3001).
             MeshConvert {
                 tolerance: String,
+                /// Repair the mesh before converting it (holes, doubled, flipped and stray facets).
+                repair: bool,
             },
             /// A separate reduced copy of a mesh.
             MeshReduce {
@@ -1500,7 +1502,7 @@ impl Dialog {
                 path_pattern_inputs(),
             ),
             "mesh.convert" => Dialog::new(
-                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05) },
+                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), repair: false },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.reduce" => Dialog::new(
@@ -9077,13 +9079,18 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 None => ("construct.plane.offset", json!({"base": base, "through": null})),
             }
         }
-        Kind::MeshConvert { tolerance } => {
+        Kind::MeshConvert { tolerance, repair } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
                 Some(Sel::Body { name }) => name.clone(),
                 _ => return Err("pick the mesh body to convert".into()),
             };
-            ("mesh.convert", json!({"body": body, "tolerance": tolerance}))
+            // `repair` only when ticked: off is the command's default, so the call is as before.
+            let mut params = json!({"body": body, "tolerance": tolerance});
+            if *repair {
+                params["repair"] = json!(true);
+            }
+            ("mesh.convert", params)
         }
         Kind::MeshReduce { mode, count, percentage } => {
             need(0, "the mesh body")?;

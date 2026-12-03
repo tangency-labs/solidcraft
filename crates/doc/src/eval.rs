@@ -24395,6 +24395,70 @@ fn eval_finger_joint(
 
 /// Adapt the one SolidCore converter's record to the document body. Recognition and faceted
 /// construction both live below the record boundary; document replay only restores state.
+/// A mesh repaired for Convert Mesh's Repair option, refused with what is still wrong when the
+/// repair cannot close it.
+fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_feature_mesh_fit::ops::mesh::MeshRepair> {
+    // A cancelled repair stays a cancelled kernel step (the words of the kernel's own), not a
+    // refusal of the mesh.
+    let repaired = solidcraft_feature_mesh_fit::ops::mesh::repair_mesh(positions, triangles).map_err(|error| {
+        let stopped = kernel::stop_token().is_some_and(|token| token.is_cancelled());
+        if stopped || kernel::watch::cancelled() || crate::progress::cancelled() {
+            DocError::Kernel(kernel::KernelError::Failed("mesh repair cancelled".into()))
+        } else {
+            DocError::Invalid(error.to_string())
+        }
+    })?;
+    let report = &repaired.report;
+    if !report.closed() {
+        // A lone sheet is said to be one: it is no damage the repair failed at.
+        let sheets = match report.sheets_left_open {
+            0 => String::new(),
+            1 => "; one of its holes is the rim of a part flat to within rounding, which may be a lone sheet or a solid too thin to tell, so it was not closed".to_string(),
+            n => format!("; {n} of its holes are the rims of parts flat to within rounding, which may be lone sheets or solids too thin to tell, so they were not closed"),
+        };
+        return Err(DocError::Invalid(format!(
+            "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left{sheets}",
+            report.open_edges, report.crowded_edges
+        )));
+    }
+    Ok(repaired)
+}
+
+#[cfg(test)]
+mod repair_mesh_tests {
+    use super::*;
+
+    #[test]
+    fn a_repair_cancelled_while_it_runs_is_a_cancelled_kernel_step_not_an_invalid_mesh() {
+        let positions = [[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.], [0., 0., 10.], [10., 0., 10.], [10., 10., 10.], [0., 10., 10.]]
+            .map(|[x, y, z]| Vec3::new(x, y, z));
+        // A cube with its top missing.
+        let triangles = [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+        // Stopped at its third check for a stop, inside the repair.
+        let (answer, stopped) = kernel::within_polls(3, || repair_mesh(&positions, &triangles));
+        assert!(stopped);
+        match answer {
+            Err(DocError::Kernel(kernel::KernelError::Failed(why))) => assert_eq!(why, "mesh repair cancelled"),
+            other => panic!("expected a cancelled kernel step, got {other:?}"),
+        }
+        // Not stopped, the same mesh is repaired and closed.
+        let (answer, stopped) = kernel::within_polls(1_000_000, || repair_mesh(&positions, &triangles));
+        assert!(!stopped);
+        assert!(answer.unwrap().report.closed());
+    }
+
+    #[test]
+    fn a_lone_flat_sheet_is_refused_as_one() {
+        // A flat square of two facets: whether it encloses anything cannot be told, and the
+        // refusal says so.
+        let positions = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].map(|[x, y, z]| Vec3::new(x, y, z));
+        match repair_mesh(&positions, &[[0, 1, 2], [0, 2, 3]]) {
+            Err(DocError::Invalid(why)) => assert!(why.contains("flat to within rounding") && why.contains("too thin to tell"), "{why}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+}
+
 fn reconstruct_mesh(
     positions: &[Vec3],
     triangles: &[[u32; 3]],
@@ -26496,7 +26560,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance } => {
+        FeatureKind::MeshConvert { body, tolerance, repair } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -26504,6 +26568,11 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid("activate the mesh body's component before converting it".into()));
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
+            let repaired = if *repair { Some(repair_mesh(positions, triangles)?) } else { None };
+            let (positions, triangles) = match &repaired {
+                Some(solidcraft_feature_mesh_fit::ops::mesh::MeshRepair { positions, triangles, .. }) => (positions.as_slice(), triangles.as_slice()),
+                None => (positions, triangles),
+            };
             let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance)?;
             let converted = converted.with_color(source.body.color());
             let converted = crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind);
