@@ -1221,6 +1221,12 @@ impl Surface {
         // reached, which add only their v to it.
         let mut new_domain = Extent2d::new();
         let mut pole_v = Extent1d::new();
+        // Not upstream (solidcraft#20980): only a sphere covering a sphere takes a drop at a
+        // pole (two faces of one sphere that both reach it: a cap split along a meridian).
+        // Every other surface refuses it as upstream does: a cone's apex is a pole too, and
+        // a cone covered across its apex is not that case.
+        let pole_drops = matches!(self.kind(), SurfaceKind::Sphere(_))
+            && matches!(other.kind(), SurfaceKind::Sphere(_));
 
         let other_dom = match other_domain {
             Some(d) => *d,
@@ -1283,7 +1289,7 @@ impl Surface {
                     return Ok(failure);
                 };
 
-                let at_pole = location == LocationType::Pole;
+                let at_pole = pole_drops && location == LocationType::Pole;
                 if !at_pole {
                     match ignored(check_seam_drop(
                         k,
@@ -1330,7 +1336,7 @@ impl Surface {
         // a bilinear surface.)
         if self.is_bilinear(k) && other.is_bilinear(k) {
             // not upstream: four corners on a pole give no u (see below)
-            if new_domain.min().x > new_domain.max().x {
+            if pole_drops && new_domain.min().x > new_domain.max().x {
                 return Ok(failure);
             }
             // We're done: finish up and return.  Union the projection of Other surface on
@@ -1408,7 +1414,7 @@ impl Surface {
                     return Ok(failure);
                 };
 
-                let at_pole = location == LocationType::Pole;
+                let at_pole = pole_drops && location == LocationType::Pole;
                 if at_pole {
                     uv_this = pole_drop(uv_this, guess_uv);
                 } else {
@@ -1552,7 +1558,7 @@ impl Surface {
                     return Ok(failure);
                 };
 
-                let at_pole = location == LocationType::Pole;
+                let at_pole = pole_drops && location == LocationType::Pole;
                 if at_pole {
                     drop_uv = pole_drop(drop_uv, guess_uv);
                 } else {
@@ -1619,7 +1625,7 @@ impl Surface {
         // Not upstream: drops that all fell on a pole give no u, so no domain: what they
         // cover is the pole alone, and the cover is refused as upstream refused every drop
         // there.
-        if new_domain.min().x > new_domain.max().x {
+        if pole_drops && new_domain.min().x > new_domain.max().x {
             return Ok(failure);
         }
 
@@ -2847,6 +2853,44 @@ mod tests {
                     | NotProvedReason::TurnBackAcrossSide)),
             "{refused:?}"
         );
+        Ok(())
+    }
+
+    /// A cone face covering a coincident cone face that runs up to the apex is refused, as
+    /// upstream refuses every drop at a pole (`sm_CheckSeamDrop`): the cone's apex is a pole,
+    /// and the drop there that a sphere covering a sphere takes (a cap split along a meridian,
+    /// solidcraft#20980) is not taken on a cone. Taking it covered a tapered glyph's cone
+    /// across its apex in a boolean's merge of coincident faces, and the imprint after it
+    /// failed (`a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge`). Both
+    /// faces: the cone of semi-angle 45 degrees about z through the bottom circle r 1 at z = 0
+    /// (its apex at z = 1), over 0 to 90 degrees; `this` up to z = 0.5, the other up to the apex.
+    /// The refusal is the pole drop's, before any fold verdict: taking the drop went on to the
+    /// fold rule (`fold` set) instead.
+    #[test]
+    fn a_cone_covering_its_own_cone_up_to_the_apex_is_refused_as_upstream() -> Result<()> {
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let cone = |top: f64, height: f64| {
+            Surface::from(Cone::new_bounded(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Y,
+                1.0,
+                top,
+                0.0,
+                90.0,
+                height,
+                false,
+                false,
+                false,
+            ))
+        };
+        let mut this = cone(0.5, 0.5);
+        let before = this.step_uv_domain();
+        let covered =
+            this.cover_coincident_surface_deferring_trims(&k, &cone(0.0, 1.0), 1.0e-6, None)?;
+        assert!(!covered.success && covered.fold.is_none(), "{covered:?}");
+        assert_eq!(this.step_uv_domain(), before);
         Ok(())
     }
 
