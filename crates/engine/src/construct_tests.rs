@@ -951,6 +951,25 @@ fn disambiguated_top_plane_pocket_survives_undo_and_cold_reopen() {
     assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6, "{measured}");
 }
 
+/// #25221: a base plane given by its feature id, which stays when the plane is renamed.
+#[test]
+fn offset_plane_and_plane_at_angle_take_a_base_plane_by_feature_id_and_say_so() {
+    let mut s = Session::default();
+    let shelf = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Shelf"}))["feature"].as_u64().unwrap();
+    // 5 above the plane at z = 10.
+    run(&mut s, "construct.plane.offset", json!({"base": shelf, "offset": 5, "name": "Upper"}));
+    let upper = plane(&s, "Upper");
+    assert!(parallel(upper.normal(), Vec3::Z) && on_plane(&upper, Vec3::Z * 15.0), "{upper:?}");
+    // The plane at z = 10 turned a quarter turn about X: its normal lies along Y.
+    run(&mut s, "construct.plane.at_angle", json!({"base": shelf, "axis": "X", "angle": "90 deg", "name": "Turned"}));
+    let turned = plane(&s, "Turned");
+    assert!(parallel(turned.normal(), Vec3::Y), "{turned:?}");
+    for id in ["construct.plane.offset", "construct.plane.at_angle"] {
+        let spec = crate::cmd::find_command(id).unwrap();
+        assert!(spec.params.contains("construction plane name or id"), "{id}: {}", spec.params);
+    }
+}
+
 /// Plane at Angle with "use axis direction only": the axis direction is projected onto the base
 /// and the plane turns about a pivot on that plane (#12041).
 #[test]

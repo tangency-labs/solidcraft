@@ -430,6 +430,27 @@ fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
     })
 }
 
+/// The endpoints of a straight pattern reference edge, resolved on the exact body.
+pub(crate) fn pattern_reference_edge(st: &ModelState, at: Vec3, name: Option<&str>) -> Result<(Vec3, Vec3)> {
+    let (body, edge) = if let Some(name) = name {
+        bodies(st)
+            .filter_map(|b| crate::naming::locate_edge(b, name, at).ok().map(|hit| (b, hit)))
+            .min_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)))
+            .map(|(body, hit)| (body, hit.edge))
+            .ok_or_else(|| DocError::reselect(name))?
+    } else {
+        bodies(st)
+            .filter_map(|b| b.body.nearest_edge(at, (b.body.size() * 1e-6).max(1e-6)).ok().flatten().map(|(i, d)| (b, i, d)))
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(body, edge, _)| (body, edge))
+            .ok_or_else(|| bad("no edge at the pattern reference"))?
+    };
+    match kernel::edge_path(&body.body, edge)?.as_slice() {
+        [kernel::PathSeg::Line { a, b }] => Ok((*a, *b)),
+        _ => Err(bad("the pattern reference must be a straight edge")),
+    }
+}
+
 /// The edge picked: its body, its index there (as `Body::edges` lists it) and its polyline. An
 /// edge picked with a name is the edge the name finds, or the reference fails, asking for it to
 /// be picked again.
@@ -446,11 +467,11 @@ fn edge_pick<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<
     let mut best: Option<(f64, &ModelBody, usize, Vec<Vec3>)> = None;
     for b in bodies(st) {
         let tol = (b.body.size() * 1e-3).max(1e-3);
-        let Ok(edges) = b.body.edges(tol) else { continue };
-        for (i, e) in edges.into_iter().enumerate() {
-            let d = e.points.windows(2).map(|w| at.dist_to_segment(w[0], w[1])).fold(f64::MAX, f64::min);
+        let Ok(edges) = b.body.edge_polylines(tol) else { continue };
+        for (i, points) in edges.into_iter().enumerate() {
+            let d = points.windows(2).map(|w| at.dist_to_segment(w[0], w[1])).fold(f64::MAX, f64::min);
             if best.as_ref().is_none_or(|(bd, ..)| d < *bd) {
-                best = Some((d, b, i, e.points));
+                best = Some((d, b, i, points));
             }
         }
     }
@@ -663,8 +684,8 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             let mut best: Option<(f64, Vec3)> = None;
             for b in bodies(ctx.st) {
                 let tol = (b.body.size() * 1e-3).max(1e-3);
-                let Ok(edges) = b.body.edges(tol) else { continue };
-                for v in edges.iter().flat_map(|e| [e.points.first().copied(), e.points.last().copied()]).flatten() {
+                let Ok(edges) = b.body.edge_polylines(tol) else { continue };
+                for v in edges.iter().flat_map(|e| [e.first().copied(), e.last().copied()]).flatten() {
                     let d = v.dist(*at);
                     if best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, v));
@@ -917,7 +938,7 @@ pub fn flat_face_at_edge(st: &ModelState, g: &GeoRef) -> Result<Option<(String, 
     }
     let mid = (points[0] + points[1]) * 0.5;
     let tol = (b.body.size() * 1e-3).max(1e-3);
-    let Ok(lines) = b.body.edges(tol) else { return Ok(None) };
+    let Ok(lines) = b.body.edge_polylines(tol) else { return Ok(None) };
     let record = b.body.record();
     let Some(e) = record.edges.get(edge) else { return Ok(None) };
     let mut faces: Vec<usize> = e.uses.iter().map(|u| u.face as usize).collect();
@@ -931,7 +952,7 @@ pub fn flat_face_at_edge(st: &ModelState, g: &GeoRef) -> Result<Option<(String, 
         // face, kept only when it lies on the face, so the pick is inside the face and not on the
         // edge it shares with its neighbour.
         for other in kernel::face_edge_indices(&b.body, face) {
-            let Some(q) = lines.get(other).filter(|_| other != edge).and_then(|l| l.points.get(l.points.len() / 2)) else { continue };
+            let Some(q) = lines.get(other).filter(|_| other != edge).and_then(|l| l.get(l.len() / 2)) else { continue };
             let p = mid + (*q - mid) * 1e-3;
             if let Ok(Some(nearest)) = kernel::point_closest(p, &b.body, kernel::Members::Faces(&[face]))
                 && nearest.to.dist(p) < tol * 1e-3
@@ -1345,8 +1366,8 @@ fn vertex_body(st: &ModelState, p: Vec3) -> Option<&ModelBody> {
     bodies(st).find(|b| {
         let tol = (b.body.size() * 1e-3).max(1e-3);
         b.body
-            .edges(tol)
-            .is_ok_and(|edges| edges.iter().flat_map(|e| [e.points.first(), e.points.last()]).flatten().any(|v| v.dist(p) <= 1e-6 * (1.0 + p.len())))
+            .edge_polylines(tol)
+            .is_ok_and(|edges| edges.iter().flat_map(|e| [e.first(), e.last()]).flatten().any(|v| v.dist(p) <= 1e-6 * (1.0 + p.len())))
     })
 }
 
