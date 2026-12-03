@@ -16,6 +16,7 @@
 
 pub mod assembly;
 mod eval;
+mod fast_volume;
 pub mod geom;
 mod kernel;
 pub use solidcore_record::step::p21;
