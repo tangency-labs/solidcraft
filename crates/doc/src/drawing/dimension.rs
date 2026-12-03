@@ -83,7 +83,7 @@ use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
 use crate::display_units::unit_scale;
 use crate::format::MAX_REAL;
-use solidcraft_kernel::{FaceSurface, PointClass, edge_circle, face_surface};
+use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
 
 use crate::appearance::face_index_at;
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
@@ -867,8 +867,10 @@ impl Document {
     /// of body `body`, placed through `path`, on the view through `basis`, rounded corners included:
     /// a dimension between the two flat faces that bound it, each found by name, so it is the
     /// `faces` kind. Exact: the faces are the body's planar faces square to the view's axis, and the
-    /// body's exact box must reach no farther than the two (a rounded side, whose bulge a flat face
-    /// doesn't bound, is refused).
+    /// body's exact box must reach no farther than the two. A body no two flat faces bound there,
+    /// such as a shaft or a disc, takes the diameter of the round that does
+    /// ([`Document::overall_round`], #25951); a side bounded by a flat face at one end and a round
+    /// at the other is refused.
     pub fn overall_kind(&self, model: &Model, body: &str, path: &[u64], basis: &Plane, vertical: bool) -> Result<DimensionKind> {
         let state = model.state();
         let b = state
@@ -890,25 +892,93 @@ impl Document {
             }
         }
         let way = if vertical { "height" } else { "width" };
-        let by_offset = |p: &&(usize, f64), q: &&(usize, f64)| p.1.total_cmp(&q.1);
-        let (Some(low), Some(high)) = (square.iter().min_by(by_offset), square.iter().max_by(by_offset)) else {
-            return Err(DocError::Invalid(format!(
-                "body `{body}` has no flat face square to the view's {way}: its overall {way} is not between two faces"
-            )));
-        };
-        let gap = high.1 - low.1;
-        require(gap > tol, || {
-            format!("body `{body}`'s flat faces square to the view's {way} are one plane: there is no overall {way} between them")
-        })?;
         let extent = body_extent_in_view(b, &frame, basis, vertical)?;
-        require((extent - gap).abs() <= tol * 10.0, || {
-            format!(
-                "body `{body}` reaches {:.3} mm past its two flat faces along the view's {way}: dimension what bounds it there (silhouettes), or turn the view square to the part",
-                (extent - gap).abs()
-            )
-        })?;
-        let face = |f: usize| self.face_reference(model, &EdgePick::Index { body: body.to_string(), index: f }, path);
-        Ok(DimensionKind::Faces { a: face(low.0)?, b: face(high.0)?, direction: LinearDirection::Aligned })
+        let by_offset = |p: &&(usize, f64), q: &&(usize, f64)| p.1.total_cmp(&q.1);
+        let between_faces = match (square.iter().min_by(by_offset), square.iter().max_by(by_offset)) {
+            (Some(low), Some(high)) => {
+                let gap = high.1 - low.1;
+                if gap <= tol {
+                    Err(format!("body `{body}`'s flat faces square to the view's {way} are one plane: there is no overall {way} between them"))
+                } else if (extent - gap).abs() > tol * 10.0 {
+                    Err(format!(
+                        "body `{body}` reaches {:.3} mm past its two flat faces along the view's {way}: dimension what bounds it there (silhouettes), or turn the view square to the part",
+                        (extent - gap).abs()
+                    ))
+                } else {
+                    Ok((low.0, high.0))
+                }
+            }
+            _ => Err(format!(
+                "body `{body}` has no flat face square to the view's {way}, and no whole cylinder or circle whose diameter is its overall {way} ({extent:.3} mm): dimension what bounds it there (silhouettes)"
+            )),
+        };
+        match between_faces {
+            Ok((low, high)) => {
+                let face = |f: usize| self.face_reference(model, &EdgePick::Index { body: body.to_string(), index: f }, path);
+                Ok(DimensionKind::Faces { a: face(low)?, b: face(high)?, direction: LinearDirection::Aligned })
+            }
+            Err(why) => self.overall_round(model, b, &frame, path, basis, vertical, extent).ok_or(DocError::Invalid(why)),
+        }
+    }
+
+    /// The overall width or height of body `b` (placed by `frame`, through `path`) on the view
+    /// through `basis`, as [`Document::overall_kind`] measures it, when a round bounds the body
+    /// there on both sides: the diameter of a whole cylinder whose axis runs square to that way, on
+    /// a view that doesn't look along it (its two silhouettes are then the body's extremes), or the
+    /// diameter of a circle the view sees face on, whose arcs on the body reach both extremes. The
+    /// diameter must be the body's `extent` that way, from its exact box. None when no round
+    /// bounds it.
+    #[allow(clippy::too_many_arguments)]
+    fn overall_round(
+        &self,
+        model: &Model,
+        b: &ModelBody,
+        frame: &Mat,
+        path: &[u64],
+        basis: &Plane,
+        vertical: bool,
+        extent: f64,
+    ) -> Option<DimensionKind> {
+        let tol = surface_tolerance(b);
+        let fits = |radius: f64| (2.0 * radius - extent).abs() <= tol * 10.0;
+        // Worked in the body's own frame, which the occurrence carries rigidly to the design's.
+        let back = mat_inverse(frame)?;
+        let way = apply_vector(&back, if vertical { basis.y } else { basis.x }).normalized()?;
+        let view = apply_vector(&back, basis.normal()).normalized()?;
+        let pick = |index: usize| EdgePick::Index { body: b.name.clone(), index };
+        let mut lookup = Lookup::new(self, model);
+        for f in 0..b.body.face_count() {
+            let Some(FaceSurface::Cylinder { axis, radius, .. }) = face_surface(&b.body, f) else { continue };
+            let axis = Vec3::from(axis);
+            if !fits(radius) || axis.dot(way).abs() > EDGE_ON || axis.dot(view).abs() > SAME_WAY {
+                continue;
+            }
+            // Read as the dimension will be: both silhouettes on the body's faces on that cylinder.
+            let Ok(face) = self.face_reference(model, &pick(f), path) else { continue };
+            if lookup.cylinder(&face, basis).is_ok() {
+                return Some(DimensionKind::Cylinder { face });
+            }
+        }
+        let circles: Vec<(usize, EdgeCircle)> = (0..b.body.edge_count())
+            .filter_map(|e| edge_circle(&b.body, e).map(|c| (e, c)))
+            .filter(|(_, c)| fits(c.radius) && Vec3::from(c.axis).dot(view).abs() > SAME_WAY)
+            .collect();
+        for (e, circle) in &circles {
+            let same = |c: &EdgeCircle| c.center.dist(circle.center) <= tol && (c.radius - circle.radius).abs() <= tol;
+            // Each extreme of the circle that way lies on one of the body's arcs of it.
+            let reached = [way, -way].iter().all(|w| {
+                let extreme = circle.center + *w * circle.radius;
+                circles.iter().any(|(_, c)| same(c) && arc_reaches(c, extreme))
+            });
+            if !reached {
+                continue;
+            }
+            let Ok(edge) = self.edge_reference(model, &pick(*e), path) else { continue };
+            if lookup.whole_arc(&edge, basis).is_ok() {
+                return Some(DimensionKind::Radial { edge, diameter: true });
+            }
+        }
+        None
     }
 
     /// How far body `body` (placed through `path`) reaches along the unit vector `axis` of the design's
@@ -1746,6 +1816,20 @@ impl<'a> Lookup<'a> {
 fn body_extent(b: &ModelBody, frame: &Mat, axis: [f64; 3]) -> Result<f64> {
     let bounds = b.body.exact_bounds().map_err(|e| DocError::Invalid(e.to_string()))?;
     solidcraft_kernel::affine::extent_along(bounds.min.into(), bounds.max.into(), frame, axis).map_err(axis_refusal)
+}
+
+/// Whether `point`, on the circle `c` is on, lies on the arc `c` spans: from its start,
+/// counter-clockwise about its axis, through its angle.
+fn arc_reaches(c: &EdgeCircle, point: Vec3) -> bool {
+    if c.angle >= TAU - 1e-9 {
+        return true;
+    }
+    let axis = Vec3::from(c.axis);
+    let (from, to) = (c.start - c.center, point - c.center);
+    // A point at the start, which reads as just short of a whole turn, is on the arc.
+    let at_start = to.dist(from) <= 1e-9 * c.radius.max(1.0);
+    let turned = axis.dot(from.cross(to)).atan2(from.dot(to)).rem_euclid(TAU);
+    at_start || turned <= c.angle + 1e-9
 }
 
 /// How far body `b`, placed by `frame`, reaches along the view through `basis`: along its height
