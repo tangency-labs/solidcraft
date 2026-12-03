@@ -197,10 +197,7 @@ pub fn repair(
     // 1. Corners a hair apart made one, and facets given twice put right; nothing else moves.
     stop()?;
     let ((points, mut tris), became) =
-        weld_mapped(positions, triangles, SAME_CORNER).map_err(|why| match why {
-            Refusal::Limit => RepairError::Limit,
-            Refusal::Invalid => RepairError::Invalid,
-        })?;
+        weld_mapped(positions, triangles, SAME_CORNER).map_err(|why| weld_refused(&why))?;
     // A facet two of whose corners the weld made one is gone.
     report.triangles_removed += triangles.len().saturating_sub(tris.len());
     // The work of all passes together, and how far each corner's triangles have been taken from
@@ -235,7 +232,7 @@ pub fn repair(
             break;
         }
         let (tris_before, report_before) = (tris.clone(), report.clone());
-        let closed_before = closed_pieces(&points, &tris);
+        let closed_before = closed_corners(&points, &tris);
         let merged = merge_crowded_folds(
             &points,
             &mut tris,
@@ -255,8 +252,10 @@ pub fn repair(
             &stop,
         ) {
             // A merge that takes out a piece that was closed (two corners of a needle made one,
-            // leaving a facet twice, both copies dropped) erases a solid: it is undone.
-            Ok(()) if closed_pieces(&points, &tris) < closed_before => {
+            // leaving a facet twice, both copies dropped) erases a solid: it is undone. Each
+            // closed piece is followed on its own, so a piece closed elsewhere in the same pass
+            // does not make up for it.
+            Ok(()) if erased_any(&closed_before, &tris) => {
                 (tris, report) = (tris_before, report_before);
                 break;
             }
@@ -1497,12 +1496,36 @@ fn pieces(tris: &[Tri]) -> Vec<usize> {
     (0..tris.len()).map(|i| root(&mut group, i)).collect()
 }
 
-/// How many pieces are closed: every edge of theirs has two triangles.
-fn closed_pieces(points: &[V3], tris: &[Tri]) -> usize {
-    measure(points, tris, &pieces(tris))
-        .values()
-        .filter(|p| !p.open)
-        .count()
+/// Why the repair refuses when the weld does: a limit stays a limit (the weld could not reserve
+/// its buffers, or ran out of corner numbers), and only invalid input is invalid.
+fn weld_refused(why: &Refusal) -> RepairError {
+    match why {
+        Refusal::Limit => RepairError::Limit,
+        Refusal::Invalid => RepairError::Invalid,
+    }
+}
+
+/// The corners of each closed piece (every edge of it has two triangles).
+fn closed_corners(points: &[V3], tris: &[Tri]) -> Vec<BTreeSet<u32>> {
+    let piece = pieces(tris);
+    let measured = measure(points, tris, &piece);
+    let mut corners: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+    for (t, of) in tris.iter().zip(&piece) {
+        if measured.get(of).is_some_and(|p| !p.open) {
+            corners.entry(*of).or_default().extend(t.iter().copied());
+        }
+    }
+    corners.into_values().collect()
+}
+
+/// Whether some piece of `closed` has none of its corners left in `tris`: it was taken out
+/// whole. A merge moves a corner onto another within micrometres, so a piece only merged keeps
+/// the corners it was merged onto, or others of its own.
+fn erased_any(closed: &[BTreeSet<u32>], tris: &[Tri]) -> bool {
+    let left: BTreeSet<u32> = tris.iter().flatten().copied().collect();
+    closed
+        .iter()
+        .any(|corners| corners.iter().all(|c| !left.contains(c)))
 }
 
 /// What each piece holds: its area, its signed volume (about its first corner), and whether it

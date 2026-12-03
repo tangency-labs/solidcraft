@@ -1109,6 +1109,42 @@ fn a_merge_of_corners_that_would_erase_a_closed_needle_is_undone() {
 }
 
 #[test]
+fn a_closed_piece_erased_is_seen_though_another_piece_closes() {
+    // Before a merge: a closed box (corners 0..8) and a closed needle (corners 8..12); an open
+    // piece elsewhere (corners 12..16) is not followed. After: the needle is gone and the open
+    // piece has closed, so the number of closed pieces is the same, two. The needle's erasure is
+    // still seen, piece by piece.
+    let (points, mut box_triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let needle = vec![[8, 10, 9], [8, 9, 11], [8, 11, 10], [9, 10, 11]];
+    let mut before = box_triangles.clone();
+    before.extend(&needle);
+    let mut all = points.clone();
+    all.extend([
+        [20.0, 0.0, 0.0],
+        [20.005, 0.0, 0.0],
+        [21.0, 0.001, 0.0],
+        [20.0, 1.0, 1.0],
+    ]);
+    let closed = closed_corners(&all, &before);
+    assert_eq!(closed.len(), 2);
+    let other = [[12, 14, 13], [12, 13, 15], [12, 15, 14], [13, 14, 15]];
+    box_triangles.extend(other);
+    assert!(erased_any(&closed, &box_triangles));
+    // With the needle kept, nothing is erased.
+    box_triangles.extend(&needle);
+    assert!(!erased_any(&closed, &box_triangles));
+}
+
+#[test]
+fn the_weld_s_limit_is_reported_as_a_limit() {
+    // The weld refuses with a limit only when it cannot reserve its buffers or runs out of
+    // corner numbers, which no test mesh reaches: the mapping its refusal goes through is
+    // checked on its own, and the repair's own weld refusal of invalid input below.
+    assert_eq!(weld_refused(&Refusal::Limit), RepairError::Limit);
+    assert_eq!(weld_refused(&Refusal::Invalid), RepairError::Invalid);
+}
+
+#[test]
 fn two_caps_in_one_round_never_share_a_diagonal() {
     // Two slivers, A-B-C and E-F-C, whose corner C lies 0.05 µm from both AB and EF, each with
     // a neighbour across its long side that ends at D: both caps would take the diagonal C-D.
