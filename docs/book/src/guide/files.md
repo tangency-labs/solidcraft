@@ -545,9 +545,10 @@ none, and is saved exactly as before:
 
 - **SolidCraft's keys are unprefixed** and hold text. Every other unprefixed key is reserved for
   later SolidCraft versions.
-- **`cache_level`** is the one key that holds a number, 1 to 9: how hard every save of this design
-  compresses its saved model (1 is the fastest save, 9 the smallest file). Without it the design
-  saves as Preferences says. Only a design takes it, not a component. In the window it is the
+- **`cache_level`** is the one key that holds a number, 1 to 9: how hard a save of this design
+  compresses its saved model (1 is the fastest save, 9 the smallest file), unless that save is
+  given a `cache_level` of its own. Without it a save from the window does as Preferences says,
+  and a save from a script or the command line uses level 6. Only a design takes it, not a component. In the window it is the
   **Saved model compression** row: Fastest (1), Balanced (6), Smallest (9), or Default.
 - **Other tools keep their data under one reverse-DNS key** of their own (`com.example.tool`:
   two or more dot-separated labels of letters, digits, `-` and `_`), holding an object. A tool

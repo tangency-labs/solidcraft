@@ -183,7 +183,7 @@ pub fn with_saved_model_level<T>(level: Option<u8>, write: impl FnOnce() -> T) -
 }
 
 /// The Deflate level of a part: the saved model takes the level the save was asked for
-/// ([`with_saved_model_level`]), else [`SAVED_MODEL_LEVEL`]; STEP sources take [`STEP_LEVEL`], and
+/// ([`with_saved_model_level`]), else the design's own (the writers set it), else [`SAVED_MODEL_LEVEL`]; STEP sources take [`STEP_LEVEL`], and
 /// so does a mesh past the file limit: level 1 of a large payload leaves more on disk, and that
 /// part exists only because compression is what makes it fit. Everything else is level 1.
 fn part_level(name: &str, length: usize) -> i64 {
@@ -288,7 +288,12 @@ pub fn write_design_container_with_thumbnail(
     thumbnail: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "write_design_container_with_thumbnail");
-    reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)?)
+    // A design's own level is for every save of it, also one that goes straight to this writer; a
+    // level the save was asked for still wins (#19988).
+    let own = if ASKED_SAVED_MODEL_LEVEL.with(|asked| asked.get()).is_none() { doc.metadata.cache_level() } else { None };
+    with_saved_model_level(own, || {
+        reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)?)
+    })
 }
 
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
@@ -5880,6 +5885,15 @@ mod tests {
         assert_eq!(size(&with_saved_model_level(Some(200), write)), deflated(&raw, 9), "a level over the range is level 9");
         assert_eq!(size(&with_saved_model_level(None, write)), deflated(&raw, SAVED_MODEL_LEVEL as u32));
         assert_eq!(size(&write()), deflated(&raw, SAVED_MODEL_LEVEL as u32), "the level asked for ends with its save");
+        // A design with a level of its own is written at it by the writer itself, and a level the
+        // save was asked for wins over it.
+        let mut own = doc.clone();
+        own.metadata.set(solidcraft_doc::metadata::Owner::Design, solidcraft_doc::metadata::CACHE_LEVEL, serde_json::json!(1)).unwrap();
+        let write_own = || write_design_container_with_cache(&own, DesignCompression::Fast, None, Some(&model)).unwrap();
+        let raw_own = parts(&write_own())["cache/bodies.bin"].clone();
+        assert_eq!(size(&write_own()), deflated(&raw_own, 1), "the design's own level");
+        assert_eq!(size(&with_saved_model_level(Some(9), write_own)), deflated(&raw_own, 9), "the level asked for wins");
+        assert_eq!(size(&write()), deflated(&raw, SAVED_MODEL_LEVEL as u32), "another design is not touched by it");
     }
 
     #[test]

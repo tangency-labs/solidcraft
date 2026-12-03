@@ -43,8 +43,8 @@ pub struct DesignProperties {
     pub level: Option<u8>,
     /// The last refusal from `document.metadata.set`.
     pub error: Option<String>,
-    /// What the fields were when OK was refused: `error` stays only while they still are.
-    refused: Option<Vec<String>>,
+    /// What the fields and the level were when OK was refused: `error` stays only while they still are.
+    refused: Option<(Vec<String>, Option<u8>)>,
 }
 
 impl DesignProperties {
@@ -57,7 +57,7 @@ impl DesignProperties {
 
     /// Show why OK was refused, for as long as the fields stay as they are.
     fn refuse(&mut self, error: String) {
-        self.refused = Some(self.fields.clone());
+        self.refused = Some((self.fields.clone(), self.level));
         self.error = Some(error);
     }
 
@@ -140,7 +140,7 @@ fn compression_row(app: &SolveApp, ui: &mut egui::Ui, d: &mut DesignProperties) 
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut d) = app.design_properties.take() else { return };
     // A refused OK's message is about the fields it ran with (#641): once they change, it goes.
-    if d.refused.as_ref().is_some_and(|was| *was != d.fields) {
+    if d.refused.as_ref().is_some_and(|(fields, level)| *fields != d.fields || *level != d.level) {
         d.error = None;
         d.refused = None;
     }
