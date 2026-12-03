@@ -1510,24 +1510,30 @@ mod native {
         assert_eq!(s.doc.to_json(), before, "a refused run changes nothing");
     }
 
-    /// A command that refuses its own input (here `model.faces` for a body that is not there)
-    /// comes back to the plugin as an error, and the run goes on and commits (#25682).
+    /// A command that refuses its own input comes back to the plugin as an error, and the run
+    /// goes on and commits (#25682): a read (`model.faces` for a body that is not there) and an
+    /// edit that is undone (a shell too thick for its box), each followed by the plugin's box.
     #[test]
     fn a_plugin_run_goes_on_after_a_command_refuses_its_input() {
         let f = Fixture::new("call $box");
         let mut m = manifest();
-        m["runtime"]["commands"] = json!(["solid.box", "model.faces"]);
+        m["runtime"]["commands"] = json!(["solid.box", "solid.shell", "model.faces"]);
         std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
-        let faces = r#"{"body":"Nope"}"#;
-        let refused = format!("i32.const 2048 i32.const {} i32.const 2560 i32.const {} i32.const 0 call $run", "model.faces".len(), faces.len());
-        let segments = format!("(data (i32.const 2048) \"model.faces\") (data (i32.const 2560) \"{}\")", faces.replace('"', r"\22"));
-        let source = component_template()
-            .replace("      call $box\n      call $box\n", &format!("      {refused}\n      call $box\n"))
-            .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
-        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
-        let mut s = Session::default();
-        let run = f.run(&mut s).unwrap();
-        assert_eq!(s.doc.features.len(), 1, "the box made after the refused command: {run}");
+        let shell = r#"{"body":"S","faces":[[20,15,10]],"thickness":20,"name":"Sh"}"#;
+        for (command, args) in [("model.faces", r#"{"body":"Nope"}"#), ("solid.shell", shell)] {
+            let refused = format!("i32.const 2048 i32.const {} i32.const 2560 i32.const {} i32.const 0 call $run", command.len(), args.len());
+            let segments = format!("(data (i32.const 2048) \"{command}\") (data (i32.const 2560) \"{}\")", args.replace('"', r"\22"));
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &format!("      {refused}\n      call $box\n"))
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "S"})).unwrap();
+            let run = f.run(&mut s).unwrap_or_else(|e| panic!("{command}: {e}"));
+            assert_eq!(s.doc.features.len(), 2, "{command}: the box S and the plugin's box: {run}");
+            assert!(s.doc.find_feature("Sh").is_none(), "{command}: the refused shell left nothing behind");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}");
+        }
     }
 
     #[test]

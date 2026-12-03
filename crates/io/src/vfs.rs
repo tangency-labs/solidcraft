@@ -829,8 +829,9 @@ thread_local! {
     static REFUSED_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many paths an agent's scope ([`PathScope`]) has refused on this thread so far. A caller
-/// compares the count before and after a call to tell a refused path from the call's own error.
+/// How many paths an agent's scope ([`PathScope`], and [`check_design_path`] while a scope is
+/// active) has refused on this thread so far. A caller compares the count before and after a call
+/// to tell a refused path from the call's own error.
 pub fn refused_paths() -> usize {
     REFUSED_PATHS.with(|c| c.get())
 }
@@ -910,6 +911,10 @@ fn design_path_error(path: &str, why: &Remote) -> Error {
 /// without a filesystem call. An agent's scope ([`check`]) applies on top.
 pub fn check_design_path(path: &str, design: Option<&str>) -> Result<()> {
     if let Some(why) = design_path_refusal(path, design) {
+        // For an agent this is a path outside what it may reach, as a refusal of its scope is.
+        if SCOPE.with(|s| s.borrow().is_some()) {
+            REFUSED_PATHS.with(|c| c.set(c.get().saturating_add(1)));
+        }
         return Err(design_path_error(path, &why));
     }
     check(path)
