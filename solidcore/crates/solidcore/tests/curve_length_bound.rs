@@ -9,11 +9,11 @@
 
 use solidcore::curve::curve::{Curve, CurveKind};
 use solidcore::curve::length_bound::MAX_PIECES;
-use solidcore::error::Reason;
 use solidcore::error::curve::CurveFailure;
+use solidcore::error::Reason;
 use solidcore::geom::extent1d::Extent1d;
-use solidcore::math::Point3;
 use solidcore::math::det;
+use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_basic::Curve as Nurb;
 use solidcore::nurbs::math::{CPoint, NOW};

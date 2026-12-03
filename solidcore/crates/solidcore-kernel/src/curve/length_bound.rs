@@ -82,10 +82,10 @@ use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
-use crate::math::PI;
 use crate::math::det;
+use crate::math::PI;
 use crate::nurbs::b_spline_curve::BSplineCurve;
-use crate::nurbs::math::{CPoint, NOW, NOZ, gamma};
+use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::surface::side::Bracket;
 
 const OP: &str = "curve::length_bound";
