@@ -3408,7 +3408,7 @@ fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
 /// about, read as the saved plane reads them (`PlaneRef::from_one_line`): at 0 degrees the plane
 /// goes through the line square to the line's sketch, and it turns about the line, pointing as
 /// a model edge does.
-fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcore_record::Plane, (Vec3, Vec3))> {
+fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcraft_kernel::api::Plane, (Vec3, Vec3))> {
     use solidcraft_engine::doc::construct::{GeoRef, model_axis_in, sketch_line_plane};
     let pick = d.inputs.get(1)?.items.first()?;
     let Sel::SketchCurve { id, sketch } = pick else { return None };
