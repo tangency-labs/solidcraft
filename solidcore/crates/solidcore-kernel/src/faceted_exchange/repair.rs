@@ -260,7 +260,11 @@ fn one_pass(
     }
     // A fill that closes a piece round no material (a lone sheet given its back) closes nothing.
     stop()?;
-    let flat = flat_pieces(points, tris);
+    let flat = if tris.len() > kept {
+        flat_pieces(points, tris)
+    } else {
+        Vec::new()
+    };
     let mut index = 0;
     tris.retain(|_| {
         let keep = index < kept || !flat.get(index).copied().unwrap_or(false);
@@ -457,6 +461,9 @@ fn bend(a: Option<V3>, b: Option<V3>) -> f64 {
 /// facets, and of those the pair that bends least from one to the other. The other facets on the
 /// edge go. Returns how many went.
 fn untangle(points: &[V3], tris: &mut Vec<Tri>) -> usize {
+    if edge_uses(tris).values().all(|n| *n <= 2) {
+        return 0;
+    }
     let mut on: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
     for (index, t) in tris.iter().enumerate() {
         for (a, b) in sides(*t) {
@@ -1331,15 +1338,10 @@ const MOST_PATCH: usize = 256;
 fn unfold(points: &[V3], tris: &mut Vec<Tri>) -> usize {
     let mut unfolded = 0;
     for _ in 0..MOST_SLIVER_ROUNDS {
-        let uses = edge_uses(tris);
         let mut along: HashMap<(u32, u32), usize> = HashMap::new();
-        let mut around: HashMap<u32, Vec<usize>> = HashMap::new();
         for (i, t) in tris.iter().enumerate() {
             for (a, b) in sides(*t) {
                 along.insert((a, b), i);
-            }
-            for c in t {
-                around.entry(*c).or_default().push(i);
             }
         }
         let at = |i: u32| points.get(i as usize).copied();
@@ -1352,7 +1354,7 @@ fn unfold(points: &[V3], tris: &mut Vec<Tri>) -> usize {
             t.iter()
                 .all(|c| at(*c).is_some_and(|p| dot(sub(p, origin), n).abs() <= SLIVER))
         };
-        let mut seeds: Vec<usize> = Vec::new();
+        let mut seeds: Vec<(usize, (u32, u32))> = Vec::new();
         for (i, t) in tris.iter().enumerate() {
             let (Some(n), Some(origin)) = (normal_of(*t).and_then(unit), at(t[0])) else {
                 continue;
@@ -1365,11 +1367,27 @@ fn unfold(points: &[V3], tris: &mut Vec<Tri>) -> usize {
                     continue;
                 };
                 let turned = normal_of(u).and_then(unit).is_some_and(|m| dot(m, n) < 0.0);
-                if j > i && turned && uses.get(&key(a, b)) == Some(&2) && flat(u, origin, n) {
-                    seeds.push(i);
+                if j > i && turned && flat(u, origin, n) {
+                    seeds.push((i, key(a, b)));
                 }
             }
         }
+        if seeds.is_empty() {
+            break;
+        }
+        // Only now, as folds are rare, the maps the patches need.
+        let uses = edge_uses(tris);
+        let mut around: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (i, t) in tris.iter().enumerate() {
+            for c in t {
+                around.entry(*c).or_default().push(i);
+            }
+        }
+        let seeds: Vec<usize> = seeds
+            .into_iter()
+            .filter(|(_, edge)| uses.get(edge) == Some(&2))
+            .map(|(i, _)| i)
+            .collect();
         let mut taken = vec![false; tris.len()];
         let mut gone = vec![false; tris.len()];
         let mut added: Vec<Tri> = Vec::new();
