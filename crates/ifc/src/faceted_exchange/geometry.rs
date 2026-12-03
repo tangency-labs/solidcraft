@@ -13,6 +13,30 @@ pub fn signed_area(points: &[[f64; 2]]) -> f64 {
     local.iter().zip(local.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>() / 2.
 }
 
+/// Closed planar loops (`loops` ranges of `points`, in order) filled through the kernel's router,
+/// the largest loop the outline and the others its holes: counter-clockwise triangles naming
+/// `points` by index. `None` where the fill refuses the loops, adds points of its own (loops that
+/// cross), or covers other than the outline less its holes (a hole outside it or inside another).
+pub(crate) fn fill_loops(points: &[[f64; 2]], loops: &[std::ops::Range<usize>]) -> Option<Vec<[u32; 3]>> {
+    let rings = loops.iter().map(|ring| points.get(ring.clone())).collect::<Option<Vec<_>>>()?;
+    let owned: Vec<Vec<[f64; 2]>> = rings.iter().map(|ring| ring.to_vec()).collect();
+    let (filled, triangles) = solidcraft_kernel::tessellate::triangulate_planar(&owned).ok()?;
+    if filled != points {
+        return None;
+    }
+    let areas: Vec<f64> = rings.iter().map(|ring| signed_area(ring).abs()).collect();
+    let total: f64 = areas.iter().sum();
+    let expected = 2. * areas.iter().copied().fold(0., f64::max) - total;
+    let origin = *points.first()?;
+    let at = |i: u32| points.get(usize::try_from(i).ok()?).map(|p| [p[0] - origin[0], p[1] - origin[1]]);
+    let mut area = 0.;
+    for &[a, b, c] in &triangles {
+        let (a, b, c) = (at(a)?, at(b)?, at(c)?);
+        area += ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2.;
+    }
+    ((area - expected).abs() <= 1e-9 * total).then_some(triangles)
+}
+
 /// Opposite corners of the axis-aligned bounding box, in source coordinates.
 pub type Bounds = ([f64; 3], [f64; 3]);
 
@@ -165,7 +189,7 @@ impl ProfileExtrusion<'_> {
             points.extend_from_slice(ring);
             loops.push(start..points.len());
         }
-        let caps = solidcraft_mesh_fit::mesh_reconstruction::cap::triangulate(&points, &loops).ok_or(Refusal::Invalid)?;
+        let caps = fill_loops(&points, &loops).ok_or(Refusal::Invalid)?;
         let [dx, dy, dz] = self.sweep_vector();
         if !self.depth_mm.is_finite() || self.depth_mm <= 0. || !dz.is_finite() || dz == 0. {
             return Err(Refusal::Invalid);
@@ -240,6 +264,29 @@ mod tests {
             assert!(super::super::mend::shown_closed(&mesh), "{profile:?}");
             assert!((mesh.volume_mm3() - extrusion.volume_mm3()).abs() < 1e-8);
         }
+    }
+
+    #[test]
+    fn loops_are_filled_on_their_own_points_or_refused() {
+        let square = |x: f64, y: f64, side: f64| vec![[x, y], [x + side, y], [x + side, y + side], [x, y + side]];
+        let fill = |rings: &[Vec<[f64; 2]>]| {
+            let points: Vec<[f64; 2]> = rings.concat();
+            let loops: Vec<_> = rings
+                .iter()
+                .scan(0, |start, ring| {
+                    let range = *start..*start + ring.len();
+                    *start = range.end;
+                    Some(range)
+                })
+                .collect();
+            fill_loops(&points, &loops).map(|triangles| (points, triangles))
+        };
+        let (points, triangles) = fill(&[square(0., 0., 1.), square(-4., -4., 10.)]).unwrap();
+        let area: f64 = triangles.iter().map(|t| signed_area(&t.map(|i| points[i as usize]))).sum();
+        assert_eq!(area, 99.);
+        assert!(fill(&[square(0., 0., 10.), square(20., 0., 1.)]).is_none(), "a hole outside the outline");
+        assert!(fill(&[square(0., 0., 10.), square(1., 1., 5.), square(2., 2., 1.)]).is_none(), "a hole inside another");
+        assert!(fill(&[square(0., 0., 10.), vec![[5., -1.], [6., -1.], [6., 1.], [5., 1.]]]).is_none(), "a hole across the outline");
     }
 
     #[test]

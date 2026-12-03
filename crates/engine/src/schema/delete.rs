@@ -25,8 +25,8 @@ const MAX_LIST: usize = 10_000;
 /// Remove feature from here on in the timeline), occurrences and components, canvases, point
 /// clouds and joints. `dry_run` reports what would go and what would fail without changing
 /// anything. Give something to delete in `items` or one of the lists; otherwise the call is
-/// refused. With a drawing open, `items` may instead name its views, dimensions, balloons and
-/// notes (`{"type": "drawing", "drawing": id, "object": id}`), deleted apart from the model.
+/// refused. With a drawing open, `items` may instead name its views, dimensions, balloons, notes
+/// and placed symbols (`{"type": "drawing", "drawing": id, "object": id}`), deleted apart from the model.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectionDeleteParams {
@@ -246,6 +246,9 @@ pub struct SelectionDeleteResult {
     /// A drawing's delete: the ids of the manual centre lines that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centre_lines: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the placed symbols that went, with their views or on their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_symbols: Option<Vec<String>>,
     /// A drawing's delete: the ids of the sketches that went with their views.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketches: Option<Vec<String>>,

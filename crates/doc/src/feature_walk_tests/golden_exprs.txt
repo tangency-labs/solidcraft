@@ -414,7 +414,8 @@ tab_slot
     Seed = tab_slot.seed (Unitless)
     Width Jitter = tab_slot.width_jitter (Length)
     Tip Chamfer = tab_slot.tip_chamfer (Length)
-  expressions: tab_slot.count, tab_slot.spacing, tab_slot.tab_width, tab_slot.end_distance, tab_slot.clearance, tab_slot.thickness_clearance, tab_slot.protrusion, tab_slot.seed, tab_slot.width_jitter, tab_slot.tip_chamfer
+    Bit Diameter = tab_slot.bit_diameter (Length)
+  expressions: tab_slot.count, tab_slot.spacing, tab_slot.tab_width, tab_slot.end_distance, tab_slot.clearance, tab_slot.thickness_clearance, tab_slot.protrusion, tab_slot.seed, tab_slot.width_jitter, tab_slot.tip_chamfer, tab_slot.bit_diameter
 sheet_base
 sheet_contour
   inputs:

@@ -355,7 +355,7 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Viewport picks lie on tessellated chords: certify their distance and store the point
         // on the exact surface for later replay.
-        let at = solidcraft_features_plastic::emboss::emboss_anchor(body, index, at).map_err(|e| bad(cmd, e.to_string()))?;
+        let at = solidcraft_feature_plastic::emboss::emboss_anchor(body, index, at).map_err(|e| bad(cmd, e.to_string()))?;
         let at = ring_face_under_text(s, sketch, &profiles, &placement, &depth, deboss, selected, index)?.unwrap_or(at);
         let face = emboss_selection(s, selected, at)?;
         check_emboss_positions(s, sketch, selected, &face)?;
@@ -466,7 +466,7 @@ fn check_emboss_positions(s: &Session, sketch: u64, body: &solidcraft_doc::Model
 /// is often one ring of faces tangent to each other (flats joined by rounds), and a pick anywhere
 /// on it stands for the ring. The face the text lies on is the one an Emboss with no face finds: a
 /// flat face holding every profile ([`flat_face_holding_profiles`]), else the cylinder wall the
-/// sketch is tangent to ([`solidcraft_features_plastic::emboss::infer_cylinder_emboss`]); the ring is the kernel's
+/// sketch is tangent to ([`solidcraft_feature_plastic::emboss::infer_cylinder_emboss`]); the ring is the kernel's
 /// ([`solidcraft_kernel::tangent_face_chain_of_faces`]), across edges smooth within
 /// [`solidcraft_geom::TANGENT_CHAIN`], as a tangent chain of faces is shown.
 ///
@@ -501,7 +501,7 @@ fn ring_face_under_text(
     let d = s.doc.eval(&s.doc.with_design_unit(depth, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
     let under = match flat_face_holding_profiles(body, &plane, &regions) {
         Some(found) => Some(found),
-        None => solidcraft_features_plastic::emboss::infer_cylinder_emboss(body, &plane, &regions, if deboss { -d } else { d }).ok().flatten(),
+        None => solidcraft_feature_plastic::emboss::infer_cylinder_emboss(body, &plane, &regions, if deboss { -d } else { d }).ok().flatten(),
     };
     let Some((face, at)) = under.filter(|(face, _)| *face != picked) else { return Ok(None) };
     let ring = solidcraft_kernel::tangent_face_chain_of_faces(body, &[picked], solidcraft_geom::TANGENT_CHAIN).unwrap_or_default();
@@ -538,7 +538,7 @@ fn infer_emboss_selection(
         if faces > 50_000 {
             return Err(bad(cmd, "cylinder target search exceeds face work limit"));
         }
-        if !solidcraft_features_plastic::emboss::has_cylinder_emboss_wall(&raw.body).map_err(|e| bad(cmd, e.to_string()))? {
+        if !solidcraft_feature_plastic::emboss::has_cylinder_emboss_wall(&raw.body).map_err(|e| bad(cmd, e.to_string()))? {
             continue;
         }
         let mut face = emboss_selection(s, selected, Vec3::ZERO)?;
@@ -556,7 +556,7 @@ fn infer_emboss_selection(
         if flat_face_holding_profiles(&raw.body, &plane, &regions).is_some() {
             continue;
         }
-        if let Some((_, at)) = solidcraft_features_plastic::emboss::infer_cylinder_emboss(&raw.body, &plane, &regions, if deboss { -d } else { d })
+        if let Some((_, at)) = solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&raw.body, &plane, &regions, if deboss { -d } else { d })
             .map_err(|e| bad(cmd, e.to_string()))?
         {
             face.sketch_frame(&placed, s.active_component, sketch_owner, raw).map_err(|e| bad(cmd, e.to_string()))?;

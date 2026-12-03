@@ -485,6 +485,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::place_gizmo::contains_pointer(app, p)
         || crate::place_gizmo::frame_anchor::contains_pointer(app, p)
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
+        || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
 }
 
@@ -646,6 +647,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         }
         app.dialog = Some(d);
         return;
+    }
+    // Loft and Surface Loft: the connectors' dots and the end arrows (#16528).
+    if crate::loft_handles::applies(&d) {
+        crate::loft_handles::show(app, ui, painter, proj, &mut d);
     }
     // Section Analysis: orbit rings turn the plane (its X and Y Angle); the distance arrow and
     // box below then run along the turned normal. While a ring turns, its angle is beside the
@@ -2098,7 +2103,7 @@ fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
 }
 
 /// The distance from `p` to the segment from `a` to `b` on screen.
-fn to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+pub(crate) fn to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let v = b - a;
     let t = if v.length_sq() > 0.0 { ((p - a).dot(v) / v.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
     p.distance(a + v * t)
@@ -3687,7 +3692,7 @@ fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32) {
 }
 
 /// [`arrow`] with a stem `width` points wide.
-fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, width: f32) {
+pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, width: f32) {
     let v = b - a;
     let l = v.length();
     if l < 1.0 {

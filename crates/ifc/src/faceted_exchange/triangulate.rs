@@ -1,4 +1,4 @@
-use super::geometry::{relative, signed_area};
+use super::geometry::{fill_loops, relative, signed_area};
 use super::math::Vec3Math;
 use super::mesh::Refusal;
 use solidcraft_kernel::api::Vec3;
@@ -68,7 +68,7 @@ pub fn repair_outer_bound(outer: &mut Vec<P3>, holes: &mut [Vec<P3>], precision:
         points.extend_from_slice(ring);
         loops.push(start..points.len());
     }
-    let triangles = solidcraft_mesh_fit::mesh_reconstruction::cap::triangulate(&points, &loops).ok_or(Refusal::Invalid)?;
+    let triangles = fill_loops(&points, &loops).ok_or(Refusal::Invalid)?;
     let mut edges = HashMap::<(u32, u32), i32>::new();
     for [a, b, c] in triangles {
         for (a, b) in [(a, b), (b, c), (c, a)] {
