@@ -6828,3 +6828,66 @@ fn the_rest_of_a_sphere_round_a_lens_is_not_left_out() {
     kept.sort_unstable();
     assert_eq!(kept, faces.to_vec(), "{:?}", s.notes);
 }
+
+/// #25731: a blind hole of radius 0.4 mm, 5 mm deep, in a 10 mm cube, in a file of 1 mm
+/// uncertainty, its wall written as two half cylinders and its floor as a disc bounded by the
+/// two halves of its rim. The two halves lie within the uncertainty of each other as sets (no
+/// point of either is farther than the diameter, 0.8 mm, from the other, which the kernel
+/// proves), and each is longer than it (πr = 1.26 mm), but they run opposite ways round the
+/// floor, not alongside each other: the floor is no sliver, and is kept (nor does a wall take
+/// the other half of the rim). 9 faces: the cube's 6, the two half walls and the floor; the
+/// cube less the hole, 1000 − 5πr² = 1000 − 0.8π mm³.
+#[test]
+fn the_floor_of_a_hole_narrower_than_the_tolerance_is_kept() {
+    let (r, c, top, floor) = (0.4_f64, [5.0, 5.0], 10.0, 5.0);
+    let mut w = W::default();
+    let p = |theta: f64, h: f64| [c[0] + r * det::cos(theta), c[1] + r * det::sin(theta), h];
+    let pi = std::f64::consts::PI;
+    // At angle 0 (P1, Q1) and π (P0, Q0), on the rim (P) and the floor (Q).
+    let (p1, p0, q1, q0) = (p(0.0, top), p(pi, top), p(0.0, floor), p(pi, floor));
+    let (vp1, vp0, vq1, vq0) = (w.vertex(p1), w.vertex(p0), w.vertex(q1), w.vertex(q0));
+    // Each half of a circle about +z from angle 0 (the back, y > 5, from 0 to π) or from π
+    // (the front, from π to 2π).
+    let half = |w: &mut W, h: f64, from: u64, to: u64| {
+        let k = w.circle([c[0], c[1], h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{k},.T.)"))
+    };
+    let (top_back, top_front) = (half(&mut w, top, vp1, vp0), half(&mut w, top, vp0, vp1));
+    let (floor_back, floor_front) = (half(&mut w, floor, vq1, vq0), half(&mut w, floor, vq0, vq1));
+    // The seams, floor to rim.
+    let s0 = w.line_edge((vq0, q0), (vp0, p0), true, 1.0);
+    let s1 = w.line_edge((vq1, q1), (vp1, p1), true, 1.0);
+    let mut inner = |w: &mut W, up: f64| {
+        if up < 0.0 {
+            return Vec::new();
+        }
+        // Clockwise about the top's normal: the angle falling.
+        let oes = [w.oe(top_front, false), w.oe(top_back, false)];
+        vec![w.bound(&oes, false, true)]
+    };
+    let mut faces = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut inner);
+    let a = w.axis([c[0], c[1], 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    // Each half wall faces the axis (out of the material): its ring counter-clockwise in
+    // (angle, height) about the cylinder's own normal, run the other way.
+    for ring in [[(floor_back, true), (s0, true), (top_back, false), (s1, false)], [(floor_front, true), (s1, true), (top_front, false), (s0, false)]]
+    {
+        let oes: Vec<u64> = ring.iter().rev().map(|&(e, o)| w.oe(e, !o)).collect();
+        let bound = w.bound(&oes, true, true);
+        faces.push(w.face(&[bound], cylinder, false));
+    }
+    // The floor faces up, into the hole: the angle rising.
+    let oes = [w.oe(floor_back, true), w.oe(floor_front, true)];
+    let bound = w.bound(&oes, true, true);
+    let plane = w.plane([c[0], c[1], floor], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    faces.push(w.face(&[bound], plane, true));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('block',#{shell})"));
+    let s = one_solid(&w.file_with_uncertainty(&[solid], 1.0));
+    assert!(!s.notes.iter().any(|n| n.contains("faces between two edges")), "{:?}", s.notes);
+    assert_eq!(s.brep.faces.len(), 9, "{:?}", s.notes);
+    let (volume, check) = volume_and_check(&s);
+    let expected = 1000.0 - 0.8 * pi;
+    assert!((volume - expected).abs() < 1e-9 * expected, "{volume} vs {expected}");
+    assert!(check.is_valid(), "{check}");
+}
