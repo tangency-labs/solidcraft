@@ -377,11 +377,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         }
         FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _, turn: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation }
-        | FeatureKind::Torus { center: _, major: _, minor: _, operation }
-        | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation } => {
+        | FeatureKind::Torus { center: _, major: _, minor: _, operation } => {
             no_attachments(f) && boolean_targets_local(doc, before, f, *operation, &[])
         }
-        FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation, references } => {
+        FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation, references }
+        | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation, references } => {
             no_attachments(f) && references.is_empty() && boolean_targets_local(doc, before, f, *operation, &[])
         }
         FeatureKind::Extrude { sketch, profiles: _, extent, operation, targets, thin: _ } => {
@@ -473,7 +473,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline, connectors: _, leave: _ } => {
             no_attachments(f)
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
@@ -531,6 +531,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             mirror_outward: _,
             measure_from: _,
             hardware: _,
+            from_position: _,
+            position_in_component: _,
             face_as_drawn: _,
             far: _,
         } => {

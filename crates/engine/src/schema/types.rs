@@ -987,6 +987,14 @@ keyword_param!(
     "Where each relief sits in its corner: normal (the default), on the corner's bisector, the circle through the sharp corner; minimal, on the bisector, stopping `gap` short of the sharp corner; or t_bone (alias tbone), centred on one wall's line, the longer or the shorter one (`side`), the circle through the corner: at a square corner it bites that wall only, at a sharper corner it also bites the other wall. Matching ignores case."
 );
 keyword_param!(
+    /// `solid.tab_slot`'s `relief`.
+    TabSlotReliefParam,
+    "relief",
+    &["none", "dogbone", "tbone", "t_bone"],
+    "none, dogbone or tbone",
+    "The router relief cut at the joint's inside corners, so a router bit's round leaves room for the square tab: none (the default), a laser joint as before; dogbone, a round across each corner (Dogbone's normal style); or tbone (alias t_bone), a round into one wall of each corner (`relief_side`). Needs `bit_diameter`. Matching ignores case."
+);
+keyword_param!(
     /// `solid.dogbone`'s `side`.
     DogboneSideParam,
     "side",

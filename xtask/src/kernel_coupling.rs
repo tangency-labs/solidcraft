@@ -44,16 +44,16 @@ const KERNEL_SIDE: &[&str] = &["crates/kernel-api", "crates/kernel-solidcore", "
 /// still calls it directly, so the ratchet does not count it. Stage B ports a crate onto
 /// `crates/kernel-api` and takes it off this list, which only shrinks.
 pub const STAGE_A: &[&str] = &[
-    "crates/develop",
-    "crates/features-cell-grid",
-    "crates/features-drawing",
-    "crates/features-fabrication",
-    "crates/features-frames",
-    "crates/features-holes",
-    "crates/features-plastic",
-    "crates/features-shaft-spline",
-    "crates/features-weld",
-    "crates/mesh-fit",
+    "crates/feature-sheet-metal",
+    "crates/feature-cell-grid",
+    "crates/feature-drawing",
+    "crates/feature-fabrication",
+    "crates/feature-frames",
+    "crates/feature-holes",
+    "crates/feature-plastic",
+    "crates/feature-shaft-spline",
+    "crates/feature-weld",
+    "crates/feature-mesh-fit",
 ];
 
 /// App crates that rename a solidcore dependency (`sc = { package = "solidcore-record" }`): the
@@ -90,6 +90,23 @@ pub fn is_app_crate(path: &str) -> bool {
         || crate::layers::ADAPTER_CRATES.contains(&path))
 }
 
+/// Whether `path`, named in a file of crate `krate`, is the cadmpeg boundary's use of
+/// `solidcore-cadir` ([`crate::layers::CADIR_BOUNDARY`]), which the ratchet does not count.
+fn is_boundary_path(krate: &str, path: &str) -> bool {
+    let (boundary, dep) = crate::layers::CADIR_BOUNDARY;
+    let ident = dep.replace('-', "_");
+    krate == boundary && path.strip_prefix(ident.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
+
+/// `sites` without the cadmpeg boundary's paths into `solidcore-cadir` ([`is_boundary_path`]).
+pub fn without_boundary(sites: &BTreeMap<String, Vec<crate::solidcore_paths::Site>>) -> BTreeMap<String, Vec<crate::solidcore_paths::Site>> {
+    sites
+        .iter()
+        .map(|(c, s)| (c.clone(), s.iter().filter(|s| !is_boundary_path(c, &s.path)).cloned().collect::<Vec<_>>()))
+        .filter(|(_, s)| !s.is_empty())
+        .collect()
+}
+
 /// What app crates use of solidcore today.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Coupling {
@@ -105,7 +122,7 @@ pub fn measure(crates: &[Crate], refs_by_crate: &BTreeMap<String, usize>) -> Cou
     let mut out = Coupling::default();
     for c in crates.iter().filter(|c| is_app_crate(&c.path)) {
         for d in &c.deps {
-            if d.from_solidcore || crate::layers::is_solidcore_name(&d.name) {
+            if (d.from_solidcore || crate::layers::is_solidcore_name(&d.name)) && !crate::layers::is_cadir_boundary(&c.path, &d.name) {
                 out.deps.insert((c.path.clone(), d.name.clone()));
             }
         }
@@ -361,17 +378,20 @@ pub fn touched(
         let old = old.filter(|p| is_scanned(p));
         let new = new.filter(|p| is_scanned(p));
         let Some(file) = new.clone().or_else(|| old.clone()) else { continue };
-        let base = match old.as_deref().and_then(at_base) {
+        let base: Vec<String> = match old.as_deref().and_then(at_base) {
             Some(text) if text.contains("solidcore") => {
                 file_paths(&text, idents, &[]).map_err(|e| format!("{file} at {rev}: {e}"))?.into_iter().map(|(_, p)| p).collect()
             }
             _ => Vec::new(),
         };
-        let head = new.as_deref().and_then(|p| head_by_file.get(p)).cloned().unwrap_or_default();
+        let head: Vec<crate::solidcore_paths::Site> = new.as_deref().and_then(|p| head_by_file.get(p)).cloned().unwrap_or_default();
+        let krate = owning_crate(root, &root.join(&file));
+        let base: Vec<String> = base.into_iter().filter(|p| !is_boundary_path(&krate, p)).collect();
+        let head: Vec<_> = head.into_iter().filter(|s| !is_boundary_path(&krate, &s.path)).collect();
         if base.is_empty() && head.is_empty() {
             continue;
         }
-        files.push(Touched { krate: owning_crate(root, &root.join(&file)), file, base, head });
+        files.push(Touched { krate, file, base, head });
     }
     Ok((files, manifests))
 }
@@ -387,7 +407,7 @@ pub fn judge(now: &Coupling, files: &[Touched], manifests: &[TouchedManifest]) -
     let mut errors = Vec::new();
     let mut shrunk = Vec::new();
     for m in manifests.iter().filter(|m| is_app_crate(&m.krate)) {
-        for d in m.head.difference(&m.base) {
+        for d in m.head.difference(&m.base).filter(|d| !crate::layers::is_cadir_boundary(&m.krate, d)) {
             errors.push(format!(
                 "{} has a new direct dependency on {d}: app crates reach a kernel only through crates/kernel-api \
                  (docs/design/kernel-layer.md §3); take what it needs from solidcraft-kernel or kernel-api instead",
@@ -461,8 +481,8 @@ mod tests {
 
     #[test]
     fn stage_a_feature_crates_are_not_counted() {
-        let crates = [krate("crates/features-plastic", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
-        let now = measure(&crates, &refs(&[("crates/features-plastic", 17), ("crates/doc", 3)]));
+        let crates = [krate("crates/feature-holes", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
+        let now = measure(&crates, &refs(&[("crates/feature-holes", 17), ("crates/doc", 3)]));
         assert_eq!(now.deps, BTreeSet::from([("crates/doc".to_owned(), "solidcore-record".to_owned())]));
         assert_eq!(now.refs, refs(&[("crates/doc", 3)]));
     }
@@ -515,6 +535,37 @@ mod tests {
         assert_eq!(v.errors.len(), 2, "{v:?}");
         assert!(v.errors.iter().any(|e| e.contains("crates/doc names 41") && e.contains("1 more")), "{v:?}");
         assert!(v.errors.iter().any(|e| e.contains("crates/theme names 1") && e.contains("allows (0)")), "{v:?}");
+    }
+
+    #[test]
+    fn the_cadir_boundary_is_not_coupling() {
+        let crates = [krate("crates/cadmpeg", &["solidcore-cadir", "solidcore-ops"]), krate("crates/io", &["solidcore-cadir"])];
+        let c = measure(&crates, &refs(&[]));
+        let deps: Vec<_> = c.deps.iter().map(|(k, d)| format!("{k} {d}")).collect();
+        assert_eq!(deps, ["crates/cadmpeg solidcore-ops", "crates/io solidcore-cadir"]);
+
+        let sites: BTreeMap<String, Vec<crate::solidcore_paths::Site>> = [
+            (
+                "crates/cadmpeg",
+                vec![site("a.rs", 1, "solidcore_cadir::read_bodies"), site("a.rs", 2, "solidcore_cadir"), site("a.rs", 3, "solidcore_ops::x")],
+            ),
+            ("crates/io", vec![site("b.rs", 1, "solidcore_cadir::write_body")]),
+        ]
+        .into_iter()
+        .map(|(k, s)| (k.to_owned(), s))
+        .collect();
+        let kept = without_boundary(&sites);
+        assert_eq!(crate::solidcore_paths::counts(&kept), refs(&[("crates/cadmpeg", 1), ("crates/io", 1)]));
+
+        let manifest = |krate: &str, head: &[&str]| TouchedManifest {
+            krate: krate.into(),
+            base: BTreeSet::new(),
+            head: head.iter().map(|d| (*d).to_owned()).collect(),
+        };
+        let v = judge(&Coupling::default(), &[], &[manifest("crates/cadmpeg", &["solidcore-cadir"])]);
+        assert!(v.errors.is_empty(), "{v:?}");
+        let v = judge(&Coupling::default(), &[], &[manifest("crates/cadmpeg", &["solidcore-ops"]), manifest("crates/io", &["solidcore-cadir"])]);
+        assert_eq!(v.errors.len(), 2, "{v:?}");
     }
 
     #[test]

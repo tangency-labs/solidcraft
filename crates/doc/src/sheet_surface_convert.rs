@@ -1,5 +1,5 @@
 //! Convert to Sheet Metal (#6748): a body's faces as a sheet of panels, rolls
-//! among them, laid out flat by `solidcraft-develop`. No face is fixed: every face of the sheet
+//! among them, laid out flat by `solidcraft-feature-sheet-metal`. No face is fixed: every face of the sheet
 //! is a panel like any other, and the flat is drawn in the largest one's plane.
 //!
 //! Convert takes every face of the body, a solid's or a surface body's, less the faces the user
@@ -45,14 +45,13 @@
 //! (neither is developable), a bend on the edge of a roll, and a shell's face that meets the
 //! sheet at a sharp edge but is not a plane (it is left out).
 
-use solidcraft_develop::prelude::*;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use solidcore_record::brep::Loop as Bounds;
 use solidcore_record::brep::history::FaceOrigin;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_develop::{
+use solidcraft_feature_sheet_metal::{
     Anchor, Bend, Corner, CornerRelief, Cut, Datum, Development, Fold, Joint, JointKind, Lap, Panel, Query, Relief, Rigid2, Rigid3, Rip, Sheet,
     Surface, Tail, ZoneEnds, curve_through, develop, fold, tear_slit,
 };
@@ -259,7 +258,7 @@ impl Shape {
         !matches!(self, Shape::Plane { .. })
     }
 
-    /// Where the face puts its panel's frame (see `solidcraft_develop::fold`): a plane's
+    /// Where the face puts its panel's frame (see `solidcraft_feature_sheet_metal::fold`): a plane's
     /// parameters are its frame's x and y, toward the material its z; a cylinder's or a cone's
     /// axis is its frame's z, its angle measured from x.
     fn frame(&self) -> Option<Rigid3> {
@@ -382,7 +381,7 @@ fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) 
             let mean = |l: &Loop2| l.segs.iter().map(|s| s.start().y).sum::<f64>() / l.segs.len().max(1) as f64;
             let shift = ((mean(&outer) - mean(&hole)) / tau).round() * tau;
             if shift != 0.0 {
-                hole = solidcraft_develop::Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, shift) }.loop2(&hole);
+                hole = solidcraft_feature_sheet_metal::Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, shift) }.loop2(&hole);
                 for u in &mut hole_uses {
                     for c in &mut u.chart {
                         c.y += shift;
@@ -500,7 +499,7 @@ fn segments(pieces: &[solidcraft_kernel::PlanarPiece], tol: f64) -> Option<Vec<S
 fn exact_edge(b: &Body, shape: &Shape, e: usize, path: &[Vec2], tol: f64) -> Vec<Seg2> {
     let Shape::Plane { plane, .. } = shape else { return Vec::new() };
     let (Some(first), Some(last)) = (path.first(), path.last()) else { return Vec::new() };
-    let Some(Some(pieces)) = b.planar_edges(plane, &[e]).into_iter().next() else { return Vec::new() };
+    let Some(Some(pieces)) = b.planar_edges_within(plane, &[e], &mut 0).into_iter().next() else { return Vec::new() };
     let Some(curve) = segments(&pieces, tol) else { return Vec::new() };
     let Some((p, q)) = curve.first().zip(curve.last()).map(|(p, q)| (p.start(), q.end())) else { return Vec::new() };
     // A closed edge (a whole circle) ends where it starts: it runs the path's way where it
@@ -698,7 +697,7 @@ fn on_material(s: Vec2, e: Vec2, regions: &[Region2]) -> Vec<(Vec2, Vec2)> {
     let mut cuts: Vec<f64> = vec![0.0, 1.0];
     for r in regions {
         for l in std::iter::once(&r.outer).chain(&r.holes) {
-            cuts.extend(solidcraft_develop::crossings(&line, &l.segs).iter().map(|c| c.1));
+            cuts.extend(solidcraft_feature_sheet_metal::crossings(&line, &l.segs).iter().map(|c| c.1));
         }
     }
     cuts.sort_by(f64::total_cmp);
@@ -731,7 +730,7 @@ pub(crate) fn extent_across(r: &Region2, line: (Vec2, Vec2)) -> Option<(f64, f64
 /// (see [`crate::sheet_surface_cuts::holds`]). A line's crossing is found in closed form, and an
 /// arc's, in pieces between its circle's points furthest to either side of the line, along each
 /// of which it only nears the line or only leaves it; any other curve's by
-/// [`solidcraft_develop::crossings`], each crossing of its chords followed onto the curve itself.
+/// [`solidcraft_feature_sheet_metal::crossings`], each crossing of its chords followed onto the curve itself.
 pub(crate) fn crossings_across(r: &Region2, (p, u): (Vec2, Vec2)) -> Vec<f64> {
     use std::f64::consts::PI;
     let n = u.perp();
@@ -788,7 +787,7 @@ pub(crate) fn crossings_across(r: &Region2, (p, u): (Vec2, Vec2)) -> Vec<f64> {
                     let (lo, hi) = crate::sheet_surface_cuts::seg_box(s);
                     let far = (lo - p).len() + (hi - lo).len() + 1.0;
                     let line = [Seg2::Line { a: p - u * far, b: p + u * far }];
-                    for c in solidcraft_develop::crossings(&line, std::slice::from_ref(s)) {
+                    for c in solidcraft_feature_sheet_metal::crossings(&line, std::slice::from_ref(s)) {
                         take((c.4 - p).dot(u));
                     }
                 }
@@ -3186,7 +3185,7 @@ fn in_material(regions: &[Region2], [a, b]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
     let line = [Seg2::Line { a, b }];
     let mut at = vec![0.0, 1.0];
     for l in regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)) {
-        at.extend(solidcraft_develop::crossings(&line, &l.segs).iter().map(|c| c.1));
+        at.extend(solidcraft_feature_sheet_metal::crossings(&line, &l.segs).iter().map(|c| c.1));
     }
     at.sort_by(f64::total_cmp);
     at.dedup();
@@ -3601,7 +3600,7 @@ fn most_material(among: impl Iterator<Item = (usize, Rigid3)>, area: impl Fn(usi
 /// still lie in it: a rounding of the places, which the maker computed alike.
 const IN_FLAT: f64 = 1e-9;
 
-/// What the development of `sheet` lays its flat out from (see `solidcraft_develop::develop`):
+/// What the development of `sheet` lays its flat out from (see `solidcraft_feature_sheet_metal::develop`):
 /// the panel the flat was taken from (see [`made_flat`]), a roll's too, at the flat's origin; and
 /// each planar panel placed (`places`) in the plane of the flat `flat`, facing its way, at the
 /// chart position its place puts it in. A panel whose material a cut took keeps its place, and
@@ -4159,12 +4158,12 @@ fn pushed(plane: &Plane, seg: &Seg2, id: &str, width: f64, flip: bool, (z0, z1):
 
 /// The surfaces of a contour flange's profile `segs` drawn `depth` into the material from the
 /// face the surfaces are (see [`SurfaceSheet::contour`]), through the kernel's
-/// [`solidcraft_develop::offset_contour`]: each line shifted, each arc's radius changed, end to
+/// [`solidcraft_feature_sheet_metal::offset_contour`]: each line shifted, each arc's radius changed, end to
 /// end again, the material on the right of the travel or on the left when `flip`. Its refusals
 /// are worded here.
 fn offset_profile(segs: &[Seg2], depth: f64, thickness: f64, flip: bool) -> Result<Vec<Seg2>> {
-    use solidcraft_develop::ContourRefusal as R;
-    solidcraft_develop::offset_contour(segs, depth, thickness, flip, SMOOTH).map_err(|why| {
+    use solidcraft_feature_sheet_metal::ContourRefusal as R;
+    solidcraft_feature_sheet_metal::offset_contour(segs, depth, thickness, flip, SMOOTH).map_err(|why| {
         DocError::Invalid(
             match why {
                 R::ZeroLength => "a zero-length curve in the contour",
@@ -4427,7 +4426,11 @@ impl SurfaceSheet {
         // Two pieces that meet anywhere but where one runs on into the next would put the sheet's
         // material where it has some already.
         for (i, a) in segs.iter().enumerate() {
-            if segs.iter().skip(i + 2).any(|b| !solidcraft_develop::crossings(std::slice::from_ref(a), std::slice::from_ref(b)).is_empty()) {
+            if segs
+                .iter()
+                .skip(i + 2)
+                .any(|b| !solidcraft_feature_sheet_metal::crossings(std::slice::from_ref(a), std::slice::from_ref(b)).is_empty())
+            {
                 return err("a contour flange's profile crosses itself");
             }
         }
@@ -4727,8 +4730,15 @@ impl SurfaceSheet {
 
     /// The sheet laid out flat, from its flat (see [`flat_anchors`]): what every feature reads its
     /// flat pattern and its pieces from.
-    pub fn develop(&self) -> std::result::Result<Development, solidcraft_develop::DevelopError> {
+    pub fn develop(&self) -> std::result::Result<Development, solidcraft_feature_sheet_metal::DevelopError> {
         develop(&self.sheet, &flat_anchors(&self.sheet, &self.places, &self.flat))
+    }
+
+    /// Each panel's frame in space as the sheet folds now: [`SurfaceSheet::places`], with the
+    /// panels later features added placed where their joints fold them.
+    pub fn folded_places(&self) -> crate::Result<Vec<Option<Rigid3>>> {
+        let dev = self.develop().map_err(|e| crate::DocError::Invalid(e.to_string()))?;
+        Ok(fold_onto(&self.sheet, &dev, &self.places)?.places)
     }
 
     /// `regions` of a plane parallel to a flat panel, seen through it along the plane's normal,
@@ -5021,8 +5031,11 @@ impl SurfaceSheet {
         let mut edits: BTreeMap<usize, (Vec<(Vec2, f64)>, Vec<Region2>)> = BTreeMap::new();
         for (panel, list) in by_panel {
             let Some(place) = dev.placements.get(panel).copied().flatten() else { continue };
-            let full: Vec<(Vec2, f64)> =
-                list.iter().filter(|c| c.depth >= t - Self::FULL_COUNTERSINK_TOL).map(|c| (place.point(c.center), c.inner_radius())).collect();
+            let full: Vec<(Vec2, f64)> = list
+                .iter()
+                .filter(|c| c.head_clearance + c.depth >= t - Self::FULL_COUNTERSINK_TOL)
+                .map(|c| (place.point(c.center), c.inner_radius()))
+                .collect();
             let has_near = list.iter().any(|c| !c.far);
             let has_far = list.iter().any(|c| c.far);
             let mut patch: Vec<Region2> = Vec::new();
@@ -5032,7 +5045,7 @@ impl SurfaceSheet {
                 if !breakthrough.is_empty() {
                     let non_full_bores: Vec<Region2> = list
                         .iter()
-                        .filter(|c| c.depth < t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6)
+                        .filter(|c| c.head_clearance + c.depth < t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6)
                         .map(|c| Region2 { outer: Loop2::circle(c.center, c.inner_radius()), holes: Vec::new() })
                         .collect();
                     let mut patch_local = breakthrough;
@@ -5046,7 +5059,7 @@ impl SurfaceSheet {
                     patch.extend(patch_local.iter().map(|r| place.region(r)));
                     // If a full-thickness countersink merged with the breakthrough opening, its
                     // exit hole is no longer a standalone circle: include its disc in the patch.
-                    for c in list.iter().filter(|c| c.depth >= t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6) {
+                    for c in list.iter().filter(|c| c.head_clearance + c.depth >= t - Self::FULL_COUNTERSINK_TOL && c.inner_radius() > 1e-6) {
                         patch.push(Region2 { outer: Loop2::circle(place.point(c.center), c.inner_radius()), holes: Vec::new() });
                     }
                 }
@@ -5146,8 +5159,13 @@ impl SurfaceSheet {
             if !(tan_h > 0.0 && tan_h.is_finite() && cs.outer_radius > 0.0 && cs.depth > 0.0) {
                 continue;
             }
-            let full = cs.depth >= t - Self::FULL_COUNTERSINK_TOL;
-            let depth = if full { t } else { cs.depth.min(t) };
+            let hc = cs.head_clearance.max(0.0);
+            let avail = (t - hc).max(0.0);
+            let full = hc + cs.depth >= t - Self::FULL_COUNTERSINK_TOL;
+            let depth = if full { avail } else { cs.depth.min(avail) };
+            if depth <= 0.0 {
+                continue;
+            }
             let r_in = (cs.outer_radius - depth * tan_h).max(0.0);
             // Past the opening face by a hair, as `recessed` does, so no face of the tool lies on
             // the sheet's; above the face the tool stays at `outer_radius` (a cylinder, #5041) so
@@ -5156,11 +5174,12 @@ impl SurfaceSheet {
             // When the cone meets a through-hole or exits the far face, run it a little past its
             // inner rim into air so the cone crosses the bore or exits the sheet cleanly rather
             // than ending on an existing edge. Stop at `depth` when a flat floor sits there.
+            let end_depth = hc + depth;
             let on_floor = !full
                 && self.recesses.iter().any(|r| {
                     r.panel == cs.panel
                         && r.far == cs.far
-                        && (r.depth - depth).abs() <= 1e-4
+                        && (r.depth - end_depth).abs() <= 1e-4
                         && crate::sheet_surface_cuts::region_holds(&r.region, cs.center)
                 });
             let extra = if full {
@@ -5174,16 +5193,17 @@ impl SurfaceSheet {
                     .filter(|r| {
                         r.panel == cs.panel
                             && r.far == cs.far
-                            && r.depth > depth + 1e-4
+                            && r.depth > end_depth + 1e-4
                             && crate::sheet_surface_cuts::region_holds(&r.region, cs.center)
                     })
                     .map(|r| r.depth)
                     .fold(t, f64::min);
-                let max_past = (next_floor - depth) * 0.5;
+                let max_past = (next_floor - end_depth) * 0.5;
                 if r_in > 1e-6 && max_past > 0.0 { ((r_in * 0.1) / tan_h).min(max_past) } else { 0.0 }
             };
             let len = depth + extra;
             let r_end = (cs.outer_radius - len * tan_h).max(0.0);
+            let z_rim = 0.0 - hc;
             // Revolve seam turned 0.613 rad off `frame.x` so it never coincides with the vertical
             // edges where `sheet_surface::halved` splits circular hole walls (at 0 and π).
             let (s, c) = 0.613_f64.sin_cos();
@@ -5193,14 +5213,14 @@ impl SurfaceSheet {
             let rp = Plane::new(origin, radial, up).ok_or_else(|| DocError::Invalid("a countersunk panel has no plane".into()))?;
             let pts = if r_end > 1e-9 {
                 vec![
-                    Vec2::new(cs.outer_radius, 0.0),
-                    Vec2::new(r_end, -len),
-                    Vec2::new(0.0, -len),
+                    Vec2::new(cs.outer_radius, z_rim),
+                    Vec2::new(r_end, z_rim - len),
+                    Vec2::new(0.0, z_rim - len),
                     Vec2::new(0.0, margin),
                     Vec2::new(cs.outer_radius, margin),
                 ]
             } else {
-                vec![Vec2::new(cs.outer_radius, 0.0), Vec2::new(0.0, -len), Vec2::new(0.0, margin), Vec2::new(cs.outer_radius, margin)]
+                vec![Vec2::new(cs.outer_radius, z_rim), Vec2::new(0.0, z_rim - len), Vec2::new(0.0, margin), Vec2::new(cs.outer_radius, margin)]
             };
             let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
             let tool = solidcraft_kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
@@ -5351,7 +5371,7 @@ impl SurfaceSheet {
             let mut cuts: Vec<f64> = vec![0.0, 1.0];
             for r in self.regions.iter().chain(&b.tabs) {
                 for l in std::iter::once(&r.outer).chain(&r.holes) {
-                    cuts.extend(solidcraft_develop::crossings(&line, &l.segs).iter().map(|c| c.1));
+                    cuts.extend(solidcraft_feature_sheet_metal::crossings(&line, &l.segs).iter().map(|c| c.1));
                 }
             }
             cuts.sort_by(f64::total_cmp);
@@ -5450,7 +5470,7 @@ mod tests {
     #[test]
     fn a_side_split_where_its_loop_starts_still_crosses_the_tangent_line() {
         use solidcore_record::Vec3;
-        use solidcraft_develop::{Anchor, Bend, Datum, Panel, Relief, Sheet, Tail, ZoneEnds};
+        use solidcraft_feature_sheet_metal::{Anchor, Bend, Datum, Panel, Relief, Sheet, Tail, ZoneEnds};
 
         use super::{BendEdge, outline_ends};
         let poly =
@@ -5733,6 +5753,7 @@ mod tests {
                 outer_radius: 3.0,
                 half_angle: std::f64::consts::FRAC_PI_4,
                 depth: 1.5,
+                head_clearance: 0.0,
             })
             .collect();
         let dev = sheet.develop().unwrap();

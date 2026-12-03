@@ -62,7 +62,10 @@ mod weld_tests {
         assert_eq!(reply["number"], "W1");
         assert_eq!(s.doc.welds.len(), 1);
         assert_eq!(s.doc.welds[0].settings.size["a"], 6.35);
-        assert_eq!(s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size, Some(solidcraft_geom::weld::Size::Throat(6.35)));
+        assert_eq!(
+            s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size,
+            Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(6.35))
+        );
         assert!(s.doc.features.is_empty());
         assert!(s.model.state().bodies.is_empty());
         assert_eq!(s.execute("weld.create", &json!({"weld_type":"spot"})).unwrap()["number"], "W2");
@@ -1533,6 +1536,7 @@ fn hostile_params_never_panic() {
         "friction",
         "from",
         "gap",
+        "group",
         "head",
         "head_gap",
         "height",
@@ -1594,6 +1598,7 @@ fn hostile_params_never_panic() {
         "reference_style",
         "references",
         "refs",
+        "remove",
         "reverse",
         "rho",
         "scale",
@@ -1689,9 +1694,10 @@ fn hostile_params_never_panic() {
                                                 | "file.export_stl"
                                                 | "file.export_urdf"
                                                 | "file.export_urdf_options"
+                                                | "file.package"
                                         ))
                                 {
-                                    continue; // parameter, script and export files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, export and package files: covered by their own tests (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });
@@ -3407,6 +3413,7 @@ fn saved_section_with_a_bad_plane_is_not_shown() {
         origin: solidcore_record::Vec3::ZERO,
         normal,
         hidden: false,
+        slice: None,
     };
     for (name, planes) in [
         ("zero normal", vec![plane(1, solidcore_record::Vec3::ZERO)]),

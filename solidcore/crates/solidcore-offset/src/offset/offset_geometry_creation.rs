@@ -342,6 +342,8 @@ struct TrimmedEdge<O> {
     /// curve because no neighbour's offset gave the curve a trim point there: an end no
     /// neighbour bounds.
     dropped: usize,
+    /// (not upstream, #24625) The base vertices of those trim points.
+    dropped_vertices: Vec<O>,
 }
 
 /// An intersection end whose old chart seam no longer meets the intersection.
@@ -786,11 +788,24 @@ pub trait OffsetExecutive<O> {
     fn note_unreached_edgeuse(&mut self, original: O) {
         let _ = original;
     }
+    /// Not upstream (#24625): notes that the mated offset of original edge use `original`
+    /// had for its end at original vertex `vertex` only the vertex's drop: no neighbour's
+    /// offset bounds it there; nothing unless the adapter keeps it.
+    fn note_dropped_end(&mut self, original: O, vertex: O) {
+        let _ = (original, vertex);
+    }
     /// Not upstream: whether original face `face` is a face of two edges whose offset is
     /// empty, its neighbours' offsets mated across it (`empty_lens`); `false` unless the
     /// adapter says so.
     fn is_eliminated_face(&self, face: O) -> bool {
         let _ = face;
+        false
+    }
+    /// Not upstream (#24625): whether original vertex `vertex` is an end of an edge where an
+    /// open face's tangent step and another neighbour part (`open_lens::open_lens`); `false`
+    /// unless the adapter says so.
+    fn is_open_lens_vertex(&self, vertex: O) -> bool {
+        let _ = vertex;
         false
     }
     /// Not upstream (#24992): whether original vertex `vertex` is one where a moved face's
@@ -1548,7 +1563,7 @@ fn b_spline_part(c: &Curve) -> Result<Option<BSplineCurve>> {
 /// Like [`b_spline_part`], materialising the rational NURB on a clone when an analytic
 /// conic (`Ellipse`, `Hyperbola`, `Parabola`) has cleared its lazy NURB (e.g. after
 /// [`Curve::trim`]).
-fn b_spline_with_nurb(k: &Kernel, c: &Curve) -> Result<Option<BSplineCurve>> {
+pub(crate) fn b_spline_with_nurb(k: &Kernel, c: &Curve) -> Result<Option<BSplineCurve>> {
     Ok(match c.kind() {
         CurveKind::BSpline(b) => Some(b.clone()),
         CurveKind::Line(l) => Some(l.base_with_nurb()?.into_owned()),
@@ -4799,6 +4814,23 @@ impl OffsetGeometryCreation {
             .edgeuse_edge(base_edgeuse)?
             .ok_or(dangling("edge use without edge"))?;
 
+        // (not upstream, #24625) an edge whose two ends are both vertices of a lens on an
+        // open face's plane whose offset is empty (`empty_lens::open_lens`), not an edge of
+        // the lens: no neighbour's offset bounds its offset at either end, which runs on
+        // across the lens and closes on itself, the whole of its closed curve
+        if let Some(whole) =
+            self.whole_across_open_lens(k, brep, executive, base_edgeuse, curve_3d)?
+        {
+            return Ok(Some(TrimmedEdge {
+                interval: whole,
+                inverted: false,
+                unreached: false,
+                periodic_ends: Vec::new(),
+                dropped: 0,
+                dropped_vertices: Vec::new(),
+            }));
+        }
+
         // (not upstream) for a curve mated across a lens the offset eliminates (`empty_lens`),
         // the faces whose offsets the curve is the meeting of; none otherwise
         let across = match brep.edgeuse_radial(base_edgeuse)? {
@@ -4817,6 +4849,7 @@ impl OffsetGeometryCreation {
         let mut cuts = [false; 2];
         // (not upstream) whether each trim point is the drop of its vertex, no candidate found
         let mut dropped = [false; 2];
+        let mut dropped_vertices = Vec::new();
         let mut periodic_ends = Vec::new();
         // (not upstream) where the base edge's middle drops onto the curve, once it is asked
         // for: one parameter for both ends
@@ -5448,6 +5481,7 @@ impl OffsetGeometryCreation {
                 if let Some(d) = dropped.get_mut(i) {
                     *d = true;
                 }
+                dropped_vertices.push(base_vertex);
                 let tol_3d = brep.brep_tolerance(base_edge)?;
                 let point = brep.vertex_point(base_vertex)?;
                 solutions = Self::point_solve(
@@ -5677,10 +5711,50 @@ impl OffsetGeometryCreation {
                 unreached: dropped == [true, true],
                 periodic_ends,
                 dropped: dropped.iter().filter(|&&d| d).count(),
+                dropped_vertices,
             }))
         } else {
             Ok(None)
         }
+    }
+
+    /// (not upstream, #24625) The natural interval of `curve_3d`, the offset of base edge use
+    /// `base_edgeuse`'s edge, where both its ends are vertices of a lens on an open face's
+    /// plane whose offset is empty, it is not an edge of the lens, and the curve is closed;
+    /// `None` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a dangling edge use; those of the closure test.
+    fn whole_across_open_lens<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        base_edgeuse: O,
+        curve_3d: O,
+    ) -> Result<Option<Extent1d>> {
+        let start = brep
+            .edgeuse_vertex(base_edgeuse)?
+            .ok_or(dangling("edge use without vertex"))?;
+        let mate = brep
+            .edgeuse_mate(base_edgeuse)?
+            .ok_or(dangling("edge use without mate"))?;
+        let end = brep
+            .edgeuse_vertex(mate)?
+            .ok_or(dangling("edge use without vertex"))?;
+        if start == end
+            || !executive.is_open_lens_vertex(start)
+            || !executive.is_open_lens_vertex(end)
+        {
+            return Ok(None);
+        }
+        let curve = curve_of(brep, curve_3d)?;
+        let whole = curve.natural_interval();
+        if !curve.is_closed(k, &whole, self.this_approx_tol_3d)? {
+            return Ok(None);
+        }
+        Ok(Some(whole))
     }
 
     /// (not upstream, solidcraft#16983) Whether the trim points `ends` (on `curve_3d`, of
@@ -6844,6 +6918,7 @@ impl OffsetGeometryCreation {
             inverted,
             unreached,
             periodic_ends,
+            dropped_vertices,
             ..
         }) = trimmed
         else {
@@ -6928,6 +7003,9 @@ impl OffsetGeometryCreation {
             if let Some(other) = other_edgeuse {
                 executive.note_unreached_edgeuse(other);
             }
+        }
+        for v in dropped_vertices {
+            executive.note_dropped_end(edgeuse, v);
         }
         for event in periodic_ends {
             executive.note_periodic_boundary_end(event)?;
@@ -7279,6 +7357,7 @@ impl OffsetGeometryCreation {
         let mut trim_ivl = Extent1d::new();
         let mut inverted = false;
         let mut unreached = false;
+        let mut dropped_vertices = Vec::new();
         let mut periodic_ends = Vec::new();
         let mut periodic_curve = None;
 
@@ -7352,6 +7431,7 @@ impl OffsetGeometryCreation {
                 unreached: my_unreached,
                 periodic_ends: my_periodic_ends,
                 dropped: my_dropped,
+                dropped_vertices: my_dropped_vertices,
             }) = my_trim
             {
                 if !my_periodic_ends.is_empty() {
@@ -7366,6 +7446,7 @@ impl OffsetGeometryCreation {
                     trim_ivl = my_trim;
                     inverted = my_inverted;
                     unreached = my_unreached;
+                    dropped_vertices = my_dropped_vertices;
                     periodic_ends = my_periodic_ends;
                     continue;
                 }
@@ -7395,6 +7476,7 @@ impl OffsetGeometryCreation {
                         trim_ivl = my_trim;
                         inverted = my_inverted;
                         unreached = my_unreached;
+                        dropped_vertices = my_dropped_vertices;
                         periodic_ends = my_periodic_ends;
                     }
                 } else {
@@ -7402,6 +7484,7 @@ impl OffsetGeometryCreation {
                     trim_ivl = my_trim;
                     inverted = my_inverted;
                     unreached = my_unreached;
+                    dropped_vertices = my_dropped_vertices;
                     min_curve = Some((c3, uv1, uv2));
                     periodic_ends = my_periodic_ends;
                 }
@@ -7498,6 +7581,9 @@ impl OffsetGeometryCreation {
         if unreached {
             executive.note_unreached_edgeuse(edgeuse);
             executive.note_unreached_edgeuse(other_edgeuse);
+        }
+        for v in dropped_vertices {
+            executive.note_dropped_end(edgeuse, v);
         }
         for event in periodic_ends {
             executive.note_periodic_boundary_end(event)?;
@@ -9018,7 +9104,7 @@ pub(crate) struct RebuiltPartnerEdge<O> {
 /// bounding `sup_t dist(cv(t), line(origin, direction)) <= eps_line` in outward-rounded [`Ivl`]
 /// arithmetic via NURBS convex-hull containment and convexity of Euclidean point-to-line
 /// distance. Curved conics and non-collinear B-splines return `None`.
-fn exact_collinear_line(cv: &Curve) -> Option<(Point3, Vec3, f64)> {
+pub(crate) fn exact_collinear_line(cv: &Curve) -> Option<(Point3, Vec3, f64)> {
     use crate::blend::fillet_section::series::{v_sub, V3};
 
     if cv.dim() != 3 {
