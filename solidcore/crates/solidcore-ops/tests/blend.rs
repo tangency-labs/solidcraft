@@ -7606,6 +7606,80 @@ fn a_round_runs_over_knot_lines_where_a_loft_face_s_normal_turns() {
     assert!((removed - 127.1).abs() < 1.0, "removed {removed}");
 }
 
+/// A slot of width 9, its arc centres 20 apart along y, in the plane z = `z` with its centre
+/// line at x = `x`: the arc about y = 10, the side x - 4.5, the arc about y = -10, the side
+/// x + 4.5.
+fn slot_section(x: f64, z: f64) -> Vec<Curve> {
+    let arc = |y: f64, start: f64| Curve::Arc {
+        center: [x, y, z],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 4.5,
+        start,
+        end: start + PI,
+    };
+    vec![
+        arc(10.0, 0.0),
+        Curve::Line {
+            start: [x - 4.5, 10.0, z],
+            end: [x - 4.5, -10.0, z],
+        },
+        arc(-10.0, PI),
+        Curve::Line {
+            start: [x + 4.5, -10.0, z],
+            end: [x + 4.5, 10.0, z],
+        },
+    ]
+}
+
+/// #12030: a round on the end arc of a leaning slot. The loft runs from a slot of width 9 at
+/// z = 0 to the same slot 98.67 along x at z = 40, so each end wall is an oblique cylinder whose
+/// rulings rise atan(40 / 98.67) from the top. Square to its rulings the wall is a half ellipse,
+/// whose tip radius is 4.5 sin^2 of that slope, 4.5 * 1600 / (1600 + 98.67^2) = 0.635158. The
+/// top arc's dihedral runs from 22 to 158 degrees along it, so the ball's contact crosses that
+/// tip and no ball wider than it fits. Asked above it, the refusal must name it less the fit
+/// margin of 0.01, and that size builds. On main every size asked named another size just
+/// below it (2 -> 1.943, 0.8 -> 0.79), from a section the ball check judged off its station.
+#[test]
+fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
+    all_fixes();
+    let lean = 98.67;
+    let tip = 4.5 * 1600.0 / (1600.0 + lean * lean);
+    let loft = || {
+        solidcore_ops::sweep::loft(&[slot_section(0.0, 0.0), slot_section(lean, 40.0)], 1, true)
+            .unwrap()
+    };
+    let b = loft();
+    let before = volume(&b);
+    let arc = edge_at(&b, [lean, 14.5, 40.0]);
+    for r in [2.0, 1.5, 1.2, 0.8, 0.7] {
+        let refused = blend(&b, Blend::Round, &[arc], &[r], &[], Corners::Filled);
+        let Err(Error::TooLarge {
+            size,
+            why: Some(solidcore_ops::RoomReason::BallDoesNotFit),
+            ..
+        }) = refused
+        else {
+            panic!("r {r}: {refused:?}");
+        };
+        assert!((size - (tip - 0.01)).abs() < 1e-3, "r {r}: named {size}");
+        assert!(rel(volume(&b), before) < 1e-12, "r {r}");
+    }
+    let b = loft();
+    let made = blend(
+        &b,
+        Blend::Round,
+        &[arc],
+        &[tip - 0.01],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(made.dropped, vec![false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!(volume(&b) < before);
+}
+
 /// The plate of [`shallow_corner_plate`] drafted `draft` degrees in (its walls meet the cap at
 /// z = 0, its outline, at 90 - `draft` degrees), with the record indices of the two edges of
 /// that cap at the kink.
@@ -10599,6 +10673,118 @@ fn delete_fillet_chain_takes_a_single_round_off_a_cube_edge() {
     assert!(blend::delete_fillet_chain(&cube, &order, &[flat])
         .unwrap()
         .is_none());
+}
+
+/// The record faces of `b` that `keep` takes, with the record and its order.
+fn record_faces_where(
+    b: &Body,
+    keep: impl Fn(&solidcore_record::brep::Surface) -> bool,
+) -> (Vec<usize>, Order) {
+    let (record, order) = b.to_record().unwrap();
+    let faces = (0..record.faces.len())
+        .filter(|&i| keep(&record.faces[i].surface))
+        .collect();
+    (faces, order)
+}
+
+/// A chamfer on a 20 mm cube's edge has no tangent edge: its sides are the pair along the
+/// faces they meet, and taking it off gives the sharp cube back.
+#[test]
+fn delete_fillet_chain_takes_a_box_edge_chamfer_off() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let edge = nearest_edge(&cube, [10.0, 20.0, 20.0]);
+    blend(&cube, Blend::Chamfer, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+    let (slanted, order) = record_faces_where(&cube, |s| match s {
+        S::Plane { u_axis, v_axis, .. } => {
+            let n = Vec3::new(u_axis[0], u_axis[1], u_axis[2])
+                .cross(Vec3::new(v_axis[0], v_axis[1], v_axis[2]));
+            [n.x, n.y, n.z].iter().filter(|c| c.abs() > 1e-9).count() > 1
+        }
+        _ => false,
+    });
+    assert_eq!(slanted.len(), 1, "{slanted:?}");
+    let removed = blend::delete_fillet_chain(&cube, &order, &slanted)
+        .unwrap()
+        .expect("a removable chamfer");
+    assert_eq!(
+        [removed.record.faces.len(), removed.record.edges.len()],
+        [6, 12]
+    );
+    let (back, _) = Body::from_record(&removed.record, true).unwrap();
+    let v = back.volume(1e-9).unwrap();
+    assert!((v - 8000.0).abs() < 1e-6 * 8000.0, "{v}");
+}
+
+/// The faces under a chamfered cube edge are no chamfers: each is 18 wide beside a chamfer
+/// 2.8 wide, though the chamfer's plane and the face beyond meet past it. They are refused as
+/// before chamfers were removed, and the body is left as it was.
+#[test]
+fn delete_fillet_chain_refuses_the_faces_under_a_box_edge_chamfer() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let edge = nearest_edge(&cube, [10.0, 20.0, 20.0]);
+    blend(&cube, Blend::Chamfer, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+    for axis in [1, 2] {
+        let (under, order) = record_faces_where(&cube, |s| match s {
+            S::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            } => {
+                let n = Vec3::new(u_axis[0], u_axis[1], u_axis[2])
+                    .cross(Vec3::new(v_axis[0], v_axis[1], v_axis[2]));
+                [n.x, n.y, n.z][axis].abs() > 1.0 - 1e-9 && (origin[axis] - 20.0).abs() < 1e-9
+            }
+            _ => false,
+        });
+        assert_eq!(under.len(), 1, "{axis}: {under:?}");
+        let before = cube.to_record().unwrap().0;
+        let removed = blend::delete_fillet_chain(&cube, &order, &under).unwrap();
+        assert!(removed.is_none(), "{axis}");
+        assert_eq!(cube.to_record().unwrap().0, before, "{axis}");
+    }
+}
+
+/// A hole's chamfer is a ring chamfer between the plate's top and the hole's wall: its sharp
+/// edge is the circle where the two meet, and taking it off gives the plain hole back.
+#[test]
+fn delete_fillet_chain_takes_a_hole_chamfer_off() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let plate = make_box([0.0; 3], [40.0, 30.0, 5.0]).unwrap();
+    let pin = make_cylinder([20.0, 15.0, -1.0], 3.0, 7.0).unwrap();
+    let holed = solidcore_ops::boolean::boolean(plate, pin, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let plain_faces = holed.to_record().unwrap().0.faces.len();
+    let edge = nearest_edge(&holed, [20.0, 18.0, 5.0]);
+    blend(
+        &holed,
+        Blend::Chamfer,
+        &[edge],
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let (cone, order) = record_faces_where(&holed, |s| matches!(s, S::Cone { .. }));
+    assert_eq!(cone.len(), 1, "{cone:?}");
+    let widest =
+        |r: &solidcore_record::brep::Brep| r.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    let before = widest(&holed.to_record().unwrap().0);
+    let removed = blend::delete_fillet_chain(&holed, &order, &cone)
+        .unwrap()
+        .expect("a removable ring chamfer");
+    assert_eq!(removed.record.faces.len(), plain_faces);
+    let after = widest(&removed.record);
+    assert!(after <= before, "{after} {before}");
+    let (back, _) = Body::from_record(&removed.record, true).unwrap();
+    let v = back.volume(1e-9).unwrap();
+    let want = 6000.0 - 45.0 * PI;
+    assert!((v - want).abs() < 1e-6 * want, "{v} {want}");
 }
 
 /// A rectangle `2w` by `2h` about the origin extruded `height` with every wall leaning in by

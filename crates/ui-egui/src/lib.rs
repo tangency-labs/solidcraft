@@ -2316,6 +2316,7 @@ impl SolveApp {
                 && solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
             {
                 *self.forms_prototype = Default::default();
+                self.viewport.invalidate_view_uploads();
                 if self.session.forms_prototype.is_some() {
                     forms_prototype::opened(self);
                 }

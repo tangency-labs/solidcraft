@@ -19,6 +19,7 @@ mod foot_blend;
 mod frames;
 mod hatch;
 mod hole_stacks;
+mod lines;
 mod mesh;
 mod modelling;
 #[cfg(feature = "backend-occt")]
