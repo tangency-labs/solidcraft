@@ -24999,8 +24999,8 @@ fn eval_feature_kind(
                 if *operation == Operation::Join {
                     let mut constructor = None;
                     let mut to_body = Vec::new();
-                    let tools = feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning)?;
-                    return apply_traced_with(doc, st, f, tools, Operation::NewBody, &[], &[]);
+                    let tools = feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning, true)?;
+                    return apply_traced_with(doc, st, f, tools, Operation::NewBody, &[], &[], &[]);
                 }
                 return Ok(());
             };

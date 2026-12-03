@@ -11538,7 +11538,15 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
         .unwrap();
         let cut = doc
             .add_feature(
-                FeatureKind::Extrude { sketch: SketchId(sketch), profiles: ProfileSel::All, extent, operation: Operation::Cut, targets, thin: None },
+                FeatureKind::Extrude {
+                    sketch: SketchId(sketch),
+                    profiles: ProfileSel::All,
+                    extent,
+                    operation: Operation::Cut,
+                    targets,
+                    target_features: Vec::new(),
+                    thin: None,
+                },
                 Some("Cut"),
             )
             .unwrap();
