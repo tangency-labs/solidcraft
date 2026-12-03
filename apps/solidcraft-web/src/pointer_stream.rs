@@ -148,10 +148,15 @@ pub fn touch_source(touch_type: Option<&str>) -> Option<Source> {
 }
 
 /// Put an event in the frame; events off the canvas count only as a contact's end (the canvas
-/// captures mouse and pen contacts it started, so theirs arrive here anyway).
-pub fn note(frame: &mut PointerFrame, event: PointerEvent) {
+/// captures mouse and pen contacts it started, so theirs arrive here anyway). Returns whether
+/// accepted pen input needs a frame, even when the browser sends no compatibility mouse event.
+pub fn note(frame: &mut PointerFrame, event: PointerEvent) -> bool {
     if event.on_canvas || matches!(event.phase, Phase::Up | Phase::Cancel) {
+        let pen = event.is_pen();
         frame.push(event);
+        pen
+    } else {
+        false
     }
 }
 
@@ -234,7 +239,11 @@ mod web {
                         (Vec::new(), Vec::new())
                     };
                     if let Some(event) = super::convert(&p, &coalesced, &predicted, at, on_canvas) {
-                        super::note(&mut pending.borrow_mut(), event);
+                        if super::note(&mut pending.borrow_mut(), event) {
+                            // eframe listens to compatibility mouse moves, not raw pen moves,
+                            // and cannot name every pen button. Do not wait for a tip tap.
+                            ctx.request_repaint();
+                        }
                     }
                 }),
             );
@@ -305,6 +314,31 @@ mod tests {
             time_stamp: 1500.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn hovering_pen_buttons_wake_a_frame_without_a_mouse_event() {
+        for kind in ["pointerdown", "pointermove"] {
+            for buttons in [2, 4, 32] {
+                let mut p = pointer(kind, "pen");
+                p.buttons = buttons;
+                p.button = if buttons == 32 { 5 } else { 1 };
+                p.pressure = 0.0;
+                normalize_pen_buttons(&mut p, true);
+                let mut frame = PointerFrame::default();
+                assert!(note(&mut frame, convert(&p, &[], &[], CANVAS, true).unwrap()));
+                let mut pointers = solidcraft_ui_egui::input_sources::Pointers::default();
+                pointers.begin_frame(frame, &[]);
+                let caps = pointers.pen_caps();
+                assert!(caps.pen && caps.hover);
+                assert_eq!((caps.barrel, caps.side, caps.eraser), (buttons == 4, buttons == 2, buttons == 32));
+                assert!(!pointers.pen_reading().unwrap().touching());
+            }
+        }
+        let mut frame = PointerFrame::default();
+        assert!(!note(&mut frame, convert(&pointer("pointermove", "pen"), &[], &[], CANVAS, false).unwrap()));
+        assert!(frame.events.is_empty());
+        assert!(!note(&mut frame, convert(&pointer("pointermove", "mouse"), &[], &[], CANVAS, true).unwrap()));
     }
 
     /// An Apple Pencil `pointermove` as Safari reports it: pressure, both tilts, the angles,
