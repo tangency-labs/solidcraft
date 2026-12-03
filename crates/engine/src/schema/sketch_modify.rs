@@ -306,7 +306,11 @@ pub enum PickPoint {
 
 impl PickPoint {
     fn read_value(v: &Value) -> Option<Self> {
-        params::vec3(v).map(Self::World).or_else(|| params::vec2(v).map(Self::Plane))
+        if v.as_object().is_some_and(|o| o.contains_key("z")) {
+            params::vec3(v).map(Self::World)
+        } else {
+            params::vec3(v).map(Self::World).or_else(|| params::vec2(v).map(Self::Plane))
+        }
     }
 
     fn read(p: &Value, key: &str, msg: &str) -> Read<Option<Self>> {
@@ -500,7 +504,15 @@ pub struct ExtendParams {
 }
 
 fn extend_required(schema: &mut Schema) {
-    one_of_these(schema, &[&["curve", "at"], &["curves"]]);
+    let single = json!({"$ref": "#/$defs/SketchPickPoint"});
+    let pair = json!({"type": "array", "items": single, "minItems": 2, "maxItems": 2});
+    schema.insert(
+        "anyOf".into(),
+        json!([
+            {"required": ["curve", "at"], "properties": {"at": single}},
+            {"required": ["curves"], "properties": {"at": pair}}
+        ]),
+    );
     schema.insert("not".into(), json!({"required": ["curve", "curves"]}));
 }
 

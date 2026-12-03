@@ -687,9 +687,14 @@ fn refuse_offset_ends(sk: &Sketch, ci: usize, what: &str, cmd: &str) -> Result<(
     }
 }
 
-/// Read a pick point: `[x, y, z]` (world) or `[x, y]` (sketch plane).
+/// Read a pick point: `[x, y, z]` (world) or `[x, y]` (sketch plane). An object containing `"z"`
+/// is parsed strictly as a 3D world point so an invalid `"z"` is never silently dropped.
 fn pick_point(v: &Value) -> Option<solidcraft_sketch::WirePick> {
-    crate::params::vec3(v).map(solidcraft_sketch::WirePick::World).or_else(|| vec2(v).map(solidcraft_sketch::WirePick::Plane))
+    if v.as_object().is_some_and(|o| o.contains_key("z")) {
+        crate::params::vec3(v).map(solidcraft_sketch::WirePick::World)
+    } else {
+        crate::params::vec3(v).map(solidcraft_sketch::WirePick::World).or_else(|| vec2(v).map(solidcraft_sketch::WirePick::Plane))
+    }
 }
 
 fn req_pick_point(cmd: &str, p: &Value, k: &str) -> Result<solidcraft_sketch::WirePick> {
@@ -701,6 +706,9 @@ fn pick_to_plane(s: &Session, p: &Value, cmd: &str, pick: solidcraft_sketch::Wir
     match pick {
         solidcraft_sketch::WirePick::Plane(v) => Ok(v),
         solidcraft_sketch::WirePick::World(w) => {
+            if s.sheet_sketching() {
+                return Err(bad(cmd, "a 3D point is not supported on a sheet sketch; give `[x, y]`"));
+            }
             let id = sketch_store::target(s, p, cmd)?;
             let plane = s.world_state()?.sketch(id).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "the sketch has no plane"))?;
             Ok(plane.to_local(w))

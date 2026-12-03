@@ -436,8 +436,7 @@ fn circle_vs_circle_3d(arc: &WireArc, other: &Circle3, out: &mut Vec<Vec3>) {
         let ldir = cross / cross_len;
         let c1 = arc.center.dot(arc.normal);
         let c2 = other.center.dot(other.normal);
-        let denom = cross_len * cross_len;
-        let l0 = (other.normal.cross(ldir) * c1 + ldir.cross(arc.normal) * c2) / denom;
+        let l0 = (other.normal.cross(ldir) * c1 + ldir.cross(arc.normal) * c2) / cross_len;
         let target = Circle3 { center: arc.center, normal: arc.normal, radius: arc.radius, arc: None };
         let mut dists = Vec::new();
         line_vs_circle_3d(l0, ldir, &target, &mut dists);
@@ -647,18 +646,24 @@ fn collect_support_hits(
 fn wire_trim_cuts(sk: &Sketch, w: &Wire, shape: WireShape, frame: &WireFrame) -> Result<Vec<f64>> {
     let start = shape.point(0.0);
     let end = shape.point(1.0);
-    let mut cuts: Vec<f64> = Vec::new();
+    let mut raw: Vec<f64> = Vec::new();
     collect_support_hits(sk, &w.id, w.space, shape, frame, |hit| {
         let Some(f) = shape.fraction(hit) else { return };
         if f <= 0.0 || f >= 1.0 {
             return;
         }
         let q = shape.point(f);
-        if q.dist(start) >= BREAK_GAP && q.dist(end) >= BREAK_GAP && cuts.iter().all(|c| shape.point(*c).dist(q) >= BREAK_GAP) {
-            cuts.push(f);
+        if q.dist(start) >= BREAK_GAP && q.dist(end) >= BREAK_GAP {
+            raw.push(f);
         }
     })?;
-    cuts.sort_by(f64::total_cmp);
+    raw.sort_by(f64::total_cmp);
+    let mut cuts: Vec<f64> = Vec::with_capacity(raw.len());
+    for f in raw {
+        if cuts.last().is_none_or(|&prev| shape.point(prev).dist(shape.point(f)) >= BREAK_GAP) {
+            cuts.push(f);
+        }
+    }
     Ok(cuts)
 }
 
@@ -741,8 +746,51 @@ fn has_collinear_continuation(sk: &Sketch, id: &str, end_pt: Vec3, dir: Vec3, sp
     false
 }
 
+/// Check if another 3D arc on the same circle already continues past `end_pt` in the growth
+/// direction of `arc` at `at_end`.
+fn has_same_circle_continuation(sk: &Sketch, id: &str, arc: &WireArc, at_end: bool, space: crate::WireSpace, frame: &WireFrame) -> bool {
+    let end_pt = if at_end { arc.end } else { arc.start };
+    let radial = end_pt - arc.center;
+    let grow_vec = if at_end { arc.normal.cross(radial) } else { radial.cross(arc.normal) };
+    let Some(grow_tan) = grow_vec.normalized() else { return false };
+    for ow in &sk.wires {
+        if ow.id == id || ow.ink_diameter.is_some() {
+            continue;
+        }
+        let Some(oarc) = &ow.arc else { continue };
+        let Some(c) = Circle3::from_wire_arc(oarc, frame, ow.space, space) else { continue };
+        if c.center.dist(arc.center) > INTERSECT_TOL || (c.radius - arc.radius).abs() > INTERSECT_TOL || c.normal.cross(arc.normal).len() > 1e-6 {
+            continue;
+        }
+        if !c.contains(end_pt, INTERSECT_TOL) {
+            continue;
+        }
+        let o_start = frame.convert_point(ow.space, space, oarc.start);
+        let o_end = frame.convert_point(ow.space, space, oarc.end);
+        let at_o_start = o_start.dist(end_pt) <= INTERSECT_TOL;
+        let at_o_end = o_end.dist(end_pt) <= INTERSECT_TOL;
+        if at_o_start {
+            if let Some(o_tan) = c.normal.cross(o_start - c.center).normalized()
+                && o_tan.dot(grow_tan) > 0.5
+            {
+                return true;
+            }
+        } else if at_o_end {
+            if let Some(o_tan) = (o_end - c.center).cross(c.normal).normalized()
+                && o_tan.dot(grow_tan) > 0.5
+            {
+                return true;
+            }
+        } else {
+            // `end_pt` lies strictly inside `oarc`, which continues in both directions along the circle.
+            return true;
+        }
+    }
+    false
+}
+
 /// Find the point a 3D line or arc grows to from the end nearest `pick`.
-/// Returns `(at_end, end_pt, hit_pt, travel_angle_for_arc)`.
+/// Returns `(at_end, end_pt, hit_pt)`.
 fn wire_extend_target(sk: &Sketch, w: &Wire, shape: WireShape, frame: &WireFrame, pick: WirePick) -> Result<(bool, Vec3, Vec3)> {
     let pick_pt = shape.pick_point(w, frame, pick).ok_or_else(|| SketchError::Invalid("nothing to extend there".into()))?;
     match shape {
@@ -764,10 +812,16 @@ fn wire_extend_target(sk: &Sketch, w: &Wire, shape: WireShape, frame: &WireFrame
                 }
             })?;
             let hit = best.map_or(end_pt + dir * EXTEND_REACH, |(_, q)| q);
+            if !in_range3(hit) {
+                return Err(SketchError::Invalid("3D point out of range".into()));
+            }
             Ok((at_end, end_pt, hit))
         }
         WireShape::Arc(arc, sweep) => {
             let at_end = pick_pt.dist(arc.end) <= pick_pt.dist(arc.start);
+            if has_same_circle_continuation(sk, &w.id, &arc, at_end, w.space, frame) {
+                return Err(SketchError::Invalid("that end is connected to other geometry".into()));
+            }
             let end_pt = if at_end { arc.end } else { arc.start };
             let u = (arc.start - arc.center).normalized().ok_or_else(|| SketchError::Invalid("3D arc is degenerate".into()))?;
             let e = arc.normal.cross(u);
@@ -794,6 +848,9 @@ fn wire_extend_target(sk: &Sketch, w: &Wire, shape: WireShape, frame: &WireFrame
             let Some((_, hit)) = best else {
                 return Err(SketchError::Invalid("nothing in the way of that 3D arc to extend to".into()));
             };
+            if !in_range3(hit) {
+                return Err(SketchError::Invalid("3D point out of range".into()));
+            }
             Ok((at_end, end_pt, hit))
         }
     }
@@ -1210,7 +1267,10 @@ impl Sketch {
                         if travel >= TAU - ang_tol {
                             travel = 0.0;
                         }
-                        if travel > reach + ang_tol {
+                        // Reject closing an arc onto its own opposite endpoint (which would create
+                        // degenerate identical endpoints) or growing into a same-circle continuation.
+                        if travel > ang_tol && (travel >= reach - ang_tol || has_same_circle_continuation(self, &w.id, &arc, at_end, w.space, frame))
+                        {
                             continue;
                         }
                         let dist = travel * arc.radius;
@@ -1240,19 +1300,20 @@ impl Sketch {
             return Err(SketchError::Invalid("neither end of those 3D curves grows towards where they meet".into()));
         };
         let q_b = frame.convert_point(w_a.space, w_b.space, q_a);
+        let mut staged = self.clone();
         let mut touched = Vec::new();
         let mut moved = String::new();
         if travel_a > INTERSECT_TOL {
-            let wi_a = self.wire_index(id_a).ok_or_else(|| SketchError::Unknown(id_a.to_string()))?;
-            let out = apply_wire_extension(self, wi_a, shape_a, at_end_a, end_pt_a, q_a, frame)?;
+            let wi_a = staged.wire_index(id_a).ok_or_else(|| SketchError::Unknown(id_a.to_string()))?;
+            let out = apply_wire_extension(&mut staged, wi_a, shape_a, at_end_a, end_pt_a, q_a, frame)?;
             moved = out.moved;
             touched.extend(out.touched_wires);
         } else {
             touched.push(id_a.to_string());
         }
         if travel_b > INTERSECT_TOL {
-            let wi_b = self.wire_index(id_b).ok_or_else(|| SketchError::Unknown(id_b.to_string()))?;
-            let out = apply_wire_extension(self, wi_b, shape_b_own, at_end_b, end_pt_b, q_b, frame)?;
+            let wi_b = staged.wire_index(id_b).ok_or_else(|| SketchError::Unknown(id_b.to_string()))?;
+            let out = apply_wire_extension(&mut staged, wi_b, shape_b_own, at_end_b, end_pt_b, q_b, frame)?;
             if moved.is_empty() {
                 moved = out.moved;
             }
@@ -1263,6 +1324,7 @@ impl Sketch {
         if moved.is_empty() {
             moved = format!("{id_a}.{}", if at_end_a { "end" } else { "start" });
         }
+        *self = staged;
         Ok(WireExtendOutcome { moved, touched_wires: touched })
     }
 }

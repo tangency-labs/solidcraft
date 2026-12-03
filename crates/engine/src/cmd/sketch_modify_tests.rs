@@ -7699,4 +7699,63 @@ fn trim_and_extend_3d_previews_match_execution() {
     .expect("extend preview for 3D wire");
     assert_eq!(ext_pv.first().copied(), Some(solidcraft_kernel::api::record::Vec3::new(100.0, 0.0, 40.0)));
     assert_eq!(ext_pv.last().copied(), Some(solidcraft_kernel::api::record::Vec3::new(130.0, 0.0, 40.0)));
+
+    // Out-of-range unobstructed 50 mm fallback is not previewed (matches execution refusal).
+    let near_limit = ids(&run(&mut s, "sketch.line3d", json!({"points": [[999_999_980, 0, 0], [999_999_990, 0, 0]]}))["curves"])[0].clone();
+    assert!(
+        crate::cmd::extend_wire_preview(
+            &s,
+            sid,
+            &near_limit,
+            solidcraft_sketch::WirePick::World(solidcraft_kernel::api::record::Vec3::new(999_999_990.0, 0.0, 0.0)),
+        )
+        .is_none(),
+        "preview must not show an extension past MAX_COORD"
+    );
+}
+
+/// Edge cases for 3D Trim/Extend: non-orthogonal arc-arc plane intersection, same-circle arc
+/// continuation refusal, pair Extend refusing arc self-closure, and invalid object `z` rejection.
+#[test]
+fn trim_and_extend_3d_handle_non_orthogonal_arcs_and_edge_cases() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+
+    // 1. Two non-orthogonal 3D arcs meeting on the line y = 4, z = 0 (planes z = 0 and 0.6y + 0.8z = 2.4).
+    // Arc 1 in z = 0 centered at (0, 0, 0), radius 5, passing through (3, 4, 0) and (-3, 4, 0).
+    let arc1 = ids(&run(&mut s, "sketch.arc3d", json!({"start": [5, 0, 0], "through": [0, 5, 0], "end": [-5, 0, 0]}))["curves"])[0].clone();
+    // Arc 2 in plane 0.6y + 0.8z = 2.4 (normal (0, 0.6, 0.8)), centered at (0, 4, 0), radius 3,
+    // lying in that plane with tangent directions (1, 0, 0) and (0, 0.8, -0.6).
+    let _arc2 = ids(&run(&mut s, "sketch.arc3d", json!({"start": [3, 4, 0], "through": [0, 6.4, -1.8], "end": [-3, 4, 0]}))["curves"])[0].clone();
+    let trimmed = run(&mut s, "sketch.trim", json!({"curve": arc1, "at": [0, 5, 0]}));
+    assert_eq!(trimmed["result"]["trimmed"], arc1, "{trimmed}");
+    let created = ids(&trimmed["created"]["wires"]);
+    assert_eq!(created.len(), 1, "middle of arc1 between (3,4,0) and (-3,4,0) splits into two arcs: {trimmed}");
+    assert_eq!(wire_fit(&s, &arc1)[2], [3.0, 4.0, 0.0]);
+    assert_eq!(wire_fit(&s, &created[0])[0], [-3.0, 4.0, 0.0]);
+
+    // 2. Extending an arc into a same-circle continuation arc is refused.
+    let q1 =
+        ids(&run(&mut s, "sketch.arc3d", json!({"start": [10, 50, 0], "through": [7.0710678119, 57.0710678119, 0], "end": [0, 60, 0]}))["curves"])[0]
+            .clone();
+    let _q2 =
+        ids(&run(&mut s, "sketch.arc3d", json!({"start": [0, 60, 0], "through": [-7.0710678119, 57.0710678119, 0], "end": [-10, 50, 0]}))["curves"])
+            [0]
+        .clone();
+    let err = s.execute("sketch.extend", &json!({"curve": q1, "at": [0, 60, 0]})).unwrap_err().to_string();
+    assert!(err.contains("connected to other geometry"), "{err}");
+
+    // 3. Pair Extend refuses growing an arc's far end all the way onto its own start point.
+    let quarter =
+        ids(&run(&mut s, "sketch.arc3d", json!({"start": [10, -50, 0], "through": [7.0710678119, -42.9289321881, 0], "end": [0, -40, 0]}))["curves"])
+            [0]
+        .clone();
+    // Tangent line x = 10 meets the quarter arc's circle only at its start point (10, -50, 0).
+    let ray = ids(&run(&mut s, "sketch.line3d", json!({"points": [[10, -70, 0], [10, -60, 0]]}))["curves"])[0].clone();
+    let err = s.execute("sketch.extend", &json!({"curves": [quarter, ray], "at": [[0, -40, 0], [10, -60, 0]]})).unwrap_err().to_string();
+    assert!(err.contains("neither end"), "{err}");
+
+    // 4. Invalid `z` in an object pick is rejected instead of falling back to 2D.
+    let bad_z = s.execute("sketch.trim", &json!({"curve": ray, "at": {"x": 10, "y": -65, "z": "bad"}})).unwrap_err().to_string();
+    assert!(bad_z.contains("`at` must be a point"), "{bad_z}");
 }
