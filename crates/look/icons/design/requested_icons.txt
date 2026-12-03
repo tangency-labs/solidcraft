@@ -34,6 +34,7 @@ c_collinear	false
 c_concentric	false
 c_equal	false
 c_fix	false
+c_group	false
 c_horizontal	false
 c_hv	false
 c_midpoint	false
@@ -289,6 +290,7 @@ prefs_graphics	false
 prefs_layout	false
 prefs_mouse3d	false
 prefs_navigation	false
+prefs_pen	false
 prefs_plugins	false
 prefs_shortcuts	false
 prefs_sketch	false

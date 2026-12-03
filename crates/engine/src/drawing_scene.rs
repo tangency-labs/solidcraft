@@ -1007,12 +1007,13 @@ impl Annotation {
     }
 
     /// Whether what it shows reads the document as well as the model, so it is read again after any
-    /// change to it: a note's text with a field reads the drawing's and the design's fields, and a
+    /// change to it: a note's text with a field reads the drawing's and the design's fields, a hardware callout's its
+    /// drawing's unit and language, and a
     /// balloon's number its parts list and the design's parts.
     fn reads_document(&self) -> bool {
         match self {
             Annotation::Dimension(_) => false,
-            Annotation::Note(note, _) => note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
+            Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
             Annotation::Balloon(_) => true,
         }
     }
@@ -1455,10 +1456,18 @@ fn drawn_notes(
             return DrawnDimension { why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return base };
-        let text =
-            d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default();
-        let tips: Vec<Vec2> =
+        // A hardware callout says what its hole's record says now; lost, it keeps the text it had.
+        let text = crate::drawing_hardware_callout::text(s, d, note).unwrap_or_else(|| {
+            d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
+        });
+        let mut tips: Vec<Vec2> =
             std::iter::once(&resolved.anchor).chain(&resolved.branches).filter_map(|end| end.point).map(|p| frame.to_paper(p)).collect();
+        // On a flat pattern view its leader ends on its hole's centre in the flat.
+        if resolved.anchor.status == dimension::Status::Ok
+            && let Some(at) = crate::drawing_hardware_callout::flat_tip(s, d, note, "drawing.scene")
+        {
+            tips.insert(0, frame.paper_map().apply(at));
+        }
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let paper = crate::drawing_note_paper::note_group(note, &text, &tips, LineKind::Thin.width_mm(group), lettering);
         DrawnDimension { group: Some(Arc::new(paper.group)), fonts: paper.fonts, why: paper.why, pending: paper.pending, ..base }
@@ -1753,7 +1762,7 @@ struct Assembly {
     dimensions: Vec<DimensionState>,
     notes: Vec<NoteState>,
     annotation_failures: Vec<AnnotationFailure>,
-    gap_obstacles: solidcraft_features_drawing::drawing_centre_mark::GapObstacles,
+    gap_obstacles: solidcraft_feature_drawing::drawing_centre_mark::GapObstacles,
     gap_checks: usize,
     balloons: Vec<BalloonState>,
     tags: Vec<TagState>,
@@ -2357,6 +2366,11 @@ pub struct Cache {
     context: Option<(Arc<Drawing>, Arc<SketchContext>)>,
     /// The shown set of the world state views were last drawn from, worked out once for it.
     shown: Option<(Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>)>,
+    /// The bodies the views out of date have prepared for their exact lines, and the meshes they
+    /// drew the others from, lent from each view's job to the next while views wait, so a sheet's
+    /// views prepare each body once (#25781). Dropped with the last of them: they are only of use
+    /// to a view still to draw.
+    prepared: Option<Box<PreparedBodies>>,
     last: Option<Assembled>,
     /// The world state a deferred drawing may draw from: its last [`update`].
     updated: Option<Arc<ModelState>>,
@@ -3354,6 +3368,8 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
     if let Some((id, view, _)) = on.iter().find(|(id, view, _)| !s.drawing_scenes.fresh(*id, state, view)) {
         return Some(Next::View(*id, view));
     }
+    // No view left to draw: nothing would borrow the prepared bodies.
+    s.drawing_scenes.prepared = None;
     let stale = s.drawing_scenes.stale_dimensions(d, on, state, &Lettering::of(s, d), s.revision);
     if !stale.is_empty() {
         return Some(Next::Dimensions(stale));
@@ -3425,6 +3441,10 @@ struct ViewJob {
     ticket: Ticket,
     /// The cache's shown set, reused when it is for the copy's world state.
     shown: Option<ShownFor>,
+    /// The bodies earlier views of that world state prepared for their exact lines, when the view
+    /// draws the design as it places its parts; else none, and its own aren't kept. Boxed: a job
+    /// moves between threads.
+    prepared: Box<PreparedBodies>,
 }
 
 /// What a job was asked from: its request, the view as it resolved, and the session's world state,
@@ -3451,12 +3471,14 @@ struct ViewDone {
     marks: Vec<Mark>,
     /// The shown set of the design as it places its parts, for the cache; none from another state.
     shown: Option<ShownFor>,
+    /// The bodies prepared for exact lines, this view's too, for the cache; none from another state.
+    prepared: Option<Box<PreparedBodies>>,
 }
 
 impl ViewJob {
     /// Works the view's lines, dimensions and notes out: the one long piece of work, on any thread.
     fn run(self) -> ViewDone {
-        let ViewJob { copy, refused, later, placed, drawing, ticket, shown } = self;
+        let ViewJob { copy, refused, later, placed, drawing, ticket, shown, mut prepared } = self;
         // A view of another configuration: its copy, made here ([`copy_for`]). A panic while it is made
         // fails the view, as `Session::execute` fails a command, and the view is then up to date: its
         // job isn't asked for again until the design changes.
@@ -3484,8 +3506,8 @@ impl ViewJob {
             (None, Some((was, shown))) if Arc::ptr_eq(&was, &state) => shown,
             _ => crate::drawing_view::shown(&copy),
         };
-        // One view a job, so nothing it prepares is lent to another.
-        let mut drawn = draw(&copy, &failing, &shown, &mut PreparedBodies::default(), ticket.view, &ticket.resolved);
+        // What the sheet's earlier views prepared is lent to this one, and what it prepares to the next.
+        let mut drawn = draw(&copy, &failing, &shown, &mut prepared, ticket.view, &ticket.resolved);
         if panicked {
             drawn.status = Status::Failed(COPY_PANICKED.into());
         }
@@ -3503,7 +3525,8 @@ impl ViewJob {
             marks::unframed(&drawing, ticket.view, &drawn.status)
         };
         let shown = placed.then_some((state, shown));
-        ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown }
+        let prepared = placed.then_some(prepared);
+        ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared }
     }
 }
 
@@ -3573,8 +3596,12 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
             Err(why) => (designed(s), Some(why), None, None),
         }
     };
+    // Bodies prepared for another world state are of no use to any view now. A view of another
+    // state of the design borrows none, and leaves them for the next view that can.
+    let lent = if placed { s.drawing_scenes.prepared.take().filter(|prepared| prepared.is_of(&state)) } else { None };
+    let prepared = lent.unwrap_or_default();
     let ticket = Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, lettering };
-    ViewJob { copy, refused, later, placed, drawing: d.clone(), ticket, shown }
+    ViewJob { copy, refused, later, placed, drawing: d.clone(), ticket, shown, prepared }
 }
 
 /// Takes a job's work into the cache when it is for its latest request and nothing it was asked from
@@ -3607,7 +3634,7 @@ pub fn finish(s: &mut Session, done: Done) -> bool {
 /// [`finish`] for a view's lines: nothing they were asked from has changed, the drawing, the model
 /// and the view as it resolves.
 fn finish_view(s: &mut Session, done: ViewDone) -> bool {
-    let ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown } = done;
+    let ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared } = done;
     if s.drawing_scenes.requested != Some(ticket.request) {
         return false;
     }
@@ -3623,6 +3650,9 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let cache = &mut s.drawing_scenes;
     if shown.is_some() {
         cache.shown = shown;
+    }
+    if prepared.is_some() {
+        cache.prepared = prepared;
     }
     cache.serial = cache.serial.wrapping_add(1);
     let serial = cache.serial;

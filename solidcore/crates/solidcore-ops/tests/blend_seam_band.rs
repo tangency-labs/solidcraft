@@ -81,6 +81,11 @@ fn pin() -> Body {
 /// The index of the edge of `b` nearest `p`, which lies within 1e-6 of it: the opening is the
 /// two cylinders' intersection curve, which the edge holds within its tolerance.
 fn edge_near(b: &Body, p: [f64; 3]) -> usize {
+    edge_within(b, p, 1e-6)
+}
+
+/// The index of the edge of `b` nearest `p`, which lies within `tol` of it.
+fn edge_within(b: &Body, p: [f64; 3], tol: f64) -> usize {
     let (k, brep) = kernel_copy(b);
     let q = solidcore::Vec3::new(p[0], p[1], p[2]);
     let distances: Vec<f64> = brep
@@ -98,19 +103,38 @@ fn edge_near(b: &Body, p: [f64; 3]) -> usize {
         .enumerate()
         .min_by(|a, z| a.1.total_cmp(z.1))
         .unwrap();
-    assert!(*d < 1e-6, "no edge through {p:?}: the nearest is {d} off");
+    assert!(*d < tol, "no edge through {p:?}: the nearest is {d} off");
     i
 }
 
 /// `kind` of `size` on the edge of `b` through `at`: its volume and its face count.
 fn blended(b: &Body, kind: Blend, size: f64, at: [f64; 3]) -> Result<(f64, usize), String> {
-    let e = edge_near(b, at);
+    blended_edge(b, kind, size, edge_near(b, at))
+}
+
+/// `kind` of `size` on edge `e` of `b`: its volume and its face count.
+fn blended_edge(b: &Body, kind: Blend, size: f64, e: usize) -> Result<(f64, usize), String> {
     blend(b, kind, &[e], &[size], &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
     b.check_solid().map_err(|e| format!("{e:?}"))?;
     if !b.check(CheckLevel::All).unwrap().is_valid() {
         return Err("invalid".into());
     }
     Ok((volume(b), b.counts().unwrap()[0]))
+}
+
+/// `kind` of `size` on the edges `edges` of `b`, a valid solid: its volume and its counts.
+fn blended_counts(
+    b: &Body,
+    kind: Blend,
+    size: f64,
+    edges: &[usize],
+) -> Result<(f64, Vec<usize>), String> {
+    blend(b, kind, edges, &[size], &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
+    b.check_solid().map_err(|e| format!("{e:?}"))?;
+    if !b.check(CheckLevel::All).unwrap().is_valid() {
+        return Err("invalid".into());
+    }
+    Ok((volume(b), b.counts().unwrap().to_vec()))
 }
 
 /// The angles in degrees about the stand-in's pin (from +X toward +Z about (20, y, 5)) of the
@@ -252,6 +276,162 @@ fn a_refused_round_beside_the_pins_seam_refuses_as_its_twin_and_leaves_the_body(
         "the seam at {SEAM}: {:?}",
         pin_seams(&body)
     );
+}
+
+/// A cylinder r 10, h 20 about +Z, its seam the line at +X (y = 0), with a blind radial hole r 2
+/// from its wall in to 6 from the axis at z = 10: the hole's axis turned `turn` degrees about +Z
+/// from +X and `off` to its left. At `turn` 0 and `off` 2 + 1e-5 the hole's wall passes 1e-5
+/// from the seam (solidcore#3474); the same hole a quarter turn round is the same solid, its
+/// seam far from the hole.
+fn radial_hole(turn: f64, off: f64) -> Body {
+    let body = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    boolean(body, hole_tool(turn, off, 10.0), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The tool [`radial_hole`] cuts: a cylinder r 2, 8 long, from 2 outside a cylinder r 10 about
+/// +Z in to 6 from its axis at height `z`, its axis turned `turn` degrees about +Z from +X and
+/// `off` to its left.
+fn hole_tool(turn: f64, off: f64, z: f64) -> Body {
+    let (s, c) = turn.to_radians().sin_cos();
+    let hole = make_cylinder([0.0; 3], 2.0, 8.0).unwrap();
+    // z to the hole's axis (c, s, 0), y to its left (-s, c, 0), x to -z: a rotation
+    hole.transform(&[
+        [0.0, 0.0, -1.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [c, s, 0.0, 0.0],
+        [6.0 * c - off * s, 6.0 * s + off * c, z, 1.0],
+    ])
+    .unwrap();
+    hole
+}
+
+/// The top of the mouth of [`radial_hole`]'s hole, where its wall at z 12 meets the cylinder.
+fn mouth_top(turn: f64, off: f64) -> [f64; 3] {
+    mouth_top_at(turn, off, 10.0)
+}
+
+/// The top of the mouth of [`hole_tool`]'s hole at height `z`, where its wall at `z` + 2 meets
+/// the cylinder r 10.
+fn mouth_top_at(turn: f64, off: f64, z: f64) -> [f64; 3] {
+    let (s, c) = turn.to_radians().sin_cos();
+    let x = (100.0 - off * off).sqrt();
+    [x * c - off * s, x * s + off * c, z + 2.0]
+}
+
+/// A round or chamfer of 0.3 on the mouth of a blind radial hole whose wall passes 1e-5 from the
+/// cylinder's seam builds the solid its twin a quarter turn round builds (solidcore#3474: all four
+/// were refused as `NoRoom`): a valid body with the twin's counts (faces, edges, vertices) and
+/// volume. The cut leaves the mouth touching the seam within the body's tolerance, split there
+/// in two: picked by its top piece alone (the session runs it on into the other across the
+/// hole's own seam, #2864) or by both.
+#[test]
+fn a_blend_on_a_hole_s_mouth_a_hair_off_the_seam_equals_its_twin() {
+    all_fixes();
+    let off = 2.0 + 1e-5;
+    let mut failed = Vec::new();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let twin = radial_hole(90.0, off);
+        let picked = edge_within(&twin, mouth_top(90.0, off), 1e-5);
+        let reference = blended_counts(&twin, kind, 0.3, &[picked])
+            .unwrap_or_else(|e| panic!("{kind:?} on the twin a quarter turn round: {e}"));
+        for whole in [false, true] {
+            let body = radial_hole(0.0, off);
+            let top = edge_within(&body, mouth_top(0.0, off), 1e-5);
+            let picks = if whole {
+                solidcore_ops::tangent_chain(&body, None, &[top], &[], 2f64.to_radians())
+                    .unwrap()
+                    .members
+            } else {
+                vec![top]
+            };
+            assert_eq!(picks.len(), usize::from(whole) + 1, "the mouth's pieces");
+            match blended_counts(&body, kind, 0.3, &picks) {
+                Ok(got) if rel(got.0, reference.0) < 1e-7 && got.1 == reference.1 => {}
+                Ok(got) => failed.push(format!(
+                    "{kind:?} on {picks:?}: {got:?} against the twin's {reference:?}"
+                )),
+                Err(e) => failed.push(format!("{kind:?} on {picks:?}: {e}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Two of [`radial_hole`]'s holes at z 8 and z 22 of a cylinder r 10, h 30, both walls 1e-5
+/// from its seam, so that both mouths touch the seam (solidcore#3474). A round or chamfer on
+/// the first mouth at 0.3 and on the second mouth's two pieces at 0.3 and 0.5 is refused or
+/// keeps both sizes: its body is neither the one with the second mouth at 0.3 all round nor
+/// the one at 0.5, which both build. Turning the seam off the first mouth joins the pieces at
+/// every vertex the seam ended at, and an edge joined of two pieces takes one size.
+#[test]
+fn a_seam_turn_leaves_a_touching_mouth_s_pieces_of_two_sizes_apart() {
+    all_fixes();
+    let off = 2.0 + 1e-5;
+    let two = || {
+        let body = make_cylinder([0.0; 3], 10.0, 30.0).unwrap();
+        let one = boolean(body, hole_tool(0.0, off, 8.0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        boolean(one, hole_tool(0.0, off, 22.0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    // each mouth's pieces, by its top piece's tangent chain
+    let mouths = |b: &Body| {
+        [8.0, 22.0].map(|z| {
+            let top = edge_within(b, mouth_top_at(0.0, off, z), 1e-5);
+            solidcore_ops::tangent_chain(b, None, &[top], &[], 2f64.to_radians())
+                .unwrap()
+                .members
+        })
+    };
+    // `kind` on the first mouth at 0.3 and the second's pieces at `second`: volume and counts
+    let blended_at = |kind: Blend, second: [f64; 2]| -> Result<(f64, Vec<usize>), String> {
+        let b = two();
+        let [first, other] = mouths(&b);
+        assert_eq!(
+            (first.len(), other.len()),
+            (2, 2),
+            "each mouth in two pieces"
+        );
+        let mut sizes = vec![0.3; first.len()];
+        sizes.extend(second);
+        let edges: Vec<usize> = first.iter().chain(&other).copied().collect();
+        blend(&b, kind, &edges, &sizes, &[], Corners::Filled).map_err(|e| format!("{e:?}"))?;
+        b.check_solid().map_err(|e| format!("{e:?}"))?;
+        if !b.check(CheckLevel::All).unwrap().is_valid() {
+            return Err("invalid".into());
+        }
+        Ok((volume(&b), b.counts().unwrap().to_vec()))
+    };
+    let mut failed = Vec::new();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        // the second mouth at one size all round: both mouths' seams are turned off the chain
+        let all = [0.3, 0.5].map(|one| {
+            let got = blended_at(kind, [one; 2]);
+            if let Err(e) = &got {
+                failed.push(format!(
+                    "{kind:?} with the second mouth at {one} all round: {e}"
+                ));
+            }
+            (one, got)
+        });
+        let Ok(mixed) = blended_at(kind, [0.3, 0.5]) else {
+            continue;
+        };
+        for (one, got) in all {
+            if let Ok(all) = got {
+                if rel(mixed.0, all.0) < 1e-7 && mixed.1 == all.1 {
+                    failed.push(format!(
+                        "{kind:?}: the second mouth at 0.3 and 0.5 built {mixed:?}, as at {one} all round"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// A sweep of the seam through the band beside the opening: every placement builds the blend of
@@ -450,4 +630,112 @@ fn a_swept_cut_rounds_at_the_cylinder_seam() {
         }
         assert!(stock_seams > 0, "stock seam at {seam}°");
     }
+}
+
+/// A cylinder r 15 along X (x -30 to 30), its seam at `xseam` degrees about X from +Y toward
+/// +Z, joined with a cylinder r 10 along Z (z -30 to 30), its seam at `zseam` degrees about Z
+/// from +X. The two intersection curves are mirror images under z -> -z. The X seam at 90
+/// crosses the top one at (+-10, 0, 15) and splits it in two, at -90 the bottom one, at 0
+/// neither; the Z seam puts each curve's vertex at its angle (#25530).
+fn crossed_cylinders(xseam: f64, zseam: f64) -> Body {
+    let x = make_cylinder([0.0; 3], 15.0, 60.0).unwrap();
+    let turn = (xseam + 90.0 - seam_angle(&x)).to_radians();
+    let spin = rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap();
+    let lay = rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap();
+    let map = then(
+        &then(&spin, &lay).unwrap(),
+        &translation([-30.0, 0.0, 0.0]).unwrap(),
+    )
+    .unwrap();
+    x.transform(&map).unwrap();
+    let z = make_cylinder([0.0, 0.0, -30.0], 10.0, 60.0).unwrap();
+    let spin = (zseam - seam_angle(&z)).to_radians();
+    z.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], spin).unwrap())
+        .unwrap();
+    boolean(x, z, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// A blend of the cylinders' intersection curve is the same solid wherever either cylinder's
+/// seam lies: across the curve, splitting it in two, or at another point of it (#25530: a
+/// chamfer 1 across the X seam, or with the Z seam at 90 or 45, added 84.48 or 33.82 mm3
+/// against 16.92, a valid body). Each piece the seams' vertices cut the curve into takes a blend
+/// face, as a round's does.
+#[test]
+fn a_blend_across_the_other_cylinders_seam_equals_its_twin() {
+    all_fixes();
+    // the curves' points at 20 degrees about Z, off every seam placed below
+    let (c, s) = (
+        10.0 * 20f64.to_radians().cos(),
+        10.0 * 20f64.to_radians().sin(),
+    );
+    let h = (225.0 - s * s).sqrt();
+    let (top, bottom) = ([c, s, h], [c, s, -h]);
+    for (kind, size) in [(Blend::Chamfer, 1.0), (Blend::Round, 1.0)] {
+        let plain = crossed_cylinders(0.0, 0.0);
+        let given = volume(&plain);
+        // the intersection curves are fitted: their edges hold the exact curve within 1e-5
+        let reference = blended_edge(&plain, kind, size, edge_within(&plain, top, 1e-5))
+            .unwrap_or_else(|e| panic!("{kind:?} with the seams off the curves' middles: {e}"));
+        let mut failed = Vec::new();
+        // `more`: the pieces the seams' vertices add to the curve, a blend face each, as the
+        // round's are today (deliberately exact: a change in that is to be seen)
+        for (xseam, zseam, at, more) in [
+            (0.0, 0.0, bottom, 0),
+            (90.0, 0.0, top, 1),
+            (90.0, 0.0, bottom, 0),
+            (-90.0, 0.0, bottom, 1),
+            (-90.0, 0.0, top, 0),
+            (0.0, 90.0, top, 0),
+            (0.0, 45.0, bottom, 0),
+            (90.0, 45.0, top, 2),
+        ] {
+            let b = crossed_cylinders(xseam, zseam);
+            let faces = reference.1 + more;
+            match blended_edge(&b, kind, size, edge_within(&b, at, 1e-5)) {
+                Ok(got) if rel(got.0, reference.0) < 1e-7 && got.1 == faces => {}
+                Ok(got) => failed.push(format!(
+                    "seams {xseam}, {zseam} at z {:.3}: added {:.4} with {} faces against {:.4} with {faces}",
+                    at[2],
+                    got.0 - given,
+                    got.1,
+                    reference.0 - given,
+                )),
+                Err(e) => failed.push(format!("seams {xseam}, {zseam} at z {:.3}: {e}", at[2])),
+            }
+        }
+        assert!(failed.is_empty(), "{kind:?}: {failed:#?}");
+    }
+}
+
+/// The station where the faces' wedge is narrowest along a curve whose wedge varies: with the
+/// Z seam at 90 the top curve's middle is at (0, -10, 11.18), where the faces open to 131.8
+/// degrees, and the station is where they meet square, at (+-10, 0, 15) (#25530).
+#[test]
+fn the_narrowest_wedge_of_the_crossing_curve_is_off_its_middle() {
+    use solidcore::blend::chamfer_side::{narrowest_wedge_station, wedge_at_middle};
+    all_fixes();
+    let b = crossed_cylinders(0.0, 90.0);
+    let (c, s) = (
+        10.0 * 20f64.to_radians().cos(),
+        10.0 * 20f64.to_radians().sin(),
+    );
+    let i = edge_within(&b, [c, s, (225.0 - s * s).sqrt()], 1e-5);
+    let (k, mut brep) = kernel_copy(&b);
+    let e = brep.edge_list()[i];
+    let middle = wedge_at_middle(&k, &mut brep, e).unwrap().to_degrees();
+    // the outward normals there are 48.19 degrees apart (the faces open to 131.81), not square
+    assert!(
+        (middle - 90.0).abs() > 30.0,
+        "the middle's normals {middle}"
+    );
+    let t = narrowest_wedge_station(&k, &mut brep, e, 1e-9).unwrap();
+    let p = edge::curve(&brep, e)
+        .unwrap()
+        .unwrap()
+        .evaluate_point(&k, t)
+        .unwrap();
+    assert!(
+        (p.x.abs() - 10.0).abs() < 1e-3 && p.y.abs() < 1e-3 && (p.z - 15.0).abs() < 1e-3,
+        "the station {p:?}"
+    );
 }

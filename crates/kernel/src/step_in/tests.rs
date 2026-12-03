@@ -4364,6 +4364,55 @@ fn faces_smaller_than_a_coarse_tolerance_read() {
     assert!(rel(m.area, area) < 1e-3, "area {} vs {area}", m.area);
 }
 
+/// Knot insertion leaves a rational quarter-cylinder unchanged. A ball as wide as
+/// the quarter-cylinder rounds its top edge into an octant of the sphere (#431).
+#[test]
+fn a_top_fillet_at_the_radius_of_an_imported_spline_corner_builds() {
+    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+    use std::fmt::Write as _;
+
+    let (cx, cy) = (300.0, 8.0);
+    let block = box_solid(Vec3::new(cx - 9.0, cy - 11.0, 0.0), Vec3::new(cx + 1.0, cy + 1.0, 10.0)).unwrap();
+    let rounded = fillet(&block, &[Vec3::new(cx + 1.0, cy + 1.0, 5.0)], 1.0).unwrap();
+    let text = step_export(&[&rounded], "corner").unwrap();
+
+    // The quadratic quarter-circle's three homogeneous poles are (0,1,1), (k,k,k)
+    // and (1,0,1), k = cos(pi/4). Knot insertion gives each new pole by evaluating
+    // the symmetric bilinear form of the original arc at two successive knots.
+    let mut points = String::new();
+    let mut rows = Vec::new();
+    let mut weights = Vec::new();
+    for (i, span) in [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0].windows(2).enumerate() {
+        let (u, v) = (span[0], span[1]);
+        let a = (1.0 - u) * (1.0 - v);
+        let b = FRAC_1_SQRT_2 * ((1.0 - u) * v + u * (1.0 - v));
+        let c = u * v;
+        let w = a + b + c;
+        let (x, y) = (cx + (b + c) / w, cy + (a + b) / w);
+        let top = 900000 + 2 * i;
+        let bottom = top + 1;
+        writeln!(points, "#{top}=CARTESIAN_POINT('',({x:?},{y:?},10.0));").unwrap();
+        writeln!(points, "#{bottom}=CARTESIAN_POINT('',({x:?},{y:?},0.0));").unwrap();
+        rows.push(format!("(#{top},#{bottom})"));
+        weights.push(format!("({w:?},{w:?})"));
+    }
+    let wall = text.lines().find(|line| line.contains("=CYLINDRICAL_SURFACE(")).unwrap();
+    let (id, _) = wall.split_once('=').unwrap();
+    let spline = format!(
+        "{id}=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,1,1,1,3),(2,2),(0.,0.25,0.5,0.75,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE());",
+        rows.join(","),
+        weights.join(",")
+    );
+    let imported = step_import(&stating(&text.replace(wall, &spline), &points)).unwrap();
+    let edges = [Vec3::new(cx + 1.0, cy - 5.5, 10.0), Vec3::new(cx + FRAC_1_SQRT_2, cy + FRAC_1_SQRT_2, 10.0), Vec3::new(cx - 4.5, cy + 1.0, 10.0)];
+    let top = fillet(&imported.bodies[0].body, &edges, 1.0).unwrap();
+    // The straight rounds remove corners of cross-section 1 - pi/4 along 10, 9 and 11 mm.
+    // The meeting of the three rounds leaves a sphere octant in the quarter cylinder's top 1 mm.
+    let expected = 1200.0 - 30.0 * (1.0 - PI / 4.0) - PI / 12.0;
+    let actual = measure(&top).unwrap().volume;
+    assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+}
+
 /// `cylinder_spline_rims` (tests/step-regressions): a cylinder of radius 10 and height 5 whose
 /// rims are closed rational cubic splines of two pieces, each an exact half circle, with no seam
 /// edge. A piece reaching half a turn about the axis was taken to reach every angle, so the wall
@@ -9252,4 +9301,183 @@ impl Synthetic {
             self.text
         )
     }
+}
+
+/// An import store held in memory, counting its reads and hits ([`super::store`]).
+#[derive(Default)]
+struct MemoryStore {
+    entries: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+    reads: std::sync::atomic::AtomicUsize,
+    hits: std::sync::atomic::AtomicUsize,
+}
+
+impl super::ImportStore for MemoryStore {
+    fn identity(&self) -> &str {
+        "tests"
+    }
+
+    fn read(&self, key: &str) -> Option<Vec<u8>> {
+        use std::sync::atomic::Ordering;
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let found = self.entries.lock().unwrap().get(key).cloned();
+        if found.is_some() {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+        }
+        found
+    }
+
+    fn write(&self, key: &str, bytes: &[u8]) {
+        self.entries.lock().unwrap().insert(key.to_owned(), bytes.to_vec());
+    }
+}
+
+impl MemoryStore {
+    /// Wait (at most a minute) until `n` entries are kept: they are written on a thread of their
+    /// own once the import's check ends.
+    fn wait_for(&self, n: usize) {
+        let start = std::time::Instant::now();
+        while self.entries.lock().unwrap().len() < n {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the checked import was not kept");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// Each body's native encoding, its other fields, and the rest of the import, for comparing two
+/// reads of one file (the report without its checks, which are a run, not a result).
+fn import_fingerprint(imp: &StepImport) -> serde_json::Value {
+    use sha2::Digest as _;
+    // Which bodies show one shared display (numbered as first seen), and where each places it.
+    let mut shares: Vec<usize> = Vec::new();
+    let bodies: Vec<serde_json::Value> = imp
+        .bodies
+        .iter()
+        .map(|b| {
+            let share = b.body.display_share().map(|(share, t)| {
+                let n = shares.iter().position(|id| *id == share.id()).unwrap_or_else(|| {
+                    shares.push(share.id());
+                    shares.len() - 1
+                });
+                let original = format!("{:x}", sha2::Sha256::digest(crate::encode_native_body(share.original()).unwrap()));
+                serde_json::json!([n, t.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(), original])
+            });
+            serde_json::json!({
+                "share": share,
+                "brep": format!("{:x}", sha2::Sha256::digest(crate::encode_native_body(&b.body).unwrap())),
+                "source_item": b.source_item, "face_origin": b.face_origin, "name": b.name,
+                "common_face_name": b.common_face_name, "color": b.color, "path": b.path, "instance": b.instance,
+                "closed": b.closed, "file_faces": b.file_faces, "refused": b.refused, "hidden": b.hidden, "layer": b.layer,
+                "faces": b.body.face_count(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "bodies": bodies, "tree": imp.tree, "warnings": imp.warnings, "report": imp.report,
+        "schema": imp.schema, "system": imp.system, "preprocessor": imp.preprocessor, "description": imp.description,
+    })
+}
+
+/// A kept import reads back as the import its check ended on: every body number for number (the
+/// same native encoding and faces), the copies of a part still sharing one display, the same
+/// tree, warnings and report, and no check left to run.
+#[test]
+fn a_kept_import_reads_back_as_the_checked_import() {
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    let post = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 4.0, 12.0).unwrap();
+    let text = step_export(&[&block, &post], "kept").unwrap();
+    // Two files: separate solids, and one part an assembly places twice, whose copies share
+    // one display.
+    for text in [text, two_instance_assembly()] {
+        let read = step_import(&text).unwrap();
+        let bytes = super::store::encode(&read).unwrap();
+        let kept = super::store::decode(&bytes).unwrap();
+        assert_eq!(import_fingerprint(&kept), import_fingerprint(&read));
+        assert!(kept.report.checks.is_empty(), "nothing is left to check");
+        // Kept again, it is the same bytes.
+        assert_eq!(super::store::encode(&kept).unwrap(), bytes);
+    }
+    let shared = super::store::decode(&super::store::encode(&step_import(&two_instance_assembly()).unwrap()).unwrap()).unwrap();
+    let (Some((a, _)), Some((b, _))) = (shared.bodies[0].body.display_share(), shared.bodies[1].body.display_share()) else {
+        panic!("both kept instances share a display")
+    };
+    assert_eq!(a.id(), b.id(), "the copies still show one display");
+    let bytes = super::store::encode(&step_import(&step_export(&[&block], "kept").unwrap()).unwrap()).unwrap();
+    // Bytes cut short, or of another format, are no import.
+    assert!(super::store::decode(&bytes[..bytes.len() - 1]).is_err());
+    assert!(super::store::decode(b"SCSTEPI0").is_err());
+}
+
+/// What an import's check found and healed is kept with it, and comes back as the check's run,
+/// ended: the same issues, and each healed part number for number with its file faces and the
+/// faces of the body as read they came from.
+#[test]
+fn a_kept_import_comes_back_with_what_its_check_found_and_healed() {
+    let mut read = step_import(&two_instance_assembly()).unwrap();
+    let healed = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 5.0, 6.0)).unwrap();
+    let issue = ImportIssue {
+        kind: IssueKind::NeedsRepair,
+        item: Some(7),
+        part: "Block".into(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "solid 'Block': healed".into(),
+    };
+    let heal = HealedBody { index: 1, body: healed.clone(), face_origin: vec![11; 6], face_source: vec![0, 1, 2, 3, 4, 5] };
+    read.report.checks = ImportChecks::ended_for_tests(vec![issue.clone()], vec![heal]);
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    assert_eq!(kept.report.checks.issues().as_deref(), Some(&vec![issue]));
+    let heals = kept.report.checks.heals().expect("the healed part comes back");
+    let [h] = heals.bodies() else { panic!("one healed part") };
+    assert_eq!((h.index, h.face_origin.clone(), h.face_source.clone()), (1, vec![11; 6], vec![0, 1, 2, 3, 4, 5]));
+    assert_eq!(crate::encode_native_body(&h.body).unwrap(), crate::encode_native_body(&healed).unwrap());
+    // The import itself is the read, its warnings and report the read's own.
+    read.report.checks = ImportChecks::default();
+    let mut back = kept;
+    back.report.checks = ImportChecks::default();
+    assert_eq!(import_fingerprint(&back), import_fingerprint(&read));
+}
+
+/// A STEP file read again under the same store is taken as kept once its check has ended, and is
+/// the same import, also when the design let go of the read before its check ended (it keeps only
+/// the bodies and the check); a file with other bytes is read.
+#[test]
+fn a_store_gives_back_a_checked_import_only_for_the_same_bytes() {
+    use std::sync::atomic::Ordering;
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 5.0)).unwrap();
+    let text = step_export(&[&block], "stored").unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let first = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 0, "nothing was kept yet");
+    first.report.checks.wait();
+    store.wait_for(1);
+    let checked = import_fingerprint(&step_import(&text).unwrap());
+    drop(first);
+    super::forget_recent_step_imports();
+    let again = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 1, "the second read is the kept import");
+    assert!(!again.report.checks.is_empty() && !again.report.checks.is_running(), "it comes with its check run, ended");
+    assert_eq!(import_fingerprint(&again), checked);
+    drop(again);
+    super::forget_recent_step_imports();
+    // A design keeps the import's bodies and its check, not the import: let go of while the
+    // check still runs, the import is kept all the same once the check ends.
+    let wider = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 12.0, 5.0)).unwrap();
+    let wider = step_export(&[&wider], "stored").unwrap();
+    let open = ImportChecks::hold_open_for_tests();
+    let read = super::with_import_store(store.clone(), || step_import_shared(&wider)).unwrap();
+    let checks = read.report.checks.clone();
+    assert!(checks.is_running(), "the check is held open");
+    drop(read);
+    super::forget_recent_step_imports();
+    drop(open);
+    checks.wait();
+    store.wait_for(2);
+    drop(checks);
+    // Other bytes (a longer block) are another entry: read, not found.
+    let longer = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(31.0, 10.0, 5.0)).unwrap();
+    let other = step_export(&[&longer], "stored").unwrap();
+    let changed = super::with_import_store(store.clone(), || step_import_shared(&other)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 1, "changed bytes are read again");
+    assert_ne!(import_fingerprint(&changed), checked);
 }

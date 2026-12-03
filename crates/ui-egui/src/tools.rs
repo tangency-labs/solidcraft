@@ -604,7 +604,18 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             }
         }
         Kind::Pick(n) => {
-            let hits = curve_operands(tool.cmd, pick(app, proj, pos));
+            let mut hits = curve_operands(tool.cmd, pick(app, proj, pos));
+            // Another sketch's point is not one of this sketch's, whatever its id: it is
+            // projected here when nothing of this sketch is picked (#25579).
+            let active = app.session.active_sketch;
+            let foreign = |h: &Hit| matches!(h, Hit::SketchPoint { sketch, .. } if Some(*sketch) != active);
+            let foreign_point = hits.iter().find(|h| foreign(h)).cloned();
+            hits.retain(|h| !foreign(h));
+            // The curve under that point is the other sketch's too: its id would be read here.
+            if foreign_point.is_some() {
+                // An origin axis under it gives way too, as an axis does to a point.
+                hits.retain(|h| !matches!(h, Hit::Axis { .. }) && !matches!(h, Hit::SketchCurve { sketch, .. } if Some(*sketch) != active));
+            }
             let entity = if app.ui.project_link_tools {
                 active_entity(app, &hits).map(|(id, _)| id).or_else(|| {
                     hits.iter().find_map(|h| match h {
@@ -639,6 +650,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             };
             if let Some(id) = entity
                 .or_else(model)
+                .or_else(|| foreign_point.filter(|_| projects).and_then(|h| project_pick(app, &[h])).map(|(id, _)| id))
                 .or_else(|| if projects && app.ui.project_link_tools { project_pick(app, &hits).map(|(id, _)| id) } else { None })
                 && !tool.picks.contains(&id)
             {
@@ -650,7 +662,14 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     return;
                 }
                 if !applied && tool.preselected {
-                    tool.picks.pop();
+                    // A seeded external model edge's curve kind is known only after projection;
+                    // drop the incompatible seed so subsequent picks aren't trapped.
+                    if tool.picks.iter().take(tool.picks.len().saturating_sub(1)).any(|p| p.starts_with('{')) {
+                        tool.picks.clear();
+                        tool.preselected = false;
+                    } else {
+                        tool.picks.pop();
+                    }
                 } else {
                     tool.picks.clear();
                 }
@@ -1101,7 +1120,7 @@ pub(crate) fn constraint_preselection(
 /// Move a compatible partial selection into a constraint tool's pick list so the user can finish
 /// by picking only the remaining operands. Returns `true` when `tool` was seeded.
 pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> bool {
-    use solidcraft_engine::Sel::{Axis, SketchCurve, SketchMidpoint, SketchPoint};
+    use solidcraft_engine::Sel::{Axis, Edge, ExternalSketchCurve, ExternalSketchPoint, SketchCurve, SketchMidpoint, SketchPoint, Vertex};
     let selection = &app.session.selection;
     if selection.is_empty() {
         return false;
@@ -1116,6 +1135,8 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
         let picked = match &selection[0] {
             SketchPoint { id } => Some(json!(id)),
             SketchMidpoint { id } if is_line_curve(sketch, id) => Some(json!({"midpoint": id})),
+            Vertex { body, point } => Some(json!({"vertex": [point.x, point.y, point.z], "body": body})),
+            ExternalSketchPoint { sketch, id } => Some(json!({"sketch": sketch, "point": id})),
             _ => None,
         };
         if let Some(point) = picked {
@@ -1139,13 +1160,29 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
     if selection.len() > max_picks {
         return false;
     }
+    let takes_external = !matches!(tool.cmd, "sketch.constraint.fix" | "sketch.constraint.polygon" | "sketch.constrainer");
+    // Tangent takes curve end points, never standalone vertices or external sketch points.
+    let takes_external_points = takes_external && takes_points && tool.cmd != "sketch.constraint.tangent";
     let mut picks = Vec::with_capacity(selection.len());
     for sel in selection {
         let Some(id) = (match sel {
             SketchCurve { id, sketch: s } if s.is_none_or(|sid| Some(sid) == active) && curve_compatible_with_constraint(tool.cmd, sketch, id) => {
                 Some(id.clone())
             }
+            SketchCurve { id, sketch: Some(s) }
+                if takes_external && Some(*s) != active && curve_compatible_with_constraint(tool.cmd, state.sketch(*s).map(|ss| &ss.sketch), id) =>
+            {
+                Some(json!({"sketch": s, "curve": id}).to_string())
+            }
             SketchPoint { id } if takes_points => Some(id.clone()),
+            Edge { body, point, .. } if takes_external => Some(json!({"edge": [point.x, point.y, point.z], "body": body}).to_string()),
+            ExternalSketchCurve { sketch: s, id }
+                if takes_external && curve_compatible_with_constraint(tool.cmd, state.sketch(*s).map(|ss| &ss.sketch), id) =>
+            {
+                Some(json!({"sketch": s, "curve": id}).to_string())
+            }
+            Vertex { body, point } if takes_external_points => Some(json!({"vertex": [point.x, point.y, point.z], "body": body}).to_string()),
+            ExternalSketchPoint { sketch, id } if takes_external_points => Some(json!({"sketch": sketch, "point": id}).to_string()),
             Axis { name } if tool.cmd == "sketch.constraint.symmetry" => own_axis(app, name).map(str::to_string),
             Axis { name } => axis_pick(app, tool, name),
             _ => None,
@@ -1335,6 +1372,7 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
         Hit::Vertex { body, point } => Some((json!({"vertex": [point.x, point.y, point.z], "body": body}), "vertex")),
         Hit::Edge { body, mid, .. } => Some((json!({"edge": [mid.x, mid.y, mid.z], "body": body}), "edge")),
         Hit::SketchCurve { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "curve": id}), "curve")),
+        Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "point": id}), "vertex")),
         _ => None,
     })?;
     let v = app.run("sketch.project", json!({"refs": [r]})).ok()?;
@@ -1741,6 +1779,21 @@ pub(crate) fn highlight_point(painter: &egui::Painter, sp: Pos2) {
     painter.circle_stroke(sp, 6.0, Stroke::new(2.0, tk.sel_edge));
 }
 
+/// Screen position of a picked external model vertex/edge or external sketch point, for drawing
+/// the pending picked-point highlight ring.
+fn external_pick_screen_pos(app: &SolveApp, v: &Value, proj: &Proj) -> Option<Pos2> {
+    if let Some(pt) = v.get("vertex").or_else(|| v.get("edge")).and_then(Value::as_array) {
+        let (x, y, z) = (pt.first()?.as_f64()?, pt.get(1)?.as_f64()?, pt.get(2)?.as_f64()?);
+        return proj.to_screen(solidcraft_kernel::api::record::Vec3::new(x, y, z));
+    }
+    let sid = v.get("sketch").and_then(Value::as_u64)?;
+    let pid = v.get("point").and_then(Value::as_str)?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let ext = st.sketch(sid)?;
+    let p = ext.sketch.resolve_point(pid).and_then(|i| ext.sketch.point(i))?;
+    proj.to_screen(ext.plane.to_world(p))
+}
+
 /// Which way the Horizontal (`Some(true)`) or Vertical (`Some(false)`) tool aligns; `None` for any
 /// other tool, the combined Horizontal/Vertical among them, which picks the nearer way itself.
 pub(crate) fn axis_of_tool(cmd: &str) -> Option<bool> {
@@ -1838,11 +1891,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
                         let span = app.cam.half_height() * 2.0;
                         paint_sketch_path(&[-dir * span, dir * span], 0, 0.0, painter, proj, curve_stroke);
                     }
-                } else if let Some(pt) = v.get("vertex").or_else(|| v.get("edge")).and_then(Value::as_array)
-                    && let (Some(x), Some(y), Some(z)) =
-                        (pt.first().and_then(Value::as_f64), pt.get(1).and_then(Value::as_f64), pt.get(2).and_then(Value::as_f64))
-                    && let Some(sp) = proj.to_screen(solidcore_record::Vec3::new(x, y, z))
-                {
+                } else if let Some(sp) = external_pick_screen_pos(app, &v, proj) {
                     highlight_point(painter, sp);
                 }
             }
@@ -1859,7 +1908,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             } else {
                 target.as_str().and_then(|id| ss.sketch.resolve_point(id)).and_then(|p| ss.sketch.point(p))
             };
-            if let Some(sp) = point.and_then(to) {
+            if let Some(sp) = point.and_then(to).or_else(|| external_pick_screen_pos(app, target, proj)) {
                 highlight_point(painter, sp);
             }
         }
