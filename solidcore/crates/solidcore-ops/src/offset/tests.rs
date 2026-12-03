@@ -7850,14 +7850,14 @@ fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
 
 /// #24852: the inset circle no longer reaches the opening. The cavity boundary is
 /// the radius-t circle about the original edge followed by the circle of radius r-t.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
-#[allow(clippy::disallowed_methods)] // independent closed-form oracle
 fn a_round_ended_plate_shells_past_its_opening_mitre() {
     use crate::sweep::{extrude, Curve, DraftCorner};
     all_fixes();
     let c: f64 = 2.8125;
     let r: f64 = 12.8125;
-    let theta = 12.5_f64.atan2(c);
+    let theta = det::atan2(12.5, c);
     let profile = [
         Curve::Line {
             start: [0.0, 0.0, 0.0],
@@ -7880,8 +7880,13 @@ fn a_round_ended_plate_shells_past_its_opening_mitre() {
             end: PI + theta,
         },
     ];
-    let integral = |a: f64, y: f64| (y * (a * a - y * y).sqrt() + a * a * (y / a).asin()) / 2.0;
-    let section = 45.0 * 25.0 + r * r * (c / r).acos() - c * (r * r - c * c).sqrt();
+    // sqrt(a²-y²) = a cos(asin(y/a)); all transcendental calls use det.
+    let integral = |a: f64, y: f64| {
+        let angle = det::asin(y / a);
+        (y * a * det::cos(angle) + a * a * angle) / 2.0
+    };
+    // The chord's half-height is 12.5, so sqrt(r²-c²) is exactly 12.5.
+    let section = 45.0 * 25.0 + r * r * det::acos(c / r) - c * 12.5;
     // Below the loss of the mitre, retain the old result. Above it, both
     // symmetric openings need the edge tube, including its two end-plane cuts.
     for opening in [0.0_f64, 25.0] {
@@ -7924,6 +7929,65 @@ fn a_round_ended_plate_shells_past_its_opening_mitre() {
                 rel(got, expected) < 1e-8,
                 "opening {opening}, wall {t}: {got} vs {expected}"
             );
+        }
+    }
+}
+
+/// A radius-5 cylinder cut on y=-4 has a six-wide opening: its generators
+/// start at x=-3 and x=3. Their edge tubes leave width 6-2t, strictly positive
+/// only for t<3, even though the cylinder itself permits an inset up to 5.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+#[test]
+fn opposing_opening_tubes_refuse_when_their_original_rails_meet() {
+    use crate::error::OffsetRefusal;
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let angle = det::atan2(4.0, 3.0);
+    let profile = [
+        Curve::Line {
+            start: [-3.0, -4.0, 0.0],
+            end: [3.0, -4.0, 0.0],
+        },
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: -angle,
+            end: PI + angle,
+        },
+    ];
+    for t in [2.99, 3.0, 3.01] {
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let o = order(&body);
+        let open = face(&body, &o, |b| {
+            (b.min().y + 4.0).abs() < 1e-8 && (b.max().y + 4.0).abs() < 1e-8
+        });
+        let result = shell(&body, &o, &[open], -t);
+        if t < 3.0 {
+            result.unwrap();
+            assert!(body.is_manifold_solid().unwrap());
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{}", report.text);
+        } else {
+            match result {
+                Err(Error::OffsetRefused {
+                    face: Some(f),
+                    why: OffsetRefusal::FaceCloses { largest },
+                }) => {
+                    assert_eq!(f, open);
+                    assert!((largest - 3.0).abs() < 1e-12, "{largest}");
+                }
+                other => panic!("wall {t}: {other:?}"),
+            }
         }
     }
 }
