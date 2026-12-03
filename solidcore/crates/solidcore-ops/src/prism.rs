@@ -17,6 +17,7 @@
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::boolean::api_brep::{boolean_2d, boolean_2d_with_edge_history, Boolean2dOutcome};
 use solidcore::boolean::edge_history::{BoundaryHistory, EdgeSources};
 use solidcore::error::Reason;
@@ -24,7 +25,7 @@ use solidcore::eval::Frame;
 use solidcore::kernel::{Kernel, Tolerances};
 use solidcore::primitive::api_trim_ops::{create_planar_faces, create_planar_faces_with_edges};
 use solidcore::primitive::primitive_creation::Boolean2d;
-use solidcore::prism::{bridge, extrude, fill, measure, profile as kp, read, sheet};
+use solidcore::prism::{bridge, extrude, fill, measure, profile as kp, reach, read, sheet};
 use solidcore::topology::EdgeId;
 use solidcore::Brep;
 use solidcore_convert as convert;
@@ -796,6 +797,36 @@ pub fn fitted_loop(points: &[Vec2], tolerance: f64, epsilon: f64) -> Result<Loop
 #[must_use]
 pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
     convert::loop2(lp).holds(convert::vec2(p))
+}
+
+/// The certified lower bound of how far `region`'s outer loop reaches from `from` along the plane
+/// direction `d`, taken exactly ([`solidcore::prism::reach::region_reach_lower`]: line ends, arc
+/// supporting circles, free-form control hulls, outward rounding). `None` for a value that is not
+/// finite, a conic whose weight is not finite and positive, or an empty loop.
+#[must_use]
+pub fn region_reach_lower(region: &Region2, from: Vec2, d: Vec2) -> Option<f64> {
+    reach::region_reach_lower(
+        &convert::region2(region),
+        convert::vec2(from),
+        Ivl::from(d.x),
+        Ivl::from(d.y),
+    )
+}
+
+/// [`region_reach_lower`] along the 3D direction `onto` as seen in the region's plane, whose axes
+/// are `x` and `y` ([`solidcore::prism::reach::projected_direction`]: each dot product enclosed
+/// with outward rounding).
+#[must_use]
+pub fn region_reach_lower_projected(
+    region: &Region2,
+    from: Vec2,
+    x: [f64; 3],
+    y: [f64; 3],
+    onto: [f64; 3],
+) -> Option<f64> {
+    let v = |a: [f64; 3]| solidcore::math::Vec3::new(a[0], a[1], a[2]);
+    let (dx, dy) = reach::projected_direction(v(x), v(y), v(onto));
+    reach::region_reach_lower(&convert::region2(region), convert::vec2(from), dx, dy)
 }
 
 /// Where a point lies against a planar region ([`region_place`]).
