@@ -127,7 +127,7 @@ const OP: &str = "blend::fillet_executive::session";
 /// The tangency within which the band check takes two blended edges for one tangent chain
 /// (`chains_among`), radians: 10 degrees, as a chamfer's chain (`two_offsets`) and an
 /// edge's continuation (`edge_refusals`) take it.
-const BAND_CHAIN_TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
+pub const BAND_CHAIN_TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -506,6 +506,8 @@ struct SessionObjects<'target> {
     /// run-on past a free end of the other's edge, which the band check passed
     /// ([`FilletSession::run_ons_along_rails`]): their target edges, two by two.
     run_ons_along_rails: Vec<EdgeId>,
+    /// (not upstream, #19967) [`FilletSession::bands_meeting_at_free_ends`].
+    bands_meeting_at_free_ends: Vec<EdgeId>,
 }
 
 impl SessionObjects<'_> {
@@ -2162,6 +2164,7 @@ impl<'target> FilletSession<'target> {
                 knife_chamfers: Vec::new(),
                 bands_crossing_past_ends: Vec::new(),
                 run_ons_along_rails: Vec::new(),
+                bands_meeting_at_free_ends: Vec::new(),
             },
             _gn_scope: gn_scope,
         })
@@ -3624,6 +3627,14 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn bands_crossing_past_ends(&self) -> &[EdgeId] {
         &self.objects.bands_crossing_past_ends
+    }
+
+    /// Not upstream (#19967): where the band check refused the blends only for bands that
+    /// overlap near free ends of both their edges, and not near their other ends, or cross past
+    /// them: each such pair's target edges, two by two; empty otherwise.
+    #[must_use]
+    pub fn bands_meeting_at_free_ends(&self) -> &[EdgeId] {
+        &self.objects.bands_meeting_at_free_ends
     }
 
     /// Not upstream (#24996): the pairs of blends, two by two, one of whose rails lies on the
@@ -7361,6 +7372,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             active_reach: Option<(f64, [f64; 2])>,
         }
         self.bands_crossing_past_ends.clear();
+        self.bands_meeting_at_free_ends.clear();
         self.run_ons_along_rails.clear();
         let (rails, edges, rolled_off, tol) = band_rails(self, k, solvers)?;
         let apart = 10.0 * tol;
@@ -7368,6 +7380,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         // band's own edge (below), two by two; refused only once every other test passed,
         // and noted for the caller, which can build such a pair one blend after the other
         let mut crossing: Vec<EdgeId> = Vec::new();
+        let mut near_ends: Vec<EdgeId> = Vec::new();
         // (#24996) the pairs whose rails lie on each other's run-ons, noted for the caller
         let mut run_ons: Vec<EdgeId> = Vec::new();
         // Not the fork's (#18823): a band lies beside its edge and, past the edge's ends, beside
@@ -7824,6 +7837,11 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                             else {
                                 continue;
                             };
+                            let foot_p = e;
+                            let run_free_ends = [
+                                end0.then_some((*start_j, *stop_j)),
+                                end1.then_some((*stop_j, *start_j)),
+                            ];
                             // A constrained closest point can return an endpoint one
                             // parameter ulp inside the interval. Use the existing solver
                             // tolerance in geometric space, independent of the edge curve's
@@ -8096,17 +8114,64 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                                 && (p - e).length() < width
                                 && !sample_off_face(k, self.target, *face_a, p)?
                             {
-                                return Ok(false);
+                                let is_corner = |q: crate::math::Point3| {
+                                    corner_ends
+                                        .iter()
+                                        .flatten()
+                                        .any(|(c, _)| (q - *c).length() <= tol)
+                                };
+                                let reach = width + apart;
+                                let near_b =
+                                    run_free_ends.into_iter().flatten().any(|(q, other)| {
+                                        !is_corner(q)
+                                            && (foot_p - q).length() <= reach
+                                            && (foot_p - other).length() > reach
+                                    });
+                                let near_a = near_b
+                                    && matches!(
+                                        near_free_end(
+                                            k,
+                                            edge_curves.get(a),
+                                            corner_ends.get(a).map_or(&[][..], Vec::as_slice),
+                                            p,
+                                            tol,
+                                            apart,
+                                        ),
+                                        Ok(true)
+                                    );
+                                if !near_a {
+                                    return Ok(false);
+                                }
+                                let pair = [edge_a, edge_b];
+                                if !near_ends
+                                    .chunks(2)
+                                    .any(|c| c == pair || c == [edge_b, edge_a])
+                                {
+                                    near_ends.extend(pair);
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        if !near_ends.is_empty() {
+            for pair in crossing.chunks(2) {
+                if !near_ends
+                    .chunks(2)
+                    .any(|c| c == pair || c.iter().rev().eq(pair.iter()))
+                {
+                    near_ends.extend_from_slice(pair);
+                }
+            }
+            self.bands_meeting_at_free_ends = near_ends;
+            return Ok(false);
+        }
         self.run_ons_along_rails = run_ons;
         if crossing.is_empty() {
             return Ok(true);
         }
+        self.bands_meeting_at_free_ends = crossing.clone();
         self.bands_crossing_past_ends = crossing;
         Ok(false)
     }
@@ -8233,6 +8298,43 @@ fn past_free_end(
         || [*q0, *q1].iter().any(|&q| (foot - q).length() <= tol);
     let at_corner = corners.iter().any(|(q, _)| (foot - *q).length() <= tol);
     Ok(at_end && !at_corner)
+}
+
+/// Whether `p`'s foot on an edge (as for [`past_free_end`]) lies within `|p - foot|` (plus
+/// `apart`) of an end that no other blended edge meets, and farther than that from the other end
+/// (#19967).
+///
+/// # Errors
+/// Those of the drop onto the edge and its evaluation.
+fn near_free_end(
+    k: &Kernel,
+    edge: Option<&(
+        crate::curve::curve::Curve,
+        crate::geom::extent1d::Extent1d,
+        [crate::math::Point3; 2],
+    )>,
+    corners: &[(crate::math::Point3, Vec<usize>)],
+    p: crate::math::Point3,
+    tol: f64,
+    apart: f64,
+) -> Result<bool> {
+    let Some((curve, ivl, [q0, q1])) = edge else {
+        return Ok(false);
+    };
+    if (*q0 - *q1).length() <= tol {
+        return Ok(false);
+    }
+    let dropped = drop_onto_edge(k, curve, ivl, p)?;
+    if !dropped.success {
+        return Ok(false);
+    }
+    let foot = curve.evaluate_point(k, dropped.parameter)?;
+    let reach = (p - foot).length() + apart;
+    Ok([(*q0, *q1), (*q1, *q0)].into_iter().any(|(q, other)| {
+        (foot - q).length() <= reach
+            && (foot - other).length() > reach
+            && !corners.iter().any(|(c, _)| (q - *c).length() <= tol)
+    }))
 }
 
 /// The blends that meet a band's edge at a corner, as [`inside_corner_wedge`] reads them.
