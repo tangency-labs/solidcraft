@@ -3533,6 +3533,7 @@ impl Session {
         }
         let before_ptr = Arc::as_ptr(&self.doc) as usize;
         let keep = self.model.pinned_prefix(&self.doc, &[]);
+        let refreshed_before = self.refreshed_doc.clone();
         let mut changed = false;
         for (id, sources) in candidates {
             if !self.model.result(id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale) {
@@ -3586,10 +3587,14 @@ impl Session {
             {
                 *doc = self.doc.clone();
             }
-            if let Some((doc_ptr, ..)) = self.refreshed_doc.as_mut()
-                && *doc_ptr == before_ptr
+            if let Some((doc_ptr, state_weak, validation, heal)) = refreshed_before
+                && doc_ptr == before_ptr
+                && state_weak.strong_count() > 0
+                && std::sync::Weak::as_ptr(&state_weak) == Arc::as_ptr(&self.model.state())
+                && self.model.validation() == validation
+                && solidcraft_doc::kernel::heals_tolerance_defects() == heal
             {
-                *doc_ptr = Arc::as_ptr(&self.doc) as usize;
+                self.refreshed_doc = Some((Arc::as_ptr(&self.doc) as usize, state_weak, validation, heal));
             }
         }
         changed
@@ -3973,7 +3978,15 @@ impl Session {
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
         let before_state = self.model.state();
-        let previous_copies = if outermost && live.is_none() { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
+        let previous_copies = if outermost
+            && live.is_none()
+            && spec.effect == craft_plugin::Effect::Edit
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
+        {
+            self.snapshot_copy_bodies()
+        } else {
+            std::collections::HashMap::new()
+        };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match live {
             Some(run) => run(self, params),
             None => (spec.run)(self, params).map(|v| (v, None)),

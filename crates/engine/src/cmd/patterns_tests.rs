@@ -7874,7 +7874,9 @@ fn pattern_copies_added_by_raising_count_parameter_inherit_source_appearance() {
 
     let mut reopened = Session::default();
     run(&mut reopened, "doc.open", json!({"path": sc_path.to_str().unwrap()}));
+    let evals_before = reopened.evaluations;
     run(&mut reopened, "parameters.change", json!({"name": "k", "expression": "5"}));
+    assert_eq!(reopened.evaluations, evals_before + 1, "inheriting copy appearances must not trigger a second refresh");
 
     let st = reopened.model.state();
     for name in ["peg_1", "peg_2", "peg_3", "peg_4", "peg_5"] {
