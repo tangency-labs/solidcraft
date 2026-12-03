@@ -44,6 +44,8 @@ pub use design::ProvenanceSave;
 pub use design::ProvenanceSigner;
 pub use design::ProvenanceStatus;
 pub use design::ProvenanceSummary;
+pub use design::SAVED_MODEL_LEVEL;
+pub use design::SAVED_MODEL_LEVELS;
 pub use design::SignatureSource;
 pub use design::Signer;
 pub use design::THUMBNAIL_SIZE;
@@ -74,8 +76,10 @@ pub use design::read_design_with_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
 pub use design::read_recovery_container;
+pub use design::saved_model_level;
 pub use design::take_last_cache_partial;
 pub use design::take_last_cache_refusal;
+pub use design::with_saved_model_level;
 pub use design::write_design_container;
 pub use design::write_design_container_as_is;
 pub use design::write_design_container_reusing;
@@ -308,7 +312,7 @@ pub use vrml_in::read_vrml;
 
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{MassProperties, Mesh};
+use solidcraft_geom::{MassProperties, Mesh, weld_distance};
 use solidcraft_kernel::api::record::Vec3;
 
 /// Source commit of the checkout at build time, or `"unknown"` without Git.
@@ -1308,11 +1312,6 @@ pub(crate) fn unsealed_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: 
 /// Distance within which an exported mesh's vertices are welded (STL, 3MF and OBJ alike).
 fn weld_eps(b: &solidcraft_kernel::Body) -> f64 {
     weld_distance(b.size())
-}
-
-/// [`weld_eps`] for a body of characteristic size (bounding box diagonal) `size`.
-fn weld_distance(size: f64) -> f64 {
-    (size * 1e-6).max(1e-7)
 }
 
 /// Unit-density [`MassProperties`] of a body from its welded display mesh at standard quality,

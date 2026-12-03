@@ -21,18 +21,20 @@ craft-plugin-wasm = { path = "crates/craft-plugin-wasm" }
 # the one embedded script runtime: Rhai in a sandbox (docs/design/scripting.md)
 craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
+solidcraft-math = { path = "crates/math" }
+solidcraft-smlib = { path = "crates/smlib" }
 solidcraft-profile = { path = "crates/profile" }
-solidcraft-develop = { path = "crates/develop" }
-solidcraft-features-drawing = { path = "crates/features-drawing" }
-solidcraft-features-holes = { path = "crates/features-holes" }
-solidcraft-features-frames = { path = "crates/features-frames" }
-solidcraft-features-cell-grid = { path = "crates/features-cell-grid" }
-solidcraft-mesh-fit = { path = "crates/mesh-fit" }
-solidcraft-features-fabrication = { path = "crates/features-fabrication" }
-solidcraft-features-shaft-spline = { path = "crates/features-shaft-spline" }
-solidcraft-features-weld = { path = "crates/features-weld" }
-solidcraft-features-plastic = { path = "crates/features-plastic" }
-solidcraft-features-cam = { path = "crates/features-cam" }
+solidcraft-feature-sheet-metal = { path = "crates/feature-sheet-metal" }
+solidcraft-feature-drawing = { path = "crates/feature-drawing" }
+solidcraft-feature-holes = { path = "crates/feature-holes" }
+solidcraft-feature-frames = { path = "crates/feature-frames" }
+solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid" }
+solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit" }
+solidcraft-feature-fabrication = { path = "crates/feature-fabrication" }
+solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline" }
+solidcraft-feature-weld = { path = "crates/feature-weld" }
+solidcraft-feature-plastic = { path = "crates/feature-plastic" }
+solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
@@ -40,7 +42,6 @@ solidcraft-kernel-services = { path = "crates/kernel/services" }
 solidcraft-kernel-api = { path = "crates/kernel-api" }
 # A kernel of its own built against the kernel interface alone (tests of the seam)
 solidcraft-kernel-probe = { path = "crates/kernel-probe" }
-solidcraft-smlib = { path = "crates/smlib" }
 solidcraft-render = { path = "crates/render" }
 solidcraft-dynamics = { path = "crates/dynamics" }
 solidcraft-gpu = { path = "crates/gpu" }
@@ -165,15 +166,6 @@ gltf = { version = "1.4", default-features = false, features = ["names"] }
 # tree through x11rb).
 gethostname = "1"
 
-# FreeCAD and Rhino import (Apache-2.0, pure Rust; native and browser builds).
-# Pinned: its IR and codec APIs change between minor versions. Open formats only: no default
-# features, so cadmpeg's codecs for commercial formats (f3d, sldprt, inventor, catia, creo, nx)
-# and its ShapeManager/ACIS `sat` codec are not compiled in. `step` is the writer we restate through;
-# `iges` writes IGES when "Export STEP and IGES with cadmpeg" is on (no IGES import route).
-cadmpeg-core = "=0.6.12"
-cadmpeg-ir = "=0.6.12"
-cadmpeg-registry = { version = "=0.6.12", default-features = false, features = ["fcstd", "iges", "rhino", "step", "usd"] }
-
 # fonts (sketch text outlines; MIT OR Apache-2.0, pure Rust)
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "variable-fonts"] }
 
@@ -295,6 +287,12 @@ debug = false
 opt-level = 3
 [profile.web-release.package.solidcore-kernel]
 opt-level = 3
+[profile.web-release.package.solidcore-sweep]
+opt-level = 3
+[profile.web-release.package.solidcore-blend]
+opt-level = 3
+[profile.web-release.package.solidcore-offset]
+opt-level = 3
 [profile.web-release.package.solidcore-cadir]
 opt-level = 3
 [profile.web-release.package.solidcore-convert]
@@ -310,29 +308,31 @@ opt-level = 3
 [profile.web-release.package.solidcraft-kernel]
 opt-level = 3
 # The feature crates that hold geometry maths.
-[profile.web-release.package.solidcraft-develop]
+[profile.web-release.package.solidcraft-feature-sheet-metal]
 opt-level = 3
-[profile.web-release.package.solidcraft-features-cam]
+[profile.web-release.package.solidcraft-feature-cam]
 opt-level = 3
-[profile.web-release.package.solidcraft-features-cell-grid]
+[profile.web-release.package.solidcraft-feature-cell-grid]
 opt-level = 3
-[profile.web-release.package.solidcraft-features-drawing]
+[profile.web-release.package.solidcraft-feature-drawing]
 opt-level = 3
-[profile.web-release.package.solidcraft-features-fabrication]
+[profile.web-release.package.solidcraft-feature-fabrication]
 opt-level = 3
-[profile.web-release.package.solidcraft-features-frames]
+[profile.web-release.package.solidcraft-feature-frames]
 opt-level = 3
-[profile.web-release.package.solidcraft-features-holes]
+[profile.web-release.package.solidcraft-feature-holes]
 opt-level = 3
-[profile.web-release.package.solidcraft-features-plastic]
+[profile.web-release.package.solidcraft-feature-plastic]
 opt-level = 3
-[profile.web-release.package.solidcraft-features-shaft-spline]
+[profile.web-release.package.solidcraft-feature-shaft-spline]
 opt-level = 3
-[profile.web-release.package.solidcraft-features-weld]
+[profile.web-release.package.solidcraft-feature-weld]
 opt-level = 3
-[profile.web-release.package.solidcraft-mesh-fit]
+[profile.web-release.package.solidcraft-feature-mesh-fit]
 opt-level = 3
 [profile.web-release.package.solidcraft-geom]
+opt-level = 3
+[profile.web-release.package.solidcraft-math]
 opt-level = 3
 [profile.web-release.package.solidcraft-smlib]
 opt-level = 3

@@ -596,8 +596,9 @@ fn queue_vertex(
 /// Reduce a persistent mesh with topology, crease, seam and crossing guards.
 ///
 /// `corner_normals`, when supplied, has exactly one finite vector per index.
-/// After exact repeated facets are removed, the target is a lower limit for edge
-/// collapses: a collapse that would pass it is not performed.
+/// After exact repeated facets are removed, edge collapses stop at or below the
+/// target. Each interior edge collapse removes two triangles, so the final
+/// collapse can leave one fewer triangle than requested.
 /// The result can contain more triangles than requested, including the unchanged
 /// input, when the conservative restrictions prevent further collapses.
 ///
@@ -771,7 +772,9 @@ pub fn reduce_mesh_with_cancel(
     let mut neighbours = buffer(MAX_STAR)?;
     check_cancel(&mut cancel)?;
     let mut attempts = 0usize;
-    while remaining >= target_triangles.saturating_add(2) {
+    // The target is a triangle budget. An interior collapse removes two faces,
+    // so permit the last legal collapse when only one triangle over budget.
+    while remaining > target_triangles && remaining >= 2 {
         if attempts % 256 == 0 {
             check_cancel(&mut cancel)?;
         }
@@ -1171,6 +1174,31 @@ mod tests {
             .map(|&i| vertex_normals[i as usize])
             .collect();
         assert_eq!(result.corner_normals, Some(expected));
+    }
+
+    #[test]
+    fn reduction_reaches_the_budget_when_triangle_parity_differs() {
+        let mut positions = vec![
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [2., 2., 0.],
+            [0., 2., 0.],
+            [1., 1., 0.],
+        ];
+        let mut faces = vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4];
+        let even = reduce_mesh(&positions, &faces, None, 3).unwrap();
+        assert_eq!(even.reduced_triangles, 2);
+        assert_eq!(area(&even.positions, &even.indices), 4.0);
+        assert!(!even.closed);
+
+        // A disconnected, protected triangle changes the parity but adds no
+        // eligible collapse. The square fan must still lose two faces.
+        positions.extend([[4., 0., 0.], [6., 0., 0.], [4., 1., 0.]]);
+        faces.extend([5, 6, 7]);
+        let odd = reduce_mesh(&positions, &faces, None, 4).unwrap();
+        assert_eq!(odd.reduced_triangles, 3);
+        assert_eq!(area(&odd.positions, &odd.indices), 5.0);
+        assert!(!odd.closed);
     }
 
     #[test]

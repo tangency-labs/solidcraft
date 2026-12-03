@@ -965,11 +965,11 @@ pub struct EllipseIntersection<O> {
 #[derive(Debug, Clone)]
 pub struct Ellipse {
     /// The `SmBSplineCurve` base object.
-    pub(crate) base: BSplineCurve,
+    pub base: BSplineCurve,
     /// `m_vPosition`: origin, X axis and Y axis.
     pub position: Axis2Placement,
     /// `m_vAnalDomain`: the angular domain in degrees.
-    pub(crate) anal_domain: Extent1d,
+    pub anal_domain: Extent1d,
     /// `m_dRadiusAtXAxis`.
     pub radius_x: f64,
     /// `m_dRadiusAtYAxis`.
@@ -1126,7 +1126,7 @@ impl Ellipse {
     }
 
     /// The `SmBSplineCurve` base object, mutable (for the base-class edits).
-    pub(crate) fn base_mut(&mut self) -> &mut BSplineCurve {
+    pub fn base_mut(&mut self) -> &mut BSplineCurve {
         &mut self.base
     }
 

@@ -694,7 +694,7 @@ intersection and its topology, at approximation tolerance 1e-6 (`crates/goldens/
 |---|---|---|---|
 | C++ reference (the pinned SMLib) | 81 | 25 incomplete, 11 wrong topology, 2 error | the corpus run of 2026-10-22 (its report: tag `port-history`) |
 | the port, default flags | 78 | 21 incomplete, 10 wrong topology, 1 error, 9 deferred | same; parity with the C++ 110 of 110 compared |
-| `ssi`, points as marched | 118 | 1 refused (`y23_fig1d_two_quads`) | `crates/ssi/README.md` |
+| `ssi`, points as marched | 118 | 1 refused (`y23_fig1d_two_quads`) | `crates/solidcore-ssi/src/patches/README.md` |
 | `solidcore-ssi`, B-spline curves | 118 | the same refusal | `crates/solidcore-ssi/README.md` |
 
 The C++ row reproduces #17's primary run (§3.2). The port's column is the pinned behaviour:
