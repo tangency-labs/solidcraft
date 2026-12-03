@@ -154,6 +154,10 @@ pub struct FootBlend {
     /// there the sagitta's bound is the planar bead's own
     /// ([`FootBlend::sagitta_bound`]). `None` for any other joint.
     planar: Option<f64>,
+    /// Each support's face's box, where the blend was made from a part's faces: every point
+    /// of the face lies in it, which bounds how far the face reaches from a root
+    /// ([`FootBlend::reach_below`]). `None` where there is no face.
+    boxes: [Option<crate::geom::extent3d::Extent3d>; 2],
 }
 
 /// One station of a foot blend: the root and the two feet, with each foot's surface
@@ -177,8 +181,10 @@ pub struct FootStation {
 /// Why a foot was not found.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum MissKind {
-    /// No point of the face at the leg on its side (the other branch, or the circle only
-    /// grazing the face's section: the equations singular).
+    /// No point of the face at the leg on its side: the foot's solve ended on the other
+    /// side, where the equations are singular, or on the rim of the support's domain; or,
+    /// where it did not converge, the face's section is proved not to reach the leg
+    /// ([`FootBlend::decided`], #23874).
     NoToe,
     /// Newton did not converge, from either start.
     NotConverged {
@@ -289,7 +295,7 @@ impl FootBlend {
 
     /// Whether the joint is a straight edge between two planes, as the planar bead's frame
     /// reads it ([`FootBlend::of_edge`]): there the planar bead is built, exact
-    /// (`solidcraft_features_weld::weld_bead::bead_body`).
+    /// (`solidcore_blend::blend::weld_bead::bead_body`).
     #[must_use]
     pub fn is_planar(&self) -> bool {
         self.planar.is_some()
@@ -304,10 +310,10 @@ impl FootBlend {
     /// The foot blend of `edge` of `target`: its curve as its B-spline form, and its two
     /// supports, the faces of `pair` in its order (support 1 first) or, where none is given,
     /// the edge's two faces, each read on its edge use toward the other face
-    /// (`solidcraft_features_weld::weld_bead::bead_pair`: on a sheet as on a solid, the blend lies in the
+    /// (`solidcore_blend::blend::weld_bead::bead_pair`: on a sheet as on a solid, the blend lies in the
     /// angle under 180 degrees between them), with its side read from that use's direction
     /// into the face at the middle of the edge. `target` is only read
-    /// (`solidcraft_features_weld::weld_bead::read_edge_use`: no surface cache is built on it and no copy
+    /// (`solidcore_blend::blend::weld_bead::read_edge_use`: no surface cache is built on it and no copy
     /// of it is made).
     ///
     /// # Errors
@@ -426,6 +432,9 @@ impl FootBlend {
             let (u1, u2) = (into(n1, b1)?, into(n2, b2)?);
             blend.planar = Some(det::atan2(u1.cross(u2).length(), u1.dot(u2)));
         }
+        blend.boxes = [a.face, b.face].map(|f| {
+            f.and_then(|f| crate::query::api_queries::face_bounding_box(k, target, f, false).ok())
+        });
         blend.sides = [a, b];
         let (start, end) = edge::start_end_vertices(target, edge_id)?;
         blend.closed = start.is_some() && start == end;
@@ -645,6 +654,8 @@ impl FootBlend {
             side.side = o;
             side.face = Some(face);
         }
+        blend.boxes = [(body1, face1), (body2, face2)]
+            .map(|(b, f)| crate::query::api_queries::face_bounding_box(k, b, f, false).ok());
         let (start, end) = (
             joint.evaluate_point(k, interval.min())?,
             joint.evaluate_point(k, interval.max())?,
@@ -711,6 +722,7 @@ impl FootBlend {
             closed: false,
             bodies: false,
             planar: None,
+            boxes: [None, None],
         })
     }
 
@@ -987,7 +999,11 @@ impl FootBlend {
         check_legs(legs)?;
         match self.try_station(k, t, legs, near)? {
             Ok(s) => Ok(s),
-            Err(miss) => Err(self.miss_error(miss, None).into_error()),
+            Err(miss) => {
+                let whole = [[self.interval.min(), self.interval.max()]];
+                let miss = self.decided(k, miss, &whole, legs)?;
+                Err(self.miss_error(miss, None).into_error())
+            }
         }
     }
 
@@ -1964,12 +1980,37 @@ impl FootBlend {
         legs: [f64; 2],
         within: &[[f64; 2]],
     ) -> Result<()> {
+        let square = [BeadEnd::Square; 2];
+        self.toes_on_bodies_except(k, targets, legs, within, square, &|_| false)
+    }
+
+    /// [`FootBlend::toes_on_bodies`] under the shaped ends' leg laws `ends`, with the toes
+    /// `excused` holds counting as on their faces, as [`FootBlend::toes_on_faces_except`] on
+    /// one body: a bead between two bodies cut at a neighbour's wall at a corner
+    /// (`beads_among` in the weld feature crate). The strips between the toes are proved as
+    /// [`FootBlend::toes_on_bodies`] proves them, over the whole joint at the full legs:
+    /// `within`, `ends` and `excused` do not narrow that proof, so it can refuse a bead whose
+    /// spans, shaped ends or cut stay clear of a face's gap (stricter than needed, never
+    /// looser; the strip proof over the spans is #22284's open follow-up).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::toes_on_bodies`], the size named searched under the ends' leg
+    /// laws.
+    pub fn toes_on_bodies_except(
+        &self,
+        k: &Kernel,
+        targets: [&Brep; 2],
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+        ends: [BeadEnd; 2],
+        excused: &dyn Fn(Point3) -> bool,
+    ) -> Result<()> {
         let [first, second] = targets;
         let mut first = first.clone_standing_for_self()?;
         let mut second = second.clone_standing_for_self()?;
         let targets = Toes::Two([&mut first, &mut second]);
-        let square = [BeadEnd::Square; 2];
-        self.toes_held(k, targets, legs, within, square, &|_| false, true)
+        self.toes_held(k, targets, legs, within, ends, excused, true)
     }
 
     /// [`FootBlend::toes_on_faces`] on `targets`, under the shaped ends' leg laws `ends` with
@@ -3571,6 +3612,135 @@ impl FootBlend {
         })
     }
 
+    /// `miss` with "no toe at the leg" decided from the face's section where the foot's
+    /// solve did not converge (#23874): such a miss is "no toe" where some station of
+    /// `segments` (`miss`'s own first, then each segment's [`FootBlend::proof_stations`]) has
+    /// every point of that side's face in its plane nearer the root than the leg
+    /// ([`FootBlend::reach_below`]): the section leaves the root at distance 0 and is
+    /// continuous, so it meets the leg's circle only where it reaches it. The miss then is
+    /// "no toe" at that station, refused with the leg that builds; otherwise it stays a
+    /// station that did not converge. A "no toe" the solve itself ended on (the other side,
+    /// where the equations are singular, the rim of the support's domain, a graze) is left as
+    /// it is: the bound takes every piece of the face's section in the plane, not only the
+    /// one from the root, so it does not prove those (a face cut by a hole, a rod's far side)
+    /// and they stay as the solve gave them. Any other miss is as it is.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations and the enclosures.
+    fn decided(
+        &self,
+        k: &Kernel,
+        miss: Miss,
+        segments: &[[f64; 2]],
+        legs: [f64; 2],
+    ) -> Result<Miss> {
+        let Miss::Foot {
+            t,
+            side,
+            kind: MissKind::NotConverged { .. },
+        } = miss
+        else {
+            return Ok(miss);
+        };
+        let Some(&z) = legs.get(side) else {
+            return Ok(miss);
+        };
+        let mut stations = vec![t];
+        for &[a, b] in segments {
+            stations.extend(self.proof_stations(a, b)?);
+        }
+        for at in stations {
+            if self.reach_below(k, side, at, z)? {
+                return Ok(Miss::Foot {
+                    t: at,
+                    side,
+                    kind: MissKind::NoToe,
+                });
+            }
+        }
+        Ok(miss)
+    }
+
+    /// Whether every point of support `i`'s face in the station plane at the leader's
+    /// parameter `t` (through the root, square to the leader) lies nearer the root than `z`,
+    /// proved: the support's form ([`ProofSupport`]) over its domain, cut into cells, each
+    /// cell's points enclosed and clipped to the face's box (every point of the face lies in
+    /// it); a cell is set aside where its points miss the plane or all lie nearer than `z`,
+    /// and cut in two across its wider side (as a share of the domain) otherwise, down to
+    /// `REACH_SMALLEST` of the domain and at most `REACH_CELLS` cells. `false` where a cell
+    /// reaches `z` at that size, the work runs out, or there is no form, box or bounded
+    /// domain: then "no toe" is not proved here, which is never a claim that a toe exists.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations and the enclosures.
+    fn reach_below(&self, k: &Kernel, i: usize, t: f64, z: f64) -> Result<bool> {
+        use crate::blend::fillet_section::series::V3;
+        let (Some(side), Some(Some(face_box))) = (self.sides.get(i), self.boxes.get(i)) else {
+            return Ok(false);
+        };
+        let Some(form) = ProofSupport::of(k, &side.surface)? else {
+            return Ok(false);
+        };
+        let (root, tangent) = self.root_at(k, t)?;
+        let (lo, hi) = (form.domain.min(), form.domain.max());
+        let (wu, wv) = (hi.x - lo.x, hi.y - lo.y);
+        if !(wu.is_finite() && wv.is_finite() && wu > 0.0 && wv > 0.0) {
+            return Ok(false);
+        }
+        let (bmin, bmax) = (face_box.min(), face_box.max());
+        let clip = |c: Ivl, a: f64, b: f64| -> Option<Ivl> {
+            let (l, h) = (c.lo.max(a), c.hi.min(b));
+            (l <= h).then(|| Ivl::checked(l, h))
+        };
+        let mut cells = vec![[Ivl::checked(lo.x, hi.x), Ivl::checked(lo.y, hi.y)]];
+        let mut budget = REACH_CELLS;
+        while let Some(cell) = cells.pop() {
+            let Some(left) = budget.checked_sub(1) else {
+                return Ok(false);
+            };
+            budget = left;
+            // `None`: a cell across a whole period or not enclosed, cut further
+            if let Some(p) = form.partials(cell, 0)? {
+                let p = p.at(0, 0);
+                let (Some(x), Some(y), Some(w)) = (
+                    clip(p.x, bmin.x, bmax.x),
+                    clip(p.y, bmin.y, bmax.y),
+                    clip(p.z, bmin.z, bmax.z),
+                ) else {
+                    continue;
+                };
+                let s = x
+                    .sub_ulp(Ivl::from(root.x))
+                    .mul_ulp(Ivl::from(tangent.x))
+                    .add_ulp(y.sub_ulp(Ivl::from(root.y)).mul_ulp(Ivl::from(tangent.y)))
+                    .add_ulp(w.sub_ulp(Ivl::from(root.z)).mul_ulp(Ivl::from(tangent.z)));
+                if s.lo > 0.0 || s.hi < 0.0 {
+                    continue;
+                }
+                if ivl_off(V3 { x, y, z: w }, root) < z {
+                    continue;
+                }
+            }
+            let [u, v] = cell;
+            let (du, dv) = ((u.hi - u.lo) / wu, (v.hi - v.lo) / wv);
+            if du.max(dv) <= REACH_SMALLEST {
+                return Ok(false);
+            }
+            if du >= dv {
+                let m = 0.5 * (u.lo + u.hi);
+                cells.push([Ivl::checked(u.lo, m), v]);
+                cells.push([Ivl::checked(m, u.hi), v]);
+            } else {
+                let m = 0.5 * (v.lo + v.hi);
+                cells.push([u, Ivl::checked(v.lo, m)]);
+                cells.push([u, Ivl::checked(m, v.hi)]);
+            }
+        }
+        Ok(true)
+    }
+
     /// The refusal of `miss`, met in the segments `segments` with the legs `legs`: where it is
     /// a leg's (no toe at the leg), with a leg on that side at which its feet are proved over
     /// those segments ([`FootBlend::leg_fit`]), or with no size where no such leg is found.
@@ -3585,6 +3755,7 @@ impl FootBlend {
         segments: &[[f64; 2]],
         legs: [f64; 2],
     ) -> Result<SolidError> {
+        let miss = self.decided(k, miss, segments, legs)?;
         let fit = match miss {
             Miss::Foot {
                 t,
@@ -5792,6 +5963,14 @@ const ROOT_GAP: f64 = 64.0;
 /// The most Krawczyk steps one of [`FootBlend::prove_chain`]'s boxes gets: twice
 /// `geom::krawczyk`'s, as it widens one unknown at a time.
 const CHAIN_KRAWCZYK_STEPS: usize = 16;
+
+/// The most cells [`FootBlend::reach_below`] encloses before it gives up proving that a
+/// face's section stays within a leg (chosen: a refusal's cost, not a bound of the method).
+const REACH_CELLS: usize = 1 << 16;
+
+/// The smallest cell [`FootBlend::reach_below`] cuts to, as a share of the support's domain
+/// in each direction (chosen).
+const REACH_SMALLEST: f64 = 1e-6;
 
 /// A support's NURBS form, for the feet's proof: its data, the surface over it (to place a
 /// foot on the form, whose parameters differ from an analytic support's own), its natural

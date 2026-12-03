@@ -716,7 +716,7 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
     let picked = kernel::FaceSurface::Cylinder { origin: cyl.axis_point, axis: cyl.axis, radius: cyl.radius };
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let host = CylinderFace { axis_point: arr(cyl.axis_point), axis: arr(*cyl.axis), radius: cyl.radius, material_toward_axis: !cyl.internal };
-    let q = solidcraft_develop::Query::of(body);
+    let q = solidcraft_feature_sheet_metal::Query::of(body);
     let (mut count, mut lo, mut hi) = (0usize, f64::INFINITY, f64::NEG_INFINITY);
     for f in 0..body.face_count() {
         let Some(s @ kernel::FaceSurface::Cylinder { origin, axis, radius }) = kernel::face_surface(body, f) else { continue };
@@ -1488,7 +1488,7 @@ fn sized_face(input: Traced, t: &ThreadInfo, cyl: &kernel::CylinderFace, size: F
     let moved = kernel::offset_faces(&input.body, &[size.at], distance).map_err(unmoved)?;
     // The pick, moved out from the axis with the face, lies on the thread's cylinder now.
     let axis = Plane::from_normal(cyl.axis_point, *cyl.axis).ok_or_else(|| DocError::Invalid("thread axis".into()))?;
-    let at = kernel::shaft_spline::moved_out(&axis, size.at, by);
+    let at = solidcraft_feature_shaft_spline::route::moved_out(&axis, size.at, by);
     if let Err(found) = set_to_size(&moved, cyl, size, at, t.pitch, &axis) {
         return Err(refused(format!("the face the kernel moved is not the {place}'s round face (where it was picked the body has {found})")));
     }
@@ -1510,12 +1510,12 @@ fn set_to_size(moved: &Body, cyl: &kernel::CylinderFace, size: FaceSize, at: Vec
     let tol = moved.record().tolerance.max(AT_SIZE);
     // How far the pick lies from the axis, the kernel's: the moved pick lies as far off the
     // thread's cylinder as the pick lay off the face's (a pick on the display mesh lies inside it).
-    let r_pick = kernel::shaft_spline::axis_gap(cyl.axis_point, *cyl.axis, size.at, *cyl.axis).off;
+    let r_pick = solidcraft_feature_shaft_spline::route::axis_gap(cyl.axis_point, *cyl.axis, size.at, *cyl.axis).off;
     let off = (r_pick - cyl.radius).abs();
     let faces = moved.faces_within(at, off + 10.0 * tol).unwrap_or_default();
     let on_cylinder = |face: usize| match kernel::face_surface(moved, face) {
         Some(kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
-            let gap = kernel::shaft_spline::axis_gap(cyl.axis_point, *cyl.axis, origin, *axis);
+            let gap = solidcraft_feature_shaft_spline::route::axis_gap(cyl.axis_point, *cyl.axis, origin, *axis);
             (radius - size.radius).abs() <= AT_SIZE && gap.lean <= 1e-9 && gap.off <= 1e-6 * (1.0 + size.radius)
         }
         _ => false,
@@ -1530,7 +1530,7 @@ fn set_to_size(moved: &Body, cyl: &kernel::CylinderFace, size: FaceSize, at: Vec
     let across = (hair > 2.0 * tol && r_pick > tol).then(|| {
         let (open, solid) = if cyl.internal { (size.radius - hair, size.radius + hair) } else { (size.radius + hair, size.radius - hair) };
         // The point `r` from the axis, straight out through the pick.
-        let class = |r: f64| moved.classify_point(kernel::shaft_spline::moved_out(axis, size.at, r - r_pick)).ok();
+        let class = |r: f64| moved.classify_point(solidcraft_feature_shaft_spline::route::moved_out(axis, size.at, r - r_pick)).ok();
         class(open) == Some(kernel::PointClass::Outside) && class(solid) == Some(kernel::PointClass::Inside)
     });
     if across == Some(true) {
@@ -1620,7 +1620,7 @@ fn cut_with_flanks(
     // Preserve historical construction order when rebuilding an older feature.
     let chamfer = |mut input: Traced| -> Result<Traced> {
         if tip != ThreadTip::None {
-            for cone in tip_cones(&t, &groove, radius, ends, (tip, from_side), angle, depth, taper)? {
+            for cone in tip_cones(&t, &groove, (radius, (cyl.start, cyl.end)), ends, (tip, from_side), angle, depth, taper)? {
                 let cut =
                     kernel::boolean(&input.body, &cone, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the chamfer removed everything".into()))?;
                 let unnamed = crate::lineage::Lineage::unnamed(&cone);
@@ -1696,7 +1696,7 @@ fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, 
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let taper = on.taper.map(|d0| (d0, on.from));
     let mut input = mb.traced();
-    for cone in tip_cones(t, &groove, on.cyl.radius, on.ends, (tip, on.from), angle, depth, taper)? {
+    for cone in tip_cones(t, &groove, (on.cyl.radius, (on.cyl.start, on.cyl.end)), on.ends, (tip, on.from), angle, depth, taper)? {
         let cut = kernel::boolean(&input.body, &cone, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the chamfer removed everything".into()))?;
         let unnamed = crate::lineage::Lineage::unnamed(&cone);
         let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&cut, &[&l, &unnamed]));
@@ -1745,7 +1745,7 @@ fn internal_minor_r(groove: &ThreadGroove, nominal: f64, major_here: f64) -> f64
 fn tip_cones(
     t: &ThreadInfo,
     groove: &ThreadGroove,
-    radius: f64,
+    (radius, span): (f64, (f64, f64)),
     ends: [End; 2],
     (tip, from): (ThreadTip, usize),
     angle: Option<f64>,
@@ -1788,7 +1788,9 @@ fn tip_cones(
     // Past the end only the radii the groove's overrun already reaches (r >= d_f / 2), so
     // nothing past a free end beyond the thread is touched.
     let e = 0.5 * t.pitch;
+    let reach = kernel::threads::groove_reach(groove);
     let mut out = Vec::new();
+    let mut any_free = false;
     let free = |side: usize| ends.get(side) == Some(&End::Free);
     if tip == ThreadTip::Start && !free(from) {
         return Err(DocError::Invalid("the end the thread starts from is not a free end (material goes on past it, or the thread stops inside the face): chamfer it with `tip: both`, or start the thread from its free end".into()));
@@ -1797,25 +1799,49 @@ fn tip_cones(
         if !free(side) || (tip == ThreadTip::Start && side != from) {
             continue;
         }
+        any_free = true;
+        // Axial room along the threaded cylindrical face from this free end to its far end.
+        let room = if side == 0 { (span.1 - at).max(0.0) } else { (at - span.0).max(0.0) };
         // In the plane: x radial, y outward along the axis from the end.
         let plane = Plane { origin: t.axis_point + k * at, x: u, y: out_dir };
         let pts = if t.internal {
             // A hole's countersink: from the hole's minor diameter at this end out to `depth` past
-            // it at the face, and in to well inside the bore.
+            // it at the face, stepping only `reach` inside the bore wall (and less when needed so
+            // the tool stays strictly clear of a shallow hole's bottom or far end, #25509).
             let minor = internal_minor_r(groove, t.major_diameter, major(side));
             let r_f = minor + depth;
-            let r_in = 0.5 * radius.min(minor);
+            if r_f <= radius {
+                continue;
+            }
+            let h_chamfer = (r_f - radius) / slope;
+            let mut dr = reach.min(0.5 * radius);
+            if h_chamfer < room {
+                let max_dr = 0.5 * (room - h_chamfer) * slope;
+                if max_dr > 1e-5 {
+                    dr = dr.min(max_dr);
+                }
+            }
+            let r_in = radius - dr;
             [Vec2::new(r_f, 0.0), Vec2::new(r_in, -(r_f - r_in) / slope), Vec2::new(r_in, e), Vec2::new(r_f, e)]
         } else {
             let r_f = major(side) / 2.0 - depth;
-            let r_out = radius.max(major(side) / 2.0) + kernel::threads::groove_reach(groove);
+            let r_wall = radius.max(major(side) / 2.0);
+            let h_chamfer = (r_wall - r_f).max(0.0) / slope;
+            let mut dr = reach;
+            if h_chamfer < room {
+                let max_dr = 0.5 * (room - h_chamfer) * slope;
+                if max_dr > 1e-5 {
+                    dr = dr.min(max_dr);
+                }
+            }
+            let r_out = r_wall + dr;
             [Vec2::new(r_f, 0.0), Vec2::new(r_f, e), Vec2::new(r_out, e), Vec2::new(r_out, -(r_out - r_f) / slope)]
         };
         let region = Region2 { outer: solidcore_record::Loop2::polygon(&pts), holes: Vec::new() };
         let mut ring = kernel::revolve(&plane, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU)?;
         out.push(ring.pop().ok_or_else(|| DocError::Invalid("chamfer".into()))?);
     }
-    if out.is_empty() {
+    if !any_free {
         return Err(DocError::Invalid("a chamfered tip needs a free end of the thread (one with no material past it)".into()));
     }
     Ok(out)

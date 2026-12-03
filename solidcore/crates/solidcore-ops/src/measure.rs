@@ -577,6 +577,25 @@ pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option
     Extent3d::point_bounds_center(points.into_iter().map(Vec3::from_array)).map(Vec3::to_array)
 }
 
+/// The least-squares plane through `points` within `tol`: a point on it and its normal, `None`
+/// for a set that is a point or a line.
+///
+/// # Errors
+/// The kernel's refusal of the point set.
+pub fn best_fit_plane(points: &[[f64; 3]], tol: f64) -> Result<Option<([f64; 3], [f64; 3])>> {
+    use solidcore::geom::geom_utility::p1::PointSetType;
+    let kernel: Vec<Point3> = points
+        .iter()
+        .map(|p| Point3::new(p[0], p[1], p[2]))
+        .collect();
+    let raw = solidcore::geom::geom_utility::p2::best_fit_plane_to_points(&kernel, tol)
+        .map_err(status)?;
+    Ok(
+        matches!(raw.set_type, PointSetType::Planar | PointSetType::Scattered)
+            .then(|| (raw.point.to_array(), raw.normal.to_array())),
+    )
+}
+
 /// The finite point where the line meets a plane.
 pub fn line_plane_point(
     plane: &solidcore_record::Plane,
@@ -2659,7 +2678,7 @@ fn face_point_tol(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<f64> {
 /// Membership precedes material-side selection: an unrelated partition has no normal
 /// to request and must not refuse a query on another face. Membership is tested at
 /// [`face_point_tol`], so a point classification puts on `f` is found on `f`.
-fn face_normal_in_body(
+pub(crate) fn face_normal_in_body(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,

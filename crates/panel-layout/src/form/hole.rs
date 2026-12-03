@@ -52,6 +52,8 @@ pub struct HoleSection {
     pub thread_fraction: f32,
     /// The bore's diameter over the counterbore's or countersink's (1 for a simple hole).
     pub ratio: f32,
+    /// Head-clearance pocket depth divided by the countersink diameter; zero without a pocket.
+    pub head_clearance: f32,
     /// Half the countersink's and the tip's angles (radians).
     pub cs_half: f32,
     pub tip_half: f32,

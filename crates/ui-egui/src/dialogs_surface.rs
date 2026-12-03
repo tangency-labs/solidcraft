@@ -869,9 +869,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             if sections.len() < 2 {
                 return Err("pick at least two sections".into());
             }
+            let count = sections.len();
             let mut p = json!({ "sections": sections });
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
+            // Connectors and end leaves set with the canvas handles (#16528).
+            crate::loft_handles::shape_params(extra, count, &mut p);
             ("surface.loft", p)
         }
         Surf::Blend { continuity, bulge, stitch } => {
@@ -1392,7 +1395,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             }
             (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, connectors, leave, .. } => {
+            // What the dialog does not show is kept as it was: each end's continuity and crown,
+            // and the connectors and end leaves the canvas handles edit (#16528).
+            if *continuity != [Continuity::G0, Continuity::G0] {
+                kept.insert("continuity".into(), json!(continuity.map(Continuity::as_str)));
+            }
+            if *crown != [0.0, 0.0] {
+                kept.insert("crown".into(), json!(crown));
+            }
+            crate::loft_handles::restore(&mut kept, connectors, leave);
             let picked: Vec<Sel> = sections
                 .iter()
                 .flat_map(|sec| {

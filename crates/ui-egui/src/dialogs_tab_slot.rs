@@ -30,11 +30,25 @@ pub struct TabSlot {
     pub seed: String,
     /// Tip Chamfer: the free end's two outer corners; empty is off.
     pub tip_chamfer: String,
+    /// Router reliefs at the joint's inside corners, an index into [`RELIEFS`]: 0 none (a laser
+    /// joint), 1 dogbone, 2 T-bone.
+    pub relief: usize,
+    /// The router bit's diameter; only sent with a relief.
+    pub bit_diameter: String,
+    /// T-bone reliefs: 0 the longer wall, 1 the shorter (Dogbone's side); only sent with T-bone.
+    pub relief_side: usize,
+    /// Also relieve each tab's two roots on the tab plate; only sent with a relief.
+    pub relief_tab_roots: bool,
 }
+
+/// The relief ids the command takes, in the dialog's order (index 0 is none, sent as no key).
+const RELIEFS: [&str; 3] = ["none", "dogbone", "tbone"];
+/// A new relief's bit, as Dogbone's dialog starts (an eighth of an inch).
+const DEFAULT_BIT: &str = "3.175 mm";
 
 /// A new dialog's values: every field auto but the clearance, 0.1 mm in the design's unit.
 fn new_tab_slot(doc: &solidcraft_engine::doc::Document) -> TabSlot {
-    TabSlot { clearance: crate::length_input::shown(doc, 0.1), ..TabSlot::default() }
+    TabSlot { clearance: crate::length_input::shown(doc, 0.1), relief_tab_roots: true, ..TabSlot::default() }
 }
 
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
@@ -70,19 +84,71 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot, _inputs: &mut [S
         Field::expr("seed", "ui.tab_slot.seed", &mut t.seed, "").with_help(tr!("ui.tab_slot.seed_tip")),
         Field::action("tab_slot_new_seed", "ui.tab_slot.new_seed", true, &mut clicked).with_help(tr!("ui.tab_slot.new_seed_tip")),
     ]);
-    let enter = render(ui, fields);
+    let mut enter = render(ui, fields);
     if clicked {
         t.seed = fresh_seed(&t.seed).to_string();
     }
+    enter |= relief_rows(app, ui, t);
     if let Some(reply) = &app.preview.report {
         let locale = solidcraft_ui_text::locale();
         let lines: Vec<_> = summary_args(reply)
             .into_iter()
+            .chain(relief_summary(t))
             .map(|(id, args)| Report::line(id, locale.format(id, &args.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())))
             .collect();
         render(ui, [Field::content("summary", Content::Report(&lines))]);
     }
     enter
+}
+
+/// The router relief rows: the style; with a relief, the bit's diameter, the T-bone side (T-bone
+/// only) and the tab roots. A relief picked with no bit typed starts from Dogbone's bit.
+fn relief_rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot) -> bool {
+    let before = t.relief;
+    render(
+        ui,
+        [Field::choice(
+            "tab_slot_relief",
+            "ui.tab_slot.relief",
+            &mut t.relief,
+            &["ui.tab_slot.relief_none", "ui.tab_slot.relief_dogbone", "ui.dogbone.t_bone"],
+        )
+        .with_help(tr!(app, "ui.tab_slot.relief_tip"))],
+    );
+    if t.relief == 0 {
+        return false;
+    }
+    if before != t.relief && t.bit_diameter.trim().is_empty() {
+        t.bit_diameter = DEFAULT_BIT.into();
+    }
+    let mut fields =
+        vec![Field::expr("tab_slot_bit", "ui.tab_slot.bit_diameter", &mut t.bit_diameter, "").with_help(tr!(app, "ui.tab_slot.bit_diameter_tip"))];
+    if t.relief == 2 {
+        fields.push(
+            Field::choice("tab_slot_relief_side", "ui.tab_slot.relief_side", &mut t.relief_side, &["ui.dogbone.longer", "ui.dogbone.shorter"])
+                .with_help(tr!(app, "ui.tab_slot.relief_side_tip")),
+        );
+    }
+    fields.push(
+        Field::toggle("tab_slot_relief_tab_roots", "ui.tab_slot.relief_tab_roots", &mut t.relief_tab_roots)
+            .with_help(tr!(app, "ui.tab_slot.relief_tab_roots_tip")),
+    );
+    render(ui, fields)
+}
+
+/// The router relief keys as the command takes them: none at all without a relief (so the
+/// command's refusals of a lone diameter, side or roots flag never come from the dialog); with
+/// one, its id, the bit when typed, the side for T-bone only, and the roots flag.
+fn relief_args(t: &TabSlot, args: &mut Map<String, Value>) {
+    let Some(&relief) = RELIEFS.get(t.relief).filter(|r| **r != "none") else { return };
+    args.insert("relief".into(), json!(relief));
+    if !t.bit_diameter.trim().is_empty() {
+        args.insert("bit_diameter".into(), json!(t.bit_diameter.trim()));
+    }
+    if relief == "tbone" {
+        args.insert("relief_side".into(), json!(if t.relief_side == 1 { "shorter" } else { "longer" }));
+    }
+    args.insert("relief_tab_roots".into(), json!(t.relief_tab_roots));
 }
 
 /// A new seed for the width variation: a whole number from the clock, mixed with the old one so
@@ -119,6 +185,14 @@ fn summary_args(reply: &Value) -> Vec<(&'static str, Vec<(&'static str, String)>
         lines.push(("ui.tab_slot.summary_skipped", vec![("count", skipped.len().to_string()), ("list", skipped.join(", "))]));
     }
     lines
+}
+
+/// The summary's relief line, as (message id, arguments): the relief's style and the bit, when
+/// the dialog cuts one; none for a laser joint.
+fn relief_summary(t: &TabSlot) -> Option<(&'static str, Vec<(&'static str, String)>)> {
+    let style = ["ui.tab_slot.relief_dogbone", "ui.dogbone.t_bone"].get(t.relief.checked_sub(1)?)?;
+    let args = vec![("relief", solidcraft_ui_text::tr_by_id(style).to_string()), ("diameter", t.bit_diameter.trim().to_string())];
+    Some(("ui.tab_slot.summary_relief", args))
 }
 
 pub fn commands(app: &SolveApp, t: &TabSlot, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
@@ -163,6 +237,7 @@ pub fn commands(app: &SolveApp, t: &TabSlot, inputs: &[SelInput], extra: &Map<St
             args.insert(k.into(), json!(v.trim()));
         }
     }
+    relief_args(t, &mut args);
     for (k, v) in extra {
         args.entry(k.clone()).or_insert_with(|| v.clone());
     }
@@ -223,6 +298,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         seed,
         width_jitter,
         tip_chamfer,
+        relief,
+        bit_diameter,
+        relief_side,
+        relief_tab_roots,
         ..
     } = kind
     else {
@@ -242,6 +321,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         width_jitter: text(width_jitter),
         tip_chamfer: text(tip_chamfer),
         seed: text(seed),
+        relief: relief.map_or(0, |r| RELIEFS.iter().position(|id| *id == r.id()).unwrap_or(0)),
+        bit_diameter: text(bit_diameter),
+        relief_side: usize::from(*relief_side == Some(solidcraft_engine::doc::dogbone::DogboneSide::Shorter)),
+        relief_tab_roots: relief_tab_roots.unwrap_or(true),
     };
     // The picks hold source names, the selection world names: prefill each plate with the
     // world body it shows as (the first placed instance of it when it sits in one).
@@ -295,6 +378,32 @@ mod tests {
         t.layout = 1;
         let args = &commands(&app, &t, &inputs, &Map::new()).unwrap()[0].1;
         assert_eq!((args.get("count"), args["spacing"].as_str()), (None, Some("30 mm")), "{args}");
+    }
+
+    /// The relief keys follow the relief: none of the four without one (a typed bit, side or
+    /// roots flag stays in the dialog); a dogbone sends its bit and roots but no side; a T-bone
+    /// also its side.
+    #[test]
+    fn tab_slot_dialog_sends_only_the_relief_keys_that_apply() {
+        let app = SolveApp::new(Session::default(), Services::default());
+        let (Kind::TabSlot(mut t), mut inputs) = start(&app, CMD).unwrap() else { panic!("not a tab and slot") };
+        assert_eq!((t.relief, t.relief_tab_roots), (0, true), "a new dialog cuts a laser joint, roots on once relieved");
+        inputs[0].items = vec![Sel::Body { name: "Back".into() }];
+        inputs[1].items = vec![Sel::Body { name: "Bottom".into() }];
+        let relief_keys = |t: &TabSlot| {
+            let args = commands(&app, t, &inputs, &Map::new()).unwrap().remove(0).1;
+            ["relief", "bit_diameter", "relief_side", "relief_tab_roots"].map(|k| args.get(k).cloned())
+        };
+        (t.bit_diameter, t.relief_side, t.relief_tab_roots) = ("3 mm".into(), 1, false);
+        assert_eq!(relief_keys(&t), [None, None, None, None], "no relief");
+        t.relief = 1;
+        assert_eq!(relief_keys(&t), [Some(json!("dogbone")), Some(json!("3 mm")), None, Some(json!(false))]);
+        t.relief = 2;
+        assert_eq!(relief_keys(&t), [Some(json!("tbone")), Some(json!("3 mm")), Some(json!("shorter")), Some(json!(false))]);
+        (t.relief_side, t.relief_tab_roots) = (0, true);
+        assert_eq!(relief_keys(&t), [Some(json!("tbone")), Some(json!("3 mm")), Some(json!("longer")), Some(json!(true))]);
+        t.bit_diameter = " ".into();
+        assert_eq!(relief_keys(&t)[1], None, "an empty bit is left to the command, which asks for it");
     }
 }
 
@@ -412,5 +521,47 @@ mod edit_tests {
         assert_eq!(lines[1].1, [("count", "2".to_string()), ("list", "Back → Bottom is the other way round, Side → Bottom".to_string())]);
         assert_eq!(lines[0].1, [("plate_joints", "0 plate joints".to_string()), ("tabs", "0 tabs".to_string())]);
         assert_eq!(summary_args(&json!({})).len(), 1, "an empty reply still has the counts line");
+    }
+
+    /// Edit Feature refills the relief rows from the record, and OK sends the same relief keys
+    /// back; a design without a relief refills none and sends none.
+    #[test]
+    fn tab_slot_for_feature_refills_the_relief() {
+        crate::i18n::install();
+        for (relief, keys) in [
+            (json!({"relief": "tbone", "bit_diameter": "2 mm", "relief_side": "shorter", "relief_tab_roots": false}), (2, "2 mm", 1, false)),
+            (json!({"relief": "dogbone", "bit_diameter": "3 mm"}), (1, "3 mm", 0, true)),
+            (json!({}), (0, "", 0, true)),
+        ] {
+            let mut s = Session::default();
+            for (corner, size, name) in [([0, 0, 0], [160, 100, 6], "Bottom"), ([20, 30, 6], [120, 6, 60], "Wall")] {
+                let p = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name, "operation": "new"});
+                s.execute("solid.box", &p).unwrap();
+            }
+            let mut p = json!({"tab_plates": ["Wall"], "slot_plates": ["Bottom"], "count": "2", "tab_width": "12 mm"});
+            p.as_object_mut().unwrap().extend(relief.as_object().unwrap().clone());
+            s.execute("solid.tab_slot", &p).unwrap();
+            let app = SolveApp::new(s, Services::default());
+            let kind = app.session.doc.features.last().unwrap().kind.clone();
+            let (Kind::TabSlot(t), inputs, extra) = for_feature(&app, &kind).unwrap() else { panic!("not a tab and slot") };
+            assert_eq!((t.relief, t.bit_diameter.as_str(), t.relief_side, t.relief_tab_roots), keys, "{relief}");
+            let args = commands(&app, &t, &inputs, &extra).unwrap().remove(0).1;
+            let sent: Map<String, Value> = ["relief", "bit_diameter", "relief_side", "relief_tab_roots"]
+                .into_iter()
+                .filter_map(|k| Some((k.to_string(), args.get(k)?.clone())))
+                .collect();
+            // A dogbone's roots default to on, which the dialog sends as it shows them.
+            let mut want = relief.as_object().unwrap().clone();
+            if want.contains_key("relief") {
+                want.entry("relief_tab_roots").or_insert(json!(true));
+            }
+            assert_eq!(sent, want, "{args}");
+            let line = relief_summary(&t);
+            assert_eq!(line.is_some(), t.relief != 0, "{relief}");
+            if let Some((id, args)) = line {
+                let text = solidcraft_ui_text::locale().format(id, &args.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+                assert!(text.contains(keys.1), "{text}");
+            }
+        }
     }
 }

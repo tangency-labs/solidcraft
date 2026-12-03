@@ -2402,7 +2402,7 @@ fn a_linked_components_row_shows_the_state_of_its_file() {
     let component = h.app.run("component.insert_design", json!({"path": part})).unwrap()["component"].as_u64().unwrap();
     // The frame asks, whichever layout paints the Browser, or none.
     let ctx = h.ctx.clone();
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| h.app.logic(ui.ctx()));
+    ctx.run_ui(egui::RawInput::default(), |ui| h.app.logic(ui.ctx())).drop_without_applying_deltas();
     assert!(h.app.tree.links.busy(), "asked without painting the Browser");
     link_answer(&mut h);
 
@@ -2455,7 +2455,7 @@ fn a_changed_kicad_boards_link_gets_the_changed_badge() {
     write("20");
     let component = h.app.run("doc.open", json!({"path": board})).unwrap()["component"].as_u64().unwrap();
     let ctx = h.ctx.clone();
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| h.app.logic(ui.ctx()));
+    ctx.run_ui(egui::RawInput::default(), |ui| h.app.logic(ui.ctx())).drop_without_applying_deltas();
     link_answer(&mut h);
     let badge = h.app.tree.links.get(component).expect("the board's badge");
     assert_eq!((badge.state, badge.note), (LinkState::Linked, None));

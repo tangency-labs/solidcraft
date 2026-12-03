@@ -966,6 +966,17 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             if was_thin != *thin {
                 set_thin(&mut d.inputs, *thin);
+                if *thin {
+                    let curves = std::mem::take(&mut smart.thin_preselection);
+                    // An automatic profile is provisional. A profile the user picked or
+                    // cleared after opening takes priority over the opening curves.
+                    if !curves.is_empty()
+                        && !d.profile_selection_changed
+                        && let Some(input) = d.inputs.first_mut()
+                    {
+                        input.items = curves;
+                    }
+                }
             }
             let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
@@ -1170,6 +1181,10 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             // floor; empty for none.
             if *kind == 1 {
                 enter |= render(ui, [Field::expr("bridge", "Bridge", &mut opts.bridge, solidcraft_ui_text::tr_label("None"))]);
+            }
+            // Countersink only: cylindrical access pocket above the cone; empty for none.
+            if *kind == 2 {
+                enter |= hint_row(ui, "Head clearance", &mut opts.head_clearance, tr!("None"));
             }
             // The section through the hole, each size beside its dimension (#2171).
             let to_object = to_object_on(&d.inputs);
@@ -1878,20 +1893,34 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 ui.ctx().request_repaint();
             }
         }
-        Kind::Section { offset, flip, hatch, add, edit } => {
-            enter |= render(ui, [Field::expr("distance", "Distance", offset, "")]);
-            render(
-                ui,
-                [Field::section(
-                    "feature_options",
-                    "Options",
-                    true,
-                    vec![Field::toggle("flip", "Flip", flip), Field::toggle("hatch", "Hatch", hatch)],
-                )],
-            );
+        Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
+            let mut keep = if *slice { 2 } else { usize::from(*flip) };
+            let mut planes = d.extra.get("planes_hidden").and_then(Value::as_bool) != Some(true);
+            let mut fields = vec![
+                Field::expr("distance", "Distance", offset, ""),
+                Field::expr("section_rx", "X Angle", rx, ""),
+                Field::expr("section_ry", "Y Angle", ry, ""),
+                Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP),
+            ];
+            if *slice {
+                fields.push(Field::expr("section_thickness", "Thickness", thickness, ""));
+            }
+            fields.push(Field::section(
+                "feature_options",
+                "Options",
+                true,
+                vec![Field::toggle("hatch", "section.hatch_lines", hatch), Field::toggle("show_planes", "ui.showPlanes", &mut planes)],
+            ));
+            enter |= render(ui, fields);
+            (*flip, *slice) = (keep == 1, keep == 2);
+            if planes {
+                d.extra.remove("planes_hidden");
+            } else {
+                d.extra.insert("planes_hidden".into(), json!(true));
+            }
             if edit.is_some() {
                 crate::tool_form::render(ui, [crate::tool_form::Field::hint("section_edit", tr!("section.edit_hint"))]);
-            } else if *add {
+            } else if *add && !app.session.section.is_empty() {
                 crate::tool_form::render(ui, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             } else if section_turns_off(&app.session, d.extra.contains_key("plane"), &d.inputs) {
                 crate::tool_form::render(ui, [crate::tool_form::Field::hint("section_off", tr!("section.off_hint"))]);
@@ -1903,6 +1932,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 render(ui, [Field::accessory("name", crate::tool_form::Accessory::InitialFocus { label: "Name", text: name, expression: false })]);
         }
         _ => {}
+    }
+    // Loft and Surface Loft: the first and the last section's angle and strength (#16528).
+    if crate::loft_handles::applies(d) {
+        enter |= crate::loft_handles::rows(app, ui, d);
     }
     // A Cut with bodies in several components lists the ones it may cut (#20647).
     crate::cut_bodies::rows(app, d, ui);
@@ -2241,7 +2274,7 @@ mod tests {
                 let ctx = egui::Context::default();
                 crate::fonts::setup_bundled_fonts(&ctx);
                 for frame in 0..3 {
-                    let output = ctx.run_ui(
+                    let mut output = ctx.run_ui(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0))),
                             time: Some(frame as f64 / 60.0),
@@ -2249,6 +2282,8 @@ mod tests {
                         },
                         |ui| measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, &mut false, &mut None),
                     );
+                    // Nothing is painted: drop the frame's texture changes.
+                    output.textures_delta.clear();
                     if frame != 2 {
                         continue;
                     }

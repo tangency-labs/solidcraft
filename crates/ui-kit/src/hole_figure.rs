@@ -106,12 +106,20 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     };
     // Down: the top face, the counterbore's floor or the countersink's end, the bore's bottom.
     let top = y_of(Dim::TopDiameter).map_or(pic.top() + 14.0, |y| y + 14.0);
+    let tip_h = if s.angled { (bore_r / s.tip_half.tan().max(0.2)).clamp(4.0, 16.0) } else { 0.0 };
+    let cone_h = ((top_r - bore_r) / s.cs_half.tan().max(0.2)).clamp(6.0, 28.0);
+    let hc_h = if s.kind == 2 && s.head_clearance > 0.0 {
+        let max_hc = (bottom - top - tip_h - cone_h - 16.0).max(0.0);
+        (top_r * 2.0 * s.head_clearance).clamp(4.0, 18.0).min(max_hc)
+    } else {
+        0.0
+    };
+    let cs_top = top + hc_h;
     let step = match s.kind {
         1 => y_of(Dim::CbDepth).map_or(top + 16.0, |y| y + 9.0).max(top + 12.0),
-        2 => top + ((top_r - bore_r) / s.cs_half.tan().max(0.2)).clamp(6.0, 28.0),
+        2 => cs_top + cone_h,
         _ => top,
     };
-    let tip_h = if s.angled { (bore_r / s.tip_half.tan().max(0.2)).clamp(4.0, 16.0) } else { 0.0 };
     let shoulder = if s.through {
         bottom + 1.0
     } else {
@@ -133,6 +141,7 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     // The right half of the hole's outline, top to bottom (half widths), then mirrored.
     let mut half: Vec<(f32, f32)> = match s.kind {
         1 => vec![(top_r, top), (top_r, step), (bore_r, step), (bore_r, shoulder)],
+        2 if hc_h > 0.0 => vec![(top_r, top), (top_r, cs_top), (bore_r, step), (bore_r, shoulder)],
         2 => vec![(top_r, top), (bore_r, step), (bore_r, shoulder)],
         _ => vec![(bore_r, top), (bore_r, shoulder)],
     };
@@ -243,8 +252,8 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     if let Some(y) = y_of(Dim::CsAngle) {
         // About the point where the countersink's sides meet, between them.
         let k = s.cs_half.tan().max(0.2);
-        let meet = pos2(cx, top + top_r / k);
-        let r = (meet.y - top) * 0.7;
+        let meet = pos2(cx, cs_top + top_r / k);
+        let r = (meet.y - cs_top) * 0.7;
         let up = -std::f32::consts::FRAC_PI_2;
         let mid = angle_arc(p, meet, r, up - s.cs_half, up + s.cs_half, ink(Dim::CsAngle));
         let end = meet + vec2((up + s.cs_half).cos(), (up + s.cs_half).sin()) * r;

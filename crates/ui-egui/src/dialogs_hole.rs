@@ -314,6 +314,11 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
         _ if kind != 0 => 0.55,
         _ => 1.0,
     };
+    let hc = if kind == 2 { len(opts.head_clearance.as_str()).unwrap_or(0.0) } else { 0.0 };
+    let head_clearance = match len(cs_diameter.as_str()) {
+        Some(d) if kind == 2 && hc > 0.0 => (hc / d).clamp(0.1, 2.0) as f32,
+        _ => 0.0,
+    };
     // A far seat is only sent for a hole that comes out of the part; drawn, the hole then runs
     // through the block to it.
     let far = if far_side_offered(opts, to_object) { opts.far } else { 0 };
@@ -337,7 +342,7 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
             let recess = match kind {
                 1 => len(cb_depth.as_str()).unwrap_or(0.0),
                 2 => match (bore, len(cs_diameter.as_str())) {
-                    (Some(d), Some(top)) => (top - d).max(0.0) / (2.0 * angle(cs_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4).tan()),
+                    (Some(d), Some(top)) => hc + (top - d).max(0.0) / (2.0 * angle(cs_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4).tan()),
                     _ => 0.0,
                 },
                 _ => 0.0,
@@ -350,6 +355,7 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
             0.55
         },
         ratio,
+        head_clearance,
         cs_half: angle(cs_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4) as f32,
         tip_half: angle(opts.tip_angle.as_str(), 0.5, 1.3, 1.03) as f32,
     };
@@ -436,6 +442,7 @@ mod tests {
                         clearance: false,
                         thread_fraction: fraction,
                         ratio: 0.5,
+                        head_clearance: 0.0,
                         cs_half: std::f32::consts::FRAC_PI_4,
                         tip_half: 1.03,
                         far: 0,
@@ -701,5 +708,34 @@ mod tests {
         assert_eq!(dims(1, &clearance, false), vec![TopDiameter, CbDepth, Depth, TipAngle]);
         assert_eq!(TopDiameter.label(1), "Counterbore Ø");
         assert_eq!(TopDiameter.label(2), "Countersink Ø");
+    }
+
+    #[test]
+    fn countersink_head_clearance_draws_cylindrical_pocket_above_cone() {
+        let ctx = crate::fonts::test_context();
+        let pic = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 200.0));
+        let make = |hc: f32| Section {
+            kind: 2,
+            through: false,
+            to_object: false,
+            angled: false,
+            tapped: false,
+            clearance: false,
+            thread_fraction: 1.0,
+            ratio: 0.5,
+            head_clearance: hc,
+            cs_half: std::f32::consts::FRAC_PI_4,
+            tip_half: 1.03,
+            far: 0,
+            far_ratio: 0.55,
+            far_half: std::f32::consts::FRAC_PI_4,
+        };
+        let draw = |hc: f32| {
+            let s = make(hc);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| paint(ui.painter(), pic, &s, &[]));
+            out.textures_delta.clear();
+            out.shapes.into_iter().map(|c| c.shape).collect::<Vec<_>>()
+        };
+        assert_ne!(draw(0.0), draw(0.25), "head clearance draws a cylindrical access pocket above the cone");
     }
 }
