@@ -837,7 +837,8 @@ fn cancel_stops_the_pair_search_on_one_edge_while_it_runs() {
 #[test]
 fn a_thin_tetrahedron_keeps_its_fill_and_only_a_flat_sheet_loses_it() {
     // A tetrahedron 1 mm wide and 0.1 µm, 0.005 µm or 1 nm high at one corner, and one
-    // 10,000 mm wide and 1 nm high, also 10⁸ mm from the origin, its face [1, 2, 3] missing: it
+    // 10,000 mm wide and 1 nm high, also 10⁸ mm from the origin and 1 nm or 0.2 nm high
+    // there, its face [1, 2, 3] missing: it
     // has volume, so the face is filled, though it is far thinner than a sliver (the kernel
     // builds each as a solid of four faces).
     for (from, wide, high) in [
@@ -846,6 +847,7 @@ fn a_thin_tetrahedron_keeps_its_fill_and_only_a_flat_sheet_loses_it() {
         (0.0, 1.0, 0.000001),
         (0.0, 10_000.0, 0.000001),
         (1e8, 10_000.0, 0.000001),
+        (1e8, 10_000.0, 0.0000002),
     ] {
         let points = [
             [from, 0.0, 0.0],
