@@ -506,7 +506,8 @@ features are computed.
   the `browser_groups` and `timeline_groups` design-file keys.
 - **Don't use:** feature folder, folder (for a group).
 - **Elsewhere:** folder, group.
-- **For translators:** not a rigid group (a joint) and not a fixed browser *folder*.
+- **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
+  *sketch group*.
 
 ### interleaved grooves
 
@@ -1005,6 +1006,44 @@ A point or a curve in a sketch.
 - **Elsewhere:** sketch entity, sketch geometry, sketch element.
 - **For translators:** "entity" names both points and curves.
 
+### sketch group
+
+A set of sketch curves that keeps its shape while the set as a whole moves and turns.
+
+A sketch group has its own construction line, its axis, whose start is the group's origin. With
+scale *free*, one length dimension also sets its size and its proportions stay. The constraints
+wholly inside a group are held: kept, but not solved, while the group is closed. *Edit Group
+Contents* and *Ungroup* let those that still hold drive again. A group is picked whole; *Edit Group
+Contents* opens it to change its curves in place, and *Close Group* keeps the new shape in the same
+group.
+
+- **In SolidCraft:** `sketch.group.make` ("Make Group"), `sketch.group.properties` ("Group
+  Properties"), `sketch.group.open` ("Edit Group Contents"), `sketch.group.close` ("Close Group"),
+  `sketch.group.ungroup` ("Ungroup"); the sketch's `groups` design-file key, and each group's
+  `axis`, `scale`, `held` and `open`.
+- **Don't use:** block, rigid set.
+- **Elsewhere:** block, sketch block, group.
+- **For translators:** "group", as for the Browser and timeline *group*, but of sketch
+  curves; not a body, a component or a Rigid Group joint. A sketch group is not a shared
+  definition with instances: copies are independent.
+
+### small icons
+
+Toolbar commands shown as unlabelled icon cells, up to three rows high, beside a panel's large
+buttons.
+
+- **In SolidCraft:** Preferences › Layout › Ribbon › Small icons (`ribbon_small_icons`) adds
+  them to the Sketch tab's panels; a command's Show Small and Show Large menu items and the Small
+  column of Customize Toolbar choose them per command, kept as `small` in the toolbar settings
+  (`DESIGN/<tab>/<command>`). The constraint gallery of the Constrain panel is shown this way by
+  default.
+- **Don't use:** compact (that is the docked workspace layout), gallery (except for the constraint
+  gallery), grid on its own.
+- **Elsewhere:** small buttons, small icons.
+- **For translators:** not the Toolbar › Icons only setting, which hides the labels of the large
+  buttons, not Menus › Large icons (`ribbon_icon_grid`), which lays out a panel's drop-down,
+  and not the interface scale.
+
 ### standard part
 
 A ready-made component, such as a screw, nut, washer, pin or bearing, that SolidCraft builds from
@@ -1219,6 +1258,8 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | Profile | a closed region of a sketch that a feature uses | profile | `solid.extrude`, `solid.revolve` |
 | | the cross-section a frame member follows | frame profile | `frame.profile.*` |
 | | a named set of preferences | *settings profile* | `settings.profile.*`, Preferences › General |
+| Grid | the grid drawn in the viewport and sketches | grid | "Grid follows the view" (`grid_follows_view`) |
+| | icon cells beside a panel's large buttons | *small icons* | Preferences › Layout › Ribbon |
 | | another CAD tool's keys on SolidCraft's commands | *keyboard profile* | `keyboard_profile`, Preferences › Shortcuts |
 | Gap | the space a hem leaves | hem gap | the Hem dialog's Gap row |
 | | the clearance between two flanges at a sheet corner | *corner gap* | the Gap row in a Flange corner card or the Corner Join dialog |

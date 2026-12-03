@@ -22,8 +22,9 @@ use crate::schema::edit::{
     TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
 use crate::schema::select::{
-    EdgeLoopParams, EdgeLoopResult, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult, SelectFilterParams,
-    SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult, SharpEdgesParams, read_item,
+    EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult,
+    SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult, SharpEdgesParams,
+    read_item,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, PickMode, Result, Sel, Session, Snapshot};
@@ -319,6 +320,13 @@ pub static COMMANDS: &[CommandSpec] = &[
          the face's whole body, the feature that made it, the innermost placement or the top-level component holding it, or \
          sketch geometry only. A window setting: the design is untouched",
     ),
+    CommandSpec::new("select.parallel_edges", "Select Parallel Edges", crate::checked!("select.parallel_edges", select_parallel_edges))
+        .icon("select")
+        .noundo()
+        .doc_only()
+        .contract(&PARALLEL_EDGES_CONTRACT)
+        .output(output_schema_for::<SelectSetResult>)
+        .params("body?: solid body name, edge?: edge index; both default to the selected edge → selects the body's straight edges parallel to that straight edge (exact lines)"),
 ];
 
 const SELECT_SET_CONTRACT: TypedContract<SelectSetParams> = TypedContract::new();
@@ -330,6 +338,7 @@ const SELECT_INVERT_CONTRACT: TypedContract<SelectInvertParams> = TypedContract:
 const SAME_LOOK_CONTRACT: TypedContract<SameLookParams> = TypedContract::new();
 const SHARP_EDGES_CONTRACT: TypedContract<SharpEdgesParams> = TypedContract::new();
 const EDGE_LOOP_CONTRACT: TypedContract<EdgeLoopParams> = TypedContract::new();
+const PARALLEL_EDGES_CONTRACT: TypedContract<ParallelEdgesParams> = TypedContract::new();
 const COMPUTE_ALL_CONTRACT: TypedContract<TimelineComputeAllParams> = TypedContract::new();
 const DELETE_CONTRACT: TypedContract<TimelineDeleteParams> = TypedContract::new();
 const RENAME_CONTRACT: TypedContract<TimelineRenameParams> = TypedContract::new();
@@ -2018,13 +2027,19 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so
     // each edge's own angle and height stay with the edge they were given for.
-    if let (FeatureKind::SheetFlange { edges: a, .. }, FeatureKind::SheetFlange { edges: b, .. }) = (&nf.kind, &f.kind) {
+    if let (FeatureKind::SheetFlange { edges: a, body, .. }, FeatureKind::SheetFlange { edges: b, .. }) = (&nf.kind, &f.kind) {
         let points = |e: &[solidcraft_doc::FlangeEdge]| e.iter().map(|x| x.point).collect::<Vec<_>>();
         if points(a) != points(b) || sets_path(set, "edges") {
             if unbuilt_before {
                 return Err(picks_past_marker(cmd, &f.name, "picked edges"));
             }
-            nf.edge_names = solidcraft_doc::sheet::sheet_edge_names(&s.model.state_before(id), &solidcraft_doc::plain(&points(a)));
+            nf.edge_names = solidcraft_doc::sheet::sheet_edge_names_for(
+                &s.doc,
+                &s.model.state_before(id),
+                body,
+                nf.component,
+                &solidcraft_doc::plain(&points(a)),
+            );
         }
     }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
@@ -2700,6 +2715,47 @@ fn select_mode(_s: &mut Session, p: &Value) -> Result<Value> {
 /// `select.mode`'s `mode`, with the handler's message for anything else.
 pub(crate) fn pick_mode(v: &Value) -> std::result::Result<PickMode, String> {
     PickMode::deserialize(v).map_err(|_| "mode must be faces, bodies, features, parts, components or sketch".to_string())
+}
+
+fn select_parallel_edges(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "select.parallel_edges";
+    if !p.is_object() {
+        return Err(bad(CMD, "the parameters must be an object"));
+    }
+    let request: ParallelEdgesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let selected = s.selection.iter().rev().find_map(|sel| match sel {
+        Sel::Edge { body, index, .. } if request.body.as_ref().is_none_or(|b| b == body) => Some((body.clone(), *index)),
+        _ => None,
+    });
+    let (name, index) = match (request.body, request.edge) {
+        (Some(body), Some(edge)) => (body, edge),
+        (None, Some(edge)) => (selected.map(|(body, _)| body).ok_or_else(|| bad(CMD, "name the `body` the edge is on"))?, edge),
+        (_, None) => selected.ok_or_else(|| bad(CMD, "select a straight edge, or name a `body` and an `edge`"))?,
+    };
+    let state = s.world_state()?;
+    let body = state.body(&name).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
+    if body.body.is_mesh() {
+        return Err(bad(CMD, format!("`{name}` is a mesh body: parallel edges are found on solid bodies")));
+    }
+    let rec = body.body.record();
+    if rec.edges.len() > 100_000 {
+        return Err(bad(CMD, "the body has more than 100,000 edges"));
+    }
+    if index >= rec.edges.len() {
+        return Err(bad(CMD, format!("`{name}` has no edge {index}")));
+    }
+    let line = crate::kernel::edge_line(rec, index).ok_or_else(|| bad(CMD, format!("edge {index} of `{name}` is not straight")))?;
+    let items: Vec<Sel> = (0..rec.edges.len())
+        .filter_map(|i| {
+            let edge = crate::kernel::edge_line(rec, i)?;
+            crate::kernel::directions_parallel(edge.direction, line.direction, crate::kernel::PARALLEL_ANGLE).then(|| Sel::Edge {
+                body: name.clone(),
+                index: i,
+                point: edge.start.lerp(edge.end, 0.5),
+            })
+        })
+        .collect();
+    select_set(s, &json!({"items": items}))
 }
 
 /// Invert Selection (#18107): each kind of item, faces, edges and bodies, is swapped for the items
@@ -3393,9 +3449,9 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
     let edge_names = |f: &solidcraft_doc::Feature| -> Vec<String> {
         let missing = |refs: &[solidcraft_doc::HoleReference]| (0..refs.len()).any(|i| f.edge_names.get(i).is_none_or(String::is_empty));
         let mut resolved = match &f.kind {
-            FeatureKind::SheetFlange { edges, .. } if f.edge_names.is_empty() => {
+            FeatureKind::SheetFlange { edges, body, .. } if f.edge_names.is_empty() => {
                 let points: Vec<_> = edges.iter().map(|e| e.point.0).collect();
-                return solidcraft_doc::sheet::sheet_edge_names(&s.model.state_before(old.id), &points);
+                return solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state_before(old.id), body, f.component, &points);
             }
             FeatureKind::Hole { references, position, .. } if missing(references) => {
                 let points: Vec<_> = references.iter().map(|reference| reference.edge.0).collect();
@@ -3727,6 +3783,61 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
     }
+    // A redefine that names no connectors or end leaves keeps the stored ones (#16528), only
+    // where the loft's sections stay as they were, in order: a connector's points name the curves
+    // of each section by its place. A redefine that changes the sections and names none is
+    // refused, so stored points are never put on other sections, and never dropped.
+    let stored = match &old.kind {
+        FeatureKind::Loft { connectors, leave, .. } if cid == "solid.loft" => Some((connectors.clone(), *leave)),
+        FeatureKind::SurfaceLoft { connectors, leave, .. } if cid == "surface.loft" => Some((connectors.clone(), *leave)),
+        _ => None,
+    };
+    if let Some((connectors, leave)) = stored {
+        let keep_connectors = !connectors.is_empty() && params.get("connectors").is_none();
+        let keep_leave = solidcraft_doc::LoftEndLeave::any_set(&leave) && params.get("leave").is_none();
+        if keep_connectors || keep_leave {
+            // The sections the redefine gives, read as the command reads them (on a copy: a face
+            // section adds its sketch).
+            let mut probe = s.scratch();
+            let made = if cid == "solid.loft" {
+                super::features::loft_kind(&mut probe, &params)?
+            } else {
+                super::surface::surface_loft_kind(&mut probe, &params)?
+            };
+            let same = match (&old.kind, &made) {
+                (FeatureKind::Loft { sections: was, .. }, FeatureKind::Loft { sections: is, .. }) => was == is,
+                (FeatureKind::SurfaceLoft { sections: was, .. }, FeatureKind::SurfaceLoft { sections: is, .. }) => was == is,
+                _ => false,
+            };
+            if !same && keep_connectors {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "{} has connectors on its old sections, and the sections changed: give `connectors` for the new sections, or `[]` to remove them",
+                        old.name
+                    ),
+                ));
+            }
+            if !same {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "{} has an end angle or strength on its old sections, and the sections changed: give `leave` for the new first and last sections, or `[null, null]` to remove it",
+                        old.name
+                    ),
+                ));
+            }
+            if let Some(parameters) = params.as_object_mut() {
+                if keep_connectors {
+                    let points: Vec<&Vec<solidcraft_doc::LoftConnectorPoint>> = connectors.iter().map(|c| &c.points).collect();
+                    parameters.insert("connectors".into(), json!(points));
+                }
+                if keep_leave {
+                    parameters.insert("leave".into(), json!(leave));
+                }
+            }
+        }
+    }
     // A redefine keeps what the feature's result was (#21969): a surface body where it closes,
     // or a solid there in a feature saved before `stays_surface`.
     let stays = match &old.kind {
@@ -3895,7 +4006,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.insert("stays".into(), json!(side));
     }
     // A hole's and a primitive's `targets` are the bodies it takes part in: an edit that names
-    // them changes them (#17623), rather than the old participants overriding them.
+    // them changes them (#17623), rather than the old participants overriding them. An explicitly
+    // empty `targets: []` on a Hole clears stored participants back to automatic scoping (#25466).
     let targets_are_participants = matches!(
         old.kind,
         FeatureKind::Hole { .. }
@@ -3905,7 +4017,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
     ) && params.get("participants").is_none()
-        && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty());
+        && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
     if !old.participants.is_empty()
         && !targets_are_participants
         && let Some(parameters) = params.as_object_mut()

@@ -705,6 +705,25 @@ fn panel_host() -> SolidCraftHost {
 }
 
 #[test]
+fn a_panel_declared_hidden_waits_for_show_panel() {
+    let mut manifest = panel_manifest();
+    manifest["runtime"]["ui"]["panels"][0]["initially_visible"] = json!(false);
+    let package = Package {
+        requested_limits: None,
+        manifest: parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap(),
+        approval: "approved".into(),
+        component: Vec::new(),
+    };
+    let mut session = Session::default();
+    panels::register_package(&mut session, &package).unwrap();
+    assert!(!session.plugin_panels()[0].visible);
+    assert!(panel_host().session.plugin_panels()[0].visible, "without the key a panel starts visible");
+    session.plugin_state.ui_caller = Some("sample".into());
+    panels::show_panel(Some(&mut session), "jobs", true).unwrap();
+    assert!(session.plugin_panels()[0].visible);
+}
+
+#[test]
 fn panel_updates_are_namespaced_transactional_and_merged_once_per_frame() {
     let mut host = panel_host();
     let updates = [

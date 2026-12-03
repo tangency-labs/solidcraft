@@ -21,7 +21,8 @@
 //! control point spline, the quarters of an ellipse) are one curve for the loft. The caller says
 //! which neighbouring pieces of a section come from one drawn curve ([`RunSection::joins`]); a
 //! section is cut into runs where they do not, and at corners (the tangent turns by more than the
-//! kernel's angular zero, [`EFF_ZERO_RAD`]). Runs pair in order across the sections. Open
+//! kernel's angular zero, [`EFF_ZERO_RAD`](crate::math::EFF_ZERO_RAD)). Runs pair in order
+//! across the sections. Open
 //! sections with fewer runs have their longest run cut in half until the counts match (the rule
 //! the pieces had before, now on runs).
 //!
@@ -43,10 +44,10 @@
 //! sizes) are the case where all knots are shared.
 //!
 //! **Tangent joints.** The skin is tangent across a joint between the sections only where every
-//! section has the same speed ratio there and the same `w'/w(+) − ratio · w'/w(−)`. Where every
-//! section is tangent at a joint between runs (two separately drawn curves) but they differ,
-//! each section's runs either side are reparametrised exactly to one ratio and their weights
-//! made stationary at the joint; where a rational run's spans meet C1 in space but its weight's
+//! section has the same speed ratio there and the same `w'/w(+) − ratio · w'/w(−)`. Where two or
+//! more sections are tangent at a joint between runs (two separately drawn curves) but they
+//! differ, each of those sections' runs either side are reparametrised exactly to one ratio and
+//! their weights made stationary at the joint, a section with a corner there left as it is; where a rational run's spans meet C1 in space but its weight's
 //! rate jumps (an ellipse's quarters) unlike the other sections', its weight is made stationary
 //! there too. Both are one composition `D^p · C(N / D)` of each run, to twice its degree
 //! ([`smooth_joints`]); a joint that cannot be certified stays creased, as before.
@@ -54,7 +55,7 @@
 //! Deviations: none. Sizes are bounded by [`MAX_DEGREE`] and [`MAX_SPANS`].
 
 use crate::error::{Result, SolidError};
-use crate::math::{det, Vec3, EFF_ZERO_RAD};
+use crate::math::{det, Vec3};
 use crate::nurbs::crv_basic::Curve as NCurve;
 use crate::nurbs::math::{CPoint, NOW};
 
@@ -351,17 +352,8 @@ fn end_derivative(span: &[H], at_end: bool) -> Option<Vec3> {
     finite3(d).then_some(d)
 }
 
-/// Whether two derivatives meet without a corner: both of some length, turning by no more than
-/// the kernel's angular zero.
-pub(crate) fn smooth(arrives: Vec3, leaves: Vec3) -> bool {
-    let (la, ll) = (arrives.length(), leaves.length());
-    if !(la > 0.0 && ll > 0.0) {
-        return false;
-    }
-    let cos = arrives.dot(leaves) / (la * ll);
-    let sin = arrives.cross(leaves).length() / (la * ll);
-    cos > 0.0 && sin <= EFF_ZERO_RAD
-}
+/// Whether two derivatives meet without a corner (the kernel's, which its skin ends share).
+pub(crate) use crate::sweep::skin_ends::smooth;
 
 /// Whether the section curve `next` carries on `prev` without a corner, `prev`'s end where
 /// `next` starts.
@@ -1348,20 +1340,25 @@ enum Joint {
     Free,
     /// Tangent in every section, and already a joint the skin is tangent across: left as it is.
     Kept,
-    /// Tangent in every section with the sections' proportions differing: the slopes each
-    /// section's runs take at it, `(end of the left run, start of the right)`.
-    Matched(Vec<(f64, f64)>),
+    /// Tangent in two or more sections with their proportions differing: the slopes each of
+    /// those sections' runs take at it, `(end of the left run, start of the right)`; `None` for a
+    /// section with a corner there, left as it is.
+    Matched(Vec<Option<(f64, f64)>>),
 }
 
-/// Whether a run is straight in every section (degree 1): its slopes are left at 1 where a
-/// joint can be matched from its other side alone.
-fn straight(all: &[Vec<Chain>], run: usize) -> bool {
+/// Whether a run is straight (degree 1) in every section `among` takes: its slopes are left at 1
+/// where a joint can be matched from its other side alone.
+fn straight(all: &[Vec<Chain>], run: usize, among: &[bool]) -> bool {
     all.iter()
-        .all(|s| s.get(run).is_some_and(|c| c.degree == 1))
+        .zip(among)
+        .filter(|(_, t)| **t)
+        .all(|(s, _)| s.get(run).is_some_and(|c| c.degree == 1))
 }
 
-/// What the joint `(left, right)` is ([`Joint`]). A tangent joint is kept where the sections
-/// already agree (every section's speed ratio within [`ONE_DERIVATIVE`] of the others', and the
+/// What the joint `(left, right)` is ([`Joint`]), over the sections where it is tangent: a
+/// joint with a corner in some sections is matched among the others (two or more), the cornered
+/// ones left as they are; tangent in one section or none, it is free. A tangent joint is kept
+/// where those sections already agree (every section's speed ratio within [`ONE_DERIVATIVE`] of the others', and the
 /// same `w'/w(+) − ratio · w'/w(−)`). A joint whose tangent has one direction in every section (a
 /// rounded rectangle's, with parallel sides) is matched too where the proportions differ, so the
 /// result follows the input continuously: left as it is, the surface would jump when a section
@@ -1387,9 +1384,17 @@ fn joint_kind(all: &[Vec<Chain>], (left, right): (usize, usize)) -> Joint {
         })
         .collect();
     let Some(ends) = ends else { return Joint::Free };
-    if ends.is_empty() || ends.iter().any(|(l, r)| !smooth(l.d, r.d)) {
+    // The sections tangent at the joint: only they are matched.
+    let tangent: Vec<bool> = ends.iter().map(|(l, r)| smooth(l.d, r.d)).collect();
+    if tangent.iter().filter(|t| **t).count() < 2 {
         return Joint::Free;
     }
+    let ends: Vec<(RunEnd, RunEnd)> = ends
+        .into_iter()
+        .zip(&tangent)
+        .filter(|(_, t)| **t)
+        .map(|(e, _)| e)
+        .collect();
     let rho: Vec<f64> = ends
         .iter()
         .map(|(l, r)| r.d.length() / l.d.length())
@@ -1410,17 +1415,21 @@ fn joint_kind(all: &[Vec<Chain>], (left, right): (usize, usize)) -> Joint {
     if rho.iter().all(|x| (mean / x - 1.0).abs() <= ONE_DERIVATIVE) && alike(&kappa) {
         return Joint::Kept;
     }
-    let target = if straight(all, right) {
+    let target = if straight(all, right, &tangent) {
         rho.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-    } else if straight(all, left) {
+    } else if straight(all, left, &tangent) {
         rho.iter().copied().fold(f64::INFINITY, f64::min)
     } else {
         mean
     };
+    let mut slopes = rho
+        .iter()
+        .map(|x| target / x)
+        .map(|q| (q.recip().min(1.0), q.min(1.0)));
     Joint::Matched(
-        rho.iter()
-            .map(|x| target / x)
-            .map(|q| (q.recip().min(1.0), q.min(1.0)))
+        tangent
+            .iter()
+            .map(|t| if *t { slopes.next() } else { None })
             .collect(),
     )
 }
@@ -1478,9 +1487,10 @@ fn weight_kinks(column: &[&Chain]) -> Vec<Vec<usize>> {
 
 /// The joints the skin would crease along made tangent across the sections (the third part of
 /// #17014), in one recomposition of each run from its own degree to twice that:
-/// - between runs ([`joint_kind`]): where every section is tangent but their speed ratios (or
-///   their weights' rates) differ, each section's runs either side reparametrised, exactly, to one
-///   ratio, their weights made stationary at the joint (a loop's seam is such a joint too);
+/// - between runs ([`joint_kind`]): where two or more sections are tangent but their speed ratios
+///   (or their weights' rates) differ, each of those sections' runs either side reparametrised,
+///   exactly, to one ratio, their weights made stationary at the joint (a loop's seam is such a
+///   joint too); a section with a corner there is left as it is;
 /// - inside a run ([`weight_kinks`]): where its spans meet with C1 in space but the weight's rate
 ///   jumps (an ellipse's quarters, a circle's arcs) and not every section has that same jump
 ///   there, the spans either side recomposed with the weight stationary at the joint, slope 1.
@@ -1552,12 +1562,15 @@ fn rebuilt(
             .iter()
             .filter_map(|s| s.get(run))
             .all(|c| c.spans.iter().flatten().all(|h| h[3] == 1.0));
-        let asked = |v: Vec<f64>| (!(polynomial && v.iter().all(|x| *x == 1.0))).then_some(v);
+        // A section with a corner at the joint (`None`) is not asked anything there.
+        let asked = |v: Vec<Option<f64>>| {
+            (!(polynomial && v.iter().all(|x| x.is_none_or(|x| x == 1.0)))).then_some(v)
+        };
         let start = matched(|j| j.1)
-            .map(|s| s.iter().map(|x| x.1).collect::<Vec<f64>>())
+            .map(|s| s.iter().map(|x| x.map(|x| x.1)).collect::<Vec<_>>())
             .and_then(asked);
         let end = matched(|j| j.0)
-            .map(|s| s.iter().map(|x| x.0).collect::<Vec<f64>>())
+            .map(|s| s.iter().map(|x| x.map(|x| x.0)).collect::<Vec<_>>())
             .and_then(asked);
         let inner = kinks.get(run).cloned().unwrap_or_default();
         if start.is_none() && end.is_none() && inner.iter().all(Vec::is_empty) {
@@ -1627,16 +1640,24 @@ fn rebuilt(
                     None
                 };
                 let mut knots = Vec::new();
-                if let Some(s) = start.as_ref().and_then(|v| v.get(k)).filter(|_| first) {
+                if let Some(s) = start
+                    .as_ref()
+                    .and_then(|v| v.get(k).copied().flatten())
+                    .filter(|_| first)
+                {
                     a = Some(EndAsk {
-                        slope: *s,
+                        slope: s,
                         flat: true,
                     });
                     knots.push((ms - from) / (to - from));
                 }
-                if let Some(s) = end.as_ref().and_then(|v| v.get(k)).filter(|_| last) {
+                if let Some(s) = end
+                    .as_ref()
+                    .and_then(|v| v.get(k).copied().flatten())
+                    .filter(|_| last)
+                {
                     b = Some(EndAsk {
-                        slope: *s,
+                        slope: s,
                         flat: true,
                     });
                     let x = (me - from) / (to - from);

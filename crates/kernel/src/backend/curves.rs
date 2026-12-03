@@ -121,6 +121,11 @@ impl Curves for Solidcore {
         pcurve::eval(c, t)
     }
 
+    fn curve_points(&self, curve: &Curve, ts: &[f64]) -> Option<Vec<Option<[f64; 3]>>> {
+        let exact = solidcore_ops::eval_curve::ExactCurve::new(curve).ok()?;
+        Some(ts.iter().map(|&t| exact.point(t)).collect())
+    }
+
     fn seg_curve(&self, seg: &Seg2, plane: &Plane) -> Result<Option<Curve>, CurveRefused> {
         let Some(placed) = solidcore_ops::sweep::Curve::from_seg2(seg, plane) else { return Ok(None) };
         placed.to_record().map(|r| Some(r.curve)).map_err(refused)
