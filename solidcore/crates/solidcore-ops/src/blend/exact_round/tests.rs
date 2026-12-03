@@ -307,3 +307,60 @@ fn every_edge_of_an_octahedron_rounds_with_a_ball_at_each_four_plane_corner() {
     let (record, _) = body.to_record().unwrap();
     assert_eq!(record.faces.len(), 32);
 }
+
+/// Every edge of the pyramid on the pentagon (12, 0), (5, 7), (−10, 6), (−12, −4), (3, −7)
+/// with its apex at (0, 0, 10) rounded r 3/2. No ball touches the five side faces at the apex:
+/// their offsets by r meet in three balls, each touching three of them, joined by two ridges,
+/// the rounds of the faces on the edges (5, 7)–(−10, 6) and (3, −7)–(12, 0), and of the first
+/// of them and the face on (−12, −4)–(3, −7), which share no edge. So the apex is three sphere
+/// patches and two ridge rounds, with the five side rounds running into the spheres: 6 planes,
+/// 12 cylinders and 8 sphere patches (one at each base corner), all in closed form. Its volume
+/// and area are Steiner's, V′ + S′r + M′r² + 4πr³/3 and S′ + 2M′r + 4πr², over the pyramid
+/// shrunk by r (its eight corners the planes' offsets' meets, M′ the sum over its edges of
+/// length × the angle between the faces' normals / 2): 674.6329102073529 and 448.87110345041583.
+#[test]
+fn a_pentagonal_pyramid_apex_rounds_to_its_tree_of_ridges_exactly() {
+    let base = [
+        [12.0, 0.0, 0.0],
+        [5.0, 7.0, 0.0],
+        [-10.0, 6.0, 0.0],
+        [-12.0, -4.0, 0.0],
+        [3.0, -7.0, 0.0],
+    ];
+    let mut points = base.to_vec();
+    points.push([0.0, 0.0, 10.0]);
+    let mut faces = vec![vec![4, 3, 2, 1, 0]];
+    for i in 0..5 {
+        faces.push(vec![i, (i + 1) % 5, 5]);
+    }
+    let rec = polyhedron_record(&points, &faces);
+    rec.validate_built().unwrap();
+    let edges: Vec<u32> = (0..10).collect();
+    let r = round(&Kernel::default(), &rec, &edges, &[1.5]).expect("built in closed form");
+    r.record.validate_built().unwrap();
+    assert_eq!(r.record.faces.len(), 26);
+    // 10 rounds, 2 ridges, 8 corners
+    assert_eq!(r.made.len(), 20);
+
+    let (body, order) = crate::Body::from_record(&rec, false).unwrap();
+    crate::blend::blend_ordered(
+        &body,
+        &order,
+        crate::blend::Blend::Round,
+        &(0..10).collect::<Vec<_>>(),
+        &[1.5],
+        &[],
+        crate::blend::Corners::Filled,
+        crate::blend::BlendOptions::default(),
+    )
+    .unwrap();
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let rel = |a: f64, b: f64| (a - b).abs() / b;
+    let volume = body.volume(1e-12).unwrap();
+    assert!(rel(volume, 674.632_910_207_352_9) < 1e-9, "volume {volume}");
+    let area = body.area(1e-12).unwrap();
+    assert!(rel(area, 448.871_103_450_415_8) < 1e-9, "area {area}");
+    let (record, _) = body.to_record().unwrap();
+    assert_eq!(record.faces.len(), 26);
+}
