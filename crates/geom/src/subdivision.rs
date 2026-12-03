@@ -874,12 +874,12 @@ mod tests {
             assert!(fit.sampled_deviation <= 0.01, "{kind}: {}", fit.sampled_deviation);
             assert_eq!(fit.patches.len(), fit.patch_roots.len());
             assert_eq!(fit.patch_roots.iter().copied().collect::<BTreeSet<_>>(), (0..extruded.faces.len()).collect());
-            // At most 17 interpolation stations; beside star corners the fit forces five more
-            // at each end (every station up to 6 and every second up to 3/16, at level 6), and
-            // a patch with a star corner has one extra knot at each end of an axis, where the
-            // boundary end tangents are prescribed (#24961).
+            // At most 17 interpolation stations; beside star corners the fit forces two more
+            // at each end (the third, and the one at 3/16 of the root), and a patch with a
+            // star corner has one extra knot at each end of an axis, where the boundary end
+            // tangents are prescribed (#24961).
             let stations = fit.root_basis.as_ref().map_or(0, |b| b.indices.len());
-            assert!((1..=17 + 2 * 5).contains(&stations), "{kind}: {:?}", fit.root_basis);
+            assert!((1..=17 + 2 * 2).contains(&stations), "{kind}: {:?}", fit.root_basis);
             assert!(fit.patches.iter().all(|p| p.count().into_iter().all(|n| n <= stations + 2)));
         }
     }

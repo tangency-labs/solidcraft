@@ -92,6 +92,20 @@
 //!   angle that classed no neighbour tangent there), and `extend_trim_edges` gives an edge whose two uses are on one surface (a
 //!   seam), with UV curves a period apart, the extended UV curve moved onto the other use's
 //!   side instead of a drop (`same_surface_twin`). Solidcore-native, no fork commit.
+//! - **A tangent edge between faces tangent only within the tangency angle (#24961).** The
+//!   offsets of such an edge on its two faces, `E + d n_1` and `E + d n_2`, agree at both
+//!   ends and wherever the faces' normals do, and lie up to `2 d sin(θ / 2)` apart between.
+//!   `replace_edge_curves` keeps an offset edge whose ends match the lifted curve only where
+//!   no point of it is proved farther than the edge's tolerance from that curve
+//!   (`curve_lies_on`, `proved_apart`: on the Bézier pieces' control points, whatever the
+//!   parameterisations); the three points along them that the test reads took two such
+//!   offsets for one curve, each face kept its own edge, and the merge imprinted the two
+//!   where they crossed. Otherwise the lifted curve is both faces' edge. Of the pieces its
+//!   drop onto the other extended surface gives, only one that holds the edge is its trim;
+//!   without one, the copy of the original UV curve is a stand-in (`TrimIs::StandIn`,
+//!   [`OffsetBrep::edgeuse_set_stand_in_uv_trim_curve`]) that does not raise the edge to its
+//!   own distance from the lifted curve: the face's trims are made again on its extended
+//!   surface (`extend_result_faces_prefix`). Solidcore-native, no fork commit.
 //! - **Object handles.** Every `SmObject*` (topology, curves, surfaces) is a caller
 //!   handle `O` ([`ClassObject`] + [`SolutionObject`]), as in
 //!   [`proto_topology`](crate::topology::proto_topology) and the topology intersector.
@@ -449,6 +463,16 @@ enum KeepOld {
     /// intersection, keeps an offset edge only where it is proved on both surfaces; see
     /// [`OffsetGeometryCreation::replace_edge_curves_in`]).
     Decided(bool),
+}
+
+/// What the UV curve [`OffsetGeometryCreation::replace_edge_curves_in`] gives an edge use is
+/// (not upstream, #24961).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrimIs {
+    /// The new edge curve's own trim on the face's (extended) surface.
+    TheCurves,
+    /// A stand-in for it ([`OffsetBrep::edgeuse_set_stand_in_uv_trim_curve`]).
+    StandIn,
 }
 
 /// A dereference of a null pointer or a cast that fails upstream (undefined
@@ -1051,6 +1075,27 @@ pub trait OffsetBrep<O>: ProtoGeometry<O> {
         curve: Option<O>,
         max_dist: f64,
     ) -> Result<()>;
+    /// [`Self::edgeuse_set_uv_trim_curve`] for a stand-in (not upstream, #24961): a trim that
+    /// is not the edge curve's own drop and that the face loses again before the offset is
+    /// merged (`ExtendTrimEdges`' copy of the original trim where the lifted curve did not
+    /// drop onto the other extended surface; `extend_result_faces_prefix` makes every trim
+    /// of the face again from its edge's curve, on the extended surface). The edge is raised
+    /// for `max_dist`, as upstream raises it, and not to the stand-in's proved distance from
+    /// the edge curve: that distance is the stand-in's, not the trim's the edge will have, and
+    /// a tolerance never shrinks back. The default sets it as any other trim.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::edgeuse_set_uv_trim_curve`].
+    fn edgeuse_set_stand_in_uv_trim_curve(
+        &mut self,
+        k: &Kernel,
+        eu: O,
+        curve: Option<O>,
+        max_dist: f64,
+    ) -> Result<()> {
+        self.edgeuse_set_uv_trim_curve(k, eu, curve, max_dist)
+    }
     /// `SmEdgeuse::IsTangentSector(tolDeg)` with upstream's other defaults
     /// (`topology::edgeuse::p2::is_tangent_sector`).
     fn edgeuse_is_tangent_sector(&mut self, k: &Kernel, eu: O, tol_deg: f64) -> Result<bool>;
@@ -2365,12 +2410,24 @@ fn drop_index<T>(list: &mut Vec<T>, index: usize) {
 /// Not upstream (tangency-labs/solidcraft#16727): whether `old` on `old_ivl` lies on `new` on
 /// `new_ivl`: its points a quarter, a half and three quarters of the way along its interval each
 /// drop onto `new` within `tol` (a global drop, so the two curves' parameterisations need not
-/// agree). Ends that agree prove nothing about the curve between them: a face turned about a hinge
+/// agree), and no point of it is proved farther than `tol` from `new` ([`proved_apart`]). Ends
+/// that agree prove nothing about the curve between them: a face turned about a hinge
 /// through both ends of one of its edges keeps those ends while the edge between them moves. With
 /// the two ends, these are five points: for a line or a conic (the exact class of a plane
 /// face's edges), five points on another of the same plane determine it, so the old curve lies on
 /// the new one exactly when they agree; for a freeform edge they are a check at the edge's
 /// tolerance, not a proof.
+///
+/// Not upstream (#24961): nor do the five points say anything between them. The offsets of an
+/// edge on its two faces, tangent there only within the tangency angle `θ`, are `E + d n_1` and
+/// `E + d n_2`: they agree at both ends and wherever the faces' normals do (a Form's patches
+/// at their shared stations, a quarter, a half and three quarters among them) and lie up to
+/// `2 d sin(θ / 2)` apart between. A point of `old` proved farther than `tol` from `new` settles
+/// that `old` does not lie on it, whatever the five points read.
+///
+/// # Errors
+///
+/// Those of the evaluations and the drops, and of [`proved_apart`].
 fn curve_lies_on(
     k: &Kernel,
     old: &Curve,
@@ -2379,6 +2436,9 @@ fn curve_lies_on(
     new_ivl: &Extent1d,
     tol: f64,
 ) -> Result<bool> {
+    if proved_apart(old, old_ivl, new, new_ivl, tol)? {
+        return Ok(false);
+    }
     for f in [0.25, 0.5, 0.75] {
         let p = old.evaluate_point(k, old_ivl.evaluate(f))?;
         let d = new.drop_point(k, new_ivl, p, None, tol, None, SolverOperation::Minimize)?;
@@ -2387,6 +2447,38 @@ fn curve_lies_on(
         }
     }
     Ok(true)
+}
+
+/// Whether some point of `old` over `old_ivl` is proved farther than `tol` from every point of
+/// `new` over `new_ivl` (not upstream, #24961;
+/// [`proved_farther_than`](crate::nurbs::crv_deviation::proved_farther_than): on the control
+/// points of `new`'s Bézier pieces, never at equal parameters, every rounding counted).
+/// `false` where nothing is proved: two curves that are not both B-splines with a non-rational
+/// 3D form, or no point of `old` among those tried that far.
+///
+/// # Errors
+///
+/// Those of the proof.
+fn proved_apart(
+    old: &Curve,
+    old_ivl: &Extent1d,
+    new: &Curve,
+    new_ivl: &Extent1d,
+    tol: f64,
+) -> Result<bool> {
+    let (CurveKind::BSpline(old), CurveKind::BSpline(new)) = (old.kind(), new.kind()) else {
+        return Ok(false);
+    };
+    let (Ok(old), Ok(new)) = (old.nurb_ref(), new.nurb_ref()) else {
+        return Ok(false);
+    };
+    crate::nurbs::crv_deviation::proved_farther_than(
+        old,
+        [old_ivl.min(), old_ivl.max()],
+        new,
+        [new_ivl.min(), new_ivl.max()],
+        tol,
+    )
 }
 
 /// Whether `c` is a line or a conic, the kinds [`exact_piece`] gives (`IsKindOf(SmLine_TYPE)`
@@ -3934,6 +4026,7 @@ impl OffsetGeometryCreation {
             uv_curve,
             opt_orig_edgeuse,
             false,
+            TrimIs::TheCurves,
         )
     }
 
@@ -3956,6 +4049,7 @@ impl OffsetGeometryCreation {
         uv_curve: Option<O>,
         opt_orig_edgeuse: Option<O>,
         inverted: bool,
+        trim: TrimIs,
     ) -> Result<ReplaceEdgeCurves> {
         Self::replace_edge_curves_in(
             k,
@@ -3966,6 +4060,7 @@ impl OffsetGeometryCreation {
             opt_orig_edgeuse,
             KeepOld::OnMatchingEnds,
             inverted,
+            trim,
         )
     }
 
@@ -4038,6 +4133,7 @@ impl OffsetGeometryCreation {
         opt_orig_edgeuse: Option<O>,
         keep: KeepOld,
         inverted: bool,
+        trim: TrimIs,
     ) -> Result<ReplaceEdgeCurves> {
         // locals
         let edge = brep
@@ -4163,7 +4259,12 @@ impl OffsetGeometryCreation {
 
         // Update Edgeuse UVTrimCurve = rpUVCurve (TRUE = delete existing UVTrimCurve)
         let edge_tol = brep.edge_tolerance(edge)?;
-        brep.edgeuse_set_uv_trim_curve(k, edgeuse, uv_curve, edge_tol)?;
+        match trim {
+            TrimIs::TheCurves => brep.edgeuse_set_uv_trim_curve(k, edgeuse, uv_curve, edge_tol)?,
+            TrimIs::StandIn => {
+                brep.edgeuse_set_stand_in_uv_trim_curve(k, edgeuse, uv_curve, edge_tol)?;
+            }
+        }
 
         // when given a 3DCurve - Update pEdgeuse Start and End Vertex->Positions = rp3DCurve->Evals
         if curve_3d.is_some() {
@@ -6614,6 +6715,9 @@ impl OffsetGeometryCreation {
         // replaces it (cpp:1452/1458); without an other extended surface it reaches
         // TrimExtendedEdge and is trimmed in place (cpp:1694)
         let mut other_uv_h: Option<O> = other_uv_curve;
+        // (not upstream, #24961) whether the second UV curve is the copy of the original one
+        // below, a stand-in where the lifted curve did not drop
+        let mut candidate_is = TrimIs::TheCurves;
         if let Some((other_ext_h, other_ext_domain)) = other_ext_surf {
             // Not upstream (#17514): both edge uses on one surface (a seam, the other side
             // of a closed face's period) take the lifted curve back on that surface. Where
@@ -6691,7 +6795,23 @@ impl OffsetGeometryCreation {
                         return Err(Failure::new(OP_EXTEND, reason).into_error());
                     }
                 }
-                let uv_curves = dropped.uv_curves;
+                // Not upstream (#24961): a dropped piece is the edge's trim only where it holds
+                // the edge, the middle of the edge's own interval (as the kept piece of the
+                // extended UV curve was chosen, `find_uv_curve_ivl_in_domain`). The trace
+                // works on the G1 part of the surface it starts on and stops where the curve
+                // leaves it: a lifted curve that runs along the other surface's side, and
+                // past it wherever the two offsets leave a gap, can end its first piece
+                // before the edge begins. That piece is the extension's, and with no piece
+                // that holds the edge the curve did not drop.
+                let edge_middle = ivl.evaluate(0.5);
+                let uv_curves: Vec<Curve> = dropped
+                    .uv_curves
+                    .into_iter()
+                    .filter(|piece| {
+                        let over = piece.natural_interval();
+                        over.min() <= edge_middle && edge_middle <= over.max()
+                    })
+                    .collect();
                 let mut closest_idx = 0usize;
 
                 // the candidate for the 2nd UVTrimCurve
@@ -6703,6 +6823,13 @@ impl OffsetGeometryCreation {
                     // `SmBSplineCurve*` binds the non-virtual `SmBSplineCurve*&` overload:
                     // a plain B-spline copy, a line's analytic data is dropped)
                     let copy = b_spline_overload_copy(curve_of(brep, other)?)?;
+                    // Not upstream (#24961): the copy is the trim of the face's own offset
+                    // edge. Where the faces are tangent only within the tangency angle `θ`,
+                    // that edge is not the lifted curve (up to `2 d sin(θ / 2)` from it), and
+                    // the lifted curve runs past the face's box wherever the two offsets
+                    // leave a gap: the copy stands in until the face's trims are made again
+                    // on its extended surface.
+                    candidate_is = TrimIs::StandIn;
                     store_curve(brep, copy)?
                 } else {
                     // When Lifted Curve dropped to OtherExtSurf
@@ -6813,6 +6940,12 @@ impl OffsetGeometryCreation {
 
         let lifted_copy = curve_of(brep, lifted_h)?.copy(k)?;
         let lifted_copy_h = store_curve(brep, lifted_copy)?;
+        // (the dropped UV curve, or its stand-in, is the radial side's: swapped above)
+        let (trim_is, other_trim_is) = if use_rad_uv {
+            (candidate_is, TrimIs::TheCurves)
+        } else {
+            (TrimIs::TheCurves, candidate_is)
+        };
 
         // change the pOffsetEdgeuse geometry (ReplaceEdgeCurves dereferences it: null is
         // undefined)
@@ -6824,6 +6957,7 @@ impl OffsetGeometryCreation {
             Some(uv_curve_extended_h),
             None,
             inverted,
+            trim_is,
         );
         // (the rbDelete* flags only free the candidates upstream)
         r?;
@@ -6852,6 +6986,7 @@ impl OffsetGeometryCreation {
                 Some(other),
                 None,
                 inverted,
+                other_trim_is,
             )?;
         } // end pOtherOffsetEdgeuse existence check
 
@@ -7377,6 +7512,7 @@ impl OffsetGeometryCreation {
             Some(edgeuse),
             keep,
             inverted,
+            TrimIs::TheCurves,
         )?;
 
         // when appropriate - change the pOtherOffsetEdgeuse geometry
@@ -7395,6 +7531,7 @@ impl OffsetGeometryCreation {
             Some(other_edgeuse),
             keep,
             inverted,
+            TrimIs::TheCurves,
         )?;
         if inverted {
             for off in [offset_edgeuse, other_offset_edgeuse] {
@@ -9844,6 +9981,70 @@ mod tests {
         let ivl = arc.natural_interval();
         let t = ivl.min() + step / 2.0;
         assert!(!is_first_point_again(&k, &arc, ivl.min(), t, tol, true).unwrap());
+    }
+
+    /// The segment from `(0, 0, 0)` to `(1, 0, 0)` at unit speed as a cubic of four Bezier
+    /// pieces, each bowed to `y = 3 a s (1 - s)` over its own parameter `s` (control points
+    /// `0, a, a, 0`): on the segment at `t = 0, 1/4, 1/2, 3/4, 1` and `3 a / 4` off it in the
+    /// middle of each piece. Run from `x = 1` back to `0` with `reversed`.
+    fn bowed_between_stations(a: f64, reversed: bool) -> Curve {
+        let mut pw = Vec::new();
+        for i in 0..=12 {
+            let y = if i % 3 == 0 { 0.0 } else { a };
+            pw.push(CPoint::new(f64::from(i) / 12.0, y, 0.0, NOW));
+        }
+        if reversed {
+            pw.reverse();
+        }
+        let mut knots = vec![0.0; 4];
+        for station in [0.25, 0.5, 0.75] {
+            knots.extend([station; 3]);
+        }
+        knots.extend([1.0; 4]);
+        Curve::from(BSplineCurve::from_data(3, 12, 16, 3, &pw, &knots).expect("a cubic"))
+    }
+
+    /// #24961: the offsets of a seam on its two faces, tangent there only within the
+    /// tangency angle, agree at their ends and wherever the faces' normals agree (a Form's
+    /// patches at their shared stations) and bow apart between. Two such curves, 3e-3 apart
+    /// in the middle of each quarter and on each other at a quarter, a half and three
+    /// quarters, are not one curve at a tolerance of 1e-5; the three points the test reads
+    /// took them for one, so the second face kept its own offset edge and the merge found
+    /// the two edges crossing. Bowed by 7.5e-7, they are one curve at that tolerance, run
+    /// either way.
+    #[test]
+    fn a_curve_that_bows_off_another_between_shared_points_does_not_lie_on_it() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let tol = 1.0e-5;
+        let straight = bowed_between_stations(0.0, false);
+        for reversed in [false, true] {
+            let bowed = bowed_between_stations(4.0e-3, reversed);
+            // on each other at the points the test reads ...
+            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let p = straight.evaluate_point(&k, t).expect("a point");
+                let q = bowed
+                    .evaluate_point(&k, if reversed { 1.0 - t } else { t })
+                    .expect("a point");
+                assert!(distance(p, q) < 1.0e-15, "{t}: {p:?} {q:?}");
+            }
+            // ... and 3 a / 4 = 3e-3 apart between them
+            let p = straight.evaluate_point(&k, 0.125).expect("a point");
+            let q = bowed
+                .evaluate_point(&k, if reversed { 0.875 } else { 0.125 })
+                .expect("a point");
+            assert!(
+                (distance(p, q) - 3.0e-3).abs() < 1.0e-15,
+                "{}",
+                distance(p, q)
+            );
+            assert!(!curve_lies_on(&k, &straight, &ivl, &bowed, &ivl, tol).unwrap());
+            assert!(!curve_lies_on(&k, &bowed, &ivl, &straight, &ivl, tol).unwrap());
+
+            let near = bowed_between_stations(1.0e-6, reversed);
+            assert!(curve_lies_on(&k, &straight, &ivl, &near, &ivl, tol).unwrap());
+            assert!(curve_lies_on(&k, &near, &ivl, &straight, &ivl, tol).unwrap());
+        }
     }
 
     /// WR-530: a tangent edge's drop passes only within its limit; a drop or limit that

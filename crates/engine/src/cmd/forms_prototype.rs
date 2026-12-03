@@ -6987,7 +6987,8 @@ mod tests {
         // The outer patches and their six offsets, with a closed inner wall of the same 12 seams.
         assert_eq!((shelled["faces"].as_u64(), shelled["edges"].as_u64(), shelled["vertices"].as_u64()), (Some(12), Some(24), Some(16)));
         // In the kernel too: each inner seam is one edge, not split into pieces where the two
-        // faces' offsets part (they did at a level-5 fit: 240 edges, 232 vertices).
+        // faces' offsets part (240 edges and 232 vertices while each face's offset kept its own
+        // edge along the seam, up to 1.5e-3 mm from the other's).
         assert_eq!(shelled["kernel"], json!({"faces": 12, "edges": 24, "vertices": 16, "shells": 2}));
         // The fitted Box is convex, so a wall of d between it and its inward offset holds a volume
         // between d times the inner and d times the outer area (Steiner: V = A d - M d² + 4π d³/3).

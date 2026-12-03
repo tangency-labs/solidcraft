@@ -11,6 +11,7 @@
 //! | [`certified_distance_floor`]   | none     |
 //! | [`SpanDistance`]               | none     |
 //! | [`certified_hausdorff`]        | none     |
+//! | [`proved_farther_than`]        | none     |
 //! | [`interpolation_bound`]        | none     |
 //!
 //! [`certified_distance_by_span`] gives one bound per common span of the two curves (the
@@ -51,6 +52,19 @@
 //! the largest before squaring), so a difference near the bottom of the floating range is not
 //! lost to underflow.
 //!
+//! [`proved_farther_than`] proves the opposite of nearness, and without comparing the curves
+//! at equal parameters: that some point of one curve is farther than a tolerance from every
+//! point of the other, whatever the two parameterisations. The point is the curve's at a
+//! parameter tried; the other curve's Bézier pieces are halved (de Casteljau at 1/2) until
+//! the box of each piece's control points, which holds the piece (the convex hull property),
+//! is farther than the tolerance from the point. Rounding: the point's coordinates carry the
+//! evaluation's `γ_(12 p + 4)` of `M`; a piece's control points carry the refinement's error
+//! (as above) and, each a convex combination of two with the weights 1/2 (exact products, one
+//! sum) at each of the `p` levels of a halving, `γ_(p h)` of `M` after `h` halvings; a
+//! coordinate error `e` moves a point by at most `2 e`; the distance to the box is one
+//! subtraction a coordinate and a norm, which a factor `1 + γ_16` on the distance to pass
+//! covers.
+//!
 //! Deviations: none (no upstream counterpart). Non-rational 3D curves only, of degree 1 to
 //! [`MAX_DEGREE`]; their knot vectors clamped, on one domain for [`certified_distance`] and
 //! [`certified_distance_by_span`].
@@ -67,6 +81,16 @@ const OP_BY_SPAN: &str = "nurbs::crv_deviation::certified_distance_by_span";
 const OP_FLOOR: &str = "nurbs::crv_deviation::certified_distance_floor";
 const OP_HAUSDORFF: &str = "nurbs::crv_deviation::certified_hausdorff";
 const OP_FIT: &str = "nurbs::crv_deviation::interpolation_bound";
+const OP_FARTHER: &str = "nurbs::crv_deviation::proved_farther_than";
+
+/// The halvings of one Bézier piece [`proved_farther_than`] makes before a point proves
+/// nothing: a piece of a curve of size 1 is then 1e-9 long.
+const FARTHER_HALVINGS: usize = 30;
+/// The boxes [`proved_farther_than`] tests for one point before the point proves nothing.
+const FARTHER_BOXES: usize = 4096;
+/// The parameters tried in each span of the first curve's breakpoints, as fractions of the
+/// span: inside it, where two curves that agree at the breakpoints are apart.
+const FARTHER_FRACTIONS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
 
 /// A bound `d` with `|c(u_k) - q_k| <= d` for every point `q_k` of `points` and its
 /// parameter `u_k` of `params`, every rounding of computing it included (module docs): how
@@ -363,6 +387,130 @@ pub fn certified_hausdorff(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2]) -> 
     Ok(bound)
 }
 
+/// Whether some point of `a` over `ia` is proved farther than `tol` from every point of `b`
+/// over `ib`, every rounding of proving it included (module docs): `a` over `ia` then does not
+/// lie within `tol` of `b` over `ib`, however the two are parameterised. `false` proves
+/// nothing: no point tried is that far, a point's search ran out of its halvings
+/// ([`FARTHER_HALVINGS`]) or boxes ([`FARTHER_BOXES`]), or the curves are not ones the proof
+/// reads (rational, 2D, not clamped, not finite, an interval not inside its curve's domain or
+/// reversed, a tolerance not finite or negative).
+///
+/// The points tried are `a`'s at four parameters inside each span of its breakpoints within
+/// `ia` ([`FARTHER_FRACTIONS`]): finitely many, each a proof on its own, so a curve that is
+/// far only between them is not found, and the answer stays `false`.
+///
+/// # Errors
+///
+/// Those of the refinement, the extraction, the evaluation and the halving.
+pub(crate) fn proved_farther_than(
+    a: &Curve,
+    ia: [f64; 2],
+    b: &Curve,
+    ib: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
+    let inside = |c: &Curve, [lo, hi]: [f64; 2]| {
+        lo.is_finite()
+            && hi.is_finite()
+            && lo < hi
+            && c.knots().first().is_some_and(|&k| k <= lo)
+            && c.knots().last().is_some_and(|&k| hi <= k)
+    };
+    if check(a, OP_FARTHER).is_err()
+        || check(b, OP_FARTHER).is_err()
+        || !inside(a, ia)
+        || !inside(b, ib)
+        || !(tol.is_finite() && tol >= 0.0)
+    {
+        return Ok(false);
+    }
+    let size = largest_coordinate(a).max(largest_coordinate(b));
+    let p = b.degree();
+    // `b`'s Bézier pieces over `ib` (cut at its ends), with their coordinates' error
+    let (all, cut_err) = pieces(b, b, &ib, p, size, OP_FARTHER)?;
+    let over: Vec<Vec<CPoint>> = all
+        .iter()
+        .filter(|x| {
+            x.knots().first().is_some_and(|&k| ib[0] <= k)
+                && x.knots().last().is_some_and(|&k| k <= ib[1])
+        })
+        .map(|x| x.cpts().to_vec())
+        .collect();
+    if over.is_empty() {
+        return Ok(false);
+    }
+    let eval_err = gamma(a.degree().saturating_mul(12).saturating_add(4)) * size;
+    let halved_err = gamma(p.saturating_mul(FARTHER_HALVINGS)) * size;
+    let need = (tol + 2.0 * (eval_err + cut_err + halved_err)) * (1.0 + gamma(16));
+    // `a`'s breakpoints within `ia`, its ends included
+    let mut breaks: Vec<f64> = std::iter::once(ia[0])
+        .chain(
+            a.knots()
+                .iter()
+                .copied()
+                .filter(|&u| u > ia[0] && u < ia[1]),
+        )
+        .chain(std::iter::once(ia[1]))
+        .collect();
+    breaks.dedup();
+    for span in breaks.windows(2) {
+        let (Some(&lo), Some(&hi)) = (span.first(), span.get(1)) else {
+            continue;
+        };
+        for f in FARTHER_FRACTIONS {
+            let t = lo + f * (hi - lo);
+            let Some(&at) = a.derivs(t, Side::Left, 0)?.first() else {
+                continue;
+            };
+            if farther_than_every_piece(Vec3::new(at.x, at.y, at.z), &over, p, need)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the point `at` is farther than `need` from the box of the control points of every
+/// one of the Bézier `pieces` of degree `p`, each halved until its box is that far (its
+/// halves' boxes hold the halves): `false` once a piece is not that far after
+/// [`FARTHER_HALVINGS`] halvings or [`FARTHER_BOXES`] boxes were tested. The distances are as
+/// computed; the caller's `need` carries their rounding.
+fn farther_than_every_piece(at: Vec3, pieces: &[Vec<CPoint>], p: usize, need: f64) -> Result<bool> {
+    let mut stack: Vec<(Vec<CPoint>, usize)> = pieces.iter().map(|x| (x.clone(), 0)).collect();
+    let mut boxes = 0_usize;
+    while let Some((piece, halvings)) = stack.pop() {
+        boxes = boxes.saturating_add(1);
+        if boxes > FARTHER_BOXES {
+            return Ok(false);
+        }
+        let mut low = [f64::INFINITY; 3];
+        let mut high = [f64::NEG_INFINITY; 3];
+        for c in &piece {
+            for ((lo, hi), x) in low.iter_mut().zip(high.iter_mut()).zip([c.x, c.y, c.z]) {
+                *lo = lo.min(x);
+                *hi = hi.max(x);
+            }
+        }
+        // the distance from `at` to the box: a coordinate inside its range adds nothing
+        let mut off = [0.0_f64; 3];
+        for (((d, lo), hi), x) in off.iter_mut().zip(low).zip(high).zip([at.x, at.y, at.z]) {
+            *d = (lo - x).max(x - hi).max(0.0);
+        }
+        let [dx, dy, dz] = off;
+        // (written so that a distance that is not a number is not far)
+        if (dx * dx + dy * dy + dz * dz).sqrt() > need {
+            continue;
+        }
+        if halvings >= FARTHER_HALVINGS {
+            return Ok(false);
+        }
+        let (left, right) = crate::nurbs::bezier::split(&piece, p, 0.5)?;
+        stack.push((left, halvings + 1));
+        stack.push((right, halvings + 1));
+    }
+    Ok(true)
+}
+
 /// `a` and `b` in their own frame: both moved by minus `a`'s first control point, so the
 /// rounding counted on them follows their size, not their distance from the origin. The
 /// difference of the two is the same in either frame; each moved coordinate rounds once.
@@ -593,6 +741,61 @@ mod tests {
             let gap2 = det::powi(p.x - r.x, 2) + det::powi(p.y - r.y, 2) + det::powi(p.z - r.z, 2);
             assert!(gap2 <= d * d, "at {t}: {gap2} past {d}²");
         }
+    }
+
+    /// The segment from `(0, 0, 0)` to `(1, 0, 0)` as a cubic of four Bezier pieces whose
+    /// control points are a third of a quarter apart (so at unit speed), each piece bowed to
+    /// `y = 3 a s (1 - s)` over its own parameter `s` (control points `0, a, a, 0`).
+    fn bowed(a: f64) -> Curve {
+        let pw = (0..=12)
+            .map(|i| {
+                let y = if i % 3 == 0 { 0.0 } else { a };
+                CPoint::from_point(Vec3::new(f64::from(i) / 12.0, y, 0.0))
+            })
+            .collect();
+        let mut knots = vec![0.0; 4];
+        for station in [0.25, 0.5, 0.75] {
+            knots.extend([station; 3]);
+        }
+        knots.extend([1.0; 4]);
+        Curve::new(pw, 3, knots).unwrap()
+    }
+
+    /// Two curves that agree at their ends and at a quarter, a half and three quarters and
+    /// bow `3 a / 4` apart between are proved apart at a tolerance below that, either way
+    /// round: the point tried at 3/8 of the first quarter is `3 a (3/8)(5/8) = 45 a / 64`
+    /// from the segment (2.8125e-3 for `a` = 4e-3). Bowed by less than the tolerance, or the
+    /// same segment run at another speed (0.2625 apart at equal parameters, on one line),
+    /// nothing is proved.
+    #[test]
+    fn curves_that_bow_apart_between_shared_points_are_proved_apart() {
+        let whole = [0.0, 1.0];
+        let (straight, far) = (bowed(0.0), bowed(4.0e-3));
+        assert!(proved_farther_than(&far, whole, &straight, whole, 2.8e-3).unwrap());
+        assert!(proved_farther_than(&straight, whole, &far, whole, 1.0e-5).unwrap());
+        assert!(proved_farther_than(&far, whole, &straight, whole, 1.0e-5).unwrap());
+        // past the largest gap, 3e-3, no point is that far
+        assert!(!proved_farther_than(&far, whole, &straight, whole, 3.0e-3).unwrap());
+        // bowed by 7.5e-7 only
+        let near = bowed(1.0e-6);
+        assert!(!proved_farther_than(&near, whole, &straight, whole, 1.0e-5).unwrap());
+        assert!(!proved_farther_than(&straight, whole, &near, whole, 1.0e-5).unwrap());
+        // the same segment at another speed: its point at 1/2 is at x = 0.2375
+        let slow = spline(&[0.0, 0.1, 0.2, 1.0].map(|x| [x, 0.0, 0.0]), 3);
+        let at = slow.eval(0.5, Side::Left).unwrap();
+        assert!((at.x - 0.2375).abs() < 1e-15, "{}", at.x);
+        assert!(certified_hausdorff(&straight, whole, &slow, whole).unwrap() >= 0.2625);
+        assert!(!proved_farther_than(&straight, whole, &slow, whole, 1.0e-5).unwrap());
+        assert!(!proved_farther_than(&slow, whole, &straight, whole, 1.0e-5).unwrap());
+        // over other stretches: the first quarter is at least 1/4 from the second half
+        assert!(proved_farther_than(&straight, [0.0, 0.25], &straight, [0.5, 1.0], 0.24).unwrap());
+        assert!(!proved_farther_than(&straight, [0.0, 0.25], &straight, [0.0, 1.0], 0.0).unwrap());
+        // nothing is proved of a tolerance that is not a number, nor of a rational curve
+        assert!(!proved_farther_than(&far, whole, &straight, whole, f64::NAN).unwrap());
+        let mut pw = far.cpts().to_vec();
+        pw[1].w = 2.0;
+        let rational = Curve::new(pw, 3, far.knots().to_vec()).unwrap();
+        assert!(!proved_farther_than(&rational, whole, &straight, whole, 1.0e-5).unwrap());
     }
 
     #[test]

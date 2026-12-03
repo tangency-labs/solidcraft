@@ -1152,12 +1152,40 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
                 let c = self.cloned_curve(h)?;
                 // (not upstream, #18009: bounded by the trim's proved distance from the edge
                 // curve where it is enclosed, see the trait method)
-                raise_by = eu3::trim_raise_distance(k, self.brep_mut(arena), u, &c, max_dist)?;
+                //
+                // Not upstream (#24961): that bound is taken on the face's present surface. A
+                // trim past that surface's box lies on the face's extension, which the face
+                // takes only once all its trims are set ([`trim_is_on_extension`]): bounded
+                // on the present surface it would be measured against the surface's side,
+                // which is all the surface has past its box, and the edge raised for good to
+                // the trim's reach past the side (about `d θ` where the offsets of two faces
+                // tangent within `θ` leave a gap), not to its distance from the edge's curve
+                // on the surface it lies on. Such a trim takes upstream's distance.
+                if !trim_is_on_extension(k, self.brep(arena), u, &c)? {
+                    raise_by = eu3::trim_raise_distance(k, self.brep_mut(arena), u, &c, max_dist)?;
+                }
                 eu::UvTrimCurveArg::New(Box::new(c))
             }
             None => eu::UvTrimCurveArg::Null,
         };
         eu::set_uv_trim_curve(self.brep_mut(arena), u, arg, raise_by, true, None)?;
+        Ok(())
+    }
+
+    fn edgeuse_set_stand_in_uv_trim_curve(
+        &mut self,
+        k: &Kernel,
+        u: Handle,
+        curve: Option<Handle>,
+        max_dist: f64,
+    ) -> Result<()> {
+        let _ = k;
+        let (arena, u) = u.edgeuse()?;
+        let arg = match curve {
+            Some(h) => eu::UvTrimCurveArg::New(Box::new(self.cloned_curve(h)?)),
+            None => eu::UvTrimCurveArg::Null,
+        };
+        eu::set_uv_trim_curve(self.brep_mut(arena), u, arg, max_dist, true, None)?;
         Ok(())
     }
 
@@ -1449,6 +1477,37 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     }
 }
 
+/// Not upstream (#24961): whether the UV trim `trim` of the offset edge use `u` runs past its
+/// face's present surface: its box (as `CalculateUVDomainFromUVTrimCurves` takes it) is not
+/// inside the surface's natural domain within [`crate::math::EFF_ZERO`]. That is the test by
+/// which `extend_result_faces_prefix` (`choose_extended_domain`) later gives the face its
+/// extended surface, so a trim past the box is one made on that extension. `false` for an
+/// edge use without a face or surface.
+///
+/// # Errors
+///
+/// Those of the topology queries, the domain and the bounding box.
+fn trim_is_on_extension(k: &Kernel, b: &Brep, u: EdgeuseId, trim: &Curve) -> Result<bool> {
+    let Some(f) = eu::face(b, u)? else {
+        return Ok(false);
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let request = crate::nurbs::b_spline_curve::p2::BoundingBoxRequest {
+        normal: true,
+        ..Default::default()
+    };
+    let Some(trim_box) = trim
+        .calculate_bounding_box(k, &trim.natural_interval(), request, true)?
+        .normal
+    else {
+        return Ok(false);
+    };
+    Ok(!Extent2d::from_extent3d(&trim_box).is_contained_by(&domain, crate::math::EFF_ZERO))
+}
+
 /// The caller's notification data for an edge cap's edits.
 pub(super) struct CapNotifications<'a> {
     pub(super) records: &'a mut crate::topology::topology::NotifyRecords,
@@ -1647,6 +1706,157 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.sm_status(), Some(1001));
+        Ok(())
+    }
+
+    /// The top face of the box `[0, 10]^3`, one of its edges, that edge's use on the face,
+    /// the edge's own UV trim there, and the step in the face's parameters that moves a
+    /// point of the face by `into` from the edge towards the face's middle.
+    fn top_edge_trim(
+        k: &Kernel,
+        b: &mut Brep,
+        into: f64,
+    ) -> Result<(FaceId, EdgeId, EdgeuseId, Curve, Vec3)> {
+        let top = b
+            .faces()
+            .ids()
+            .find(|&f| {
+                crate::topology::face::p4::vertices(b, f, None, false, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&v| b.vertex(v).unwrap().point.z == 10.0)
+            })
+            .unwrap();
+        let e = crate::topology::topology_traverser::face_edges(b, top)?[0];
+        let u = edge::upward_edgeuse_of_face(b, e, Some(top))?.unwrap();
+        let trim = eu3::create_uv_trim_curve(k, b, u, false, None)?.curve;
+        let middle = edge::curve(b, e)?
+            .unwrap()
+            .evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+        let towards = (Point3::new(5.0, 5.0, 10.0) - middle).unitize()?;
+        let surface = b.face(top)?.surface.as_ref().unwrap();
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let uv_of = |p: Point3| -> Result<Point2> {
+            Ok(surface
+                .drop_point::<crate::surface::surface::p4::NoObject>(
+                    k,
+                    p,
+                    &domain,
+                    &crate::surface::surface::p5::DropPointOptions::default(),
+                )?
+                .result_uv)
+        };
+        let (at, moved) = (uv_of(middle)?, uv_of(middle + towards * into)?);
+        Ok((
+            top,
+            e,
+            u,
+            trim,
+            Vec3::new(moved.x - at.x, moved.y - at.y, 0.0),
+        ))
+    }
+
+    /// `trim` moved by `step` in its face's parameters.
+    fn moved_trim(k: &Kernel, trim: &Curve, step: Vec3) -> Result<Curve> {
+        let mut moved = trim.copy(k)?;
+        moved.transform(
+            k,
+            &crate::geom::axis2_placement::Axis2Placement::new(step, Vec3::X, Vec3::Y),
+            None,
+        )?;
+        Ok(moved)
+    }
+
+    /// #24961: a trim is on its face's extension where its box leaves the surface's natural
+    /// domain by more than `EFF_ZERO`. A box face's edge trim runs along a side of that
+    /// domain: it is not on the extension, nor moved into the face, nor moved out by 1e-13
+    /// (rounding); moved out across the side by 1e-9 it is.
+    #[test]
+    fn a_trim_past_its_faces_box_is_on_the_extension() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+        let (top, _, u, trim, into) = top_edge_trim(&k, &mut b, 1.0)?;
+        let domain = b
+            .face(top)?
+            .surface
+            .as_ref()
+            .unwrap()
+            .natural_uv_domain_with_nurb(&k)?;
+        // the face's box is the surface's: its side moved out by 1 leaves the domain by 1
+        let outside = moved_trim(&k, &trim, into * -1.0)?;
+        let at = outside.evaluate_point(&k, outside.natural_interval().evaluate(0.5))?;
+        let (inside, by) = domain.contains_point_dist(Point2::new(at.x, at.y), 0.0);
+        assert!(
+            !inside && (by - into.length()).abs() < 1.0e-12,
+            "{by} {into:?}"
+        );
+
+        assert!(!trim_is_on_extension(&k, &b, u, &trim)?);
+        assert!(!trim_is_on_extension(
+            &k,
+            &b,
+            u,
+            &moved_trim(&k, &trim, into * 0.5)?
+        )?);
+        assert!(!trim_is_on_extension(
+            &k,
+            &b,
+            u,
+            &moved_trim(&k, &trim, into * -1.0e-13)?
+        )?);
+        assert!(trim_is_on_extension(
+            &k,
+            &b,
+            u,
+            &moved_trim(&k, &trim, into * -1.0e-9)?
+        )?);
+        Ok(())
+    }
+
+    /// #24961: a trim whose image is 0.004 from its edge's curve (the edge's own trim moved
+    /// that far into its plane face, so its image is the edge's line moved by it) raises the
+    /// edge to that proved distance where it is set as the edge's trim, and to twice the
+    /// distance asked, as upstream raises it, where it is set as a stand-in: there the edge's
+    /// tolerance does not take the stand-in's own distance.
+    #[test]
+    fn a_stand_in_trim_raises_its_edge_as_upstream_and_not_to_its_own_distance() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut tolerances = Vec::new();
+        for stand_in in [false, true] {
+            let mut original = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+            let mut offset = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+            let (_, e, u, trim, into) = top_edge_trim(&k, &mut offset, 0.004)?;
+            let off = moved_trim(&k, &trim, into)?;
+            let before = offset.edge(e)?.tolerance;
+            let mut records = NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let mut backend = EdgeBrep {
+                kernel: &k,
+                original: &mut original,
+                offset: &mut offset,
+                curves: Vec::new(),
+                surfaces: Vec::new(),
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                original_key_of: &dummy_key,
+                offset_key_of: &dummy_key,
+                marks: MarkSource::Records,
+            };
+            let curve = backend.insert_curve(off).unwrap();
+            let use_h = Handle::topology(Arena::Offset, EntityRef::Edgeuse(u));
+            if stand_in {
+                backend.edgeuse_set_stand_in_uv_trim_curve(&k, use_h, Some(curve), before)?;
+            } else {
+                backend.edgeuse_set_uv_trim_curve(&k, use_h, Some(curve), before)?;
+            }
+            tolerances.push((before, offset.edge(e)?.tolerance));
+        }
+        let [(before, proved), (_, stood_in)] = tolerances[..] else {
+            unreachable!()
+        };
+        assert!((0.004..0.004 + 1.0e-6).contains(&proved), "{proved}");
+        assert_eq!(stood_in, 2.0 * before);
         Ok(())
     }
 

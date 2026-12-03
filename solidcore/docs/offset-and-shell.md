@@ -376,6 +376,22 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   [booleans.md](booleans.md) §6). A boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
+  Faces tangent only within the tangency angle θ (a finished Form's patches beside a star
+  point, 0.1° on the unedited Box) have offsets whose own edges, E + d n₁ and E + d n₂, agree
+  where the normals do and lie up to 2 d sin(θ/2) apart between. Both faces take the one curve
+  lifted on the first face's offset. A face keeps its own offset edge where the edge's ends
+  and three points along it lie on that curve, and no point of it is proved farther than the
+  edge's tolerance from the curve (`curve_lies_on`; `nurbs::crv_deviation::proved_farther_than`,
+  on the control points of the curve's Bézier pieces, whatever the two parameterisations).
+  The points alone do not decide it: at a quarter, a half and three quarters the two offsets
+  of a Form's seam read as one curve, each face kept its own, and the merge imprinted the
+  pair wherever they crossed (19 pieces a seam at a wall of 0.8, solidcraft#24961). Where the
+  two offsets leave a gap the lifted curve runs past the second face's box, and that face
+  keeps its extended surface (`choose_extended_domain`). Its trim is the lifted curve's drop
+  onto that extension, the piece that holds the edge; where the trace gives none, the face's
+  original trim stands in until its trims are made again on the extended surface
+  (`extend_result_faces_prefix`), and neither a stand-in nor a trim past the face's present
+  box raises the edge to its distance from that box's side.
 - **The merge** joins the offset faces into one body. When it leaves two or more finite regions,
   an inset solid offset keeps those `cavity::is_cavity_region` finds cavity: a region with a face
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
@@ -596,6 +612,7 @@ local operation.
 | the collapse and fold refusals | `tests/offset_shell_extrusion_extend.rs` (`inset_by_the_rounds_radius_is_refused_naming_why`, `inset_past_face_2s_radius_is_refused_naming_its_largest_wall`); `tests/offset_fillet2_rounded_outset.rs`; `tests/hang_51_extrusion_old_offset.rs` |
 | rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |
 | the reach | `offset/offset_executive/reach.rs` tests (`signed_reach_is_the_foot_of_the_offsets_meeting`, `an_unmoved_face_is_met_where_it_stands`) |
+| a seam tangent only within the tangency angle | `nurbs/crv_deviation.rs` tests (`curves_that_bow_apart_between_shared_points_are_proved_apart`); `offset/offset_geometry_creation.rs` tests (`a_curve_that_bows_off_another_between_shared_points_does_not_lie_on_it`); `offset/offset_executive/edgeuse.rs` tests (`a_trim_past_its_faces_box_is_on_the_extension`, `a_stand_in_trim_raises_its_edge_as_upstream_and_not_to_its_own_distance`); kernel cases `shell/24961-shell-finished-form-box-08` and `-20` (one edge a seam, the wall's volume by Steiner's formula) |
 | the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`) |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
 | the ops recipes | `crates/solidcore-ops/src/offset/tests.rs` |
@@ -611,6 +628,11 @@ local operation.
 - `SheetClass` used: an inverted analytic sheet refused by name (§4.2).
 - `Collapses` mapped through ops with its radius (§4.2).
 - Edges between unmoved faces kept by the local operation (§6).
+- A face kept on its extended surface for a sliver only (beside a seam tangent within the
+  tangency angle the lifted curve passes the face's box by about d θ, §5.2): near the fold
+  limit the net's normals turn over across the old side inside that sliver, and the check
+  refuses the result. A finished Form box with one extruded face (least radius 2.2 at its
+  five-patch points) shells at 0.8 and 1 and is refused at 1.5 and 2 (surface test 4).
 
 ## 10. If you're stuck
 

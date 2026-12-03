@@ -1616,6 +1616,13 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
     ) -> Result<MergeOutputs<O>> {
         pc.merge_into_object(self.k, src_point)
     }
+    /// `sm_ComputeFacePointClass` behind an adapter that only reads its B-reps (not
+    /// upstream, #24961: upstream has the one body, and its `SmFace::PointClassify` builds
+    /// the face's UV trim curves on it). The face is classified on a copy standing for its
+    /// B-rep ([`Brep::clone_standing_for_self`]: the same ids, the body left as it is), and
+    /// the classification comes back under the adapter's own handles. An adapter that
+    /// resolves no B-rep for the face keeps upstream's deferral
+    /// ([`compute_face_point_class`]).
     fn compute_face_point_class(
         &mut self,
         point: Point3,
@@ -1623,7 +1630,17 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
         face: O,
         pc: &mut PointClassification<O>,
     ) -> Result<()> {
-        compute_face_point_class(point, src_zone_tol_3d, face, pc)
+        let g = self.g;
+        let Some((b, EntityRef::Face(f))) = g.topology_entity(face) else {
+            return compute_face_point_class(point, src_zone_tol_3d, face, pc);
+        };
+        let mut ids = pc.map_objects(&mut |o| {
+            entity_of(g, o, "unresolved classification object").map(|(_, e)| e)
+        })?;
+        let mut copy = b.clone_standing_for_self()?;
+        compute_face_point_class_in(self.k, &mut copy, f, point, src_zone_tol_3d, &mut ids)?;
+        *pc = ids.map_objects(&mut |e| handle_in(g, b, e))?;
+        Ok(())
     }
     fn set_do_filleting_geometry(
         &mut self,
@@ -2573,6 +2590,95 @@ mod tests {
         }
         assert_eq!(got[3].mid.point_class(), Pc::Unknown);
         assert_eq!(got[3].end.point_class(), Pc::Unknown);
+    }
+
+    /// One B-rep read only: its entities are their own handles.
+    struct OneBrep(Brep);
+    impl ClassGeometry<EntityRef> for OneBrep {
+        fn curve(&self, _: EntityRef) -> Option<&Curve> {
+            None
+        }
+        fn surface(&self, _: EntityRef) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _: EntityRef) -> Option<&Volume> {
+            None
+        }
+        fn point(&self, _: EntityRef) -> Option<Point3> {
+            None
+        }
+        fn topology_entity(&self, o: EntityRef) -> Option<(&Brep, EntityRef)> {
+            Some((&self.0, o))
+        }
+        fn topology_handle_in(&self, _: &Brep, e: EntityRef) -> Option<EntityRef> {
+            Some(e)
+        }
+    }
+
+    /// #24961: a read-only adapter classifies a point to a face of its B-rep (the sampled
+    /// test of WR-647, [`CurveClassification::part_lies_on`], asks it inside the merge of an
+    /// offset's faces, where it gave `Unported("SmFace::GetSurface")`). On the top of the box
+    /// `[0, 20]^3`: its middle `(10, 10, 20)` is in the face, `(20, 10, 20)` on one of its
+    /// edges and `(20, 20, 20)` at one of its vertices; `(30, 10, 20)`, on its plane 10 past
+    /// that edge, is in none of them. The body is not edited: the trims the classification
+    /// builds stay on its copy.
+    #[test]
+    fn a_read_only_adapter_classifies_a_point_to_a_face_on_a_copy() {
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::trimming_tools::face_uv_curves_present;
+
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Vec3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        let top = b
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                crate::topology::face::p4::vertices(&b, f, None, false, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&v| b.vertex(v).unwrap().point.z == 20.0)
+            })
+            .expect("the top face");
+        let trims_before: Vec<bool> = b
+            .face_list()
+            .iter()
+            .map(|&f| face_uv_curves_present(&b, f).unwrap())
+            .collect();
+        let g = OneBrep(b);
+        let class_of = |point: Point3| {
+            let mut pc = PointClassification::new(1.0e-6);
+            let r = ReadOnly { k: &k, g: &g }.compute_face_point_class(
+                point,
+                1.0e-6,
+                EntityRef::Face(top),
+                &mut pc,
+            );
+            (r, pc)
+        };
+        let (r, pc) = class_of(Point3::new(10.0, 10.0, 20.0));
+        r.unwrap();
+        assert_eq!(pc.point_class(), Pc::Face);
+        assert_eq!(pc.object(), Some(EntityRef::Face(top)));
+        let (r, pc) = class_of(Point3::new(20.0, 10.0, 20.0));
+        r.unwrap();
+        assert_eq!(pc.point_class(), Pc::Edge);
+        assert!(matches!(pc.object(), Some(EntityRef::Edge(_))));
+        let (r, pc) = class_of(Point3::new(20.0, 20.0, 20.0));
+        r.unwrap();
+        assert_eq!(pc.point_class(), Pc::Vertex);
+        let (r, pc) = class_of(Point3::new(30.0, 10.0, 20.0));
+        assert!(
+            r.is_err() || !matches!(pc.point_class(), Pc::Face | Pc::Edge | Pc::Vertex),
+            "{r:?} {:?}",
+            pc.point_class()
+        );
+        let trims_after: Vec<bool> =
+            g.0.face_list()
+                .iter()
+                .map(|&f| face_uv_curves_present(&g.0, f).unwrap())
+                .collect();
+        assert_eq!(trims_before, trims_after);
     }
 
     #[test]
