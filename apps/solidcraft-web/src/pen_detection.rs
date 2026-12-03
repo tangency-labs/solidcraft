@@ -54,7 +54,13 @@ fn descriptor(text: &str) -> Option<Capabilities> {
         if visited > 1024 {
             return None;
         }
-        let pen = parent_pen || (collection.usage_page == 0x0D && matches!(collection.usage, 0x01 | 0x02 | 0x20 | 0x21));
+        let pen = match (collection.usage_page, collection.usage) {
+            // Touchscreen, touchpad, puck and finger collections are not pen capabilities,
+            // even when nested under a shared digitizer collection.
+            (0x0D, 0x04 | 0x05 | 0x21 | 0x22) => false,
+            (0x0D, 0x01 | 0x02 | 0x20) => true,
+            _ => parent_pen,
+        };
         if pen {
             for item in collection.input_reports.iter().flat_map(|r| &r.items) {
                 caps.barrel |= item.has(0x44);
@@ -128,6 +134,13 @@ mod tests {
     fn descriptor_finds_unpressed_pen_buttons_and_axes_in_children() {
         let caps = descriptor(r#"[{"usagePage":13,"usage":2,"children":[{"usagePage":13,"usage":32,"inputReports":[{"items":[{"usages":[852036,852058,852037,852028,852018,852016]}]}]}]}]"#).unwrap();
         assert_eq!(caps, Capabilities { barrel: true, secondary_barrel: true, eraser: true, invert: true, in_range: true, pressure: true });
+    }
+
+    #[test]
+    fn shared_digitizer_does_not_assign_finger_or_puck_axes_to_a_pen() {
+        let caps = descriptor(r#"[{"usagePage":13,"usage":1,"children":[{"usagePage":13,"usage":34,"inputReports":[{"items":[{"usages":[852016]}]}]},{"usagePage":13,"usage":33,"inputReports":[{"items":[{"usages":[852018]}]}]},{"usagePage":13,"usage":32,"inputReports":[{"items":[{"usages":[852036]}]}]}]}]"#).unwrap();
+        assert_eq!(caps, Capabilities { barrel: true, ..Default::default() });
+        assert_eq!(descriptor(r#"[{"usagePage":13,"usage":33,"inputReports":[{"items":[{"usages":[852018]}]}]}]"#), None);
     }
 
     #[test]

@@ -46,7 +46,7 @@ Pointer Events describe each event's held buttons, not the buttons a pen could h
 press with `buttons=2` or `4` and pressure zero is still evidence of a barrel button. The raw pen
 listener requests a frame itself: eframe listens to compatibility mouse movement and recognised
 mouse buttons, so a pen-only hover event must not wait for the next tip tap to drain the queue. Eraser bits
-alone do not prove contact: an eraser with zero pressure can hover too. Some firmware reports an
+alone do not prove contact: an eraser with zero pressure can hover too. Some platforms report an
 eraser button only when the tip touches, so there is no earlier pointer event to discover.
 
 There is no browser-wide button inventory in Pointer Events. Its `persistentDeviceId` can
@@ -59,8 +59,7 @@ Preferences offers **Detect my pen** when the host exposes WebHID. It asks the u
 digitizer (`usagePage=0x0D`), then reads WebHID's parsed descriptor collections. It never calls
 `open`, receives input reports, sends reports, or uses vendor/product IDs. Input report usages
 Barrel Switch (0x44), Secondary Barrel Switch (0x5A), Eraser (0x45), Invert (0x3C), In Range
-(0x32), and Tip Pressure (0x30) describe capabilities before a button is pressed. Padding and
-non-pen collections do not count. A digitizer descriptor can describe several compatible pens;
+(0x32), and Tip Pressure (0x30) describe capabilities before a button is pressed. Padding, finger and puck collections do not count as pen capabilities. A digitizer descriptor can describe several compatible pens;
 these are supported capabilities, not proof that the pen in hand has every button. In Range
 support is not proof of hover. Descriptor discovery never manufactures a last pen sample.
 
@@ -76,6 +75,7 @@ descriptor; it never guesses from the device's name or a vendor interface.
 Sources checked on 2026-12-03:
 
 - [Chrome WebHID documentation](https://developer.chrome.com/docs/capabilities/hid)
+- [USB HID Digitizer usage definitions](https://www.usb.org/sites/default/files/hut1_21_0.pdf)
 - [WebHID blocklist](https://github.com/whatwg/hid/blob/main/blocklist.txt)
 - [Chromium Windows HID enumeration and OpenDevice fallback](https://chromium.googlesource.com/chromium/src/+/main/services/device/hid/hid_service_win.cc)
 - [Windows exclusive HID clients](https://learn.microsoft.com/en-us/windows-hardware/drivers/hid/hid-architecture#hid-clients-supported-in-windows)
