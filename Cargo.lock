@@ -6547,6 +6547,10 @@ dependencies = [
 [[package]]
 name = "solidcraft-feature-route"
 version = "0.54.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-math",
+]
 
 [[package]]
 name = "solidcraft-feature-shaft-spline"

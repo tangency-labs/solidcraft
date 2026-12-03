@@ -2,7 +2,7 @@
 # Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
 include = ["**"]
 name = "solidcraft-feature-route"
-description = "SolidCraft cable and hose routes: the tube a route's clearance is measured on"
+description = "SolidCraft cable and hose routes: length, bends, slack and tube geometry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +10,6 @@ license.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+cad-values = { workspace = true }
+solidcraft-math = { workspace = true }

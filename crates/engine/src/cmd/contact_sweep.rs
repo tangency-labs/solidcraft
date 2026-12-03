@@ -83,12 +83,38 @@ pub(crate) struct ContactMesh {
 #[derive(Default)]
 pub(crate) struct ContactMeshes(HashMap<u64, ContactMesh>);
 
+/// The callers of shared body setup give its refusals different command contexts and advice.
+#[derive(Clone, Copy)]
+enum BodySetup {
+    Sweep,
+    Route,
+}
+
+impl BodySetup {
+    fn refused(self, sweep: &str, route: &str) -> crate::EngineError {
+        match self {
+            Self::Sweep => limit(sweep),
+            Self::Route => bad("route.check", route),
+        }
+    }
+
+    fn mesh_refused(self, name: &str) -> crate::EngineError {
+        match self {
+            Self::Sweep => limit("contact sweep does not support mesh bodies; disable their contact set to move them"),
+            Self::Route => bad(
+                "route.check",
+                format!("route check does not measure against mesh body `{name}`; remove the part that contains it from `against`"),
+            ),
+        }
+    }
+}
+
 /// Tessellate `body` for contact checks and measure how thin it is.
-fn contact_mesh(body: &solidcraft_doc::ModelBody) -> Result<ContactMesh> {
+fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup) -> Result<ContactMesh> {
     let tolerance = (body.body.size() * 1e-3).max(1e-3);
     let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tolerance))?;
     if mesh.triangles.len() > MAX_TRIANGLES || mesh.positions.len().saturating_add(mesh.triangles.len().saturating_mul(4)) > 200_000 {
-        return Err(limit("body exceeds contact sweep tessellation budget"));
+        return Err(setup.refused("body exceeds contact sweep tessellation budget", "body exceeds the route check tessellation budget"));
     }
     let extent = mesh.bounds().size();
     // Whole-body widths along bounded distinct facet normals catch tilted
@@ -98,7 +124,7 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody) -> Result<ContactMesh> {
     let mut directions: Vec<Vec3> = Vec::new();
     for triangle in &mesh.triangles {
         let Some([a, b, c]) = mesh.tri(triangle) else {
-            return Err(limit("invalid contact tessellation"));
+            return Err(setup.refused("invalid contact tessellation", "invalid tessellation for the route check"));
         };
         let Some(direction) = (b - a).cross(c - a).normalized() else { continue };
         if directions.len() < 32 && !directions.iter().any(|d| d.dot(direction).abs() > 1.0 - 1e-6) {
@@ -115,7 +141,7 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody) -> Result<ContactMesh> {
         thickness = thickness.min(high - low);
     }
     if !thickness.is_finite() || thickness <= 1e-9 {
-        return Err(limit("body is too thin for a bounded contact sweep"));
+        return Err(setup.refused("body is too thin for a bounded contact sweep", "body is too thin for a bounded route check"));
     }
     // Flat faces tessellate exactly; only planes known from how the face was
     // made count (an unknown face is taken as curved).
@@ -148,7 +174,7 @@ pub(super) struct ContactGeometry {
 /// tessellation (made once per body content through the session's mesh cache), its offset in
 /// its component and the path placing it. `step` shrinks to a quarter of the thinnest body
 /// found, as a sweep's step. Mesh bodies are refused, as a contact sweep refuses them.
-fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, mesh_refused: &str) -> Result<Vec<CachedBody>> {
+fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setup: BodySetup) -> Result<Vec<CachedBody>> {
     let state = s.model.state();
     let doc = s.doc.active_assembly();
     let mut bodies = Vec::new();
@@ -158,14 +184,14 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, mesh
     while let Some((component, path)) = stack.pop() {
         count += 1;
         if count > MAX_PLACEMENTS || path.len() > 64 {
-            return Err(limit("assembly exceeds contact sweep placement budget"));
+            return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
         }
         for occurrence in doc.occurrences.iter().filter(|o| o.parent == component) {
             let mut child = path.clone();
             child.push(occurrence.id);
             stack.push((occurrence.component, child));
             if stack.len() > MAX_PLACEMENTS {
-                return Err(limit("assembly exceeds contact sweep placement budget"));
+                return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
             }
         }
         if !keep(&path) {
@@ -173,10 +199,10 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, mesh
         }
         for body in state.bodies.iter().filter(|b| s.doc.model_body_component(b) == component) {
             if body.body.is_mesh() {
-                return Err(limit(mesh_refused));
+                return Err(setup.mesh_refused(&body.name));
             }
             if bodies.len() >= MAX_BODIES {
-                return Err(limit("too many bodies for a contact sweep"));
+                return Err(setup.refused("too many bodies for a contact sweep", "too many bodies for a route check"));
             }
             let (mesh, chord) = if let Some(cached) = meshes.get(&body.name) {
                 cached.clone()
@@ -186,7 +212,7 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, mesh
                 let made = match known {
                     Some(made) => made,
                     None => {
-                        let made = contact_mesh(body)?;
+                        let made = contact_mesh(body, setup)?;
                         if let (Some(k), Ok(mut cache)) = (key, s.contact_meshes.lock()) {
                             if cache.0.len() >= MAX_CACHED_MESHES {
                                 cache.0.clear();
@@ -229,12 +255,7 @@ pub(super) struct AgainstBody {
 /// against chosen parts without contact sets: `route.check` measures its tube against these.
 pub(super) fn against_bodies(s: &Session, occurrences: &[u64]) -> Result<Vec<AgainstBody>> {
     let mut step = f64::INFINITY;
-    let bodies = bodies_under(
-        s,
-        |path| path.iter().any(|id| occurrences.contains(id)),
-        &mut step,
-        "route check does not measure against mesh bodies; leave them out of `against`",
-    )?;
+    let bodies = bodies_under(s, |path| path.iter().any(|id| occurrences.contains(id)), &mut step, BodySetup::Route)?;
     let name = |path: &[u64]| {
         path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or_else(|| "root".to_string(), |o| o.name.clone())
     };
@@ -272,12 +293,7 @@ impl ContactGeometry {
             return Ok(Self { bodies: Vec::new(), pairs: Vec::new(), step: f64::INFINITY });
         }
         let mut step = f64::INFINITY;
-        let bodies = bodies_under(
-            s,
-            |path| sets.iter().any(|set| path.iter().any(|id| set.contains(id))),
-            &mut step,
-            "contact sweep does not support mesh bodies; disable their contact set to move them",
-        )?;
+        let bodies = bodies_under(s, |path| sets.iter().any(|set| path.iter().any(|id| set.contains(id))), &mut step, BodySetup::Sweep)?;
         let mut out = Self { bodies, pairs: Vec::new(), step };
         let mut pairs = BTreeSet::new();
         for set in sets {

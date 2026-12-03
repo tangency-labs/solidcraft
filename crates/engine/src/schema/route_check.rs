@@ -127,28 +127,25 @@ pub struct RouteSlackLoop {
     pub depth_mm: f64,
 }
 
-/// The tube around the route, nearest to the parts it was checked against. With `od` given it
-/// is always present: a budget that stops the check before one measurement leaves the measured
-/// fields `null` and says where it stopped.
+/// Sampled clearance between the straight-span tube and the chosen parts. With `od` given the
+/// report is always present. Without a measurement it omits the gap, pose, part and point.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteClearance {
-    /// The smallest gap over the motion, in mm: the mesh distance less both chord tolerances, so
-    /// it is never more than the real gap. `null`: the budget stopped before one measurement. A
-    /// bend's outside is chorded across, short of the cable's real reach at a bend — the turn's
-    /// `bulge_mm` gives the scale of that.
+    /// The smallest sampled surface gap in mm, less the tube and part chord tolerances and
+    /// clamped to zero. A positive gap does not rule out a clash between samples, at a rounded
+    /// bend or slack loop, or when one closed surface lies entirely inside the other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_mm: Option<f64>,
-    /// The pose of the smallest gap, or `null` with `min_mm`.
+    /// The pose of the smallest gap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at_sample: Option<usize>,
-    /// The part the tube came nearest to, by name, or `null` with `min_mm`.
+    /// The part the tube came nearest to, by name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part: Option<String>,
-    /// The nearest point on that part, world, in mm, or `null` with `min_mm`.
+    /// The nearest point on that part, world, in mm.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<[f64; 3]>,
-    /// The sample the check stopped at, or `null`: it ran to the end of the motion. Past the
-    /// work or time budget it stops with what it found.
+    /// The first sample skipped due to the work or time budget, if the budget ran out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<usize>,
 }

@@ -3531,6 +3531,66 @@ fn route_check_reports_the_tubes_clearance_to_a_part() {
 }
 
 #[test]
+fn route_check_names_the_mesh_body_it_cannot_measure() {
+    let mut s = arm();
+    run(&mut s, "component.create", json!({"name": "Fixture"}));
+    // The entered occurrence and the body under it have different names.
+    let fixture = s.doc.find_component("Fixture").unwrap();
+    let imported = s
+        .doc_mut()
+        .add_feature(
+            solidcraft_doc::FeatureKind::MeshImport {
+                file: "guard.stl".into(),
+                meshes: vec![solidcraft_doc::MeshData {
+                    name: "Scanned guard".into(),
+                    positions: vec![50.0, 0.0, 0.0, 50.0, 10.0, 0.0, 50.0, 0.0, 10.0].into(),
+                    triangles: vec![0, 1, 2].into(),
+                    color: None,
+                    corner_normals: Default::default(),
+                }],
+            },
+            Some("Imported guard"),
+        )
+        .unwrap();
+    s.doc_mut().feature_mut(imported).unwrap().component = fixture;
+    s.refresh();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    assert!(s.model.state().body("Scanned guard").unwrap().body.is_mesh());
+
+    let sweep = super::contact_sweep::ContactGeometry::of_sets(&s, &[vec![occ(&s, "Fixture")]]).err().expect("contact mesh body must be refused");
+    assert!(
+        matches!(
+            sweep,
+            crate::EngineError::BadParams { ref cmd, ref msg }
+                if cmd == "contact.sweep" && msg == "contact sweep does not support mesh bodies; disable their contact set to move them"
+        ),
+        "{sweep}"
+    );
+    let route = s
+        .execute(
+            "route.check",
+            &json!({
+                "anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}],
+                "od": 6,
+                "against": ["Fixture:1"],
+                "joint": "Turn",
+                "from": 0,
+                "to": 90,
+                "samples": 2
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            route,
+            crate::EngineError::BadParams { ref cmd, ref msg }
+                if cmd == "route.check" && msg.contains("`Scanned guard`") && msg.contains("`against`")
+        ),
+        "{route}"
+    );
+}
+
+#[test]
 fn route_check_clearance_stops_and_refuses_what_it_cannot_follow() {
     let mut s = arm();
     run(&mut s, "component.activate", json!({"component": "root"}));
