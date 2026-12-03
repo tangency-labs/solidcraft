@@ -509,11 +509,13 @@ impl Document {
                 }
                 continue;
             }
-            // By name (every piece of a split face; a Split Face piece by its own name, that piece
-            // alone), else by the point.
+            // By name: the named face and every piece a later feature cut it into. The cap of one
+            // profile of an extrude is named by its own sides, so the other profiles' caps are not
+            // it. Else by the point.
             if let Some(n) = &f.name {
-                let hits = if crate::history_names::names_split_piece(n) {
-                    (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect()
+                let named: Vec<usize> = (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect();
+                let hits = if !named.is_empty() || crate::history_names::names_split_piece(n) {
+                    named
                 } else {
                     near_pieces(b, crate::naming::faces_with_stem(b, n), p)
                 };
@@ -552,9 +554,9 @@ impl Document {
     }
 }
 
-/// Of faces sharing one name, those joined (by shared B-rep edges) to the one that holds `p`:
-/// pieces of one split face stay together, while the same-named caps of separate profiles of one
-/// extrude are left out.
+/// Of faces sharing one name stem, those joined (by shared B-rep edges) to the one that holds `p`:
+/// used only when the stored name no longer names any face, so the same-named caps of separate
+/// profiles of one extrude are still left out.
 fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
     if hits.len() < 2 {
         return hits;
