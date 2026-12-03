@@ -1463,16 +1463,16 @@ impl<'t> Assembly<'t> {
         if kind != Kind::Voids || shells.len() < 2 {
             return Ok(0);
         }
-        let mut flat = Vec::new();
-        for (s, shell) in shells.iter().enumerate().skip(1) {
-            if self.is_flat_shell(shell)? {
-                flat.push(s);
-            }
+        let mut flat = Vec::with_capacity(shells.len());
+        for (s, shell) in shells.iter().enumerate() {
+            flat.push(s > 0 && self.is_flat_shell(shell)?);
         }
-        for &s in flat.iter().rev() {
-            shells.remove(s);
+        let dropped = flat.iter().filter(|&&f| f).count();
+        if dropped > 0 {
+            let all = std::mem::take(shells);
+            *shells = all.into_iter().zip(flat).filter_map(|(shell, f)| (!f).then_some(shell)).collect();
         }
-        Ok(flat.len())
+        Ok(dropped)
     }
 
     /// Whether every face of `shell` is planar and every point of its edges and vertex loops lies
