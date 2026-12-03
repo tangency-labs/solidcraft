@@ -145,8 +145,8 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::edge::{
-    radial_sector_classify_at_edge, radial_sector_of_curve_classify, CurveSectorClass,
-    RadialSectorClass,
+    lamina_side_classify_at_edge, radial_sector_classify_at_edge, radial_sector_of_curve_classify,
+    CurveSectorClass, RadialSectorClass,
 };
 use crate::surface::surface::p2::PLANE_TYPE;
 use crate::surface::surface::Surface;
@@ -1007,6 +1007,47 @@ fn sector_at_edge(
     }
 
     Ok(None)
+}
+
+/// Not upstream (#20838): the side of the face of the lamina edge `e` that the face of
+/// `classify_eu` (in `other`) leaves the edge on: `Some(true)` the side the face use of
+/// `lamina_eu` faces, `Some(false)` its mate's. A lamina edge's one sector is the whole turn
+/// round the edge, from one side of its face to the other, so the sector
+/// [`find_radial_sector_between`] finds there tells no side. Read from the binormals at the
+/// first of its points where the classified face leaves the edge at least 10° off the lamina
+/// face (`lamina_side_classify_at_edge`); `None` where a point was read and none decides that
+/// way: the face lies back on the lamina face or runs on past its edge all along it.
+///
+/// # Errors
+///
+/// The first point's error when no point of the edge could be read; unported dependencies and
+/// cancellations.
+pub fn lamina_side_at_edge(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    lamina_eu: EdgeuseId,
+    other: &mut Brep,
+    classify_eu: EdgeuseId,
+) -> Result<Option<bool>> {
+    let mut undecided = false;
+    let mut failure = None;
+    for ii in 0u32..10 {
+        let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
+        match lamina_side_classify_at_edge(k, b, e, param, lamina_eu, other, classify_eu) {
+            Ok(Some(side)) => return Ok(Some(side)),
+            Ok(None) => undecided = true,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            // as the sector search, a point that cannot be read leaves it to the next
+            Err(err) => {
+                failure.get_or_insert(err);
+            }
+        }
+    }
+    match failure {
+        Some(err) if !undecided => Err(err),
+        _ => Ok(None),
+    }
 }
 
 /// Not upstream (#23570): [`find_radial_sector_between`]'s sector where the faces' binormals
