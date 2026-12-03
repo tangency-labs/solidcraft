@@ -59,9 +59,9 @@ pub struct ImportRecords {
 pub struct NativeRecordBody<'a> {
     pub name: String,
     pub body: &'a crate::Body,
-    /// Unresolved import defects associated with this body, forwarded into the packed import
-    /// records so `document.inspect` and feature warnings retain them across insert, update, and
-    /// cold reload.
+    /// Unresolved import or repair defects associated with this body, forwarded into the packed
+    /// import records so `document.inspect` and feature warnings retain them across insert,
+    /// update, and cold reload.
     pub issues: Vec<ImportIssue>,
 }
 
