@@ -4480,6 +4480,33 @@ fn a_pattern_of_whole_components_bodies_offers_and_places_the_components() {
     assert_eq!(h.app.session.model.state().bodies.len(), 2);
 }
 
+/// Editing a pattern of components keeps it a pattern of components: the window lists the
+/// placements, and OK sends `components` so the timeline feature stays. Without this it sent
+/// `occurrences`, and the engine refused the edit: a pattern of picked placements is not kept
+/// in the timeline (#21044).
+#[test]
+fn editing_a_pattern_of_components_sends_components_not_occurrences() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Pin"})).unwrap();
+    h.app.run("solid.box", json!({"length": 8, "width": 8, "height": 4, "body_name": "PinBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Track"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [60, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app
+        .run("solid.pattern.path", json!({"components": ["Pin"], "path_sketch": "Track", "path": ["l1"], "count": 3, "spacing": 20, "name": "Pins"}))
+        .unwrap();
+    let id = h.app.session.doc.features.iter().find(|f| f.name == "Pins").map(|f| f.id).unwrap();
+    let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(d.editing.is_some_and(|(edited, _)| edited == id));
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_eq!(params["components"], json!(["Pin"]), "{params}");
+    assert!(params.get("occurrences").is_none(), "an edit must not send picked placements: {params}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+}
+
 /// Legacy construction names keep selecting that exact plane rather than an origin alias.
 #[test]
 fn coil_plane_pick_keeps_a_construction_plane_named_like_an_origin_alias() {

@@ -8628,7 +8628,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             }
             .ok_or("the mirror plane must be a plane or a planar face")?;
             let mut p = json!({"plane": plane});
-            pattern_objects(s, sels(d, 0), &mut p);
+            pattern_objects(s, sels(d, 0), false, &mut p);
             ("solid.mirror", p)
         }
         Kind::PatternRect { count, spacing, count2, spacing2, extent, extent2, list, list2 } => {
@@ -8644,7 +8644,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             // a count or spacing it works out, so switching back shows what the copies had.
             let (distance1, distance2) = (pattern_distance(&d.extra, 0), pattern_distance(&d.extra, 1));
             pattern_values(&s.doc, &mut p, "1", distance1, (count, spacing, extent, list));
-            pattern_objects(s, sels(d, 0), &mut p);
+            pattern_objects(s, sels(d, 0), d.editing.is_some(), &mut p);
             let kept2 = d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let d2 = match sels(d, 2).first() {
                 Some(x) => Some(axis_of(app, x).ok_or("the second direction must be an axis, a sketch line or a straight edge")?.1),
@@ -8664,7 +8664,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 None => return Err("select an axis".into()),
             };
             let mut p = json!({"axis": axis, "count": count, "angle": angle});
-            pattern_objects(s, sels(d, 0), &mut p);
+            pattern_objects(s, sels(d, 0), d.editing.is_some(), &mut p);
             ("solid.pattern.circular", p)
         }
         Kind::Loft { operation, rail_fit, rail_type, tip } => {
@@ -9063,7 +9063,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             // A saved extent stays first-to-last distance when the quantity changes.
             p[if d.extra.contains_key("distance") { "distance" } else { "spacing" }] = json!(spacing);
             put(&mut p, &[(if *fraction { "start_fraction" } else { "start" }, start)]);
-            pattern_objects(s, sels(d, 0), &mut p);
+            pattern_objects(s, sels(d, 0), d.editing.is_some(), &mut p);
             ("solid.pattern.path", p)
         }
         Kind::Pipe { wall, hollow, .. } => {
@@ -9843,13 +9843,18 @@ fn set_thin(inputs: &mut [SelInput], thin: bool) {
 /// that made them.
 /// What a pattern or mirror copies: picked features are replayed; picked bodies are copied as
 /// they are now, with every feature that shaped them (a fillet after the extrude included).
-fn pattern_objects(s: &Session, objects: &[Sel], p: &mut Value) {
-    if objects.iter().any(|x| matches!(x, Sel::Occurrence { .. })) {
+///
+/// Placements picked for a new pattern are placed again once (`occurrences`). An edited pattern
+/// with placements is a pattern of components, as only that kind is kept in the timeline, so it
+/// names their components and stays one that follows its count and spacing (#21044).
+fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
+    let placements = objects.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
+    if placements && !editing {
         let paths: Vec<&Vec<u64>> = objects.iter().filter_map(|x| if let Sel::Occurrence { path } = x { Some(path) } else { None }).collect();
         p["occurrences"] = json!(paths);
     } else if objects.iter().any(|x| matches!(x, Sel::Feature { .. })) {
         p["features"] = json!(pattern_features(s, objects));
-    } else if objects.iter().any(|x| matches!(x, Sel::Occurrence { .. })) {
+    } else if placements {
         let mut names = Vec::new();
         for x in objects {
             let Sel::Occurrence { path } = x else { continue };
