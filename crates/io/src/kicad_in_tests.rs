@@ -419,6 +419,11 @@ fn missing_model_warnings_name_the_folder_and_repeats_are_counted() {
             imported.feature.warnings
         );
     }
+    // A folder's name is told as far as a reader needs it, with its end, which tells folders apart.
+    let mut long = |_: &str| Err(format!("/{}/jst/JST_SH.step: No such file or directory (os error 2)", "é".repeat(4000)));
+    let imported = read_kicad(source.as_bytes(), "t.kicad_pcb", &KicadOptions::default(), &mut long).unwrap();
+    let line = imported.feature.warnings.iter().find(|w| w.contains("JST_SH")).unwrap();
+    assert!(line.starts_with("JST_SH.step: not found in …é") && line.ends_with("é/jst (x3)") && line.len() < 1000, "{line}");
     let mut unset = |_: &str| Err("unresolved environment variable `EASYEDA2KICAD`".to_string());
     let imported = read_kicad(source.as_bytes(), "t.kicad_pcb", &KicadOptions::default(), &mut unset).unwrap();
     let lines: Vec<&String> = imported.feature.warnings.iter().filter(|w| w.contains("EASYEDA2KICAD")).collect();
@@ -1334,8 +1339,8 @@ fn via_regions_keep_analytic_circles() {
     assert_eq!(region.outer.segs.len(), 1);
     assert_eq!(region.holes.len(), 1);
     assert_eq!(region.holes[0].segs.len(), 1);
-    assert!(matches!(region.outer.segs[0], solidcore_record::Seg2::Arc { .. }));
-    assert!(matches!(region.holes[0].segs[0], solidcore_record::Seg2::Arc { .. }));
+    assert!(matches!(region.outer.segs[0], solidcraft_kernel::api::record::Seg2::Arc { .. }));
+    assert!(matches!(region.holes[0].segs[0], solidcraft_kernel::api::record::Seg2::Arc { .. }));
 }
 
 #[test]
@@ -1758,7 +1763,8 @@ fn base64_wrapped(bytes: &[u8]) -> String {
 
 /// A 10 x 20 x 30 mm box as a STEP file, packed the way KiCad embeds it (one zstd frame).
 fn packed_box_step() -> Vec<u8> {
-    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let block = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10.0, 20.0, 30.0))
+        .unwrap();
     let text = solidcraft_kernel::step_export(&[&block], "").unwrap();
     ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest)
 }

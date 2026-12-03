@@ -12,7 +12,7 @@
 use solidcraft_viewport::vec::Vec3Ops;
 use std::sync::{Arc, Mutex};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
 use crate::environment::Environment;
@@ -5308,6 +5308,13 @@ impl Renderer {
         self.prepare_timed(device, queue, encoder, frame, false);
     }
 
+    /// [`Renderer::prepare`] into an explicit retained view `slot` so capture sequences keep their
+    /// uploaded geometry separate from view `0` and from each other.
+    pub(crate) fn prepare_slot(&mut self, slot: u64, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame) {
+        self.activate(slot);
+        self.prepare_timed(device, queue, encoder, frame, false);
+    }
+
     /// [`Renderer::prepare`] for one of several views drawn in the same window (tiles): `slot`
     /// names the view, and its picture is kept apart from the others'. The view is drawn
     /// offscreen in a submission of its own, because the uniform, the culling and the glass
@@ -7199,7 +7206,7 @@ mod tests {
     #[test]
     fn shared_tris_share_each_vertex_once() {
         use super::{SHARED_SIZE, SharedTris};
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcore_tess::Mesh;
         let p = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
         // Two triangles of a square, each corner its own vertex (as an STL is read).
@@ -9179,7 +9186,7 @@ mod glass_tests {
     #[test]
     fn a_frame_drawn_straight_into_the_window_binds_no_depth_pyramid() {
         use super::*;
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use std::sync::Arc;
         let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
         if !gpu_cull::supported(&device) || hiz::Kernel::new(&device, 1).is_none() {

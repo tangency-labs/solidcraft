@@ -1,6 +1,6 @@
 //! Exact topological removal of construction-induced planar subdivisions.
 //! Shared edge identity and complete construction lineage select the edges; SMLib joins the
-//! faces either side of them where they are topological (`solidcraft_smlib::Brep::merge_faces`,
+//! faces either side of them where they are topological (`solidcore_ops::isolated::Brep::merge_faces`,
 //! every other edge kept by a point at its middle).
 use super::Body;
 use crate::{KernelError, Result, guard};
@@ -52,7 +52,7 @@ impl Body {
                         .filter(|p| actual.is_some_and(|actual| super::planar_sources::same_support(p, &actual, at)))
                 })
                 .collect();
-            let record = self.record();
+            let record = self.kernel_record();
             let mut shell_of = vec![usize::MAX; record.faces.len()];
             for (k, shell) in record.shells.iter().enumerate() {
                 if let brep::Shell::Faces { faces, .. } = shell {
@@ -110,7 +110,7 @@ impl Body {
                 .map(|(_, e)| edge_middle(e).map(|p| [p.x, p.y, p.z]))
                 .collect::<Option<_>>()
                 .ok_or_else(|| failed("an edge of the body has no middle point"))?;
-            if keep.len() > solidcraft_smlib::MAX_POINTS {
+            if keep.len() > solidcore_ops::isolated::MAX_POINTS {
                 return Ok(None);
             }
             let (sb, ob) = crate::native::smlib_body_ordered(&self)?;
@@ -120,13 +120,13 @@ impl Body {
                 // meets or lies on it there, such as a surface's edge on the split where it
                 // crosses a face of the solid it was joined to (#15570). The points cannot name
                 // the kept edges, so nothing is merged and the body stays as the operation made it.
-                Err(solidcraft_smlib::Error::Ambiguous { .. }) => return Ok(None),
+                Err(solidcore_ops::isolated::Error::Ambiguous { .. }) => return Ok(None),
                 r => r.map_err(failed)?,
             };
             if r.counts().map_err(failed)?.first() == Some(&self.face_count()) {
                 return Ok(None);
             }
-            let check = r.check(solidcraft_smlib::CheckLevel::All).map_err(failed)?;
+            let check = r.check(solidcore_ops::isolated::CheckLevel::All).map_err(failed)?;
             if !check.is_valid() {
                 return Err(failed(format!("SMLib's check refuses the result: {check}")));
             }

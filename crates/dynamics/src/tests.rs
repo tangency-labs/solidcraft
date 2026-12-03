@@ -1051,3 +1051,23 @@ fn local_points_and_reaction_sizes() {
     let j = JointResult { values: vec![], rates: vec![], force: Vec3::new(3.0, 4.0, 0.0), torque: Vec3::new(0.0, 0.0, -2.0), at_stop: vec![] };
     assert!((j.force_size() - 5.0).abs() < 1e-12 && (j.torque_size() - 2.0).abs() < 1e-12);
 }
+
+#[test]
+fn samples_carry_the_accelerations_of_the_bodies() {
+    // A free body accelerates with gravity and does not turn.
+    let body = Body::at_rest(2.0, Vec3::new(10.0, 20.0, 30.0), Vec3::new(1.0, 2.0, 3.0));
+    let model = Model { bodies: vec![body], joints: vec![], forces: vec![], drives: vec![], links: vec![], stops: vec![], gravity: down() };
+    let traj = ok(simulate(&model, &Settings::rk4(0.1, 1e-3, 5e-2)));
+    for s in &traj.samples {
+        let b = &s.bodies[0];
+        assert!((b.acceleration.z + G).abs() < 1e-9 && b.acceleration.x.abs() < 1e-9 && b.acceleration.y.abs() < 1e-9, "{b:?}");
+        assert!(b.angular_acceleration.len() < 1e-9, "{b:?}");
+    }
+    // A body of inertia 100 kg·mm² and 1 kg held 100 mm from a hinge, released horizontal, turns at
+    // m·g·L / (I + m·L²) about the hinge; its centre accelerates at that rate times L.
+    let traj = ok(simulate(&pendulum(100.0, PI / 2.0, 0.0, 100.0), &Settings::rk4(0.01, 1e-3, 1e-2)));
+    let first = &traj.samples[0].bodies[0];
+    let alpha = G * 100.0 / (100.0 + 100.0 * 100.0);
+    assert!((first.angular_acceleration.len() - alpha).abs() < 1e-6 * alpha, "{first:?}");
+    assert!((first.acceleration.len() - alpha * 100.0).abs() < 1e-6 * alpha * 100.0, "{first:?}");
+}

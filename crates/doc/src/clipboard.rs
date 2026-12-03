@@ -23,7 +23,8 @@ pub fn remap_topology(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<St
         && edge.faces.len() > 1
         && edge.to_string() == name
     {
-        let faces: Vec<String> = edge.faces.iter().map(|face| remap_topology(&face.to_string(), ids, bodies)).collect();
+        let mut faces: Vec<String> = edge.faces.iter().map(|face| remap_topology(&face.to_string(), ids, bodies)).collect();
+        faces.sort();
         let tie = edge.tie.map(|k| format!("~{k}")).unwrap_or_default();
         return format!("{}{tie}", faces.join("|"));
     }
@@ -121,6 +122,9 @@ pub fn remap_topology_faces(
                         for item in &mut edge.faces {
                             *item = face(item.clone(), ids, bodies, faces, &mut edge_changed)?;
                         }
+                        if edge.faces.len() > 1 {
+                            edge.faces.sort_by_cached_key(ToString::to_string);
+                        }
                         check_edge_tie(edge, edge_changed)?;
                         *changed |= edge_changed;
                     }
@@ -141,7 +145,10 @@ pub fn remap_topology_faces(
                     Suffix::Copy { feature: FeatureId(ids.get(&feature.0).copied().unwrap_or(feature.0)), instance }
                 }
                 Suffix::Piece(q) => {
-                    let around = q.around().iter().cloned().map(|n| face(n, ids, bodies, faces, changed)).collect::<crate::Result<Vec<_>>>()?;
+                    let mut around = q.around().iter().cloned().map(|n| face(n, ids, bodies, faces, changed)).collect::<crate::Result<Vec<_>>>()?;
+                    if around.len() > 1 {
+                        around.sort_by_cached_key(ToString::to_string);
+                    }
                     Suffix::Piece(crate::persistent_name::Qualifier::new(around, q.tie).unwrap_or(q))
                 }
                 other => other,
@@ -174,6 +181,9 @@ pub fn remap_topology_faces(
     let mut changed = false;
     for item in &mut edge.faces {
         *item = face(item.clone(), ids, bodies, faces, &mut changed)?;
+    }
+    if edge.faces.len() > 1 {
+        edge.faces.sort_by_cached_key(ToString::to_string);
     }
     check_edge_tie(&edge, changed)?;
     Ok(edge.to_string())
@@ -324,6 +334,18 @@ fn remap_plane(
         }
     }
     Ok(())
+}
+
+/// A plane attached to a face of body `old`, with the body's name `new` in it. `None` for any
+/// other plane.
+pub(crate) fn renamed_face_plane(plane: &PlaneRef, old: &str, new: &str) -> Option<PlaneRef> {
+    let anchor = crate::face_anchor::plane_face_anchor(plane).filter(|anchor| anchor.target.body == old)?;
+    // An attachment is remapped with its producer, which a rename keeps.
+    let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+    let bodies = BTreeMap::from([(old.to_string(), new.to_string())]);
+    let mut plane = plane.clone();
+    remap_plane(&mut plane, &ids, &bodies, 0, PlacementRemap::InPlace).ok()?;
+    Some(plane)
 }
 
 /// Map the selected occurrences inside the copied subtree through the destination's ancestors.
@@ -819,21 +841,39 @@ mod clone_tests {
         let ids = BTreeMap::from([(1, 2), (10, 20)]);
         let bodies = BTreeMap::from([("F1:Housing".into(), "F1:Housing (copy)".into())]);
         assert_eq!(remap_topology("F1:Housing:face:0", &ids, &bodies), "F1:Housing (copy):face:0");
-        assert_eq!(remap_topology("F1:+x|F10:end@F1.2", &ids, &bodies), "F2:+x|F20:end@F2.2");
+        assert_eq!(remap_topology("F10:end@F1.2|F1:+x", &ids, &bodies), "F20:end@F2.2|F2:+x");
         assert_eq!(remap_topology("UserF1:label", &ids, &bodies), "UserF1:label");
     }
     #[test]
     fn an_edge_name_with_a_body_face_maps_every_face() {
         // #13097: a body face on either side of an edge must not stop the other side's
-        // feature or body from being remapped.
+        // feature or body from being remapped; remapped faces stay in canonical sorted order.
         let ids: BTreeMap<u64, u64> = [(2, 20)].into_iter().collect();
-        let bodies: BTreeMap<String, String> =
-            [("Plate".to_string(), "Plate (copy)".to_string()), ("A|B".to_string(), "A|B (copy)".to_string())].into_iter().collect();
-        assert_eq!(remap_topology("Plate:face:3|F2:top", &ids, &bodies), "Plate (copy):face:3|F20:top");
+        let bodies: BTreeMap<String, String> = [
+            ("Plate".to_string(), "Plate (copy)".to_string()),
+            ("A_Plate".to_string(), "Z_Plate".to_string()),
+            ("A|B".to_string(), "A|B (copy)".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(remap_topology("Plate:face:3|F2:top", &ids, &bodies), "F20:top|Plate (copy):face:3");
         assert_eq!(remap_topology("F2:top|Plate:face:3", &ids, &bodies), "F20:top|Plate (copy):face:3");
-        assert_eq!(remap_topology("Plate:face:3|F2:top~1", &ids, &bodies), "Plate (copy):face:3|F20:top~1");
+        assert_eq!(remap_topology("Plate:face:3|F2:top~1", &ids, &bodies), "F20:top|Plate (copy):face:3~1");
+        assert_eq!(remap_topology("A_Plate:face:3|F2:top", &ids, &bodies), "F20:top|Z_Plate:face:3");
         // A body whose name holds a `|` is still one face.
         assert_eq!(remap_topology("A|B:face:0", &ids, &bodies), "A|B (copy):face:0");
+    }
+    #[test]
+    fn remapped_edges_vertices_blends_and_qualifiers_keep_canonical_face_order() {
+        // #25555: when renumbering crosses a digit boundary (F2->F5, F7->F10), text order flips
+        // ("F2" < "F7", but "F10" < "F5"). Every multi-face name must match naming's sorted form.
+        let ids = BTreeMap::from([(2, 5), (7, 10), (8, 11)]);
+        let bodies = BTreeMap::new();
+        assert_eq!(remap_topology("F2:side:l4|F7:+y~2", &ids, &bodies), "F10:+y|F5:side:l4~2");
+        assert_eq!(remap_topology("F2:side:l4|F7:+y|F7:+z~2", &ids, &bodies), "F10:+y|F10:+z|F5:side:l4~2");
+        assert_eq!(remap_topology("F8:blend(F2:side:l4|F7:+y~2)", &ids, &bodies), "F11:blend(F10:+y|F5:side:l4~2)");
+        assert_eq!(remap_topology("F2:top#[F2:side:l4,F7:+y]", &ids, &bodies), "F5:top#[F10:+y,F5:side:l4]");
+        assert_eq!(remap_topology("F8:blend(F2:side:l4|F7:+y~2)|F2:top", &ids, &bodies), "F11:blend(F10:+y|F5:side:l4~2)|F5:top");
     }
     #[test]
     fn frozen_face_references_follow_nested_names_and_later_pieces() {
@@ -845,8 +885,8 @@ mod clone_tests {
             ("F2:side".into(), None),
         ]);
         for (old, new) in [
-            ("F1:+z|F1:-y", "F8:face:5|F8:face:2"),
-            ("F10:blend(F1:+z|F1:-y)", "F10:blend(F8:face:5|F8:face:2)"),
+            ("F1:+z|F1:-y", "F8:face:2|F8:face:5"),
+            ("F10:blend(F1:+z|F1:-y)", "F10:blend(F8:face:2|F8:face:5)"),
             ("F10:inner(F1:+z)", "F10:inner(F8:face:5)"),
             ("F1:+z#[F11:side,F1:-y]", "F8:face:5#[F11:side,F8:face:2]"),
             ("F11:side#[F1:+z]", "F11:side#[F8:face:5]"),
@@ -860,14 +900,14 @@ mod clone_tests {
         }
         // Pasting into another design can reuse original ids for unrelated copied features.
         let ids = BTreeMap::from([(11, 1), (8, 12)]);
-        assert_eq!(remap_topology_faces("F11:side|F12:top~2", &ids, &BTreeMap::new(), &faces).unwrap(), "F1:side|F12:top~2");
-        assert_eq!(remap_topology_faces("F1:+z|F11:side", &ids, &BTreeMap::new(), &faces).unwrap(), "F8:face:5|F1:side");
+        assert_eq!(remap_topology_faces("F11:side|F12:top~2", &ids, &BTreeMap::new(), &faces).unwrap(), "F12:top|F1:side~2");
+        assert_eq!(remap_topology_faces("F1:+z|F11:side", &ids, &BTreeMap::new(), &faces).unwrap(), "F1:side|F8:face:5");
         assert_eq!(remap_topology_faces("F1:+z@F11.1", &ids, &BTreeMap::new(), &faces).unwrap(), "F8:face:5@F1.1");
         let bodies = BTreeMap::from([("Body1".into(), "Body1 (copy)".into()), ("F11:Housing".into(), "F11:Housing (copy)".into())]);
         for name in ["F11:Housing:face:0", "Body1:face:0"] {
             assert_eq!(remap_topology_faces(name, &ids, &bodies, &faces).unwrap(), remap_topology(name, &ids, &bodies));
         }
-        assert_eq!(remap_topology_faces("F1:+z|F11:Housing:face:0", &ids, &bodies, &faces).unwrap(), "F8:face:5|F11:Housing (copy):face:0");
+        assert_eq!(remap_topology_faces("F1:+z|F11:Housing:face:0", &ids, &bodies, &faces).unwrap(), "F11:Housing (copy):face:0|F8:face:5");
     }
     #[test]
     fn parameter_remap_is_simultaneous_and_token_scoped() {

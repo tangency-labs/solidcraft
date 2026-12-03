@@ -1,5 +1,5 @@
 //! The Appearance page's shared settings as plain data, with their defaults: the theme and the
-//! themes for day and night, the accent, colour vision, the interface scale and the interface
+//! themes for day and night, colour vision, the interface scale and the interface
 //! font. A host keeps them with its preferences; the page in [`crate::prefs_appearance_page`] draws
 //! them, and [`apply_ui_scale`] and [`zoom_shortcuts`] put the scale into effect.
 use serde::{Deserialize, Serialize};
@@ -19,12 +19,9 @@ pub const UI_SCALE_PRESETS: [f32; 6] = [0.75, 1.0, 1.1, 1.25, 1.5, 2.0];
 /// What one press of a zoom shortcut (Ctrl/Cmd + or -) adds to or takes from the scale.
 pub const UI_SCALE_STEP: f32 = 0.1;
 
-/// The accent presets, as `#rrggbb`: blue, green, teal, purple, pink, red, orange and amber.
-pub const ACCENTS: [&str; 8] = ["#3b82f6", "#22c55e", "#14b8a6", "#8b5cf6", "#ec4899", "#ef4444", "#f97316", "#eab308"];
-
 /// The keys the settings are stored under, in the order of the struct. A test keeps this list equal
 /// to the struct's serialized keys.
-pub const FIELDS: &[&str] = &["accent", "color_vision", "theme", "theme_day", "theme_night", "ui_font", "ui_scale"];
+pub const FIELDS: &[&str] = &["color_vision", "theme", "theme_day", "theme_night", "ui_font", "ui_scale"];
 
 /// The Appearance page's shared settings. Every field's default is the one a fresh install starts
 /// from, and the page's Restore Defaults puts them all back. SolidCraft's saved preferences hold
@@ -32,8 +29,6 @@ pub const FIELDS: &[&str] = &["accent", "color_vision", "theme", "theme_day", "t
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceSettings {
-    /// An accent colour (`#rrggbb`) over a theme that accepts one; empty (the default): the theme's.
-    pub accent: String,
     /// Colour vision mode (#778): `off`, `protan`, `deutan` or `tritan`.
     pub color_vision: ColorVision,
     /// `dark`, `light` or [`SYSTEM_THEME`] (follow the operating system), or a theme file's id.
@@ -51,7 +46,6 @@ pub struct AppearanceSettings {
 impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
-            accent: String::new(),
             color_vision: ColorVision::Off,
             theme: "dark".into(),
             theme_day: "light".into(),
@@ -78,18 +72,10 @@ impl AppearanceSettings {
         active_theme(&self.theme, &self.theme_day, &self.theme_night, system_dark, known)
     }
 
-    /// The accent asked for, if it reads as a colour; `None` keeps the theme's.
-    pub fn accent_colour(&self) -> Option<egui::Color32> {
-        solidcraft_theme::parse_accent(&self.accent)
-    }
-
     /// Takes into `self` each field `edited` has changed from `before`, keeping the others as they
     /// are: what the page writes back after a frame, so a value the host changed in the meantime
     /// (in one of its own rows) is not undone.
     pub fn take_changes(&mut self, before: &Self, edited: &Self) {
-        if edited.accent != before.accent {
-            self.accent.clone_from(&edited.accent);
-        }
         if edited.color_vision != before.color_vision {
             self.color_vision = edited.color_vision;
         }

@@ -84,7 +84,9 @@ is half an inch; after a `/` only written without spaces: `1 in / 1/2 in` is 2, 
 `2.5 mm`, and `-(width-0,5)/2` is `-(width-0.5)/2` (directly in a function's parentheses the
 comma separates its arguments, so write `max(2.5, 3)` there). A mixed number is one value, as imperial sizes are written: `2 1/8"` and
 `3 7/16 in` are 2.125 in and 3.4375 in (a whole number, a space, then a proper fraction of whole
-numbers). A length where an angle is expected, or a mass where a length is (any value of
+numbers). Full-width digits, `．`, `，`, operators and parentheses, as Japanese, Chinese and
+Korean input methods type them, count as their ASCII forms: `１２．５ mm` is `12.5 mm` (units and
+parameter names keep their spelling, so a unit such as `mm` is typed in ASCII letters). A length where an angle is expected, or a mass where a length is (any value of
 another kind), is an error, not a silent conversion. Cycles are reported with their path
 (`a → b → a`), renaming a parameter updates every expression, dimension and feature input that
 uses it, and a parameter in use can't be deleted (the error lists its users).

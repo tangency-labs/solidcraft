@@ -439,7 +439,7 @@ fn boolean_sources_name_no_smlib_symbol_in_a_string() {
     }
     let mut found = Vec::new();
     visit(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/boolean"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../solidcore-kernel/src/boolean"),
         &mut found,
     );
     assert!(found.is_empty(), "{found:#?}");
@@ -1995,6 +1995,63 @@ fn unit_sphere_and_box(
     };
     let v = brep_volume(&k, &mut brep, accuracy, &attrs).map_err(|e| e.to_string())?;
     Ok((k, brep, v))
+}
+
+#[test]
+fn a_thin_face_beside_a_spheres_seam_reports_a_near_miss() {
+    use solidcore::topology::{brep::p1, edge, face, vertex};
+
+    let mut k = Kernel::default();
+    let sphere = api::create_sphere(&mut k, Point3::ZERO, 1.0).unwrap();
+    let mut cutter = api::create_box(&mut k, Point3::new(-2.0, -2.0, -0.5), 4.0, 2.0, 1.0).unwrap();
+    // The cutting plane meets the seam at z = -0.5 and moves about 15 nm
+    // away over the height of the 1 mm cutter.
+    let tilt = 1.5e-5;
+    api_rotate(
+        &mut k,
+        Some(TransformObject::Brep(&mut cutter)),
+        Point3::new(0.0, 0.0, -0.5),
+        Vec3::X,
+        tilt * 180.0 / PI,
+    )
+    .unwrap();
+    let mut brep = boolean_difference(&mut k, sphere, cutter).unwrap();
+
+    // The thin strip must still be present: its two edges bound a common
+    // face and share a vertex, but the cut edge's midpoint is off the seam.
+    let edges = p1::edges(&brep, None).unwrap();
+    let (cut, seam_gap) = edges
+        .iter()
+        .copied()
+        .find_map(|id| {
+            let record = brep.edge(id).unwrap();
+            let curve = record.curve.as_ref()?;
+            let mid = curve.evaluate_point(&k, record.interval.mid()).unwrap();
+            (mid.x > 0.5 && (5e-6..1e-5).contains(&-mid.y)).then_some((id, -mid.y))
+        })
+        .expect("a cut edge about half the cutter's tilt away from the seam");
+    let cut_faces = edge::faces(&brep, cut, None).unwrap();
+    let cut_vertices = brep.edge(cut).unwrap().vertices;
+    assert!(edges.into_iter().any(|id| {
+        vertex::is_seam_edge(&brep, id).unwrap()
+            && brep.edge(id).unwrap().vertices.iter().any(|&v| {
+                cut_vertices.contains(&v) && seam_gap <= vertex::tolerance(&brep, v).unwrap()
+            })
+            && edge::faces(&brep, id, None)
+                .unwrap()
+                .iter()
+                .any(|f| cut_faces.contains(f))
+    }));
+
+    let check = check_brep(&mut k, &mut brep, CheckLevel::Level2).unwrap();
+    assert_eq!(check.failure_count(), 1, "{:?}", check.lines());
+    assert!(
+        check
+            .failures()
+            .any(|report| { report.reporting_type == face::p2::TYPE && report.test_index == 36 }),
+        "{:?}",
+        check.lines()
+    );
 }
 
 /// A unit sphere and a box whose face y = -delta runs parallel to the sphere's seam (the

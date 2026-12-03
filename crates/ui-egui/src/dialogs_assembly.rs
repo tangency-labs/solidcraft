@@ -5,7 +5,7 @@
 //! before the click. Joints and drives preview on the placed (world) model: the moving
 //! component shows where it goes, and with Animate the joint plays its motion.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::type_face::RichTextExt as _;
@@ -287,6 +287,8 @@ pub struct JointForm {
     pub between_sides: [Option<[Option<Sel>; 3]>; 2],
     /// Flip B relative to the mate (faces apart instead of together).
     pub flip: bool,
+    /// Edit Joint: derive flip, offsets and angle to keep both occurrences in their current world poses.
+    pub keep_in_place: bool,
     pub angle: String,
     /// Edit Joint: the angle as the dialog opened on it. Sent only when changed, so a side moved
     /// without it turns B as joint.create would.
@@ -351,6 +353,7 @@ impl JointForm {
             between_faces: [false, false],
             between_sides: [None, None],
             flip: false,
+            keep_in_place: false,
             angle: "0 deg".into(),
             angle_shown: "0 deg".into(),
             offset: std::array::from_fn(|_| crate::length_input::default(doc, "0")),
@@ -1196,8 +1199,14 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
     if !matches!(k, Asm::NewComponent { .. }) {
         return None;
     }
-    let commands = commands(app, k, inputs).ok()?;
-    let [(create, create_params), (moving, move_params)] = commands.as_slice() else { return None };
+    let commands = match commands(app, k, inputs) {
+        Ok(commands) => commands,
+        Err(error) => return Some(Err(error)),
+    };
+    let ((create, create_params), moves) = commands.split_first()?;
+    if moves.is_empty() {
+        return None;
+    }
     Some((|| {
         // What a refused move puts back: the create drops redo steps (and at the undo limit the
         // oldest undo step), and taking the component out again leaves the root active.
@@ -1206,26 +1215,32 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
         let (active, path) = (s.active_component, s.active_occurrence_path.clone());
         let (selection, all_bodies) = (s.selection.clone(), s.selection_all_bodies);
         let made = app.run(create, create_params.clone())?;
-        let mut move_params = move_params.clone();
-        if let Some(id) = made.get("component") {
-            move_params["component"] = id.clone();
-        }
         let history = std::mem::take(&mut app.session.undo);
-        let moved = match app.run(moving, move_params) {
-            Ok(moved) => moved,
-            Err(error) => {
-                app.session.undo = history;
-                if let Err(why) = app.run("edit.undo", json!({})) {
-                    return Err(format!("{error}; the new component could not be taken back out: {why}"));
-                }
-                let s = &mut app.session;
-                (s.undo, s.redo) = (undo, redo);
-                (s.active_component, s.active_occurrence_path) = (active, path);
-                (s.selection, s.selection_all_bodies) = (selection, all_bodies);
-                return Err(error);
+        let mut features = Vec::new();
+        for (moving, move_params) in moves {
+            let mut params = move_params.clone();
+            if let Some(id) = made.get("component") {
+                params["component"] = id.clone();
             }
-        };
-        let features = moved.get("features").and_then(Value::as_array).cloned().unwrap_or_default();
+            match app.run(moving, params) {
+                Ok(moved) => {
+                    if let Some(added) = moved["features"].as_array() {
+                        features.extend(added.iter().cloned());
+                    }
+                }
+                Err(error) => {
+                    app.session.undo = history;
+                    if let Err(why) = app.run("edit.undo", json!({})) {
+                        return Err(format!("{error}; the new component could not be taken back out: {why}"));
+                    }
+                    let s = &mut app.session;
+                    (s.undo, s.redo) = (undo, redo);
+                    (s.active_component, s.active_occurrence_path) = (active, path);
+                    (s.selection, s.selection_all_bodies) = (selection, all_bodies);
+                    return Err(error);
+                }
+            }
+        }
         if features.len() > 1
             && let Err(error) = app.run("timeline.group", json!({ "name": made["name"], "features": features }))
         {
@@ -1987,39 +2002,55 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
                         ui.label(RichText::new(solidcraft_ui_text::tr_by_id(problem)).color(t.warning));
                     });
                 }
-                enter |= expr_row(ui, "Angle", &mut f.angle);
-                let lateral = f.lateral_offsets(&app.session.doc);
-                if std::mem::take(&mut f.show_position) {
-                    // The same disclosure can have persisted closed from creating a joint:
-                    // reopen it once when editing, then respect subsequent user clicks.
-                    let id = ui.make_persistent_id("joint_position");
-                    ui.ctx().data_mut(|d| d.insert_persisted(id, true));
-                }
-                crate::ui_kit::section(ui, "joint_position", "Position", false, |ui| {
-                    for (l, v) in ["Offset X", "Offset Y", "Offset Z"].iter().zip(f.offset.iter_mut()) {
-                        if !lateral && *l != "Offset Z" {
-                            continue;
-                        }
-                        // What the three axes are (#23822), on hover so the rows keep their height.
-                        let row = ui.scope(|ui| expr_row(ui, l, v));
-                        enter |= row.inner;
-                        if lateral {
-                            row.response.on_hover_text(app.tr("ui.joint_offset_axes_hint"));
-                        }
+                ui.add_enabled_ui(!f.keep_in_place, |ui| {
+                    enter |= expr_row(ui, "Angle", &mut f.angle);
+                    let lateral = f.lateral_offsets(&app.session.doc);
+                    if std::mem::take(&mut f.show_position) {
+                        // The same disclosure can have persisted closed from creating a joint:
+                        // reopen it once when editing, then respect subsequent user clicks.
+                        let id = ui.make_persistent_id("joint_position");
+                        ui.ctx().data_mut(|d| d.insert_persisted(id, true));
                     }
+                    crate::ui_kit::section(ui, "joint_position", "Position", false, |ui| {
+                        for (l, v) in ["Offset X", "Offset Y", "Offset Z"].iter().zip(f.offset.iter_mut()) {
+                            if !lateral && *l != "Offset Z" {
+                                continue;
+                            }
+                            // What the three axes are (#23822), on hover so the rows keep their height.
+                            let row = ui.scope(|ui| expr_row(ui, l, v));
+                            enter |= row.inner;
+                            if lateral {
+                                row.response.on_hover_text(app.tr("ui.joint_offset_axes_hint"));
+                            }
+                        }
+                    });
                 });
                 let was_between = f.between_faces;
                 let [b0, b1] = &mut f.between_faces;
-                crate::ui_kit::options(
-                    ui,
-                    "joint_options",
-                    &mut [
-                        ("Flip", &mut f.flip),
-                        ("dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
-                        ("joint.side_1_between_faces", b0),
-                        ("joint.side_2_between_faces", b1),
-                    ],
-                );
+                if f.editing.is_some() {
+                    crate::ui_kit::options(
+                        ui,
+                        "joint_options",
+                        &mut [
+                            ("Flip", &mut f.flip),
+                            ("joint.keep_in_place", &mut f.keep_in_place),
+                            ("dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
+                            ("joint.side_1_between_faces", b0),
+                            ("joint.side_2_between_faces", b1),
+                        ],
+                    );
+                } else {
+                    crate::ui_kit::options(
+                        ui,
+                        "joint_options",
+                        &mut [
+                            ("Flip", &mut f.flip),
+                            ("dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
+                            ("joint.side_1_between_faces", b0),
+                            ("joint.side_2_between_faces", b1),
+                        ],
+                    );
+                }
                 if was_between != f.between_faces {
                     sync_joint_side_inputs(app, was_between, f, inputs, active);
                 }
@@ -2866,7 +2897,7 @@ pub(crate) fn alignment_input_available(d: &Dialog, index: usize) -> bool {
 
 pub(crate) fn alignment_hover_commands(app: &SolveApp, d: &Dialog) -> Option<Vec<(String, Value)>> {
     let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return None };
-    if !f.preview_alignment_on_hover {
+    if !f.preview_alignment_on_hover || d.list_hover.is_some() {
         return None;
     }
     let side = alignment_side(&d.kind, d.active)?;
@@ -3262,6 +3293,52 @@ fn occurrences(s: &Session, items: &[Sel], whole: &[WholeComponent]) -> Vec<u64>
     out
 }
 
+/// Pack successive picks from the same placement into one transfer. A world label for
+/// another placement needs both its definition name and the placement that was picked.
+fn new_component_moves(s: &Session, bodies: Vec<String>) -> Result<Vec<(String, Value)>, String> {
+    if bodies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let model = s.model.state();
+    let placements: HashMap<_, _> = if bodies.iter().any(|name| model.body(name).is_none()) {
+        s.doc
+            .body_frames_with_source(&model)
+            .into_iter()
+            .filter_map(|(world, source, _, path, _)| (world != source && !path.is_empty()).then_some((world, (source, path))))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut seen = HashSet::new();
+    let mut groups: Vec<(Option<Vec<u64>>, Vec<String>)> = Vec::new();
+    for picked in bodies {
+        let (body, path) = match placements.get(&picked) {
+            Some((name, path)) => (name.clone(), Some(path.clone())),
+            None => (picked, None),
+        };
+        if !seen.insert(body.clone()) {
+            return Err(tr!("ui.new_component_one_placement_per_body").into());
+        }
+        if let Some((from, names)) = groups.last_mut()
+            && *from == path
+        {
+            names.push(body);
+        } else {
+            groups.push((path, vec![body]));
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(path, names)| {
+            let mut params = json!({ "bodies": names, "component": s.doc.next_id.max(1) });
+            if let Some(path) = path {
+                params["from_path"] = json!(path);
+            }
+            ("component.move_bodies".into(), params)
+        })
+        .collect())
+}
+
 /// The commands the dialog's OK runs.
 pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
     let s = &app.session;
@@ -3287,11 +3364,8 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                 p["name"] = json!(name.trim());
             }
             let mut out = cmd("component.create", p);
-            // The picked bodies go into the component just made (#21840); `run_new_component`
-            // sends the move with the id the create returned.
-            if !bodies.is_empty() {
-                out.push(("component.move_bodies".into(), json!({ "bodies": bodies, "component": s.doc.next_id.max(1) })));
-            }
+            // `run_new_component` sends the moves with the id the create returned (#21840).
+            out.extend(new_component_moves(s, bodies)?);
             out
         }
         Asm::Joint(f) => {
@@ -3302,20 +3376,28 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             let limits: Vec<Value> =
                 f.limits.iter().take(jk.dofs().len()).map(|(on, lo, hi)| if *on { json!([lo, hi]) } else { Value::Null }).collect();
             if let Some(id) = f.editing {
-                let mut p = json!({"joint": id, "type": kind, "flip": f.flip, "offset": f.offset[2]});
-                let lateral = f.lateral_offsets(&app.session.doc);
-                let xy = if lateral { Some([eval(&f.offset[0], ValueKind::Length)?, eval(&f.offset[1], ValueKind::Length)?]) } else { None };
-                if lateral && f.offset_shown.is_none() {
-                    // Side A's frame wasn't found when the dialog opened: the offsets show as kept.
-                    p["offset_x"] = if f.offset[0].trim().is_empty() { json!(0.0) } else { json!(f.offset[0]) };
-                    p["offset_y"] = if f.offset[1].trim().is_empty() { json!(0.0) } else { json!(f.offset[1]) };
-                }
+                let mut p = json!({"joint": id, "type": kind});
+                let xy = if f.keep_in_place {
+                    p["keep_in_place"] = json!(true);
+                    None
+                } else {
+                    p["flip"] = json!(f.flip);
+                    p["offset"] = json!(f.offset[2]);
+                    let lateral = f.lateral_offsets(&app.session.doc);
+                    let xy = if lateral { Some([eval(&f.offset[0], ValueKind::Length)?, eval(&f.offset[1], ValueKind::Length)?]) } else { None };
+                    if lateral && f.offset_shown.is_none() {
+                        // Side A's frame wasn't found when the dialog opened: the offsets show as kept.
+                        p["offset_x"] = if f.offset[0].trim().is_empty() { json!(0.0) } else { json!(f.offset[0]) };
+                        p["offset_y"] = if f.offset[1].trim().is_empty() { json!(0.0) } else { json!(f.offset[1]) };
+                    }
+                    // The angle only when the user changed it: a side moved without it turns B as joint.create would.
+                    if f.angle != f.angle_shown {
+                        p["angle"] = json!(f.angle);
+                    }
+                    xy
+                };
                 if !custom_name.is_empty() {
                     p["name"] = json!(custom_name);
-                }
-                // The angle only when the user changed it: a side moved without it turns B as joint.create would.
-                if f.angle != f.angle_shown {
-                    p["angle"] = json!(f.angle);
                 }
                 // A side picked again moves the joint's attachment there; one left as it was keeps its origin.
                 for (i, key) in ["a", "b"].into_iter().enumerate() {
@@ -3350,7 +3432,9 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                         p[key] = alignment[i].clone().unwrap_or(Value::Null);
                     }
                 }
-                if let (Some([x, y]), Some(shown)) = (xy, &f.offset_shown) {
+                if !f.keep_in_place
+                    && let (Some([x, y]), Some(shown)) = (xy, &f.offset_shown)
+                {
                     // Offset X and Y go along world axes; the joint keeps them along A's frame
                     // (#23822). Left as shown on a joint that turns no other way, they aren't sent,
                     // so the joint keeps its own offsets and their expressions exactly.
@@ -4877,7 +4961,8 @@ pub(crate) fn joint_glyph_tip(app: &SolveApp, id: u64) -> Option<String> {
 /// type, the same size wherever it sits ([`crate::joint_symbols::badge_shapes`]): joints that
 /// don't let their parts move draw quiet, a joint with a limit has a mark on its rim, and a picked
 /// joint's badge is larger and filled.
-/// Glyphs are never picked in the viewport; hovering one names the joint and its type.
+/// Clicking a glyph picks its joint before the face, edge or vertex under it, and a right-click
+/// opens the joint's menu; hovering one names the joint and its type.
 pub fn joint_glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let plan = joint_glyph_plan(app, proj);
     if plan.is_empty() {
@@ -4935,10 +5020,12 @@ pub fn joint_glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
-/// A joint glyph's core stroke and, while it is picked or its browser row is hovered, the
-/// lighter rim under it: the colours and widths a selected or hovered body's edges use.
+/// A joint glyph's core stroke and, while it is picked or hovered (its browser row or the glyph
+/// itself), the lighter rim under it: the colours and widths a selected or hovered body's edges
+/// use.
 pub(crate) fn glyph_strokes(app: &SolveApp, id: u64, picked: bool, suppressed: bool) -> (Stroke, Option<Stroke>) {
-    lit_strokes(&Tokens::get(), picked, app.viewport.hover_joint == Some(id), suppressed)
+    let hovered = app.viewport.hover_joint == Some(id) || app.viewport.hover_glyph == Some(id);
+    lit_strokes(&Tokens::get(), picked, hovered, suppressed)
 }
 
 /// [`glyph_strokes`] from a joint's state alone: picked, it takes the selection's core and rim,

@@ -158,7 +158,7 @@ impl ToleranceHeal {
 /// stands as it was: a heal that did not finish says nothing about the body.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum HealFailure {
-    /// The token over this thread's work ([`solidcraft_smlib::stop`]) stopped it.
+    /// The token over this thread's work ([`solidcore_ops::isolated::stop`]) stopped it.
     #[error("the heal was stopped")]
     Stopped,
     /// The heal, or the check it runs, failed, and this is why.
@@ -172,7 +172,7 @@ pub enum HealFailure {
 /// body SMLib refuses, or whose SMLib check (module docs) fails as many tests as the check
 /// that decided the heal, or some kind of test more often.
 ///
-/// The heal runs under the token over this thread's work ([`solidcraft_smlib::stop::token`]),
+/// The heal runs under the token over this thread's work ([`solidcore_ops::isolated::stop::token`]),
 /// which solidcore-ops polls in its kernel's long loops, as SMLib's own calls do: work stopped
 /// part way stops in the heal too.
 ///
@@ -200,7 +200,7 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
     };
     let (ops, order) = &*form;
     let heal = || solidcore_ops::heal::heal_tolerance_defects(ops, order);
-    let healed = match solidcraft_smlib::stop::token() {
+    let healed = match solidcore_ops::isolated::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, heal),
         None => heal(),
     };
@@ -318,16 +318,22 @@ impl GapRepair {
     }
 }
 
+/// Result of attempting `bad-gap` tolerance repair on a `Body`.
+pub(crate) enum GapRepairOutcome {
+    Healed(Box<Body>, GapRepair),
+    Unchanged { refused: Vec<String> },
+}
+
 /// Repairs `SmBrep::Test #0–#4 Bad Gap` defects on `body` up to `max_gap` (`opts.gap`), keeping
 /// the result only when SMLib takes it and its SMLib check fails fewer tests than both the
 /// deciding solidcore check and SMLib's own check of `body`, with zero regressed test classes.
-pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailure>) -> Result<Option<(Body, GapRepair)>> {
+pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailure>) -> Result<GapRepairOutcome> {
     let Some(form) = body.ops_body() else {
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: Vec::new() });
     };
     let (ops, order) = &*form;
     let repair = || solidcore_ops::heal::repair_bad_gaps(ops, order, max_gap);
-    let repaired = match solidcraft_smlib::stop::token() {
+    let repaired = match solidcore_ops::isolated::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, repair),
         None => repair(),
     };
@@ -345,16 +351,16 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
             report.refused.len(),
             report.refused,
         );
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     };
     let Some(before) = report.before.as_ref() else {
         log::debug!(target: "repair", "bad-gap repair not kept: no check of the body decided it");
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     };
     let out = Body::from_record(repaired.record)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "bad-gap repair not kept: SMLib refuses the repaired body: {}", refused.why);
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
     let check = crate::validation::failing_check(&out).map_err(|e| match e {
         e @ KernelError::Internal(_) => e,
@@ -372,7 +378,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
                 report.refused,
             );
         }
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
     let checked;
     let own = if check.is_some() || before.failures == 0 {
@@ -392,7 +398,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
     };
     if before.failures == 0 && own.is_none() {
         log::debug!(target: "repair", "bad-gap repair not kept: SMLib's check passes the body");
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
     if check.is_some()
         && let Some(why) = own.map_or(Some("SMLib's check passes the body".to_string()), |own| worse_than(own, check.as_ref()))
@@ -407,7 +413,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
                 report.refused,
             );
         }
-        return Ok(None);
+        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
     if !report.refused.is_empty() {
         log::debug!(
@@ -427,12 +433,12 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
         failed: [before_failures, check.as_ref().map_or(0, |c| c.failures)],
         check,
     };
-    Ok(Some((out, gap_repair)))
+    Ok(GapRepairOutcome::Healed(Box::new(out), gap_repair))
 }
 
 /// Whether the token over this thread's work is stopped.
 fn stopped() -> bool {
-    solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
+    solidcore_ops::isolated::stop::current().is_some_and(|s| s.is_stopped())
 }
 
 /// Why the check of the body kept (`after`, `None` when it passes) is not better than the

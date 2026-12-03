@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::{EngineError, Session};
@@ -1715,7 +1716,8 @@ fn rebuild_diagnostics_include_failed_sketch_solves() {
 
 /// #14426: a named driven sketch dimension appears as a read-only parameter in `parameters.list`,
 /// drives downstream features and later sketches, updates automatically when upstream geometry
-/// changes, and follows `parameters.rename`.
+/// changes, and follows `parameters.rename`. #7040 asked for this: a name of one's own on a driven
+/// dimension (here `diag`, the 30 x 40 rectangle's diagonal, 50 mm).
 #[test]
 fn driven_dimension_as_read_only_parameter_drives_extrude_and_later_sketch() {
     let mut s = Session::default();

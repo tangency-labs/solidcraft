@@ -429,6 +429,8 @@ fn cmd_layers() -> Result<(), String> {
     let adapter = std::fs::read_to_string(root().join(layers::ADAPTER_LIST)).map_err(|e| format!("{}: {e}", layers::ADAPTER_LIST))?;
     violations.extend(layers::adapter_check(&crates, &adapter));
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
+    let cadmpeg = std::fs::read_to_string(root().join(layers::CADMPEG_LIST)).map_err(|e| format!("{}: {e}", layers::CADMPEG_LIST))?;
+    violations.extend(layers::cadmpeg_check(&layers::read_all_manifests(&root())?, &cadmpeg));
     // One scan of every path into a solidcore crate serves both ratchets: the non-public ones
     // (solidcore-paths.txt) and all of them in app crates (kernel-coupling.txt).
     let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
@@ -444,7 +446,7 @@ fn cmd_layers() -> Result<(), String> {
         println!("  {c:<26} {n}");
     }
     violations.extend(solidcore_paths::check(&paths, &baseline));
-    let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
+    let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&kernel_coupling::without_boundary(&all)));
     violations.extend(kernel_coupling_verdict(&coupling, &all)?);
     violations.extend(kernel_coupling::renamed(&meta, &root()));
     println!();
@@ -516,7 +518,7 @@ fn cmd_kernel_coupling(write: bool) -> Result<(), String> {
     let meta = metadata()?;
     let crates = layers::from_metadata(&meta, Some(&root()))?;
     let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
-    let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
+    let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&kernel_coupling::without_boundary(&all)));
     if !write {
         print!("{}", kernel_coupling::render(&now));
         return Ok(());

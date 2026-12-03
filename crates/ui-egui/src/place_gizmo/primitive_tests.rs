@@ -2,10 +2,10 @@
 //! moves one from Edit Feature, and an edit opened again finds it where it was moved.
 
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::{footprint, frame, move_to};
 use crate::dialogs::Kind;

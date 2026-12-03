@@ -26,7 +26,7 @@
 //! database record; lossless ellipses and circles) is compared as its own kind, through
 //! `ImportTypes::inexact_surface` / `inexact_curve`. An op that evaluates a face surface
 //! or edge curve the import still holds only as its B-spline part is deferred under
-//! `harness:analytic-geometry-export` (`plan/findings.md`).
+//! `harness:analytic-geometry-export`.
 //!
 //! `SmFilletGeom::TrimOriginalSurfaces` is not compared: it needs a fillet B-rep and the
 //! executive's topology intersector mates the shim does not build; its Rust port is
@@ -478,7 +478,7 @@ const EXACT_SURFACES: [i64; 2] = [15002, 15011];
 const EXACT_CURVES: [i64; 2] = [14033, 14010];
 
 /// The deferral label of an op that evaluates target geometry the import holds only as
-/// its B-spline part (`plan/findings.md`, "harness: analytic face/edge geometry in the
+/// its B-spline part (finding "harness: analytic face/edge geometry in the
 /// shared B-rep export").
 const HARNESS_ANALYTIC_IMPORT: &str = "harness:analytic-geometry-export";
 
