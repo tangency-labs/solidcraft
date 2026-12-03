@@ -731,8 +731,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Cancel Sketch beside Finish Sketch, Cancel left of OK as in every dialog footer; the same
         // discard as the ribbon's X (#19961). "Cancel Sketch", not "Cancel": an open dialog's Cancel
         // stays the only one.
-        let (cancel_button, button) =
-            crate::ui_kit::wide_secondary_and_primary(ui, tr!("cmd.sketch_cancel"), "Finish Sketch");
+        let (cancel_button, button) = crate::ui_kit::wide_secondary_and_primary(ui, tr!("cmd.sketch_cancel"), "Finish Sketch");
         crate::panel_runtime::register_content_focus(ui.ctx(), &cancel_button);
         crate::panel_runtime::register_content_focus(ui.ctx(), &button);
         for (name, response) in [("sketch_palette:finish", &button), ("sketch_palette:cancel", &cancel_button)] {
