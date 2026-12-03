@@ -18,36 +18,6 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("edit.undo", "undo", ""),
     ("edit.redo", "redo", ""),
     ("diagnostics.bug_report", "bug_report", ""),
-    ("model.material.create", "material", ""),
-    ("results.cut", "section", ""),
-    ("geometry.datum", "plane", ""),
-    ("geometry.datum.axis", "axis", ""),
-    ("geometry.datum.point", "point", ""),
-    ("geometry.partition", "split_body", ""),
-    ("geometry.stitch", "stitch", ""),
-    ("mesh.mirror", "mirror", ""),
-    ("mesh.node.move", "move", ""),
-    ("ui.search", "zoom", ""),
-    ("view.show_all", "eye", ""),
-    ("file.recover", "restore", ""),
-    ("geometry.open", "import", ""),
-    ("geometry.import.mesh", "mesh_body", ""),
-    ("geometry.bodies", "body", ""),
-    ("geometry.face.split", "split_face", ""),
-    ("assembly.instance", "component", ""),
-    ("interaction.contact.general", "contact_all", ""),
-    ("interaction.contact.pair", "contact_new", ""),
-    ("interaction.bolt", "fastener", ""),
-    ("interaction.connector", "joint", ""),
-    ("deck.read", "import", ""),
-    ("deck.write.abaqus", "export", ""),
-    ("deck.write.nastran", "export", ""),
-    ("deck.write.lsdyna", "export", ""),
-    ("mesh.export.stl", "export", ""),
-    ("results.read", "import", ""),
-    ("results.export.vtu", "export", ""),
-    ("results.animate", "play", ""),
-    ("solve.probe", "measure", ""),
 ];
 
 pub static MASTERS: &[(&str, &str, &str)] = &[
@@ -151,8 +121,5 @@ pub static SET: IconSet = IconSet::extended(
 );
 
 pub fn install() {
-    let set = kit_icons::installed();
-    for &(name, _fam, src) in MASTERS {
-        let _ = set.add(name, src);
-    }
+    kit_icons::install(&SET);
 }
