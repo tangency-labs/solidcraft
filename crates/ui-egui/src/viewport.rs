@@ -10973,6 +10973,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::canvas::show(app, ui, &painter, &proj);
     }
     crate::sketch_tools::show(app, ui, &painter, &proj);
+    paint_loose_ends(app, &painter, &proj);
     crate::drag_snap::show(app, &painter, &proj);
     crate::sketch_line_arc::paint_mode(app, ui, &painter, &proj);
     crate::design_properties::overlay(app, &painter, &proj);
@@ -12913,7 +12914,18 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             midpoint_marker(painter, screen, v.sel_edge);
         }
     }
-    loose_end_markers(sk, &ss.ends, &ss.plane, painter, proj, &v);
+}
+
+/// The open and untied ends of the sketch being edited ([`loose_end_markers`]). They are painted
+/// after the constraint glyphs (`sketch_tools::show`), so no glyph can hide where a profile fails
+/// to close (T-2362).
+fn paint_loose_ends(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    let Some(sid) = crate::sketch_view::active_sketch(app) else { return };
+    let st = crate::open_meshing::shown_world(app);
+    // While a dimension's value is typed, its points where that value puts them.
+    let st = crate::dim_view::preview_world(app).unwrap_or(st);
+    let Some(ss) = st.sketch(sid) else { return };
+    loose_end_markers(&ss.sketch, &ss.ends, &ss.plane, painter, proj, &Tokens::view());
 }
 
 /// The curves and points of a sketch that its failing constraints hold (the solve's `failing`:

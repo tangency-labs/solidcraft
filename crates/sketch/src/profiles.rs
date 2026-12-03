@@ -651,31 +651,95 @@ fn ends_on_each_other(p: Vec2, pc: Carrier, q: Vec2, qc: Carrier) -> bool {
     distinct && qc.distance(p) <= ON_CARRIER_TOL && pc.distance(q) <= ON_CARRIER_TOL
 }
 
+/// A map keyed by indices and grid cells, hashed by [`IndexHasher`].
+type IndexMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<IndexHasher>>;
+
+/// A set hashed by [`IndexHasher`].
+type IndexSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<IndexHasher>>;
+
+/// A quick, fixed hasher for the end joins' maps, keyed by point and curve indices and grid cells,
+/// in place of std's `SipHash` (as `solidcore-tess`'s `BitsHasher`). Every map that takes it is
+/// only looked up or walked to an order-free result, so no result depends on the hash. Each word
+/// is folded in by a rotate, an xor and one multiply; `finish` mixes the high bits down
+/// (`SplitMix64`'s finaliser) to the low bits a table takes its bucket from.
+#[derive(Default)]
+struct IndexHasher(u64);
+
+impl std::hash::Hasher for IndexHasher {
+    fn finish(&self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf_58_47_6d_1c_e4_e5_b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94_d0_49_bb_13_31_11_eb);
+        x ^ (x >> 31)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            for (w, b) in word.iter_mut().zip(chunk) {
+                *w = *b;
+            }
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_i64(&mut self, x: i64) {
+        self.write_u64(x as u64);
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+}
+
+/// The corners profile finding makes of line and arc ends a little apart, in the islands that
+/// hold one of the curves `near`: for each point, the root of its corner, shared by ends profile
+/// finding joins. Each island is merged as [`island_loops`] merges it (the same ends and the same
+/// budget, [`MAX_EDGES`]), so an island with too many ends close together to look at joins none
+/// here either, and other islands are not affected. Loose ends read this so that they agree with
+/// profiles; islands with none of the curves `near` are skipped, so the cost follows them.
+pub(crate) fn joined_end_corners(sk: &Sketch, near: &[usize]) -> Vec<usize> {
+    let mut groups: Vec<usize> = (0..sk.points.len()).collect();
+    let near: IndexSet<usize> = near.iter().copied().collect();
+    for island in islands(sk, &searched_curves(sk)) {
+        if island.iter().any(|ci| near.contains(ci)) {
+            // A merge that runs out of its budget joins nothing, as in profile finding.
+            merge_nearby_endpoints(sk, &island_endpoints(sk, &island), &mut groups, MAX_EDGES);
+        }
+    }
+    (0..groups.len()).map(|p| find(&mut groups, p)).collect()
+}
+
 /// Joins line and arc ends that lie close together: within [`ENDPOINT_JOIN_TOL`], or within
 /// [`TANGENT_JOIN_TOL`] where each end lies on the other curve ([`ends_on_each_other`]). Returns
 /// false when there were too many ends close together to look at them all (nothing is joined
 /// then).
 fn merge_nearby_endpoints(sk: &Sketch, endpoints: &[(usize, usize)], groups: &mut [usize], max_edges: usize) -> bool {
     let tol = TANGENT_JOIN_TOL;
-    let mut carriers = std::collections::HashMap::<usize, Option<Carrier>>::new();
+    let mut carriers = IndexMap::<usize, Option<Carrier>>::default();
     for &(_, curve_index) in endpoints {
         carriers.entry(curve_index).or_insert_with(|| Carrier::of(sk, curve_index));
     }
     let carrier = |ci: usize| carriers.get(&ci).copied().flatten();
     let cell = |p: Vec2| ((p.x / tol).floor() as i64, (p.y / tol).floor() as i64);
-    let mut curve_endpoints = std::collections::HashMap::<usize, Vec<usize>>::new();
+    // Per curve: its first two ends and how many it has; a curve with exactly two connects them.
+    let mut curve_endpoints = IndexMap::<usize, (usize, usize, usize)>::default();
     for &(point_index, curve_index) in endpoints {
-        curve_endpoints.entry(curve_index).or_default().push(point_index);
+        let entry = curve_endpoints.entry(curve_index).or_insert((point_index, point_index, 0));
+        if entry.2 == 1 {
+            entry.1 = point_index;
+        }
+        entry.2 += 1;
     }
-    let connected_endpoints: std::collections::HashSet<(usize, usize)> = curve_endpoints
-        .values()
-        .filter_map(|points| {
-            let [a, b] = points.as_slice() else { return None };
-            Some(((*a).min(*b), (*a).max(*b)))
-        })
-        .collect();
-    let mut grid: std::collections::HashMap<(i64, i64), Vec<(usize, usize)>> = std::collections::HashMap::new();
-    let mut joins = std::collections::HashMap::<(usize, usize), f64>::new();
+    let connected_endpoints: IndexSet<(usize, usize)> =
+        curve_endpoints.values().filter(|e| e.2 == 2).map(|&(a, b, _)| (a.min(b), a.max(b))).collect();
+    // Each cell's ends seen so far: every point once, with the curves that end at it, so that a
+    // point many curves share skips its own ends in one step instead of one per pair of them.
+    let mut grid = IndexMap::<(i64, i64), Vec<(usize, Vec<usize>)>>::default();
+    let mut slot = IndexMap::<usize, usize>::default();
+    let mut joins = IndexMap::<(usize, usize), f64>::default();
     let mut checks = 0usize;
     let check_limit = max_edges.saturating_mul(16).max(16);
     let mut exceeded_limit = false;
@@ -686,20 +750,24 @@ fn merge_nearby_endpoints(sk: &Sketch, endpoints: &[(usize, usize)], groups: &mu
             for dy in -1..=1 {
                 let (Some(x), Some(y)) = (cx.checked_add(dx), cy.checked_add(dy)) else { continue };
                 if let Some(candidates) = grid.get(&(x, y)) {
-                    for &(other_index, other_curve) in candidates {
+                    for (other_index, other_curves) in candidates {
+                        let other_index = *other_index;
                         if other_index == point_index {
                             continue;
                         }
-                        checks += 1;
+                        // One check per other curve end, as when each was its own entry.
+                        checks += other_curves.len();
                         if checks > check_limit {
                             exceeded_limit = true;
                             break 'points;
                         }
                         let Some(other) = sk.point(other_index) else { continue };
                         let distance = point.dist(other);
-                        let touching = || match (carrier(curve_index), carrier(other_curve)) {
-                            (Some(pc), Some(qc)) => curve_index != other_curve && ends_on_each_other(point, pc, other, qc),
-                            _ => false,
+                        let touching = || {
+                            other_curves.iter().any(|&other_curve| match (carrier(curve_index), carrier(other_curve)) {
+                                (Some(pc), Some(qc)) => curve_index != other_curve && ends_on_each_other(point, pc, other, qc),
+                                _ => false,
+                            })
                         };
                         if distance <= ENDPOINT_JOIN_TOL || (distance <= tol && touching()) {
                             let pair = (point_index.min(other_index), point_index.max(other_index));
@@ -709,10 +777,17 @@ fn merge_nearby_endpoints(sk: &Sketch, endpoints: &[(usize, usize)], groups: &mu
                 }
             }
         }
-        grid.entry((cx, cy)).or_default().push((point_index, curve_index));
+        let cell_ends = grid.entry((cx, cy)).or_default();
+        match slot.get(&point_index).and_then(|&i| cell_ends.get_mut(i)) {
+            Some((_, curves)) => curves.push(curve_index),
+            None => {
+                slot.insert(point_index, cell_ends.len());
+                cell_ends.push((point_index, vec![curve_index]));
+            }
+        }
     }
     if !exceeded_limit {
-        let mut nearest = std::collections::HashMap::<usize, (f64, Option<usize>)>::new();
+        let mut nearest = IndexMap::<usize, (f64, Option<usize>)>::default();
         let tie_tolerance = MERGE_TOL * 1e-6;
         for (&(a, b), &distance) in &joins {
             for (point, other) in [(a, b), (b, a)] {
@@ -1235,18 +1310,22 @@ fn bezier_definition(sk: &Sketch, kind: &CurveKind) -> Option<BezierDefinition> 
     Some((*degree, points))
 }
 
-fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
+/// The curves profile finding searches, in sketch order.
+fn searched_curves(sk: &Sketch) -> Vec<usize> {
     // Repeated SVG outlines contribute one graph boundary. Keep the first curve's identity,
     // and retain all source curves in the sketch so editing a duplicate can separate it again.
     let mut definitions = HashSet::new();
-    let curves: Vec<usize> = sk
-        .curves
+    sk.curves
         .iter()
         .enumerate()
         .filter(|(_, c)| !c.construction && !c.centerline && !c.infinite)
         .filter(|(_, c)| bezier_definition(sk, &c.kind).is_none_or(|key| definitions.insert(key)))
         .map(|(i, _)| i)
-        .collect();
+        .collect()
+}
+
+fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
+    let curves = searched_curves(sk);
     let groups = if split { islands(sk, &curves) } else { vec![curves] };
     let found: Vec<Arc<Island>> = groups
         .iter()
@@ -1661,11 +1740,10 @@ mod island_cache {
 /// The closed loops of one island of profile curves (`curves`, in sketch order), before they
 /// are nested into profiles. Everything here only looks at curves of the island: curves of other
 /// islands are too far away to cut, join or overlap any of them (see [`islands`]).
-fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
-    let tol = MERGE_TOL * 10.0;
-    let mut incomplete = false;
-    let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
-    let mut curve_endpoints = Vec::new();
+/// The line and arc ends of an island's `curves` that [`merge_nearby_endpoints`] joins, as
+/// (point, curve) pairs in the curves' order.
+fn island_endpoints(sk: &Sketch, curves: &[usize]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
     for &curve_index in curves {
         if let Some(curve) = sk.curves.get(curve_index)
             && !curve.construction
@@ -1674,9 +1752,17 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             && matches!(curve.kind, CurveKind::Line { .. } | CurveKind::Arc { .. })
             && let Some((a, b)) = curve.kind.ends()
         {
-            curve_endpoints.extend([(a, curve_index), (b, curve_index)]);
+            out.extend([(a, curve_index), (b, curve_index)]);
         }
     }
+    out
+}
+
+fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
+    let tol = MERGE_TOL * 10.0;
+    let mut incomplete = false;
+    let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
+    let curve_endpoints = island_endpoints(sk, curves);
     incomplete |= !merge_nearby_endpoints(sk, &curve_endpoints, &mut endpoint_groups, max_edges);
     let endpoint_groups: Vec<usize> = (0..endpoint_groups.len()).map(|p| find(&mut endpoint_groups, p)).collect();
     // Lines, arcs and circles (free-form curves take part as sampled pieces).
@@ -3782,6 +3868,21 @@ mod whole_boundary_tests {
 mod tests {
     use super::*;
     use solidcraft_geom::Aabb2;
+
+    /// The end joins' hasher is fixed (the same key hashes the same in every process), keys
+    /// differing in order differ, and neighbouring cells and indices spread over the low bits a
+    /// table takes its bucket from.
+    #[test]
+    fn the_end_joins_hasher_is_fixed_and_spread() {
+        use std::hash::BuildHasher;
+        let hash = |key: &(i64, i64)| std::hash::BuildHasherDefault::<IndexHasher>::default().hash_one(key);
+        assert_eq!(hash(&(3, 4)), hash(&(3, 4)));
+        assert_ne!(hash(&(3, 4)), hash(&(4, 3)));
+        let low: std::collections::BTreeSet<u64> = (0..64).map(|i| hash(&(i, -1)) & 0x3f).collect();
+        assert!(low.len() > 32, "{} of 64 low-bit patterns", low.len());
+        let index = |i: usize| std::hash::BuildHasherDefault::<IndexHasher>::default().hash_one(i) & 0x3f;
+        assert!((0..64).map(index).collect::<std::collections::BTreeSet<_>>().len() > 32);
+    }
 
     /// An infinite or huge box spans more cells than an `i64` holds; it is checked against all
     /// shapes instead of wrapping the count and filling memory (solidcraft#5020).
