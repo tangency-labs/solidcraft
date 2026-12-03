@@ -64,10 +64,9 @@ pub(super) fn frame_component(doc: &Document, f: &Feature) -> Option<u64> {
 fn stage_diameter(doc: &Document, vals: &BTreeMap<String, Value>, stage: &crate::HoleSeriesStage) -> Result<crate::Expr> {
     if let (Some(source), true) = (&stage.thread, stage.auto_thread_diameter) {
         let text = doc.eval_thread_designation(source, vals);
-        let size = crate::parse_tapped_thread(&text).ok_or_else(|| {
-            DocError::Invalid(format!("unknown tapped thread `{text}` (ISO metric or a catalogued UNC/UNF, G, Rp, Rc or NPT size)"))
-        })?;
-        return Ok(crate::Expr::new(format!("{} mm", size.tap_drill)));
+        let thread = crate::read_thread(&text).map_err(DocError::Invalid)?;
+        let drill = thread.tap_drill().map_err(DocError::Invalid)?;
+        return Ok(crate::Expr::new(format!("{drill} mm")));
     }
     Ok(stage.diameter.clone())
 }
@@ -84,8 +83,8 @@ fn check_stage(doc: &Document, vals: &BTreeMap<String, Value>, stage: &crate::Ho
         (None, _) => {}
         (Some(_), None) => return Err(refuse("a thread class needs a tapped hole")),
         (Some(class), Some(t)) => {
-            if let Some(tapped) = crate::parse_tapped_thread(t) {
-                tapped.check_class(class).map_err(DocError::Invalid)?;
+            if let Ok(tapped) = crate::read_thread(t) {
+                tapped.check_tapped_class(class).map_err(DocError::Invalid)?;
             }
         }
     }
@@ -285,14 +284,18 @@ fn stage_feature(f: &Feature, stage: &crate::HoleSeriesStage) -> Feature {
             points: None,
             thread: stage.thread.clone(),
             auto_thread_diameter: stage.auto_thread_diameter,
+            saved_drill_for: None,
             thread_depth: stage.thread_depth.clone(),
             hand: stage.hand,
             thread_class: stage.thread_class.clone(),
             modeled: stage.modeled,
             ease_out: stage.ease_out.clone(),
+            face_as_drawn: false,
             to: None,
             references: Vec::new(),
             old_surface_start: false,
+            mirror_outward: false,
+            measure_from: Default::default(),
             hardware: None,
         },
         ..f.clone()
@@ -351,6 +354,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
         let before = st.body(name).map(|b| b.body.clone());
         apply_traced(doc, st, f, tools, Operation::Cut, std::slice::from_ref(&stage.body.0))?;
+        let mut removed_nothing = false;
         match (before, st.body(name)) {
             (_, None) => {
                 append_warning(warning, format!("stage {} removes all of {name}", k + 1));
@@ -358,6 +362,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             (Some(old), Some(new)) if old.same(&new.body) => {
                 append_warning(warning, format!("stage {} ({name}): the holes remove no material", k + 1));
+                removed_nothing = true;
             }
             _ => {}
         }
@@ -384,7 +389,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         let synthetic = stage_feature(f, stage);
         for (dir, spots) in groups {
             let reaches = vec![reach; spots.len()];
-            hole_threads(doc, vals, st, &synthetic, f.id, spots.into_iter(), dir, &reaches, false, None, Some(name))?;
+            hole_threads(doc, vals, st, &synthetic, f.id, spots.into_iter(), dir, &reaches, removed_nothing, None, Some(name))?;
         }
     }
     Ok(())

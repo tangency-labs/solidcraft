@@ -524,6 +524,18 @@ other bodies.
 - **Elsewhere:** coaxial holes, hole through several parts, stacked holes.
 - **For translators:** a stage is one body's share of the series, not a step in time.
 
+### interleaved grooves
+
+The count of separate helical grooves a thread has wound side by side at an even spacing, each turn
+of the thread then advancing that many pitches.
+
+- **In SolidCraft:** the Thread dialog's Interleaved Grooves row; `solid.thread`'s `starts`
+  parameter and the thread's `starts` design-file key.
+- **Don't use:** starts (as a label: it reads as where the thread starts).
+- **Elsewhere:** number of starts, multi-start thread, multiple-start thread, number of leads.
+- **For translators:** a count of grooves wound together; not the turns of one groove along the
+  thread, and not the end the thread starts from.
+
 ### item number
 
 The number that names a row of a bill of materials, the one a parts list and a balloon show.

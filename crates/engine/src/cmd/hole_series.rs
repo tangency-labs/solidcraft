@@ -13,8 +13,7 @@ use solidcraft_doc::{
 
 use super::CommandSpec;
 use super::features::{
-    CLEARANCE_FITS, HeadRecess, add_feature, brief, check_expr, clearance_diameter, feature_sketch, fine_only_hint, head_recess, runout_param,
-    sketch_hole_points,
+    CLEARANCE_FITS, HeadRecess, add_feature, brief, check_expr, clearance_diameter, feature_sketch, head_recess, runout_param, sketch_hole_points,
 };
 use crate::params::{bad, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::hole_series::{HoleSeriesParams, HoleSeriesResult};
@@ -124,18 +123,19 @@ fn stage(s: &Session, cmd: &str, n: usize, v: &Value) -> Result<HoleSeriesStage>
     if thread.is_none() && hand != ThreadHand::Right {
         return Err(at("`hand` needs `thread` (a tapped hole)".into()));
     }
-    if let Some(t) = &evaluated
-        && solidcraft_doc::parse_tapped_thread(t).is_none()
-    {
-        return Err(at(fine_only_hint(t)
-            .or_else(|| solidcraft_doc::untabulated_taper_tap(t))
-            .unwrap_or_else(|| format!("unknown tapped thread `{t}` (ISO metric or a catalogued UNC/UNF, G, Rp, Rc or NPT size)"))));
-    }
-    let thread_class = str_(v, "thread_class").map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
-    match (&thread_class, evaluated.as_deref().and_then(solidcraft_doc::parse_tapped_thread)) {
+    let tapped = match &evaluated {
+        Some(t) => Some(super::threads::tapped_thread(t).map_err(at)?),
+        None => None,
+    };
+    let thread_class = match v.get("thread_class") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c)) => Some(c.trim().to_string()).filter(|c| !c.is_empty()),
+        Some(_) => return Err(at("`thread_class` must be text, such as \"6H\"".into())),
+    };
+    match (&thread_class, &tapped) {
         (None, _) => {}
         (Some(_), None) => return Err(at("`thread_class` needs `thread` (a tapped hole)".into())),
-        (Some(class), Some(tapped)) => tapped.check_class(class).map_err(at)?,
+        (Some(class), Some(tapped)) => tapped.check_tapped_class(class).map_err(at)?,
     }
     let thread_depth = match v.get("thread_depth") {
         None | Some(Value::Null) => None,
@@ -166,10 +166,9 @@ fn stage(s: &Session, cmd: &str, n: usize, v: &Value) -> Result<HoleSeriesStage>
     if matches!(v.get("diameter"), Some(Value::Number(_))) && expr(v, "diameter").is_none() {
         return Err(at(format!("`diameter` {}", expr_problem(v.get("diameter")))));
     }
-    let auto_thread_diameter = expr(v, "diameter").is_none()
-        && str_(v, "clearance").is_none()
-        && thread.as_deref().is_some_and(|t| solidcraft_doc::parse_tapped_thread(t).is_none());
-    let diameter = match (expr(v, "diameter"), &evaluated, str_(v, "clearance")) {
+    let auto_thread_diameter =
+        expr(v, "diameter").is_none() && str_(v, "clearance").is_none() && thread.as_deref().is_some_and(|t| solidcraft_doc::read_thread(t).is_err());
+    let diameter = match (expr(v, "diameter"), &tapped, str_(v, "clearance")) {
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
             let fit = str_(v, "fit").unwrap_or("normal").to_ascii_lowercase();
@@ -179,19 +178,16 @@ fn stage(s: &Session, cmd: &str, n: usize, v: &Value) -> Result<HoleSeriesStage>
             let d = clearance_diameter(c, &fit).ok_or_else(|| at(format!("no clearance hole for `{c}` ({fit} fit): M1.6 to M64")))?;
             Expr::new(format!("{d} mm"))
         }
-        (None, Some(t), None) => {
-            let size = solidcraft_doc::parse_tapped_thread(t).ok_or_else(|| at(format!("unknown tapped thread `{t}`")))?;
-            Expr::new(format!("{} mm", size.tap_drill))
-        }
+        (None, Some(tapped), None) => Expr::new(format!("{} mm", tapped.tap_drill().map_err(at)?)),
         (None, None, None) => return Err(at("needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)".into())),
     };
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
-    if let (Some(t), Some(_)) = (&evaluated, expr(v, "diameter"))
-        && let Some(size) = solidcraft_doc::parse_tapped_thread(t)
+    if let Some(tapped) = &tapped
+        && (expr(v, "diameter").is_some() || str_(v, "clearance").is_some())
     {
         let with_unit = s.doc.with_design_unit(&diameter, Kind::Length);
         let given = s.doc.eval(&with_unit, Kind::Length).map_err(|e| at(format!("`diameter`: {e}")))?;
-        size.check_drill(given).map_err(at)?;
+        tapped.check_drill(given, thread_class.as_deref()).map_err(at)?;
     }
     if given(v, "depth") && expr(v, "depth").is_none() {
         return Err(at(format!("`depth` {}", expr_problem(v.get("depth")))));

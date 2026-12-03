@@ -1,9 +1,10 @@
 //! solidcore's points and picks ([`Points`]): each the solidcore-ops call this crate's callers
 //! made before the interface existed, its refusal's words kept whole.
 
-use solidcore_ops::{hole_spacing, measure, pick};
+use solidcore_ops::{measure, pick};
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Vec3};
+use solidcraft_features_holes::ops::hole_spacing;
 use solidcraft_kernel_api::points::{Distance, EdgeEnd, HoleSpacing, PitchCircle, PointSetSummary, Points, PointsRefused, SpacingPattern};
 
 use super::Solidcore;
