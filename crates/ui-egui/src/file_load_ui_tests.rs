@@ -1654,9 +1654,9 @@ fn an_opened_files_import_warnings_are_said_on_the_web_as_on_the_desktop() {
     let path = dir.join("triangle.obj");
     std::fs::write(&path, "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 1 nope 2\nf 1 2 3\n").unwrap();
     let path = path.to_string_lossy().into_owned();
-    let warned = tr!("ui.import_warning_status", count = "1", warning = "1 vertex or face line(s) could not be read and were left out");
 
     let mut web = Win::new();
+    let warned = tr!("ui.import_warning_status", count = "1", warning = "1 vertex or face line(s) could not be read and were left out");
     // In millimetres, so the desktop's open asks no unit first.
     let units = json!({"units": "mm"});
     web.app.open_path_with(&path, units.as_object().unwrap()).unwrap();
