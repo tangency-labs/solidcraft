@@ -3933,3 +3933,127 @@ fn symmetry_takes_two_points_and_an_origin_axis_from_the_selection() {
     s.selection = vec![point("p"), point("q"), axis("Y")];
     assert_eq!(spec.for_selection(&s), None);
 }
+
+/// Pre-selecting an external model edge/vertex or another sketch's curve/point alongside active
+/// sketch geometry produces constraint parameters that project the external entity in one undo
+/// step (#25898). Selecting external entities alone never produces a constraint.
+#[test]
+fn constraints_project_preselected_external_edges_and_vertices() {
+    use crate::Sel;
+    use solidcraft_kernel::api::record::Vec3;
+
+    // A 40x30x20 box ([0..40] x [0..30] x [0..20]) with a sketch on its top face (z = 20) plus an
+    // earlier reference sketch.
+    let setup = || -> (Session, Sel, Sel, Sel, Sel, u64) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Box"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20}));
+        let earlier = s.active_sketch.unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[5, -10], [25, -10]], "ids": ["ref_l"], "infer": false}));
+        run(&mut s, "sketch.point", json!({"point": [12, -10], "id": "ref_p"}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 5], [15, 9]], "ids": ["l1"], "infer": false}));
+        run(&mut s, "sketch.line", json!({"points": [[22, 6], [27, 13]], "ids": ["l2"], "infer": false}));
+        run(&mut s, "sketch.circle.center", json!({"center": [15, 12], "radius": 4, "ids": ["c1"]}));
+        run(&mut s, "sketch.point", json!({"point": [10, 18], "id": "p1"}));
+        run(&mut s, "sketch.point", json!({"point": [14, 10], "id": "p2"}));
+
+        let top_edge = Sel::Edge { body: "Box".into(), index: 0, point: Vec3::new(20.0, 30.0, 20.0) };
+        let corner_vertex = Sel::Vertex { body: "Box".into(), point: Vec3::new(40.0, 30.0, 20.0) };
+        let ext_curve = Sel::ExternalSketchCurve { sketch: earlier, id: "ref_l".into() };
+        let ext_point = Sel::ExternalSketchPoint { sketch: earlier, id: "ref_p".into() };
+        (s, top_edge, corner_vertex, ext_curve, ext_point, earlier)
+    };
+
+    let curve = |id: &str| Sel::SketchCurve { id: id.into(), sketch: None };
+    let point = |id: &str| Sel::SketchPoint { id: id.into() };
+
+    // External entities alone never produce constraint parameters.
+    let (mut s, edge, vertex, ext_curve, ext_point, earlier) = setup();
+    let other_edge = Sel::Edge { body: "Box".into(), index: 1, point: Vec3::new(40.0, 15.0, 20.0) };
+    let other_vertex = Sel::Vertex { body: "Box".into(), point: Vec3::new(0.0, 30.0, 20.0) };
+    for cmd in [
+        "sketch.constraint.coincident",
+        "sketch.constraint.parallel",
+        "sketch.constraint.perpendicular",
+        "sketch.constraint.collinear",
+        "sketch.constraint.equal",
+        "sketch.constraint.tangent",
+        "sketch.constraint.concentric",
+        "sketch.constraint.midpoint",
+        "sketch.constraint.horizontal_vertical",
+        "sketch.constraint.horizontal",
+        "sketch.constraint.vertical",
+        "sketch.constraint.curvature",
+        "sketch.constraint.symmetry",
+        "sketch.constraint.fix",
+    ] {
+        let spec = crate::find_command(cmd).unwrap();
+        for external_only in [
+            vec![edge.clone()],
+            vec![edge.clone(), other_edge.clone()],
+            vec![vertex.clone(), other_vertex.clone()],
+            vec![ext_curve.clone(), edge.clone()],
+            vec![ext_point.clone(), vertex.clone()],
+            vec![edge.clone(), other_edge.clone(), ext_curve.clone()],
+        ] {
+            s.selection = external_only;
+            assert_eq!(spec.for_selection(&s), None, "{cmd} must not accept external-only selection");
+        }
+    }
+    // Fix never accepts an external entity even when mixed with a sketch entity.
+    s.selection = vec![curve("l1"), edge.clone()];
+    assert_eq!(crate::find_command("sketch.constraint.fix").unwrap().for_selection(&s), None);
+
+    // Every constraint accepts pre-selected external geometry alongside active sketch geometry
+    // and applies cleanly via `execute`.
+    let cases: Vec<(&str, Vec<Sel>)> = vec![
+        ("sketch.constraint.coincident", vec![point("p1"), edge.clone()]),
+        ("sketch.constraint.coincident", vec![edge.clone(), point("p1")]),
+        ("sketch.constraint.coincident", vec![point("p1"), vertex.clone()]),
+        ("sketch.constraint.coincident", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.coincident", vec![point("p1"), ext_curve.clone()]),
+        ("sketch.constraint.coincident", vec![point("p1"), ext_point.clone()]),
+        ("sketch.constraint.parallel", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.parallel", vec![edge.clone(), curve("l1")]),
+        ("sketch.constraint.parallel", vec![curve("l1"), Sel::SketchCurve { id: "ref_l".into(), sketch: Some(earlier) }]),
+        ("sketch.constraint.perpendicular", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.collinear", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.equal", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.equal", vec![curve("l1"), curve("l2"), edge.clone()]),
+        ("sketch.constraint.tangent", vec![curve("c1"), edge.clone()]),
+        ("sketch.constraint.concentric", vec![curve("c1"), vertex.clone()]),
+        ("sketch.constraint.midpoint", vec![point("p1"), edge.clone()]),
+        ("sketch.constraint.midpoint", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.horizontal_vertical", vec![point("p1"), vertex.clone()]),
+        ("sketch.constraint.horizontal", vec![point("p1"), vertex.clone()]),
+        ("sketch.constraint.vertical", vec![point("p1"), ext_point.clone()]),
+        ("sketch.constraint.symmetry", vec![point("p1"), point("p2"), edge.clone()]),
+        ("sketch.constraint.symmetry", vec![point("p1"), edge.clone(), point("p2")]),
+        ("sketch.constraint.symmetry", vec![edge.clone(), point("p1"), point("p2")]),
+    ];
+    for (cmd, sel) in cases {
+        let (mut s, _, _, _, _, _) = setup();
+        let links_before = sketch(&s).links.len();
+        s.selection = sel.clone();
+        let params = crate::find_command(cmd).unwrap().for_selection(&s).unwrap_or_else(|| panic!("{cmd} rejected {sel:?}"));
+        run(&mut s, cmd, params);
+        let sk = sketch(&s);
+        assert!(sk.links.len() > links_before, "{cmd} should project external selection into the sketch");
+        assert!(!sk.constraints.is_empty(), "{cmd} should add a constraint");
+    }
+
+    // Concentric with a circular external edge on a cylinder.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "name": "Cyl"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20}));
+    run(&mut s, "sketch.circle.center", json!({"center": [3, 4], "radius": 5, "ids": ["c1"]}));
+    let rim = Sel::Edge { body: "Cyl".into(), index: 0, point: Vec3::new(10.0, 0.0, 20.0) };
+    s.selection = vec![curve("c1"), rim];
+    let params = crate::find_command("sketch.constraint.concentric").unwrap().for_selection(&s).unwrap();
+    run(&mut s, "sketch.constraint.concentric", params);
+    let centre = at(&s, "c1.center");
+    assert!(centre.dist(Vec2::ZERO) < 1e-6, "circle moved onto cylinder axis: {centre:?}");
+}

@@ -1113,7 +1113,7 @@ pub(crate) fn constraint_preselection(
 /// Move a compatible partial selection into a constraint tool's pick list so the user can finish
 /// by picking only the remaining operands. Returns `true` when `tool` was seeded.
 pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> bool {
-    use solidcraft_engine::Sel::{Axis, SketchCurve, SketchMidpoint, SketchPoint};
+    use solidcraft_engine::Sel::{Axis, Edge, ExternalSketchCurve, ExternalSketchPoint, SketchCurve, SketchMidpoint, SketchPoint, Vertex};
     let selection = &app.session.selection;
     if selection.is_empty() {
         return false;
@@ -1128,6 +1128,8 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
         let picked = match &selection[0] {
             SketchPoint { id } => Some(json!(id)),
             SketchMidpoint { id } if is_line_curve(sketch, id) => Some(json!({"midpoint": id})),
+            Vertex { body, point } => Some(json!({"vertex": [point.x, point.y, point.z], "body": body})),
+            ExternalSketchPoint { sketch, id } => Some(json!({"sketch": sketch, "point": id})),
             _ => None,
         };
         if let Some(point) = picked {
@@ -1151,13 +1153,21 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
     if selection.len() > max_picks {
         return false;
     }
+    let takes_external = !matches!(tool.cmd, "sketch.constraint.fix" | "sketch.constraint.polygon" | "sketch.constrainer");
+    // Tangent takes curve end points, never standalone vertices or external sketch points.
+    let takes_external_points = takes_external && takes_points && tool.cmd != "sketch.constraint.tangent";
     let mut picks = Vec::with_capacity(selection.len());
     for sel in selection {
         let Some(id) = (match sel {
             SketchCurve { id, sketch: s } if s.is_none_or(|sid| Some(sid) == active) && curve_compatible_with_constraint(tool.cmd, sketch, id) => {
                 Some(id.clone())
             }
+            SketchCurve { id, sketch: Some(s) } if takes_external && Some(*s) != active => Some(json!({"sketch": s, "curve": id}).to_string()),
             SketchPoint { id } if takes_points => Some(id.clone()),
+            Edge { body, point, .. } if takes_external => Some(json!({"edge": [point.x, point.y, point.z], "body": body}).to_string()),
+            ExternalSketchCurve { sketch, id } if takes_external => Some(json!({"sketch": sketch, "curve": id}).to_string()),
+            Vertex { body, point } if takes_external_points => Some(json!({"vertex": [point.x, point.y, point.z], "body": body}).to_string()),
+            ExternalSketchPoint { sketch, id } if takes_external_points => Some(json!({"sketch": sketch, "point": id}).to_string()),
             Axis { name } if tool.cmd == "sketch.constraint.symmetry" => own_axis(app, name).map(str::to_string),
             Axis { name } => axis_pick(app, tool, name),
             _ => None,
@@ -1872,7 +1882,11 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             } else {
                 target.as_str().and_then(|id| ss.sketch.resolve_point(id)).and_then(|p| ss.sketch.point(p))
             };
-            if let Some(sp) = point.and_then(to) {
+            if let Some(sp) = point.and_then(to).or_else(|| {
+                let pt = target.get("vertex").and_then(Value::as_array)?;
+                let (x, y, z) = (pt.first()?.as_f64()?, pt.get(1)?.as_f64()?, pt.get(2)?.as_f64()?);
+                proj.to_screen(solidcraft_kernel::api::record::Vec3::new(x, y, z))
+            }) {
                 highlight_point(painter, sp);
             }
         }
