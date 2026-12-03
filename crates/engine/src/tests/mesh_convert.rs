@@ -289,6 +289,155 @@ fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
     }
 }
 
+/// A 10 x 20 x 30 mm box mesh with its top missing, one side facet given twice and a stray
+/// facet beside it: what downloaded STL files often look like (#22922).
+fn damaged_box() -> Session {
+    let mut doc = Document::default();
+    let positions = vec![
+        0., 0., 0., 10., 0., 0., 10., 20., 0., 0., 20., 0., 0., 0., 30., 10., 0., 30., 10., 20., 30., 0., 20., 30., 40., 0., 0., 41., 0., 0., 40.,
+        1., 0.,
+    ];
+    // The box's facets without the top ([4, 5, 6], [4, 6, 7]), the side [0, 1, 5] twice, and a
+    // stray facet at x = 40.
+    let triangles = vec![0, 2, 1, 0, 3, 2, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7, 0, 1, 5, 8, 9, 10];
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "public-safe-damaged-box.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+/// The `repair` field the Convert Mesh feature is saved with, if any.
+fn saved_repair(s: &Session) -> Option<serde_json::Value> {
+    let feature = s.doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::MeshConvert { .. })).unwrap();
+    let saved = serde_json::to_value(feature).unwrap();
+    let mut found = None;
+    let mut stack = vec![&saved];
+    while let Some(value) = stack.pop() {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(repair) = map.get("repair") {
+                    found = Some(repair.clone());
+                }
+                stack.extend(map.values());
+            }
+            serde_json::Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    found
+}
+
+#[test]
+fn repair_mesh_first_converts_a_damaged_mesh_that_is_refused_without_it() {
+    let mut s = damaged_box();
+    let before = s.doc.to_json();
+    let refused = s.execute("mesh.convert", &json!({"body": "Mesh"})).unwrap_err().to_string();
+    assert!(refused.contains("closed"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "a refused conversion leaves the design as it was");
+
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true, "name": "Repaired"}));
+    let check = |s: &mut Session| {
+        let feature = s.doc.find_feature("Repaired").unwrap();
+        assert!(matches!(feature.kind, FeatureKind::MeshConvert { repair: true, .. }));
+        {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh());
+            assert!(solid.validity().is_empty());
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        // The hole is filled in the plane of the top; nothing else moved.
+        assert!((volume(s) - 6000.).abs() < 1e-6, "{}", volume(s));
+    };
+    check(&mut s);
+    assert_eq!(saved_repair(&s), Some(serde_json::Value::Bool(true)), "the option is saved with the feature");
+    let mut cold = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&mut cold);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// A 10 mm cube mesh named "Mesh" from `positions` and `triangles` beyond its 8 corners and the
+/// 12 facets of its sides, as `damage` leaves them.
+fn cube_mesh(damage: impl Fn(&mut Vec<f64>, &mut Vec<u32>)) -> Session {
+    let mut positions = vec![0., 0., 0., 10., 0., 0., 10., 10., 0., 0., 10., 0., 0., 0., 10., 10., 0., 10., 10., 10., 10., 0., 10., 10.];
+    let mut triangles = vec![0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7];
+    damage(&mut positions, &mut triangles);
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "public-safe-cube.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+/// The top's facet [4, 5, 6] replaced, per `top`, after the cube's other facets.
+fn replace_top(triangles: &mut Vec<u32>, top: &[u32]) {
+    let at = triangles.chunks(3).position(|t| t == [4, 5, 6]).unwrap() * 3;
+    triangles.drain(at..at + 3);
+    triangles.extend_from_slice(top);
+}
+
+#[test]
+fn repair_mesh_first_keeps_the_shape_of_meshes_whose_facets_have_no_area_or_fold_over() {
+    // The repair takes out a facet of no area and lays a fold flat without moving the surface:
+    // these cubes still convert to the exact box. (The faceted path, which shapes that are no
+    // box take, fails its checks on such facets without the repair; see #25209.)
+    // A facet of no area along the top front edge (#11406, #17885): the top meets a corner
+    // half way along that edge, the front does not.
+    let flat_facet = |p: &mut Vec<f64>, t: &mut Vec<u32>| {
+        p.extend([5., 0., 10.]);
+        replace_top(t, &[4, 8, 6, 8, 5, 6, 4, 5, 8]);
+    };
+    // The top folded back on itself in its plane (#25209): a fan about a corner pushed out past
+    // the right edge, so the fan's facet on that edge looks down under the others.
+    let folded = |p: &mut Vec<f64>, t: &mut Vec<u32>| {
+        p.extend([15., 5., 10.]);
+        let at = t.chunks(3).position(|f| f == [4, 6, 7]).unwrap() * 3;
+        t.drain(at..at + 3);
+        replace_top(t, &[4, 5, 8, 5, 6, 8, 6, 7, 8, 7, 4, 8]);
+    };
+    for (name, damage) in [("flat facet", &flat_facet as &dyn Fn(&mut Vec<f64>, &mut Vec<u32>)), ("fold", &folded)] {
+        let mut s = cube_mesh(damage);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        assert_eq!(solid.faces(0.01).unwrap().len(), 6, "{name}: the repaired cube is a box again");
+        drop(state);
+        assert!((volume(&mut s) - 1000.).abs() < 1e-6, "{name}");
+    }
+}
+
+#[test]
+fn a_convert_without_repair_saves_no_repair_field() {
+    let mut s = imported_box();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh"}));
+    assert_eq!(saved_repair(&s), None, "designs keep the format older builds read");
+}
+
 #[test]
 fn failed_mesh_conversions_leave_the_design_unchanged() {
     let mut s = imported_box();

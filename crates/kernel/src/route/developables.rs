@@ -1,12 +1,12 @@
 //! The router's developable surfaces ([`solidcraft_kernel_api::Developables`]): a surface's
-//! parameters laid flat, a region carried through the map, and the cubic pieces that follow a
-//! curve carried into the flat.
+//! chart at a depth, curves of its parameters carried through it, and the cubic pieces that
+//! follow a curve carried into the flat.
 
-use solidcore_record::brep::Curve;
-use solidcore_record::{Region2, Seg2, Vec2, Vec3};
+use solidcore_record::brep::{Curve, Curve2, Surface};
+use solidcore_record::{Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{Developables, OpKind};
 
-pub use solidcraft_kernel_api::developables::{FlatMap, FlatRefusal};
+pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge};
 
 use super::{Which, which};
 use crate::backend::Solidcore;
@@ -15,43 +15,48 @@ use crate::backend::Solidcore;
 /// build holds solidcore only, so it is solidcore's, known when it is compiled.
 pub const ROUNDING: f64 = <Solidcore as Developables>::HERMITE_ROUNDING;
 
-/// Where the surface's point of parameters `p` lies in the flat.
-pub fn flat_point(map: &FlatMap, p: Vec2) -> Vec2 {
-    match which(OpKind::Developables) {
-        Which::Solidcore => Solidcore.flat_point(map, p),
-    }
-}
-
-/// The parameters of the flat's point `p`; a cone's angle is the one nearest `near`.
-pub fn flat_param(map: &FlatMap, p: Vec2, near: f64) -> Vec2 {
-    match which(OpKind::Developables) {
-        Which::Solidcore => Solidcore.flat_param(map, p, near),
-    }
-}
-
-/// The parameter direction `v` at `p`, laid flat, as a unit vector.
-pub fn flat_dir(map: &FlatMap, p: Vec2, v: Vec2) -> Option<Vec2> {
-    match which(OpKind::Developables) {
-        Which::Solidcore => Solidcore.flat_dir(map, p, v),
-    }
-}
-
-/// The region laid flat, and for every segment of each of its loops the index of the segment
-/// of the region's own loop it came from.
+/// The flat point of `surface`'s parameters `uv`, the surface laid flat at `depth` along its
+/// normal.
 ///
 /// # Errors
-/// [`FlatRefusal`]: a cone's region that reaches its apex, or a line the kernel does not follow
-/// within its budget of pieces.
-pub fn flat_region(map: &FlatMap, region: &Region2) -> Result<(Region2, Vec<Vec<usize>>), FlatRefusal> {
+/// [`DevelopRefused`]: a chart the surface at that depth does not have, or a number that is not
+/// finite.
+pub fn chart_point(surface: &Surface, depth: f64, uv: [f64; 2]) -> Result<[f64; 2], DevelopRefused> {
     match which(OpKind::Developables) {
-        Which::Solidcore => Solidcore.flat_region(map, region),
+        Which::Solidcore => Solidcore.chart_point(surface, depth, uv),
     }
 }
 
-/// The circular arc about `center` from angle `start` through `sweep` as exact conics.
-pub fn arc_as_conics(center: Vec2, radius: f64, start: f64, sweep: f64) -> Vec<Seg2> {
+/// The parameters of the flat point `p`: [`chart_point`] undone. On a cone the angle is in the
+/// turn nearest `near_u`.
+///
+/// # Errors
+/// As [`chart_point`].
+pub fn chart_param(surface: &Surface, depth: f64, p: [f64; 2], near_u: f64) -> Result<[f64; 2], DevelopRefused> {
     match which(OpKind::Developables) {
-        Which::Solidcore => Solidcore.arc_as_conics(center, radius, start, sweep),
+        Which::Solidcore => Solidcore.chart_param(surface, depth, p, near_u),
+    }
+}
+
+/// The chart's partial derivatives at `uv`, `[∂/∂u, ∂/∂v]`.
+///
+/// # Errors
+/// As [`chart_point`].
+pub fn chart_jacobian(surface: &Surface, depth: f64, uv: [f64; 2]) -> Result<[[f64; 2]; 2], DevelopRefused> {
+    match which(OpKind::Developables) {
+        Which::Solidcore => Solidcore.chart_jacobian(surface, depth, uv),
+    }
+}
+
+/// Each curve of `surface`'s parameters laid flat at `depth`, in order: exactly where the chart
+/// keeps its kind, else by cubic spans each proved within `target` of it.
+///
+/// # Errors
+/// As [`chart_point`]; [`DevelopRefused::NotCertified`] for a curve no spans within the kernel's
+/// budget are proved to follow within `target`.
+pub fn flatten_curves(surface: &Surface, depth: f64, curves: &[Curve2], target: f64) -> Result<Vec<FlatEdge>, DevelopRefused> {
+    match which(OpKind::Developables) {
+        Which::Solidcore => Solidcore.flatten_curves(surface, depth, curves, target),
     }
 }
 

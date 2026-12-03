@@ -284,10 +284,23 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             copy_at_end2: _,
             spacing_list1: _,
             spacing_list2: _,
-        } => true,
-        crate::PatternKind::Circular { origin: _, axis: _, count: _, angle: _, alignment: _, reversed: _, axis_ref, axis_feature } => {
-            axis_ref.is_none() && axis_feature.is_none()
-        }
+            reference1,
+            reference2,
+            skip: _,
+            skip_members: _,
+        } => reference1.is_none() && reference2.is_none(),
+        crate::PatternKind::Circular {
+            origin: _,
+            axis: _,
+            count: _,
+            angle: _,
+            alignment: _,
+            reversed: _,
+            axis_ref,
+            axis_feature,
+            skip: _,
+            skip_members: _,
+        } => axis_ref.is_none() && axis_feature.is_none(),
         crate::PatternKind::Path {
             path_sketch,
             path: _,
@@ -303,6 +316,8 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             follow_frame: _,
             // Reads only where the patterned bodies sit, which the caller requires to be local.
             from_seed: _,
+            skip: _,
+            skip_members: _,
         } => match path_body {
             Some(body) => body_owned_by(doc, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),
