@@ -820,6 +820,14 @@ Each cause is decided from its own geometry, before the construction that it wou
 - **An open end of an overflow.** An overflow's open end whose end face does not cut the blend,
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).
+- **A closed edge's law ending at another radius.** A variable round of a closed edge ends twice at
+  its one vertex: with a ball of the law's radius at the edge's start and one of its radius at the
+  edge's end. Where the two balls are not one within the body's intersection tolerance (the Join's
+  test, §3.2), no round has both radii there, and it is refused before the trace, naming the edge
+  and both radii (`blend_refusal::law_ends_apart`). Each ball's centre stands its radius off the
+  same face, so the centres stand at least the radii's difference apart whatever the faces' angle:
+  a law refused has its balls apart, and one whose radii differ by less than the tolerance is
+  traced as any other.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 

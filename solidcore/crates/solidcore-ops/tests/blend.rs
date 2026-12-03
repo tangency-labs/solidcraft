@@ -3059,8 +3059,9 @@ fn a_variable_round_of_a_closed_rim_builds() {
 /// refused by name, and the body is left as it was: the edge's two ends are one vertex, where
 /// the round would need both radii at once. Both ways round, on a cup's concave floor circle
 /// (r 450 with an r 360 pocket, 1.6 to 0.8: status 1001, solidcore#3452) and on a cylinder's
-/// convex top rim. On the same floor circle a law that comes back to its start radius builds
-/// one valid body: the cup's 5 faces and the round.
+/// convex top rim. On the same floor circle a law that comes back to its start radius, or ends
+/// within the body's intersection tolerance of it, builds one valid body: the cup's 5 faces and
+/// the round.
 #[test]
 fn a_variable_round_of_a_closed_edge_ending_at_another_radius_is_refused() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
@@ -3088,16 +3089,20 @@ fn a_variable_round_of_a_closed_edge_ending_at_another_radius_is_refused() {
             assert_eq!(b.to_record().unwrap().0, before, "{at:?} {radii:?}");
         }
     }
-    let b = cup();
-    fillet_variable_from(&b, edge_at(&b, floor), floor, 1, &knots, &[1.6, 1.6]).unwrap();
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    let (_, made) = kernel_copy(&b);
-    let faces = made.face_list();
-    let rounds = faces.iter().filter(|&&f| {
-        let s = made.face(f).unwrap().surface.as_ref().unwrap();
-        s.procedural_blend().is_some()
-    });
-    assert_eq!((faces.len(), rounds.count()), (6, 1));
+    // ends one ball within the body's intersection tolerance build: equal ones, and ones a
+    // rounding apart (1e-12, far below the tolerance)
+    for radii in [[1.6, 1.6], [1.6, 1.6 + 1e-12]] {
+        let b = cup();
+        fillet_variable_from(&b, edge_at(&b, floor), floor, 1, &knots, &radii).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{radii:?}");
+        let (_, made) = kernel_copy(&b);
+        let faces = made.face_list();
+        let rounds = faces.iter().filter(|&&f| {
+            let s = made.face(f).unwrap().surface.as_ref().unwrap();
+            s.procedural_blend().is_some()
+        });
+        assert_eq!((faces.len(), rounds.count()), (6, 1), "{radii:?}");
+    }
 }
 
 #[test]

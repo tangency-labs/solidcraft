@@ -845,6 +845,10 @@ fn refused(names: Names<'_>, refusal: &BlendRefusal) -> Option<Error> {
             angle,
             largest,
         },
+        BlendRefusal::LawEndsApart { .. } => Error::Unsupported(
+            "a radius law that ends at another radius than it starts at, on a closed edge \
+             (give both ends one radius)",
+        ),
         _ => return None,
     })
 }
@@ -4919,7 +4923,8 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 /// 2 to [`MAX_LAW_RADII`] radii each in [0, [`MAX_SIZE`]], an index past its list, or a
 /// `start` that is not a vertex of the edge; [`Error::Unsupported`] for a law whose radius is
 /// zero inside the edge, and for a law that ends at another radius than it starts at on a
-/// closed edge (its two ends one vertex, where the round would need both radii);
+/// closed edge, by more than the body's intersection tolerance (its two ends one vertex,
+/// where the round would need both radii; the kernel's `law_ends_apart`);
 /// [`Error::NoRoom`] for a law whose balls fold over one another; the refusals of [`blend`];
 /// those of the result contract ([`Contract::Closed`]).
 pub fn fillet_variable(
@@ -5199,14 +5204,6 @@ fn fillet_variable_impl(
                 point_distance(hi, point)?.value < point_distance(lo, point)?.value
             }
         };
-        // a closed edge's two ends are one vertex: a law ending at another radius than it
-        // starts at asks for both radii there, so no round has it
-        if radii.first() != radii.last() && edge::is_closed(b, e)? {
-            return Ok(Err(Error::Unsupported(
-                "a radius law that ends at another radius than it starts at, on a closed edge \
-                 (give both ends one radius)",
-            )));
-        }
         // a law wider than its band's room is no refusal of its own: the round overflows
         // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
         // checks refuse what does not build (§3.3 to §3.5)
