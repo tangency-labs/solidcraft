@@ -304,7 +304,7 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog) {
 /// What an empty Target Bodies says instead of Select: All, every body the feature meets, at
 /// each rebuild. `None` for any other input.
 pub(crate) fn empty_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
-    (inp.label == TARGETS && operation(&d.kind).is_some()).then(|| solidcraft_ui_text::tr("dialog.targets_all"))
+    (inp.label == TARGETS && operation(&d.kind).is_some()).then(|| tr!("dialog.targets_all"))
 }
 
 /// Whether Target Bodies hold bodies chosen by hand, not what the window put there by itself

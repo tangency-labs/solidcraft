@@ -6932,7 +6932,7 @@ pub(crate) fn set_combine_offset_faces(inputs: &mut Vec<SelInput>, active: &mut 
 
 /// What an empty pick field says instead of Select: Target Bodies say All ([`targets::empty_prompt`]).
 pub(crate) fn empty_field_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
-    if inp.label == "Edges" { Some(tr("Select edges")) } else { targets::empty_prompt(d, inp) }
+    if inp.label == "Edges" { Some(tr!("Select edges")) } else { targets::empty_prompt(d, inp) }
 }
 
 /// The plane an extrude's picked profiles lie in: the first pick's sketch plane (a profile's or a
