@@ -1,0 +1,68 @@
+{
+  "id": "material-mdf",
+  "look": null,
+  "card": {
+    "schema_version": 2,
+    "designation": "MDF",
+    "family": "wood",
+    "description": "Medium-density fibreboard, standard grade for use in dry conditions: Sonae Arauco's MDF ST, in the thickness band over 12 up to 19 mm. Other thicknesses have slightly different values on the sheet.\nThe sheet marks its density as a value for reference only; bending strength and modulus are minimums.",
+    "designations": [
+      "MDF ST"
+    ],
+    "sources": [
+      {
+        "id": "SA-MDFST",
+        "title": "Sonae Arauco, \"MDF ST CARB2/TSCA\" technical data sheet, document code TDS.03.06.SAD.R01",
+        "kind": "public_reference",
+        "license": "Facts cited from Sonae Arauco's public page; the page is not copied or redistributed.",
+        "reference": "https://www.sonaearauco.com/media/hlamc0iw/tds0306sadr01_mdf-st-carb2-tsca_en.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 735
+        },
+        "source_id": "SA-MDFST",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; row \"Density\", EN 323, thickness >12 – 19 mm; marked \"Value to be used only as a reference\"",
+          "method": "EN 323"
+        }
+      },
+      {
+        "data": {
+          "kind": "flexural_strength",
+          "pa": 25000000.0
+        },
+        "source_id": "SA-MDFST",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "row \"Bending strength\", EN 310, thickness >12 – 19 mm; printed \"≥ 25\" N/mm2",
+          "method": "EN 310"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "flexural_modulus",
+          "pa": 2800000000.0
+        },
+        "source_id": "SA-MDFST",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "row \"Modulus of elasticity\", EN 310, thickness >12 – 19 mm; printed \"≥ 2800\" N/mm2",
+          "method": "EN 310"
+        },
+        "basis": "minimum"
+      }
+    ]
+  }
+}

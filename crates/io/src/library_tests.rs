@@ -602,8 +602,12 @@ const CURATED_IDS: &[&str] = &[
     "material-1-4404",
     "material-1-4462-duplex",
     "material-1-4542",
+    "material-1050a-h14",
     "material-2024-t3-extruded-bar-d-50-mm",
     "material-42crmo4-qt",
+    "material-5052-h32",
+    "material-5083-h111",
+    "material-5754-h22",
     "material-6061-t6",
     "material-6063-t5",
     "material-6063-t6",
@@ -614,19 +618,25 @@ const CURATED_IDS: &[&str] = &[
     "material-aisi-4140-annealed",
     "material-asa-printed-generic",
     "material-az91d-die-cast",
+    "material-birch-plywood",
     "material-borosilicate-glass",
     "material-brass-cuzn37-sheet",
     "material-brass-cuzn39pb3",
     "material-c45-n-normalised",
     "material-c45-qt",
+    "material-concrete-c25-30",
     "material-cr-60-shore-a",
     "material-cu-etp-half-hard-r290-h040",
     "material-cu-of",
     "material-en-ac-42100-alsi7mg0-3-t6",
+    "material-en-ac-43000-alsi10mg",
     "material-en-gjl-250",
     "material-en-gjs-400-18",
+    "material-en-gjs-500-7",
     "material-epdm-70-shore-a",
+    "material-fkm-75-shore-a",
     "material-hdpe",
+    "material-mdf",
     "material-nbr-70-shore-a",
     "material-nr-60-shore-a",
     "material-pa11-cf-printed",
@@ -644,11 +654,13 @@ const CURATED_IDS: &[&str] = &[
     "material-phosphor-bronze-cusn8",
     "material-pla-plus-printed-generic",
     "material-pla-printed-generic",
+    "material-pmma-cast-sheet",
     "material-pom-c",
     "material-pom-h",
     "material-pp-h",
     "material-ptfe",
     "material-pvc-u",
+    "material-red-pine",
     "material-resin-standard-sla-msla",
     "material-resin-tough-sla-msla",
     "material-s235jr",
@@ -663,12 +675,19 @@ const CURATED_IDS: &[&str] = &[
     "material-tpu-95a-printed-generic",
     "material-uhmw-pe",
     "material-vmq-60-shore-a",
+    "material-white-oak",
     "material-zamak-3",
     "material-zamak-5",
 ];
 /// The rubbers: a density and a Shore A hardness, never a stiffness (a rubber's isn't one number).
-const RUBBERS: &[&str] =
-    &["material-cr-60-shore-a", "material-epdm-70-shore-a", "material-nbr-70-shore-a", "material-nr-60-shore-a", "material-vmq-60-shore-a"];
+const RUBBERS: &[&str] = &[
+    "material-cr-60-shore-a",
+    "material-epdm-70-shore-a",
+    "material-fkm-75-shore-a",
+    "material-nbr-70-shore-a",
+    "material-nr-60-shore-a",
+    "material-vmq-60-shore-a",
+];
 /// The licence texts a curated card's source may carry.
 const US_FEDERAL_WORK: &str = "US federal government work, not under US copyright (17 U.S.C. 105); facts cited.";
 const EU_REUSE: &str = "European Commission reuse policy (Decision 2011/833/EU); facts cited.";
@@ -757,7 +776,7 @@ fn the_old_built_in_materials_keep_their_bytes_and_no_curated_name_takes_one() {
 }
 /// Old names no curated grade stands for yet: the grade's card has no density from a usable public
 /// page, so it is held back.
-const NO_GRADE_YET: &[&str] = &["Oak"];
+const NO_GRADE_YET: &[&str] = &[];
 /// The 14 old entries' ids and revisions as they were before the curated entries. A revision hashes the
 /// entry's provenance too, so these follow the table's path (`crates/doc/embedded/...` since main's
 /// asset move); the values in them are unchanged.
@@ -873,8 +892,9 @@ fn rubbers_have_no_stiffness_and_printed_values_have_a_direction() {
 #[test]
 fn values_printed_in_us_units_convert_back_to_the_printed_number() {
     use solidcraft_doc::physical_material::PropertyData;
-    /// kg/m³ per lb/in³, W/(m·K) per international table BTU/(h·ft·°F), and per K per µin/(in·°F).
+    /// kg/m³ per lb/in³ and per lb/ft³, W/(m·K) per international table BTU/(h·ft·°F), and per K per µin/(in·°F).
     const LB_IN3: f64 = 0.453_592_37 / (0.0254 * 0.0254 * 0.0254);
+    const LB_FT3: f64 = 0.453_592_37 / (0.3048 * 0.3048 * 0.3048);
     const BTU_IT: f64 = 1_055.055_852_62 / (3600.0 * 0.3048 * 5.0 / 9.0);
     const UIN_F: f64 = 1.8e-6;
     fn density(d: &PropertyData) -> Option<f64> {
@@ -894,6 +914,10 @@ fn values_printed_in_us_units_convert_back_to_the_printed_number() {
         ("material-az91d-die-cast", expansion, UIN_F, 14.0),
         ("material-zamak-3", conductivity, BTU_IT, 65.3),
         ("material-zamak-5", conductivity, BTU_IT, 62.9),
+        ("material-5052-h32", density, LB_IN3, 0.097),
+        ("material-5052-h32", expansion, UIN_F, 13.2),
+        ("material-white-oak", density, LB_FT3, 46.8),
+        ("material-red-pine", density, LB_FT3, 31.4),
     ] {
         let (.., card) = cards.iter().find(|(found, ..)| *found == id).unwrap_or_else(|| panic!("{id} is missing"));
         let value = card.properties.iter().find_map(|p| pick(&p.data)).unwrap_or_else(|| panic!("{id}: no such value"));
