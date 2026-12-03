@@ -45,6 +45,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("kernel-services", Class::Layer(0)),
     // the kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md); solidcore-record only
     ("kernel-api", Class::Layer(0)),
+    // a tiny kernel of its own built against kernel-api alone, proving an adapter outside the tree can hold bodies (PROBE_CRATES); tests only
+    ("kernel-probe", Class::Testkit),
     // the derive macros (proc-macro, no workspace dependencies)
     ("derive", Class::Standalone),
     // `msg!`: message ids checked against the English catalog at compile time (proc-macro, no
@@ -59,6 +61,19 @@ pub const TABLE: &[(&str, Class)] = &[
     ("sketch", Class::Layer(1)),
     // sheet development: solidcore's (solidcore-ops' develop and query) with SolidCraft's wording of its refusals
     ("develop", Class::Layer(1)),
+    // feature maths that left solidcore, one crate a feature area: below the kernel adapter, whose interface families call them
+    ("features-cam", Class::Layer(1)),
+    ("features-cell-grid", Class::Layer(1)),
+    ("features-drawing", Class::Layer(1)),
+    ("features-fabrication", Class::Layer(1)),
+    ("features-frames", Class::Layer(1)),
+    ("features-holes", Class::Layer(1)),
+    ("features-shaft-spline", Class::Layer(1)),
+    ("mesh-fit", Class::Layer(1)),
+    // emboss, lip and dome: built through the kernel adapter, so above it in the same layer
+    ("features-plastic", Class::Layer(1)),
+    // weld beads and weld symbol marks: geom draws the mark, so the crate sits with it
+    ("features-weld", Class::Layer(0)),
     // the B-rep kernel, solidcore (the Rust port of NVIDIA's SMLib, ADR 0002); only the kernel uses it
     ("smlib", Class::Layer(1)),
     // STEP (ISO 10303) exchange structure and geometry, no modelling backend
@@ -71,6 +86,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("io", Class::Layer(3)),
     // the stable snapshot analysis tools read designs through (reads designs with io)
     ("exchange", Class::Layer(3)),
+    // the one boundary to cadmpeg (RFC 0021): FreeCAD, Rhino, OpenUSD and IGES files read into records
+    ("cadmpeg", Class::Layer(3)),
     ("engine", Class::Layer(4)),
     ("ui-egui", Class::Layer(5)),
     ("gpu", Class::Layer(5)),
@@ -133,7 +150,11 @@ pub const TABLE: &[(&str, Class)] = &[
 /// The viewport draws display plans the GPU crate evaluates and draws with its pipelines; the MCP
 /// server's tests draw screenshots with them. The kernel reads and writes STEP through `step`.
 /// Sketch and sheet development reach solidcore's services through the kernel, its adapter. The
-/// exchange snapshot reads designs and meshes bodies through io.
+/// exchange snapshot reads designs and meshes bodies through io. io reads the CAD formats cadmpeg
+/// decodes through `crates/cadmpeg` (RFC 0021). The feature crates: geom draws the weld symbol mark;
+/// the kernel adapter's interface families call the feature crates below it; emboss, lip and dome
+/// build through the adapter and sheet development; machinability reads hole stacks and the
+/// round-face seat a frame's conversions.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel-services", "geom"],
     &["gpu", "ui-egui"],
@@ -143,6 +164,19 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "sketch"],
     &["kernel", "develop"],
     &["io", "exchange"],
+    &["cadmpeg", "io"],
+    &["features-weld", "geom"],
+    &["features-cell-grid", "kernel"],
+    &["features-drawing", "kernel"],
+    &["features-fabrication", "kernel"],
+    &["features-frames", "kernel"],
+    &["features-holes", "kernel"],
+    &["features-shaft-spline", "kernel"],
+    &["mesh-fit", "kernel"],
+    &["features-holes", "features-fabrication"],
+    &["features-frames", "features-shaft-spline"],
+    &["kernel", "features-plastic"],
+    &["develop", "features-plastic"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
@@ -248,7 +282,17 @@ pub enum Violation {
         krate: String,
         dep: String,
     },
+    /// A crate in [`PROBE_CRATES`] depends on something besides the kernel interface.
+    ProbeBeyondKernelApi {
+        krate: String,
+        dep: String,
+    },
 }
+
+/// Kernels built against the kernel interface alone, as an adapter outside this tree would be
+/// (docs/design/kernel-layer.md §12): no dependency but `solidcraft-kernel-api`, so a type an
+/// adapter needs that the interface does not export fails their build.
+pub const PROBE_CRATES: &[&str] = &["solidcraft-kernel-probe"];
 
 /// The one crate that may use Rhai (docs/design/scripting.md, section 1).
 pub const SCRIPT_CRATE: &str = "craft-script";
@@ -289,6 +333,12 @@ impl std::fmt::Display for Violation {
                 write!(
                     f,
                     "{krate} depends on `{dep}`; only {SCRIPT_CRATE} (crates/script) may embed a script engine: build on its Profile and Runtime (docs/design/scripting.md)"
+                )
+            }
+            Violation::ProbeBeyondKernelApi { krate, dep } => {
+                write!(
+                    f,
+                    "{krate} depends on `{dep}`; a probe kernel builds against solidcraft-kernel-api alone: what it needs must come from the kernel interface (docs/design/kernel-layer.md §12)"
                 )
             }
         }
@@ -360,6 +410,7 @@ fn check_with(crates: &[Crate], classify: impl Fn(&str) -> Option<Class>) -> Vec
     out.extend(ui_reached_below_l5(crates, &classify));
     out.extend(plugin_reaches_solidcraft(crates));
     out.extend(script_engine_outside_script(crates));
+    out.extend(probe_beyond_kernel_api(crates));
     out.sort_by_key(|v| v.to_string());
     out.dedup();
     out
@@ -385,6 +436,21 @@ fn plugin_reaches_solidcraft(crates: &[Crate]) -> Vec<Violation> {
         }
     }
     out
+}
+
+/// Probe kernels ([`PROBE_CRATES`]) build on the kernel interface alone: any normal or build
+/// dependency but `solidcraft-kernel-api` is one an adapter outside the tree would not have.
+fn probe_beyond_kernel_api(crates: &[Crate]) -> Vec<Violation> {
+    crates
+        .iter()
+        .filter(|c| PROBE_CRATES.contains(&c.name.as_str()))
+        .flat_map(|c| {
+            c.deps
+                .iter()
+                .filter(|d| d.kind != DepKind::Dev && d.name != "solidcraft-kernel-api" && d.name != c.name)
+                .map(|d| Violation::ProbeBeyondKernelApi { krate: c.name.clone(), dep: d.name.clone() })
+        })
+        .collect()
 }
 
 /// One script runtime: no crate but [`SCRIPT_CRATE`] depends on a script engine, in any
@@ -460,6 +526,8 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
                 (Some(r), Some(p)) => std::path::Path::new(p).strip_prefix(r).is_ok_and(|rel| rel.starts_with("solidcore")),
                 _ => false,
             };
+            // A kernel-neutral crate kept in the solidcore subtree is not solidcore's.
+            let vendored = vendored && !NEUTRAL_CRATES.contains(&dname.as_str());
             deps.push(Dep { name: dname, kind, workspace, from_solidcore: from_git || vendored });
         }
         out.push(Crate { name, path, deps });
@@ -467,6 +535,12 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
+
+/// Crates kept in the solidcore subtree that belong to no kernel (docs/design/kernel-layer.md §3,
+/// "The neutral crate"): plain values a kernel and the app both name. They live there only so
+/// solidcore's mirror builds on its own; any crate may depend on them, and they are not solidcore
+/// dependencies for the seam, adapter or coupling rules.
+pub const NEUTRAL_CRATES: &[&str] = &["cad-values"];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";
@@ -498,7 +572,7 @@ pub fn read_public(root: &std::path::Path) -> Result<String, String> {
 /// Package names that are solidcore's, whichever way they come in. Anything else from
 /// tangency-labs/solidcore is caught by its source (`Dep::from_solidcore`).
 pub fn is_solidcore_name(name: &str) -> bool {
-    name == "solidcore" || name.starts_with("solidcore-") || name == "ssi" || name.starts_with("step-") || name == "nurbs-grid-mesh"
+    name == "solidcore" || name.starts_with("solidcore-") || name.starts_with("step-")
 }
 
 /// The seam rule: SolidCraft crosses into solidcore only through the public crates ([`SEAM_PUBLIC`]). Every other
@@ -1037,6 +1111,19 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_kernel_depends_on_the_kernel_interface_alone() {
+        let probe = "solidcraft-kernel-probe";
+        assert_eq!(classify(probe), Some(Class::Testkit));
+        assert!(check(&[c(probe, &[("solidcraft-kernel-api", Normal, true), ("serde_json", Dev, false)])]).is_empty());
+        for (dep, workspace) in [("solidcore-record", false), ("solidcraft-geom", true), ("serde", false)] {
+            for kind in [Normal, Build] {
+                let v = check(&[c(probe, &[("solidcraft-kernel-api", Normal, true), (dep, kind, workspace)])]);
+                assert!(v.iter().any(|v| matches!(v, Violation::ProbeBeyondKernelApi { dep: d, .. } if d == dep)), "{dep} [{kind:?}]");
+            }
+        }
+    }
+
+    #[test]
     fn plugin_crates_must_not_reach_solidcraft_indirectly() {
         let classes = |pkg: &str| if pkg == "generic-helper" { Some(Class::Shared) } else { classify(pkg) };
         let g = [
@@ -1068,7 +1155,7 @@ mod tests {
             assert!(e[0].contains("crates/smlib") && e[0].contains("`solidcore`"), "{}", e[0]);
             assert!(e[0].contains("call solidcore-ops or solidcore-tess instead (solidcore docs/layers.md") && e[0].contains("solidcore_ops::Order"));
         }
-        for dep in ["solidcore-convert", "solidcore-ssi", "ssi", "step-import", "step-reader", "nurbs-grid-mesh"] {
+        for dep in ["solidcore-convert", "solidcore-ssi", "solidcore-ssi-core", "step-import", "step-reader"] {
             assert_eq!(seam_check(&[seam_crate(dep, Normal, false)], "", PUB).len(), 1, "{dep}");
         }
         // a solidcore crate with a name this list does not know, found by where it comes from
@@ -1183,6 +1270,22 @@ mod tests {
         let e = seam_check(&g, "", PUB);
         assert_eq!(e.len(), 1, "{e:?}");
         assert!(e[0].contains("`solidcore`"));
+    }
+
+    /// A kernel-neutral crate in the solidcore subtree (cad-values) is no solidcore dependency:
+    /// an app crate may name it without a seam line.
+    #[test]
+    fn a_neutral_crate_in_the_solidcore_subtree_is_not_solidcore() {
+        let meta: Value = serde_json::from_str(
+            r#"{"packages":[{"name":"solidcraft-viewport","manifest_path":"/w/crates/viewport/Cargo.toml","dependencies":[
+                {"name":"cad-values","kind":null,"path":"/w/solidcore/crates/cad-values"},
+                {"name":"other","kind":null,"path":"/w/solidcore/crates/other"}]}]}"#,
+        )
+        .unwrap();
+        let g = from_metadata(&meta, Some(std::path::Path::new("/w"))).unwrap();
+        assert_eq!(g[0].deps.iter().map(|d| (d.name.as_str(), d.from_solidcore)).collect::<Vec<_>>(), [("cad-values", false), ("other", true)]);
+        let e = seam_check(&g, "", PUB);
+        assert!(e.len() == 1 && e[0].contains("`other`"), "{e:?}");
     }
 
     #[test]

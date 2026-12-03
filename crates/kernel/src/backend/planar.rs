@@ -1,8 +1,10 @@
 //! solidcore's planar helpers ([`Planar`]): each the solidcore-ops call this crate's callers made
 //! before the interface existed, its refusal's words kept whole.
 
-use solidcore_ops::{board_drill, constraint, footprint, joint_turn, paper_gaps, section_corners, sketch_arc, stroke_runs};
+use solidcore_ops::{constraint, footprint, joint_turn, section_corners, sketch_arc};
 use solidcore_record::{Loop2, Plane, Vec2, Vec3};
+use solidcraft_features_drawing::ops::{paper_gaps, stroke_runs};
+use solidcraft_features_holes::ops::board_drill;
 use solidcraft_kernel_api::planar::{Planar, PlanarRefused, StrokeRun};
 
 use super::Solidcore;

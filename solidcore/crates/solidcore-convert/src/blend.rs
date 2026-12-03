@@ -200,10 +200,12 @@ fn support(s: &r::SupportRecord) -> kb::SupportRecord {
             kind,
             form,
             revolution,
+            plane,
         } => kb::SupportRecord::Nurbs {
             kind: support_kind(*kind),
             form: surface(form),
             revolution: revolution.as_ref().map(revolution_to_kernel),
+            plane: plane.as_ref().map(plane_to_kernel),
         },
         r::SupportRecord::Blend(b) => kb::SupportRecord::Blend(Box::new(procedural_blend(b))),
     }
@@ -215,10 +217,12 @@ fn record_support(s: kb::SupportRecord) -> r::SupportRecord {
             kind,
             form,
             revolution,
+            plane,
         } => r::SupportRecord::Nurbs {
             kind: record_support_kind(kind),
             form: record_surface(form),
             revolution: revolution.map(record_revolution),
+            plane: plane.map(record_plane),
         },
         kb::SupportRecord::Blend(b) => {
             r::SupportRecord::Blend(Box::new(record_procedural_blend(*b)))
@@ -243,6 +247,24 @@ fn record_revolution(c: kb::RevolutionRecord) -> r::RevolutionRecord {
         y_axis: c.y_axis,
         radius: c.radius,
         semi_angle_deg: c.semi_angle_deg,
+    }
+}
+
+fn plane_to_kernel(p: &r::PlaneSupportRecord) -> kb::PlaneSupportRecord {
+    kb::PlaneSupportRecord {
+        origin: p.origin,
+        x_axis: p.x_axis,
+        y_axis: p.y_axis,
+        uv_scale: p.uv_scale,
+    }
+}
+
+fn record_plane(p: kb::PlaneSupportRecord) -> r::PlaneSupportRecord {
+    r::PlaneSupportRecord {
+        origin: p.origin,
+        x_axis: p.x_axis,
+        y_axis: p.y_axis,
+        uv_scale: p.uv_scale,
     }
 }
 
@@ -445,6 +467,7 @@ mod tests {
             kind: r::SupportKindRecord::Plane,
             form,
             revolution: None,
+            plane: None,
         };
         let d = r::BlendDefinition::Procedural(Box::new(r::BlendDefinitionRecord {
             supports: [plane.clone(), plane],
@@ -496,11 +519,13 @@ mod tests {
                     kind: r::SupportKindRecord::Cylinder,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
                 r::SupportRecord::Nurbs {
                     kind: r::SupportKindRecord::Free,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
             ],
             sides: [1., -1.],
@@ -534,6 +559,7 @@ mod tests {
                     kind: r::SupportKindRecord::Plane,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
             ],
             radius: r::RadiusRecord::Constant { offsets: [2., 3.] },
@@ -547,11 +573,13 @@ mod tests {
                     kind: r::SupportKindRecord::Plane,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
                 r::SupportRecord::Nurbs {
                     kind: r::SupportKindRecord::Cylinder,
                     form,
                     revolution: None,
+                    plane: None,
                 },
             ],
             radius: 0.3,
