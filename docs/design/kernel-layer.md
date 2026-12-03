@@ -993,9 +993,11 @@ takes those faces as built and never refuses them for want of a proof. One query
 same one that checks a body: `HeldBody::check(faces, rigor)` gives the body's `Validity` and, with
 `Rigor::Certified`, each asked face's certainty after its proof (`Proved` within its stated bound,
 `Checked` within a looser one, `Unchecked` not proved). The router's `Body::prove` asks it of a
-held body and runs solidcore's proof for its own; an export, a check of the bodies on request
-(`diagnostics.validation` with `prove`) and a feature that fails fast and is run again certified
-call it. Nothing is refused for an unproved face: it is kept as built, and reported.
+held body and runs solidcore's proof for its own; a check of the bodies on request
+(`diagnostics.validation` with `prove`), a feature that fails fast and is run again certified,
+and a STEP export of a design with the setting on call it. With the setting off, an export
+writes the bodies as built, unproved, as other CAD programs write theirs. Nothing is refused for
+an unproved face: it is kept as built, and reported.
 
 ### The per-feature background check (#21689)
 
