@@ -1938,6 +1938,50 @@ impl LiftSurface {
     }
 }
 
+/// Distance from a vertex point to a point of a UV trim on its surface,
+/// enclosed by the same lift as [`certified_lift`], on a singleton interval.
+pub(crate) fn point_at_trim(
+    k: &Kernel,
+    point: crate::math::Point3,
+    surface: &Surface,
+    trim: &Curve,
+    t: f64,
+) -> Result<f64> {
+    let uv = LiftCurve::of(trim, t, t, true)?;
+    if let LiftCurve::Nurbs { nc, .. } = &uv {
+        // At a natural end the native evaluator returns its end control point.
+        // A clamped net takes that value there. Decline other end conventions.
+        if nc.u.first() != nc.u.get(nc.p) || nc.u.last() != nc.u.get(nc.n) {
+            return Err(lift_not_certified());
+        }
+    }
+    let [w, _, _] = uv.derivs(Ivl::from(t), 0)?;
+    let lo = Point2::new(w.x.lo, w.y.lo);
+    let hi = Point2::new(w.x.hi, w.y.hi);
+    let surface = LiftSurface::of(k, surface, lo, hi)?;
+    let p = V3 {
+        x: Ivl::from(point.x),
+        y: Ivl::from(point.y),
+        z: Ivl::from(point.z),
+    };
+    Ok(surface
+        .lift_part(&CurveSpanEval {
+            w0: w,
+            w1: VZ,
+            w2: VZ,
+            wm0: w,
+            wm1: VZ,
+            c0: p,
+            c1: VZ,
+            c2: VZ,
+            cm0: p,
+            cm1: VZ,
+            dt: IZ,
+            half_r2: IZ,
+        })?
+        .bound)
+}
+
 /// An upper bound, enclosed in outward-rounded [`Ivl`] arithmetic, on
 /// `sup_{t in ivl} |surface(uv(t)) - curve(t)|` (`docs/definitions-and-certificates.md`
 /// §4.4, §7.5).
