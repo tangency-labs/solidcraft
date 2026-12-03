@@ -28,6 +28,7 @@ pub mod fit;
 pub use solidcore_kernel::prism::measure;
 pub use solidcore_kernel::prism::placement;
 pub use solidcore_kernel::prism::profile;
+pub use solidcore_kernel::prism::reach;
 pub use solidcore_kernel::prism::read;
 pub mod recognition;
 pub use solidcore_kernel::prism::sheet;

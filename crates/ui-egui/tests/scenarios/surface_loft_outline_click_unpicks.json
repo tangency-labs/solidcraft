@@ -1,0 +1,23 @@
+[
+  {"note": "Loft shape handles (#16528): a left click on a picked section's outline still reaches picking, so it takes the circle out of the Surface Loft's sections (the handles' outline target once swallowed it)."},
+  {"call": "engine.execute", "params": {"command": "sketch.create", "params": {"name": "Base", "plane": "XY"}}},
+  {"call": "engine.execute", "params": {"command": "sketch.rectangle.two_point", "params": {"p0": [-10, -10], "p1": [10, 10]}}},
+  {"call": "engine.execute", "params": {"command": "sketch.finish", "params": {}}},
+  {"call": "engine.execute", "params": {"command": "sketch.create", "params": {"name": "Top", "plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}}},
+  {"call": "engine.execute", "params": {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 6}}},
+  {"call": "engine.execute", "params": {"command": "sketch.finish", "params": {}}},
+  {"call": "ui.view", "params": {"view": "top"}},
+  {"frames": 10},
+  {"start": "surface.loft"},
+  {"frames": 3},
+  {"note": "The square as its profile, the circle as its curve."},
+  {"click": {"world": [9, 9, 0]}},
+  {"click": {"world": [6, 0, 40]}},
+  {"call": "ui.view", "params": {"view": "iso"}},
+  {"frames": 30},
+  {"expect": {"shown_handles": ["loft.outline.0", "loft.outline.1"]}},
+  {"click": {"handle": "loft.outline.1"}},
+  {"frames": 10},
+  {"expect": {"hidden_handles": ["loft.outline.1"]}},
+  {"key": "Escape"}
+]

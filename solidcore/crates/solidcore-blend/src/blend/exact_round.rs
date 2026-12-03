@@ -320,6 +320,67 @@ pub fn ball_centre(v: V3, faces: [(&Surface, bool); 3], convex: bool, radius: f6
     Some(add(v, scale(sum, h / det)))
 }
 
+/// A ridge ([`ridge`]): the balls at its ends and the line it rolls along.
+#[derive(Clone, Copy, Debug)]
+pub struct Ridge {
+    /// `Tb`: the centre of the ball touching faces a, b and c.
+    pub tb: V3,
+    /// `Td`: the centre of the ball touching faces c, d and a.
+    pub td: V3,
+    /// The ends of the ridge's edge: `Tb`'s and `Td`'s feet on the line where a and c meet.
+    pub ends: [V3; 2],
+    /// For faces a and c: whether a loop of the face along that edge (from `ends[0]` to
+    /// `ends[1]`) would run forward ([`Side::forward`]), the face lying on the balls' side of
+    /// the line.
+    pub forward: [bool; 2],
+}
+
+/// The ridge where four convex rounds of `radius` meet at the vertex `v` of the planes `faces`
+/// (each with its outward normal's side), round the vertex in order a, b, c, d (a and c
+/// opposite, sharing no round), whose offsets by `radius` into the material share no point:
+/// no ball touches all four, and the offsets' polytope near the vertex ends in a ridge along
+/// the line where a's and c's offsets meet, from `Tb`, on b's offset, to `Td`, on d's. That
+/// is the case where `Tb` lies inside d's offset and `Td` inside b's, each by more than
+/// `margin`; `None` otherwise (the other pair, b and d, may be the ridge; where neither is,
+/// the four offsets share a point). Between `Tb` and `Td` the ball touches a and c only, so
+/// the rounded solid, `(K ⊖ B) ⊕ B`, is there the cylinder about the ridge: the round of the
+/// line where a and c meet.
+#[must_use]
+pub fn ridge(v: V3, faces: [(&Surface, bool); 4], radius: f64, margin: f64) -> Option<Ridge> {
+    let [a, b, c, d] = faces;
+    let n = [
+        outward_normal(a.0, a.1)?,
+        outward_normal(b.0, b.1)?,
+        outward_normal(c.0, c.1)?,
+        outward_normal(d.0, d.1)?,
+    ];
+    let tb = ball_centre(v, [a, b, c], true, radius)?;
+    let td = ball_centre(v, [c, d, a], true, radius)?;
+    // how far inside the offset of the face of normal `m` the point `p` lies
+    let inside = |m: V3, p: V3| -dot(m, sub(p, v)) - radius;
+    if !(exceeds(inside(n[3], tb), margin) && exceeds(inside(n[1], td), margin)) {
+        return None;
+    }
+    let along = cross(n[0], n[2]);
+    let l2 = dot(along, along);
+    if !exceeds(l2, 1e-12) {
+        return None;
+    }
+    let foot = |p: V3| add(v, scale(along, dot(sub(p, v), along) / l2));
+    let ends = [foot(tb), foot(td)];
+    let run = sub(ends[1], ends[0]);
+    let forward = |f: &Surface| -> Option<bool> {
+        let natural = outward_normal(f, true)?;
+        Some(dot(cross(natural, run), sub(tb, ends[0])) > 0.0)
+    };
+    Some(Ridge {
+        tb,
+        td,
+        ends,
+        forward: [forward(a.0)?, forward(c.0)?],
+    })
+}
+
 /// Whether two points of a construction of `size` are one point.
 #[must_use]
 pub fn same_point(p: V3, q: V3, size: f64) -> bool {
@@ -597,11 +658,126 @@ impl CornerFace {
     /// The pcurve on the patch of `arc` (an end arc's rational quadratic, [`arc`]), lying
     /// along one of the patch's sides: that side's (u, v) line run in the arc's own parameter.
     /// Two rational parametrisations of one circular arc with the same ends differ by a linear
+    /// fractional change of parameter fixing them, so on each of the arc's spans (one to a
+    /// square turn, two past it) the pcurve is a rational line, its weights from where the side
+    /// passes the span's middle; over two spans, a rational polyline of degree 1 through the
+    /// side's point at the arc's knot. `None` where the arc is not along a side, or the pcurve
+    /// does not lift onto it.
+    #[must_use]
+    pub fn pcurve(&self, arc: &Curve) -> Option<Curve2> {
+        let Curve::RationalSpline { homogeneous: a, .. } = arc else {
+            return None;
+        };
+        // one span or two, each a rational quadratic
+        let spans = match a.len() {
+            3 => return self.one_span_pcurve(arc),
+            5 => 2,
+            _ => return None,
+        };
+        let span = |i: usize| a.get(2 * i..2 * i + 3);
+        let Surface::RationalSpline {
+            homogeneous: net, ..
+        } = &self.net
+        else {
+            return None;
+        };
+        let (first, last) = (net.first()?, net.last()?);
+        let [[u0, u1], [v0, v1]] = self.domain;
+        let far: Vec<[f64; 4]> = net
+            .iter()
+            .map(|row| row.last().copied())
+            .collect::<Option<_>>()?;
+        // the sides: (control points along it, its (u, v) at the side's parameter 0 and 1)
+        let sides: [Side2; 3] = [
+            (first, [u0, v0], [u0, v1]),
+            (last, [u1, v0], [u1, v1]),
+            (&far, [u0, v1], [u1, v1]),
+        ];
+        let (start, end) = (bezier(span(0)?, 0.0)?, bezier(span(spans - 1)?, 1.0)?);
+        let size = norm(sub(end, start)).max(1.0);
+        for (side, uv0, uv1) in sides {
+            let (s0, s1) = (bezier(side, 0.0)?, bezier(side, 1.0)?);
+            if !((same_point(s0, start, size) && same_point(s1, end, size))
+                || (same_point(s0, end, size) && same_point(s1, start, size)))
+            {
+                continue;
+            }
+            // the side's parameter at a point of the arc, by bisection along the chord
+            let chord = sub(s1, s0);
+            let param = |p: V3| -> Option<f64> {
+                let (mut lo, mut hi) = (0.0f64, 1.0f64);
+                for _ in 0..80 {
+                    let mid = 0.5 * (lo + hi);
+                    if dot(sub(bezier(side, mid)?, p), chord) < 0.0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                Some(0.5 * (lo + hi))
+            };
+            // the side's parameter at each span's ends, and each span's linear fractional map
+            let mut at = Vec::new();
+            at.push(if same_point(s0, start, size) {
+                0.0
+            } else {
+                1.0
+            });
+            let mut ratios = Vec::new();
+            for i in 0..spans {
+                let h = span(i)?;
+                let p_end = if i + 1 == spans {
+                    1.0 - *at.first()?
+                } else {
+                    param(bezier(h, 1.0)?)?
+                };
+                let p_start = *at.last()?;
+                let q = (param(bezier(h, 0.5)?)? - p_start) / (p_end - p_start);
+                if !(q > 1e-9 && q < 1.0 - 1e-9) {
+                    return None;
+                }
+                let ratio = q / (1.0 - q);
+                // p(t) = p_start + (p_end - p_start) l t / ((1 - t) + l t)
+                let map =
+                    |t: f64| p_start + (p_end - p_start) * ratio * t / ((1.0 - t) + ratio * t);
+                for t in [0.25, 0.75] {
+                    if !same_point(bezier(side, map(t))?, bezier(h, t)?, size) {
+                        return None;
+                    }
+                }
+                ratios.push(ratio);
+                at.push(p_end);
+            }
+            let uv = |p: f64| {
+                [
+                    uv0[0] + p * (uv1[0] - uv0[0]),
+                    uv0[1] + p * (uv1[1] - uv0[1]),
+                ]
+            };
+            // weights: w0 = 1, each next its span's ratio times the one before
+            let mut w = 1.0;
+            let mut homogeneous = Vec::new();
+            for (i, &p) in at.iter().enumerate() {
+                if i > 0 {
+                    w *= *ratios.get(i - 1)?;
+                }
+                let q = uv(p);
+                homogeneous.push([q[0] * w, q[1] * w, w]);
+            }
+            let knots = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+            return Some(Curve2::RationalSpline { knots, homogeneous });
+        }
+        None
+    }
+
+    /// [`CornerFace::pcurve`] of an arc of one span (a square turn or less), as it always was
+    /// built: the pcurve on the patch of `arc` (an end arc's rational quadratic, [`arc`]), lying
+    /// along one of the patch's sides: that side's (u, v) line run in the arc's own parameter.
+    /// Two rational parametrisations of one circular arc with the same ends differ by a linear
     /// fractional change of parameter fixing them, so the pcurve is a rational line, its
     /// weights from where the side passes the arc's middle. `None` where the arc is not along
     /// a side, or the pcurve does not lift onto it.
-    #[must_use]
-    pub fn pcurve(&self, arc: &Curve) -> Option<Curve2> {
+    fn one_span_pcurve(&self, arc: &Curve) -> Option<Curve2> {
         let Curve::RationalSpline { homogeneous: a, .. } = arc else {
             return None;
         };
