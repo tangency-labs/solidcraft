@@ -12,6 +12,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod dome;
 pub mod lip_refusal;
 pub use lip_refusal::LipRefusal;
 pub mod assemble;
@@ -36,11 +37,13 @@ mod continuity_order;
 mod coplanar_tests;
 mod corner_g2;
 mod curvature_comb;
+pub mod datum;
+#[cfg(test)]
+mod datum_tests;
 mod delete_face;
 mod distance;
-pub mod dogbone;
 mod draft_corners;
-pub mod entry_rise;
+pub use solidcore_ops::endpoint_incidence;
 mod eval_geometry;
 pub mod exact;
 mod face_flux;
@@ -52,7 +55,6 @@ mod fair;
 mod fill;
 #[cfg(test)]
 mod fillet_setback_tests;
-pub mod finger_joint;
 mod form_cell;
 pub mod rigor;
 pub use solidcore_ops::form_curves;
@@ -105,9 +107,9 @@ mod loft_rails;
 mod loft_rails_tests;
 #[cfg(test)]
 mod loft_region_tests;
+mod loft_shape;
 #[cfg(feature = "backend-loopback")]
 pub mod loopback;
-pub mod machinability;
 mod matchsurf;
 mod measure;
 mod memory;
@@ -158,7 +160,6 @@ pub mod record;
 #[cfg(test)]
 mod record_eval_tests;
 mod repair;
-mod round_face;
 pub mod route;
 #[cfg(test)]
 mod seam_faces_tests;
@@ -192,7 +193,6 @@ mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
-pub mod tab_slot;
 pub use foot_blend::foot_blend_body;
 mod tangent_edge;
 mod text;
@@ -343,7 +343,7 @@ pub use curvature_comb::edge_comb;
 pub use curvature_comb::edge_distance;
 pub use curvature_comb::edge_middle;
 pub use curvature_comb::iso_comb;
-pub use delete_face::delete_faces;
+pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown};
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
 pub use distance::Members;
@@ -354,6 +354,7 @@ pub use distance::interiors_disjoint;
 pub use distance::overlap_witness;
 pub use distance::point_closest;
 pub use distance::segment_closest;
+pub use dome::dome;
 pub use draft_corners::CornerFill;
 pub use draft_corners::CornerOption;
 pub use draft_corners::CornerRefusal;
@@ -416,6 +417,10 @@ pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
+pub use loft_shape::{
+    LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
+    loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
+};
 pub use matchsurf::match_surface;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
@@ -457,11 +462,15 @@ pub use ops::transform;
 pub use ops::transform_matrix;
 pub use ops::union_all;
 pub use ops::union_apart;
+pub use point_path::EdgeLine;
+pub use point_path::PARALLEL_ANGLE;
 pub use point_path::PathPiece;
 pub use point_path::PointPath;
 pub use point_path::SpaceBezier;
 pub use point_path::along_path;
 pub use point_path::curve_path;
+pub use point_path::directions_parallel;
+pub use point_path::edge_line;
 pub use point_path::edge_path;
 pub use point_path::face_section_along;
 pub use point_path::polyline_fraction_at;
@@ -477,7 +486,10 @@ pub use prism::PLANAR_FIT_TOL;
 pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
-pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history, region_place};
+pub use prism::{
+    BoundaryLoop, InputBoundary, RegionWithHistory, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
+    plane_section_regions, region_place, region_reach_lower, regions_overlap,
+};
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
 pub use prism_curve::PlanarSpline;
@@ -494,29 +506,17 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-pub use round_face::round_face_beside_clear;
-pub use round_face::round_face_extent;
-pub use round_face::round_face_grow_block;
-pub use round_face::round_face_past_end;
-pub use round_face::round_face_stands_over;
-pub use round_face::round_face_whole_band;
-pub use route::CELL_GRID_LIMITS;
-pub use route::FRAME_MAX_REACH;
-pub use route::FRAME_VERTICAL_TOLERANCE;
 pub use route::Which;
 pub use route::affine;
 pub use route::boolean;
 pub use route::box_solid;
-pub use route::cell_regions;
 pub use route::chamfer;
 pub use route::chamfer_carrying_face;
 pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
-pub use route::check_bend_clearance;
-pub use route::cope_gap_moves;
 pub use route::curves;
 pub use route::cylinder;
-pub use route::default_cell_grid;
+pub use route::developables;
 pub use route::draft;
 pub use route::dxf;
 pub use route::extrude;
@@ -528,55 +528,38 @@ pub use route::fillet;
 pub use route::fillet_each;
 pub use route::fillet_removing;
 pub use route::fillet_setback;
-pub use route::gusset_prepare;
-pub use route::gusset_support;
-pub use route::gusset_support_pick;
-pub use route::gusset_support_plane;
 pub use route::hatch;
 pub use route::held_kernel;
-pub use route::hole_stacks;
 pub use route::loft;
+pub use route::loft_end_frames;
 pub use route::loft_regions;
 pub use route::loft_regions_joined;
+pub use route::loft_regions_shaped;
+pub use route::loft_sheet_end_frames;
+pub use route::loft_shown;
 pub use route::loft_to_point;
 pub use route::loft_to_point_tangent;
 pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
-pub use route::member_along;
-pub use route::member_axes;
-pub use route::member_axis;
-pub use route::member_extent;
-pub use route::member_run_on;
-pub use route::mesh;
+pub use route::loft_with_rails_shaped;
 pub use route::offset_faces;
-pub use route::orient_stock;
-pub use route::plan_cell_grid;
-pub use route::plan_sketch_cell_grid;
 pub use route::planar;
 pub use route::points;
+pub use route::probe;
 pub use route::profiles;
 pub use route::projection;
 pub use route::query;
-pub use route::read_cadir;
 pub use route::revolve;
 pub use route::revolve_joining_arcs;
 pub use route::revolve_whole;
 pub use route::revolve_whole_sides;
 pub use route::runtime;
 pub use route::sections;
-pub use route::shaft_spline;
 pub use route::shell;
 pub use route::sphere;
 pub use route::step_brep_with_forms;
 pub use route::step_string;
-pub use route::stock_line;
-pub use route::stock_line_length;
-pub use route::stock_planar;
-pub use route::stock_retained_line;
-pub use route::stock_section_plane;
-pub use route::stock_spatial_arc;
-pub use route::stock_terminal_planes;
 pub use route::sweep;
 pub use route::sweep_helix;
 pub use route::sweep_helix_radial;
@@ -587,11 +570,7 @@ pub use route::thicken;
 pub use route::threads;
 pub use route::torus;
 pub use route::transform_face;
-pub use route::trim_member;
-pub use route::tube_cope;
 pub use route::which;
-pub use route::write_cadir;
-pub use route::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWritten};
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;
@@ -616,14 +595,11 @@ pub use solidcore_ops::measure::{Straight, StraightBy};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;
-pub use solidcraft_features_drawing::ops::section_reach as section;
-pub use solidcraft_features_drawing::ops::section_reach::{box_reach, hatch_origin};
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors.
 pub use solidcraft_kernel_api as api;
 pub use solidcraft_kernel_api::EdgeExact;
 pub use solidcraft_kernel_api::FaceExact;
-pub use solidcraft_kernel_api::{GussetFailure, MemberRefusal, PathFailure, PathRefusal, TrimRefusal, TrimTarget};
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::start;
 pub use solidcraft_smlib::stop::Stop;
@@ -643,6 +619,7 @@ pub use route::split_body;
 pub use route::split_body_by_faces;
 pub use route::split_body_by_sheet_where_it_cuts;
 pub use route::split_faces;
+pub use route::split_faces_where_crossed;
 pub use route::split_faces_with_map;
 pub use route::trim_keep;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
@@ -725,7 +702,6 @@ pub use surface_kind::FaceLabel;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
 pub use surface_kind::axial_face_section;
-pub use surface_kind::bore_copies;
 pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
@@ -769,6 +745,7 @@ pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::loft_section_closed;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
+pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_with_rails;
 pub use surfaces::loft_sheet_space_with_rails_joined;
 pub use surfaces::loft_sheet_space_with_rails_legacy_sides;
@@ -881,6 +858,10 @@ pub enum KernelError {
     /// largest wall that works where the kernel names one. The same words as an invalid input.
     #[error("invalid input: {}", fold_words(.op, .largest))]
     WallFolds { op: String, largest: Option<f64> },
+    /// A datum construction the inputs do not allow (parallel planes, a curve that is not a
+    /// circle, ...), as solidcore-ops states it: the caller words it for the construct asked.
+    #[error("invalid input: {0}")]
+    Datum(solidcore_ops::datum::DatumRefusal),
 }
 
 /// The words of [`KernelError::WallFolds`] after "invalid input: ".

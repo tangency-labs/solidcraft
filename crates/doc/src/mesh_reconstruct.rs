@@ -1,14 +1,14 @@
-//! Convert Mesh's Reconstruct method: the mesh fitted by `solidcraft-mesh-fit`'s
-//! [`untessellator`](solidcraft_mesh_fit::untessellator) (painted into faces on planes,
+//! Convert Mesh's Reconstruct method: the mesh fitted by `solidcraft-feature-mesh-fit`'s
+//! [`untessellator`](solidcraft_feature_mesh_fit::untessellator) (painted into faces on planes,
 //! cylinders, cones, spheres and tori, with the edges and vertices where they meet), and the solid
 //! built from those faces by the kernel. Watched work (OK computing beside the window) sees its
 //! progress as one bar through the fitter's stages and stops on Cancel at the fitter's next check.
 
+use solidcraft_feature_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurface, Frame};
+use solidcraft_feature_mesh_fit::untessellator::watch::{Error, Stage, Watch};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
 use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES};
-use solidcraft_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurface, Frame};
-use solidcraft_mesh_fit::untessellator::watch::{Error, Stage, Watch};
 
 /// What Reconstruct made of a mesh.
 pub(crate) struct Reconstructed {
@@ -42,7 +42,7 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
     };
     let watch = Watch::new(&cancelled, &progress);
     let fitted = solidcraft_kernel::guard("mesh fitting", || {
-        solidcraft_mesh_fit::untessellator::reconstruct_watched(&points, triangles, tolerance, &watch).map_err(|e| match e {
+        solidcraft_feature_mesh_fit::untessellator::reconstruct_watched(&points, triangles, tolerance, &watch).map_err(|e| match e {
             Error::Cancelled => KernelError::Failed("mesh fitting cancelled".into()),
             Error::Refused(why) => KernelError::Invalid(why),
         })

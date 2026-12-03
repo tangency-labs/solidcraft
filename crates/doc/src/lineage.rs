@@ -13,9 +13,9 @@ use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
 use solidcore_record::{Region2, Vec3};
+use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
-use solidcraft_kernel::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 
 use crate::SolvedSketch;
 
@@ -716,7 +716,7 @@ pub(crate) fn reconstructed_tool(body: Body, positions: &[Vec3], triangles: &[[u
     mesh_faces_named(body, b"solidcraft-mesh-reconstruction-v6", FACE_ORDER_VERSION, kind, positions, triangles, tolerance)
 }
 
-/// A mesh rebuilt by Convert Mesh's Reconstruct method (crates/mesh-fit/src/untessellator), its faces named
+/// A mesh rebuilt by Convert Mesh's Reconstruct method (crates/feature-mesh-fit/src/untessellator), its faces named
 /// like [`reconstructed_tool`]'s, under a prefix of their own: the face order is untessellator's.
 pub(crate) fn reconstructed_primitives_tool(body: Body, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Traced {
     mesh_faces_named(body, b"solidcraft-mesh-untessellate-v1", 1, 0, positions, triangles, tolerance)
@@ -1113,7 +1113,7 @@ fn sheet_role(
     let toward = |key: &str| {
         let i = sheet.sheet.panels.iter().position(|p| p.name == key)?;
         sheet.sheet.joints.iter().find_map(|j| match &j.kind {
-            solidcraft_develop::JointKind::Bend(b) if j.b.panel == i => Some(b.toward_material),
+            solidcraft_feature_sheet_metal::JointKind::Bend(b) if j.b.panel == i => Some(b.toward_material),
             _ => None,
         })
     };
@@ -1179,7 +1179,7 @@ fn sheet_role(
             let joins = |key: &str| {
                 let i = sheet.sheet.panels.iter().position(|p| p.name == key)?;
                 sheet.sheet.joints.iter().find_map(|j| match &j.kind {
-                    solidcraft_develop::JointKind::Bend(_) if j.b.panel == i => Some([j.a.panel, j.b.panel]),
+                    solidcraft_feature_sheet_metal::JointKind::Bend(_) if j.b.panel == i => Some([j.a.panel, j.b.panel]),
                     _ => None,
                 })
             };

@@ -271,7 +271,7 @@ of the mesh's diagonal). A face whose fit is only doubtful is kept too: its vert
 mesh's planar facets when no primitive holds it, or when its neighbours' surfaces do not meet
 near the mesh; the feature's warning counts the facets of both kinds. It rebuilds one closed
 body; a mesh of several separate bodies is refused. The painting and fitting come from
-[untessellator-rs](https://github.com/romanjumper/untessellator-rs) (`crates/mesh-fit/src/untessellator`).
+[untessellator-rs](https://github.com/romanjumper/untessellator-rs) (`crates/feature-mesh-fit/src/untessellator`).
 
 To convert a standalone STL file without adding it to the open design, use
 `file.stl_to_step` with `input` and `output` paths. It imports the STL into a temporary design,

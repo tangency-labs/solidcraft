@@ -11,17 +11,23 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-solidcraft-features-drawing = { workspace = true }
-solidcraft-features-plastic = { workspace = true }
+solidcraft-feature-cam = { workspace = true }
+solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-fabrication = { workspace = true }
+solidcraft-feature-frames = { workspace = true }
+solidcraft-feature-holes = { workspace = true }
+solidcraft-feature-shaft-spline = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
+solidcraft-feature-mesh-fit = { workspace = true }
+solidcraft-feature-drawing = { workspace = true }
+solidcraft-feature-plastic = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcore-record = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
-solidcraft-develop = { workspace = true }
+solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
-# Convert Mesh's Reconstruct fitting (math only); the kernel builds the solid from its faces.
-solidcraft-mesh-fit = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcraft-render = { workspace = true }
 solidcraft-derive = { workspace = true }

@@ -1641,8 +1641,9 @@ fn interior_line_points<B: QueryBrep>(
             };
 
             // classify the target UVLine (status ignored upstream; passed on as the fork,
-            // tangency-labs/smlib 6997962)
-            B::classify_uv_line(
+            // tangency-labs/smlib 6997962, except for a line whose image is one point, such
+            // as a sphere's pole row: dropping the face's vertices on it fails (#19189))
+            if let Err(e) = B::classify_uv_line(
                 k,
                 f,
                 &mut uv_objects,
@@ -1650,7 +1651,14 @@ fn interior_line_points<B: QueryBrep>(
                 end,
                 src_zone_tol_3d,
                 &mut classification,
-            )?;
+            ) {
+                if e.is_unported_or_cancelled()
+                    || !uv_line_collapses(k, uv_objects.brep(), f, start, end, src_zone_tol_3d)
+                {
+                    return Err(e);
+                }
+                continue;
+            }
 
             // when intervals were found in the face
             for ivl in classification.intervals() {
@@ -1694,6 +1702,37 @@ fn interior_line_points<B: QueryBrep>(
 
     // arrive here when no curve classify to face: none
     Ok(points)
+}
+
+/// Whether the UV line from `start` to `end` maps to one point of face `f`'s surface
+/// within `tol`, at least `base_is_degenerate_point`'s rounding floor; `false` when the
+/// surface or an evaluation is missing.
+fn uv_line_collapses(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    start: Point2,
+    end: Point2,
+    tol: f64,
+) -> bool {
+    use crate::geom::tol::ScaledZero;
+    let Some(surf) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
+        return false;
+    };
+    let Ok(p0) = surf.evaluate_point(k, start) else {
+        return false;
+    };
+    let tol = tol
+        .max(1000.0 * EFF_ZERO)
+        .max(p0.max_dimension().scaled_zero());
+    [1.0 / 3.0, 2.0 / 3.0, 1.0].into_iter().all(|t| {
+        let uv = Point2::new(
+            start.x + t * (end.x - start.x),
+            start.y + t * (end.y - start.y),
+        );
+        surf.evaluate_point(k, uv)
+            .is_ok_and(|p| p.distance(p0) <= tol)
+    })
 }
 
 /// The result of [`points_in_face`].
@@ -3720,6 +3759,17 @@ fn keep_trim_covered(
     {
         return Ok(());
     }
+    // "Certify geometry" off (`Kernel::uncertified`): an edited trim whose sampled distance from
+    // the edge curve is within half the tolerance raises nothing, and is not proved. Twice what
+    // is seen is the distance taken, as the setting takes a blend's sampled error (#25181). A
+    // trim seen past half the tolerance, or not sampled, is proved as with the setting on, so
+    // every raise is still the proved one; a raise never lowers a tolerance either way.
+    if k.uncertified() {
+        let seen = sampled_trim_gap(k, b, eu, held_curve(b, holder)?)?;
+        if seen.is_some_and(|seen| 2.0 * seen <= tolerance) {
+            return Ok(());
+        }
+    }
     let fit = crate::topology::edgeuse::p3::fit_tolerance(k, b, e)?;
     let bound = {
         let trim = held_curve(b, holder)?;
@@ -3760,6 +3810,79 @@ fn keep_trim_covered(
         crate::topology::edge::set_tolerance(b, e, bound, true, true)?;
     }
     Ok(())
+}
+
+/// How many equal pieces of its edge's interval [`sampled_trim_gap`] samples a trim at.
+const TRIM_GAP_SAMPLES: u32 = 32;
+
+/// The most Newton steps [`sampled_trim_gap`] takes toward the edge curve's point nearest each
+/// sample.
+const TRIM_GAP_STEPS: usize = 6;
+
+/// Not upstream: the largest distance seen from the image of `trim` (a UV trim of `eu`, on its
+/// edge's parameter) on the surface of `eu`'s face to `eu`'s edge curve, at the ends of
+/// [`TRIM_GAP_SAMPLES`] equal pieces of the edge's interval: at each, the least distance from
+/// the trim's point to the curve's points that Newton steps from the same parameter reach within
+/// the interval (MEASURED, not a bound: at least the true distance at that sample, which each
+/// point of the curve bounds from above, and nothing between the samples). For
+/// [`keep_trim_covered`] with "Certify geometry" off. `None` without an edge, face, surface or
+/// curve, or where an evaluation fails.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; the kernel's unported and cancelled statuses.
+fn sampled_trim_gap(k: &Kernel, b: &Brep, eu: EdgeuseId, trim: &Curve) -> Result<Option<f64>> {
+    let (Some(e), Some(fu)) = (eu1::edge(b, eu)?, eu1::faceuse(b, eu)?) else {
+        return Ok(None);
+    };
+    let Some(f) = eu1::faceuse_face(b, fu)? else {
+        return Ok(None);
+    };
+    let rec = b.edge(e)?;
+    let (Some(curve), Some(surface)) = (rec.curve.as_ref(), b.face(f)?.surface.as_ref()) else {
+        return Ok(None);
+    };
+    // (evaluated without its owner, as the proof evaluates it: not trimmed to the face)
+    let mut surface = surface.clone_for_evaluation()?;
+    let _ = surface.set_owner(None::<ObjectRef>);
+    let ivl = rec.interval;
+    let trim_ivl = trim.natural_interval();
+    let mut most = 0.0_f64;
+    for i in 0..=TRIM_GAP_SAMPLES {
+        k.check_cancelled(OP)?;
+        let t = ivl.evaluate(f64::from(i) / f64::from(TRIM_GAP_SAMPLES));
+        let seen = (|| -> Result<f64> {
+            let w = trim.evaluate_point(k, trim_ivl.clamp_value(t))?;
+            let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
+            let mut s = t;
+            let mut least = f64::INFINITY;
+            for _ in 0..TRIM_GAP_STEPS {
+                let d = curve.evaluate(k, s, 2, false, false)?;
+                let (Some(&c), Some(&c1), Some(&c2)) = (d.first(), d.get(1), d.get(2)) else {
+                    break;
+                };
+                let r = c - p;
+                least = least.min(r.length());
+                let slope = c1.dot(c1) + r.dot(c2);
+                if !(slope.is_finite() && slope > 0.0) {
+                    break;
+                }
+                let next = ivl.clamp_value(s - r.dot(c1) / slope);
+                if !next.is_finite() || next == s {
+                    break;
+                }
+                s = next;
+            }
+            Ok(least)
+        })();
+        match seen {
+            Ok(d) if d.is_finite() => most = most.max(d),
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            // (a distance not finite, or an evaluation that failed: not sampled)
+            Ok(_) | Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(most))
 }
 
 /// `sm_FindBestUVCurve`: of the candidate UV curves (`None` entries skipped) with their
@@ -4625,6 +4748,86 @@ mod tests {
         (before, after, same, at_vertex)
     }
 
+    /// With "Certify geometry" off, a trim's sampled distance from its edge is what the trim
+    /// shows: none for a box's own trims, which lie on their edges.
+    #[test]
+    fn a_sampled_trim_gap_sees_what_the_trim_shows() {
+        let k = &Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(
+            &mut Kernel::default(),
+            Point3::ZERO,
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let mut seen_any = false;
+        for eu in b.edgeuses().ids() {
+            let Ok((Some(trim), _)) = eu1::uv_trim_curve(&b, eu) else {
+                continue;
+            };
+            let seen = sampled_trim_gap(k, &b, eu, trim).unwrap().unwrap();
+            assert!(seen < 1e-9, "a box's own trim is on its edge: {seen:e}");
+            seen_any = true;
+        }
+        assert!(seen_any);
+    }
+
+    /// With "Certify geometry" off, `fix_uv_trim_curves` closing a trim's overshoot past its
+    /// vertex (1e-3, far past the 1e-5 tolerance, and 1e-6, within it) leaves the edge tolerance
+    /// the certified fix leaves, bit for bit.
+    #[test]
+    fn an_uncertified_trim_fix_keeps_the_tolerance_the_proof_keeps() {
+        use crate::nurbs::math::CPoint;
+        let fix = |certify: bool, gap: f64| {
+            let k = &mut Kernel::default();
+            k.certify_geometry = certify;
+            let mut b =
+                crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+                    .unwrap();
+            let eu = b
+                .edgeuses()
+                .ids()
+                .find(|&e| matches!(eu1::uv_trim_curve(&b, e), Ok((Some(_), Some(h))) if h == e))
+                .unwrap();
+            let prev = eu1::cw_edgeuse(&b, eu).unwrap().unwrap();
+            let vu = eu1::vertexuse(&b, eu).unwrap().unwrap();
+            let v = b.vertexuse(vu).unwrap().vertex.unwrap();
+            let f = eu1::face(&b, eu).unwrap().unwrap();
+            let dom = uv_domain(&b, f).unwrap();
+            let ivl = held_curve(&b, eu).unwrap().natural_interval();
+            let (t0, t1) = (ivl.min(), ivl.max());
+            let same = eu1::orientation(&b, eu).unwrap() == OrientType::Same;
+            let (tv, tf) = if same { (t0, t1) } else { (t1, t0) };
+            let at_vertex = held_curve(&b, eu).unwrap().evaluate_point(k, tv).unwrap();
+            let far = held_curve(&b, eu).unwrap().evaluate_point(k, tf).unwrap();
+            let dir = (at_vertex - far) * (1.0 / at_vertex.distance(far));
+            let overshoot = at_vertex + dir * gap;
+            let (start, end) = if same {
+                (overshoot, far)
+            } else {
+                (far, overshoot)
+            };
+            let pw: Vec<CPoint> = [0.0, 0.25, 0.75, 1.0]
+                .iter()
+                .map(|&s| {
+                    let p = start + (end - start) * s;
+                    CPoint::new(p.x, p.y, 0.0, 1.0)
+                })
+                .collect();
+            let dt = t1 - t0;
+            let u = [t0, t0, t0 + dt / 3.0, t0 + 2.0 * dt / 3.0, t1, t1];
+            *held_curve_mut(&mut b, eu).unwrap() =
+                Curve::from(BSplineCurve::from_data(2, 3, 5, 1, &pw, &u).unwrap());
+            assert!(fix_uv_trim_curves(k, &mut b, eu, prev, v, 1e-5, gap, &dom).unwrap());
+            let e = eu1::edge(&b, eu).unwrap().unwrap();
+            b.edge(e).unwrap().tolerance.to_bits()
+        };
+        for gap in [1e-3, 1e-6] {
+            assert_eq!(fix(false, gap), fix(true, gap), "gap {gap:e}");
+        }
+    }
+
     /// #959/#570 (WR-255): closing a corner's UV gap moves only the trim's end control
     /// point: same knots, interior control points untouched. Upstream cut the trim at the
     /// vertex's drop point and stretched it back over its interval, so its interior knots
@@ -5234,5 +5437,62 @@ mod tests {
         let k = Kernel::default();
         let mut cc: CurveClassification<H> = CurveClassification::new(&k);
         assert!(review_start_and_stop_on_seam_crv_classifies(&k, &NoGeometry, &mut cc).is_err());
+    }
+
+    /// The ball face of a block joined to a ball (#19189): its internal point and samples
+    /// lie on the ball outside the block, in place and on the snapshot.
+    #[test]
+    fn an_internal_point_of_a_ball_face_with_a_vertex_lies_on_the_ball() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+        use crate::surface::surface::SurfaceKind;
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 50.0, 50.0, 50.0).unwrap();
+        let centre = Point3::new(64.0, 25.0, 25.0);
+        let ball = create_sphere(&mut k, centre, 15.0).unwrap();
+        let mut b = boolean_union(&mut k, block, ball).unwrap();
+        let f = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                b.face(f)
+                    .unwrap()
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::Sphere(_)))
+            })
+            .unwrap();
+        let on_ball = |p: Point3| (p.distance(centre) - 15.0).abs() < 1e-6 && p.x > 50.0;
+        let snap = calculate_an_internal_point_snapshot(&k, &b, f).unwrap();
+        assert!(on_ball(snap), "{snap:?}");
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        assert!(on_ball(p), "{p:?}");
+        let samples = interior_line_samples(&k, &mut b, f, 0.5).unwrap();
+        assert!(
+            !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
+            "{samples:?}"
+        );
+    }
+
+    /// A whole ball's first constant-V line is its pole row, one point, on which the
+    /// classification cannot drop the ball's vertex (#19189). Its internal point and samples
+    /// come from the later lines, in place and on the snapshot.
+    #[test]
+    fn an_internal_point_of_a_whole_ball_passes_over_the_pole_row() {
+        use crate::primitive::api_primitives::create_sphere;
+        let mut k = Kernel::default();
+        let centre = Point3::new(64.0, 25.0, 25.0);
+        let mut b = create_sphere(&mut k, centre, 15.0).unwrap();
+        let f = b.face_list()[0];
+        let on_ball = |p: Point3| (p.distance(centre) - 15.0).abs() < 1e-6;
+        let snap = calculate_an_internal_point_snapshot(&k, &b, f).unwrap();
+        assert!(on_ball(snap), "{snap:?}");
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        assert!(on_ball(p), "{p:?}");
+        let samples = interior_line_samples(&k, &mut b, f, 0.5).unwrap();
+        assert!(
+            !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
+            "{samples:?}"
+        );
     }
 }

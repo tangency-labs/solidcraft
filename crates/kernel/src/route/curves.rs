@@ -76,6 +76,28 @@ pub fn closest_to_ray(curve: &Curve, origin: [f64; 3], direction: [f64; 3], tole
     }
 }
 
+/// The interval of an edge on its own curve, from its interval on its NURBS form `nurbs`: the
+/// same span in `curve`'s own parameter. `None` where the two forms cannot be matched.
+pub fn curve_interval(curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.curve_interval(curve, nurbs, interval),
+    }
+}
+
+/// The interval of `edge` on its own curve ([`curve_interval`] of its curve, NURBS form and
+/// interval).
+pub fn edge_curve_interval(edge: &solidcore_record::brep::Edge) -> Option<[f64; 2]> {
+    curve_interval(&edge.curve, edge.nurbs.as_ref(), edge.interval)
+}
+
+/// The point of `curve` at parameter `t` in its own parameter, for every kind of curve (a traced
+/// intersection curve too). `None` where `t` is not finite or the curve does not evaluate there.
+pub fn curve_point(curve: &Curve, t: f64) -> Option<solidcore_record::Vec3> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.curve_points(curve, &[t])?.pop()?.map(solidcore_record::Vec3::from),
+    }
+}
+
 /// Exact arc length of `curve` over `interval` (or its natural range when `None`).
 pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused> {
     match which(OpKind::Curves) {
@@ -184,6 +206,122 @@ pub fn seg_curve(seg: &Seg2, plane: &Plane) -> Result<Option<Curve>, CurveRefuse
     }
 }
 
+/// A planar B-spline (unweighted, in a plane) in the form of the kernel that holds it, for
+/// repeated calls.
+#[derive(Clone, Debug)]
+pub struct Spline(<Solidcore as Curves>::Spline);
+
+/// The highest degree the kernel holds a spline of.
+#[must_use]
+pub fn spline_max_degree() -> usize {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.spline_max_degree(),
+    }
+}
+
+/// The planar spline of `degree`, `knots` and `control` points; the kernel's own checks only.
+///
+/// # Errors
+/// The kernel's refusal of the degree, knots or points.
+pub fn spline(degree: usize, knots: &[f64], control: &[[f64; 2]]) -> Result<Spline, CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.spline(degree, knots, control).map(Spline),
+    }
+}
+
+/// The spline's degree.
+#[must_use]
+pub fn spline_degree(s: &Spline) -> usize {
+    Solidcore.spline_degree(&s.0)
+}
+
+/// The spline's knots.
+#[must_use]
+pub fn spline_knots(s: &Spline) -> Vec<f64> {
+    Solidcore.spline_knots(&s.0)
+}
+
+/// The spline's control points.
+#[must_use]
+pub fn spline_control(s: &Spline) -> Vec<[f64; 2]> {
+    Solidcore.spline_control(&s.0)
+}
+
+/// The spline's point at `u` (`from_left`: at a knot, the span that starts there rather than the
+/// one that ends there).
+///
+/// # Errors
+/// The kernel's refusal: `u` outside the knot range.
+pub fn spline_point(s: &Spline, u: f64, from_left: bool) -> Result<[f64; 2], CurveRefused> {
+    Solidcore.spline_point(&s.0, u, from_left)
+}
+
+/// The derivatives of the spline at `u`, orders 0 (the point) to `order`.
+///
+/// # Errors
+/// The kernel's refusal: `u` outside the knot range, or an order past its largest.
+pub fn spline_derivatives(s: &Spline, u: f64, order: usize, from_left: bool) -> Result<Vec<[f64; 2]>, CurveRefused> {
+    Solidcore.spline_derivatives(&s.0, u, order, from_left)
+}
+
+/// The knot span of `degree` that `knots` hold `u` in (the end spans for a parameter at or past an
+/// end); `None` where the knots are not a knot vector or too few for the degree.
+#[must_use]
+pub fn knot_span(degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<usize> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.knot_span(degree, knots, u, from_left),
+    }
+}
+
+/// The knot span of `u` and the `degree + 1` basis functions not zero on it; `None` where the
+/// kernel refuses.
+#[must_use]
+pub fn basis_functions(degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<(usize, Vec<f64>)> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.basis_functions(degree, knots, u, from_left),
+    }
+}
+
+/// How far apart two splines of the same domain are at the same parameter, at most: a certified
+/// bound, every rounding counted.
+///
+/// # Errors
+/// The kernel's refusal: knots not clamped, different domains, a bound past the floating range.
+pub fn spline_distance_bound(a: &Spline, b: &Spline) -> Result<f64, CurveRefused> {
+    Solidcore.spline_distance_bound(&a.0, &b.0)
+}
+
+/// The spline's polynomial pieces between knots, each a Bezier spline, in order.
+///
+/// # Errors
+/// The kernel's refusal of the decomposition.
+pub fn spline_bezier_pieces(s: &Spline) -> Result<Vec<Spline>, CurveRefused> {
+    Ok(Solidcore.spline_bezier_pieces(&s.0)?.into_iter().map(Spline).collect())
+}
+
+/// The spline over `range` only, each end held `degree + 1` times by the knots.
+///
+/// # Errors
+/// The kernel's refusal of the bounds.
+pub fn spline_clamped(s: &Spline, range: [f64; 2]) -> Result<Spline, CurveRefused> {
+    Solidcore.spline_clamped(&s.0, range).map(Spline)
+}
+
+/// The spline cut at `u` into the part before and the part after.
+///
+/// # Errors
+/// The kernel's refusal of `u`.
+pub fn spline_split(s: &Spline, u: f64) -> Result<(Spline, Spline), CurveRefused> {
+    let (a, b) = Solidcore.spline_split(&s.0, u)?;
+    Ok((Spline(a), Spline(b)))
+}
+
+/// The spline reduced by one degree, whatever it moves; `None` where the kernel gives none.
+#[must_use]
+pub fn spline_degree_reduced(s: &Spline) -> Option<Spline> {
+    Solidcore.spline_degree_reduced(&s.0).map(Spline)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +360,29 @@ mod tests {
         // a refusal carries solidcore's words whole
         let words = curve::arc_through([[0.0; 3], [0.0; 3], [0.0; 3]]).unwrap_err().to_string();
         assert_eq!(arc_through([[0.0; 3], [0.0; 3], [0.0; 3]]), Err(CurveRefused(words)));
+    }
+
+    #[test]
+    fn routed_splines_are_solidcores() {
+        use solidcore_ops::spline as direct;
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let control = [[0.0, 0.0], [1.0, 2.0], [3.0, 2.0], [4.0, 0.0]];
+        let s = spline(3, &knots, &control).unwrap();
+        let d = direct::spline(3, &knots, &control).unwrap();
+        assert_eq!(spline_derivatives(&s, 0.5, 1, true).unwrap(), direct::derivatives(&d, 0.5, 1, true).unwrap());
+        assert_eq!(spline_derivatives(&s, 0.5, 1, true).unwrap(), vec![[2.0, 1.5], [4.5, 0.0]]);
+        assert_eq!((spline_degree(&s), spline_knots(&s), spline_control(&s)), (3, knots.to_vec(), control.to_vec()));
+        assert_eq!(spline_max_degree(), direct::MAX_DEGREE);
+        let uniform: Vec<f64> = (0..10).map(f64::from).collect();
+        assert_eq!(knot_span(3, &uniform, 4.0, true), Some(4));
+        assert_eq!(knot_span(3, &uniform, 4.0, false), Some(3));
+        assert_eq!(basis_functions(3, &uniform, 4.0, true), direct::basis_functions(3, &uniform, 4.0, true));
+        let (a, b) = spline_split(&s, 0.5).unwrap();
+        assert_eq!(spline_bezier_pieces(&a).unwrap().len(), 1);
+        assert_eq!(spline_point(&b, 0.75, true).unwrap(), spline_point(&s, 0.75, true).unwrap());
+        assert!(spline_distance_bound(&s, &s).unwrap() < 1e-9);
+        assert_eq!(spline_degree(&spline_degree_reduced(&s).unwrap()), 2);
+        assert_eq!(spline_degree(&spline_clamped(&s, [0.0, 1.0]).unwrap()), 3);
+        assert_eq!(spline(3, &knots, &[]).unwrap_err().0, direct::spline(3, &knots, &[]).unwrap_err().to_string());
     }
 }

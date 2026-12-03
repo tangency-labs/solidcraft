@@ -118,6 +118,7 @@ use crate::blend::fillet_executive::session::FilletSession;
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_removal::ring::RingFilletRemoval;
 use crate::blend::fillet_removal::FilletRemoval;
+use crate::blend::fillet_section::station::as_b_spline;
 use crate::blend::fillet_solver::p1::FilletSolverType;
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use crate::blend::identify_fillet::{identify_fillet, IdentifyFilletOptions};
@@ -136,12 +137,16 @@ use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::geom::Rectangle;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::nurbs::srf_tool::p1::extract_patch;
 use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::local_operation_simple;
 use crate::offset::offset_geometry_creation::{FaceOffsetBrep, OffsetGeometryCreation};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::offset_definition::sheet_bound;
+use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -1026,6 +1031,12 @@ impl FaceOffsetBrep<MoveHandle> for MoveBrep<'_> {
 /// from, and a face the move grew (a cap growing along a cone, two adjacent walls each
 /// extended to meet the other) reaches past that extent, where a drop onto the bounded
 /// form stops at its edge and finds the face off a surface it lies on.
+///
+/// (not upstream) A target that is an implicit offset surface (`S + d n` of a B-spline or an
+/// extrusion) is bounded the same way, to the extent of the face it was offset from, and the
+/// face moved onto it reaches past that extent where the move grew it. Such a target is not
+/// measured by drops: the face lies on it when its net is proved within `tol` of the target
+/// wherever the target exists ([`lies_on_offset`]), a certificate at every parameter.
 fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> Result<bool> {
     let Some(s) = crate::topology::face::p2::surface(b, f)? else {
         return Ok(false);
@@ -1046,6 +1057,12 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
             }
             continue;
         }
+        if let SurfaceKind::OffsetSurface(offset) = t.kind() {
+            if lies_on_offset(k, s, offset, tol)? {
+                return Ok(true);
+            }
+            continue;
+        }
         let t_domain = t.natural_uv_domain_with_nurb(k)?;
         let mut all = true;
         for &p in &points {
@@ -1060,6 +1077,183 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
         }
     }
     Ok(false)
+}
+
+/// Whether the surface `s` is proved to lie on the implicit offset surface `target`, the
+/// offset of its base `S` by `d`, wherever `target` exists: `s` is the net of an offset sheet
+/// of the same distance (its kept [`OffsetDefinition`](crate::surface::offset_definition::OffsetDefinition),
+/// the record of how it was built), and over the box the two natural domains share the net
+/// is within `tol` of `S + d n` at every parameter, in `S`'s parameters
+/// ([`sheet_bound`], the certificate a sheet's stored bound is proved with: Elber and
+/// Cohen's bound on every Bezier patch of the net, on the side `d` names; an uncertified
+/// patch gives an infinite bound). The net of a face moved onto
+/// `target` stands on `S`'s exact extension, which keeps `S`'s parameters, so its part over
+/// `S`'s own domain ([`extract_patch`]) is a net of `target` itself; what it has past that
+/// domain is the continuation the local operation built, where `target` does not exist.
+/// Nothing is sampled. What is proved is where the net lies, the surface the body stores:
+/// within `tol` of `target`. The definition the net keeps is within its own stored bound
+/// of the net, so within `tol` plus that bound of `target`; it is not shown to be
+/// `target`'s base continued, which a decision to a tolerance does not need (a plane is
+/// taken for its target the same way, by its distance). A surface that is no such net, whose domain does not meet `S`'s in
+/// a box, or whose patches do not refine `S`'s there (each breakpoint of `S` inside the box
+/// one of the net's, as a net certified on `S` has them) is not on `target`.
+///
+/// # Errors
+///
+/// Those of the NURBS forms, of the extraction and of [`sheet_bound`] (a normal of `S`
+/// that vanishes, a cancel).
+fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> Result<bool> {
+    let d = target.offset_distance();
+    // the record of the construction: the net of an offset by this distance
+    if s.offset_definition()
+        .is_none_or(|definition| definition.distance().to_bits() != d.to_bits())
+    {
+        return Ok(false);
+    }
+    let (Some(base), Some(form)) = (as_b_spline(k, target.base_surface())?, as_b_spline(k, s)?)
+    else {
+        return Ok(false);
+    };
+    let Some(base) = base.gw_nurb() else {
+        return Ok(false);
+    };
+    let Some(net) = form.gw_nurb() else {
+        return Ok(false);
+    };
+    // the box the two share, in the base's parameters
+    let ends = |knots: &[f64]| Some((*knots.first()?, *knots.last()?));
+    let shared = |a: &[f64], b: &[f64]| {
+        let ((a0, a1), (b0, b1)) = (ends(a)?, ends(b)?);
+        let (lo, hi) = (a0.max(b0), a1.min(b1));
+        (lo < hi).then_some((lo, hi))
+    };
+    let (Some((ul, ur)), Some((vb, vt))) = (
+        shared(base.u_knots(), net.u_knots()),
+        shared(base.v_knots(), net.v_knots()),
+    ) else {
+        return Ok(false);
+    };
+    // each breakpoint of the base inside the box is a knot of the net
+    let refines = |base: &[f64], net: &[f64], lo: f64, hi: f64| {
+        base.iter()
+            .filter(|&&x| x > lo && x < hi)
+            .all(|x| net.contains(x))
+    };
+    if !refines(base.u_knots(), net.u_knots(), ul, ur)
+        || !refines(base.v_knots(), net.v_knots(), vb, vt)
+    {
+        return Ok(false);
+    }
+    // (the certificate is of bicubic polynomial nets, as every certified sheet's is)
+    if net.is_rational() || net.degrees() != (3, 3) {
+        return Ok(false);
+    }
+    let part = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(
+        extract_patch(net, Rectangle { ul, ur, vb, vt })?,
+        false,
+    );
+    Ok(sheet_bound(k, target.base_surface(), &part, d)? <= tol)
+}
+
+/// (not in the fork, #18252) The features the move of `faces` onto `surfaces` passes whole,
+/// each a set of faces that stay, joined through their edges, one of them sharing an edge with
+/// a moved face, every one of them past that face's new surface on the side away from the
+/// material: its tight box, grown by `tol`, proved there ([`reach::beyond_surface`], read
+/// from the moved face's outward normal at the middle of its parameters). Such a feature (a
+/// notch through the rim of a side drafted to lean in past it) lies wholly in what the move
+/// takes away, so the right body is the move made without it. Its vertex with the moved face
+/// and the face beside it has no image (the moved surface and its wall share no point there),
+/// which the local operation refuses (`OffsetFailure::SideMissesFace`). Faces of a surface the
+/// proof does not cover (a net, a torus), or a feature only partly past the surface, are not
+/// taken.
+///
+/// # Errors
+///
+/// Those of the topology walk, the boxes, the normals and the proof.
+fn passed_features(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    surfaces: &[Surface],
+    tol: f64,
+) -> Result<Vec<Vec<FaceId>>> {
+    use crate::offset::offset_executive::reach;
+    let all = crate::topology::brep::p1::faces(b, None)?;
+    let mut found: Vec<Vec<FaceId>> = Vec::new();
+    for (&moved, surface) in faces.iter().zip(surfaces) {
+        let Some((at, outward)) = outward_normal(k, b, moved)? else {
+            continue;
+        };
+        let mut beyond = Vec::new();
+        for &f in &all {
+            if faces.contains(&f) || found.iter().any(|c| c.contains(&f)) {
+                continue;
+            }
+            let extent = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
+            if reach::beyond_surface(k, surface, at, outward, &extent, tol)? {
+                beyond.push(f);
+            }
+        }
+        // joined through their edges, from those beside the moved face
+        let mut seen: Vec<FaceId> = Vec::new();
+        for &start in &beyond {
+            if seen.contains(&start) || !neighbours(b, start)?.contains(&moved) {
+                continue;
+            }
+            let mut feature = vec![start];
+            seen.push(start);
+            let mut next = 0;
+            while let Some(&f) = feature.get(next) {
+                next += 1;
+                for g in neighbours(b, f)? {
+                    if beyond.contains(&g) && !seen.contains(&g) {
+                        seen.push(g);
+                        feature.push(g);
+                    }
+                }
+            }
+            found.push(feature);
+        }
+    }
+    Ok(found)
+}
+
+/// The faces of `b` that share an edge with face `f` (not `f`).
+fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
+    let mut out = Vec::new();
+    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        for g in edge::faces(b, e, None)? {
+            if g != f && !out.contains(&g) {
+                out.push(g);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A point of face `f`'s surface, at the middle of the face's parameters, and the face's
+/// outward normal there: its surface's normal, turned with the face's use on the outside of
+/// the body; `None` without such a use or a normal.
+fn outward_normal(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Result<Option<(crate::math::Vec3, crate::math::Vec3)>> {
+    let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let uv = b.face(f)?.uv_domain.evaluate(0.5, 0.5);
+    let at = surface.evaluate_point(k, uv)?;
+    let normal = match surface.evaluate_normal(k, uv, Side::Left, Side::Left) {
+        Ok(n) => n,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let same = b.faceuse(fu)?.orientation == OrientType::Same;
+    Ok(Some((at, if same { normal } else { normal * -1.0 })))
 }
 
 /// The faces marked [`MARK_MOVED`].
@@ -1933,9 +2127,28 @@ impl OffsetFacesExecutive {
             .with_status(SM_ERR_INVALID_INPUT)
             .into_error());
         }
+        let tol = b.tolerance();
+        // (not in the fork, #18252) a feature the move passes whole (a notch through a drafted
+        // side's rim, past which the side leans in): off first, for good
+        let passed = passed_features(k, b, faces, &surfaces, tol)?;
+        if let Some(feature) = passed.first() {
+            let tried = b.with_rollback(
+                |b| self.move_onto_past(k, b, faces, &surfaces, feature),
+                Result::is_ok,
+            );
+            match tried {
+                Ok(()) => return Ok(()),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // not taken off, or the move without it failed: the move as before
+                Err(_) => {
+                    self.refusal = OffsetFacesRefusal::None;
+                    self.reason.clear();
+                    self.followed = 0;
+                }
+            }
+        }
         // (not in the fork, #24990) features standing on a plane that stays, across a blend
         // that follows: off first, and back on after where they were
-        let tol = b.tolerance();
         let features = self.standing_features(k, b, faces, tol, StandsOn::Stays)?;
         // (not in the fork, #25310) and those on such a plane that the blend, put back
         // beside the moved face, will reach: off too, unless taking them off or putting
@@ -1980,6 +2193,90 @@ impl OffsetFacesExecutive {
         b.set_editing_enabled(editing);
         b.refresh_cached_topology();
         r
+    }
+
+    /// [`Self::move_onto`] with `feature`, which the move passes whole
+    /// ([`passed_features`]), taken off first and left off: its faces defeatured, the void
+    /// filled by its neighbours run on across it ([`RebuildBrepType::ExtendSurface`]), the
+    /// patches run into the faces they continue ([`remove_patch_rims`]), and the move made
+    /// on what is left, the moved faces found again by their marks. Each pass takes a
+    /// feature's faces out, so the faces left are fewer each time.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for a feature that does not come
+    /// off, or leaves no fewer faces; a defect for a moved face that names no surface; those
+    /// of the move.
+    fn move_onto_past(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: &[Surface],
+        feature: &[FaceId],
+    ) -> Result<()> {
+        for (i, &f) in faces.iter().enumerate() {
+            FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_MOVED)?;
+            FollowedBlendMark::add(b, Some(EntityRef::Face(f)), onto_code(i))?;
+        }
+        let before = crate::topology::brep::p1::faces(b, None)?;
+        let editing = b.editing_enabled();
+        b.set_editing_enabled(true);
+        let made = defeature_and_rebuild(
+            k,
+            b,
+            feature,
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::PlanarCap,
+        );
+        let taken = match made {
+            Ok(Some(_)) => {
+                b.refresh_cached_topology();
+                let (patches, supports): (Vec<FaceId>, Vec<FaceId>) =
+                    crate::topology::brep::p1::faces(b, None)?
+                        .into_iter()
+                        .partition(|f| !before.contains(f) || feature.contains(f));
+                let rims = remove_patch_rims(k, b, &supports, &patches);
+                b.refresh_cached_topology();
+                rims.map(|()| true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        };
+        b.set_editing_enabled(editing);
+        let left = crate::topology::brep::p1::faces(b, None)?;
+        match taken {
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(true) if left.len() < before.len() => {}
+            r => {
+                return Err(self.refuse_after(
+                    OffsetFacesRefusal::Unsupported,
+                    "a feature the move passes whole could not be taken off",
+                    None,
+                    r.err(),
+                ));
+            }
+        }
+        // the moved faces again, each with its surface
+        let mut moved = Vec::new();
+        let mut onto = Vec::new();
+        for f in left {
+            let e = Some(EntityRef::Face(f));
+            if !FollowedBlendMark::has(b, e, MARK_MOVED) {
+                continue;
+            }
+            let surface = surfaces
+                .iter()
+                .enumerate()
+                .find(|(i, _)| FollowedBlendMark::has(b, e, onto_code(*i)))
+                .map(|(_, s)| s.clone())
+                .ok_or_else(|| defect(MOVED_FACE_WITHOUT_SURFACE, SM_ERR))?;
+            moved.push(f);
+            onto.push(surface);
+        }
+        FollowedBlendMark::remove_from_topology(b)?;
+        b.refresh_cached_topology();
+        self.move_onto(k, b, &moved, onto)
     }
 
     /// [`Self::move_onto`] with `features` taken off first and put back after
@@ -3044,6 +3341,77 @@ mod tests {
     }
 
     /// The volume at the integration tolerance 1e-9.
+    /// #9347: `lies_on_offset` is a proof over the whole shared box, not agreement at
+    /// samples. The base is the parabola (-10, 0), (0, 10), (10, 0) extruded 20 along z,
+    /// its offset by 1 the target, and `G` that offset's certified net within 1e-6: `G` lies
+    /// on the target. `H` is `G` moved along y by f(u) = u (u - 1/2) (u - 1), a cubic in u
+    /// alone, added to the net by its polar form at each control point's three knots a, b
+    /// and c (their product, less half the sum of their products in pairs, plus a sixth of
+    /// their sum), so `H` is `G` moved by (0, f(u), 0) exactly. f vanishes at u = 0, 1/2 and 1, the parameters of the nine points of a
+    /// 3 x 3 grid over the domain, so `H` meets the target there as `G` does; between them
+    /// it is up to |f| = 0.048 away (at u = 1/2 -+ sqrt(3) / 6), and is not on the target.
+    #[test]
+    fn a_net_that_meets_an_offset_at_nine_points_only_is_not_on_it() {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::offset::construction::sheets::certified_offset;
+        use crate::surface::offset_definition::certified_sheet_surface;
+        use crate::surface::offset_surface::SS_UNKNOWN;
+        let k = Kernel::default();
+        let (d, tol) = (1.0, 1e-6);
+        let net = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)]
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 20.0, NOW)])
+            .collect();
+        let base = Nurb::new(
+            net,
+            2,
+            1,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![0., 0., 1., 1.],
+        )
+        .unwrap();
+        let base_surface = || Surface::from(BSplineSurface::from_nurb(base.clone(), false));
+        let target = OffsetSurface::new(&k, d, base_surface(), true, SS_UNKNOWN).unwrap();
+        let made = certified_offset(&k, &base, d, tol).unwrap();
+        let sheet = |g: Nurb| certified_sheet_surface(g, base_surface(), d, made.bound).unwrap();
+        let g = sheet(made.surface.clone());
+        assert!(lies_on_offset(&k, &g, &target, tol).unwrap());
+
+        let mut moved = made.surface.clone();
+        let knots = moved.u_knots().to_vec();
+        let (rows, columns, _, _) = moved.array_sizes();
+        for i in 0..rows {
+            let (a, b, c) = (knots[i + 1], knots[i + 2], knots[i + 3]);
+            let polar = a * b * c - 0.5 * (a * b + b * c + c * a) + (a + b + c) / 6.0;
+            for j in 0..columns {
+                moved.cpt_mut(i, j).unwrap().y += polar;
+            }
+        }
+        let h = sheet(moved);
+        let target = Surface::from(target);
+        let mut farthest: f64 = 0.0;
+        for i in 0..=12u32 {
+            for j in 0..3u32 {
+                let uv = crate::math::Point2::new(f64::from(i) / 12.0, f64::from(j) / 2.0);
+                let apart = h
+                    .evaluate_point(&k, uv)
+                    .unwrap()
+                    .distance(target.evaluate_point(&k, uv).unwrap());
+                if i % 6 == 0 {
+                    assert!(apart <= tol, "{uv:?}: {apart}");
+                }
+                farthest = farthest.max(apart);
+            }
+        }
+        assert!(farthest > 0.04, "{farthest}");
+        let SurfaceKind::OffsetSurface(offset) = target.kind() else {
+            panic!("the target is an offset surface");
+        };
+        assert!(!lies_on_offset(&k, &h, offset, tol).unwrap());
+    }
+
     fn volume(k: &Kernel, b: &mut Brep) -> f64 {
         let store = AttributeStore::default();
         let attrs = crate::mass::integrator::properties::PropertyAttributes {
