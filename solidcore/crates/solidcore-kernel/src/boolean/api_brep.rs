@@ -316,8 +316,13 @@ fn copy_pairs(
 /// - Two B-splines (no other kind: their evaluation is their NURB's), each interval inside its
 ///   NURB's domain: [`certified_hausdorff`](crate::nurbs::crv_deviation::certified_hausdorff)
 ///   of the NURBs over the two intervals, which need not be equal (two edges computed apart
-///   end at parameters that differ in the last bits, #11652). Rational and 2D NURBs, and
-///   intervals that share no more than a point, have no bound.
+///   end at parameters that differ in the last bits, #11652). Intervals that share no more
+///   than a point (two edges along one curve written over unrelated parameter ranges) are
+///   bounded by [`certified_chain_hausdorff`](crate::nurbs::crv_deviation::certified_chain_hausdorff)
+///   instead, whatever the parameterisations; 2D NURBs have no bound. A rational NURB (positive weights) is bounded
+///   through its non-rational twin, the bound grown by how far the two are apart
+///   ([`unweighted`](crate::nurbs::crv_deviation::unweighted)): a STEP part's straight edge
+///   written as a rational spline with weights a hair off 1 lies along a line edge beside it.
 /// - An ellipse and a B-spline or another ellipse (#21801): their NURBs (the ellipse's rational
 ///   quadratic one) over the two intervals, bounded through the circle of the (first)
 ///   ellipse's center, axes and X radius
@@ -329,7 +334,8 @@ fn copy_pairs(
 ///   with its coordinates' error bound, as for two lines) against the B-spline's NURB over its
 ///   interval ([`certified_segment_hausdorff`](crate::nurbs::crv_deviation::certified_segment_hausdorff)),
 ///   whatever their parameterisations: a line edge and a curve an intersection computed
-///   along it run at different speeds. A rational or 2D NURB has no bound.
+///   along it run at different speeds. A rational NURB is bounded through its non-rational
+///   twin, as for two B-splines; a 2D NURB has no bound.
 /// - Every other pair: no bound.
 pub(crate) fn coincidence_bound(
     a: &crate::curve::curve::p2::Curve,
@@ -338,7 +344,7 @@ pub(crate) fn coincidence_bound(
     ib: &crate::geom::extent1d::Extent1d,
 ) -> Option<f64> {
     use crate::curve::curve::p2::CurveKind;
-    use crate::nurbs::crv_deviation::{certified_hausdorff, norm_up};
+    use crate::nurbs::crv_deviation::{certified_chain_hausdorff, certified_hausdorff, norm_up};
     use crate::nurbs::math::gamma;
 
     match (a.kind(), b.kind()) {
@@ -354,8 +360,13 @@ pub(crate) fn coincidence_bound(
             bound.is_finite().then_some(bound)
         }
         (CurveKind::BSpline(ca), CurveKind::BSpline(cb)) => {
-            let (na, nb) = (ca.nurb_ref().ok()?, cb.nurb_ref().ok()?);
-            certified_hausdorff(na, [ia.min(), ia.max()], nb, [ib.min(), ib.max()]).ok()
+            let ((na, da), (nb, db)) = (plain_nurb(ca)?, plain_nurb(cb)?);
+            let (ra, rb) = ([ia.min(), ia.max()], [ib.min(), ib.max()]);
+            let h = match certified_hausdorff(&na, ra, &nb, rb) {
+                Ok(h) => h,
+                Err(_) => certified_chain_hausdorff(&na, ra, &nb, rb).ok()?,
+            };
+            grown(h, da + db)
         }
         (CurveKind::Line(la), CurveKind::BSpline(cb)) => line_and_spline(la, ia, cb, ib),
         (CurveKind::BSpline(ca), CurveKind::Line(lb)) => line_and_spline(lb, ib, ca, ia),
@@ -378,8 +389,29 @@ fn line_and_spline(
 ) -> Option<f64> {
     use crate::nurbs::crv_deviation::certified_segment_hausdorff;
     let [(a0, e0), (a1, e1)] = l.segment_over(il)?;
-    let nb = b.nurb_ref().ok()?;
-    certified_segment_hausdorff([a0, a1], e0.max(e1), nb, [ib.min(), ib.max()]).ok()
+    let (nb, db) = plain_nurb(b)?;
+    let h = certified_segment_hausdorff([a0, a1], e0.max(e1), &nb, [ib.min(), ib.max()]).ok()?;
+    grown(h, db)
+}
+
+/// `b`'s NURB as [`coincidence_bound`] takes it: itself for a non-rational one, and for a
+/// rational one its non-rational twin with the bound of how far the two are apart at any
+/// parameter ([`unweighted`](crate::nurbs::crv_deviation::unweighted)), which a bound through
+/// the twin grows by. `None` for a NURB the twin refuses (2D, a weight not positive).
+fn plain_nurb(
+    b: &crate::nurbs::b_spline_curve::BSplineCurve,
+) -> Option<(crate::nurbs::crv_basic::Curve, f64)> {
+    crate::nurbs::crv_deviation::unweighted(b.nurb_ref().ok()?).ok()
+}
+
+/// The bound `h` through the non-rational twins grown by their distance `d` from the edges'
+/// own curves, rounded up; `None` past the largest number.
+fn grown(h: f64, d: f64) -> Option<f64> {
+    if d == 0.0 {
+        return Some(h);
+    }
+    let bound = (h + d) * (1.0 + crate::nurbs::math::gamma(1));
+    bound.is_finite().then_some(bound)
 }
 
 /// [`coincidence_bound`] of the NURBs `a` over `ia` and `b` over `ib` through the circle of
@@ -2087,6 +2119,26 @@ mod tests {
         let to_mid = segment([0.0; 3], [mid.x, mid.y, mid.z]);
         let d = coincidence_bound(&to_mid, &ivl, &along, &first).unwrap();
         assert!(d <= 1e-12, "{d}");
+    }
+
+    /// A STEP part's two edges along one curve, written over unrelated parameter ranges (as
+    /// in an imported drip tray: `[2.66, 2.96]` against `[0, 0.5]`) and 1e-4 apart: pairing
+    /// equal parameters has no bound for them, so the bound comes from the chain of segments,
+    /// within a few percent of the gap, either way round.
+    #[test]
+    fn two_cubics_along_one_curve_over_unrelated_ranges_have_a_bound() {
+        let h = 1e-4;
+        let bow = [[0.0; 3], [1.0, 0.3, 0.0], [2.0, 0.3, 0.0], [3.0, 0.0, 0.0]];
+        let lifted = bow.map(|[x, y, z]| [x, y, z + h]);
+        let a = cubic(&bow, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+        let (lo, hi) = (2.656, 2.957);
+        let b = cubic(&lifted, vec![lo, lo, lo, lo, hi, hi, hi, hi]);
+        let ia = crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0);
+        let ib = crate::geom::extent1d::Extent1d::from_min_max(lo, hi);
+        for (x, ix, y, iy) in [(&a, &ia, &b, &ib), (&b, &ib, &a, &ia)] {
+            let d = coincidence_bound(x, ix, y, iy).unwrap();
+            assert!((h..=1.05 * h).contains(&d), "{d}");
+        }
     }
 
     /// #11652: two edges at one place in the boolean of an imported body with the half-space box

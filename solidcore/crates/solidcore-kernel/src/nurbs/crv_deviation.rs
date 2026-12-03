@@ -12,7 +12,10 @@
 //! | [`SpanDistance`]               | none     |
 //! | [`certified_hausdorff`]        | none     |
 //! | [`certified_segment_hausdorff`] | none    |
+//! | [`certified_chain_hausdorff`]  | none     |
+//! | [`CHAIN_PIECES`]               | none     |
 //! | [`interpolation_bound`]        | none     |
+//! | [`unweighted`]                 | none     |
 //!
 //! [`certified_distance_by_span`] gives one bound per common span of the two curves (the
 //! union of their breakpoints), so a caller can tell where they are far apart, for one where
@@ -53,7 +56,7 @@
 //! lost to underflow.
 //!
 //! Deviations: none (no upstream counterpart). Non-rational 3D curves only, of degree 1 to
-//! [`MAX_DEGREE`]; their knot vectors clamped, on one domain for [`certified_distance`] and
+//! [`MAX_DEGREE`] (a rational curve is bounded through its non-rational twin, [`unweighted`]); their knot vectors clamped, on one domain for [`certified_distance`] and
 //! [`certified_distance_by_span`].
 
 use crate::error::query::QueryFailure;
@@ -68,7 +71,9 @@ const OP_BY_SPAN: &str = "nurbs::crv_deviation::certified_distance_by_span";
 const OP_FLOOR: &str = "nurbs::crv_deviation::certified_distance_floor";
 const OP_HAUSDORFF: &str = "nurbs::crv_deviation::certified_hausdorff";
 const OP_SEGMENT: &str = "nurbs::crv_deviation::certified_segment_hausdorff";
+const OP_CHAIN: &str = "nurbs::crv_deviation::certified_chain_hausdorff";
 const OP_FIT: &str = "nurbs::crv_deviation::interpolation_bound";
+const OP_UNWEIGHTED: &str = "nurbs::crv_deviation::unweighted";
 
 /// A bound `d` with `|c(u_k) - q_k| <= d` for every point `q_k` of `points` and its
 /// parameter `u_k` of `params`, every rounding of computing it included (module docs): how
@@ -378,9 +383,12 @@ pub fn certified_hausdorff(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2]) -> 
 /// so that each lies within `e` of its end. Projected onto the segment's line, `b` sweeps a
 /// connected range that holds both ends' projections, so a point `q` of the segment within
 /// that range is the projection of a point of `b`, which lies within `d1` of the line and
-/// so of `q`; a point of the segment outside that range lies between an end of the segment
-/// and the projection of the end of `b` paired with it, within `e` of it (a projection moves
-/// no point farther), and so within `e + d1` of that end of `b`. Hence `d = d1 + e`.
+/// so of `q`; a point of the segment outside that range lies between an end `a` of the
+/// segment and the projection `p` of the end `x` of `b` paired with it. The distance from
+/// `x` to a point of the segment `[a, p]` is convex, so at most its larger value at the two
+/// ends: `|a - x| <= e`, and `|p - x|`, `x`'s distance from the line, at most `d1` (`x` is a
+/// point of `b`). Hence `d = max(d1, e)`: an edge beside a line edge at its tolerance, ends
+/// included, is bounded by that gap once, not twice.
 ///
 /// Both are moved into the segment's frame (minus its first end; each moved coordinate
 /// rounds once). The pieces' coordinates carry the error of [`certified_hausdorff`]'s, the
@@ -462,14 +470,227 @@ pub fn certified_segment_hausdorff(
     let across = dist(first, end)?.max(dist(last, zero)?);
     let e = along.min(across);
     // each coordinate error moves a point by at most sqrt(3) of it, under 2, and enters `d1`
-    // and `e` once each; a point `t end` formed with rounding is within 2 γ_1 size of the
-    // segment
+    // and `e` once each (counted twice, as for their sum); a point `t end` formed with
+    // rounding is within 2 γ_1 size of the segment
     let err = 4.0 * (seg_err + eb + moved) + 2.0 * gamma(1) * size;
-    let bound = (d1 + e + err) * (1.0 + gamma(4));
+    let bound = (d1.max(e) + err) * (1.0 + gamma(4));
     if !bound.is_finite() {
         return Err(overflow());
     }
     Ok(bound)
+}
+
+/// A bound `d` of the Hausdorff distance between the B-spline `a` over `ia` and the B-spline
+/// `b` over `ib`, every rounding of computing it included, whatever the two
+/// parameterisations: two edges along one curve written by different systems run over
+/// unrelated parameter ranges (one over `[2.66, 2.96]`, the other over `[0, 0.5]`), which
+/// [`certified_hausdorff`], pairing equal parameters, has no use for.
+///
+/// `ia` is cut at `t_0 < … < t_n` and `ib` at `s_0, …, s_n`, both in order from the ends
+/// paired with each other (`b`'s reversed when its start lies nearer `a`'s end), each `s_k`
+/// found by projecting `a(t_k)` onto `b`. The pieces `σ_k = a[t_k, t_(k+1)]` cover `a` over
+/// `ia`, the pieces `τ_k = b[s_k, s_(k+1)]` cover `b` over `ib`, and the Hausdorff distance of
+/// two unions is at most the largest of the pieces' pairwise ones. For each pair, with `S_k`
+/// the segment between the computed points `a(t_k)` and `a(t_(k+1))` (any segment: the cuts
+/// and the projections need not be exact, only in order), `H(σ_k, τ_k) <= H(σ_k, S_k) +
+/// H(S_k, τ_k)`, each bounded by [`certified_segment_hausdorff`] with no error on the
+/// segment's ends. The first term is how far `a` bends away from its chord, which falls
+/// with the square of the piece's length; the second is the gap between the curves and
+/// `b`'s own bend. A pair whose first term is more than a 64th of its second is cut in two
+/// again, breadth first, up to [`CHAIN_PIECES`] pairs, so the bound comes close to the gap
+/// itself.
+///
+/// # Errors
+///
+/// `InvalidInput` for a rational, 2D or unclamped curve, numbers not finite, or an interval
+/// reversed, of no length or not inside its curve's domain, and for curves whose first cuts
+/// project out of order (a projection later is only not used: its pair is kept whole);
+/// `BoundOverflows` for a bound past the largest number; those of the evaluation.
+pub fn certified_chain_hausdorff(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2]) -> Result<f64> {
+    const FIRST: u32 = 8;
+    let op = OP_CHAIN;
+    check(a, op)?;
+    check(b, op)?;
+    let inside = |c: &Curve, [lo, hi]: [f64; 2]| {
+        lo.is_finite()
+            && hi.is_finite()
+            && lo < hi
+            && c.knots().first().is_some_and(|&k| k <= lo)
+            && c.knots().last().is_some_and(|&k| hi <= k)
+    };
+    if !(inside(a, ia) && inside(b, ib)) {
+        return Err(SolidError::invalid_input(
+            op,
+            "an interval of no length or not inside its curve's domain",
+        ));
+    }
+    let at = |c: &Curve, u: f64| -> Result<Vec3> {
+        c.derivs(u, Side::Left, 0)?
+            .first()
+            .copied()
+            .ok_or_else(|| SolidError::query(op, QueryFailure::Defect { why: "the curve's evaluation of order 0 returned no point, though an evaluation that succeeds returns the point it is asked for" }))
+    };
+    let far = |p: Vec3, q: Vec3| (p - q).length();
+    let (a0, a1) = (at(a, ia[0])?, at(a, ia[1])?);
+    let (b0, b1) = (at(b, ib[0])?, at(b, ib[1])?);
+    // `b`'s parameters in the order paired with `a`'s
+    let reversed = far(a0, b1) + far(a1, b0) < far(a0, b0) + far(a1, b1);
+    let (s_first, s_last) = if reversed {
+        (ib[1], ib[0])
+    } else {
+        (ib[0], ib[1])
+    };
+    // `x` strictly between `lo` and `hi` in `b`'s paired order
+    let between = |lo: f64, x: f64, hi: f64| {
+        if reversed {
+            hi < x && x < lo
+        } else {
+            lo < x && x < hi
+        }
+    };
+    // `b`'s parameter of the point nearest `p`, from `guess`; `None` when the projection fails
+    // or lands outside `(lo, hi)`
+    let project = |p: Vec3, guess: f64, lo: f64, hi: f64| -> Option<f64> {
+        let found = b.closest_pt_search(p, guess, 1e-14, 1e-14, 50).ok()?;
+        let (u, _) = found.best?;
+        (u.is_finite() && between(lo, u, hi)).then_some(u)
+    };
+    // the bound of one pair and its two terms
+    let pair = |t: [f64; 2], s: [f64; 2]| -> Result<(f64, f64)> {
+        let seg = [at(a, t[0])?, at(a, t[1])?];
+        let bend = certified_segment_hausdorff(seg, 0.0, a, t)?;
+        let gap = certified_segment_hausdorff(seg, 0.0, b, [s[0].min(s[1]), s[0].max(s[1])])?;
+        Ok((bend, gap))
+    };
+    // the first cuts: `ia` in eight, each projected from the paired place along `b`
+    let mut ts = Vec::new();
+    let mut ss = Vec::new();
+    for k in 0..=FIRST {
+        let f = f64::from(k) / f64::from(FIRST);
+        let t = if k == FIRST {
+            ia[1]
+        } else {
+            ia[0] + (ia[1] - ia[0]) * f
+        };
+        let s = if k == 0 {
+            s_first
+        } else if k == FIRST {
+            s_last
+        } else {
+            let guess = s_first + (s_last - s_first) * f;
+            let prev = ss.last().copied().unwrap_or(s_first);
+            project(at(a, t)?, guess, prev, s_last).ok_or_else(|| {
+                SolidError::invalid_input(
+                    op,
+                    "a point of the first curve projects out of order onto the second",
+                )
+            })?
+        };
+        if ts.last().is_some_and(|&p: &f64| p >= t) {
+            return Err(SolidError::invalid_input(
+                op,
+                "an interval too short to cut",
+            ));
+        }
+        ts.push(t);
+        ss.push(s);
+    }
+    // breadth first, so the cap leaves the pieces of one size, not one place cut fine
+    let mut work: std::collections::VecDeque<([f64; 2], [f64; 2])> = ts
+        .windows(2)
+        .zip(ss.windows(2))
+        .filter_map(|(t, s)| Some(([*t.first()?, *t.get(1)?], [*s.first()?, *s.get(1)?])))
+        .collect();
+    let mut pairs = work.len();
+    let mut largest = 0.0_f64;
+    while let Some((t, s)) = work.pop_front() {
+        let (bend, gap) = pair(t, s)?;
+        let mid_t = 0.5 * (t[0] + t[1]);
+        let cut = if bend * 64.0 > gap && pairs < CHAIN_PIECES && t[0] < mid_t && mid_t < t[1] {
+            project(at(a, mid_t)?, 0.5 * (s[0] + s[1]), s[0], s[1])
+        } else {
+            None
+        };
+        match cut {
+            Some(mid_s) => {
+                work.push_back(([t[0], mid_t], [s[0], mid_s]));
+                work.push_back(([mid_t, t[1]], [mid_s, s[1]]));
+                pairs += 1;
+            }
+            None => largest = largest.max((bend + gap) * (1.0 + gamma(1))),
+        }
+    }
+    if !largest.is_finite() {
+        return Err(SolidError::query(op, QueryFailure::BoundOverflows));
+    }
+    Ok(largest)
+}
+
+/// The most piece pairs [`certified_chain_hausdorff`] cuts two curves into.
+pub const CHAIN_PIECES: usize = 512;
+
+/// The non-rational curve `c0` with `c`'s knots and its control points' Euclidean points, and
+/// a bound `d` such that `c` at every parameter of its domain is within `d` of `c0` at the
+/// same parameter, every rounding of computing it included: `c` itself and `0` for a
+/// non-rational curve. The bounds above take non-rational curves only; a rational curve whose
+/// weights are all but equal (an exchange file's straight line written as a rational
+/// B-spline, weights `1 - 3e-11`) is bounded through `c0`, any of their bounds growing by `d`.
+///
+/// At a parameter `t` with basis functions `N_i` (not negative, summing to 1 on a clamped
+/// curve's domain), `c(t) = Σ N_i w_i P_i / W` with `W = Σ N_i w_i`, and `c0(t) = Σ N_i P_i`,
+/// so `c(t) - c0(t) = Σ N_i (w_i / W - 1) (P_i - P_0)` (the coefficients sum to 0). `W` lies
+/// between the least and the largest weight, so each `|w_i / W - 1|` is at most
+/// `ρ = (w_max - w_min) / w_min`, and the difference at most `ρ R`, `R` the largest distance of
+/// a control point from `P_0`. Each Euclidean point is formed by one division per coordinate
+/// (within `γ_1` of the largest coordinate `M`, moving it by at most `e = 2 γ_2 M`), which
+/// moves `c0` by at most `e` and `R` by at most `2 e`: `d = (ρ (R + 2 e) + e) (1 + γ_3)`, `ρ`
+/// rounded up by `γ_2`.
+///
+/// # Errors
+///
+/// `InvalidInput` for a 2D curve, numbers not finite, a weight not positive, a degree or knots
+/// that do not fit, or knots not clamped; `BoundOverflows` for a bound past the largest number.
+pub fn unweighted(c: &Curve) -> Result<(Curve, f64)> {
+    let op = OP_UNWEIGHTED;
+    let rational = c.cpts().iter().any(|p| p.w != NOW);
+    if !rational {
+        check(c, op)?;
+        return Ok((c.clone(), 0.0));
+    }
+    if !c.cpts().iter().all(|p| p.w.is_finite() && p.w > 0.0) {
+        return Err(SolidError::invalid_input(
+            op,
+            "a weight not positive or not finite",
+        ));
+    }
+    let points = c
+        .cpts()
+        .iter()
+        .map(|p| CPoint::new(p.x / p.w, p.y / p.w, p.z / p.w, NOW))
+        .collect();
+    let plain = Curve::new(points, c.degree(), c.knots().to_vec())?;
+    check(&plain, op)?;
+    let overflow = || SolidError::query(op, QueryFailure::BoundOverflows);
+    let (w_min, w_max) = c
+        .cpts()
+        .iter()
+        .fold((f64::INFINITY, 0.0_f64), |(lo, hi), p| {
+            (lo.min(p.w), hi.max(p.w))
+        });
+    let rho = (w_max - w_min) / w_min * (1.0 + gamma(2));
+    let Some(&p0) = plain.cpts().first() else {
+        return Err(SolidError::invalid_input(op, "a curve without points"));
+    };
+    let mut r = 0.0_f64;
+    for p in plain.cpts() {
+        r = r.max(norm_up(p.x - p0.x, p.y - p0.y, p.z - p0.z).ok_or_else(overflow)?);
+    }
+    let e = 2.0 * gamma(2) * largest_coordinate(&plain);
+    let bound = (rho * (r + 2.0 * e) + e) * (1.0 + gamma(3));
+    if !bound.is_finite() {
+        return Err(overflow());
+    }
+    Ok((plain, bound))
 }
 
 /// `a` and `b` in their own frame: both moved by minus `a`'s first control point, so the
@@ -969,6 +1190,102 @@ mod tests {
             certified_distance(&c, &rational),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    /// `WAVE` with the weights `w`, each point `(w x, w y, w z, w)`.
+    fn weighted(w: [f64; 6]) -> Curve {
+        let pw = WAVE
+            .iter()
+            .zip(w)
+            .map(|(&[x, y, z], w)| CPoint::new(w * x, w * y, w * z, w))
+            .collect();
+        Curve::new(pw, 3, clamped_uniform(6, 3).unwrap()).unwrap()
+    }
+
+    /// A rational curve is within `unweighted`'s bound of its non-rational twin at every
+    /// parameter, whether its weights are a hair off equal (a STEP straight edge written as a
+    /// rational spline) or far apart; a non-rational curve is its own twin at no distance,
+    /// and a weight not positive has no twin.
+    #[test]
+    fn a_rational_curve_is_within_its_bound_of_its_unweighted_twin() {
+        let c = spline(&WAVE, 3);
+        let (same, d) = unweighted(&c).unwrap();
+        assert_eq!((same, d), (c, 0.0));
+        let hair = 1.0 - 3e-11;
+        for w in [
+            [1.0, hair, hair, 1.0, hair, 1.0],
+            [1.0, 1.3, 0.7, 2.0, 1.0, 0.9],
+        ] {
+            let r = weighted(w);
+            let (plain, d) = unweighted(&r).unwrap();
+            assert!(plain.cpts().iter().all(|p| p.w == NOW));
+            let mut largest = 0.0_f64;
+            for i in 0..=400 {
+                let t = f64::from(i) / 400.0;
+                let (p, q) = (
+                    r.eval(t, Side::Left).unwrap(),
+                    plain.eval(t, Side::Left).unwrap(),
+                );
+                let gap = p.distance(q);
+                assert!(gap <= d, "at {t}: {gap} > {d}");
+                largest = largest.max(gap);
+            }
+            // a hair's spread of the weights gives a hair's bound
+            assert!(w[1] != hair || d < 1e-9, "{d} for a largest gap {largest}");
+        }
+        assert!(d_of(&weighted([1.0, 1.0, 0.0, 1.0, 1.0, 1.0])).is_err());
+        assert!(d_of(&weighted([1.0, 1.0, -1.0, 1.0, 1.0, 1.0])).is_err());
+    }
+
+    /// Two edges along one curve written over unrelated parameter ranges, one lifted by `h`
+    /// off the other's plane (their Hausdorff distance is `h`): the pairing of equal parameters
+    /// has no bound for them, the chain's is `h` and a little bend, either way round and with
+    /// one reversed. An edge running along half the other is as far as the other's far end;
+    /// numbers not finite and intervals outside the domain are refused.
+    #[test]
+    fn edges_along_one_curve_over_unrelated_ranges_are_bounded_by_their_gap() {
+        let h = 1e-4;
+        let bow = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.3, 0.0],
+            [2.0, 0.3, 0.0],
+            [3.0, 0.0, 0.0],
+        ];
+        let a = spline(&bow, 3);
+        let over = |points: &[[f64; 3]], lo: f64, hi: f64| {
+            let pw = points
+                .iter()
+                .map(|&[x, y, z]| CPoint::from_point(Vec3::new(x, y, z + h)))
+                .collect();
+            let knots = [lo, lo, lo, lo, hi, hi, hi, hi].to_vec();
+            Curve::new(pw, 3, knots).unwrap()
+        };
+        let b = over(&bow, 2.656, 2.957);
+        let mut back = bow;
+        back.reverse();
+        let r = over(&back, 2.656, 2.957);
+        let (ia, ib) = ([0.0, 1.0], [2.656, 2.957]);
+        assert!(certified_hausdorff(&a, ia, &b, ib).is_err());
+        for (x, ix, y, iy) in [
+            (&a, ia, &b, ib),
+            (&b, ib, &a, ia),
+            (&a, ia, &r, ib),
+            (&r, ib, &a, ia),
+        ] {
+            let d = certified_chain_hausdorff(x, ix, y, iy).unwrap();
+            assert!((h..=1.05 * h).contains(&d), "{d}");
+        }
+        // `b` over its first half ends at (1.5, 0.225, h): `a`'s end is 1.5 and more from it,
+        // so a bound, if any (`a`'s far points project past `b`'s end: none), is no less
+        let half = certified_chain_hausdorff(&a, ia, &b, [2.656, 2.8065]);
+        assert!(half.as_ref().map_or(true, |&d| d >= 1.5), "{half:?}");
+        for bad in [[f64::NAN, 1.0], [0.0, 2.0], [0.5, 0.5], [1.0, 0.0]] {
+            assert!(certified_chain_hausdorff(&a, bad, &b, ib).is_err());
+        }
+    }
+
+    fn d_of(c: &Curve) -> Result<f64> {
+        unweighted(c).map(|(_, d)| d)
     }
 
     /// The pairs of curves the tests above compare, and pairs of other degrees and knots on
