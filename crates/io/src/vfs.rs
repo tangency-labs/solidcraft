@@ -4,6 +4,8 @@
 //! and takes what commands wrote ([`take_writes`]) to store it or hand it out as a download.
 
 use std::io::{Error, ErrorKind, Result};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
@@ -585,6 +587,15 @@ impl PathScope {
     }
 
     fn check_path(&self, path: &str, new: bool) -> Result<()> {
+        let judged = self.judge_path(path, new);
+        // A missing folder inside the scope is an answer about the disk, not a refusal.
+        if judged.as_ref().is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) {
+            note_refused_path();
+        }
+        judged
+    }
+
+    fn judge_path(&self, path: &str, new: bool) -> Result<()> {
         let refused = || {
             let roots: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| r.display().to_string()).collect();
             // A rejected folder is named by its supplied spelling and by its absolute one, so
@@ -817,6 +828,39 @@ static NETWORK: std::sync::RwLock<NetworkPolicy> = std::sync::RwLock::new(Networ
 thread_local! {
     static ONCE_HOSTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The count [`refused_paths`] reads. A worker thread that runs for a caller (the evaluation
+    /// carrier, [`ThreadContext`]) counts into the caller's.
+    static REFUSED_PATHS: std::cell::RefCell<Arc<AtomicUsize>> = std::cell::RefCell::new(Arc::default());
+}
+
+/// How many paths an agent's scope ([`PathScope`], and [`check_design_path`] while a scope is
+/// active) has refused on this thread so far, and on the worker threads it started. A caller
+/// compares the count before and after a call to tell a refused path from the call's own error.
+pub fn refused_paths() -> usize {
+    REFUSED_PATHS.with(|c| c.borrow().load(Ordering::Relaxed))
+}
+
+fn note_refused_path() {
+    REFUSED_PATHS.with(|c| c.borrow().fetch_add(1, Ordering::Relaxed));
+}
+
+/// This thread's count of refused paths, for its workers to count into.
+fn refusal_count() -> Arc<AtomicUsize> {
+    REFUSED_PATHS.with(|c| c.borrow().clone())
+}
+
+/// Run `f` with this thread's refused paths counted into `count`, a caller's.
+fn counting_into<T>(count: &Arc<AtomicUsize>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicUsize>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(own) = self.0.take() {
+                REFUSED_PATHS.with(|c| *c.borrow_mut() = own);
+            }
+        }
+    }
+    let _restore = Restore(Some(REFUSED_PATHS.with(|c| c.replace(count.clone()))));
+    f()
 }
 
 /// The hosts allowed for every design (the app's preferences).
@@ -894,6 +938,10 @@ fn design_path_error(path: &str, why: &Remote) -> Error {
 /// without a filesystem call. An agent's scope ([`check`]) applies on top.
 pub fn check_design_path(path: &str, design: Option<&str>) -> Result<()> {
     if let Some(why) = design_path_refusal(path, design) {
+        // For an agent this is a path outside what it may reach, as a refusal of its scope is.
+        if SCOPE.with(|s| s.borrow().is_some()) {
+            note_refused_path();
+        }
         return Err(design_path_error(path, &why));
     }
     check(path)
@@ -922,11 +970,16 @@ pub fn design_path_stamp(path: &str, design: Option<&str>) -> Option<(std::time:
 /// servers allowed for its action. Done once; every session and agent scope does it.
 pub fn install_checks() {
     solidcraft_doc::sketch::set_font_file_check(|p| check_design_path(&p.to_string_lossy(), None).map_err(|e| e.to_string()));
-    solidcraft_doc::worker_scope::set_carrier(|| {
-        let scope = current_scope();
-        let hosts = current_allowed_hosts();
-        std::sync::Arc::new(move |f: &mut dyn FnMut()| scoped(scope.clone(), || allowing_hosts(&hosts, &mut *f)))
-    });
+    solidcraft_doc::worker_scope::set_carrier(carry_to_worker);
+}
+
+/// This thread's scope, servers allowed for its action and count of refused paths, for a worker
+/// thread an evaluation starts.
+fn carry_to_worker() -> solidcraft_doc::worker_scope::Carried {
+    let scope = current_scope();
+    let hosts = current_allowed_hosts();
+    let refusals = refusal_count();
+    Arc::new(move |f: &mut dyn FnMut()| counting_into(&refusals, || scoped(scope.clone(), || allowing_hosts(&hosts, &mut *f))))
 }
 
 /// File system calls made on this thread through this module (tests: a refused path made none).
@@ -1048,17 +1101,21 @@ pub fn current_scope() -> Option<PathScope> {
 pub struct ThreadContext {
     scope: Option<PathScope>,
     once_hosts: Vec<String>,
+    /// The calling thread's count of refused paths ([`refused_paths`]).
+    refusals: Arc<AtomicUsize>,
 }
 
 impl ThreadContext {
     /// Capture this thread's active scope and one-action allowed network hosts.
     pub fn current() -> Self {
-        Self { scope: current_scope(), once_hosts: ONCE_HOSTS.with(|h| h.borrow().clone()) }
+        Self { scope: current_scope(), once_hosts: ONCE_HOSTS.with(|h| h.borrow().clone()), refusals: refusal_count() }
     }
 
     /// Run `f` under this captured context on the current thread.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
-        scoped(self.scope.clone(), || if self.once_hosts.is_empty() { f() } else { allowing_hosts(&self.once_hosts, f) })
+        counting_into(&self.refusals, || {
+            scoped(self.scope.clone(), || if self.once_hosts.is_empty() { f() } else { allowing_hosts(&self.once_hosts, f) })
+        })
     }
 }
 
@@ -1146,6 +1203,29 @@ pub fn read_to_string(path: &str, max: usize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A path refused on a worker thread an evaluation or a link read starts counts for the
+    /// caller, so a plugin host sees it (#25682).
+    #[test]
+    fn a_path_refused_on_a_worker_counts_for_the_caller() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = std::env::temp_dir().join("solidcraft-vfs-refused-outside.txt").to_string_lossy().into_owned();
+        super::scoped(Some(super::PathScope::new([dir.clone()])), || {
+            let before = super::refused_paths();
+            let carried = super::carry_to_worker();
+            let context = super::ThreadContext::current();
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    carried(&mut || assert!(super::check(&outside).is_err()));
+                    assert_eq!(super::refused_paths(), 0, "the worker's own count is back once it is done");
+                });
+                threads.spawn(|| context.run(|| assert!(super::check(&outside).is_err())));
+            });
+            assert_eq!(super::refused_paths(), before + 2);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn files_round_trip() {
         let dir = std::env::temp_dir().join(format!("solidcraft-vfs-{}", std::process::id()));

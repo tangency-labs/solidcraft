@@ -428,7 +428,12 @@ impl<H: PluginHost> commands::Host for State<H> {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("edit command {command} from read entry") }));
         }
         let args = serde_json::from_str(&args).map_err(|e| self.fail(HostError::InvalidInput { field: command.clone(), reason: e.to_string() }))?;
-        let result = self.host.run_command(&command, &args).map_err(|e| self.fail(e))?;
+        // A command's own error is an answer the entry can act on, as from a script; the host
+        // left the design as it was (#25682). A refused permission, a limit or a cancel fails the run.
+        let result = self.host.run_command(&command, &args).map_err(|e| match e {
+            HostError::CommandFailed { .. } => wit_error(e),
+            e => self.fail(e),
+        })?;
         let text = serde_json::to_string(&result).map_err(|e| self.fail(trap(e.to_string())))?;
         if text.len() > MAX_JSON_BYTES {
             return Err(self.fail(limit("command result size")));

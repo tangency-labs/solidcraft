@@ -431,6 +431,9 @@ pub trait PluginHost {
         Err(HostError::PermissionDenied { permission: "design@0.1 is not available in this host".into() })
     }
     fn command_catalog(&self) -> Vec<CommandSchema>;
+    /// Run a command for the guest. [`HostError::CommandFailed`] is the command's own error, with
+    /// the design left as it was: the guest gets it back and its run goes on. Any other error (a
+    /// refused permission, a limit, a cancel) ends the run.
     fn run_command(&mut self, name: &str, args: &Value) -> Result<Value>;
     fn begin_transaction(&mut self) -> Result<()>;
     fn commit_transaction(&mut self) -> Result<()>;
