@@ -27,7 +27,8 @@
 //! [`pick`] (the edge or vertex nearest a point), [`boolean`], [`stitch`], [`prism`] (planar
 //! region booleans and extrusion, prism sections),
 //! [`cell_grid`] (the cells of a grid over a profile), [`profile`] (line families clipped to a
-//! region), [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
+//! region), [`lines`] (where two lines come closest, where a line crosses a plane),
+//! [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
 //!
 //! Operations change the body they are given, as the kernel does. An application that keeps
 //! its input copies it first ([`Body::copy`]).
@@ -60,6 +61,7 @@ pub mod cylinder_wall;
 pub mod datum;
 pub mod dxf;
 pub mod edge_contacts;
+pub mod endpoint_incidence;
 pub mod error;
 pub mod eval_curve;
 pub mod extend;
@@ -71,6 +73,7 @@ pub mod faceted_exchange;
 pub mod facing_trough;
 pub mod file;
 pub mod fit_projection;
+pub mod foot_blend;
 pub mod footprint;
 pub mod form_cage;
 pub mod form_curves;
@@ -92,6 +95,7 @@ pub mod joint_turn;
 pub mod keep_edge;
 pub mod label;
 pub mod line_split;
+pub mod lines;
 pub mod measure;
 pub mod mesh_edit;
 pub mod mid_joint;
@@ -108,6 +112,7 @@ pub mod pcurve;
 pub mod pick;
 pub mod point_identity;
 pub mod prism;
+pub mod probe;
 pub mod profile;
 pub mod provenance;
 pub mod query;
@@ -203,6 +208,7 @@ pub use error::SolidTest;
 pub use error::Unblendable;
 pub use error::Unsoundness;
 pub use faceted::faceted_volume;
+pub use foot_blend::foot_blend_body;
 pub use measure::centroid_and_mean_radius;
 pub use measure::distance_across_surface;
 pub use measure::nearer_line_meeting;

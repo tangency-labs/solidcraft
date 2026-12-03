@@ -255,7 +255,17 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             values
         }
         D::Hole { diameter, depth, cb_diameter, cb_depth, cs_diameter, opts, .. } => {
-            vec![diameter, depth, cb_diameter, cb_depth, cs_diameter, &mut opts.bridge, &mut opts.far_diameter, &mut opts.far_depth]
+            vec![
+                diameter,
+                depth,
+                cb_diameter,
+                cb_depth,
+                cs_diameter,
+                &mut opts.head_clearance,
+                &mut opts.bridge,
+                &mut opts.far_diameter,
+                &mut opts.far_depth,
+            ]
         }
         D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),
         D::Surface(k) => match k {

@@ -362,16 +362,16 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
     runs.into_iter().flat_map(Run::into_segs).collect()
 }
 
-/// How a cut of a curve merges with the cuts next to it.
-#[derive(Clone, Copy, PartialEq)]
+/// How a cut of a curve merges with the cuts next to it, in order of precedence.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Cut {
-    /// An end lying on the curve, or a crossing: one cut with any other a few tolerances away.
-    Firm,
     /// A crossing next to an end of one of the two curves that misses the other: it gives way to
     /// any other cut it is merged with.
     Weak,
-    /// A crossing next to another curve's end that lies on only one of the two: a point of its
-    /// own, one cut only with a cut within the tolerance of it.
+    /// An end lying on the curve, or a crossing: one cut with any other a few tolerances away.
+    Firm,
+    /// A crossing next to another curve's end that lies on only one of the two, or an exact chord's
+    /// crossing on a full circle: one cut only with a cut within the tolerance of it.
     Apart,
 }
 
@@ -1950,7 +1950,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     continue;
                 }
                 let (gi, gj) = (carrier.get(i).copied().unwrap_or(i), carrier.get(j).copied().unwrap_or(j));
-                let (Some((_, x)), Some((_, y)), Some((_, gx)), Some((_, gy))) = (shapes.get(i), shapes.get(j), shapes.get(gi), shapes.get(gj))
+                let (Some((_, x)), Some((_, y)), Some((ci, gx)), Some((cj, gy))) = (shapes.get(i), shapes.get(j), shapes.get(gi), shapes.get(gj))
                 else {
                     continue;
                 };
@@ -1982,6 +1982,17 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 {
                     pts = vec![(p + q) * 0.5];
                 }
+                // A drawn chord cuts the circle at two points. A second chord can cross it
+                // close to either point and still close a strip with the first chord.
+                // Coincident copies use the same cut kind as their carrier.
+                let circle_chord = pts.len() == 2
+                    && analytic(*ci)
+                    && analytic(*cj)
+                    && ((gx.is_full() && matches!(gy, Shape::Line { .. })) || (gy.is_full() && matches!(gx, Shape::Line { .. })))
+                    && pts.iter().all(|p| {
+                        (gx.param_on(*p, tol).is_some() || end_param(gx, *p, tol).is_some())
+                            && (gy.param_on(*p, tol).is_some() || end_param(gy, *p, tol).is_some())
+                    });
                 for p in pts {
                     let on_x = x.param_on(p, tol).or_else(|| end_param(x, p, tol));
                     let on_y = y.param_on(p, tol).or_else(|| end_param(y, p, tol));
@@ -2017,21 +2028,30 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                         )
                     };
                     let (already, kind) = near_ends();
-                    if on_x.is_none() || on_y.is_none() || already {
-                        continue;
-                    }
                     if let (Some(tx), Some(ty)) = (on_x, on_y) {
-                        if x.param_on(p, tol).is_some()
+                        let cut = |sh: &Shape, other: &Shape| {
+                            // Both curves must keep the crossing. If the line merges it with
+                            // another cut, it can leave the circle's distinct cut disconnected.
+                            // A line endpoint already there still marks the crossing on the circle.
+                            let line_end_on_circle = already && sh.is_full() && end_param(other, p, tol).is_some();
+                            if circle_chord && (line_end_on_circle || (!already && kind == Cut::Firm)) {
+                                return Some(Cut::Apart);
+                            }
+                            (!already).then_some(kind)
+                        };
+                        if let Some(kind) = cut(x, y)
+                            && x.param_on(p, tol).is_some()
                             && let Some(c) = cuts.get_mut(i)
                         {
                             c.push((tx, kind));
                         }
-                        if y.param_on(p, tol).is_some()
+                        if let Some(kind) = cut(y, x)
+                            && y.param_on(p, tol).is_some()
                             && let Some(c) = cuts.get_mut(j)
                         {
                             c.push((ty, kind));
                         }
-                        if (gi, gj) != (i, j) {
+                        if !already && (gi, gj) != (i, j) {
                             anchors.push(p);
                         }
                     }
@@ -2103,7 +2123,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         };
         ts.dedup_by(|a, b| {
             let same = same(*a, *b, (a.0 - b.0).abs());
-            if same && b.1 == Cut::Weak && a.1 != Cut::Weak {
+            if same && a.1 > b.1 {
                 *b = *a;
             }
             same
@@ -2113,7 +2133,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             && ts.len() > 1
             && same(first, last, (first.0 + TAU - last.0).abs())
         {
-            if first.1 == Cut::Weak && last.1 != Cut::Weak {
+            if last.1 > first.1 {
                 ts.remove(0);
             } else {
                 ts.pop();
@@ -3202,45 +3222,12 @@ fn started_at(s: Seg2, p: Vec2) -> Seg2 {
     }
 }
 
-/// Union of regions that touch along shared boundary segments (one extrude of several adjacent
-/// profiles makes one body). Disjoint regions stay separate.
-pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
-    // A region drawn again on top of another is one region (#5543): a circle drawn twice at one
-    // place is two profiles, and extruded as two coincident tools a cut through a grid of holes
-    // with four such circles retried with the tool nudged and took fifty times as long.
-    let distinct = without_repeats(regions);
-    let regions = distinct.as_slice();
-    // Curve ends this close are one corner of a profile, so two regions' copies of a boundary
-    // whose corners are that close are one shared boundary: a tangent touch splits into two
-    // corners a few hundredths of a micron apart, each region taking its own (#12612).
-    let tol = ENDPOINT_JOIN_TOL;
-    // Every boundary segment oriented with the region on its left, tagged with its source loop so
-    // opposite sides of a single narrow loop (e.g. a sliver <= ENDPOINT_JOIN_TOL wide) never
-    // cancel against each other.
-    let mut segs: Vec<Seg2> = Vec::new();
-    let mut loop_ids: Vec<usize> = Vec::new();
-    let mut next_loop_id = 0usize;
-    for r in regions {
-        let outer = r.outer.ccw().segs;
-        loop_ids.extend(std::iter::repeat_n(next_loop_id, outer.len()));
-        segs.extend(outer);
-        next_loop_id += 1;
-        for h in &r.holes {
-            let hole = h.ccw().reversed().segs;
-            loop_ids.extend(std::iter::repeat_n(next_loop_id, hole.len()));
-            segs.extend(hole);
-            next_loop_id += 1;
-        }
-    }
-    if segs.len() > MAX_EDGES {
-        return regions.to_vec();
-    }
-    // Drop pairs that run against each other (shared boundaries and exact slits).
-    // Pass 1 matches exact opposite segments within MERGE_TOL first (including zero-width slits
-    // within a single loop, e.g. a ring cut by a radial seam, while leaving slivers wider than
-    // MERGE_TOL intact); Pass 2 catches tangent-touch splits between distinct loops up to
-    // ENDPOINT_JOIN_TOL on the same carrier (#12612).
-    let mut alive = vec![true; segs.len()];
+/// Cancel exact opposite segment pairs in place, returning whether any pair was cancelled.
+/// Pass 1 matches exact opposite segments within `MERGE_TOL` first (including zero-width slits
+/// within a single loop, e.g. a ring cut by a radial seam, while leaving slivers wider than
+/// `MERGE_TOL` intact); Pass 2 catches tangent-touch splits between distinct loops up to `tol`
+/// on the same carrier (#12612).
+fn cancel_opposite_pairs(segs: &[Seg2], loop_ids: &[usize], alive: &mut [bool], tol: f64) -> bool {
     let mut shared = false;
     for (end_tol, distinct_loops_only) in [(MERGE_TOL, false), (tol, true)] {
         let mut end_grid = PointGrid::new(end_tol, segs.len());
@@ -3276,6 +3263,284 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
                 shared = true;
             }
         }
+    }
+    shared
+}
+
+/// Whether two free-form overlap sub-segments stay within `carrier_tol` across their interior.
+/// Identical-control-point cubics pass directly via the Bézier convex-hull bound; general pairs
+/// (including higher-degree Béziers or reparametrised conics) are checked along both chord-bounded
+/// polylines so a gap between fixed sample parameters cannot slip through.
+fn freeform_on_carrier(sub_a: Seg2, sub_b: Seg2, end_tol: f64, carrier_tol: f64) -> bool {
+    if let (Seg2::Cubic { p0: a0, p1: a1, p2: a2, p3: a3 }, Seg2::Cubic { p0: b0, p1: b1, p2: b2, p3: b3 }) = (sub_a, sub_b)
+        && a0.dist(b0) <= carrier_tol
+        && a1.dist(b1) <= carrier_tol
+        && a2.dist(b2) <= carrier_tol
+        && a3.dist(b3) <= carrier_tol
+    {
+        return true;
+    }
+    let covers = |src: Seg2, dst: Seg2| -> bool {
+        let mut pts = src.polyline(carrier_tol * 0.25);
+        if pts.len() < 17 {
+            pts = (0..=16).map(|i| src.point_at(f64::from(i) / 16.0)).collect();
+        }
+        let (s0, s1) = (src.start(), src.end());
+        pts.into_iter().all(|p| {
+            let d = dst.point_at(dst.closest_param(p)).dist(p);
+            if p.dist(s0) <= end_tol || p.dist(s1) <= end_tol { d <= end_tol } else { d <= carrier_tol }
+        })
+    };
+    covers(sub_a, sub_b) && covers(sub_b, sub_a)
+}
+
+/// Interior split parameters on `a` and `b` where `a` and `b.reversed()` partially overlap along
+/// the same carrier (#25609: e.g. one region spans an unbroken spline segment while an adjacent
+/// region stops at a crossing inside that segment).
+fn partial_overlap(a: Seg2, b: Seg2, end_tol: f64, carrier_tol: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+    let same_family = matches!(
+        (a, b),
+        (Seg2::Line { .. }, Seg2::Line { .. })
+            | (Seg2::Arc { .. }, Seg2::Arc { .. })
+            | (Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }, Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. })
+    );
+    if !same_family {
+        return None;
+    }
+    let br = b.reversed();
+    let ta0 = a.closest_param(br.start());
+    let tb0 = br.closest_param(a.start());
+    let (a_lo, b_lo, split_a_lo, split_b_lo) = if br.start().dist(a.start()) <= end_tol {
+        (0.0, 0.0, false, false)
+    } else if ta0 > 1e-9 && ta0 < 1.0 - 1e-9 && a.point_at(ta0).dist(br.start()) <= end_tol {
+        (ta0, 0.0, true, false)
+    } else if tb0 > 1e-9 && tb0 < 1.0 - 1e-9 && br.point_at(tb0).dist(a.start()) <= end_tol {
+        (0.0, tb0, false, true)
+    } else {
+        return None;
+    };
+    let ta1 = a.closest_param(br.end());
+    let tb1 = br.closest_param(a.end());
+    let (a_hi, b_hi, split_a_hi, split_b_hi) = if br.end().dist(a.end()) <= end_tol {
+        (1.0, 1.0, false, false)
+    } else if ta1 > 1e-9 && ta1 < 1.0 - 1e-9 && a.point_at(ta1).dist(br.end()) <= end_tol {
+        (ta1, 1.0, true, false)
+    } else if tb1 > 1e-9 && tb1 < 1.0 - 1e-9 && br.point_at(tb1).dist(a.end()) <= end_tol {
+        (1.0, tb1, false, true)
+    } else {
+        return None;
+    };
+    if !(split_a_lo || split_a_hi || split_b_lo || split_b_hi) || a_hi <= a_lo + 1e-9 || b_hi <= b_lo + 1e-9 {
+        return None;
+    }
+    let sub_a = exact_part(a, a_lo, a_hi);
+    let sub_b = exact_part(br, b_lo, b_hi);
+    if sub_a.length() <= end_tol || sub_b.length() <= end_tol {
+        return None;
+    }
+    if !same_seg(&sub_a, &sub_b, end_tol, carrier_tol) {
+        return None;
+    }
+    // For free-form curves, verify the full interior stays within `carrier_tol` so parallel walls
+    // or a gap between fixed sample parameters (> MERGE_TOL apart) never falsely split and cancel.
+    if !matches!(a, Seg2::Line { .. } | Seg2::Arc { .. }) && !freeform_on_carrier(sub_a, sub_b, end_tol, carrier_tol) {
+        return None;
+    }
+    let mut sa = Vec::new();
+    if split_a_lo {
+        sa.push(a_lo);
+    }
+    if split_a_hi {
+        sa.push(a_hi);
+    }
+    let mut sb = Vec::new();
+    if split_b_lo {
+        let t = b.closest_param(a.start());
+        if t > 1e-9 && t < 1.0 - 1e-9 {
+            sb.push(t);
+        }
+    }
+    if split_b_hi {
+        let t = b.closest_param(a.end());
+        if t > 1e-9 && t < 1.0 - 1e-9 {
+            sb.push(t);
+        }
+    }
+    (!sa.is_empty() || !sb.is_empty()).then_some((sa, sb))
+}
+
+/// Split alive segments from distinct loops wherever one partially overlaps the reverse of
+/// another along the same curve, so a follow-up [`cancel_opposite_pairs`] cancels the shared
+/// stretch and leaves the non-overlapping remainder intact (#25609).
+fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive: &mut Vec<bool>, tol: f64) -> bool {
+    let mut first_loop: Option<usize> = None;
+    let mut multi_loop = false;
+    for (&is_alive, &lid) in alive.iter().zip(loop_ids.iter()) {
+        if !is_alive {
+            continue;
+        }
+        match first_loop {
+            None => first_loop = Some(lid),
+            Some(first) if first != lid => {
+                multi_loop = true;
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    if !multi_loop {
+        return false;
+    }
+    // Every partially overlapping pair has at least one endpoint of one segment inside the
+    // bounding box of the other. Sweep sorted endpoints by x to avoid O(S^2) scans.
+    let mut endpoints: Vec<(f64, f64, usize, usize)> = Vec::new();
+    for (i, (&seg, (&lid, &is_alive))) in segs.iter().zip(loop_ids.iter().zip(alive.iter())).enumerate() {
+        if !is_alive {
+            continue;
+        }
+        for p in [seg.start(), seg.end()] {
+            if p.x.is_finite() && p.y.is_finite() {
+                endpoints.push((p.x, p.y, i, lid));
+            }
+        }
+    }
+    endpoints.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut checked: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
+    let mut splits: std::collections::BTreeMap<usize, Vec<f64>> = std::collections::BTreeMap::new();
+    for (i, (&a, (&lid, &is_alive))) in segs.iter().zip(loop_ids.iter().zip(alive.iter())).enumerate() {
+        if !is_alive {
+            continue;
+        }
+        let bbox = a.bounds().inflated(tol);
+        if !bbox.min.x.is_finite() || !bbox.max.x.is_finite() {
+            continue;
+        }
+        let start = endpoints.partition_point(|e| e.0 < bbox.min.x);
+        for &(ex, ey, j, other_lid) in endpoints.get(start..).unwrap_or(&[]) {
+            if ex > bbox.max.x {
+                break;
+            }
+            if ey < bbox.min.y || ey > bbox.max.y || other_lid == lid {
+                continue;
+            }
+            let pair = if i < j { (i, j) } else { (j, i) };
+            if !checked.insert(pair) {
+                continue;
+            }
+            let Some(&b) = segs.get(j) else { continue };
+            if let Some((sa, sb)) = partial_overlap(a, b, tol, MERGE_TOL) {
+                if !sa.is_empty() {
+                    splits.entry(i).or_default().extend(sa);
+                }
+                if !sb.is_empty() {
+                    splits.entry(j).or_default().extend(sb);
+                }
+            }
+        }
+    }
+    if splits.is_empty() {
+        return false;
+    }
+
+    let mut did_split = false;
+    let mut projected = segs.len();
+    let mut new_segs: Vec<Seg2> = Vec::with_capacity(segs.len() + splits.len());
+    let mut new_loops: Vec<usize> = Vec::with_capacity(loop_ids.len() + splits.len());
+    let mut new_alive: Vec<bool> = Vec::with_capacity(alive.len() + splits.len());
+    for (i, (&seg, (&lid, &is_alive))) in segs.iter().zip(loop_ids.iter().zip(alive.iter())).enumerate() {
+        if !is_alive {
+            new_segs.push(seg);
+            new_loops.push(lid);
+            new_alive.push(false);
+            continue;
+        }
+        let Some(mut ts) = splits.remove(&i) else {
+            new_segs.push(seg);
+            new_loops.push(lid);
+            new_alive.push(true);
+            continue;
+        };
+        ts.sort_by(f64::total_cmp);
+        let mut cuts: Vec<f64> = Vec::with_capacity(ts.len() + 2);
+        cuts.push(0.0);
+        for t in ts {
+            let prev = cuts.last().copied().unwrap_or(0.0);
+            if t > prev + 1e-9 && t < 1.0 - 1e-9 && seg.point_at(t).dist(seg.point_at(prev)) > MERGE_TOL {
+                cuts.push(t);
+            }
+        }
+        if cuts.last().copied().unwrap_or(0.0) < 1.0 - 1e-9 && seg.point_at(1.0).dist(seg.point_at(cuts.last().copied().unwrap_or(0.0))) > MERGE_TOL {
+            cuts.push(1.0);
+        } else if let Some(last) = cuts.last_mut() {
+            *last = 1.0;
+        }
+        if cuts.len() <= 2 {
+            new_segs.push(seg);
+            new_loops.push(lid);
+            new_alive.push(true);
+            continue;
+        }
+        if projected + cuts.len() - 2 > MAX_EDGES {
+            return false;
+        }
+        projected += cuts.len() - 2;
+        did_split = true;
+        for w in cuts.windows(2) {
+            if let [t0, t1] = *w {
+                new_segs.push(exact_part(seg, t0, t1));
+                new_loops.push(lid);
+                new_alive.push(true);
+            }
+        }
+    }
+    if did_split {
+        *segs = new_segs;
+        *loop_ids = new_loops;
+        *alive = new_alive;
+    }
+    did_split
+}
+
+/// Union of regions that touch along shared boundary segments (one extrude of several adjacent
+/// profiles makes one body). Disjoint regions stay separate.
+pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
+    // A region drawn again on top of another is one region (#5543): a circle drawn twice at one
+    // place is two profiles, and extruded as two coincident tools a cut through a grid of holes
+    // with four such circles retried with the tool nudged and took fifty times as long.
+    let distinct = without_repeats(regions);
+    let regions = distinct.as_slice();
+    // Curve ends this close are one corner of a profile, so two regions' copies of a boundary
+    // whose corners are that close are one shared boundary: a tangent touch splits into two
+    // corners a few hundredths of a micron apart, each region taking its own (#12612).
+    let tol = ENDPOINT_JOIN_TOL;
+    // Every boundary segment oriented with the region on its left, tagged with its source loop so
+    // opposite sides of a single narrow loop (e.g. a sliver <= ENDPOINT_JOIN_TOL wide) never
+    // cancel against each other.
+    let mut segs: Vec<Seg2> = Vec::new();
+    let mut loop_ids: Vec<usize> = Vec::new();
+    let mut next_loop_id = 0usize;
+    for r in regions {
+        let outer = r.outer.ccw().segs;
+        loop_ids.extend(std::iter::repeat_n(next_loop_id, outer.len()));
+        segs.extend(outer);
+        next_loop_id += 1;
+        for h in &r.holes {
+            let hole = h.ccw().reversed().segs;
+            loop_ids.extend(std::iter::repeat_n(next_loop_id, hole.len()));
+            segs.extend(hole);
+            next_loop_id += 1;
+        }
+    }
+    if segs.len() > MAX_EDGES {
+        return regions.to_vec();
+    }
+    // Drop pairs that run against each other (shared boundaries and exact slits), splitting any
+    // partially overlapping opposite segments between distinct loops first when needed (#25609).
+    let mut alive = vec![true; segs.len()];
+    let mut shared = cancel_opposite_pairs(&segs, &loop_ids, &mut alive, tol);
+    if split_partial_overlaps(&mut segs, &mut loop_ids, &mut alive, tol) {
+        shared |= cancel_opposite_pairs(&segs, &loop_ids, &mut alive, tol);
     }
     if !shared {
         return regions.to_vec();
@@ -4541,5 +4806,118 @@ mod tests {
             assert_eq!((got[0].0, got[1].0), (0, 1), "tooth {j}: {got:?}");
             assert!(near(got[0].1, tooth_area) && near(got[1].1, ring_area), "tooth {j}: {got:?}");
         }
+    }
+
+    /// #25609: a line crossing a fit-point spline between two fit points splits the spline's
+    /// cubic for the lens region while the outer region spans the unbroken cubic. Merging both
+    /// regions splits the partially overlapping cubic so the shared stretch cancels cleanly and
+    /// leaves one closed loop with no partially coincident edges.
+    #[test]
+    fn merging_regions_split_across_a_fit_spline_between_fit_points_cancels_the_shared_stretch() {
+        let mut sk = Sketch::new();
+        let fit_pts = [(-6.0, 1.0), (0.0, 0.0), (10.0, 3.0), (20.0, 4.5), (30.0, 3.0), (39.0, 0.5), (41.0, -0.5), (44.0, -2.0)];
+        let pts: Vec<usize> = fit_pts.into_iter().map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        let outline = [(44.0, -2.0), (49.0, -2.0), (49.0, 20.0), (-11.0, 20.0), (-6.0, 1.0)];
+        for w in outline.windows(2) {
+            sk.add_line(Vec2::new(w[0].0, w[0].1), Vec2::new(w[1].0, w[1].1), None, None, None).unwrap();
+        }
+        sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(41.0, 0.0), None, None, None).unwrap();
+
+        let ps = find_profiles(&sk);
+        assert_eq!(ps.len(), 2, "expected lens + upper region: {:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+        let expected_area = ps[0].area + ps[1].area;
+        let merged = merge_regions(&[ps[0].region.clone(), ps[1].region.clone()]);
+        assert_eq!(merged.len(), 1, "merged into one region: {merged:?}");
+        assert!(merged[0].holes.is_empty(), "{merged:?}");
+        assert!((merged[0].area() - expected_area).abs() < 1e-6, "got {}, expected {expected_area}", merged[0].area());
+        let segs = &merged[0].outer.segs;
+        assert!(merged[0].outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-6), "{segs:?}");
+        // No pair of segments in the merged loop may partially overlap along the same curve.
+        for (i, a) in segs.iter().enumerate() {
+            for b in segs.iter().skip(i + 1) {
+                assert!(
+                    !same_seg(a, b, ENDPOINT_JOIN_TOL, MERGE_TOL)
+                        && !same_seg(a, &b.reversed(), ENDPOINT_JOIN_TOL, MERGE_TOL)
+                        && partial_overlap(*a, *b, ENDPOINT_JOIN_TOL, MERGE_TOL).is_none()
+                        && partial_overlap(*a, b.reversed(), ENDPOINT_JOIN_TOL, MERGE_TOL).is_none(),
+                    "overlapping edges left in merged loop: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    /// Merging two regions whose shared boundary is an interior sub-stretch of one cubic
+    /// (double crossing inside one cubic) or a staggered overlap cancels only the shared stretch.
+    #[test]
+    fn merging_regions_cancels_interior_and_staggered_partial_cubic_overlaps() {
+        // Case A: a line crosses a single cubic twice (interior sub-cubic shared between lens and lower region).
+        let mut sk = Sketch::new();
+        let ctrl = [(0.0, 0.0), (10.0, 12.0), (30.0, 12.0), (40.0, 0.0)];
+        let pts: Vec<usize> = ctrl.into_iter().map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), None, None, None).unwrap();
+        sk.add_line(Vec2::new(0.0, 5.0), Vec2::new(40.0, 5.0), None, None, None).unwrap();
+        let ps = find_profiles(&sk);
+        assert_eq!(ps.len(), 2, "{:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+        let merged = merge_regions(&[ps[0].region.clone(), ps[1].region.clone()]);
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].area() - (ps[0].area + ps[1].area)).abs() < 1e-6);
+        assert!(merged[0].outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-6));
+
+        // Case B: staggered overlap along one cubic: top region runs [0..0.7], bottom region runs [1..0.3].
+        let c = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(10.0, 4.0), p2: Vec2::new(20.0, 4.0), p3: Vec2::new(30.0, 0.0) };
+        let top_seg = exact_part(c, 0.0, 0.7);
+        let bot_seg = exact_part(c, 0.3, 1.0).reversed();
+        let top = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    top_seg,
+                    Seg2::Line { a: top_seg.end(), b: Vec2::new(top_seg.end().x, 10.0) },
+                    Seg2::Line { a: Vec2::new(top_seg.end().x, 10.0), b: Vec2::new(0.0, 10.0) },
+                    Seg2::Line { a: Vec2::new(0.0, 10.0), b: top_seg.start() },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let bot = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    bot_seg,
+                    Seg2::Line { a: bot_seg.end(), b: Vec2::new(bot_seg.end().x, -10.0) },
+                    Seg2::Line { a: Vec2::new(bot_seg.end().x, -10.0), b: Vec2::new(30.0, -10.0) },
+                    Seg2::Line { a: Vec2::new(30.0, -10.0), b: bot_seg.start() },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let want_area = top.area() + bot.area();
+        let merged = merge_regions(&[top, bot]);
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert!((merged[0].area() - want_area).abs() < 1e-6, "got {}, want {want_area}", merged[0].area());
+        assert!(merged[0].outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-6));
+
+        // Case C: a degree-8 Bézier that meets a straight cubic at t = 0, 0.25, 0.5, 0.75, 1 but
+        // bulges past MERGE_TOL between those parameters must NOT be treated as a partial overlap.
+        let straight = Seg2::Cubic { p0: Vec2::new(-100.0, 0.0), p1: Vec2::new(0.0, 0.0), p2: Vec2::new(100.0, 0.0), p3: Vec2::new(200.0, 0.0) };
+        let mono = [0.0, 9.0 / 10240.0, -33.0 / 2560.0, 149.0 / 2560.0, -35.0 / 256.0, 23.0 / 128.0, -11.0 / 80.0, 3.0 / 50.0, -1.0 / 100.0];
+        let binom = |n: usize, k: usize| -> f64 {
+            let mut r = 1.0;
+            for i in 0..k {
+                r = r * (n - i) as f64 / (i + 1) as f64;
+            }
+            r
+        };
+        let mut pts = Vec::with_capacity(9);
+        for i in 0..=8 {
+            let mut y = 0.0;
+            for (j, &a_j) in mono.iter().enumerate().take(i + 1) {
+                y += a_j * binom(i, j) / binom(8, j);
+            }
+            pts.push(Vec2::new(100.0 * (i as f64 / 8.0), y));
+        }
+        let wavy = solidcraft_geom::bezier(&pts).unwrap();
+        assert!(wavy.point_at(0.125).y.abs() > 5.0 * MERGE_TOL, "bulge at 0.125: {:?}", wavy.point_at(0.125));
+        assert!(partial_overlap(straight, wavy.reversed(), ENDPOINT_JOIN_TOL, MERGE_TOL).is_none());
     }
 }

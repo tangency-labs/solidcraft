@@ -273,8 +273,9 @@ pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
     }
 }
 
-/// The feature of the first face, edge, sketch profile or curve, or construction plane, axis or
-/// point picked in the view.
+/// The feature of the first face, edge, sketch profile, curve or point, or construction plane,
+/// axis or point picked in the view. A curve, point, midpoint or dimension picked in the open
+/// sketch names no sketch: it lights the open one.
 pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
     use solidcraft_engine::Sel;
     app.session.selection.iter().find_map(|selection| match selection {
@@ -283,7 +284,14 @@ pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
         Sel::Profile { sketch, .. }
         | Sel::ExternalSketchCurve { sketch, .. }
         | Sel::ExternalSketchPoint { sketch, .. }
+        | Sel::PlacedSketchPoint { sketch, .. }
         | Sel::SketchCurve { sketch: Some(sketch), .. } => sketch_feature(app, *sketch),
+        item if of_open_sketch(item) => app
+            .tree
+            .open_sketch_pick
+            .as_ref()
+            .filter(|(sketch, _)| app.session.active_sketch == Some(*sketch))
+            .and_then(|(sketch, _)| sketch_feature(app, *sketch)),
         Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => construction_feature(app, name),
         _ => None,
     })
@@ -294,10 +302,30 @@ pub(crate) fn from_view(app: &SolveApp) -> [Option<u64>; 2] {
     [hovered_feature(app).or(app.viewport.hover_feature), picked_feature(app)]
 }
 
+/// Whether `item` is a curve, point, midpoint or constraint of the open sketch that names no
+/// sketch: it means whichever sketch is open, and a pick of it outlives Finish Sketch (a command
+/// started from it takes it).
+fn of_open_sketch(item: &solidcraft_engine::Sel) -> bool {
+    use solidcraft_engine::Sel;
+    matches!(item, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
+}
+
+/// Note which sketch was open when the picks of open-sketch geometry were made. The same picks
+/// still selected when the next sketch opens were made in the last one, and light nothing.
+fn note_open_sketch_pick(app: &mut SolveApp) {
+    let picks: Vec<_> = app.session.selection.iter().filter(|item| of_open_sketch(item)).cloned().collect();
+    if picks.is_empty() {
+        app.tree.open_sketch_pick = None;
+    } else if app.tree.open_sketch_pick.as_ref().is_none_or(|(_, seen)| *seen != picks) {
+        app.tree.open_sketch_pick = app.session.active_sketch.map(|sketch| (sketch, picks));
+    }
+}
+
 /// A new face or edge picked in the view scrolls the history shown to the feature that made it,
 /// once per pick; the history stays where it is while the pick does not change.
 pub(crate) fn follow_view_pick(app: &mut SolveApp) {
     crate::browser::sync_reveals(app);
+    note_open_sketch_pick(app);
     let picked = picked_feature(app);
     if picked == app.tree.view_pick {
         return;
@@ -3189,6 +3217,37 @@ mod tests {
         assert_eq!(crate::timeline::from_view(&h.app), [None, Some(sketch)], "a picked profile lights its sketch");
         h.app.run("select.set", json!({"items": [{"type": "plane", "name": "Shelf"}]})).unwrap();
         assert_eq!(crate::timeline::picked_feature(&h.app), Some(shelf), "a picked construction plane lights itself");
+
+        // In the open sketch, a point lights the sketch when hovered or picked, and so does a
+        // curve or point picked there, which names no sketch.
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+        let point = h.app.run("sketch.point", json!({"point": [20, 5]})).unwrap()["point"].as_str().unwrap().to_string();
+        h.app.viewport.hover = Some(Hit::SketchPoint { sketch, id: point.clone(), at: Default::default() });
+        assert_eq!(crate::timeline::from_view(&h.app), [Some(sketch), None], "a hovered sketch point lights its sketch");
+        h.app.viewport.hover = None;
+        h.app.run("select.set", json!({"items": [{"type": "sketch_point", "id": point}]})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::from_view(&h.app), [None, Some(sketch)], "a point picked in the open sketch lights it");
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: "x".into(), sketch: None }];
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::picked_feature(&h.app), Some(sketch), "a curve picked in the open sketch lights it");
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchPoint { id: "x".into() }];
+        assert_eq!(crate::timeline::picked_feature(&h.app), None, "with no sketch open, a bare point lights nothing");
+
+        // A point picked in the last sketch of the timeline stays picked after Finish Sketch (a
+        // command started from it takes it), but the next sketch opened is not lit for it.
+        h.app.run("sketch.create", json!({"plane": "XZ", "name": "Side"})).unwrap();
+        let side_point = h.app.run("sketch.point", json!({"point": [5, 5]})).unwrap()["point"].as_str().unwrap().to_string();
+        h.app.run("select.set", json!({"items": [{"type": "sketch_point", "id": side_point}]})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        h.app.run("sketch.create", json!({"plane": "YZ", "name": "End"})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert!(!h.app.session.selection.is_empty(), "the old point is still picked");
+        assert_eq!(crate::timeline::picked_feature(&h.app), None, "the next sketch is not lit for the last one's pick");
     }
 
     /// A face picked in the view lights the feature that made it, the hole rather than the block

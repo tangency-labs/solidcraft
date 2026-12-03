@@ -201,18 +201,19 @@ pub fn earlier_tools(
                     // A copy: all three points.
                     None if points.iter().all(inside) => false,
                     None => continue,
-                    // A member's own body, whole: its middle, as before overlaps (#4003), else a quarter of the way from
-                    // either end: a notch over a tube crossing it at its middle may have taken the middle away.
-                    Some(_) if !pieces.contains(&b.name) && (points.get(1).is_some_and(inside) || points.iter().any(inside)) => false,
-                    // A piece of a tube an overlap split, or a body a cut or a notch left without its middle: the point
-                    // at the middle of the body's own span along the member (points run linearly along it), and the
-                    // tool cut to that span.
+                    // A member's own body, whole: its middle, as before overlaps (#4003).
+                    Some(_) if !pieces.contains(&b.name) && points.get(1).is_some_and(inside) => false,
+                    // A piece of a tube an overlap split, or a body a cut, a trim or a notch left without its middle:
+                    // the middle of the body's own span along the member, else a quarter of the way into it from either
+                    // end (a notch over a tube crossing it may have taken the middle away), points running linearly
+                    // along it, and the tool cut to that span, so nothing trimmed away is fitted to.
                     Some(_) => {
                         let (pa, pz) = (crate::apply_point(m, a), crate::apply_point(m, z));
                         let Some((lo, hi)) = extent((pa, pz), &bounds, &crate::IDENTITY) else { continue };
-                        let t = (lo + hi) * 0.5 / pa.dist(pz).max(f64::MIN_POSITIVE);
+                        let len = pa.dist(pz).max(f64::MIN_POSITIVE);
                         let [p1, _, p3] = points;
-                        if !inside(&(p1 + (p3 - p1) * ((t - 0.25) / 0.5))) {
+                        let at = |share: f64| p1 + (p3 - p1) * (((lo + (hi - lo) * share) / len - 0.25) / 0.5);
+                        if ![0.5, 0.25, 0.75].iter().any(|&share| inside(&at(share))) {
                             continue;
                         }
                         true

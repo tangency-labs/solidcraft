@@ -827,6 +827,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // another (a spacing of 1 on the way to 15 over an 80 mm extent makes 81 copies) is
             // left behind as soon as the next is typed, not waited for (#8523).
             "solid.pattern.rectangular" => &[],
+            // A connector or an end arrow dragged (#16528): each loft shows while the next
+            // computes.
+            "solid.loft" | "surface.loft" => &["connectors", "leave"],
             _ => return None,
         };
         let params = params.as_object_mut()?;

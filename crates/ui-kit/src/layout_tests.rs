@@ -694,3 +694,34 @@ fn tab_moves_directly_between_adjacent_expr_rows() {
     frame(&ctx, vec![], &mut draw);
     assert_eq!(ctx.memory(|m| m.focused()), Some(first), "Shift+Tab should move directly back to Distance");
 }
+
+#[test]
+fn elided_list_row_shows_full_text_on_hover() {
+    let ctx = crate::test_support::context();
+    let label = "OuterHousingAssemblyBracket · face 14";
+    let input = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+        time: Some(time),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+        events,
+        ..Default::default()
+    };
+    let draw = |ui: &mut Ui| {
+        ui.set_max_width(140.0);
+        let _ = list_row(ui, "Component 1:0", label);
+    };
+    let initial = crate::test_support::raw_frame(&ctx, input(0.0, vec![]), draw);
+    assert!(
+        crate::test_support::text_shapes(&initial).any(|t| t.galley.text() == label && t.galley.elided),
+        "long picked-item row should be elided at 140 pt"
+    );
+    let rect = registry::rect_of("dialog:list:Component 1:0").expect("list row rect");
+    let hover = egui::pos2(rect.left() + 16.0, rect.center().y);
+    let mut output = crate::test_support::raw_frame(&ctx, input(0.1, vec![egui::Event::PointerMoved(hover)]), draw);
+    for step in 1..=4 {
+        output = crate::test_support::raw_frame(&ctx, input(0.1 + step as f64 * 0.25, vec![]), draw);
+    }
+    assert!(
+        crate::test_support::text_shapes(&output).any(|t| t.galley.text() == label && !t.galley.elided),
+        "hovering an elided list row must show its full untruncated label"
+    );
+}
