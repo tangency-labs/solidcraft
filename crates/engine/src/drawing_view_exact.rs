@@ -16,7 +16,7 @@
 //! preparing doesn't depend on the view, so each body is prepared once for the sheet, and both of a
 //! view's `hlr` calls use it.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -31,7 +31,7 @@ use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
 use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
 use super::{SectionEdges, ShownSet};
-use crate::mesh_lines::{self, Placed, Stage};
+use crate::mesh_lines::{self, Index, Placed, Scene, Stage};
 
 /// The edges the view draws of a body, in its record's order, and which of them are tangent edges.
 pub(super) type Edges<'a> = dyn Fn(&Placed) -> (Vec<bool>, Vec<bool>) + Sync + 'a;
@@ -77,6 +77,8 @@ pub(super) struct Exact {
     pub uncertain: usize,
     /// Bodies this view prepared for `hlr`; an earlier view of the sheet lent it the rest.
     pub prepared: usize,
+    /// Scenes this view had `hlr` draw; it took the rest as `hlr` drew them before.
+    pub scenes: usize,
     pub prepare_ms: f64,
     pub projection_ms: f64,
     pub occlusion_ms: f64,
@@ -100,12 +102,147 @@ pub struct PreparedBodies {
     /// Per body, by its index among the state's bodies and whether its views hide tangent edges: its
     /// index in `defs`, or why it can't be drawn exact whatever the view.
     bodies: BTreeMap<(usize, bool), std::result::Result<usize, Fallback>>,
+    /// The meshes the last view that drew bodies from the mesh drew them from, with what finds
+    /// their lines whatever the view: a view that asks for the same ones draws from them.
+    meshes: Option<(MeshesOf, Scene, Arc<Index>)>,
+    /// What `hlr` drew of scenes of these bodies, the latest last ([`FoundOf`]): a view that asks
+    /// for a scene again, at another scale or in another style, draws from it.
+    found: Vec<(FoundOf, Arc<hlr::Drawing>)>,
+}
+
+/// Which hidden-line drawing a view asks `hlr` for: the scene's bodies in its order (each by its
+/// index among the state's bodies, the index of the body its geometry is prepared from, and where
+/// it is from that one, in bits), prepared with their tangent edges left out or not, seen along the
+/// view's axes (their bits), with `hlr`'s options (as they print). Neither the view's scale nor
+/// what it shows of the lines comes into it.
+#[derive(Clone, PartialEq, Eq)]
+struct FoundOf {
+    bodies: Vec<(usize, usize, Vec<u64>)>,
+    hides: bool,
+    axes: [u64; 6],
+    opts: String,
+}
+
+/// The lines `hlr` drew that are kept at most, over all the scenes kept: the oldest scene goes first.
+const KEPT_LINES: usize = 400_000;
+/// The faces of the bodies kept prepared at most once no view waits ([`PreparedBodies::rest`]).
+const KEPT_FACES: usize = 200_000;
+
+/// Which meshes a view's mesh projection draws from: the shown bodies, by their index among the
+/// state's bodies and in the shown set's order, at a chord (model millimetres, its bits), with the
+/// tangent edges drawn or not.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct MeshesOf {
+    pub bodies: Vec<usize>,
+    pub chord: u64,
+    pub tangent_edges: bool,
 }
 
 impl PreparedBodies {
     /// Whether these are, or can now become, the bodies of `state`.
     fn serves(&mut self, state: &Arc<ModelState>) -> bool {
         Arc::ptr_eq(self.state.get_or_insert_with(|| state.clone()), state)
+    }
+
+    /// The meshes `of` asks for and what finds their lines, as `make` makes them: the last view's
+    /// when it asked for the same ones of `state`, and kept for the next view. The meshing is the
+    /// same for every view of one scale, and on freeform bodies it is most of a view's work (#25781).
+    pub(super) fn meshes(
+        &mut self,
+        state: &Arc<ModelState>,
+        of: MeshesOf,
+        make: impl FnOnce() -> crate::Result<(Scene, Index)>,
+    ) -> crate::Result<(Scene, Arc<Index>)> {
+        let serves = self.serves(state);
+        if serves && let Some((_, scene, index)) = self.meshes.as_ref().filter(|(kept, ..)| *kept == of) {
+            return Ok((scene.clone(), index.clone()));
+        }
+        let (scene, index) = make()?;
+        let index = Arc::new(index);
+        if serves {
+            self.meshes = Some((of, scene.clone(), index.clone()));
+        }
+        Ok((scene, index))
+    }
+
+    /// Lets go of what only a view still to draw is worth keeping for: the meshes, which are most of
+    /// the bytes, and the prepared bodies when they are many ([`KEPT_FACES`]). What stays serves the
+    /// next view of this model state without preparing a body again or asking `hlr` for a scene it
+    /// drew: a view whose scale or style changes, or a view added to the sheet.
+    pub fn rest(&mut self) {
+        self.meshes = None;
+        if self.defs.iter().map(|def| def.report.faces).fold(0usize, usize::saturating_add) > KEPT_FACES {
+            self.defs = Vec::new();
+            self.bodies.retain(|_, def| def.is_err());
+        }
+    }
+
+    /// Keeps `drawing` as what `hlr` drew for `of`, within [`KEPT_LINES`].
+    fn keep_found(found: &mut Vec<(FoundOf, Arc<hlr::Drawing>)>, of: FoundOf, drawing: Arc<hlr::Drawing>) {
+        found.retain(|(kept, _)| *kept != of);
+        found.push((of, drawing));
+        let mut lines = found.iter().map(|(_, d)| d.lines.len()).fold(0usize, usize::saturating_add);
+        while lines > KEPT_LINES && found.len() > 1 {
+            lines -= found.remove(0).1.lines.len();
+        }
+    }
+
+    /// Makes these the bodies of `state`, as far as they are: a design change, even one that
+    /// moves no geometry, gives the model a new state. A body the new state holds unchanged (by its
+    /// name, as the same display cell: the same geometry at the same place, with the same edges)
+    /// stays prepared, or stays known as one `hlr` can't draw. A scene stays as `hlr` drew it when
+    /// every body in it does. The meshes go, and so does what was prepared of bodies that changed.
+    pub fn carry(&mut self, state: &Arc<ModelState>) {
+        let Some(old) = self.state.clone().filter(|old| !Arc::ptr_eq(old, state)) else { return };
+        self.meshes = None;
+        let at: BTreeMap<&str, usize> = state.bodies.iter().enumerate().map(|(index, body)| (body.name.as_str(), index)).collect();
+        let cell = |body: &solidcraft_doc::ModelBody| Arc::as_ptr(&body.display_identity()) as *const ();
+        // Where a body of the old state is in the new one, when it is there unchanged. The old
+        // state is held until this returns, so no cell of its bodies can have gone and come back.
+        let same = |index: usize| -> Option<usize> {
+            let was = old.bodies.get(index)?;
+            let now = *at.get(was.name.as_str())?;
+            state.bodies.get(now).filter(|body| cell(body) == cell(was)).map(|_| now)
+        };
+        let mut defs = Vec::new();
+        let mut moved: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut taken: Vec<Option<hlr::Prepared>> = std::mem::take(&mut self.defs).into_iter().map(Some).collect();
+        self.bodies = std::mem::take(&mut self.bodies)
+            .into_iter()
+            .filter_map(|((index, hides), def)| {
+                let now = same(index)?;
+                let def = match def {
+                    Ok(def) => {
+                        let to = match moved.get(&def) {
+                            Some(to) => *to,
+                            None => {
+                                defs.push(taken.get_mut(def)?.take()?);
+                                moved.insert(def, defs.len() - 1);
+                                defs.len() - 1
+                            }
+                        };
+                        Ok(to)
+                    }
+                    Err(why) => Err(why),
+                };
+                Some(((now, hides), def))
+            })
+            .collect();
+        self.defs = defs;
+        self.found = std::mem::take(&mut self.found)
+            .into_iter()
+            .filter_map(|(mut of, drawing)| {
+                of.bodies = of.bodies.into_iter().map(|(body, first, place)| Some((same(body)?, same(first)?, place))).collect::<Option<_>>()?;
+                Some((of, drawing))
+            })
+            .collect();
+        self.state = Some(state.clone());
+    }
+
+    /// Whether the meshes of a view's mesh projection are kept.
+    #[cfg(test)]
+    pub fn holds_meshes(&self) -> bool {
+        self.meshes.is_some()
     }
 }
 
@@ -146,63 +283,81 @@ pub(super) fn lines(
         },
         prepared,
     )?;
-    let (defs, prepared) = (&prepared.defs, prepared.defs.len() - made);
-    let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
-    let reference: Vec<bool> = (0..placed.len()).map(|i| shown.bodies.get(i).is_some_and(|b| b.reference)).collect();
-    let mut drawn: Vec<std::result::Result<Vec<ViewLine>, Fallback>> = placed
-        .iter()
-        .map(|item| groups.get(item.group).ok_or(Fallback::Unread).and_then(|g| g.as_ref().map(|_| Vec::new()).map_err(|f| *f)))
-        .collect();
-    let basis = frame.basis();
-    // The bodies' boxes on the view, read only when a body drawn from the mesh may hide one drawn
-    // exact, or a reference part is drawn exact.
-    let boxes = OnceCell::new();
-    let boxes = || {
-        boxes
-            .get_or_init(|| {
-                solidcraft_kernel::map_on_threads(placed, mesh_lines::WORKERS, |item| view_box(item, &basis))
-                    .into_iter()
-                    .map(Option::flatten)
-                    .collect::<Vec<ViewBox>>()
-            })
-            .as_slice()
-    };
-    if drawn.iter().any(Result::is_err) {
-        in_front(&reference, request.reference_hides_model, boxes(), &mut drawn);
-    }
-    let mut exact = Exact { drawn, split: Vec::new(), covered: 0, uncertain: 0, prepared, prepare_ms, projection_ms: 0.0, occlusion_ms: 0.0 };
-    // `hlr` measures x and y from the world origin, the view's plane from the basis's origin.
-    let Some(shift) = Similarity2::new(1.0, 0.0, Vec2::new(-basis.origin.dot(basis.x), -basis.origin.dot(basis.y))) else {
-        refuse(&mut exact, |_| true);
-        return Some(exact);
-    };
-    let calls = Calls {
-        defs,
-        groups: &groups,
-        placed,
-        reference: &reference,
-        frame,
-        request,
-        opts,
-        view: hlr::View { x: basis.x, y: basis.y, d: basis.y.cross(basis.x) },
-        shift,
-        clip: reference.contains(&false).then_some(request.shows),
-        model_chord: request.chord_mm / frame.scale().factor(),
-    };
-    // The model's lines, tested against the model, and against the reference parts when they hide it.
-    let model: Vec<usize> = (0..placed.len()).filter(|i| !reference[*i] || request.reference_hides_model).collect();
-    calls.draw(&model, false, &cancel, &mut exact)?;
-    // The reference parts' own lines, tested against everything: every reference part, first, so one
-    // on a model line keeps all of it, then each model body that may hide one drawn exact.
-    let drawn_exact: Vec<usize> = (0..placed.len()).filter(|i| reference[*i] && exact.drawn.get(*i).is_some_and(Result::is_ok)).collect();
-    if !drawn_exact.is_empty() {
-        let hides_one = |i: usize| drawn_exact.iter().any(|r| may_hide(boxes().get(i).copied().flatten(), boxes().get(*r).copied().flatten()));
-        let (parts, others): (Vec<usize>, Vec<usize>) = (0..placed.len()).partition(|i| reference[*i]);
-        let scene: Vec<usize> = parts.into_iter().chain(others.into_iter().filter(|i| hides_one(*i))).collect();
-        calls.draw(&scene, true, &cancel, &mut exact)?;
-    }
-    stage.advance(placed.len()).ok()?;
-    Some(exact)
+    // What `hlr` drew before, for [`Calls::draw`] to read and add to while the bodies are borrowed.
+    let found = RefCell::new(std::mem::take(&mut prepared.found));
+    let (defs, newly) = (&prepared.defs, prepared.defs.len() - made);
+    let groups = groups.as_slice();
+    let found = &found;
+    let stage = &stage;
+    let exact = (|| -> Option<Exact> {
+        let cancel = || stage.check().is_err();
+        let prepared = newly;
+        let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
+        let reference: Vec<bool> = (0..placed.len()).map(|i| shown.bodies.get(i).is_some_and(|b| b.reference)).collect();
+        let mut drawn: Vec<std::result::Result<Vec<ViewLine>, Fallback>> = placed
+            .iter()
+            .map(|item| groups.get(item.group).ok_or(Fallback::Unread).and_then(|g| g.as_ref().map(|_| Vec::new()).map_err(|f| *f)))
+            .collect();
+        let basis = frame.basis();
+        // The bodies' boxes on the view, read only when a body drawn from the mesh may hide one drawn
+        // exact, or a reference part is drawn exact.
+        let boxes = OnceCell::new();
+        let boxes = || {
+            boxes
+                .get_or_init(|| {
+                    solidcraft_kernel::map_on_threads(placed, mesh_lines::WORKERS, |item| view_box(item, &basis))
+                        .into_iter()
+                        .map(Option::flatten)
+                        .collect::<Vec<ViewBox>>()
+                })
+                .as_slice()
+        };
+        if drawn.iter().any(Result::is_err) {
+            in_front(&reference, request.reference_hides_model, boxes(), &mut drawn);
+        }
+        let mut exact =
+            Exact { drawn, split: Vec::new(), covered: 0, uncertain: 0, prepared, scenes: 0, prepare_ms, projection_ms: 0.0, occlusion_ms: 0.0 };
+        // `hlr` measures x and y from the world origin, the view's plane from the basis's origin.
+        let Some(shift) = Similarity2::new(1.0, 0.0, Vec2::new(-basis.origin.dot(basis.x), -basis.origin.dot(basis.y))) else {
+            refuse(&mut exact, |_| true);
+            return Some(exact);
+        };
+        let indices: Vec<usize> = shown.bodies.iter().map(|b| b.index).collect();
+        // Groups are numbered in the order of their first bodies.
+        let firsts: Vec<usize> = placed.iter().zip(&indices).filter(|(item, _)| item.first).map(|(_, index)| *index).collect();
+        let calls = Calls {
+            defs,
+            groups,
+            placed,
+            indices: &indices,
+            firsts: &firsts,
+            found,
+            reference: &reference,
+            frame,
+            request,
+            opts,
+            view: hlr::View { x: basis.x, y: basis.y, d: basis.y.cross(basis.x) },
+            shift,
+            clip: reference.contains(&false).then_some(request.shows),
+            model_chord: request.chord_mm / frame.scale().factor(),
+        };
+        // The model's lines, tested against the model, and against the reference parts when they hide it.
+        let model: Vec<usize> = (0..placed.len()).filter(|i| !reference[*i] || request.reference_hides_model).collect();
+        calls.draw(&model, false, &cancel, &mut exact)?;
+        // The reference parts' own lines, tested against everything: every reference part, first, so one
+        // on a model line keeps all of it, then each model body that may hide one drawn exact.
+        let drawn_exact: Vec<usize> = (0..placed.len()).filter(|i| reference[*i] && exact.drawn.get(*i).is_some_and(Result::is_ok)).collect();
+        if !drawn_exact.is_empty() {
+            let hides_one = |i: usize| drawn_exact.iter().any(|r| may_hide(boxes().get(i).copied().flatten(), boxes().get(*r).copied().flatten()));
+            let (parts, others): (Vec<usize>, Vec<usize>) = (0..placed.len()).partition(|i| reference[*i]);
+            let scene: Vec<usize> = parts.into_iter().chain(others.into_iter().filter(|i| hides_one(*i))).collect();
+            calls.draw(&scene, true, &cancel, &mut exact)?;
+        }
+        stage.advance(placed.len()).ok()?;
+        Some(exact)
+    })();
+    prepared.found = found.take();
+    exact
 }
 
 /// What a view's `hlr` calls share.
@@ -210,6 +365,13 @@ struct Calls<'a> {
     defs: &'a [hlr::Prepared],
     groups: &'a [std::result::Result<Group, Fallback>],
     placed: &'a [Placed<'a>],
+    /// Per shown body, its index among the state's bodies.
+    indices: &'a [usize],
+    /// Per placement group, the index among the state's bodies of its first body, whose geometry
+    /// the group shares.
+    firsts: &'a [usize],
+    /// What `hlr` drew before of scenes of these bodies, and what this view has it draw.
+    found: &'a RefCell<Vec<(FoundOf, Arc<hlr::Drawing>)>>,
     /// Per shown body, whether it is a reference part.
     reference: &'a [bool],
     frame: &'a ViewFrame,
@@ -248,17 +410,43 @@ impl Calls<'_> {
         if !shown_at.iter().any(|i| keep.get(*i) == Some(&true)) {
             return Some(());
         }
-        let found = match hlr::hidden_lines(self.defs, &scene, &self.view, self.opts, cancel) {
-            Ok(found) => found,
-            Err(HlrError::Cancelled) => return None,
-            Err(_) => {
-                refuse(exact, |i| keep.get(i) == Some(&true));
-                return Some(());
+        // The scene is the same at any scale and whatever the view shows of its lines, so `hlr`
+        // draws it once for a model state: the view drawn again takes what it drew (#25781).
+        let member = |i: &usize| {
+            let item = self.placed.get(*i)?;
+            let place = item.transform.iter().flatten().map(|v| v.to_bits()).collect();
+            Some((*self.indices.get(*i)?, *self.firsts.get(item.group)?, place))
+        };
+        let Some(bodies) = shown_at.iter().map(member).collect::<Option<Vec<_>>>() else {
+            refuse(exact, |i| keep.get(i) == Some(&true));
+            return Some(());
+        };
+        let of = FoundOf {
+            bodies,
+            hides: !self.request.tangent_edges,
+            axes: [self.view.x, self.view.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)).concat().try_into().unwrap_or_default(),
+            opts: format!("{:?}", self.opts),
+        };
+        let kept = self.found.borrow().iter().find(|(kept, _)| *kept == of).map(|(_, drawing)| drawing.clone());
+        let found = match kept {
+            Some(found) => found,
+            None => {
+                let found = match hlr::hidden_lines(self.defs, &scene, &self.view, self.opts, cancel) {
+                    Ok(found) => Arc::new(found),
+                    Err(HlrError::Cancelled) => return None,
+                    Err(_) => {
+                        refuse(exact, |i| keep.get(i) == Some(&true));
+                        return Some(());
+                    }
+                };
+                let [traced, crossed, classified, covered] = found.stats.phase_ms;
+                exact.projection_ms += traced + crossed;
+                exact.occlusion_ms += classified + covered;
+                exact.scenes += 1;
+                PreparedBodies::keep_found(&mut self.found.borrow_mut(), of, found.clone());
+                found
             }
         };
-        let [traced, crossed, classified, covered] = found.stats.phase_ms;
-        exact.projection_ms += traced + crossed;
-        exact.occlusion_ms += classified + covered;
         // A drawable edge without an HLR line goes to the mesh. This includes seams and curved
         // edges trimmed along a jog.
         let mut has_line: Vec<Vec<bool>> = shown_at.iter().map(|i| self.group(*i).map_or(Vec::new(), |g| vec![false; g.drawn.len()])).collect();
@@ -276,7 +464,7 @@ impl Calls<'_> {
         }
         let hidden = if of_reference { self.request.reference_hidden } else { self.request.hidden };
         let clip = self.clip.filter(|_| of_reference);
-        for line in found.lines {
+        for line in &found.lines {
             let Some(&i) = shown_at.get(line.placement).filter(|i| keep.get(**i) == Some(&true)) else { continue };
             let Some(g) = self.group(i) else { continue };
             let source = match line.source {
@@ -286,7 +474,7 @@ impl Calls<'_> {
             };
             let Some(Ok(lines)) = exact.drawn.get_mut(i) else { continue };
             let mut pieces = Vec::with_capacity(line.pieces.len());
-            for piece in line.pieces {
+            for piece in &line.pieces {
                 let Some(visibility) = shown_as(piece.visibility, piece.covered, hidden, &mut exact.covered, &mut exact.uncertain) else {
                     continue;
                 };
@@ -542,11 +730,12 @@ fn prepare_body(
     left_out: &[usize],
 ) -> Option<Made> {
     let Some(record) = record else { return Some(Made::Fallback(Fallback::MeshBody)) };
-    Some(match hlr::prepare_cancellable(record, opts, cancel) {
+    Some(match hlr::prepare_unless_freeform(record, opts, cancel) {
         Err(HlrError::Cancelled) => return None,
         Err(_) => Made::Fallback(Fallback::Unread),
-        Ok(def) if !(def.report.freeform_faces.is_empty() && def.report.unsupported_trims.is_empty()) => Made::Fallback(Fallback::Unsupported),
-        Ok(mut def) => {
+        Ok(None) => Made::Fallback(Fallback::Unsupported),
+        Ok(Some(def)) if !(def.report.freeform_faces.is_empty() && def.report.unsupported_trims.is_empty()) => Made::Fallback(Fallback::Unsupported),
+        Ok(Some(mut def)) => {
             def.omit_edges(left_out.iter().copied());
             if let Some(omit) = omit {
                 def.omit_edges(omit.omitted.iter().copied());
@@ -749,6 +938,31 @@ mod tests {
         let [Ok(group)] = groups.as_slice() else { panic!("{:?}", groups.iter().map(Result::is_ok).collect::<Vec<_>>()) };
         assert_eq!(group.tangent.iter().zip(&group.drawn).filter(|(t, d)| **t && !**d).count(), 2);
         assert_eq!((prepared.defs.len(), prepared.bodies.get(&(shown.bodies[0].index, true))), (1, Some(&Ok(0))));
+    }
+
+    /// A view's meshes are made once for the views of one state that ask for the same ones (#25781):
+    /// the next view draws from them, a view at another chord makes its own, which are then the
+    /// ones kept, and a view of another state makes its own and leaves the kept ones alone.
+    #[test]
+    fn views_asking_for_the_same_meshes_share_them() {
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            let scene = Scene { meshes: Vec::new(), placements: Vec::new(), triangles: 0, bytes: 0, sources: true, reference_hides_model: true };
+            let index = mesh_lines::index(&scene, &[]).map_err(|e| crate::EngineError::BadParams { cmd: "test".into(), msg: e.to_string() })?;
+            Ok((scene, index))
+        };
+        let of = |chord: f64| MeshesOf { bodies: vec![0, 2], chord: chord.to_bits(), tangent_edges: true };
+        let (state, other) = (Arc::new(ModelState::default()), Arc::new(ModelState::default()));
+        let mut prepared = PreparedBodies::default();
+        let first = prepared.meshes(&state, of(0.05), make).unwrap().1;
+        let again = prepared.meshes(&state, of(0.05), make).unwrap().1;
+        assert!(made.get() == 1 && Arc::ptr_eq(&first, &again));
+        prepared.meshes(&other, of(0.05), make).unwrap();
+        assert!(made.get() == 2 && Arc::ptr_eq(&first, &prepared.meshes(&state, of(0.05), make).unwrap().1));
+        prepared.meshes(&state, of(0.1), make).unwrap();
+        prepared.meshes(&state, of(0.05), make).unwrap();
+        assert_eq!(made.get(), 4);
     }
 
     /// Bodies are prepared side by side, each reporting as it finishes: a frame of many bodies
