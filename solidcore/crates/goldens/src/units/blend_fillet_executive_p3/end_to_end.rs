@@ -1674,7 +1674,7 @@ mod tests {
                 input.thumbweight,
             )
             .unwrap();
-        session.create_corners(&mut k, None).unwrap();
+        session.create_corners(&k, None).unwrap();
         session.process_smooth_edge_sequences(&mut k).unwrap();
         session.create_corner_vertices(&mut k).unwrap();
         session.adjust_corner_topology(&mut k).unwrap();

@@ -13,7 +13,7 @@
 //! with [`GpuMesh::indices`]; nothing comes back to the CPU.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use solidcore_tess::Mesh;
 use solidcore_tess::TessPlan;
@@ -95,8 +95,29 @@ fn popped(f: impl std::future::Future<Output = Option<wgpu::Error>>) -> Option<w
 }
 
 /// Error scopes catching what GPU work may raise (popped by [`caught`]).
-fn error_scopes(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 3] {
-    [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f))
+fn error_scopes(device: &wgpu::Device) -> ErrorScopes {
+    ErrorScopes(
+        [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f)).into(),
+    )
+}
+
+/// Error scopes that pop last-pushed first however they end: popped by [`caught`], or dropped by
+/// an early return (`?`). wgpu panics on a scope popped out of order, and an array of guards drops
+/// first-pushed first, so a refused buffer between push and pop failed the whole command, a
+/// save included (#24983).
+struct ErrorScopes(Vec<wgpu::ErrorScopeGuard>);
+
+impl ErrorScopes {
+    /// The scopes, last-pushed first; none are left to pop on drop.
+    fn take(&mut self) -> impl Iterator<Item = wgpu::ErrorScopeGuard> {
+        std::mem::take(&mut self.0).into_iter().rev()
+    }
+}
+
+impl Drop for ErrorScopes {
+    fn drop(&mut self) {
+        self.take().for_each(drop);
+    }
 }
 
 /// The error to report from several that scopes caught: running out of memory when any scope
@@ -123,8 +144,10 @@ pub fn describe_error(error: &wgpu::Error) -> String {
 }
 
 /// The error the scopes caught ([`preferred_error`]), described.
-fn caught(scopes: [wgpu::ErrorScopeGuard; 3]) -> Option<String> {
-    preferred_error(scopes.into_iter().rev().filter_map(|scope| popped(scope.pop()))).as_ref().map(describe_error)
+fn caught(mut scopes: ErrorScopes) -> Option<String> {
+    // All popped before choosing, so none is left to drop out of order.
+    let errors: Vec<_> = scopes.take().filter_map(|scope| popped(scope.pop())).collect();
+    preferred_error(errors).as_ref().map(describe_error)
 }
 
 /// As `create_buffer_init`, without its panic when the device refuses the buffer (out of memory,

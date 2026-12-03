@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkSource};
 
@@ -1425,6 +1426,50 @@ fn extend_does_not_treat_a_line_end_inside_a_circle_as_lying_on_it() {
     assert_eq!(sk.curves.len(), 4, "an end on the circle stays put and gains a new line");
     let end = sk.resolve_point(&format!("{l1}.end")).expect("l1's end");
     assert!(sk.point(end).is_some_and(|p| p.dist(Vec2::new(10.0, 5.0)) < 1e-6), "l1 stays put: {:?}", sk.point(end));
+}
+
+#[test]
+fn extend_lengthens_a_line_whose_end_is_only_held_on_a_circle() {
+    // #25266: a line from the centre ending coincident on a circle is itself lengthened to the
+    // outer circle, off the inner one, not given a second line.
+    let mut s = new_sketch();
+    let inner = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
+    let outer = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":20}))["curves"])[0].clone();
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]],"connect":false,"infer":false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{l1}.end"), "b": inner}));
+    let before = sketch(&s).curves.len();
+    run(&mut s, "sketch.extend", json!({"curve": l1, "at": [9,0]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.curves.len(), before, "no second line");
+    let end = sk.resolve_point(&format!("{l1}.end")).expect("l1's end");
+    assert!(sk.point(end).is_some_and(|p| (p.len() - 20.0).abs() < 1e-6), "{:?}", sk.point(end));
+    let held: Vec<usize> = sk
+        .constraints
+        .iter()
+        .filter_map(|c| match c.kind {
+            ConstraintKind::PointOnCurve { p, c } if p == end => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(held, vec![sk.curve_index(&outer).expect("outer")], "held on the outer circle only");
+}
+
+#[test]
+fn extend_lengthens_a_line_ending_on_a_fixed_point_and_leaves_the_point() {
+    // #25266: a line from the origin to a fixed point is itself lengthened; the point stays.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[20,-10],[20,10]],"connect":false,"infer":false}));
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]],"connect":false,"infer":false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [format!("{l1}.end")]}));
+    let before = sketch(&s);
+    let old = before.resolve_point(&format!("{l1}.end")).expect("l1's end");
+    run(&mut s, "sketch.extend", json!({"curve": l1, "at": [9,0]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.curves.len(), before.curves.len(), "no second line");
+    let end = sk.resolve_point(&format!("{l1}.end")).expect("l1's end");
+    assert!(sk.point(end).is_some_and(|p| p.dist(Vec2::new(20.0, 0.0)) < 1e-6), "{:?}", sk.point(end));
+    assert!(sk.points.iter().any(|p| p.pos.dist(Vec2::new(10.0, 0.0)) < 1e-9), "the fixed point stays");
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Fix { p } if p == old)) && old != end, "still fixed, no longer the end");
 }
 
 #[test]
@@ -3881,6 +3926,27 @@ fn offset_instances_into_a_circle_run_out_at_the_centre() {
     let out = run(&mut s, "sketch.offset", json!({"curves": [c], "distance": 3, "side": [40, 0], "instances": 3}));
     let got = radii(&s, &out);
     assert!(got.iter().zip([13.0, 16.0, 19.0]).all(|(a, b)| close(*a, b)), "{got:?}");
+}
+
+/// #10093: a Ø4 mm circle offset 4 mm inward made nothing visible and said nothing. Inward by d
+/// the copy's radius is 2 - d, so at d = 4 (and already at d = 2, the radius itself) there is
+/// no circle to draw: the offset is refused with a message that says so, and the sketch keeps
+/// only the source. Just under the radius still makes a copy, of radius 2 - 1.9 = 0.1.
+#[test]
+fn offset_of_a_circle_inward_by_its_radius_or_more_is_refused_not_silent() {
+    let mut s = new_sketch();
+    let c = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 4}))["curves"])[0].clone();
+    let before = s.doc.to_json();
+    for distance in [4.0, 2.0] {
+        let error = s.execute("sketch.offset", &json!({"curves": [c.clone()], "distance": distance, "side": [0, 0]})).unwrap_err().to_string();
+        assert!(error.contains("the offset circle would have no size"), "{distance}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{distance}: a refused offset adds nothing");
+    }
+    assert_eq!(sketch(&s).curves.len(), 1);
+    let o = run(&mut s, "sketch.offset", json!({"curves": [c], "distance": 1.9, "side": [0, 0]}));
+    let sk = sketch(&s);
+    let copy = sk.curve_index(&ids(&o["curves"])[0]).unwrap();
+    assert!(matches!(sk.curves[copy].kind, CurveKind::Circle { r, .. } if close(r, 0.1)), "{o}");
 }
 
 #[test]
@@ -6362,7 +6428,9 @@ fn trim_cuts_a_circle_or_arc_with_an_offset_and_keeps_the_gap_driving() {
 /// case: Offset takes the connected outline. The trim now releases the whole copy first, as a
 /// fillet at its corner does: each piece keeps following its source at the offset's distance,
 /// still driven by the offset's parameter, and one undo puts the association back. Trim Along
-/// Path does the same. A copy mixing lines with an arc is released too.
+/// Path does the same. A copy mixing lines with an arc is released too. #8921 asked for exactly
+/// this (Trim on a line of an offset outline breaks the association instead of refusing); the
+/// rounded rectangle at the end is that case.
 #[test]
 fn trim_cuts_a_piece_of_an_offset_copy_made_from_several_curves() {
     let line = |s: &Session, id: &str| {
@@ -6946,6 +7014,38 @@ fn the_move_of_a_projected_or_fixed_point_says_which_one_it_is() {
     assert!(e.contains("point `origin` is fixed and cannot move"), "{e}");
 }
 
+/// #24823: a turn or scale about the origin leaves the origin where it is, so a line that ends on
+/// it turns with the rest and stays on it; a move that would take the origin away is still refused.
+#[test]
+fn a_turn_about_the_origin_keeps_a_line_that_ends_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": ["origin", [0, -50]]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]]}));
+    for center in [json!("origin"), json!([0, 0])] {
+        run(&mut s, "sketch.transform", json!({"angle": -90, "center": center, "entities": ["l1", "l2"]}));
+    }
+    let sk = sketch(&s);
+    let at = |id: &str| sk.points.iter().find(|p| p.id == id).map(|p| p.pos).unwrap();
+    let ends = |id: &str| {
+        let c = sk.curves.iter().find(|c| c.id == id).unwrap();
+        let ids = c.kind.point_ids();
+        (sk.points[ids[0]].pos, sk.points[ids[1]].pos, sk.points[ids[0]].id.clone())
+    };
+    assert!(at("origin").len() < 1e-12);
+    // Two quarter turns clockwise: (0, -50) goes to (0, 50), (10, 0)..(20, 0) to (-10, 0)..(-20, 0).
+    let (a, b, first) = ends("l1");
+    assert_eq!(first, "origin");
+    assert!(a.len() < 1e-9 && (b - Vec2::new(0.0, 50.0)).len() < 1e-9, "{a:?} {b:?}");
+    let (a, b, _) = ends("l2");
+    assert!((a - Vec2::new(-10.0, 0.0)).len() < 1e-9 && (b - Vec2::new(-20.0, 0.0)).len() < 1e-9, "{a:?} {b:?}");
+    run(&mut s, "sketch.transform", json!({"factor": 2, "center": "origin", "entities": ["l1"]}));
+    assert!(at("origin").len() < 1e-12);
+    // About another centre the origin would move: refused, naming it.
+    let e = s.execute("sketch.transform", &json!({"angle": 90, "center": [5, 5], "entities": ["l1"]})).unwrap_err().to_string();
+    assert!(e.contains("point `origin` is fixed and cannot move"), "{e}");
+}
+
 /// Area of the closed cubic B-spline over `cv`, from the textbook closed form with indices wrapped
 /// (Piegl & Tiller, the uniform basis), sampled on every span.
 fn closed_cubic_area(cv: &[[f64; 2]]) -> f64 {
@@ -7274,25 +7374,154 @@ fn offset_negative_user_param_symmetric_ladder_and_refusal() {
     assert!(s.world_state().unwrap().sketch(1).is_some());
 }
 
+/// The fit points of drawn 3D curve `id`, rounded to a micrometre.
+fn wire_fit(s: &Session, id: &str) -> Vec<[f64; 3]> {
+    let r = |v: f64| (v * 1000.0).round() / 1000.0;
+    let sk = sketch(s);
+    sk.wires.iter().find(|w| w.id == id).map(|w| w.fit.iter().map(|p| [r(p.x), r(p.y), r(p.z)]).collect()).unwrap_or_default()
+}
+
+/// The issue's own steps (#23110): a line on XY with its start moved 60 mm up is a drawn 3D
+/// line, and Break splits it at the place picked over it, as it splits a line on the plane.
 #[test]
-fn break_refuses_drawn_3d_curves_with_a_specific_message() {
+fn break_splits_a_line_moved_off_the_sketch_plane() {
     let mut s = new_sketch();
-    let made = run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0]]}));
-    let line = ids(&made["curves"])[0].clone();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0]]}))["curves"])[0].clone();
     run(&mut s, "sketch.options", json!({"sketch_3d": true}));
     run(&mut s, "sketch.move", json!({"entities": [format!("{line}.start")], "z": 60}));
     let wire = sketch(&s).wires[0].id.clone();
-    let before = s.doc.to_json();
     let undo = s.undo.len();
-    for p in [json!({"curve": wire, "at": [150, 0]}), json!({"curve": wire, "points": [[150, 0]]})] {
-        let error = s.execute("sketch.break", &p).unwrap_err().to_string();
-        assert!(error.contains("Break supports curves in the sketch plane") && error.contains(&wire), "{error}");
-        assert_eq!(s.doc.to_json(), before);
-        assert_eq!(s.undo.len(), undo);
-    }
+    let result = run(&mut s, "sketch.break", json!({"curve": wire, "at": [150, 0]}));
+    let pieces = ids(&result["curves"]);
+    assert_eq!(pieces.len(), 2, "{result}");
+    assert_eq!(pieces[0], wire);
+    assert_eq!(ids(&result["created"]["wires"]), vec![pieces[1].clone()], "{result}");
+    // 150 of 200 mm along: three quarters of the way down from 60 mm.
+    assert_eq!(wire_fit(&s, &pieces[0]), vec![[0.0, 0.0, 60.0], [150.0, 0.0, 15.0]]);
+    assert_eq!(wire_fit(&s, &pieces[1]), vec![[150.0, 0.0, 15.0], [200.0, 0.0, 0.0]]);
+    assert_eq!(s.undo.len(), undo + 1);
+    // The pieces stay joined: moving the cut moves both ends there.
+    let sk = sketch(&s);
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(&c.kind, solidcraft_sketch::WireConstraintKind::Coincident { a, b }
+            if [a.wire.as_str(), b.wire.as_str()].contains(&pieces[0].as_str()) && [a.wire.as_str(), b.wire.as_str()].contains(&pieces[1].as_str()))),
+        "{:?}",
+        sk.wire_constraints
+    );
+    // Several places at once, as `points`, give a piece between each.
+    let more = run(&mut s, "sketch.break", json!({"curve": pieces[0], "points": [[100, 0], [50, 0]]}));
+    let three = ids(&more["curves"]);
+    assert_eq!(three.len(), 3, "{more}");
+    assert_eq!(wire_fit(&s, &three[1]), vec![[50.0, 0.0, 45.0], [100.0, 0.0, 30.0]]);
+    // A plane line in the same sketch still breaks as before.
     let planar = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 20], [200, 20]], "infer": false}))["curves"])[0].clone();
     let result = run(&mut s, "sketch.break", json!({"curve": planar, "points": [[150, 20]]}));
     assert_eq!(ids(&result["curves"]).len(), 2);
+}
+
+/// A drawn 3D arc breaks into arcs of its own circle, and a constraint on its end goes with
+/// the end to the last piece (#23110).
+#[test]
+fn break_splits_a_3d_arc_into_arcs_of_its_circle_and_moves_its_end_constraints() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    // A half circle of radius 50 standing up in XZ, from (50, 0, 0) over (0, 0, 50) to (-50, 0, 0).
+    let arc = ids(&run(&mut s, "sketch.arc3d", json!({"start": [50, 0, 0], "through": [0, 0, 50], "end": [-50, 0, 0]}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{arc}.end")}));
+    // Picked over (35.355, 0) on XY: the point of the arc at 45 degrees.
+    let h = 50.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let result = run(&mut s, "sketch.break", json!({"curve": arc, "at": [h, 0]}));
+    let pieces = ids(&result["curves"]);
+    assert_eq!(pieces.len(), 2, "{result}");
+    let sk = sketch(&s);
+    for id in &pieces {
+        let w = sk.wires.iter().find(|w| &w.id == id).unwrap();
+        let a = w.arc.expect("each piece is an exact arc");
+        assert!((a.radius - 50.0).abs() < 1e-9 && a.center.dist(solidcraft_kernel::api::record::Vec3::ZERO) < 1e-9, "{a:?}");
+    }
+    let r = |v: f64| (v * 1000.0).round() / 1000.0;
+    let cut = r(h);
+    assert_eq!(wire_fit(&s, &pieces[0])[2], [cut, 0.0, cut]);
+    assert_eq!(wire_fit(&s, &pieces[1])[0], [cut, 0.0, cut]);
+    assert_eq!(wire_fit(&s, &pieces[1])[2], [-50.0, 0.0, 0.0]);
+    let fixed: Vec<_> = sk
+        .wire_constraints
+        .iter()
+        .filter_map(|c| match &c.kind {
+            solidcraft_sketch::WireConstraintKind::Fix { p, .. } => Some((p.wire.clone(), p.index)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fixed, vec![(pieces[1].clone(), 2)]);
+}
+
+/// Break cuts a drawn 3D line where a parameter change has put it, not where it was drawn: the
+/// line, 100 mm by parameter `run`, is 200 mm long after the change, so (150, 0) is on it.
+#[test]
+fn break_cuts_a_3d_line_where_a_parameter_change_put_it() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let sketch = s.active_sketch.unwrap();
+    let line = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [100, 0, 0]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{line}.start")}));
+    run(&mut s, "sketch.constraint.along_axis", json!({"line": line, "axis": "x"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [line], "value": "run = 100"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "run", "expression": "200 mm"}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    let pieces = ids(&run(&mut s, "sketch.break", json!({"curve": line, "at": [150, 0]}))["curves"]);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    assert_eq!(wire_fit(&s, &pieces[0]), vec![[0.0, 0.0, 0.0], [150.0, 0.0, 0.0]]);
+    assert_eq!(wire_fit(&s, &pieces[1]), vec![[150.0, 0.0, 0.0], [200.0, 0.0, 0.0]]);
+}
+
+/// A place just inside a 3D arc's start, where it lies behind the first chord of the arc's
+/// samples, still cuts the arc on its circle; and the hair-long first piece keeps that circle
+/// instead of being refitted from three points that round to one line.
+#[test]
+fn break_cuts_a_3d_arc_a_hair_from_its_start() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    // A half circle of radius 200 about the origin, on XY, from (200, 0, 0) to (-200, 0, 0).
+    let arc = ids(&run(&mut s, "sketch.arc3d", json!({"start": [200, 0, 0], "through": [0, 200, 0], "end": [-200, 0, 0]}))["curves"])[0].clone();
+    // Over the circle at an angle of 1e-8 rad: 0.002 µm along the arc from its start, which is
+    // past the 0.001 µm in which a place counts as the end, and 0.01 mm outside the circle.
+    let result = run(&mut s, "sketch.break", json!({"curve": arc, "at": [200.01, 0.000002]}));
+    let pieces = ids(&result["curves"]);
+    assert_eq!(pieces.len(), 2, "{result}");
+    let sk = sketch(&s);
+    for id in &pieces {
+        let a = sk.wires.iter().find(|w| &w.id == id).unwrap().arc.expect("each piece is an exact arc");
+        assert!((a.radius - 200.0).abs() < 1e-9 && a.center.len() < 1e-9, "{a:?}");
+    }
+    let cut = sk.wires.iter().find(|w| w.id == pieces[0]).unwrap().arc.unwrap().end;
+    assert!((cut.x - 200.0).abs() < 1e-9 && (cut.y - 2e-6).abs() < 1e-7 && cut.z.abs() < 1e-12, "{cut:?}");
+}
+
+/// What Break still refuses on a drawn 3D curve, each leaving the design and the undo history
+/// as they were: a place on its end or off it, a 3D spline, and a line held equal to another.
+#[test]
+fn break_refuses_what_it_cannot_split_on_a_drawn_3d_curve() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let line = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [100, 0, 50]]}))["curves"])[0].clone();
+    let spline = ids(&run(&mut s, "sketch.spline3d", json!({"points": [[0, 50, 0], [50, 60, 20], [100, 50, 0]]}))["curves"])[0].clone();
+    let other = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, -50, 0], [100, -50, 50]]}))["curves"])[0].clone();
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    for (p, want) in [
+        (json!({"curve": line, "at": [100, 0]}), "already broken there"),
+        (json!({"curve": line, "at": [150, 0]}), "nothing to break at there"),
+        (json!({"curve": spline, "at": [50, 55]}), "Break splits 3D lines and arcs"),
+    ] {
+        let error = s.execute("sketch.break", &p).unwrap_err().to_string();
+        assert!(error.contains(want), "{p}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    run(&mut s, "sketch.constraint.equal", json!({"a": line, "b": other}));
+    let error = s.execute("sketch.break", &json!({"curve": line, "at": [50, 0]})).unwrap_err().to_string();
+    assert!(error.contains("as long as another line"), "{error}");
 }
 
 /// `translate` is how far to move, not a place, so a bad one is called a move (#23215).

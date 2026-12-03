@@ -8,9 +8,9 @@
 //! its id.
 
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{self, HPoint};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Seg2, Vec2, Vec3};
 use solidcraft_sketch::{ConstraintKind, CurveKind, Nurbs, Sketch};
 
 use super::sketch::add_c;
@@ -139,8 +139,8 @@ fn refuse_side(sk: &Sketch, c: usize, q: usize, cmd: &str) -> Result<()> {
         }
         CurveKind::Spline { degree, nurbs, .. } if sk.exact_segs(c).is_none() => {
             let rational = nurbs.as_ref().is_some_and(|n| n.weights.iter().zip(n.weights.iter().skip(1)).any(|(u, v)| u != v));
-            let why = if usize::from(*degree) > solidcore_record::MAX_BEZIER_DEGREE {
-                format!("a spline of degree {degree}, above {}", solidcore_record::MAX_BEZIER_DEGREE)
+            let why = if usize::from(*degree) > solidcraft_kernel::api::record::MAX_BEZIER_DEGREE {
+                format!("a spline of degree {degree}, above {}", solidcraft_kernel::api::record::MAX_BEZIER_DEGREE)
             } else if rational && *degree != 2 {
                 format!("a rational spline of degree {degree}")
             } else {

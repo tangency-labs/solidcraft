@@ -30,8 +30,8 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "sketch.line", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.two_point", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.center", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
-    ToolModifiers { tool: "sketch.rectangle.rounded", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
-    ToolModifiers { tool: "sketch.rectangle.three_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
+    ToolModifiers { tool: "sketch.rectangle.rounded", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
+    ToolModifiers { tool: "sketch.rectangle.three_point", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.edge_center", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.circle.center", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.circle.two_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
@@ -115,6 +115,8 @@ pub struct Tool {
     pub dim_history: Vec<crate::sketch_dims::DimBox>,
     pub dims_stage: usize,
     pub dims_focus: bool,
+    /// A side typed while the square modifier was held keeps that shape square after release.
+    pub square: bool,
     /// How far (radians, signed) the cursor has gone round a centre-point arc's centre since its
     /// start was placed: its sign is the way the arc runs (#6645).
     pub arc_turn: f64,
@@ -171,6 +173,7 @@ impl Tool {
             "sketch.line3d" => ("sketch.line3d", Kind::Draw(0)),
             "sketch.spline3d" => ("sketch.spline3d", Kind::Draw(0)),
             "sketch.spline3d.control_point" => ("sketch.spline3d.control_point", Kind::Draw(0)),
+            "sketch.blend_curve3d" => ("sketch.blend_curve3d", Kind::Draw(0)),
             "sketch.point3d" => ("sketch.point3d", Kind::Draw(1)),
             "sketch.arc.center_point" => ("sketch.arc.center_point", Kind::Draw(3)),
             "sketch.polygon.inscribed" => ("sketch.polygon.inscribed", Kind::Draw(2)),
@@ -207,6 +210,7 @@ impl Tool {
             dim_history: Vec::new(),
             dims_stage: usize::MAX,
             dims_focus: false,
+            square: false,
             arc_turn: 0.0,
             lined: Vec::new(),
             chain: Default::default(),
@@ -238,6 +242,7 @@ pub fn hint(id: &str) -> String {
         "sketch.line3d" => tr!("sketch.hint.line3d").into(),
         "sketch.spline3d" => tr!("sketch.hint.spline3d").into(),
         "sketch.spline3d.control_point" => tr!("sketch.hint.spline3d.control_point").into(),
+        "sketch.blend_curve3d" => tr!("sketch.hint.blend_curve3d").into(),
         "sketch.point3d" => tr!("sketch.hint.point3d").into(),
         "sketch.arc.center_point" => tr!("sketch.hint.arc.center_point").into(),
         "sketch.dimension" => tr!("sketch.hint.dimension").into(),
@@ -336,22 +341,24 @@ fn active_hit<'a>(hits: &'a [Hit], app: &SolveApp) -> Option<&'a Hit> {
     })
 }
 
-/// Whether the rectangle `t` is about to be drawn is held to a square.
-fn squared_rectangle(t: &Tool) -> bool {
-    crate::tool_modifiers::square_rectangle() && matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center")
-}
-
-/// The corner of a rectangle (two-point or centre) held to a square while the square chord is
-/// down: the side is the larger of the two distances from the first point, in the direction the
-/// cursor went. A corner the square moved loses its snap, which was for where the pointer was. A
-/// corner already square to the first point stays where it was clicked and keeps its snap.
+/// A corner held to a square. Typed dimensions are applied by `sketch_dims::effective`; this
+/// first pass keeps a snap only when the square leaves the pointer's corner where it was.
 fn squared(t: &Tool, p: (Vec2, Option<String>)) -> (Vec2, Option<String>) {
-    let rectangle = matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center");
-    let (true, true, [first]) = (rectangle, crate::tool_modifiers::square_rectangle(), t.pts.as_slice()) else { return p };
-    let d = p.0 - first.0;
-    let side = d.x.abs().max(d.y.abs());
-    let corner =
-        Vec2::new(first.0.x + side.copysign(if d.x == 0.0 { 1.0 } else { d.x }), first.0.y + side.copysign(if d.y == 0.0 { 1.0 } else { d.y }));
+    if !crate::sketch_dims::square_rectangle(t) {
+        return p;
+    }
+    let point = [p.0.x, p.0.y];
+    let corner = match (t.cmd, t.pts.as_slice()) {
+        ("sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded", [first]) => {
+            solidcraft_engine::kernel::affine::rectangle_corner([first.0.x, first.0.y], point, t.cmd == "sketch.rectangle.center", true, None, None)
+        }
+        ("sketch.rectangle.three_point", [a, b]) => {
+            solidcraft_engine::kernel::affine::rectangle_three_point([a.0.x, a.0.y], [b.0.x, b.0.y], point, true).map(|corners| corners[2])
+        }
+        _ => None,
+    };
+    let Some([x, y]) = corner else { return p };
+    let corner = Vec2::new(x, y);
     if corner == p.0 { p } else { (corner, None) }
 }
 
@@ -597,7 +604,18 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             }
         }
         Kind::Pick(n) => {
-            let hits = curve_operands(tool.cmd, pick(app, proj, pos));
+            let mut hits = curve_operands(tool.cmd, pick(app, proj, pos));
+            // Another sketch's point is not one of this sketch's, whatever its id: it is
+            // projected here when nothing of this sketch is picked (#25579).
+            let active = app.session.active_sketch;
+            let foreign = |h: &Hit| matches!(h, Hit::SketchPoint { sketch, .. } if Some(*sketch) != active);
+            let foreign_point = hits.iter().find(|h| foreign(h)).cloned();
+            hits.retain(|h| !foreign(h));
+            // The curve under that point is the other sketch's too: its id would be read here.
+            if foreign_point.is_some() {
+                // An origin axis under it gives way too, as an axis does to a point.
+                hits.retain(|h| !matches!(h, Hit::Axis { .. }) && !matches!(h, Hit::SketchCurve { sketch, .. } if Some(*sketch) != active));
+            }
             let entity = if app.ui.project_link_tools {
                 active_entity(app, &hits).map(|(id, _)| id).or_else(|| {
                     hits.iter().find_map(|h| match h {
@@ -632,6 +650,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             };
             if let Some(id) = entity
                 .or_else(model)
+                .or_else(|| foreign_point.filter(|_| projects).and_then(|h| project_pick(app, &[h])).map(|(id, _)| id))
                 .or_else(|| if projects && app.ui.project_link_tools { project_pick(app, &hits).map(|(id, _)| id) } else { None })
                 && !tool.picks.contains(&id)
             {
@@ -884,20 +903,8 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
             }
         }
     } else if n > 0 && tool.pts.len() >= n {
-        // Typed sizes win over the square: with both a width and a height typed they define the
-        // rectangle, and an Equal on its sides would fight them.
-        let square = squared_rectangle(&tool) && !(crate::sketch_dims::has_locked(&tool, "Width") && crate::sketch_dims::has_locked(&tool, "Height"));
         match run_shape(app, &tool) {
             Ok(curves) => {
-                // One side equal to the next: a single dimension then defines the square.
-                if square && let [a, b, ..] = curves.as_slice() {
-                    let history = std::mem::take(&mut app.session.undo);
-                    let made = app.run("sketch.constraint.equal", json!({"curves": [a, b]}));
-                    app.session.undo = history;
-                    if let Err(error) = made {
-                        app.set_status(error, true);
-                    }
-                }
                 let placed: Vec<Vec2> = tool.pts.iter().map(|p| p.0).collect();
                 // A 3-Point Arc whose third point was the tangent snap is tangent to the curves it
                 // starts and ends on (#20719).
@@ -960,7 +967,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
     let p = &pts;
     let d = |a: usize, b: usize| p[a].0.dist(p[b].0);
     let sides = crate::sketch_dims::locked_value(app, t, "Sides").map_or(6, |v| v as usize);
-    let params = match t.cmd {
+    let mut params = match t.cmd {
         // A corner or centre clicked on a curve, a midpoint or a crossing stays there, as a
         // line's end does (#18756).
         "sketch.rectangle.two_point" => {
@@ -1045,6 +1052,10 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
         },
         _ => return Err(format!("drawing {} is not supported", t.cmd)),
     };
+    if matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" | "sketch.rectangle.three_point") {
+        // The creator adds Equal before typed or automatic dimensions, in the same undo step.
+        params["equal"] = json!(crate::sketch_dims::square_rectangle(t));
+    }
     let result = draw(app, t, params)?;
     Ok(result["curves"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect())
 }
@@ -1336,6 +1347,7 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
         Hit::Vertex { body, point } => Some((json!({"vertex": [point.x, point.y, point.z], "body": body}), "vertex")),
         Hit::Edge { body, mid, .. } => Some((json!({"edge": [mid.x, mid.y, mid.z], "body": body}), "edge")),
         Hit::SketchCurve { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "curve": id}), "curve")),
+        Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "point": id}), "vertex")),
         _ => None,
     })?;
     let v = app.run("sketch.project", json!({"refs": [r]})).ok()?;
@@ -1504,8 +1516,8 @@ pub(crate) fn paint_curve_placed(
     placed: Option<&dyn Fn(solidcore_record::Seg2) -> solidcore_record::Seg2>,
 ) {
     for part in crate::sketch_display::curve_with_budget_placed(sketch, index, plane, proj, painter.ctx().pixels_per_point(), budget, placed).parts {
-        let mode = sketch.curves.get(index).map_or(0, |c| if c.centerline { 2 } else { u8::from(c.construction) });
-        paint_sketch_path(&part, mode, crate::sketch_display::dash_phase(sketch, index, plane, &part), painter, proj, stroke);
+        let (mode, phase) = crate::sketch_display::stroke_pattern(sketch, index, plane, &part);
+        paint_sketch_path(&part, mode, phase, painter, proj, stroke);
     }
 }
 
@@ -1912,6 +1924,14 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             let r = crate::sketch_dims::rounded_radius(app, t, *a, h);
             let outline: Vec<_> = rounded_outline(*a, h, r).into_iter().map(|q| ss.plane.to_world(q)).collect();
             paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+        }
+        ("sketch.rectangle.three_point", [a, b]) if crate::sketch_dims::square_rectangle(t) => {
+            if let Some(corners) = solidcraft_engine::kernel::affine::rectangle_three_point([a.x, a.y], [b.x, b.y], [h.x, h.y], true) {
+                let corners = corners.map(|[x, y]| Vec2::new(x, y));
+                for (start, end) in corners.iter().zip(corners.iter().cycle().skip(1)).take(4) {
+                    line(*start, *end);
+                }
+            }
         }
         ("sketch.rectangle.edge_center", [a]) => {
             let e = edge_end(*a, &(h, t.hover.as_ref().and_then(|x| x.1.clone())));
