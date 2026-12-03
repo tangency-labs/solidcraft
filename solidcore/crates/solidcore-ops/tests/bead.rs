@@ -480,7 +480,10 @@ fn one_weld_s_beads_are_one_body_sized_by_legs_or_throat_along_spans() {
         size,
     };
     let square = [End::Square; 2];
-    for size in [Size::Legs([LEG, LEG]), Size::Throat(LEG / 2.0_f64.sqrt())] {
+    for size in [
+        Size::Legs([LEG, LEG]),
+        Size::Throat(LEG / std::f64::consts::SQRT_2),
+    ] {
         let bead = weld_body(&t, &order, &[run(size)], 0.0, &[], square).unwrap();
         bead.check_solid().unwrap();
         let v = bead.volume(1e-12).unwrap();
@@ -604,7 +607,7 @@ fn a_bead_on_a_turned_tee_is_the_bead_in_place() {
         };
         match weld_body(&moved, &order, &[long], 0.0, &[], [End::Square; 2]) {
             Err(Error::TooLarge { size, .. }) => {
-                assert!(size > 0.0 && size < 60.0, "{name}: fits at {size}")
+                assert!(size > 0.0 && size < 60.0, "{name}: fits at {size}");
             }
             other => panic!("{name}: a leg of 60 gave {:?}", other.map(|_| "a bead")),
         }
