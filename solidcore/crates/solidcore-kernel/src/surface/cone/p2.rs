@@ -397,7 +397,7 @@ fn iso_arc_from_chord(
         // the half sweep, from the leg and the chord
         let half = det::atan2(tangent.cross(chord).length(), tangent.dot(chord));
         // The middle point's offset along the chord moves the curve off its circle by at most
-        // off sin α w / (1 + w); the legs' difference amplifies a far centre's rounding by 1 / sin α.
+        // off sin(half) w / (1 + w), where unequal legs would amplify a far centre's rounding.
         let weight = b.w / (a.w * c.w).sqrt();
         let off = (q1 - (q0 + chord * 0.5)).dot(along);
         if off.abs() * det::sin(half) * weight / (1.0 + weight) > scaled_zero {
@@ -2769,8 +2769,9 @@ mod tests {
         use crate::nurbs::math::CPoint;
         let k = kernel();
         let (r, half) = (10.0_f64, 78.0_f64.to_radians());
-        let w = half.cos();
-        let (x, y) = (r * half.cos(), r * half.sin());
+        let (sin, cos) = det::sin_cos(half);
+        let w = cos;
+        let (x, y) = (r * cos, r * sin);
         let zero = EFF_ZERO * 100.0 * (1.0 + 2.0 * y);
         let arc = [(x, -y, 1.0), (r / w, 2.0 * zero, w), (x, y, 1.0)];
         let points = arc
