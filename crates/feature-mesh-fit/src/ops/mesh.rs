@@ -2,7 +2,7 @@
 //! the geometry. This call converts positions on the way in and the resulting solid on the way out.
 
 pub use crate::mesh_reconstruction::{FACE_ORDER_VERSION, ReconstructionKind};
-use crate::mesh_reconstruction::{MAX_TRIANGLES, reconstruct};
+use crate::mesh_reconstruction::{MAX_TRIANGLES, ReconstructionError, reconstruct_with_diagnostics};
 use solidcore_convert::vec3;
 use solidcore_record::{Vec3, brep::Brep};
 
@@ -40,9 +40,14 @@ pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f
         return Err(Error::Mesh(format!("the mesh has {} vertices, more than the {max_vertices} conversion can take", positions.len()).into()));
     }
     let native = positions.iter().copied().map(vec3).collect::<Vec<_>>();
-    let body = run("reconstruct mesh", |k| match reconstruct(k, &native, triangles, tolerance) {
-        Err(SolidError::InvalidInput { operation: "reconstruct mesh", reason }) => Ok(Err(Error::Mesh(reason.into()))),
-        answer => answer.map(Ok),
+    let body = run("reconstruct mesh", |k| match reconstruct_with_diagnostics(k, &native, triangles, tolerance) {
+        Err(ReconstructionError::FacetedValidity { check, detail }) => {
+            let reason = detail.map_or_else(|| check.into(), |detail| format!("{check}: {detail}").into());
+            Ok(Err(Error::Mesh(reason)))
+        }
+        Err(ReconstructionError::Kernel(SolidError::InvalidInput { operation: "reconstruct mesh", reason })) => Ok(Err(Error::Mesh(reason.into()))),
+        Err(ReconstructionError::Kernel(error)) => Err(error),
+        Ok(body) => Ok(Ok(body)),
     })??;
     let kind = body.kind;
     let (body, _) = Body::new(body.body).to_record()?;
@@ -81,6 +86,19 @@ mod tests {
         let error = reconstruct_mesh(&[], &vec![[0, 0, 0]; MAX_TRIANGLES + 1], 0.05).unwrap_err().to_string();
         assert!(error.contains(&format!("{} triangles", MAX_TRIANGLES + 1)), "{error}");
         assert!(error.contains(&format!("reduce the mesh to {MAX_TRIANGLES} triangles or fewer before converting")), "{error}");
+    }
+
+    #[test]
+    fn a_folded_sliver_refusal_names_the_failed_check() {
+        // A closed pyramid with a base folded over a narrow triangle on the base plane.
+        let positions = [[0., 0., 0.], [5., 8., 0.], [10., 0., 0.], [5., 1e-5, 0.], [5., 4., 6.]].map(|[x, y, z]| Vec3::new(x, y, z));
+        let triangles = [[0, 2, 3], [0, 1, 2], [1, 0, 4], [2, 1, 4], [3, 2, 4], [0, 3, 4]];
+        let Err(Error::Mesh(reason)) = reconstruct_mesh(&positions, &triangles, 0.05) else {
+            panic!("the sliver must be refused by the faceted validity check");
+        };
+        assert!(reason.starts_with("faceted solid failed geometry validation: "), "{reason}");
+        assert!(reason.contains("Open surface has partially coincident boundaries"), "{reason}");
+        assert!(!reason.contains("rebuilt face"), "{reason}");
     }
 
     #[test]
