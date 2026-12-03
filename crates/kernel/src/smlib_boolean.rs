@@ -37,6 +37,11 @@ mod smlib {
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         a.require_brep("a boolean")?;
         b.require_brep("a boolean")?;
+        // The same exact shape at the same placement bounds the same material. Subtracting
+        // it from itself needs no imprint, where nearby edges can otherwise be mistaken for one.
+        if op == BoolOp::Cut && a.same_shape(b) && a.smlib().is_ok_and(|native| matches!(native.is_manifold_solid(), Ok(true))) {
+            return Ok(None);
+        }
         // Solids an operand keeps apart where they touch along an edge go in sharing it (#14419);
         // where that fails, the operands go in as the record keeps them, as before.
         let (shared_a, shared_b) = (smlib_shared_operand_ordered(a)?.map(made), smlib_shared_operand_ordered(b)?.map(made));

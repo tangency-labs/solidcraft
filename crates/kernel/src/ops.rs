@@ -319,6 +319,11 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     if m.iter().flatten().any(|x| !x.is_finite()) {
         return Err(KernelError::Invalid("non-finite transform".into()));
     }
+    const IDENTITY: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    if m == IDENTITY && !body.is_mesh() && body.held_body().is_none() {
+        // Keep the original geometry, including analytic frames that a move would normalize.
+        return Ok(body.unchanged_step());
+    }
     if let Some(placed) = body.mesh_transformed(&m) {
         let history = History::identity(&placed);
         return placed.with_history(history, &[body]);
