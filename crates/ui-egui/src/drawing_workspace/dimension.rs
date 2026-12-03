@@ -410,7 +410,6 @@ mod tests {
     use solidcraft_kernel::api::record::Vec3;
 
     use super::*;
-    use solidcraft_kernel::api::record::Vec3;
 
     /// A box with a 6 mm hole through it inside component Block, and a front view of it.
     fn block_in_a_component() -> (SolveApp, Value, u64) {
