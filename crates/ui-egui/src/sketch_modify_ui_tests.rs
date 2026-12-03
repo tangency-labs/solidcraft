@@ -316,6 +316,38 @@ fn mirror_uses_the_only_preselected_construction_line_among_multiple_lines() {
     }
 }
 
+/// #24829: Tab and Shift+Tab move between Mirror's two pick fields, and Enter with the curves
+/// picked goes on to the empty line field instead of refusing; a second Enter mirrors.
+#[test]
+fn mirror_tab_and_enter_move_from_the_curves_to_the_line_field() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -30], [0, 30]], "construction": true, "ids": ["axis"]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [10, 0], "radius": 3})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "sketch.mirror"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0);
+    h.step(&json!({"key": "Tab"})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 1, "Tab goes on to the mirror line");
+    h.step(&json!({"key": "Tab", "shift": true})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "Shift+Tab goes back to the curves");
+    h.step(&json!({"click": {"world": [13, 0, 0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "the circle is picked into the curves");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let d = h.app.dialog.as_ref().expect("Enter with the line still empty keeps the window open");
+    assert_eq!(d.active, 1, "Enter goes on to the empty mirror line");
+    h.step(&json!({"click": {"world": [0, 25, 0]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let state = h.app.session.model.state();
+    let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sketch.curves.len(), 3, "the circle is mirrored");
+}
+
 /// #11700: with circles preselected, Mirror opens on the empty Mirror line. A further circle
 /// clicked then joins the Entities (the line field refuses it), so every selected circle is
 /// mirrored instead of the last one being dropped without a word; the line is still picked next.
@@ -983,17 +1015,17 @@ fn rectangular_sections_flip_and_center_independently_and_restore_even_counts_wh
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
     rect(&mut h, "4", "20", "2", "10");
     h.settle();
-    let first = crate::scenario::handle_at("dialog:Spacing").unwrap();
-    let second = crate::scenario::handle_at("dialog:Spacing 2").unwrap();
+    let first = crate::scenario::handle_at("dialog:ui.spacing").unwrap();
+    let second = crate::scenario::handle_at("dialog:ui.spacing_2").unwrap();
     assert!((second.x - first.x).abs() < 2.0, "the dense direction sections share the same control column: {first:?}, {second:?}");
     assert!(second.y > first.y, "the independent spacing fields belong to successive direction sections");
-    for label in ["Alignment", "Alignment 2"] {
+    for label in ["pattern.alignment", "pattern.alignment_2"] {
         let left = crate::scenario::handle_at(&format!("dialog:{label}:Flip direction")).unwrap();
         let right = crate::scenario::handle_at(&format!("dialog:{label}:Center")).unwrap();
         assert!((left.y - right.y).abs() < 2.0, "alignment choices should fit on a single line: {left:?}, {right:?}");
     }
-    h.step(&json!({"click":{"handle":"dialog:Alignment:Center"}})).unwrap();
-    h.step(&json!({"click":{"handle":"dialog:Alignment 2:Flip direction"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:pattern.alignment:Center"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:pattern.alignment_2:Flip direction"}})).unwrap();
     let d = h.app.dialog.as_ref().unwrap();
     let commands = apply_commands(&h.app, d).unwrap();
     assert_eq!(commands[0].1["alignment"], "center");
@@ -1013,8 +1045,8 @@ fn rectangular_sections_flip_and_center_independently_and_restore_even_counts_wh
     rect(&mut h, "4", "20", "3", "10");
     assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_ok());
     h.settle();
-    h.step(&json!({"click":{"handle":"dialog:Alignment:Flip direction"}})).unwrap();
-    h.step(&json!({"click":{"handle":"dialog:Alignment 2:Center"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:pattern.alignment:Flip direction"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:pattern.alignment_2:Center"}})).unwrap();
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].1["alignment"], "center");
     assert_eq!(commands[0].1["reversed"], true);
@@ -1143,6 +1175,126 @@ fn the_spacing_gets_a_canvas_arrow_along_the_pattern_direction() {
     let d = h.app.dialog.clone().unwrap();
     let (_, dir) = crate::canvas::anchor(&h.app, &d).expect("an anchor on the picked curve");
     assert_eq!(dir, Some(solidcore_record::Vec3::Y));
+}
+
+/// #23878: the sketch Rectangular Pattern window has the solid pattern's Distance Type for each
+/// direction. Quantity and Extent shows Extent in Spacing's place, sends it, drags it with the
+/// arrow, and is the type the pattern opens with again; a new pattern by Quantity and Spacing is
+/// sent as it always was.
+#[test]
+fn rectangular_pattern_distance_type_shows_its_fields_and_is_kept_when_editing() {
+    use solidcraft_engine::sketch::{PatternDistance, SketchPatternKind};
+    let (mut h, id) = open("sketch.pattern.rectangular");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
+    rect(&mut h, "5", "20", "1", "10");
+    h.settle();
+    let shown = |row: &str| crate::scenario::rect_of(&format!("dialog:row:{row}")).is_some();
+    assert!(shown("ui.pattern_distance_type") && shown("ui.pattern_distance_type_2"), "each direction has its Distance Type");
+    assert!(shown("ui.spacing") && !shown("ui.pattern_extent"), "Quantity and Spacing is the default");
+    let plain = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    for key in ["distance1", "distance2", "extent1", "extent2", "copy_at_end1", "spacing_list1"] {
+        assert!(plain[0].1.get(key).is_none(), "a pattern by Quantity and Spacing is sent as before: {}", plain[0].1);
+    }
+    let set = |h: &mut crate::scenario::Harness, f: &dyn Fn(&mut Mod)| {
+        let Some(Kind::SketchModify(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the pattern window") };
+        f(k);
+    };
+    set(&mut h, &|k| {
+        if let Mod::PatternRect { distance, extent, .. } = k {
+            *distance = PatternDistance::CountExtent;
+            *extent = "80 mm".into();
+        }
+    });
+    h.settle();
+    assert!(shown("ui.pattern_extent") && shown("ui.quantity") && !shown("ui.spacing"), "Extent takes Spacing's place");
+    assert!(shown("ui.spacing_2") && !shown("ui.pattern_extent_2"), "the second direction keeps its own type");
+    let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    assert_eq!((&p["distance1"], &p["count"], &p["extent1"]), (&json!("count_extent"), &json!("5"), &json!("80 mm")), "{p}");
+    assert!(p.get("spacing").is_none() && p.get("distance2").is_none(), "only what each type uses: {p}");
+    // The drag arrow sets the length that is shown: the extent.
+    h.step(&json!({"camera": {"yaw": 0.4, "pitch": 1.2}})).unwrap();
+    h.frames(5);
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("an anchor");
+    let to = at + dir.expect("a direction") * 60.0;
+    h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+    let Some(Kind::SketchModify(Mod::PatternRect { extent, spacing, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+        panic!("the pattern window")
+    };
+    let dragged = h.app.session.doc.eval(extent, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((dragged - 60.0).abs() < 0.5 && spacing == "20", "the arrow dragged to 60 mm gave an extent of {dragged} and a spacing of {spacing}");
+    // Dragged back past the original, an extent stops at zero: it is a length, where a spacing
+    // would turn negative and reverse the direction (#5497).
+    h.frames(3);
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("an anchor");
+    let to = at - dir.expect("a direction") * 10.0;
+    h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+    let Some(Kind::SketchModify(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the pattern window") };
+    assert!(!k.pattern_arrow_signed(false) && k.pattern_arrow_signed(true), "Extent stays above zero, Spacing 2 may reverse");
+    let Mod::PatternRect { extent, .. } = k else { panic!("the pattern window") };
+    let back = h.app.session.doc.eval(extent, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!(back >= 0.0, "the extent arrow dragged back past the original gave {back}");
+    set(&mut h, &|k| {
+        if let Mod::PatternRect { extent, .. } = k {
+            *extent = "80 mm".into();
+        }
+    });
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let sid = h.app.session.active_sketch.unwrap();
+    let pattern = h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.patterns[0].clone();
+    let SketchPatternKind::Rectangular { count, spacing, row, .. } = &pattern.kind else { panic!("a rectangular pattern") };
+    assert_eq!((*count, *spacing, row.distance, row.extent.as_deref()), (5, 20.0, PatternDistance::CountExtent, Some("80 mm")));
+    // Opened again: the same type and extent. Back to Quantity and Spacing, the edit says so.
+    assert!(crate::sketch_modify_ui::edit_pattern(&mut h.app, &pattern.id));
+    assert!(matches!(
+        &h.app.dialog.as_ref().unwrap().kind,
+        Kind::SketchModify(Mod::PatternRect { distance: PatternDistance::CountExtent, distance2: PatternDistance::CountSpacing, extent, .. }) if extent == "80 mm"
+    ));
+    set(&mut h, &|k| {
+        if let Mod::PatternRect { distance, distance2, count2, list2, .. } = k {
+            *distance = PatternDistance::CountSpacing;
+            *distance2 = PatternDistance::CountList;
+            *count2 = "3".into();
+            *list2 = "5 mm; 10 mm;".into();
+        }
+    });
+    h.settle();
+    assert!(shown("ui.pattern_spacing_list_2") && !shown("ui.spacing_2"), "a spacing list takes Spacing 2's place");
+    let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    assert_eq!(
+        (&p["distance1"], &p["distance2"], &p["spacing_list2"]),
+        (&json!("count_spacing"), &json!("count_list"), &json!(["5 mm", "10 mm"])),
+        "{p}"
+    );
+    assert!(p.get("extent1").is_none() && p.get("spacing2").is_none() && p["spacing"].is_string(), "{p}");
+    set(&mut h, &|k| {
+        assert!(k.pattern_length2().is_none(), "a spacing list has no one length for the second arrow");
+        if let Mod::PatternRect { distance2, copy_at_end2, .. } = k {
+            *distance2 = PatternDistance::SpacingExtent;
+            *copy_at_end2 = true;
+        }
+    });
+    let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    assert_eq!((&p["distance2"], &p["copy_at_end2"], &p["copy_at_end1"]), (&json!("spacing_extent"), &json!(true), &json!(false)), "{p}");
+    assert!(p.get("count2").is_none() && p["spacing2"].is_string() && p["extent2"].is_string(), "{p}");
+    // In an inch design a bare gap of a spacing list is inches, as the other lengths are.
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    set(&mut h, &|k| {
+        if let Mod::PatternRect { distance2, list2, .. } = k {
+            *distance2 = PatternDistance::CountList;
+            *list2 = "1; 2 mm".into();
+        }
+    });
+    let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    let gaps: Vec<f64> = p["spacing_list2"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|gap| h.app.session.doc.eval(gap.as_str().unwrap(), solidcraft_engine::doc::expr::Kind::Length).unwrap())
+        .collect();
+    assert!((gaps[0] - 25.4).abs() < 1e-9 && (gaps[1] - 2.0).abs() < 1e-9, "{p}");
 }
 
 /// Dragging a spacing arrow past its start flips the direction, as typing a negative spacing does

@@ -33,8 +33,9 @@ pub enum EdgeEnd {
     NotEdge,
     /// The one face at the edge that can end the extrusion, by its index in the record.
     Face(usize),
-    /// An edge between flat faces at an angle that both can end it (a ridge or a valley): no
-    /// face to choose, so the pick's own level stands.
+    /// An edge between faces that can all end it but do not meet smoothly there (a ridge, a
+    /// valley or two cones of different slope): no face to choose, so the pick's own level
+    /// stands.
     Both,
 }
 
@@ -139,14 +140,9 @@ pub trait Points: Backend {
     /// The centre of the tight 3D box around the finite input points.
     fn point_bounds_center(&self, points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]>;
     /// The finite point where the line meets a plane.
-    fn line_plane_point(
-        &self,
-        plane: &solidcore_record::Plane,
-        origin: solidcore_record::Vec3,
-        direction: solidcore_record::Vec3,
-    ) -> Option<solidcore_record::Vec3>;
+    fn line_plane_point(&self, plane: &cad_values::Plane, origin: cad_values::Vec3, direction: cad_values::Vec3) -> Option<cad_values::Vec3>;
     /// Approximate a polyline within the given tolerance and merge points closer than `min_step`.
-    fn simplify_polyline(&self, points: &[solidcore_record::Vec3], tolerance: f64, min_step: f64) -> Vec<solidcore_record::Vec3>;
+    fn simplify_polyline(&self, points: &[cad_values::Vec3], tolerance: f64, min_step: f64) -> Vec<cad_values::Vec3>;
     /// Whether `a` and `b` meet: their rounded distance is not more than `tol`.
     fn points_meet(&self, a: [f64; 3], b: [f64; 3], tol: f64) -> Result<bool, PointsRefused>;
     /// The vector from `from` to `to`.
@@ -166,7 +162,7 @@ pub trait Points: Backend {
     fn stored_edge(&self, record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused>;
     /// What `point`, picked for the end of an extrusion along `direction`, stands for when it lies
     /// within `tolerance` of an edge of `record`: the one face at the edge that can end the
-    /// extrusion, both of two flat faces at an angle, or no edge pick.
+    /// extrusion, several that can and do not meet smoothly there, or no edge pick.
     fn edge_end(&self, record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused>;
     /// Centroids of `tool`'s planar faces that lie back to back on a planar face of `target`; `None`
     /// where either record doesn't convert or the kernel fails.

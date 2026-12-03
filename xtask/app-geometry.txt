@@ -97,7 +97,6 @@ crates/doc/src/eval.rs:bridge_tools atan2,cross,dot,normalized
 crates/doc/src/eval.rs:build_import_mesh triangles
 crates/doc/src/eval.rs:curved_face cross
 crates/doc/src/eval.rs:edge_dir normalized
-crates/doc/src/eval.rs:entry_face_rise dot
 crates/doc/src/eval.rs:face_plane closest_on_triangle,dot,triangles
 crates/doc/src/eval.rs:face_samples triangles
 crates/doc/src/eval.rs:face_through dot,normalized
@@ -107,11 +106,9 @@ crates/doc/src/eval.rs:feature_tools_with_constructor atan2,cross,dot,normalized
 crates/doc/src/eval.rs:flat_to_end dot
 crates/doc/src/eval.rs:hole_depth_to dot
 crates/doc/src/eval.rs:hole_dir_into_face dot,normalized
-crates/doc/src/eval.rs:hole_run_on cross,dot
 crates/doc/src/eval.rs:hole_spots normalized
 crates/doc/src/eval.rs:hole_spots_raw normalized
 crates/doc/src/eval.rs:hole_threads dot
-crates/doc/src/eval.rs:hole_tools_reaching dot
 crates/doc/src/eval.rs:least_turn atan2,cross,dot
 crates/doc/src/eval.rs:level_along dot
 crates/doc/src/eval.rs:level_start_reason dot
@@ -129,7 +126,7 @@ crates/doc/src/eval.rs:path_station normalized
 crates/doc/src/eval.rs:pattern_transforms atan2,cross,dot,normalized
 crates/doc/src/eval.rs:pick_lies_on_a_round_axis dot,normalized
 crates/doc/src/eval.rs:ray_face raycast
-crates/doc/src/eval.rs:replay normalized
+crates/doc/src/eval.rs:replay_planned normalized
 crates/doc/src/eval.rs:resolve_edges cross
 crates/doc/src/eval.rs:revolve_axis dot
 crates/doc/src/eval.rs:revolve_extent_for_handle atan2,cross,dot,normalized
@@ -245,6 +242,7 @@ crates/doc/src/joints_reach.rs:Quat::to_zyz atan2,hypot
 crates/doc/src/joints_reach.rs:ball_turn_between atan2
 crates/doc/src/lineage.rs:order_legacy_family closest_on_triangle,triangles
 crates/doc/src/name_lookup.rs:face_triangles triangles
+crates/doc/src/name_lookup.rs:hole_entry_face dot
 crates/doc/src/name_lookup.rs:incircle cross
 crates/doc/src/name_lookup.rs:nearest_on_face triangles
 crates/doc/src/naming.rs:FaceIndex::new triangles
@@ -553,7 +551,6 @@ crates/engine/src/cmd/sketch.rs:ellipse_half_axis cross,dot
 crates/engine/src/cmd/sketch.rs:infer_at_start dot,normalized
 crates/engine/src/cmd/sketch.rs:polygon_edge normalized
 crates/engine/src/cmd/sketch.rs:rect_edge_center dot
-crates/engine/src/cmd/sketch.rs:rect_three_point dot,normalized
 crates/engine/src/cmd/sketch.rs:slot_overall normalized
 crates/engine/src/cmd/sketch.rs:slot_parts normalized
 crates/engine/src/cmd/sketch.rs:tangent_at dot,normalized
@@ -624,7 +621,6 @@ crates/engine/src/drawing_view_exact.rs:circular dot
 crates/engine/src/drawing_view_exact.rs:lines cross,dot
 crates/engine/src/drawing_view_exact.rs:view_box cross,dot
 crates/engine/src/drawing_view_flat.rs:Turn::apply dot
-crates/engine/src/drawing_view_hatch.rs:facing_out_on dot
 crates/engine/src/drawing_view_lines.rs:exact_arcs dot
 crates/engine/src/drawing_view_lines.rs:lines_with triangles
 crates/engine/src/drawing_view_lines.rs:meshed triangles
@@ -938,32 +934,6 @@ crates/kernel/src/draft_corners.rs:draft_corners atan2,cross,dot
 crates/kernel/src/draft_corners.rs:right normalized
 crates/kernel/src/draft_corners.rs:run atan2,cross,dot
 crates/kernel/src/draft_corners.rs:tangent cross,dot,normalized
-crates/kernel/src/emboss.rs:OnForm::of atan2,cross,dot,normalized
-crates/kernel/src/emboss.rs:OnForm::on atan2,dot
-crates/kernel/src/emboss.rs:Wrap::exact_piece cross,dot,normalized (emboss wrap: wrapped_loop's flat side wall moved out unchanged, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss.rs:Wrap::fitted dot
-crates/kernel/src/emboss.rs:angle atan2,dot
-crates/kernel/src/emboss.rs:complete_wall dot
-crates/kernel/src/emboss.rs:cylinder_emboss_anchor dot,normalized
-crates/kernel/src/emboss.rs:emboss_anchor dot,normalized
-crates/kernel/src/emboss.rs:emboss_impl atan2,cross,dot
-crates/kernel/src/emboss.rs:emboss_project_face cross,dot,normalized
-crates/kernel/src/emboss.rs:face_axial_bounds dot,hypot
-crates/kernel/src/emboss.rs:infer_cylinder_emboss dot
-crates/kernel/src/emboss.rs:newell cross,normalized
-crates/kernel/src/emboss.rs:on_wall atan2,dot
-crates/kernel/src/emboss.rs:profile_interval_overlaps dot
-crates/kernel/src/emboss.rs:rectangular_wall cross,dot
-crates/kernel/src/emboss.rs:span dot
-crates/kernel/src/emboss.rs:validate_profiles cross
-crates/kernel/src/emboss.rs:wall_angles cross,dot
-crates/kernel/src/emboss.rs:wall_sector dot
-crates/kernel/src/emboss/chain.rs:Chain::build cross,dot (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss/chain.rs:Chain::coords dot (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss/chain.rs:Chain::flat_piece cross,dot,normalized (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss/chain.rs:Chain::outline dot (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss/flat.rs:line_ends dot,normalized (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
-crates/kernel/src/emboss/flat.rs:tangent_flats dot,normalized (emboss wrap: tangent flat beside the wall, moves to solidcore with the rest of the wrap)
 crates/kernel/src/face_flux.rs:face_flux cross,dot
 crates/kernel/src/fair.rs:Net::fair solve
 crates/kernel/src/fill.rs:Beside::across cross,normalized
@@ -980,13 +950,6 @@ crates/kernel/src/helix.rs:sweep_helix_mesh normalized,triangles
 crates/kernel/src/iges_in.rs:Tr::arc atan2
 crates/kernel/src/iges_in.rs:Tr::curve_parts atan2
 crates/kernel/src/iso.rs:iso_record cross
-crates/kernel/src/lip.rs:Piece::at cross
-crates/kernel/src/lip.rs:face_at cross,dot,normalized,triangles
-crates/kernel/src/lip.rs:piece_edge cross,normalized
-crates/kernel/src/lip.rs:pieces cross,dot
-crates/kernel/src/lip.rs:raise_band cross
-crates/kernel/src/lip.rs:turn dot
-crates/kernel/src/lip.rs:wall cross,normalized
 crates/kernel/src/loft_blend.rs:Blend::new normalized
 crates/kernel/src/loft_blend.rs:Blend::shape normalized
 crates/kernel/src/loft_blend.rs:section_frames cross,dot,normalized
@@ -1017,7 +980,7 @@ crates/kernel/src/meshbody.rs:weld_mesh normalized,triangles
 crates/kernel/src/native/preview.rs:native_preview_mesh triangles
 crates/kernel/src/offset.rs:Surf::same dot
 crates/kernel/src/offset.rs:axes cross,normalized
-crates/kernel/src/offset.rs:surf_of cross,dot,normalized
+crates/kernel/src/offset.rs:surf_from cross,dot,normalized
 crates/kernel/src/offset_backend.rs:area cross
 crates/kernel/src/offset_backend.rs:draft dot,normalized
 crates/kernel/src/offset_backend.rs:face_points triangles
@@ -1119,7 +1082,6 @@ crates/kernel/src/splitface.rs:sweep_of dot,normalized
 crates/kernel/src/step_in/records.rs:mesh_part triangles
 crates/kernel/src/surface_kind.rs:FaceSurface::nearest dot,normalized
 crates/kernel/src/surface_kind.rs:circle_through atan2,cross,dot,normalized
-crates/kernel/src/surface_kind.rs:edge_circle cross
 crates/kernel/src/surface_kind.rs:find_torus dot
 crates/kernel/src/surface_ruled.rs:Affine::apply dot
 crates/kernel/src/surface_ruled.rs:Field::ruling cross,dot,normalized
@@ -1300,6 +1262,8 @@ crates/ui-egui/src/inference.rs:Tracking::update distance
 crates/ui-egui/src/inference.rs:tangent dot,normalized
 crates/ui-egui/src/inference.rs:through_center cross,dot,normalized
 crates/ui-egui/src/inference.rs:track_and_show distance
+# Screen input only: matches a touch start to the pen's landing point in UI coordinates, not model geometry.
+crates/ui-egui/src/input_sources.rs:stylus_touches distance
 crates/ui-egui/src/insert_handles.rs:show normalized
 crates/ui-egui/src/joint_drag.rs:aim cross,dot,normalized
 crates/ui-egui/src/joint_drag.rs:end normalized
