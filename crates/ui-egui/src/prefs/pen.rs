@@ -95,7 +95,7 @@ fn buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         for &button in &shown {
             let name = app.tr_by_id(button.label()).to_string();
-            let current = app.preferences.pen_buttons.get(&button).cloned();
+            let current = crate::pen_buttons::job(app, button);
             ui_kit::settings_search::set_control(ui, &name);
             let response = table.row(ui, &name, false, |row| {
                 row.cell(|ui| ui_kit::text(ui, &name, ui_kit::Text::Cell));
@@ -161,7 +161,10 @@ fn pen_job_picker(
     button: crate::pen_buttons::PenButton,
     current: Option<&crate::pen_buttons::PenJob>,
 ) -> Option<Option<crate::pen_buttons::PenJob>> {
-    let jobs = pen_jobs();
+    // A pen's only side button is a right-click until another job is set: "as reported" would be
+    // the same choice under another name, so it isn't offered.
+    let has_default = crate::pen_buttons::only_side_button(app.pointers.pen_caps()) == Some(button);
+    let jobs: Vec<_> = pen_jobs().into_iter().filter(|job| job.is_some() || !has_default).collect();
     let entries: Vec<(String, String)> = jobs.iter().map(|job| pen_job_entry(app, job.as_ref())).collect();
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_pen_button_filter", button));

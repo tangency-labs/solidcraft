@@ -1,9 +1,11 @@
 //! What a pen's buttons do (#24021): a job each, set on Preferences' Pen page the way a 3D
 //! mouse's buttons get theirs.
 //!
-//! A button with no job is left as the platform reports it, so nothing changes until someone sets
-//! one: a browser makes the barrel a right-click, and the eraser draws like the tip. A button
-//! with a job loses the mouse buttons the platform made of it and does the job instead:
+//! A button with no job is left as the platform reports it: a browser makes the barrel a
+//! right-click, and the eraser draws like the tip. The one exception is a pen that has shown only
+//! one side button: that button's job is Right-click until someone sets another, whichever bit the
+//! platform reports it as, so pressing it opens the menu. A button with a job loses the mouse
+//! buttons the platform made of it and does the job instead:
 //!
 //! - Right-click presses the right button where the pen is and lets it go where the pen lets go,
 //!   so the context menu, and the tool ring or radial menu where their preferences are on, open
@@ -15,6 +17,11 @@
 //! The eraser counts as pressed while it touches the surface. Buttons are named by what they are
 //! on the pen, never by device; the platform's reader decides which bit is which
 //! (`docs/input-sources.md`).
+//!
+//! A hold always ends: when the pen reports its button up, on any pen `pointerup`, cancel or leave,
+//! on a mouse's `pointerup` or cancel (a pen some systems report as a mouse), and when the frame
+//! is lost (the window lost the focus, the page was hidden). A Right-click hold sends its release
+//! then, so the right button egui holds is never left down.
 
 use std::collections::BTreeMap;
 
@@ -22,7 +29,7 @@ use egui::{Event, PointerButton, Pos2, RawInput, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::SolveApp;
-use crate::input_sources::{Phase, PointerEvent, Source};
+use crate::input_sources::{PenCaps, Phase, PointerEvent, Source};
 use crate::space_mouse::ButtonJob;
 
 /// How far the pen moves with an Orbit button held before the view turns, in points: a press
@@ -46,7 +53,8 @@ impl PenButton {
 
     /// Whether this button is held after `e`.
     fn held(self, e: &PointerEvent) -> bool {
-        if !e.is_pen() || matches!(e.phase, Phase::Leave | Phase::Cancel) {
+        // A `pointerup` comes only once every button is up, whatever bit it reports.
+        if !e.is_pen() || matches!(e.phase, Phase::Up | Phase::Leave | Phase::Cancel) {
             return false;
         }
         match self {
@@ -63,6 +71,25 @@ impl PenButton {
             PenButton::Side => "ui.pen_side_button",
             PenButton::Eraser => "ui.pen_eraser",
         }
+    }
+}
+
+/// The job `button` has: the one saved for it, or Right-click when it is the only side button the
+/// pen has shown.
+pub(crate) fn job(app: &SolveApp, button: PenButton) -> Option<PenJob> {
+    app.preferences
+        .pen_buttons
+        .get(&button)
+        .cloned()
+        .or_else(|| (only_side_button(app.pointers.pen_caps()) == Some(button)).then_some(PenJob::RightClick))
+}
+
+/// The pen's side button when it has shown exactly one, under whichever bit the platform uses.
+pub(crate) fn only_side_button(caps: PenCaps) -> Option<PenButton> {
+    match (caps.barrel, caps.side) {
+        (true, false) => Some(PenButton::Barrel),
+        (false, true) => Some(PenButton::Side),
+        _ => None,
     }
 }
 
@@ -139,6 +166,8 @@ impl State {
 /// Before the frame: do the jobs of this frame's pen buttons, and take out the mouse buttons the
 /// platform made of a button with a job. Nothing at all without a job.
 pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
+    let jobs: Vec<(usize, PenButton, PenJob)> =
+        PenButton::ALL.iter().enumerate().filter_map(|(slot, &button)| Some((slot, button, job(app, button)?))).collect();
     let state = &mut app.pen_buttons;
     state.take_orbit();
     if let Some(m) = raw.events.iter().rev().find_map(|e| if let Event::ModifiersChanged(m) = e { Some(*m) } else { None }) {
@@ -147,32 +176,36 @@ pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
     // A hold whose job was removed or changed ends here: its release would never come otherwise.
     // Its release goes before this frame's own events.
     let mut ended = Vec::new();
-    for (slot, button) in PenButton::ALL.iter().enumerate() {
-        let job = app.preferences.pen_buttons.get(button);
+    for slot in 0..state.held.len() {
+        let job = jobs.iter().find(|(s, ..)| *s == slot).map(|(.., job)| job);
         if state.held.get(slot).and_then(Option::as_ref).is_some_and(|h| Some(&h.job) != job) {
             state.end(slot, None, &mut ended);
         }
     }
-    if app.preferences.pen_buttons.is_empty() {
+    if jobs.is_empty() {
         ended.append(&mut raw.events);
         raw.events = ended;
         return;
     }
     let mut out = Vec::new();
-    let jobs: Vec<(usize, PenButton, PenJob)> = PenButton::ALL
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, &button)| Some((slot, button, app.preferences.pen_buttons.get(&button)?.clone())))
-        .collect();
     let frame = app.pointers.frame();
     let lost = frame.lost;
-    let events: Vec<PointerEvent> = frame.events.iter().filter(|e| e.is_pen()).cloned().collect();
+    let events: Vec<PointerEvent> = frame.events.iter().filter(|e| e.source != Source::Touch).cloned().collect();
     // A button held since an earlier frame is the pen's whatever this frame says.
     let mut heard = state.held.iter().any(Option::is_some);
     let mut eraser = state.held.get(2).is_some_and(Option::is_some);
     let mut run = Vec::new();
     for e in &events {
         let pos = e.sample.pos;
+        if !e.is_pen() {
+            // A mouse's release: a pen some systems report as a mouse lets go of its buttons here.
+            if matches!(e.phase, Phase::Up | Phase::Cancel) {
+                for slot in 0..state.held.len() {
+                    state.end(slot, Some(pos), &mut out);
+                }
+            }
+            continue;
+        }
         let mut orbit = None;
         for (slot, button, job) in &jobs {
             let held = state.held.get(*slot).is_some_and(Option::is_some);

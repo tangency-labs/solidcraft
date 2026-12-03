@@ -31,6 +31,11 @@ fn run(h: &mut Harness, pens: Vec<PointerEvent>, events: Vec<Event>) -> Vec<Even
     raw.events
 }
 
+/// The pen has shown both side buttons, so neither gets the one-button default.
+fn two_side_buttons(h: &mut Harness) {
+    h.app.pointers.begin_frame(stream(vec![pen(Phase::Move, AT, 2 | 4), pen(Phase::Move, AT, 0)]), &[]);
+}
+
 fn with_job(button: PenButton, job: PenJob) -> Harness {
     let mut h = Harness::new();
     h.app.preferences.pen_buttons.insert(button, job);
@@ -47,10 +52,12 @@ fn presses(events: &[Event], which: PointerButton) -> Vec<bool> {
         .collect()
 }
 
-/// With no job set, the frame is left exactly as the platform made it.
+/// With no job set on a pen with two side buttons, the frame is left exactly as the platform
+/// made it.
 #[test]
 fn no_job_leaves_the_frame_alone() {
     let mut h = Harness::new();
+    two_side_buttons(&mut h);
     let events = vec![Event::PointerMoved(AT), button(PointerButton::Secondary, true)];
     assert_eq!(run(&mut h, vec![pen(Phase::Down, AT, 2)], events.clone()), events);
 }
@@ -168,6 +175,7 @@ fn pen_page_lists_only_the_buttons_the_pen_has() {
 #[test]
 fn clearing_the_jobs_releases_a_held_right_click() {
     let mut h = with_job(PenButton::Barrel, PenJob::RightClick);
+    two_side_buttons(&mut h);
     let down = run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![]);
     assert_eq!(presses(&down, PointerButton::Secondary), [true]);
     h.app.preferences.pen_buttons.clear();
@@ -181,6 +189,7 @@ fn clearing_the_jobs_releases_a_held_right_click() {
 fn removing_a_held_buttons_job_ends_its_hold() {
     let mut h = with_job(PenButton::Barrel, PenJob::RightClick);
     h.app.preferences.pen_buttons.insert(PenButton::Side, PenJob::Orbit);
+    two_side_buttons(&mut h);
     run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![]);
     h.app.preferences.pen_buttons.remove(&PenButton::Barrel);
     let after = run(&mut h, vec![], vec![button(PointerButton::Secondary, true)]);
@@ -284,4 +293,79 @@ fn two_buttons_on_orbit_count_each_movement_once() {
     run(&mut h, vec![pen(Phase::Down, AT, 2 | 4)], vec![]);
     run(&mut h, vec![pen(Phase::Move, AT + egui::vec2(30.0, 10.0), 2 | 4)], vec![]);
     assert_eq!(h.app.pen_buttons.orbit, egui::vec2(30.0, 10.0));
+}
+
+/// A pen that has shown one side button gets Right-click on it, whichever bit the platform
+/// reports it as: the platform's own press for it (a middle click, for bit 4) is replaced by a
+/// right press and release where the pen is. A pen with two side buttons gets no default.
+#[test]
+fn a_pens_only_side_button_is_a_right_click() {
+    for bit in [2, 4] {
+        let mut h = Harness::new();
+        let down = run(&mut h, vec![pen(Phase::Down, AT, bit)], vec![button(PointerButton::Middle, true)]);
+        assert!(presses(&down, PointerButton::Middle).is_empty(), "bit {bit}");
+        assert_eq!(presses(&down, PointerButton::Secondary), [true], "bit {bit}");
+        let up = run(&mut h, vec![pen(Phase::Up, AT, 0)], vec![button(PointerButton::Middle, false)]);
+        assert_eq!(presses(&up, PointerButton::Secondary), [false], "bit {bit}");
+    }
+    let mut h = Harness::new();
+    two_side_buttons(&mut h);
+    let events = vec![button(PointerButton::Middle, true)];
+    assert_eq!(run(&mut h, vec![pen(Phase::Down, AT, 4)], events.clone()), events, "two buttons: as reported");
+    let mut mouse = Harness::new();
+    let events = vec![button(PointerButton::Middle, true)];
+    let wheel = PointerEvent { buttons: 4, ..PointerEvent::new(Source::Mouse, 1, Phase::Down, AT, 0.0) };
+    assert_eq!(run(&mut mouse, vec![wheel], events.clone()), events, "a mouse's middle button is no pen's");
+}
+
+/// Every way a Right-click hold can end lets go of the right button egui holds, and the next
+/// right click (the mouse's own) passes through again: the pen's `pointerup` even while it still
+/// reports the bit, a cancel (a lost capture with a button held reads as one), the pen leaving,
+/// a release reported under the other bit, a mouse's `pointerup` (a pen some systems report as a
+/// mouse) and a lost frame (blur, a hidden page). The one-button default ends the same way.
+#[test]
+fn every_end_of_a_hold_lets_go_of_the_right_button() {
+    let mouse_up = PointerEvent { buttons: 0, ..PointerEvent::new(Source::Mouse, 1, Phase::Up, AT, 0.0) };
+    let ends: [(&str, Vec<PointerEvent>, bool); 7] = [
+        ("pen up, bit still set", vec![pen(Phase::Up, AT, 2)], false),
+        ("pen up", vec![pen(Phase::Up, AT, 0)], false),
+        ("cancel", vec![pen(Phase::Cancel, AT, 2)], false),
+        ("leave", vec![pen(Phase::Leave, AT, 2)], false),
+        ("the other bit", vec![pen(Phase::Move, AT, 4)], false),
+        ("mouse up", vec![mouse_up], false),
+        ("lost frame", vec![], true),
+    ];
+    for saved in [true, false] {
+        for (name, end, lost) in &ends {
+            let mut h = Harness::new();
+            if saved {
+                h.app.preferences.pen_buttons.insert(PenButton::Barrel, PenJob::RightClick);
+            }
+            let down = run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![button(PointerButton::Secondary, true)]);
+            assert_eq!(presses(&down, PointerButton::Secondary), [true], "{name}");
+            let mut frame = stream(end.clone());
+            frame.lost = *lost;
+            let mut raw = RawInput::default();
+            h.app.pointers.begin_frame(frame, &raw.events);
+            apply(&mut h.app, &mut raw);
+            assert_eq!(presses(&raw.events, PointerButton::Secondary), [false], "{name}, saved {saved}");
+            let mouse = run(&mut h, vec![], vec![button(PointerButton::Secondary, true)]);
+            assert_eq!(presses(&mouse, PointerButton::Secondary), [true], "{name}, saved {saved}: the next right click is the mouse's");
+        }
+    }
+}
+
+/// The chord the beta's one-button pen made (#25502): the tip down, the side button pressed with
+/// it, the tip lifted while the button stays held, then the `pointerup`. One right press, one
+/// release, and nothing held after.
+#[test]
+fn a_chord_with_the_tip_ends_with_the_right_button_up() {
+    let mut h = Harness::new();
+    let mut all = run(&mut h, vec![pen(Phase::Down, AT, 1)], vec![button(PointerButton::Primary, true)]);
+    all.extend(run(&mut h, vec![pen(Phase::Move, AT, 1 | 2)], vec![]));
+    all.extend(run(&mut h, vec![pen(Phase::Move, AT, 2)], vec![button(PointerButton::Primary, false)]));
+    all.extend(run(&mut h, vec![pen(Phase::Up, AT, 0)], vec![button(PointerButton::Middle, false), button(PointerButton::Secondary, false)]));
+    assert_eq!(presses(&all, PointerButton::Secondary), [true, false]);
+    assert_eq!(presses(&all, PointerButton::Primary), [true, false]);
+    assert!(h.app.pen_buttons.held.iter().all(Option::is_none));
 }
