@@ -15,15 +15,14 @@ use web_sys::{Document, EventTarget, ShadowRoot};
 
 // ------------------------------------------------------------------------
 
-/// Calls `request_animation_frame` to schedule repaint.
-///
-/// It will only paint if needed, but will always call `request_animation_frame` immediately.
+/// Paints if needed and schedules the next frame only when a repaint is requested.
 pub(crate) fn paint_and_schedule(runner_ref: &WebRunner) -> Result<(), JsValue> {
     // Only paint and schedule if there has been no panic
     if let Some(mut runner_lock) = runner_ref.try_lock() {
         paint_if_needed(&mut runner_lock);
+        let when = runner_lock.needs_repaint.when_to_repaint();
         drop(runner_lock);
-        runner_ref.request_animation_frame()?;
+        runner_ref.schedule_repaint(when)?;
     }
     Ok(())
 }
@@ -124,7 +123,9 @@ fn install_blur_focus(runner_ref: &WebRunner, target: &EventTarget) -> Result<()
                     // (`setTimeout` vs `requestAnimationFrame`) appropriate for the new state.
                     // This keeps `App::update` running while hidden, and switches back to smooth
                     // animation frames once visible again.
-                    if let Err(err) = web_runner.reschedule_frame() {
+                    if let Err(err) =
+                        web_runner.reschedule_frame(runner.needs_repaint.when_to_repaint())
+                    {
                         log::error!(
                             "Failed to reschedule frame on visibility change: {}",
                             super::string_from_js_value(&err)
@@ -1048,9 +1049,10 @@ impl ResizeObserverContext {
                     // force an immediate repaint
                     runner_lock.needs_repaint.repaint_asap();
                     paint_if_needed(&mut runner_lock);
+                    let when = runner_lock.needs_repaint.when_to_repaint();
                     drop(runner_lock);
-                    // we rely on the resize observer to trigger the first `request_animation_frame`:
-                    if let Err(err) = runner_ref.request_animation_frame() {
+                    // Schedule the next frame only if the first paint requested another repaint:
+                    if let Err(err) = runner_ref.schedule_repaint(when) {
                         log::error!("{}", super::string_from_js_value(&err));
                     }
                 } else {
