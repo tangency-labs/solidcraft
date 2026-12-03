@@ -7,8 +7,8 @@ use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::sweep::loft_rails::{
     arc_nurbs as kernel_arc_nurbs, loft_rails as kernel_loft_rails,
     loft_rails_space as kernel_loft_rails_space, loft_rails_to_point as kernel_loft_rails_to_point,
-    polyline, RailLoftOptions, RailSection as KernelSection, SpaceRailSection as KernelSpaceSection,
-    DEFAULT_MAX_WIRES,
+    polyline, RailLoftOptions, RailSection as KernelSection,
+    SpaceRailSection as KernelSpaceSection, DEFAULT_MAX_WIRES,
 };
 use solidcore::sweep::section_blend::{section_blend_surface, EndOrder, SectionFrame};
 use solidcore::sweep::stations::RailFit as KernelRailFit;
