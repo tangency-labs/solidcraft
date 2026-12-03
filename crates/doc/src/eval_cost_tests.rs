@@ -1834,7 +1834,10 @@ fn shared_evaluation_refreshes_live_sketches_and_keeps_unknown_features_conserva
     assert!(model.evaluate_shared(&doc));
     assert!(!model.is_stale());
     assert_eq!(model.state().sketch(feature).unwrap().sketch.points, solved.sketch.points);
-    Arc::make_mut(&mut doc).add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Origin { name: "XY".into() } }, None).unwrap();
+    // A construction point is not classified for placement-only reuse (its definition may name
+    // any part's geometry), even when, as here, it is given by numbers.
+    let at = crate::construct::GeoRef::Point { p: Vec3::new(1.0, 2.0, 3.0) };
+    Arc::make_mut(&mut doc).add_feature(FeatureKind::ConstructionPoint { def: crate::construct::PointDef::At { point: at } }, None).unwrap();
     assert!(model.evaluate_shared(&doc));
     assert!(model.results.iter().all(|r| r.error.is_none()));
     assert!(model.evaluate_shared(&doc), "an unclassified feature must keep the ordinary evaluation path");
@@ -11358,6 +11361,165 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
         place(Arc::make_mut(&mut doc), rotor, rigid(Vec3::new(0.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.5));
         assert!(model.evaluate_shared(&doc), "pattern across BodyTransfer into another component must fall back");
         assert_world_bit_exact(&doc, &model, "pattern across transfer");
+    }
+}
+
+/// A grounded part and a part turned by a revolute joint about Z at (0, -100, 50), for the
+/// placement-only reuse tests: returns the document and the two components.
+fn grounded_and_turned_parts(name: &str) -> (Document, u64, u64) {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new(name);
+    let fixed = doc.add_component(Some("Static"), 0).unwrap();
+    let turned = doc.add_component(Some("Rotor"), 0).unwrap();
+    let fixed_occ = doc.occurrences.iter().find(|o| o.component == fixed).unwrap().id;
+    let turned_occ = doc.occurrences.iter().find(|o| o.component == turned).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == fixed_occ).unwrap().grounded = true;
+    let arm = add_named(
+        &mut doc,
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(0.0, -105.0, 45.0)),
+            length: "200".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+    );
+    doc.feature_mut(arm).unwrap().component = turned;
+    let at = Snap::Frame { origin: Vec3::new(0.0, -100.0, 50.0), z: Vec3::Z, x: Some(Vec3::X) };
+    doc.assembly.joints.push(Joint {
+        id: 1,
+        name: "J".into(),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(fixed_occ, at.clone()),
+        b: JointOrigin::new(turned_occ, at),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        offset_xy: [0.0; 2],
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: None,
+        dynamics: Vec::new(),
+    });
+    (doc, fixed, turned)
+}
+
+/// Turns the joint of [`grounded_and_turned_parts`] to `deg` and refreshes the model as a motion
+/// study step does; returns whether the timeline was evaluated.
+fn turn_joint(doc: &mut Arc<Document>, model: &mut Model, deg: f64) -> bool {
+    let d = Arc::make_mut(doc);
+    d.assembly.joints[0].values[0] = deg.to_radians();
+    let solution = joints::solve(d, &model.state());
+    assert!(solution.errors.is_empty() && solution.conflicts.is_empty(), "deg={deg}: {solution:?}");
+    d.apply_joint_solution(&solution);
+    model.evaluate_shared(doc)
+}
+
+/// A sketch on XY with one line `path` from the origin to `to`, in component `comp`.
+fn path_sketch_in(doc: &mut Document, comp: u64, to: Vec2) -> u64 {
+    let mut sk = Sketch::new();
+    let a = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let b = sk.add_point(to, None).unwrap();
+    sk.add_line_pts(a, b, Some("path")).unwrap();
+    let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    doc.feature_mut(id).unwrap().component = comp;
+    id
+}
+
+fn pipe_along(sketch: u64) -> FeatureKind {
+    serde_json::from_value(serde_json::json!({"type": "pipe", "path_sketch": sketch, "path": ["path"], "diameter": "4"})).unwrap()
+}
+
+/// Pipes, coils and construction planes whose inputs are all in their own component keep a motion
+/// study on placement-only reuse: one of them in a design no longer makes every step evaluate the
+/// whole timeline. A pipe along another component's sketch, or a coil about a construction axis,
+/// still evaluates again.
+#[test]
+fn shared_evaluation_reuses_local_pipes_coils_and_construction_planes() {
+    // 1. All local: a pipe along its own sketch, a coil of its own section, a construction plane
+    //    offset from XY, all in the grounded part; turning the other part evaluates nothing.
+    {
+        let (mut doc, fixed, turned) = grounded_and_turned_parts("local pipe, coil and plane");
+        let path = path_sketch_in(&mut doc, fixed, Vec2::new(40.0, 0.0));
+        let pipe = add_named(&mut doc, pipe_along(path));
+        doc.feature_mut(pipe).unwrap().component = fixed;
+        // A pipe in the turned part along that part's own sketch: its path is read in the part's
+        // own frame exactly, so it is the same at every placement, bit for bit.
+        let turned_path = path_sketch_in(&mut doc, turned, Vec2::new(0.0, -60.0));
+        let turned_pipe = add_named(&mut doc, pipe_along(turned_path));
+        doc.feature_mut(turned_pipe).unwrap().component = turned;
+        let coil = add_named(
+            &mut doc,
+            serde_json::from_value(serde_json::json!({
+                "type": "coil", "base": ["0", "30", "0"], "diameter": "20", "pitch": "8", "turns": "2", "section_size": "1"
+            }))
+            .unwrap(),
+        );
+        doc.feature_mut(coil).unwrap().component = fixed;
+        let plane = doc
+            .add_feature(
+                FeatureKind::ConstructionPlane {
+                    plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "5".into() },
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(plane).unwrap().component = fixed;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let proven = model.state();
+        for deg in [30.0_f64, 90.0, 180.0, -45.0] {
+            assert!(!turn_joint(&mut doc, &mut model, deg), "turning to {deg} deg must hit placement-only reuse");
+            assert_eq!(model.last_recomputed, 0);
+            assert!(Arc::ptr_eq(&proven, &model.state()));
+            assert_world_bit_exact(&doc, &model, &format!("local pipe, coil and plane at {deg} deg"));
+        }
+    }
+
+    // 2. A pipe in the turned part along a sketch of the grounded part reads the sketch through
+    //    the parts' placements: turning evaluates again.
+    {
+        let (mut doc, fixed, turned) = grounded_and_turned_parts("pipe along another part's sketch");
+        let path = path_sketch_in(&mut doc, fixed, Vec2::new(40.0, 0.0));
+        let pipe = add_named(&mut doc, pipe_along(path));
+        doc.feature_mut(pipe).unwrap().component = turned;
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        assert!(turn_joint(&mut doc, &mut model, 60.0), "a pipe along another part's sketch must evaluate again");
+        assert_world_bit_exact(&doc, &model, "pipe along another part's sketch");
+    }
+
+    // 3. A coil about a construction axis (which may be on any part) or a world axis (taken into the
+    //    coil's frame through its part's placement) is not local.
+    for axis in [AxisRef::Construction { name: "Spine".into() }, AxisRef::World { axis: "Z".into() }] {
+        let (mut doc, fixed, _) = grounded_and_turned_parts("coil about an outside axis");
+        let coil = add_named(
+            &mut doc,
+            serde_json::from_value(serde_json::json!({
+                "type": "coil", "base": ["0", "30", "0"], "diameter": "20", "pitch": "8", "turns": "2", "section_size": "1"
+            }))
+            .unwrap(),
+        );
+        let feature = doc.feature_mut(coil).unwrap();
+        feature.component = fixed;
+        let FeatureKind::Coil { axis_ref, .. } = &mut feature.kind else { panic!("expected a Coil") };
+        *axis_ref = Some(axis.clone());
+        let feature = doc.feature(coil).unwrap().clone();
+        let before = ModelState::default();
+        let components: std::collections::HashMap<u64, u64> = doc.features.iter().map(|g| (g.id, g.component)).collect();
+        assert!(!super::placement_reuse::placement_local_feature(&doc, &feature, &before, &before, &components), "{axis:?}");
     }
 }
 

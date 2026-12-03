@@ -17249,6 +17249,8 @@ impl ReadFrames {
                 let inverse = crate::mat_inverse(&consumer_in_lca).ok_or_else(|| DocError::Invalid("stored profile frame is singular".into()))?;
                 Ok(crate::mat_mul(&inverse, &owner_in_lca))
             }
+            // A sketch of the feature's own component: exactly its frame (see `path_in_frame`).
+            None if owner == self.consumer => Ok(crate::IDENTITY),
             None => {
                 let inverse = crate::mat_inverse(&doc.component_transform(self.consumer))
                     .ok_or_else(|| DocError::Invalid("consumer frame is invalid".into()))?;
@@ -17275,7 +17277,9 @@ fn path_in_frame<'a>(doc: &Document, sketch: &'a SolvedSketch, consumer: u64) ->
     let owner = doc.feature(sketch.feature).map(|f| f.component).unwrap_or(0);
     let inverse =
         crate::mat_inverse(&doc.component_transform(consumer)).ok_or_else(|| DocError::Invalid("path consumer frame is not invertible".into()))?;
-    let relative = crate::mat_mul(&inverse, &doc.component_transform(owner));
+    // A sketch of the consumer's own component is in its frame already: exactly, not as the
+    // product of a placement and its inverse, so the path does not change when the part moves.
+    let relative = if owner == consumer { crate::IDENTITY } else { crate::mat_mul(&inverse, &doc.component_transform(owner)) };
     path_with_frame(sketch, &relative, &inverse)
 }
 

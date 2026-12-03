@@ -1345,7 +1345,8 @@ features whose inputs and targets stay strictly inside their own component: boxe
 (without reference edges), spheres, tori and cones (new-body and component-local join/cut/intersect),
 embedded STEP/mesh imports, sketches on explicit local planes without links or 3D wires,
 extrudes (without To/From Object or picked placements), revolves (without To Object or external
-axes), sweeps and lofts over own sketches/bodies, fillets, chamfers, shells, drafts (on local
+axes), sweeps and lofts over own sketches/bodies, pipes (along an own sketch or an own body's edges),
+coils (numeric or own-sketch axis; own section sketch), construction planes on local planes, fillets, chamfers, shells, drafts (on local
 neutral planes), holes (without To Object or reference edges), threads (faces, target bodies and
 the bodies they mark or cut all their own; Up To a local plane), patterns and mirrors (without
 component patterns, picked placements, external axes or foreign sources), moves (without model
@@ -1361,6 +1362,10 @@ The borrowed-document `evaluate` invalidates the retained proof. A saved model e
 shared-input proof on its first ordinary refresh; this does not change saved model formats.
 Renaming results and adopting solved sketches also invalidate it: result labels and
 fingerprints can change while the geometry state stays identical.
+
+`placement_local_feature` matches every feature kind by name, with no catch-all: a new kind does not
+compile until it is given a rule or listed as not classified. Kinds not classified yet are listed
+together, so adding one means checking all of its inputs and moving it to its own arm with a test.
 
 Every non-placement document field and every feature field is compared explicitly. Immutable
 import arrays/text are accepted by retained Arc identity; replacing an allocation conservatively
