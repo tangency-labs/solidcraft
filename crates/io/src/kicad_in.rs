@@ -1446,6 +1446,19 @@ fn parse_zone(expr: &Expr<'_>, warnings: &mut Vec<String>) -> Vec<KicadZone> {
 /// 0.01 mm apart (the default of `kicad-cli pcb export step --min-distance`).
 const OUTLINE_JOIN_DISTANCE: f64 = 0.01;
 
+/// The shortest piece of an outline the kernel extrudes, in millimetres. SMLib refuses a profile
+/// with a shorter edge ("the operation failed: SMLib extrude: SMLib's result is not a closed
+/// solid"): on current main it refuses 0.00001 mm and builds 0.00002 mm. A board KiCad itself
+/// opens can still hold one, because KiCad stores nanometres: its drawing tools leave sliver
+/// lines a nanometre long, and two arcs can end a nanometre apart. A micrometre is far above the
+/// kernel's limit and far below any feature a real board has.
+const OUTLINE_MIN_EDGE: f64 = 0.001;
+
+/// How many pieces [`weld_micro_edges`] may take out of one outline. A real board holds a
+/// handful; a file that piles up slivers must not turn the weld into a search. What is left
+/// stays, and the kernel says no to it.
+const MAX_OUTLINE_WELDS: usize = 10_000;
+
 /// How many segment ends the outline join may look at in all. A real board has a few ends near each
 /// corner, so it stays far below this; a file that piles its ends into one place would otherwise
 /// cost the square of its segment count.
@@ -1589,6 +1602,14 @@ fn join_outline_segments(curves: Vec<Seg2>, warnings: &mut Vec<String>) -> Vec<L
                     joined.push(Seg2::Line { a: end, b: start });
                 }
             }
+            // A piece this short the kernel refuses to extrude (an outline sliver walked in with
+            // the board, or a bridge over a nanometre gap) is welded away here, so the board keeps
+            // its solid. What cannot be welded keeps its short piece, and the board arrives as
+            // the mesh it used to.
+            let Some(joined) = weld_micro_edges(joined) else {
+                warnings.push("skipped a degenerate Edge.Cuts contour".into());
+                continue;
+            };
             let supported = profile.len() >= 3
                 || (profile.len() == 2 && profile.iter().any(|s| matches!(s, Seg2::Arc { .. })))
                 || matches!(profile.as_slice(), [Seg2::Arc { sweep, .. }] if (sweep.abs() - std::f64::consts::TAU).abs() < 1e-9);
@@ -1606,6 +1627,102 @@ fn join_outline_segments(curves: Vec<Seg2>, warnings: &mut Vec<String>) -> Vec<L
         }
     }
     contours
+}
+
+/// Take every piece too short for the kernel out of a closed outline ([`OUTLINE_MIN_EDGE`] says
+/// how short is too short): the piece is removed and its neighbours welded shut. A neighbouring
+/// line takes up the move, as the joining above already moves line ends to their neighbours; two
+/// arcs meet where their circles intersect, so both stay exactly on their own circle. Circles
+/// that share no point keep their short piece: the kernel then refuses the profile, and the
+/// board arrives as the mesh it used to. `None` when what is left cannot close a loop.
+fn weld_micro_edges(mut segs: Vec<Seg2>) -> Option<Vec<Seg2>> {
+    let mut unweldable = Vec::new();
+    let mut welds = 0usize;
+    while let Some(micro) = (0..segs.len()).find(|&i| !unweldable.contains(&i) && segs[i].length() <= OUTLINE_MIN_EDGE) {
+        if welds >= MAX_OUTLINE_WELDS {
+            break;
+        }
+        let piece = segs.remove(micro);
+        if segs.is_empty() {
+            // The sliver was the whole outline.
+            return None;
+        }
+        let following = if micro < segs.len() { micro } else { 0 };
+        let previous = if micro == 0 { segs.len() - 1 } else { micro - 1 };
+        welds += 1;
+        if previous == following {
+            // One piece closed by the sliver: an arc that is the whole outline but for it takes
+            // the full turn; a line, or an arc as short as the sliver, closes nothing.
+            let whole = segs[0].length() > OUTLINE_MIN_EDGE;
+            return match (&mut segs[0], whole) {
+                (Seg2::Arc { sweep, .. }, true) => {
+                    *sweep = std::f64::consts::TAU.copysign(*sweep);
+                    Some(segs)
+                }
+                _ => None,
+            };
+        }
+        let start = piece.start();
+        let end = piece.end();
+        if let Seg2::Line { a, .. } = segs[previous] {
+            segs[previous] = Seg2::Line { a, b: end };
+        } else if let Seg2::Line { b, .. } = segs[following] {
+            segs[following] = Seg2::Line { a: start, b };
+        } else if let (Seg2::Arc { center: c1, radius: r1, start: s1, sweep: w1 }, Seg2::Arc { center: c2, radius: r2, start: s2, sweep: w2 }) =
+            (segs[previous], segs[following])
+        {
+            let Some(meet) = arc_weld_point((c1, r1), (c2, r2), start) else {
+                // Two concentric circles of different radii, for instance, share no point.
+                segs.insert(micro, piece);
+                unweldable.push(micro);
+                continue;
+            };
+            // Each arc keeps its circle and its far end; the end that met the sliver moves to
+            // the meeting point, a fraction of the sliver's length around its own circle.
+            let towards = f64::atan2(meet.y - c1.y, meet.x - c1.x);
+            let turn = shortest_angle(towards - (s1 + w1));
+            segs[previous] = Seg2::Arc { center: c1, radius: r1, start: s1, sweep: w1 + turn };
+            let towards = f64::atan2(meet.y - c2.y, meet.x - c2.x);
+            let turn = shortest_angle(towards - s2);
+            segs[following] = Seg2::Arc { center: c2, radius: r2, start: s2 + turn, sweep: w2 - turn };
+        } else {
+            segs.insert(micro, piece);
+            unweldable.push(micro);
+        }
+    }
+    Some(segs)
+}
+
+/// The signed distance of `turn` to the nearest whole turn, in (-π, π].
+fn shortest_angle(turn: f64) -> f64 {
+    let mut d = turn.rem_euclid(std::f64::consts::TAU);
+    if d > std::f64::consts::PI {
+        d -= std::f64::consts::TAU;
+    }
+    d
+}
+
+/// Where the circles of two arcs meet, the crossing nearest `near`: the point at which the
+/// neighbours of a piece too short for the kernel are welded. Circles that share no point (two
+/// concentric circles of different radii, or two circles apart altogether) have none.
+fn arc_weld_point((c1, r1): (Vec2, f64), (c2, r2): (Vec2, f64), near: Vec2) -> Option<Vec2> {
+    let apart = (c2 - c1).len();
+    if apart < 1e-9 {
+        // One circle: every point of it is shared. Two radii of one centre share none.
+        return if (r1 - r2).abs() < 1e-9 { Some(near) } else { None };
+    }
+    if apart > r1 + r2 + 1e-9 || apart < (r1 - r2).abs() - 1e-9 {
+        return None;
+    }
+    // The two crossings; tangent circles meet in one point, twice.
+    let along = (r1 * r1 - r2 * r2 + apart * apart) / (2.0 * apart);
+    let out = (r1 * r1 - along * along).max(0.0).sqrt();
+    let unit = (c2 - c1) / apart;
+    let base = c1 + unit * along;
+    let across = Vec2::new(-unit.y, unit.x);
+    let first = base + across * out;
+    let second = base - across * out;
+    Some(if first.dist(near) <= second.dist(near) { first } else { second })
 }
 
 fn near2(a: [f64; 2], b: [f64; 2]) -> bool {
