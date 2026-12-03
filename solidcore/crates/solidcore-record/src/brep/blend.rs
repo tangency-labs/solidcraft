@@ -28,6 +28,104 @@ pub enum BlendDefinition {
     Procedural(Box<BlendDefinitionRecord>),
     /// A round of an exact class: its net is S.
     ExactRound(Box<ExactRoundDefinition>),
+    /// A certified offset sheet's definition: its net within the definition's bound of
+    /// `S + d n` (record version 5).
+    Offset(Box<OffsetDefinitionRecord>),
+    /// An offset of a procedural blend by its definition, `S + d n_S` (record version 5): its
+    /// net within a bound the kernel computes on read.
+    BlendOffset(Box<BlendOffsetRecord>),
+}
+
+/// The definition a certified offset sheet keeps: `O = S + d n` of its base `S` (`n` the base's
+/// NURB normal `S_u x S_v / |S_u x S_v|`), the bound `bound` its net is certified within, and the
+/// map from the net's parameters to the base's. The face's `nurbs` is the net.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OffsetDefinitionRecord {
+    /// The base S, as stored.
+    pub base: NurbsSurfaceRecord,
+    /// The signed distance d along the base's normal.
+    pub distance: f64,
+    /// The certified bound of the net from `S + d n` at the same parameters.
+    pub bound: f64,
+    /// The map from the net's (u, v) to the base's.
+    pub map: ParameterMapRecord,
+}
+
+impl OffsetDefinitionRecord {
+    /// The structural check: the base as its own check, and the distance, bound and map
+    /// finite (the kernel's rebuild checks what they mean and certifies the net again).
+    ///
+    /// # Errors
+    ///
+    /// The first [`RecordError`] met.
+    pub fn validate(&self) -> Result<(), RecordError> {
+        self.base.validate("offset.base")?;
+        let numbers = [
+            self.distance,
+            self.bound,
+            self.map.a[0],
+            self.map.a[1],
+            self.map.b[0],
+            self.map.b[1],
+        ];
+        if !all_finite(&numbers) {
+            return Err(refuse("offset", "a definition's numbers are finite"));
+        }
+        Ok(())
+    }
+
+    /// How many numbers it holds, for the record's item budget.
+    pub fn items(&self) -> usize {
+        self.base.items()
+    }
+}
+
+/// An offset of a procedural blend by its definition: `O = S + d n_S` of the blend's definition
+/// S (`n_S` its unit normal), the blend kept whole (its definition and its net B), and the bound
+/// `net_bound` the face's net G is certified within of `B + d n_B`. The face's `nurbs` is G.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlendOffsetRecord {
+    /// The blend whose definition is offset: its definition S and its net B.
+    pub blend: ProceduralBlendRecord,
+    /// The signed distance d along S's normal.
+    pub distance: f64,
+    /// The bound G is certified within of `B + d n_B`, proved again on read.
+    pub net_bound: f64,
+}
+
+impl BlendOffsetRecord {
+    /// The structural check: the blend as a nested blend's (its supports nested at most
+    /// [`RECORD_MAX_DEPTH`] deep with it), the distance finite and not zero (the offset by zero
+    /// is the blend itself), and the bound finite and not negative.
+    ///
+    /// # Errors
+    ///
+    /// The first [`RecordError`] met.
+    pub fn validate(&self) -> Result<(), RecordError> {
+        self.blend.validate()?;
+        if !(self.distance.is_finite() && self.distance != 0.0) {
+            return Err(refuse(
+                "blend_offset.distance",
+                "an offset's distance is finite and not zero",
+            ));
+        }
+        if !(self.net_bound.is_finite() && self.net_bound >= 0.0) {
+            return Err(refuse(
+                "blend_offset.net_bound",
+                "a bound is finite and not negative",
+            ));
+        }
+        Ok(())
+    }
+
+    /// How many numbers it holds, the blend's definition and net included, for the record's
+    /// item budget.
+    pub fn items(&self) -> usize {
+        self.blend
+            .definition
+            .items()
+            .saturating_add(self.blend.net.items())
+    }
 }
 
 /// A NURBS curve of a definition (the leader, a seed, a radius law), as stored.
@@ -69,6 +167,38 @@ pub struct NurbsSurfaceRecord {
     pub weights: Option<Vec<f64>>,
 }
 
+/// A cone or cylinder the NURBS form was built from: the placement's origin and axes,
+/// the radius at the origin, and the semi-angle in degrees (0 for a cylinder). The axis
+/// is `x_axis × y_axis`. A reader uses it only where the form lies on that cone.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RevolutionRecord {
+    /// A point of the axis, where [`Self::radius`] is measured.
+    pub origin: [f64; 3],
+    /// The placement's unit X axis, the sweep's 0° direction.
+    pub x_axis: [f64; 3],
+    /// The placement's unit Y axis, square to [`Self::x_axis`].
+    pub y_axis: [f64; 3],
+    /// The radius at [`Self::origin`].
+    pub radius: f64,
+    /// The semi-angle, degrees. 0 is a cylinder.
+    pub semi_angle_deg: f64,
+}
+
+/// A plane the NURBS form was built from: its placement's origin and orthonormal axes,
+/// and the parameter scales along those axes. A reader uses it only where the form lies
+/// on that plane and reproduces its parametrisation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlaneSupportRecord {
+    /// The placement's origin, the point at `(u, v) = (0, 0)`.
+    pub origin: [f64; 3],
+    /// The placement's unit X axis.
+    pub x_axis: [f64; 3],
+    /// The placement's unit Y axis, square to [`Self::x_axis`].
+    pub y_axis: [f64; 3],
+    /// The parameter scales `[su, sv]` along `x_axis` and `y_axis`.
+    pub uv_scale: [f64; 2],
+}
+
 /// The analytic kind of a support, a label beside its NURBS form, which is the support's one
 /// geometric truth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +219,7 @@ pub enum SupportKindRecord {
 
 /// A surface the ball rolls on: a NURBS form with its analytic kind, or itself a blend by its
 /// definition.
+#[allow(clippy::large_enum_variant)] // boxing the NURBS form would allocate every support
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SupportRecord {
     /// A surface by its NURBS form, and its analytic kind.
@@ -97,6 +228,12 @@ pub enum SupportRecord {
         kind: SupportKindRecord,
         /// The NURBS form.
         form: NurbsSurfaceRecord,
+        /// The cone or cylinder the form was built from. None for any other surface.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revolution: Option<RevolutionRecord>,
+        /// The plane the form was built from. None for any other surface.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane: Option<PlaneSupportRecord>,
     },
     /// A procedural blend, definition and net (nested, at most [`RECORD_MAX_DEPTH`] deep in all).
     Blend(Box<ProceduralBlendRecord>),
@@ -112,6 +249,12 @@ pub enum RadiusRecord {
     },
     /// A ball whose radius is the x of a curve over the leader's parameter.
     Law(NurbsCurveRecord),
+    /// No ball: a chamfer whose setbacks hold at every station
+    /// ([`ChamferKindRecord::Setbacks`]). The leader is the edge itself, extended past its
+    /// ends and stored as written; the seeds are the feet's (u, v) on each support.
+    Edge,
+    /// The rolling radius is set by the chamfer's equal setbacks at each pair of feet.
+    EqualSetback,
 }
 
 /// How a chamfer's size was asked for.
@@ -130,13 +273,43 @@ pub enum ChamferSizeRecord {
     Chord(f64),
 }
 
-/// A chamfer's sizes and the wedge angle they were converted to offsets at.
+/// How a chamfer's sizes hold along its edge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChamferKindRecord {
+    /// Converted to the constant offsets of a ball's centre at the wedge angle `wedge`: the
+    /// sizes hold where that wedge was measured (every record written before the kind).
+    #[default]
+    Offsets,
+    /// Setbacks held at every station: each foot a straight line of its size from the edge, in
+    /// the plane square to the edge. Its radius is [`RadiusRecord::Edge`] and its `wedge` is 0,
+    /// which no chamfer of offsets has, so a reader that does not know the kind refuses the
+    /// wedge rather than read offsets. Its sizes are two distances or a chord (a distance and
+    /// an angle under it is reserved, not defined yet, and refused). Nothing builds one yet:
+    /// the kernel refuses it when read.
+    Setbacks,
+}
+
+impl ChamferKindRecord {
+    /// Whether it is [`Self::Offsets`], the kind a record without one has.
+    #[must_use]
+    pub fn is_offsets(&self) -> bool {
+        *self == Self::Offsets
+    }
+}
+
+/// A chamfer's sizes and the wedge angle they were converted to offsets at, or setbacks held
+/// at every station.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ChamferRecord {
     /// The sizes as asked.
     pub size: ChamferSizeRecord,
-    /// The angle between the supports the sizes were converted at.
+    /// The angle between the supports the sizes were converted at; 0 for
+    /// [`ChamferKindRecord::Setbacks`].
     pub wedge: f64,
+    /// How the sizes hold; absent (and not written) for [`ChamferKindRecord::Offsets`], so a
+    /// record of offsets reads and writes as it did before the kind.
+    #[serde(default, skip_serializing_if = "ChamferKindRecord::is_offsets")]
+    pub kind: ChamferKindRecord,
 }
 
 /// The affine map from the net's (u, v) to the definition's (s, t):
@@ -311,6 +484,39 @@ fn points_finite(points: &[[f64; 3]]) -> bool {
     points.iter().all(|p| all_finite(p))
 }
 
+fn revolution_finite(r: &RevolutionRecord) -> bool {
+    points_finite(&[r.origin, r.x_axis, r.y_axis])
+        && r.radius.is_finite()
+        && r.semi_angle_deg.is_finite()
+}
+
+fn plane_finite(p: &PlaneSupportRecord) -> bool {
+    points_finite(&[p.origin, p.x_axis, p.y_axis])
+        && p.uv_scale[0].is_finite()
+        && p.uv_scale[1].is_finite()
+        && p.uv_scale[0] != 0.0
+        && p.uv_scale[1] != 0.0
+}
+
+fn validate_support_form(
+    form: &NurbsSurfaceRecord,
+    revolution: Option<&RevolutionRecord>,
+    plane: Option<&PlaneSupportRecord>,
+    field: &'static str,
+) -> Result<(), RecordError> {
+    form.validate(field)?;
+    if revolution.is_some_and(|r| !revolution_finite(r)) {
+        return Err(refuse(field, "a cone or cylinder's numbers are finite"));
+    }
+    if plane.is_some_and(|p| !plane_finite(p)) {
+        return Err(refuse(
+            field,
+            "a plane's numbers are finite with non-zero scales",
+        ));
+    }
+    Ok(())
+}
+
 /// `count + degree + 1`, or `None` past `usize`.
 fn knot_count(count: usize, degree: u32) -> Option<usize> {
     let degree = usize::try_from(degree).ok()?;
@@ -419,7 +625,12 @@ impl NurbsSurfaceRecord {
 impl SupportRecord {
     fn validate_at(&self, depth: u32, field: &'static str) -> Result<(), RecordError> {
         match self {
-            SupportRecord::Nurbs { form, .. } => form.validate(field),
+            SupportRecord::Nurbs {
+                form,
+                revolution,
+                plane,
+                ..
+            } => validate_support_form(form, revolution.as_ref(), plane.as_ref(), field),
             SupportRecord::Blend(b) => b.validate_at(depth + 1),
         }
     }
@@ -441,6 +652,27 @@ fn chamfer_finite(c: &ChamferRecord) -> bool {
         ChamferSizeRecord::Chord(l) => [l, l, c.wedge],
     };
     all_finite(&sizes)
+}
+
+/// Why a chamfer of setbacks is not well formed: a size not positive, its wedge not 0, or its
+/// sizes a distance and an angle (not defined yet).
+fn setbacks_refused(c: &ChamferRecord) -> Option<&'static str> {
+    let sizes = match c.size {
+        ChamferSizeRecord::Distances([a, b]) => [a, b],
+        ChamferSizeRecord::DistanceAngle { distance, angle } => [distance, angle],
+        ChamferSizeRecord::Chord(l) => [l, l],
+    };
+    if c.kind != ChamferKindRecord::Setbacks {
+        None
+    } else if !sizes.iter().all(|&x| x > 0.0) {
+        Some("a chamfer of setbacks has positive sizes")
+    } else if c.wedge != 0.0 {
+        Some("a chamfer of setbacks has no wedge: it is 0")
+    } else if matches!(c.size, ChamferSizeRecord::DistanceAngle { .. }) {
+        Some("a chamfer of setbacks by a distance and an angle is not defined yet")
+    } else {
+        None
+    }
 }
 
 impl BlendDefinitionRecord {
@@ -484,6 +716,19 @@ impl BlendDefinitionRecord {
                 "a definition's numbers are finite",
             ));
         }
+        if let Some(reason) = self.chamfer.as_ref().and_then(setbacks_refused) {
+            return Err(refuse("definition.chamfer", reason));
+        }
+        // a chamfer of setbacks has no ball, and only it has none
+        let setbacks = self
+            .chamfer
+            .is_some_and(|c| c.kind == ChamferKindRecord::Setbacks);
+        if setbacks != matches!(self.radius, RadiusRecord::Edge) || (setbacks && self.order != 0) {
+            return Err(refuse(
+                "definition.radius",
+                "a chamfer of setbacks, of order 0, has the edge for its radius, and only it has",
+            ));
+        }
         match &self.radius {
             RadiusRecord::Constant { offsets } => {
                 if !all_finite(offsets) {
@@ -494,6 +739,19 @@ impl BlendDefinitionRecord {
                 }
             }
             RadiusRecord::Law(law) => law.validate("definition.radius")?,
+            RadiusRecord::Edge => {}
+            RadiusRecord::EqualSetback => {
+                if self.order != 0
+                    || !matches!(self.chamfer.as_ref().map(|c| (c.size, c.kind)),
+                    Some((ChamferSizeRecord::Distances([a, b]), ChamferKindRecord::Offsets))
+                        if a == b && a > 0.0)
+                {
+                    return Err(refuse(
+                        "definition.radius",
+                        "a local wedge needs an equal-setback chamfer",
+                    ));
+                }
+            }
         }
         self.leader.validate("definition.leader")?;
         for seed in &self.seeds {
@@ -505,7 +763,7 @@ impl BlendDefinitionRecord {
     /// How many numbers it holds, nested supports included (call on a validated record).
     pub fn items(&self) -> usize {
         let law = match &self.radius {
-            RadiusRecord::Constant { .. } => 0,
+            RadiusRecord::Constant { .. } | RadiusRecord::Edge | RadiusRecord::EqualSetback => 0,
             RadiusRecord::Law(law) => law.items(),
         };
         self.supports
@@ -544,7 +802,12 @@ impl ExactRoundDefinition {
     pub fn validate(&self) -> Result<(), RecordError> {
         for support in &self.supports {
             match support {
-                SupportRecord::Nurbs { form, .. } => form.validate("supports")?,
+                SupportRecord::Nurbs {
+                    form,
+                    revolution,
+                    plane,
+                    ..
+                } => validate_support_form(form, revolution.as_ref(), plane.as_ref(), "supports")?,
                 SupportRecord::Blend(_) => {
                     return Err(refuse("supports", "an exact round's supports are faces"));
                 }
@@ -585,6 +848,12 @@ impl ExactRoundDefinition {
             if !chamfer_finite(c) {
                 return Err(refuse("chamfer", "an exact round's numbers are finite"));
             }
+            if c.kind == ChamferKindRecord::Setbacks {
+                return Err(refuse(
+                    "chamfer",
+                    "an exact round's chamfer is of offsets: one of setbacks has no exact class yet",
+                ));
+            }
         } else {
             if self.radius <= 0.0 {
                 return Err(refuse("radius", "the ball's radius is positive"));
@@ -623,6 +892,8 @@ impl BlendDefinition {
         match self {
             BlendDefinition::Procedural(d) => d.validate(),
             BlendDefinition::ExactRound(r) => r.validate(),
+            BlendDefinition::Offset(o) => o.validate(),
+            BlendDefinition::BlendOffset(o) => o.validate(),
         }
     }
 
@@ -631,6 +902,8 @@ impl BlendDefinition {
         match self {
             BlendDefinition::Procedural(d) => d.items(),
             BlendDefinition::ExactRound(r) => r.items(),
+            BlendDefinition::Offset(o) => o.items(),
+            BlendDefinition::BlendOffset(o) => o.items(),
         }
     }
 }

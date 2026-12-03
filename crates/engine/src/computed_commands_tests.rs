@@ -1,6 +1,6 @@
 //! Prepared transactions preserve live state until accepted and reject stale sources.
 use crate::Session;
-use serde_json::json;
+use solidcraft_derive::json;
 use std::sync::Arc;
 
 fn commands() -> Vec<(String, serde_json::Value)> {
@@ -28,6 +28,44 @@ fn acceptance_preserves_file_history_and_prepared_world_without_evaluation() {
     session.restore_checkpoint(checkpoint).unwrap();
     assert_eq!(session.undo.len(), history);
     assert_eq!(session.doc.features.len(), 1);
+}
+
+#[test]
+fn checkpoint_restores_a_prepared_finish_without_putting_the_draft_in_document_undo() {
+    let mut s = Session::default();
+    let empty = s.checkpoint();
+    s.execute("form.prototype.create", &json!({"primitive":"box","size":10,"segments":[1,1,1],"levels":1})).unwrap();
+    s.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[-6,-5,-5]]})).unwrap();
+    let edited = s.execute("form.prototype.inspect", &json!({})).unwrap();
+    s.execute("form.prototype.undo", &json!({})).unwrap();
+    let draft = s.execute("form.prototype.inspect", &json!({})).unwrap();
+    let open = s.checkpoint();
+    let before = s.doc.clone();
+
+    let prepared = s.scratch().compute_commands(&[("form.prototype.commit".into(), json!({"tolerance":0.05}))], None).unwrap();
+    s.accept_commands(prepared).unwrap();
+    assert!(s.forms_prototype.is_none());
+    assert_eq!(s.doc.features.len(), 1);
+    s.restore_checkpoint(open).unwrap();
+    assert!(Arc::ptr_eq(&s.doc, &before));
+    assert!(s.undo.is_empty());
+    assert_eq!(s.execute("form.prototype.inspect", &json!({})).unwrap(), draft);
+    s.execute("form.prototype.redo", &json!({})).unwrap();
+    assert_eq!(s.execute("form.prototype.inspect", &json!({})).unwrap()["points"], edited["points"]);
+
+    let open = s.checkpoint();
+    s.execute("file.new", &json!({})).unwrap();
+    assert!(s.forms_prototype.is_none());
+    s.restore_checkpoint(open).unwrap();
+    assert_eq!(s.execute("form.prototype.inspect", &json!({})).unwrap()["points"], edited["points"]);
+    s.restore_checkpoint(empty).unwrap();
+    assert!(s.forms_prototype.is_none());
+
+    s.execute("form.prototype.create", &json!({"primitive":"box","size":10,"segments":[1,1,1],"levels":1})).unwrap();
+    s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.forms_prototype.is_none());
+    assert!(s.doc.features.is_empty());
 }
 
 #[test]
@@ -165,6 +203,124 @@ fn revision_context_selection_and_replaced_document_reject_old_work() {
 }
 
 #[test]
+fn view_invalidation_keeps_prepared_form_edits_current_across_tab_revision_jumps() {
+    for offset in [0, 1_000] {
+        let mut session = Session::default();
+        session.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        let command = ("form.prototype.set_vertices".into(), json!({"vertices":[0],"positions":[[-6,-5,5]]}));
+        let prepared = session.scratch().compute_commands(&[command], None).unwrap();
+        let document = session.doc.clone();
+        let authoring = session.authoring_revision();
+        session.refresh_display();
+        let previous = session.revision + offset;
+        session.invalidate_view(previous);
+        assert!(session.revision > previous);
+        assert_eq!(session.authoring_revision(), authoring);
+        assert!(Arc::ptr_eq(&document, &session.doc));
+        assert!(prepared.is_current(&session));
+        session.accept_commands(prepared).unwrap();
+        assert_eq!(session.authoring_revision(), authoring, "adopting a transient Form edit must not invent a document/model change");
+        assert_eq!(session.execute("form.prototype.inspect", &json!({})).unwrap()["undo"], 1);
+        assert_eq!(session.forms_prototype.as_ref().unwrap().cage.points[0], solidcraft_kernel::api::record::Vec3::new(-6., -5., 5.));
+    }
+}
+
+#[test]
+fn acceptance_keeps_the_computed_authoring_revision_after_a_large_display_jump() {
+    let mut session = Session::default();
+    session.refresh_display();
+    let original = session.authoring_revision();
+    let prepared = session.scratch().compute_commands(&commands(), None).unwrap();
+    let expected = prepared.computed.authoring_revision();
+    assert!(expected > original, "the prepared box really changed the document/model");
+    session.invalidate_view(session.revision + 100_000);
+    assert_eq!(session.authoring_revision(), original);
+    assert!(prepared.is_current(&session));
+    session.accept_commands(prepared).unwrap();
+    assert_eq!(session.authoring_revision(), expected, "revision and display-only increments must be adopted as one history");
+    let previous = session.revision;
+    session.invalidate_view(previous + 100_000);
+    assert_eq!(session.authoring_revision(), expected);
+    assert_eq!(session.doc.features.len(), 1);
+}
+
+#[test]
+fn view_invalidation_does_not_hide_authored_source_context_or_support_changes() {
+    for change in 0..9 {
+        let mut session = Session::default();
+        session.execute("solid.box", &json!({"length":2,"width":3,"height":4,"body_name":"Support"})).unwrap();
+        let primitive = json!({"size":10,"segments":[1,1,1],"levels":1});
+        session.execute("form.prototype.create", &primitive).unwrap();
+        let command = ("form.prototype.set_vertices".into(), json!({"vertices":[0],"positions":[[-6,-5,5]]}));
+        let prepared = session.scratch().compute_commands(&[command], None).unwrap();
+        let authoring = session.authoring_revision();
+        session.invalidate_view(session.revision + 1_000);
+        assert_eq!(session.authoring_revision(), authoring);
+        assert!(prepared.is_current(&session));
+        match change {
+            0 => {
+                session.execute("parameters.add", &json!({"name":"changed","expression":"2 mm"})).unwrap();
+            }
+            1 => {
+                session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[-7,-5,5]]})).unwrap();
+            }
+            2 => {
+                session.execute("form.prototype.close", &json!({})).unwrap();
+                session.execute("form.prototype.create", &primitive).unwrap();
+            }
+            3 => session.active_component = 17,
+            4 => session.active_occurrence_path = Some(vec![1]),
+            5 => session.selection.push(crate::Sel::Axis { name: "X".into() }),
+            6 => {
+                session.pending_moves.insert(
+                    41,
+                    crate::doc::rigid(
+                        solidcraft_kernel::api::record::Vec3::X,
+                        solidcraft_kernel::api::record::Vec3::ZERO,
+                        solidcraft_kernel::api::record::Vec3::Z,
+                        0.0,
+                    ),
+                );
+            }
+            7 => {
+                let document = session.doc.clone();
+                session.refresh();
+                assert!(Arc::ptr_eq(&document, &session.doc));
+                assert!(session.authoring_revision() > authoring, "a model refresh is not display-only");
+            }
+            _ => {
+                let crate::doc::FeatureKind::Box { height, .. } = &mut session.doc_mut().features[0].kind else { panic!("expected support box") };
+                *height = "8 mm".into();
+                session.refresh();
+            }
+        }
+        let document = session.doc.clone();
+        let draft = session.forms_prototype.as_ref().unwrap().definition();
+        assert!(!prepared.is_current(&session), "source change {change} must refuse old work");
+        assert!(session.accept_commands(prepared).is_err());
+        assert!(Arc::ptr_eq(&document, &session.doc));
+        assert_eq!(session.forms_prototype.as_ref().unwrap().definition(), draft);
+    }
+}
+
+#[test]
+fn prepared_form_commands_reject_an_identical_replacement_draft() {
+    let mut session = Session::default();
+    let primitive = json!({"size":10,"segments":[1,1,1],"levels":1});
+    session.execute("form.prototype.create", &primitive).unwrap();
+    let edit = ("form.prototype.set_vertices".into(), json!({"vertices":[0],"positions":[[-6,-5,-5]]}));
+    let prepared = session.scratch().compute_commands(&[edit], None).unwrap();
+    assert!(prepared.is_current(&session));
+    let original = session.execute("form.prototype.inspect", &json!({})).unwrap();
+
+    session.execute("form.prototype.close", &json!({})).unwrap();
+    session.execute("form.prototype.create", &primitive).unwrap();
+    assert_eq!(session.execute("form.prototype.inspect", &json!({})).unwrap(), original);
+    assert!(session.accept_commands(prepared).is_err());
+    assert_eq!(session.execute("form.prototype.inspect", &json!({})).unwrap(), original);
+}
+
+#[test]
 fn editor_marker_restoration_reuses_the_pinned_model_with_an_empty_cache() {
     let mut session = Session::default();
     session.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
@@ -281,6 +437,187 @@ fn editor_display_changes_allow_apply_and_cancel() {
     }
 }
 
+/// #9223: a parameter added while the feature editor is open is part of the edit the user is
+/// making, not an outside change: the editor's OK applies the edit and the design keeps the
+/// parameter the edit uses.
+#[test]
+fn a_parameter_added_while_the_editor_is_open_keeps_the_edit() {
+    let (mut session, source, original, commands) = extrusion_editor();
+    // The edited feature's distance is driven by the parameter the user is about to add.
+    let mut commands = commands;
+    commands[0].1["params"]["distance"] = json!("len");
+    session.execute("parameters.add", &json!({"name": "len", "expression": "20 mm"})).unwrap();
+    let prepared = session
+        .scratch()
+        .compute_editor_commands(&commands, &source, original)
+        .unwrap_or_else(|error| panic!("the editor refused the edit: {error}"));
+    session.accept_commands(prepared).unwrap();
+    assert!(session.doc.params.iter().any(|param| param.name == "len"), "the design keeps the parameter");
+    let feature = session.doc.features.last().unwrap();
+    let solidcraft_doc::FeatureKind::Extrude { extent, .. } = &feature.kind else {
+        panic!("the edited feature is the extrude");
+    };
+    assert_eq!(extent.distance.as_str(), "len", "the feature's distance is the parameter");
+    assert_editor_volume(&mut session, 12024.0);
+}
+
+/// #9223: a parameter added while the feature editor is open is not part of the edit the
+/// editor is cancelling either: Cancel rolls the editor's rollback back and the design keeps
+/// the parameter.
+#[test]
+fn cancelling_after_a_parameter_was_added_keeps_the_parameter() {
+    let (mut session, source, original, _commands) = extrusion_editor();
+    session.execute("parameters.add", &json!({"name": "len", "expression": "20 mm"})).unwrap();
+    session.restore_editor(&source, original).unwrap_or_else(|error| panic!("the editor refused the cancel: {error}"));
+    assert!(session.doc.params.iter().any(|param| param.name == "len"), "the design keeps the parameter");
+    assert_editor_volume(&mut session, 6024.0);
+}
+
+/// #9223: a redo step holds the parameters the design had when the step was taken, which a later
+/// undo can take away again. The editor's Cancel rewrites the step with the design's own state,
+/// so a later Redo restores the design and not the editor's temporary rollback.
+#[test]
+fn a_redo_after_an_undone_parameter_restores_the_designs_own_state() {
+    let (mut session, source, original, _commands) = extrusion_editor();
+    session.execute("parameters.add", &json!({"name": "len", "expression": "20 mm"})).unwrap();
+    session.execute("parameters.add", &json!({"name": "width", "expression": "5 mm"})).unwrap();
+    // Undoing the second parameter takes it away: the redo step holds both of them.
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!session.doc.params.iter().any(|param| param.name == "width"), "undoing the parameter takes it away");
+    session.restore_editor(&source, original).unwrap_or_else(|error| panic!("the editor refused the cancel: {error}"));
+    assert_editor_volume(&mut session, 6024.0);
+    // The redo brings the parameter back, and the design with it: the design's own timeline, not
+    // the editor's temporary rollback.
+    session.execute("edit.redo", &json!({})).unwrap();
+    assert!(session.doc.params.iter().any(|param| param.name == "width"), "the redo brings the parameter back");
+    assert_editor_volume(&mut session, 6024.0);
+}
+
+/// A design with three features, a feature editor open at the middle of them: the user rolled the
+/// marker back and forward again before the editor opened, and each of those rolls is an undoable
+/// step of its own.
+fn rolled_editor() -> (Session, Session, Session) {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
+    session.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+    session.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+    // The user's own rolls: each one saves the design it started from as an undo step.
+    session.execute("timeline.roll_to", &json!({"position":2})).unwrap();
+    session.execute("timeline.roll_to", &json!({})).unwrap();
+    let original = session.scratch();
+    // The editor opens at the middle, the way the window opens it: the temporary rollback does
+    // not create an undo step.
+    let undo = std::mem::take(&mut session.undo);
+    session.execute("timeline.roll_to", &json!({"position":2})).unwrap();
+    session.undo = undo;
+    let source = session.scratch();
+    (session, source, original)
+}
+
+/// #9223: a step the user made before the editor opened is the user's own. The editor's Cancel
+/// rewrites only the steps the editor session recorded, so undoing returns to the position the
+/// user rolled to, and not to the end of the design.
+#[test]
+fn a_users_own_rollback_step_survives_an_editors_cancel() {
+    let (mut session, source, original) = rolled_editor();
+    // A parameter added while the editor is open is not part of the edit being cancelled.
+    session.execute("parameters.add", &json!({"name": "len", "expression": "20 mm"})).unwrap();
+    session.restore_editor(&source, original).unwrap_or_else(|error| panic!("the editor refused the cancel: {error}"));
+    // Undoing the parameter takes it away.
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!session.doc.params.iter().any(|param| param.name == "len"), "undoing the parameter takes it away");
+    // Undoing again returns to the step the user made: the design rolled back to the middle.
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(session.doc.marker, Some(2), "undoing returns to the position the user rolled to");
+}
+
+/// #9223: the parameters the design gained while the feature editor was open are not part of
+/// the editor's edit: the history keeps them, so undoing a visibility change made while the
+/// editor was open does not take the parameter away.
+#[test]
+fn undoing_a_visibility_change_keeps_the_parameter_the_design_gained() {
+    let (mut session, source, original, commands) = extrusion_editor();
+    let mut commands = commands;
+    commands[0].1["params"]["distance"] = json!("len");
+    session.execute("parameters.add", &json!({"name": "len", "expression": "20 mm"})).unwrap();
+    session.execute("browser.visibility", &json!({"items": ["Other"], "visible": false})).unwrap();
+    let prepared = session.scratch().compute_editor_commands(&commands, &source, original).unwrap();
+    session.accept_commands(prepared).unwrap();
+    assert!(session.doc.params.iter().any(|param| param.name == "len"), "the design keeps the parameter");
+    assert_editor_volume(&mut session, 12024.0);
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_editor_volume(&mut session, 6024.0);
+    assert!(session.doc.params.iter().any(|param| param.name == "len"), "undoing the edit keeps the parameter");
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_editor_volume(&mut session, 6024.0);
+    assert!(session.doc.params.iter().any(|param| param.name == "len"), "undoing the visibility change keeps the parameter");
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!session.doc.params.iter().any(|param| param.name == "len"), "undoing the parameter takes it away");
+    assert_editor_volume(&mut session, 6024.0);
+}
+
+/// #9223: the edit is computed on the design as it was when the editor was opened, with the
+/// parameters it gained since: the poses the editor's rollback solved are not the design's.
+#[test]
+fn a_parameter_added_while_the_editor_is_open_keeps_the_designs_poses() {
+    let mut session = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        session.execute("component.activate", &json!({"component": "root"})).unwrap();
+        session.execute("component.create", &json!({"name": name})).unwrap();
+        session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+    }
+    let component = |s: &Session, name: &str| s.doc.components.iter().find(|c| c.name == name).map(|c| c.id).unwrap();
+    let occurrence = |s: &Session, name: &str| {
+        let component = component(s, name);
+        s.doc.occurrences.iter().find(|o| o.component == component).cloned().unwrap()
+    };
+    session.execute("occurrence.ground", &json!({"occurrence": occurrence(&session, "A").id, "grounded": true})).unwrap();
+    session
+        .execute("joint.create", &json!({"type": "rigid", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "offset": 5, "name": "Seat"}))
+        .unwrap();
+    let seated = occurrence(&session, "B").transform;
+    session.execute("component.activate", &json!({"component": "A"})).unwrap();
+    let a = component(&session, "A");
+    let body = session.model.state().bodies.iter().find(|b| b.component == a).map(|b| b.name.clone()).unwrap();
+    session.execute("solid.move", &json!({"bodies": [body], "translate": [30, 0, 0]})).unwrap();
+    let moved = occurrence(&session, "B").transform;
+    assert_ne!(moved, seated, "B follows the box it is seated on");
+    let original = session.scratch();
+    session.execute("timeline.roll_to", &json!({"position": 2})).unwrap();
+    let source = session.scratch();
+    assert_eq!(occurrence(&session, "B").transform, seated, "before the move, B sits where the box was");
+    session.execute("parameters.add", &json!({"name": "len", "expression": "20 mm"})).unwrap();
+    let prepared = session.scratch().compute_editor_commands(&[], &source, original).unwrap();
+    session.accept_commands(prepared).unwrap();
+    assert_eq!(session.doc.marker, None);
+    assert!(session.doc.params.iter().any(|param| param.name == "len"), "the design keeps the parameter");
+    assert_eq!(occurrence(&session, "B").transform, moved, "the design keeps the pose it had when the editor opened");
+}
+
+#[test]
+fn editor_tab_view_invalidations_allow_apply_and_cancel() {
+    for jump in [0, 10_000] {
+        let (mut session, source, original, commands) = extrusion_editor();
+        let prepared = session.scratch().compute_editor_commands(&commands, &source, original).unwrap();
+        let authoring = session.authoring_revision();
+        session.invalidate_view(session.revision + jump);
+        assert_eq!(session.authoring_revision(), authoring);
+        assert!(prepared.is_current(&session));
+        session.accept_commands(prepared).unwrap();
+        assert_editor_volume(&mut session, 12024.0);
+
+        let (mut session, source, original, _) = extrusion_editor();
+        let authoring = source.authoring_revision();
+        let history = (session.undo.len(), session.redo.len());
+        session.invalidate_view(session.revision + jump);
+        session.restore_editor(&source, original).unwrap();
+        assert_eq!(source.authoring_revision(), authoring, "the saved editor source remains untouched");
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+        assert!(session.doc.marker.is_none());
+        assert_editor_volume(&mut session, 6024.0);
+    }
+}
+
 #[test]
 fn cancelling_a_previewed_editor_restores_authored_bytes_with_a_fresh_plugin_token() {
     let (mut session, source, original, commands) = extrusion_editor();
@@ -359,6 +696,7 @@ fn visibility_does_not_make_a_stale_editor_current() {
             _ => session = Session::default(),
         }
         session.execute("browser.visibility", &json!({"items":["XY"],"visible":false})).unwrap();
+        session.invalidate_view(session.revision + 10_000);
         let doc = session.doc.clone();
         let visibility = session.visibility.clone();
         assert!(session.scratch().compute_editor_commands(&commands, &source, original.scratch()).is_err(), "change {change}");

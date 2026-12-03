@@ -11,25 +11,33 @@ use solidcore::kernel::Kernel;
 
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::certified::Verdict;
+use solidcore::geom::extent2d::Extent2d;
+use solidcore::geom::object::ObjectRef;
 use solidcore::mass::integrator::properties::{brep_volume, no_unsure_region, PropertyAttributes};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::topology::brep::mirror::transform_matrix;
-use solidcore::topology::brep::p2::is_manifold_solid;
+use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::brep::primitive_outward::{is_outward_primitive, Template};
 use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::topology::brep::{is_outward_solid, valid_and_outward_failure, SolidTest};
+use solidcore::topology::brep_cache::{make_brep_cache, BrepCache, CacheObject, CacheSource};
 use solidcore::topology::face::p2 as face_p2;
 use solidcore::topology::FaceId;
 use solidcore::{Brep, EntityRef, Vec3};
 
-use solidcore_convert::brep::{to_kernel, to_record, Order, Unsupported};
+/// The faces a record's open shells use backward, which a body built from its data turns over
+/// ([`Body::turn_over_listed`]).
+pub use solidcore_convert::brep::backward_sheet_faces;
+use solidcore_convert::brep::{
+    to_kernel_unchecked, to_record, turn_to_record_side, Order, Unsupported,
+};
 use solidcore_record::brep::Brep as Record;
 
 use crate::error::status;
-use crate::session::{measure_body, read_body, read_held, run, with_body};
+use crate::session::{measure_body, read_body, read_held, run, with_body, with_body_proof};
 use crate::split::copies_of;
 use crate::{Error, Result};
 
@@ -48,6 +56,96 @@ pub(crate) struct Held {
     brep: Brep,
     outward: Option<Outward>,
     primitive: Option<Template>,
+    /// The body was built from a record its caller trusts (`Body::from_record(_, true)`), so
+    /// its check runs validate-only: the record's tolerances are the ones it states (#19593).
+    trusted_record: bool,
+    /// The search structure ray fires walk ([`RayCache`]), made by the first ray fire and kept
+    /// for the next while nothing but ray fires has had the B-rep (and used only while the
+    /// B-rep is in the [`RayState`] it was made from): any other mutable access drops it, as
+    /// it drops the proof ([`BodyGuard`]).
+    rays: Option<RayCache>,
+    /// How many times the B-rep has been open to change: every mutable access counts, whether
+    /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
+    /// builds its result on a copy reads it with the copy and installs the result only while it
+    /// is the same ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
+    edits: u64,
+}
+
+/// The B-rep cache (`SM_OC_BREP`, the trees a ray's solve walks) of a body's B-rep, with the
+/// kernel settings and the [`RayState`] of the B-rep it was made from (#24499). A ray fire's
+/// solve may change the B-rep: it prepares missing UV trims, and attaching one may raise edge
+/// and vertex tolerances (`SetUVTrimCurve`), which the trees' boxes hold. So the cache is used
+/// again only for a B-rep in the state it was made from, as a ray fire that makes its own
+/// cache sees it: a ray fire whose solve changed that state makes it again for the next, and
+/// once the trims a body's rays need are made, the rays after them share one cache. Any other
+/// mutable access drops it with the B-rep's proof, and a call under other settings makes it
+/// again.
+#[derive(Debug)]
+pub(crate) struct RayCache {
+    settings: Settings,
+    state: RayState,
+    cache: BrepCache,
+}
+
+/// What of a B-rep a ray fire's solve may change and its B-rep cache reads: how many edge uses
+/// hold a UV trim, the body, edge, vertex and face tolerances, and the faces' UV domains, in
+/// arena order (#24499). Two equal states give the same cache; a trim made or a tolerance raised
+/// tells them apart.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RayState {
+    trims: usize,
+    tolerances: Vec<u64>,
+    domains: Vec<Extent2d>,
+}
+
+impl RayState {
+    /// The state of `b` now: one walk over its edge uses, edges, vertices and faces.
+    pub(crate) fn of(b: &Brep) -> RayState {
+        let edges = b.edges().iter().map(|(_, e)| e.tolerance);
+        let vertices = b.vertices().iter().map(|(_, v)| v.tolerance);
+        let faces = b.faces().iter().map(|(_, f)| f.tolerance);
+        RayState {
+            trims: b
+                .edgeuses()
+                .iter()
+                .filter(|(_, eu)| eu.uv_trim_curve.is_some())
+                .count(),
+            tolerances: std::iter::once(b.tolerance())
+                .chain(edges)
+                .chain(vertices)
+                .chain(faces)
+                .map(f64::to_bits)
+                .collect(),
+            domains: b.faces().iter().map(|(_, f)| f.uv_domain).collect(),
+        }
+    }
+}
+
+impl RayCache {
+    /// The cache `slot` keeps when it was made under `k`'s settings from `b` in the state it
+    /// is in now, else the one made for `b` keyed by `keys` (as a ray fire without a kept
+    /// cache makes it, `BrepQuery::cache`), kept in `slot` from now on.
+    ///
+    /// # Errors
+    /// Those of the cache's build ([`make_brep_cache`]); the slot is then left empty.
+    pub(crate) fn kept<'c>(
+        slot: &'c mut Option<RayCache>,
+        k: &Kernel,
+        b: &Brep,
+        keys: &dyn Fn(CacheObject) -> ObjectRef,
+    ) -> solidcore::Result<&'c BrepCache> {
+        let settings = Settings::of(k);
+        let state = RayState::of(b);
+        let kept = match slot.take() {
+            Some(kept) if kept.settings == settings && kept.state == state => kept,
+            _ => RayCache {
+                settings,
+                state,
+                cache: make_brep_cache(k, CacheSource::Brep(b), keys)?,
+            },
+        };
+        Ok(&slot.insert(kept).cache)
+    }
 }
 
 /// What a body taken out of its lock brings for its proof ([`Body::take_held`]): the proof it
@@ -58,13 +156,23 @@ pub(crate) struct Proof {
     primitive: Option<Template>,
 }
 
+impl Proof {
+    /// The proof `outward` alone (a result's, [`finish_proved`]'s), if any.
+    pub(crate) fn proved(outward: Option<Outward>) -> Proof {
+        Proof {
+            outward,
+            primitive: None,
+        }
+    }
+}
+
 /// The proof that a B-rep is valid and faces out ([`valid_and_outward_failure`] answering
 /// `None` for it), with
 /// the kernel settings it was made under. Made only by [`prove`], on the B-rep it is then kept
 /// beside; it stands for that B-rep only while it is unchanged ([`BodyGuard`]) and the
 /// kernel's settings are the same ([`Outward::holds`]).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Outward {
+pub struct Outward {
     settings: Box<Settings>,
 }
 
@@ -121,11 +229,35 @@ fn prove_naming(
     k: &mut Kernel,
     b: &mut Brep,
 ) -> solidcore::Result<std::result::Result<Outward, SolidTest>> {
+    give_missing_trims(k, b)?;
     match valid_and_outward_failure(k, b)? {
         None => Ok(Ok(Outward {
             settings: Box::new(Settings::of(k)),
         })),
         Some(test) => Ok(Err(test)),
+    }
+}
+
+/// The step a body takes before its proof (#21105): every use on a face gets its UV trim
+/// ([`create_missing_uv_trim_curves`]), once and in that call's order, as an edit of the body,
+/// with the tolerance raises attaching a trim makes. The validity check builds a missing trim
+/// only on a copy and leaves the body as it was, so without this step every proof of a body
+/// that lacks trims (one made by [`Body::from_record`], which makes none, or an operation's
+/// result) would build them again; after it the check runs on the body and builds none, nor
+/// does a later proof.
+///
+/// A trim that cannot be built stays missing (the call stops at the first one), and its failure
+/// is not this step's answer: the check builds the same trim on its copy and answers for it as
+/// it did on the body before, by the rule it applies to that build (the face walk and the
+/// pointer pass's face check go on past every failure but a cancellation or an unported step).
+/// Those two stop the proof here too.
+///
+/// # Errors
+/// The kernel's cancellation and unported statuses.
+fn give_missing_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
+    match create_missing_uv_trim_curves(k, b) {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Ok(()) | Err(_) => Ok(()),
     }
 }
 
@@ -147,7 +279,52 @@ impl std::ops::DerefMut for BodyGuard<'_> {
     fn deref_mut(&mut self) -> &mut Brep {
         self.0.outward = None;
         self.0.primitive = None;
+        self.0.rays = None;
+        self.0.edits = self.0.edits.wrapping_add(1);
         &mut self.0.brep
+    }
+}
+
+impl BodyGuard<'_> {
+    /// The B-rep for a ray fire, with the slot of its kept search structure ([`RayCache`]): the
+    /// proof and the template dropped, as any mutable access drops them, the kept structure
+    /// kept (#24499).
+    pub(crate) fn for_rays(&mut self) -> (&mut Brep, &mut Option<RayCache>) {
+        let held = &mut *self.0;
+        held.outward = None;
+        held.primitive = None;
+        held.edits = held.edits.wrapping_add(1);
+        (&mut held.brep, &mut held.rays)
+    }
+
+    /// The B-rep for an edit that takes the body's proof and template with it
+    /// ([`crate::session::with_body_proof`]): both taken out (so neither stays beside a B-rep
+    /// the edit changes), the kept ray structure dropped, as any mutable access drops them.
+    pub(crate) fn take_proof(&mut self) -> (&mut Brep, Proof) {
+        let held = &mut *self.0;
+        held.rays = None;
+        let proof = Proof {
+            outward: held.outward.take(),
+            primitive: held.primitive.take(),
+        };
+        (&mut held.brep, proof)
+    }
+
+    /// Keeps `proof`: a proof made on the B-rep this body now holds ([`finish_proved`]'s), or
+    /// the proof and template the body held before an edit that left its B-rep as it was.
+    pub(crate) fn keep_proof(&mut self, proof: Proof) {
+        self.0.outward = proof.outward;
+        self.0.primitive = proof.primitive;
+    }
+
+    /// Whether this body came from a record its caller trusts.
+    pub(crate) fn trusted_record(&self) -> bool {
+        self.0.trusted_record
+    }
+
+    /// Marks this body as one built from a record its caller trusts.
+    pub(crate) fn set_trusted_record(&mut self) {
+        self.0.trusted_record = true;
     }
 }
 
@@ -179,17 +356,20 @@ impl Body {
 impl Body {
     /// A body the kernel made.
     #[must_use]
-    pub(crate) fn new(b: Brep) -> Body {
+    pub fn new(b: Brep) -> Body {
         Body::held(b, None)
     }
 
     /// A body with the proof [`finish_proved`] made on it, if any.
     #[must_use]
-    pub(crate) fn held(brep: Brep, outward: Option<Outward>) -> Body {
+    pub fn held(brep: Brep, outward: Option<Outward>) -> Body {
         Body(Mutex::new(Held {
             brep,
             outward,
             primitive: None,
+            trusted_record: false,
+            rays: None,
+            edits: 0,
         }))
     }
 
@@ -202,12 +382,15 @@ impl Body {
             brep,
             outward: None,
             primitive: Some(t),
+            trusted_record: false,
+            rays: None,
+            edits: 0,
         }))
     }
 
     /// The kernel's body, locked. A body an earlier panic left unfinished is still handed out;
     /// [`with_body`] refuses it first.
-    pub(crate) fn lock(&self) -> BodyGuard<'_> {
+    pub fn lock(&self) -> BodyGuard<'_> {
         BodyGuard(self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -242,7 +425,69 @@ impl Body {
             outward: held.outward.take(),
             primitive: held.primitive.take(),
         };
+        held.rays = None;
+        held.edits = held.edits.wrapping_add(1);
         (std::mem::replace(&mut held.brep, Brep::new()), proof)
+    }
+
+    /// `other`'s B-rep, proof and template put in this body's place (its own dropped), under
+    /// one lock: for an operation whose result was built as another body.
+    pub(crate) fn take_from(&self, other: &Body) {
+        let (brep, proof) = other.take_held();
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.brep = brep;
+        held.outward = proof.outward;
+        held.primitive = proof.primitive;
+        held.rays = None;
+        held.edits = held.edits.wrapping_add(1);
+    }
+
+    /// [`Body::take_from`] only while this body is as [`Body::copy_counted`] found it: nothing
+    /// has opened its B-rep to change since `seen`. Checked and installed under one lock, so no
+    /// edit can come between. False, both bodies untouched, where something did: the newer
+    /// body stays and the result built on the older one is not installed.
+    pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.edits != seen {
+            return false;
+        }
+        let (brep, proof) = other.take_held();
+        held.brep = brep;
+        held.outward = proof.outward;
+        held.primitive = proof.primitive;
+        held.rays = None;
+        held.edits = held.edits.wrapping_add(1);
+        true
+    }
+
+    /// Whether the body holds the proof that it is valid and faces out (tests only).
+    #[cfg(test)]
+    pub(crate) fn holds_proof(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .outward
+            .is_some()
+    }
+
+    /// Whether the body keeps the search structure a ray fire made ([`RayCache`], tests only).
+    #[cfg(test)]
+    pub(crate) fn keeps_rays(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rays
+            .is_some()
+    }
+
+    /// Whether the search structure the body keeps was made from its B-rep as it is now, so
+    /// the next ray fire walks it again ([`RayState`], tests only).
+    #[cfg(test)]
+    pub(crate) fn kept_rays_fit(&self) -> bool {
+        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.rays
+            .as_ref()
+            .is_some_and(|kept| kept.state == RayState::of(&held.brep))
     }
 
     /// Whether a panic interrupted an edit of this body.
@@ -270,19 +515,51 @@ impl Body {
     /// # Errors
     /// Those of the kernel's copy; [`Error::Internal`] for a body a panic left unfinished.
     pub fn copy(&self) -> Result<Body> {
-        let (brep, outward, primitive) = read_held("SmApiBrepCopy", self, |k, held| {
-            Ok(Some((
-                brep_copy(k, held)?,
-                held.0.outward.clone(),
-                held.0.primitive,
-            )))
-        })?
-        .ok_or(Error::Exception)?;
-        Ok(Body(Mutex::new(Held {
+        self.copy_counted().map(|(copy, _)| copy)
+    }
+
+    /// [`Body::copy`], with how many times this body's B-rep had been open to change when the
+    /// copy was made, read under the same lock: what [`Body::take_from_unchanged`] checks
+    /// before it installs a result built on the copy.
+    ///
+    /// # Errors
+    /// Those of [`Body::copy`].
+    pub(crate) fn copy_counted(&self) -> Result<(Body, u64)> {
+        let (brep, outward, primitive, trusted_record, edits) =
+            read_held("SmApiBrepCopy", self, |k, held| {
+                Ok(Some((
+                    brep_copy(k, held)?,
+                    held.0.outward.clone(),
+                    held.0.primitive,
+                    held.0.trusted_record,
+                    held.0.edits,
+                )))
+            })?
+            .ok_or(Error::Exception)?;
+        let copy = Body(Mutex::new(Held {
             brep,
             outward,
             primitive,
-        })))
+            trusted_record,
+            rays: None,
+            edits: 0,
+        }));
+        Ok((copy, edits))
+    }
+
+    /// The order of the body's own lists: record face, edge and vertex `i` is the kernel's
+    /// `i`th, as the kernel holds them now (no edges split). An operation's result numbers its
+    /// entities afresh, so an order is the body's as it is when this is called; picks by point
+    /// ([`crate::pick::edges`], [`crate::pick::vertices`]) give indices into these lists.
+    #[must_use]
+    pub fn own_order(&self) -> Order {
+        let g = self.lock();
+        Order {
+            split_edges: 0,
+            faces: g.face_list().to_vec(),
+            edges: g.edge_list().to_vec(),
+            vertices: g.vertex_list().to_vec(),
+        }
     }
 
     /// A deep copy with `order` mapped to the copy's own entity IDs. The ordering of each
@@ -292,7 +569,18 @@ impl Body {
     /// # Errors
     /// Those of [`Self::copy`]; [`Error::Record`] when an entity in `order` has no copy.
     pub fn copy_with_order(&self, order: &Order) -> Result<(Body, Order)> {
-        let (copy, order) = read_body("SmApiBrepCopy", self, |k, b| {
+        self.copy_counted_with_order(order)
+            .map(|(copy, order, _)| (copy, order))
+    }
+
+    /// [`Body::copy_with_order`], with how many times this body's B-rep had been open to change
+    /// when the copy was made, read under the same lock ([`Body::copy_counted`]).
+    ///
+    /// # Errors
+    /// Those of [`Body::copy_with_order`].
+    pub(crate) fn copy_counted_with_order(&self, order: &Order) -> Result<(Body, Order, u64)> {
+        let (copy, order, edits) = read_held("SmApiBrepCopy", self, |k, held| {
+            let b: &Brep = held;
             let (copy, map) = brep_copy_mapped(k, b)?;
             let Some(faces) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
                 EntityRef::Face(f) => Some(f),
@@ -326,9 +614,10 @@ impl Body {
                     edges,
                     vertices,
                 },
+                held.0.edits,
             )))
         })??;
-        Ok((Body::new(copy), order))
+        Ok((Body::new(copy), order, edits))
     }
 
     /// Moves this body by the affine `matrix` (`SmBrep::Transform(matrix, TRUE)`): rows 0-2 the
@@ -392,6 +681,38 @@ impl Body {
         })
     }
 
+    /// Gives the faces at `positions` of this body's face list the side a record gives them by
+    /// `forward: false` in an open shell: for a body just built from a record's data (an
+    /// application's own import of a record), which lists its faces in the record's order, the
+    /// faces [`backward_sheet_faces`] names. The kernel uses every face of an open shell forward
+    /// and keeps a sheet face's side in its surface: each face is turned over (`SmFace::SwapUV`)
+    /// with its loops started where the record walks them, so the body's record numbers its
+    /// faces, edges and vertices as the record does (`solidcore_convert::brep::to_kernel` does
+    /// the same for its own import). A position listed twice turns once.
+    ///
+    /// # Errors
+    /// [`Error::Argument`], before the body is touched, for a position past the face list;
+    /// [`Error::Unsupported`], before the body is touched, for a face of a closed shell (whose
+    /// side its material gives); the kernel's status, the body put back as it was (the call's
+    /// rollback).
+    pub fn turn_over_listed(&self, positions: &[u32]) -> Result<()> {
+        if positions.is_empty() {
+            return Ok(());
+        }
+        with_body("turn_over", self, |k, b| {
+            let mut picked = Vec::new();
+            for &i in positions {
+                let Some(&f) = b.face_list().get(i as usize) else {
+                    return Ok(Err(Error::Argument));
+                };
+                if !picked.contains(&f) {
+                    picked.push(f);
+                }
+            }
+            Ok(turn_faces(k, b, &picked))
+        })?
+    }
+
     /// Face, edge and vertex counts.
     ///
     /// # Errors
@@ -404,6 +725,15 @@ impl Body {
                 b.vertex_list().len(),
             ])
         })
+    }
+
+    /// The body's own tolerance, the kernel's: how near two of its points must be to be one
+    /// point.
+    ///
+    /// # Errors
+    /// Those of [`with_body`].
+    pub fn tolerance(&self) -> Result<f64> {
+        read_body("tolerance", self, |_, b| Ok(b.tolerance()))
     }
 
     /// The enclosed volume (`SmApiBrepComputeVolume`) at `relative_accuracy`, as the kernel's
@@ -425,6 +755,37 @@ impl Body {
     }
 }
 
+/// Each face of `faces` turned to the side its record gives it
+/// ([`turn_to_record_side`]), after checking that every one is a sheet's (both its uses in one
+/// shell), so a refusal leaves the body as it was.
+fn turn_faces(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<()> {
+    for &f in faces {
+        if !sheet_face(b, f).map_err(status)? {
+            return Err(Error::Unsupported(
+                "turning over a face of a closed shell: its material gives its side",
+            ));
+        }
+    }
+    for &f in faces {
+        turn_to_record_side(k, b, f).map_err(status)?;
+    }
+    b.refresh_cached_topology();
+    Ok(())
+}
+
+/// Whether both uses of face `f` lie in one shell (a sheet's face).
+fn sheet_face(b: &Brep, f: FaceId) -> solidcore::Result<bool> {
+    let face = b.face(f)?;
+    let Some(top) = face.faceuse else {
+        return Ok(false);
+    };
+    let fu = b.faceuse(top)?;
+    let Some(mate) = fu.mate else {
+        return Ok(false);
+    };
+    Ok(fu.shell == b.faceuse(mate)?.shell)
+}
+
 /// A sheet turned over ([`Body::turn_over`]): its record and order, and where each record edge
 /// of the order it was turned with went.
 #[derive(Clone, Debug, PartialEq)]
@@ -444,7 +805,7 @@ pub const REGULAR_RATIO: f64 = 1e-9;
 
 /// A conversion's refusal as the operation's: the kernel's error by its type ([`status`]), the
 /// record's by what it is.
-fn refused(e: Unsupported) -> Error {
+pub(crate) fn refused(e: Unsupported) -> Error {
     match e {
         Unsupported::Kernel(e) => status(e),
         Unsupported::Invalid(w) => Error::Record(w.to_owned()),
@@ -463,24 +824,92 @@ impl Body {
     /// [`Error::Unsupported`] for what the conversion does not carry yet; the kernel's error by
     /// its type.
     pub fn from_record(record: &Record, trusted: bool) -> Result<(Body, Order)> {
+        Body::from_record_unchecked(record, trusted, &[])
+    }
+
+    /// [`Body::from_record`] of a record whose blend faces `unchecked` (record face indices,
+    /// sorted) were built with "Certify geometry" off: they are taken with their stated bounds
+    /// and marked, never refused for want of a proof ([`Body::unchecked_faces`],
+    /// [`Body::prove_unchecked`]).
+    ///
+    /// # Errors
+    /// As [`Body::from_record`]; [`Error::Record`] for `unchecked` not sorted.
+    pub fn from_record_unchecked(
+        record: &Record,
+        trusted: bool,
+        unchecked: &[usize],
+    ) -> Result<(Body, Order)> {
         let mut out = None;
         let mut refusal = None;
-        let made = run("brep::to_kernel", |k| match to_kernel(k, record, trusted) {
-            Ok((b, order)) => {
-                out = Some(order);
-                Ok(Some(b))
-            }
-            Err(Unsupported::Kernel(e)) => Err(e),
-            Err(e) => {
-                refusal = Some(refused(e));
-                Ok(None)
+        let made = run("brep::to_kernel", |k| {
+            match to_kernel_unchecked(k, record, trusted, unchecked) {
+                Ok((b, order)) => {
+                    out = Some(order);
+                    Ok(Some(b))
+                }
+                Err(Unsupported::Kernel(e)) => Err(e),
+                Err(e) => {
+                    refusal = Some(refused(e));
+                    Ok(None)
+                }
             }
         });
         if let Some(e) = refusal {
             return Err(e);
         }
         match (made?, out) {
-            (Some(b), Some(order)) => Ok((Body::new(b), order)),
+            (Some(b), Some(order)) => {
+                let body = Body::new(b);
+                if trusted {
+                    body.lock().set_trusted_record();
+                }
+                Ok((body, order))
+            }
+            _ => Err(Error::Exception),
+        }
+    }
+
+    /// [`Body::from_record`] of a record whose uses `bare` (each `(face, loop, position)`,
+    /// sorted) carry no pcurve of their own: the kernel makes their trims, as it makes every trim
+    /// it needs (`to_kernel_with_bare_uses`).
+    ///
+    /// # Errors
+    /// As [`Body::from_record`]; [`Error::Record`] for `bare` not sorted.
+    pub fn from_record_bare(
+        record: &Record,
+        trusted: bool,
+        bare: &[(u32, u32, u32)],
+    ) -> Result<(Body, Order)> {
+        let mut out = None;
+        let mut refusal = None;
+        let made =
+            run(
+                "brep::to_kernel",
+                |k| match solidcore_convert::brep::to_kernel_with_bare_uses(
+                    k, record, trusted, bare,
+                ) {
+                    Ok((b, order)) => {
+                        out = Some(order);
+                        Ok(Some(b))
+                    }
+                    Err(Unsupported::Kernel(e)) => Err(e),
+                    Err(e) => {
+                        refusal = Some(refused(e));
+                        Ok(None)
+                    }
+                },
+            );
+        if let Some(e) = refusal {
+            return Err(e);
+        }
+        match (made?, out) {
+            (Some(b), Some(order)) => {
+                let body = Body::new(b);
+                if trusted {
+                    body.lock().set_trusted_record();
+                }
+                Ok((body, order))
+            }
             _ => Err(Error::Exception),
         }
     }
@@ -509,11 +938,19 @@ impl Body {
     ) -> Result<T> {
         let mut out = None;
         let mut refusal = None;
-        with_body(call, self, |k, b| {
+        with_body_proof(call, self, |k, b, proof, kept| {
+            // the record's only edit is the UV trims a face's uses lack, with the tolerance
+            // raises attaching one makes (`create_missing_uv_trim_curves`, as a proof's first
+            // step): where it made none, the B-rep is the one the proof and template stood for,
+            // so the body keeps them and the next operation on it is not made to prove it again
+            let before = RayState::of(b);
             match to_record(k, b) {
                 Ok((record, order)) => out = Some(f(b, record, order)?),
                 Err(Unsupported::Kernel(e)) => return Err(e),
                 Err(e) => refusal = Some(refused(e)),
+            }
+            if RayState::of(b) == before {
+                *kept = proof;
             }
             Ok(())
         })?;
@@ -550,7 +987,7 @@ pub enum Contract {
 /// are an operation's own contract, stated by the operation: [`Expect::FACES`] for one with no
 /// solid input, [`Expect::SOLID`] for one that makes a solid from a sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Expect {
+pub struct Expect {
     solid: bool,
     /// A solid result may be solids touching along edges or at vertices (a boolean's).
     touching: bool,
@@ -562,8 +999,13 @@ impl Expect {
     /// # Errors
     /// The kernel's, from the solid test.
     pub(crate) fn of(k: &mut Kernel, input: &mut Brep) -> solidcore::Result<Expect> {
+        // (the trims only for a body the solid test will check: past its topology test)
+        let solid = is_manifold_solid(input)? && {
+            give_missing_trims(k, input)?;
+            is_outward_solid(k, input)?
+        };
         Ok(Expect {
-            solid: is_outward_solid(k, input)?,
+            solid,
             touching: false,
         })
     }
@@ -587,7 +1029,10 @@ impl Expect {
         let solid = is_manifold_solid(input)?
             && (proof.outward.is_some_and(|o| o.holds(k))
                 || match proof.primitive {
-                    Some(t) => is_outward_primitive(k, input, &t)?,
+                    Some(t) => {
+                        give_missing_trims(k, input)?;
+                        is_outward_primitive(k, input, &t)?
+                    }
                     None => false,
                 }
                 || prove(k, input)?.is_some());
@@ -628,7 +1073,7 @@ impl Expect {
     }
 
     /// A result that must be a solid (an operation whose every input is one).
-    pub(crate) const SOLID: Expect = Expect {
+    pub const SOLID: Expect = Expect {
         solid: true,
         touching: false,
     };
@@ -654,6 +1099,21 @@ impl Expect {
 /// The kernel's error from the solid test.
 pub(crate) fn finish(k: &mut Kernel, b: Brep, expect: Expect) -> solidcore::Result<Result<Brep>> {
     Ok(finish_proved(k, b, expect)?.map(|(b, _)| b))
+}
+
+/// The result contract of an operation's plain call: [`finish_under`] under
+/// [`Contract::Closed`]. A result has faces ([`Error::Empty`] if not), and a solid input gives
+/// a closed manifold solid ([`Error::NotSolid`] if not), by the topology test alone. No proof is
+/// made, so the result holds none; a caller that wants one asks for it ([`Body::check_solid`]).
+///
+/// # Errors
+/// The kernel's error from the topology test.
+pub(crate) fn finish_closed(
+    k: &mut Kernel,
+    b: Brep,
+    expect: Expect,
+) -> solidcore::Result<Result<Brep>> {
+    Ok(finish_under(k, b, expect, Contract::Closed)?.map(|(b, _)| b))
 }
 
 /// As [`finish`], with the proof its solid test made on the result, if it made one (a solid
@@ -703,7 +1163,7 @@ pub(crate) fn finish_proved(
 ///
 /// # Errors
 /// The kernel's error from the solid test.
-pub(crate) fn finish_under(
+pub fn finish_under(
     k: &mut Kernel,
     b: Brep,
     expect: Expect,
@@ -880,4 +1340,219 @@ pub fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Res
             },
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use solidcore::topology::trimming_tools::face_uv_curves_present;
+
+    /// A 10 mm cube united with a cylinder of radius 4 standing on its x = 10 face: the
+    /// kernel's union, whose new faces have no UV trim curves yet.
+    fn united(k: &mut Kernel) -> Brep {
+        let bx = primitives::create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let cyl = primitives::create_cylinder(k, Vec3::new(10.0, 5.0, 0.0), 4.0, 10.0).unwrap();
+        solidcore::boolean::api_brep::boolean_union(k, bx, cyl).unwrap()
+    }
+
+    /// A result built on a counted copy is installed while the body is as the copy found it,
+    /// and refused, both bodies untouched, once anything has opened the body to change since.
+    #[test]
+    fn a_result_built_on_a_copy_is_installed_only_on_the_body_it_was_copied_from() {
+        let mut k = Kernel::default();
+        let faces = |b: &Body| b.lock().face_list().len();
+        let body = Body::from_kernel(
+            primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+        );
+        let (copy, seen) = body.copy_counted().unwrap();
+        let built = Body::from_kernel(united(&mut k));
+        let built_faces = faces(&built);
+        assert_ne!(built_faces, faces(&copy));
+        assert!(body.take_from_unchanged(&built, seen));
+        assert_eq!(faces(&body), built_faces);
+
+        // another call opens the body to change after the copy: the stale result is refused
+        let (_, seen) = body.copy_counted().unwrap();
+        {
+            let mut g = body.lock();
+            let _: &mut Brep = &mut g;
+        }
+        let stale =
+            Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
+        assert!(!body.take_from_unchanged(&stale, seen));
+        assert_eq!(faces(&body), built_faces);
+        assert_eq!(faces(&stale), 6);
+    }
+
+    /// The faces of `b` without their UV trims.
+    fn lacking(b: &Brep) -> usize {
+        b.face_list()
+            .iter()
+            .filter(|&&f| !face_uv_curves_present(b, f).unwrap())
+            .count()
+    }
+
+    /// The trims `b` lacks, counted as the builds that give a copy of it its missing trims.
+    fn missing_builds(k: &Kernel, b: &Brep) -> u64 {
+        let mut copy = b.clone_standing_for_self().unwrap();
+        let before = k.work_counters.uv_trim_builds();
+        create_missing_uv_trim_curves(k, &mut copy).unwrap();
+        k.work_counters.uv_trim_builds() - before
+    }
+
+    /// One proof of `b` ([`prove_naming`]), which must hold, with the UV trims it built and the
+    /// certified trim bounds it computed.
+    fn proved(k: &mut Kernel, b: &mut Brep) -> (u64, u64) {
+        let w = |k: &Kernel| {
+            (
+                k.work_counters.uv_trim_builds(),
+                k.work_counters.trim_deviation_bounds(),
+            )
+        };
+        let before = w(k);
+        assert_eq!(prove_naming(k, b).unwrap().err(), None);
+        let after = w(k);
+        (after.0 - before.0, after.1 - before.1)
+    }
+
+    /// #21105: the proof of a body that lacks UV trims gives it its trims once, before its
+    /// validity check, so the check runs on the body: the first proof builds each missing trim
+    /// once, and a repeat proof builds none and computes no trim bound. For a boolean's result,
+    /// and for the same body read from its record with no use's pcurve
+    /// (`to_kernel_with_bare_uses`: a record's pcurves become the body's trims, a bare use has
+    /// none).
+    #[test]
+    fn a_proof_builds_each_missing_trim_once() {
+        let mut k = Kernel::default();
+        let result = united(&mut k);
+        let (record, _) =
+            to_record(&mut k, &mut result.clone_standing_for_self().unwrap()).unwrap();
+        let mut bare = Vec::new();
+        for (f, face) in record.faces.iter().enumerate() {
+            for (l, lp) in face.loops.iter().enumerate() {
+                if let solidcore_record::brep::Loop::Edges { edges } = lp {
+                    for p in 0..edges.len() {
+                        let at = |i: usize| u32::try_from(i).unwrap();
+                        bare.push((at(f), at(l), at(p)));
+                    }
+                }
+            }
+        }
+        let (read, _) =
+            solidcore_convert::brep::to_kernel_with_bare_uses(&mut k, &record, true, &bare)
+                .unwrap();
+        for (name, mut b) in [("boolean", result), ("record", read)] {
+            assert!(lacking(&b) > 0, "{name}: the body already has every trim");
+            let needed = missing_builds(&k, &b);
+            assert!(needed > 0, "{name}");
+            let (builds, _) = proved(&mut k, &mut b);
+            assert_eq!(builds, needed, "{name}: the first proof's trim builds");
+            assert_eq!(lacking(&b), 0, "{name}: the proof left faces without trims");
+            assert_eq!(proved(&mut k, &mut b), (0, 0), "{name}: the repeat proof");
+        }
+    }
+
+    /// #24499: a ray fire keeps the B-rep cache it made beside the body for the next, also when
+    /// its solve prepared the union's missing UV trims; the rays fired over the kept cache answer
+    /// as each fired at a fresh union of its own (no trims, no kept cache), again on a second
+    /// pass; and any other mutable access drops the kept cache, as it drops the proof.
+    #[test]
+    fn a_ray_fire_keeps_its_search_structure_until_the_body_changes() {
+        let mut k = Kernel::default();
+        let body = Body::new(united(&mut k));
+        assert!(
+            lacking(&body.lock()) > 0,
+            "the union already has every trim"
+        );
+        assert!(!body.keeps_rays());
+        let order = body.own_order();
+        let rays = [
+            ([3.0, 4.0, 20.0], [0.0, 0.0, -1.0]),
+            ([12.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+            ([30.0, 5.0, 5.0], [-1.0, 0.0, 0.0]),
+            ([-20.0, 5.0, 5.0], [1.0, 0.0, 0.0]),
+            ([50.0, 50.0, 20.0], [0.0, 0.0, -1.0]),
+        ];
+        let kept = body.fire_rays(&order, &rays).unwrap();
+        assert!(body.keeps_rays());
+        assert!(
+            kept.iter().filter(|r| matches!(r, Ok(Some(_)))).count() >= 4,
+            "{kept:?}"
+        );
+        let fresh: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| {
+                let one = Body::new(united(&mut k));
+                let one_order = one.own_order();
+                one.fire_ray(&one_order, o, d)
+            })
+            .collect();
+        assert_eq!(kept, fresh);
+        assert_eq!(body.fire_rays(&order, &rays).unwrap(), kept);
+        assert!(body.keeps_rays());
+        {
+            let mut g = body.lock();
+            let _: &mut Brep = &mut g;
+        }
+        assert!(!body.keeps_rays(), "a mutable access drops the kept cache");
+        assert_eq!(body.fire_rays(&order, &rays).unwrap(), kept);
+    }
+
+    /// #24499: the state a kept ray cache is checked against moves when a UV trim is made
+    /// (`create_missing_uv_trim_curves`, as a ray's solve makes the trims it needs) and when an
+    /// edge's or a vertex's tolerance is raised (as attaching a trim may raise them), and stays
+    /// while nothing changes.
+    #[test]
+    fn the_ray_state_moves_with_a_trim_made_or_a_tolerance_raised() {
+        let mut k = Kernel::default();
+        let mut b = united(&mut k);
+        assert!(lacking(&b) > 0, "the union already has every trim");
+        let bare = RayState::of(&b);
+        assert_eq!(RayState::of(&b), bare);
+        give_missing_trims(&k, &mut b).unwrap();
+        let trimmed = RayState::of(&b);
+        assert!(trimmed.trims > bare.trims, "{} trims", trimmed.trims);
+        assert_ne!(trimmed, bare);
+        let e = b.edges().ids().next().unwrap();
+        b.edge_mut(e).unwrap().tolerance += 1e-3;
+        let raised = RayState::of(&b);
+        assert_ne!(raised, trimmed, "an edge's tolerance raised");
+        let v = b.vertices().ids().next().unwrap();
+        b.vertex_mut(v).unwrap().tolerance += 1e-3;
+        assert_ne!(RayState::of(&b), raised, "a vertex's tolerance raised");
+    }
+
+    /// #24499: each ray fired over the cache the body keeps answers as the same ray fired at a
+    /// copy of the body as it stands just before it, which makes its own cache (as every ray
+    /// fire did before the cache was kept), while the rays' solves make the union's missing UV
+    /// trims; after a second pass, which needs no new trim, the kept cache fits the body, so
+    /// the rays after it walk it again.
+    #[test]
+    fn a_kept_ray_cache_answers_as_one_made_for_the_body_as_it_stands() {
+        let mut k = Kernel::default();
+        let body = Body::new(united(&mut k));
+        let order = body.own_order();
+        let rays = [
+            ([3.0, 4.0, 20.0], [0.0, 0.0, -1.0]),
+            ([12.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+            ([10.0, 9.0, 20.0], [0.0, 0.0, -1.0]),
+            ([30.0, 5.0, 5.0], [-1.0, 0.0, 0.0]),
+            ([14.0, -20.0, 10.0], [0.0, 1.0, 0.0]),
+            ([-20.0, 5.0, 5.0], [1.0, 0.0, 0.0]),
+        ];
+        for pass in 0..2 {
+            for &(o, d) in &rays {
+                let now = body.lock().clone_standing_for_self().unwrap();
+                let fresh = Body::new(now);
+                let fresh_order = fresh.own_order();
+                assert_eq!(
+                    body.fire_ray(&order, o, d),
+                    fresh.fire_ray(&fresh_order, o, d),
+                    "pass {pass}, ray from {o:?}"
+                );
+            }
+        }
+        assert!(body.kept_rays_fit(), "the second pass changed the body");
+    }
 }

@@ -1,5 +1,5 @@
 //! Contracts and result types for the commands in `cmd/file.rs` that save the design:
-//! `file.save` and `file.save_as` (#13307).
+//! `file.save` and `file.save_as` (#13307), and `file.package` (#23178).
 //!
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
 //! reads it. `file.save_as` refuses a missing, blank or over-long `path` with its own message,
@@ -39,6 +39,10 @@ fn format_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": ["container", "json"]})
 }
 
+fn cache_level_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "integer", "minimum": 1, "maximum": 9})
+}
+
 fn compression_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": ["fast", "compact"]})
 }
@@ -63,10 +67,25 @@ pub struct SaveParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "compression_schema")]
     pub compression: Option<String>,
+    /// How hard this save compresses the saved model (the evaluated bodies kept in a container):
+    /// a whole number from 1 (fastest) to 9 (smallest). Default: 6. Only the size of the file
+    /// and the time to save change; every release opens any level. The handler refuses a
+    /// number outside the range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "cache_level_schema")]
+    pub cache_level: Option<Value>,
     /// Keep the evaluated model in the file, so the design opens without rebuilding. Default:
     /// true. Plain json has no room for it.
     #[serde(default)]
     pub cache: Option<bool>,
+    /// Keep the bodies of linked designs (Insert Design) and linked STEP files (Insert STEP) in
+    /// the file, with the mesh bodies a linked design brings. false: the file keeps each link
+    /// without its bodies, and opening the design reads them from the linked files again; a
+    /// container then has no saved model either. A link whose file cannot be read now
+    /// keeps its bodies, and the reply's warnings name it. Default: as the design was last saved
+    /// or opened; true for a new design.
+    #[serde(default)]
+    pub linked_bodies: Option<bool>,
     /// Keep the display meshes in the file. Default: false.
     #[serde(default)]
     pub preview: Option<bool>,
@@ -107,10 +126,25 @@ pub struct SaveAsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "compression_schema")]
     pub compression: Option<String>,
+    /// How hard this save compresses the saved model (the evaluated bodies kept in a container):
+    /// a whole number from 1 (fastest) to 9 (smallest). Default: 6. Only the size of the file
+    /// and the time to save change; every release opens any level. The handler refuses a
+    /// number outside the range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "cache_level_schema")]
+    pub cache_level: Option<Value>,
     /// Keep the evaluated model in the file, so the design opens without rebuilding. Default:
     /// true. Plain json has no room for it.
     #[serde(default)]
     pub cache: Option<bool>,
+    /// Keep the bodies of linked designs (Insert Design) and linked STEP files (Insert STEP) in
+    /// the file, with the mesh bodies a linked design brings. false: the file keeps each link
+    /// without its bodies, and opening the design reads them from the linked files again; a
+    /// container then has no saved model either. A link whose file cannot be read now
+    /// keeps its bodies, and the reply's warnings name it. Default: as the design was last saved
+    /// or opened; true for a new design.
+    #[serde(default)]
+    pub linked_bodies: Option<bool>,
     /// Keep the display meshes in the file. Default: false.
     #[serde(default)]
     pub preview: Option<bool>,
@@ -169,6 +203,83 @@ pub struct SaveResult {
     /// With `sign: true`: who signed the file that was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<SignedSave>,
+}
+
+/// File → Package: save a copy of the design and everything it links as one plain design file
+/// for sending. Every linked design, and every design those link, all the way down, comes in as
+/// a component with its own history, as Break Link brings it; the links are cut and the rebuild
+/// cache is left out (opening the file rebuilds it). Imported bodies stay, since they are the
+/// source. The open design, its file and its linked files are not changed, and the design stays
+/// on its own file. A link whose history can't come in (its file is missing, say) keeps the
+/// bodies it last read and is named in `not_included`. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = path_required)]
+pub struct PackageParams {
+    // Optional in the type and required in the schema (`path_required`).
+    /// The new design file to write: text, not blank, under 4096 bytes. Not the design's own file
+    /// or a file it links.
+    #[serde(default, deserialize_with = "save_as_path", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "save_as_path_schema")]
+    pub path: Option<String>,
+    /// container (`.sc`) or json. Default: json for a path ending in `.json`, otherwise
+    /// container. The handler refuses any other word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "format_schema")]
+    pub format: Option<String>,
+    /// fast or compact. Default: compact, as a package is made to be sent. The handler refuses
+    /// any other word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "compression_schema")]
+    pub compression: Option<String>,
+    /// Keep the history: true (the default) packages the timeline, linked designs coming in with
+    /// theirs; false packages the bodies only, with no timeline, each as exact B-rep, or as a
+    /// mesh for the bodies `as_mesh` names.
+    #[serde(default)]
+    pub keep_history: Option<bool>,
+    /// With `keep_history: false`: the bodies, by name, to package as meshes; the others stay
+    /// exact B-rep. A name the design has no body for is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_mesh: Option<Vec<String>>,
+    /// With `as_mesh`: how closely the meshes follow curved faces, as the mesh exports take it.
+    /// Default: standard.
+    #[serde(default)]
+    pub quality: Option<super::file::MeshQualityParam>,
+    /// With `as_mesh`, instead of `quality`: one chord tolerance in mm, from 0.001 to 1000, as
+    /// the mesh exports take it. Refused with `quality`.
+    #[serde(default, deserialize_with = "super::file::chord_mm")]
+    #[schemars(schema_with = "super::file::chord_schema")]
+    pub chord: Option<f64>,
+}
+
+/// What `file.package` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PackageResult {
+    /// The file written.
+    pub path: String,
+    /// Its size in bytes.
+    pub bytes: usize,
+    /// The linked files whose history came in, nested ones too, as their links name them.
+    pub brought_in: Vec<String>,
+    /// The links whose history could not come in: each keeps the bodies it last read, without
+    /// history, and the sentence says which file and why. Empty when everything came in.
+    pub not_included: Vec<String>,
+    /// What came in as it was: a STEP or importer link has no history and keeps its bodies.
+    pub notices: Vec<String>,
+    /// With `keep_history: false`: the bodies packaged as exact B-rep, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub breps: Vec<String>,
+    /// With `keep_history: false`: the bodies packaged as meshes, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meshes: Vec<String>,
+    /// With `keep_history: false`: what a package without history leaves out (joints, drawings
+    /// and the like), one sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
+    /// Anything else to know: joints the history now places, and the save's own warnings.
+    pub warnings: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 #[cfg(test)]

@@ -5,34 +5,39 @@
 //! before the click. Joints and drives preview on the placed (world) model: the moving
 //! component shows where it goes, and with Animate the joint plays its motion.
 
-use std::collections::HashSet;
-
-use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::type_face::RichTextExt as _;
-use crate::ui_kit::{choice_row, expr_row, text_row};
-use egui::{Color32, Pos2, RichText, Stroke, vec2};
+use std::collections::{HashMap, HashSet};
+
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::{Control, Field};
+use crate::ui_kit::BackingTooltipExt as _;
+use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::joints::{Coupling, JointKind, JointOrigin, Size, Snap};
+use solidcraft_engine::doc::joints::{Constraint, Coupling, JointKind, JointOrigin, Size, Snap, XRef};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::geom::{Aabb3, Mesh};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, combo, field, form_row};
+use crate::dialogs::{Dialog, Kind};
 use crate::preview::{Built, Colors};
 use crate::selection::{
-    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, FACES, ORIGIN, PLANES, POINTS, PROFILES, SelInput, SelectionExt as _, VERTICES, items as sel_items,
-    point_value as pt, polyline_mid,
+    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, FACES, ORIGIN, PLANAR_FACES, PLANES, POINTS, PROFILES, SelInput, SelectionExt as _, VERTICES,
+    items as sel_items, point_value as pt, polyline_mid, same_item,
 };
 use solidcraft_theme::Tokens;
 
 use crate::viewport::Proj;
 
+pub(crate) const ALIGNMENTS: crate::selection::Accept = FACES | EDGES | AXES | PLANES;
+
+mod markers;
 #[path = "dialogs_trace.rs"]
 mod trace;
+pub use markers::{joint_frames_world, origins_world};
 pub(crate) use trace::stop_text;
 pub use trace::{TraceForm, picked_point};
 
@@ -72,6 +77,46 @@ pub(crate) fn kind_label(kind: JointKind) -> &'static str {
     TYPES.iter().position(|t| JointKind::parse(t) == Some(kind)).and_then(|i| TYPE_LABELS.get(i)).copied().unwrap_or("")
 }
 
+/// What a joint type does, in the language of the UI. The id matches `TYPES`.
+fn kind_body(name: &str) -> &'static str {
+    match name {
+        "rigid" => tr!("joint.kind.rigid"),
+        "revolute" => tr!("joint.kind.revolute"),
+        "slider" => tr!("joint.kind.slider"),
+        "cylindrical" => tr!("joint.kind.cylindrical"),
+        "pin_slot" => tr!("joint.kind.pin_slot"),
+        "planar" => tr!("joint.kind.planar"),
+        "ball" => tr!("joint.kind.ball"),
+        "parallel" => tr!("joint.kind.parallel"),
+        "perpendicular" => tr!("joint.kind.perpendicular"),
+        "angle" => tr!("joint.kind.angle"),
+        "point_on_plane" => tr!("joint.kind.point_on_plane"),
+        "point_on_line" => tr!("joint.kind.point_on_line"),
+        "line_on_plane" => tr!("joint.kind.line_on_plane"),
+        _ => "",
+    }
+}
+
+/// The joint menu and viewport use the same normalized pictograms.
+fn kind_icons(host: &mut impl ToolBody, selected: &mut usize) {
+    let choices = TYPES
+        .iter()
+        .zip(TYPE_LABELS)
+        .filter_map(|(name, label)| {
+            let symbol = crate::joint_symbols::symbol(JointKind::parse(name)?);
+            let label = solidcraft_ui_text::tr_label(label);
+            Some(solidcraft_panel_layout::form::SymbolOption {
+                key: format!("joint-kind:{name}"),
+                label: label.to_owned(),
+                help: format!("{label}\n{}", kind_body(name)),
+                lines: symbol.lines,
+                dots: symbol.dots,
+            })
+        })
+        .collect();
+    host.show([Field::control("joint_symbols", Control::SymbolChoices { label: "Type", choices, selected })]);
+}
+
 /// A joint as the joint lists name it: its name, and its type in the user's language.
 pub(crate) fn joint_choice(name: &str, kind: JointKind) -> String {
     format!("{name} ({})", solidcraft_ui_text::tr_label(kind_label(kind)))
@@ -89,6 +134,7 @@ const MOVES: &[&str] = &[
     "joint.drive",
     "joint.edit",
     "joint.limits",
+    "joint.dynamics",
     "joint.rigid_group",
     "joint.gear",
     "joint.rack_pinion",
@@ -97,6 +143,7 @@ const MOVES: &[&str] = &[
     "assembly.constraint.create",
     "assembly.constraint.edit",
     "occurrence.align",
+    "scan.align",
     "parts.insert",
     "parts.fastener",
 ];
@@ -110,14 +157,22 @@ pub enum Asm {
     },
     Joint(Box<JointForm>),
     JointOrigin {
+        /// Robot exports write it as a frame of its own.
+        frame: bool,
         name: String,
+        /// Between Two Faces mode: two planar faces and an optional snap projected onto their midplane (#22615).
+        between_faces: bool,
         hover: Hover,
     },
-    RigidGroup,
+    /// `whole_components`: each component picked whole, as As-Built keeps them (#23189).
+    RigidGroup {
+        whole_components: Vec<WholeComponent>,
+    },
     /// `focus`: the first value takes the keyboard (its text selected) on the next frame.
     Drive {
         joint: usize,
         values: Vec<String>,
+        drafts: std::collections::BTreeMap<u64, Vec<String>>,
         focus: bool,
     },
     MotionLink {
@@ -127,6 +182,8 @@ pub enum Asm {
         ib: usize,
         ratio: String,
         offset: String,
+        /// Ratio and offset are defined by the ordered driving/driven joint values.
+        drafts: std::collections::BTreeMap<[(u64, usize); 2], (String, String)>,
         /// Editing motion link this instead of adding a new one (#6825).
         editing: Option<usize>,
     },
@@ -185,26 +242,47 @@ impl Searched {
     }
 }
 
+/// As-built, Rigid Group: a component picked whole, by its Browser row or selected when the dialog opened.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WholeComponent {
+    /// The placement that was picked: the occurrence ids from the root.
+    pub path: Vec<u64>,
+    /// Its bodies, those of its sub-components included.
+    pub bodies: Vec<String>,
+}
+
 /// The Joint and As-built Joint dialogs.
 #[derive(Clone, Debug)]
 pub struct JointForm {
     pub name: String,
     pub as_built: bool,
-    /// Editing this joint (its origins stay; type, alignment and limits change).
+    /// Editing this joint, including its primary origins, secondary alignment and limits.
     pub editing: Option<u64>,
     pub kind: usize,
     /// Edit Joint: the sides as the dialog opened on them. A side still that pick is not sent,
     /// so it keeps its origin exactly.
     pub sides: [Option<Sel>; 2],
+    /// Between Two Faces mode per primary UI row (0: Component 1, 1: Component 2). Default false (#22615).
+    pub between_faces: [bool; 2],
+    /// Edit Joint: loaded Between Two Faces picks `[face1, face2, snap]` per backend side.
+    pub between_sides: [Option<[Option<Sel>; 3]>; 2],
     /// Flip B relative to the mate (faces apart instead of together).
     pub flip: bool,
+    /// Edit Joint: derive flip, offsets and angle to keep both occurrences in their current world poses.
+    pub keep_in_place: bool,
     pub angle: String,
     /// Edit Joint: the angle as the dialog opened on it. Sent only when changed, so a side moved
     /// without it turns B as joint.create would.
     pub angle_shown: String,
+    /// Offset X, Y (along world axes, #23822) and Z (along the joint's z), as typed.
     pub offset: [String; 3],
+    /// Edit Joint: Offset X and Y as the dialog opened on them; `None` when side A's frame could
+    /// not be found, so they show (and are sent) as the joint keeps them.
+    pub offset_shown: Option<[String; 2]>,
     /// Per joint value: limited, minimum, maximum.
     pub limits: Vec<(bool, String, String)>,
+    /// Per-type limits and dynamics retain their angular or linear meaning across switches.
+    value_drafts: std::collections::BTreeMap<usize, JointValueDraft>,
     /// Find Limits: the search under way (`joint.find_limits`'s reply lands here).
     pub search: Option<Search>,
     /// What Find Limits found for each value (a line under its rows).
@@ -213,12 +291,44 @@ pub struct JointForm {
     pub found_note: Option<String>,
     /// The design and the joint (as the dialog had it) the found limits are for.
     pub searched: Option<Searched>,
+    /// Edit Joint: open Position on the first frame so X/Y/Z are visible (#18791).
+    /// The section remains collapsible and its ordinary toggle state is unchanged.
+    pub show_position: bool,
     /// Edit Joint Limits: open the Limits section when the dialog first draws.
     pub show_limits: bool,
+    /// Per joint value: effort, velocity, damping, friction, as typed (empty: not set). Shown
+    /// when editing: a joint being created has no id to set them on yet.
+    pub dynamics: Vec<[String; 4]>,
     pub animate: bool,
     /// Animation phase, 0…1.
     pub phase: f64,
     pub hover: Hover,
+    /// Temporary hover mode in this dialog's Options section.
+    preview_alignment_on_hover: bool,
+    /// Saved secondary references while editing; picked replacements live in the inputs.
+    pub alignment: [Option<Value>; 2],
+    pub reverse_alignment: [bool; 2],
+    /// UI row -> backend A/B side. References and inversion remain backend-indexed.
+    pub alignment_order: [usize; 2],
+    pub alignment_order_ready: bool,
+    pub alignment_origin_problem: Option<&'static str>,
+    pub alignment_origins: Option<[u64; 2]>,
+    pub alignment_revision: u64,
+    /// Primary-origin resolution is reused until the authored picks or source revision change.
+    alignment_primary_key: Option<u64>,
+    alignment_primary_cache: [Option<JointOrigin>; 2],
+    /// Backend A/B -> primary UI row, captured when this creation dialog opens.
+    pub primary_order: [usize; 2],
+    /// As-built: each component picked whole (its Browser row, or the component selected when
+    /// the dialog opened). Its bodies are one side, not parts to separate; a record goes once any
+    /// of its bodies leaves Components.
+    pub whole_components: Vec<WholeComponent>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct JointValueDraft {
+    limits: Vec<(bool, String, String)>,
+    dynamics: Vec<[String; 4]>,
 }
 
 impl JointForm {
@@ -229,24 +339,83 @@ impl JointForm {
             editing: None,
             kind: 0,
             sides: [None, None],
+            between_faces: [false, false],
+            between_sides: [None, None],
             flip: false,
+            keep_in_place: false,
             angle: "0 deg".into(),
             angle_shown: "0 deg".into(),
             offset: std::array::from_fn(|_| crate::length_input::default(doc, "0")),
+            offset_shown: None,
             limits: Vec::new(),
+            value_drafts: Default::default(),
             search: None,
             found: Vec::new(),
             found_note: None,
             searched: None,
+            show_position: false,
             show_limits: false,
+            dynamics: Vec::new(),
             animate: false,
             phase: 0.0,
             hover: None,
+            preview_alignment_on_hover: true,
+            alignment: [None, None],
+            reverse_alignment: [false; 2],
+            alignment_order: [0, 1],
+            alignment_order_ready: false,
+            alignment_origin_problem: None,
+            alignment_origins: None,
+            alignment_revision: 0,
+            alignment_primary_key: None,
+            alignment_primary_cache: [None, None],
+            primary_order: [0, 1],
+            whole_components: Vec::new(),
         }
     }
 
+    fn select_kind(&mut self, kind: usize) {
+        if self.kind == kind {
+            return;
+        }
+        (self.search, self.found_note, self.searched) = (None, None, None);
+        self.found.clear();
+        let draft = JointValueDraft { limits: std::mem::take(&mut self.limits), dynamics: std::mem::take(&mut self.dynamics) };
+        self.value_drafts.insert(self.kind, draft);
+        let saved = self.value_drafts.remove(&kind).unwrap_or_default();
+        self.limits = saved.limits;
+        self.dynamics = saved.dynamics;
+        self.kind = kind;
+    }
+
+    pub(crate) fn length_fields(&mut self) -> Vec<&mut String> {
+        let kind = self.joint_kind();
+        let mut fields: Vec<_> = self.offset.iter_mut().collect();
+        for (kind, limits) in std::iter::once((kind, &mut self.limits))
+            .chain(self.value_drafts.iter_mut().filter_map(|(index, draft)| Some((JointKind::parse(TYPES.get(*index)?)?, &mut draft.limits))))
+        {
+            for (i, (_, lo, hi)) in limits.iter_mut().enumerate() {
+                if !kind.is_angle(i) {
+                    fields.extend([lo, hi]);
+                }
+            }
+        }
+        fields
+    }
     pub(crate) fn joint_kind(&self) -> JointKind {
         TYPES.get(self.kind).and_then(|t| JointKind::parse(t)).unwrap_or(JointKind::Rigid)
+    }
+
+    fn side_start(&self, row: usize) -> usize {
+        if row == 0 { 0 } else { self.side_len(0) }
+    }
+
+    fn side_len(&self, row: usize) -> usize {
+        if self.between_faces[row] { 3 } else { 1 }
+    }
+
+    pub(crate) fn alignment_base(&self) -> usize {
+        self.side_len(0) + self.side_len(1)
     }
 
     /// Assembly constraints keep their reference geometry until converted to a plain joint.
@@ -269,6 +438,7 @@ impl JointForm {
             });
         }
         self.limits.truncate(n);
+        self.dynamics.resize_with(n, Default::default);
     }
 }
 
@@ -281,7 +451,7 @@ impl Asm {
             Asm::Joint(j) if j.as_built => "AS-BUILT JOINT",
             Asm::Joint(_) => "JOINT",
             Asm::JointOrigin { .. } => "JOINT ORIGIN",
-            Asm::RigidGroup => "RIGID GROUP",
+            Asm::RigidGroup { .. } => "RIGID GROUP",
             Asm::Drive { .. } => "DRIVE JOINTS",
             Asm::MotionLink { .. } => "MOTION LINK",
             Asm::Coupling(f) => match f.command {
@@ -297,7 +467,7 @@ impl Asm {
     }
 
     pub fn previews(&self) -> bool {
-        matches!(self, Asm::Joint(_) | Asm::Drive { .. } | Asm::RigidGroup | Asm::Coupling(_) | Asm::Cam(_) | Asm::Constrain(_))
+        matches!(self, Asm::Joint(_) | Asm::Drive { .. } | Asm::RigidGroup { .. } | Asm::Coupling(_) | Asm::Cam(_) | Asm::Constrain(_))
     }
 }
 
@@ -307,21 +477,40 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let (asm, inputs) = match id {
         "component.from_bodies" => (Asm::FromBodies, vec![SelInput::new("Bodies", BODIES, true)]),
         "component.create" => (Asm::NewComponent { name: String::new(), activate: true }, vec![SelInput::new("Bodies (optional)", BODIES, true)]),
-        "joint.create" => (Asm::Joint(Box::new(JointForm::new(false, &app.session.doc))), side_inputs()),
+        "joint.create" => {
+            let mut form = JointForm::new(false, &app.session.doc);
+            let moving_first = app.preferences.joint_moving_first;
+            if moving_first {
+                form.primary_order = [1, 0];
+            }
+            (
+                Asm::Joint(Box::new(form)),
+                vec![
+                    SelInput::new("Component 1", SNAPS, false),
+                    SelInput::new("Component 2", SNAPS, false),
+                    SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false),
+                    SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false),
+                ],
+            )
+        }
         "joint.as_built" => (
             Asm::Joint(Box::new(JointForm::new(true, &app.session.doc))),
             vec![SelInput::new("Components", BODIES, true), SelInput::new("Position", SNAPS, false)],
         ),
-        "joint.origin" => (Asm::JointOrigin { name: String::new(), hover: None }, vec![SelInput::new("Snap", SNAPS, false)]),
-        "joint.rigid_group" => (Asm::RigidGroup, vec![SelInput::new("Components", BODIES, true)]),
+        "joint.origin" => {
+            (Asm::JointOrigin { name: String::new(), frame: false, between_faces: false, hover: None }, vec![SelInput::new("Snap", SNAPS, false)])
+        }
+        "joint.rigid_group" => (Asm::RigidGroup { whole_components: Vec::new() }, vec![SelInput::new("Components", BODIES, true)]),
         "joint.drive" => {
-            let joint = picked_joint(app, true);
-            (Asm::Drive { joint, values: current_values(s, joint), focus: true }, vec![])
+            let joint = picked_drive_joint(app);
+            (Asm::Drive { joint, values: current_values(s, joint), focus: true, drafts: Default::default() }, vec![])
         }
         "motion.trace" => (Asm::Trace(Box::new(trace::form(s, picked_joint(app, false)))), vec![SelInput::new("Point", SNAPS, false)]),
         "joint.motion_link" => {
-            let b = usize::from(movable(s).len() > 1);
-            (Asm::MotionLink { a: 0, b, ia: 0, ib: 0, ratio: "1".into(), offset: "0".into(), editing: None }, vec![])
+            let moving = movable(s);
+            let a = moving.first().copied().unwrap_or_default();
+            let b = moving.get(1).copied().unwrap_or(a);
+            (Asm::MotionLink { drafts: Default::default(), a, b, ia: 0, ib: 0, ratio: "1".into(), offset: "0".into(), editing: None }, vec![])
         }
         "joint.gear" | "joint.rack_pinion" | "joint.screw" => crate::dialogs_coupling::start(app, id)?,
         "joint.cam" => crate::dialogs_coupling::cam::start(app),
@@ -351,8 +540,16 @@ pub fn preset(s: &Session, k: &mut Asm, p: &Value) -> Result<(), String> {
             _ => return Err("`joint` must be an id or a name".into()),
         };
         let i = s.doc.assembly.joints.iter().position(|j| j.id.to_string() == key || j.name == key).ok_or_else(|| format!("no joint `{key}`"))?;
-        if !movable(s).contains(&i) {
+        let j = &s.doc.assembly.joints[i];
+        if j.kind == JointKind::Rigid {
             return Err(format!("joint `{key}` is rigid: it has nothing to drive"));
+        }
+        if !drivable(s).contains(&i) {
+            return Err(if j.suppressed {
+                format!("joint `{key}` is suppressed: it has nothing to drive")
+            } else {
+                format!("joint `{key}` is fully constrained: it has nothing to drive")
+            });
         }
         *joint = i;
         *values = current_values(s, i);
@@ -393,6 +590,48 @@ fn movable(s: &Session) -> Vec<usize> {
     s.doc.assembly.joints.iter().enumerate().filter(|(_, j)| j.kind != JointKind::Rigid).map(|(i, _)| i).collect()
 }
 
+/// Indices (into the design's joints) of joints that can move in Drive Joints.
+fn drivable(s: &Session) -> Vec<usize> {
+    let ok = crate::joint_symbols::drivable(s);
+    s.doc.assembly.joints.iter().enumerate().filter(|(_, j)| ok.contains(&j.id)).map(|(i, _)| i).collect()
+}
+
+/// The joint Drive Joints opens on: a picked drivable joint, else any picked joint (so opening
+/// Drive Joints on a rigid, suppressed or 0-DOF joint explains why it cannot be driven), else
+/// the first drivable joint. When nothing is drivable and nothing is picked, returns `0` for
+/// empty / single-joint / all-rigid designs (#6981) or `joints.len()` when multiple joints are
+/// all constrained so no arbitrary joint is blamed.
+fn picked_drive_joint(app: &SolveApp) -> usize {
+    let s = &app.session;
+    let list = drivable(s);
+    let picked: Vec<usize> = app.tree.picked_joints.iter().filter_map(|id| s.doc.assembly.joints.iter().position(|j| j.id == *id)).collect();
+    picked.iter().copied().find(|i| list.contains(i)).or_else(|| picked.first().copied()).or_else(|| list.first().copied()).unwrap_or_else(|| {
+        if s.doc.assembly.joints.len() <= 1 || s.doc.assembly.joints.iter().all(|j| j.kind == JointKind::Rigid) {
+            0
+        } else {
+            s.doc.assembly.joints.len()
+        }
+    })
+}
+
+fn drive_empty_message(s: &Session) -> &'static str {
+    if s.doc.assembly.joints.iter().any(|j| j.kind != JointKind::Rigid && !j.suppressed) {
+        tr!("drive.all_constrained")
+    } else {
+        solidcraft_ui_text::tr_label("no joint that moves yet")
+    }
+}
+
+fn drive_blocked_message(j: &solidcraft_engine::doc::joints::Joint) -> String {
+    if j.kind == JointKind::Rigid {
+        tr!("drive.rigid", joint = j.name.as_str())
+    } else if j.suppressed {
+        tr!("drive.suppressed", joint = j.name.as_str())
+    } else {
+        tr!("drive.fully_constrained", joint = j.name.as_str())
+    }
+}
+
 /// A joint's values as the Drive dialog shows them (degrees, millimetres).
 fn current_values(s: &Session, index: usize) -> Vec<String> {
     let Some(j) = s.doc.assembly.joints.get(index) else { return Vec::new() };
@@ -410,8 +649,130 @@ pub(crate) fn num(v: f64, unit: &str) -> String {
 }
 
 /// The two side inputs of the Joint dialog (Joint and Edit Joint): the picks of each origin.
-fn side_inputs() -> Vec<SelInput> {
-    vec![SelInput::new("Component 1", SNAPS, false), SelInput::new("Component 2", SNAPS, false)]
+fn between_faces_param(app: &SolveApp, inputs: &[SelInput], start: usize) -> Result<Value, String> {
+    let text = |id: &str| solidcraft_ui_text::tr_by_id(id).to_string();
+    let a = inputs.get(start).and_then(|i| i.items.first()).ok_or_else(|| text("joint_origin.pick_faces"))?;
+    let b = inputs.get(start + 1).and_then(|i| i.items.first()).ok_or_else(|| text("joint_origin.pick_faces"))?;
+    let face = |sel: &Sel| {
+        let snap = picked_snap(app, sel).ok_or_else(|| text("constrain.center_walls"))?;
+        snap.param.get("face").is_some().then_some(snap.param).ok_or_else(|| text("constrain.center_walls"))
+    };
+    let (a_param, b_param) = (face(a)?, face(b)?);
+    if a_param.get("path") != b_param.get("path") || a_param.get("occurrence") != b_param.get("occurrence") {
+        return Err(text("constrain.center_two_walls"));
+    }
+    if same_item(a, b) {
+        return Err(text("constrain.center_distinct"));
+    }
+    let mut param = json!({"faces": [a_param["face"], b_param["face"]]});
+    for key in ["occurrence", "path"] {
+        if let Some(value) = a_param.get(key) {
+            param[key] = value.clone();
+        }
+    }
+    if let Some(snap_input) = inputs.get(start + 2)
+        && let Some(snap_sel) = snap_input.items.first()
+        && let Some(snap) = snap_in(app, snap_input, snap_sel)
+    {
+        if snap.param.get("occurrence") != a_param.get("occurrence") || snap.param.get("path") != a_param.get("path") {
+            return Err(text("joint_origin.snap_same_part"));
+        }
+        param["snap"] = snap.param;
+    }
+    Ok(param)
+}
+
+/// Resolve a between-faces origin parameter into a viewport snap glyph (world coordinates)
+/// using the engine's exact resolver (no app-side geometry maths).
+fn between_faces_snap_pt(app: &SolveApp, param: &Value) -> Option<SnapPt> {
+    let origin = app.session.joint_origin_for_alignment(param).ok()?;
+    let m = app.session.doc.origin_world(&app.session.model.state(), &origin).ok()?;
+    Some(SnapPt {
+        at: Vec3::new(m[3][0], m[3][1], m[3][2]),
+        z: Vec3::new(m[2][0], m[2][1], m[2][2]),
+        kind: SnapKind::FaceCenter,
+        param: param.clone(),
+    })
+}
+
+fn sync_joint_origin_inputs(app: &SolveApp, between_faces: bool, inputs: &mut Vec<SelInput>, active: &mut usize) {
+    let planar = |sel: &Sel| match sel {
+        Sel::Face { body, index, .. } => crate::dialogs::planar_face(&app.session, body, *index).is_some(),
+        _ => false,
+    };
+    if between_faces {
+        let mut first = inputs.first().cloned().unwrap_or_else(|| SelInput::new("joint_origin.face_1", PLANAR_FACES, false));
+        first.label = "joint_origin.face_1";
+        first.accept = PLANAR_FACES;
+        first.items.retain(planar);
+        first.from_face.clear();
+        let second = SelInput::new("joint_origin.face_2", PLANAR_FACES, false);
+        let snap = SelInput::new("joint_origin.snap_optional", SNAPS, false);
+        *inputs = vec![first, second, snap];
+        *active = inputs.iter().position(|i| i.items.is_empty()).unwrap_or(0);
+    } else {
+        let kept =
+            inputs.get(2).filter(|i| !i.items.is_empty()).or_else(|| inputs.first()).cloned().unwrap_or_else(|| SelInput::new("Snap", SNAPS, false));
+        let mut single = SelInput::new("Snap", SNAPS, false);
+        single.items = kept.items;
+        single.from_face = kept.from_face;
+        *inputs = vec![single];
+        *active = 0;
+    }
+}
+
+fn sync_joint_side_inputs(app: &SolveApp, was: [bool; 2], f: &JointForm, inputs: &mut Vec<SelInput>, active: &mut usize) {
+    let planar = |sel: &Sel| match sel {
+        Sel::Face { body, index, .. } => crate::dialogs::planar_face(&app.session, body, *index).is_some(),
+        _ => false,
+    };
+    let old_base = (if was[0] { 3 } else { 1 }) + (if was[1] { 3 } else { 1 });
+    let align: Vec<SelInput> = if inputs.len() >= old_base {
+        inputs[old_base..].to_vec()
+    } else {
+        vec![SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false), SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false)]
+    };
+    let mut rebuilt = Vec::new();
+    let mut cursor = 0;
+    for (row, &was_between) in was.iter().enumerate() {
+        let old_len = if was_between { 3 } else { 1 };
+        let old_slice = inputs.get(cursor..cursor + old_len).unwrap_or(&[]);
+        cursor += old_len;
+        if f.between_faces[row] {
+            let (l1, l2, ls) = if row == 0 {
+                ("joint.side_1_face_1", "joint.side_1_face_2", "joint.side_1_snap")
+            } else {
+                ("joint.side_2_face_1", "joint.side_2_face_2", "joint.side_2_snap")
+            };
+            if was_between && old_slice.len() == 3 {
+                rebuilt.extend_from_slice(old_slice);
+            } else {
+                let mut f1 = SelInput::new(l1, PLANAR_FACES, false);
+                if let Some(old) = old_slice.first() {
+                    f1.items = old.items.iter().filter(|s| planar(s)).cloned().collect();
+                }
+                rebuilt.push(f1);
+                rebuilt.push(SelInput::new(l2, PLANAR_FACES, false));
+                rebuilt.push(SelInput::new(ls, SNAPS, false));
+            }
+        } else {
+            let label = if row == 0 { "Component 1" } else { "Component 2" };
+            if !was_between && let Some(old) = old_slice.first() {
+                rebuilt.push(old.clone());
+            } else {
+                let mut single = SelInput::new(label, SNAPS, false);
+                if let Some(old) = old_slice.get(2).filter(|i| !i.items.is_empty()).or_else(|| old_slice.first()) {
+                    single.items = old.items.clone();
+                    single.from_face = old.from_face.clone();
+                }
+                rebuilt.push(single);
+            }
+        }
+    }
+    rebuilt.extend(align);
+    *inputs = rebuilt;
+    let primary_end = f.alignment_base();
+    *active = inputs.iter().take(primary_end).position(|i| i.items.is_empty()).unwrap_or(0);
 }
 
 /// The pick a joint side shows in the side inputs: the face, edge, plane, or axis of its own
@@ -468,8 +829,35 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
             };
             return Some(Sel::Axis { name });
         }
+        Snap::SketchPoint { sketch, point, .. } => {
+            let path = origin_placement(s, o)?;
+            let comp = s.doc.feature(*sketch).map_or(0, |f| f.component);
+            if comp != 0 && path != s.feature_path(comp) {
+                return Some(Sel::PlacedSketchPoint { sketch: *sketch, id: point.clone(), path });
+            }
+            return Some(Sel::SketchPoint { id: format!("{sketch}:{point}") });
+        }
         Snap::Point { .. } | Snap::Frame { .. } => return Some(Sel::Occurrence { path: origin_placement(s, o)? }),
+        // A between-faces reference is two faces, which no one pick stands for; the dialog
+        // keeps the constraint's own saved reference (its origins, as an edit loads them).
+        Snap::BetweenFaces { .. } => return None,
     };
+    placed_geometry_pick(s, o, pick, face, edge)
+}
+
+/// Each face of a saved between-faces origin, as a separate pick in Constrain or Edit Joint.
+pub(crate) fn between_face_picks(app: &SolveApp, o: &JointOrigin) -> Option<[Option<Sel>; 2]> {
+    let Snap::BetweenFaces { a, b, .. } = &o.snap else { return None };
+    Some([a, b].map(|f| placed_geometry_pick(&app.session, o, f.pick, Some(&f.face), None)))
+}
+
+/// The saved optional snap reference of a between-faces origin, as a pick in Edit Joint.
+fn between_snap_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
+    let Snap::BetweenFaces { snap: Some(inner), .. } = &o.snap else { return None };
+    side_pick(app, &JointOrigin { occurrence: o.occurrence, inside: o.inside.clone(), snap: inner.as_ref().clone() })
+}
+
+fn placed_geometry_pick(s: &Session, o: &JointOrigin, pick: Vec3, face: Option<&str>, edge: Option<&str>) -> Option<Sel> {
     // The pick is in its part's coordinates; the placed bodies are in the world.
     let path = origin_placement(s, o)?;
     let (_, at) = s.doc.path_placement(&path)?;
@@ -568,29 +956,84 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     let mut f = JointForm::new(false, &app.session.doc);
     f.name = j.name.clone();
     f.editing = Some(id);
+    f.show_position = true;
     f.sides = [side_pick(app, &j.a), side_pick(app, &j.b)];
-    let mut inputs = side_inputs();
-    for (input, pick) in inputs.iter_mut().zip(&f.sides) {
-        input.items = pick.iter().cloned().collect();
+    let mut inputs = Vec::new();
+    for (i, origin) in [&j.a, &j.b].into_iter().enumerate() {
+        if let Some([fa, fb]) = between_face_picks(app, origin) {
+            f.between_faces[i] = true;
+            let snap = between_snap_pick(app, origin);
+            let picks = [fa, fb, snap];
+            f.between_sides[i] = Some(picks.clone());
+            let (l1, l2, ls) = if i == 0 {
+                ("joint.side_1_face_1", "joint.side_1_face_2", "joint.side_1_snap")
+            } else {
+                ("joint.side_2_face_1", "joint.side_2_face_2", "joint.side_2_snap")
+            };
+            for (label, accept, pick) in [(l1, PLANAR_FACES, picks[0].clone()), (l2, PLANAR_FACES, picks[1].clone()), (ls, SNAPS, picks[2].clone())] {
+                let mut inp = SelInput::new(label, accept, false);
+                inp.items = pick.into_iter().collect();
+                inputs.push(inp);
+            }
+        } else {
+            let mut inp = SelInput::new(if i == 0 { "Component 1" } else { "Component 2" }, SNAPS, false);
+            inp.items = f.sides[i].iter().cloned().collect();
+            inputs.push(inp);
+        }
     }
+    inputs.extend([SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false), SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false)]);
     f.kind = TYPES.iter().position(|t| JointKind::parse(t) == Some(j.kind)).unwrap_or(0);
     f.flip = j.flip;
+    for (i, origin) in [&j.a, &j.b].into_iter().enumerate() {
+        if let Snap::FaceCenter { x: Some(XRef::Planar { planar_face, reverse }), .. }
+        | Snap::CircleCenter { x: Some(XRef::Planar { planar_face, reverse }), .. }
+        | Snap::Plane { x: Some(XRef::Planar { planar_face, reverse }), .. }
+        | Snap::Axis { x: Some(XRef::Planar { planar_face, reverse }), .. }
+        | Snap::SketchPoint { x: Some(XRef::Planar { planar_face, reverse }), .. } = &origin.snap
+        {
+            f.alignment[i] = Some(json!({"face": planar_face, "occurrence": origin.occurrence}));
+            f.reverse_alignment[i] = *reverse;
+        } else if let Snap::FaceCenter { x: Some(XRef::Reference { reference, reverse }), .. }
+        | Snap::CircleCenter { x: Some(XRef::Reference { reference, reverse }), .. }
+        | Snap::Plane { x: Some(XRef::Reference { reference, reverse }), .. }
+        | Snap::Axis { x: Some(XRef::Reference { reference, reverse }), .. }
+        | Snap::SketchPoint { x: Some(XRef::Reference { reference, reverse }), .. } = &origin.snap
+        {
+            f.alignment[i] = Some(json!({"reference":reference,"occurrence":origin.occurrence}));
+            f.reverse_alignment[i] = *reverse;
+        }
+    }
     // An offset or angle typed as an expression shows (and is sent back) as that expression, so
     // the joint keeps following its parameters.
     f.angle = j.exprs.angle.clone().unwrap_or_else(|| num(j.angle.to_degrees(), "deg"));
     f.angle_shown = f.angle.clone();
-    for (text, value) in f.offset.iter_mut().zip(j.offset_xy) {
-        *text = crate::length_input::model(&app.session.doc, value);
-    }
+    f.offset_shown = shown_offsets(app, j);
+    [f.offset[0], f.offset[1]] = match &f.offset_shown {
+        Some(shown) => shown.clone(),
+        None => [
+            j.exprs.offset_x.clone().unwrap_or_else(|| crate::length_input::model(&app.session.doc, j.offset_xy[0])),
+            j.exprs.offset_y.clone().unwrap_or_else(|| crate::length_input::model(&app.session.doc, j.offset_xy[1])),
+        ],
+    };
     f.offset[2] = j.exprs.offset.clone().unwrap_or_else(|| crate::length_input::model(&app.session.doc, j.offset));
     f.fit_limits(&app.session.doc);
     for (i, l) in f.limits.iter_mut().enumerate() {
         if let Some(Some((lo, hi))) = j.limits.get(i) {
             let fmt = |v: f64| if j.kind.is_angle(i) { num(v.to_degrees(), "deg") } else { crate::length_input::model(&app.session.doc, v) };
-            *l = (true, fmt(*lo), fmt(*hi));
+            // An end typed as an expression shows (and is sent back) as that expression (#20242).
+            let [lo_expr, hi_expr] = j.exprs.limit(i);
+            *l = (true, lo_expr.map_or_else(|| fmt(*lo), str::to_string), hi_expr.map_or_else(|| fmt(*hi), str::to_string));
         }
     }
-    Some(Dialog::new(Kind::Assembly(Asm::Joint(Box::new(f))), inputs))
+    for (i, row) in f.dynamics.iter_mut().enumerate() {
+        if let Some(Some(d)) = j.dynamics.get(i) {
+            let fmt = |v: Option<f64>| v.map(|x| x.to_string()).unwrap_or_default();
+            *row = [fmt(d.effort), fmt(d.velocity), fmt(d.damping), fmt(d.friction)];
+        }
+    }
+    let mut dialog = Dialog::new(Kind::Assembly(Asm::Joint(Box::new(f))), inputs);
+    resolve_alignment_order(&app.session, &mut dialog, None);
+    Some(dialog)
 }
 
 /// Edit Joint with its Limits section open (the browser's Edit Joint Limits).
@@ -623,7 +1066,10 @@ pub fn edit_link(app: &SolveApp, index: usize) -> Option<Dialog> {
         let (Some(a), Some(b)) = (pos(l.a), pos(l.b)) else { return None };
         let offset = if is_angle(l.b, l.ib) { num(l.offset.to_degrees(), "deg") } else { crate::length_input::model(&s.doc, l.offset) };
         let ratio = crate::dialogs_coupling::trim(l.ratio / scale);
-        return Some(Dialog::new(Kind::Assembly(Asm::MotionLink { a, b, ia: l.ia, ib: l.ib, ratio, offset, editing: Some(index) }), vec![]));
+        return Some(Dialog::new(
+            Kind::Assembly(Asm::MotionLink { drafts: Default::default(), a, b, ia: l.ia, ib: l.ib, ratio, offset, editing: Some(index) }),
+            vec![],
+        ));
     }
     let (kind, inputs) = match l.coupling.as_ref()? {
         Coupling::Gear { ra, rb, internal, reverse } => (
@@ -745,7 +1191,10 @@ pub fn occurrence_bounds(s: &Session, occs: &[u64]) -> Aabb3 {
 /// The Drive Joints dialog on a joint (by id).
 pub fn drive_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     let joint = app.session.doc.assembly.joints.iter().position(|j| j.id == id)?;
-    Some(Dialog::new(Kind::Assembly(Asm::Drive { joint, values: current_values(&app.session, joint), focus: true }), vec![]))
+    Some(Dialog::new(
+        Kind::Assembly(Asm::Drive { joint, values: current_values(&app.session, joint), focus: true, drafts: Default::default() }),
+        vec![],
+    ))
 }
 
 // ---- snaps ----
@@ -765,6 +1214,67 @@ pub struct SnapPt {
     pub z: Vec3,
     pub kind: SnapKind,
     pub param: Value,
+}
+
+/// New Component with bodies picked: makes the component, then moves the bodies into it as
+/// part of the same undo step, with the moves in one History folder named after the component
+/// when there are two or more (#21840). `None` when the window has no bodies picked, so it runs
+/// as any other window. A refused move takes the new component back out and leaves the undo and
+/// redo steps, the active component and the selection as they were before OK.
+pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]) -> Option<Result<(), String>> {
+    if !matches!(k, Asm::NewComponent { .. }) {
+        return None;
+    }
+    let commands = match commands(app, k, inputs) {
+        Ok(commands) => commands,
+        Err(error) => return Some(Err(error)),
+    };
+    let ((create, create_params), moves) = commands.split_first()?;
+    if moves.is_empty() {
+        return None;
+    }
+    Some((|| {
+        // What a refused move puts back: the create drops redo steps (and at the undo limit the
+        // oldest undo step), and taking the component out again leaves the root active.
+        let s = &app.session;
+        let (undo, redo) = (s.undo.clone(), s.redo.clone());
+        let (active, path) = (s.active_component, s.active_occurrence_path.clone());
+        let (selection, all_bodies) = (s.selection.clone(), s.selection_all_bodies);
+        let made = app.run(create, create_params.clone())?;
+        let history = std::mem::take(&mut app.session.undo);
+        let mut features = Vec::new();
+        for (moving, move_params) in moves {
+            let mut params = move_params.clone();
+            if let Some(id) = made.get("component") {
+                params["component"] = id.clone();
+            }
+            match app.run(moving, params) {
+                Ok(moved) => {
+                    if let Some(added) = moved["features"].as_array() {
+                        features.extend(added.iter().cloned());
+                    }
+                }
+                Err(error) => {
+                    app.session.undo = history;
+                    if let Err(why) = app.run("edit.undo", json!({})) {
+                        return Err(format!("{error}; the new component could not be taken back out: {why}"));
+                    }
+                    let s = &mut app.session;
+                    (s.undo, s.redo) = (undo, redo);
+                    (s.active_component, s.active_occurrence_path) = (active, path);
+                    (s.selection, s.selection_all_bodies) = (selection, all_bodies);
+                    return Err(error);
+                }
+            }
+        }
+        if features.len() > 1
+            && let Err(error) = app.run("timeline.group", json!({ "name": made["name"], "features": features }))
+        {
+            app.set_status(error, true);
+        }
+        app.session.undo = history;
+        Ok(())
+    })())
 }
 
 /// The occurrence placing a world body (0: the root design), the instance its name says.
@@ -849,9 +1359,9 @@ pub(crate) fn face_normal_near(m: &Mesh, f: u32, p: Vec3) -> Option<Vec3> {
 /// The hover label tag: "Plane" or "Axis" when picking planes or axes, else the snap kind's name.
 pub(crate) fn snap_tag(s: &SnapPt) -> &'static str {
     if s.param.get("plane").is_some() {
-        solidcraft_ui_text::tr("ui.plane")
+        tr!("ui.plane")
     } else if s.param.get("axis").is_some() {
-        solidcraft_ui_text::tr("ui.axis")
+        tr!("ui.axis")
     } else {
         snap_name(s.kind)
     }
@@ -1058,8 +1568,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
         }
         Sel::SketchPoint { id } => {
             // A sketch point's world position, its plane's normal as the joint's z, kept by its
-            // sketch and id so it follows the sketch as the part changes. No body names it, so the
-            // engine finds the occurrence from the world point (its own body).
+            // sketch and id so it follows the sketch and parameter edits as the part changes.
             let (sketch, point) = match id.split_once(':') {
                 Some((sketch, point)) => (sketch.parse().ok()?, point),
                 None => (s.active_sketch?, id.as_str()),
@@ -1067,19 +1576,41 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let ss = st.sketch(sketch)?;
             let at = ss.plane.to_world(ss.sketch.point(ss.sketch.resolve_point(point)?)?);
             let z = ss.plane.normal();
-            ("", SnapPt { at, z, kind: SnapKind::Vertex, param: json!({"point": pt(at), "z": pt(z)}) })
+            let mut snap = SnapPt { at, z, kind: SnapKind::Vertex, param: json!({"sketch": sketch, "point": point}) };
+            // On the copy of its part the sketch is drawn at: a copy placed on top of it has the
+            // same bodies there, and the point alone would find the first.
+            let component = s.doc.feature(sketch).map_or(0, |f| f.component);
+            if component != 0 {
+                placed_on(&mut snap, &s.feature_path(component));
+            }
+            return Some(snap);
+        }
+        Sel::PlacedSketchPoint { sketch, id, path } => {
+            // The same point on another copy of its part: where that copy has it, held by that copy.
+            let (at, z) = st.placed_sketch_point(*sketch, path, id)?;
+            let mut snap = SnapPt { at, z, kind: SnapKind::Vertex, param: json!({"sketch": *sketch, "point": id}) };
+            placed_on(&mut snap, path);
+            return Some(snap);
         }
         _ => return None,
     };
     // The placement picked on, so a part in a sub-assembly placed more than once is found on the
     // copy it was picked on (#11426).
-    if let (Some(path), Value::Object(m)) = (placement_of_body(s, body), &mut snap.param) {
+    if let Some(path) = placement_of_body(s, body) {
+        placed_on(&mut snap, &path);
+    }
+    Some(snap)
+}
+
+/// `snap` held by the placement `path` (occurrence ids from the root), not the one found nearest
+/// its point.
+fn placed_on(snap: &mut SnapPt, path: &[u64]) {
+    if let Value::Object(m) = &mut snap.param {
         m.insert("occurrence".into(), json!(path.last().copied().unwrap_or(0)));
         if !path.is_empty() {
             m.insert("path".into(), json!(path));
         }
     }
-    Some(snap)
 }
 
 /// A pick in a joint origin input, given the woken snap points (#11227, #11476):
@@ -1194,7 +1725,8 @@ pub(crate) fn face_point_source(
     let Sel::Vertex { point, .. } = sel else { return None };
     let item = app.viewport.woken.item.as_ref().filter(|i| snaps && matches!(i, Sel::Face { .. }))?;
     let tol = 1e-4 * (1.0 + point.len());
-    solidcraft_engine::snap::snap_points_from(&app.session, item)
+    let scratch = crate::viewport::interaction_session(app);
+    solidcraft_engine::snap::snap_points_from(scratch.as_ref().unwrap_or(&app.session), item)
         .into_iter()
         .find(|(p, from)| p.at.dist(*point) <= tol && matches!(p.kind, Kind::End | Kind::Middle | Kind::Centre) && from.normal.is_some())
         .map(|(p, from)| (p.kind, from))
@@ -1233,206 +1765,458 @@ pub fn snap_in(app: &SolveApp, input: &SelInput, sel: &Sel) -> Option<SnapPt> {
 /// The snap under the pointer in a joint origin input: tied to the hovered face when the face
 /// offered it, else the pick's own snap ([`picked_snap`]).
 fn snap_hovered(app: &SolveApp, sel: &Sel) -> Option<SnapPt> {
-    face_point_source(app, true, sel).and_then(|(kind, from)| face_tied(&app.session, sel, kind, &from)).or_else(|| picked_snap(app, sel))
+    if let Some((kind, from)) = face_point_source(app, true, sel) {
+        // Woken points and their provenance already belong to the displayed pose.
+        let scratch = crate::viewport::interaction_session(app);
+        if let Some(snap) = face_tied(scratch.as_ref().unwrap_or(&app.session), sel, kind, &from) {
+            return Some(snap);
+        }
+    }
+    let authored = authored_hover(app, sel);
+    picked_snap(app, &authored).map(|snap| placed_snap(app, &authored, snap))
 }
 
-/// The frame used for lateral offsets, with the same axes as the original shifted snap.
-fn offset_frame(s: &SnapPt) -> Value {
-    let ax = s.z.any_perp();
-    let mut p = json!({"frame": {"origin": pt(s.at), "z": pt(s.z), "x": pt(ax)}});
-    if let Some(path) = s.param.get("path") {
-        p["path"] = path.clone();
+// ---- Offset X and Offset Y (#23822) ----
+//
+// A joint keeps its lateral offsets along side A's own frame (`Joint::offset_frame_a`), whose x
+// is whatever `any_perp` gives for the picked face. The dialog shows them along world axes
+// instead: Offset X and Y are where Component 1's origin sits from Component 2's, along world X
+// and Y laid onto the joint's plane. It turns them into A's frame when it sends them and back
+// when Edit Joint opens, so what a joint keeps (and where saved designs put their parts) is
+// unchanged.
+
+/// The world directions Offset X and Offset Y go along on a joint plane with normal `n`: world X
+/// and Y laid onto the plane, with world Z in place of the one the normal is closest to
+/// (solidcore's `query::joint_offset::offset_axes`). `None` for a normal that is no direction.
+pub(crate) fn offset_axes(n: Vec3) -> Option<[Vec3; 2]> {
+    let [u, v] = solidcraft_kernel::joint_offset::joint_offset_axes([n.x, n.y, n.z]).ok()?;
+    Some([Vec3::new(u[0], u[1], u[2]), Vec3::new(v[0], v[1], v[2])])
+}
+
+/// How Offset X and Y become the joint's own offsets: `frame = m · shown` (solidcore's
+/// `query::joint_offset::offset_map`). `a` is side A's solved frame in the world (its axes don't
+/// depend on the offsets: they only move A's point within its plane); `sign` is -1 when side A
+/// is the dialog's Component 2.
+fn offset_map(a: &[[f64; 4]; 4], sign: f64) -> Result<[[f64; 2]; 2], String> {
+    solidcraft_kernel::joint_offset::joint_offset_map(a, sign).map_err(|e| e.to_string())
+}
+
+/// The map's inverse (`shown = m⁻¹ · frame`); `None` when it has none.
+fn offset_unmap(m: &[[f64; 2]; 2]) -> Option<[[f64; 2]; 2]> {
+    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    (det.abs() > 1e-9).then(|| [[m[1][1] / det, -m[0][1] / det], [-m[1][0] / det, m[0][0] / det]])
+}
+
+/// Where each output of the map is one input either way round (a joint plane square to a world
+/// axis): per output, that input and its sign. Then expressions can be kept as typed.
+fn offset_swap(m: &[[f64; 2]; 2]) -> Option<[(usize, f64); 2]> {
+    let one = |row: &[f64; 2]| -> Option<(usize, f64)> {
+        let near = |v: f64, to: f64| (v - to).abs() < 1e-9;
+        match (near(row[0].abs(), 1.0) && near(row[1], 0.0), near(row[0], 0.0) && near(row[1].abs(), 1.0)) {
+            (true, false) => Some((0, row[0].signum())),
+            (false, true) => Some((1, row[1].signum())),
+            _ => None,
+        }
+    };
+    Some([one(&m[0])?, one(&m[1])?]).filter(|r| r[0].0 != r[1].0)
+}
+
+/// `text` with the sign `s`: as typed, or negated (`-(…)`, undoing one already there).
+fn signed_text(text: &str, s: f64) -> String {
+    let t = text.trim();
+    if t.is_empty() {
+        return "0".into();
     }
-    if let Some(o) = s.param.get("occurrence") {
-        p["occurrence"] = o.clone();
+    if s > 0.0 {
+        return t.into();
     }
-    p
+    match t.strip_prefix("-(").and_then(|r| r.strip_suffix(')')).filter(|inner| !inner.contains(['(', ')'])) {
+        Some(inner) => inner.trim().into(),
+        None => format!("-({t})"),
+    }
+}
+
+/// A plain zero (`0`, `0 mm`, blank), not an expression that is zero now.
+fn plain_zero(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty() || plain_number(t).is_some_and(|v| v == 0.0)
+}
+
+/// The value of a plain number with an optional unit word (`10`, `2.5 mm`, `-1 in`); `None` for
+/// an expression.
+fn plain_number(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let (number, unit) = t.split_at(t.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(t.len()));
+    let unit_only = unit.trim().chars().all(|c| c.is_ascii_alphabetic() || c == '"' || c == '\'');
+    if unit_only { number.parse::<f64>().ok() } else { None }
+}
+
+/// The joint's own `offset_x` and `offset_y` for Offset X and Y shown as `texts` (worth
+/// `values`). Where each of A's axes is one world axis they are the texts as typed (or negated).
+/// Elsewhere, when a text is an expression, each is that row of the map as an expression (say
+/// `0.7071067811865476 * (gap)` on a part turned 45 degrees about Z), so the joint still follows
+/// its parameters; plain numbers give the values.
+fn frame_offsets(m: &[[f64; 2]; 2], texts: [&str; 2], values: [f64; 2]) -> [Value; 2] {
+    if let Some(swap) = offset_swap(m) {
+        return swap.map(|(i, s)| if plain_zero(texts[i]) { json!(0.0) } else { json!(signed_text(texts[i], s)) });
+    }
+    if texts.iter().all(|t| t.trim().is_empty() || plain_number(t).is_some()) {
+        return std::array::from_fn(|r| json!(m[r][0] * values[0] + m[r][1] * values[1]));
+    }
+    std::array::from_fn(|r| {
+        let terms: Vec<String> = (0..2)
+            .filter(|&i| m[r][i].abs() > 1e-12 && !plain_zero(texts[i]))
+            .map(
+                |i| if (m[r][i].abs() - 1.0).abs() < 1e-12 { signed_text(texts[i], m[r][i]) } else { format!("{} * ({})", m[r][i], texts[i].trim()) },
+            )
+            .collect();
+        if terms.is_empty() { json!(0.0) } else { json!(terms.join(" + ")) }
+    })
+}
+
+/// A `solved_a_frame` kept with the design it was found in: by session, revision, command and
+/// the design itself, as the live preview asks for it every frame.
+struct SolvedA {
+    key: String,
+    design: std::sync::Weak<solidcraft_engine::doc::Document>,
+    frame: Result<[[f64; 4]; 4], String>,
+}
+
+thread_local! {
+    /// The last `solved_a_frame`: typing an offset doesn't change it.
+    static SOLVED_A: std::cell::RefCell<Option<SolvedA>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Side A's frame in the world once the joint `id` (or, with `None`, the joint `cmd` makes) has
+/// placed its parts without lateral offsets, from the command run on a copy of the session.
+fn solved_a_frame(s: &Session, cmd: &str, p: &Value, id: Option<u64>) -> Result<[[f64; 4]; 4], String> {
+    let mut p = p.clone();
+    p["offset_x"] = json!(0.0);
+    p["offset_y"] = json!(0.0);
+    let key = format!("{}:{}:{cmd}:{p}", s.uid, s.revision);
+    let same = |c: &SolvedA| c.key == key && c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &s.doc));
+    if let Some(found) = SOLVED_A.with(|c| c.borrow().as_ref().filter(|c| same(c)).map(|c| c.frame.clone())) {
+        return found;
+    }
+    let found = solve_a_frame(s, cmd, &p, id);
+    SOLVED_A.with(|c| *c.borrow_mut() = Some(SolvedA { key, design: std::sync::Arc::downgrade(&s.doc), frame: found.clone() }));
+    found
+}
+
+fn solve_a_frame(s: &Session, cmd: &str, p: &Value, id: Option<u64>) -> Result<[[f64; 4]; 4], String> {
+    let mut scratch = s.scratch();
+    scratch.execute(cmd, p).map_err(|e| e.to_string())?;
+    let joints = &scratch.doc.assembly.joints;
+    let j = match id {
+        Some(id) => joints.iter().find(|j| j.id == id),
+        None => joints.iter().max_by_key(|j| j.id),
+    };
+    let j = j.ok_or("the joint was not made")?;
+    scratch.doc.origin_world(&scratch.model.state(), &j.a).map_err(|e| e.to_string())
+}
+
+/// Edit Joint: a joint's offsets as Offset X and Y show them, as expressions where they can be
+/// kept so; `None` when side A's frame can't be found (the dialog then shows them as kept).
+fn shown_offsets(app: &SolveApp, j: &solidcraft_engine::doc::joints::Joint) -> Option<[String; 2]> {
+    let doc = &app.session.doc;
+    let m = offset_map(&doc.origin_world(&app.session.model.state(), &j.a).ok()?, 1.0).ok()?;
+    let exprs = [j.exprs.offset_x.as_deref(), j.exprs.offset_y.as_deref()];
+    if let Some(swap) = offset_swap(&m) {
+        // frame[r] = s · shown[i] with s = ±1, so shown[i] = s · frame[r].
+        let mut out: [String; 2] = Default::default();
+        for (r, (i, s)) in swap.into_iter().enumerate() {
+            let text = exprs[r].map_or_else(|| crate::length_input::model(doc, j.offset_xy[r]), str::to_string);
+            out[i] = if plain_zero(&text) { text } else { signed_text(&text, s) };
+        }
+        return Some(out);
+    }
+    let inv = offset_unmap(&m)?;
+    Some(std::array::from_fn(|i| crate::length_input::model(doc, inv[i][0] * j.offset_xy[0] + inv[i][1] * j.offset_xy[1])))
 }
 
 // ---- rows ----
 
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut [SelInput], active: &mut usize) -> bool {
-    let t = Tokens::get();
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut enter = false;
-    let problem = joint_problem(app, k, inputs);
+    // The dialog is temporarily taken out of app while its rows are drawn.
+    // Use the form itself, just as the preview does when the dialog is present.
+    let offset_draft = matches!(&*k, Asm::Joint(f) if unfinished_offset(app, f, |id| host.editing_value(id)));
+    let problem = joint_problem(app, k, inputs, offset_draft);
     match k {
         Asm::FromBodies => {
-            ui.add(egui::Label::new(app.tr("ui.components_from_bodies_hint")).wrap());
-            if crate::ui_kit::button(ui, app.tr("ui.select_all"), crate::ui_kit::Button::Normal).clicked()
-                && let Some(input) = inputs.first_mut()
-            {
+            let mut select_all = false;
+            host.show([
+                Field::hint("body_hint", tr!(app, "ui.components_from_bodies_hint")),
+                Field::action("select_all", tr!(app, "ui.select_all"), true, &mut select_all),
+            ]);
+            if select_all && let Some(input) = inputs.first_mut() {
                 // Transfers take definition names, rather than the names of repeated placements.
                 input.items = app.session.model.state().bodies.iter().map(|body| Sel::Body { name: body.name.clone() }).collect();
                 *active = 0;
             }
         }
         Asm::NewComponent { name, activate } => {
-            enter |= text_row(ui, "Name", name, solidcraft_ui_text::tr_label("Component1")).0;
-            crate::ui_kit::options(ui, "component_options", &mut [("Activate", activate)]);
+            enter |= host.show([
+                Field::text("name", "Name", name, solidcraft_ui_text::tr_label("Component1")),
+                Field::section("component_options", "Options", true, vec![Field::toggle("activate", "Activate", activate)]),
+            ]);
         }
         Asm::Joint(f) => {
-            // As-built: two components picked, the position comes next.
-            if f.as_built && *active == 0 && inputs.first().is_some_and(|i| i.items.len() >= 2) {
+            let picked = sel_items(inputs, 0);
+            f.whole_components.retain(|w| w.bodies.iter().all(|b| picked.contains(&Sel::Body { name: b.clone() })));
+            // As-built: exactly two components picked, the position comes next. Counted as OK
+            // counts them: a component with two bodies, or with a sub-component, is one. With more,
+            // Components stays active so one can be taken out there (#23704).
+            if f.as_built && *active == 0 && occurrences(&app.session, picked, &f.whole_components).len() == 2 {
                 *active = 1;
             }
             // Picks that make no joint say why, under them, and offer the way out (#1239).
             if let Some((why, bodies)) = problem {
-                ui.vertical(|ui| {
-                    crate::ui_kit::status_line(ui, &why, crate::ui_kit::StatusTone::Warning);
-                    if !bodies.is_empty()
-                        && crate::ui_kit::button(ui, solidcraft_ui_text::tr("cmd.component_from_bodies"), crate::ui_kit::Button::Normal)
-                            .backing_on_hover_text(solidcraft_ui_text::tr("joint.from_bodies_hint"))
-                            .clicked()
-                    {
-                        // A refusal shows on the status line; the picks stay either way.
-                        let _ = app.run("component.from_bodies", json!({ "bodies": bodies }));
-                    }
-                });
+                let mut from_bodies = false;
+                host.show([Field::warning("joint_problem", &why)]);
+                if !bodies.is_empty() {
+                    host.show([Field::action("from_bodies", tr!("cmd.component_from_bodies"), true, &mut from_bodies)
+                        .with_help(tr!("joint.from_bodies_hint"))]);
+                }
+                if from_bodies {
+                    let _ = app.run("component.from_bodies", json!({ "bodies":bodies }));
+                }
+            } else if let Some(held) = grounded_sides(app, f, inputs) {
+                // Both picked parts are grounded: the joint would move neither (#12867). Say so,
+                // and offer to unground the second, so the preview shows the joint placing it.
+                let mut unground = false;
+                let label = tr!("joint.unground_part", occurrence = &held.name);
+                host.show([Field::hint("both_grounded", &held.why), Field::action("unground", &label, true, &mut unground).target("joint:unground")]);
+                if unground {
+                    let _ = app.run("occurrence.ground", json!({ "occurrence":held.occurrence,"grounded":false }));
+                }
             }
-            form_row(ui, "Motion", |ui| {
-                ui.label("");
-            });
-            let was = f.kind;
-            choice_row(ui, "Type", "jt_type", &mut f.kind, &TYPE_LABELS);
-            if f.kind != was {
-                // What Find Limits found was for the other type's values.
-                (f.search, f.found_note, f.searched) = (None, None, None);
-                f.found.clear();
-            }
+            let mut selected = f.kind;
+            host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
+            kind_icons(host, &mut selected);
+            f.select_kind(selected);
             let hint = default_joint_name(&app.session.doc, f.joint_kind());
-            enter |= text_row(ui, "Name", &mut f.name, &hint).0;
+            enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
             if !f.as_built {
-                enter |= expr_row(ui, "Angle", &mut f.angle);
+                let base = f.alignment_base();
+                let selected = f
+                    .alignment_order
+                    .iter()
+                    .enumerate()
+                    .find_map(|(row, side)| (f.alignment[*side].is_some() || !sel_items(inputs, row + base).is_empty()).then_some(*side));
+                let mut reverse = f.reverse_alignment[0] ^ f.reverse_alignment[1];
+                let previous = reverse;
+                host.show([Field::toggle("invert_alignment", "dialog.invert_alignment", &mut reverse)
+                    .enabled(selected.is_some())
+                    .target("dialog:invert-alignment")]);
+                if previous != reverse
+                    && let Some(side) = selected
+                {
+                    f.reverse_alignment[side] = !f.reverse_alignment[side];
+                }
+                if let Some(problem) = f.alignment_origin_problem {
+                    host.show([Field::hint("alignment_problem", solidcraft_ui_text::tr_by_id(problem))]);
+                }
+                enter |= host.show([Field::expr("angle", "Angle", &mut f.angle, "").enabled(!f.keep_in_place)]);
                 let lateral = f.lateral_offsets(&app.session.doc);
-                crate::ui_kit::section(ui, "joint_position", "Position", false, |ui| {
-                    for (l, v) in ["Offset X", "Offset Y", "Offset Z"].iter().zip(f.offset.iter_mut()) {
-                        if !lateral && *l != "Offset Z" {
-                            continue;
-                        }
-                        enter |= expr_row(ui, l, v);
-                    }
-                });
-                crate::ui_kit::options(ui, "joint_options", &mut [("Flip", &mut f.flip)]);
+                let offsets = JOINT_OFFSETS
+                    .into_iter()
+                    .zip(&mut f.offset)
+                    .enumerate()
+                    .filter(|(axis, _)| lateral || *axis == 2)
+                    .map(|(_, ((id, label), v))| {
+                        let field = Field::expr(id, label, v, "");
+                        if lateral { field.with_help(tr!(app, "ui.joint_offset_axes_hint")) } else { field }
+                    })
+                    .collect();
+                enter |= host.show([Field::section("joint_position", "Position", false, offsets)
+                    .reveal(std::mem::take(&mut f.show_position))
+                    .enabled(!f.keep_in_place)]);
+                let was_between = f.between_faces;
+                let [b0, b1] = &mut f.between_faces;
+                let mut options = vec![Field::toggle("flip", "Flip", &mut f.flip)];
+                if f.editing.is_some() {
+                    options.push(Field::toggle("keep_in_place", "joint.keep_in_place", &mut f.keep_in_place));
+                }
+                options.extend([
+                    Field::toggle("hover", "dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
+                    Field::toggle("between_first", "joint.side_1_between_faces", b0),
+                    Field::toggle("between_second", "joint.side_2_between_faces", b1),
+                ]);
+                host.show([Field::section("joint_options", "Options", true, options)]);
+                if was_between != f.between_faces {
+                    sync_joint_side_inputs(app, was_between, f, inputs, active);
+                }
             }
             let kind = f.joint_kind();
             if kind != JointKind::Rigid {
-                form_row(ui, "Animate", |ui| {
-                    let label = solidcraft_ui_text::tr(if f.animate { "ui.joint_stop" } else { "ui.joint_play" });
-                    if crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal)
-                        .backing_on_hover_text(solidcraft_ui_text::tr_label("Play the joint's motion in the view"))
-                        .clicked()
-                    {
-                        f.animate = !f.animate;
-                    }
-                });
-                if std::mem::take(&mut f.show_limits) {
-                    let id = ui.make_persistent_id("joint_limits");
-                    ui.ctx().data_mut(|d| d.insert_persisted(id, true));
+                let mut toggle_animation = false;
+                let label = if f.animate { tr!("ui.joint_stop") } else { tr!("ui.joint_play") };
+                host.show([Field::action("animate", label, true, &mut toggle_animation)
+                    .target("dialog:Animate")
+                    .with_help(solidcraft_ui_text::tr_label("Play the joint's motion in the view"))]);
+                if toggle_animation {
+                    f.animate = !f.animate;
                 }
-                crate::ui_kit::section(ui, "joint_limits", "Limits", false, |ui| {
-                    let found = f.found.clone();
-                    for (i, (on, lo, hi)) in f.limits.iter_mut().enumerate() {
-                        let name = kind.dofs().get(i).copied().unwrap_or("value");
-                        form_row(ui, &format!("{} limits", capital(name)), |ui| {
-                            crate::ui_kit::checkbox(ui, "", on);
-                        });
-                        if *on {
-                            enter |= expr_row(ui, "  Minimum", lo);
-                            enter |= expr_row(ui, "  Maximum", hi);
-                        }
-                        if let Some(note) = found.get(i).filter(|n| !n.is_empty()) {
-                            ui.vertical(|ui| {
-                                for line in note.lines() {
-                                    ui.add(egui::Label::new(RichText::new(line).size(t.font_small).color(t.text_dim)).wrap());
-                                }
-                            });
+                if f.editing.is_some() {
+                    poll_limit_search(app, host, f, inputs);
+                }
+                let keys: Vec<_> = kind
+                    .dofs()
+                    .iter()
+                    .map(|name| {
+                        (
+                            format!("{} limits", capital(name)),
+                            format!("{name}_limits"),
+                            format!("{name}_min"),
+                            format!("{name}_max"),
+                            format!("{name}_note"),
+                        )
+                    })
+                    .collect();
+                let mut limits = Vec::new();
+                for (i, ((on, lo, hi), (label, key, min, max, note_key))) in f.limits.iter_mut().zip(&keys).enumerate() {
+                    let enabled = *on;
+                    limits.push(Field::toggle(key, label, on));
+                    if enabled {
+                        limits.push(Field::expr(min, "  Minimum", lo, ""));
+                        limits.push(Field::expr(max, "  Maximum", hi, ""));
+                    }
+                    if let Some(note) = f.found.get(i).filter(|note| !note.is_empty()) {
+                        limits.push(Field::hint(note_key, note));
+                    }
+                }
+                let mut search_action = false;
+                let searching = f.search.is_some();
+                if f.editing.is_some() {
+                    if searching {
+                        limits.push(Field::hint("finding", tr!("joint.finding_limits")));
+                    }
+                    limits.push(
+                        Field::action("find_limits", if searching { tr!("ui.cancel") } else { tr!("joint.find_limits") }, true, &mut search_action)
+                            .with_help(tr!("joint.find_limits_hint")),
+                    );
+                    if let Some(note) = &f.found_note {
+                        limits.push(Field::hint("limit_result", note));
+                    }
+                }
+                enter |= host.show([Field::section("joint_limits", "Limits", false, limits).reveal(std::mem::take(&mut f.show_limits))]);
+                if search_action && let Some(id) = f.editing {
+                    if searching {
+                        f.search = None;
+                    } else {
+                        find_limits(app, f, id, inputs);
+                    }
+                }
+                if f.editing.is_some() {
+                    let labels = ["Effort", "Velocity", "Damping", "Friction"];
+                    let keys: Vec<_> = kind.dofs().iter().map(|name| (capital(name), labels.map(|field| format!("{name}_{field}")))).collect();
+                    let mut fields = Vec::new();
+                    for (i, (row, (name, ids))) in f.dynamics.iter_mut().zip(&keys).enumerate() {
+                        fields.push(Field::hint(name, name));
+                        let units = if kind.is_angle(i) { ["N m", "rad/s", "N m s/rad", "N m"] } else { ["N", "m/s", "N s/m", "N"] };
+                        for (((id, label), value), unit) in ids.iter().zip(labels).zip(row.iter_mut()).zip(units) {
+                            fields.push(Field::text(id, label, value, unit));
                         }
                     }
-                    if let Some(id) = f.editing {
-                        find_limits_row(app, ui, f, id, inputs);
-                    }
-                });
+                    enter |= host.show([Field::section("joint_dynamics", "Dynamics", false, fields)]);
+                }
             } else {
                 f.animate = false;
             }
             if f.animate {
-                let now = ui.input(|i| i.time);
+                let now = host.time_seconds();
                 // 48 steps over 3 s: each one a preview.
                 f.phase = ((now / 3.0).fract() * 48.0).floor() / 48.0;
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+                host.request_frame_after(std::time::Duration::from_millis(30));
             }
         }
-        Asm::JointOrigin { name, .. } => {
-            enter |= text_row(ui, "Name", name, solidcraft_ui_text::tr_label("Joint Origin1")).0;
+        Asm::JointOrigin { name, frame, between_faces, .. } => {
+            let mut mode = usize::from(*between_faces);
+            let modes = [tr!("joint_origin.mode_simple"), tr!("joint_origin.mode_between_faces")];
+            host.show([Field::choice("jo_mode", tr!("joint_origin.mode"), &mut mode, &modes)]);
+            if (mode == 1) != *between_faces {
+                *between_faces = mode == 1;
+                sync_joint_origin_inputs(app, *between_faces, inputs, active);
+            }
+            enter |= host.show([
+                Field::text("origin_name", "Name", name, solidcraft_ui_text::tr_label("Joint Origin1")),
+                Field::toggle("robot_frame", "Export as a robot frame", frame),
+            ]);
         }
-        Asm::RigidGroup => {}
-        Asm::Drive { joint, values, focus } => {
+        Asm::RigidGroup { whole_components } => {
+            let picked = sel_items(inputs, 0);
+            whole_components.retain(|w| w.bodies.iter().all(|b| picked.contains(&Sel::Body { name: b.clone() })));
+        }
+        Asm::Drive { joint, values, drafts, focus } => {
             let s = &app.session;
-            let list = movable(s);
-            // A rigid joint holds its parts still: say so, and offer Edit Joint to change its
-            // type (#6981). Nothing is driven (no preview, OK stays off) until one that moves is chosen.
-            let rigid = s.doc.assembly.joints.get(*joint).filter(|j| j.kind == JointKind::Rigid).map(|j| (j.id, j.name.clone()));
-            if let Some((id, name)) = &rigid {
+            let list = drivable(s);
+            // A rigid, suppressed, or fully constrained (0 DOF) joint cannot be driven: say why,
+            // and offer Edit Joint / Edit Constraint when applicable (#6981). Nothing is driven
+            // (no preview, OK stays off) until a drivable joint is chosen.
+            let blocked = s
+                .doc
+                .assembly
+                .joints
+                .get(*joint)
+                .filter(|_| !list.contains(joint))
+                .map(|j| (j.id, drive_blocked_message(j), j.suppressed, j.constraint.is_some()));
+            if let Some((id, why, suppressed, is_constraint)) = &blocked {
                 let mut edit = false;
-                ui.vertical(|ui| {
-                    let why = solidcraft_ui_text::format("drive.rigid", &[("joint", name.as_str())]);
-                    crate::ui_kit::status_line(ui, &why, crate::ui_kit::StatusTone::Warning);
-                    let r = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Edit Joint"), crate::ui_kit::Button::Normal);
-                    crate::scenario::publish_handle("drive:edit_joint", r.rect.center());
-                    edit = r.clicked();
-                });
-                if edit && let Some(Kind::Assembly(e)) = edit_joint(app, *id).map(|d| d.kind) {
+                host.show([Field::hint("drive_blocked", why)]);
+                if !suppressed {
+                    let label = if *is_constraint { tr!("cmd.assembly_constraint_edit") } else { solidcraft_ui_text::tr_label("Edit Joint") };
+                    host.show([Field::action("edit_joint", label, true, &mut edit).target("drive:edit_joint")]);
+                }
+                if edit
+                    && let Some(dialog) = open_joint(app, *id)
+                    && let Kind::Assembly(e) = dialog.kind
+                {
                     *k = e;
+                    *inputs = dialog.inputs;
+                    *active = dialog.active;
                     return false;
                 }
             }
             if list.is_empty() {
-                if rigid.is_none() {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(solidcraft_ui_text::tr_label("no joint that moves yet")).color(t.text_dim));
-                    });
+                if blocked.is_none() {
+                    host.show([Field::hint("drive_empty", drive_empty_message(s))]);
                 }
                 return false;
             }
             let labels: Vec<String> = list.iter().filter_map(|i| s.doc.assembly.joints.get(*i)).map(|j| joint_choice(&j.name, j.kind)).collect();
             let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            // On a rigid joint the box shows none of the joints that move until one is chosen.
+            // On a non-drivable joint the box shows none of the drivable joints until one is chosen.
             let mut pos = list.iter().position(|i| i == joint).unwrap_or(list.len());
-            choice_row(ui, "Joint", "drv_joint", &mut pos, &refs);
+            host.show([Field::choice("drv_joint", "Joint", &mut pos, &refs)]);
             if let Some(&pick) = list.get(pos)
                 && (pick != *joint || values.is_empty())
             {
+                if pick != *joint
+                    && let Some(previous) = s.doc.assembly.joints.get(*joint)
+                {
+                    drafts.insert(previous.id, std::mem::take(values));
+                }
                 *joint = pick;
-                *values = current_values(s, pick);
+                *values = s.doc.assembly.joints.get(pick).and_then(|next| drafts.remove(&next.id)).unwrap_or_else(|| current_values(s, pick));
             }
-            let Some(j) = s.doc.assembly.joints.get(*joint).filter(|j| j.kind != JointKind::Rigid).cloned() else { return false };
+            if !list.contains(joint) {
+                return false;
+            }
+            let Some(j) = s.doc.assembly.joints.get(*joint).cloned() else { return false };
             for (i, v) in values.iter_mut().enumerate() {
                 let angle = j.kind.is_angle(i);
                 let unit_kind = if angle { ValueKind::Angle } else { ValueKind::Length };
                 let name = j.kind.dofs().get(i).copied().unwrap_or("value");
-                form_row(ui, &capital(name), |ui| {
-                    if i == 0 {
-                        // Typing replaces the value at once, as in the other dialogs' value boxes.
-                        let id = egui::Id::unique("sc_drive_value");
-                        let r = crate::ui_kit::cell_editor(ui, id, v, "", false);
-                        crate::params_dialog::complete(ui, &r, v);
-                        if std::mem::take(focus) {
-                            r.request_focus();
-                            let n = v.chars().count();
-                            let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-                            st.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(
-                                egui::text::CCursor::new(0),
-                                egui::text::CCursor::new(n),
-                            )));
-                            st.store(ui.ctx(), id);
-                        }
-                        enter |= r.lost_focus() && ui.input(|x| x.key_pressed(egui::Key::Enter));
-                    } else {
-                        enter |= field(ui, v);
-                    }
-                });
+                let label = capital(name);
+                let key = format!("drive_{}_{}", j.id, name);
+                enter |= if i == 0 {
+                    host.show([Field::control(&key, Control::FocusedExpression { id: "sc_drive_value", label: &label, value: v, select_all: focus })])
+                } else {
+                    host.show([Field::expr(&key, &label, v, "")])
+                };
                 // A slider over the limits (or a turn, or ±100 mm).
                 let (lo, hi) = match j.limits.get(i).copied().flatten() {
                     Some((a, b)) => (a.min(b), a.max(b)),
@@ -1441,18 +2225,14 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut [Se
                 };
                 let cur = crate::length_input::eval(&s.doc, v, unit_kind).ok().filter(|x| x.is_finite()).unwrap_or(0.0);
                 let (mut shown, scale) = if angle { (cur.to_degrees(), 1f64.to_degrees()) } else { (cur, 1.0) };
-                ui.vertical(|ui| {
-                    let r = crate::ui_kit::slider(
-                        ui,
-                        &mut shown,
-                        lo * scale..=hi * scale,
-                        crate::ui_kit::Slider { show_value: false, ..Default::default() },
-                    );
-                    crate::scenario::publish_handle(&format!("drive_slider:{i}"), r.rect.center());
-                    if r.changed() {
-                        *v = if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) };
-                    }
-                });
+                let mut changed = false;
+                host.show([Field::control(
+                    &format!("{key}_slider"),
+                    Control::Scrub { value: &mut shown, range: lo * scale..=hi * scale, target: &format!("drive_slider:{i}"), changed: &mut changed },
+                )]);
+                if changed {
+                    *v = if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) };
+                }
                 // The slider's range: the joint's limits, or the default span when it has none.
                 let limited = j.limits.get(i).copied().flatten().is_some();
                 let fmt = |x: f64| {
@@ -1462,60 +2242,67 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut [Se
                     let (x, unit) = (x.to_degrees(), "°");
                     if x.fract().abs() < 1e-6 { format!("{x:.0}{unit}") } else { format!("{x:.1}{unit}") }
                 };
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(format!("{} … {}{}", fmt(lo), fmt(hi), if limited { "  (limits)" } else { "  (no limits)" }))
-                            .size(solidcraft_theme::Tokens::get().font_small)
-                            .color(if limited { t.text } else { t.text_dim }),
-                    );
-                });
+                let range_text = format!("{} … {}{}", fmt(lo), fmt(hi), if limited { "  (limits)" } else { "  (no limits)" });
+                host.show([Field::hint(&format!("{key}_range"), &range_text)]);
             }
             // The preview drove the joint: where it stopped short, and why (a closed loop or a
             // contact set), so the values asked for are not taken for where it is.
             if let Some(why) = app.preview.stopped.as_ref().and_then(drive_stop) {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(why).color(t.warning));
-                });
+                host.show([Field::hint("drive_stopped", &why)]);
             }
             // The moved parts' old place, drawn as a ghost; remembered between uses (#5905).
-            form_row(ui, "Show ghost", |ui| {
-                crate::ui_kit::checkbox(ui, "", &mut app.preferences.drive_joints_ghost);
-            });
+            host.show([Field::toggle("drive_ghost", "Show ghost", &mut app.preferences.drive_joints_ghost)]);
         }
-        Asm::MotionLink { a, b, ia, ib, ratio, offset, editing: _ } => {
+        Asm::MotionLink { a, b, ia, ib, ratio, offset, drafts, .. } => {
             let s = &app.session;
             let joints = &s.doc.assembly.joints;
-            if joints.len() < 2 {
-                crate::ui_kit::status_line(ui, "needs two joints", crate::ui_kit::StatusTone::Dim);
+            let moving = movable(s);
+            if moving.len() < 2 {
+                host.show([Field::hint("motion_link_joints", solidcraft_ui_text::tr_label("needs two joints"))]);
                 return false;
             }
-            let labels: Vec<&str> = joints.iter().map(|j| j.name.as_str()).collect();
+            let labels: Vec<_> = moving.iter().filter_map(|&i| joints.get(i).map(|j| j.name.as_str())).collect();
+            let roles = |a: usize, ia: usize, b: usize, ib: usize| Some([(joints.get(a)?.id, ia), (joints.get(b)?.id, ib)]);
+            let previous = roles(*a, *ia, *b, *ib);
             for (l, sel, idx, id) in [("Joint 1", &mut *a, &mut *ia, "ml_a"), ("Joint 2", &mut *b, &mut *ib, "ml_b")] {
-                choice_row(ui, l, id, sel, &labels);
+                let mut selected = moving.iter().position(|n| n == sel).unwrap_or(labels.len());
+                host.show([Field::choice(id, l, &mut selected, &labels)]);
+                if let Some(&next) = moving.get(selected)
+                    && next != *sel
+                {
+                    *sel = next;
+                    *idx = 0;
+                }
                 let dofs = joints.get(*sel).map(|j| j.kind.dofs()).unwrap_or(&[]);
                 if dofs.len() > 1 {
-                    form_row(ui, "  Value", |ui| {
-                        let caps: Vec<String> = dofs.iter().map(|d| capital(d)).collect();
-                        let refs: Vec<&str> = caps.iter().map(String::as_str).collect();
-                        combo(ui, &format!("{id}_i"), &refs, idx);
-                    });
+                    let caps: Vec<_> = dofs.iter().map(|d| capital(d)).collect();
+                    let refs: Vec<_> = caps.iter().map(String::as_str).collect();
+                    host.show([Field::choice(&format!("{id}_i"), "  Value", idx, &refs)]);
                 } else {
                     *idx = 0;
                 }
             }
-            enter |= expr_row(ui, "Ratio", ratio);
-            enter |= expr_row(ui, "Offset", offset);
+            let current = roles(*a, *ia, *b, *ib);
+            if current != previous {
+                if let Some(old) = previous {
+                    drafts.insert(old, (std::mem::take(ratio), std::mem::take(offset)));
+                }
+                (*ratio, *offset) = current.and_then(|key| drafts.remove(&key)).unwrap_or_else(|| ("1".into(), "0".into()));
+            }
+            let scope = format!("{}_{}_{}_{}", *a, *ia, *b, *ib);
+            enter |= host
+                .show([Field::expr(&format!("ratio_{scope}"), "Ratio", ratio, ""), Field::expr(&format!("offset_{scope}"), "Offset", offset, "")]);
         }
-        Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, ui, f, inputs),
-        Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, ui, f, inputs),
-        Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, ui, f, inputs, active),
+        Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
+        Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
+        Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
         Asm::Interference { result, overlaps, of, clearance, check } => {
             let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
                     Ok(None) => {
                         *check = Some(c);
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                        host.request_frame_after(std::time::Duration::from_millis(100));
                     }
                     // Done: shown unless the design changed meanwhile (a script, the control
                     // channel, undo). A poisoned lock (its thread panicked) leaves nothing.
@@ -1523,53 +2310,39 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut [Se
                         if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
                             (*result, *overlaps, *of) = (Some(r), o, c.of);
                         }
-                        ui.ctx().request_repaint();
+                        host.request_frame_after(std::time::Duration::ZERO);
                     }
                     Err(()) => {}
                 }
             }
-            enter |= expr_row(ui, "Clearance", clearance);
-            // While it checks: the seconds so far, and Cancel where Compute was.
-            if let Some(started) = check.as_ref().map(|c| c.started) {
-                let t = Tokens::get();
-                form_row(ui, "", |ui| {
-                    ui.horizontal(|ui| {
-                        let seconds = ((crate::now_ms() - started) / 1000.0).floor().max(0.0);
-                        ui.add(egui::Spinner::new().size(t.font_small));
-                        ui.label(
-                            RichText::new(solidcraft_ui_text::format("dialog.computing", &[("seconds", &format!("{seconds:.0}"))])).color(t.text_dim),
-                        );
-                    });
-                });
-            }
-            form_row(ui, "", |ui| {
+            enter |= host.show([Field::expr("clearance", "Clearance", clearance, "")]);
+            let mut action = false;
+            let label = if let Some(started) = check.as_ref().map(|c| c.started) {
+                let seconds = ((crate::now_ms() - started) / 1000.0).floor().max(0.0);
+                host.show([Field::hint("interference_running", &tr!("dialog.computing", seconds = &format!("{seconds:.0}")))]);
+                tr!("ui.cancel")
+            } else if result.is_some() && *of != picked {
+                tr!("dialog.compute_again")
+            } else {
+                tr!("dialog.compute")
+            };
+            host.show([Field::action("interference_check", label, true, &mut action)]);
+            if action {
                 if check.is_some() {
-                    if crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.cancel"), crate::ui_kit::Button::Normal).clicked() {
-                        // Its thread finishes the check; the reply is left unread.
-                        *check = None;
-                    }
-                    return;
-                }
-                let stale = result.is_some() && *of != picked;
-                if crate::ui_kit::button(
-                    ui,
-                    solidcraft_ui_text::tr(if stale { "dialog.compute_again" } else { "dialog.compute" }),
-                    crate::ui_kit::Button::Normal,
-                )
-                .clicked()
-                {
+                    *check = None;
+                } else {
                     (*result, *overlaps) = (None, Vec::new());
                     *check = Some(interference(app, &picked, clearance));
-                    ui.ctx().request_repaint();
                 }
-            });
+                host.request_frame_after(std::time::Duration::ZERO);
+            }
             if check.is_none()
                 && let Some(r) = result.as_ref()
             {
-                interference_rows(app, ui, r);
+                interference_rows(app, host, r);
             }
         }
-        Asm::Trace(f) => enter |= trace::rows(app, ui, f, inputs),
+        Asm::Trace(f) => enter |= trace::rows(app, host, f, inputs),
     }
     enter
 }
@@ -1581,12 +2354,10 @@ fn capital(s: &str) -> String {
 
 /// The Limits section's Find Limits row: the button, or the search under way with Cancel; and
 /// what the last search said about all the values.
-fn find_limits_row(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut JointForm, id: u64, inputs: &[SelInput]) {
-    let t = Tokens::get();
+fn poll_limit_search(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut JointForm, inputs: &[SelInput]) {
     if let Some(search) = &f.search {
         // A poisoned lock: the search's thread panicked.
-        let reply =
-            search.reply.lock().map(|mut r| r.take()).unwrap_or_else(|_| Some(Err(solidcraft_ui_text::tr("joint.find_limits_failed").to_string())));
+        let reply = search.reply.lock().map(|mut r| r.take()).unwrap_or_else(|_| Some(Err(tr!("joint.find_limits_failed").to_string())));
         match reply {
             Some(reply) => {
                 // Found for a design changed since (by a script, the control channel, undo), or
@@ -1597,12 +2368,12 @@ fn find_limits_row(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut JointForm, id:
                     f.searched = Some(searched);
                     fill_limits(&app.session.doc, f, reply);
                 } else {
-                    f.found_note = Some(solidcraft_ui_text::tr("joint.find_limits_stale").to_string());
+                    f.found_note = Some(tr!("joint.find_limits_stale").to_string());
                 }
                 // The rows above were drawn before this: once more, with what was found.
-                ui.ctx().request_repaint();
+                host.request_frame_after(std::time::Duration::ZERO);
             }
-            None => ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)),
+            None => host.request_frame_after(std::time::Duration::from_millis(100)),
         }
     }
     // What it found stops applying once the joint or the design changes: its notes go, and the
@@ -1613,37 +2384,19 @@ fn find_limits_row(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut JointForm, id:
     {
         f.searched = None;
         f.found.clear();
-        f.found_note = Some(solidcraft_ui_text::tr("joint.find_limits_stale").to_string());
-    }
-    form_row(ui, "", |ui| {
-        if f.search.is_some() {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(t.font_small));
-                ui.label(RichText::new(solidcraft_ui_text::tr("joint.finding_limits")).color(t.text_dim));
-                if crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.cancel"), crate::ui_kit::Button::Normal).clicked() {
-                    // Its thread finishes within its work budget; the reply is left unread.
-                    f.search = None;
-                }
-            });
-        } else if crate::ui_kit::button(ui, solidcraft_ui_text::tr("joint.find_limits"), crate::ui_kit::Button::Normal)
-            .backing_on_hover_text(solidcraft_ui_text::tr("joint.find_limits_hint"))
-            .clicked()
-        {
-            find_limits(app, f, id, inputs);
-        }
-    });
-    if let Some(note) = &f.found_note {
-        ui.vertical(|ui| {
-            ui.add(egui::Label::new(RichText::new(note).color(t.warning)).wrap());
-        });
+        f.found_note = Some(tr!("joint.find_limits_stale").to_string());
     }
 }
 
 /// The commands OK would run for the joint as the dialog has it (its sides as picked in
-/// `inputs`), but its limits (what Find Limits fills in).
+/// `inputs`), but its limits (what Find Limits fills in) and dynamics (Find Limits doesn't use them).
 fn edit_commands(app: &SolveApp, f: &JointForm, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
-    let edit = Dialog::new(Kind::Assembly(Asm::Joint(Box::new(f.clone()))), inputs.to_vec());
-    Ok(crate::dialogs::apply_commands(app, &edit)?.into_iter().filter(|(id, _)| id != "joint.limits").collect())
+    // Without the Dynamics fields: Find Limits doesn't use them, so a half-typed value there
+    // must not stop it.
+    let mut f = f.clone();
+    f.dynamics.clear();
+    let edit = Dialog::new(Kind::Assembly(Asm::Joint(Box::new(f))), inputs.to_vec());
+    Ok(crate::dialogs::apply_commands(app, &edit)?.into_iter().filter(|(id, _)| id != "joint.limits" && id != "joint.dynamics").collect())
 }
 
 /// Find Limits: on a copy of the design, the joint as the dialog has it now (its type and
@@ -1731,17 +2484,17 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
             let which = solidcraft_ui_text::tr_label(label);
             let value = found.as_ref().map(|(_, shown)| shown.as_str()).unwrap_or_default();
             lines.push(match by.as_str() {
-                Some("loop") => solidcraft_ui_text::format("joint.limit_loop", &[("side", which), ("value", value)]),
-                Some("limit") => solidcraft_ui_text::format("joint.limit_limit", &[("side", which), ("value", value)]),
-                Some("turn") => solidcraft_ui_text::format("joint.limit_turn", &[("side", which), ("value", value)]),
+                Some("loop") => tr!("joint.limit_loop", side = which, value = value),
+                Some("limit") => tr!("joint.limit_limit", side = which, value = value),
+                Some("turn") => tr!("joint.limit_turn", side = which, value = value),
                 Some(_) => {
                     // Down to a tenth, so it never claims more than was searched.
                     let range = (v["range"].as_f64().filter(|x| x.is_finite()).unwrap_or(0.0) / scale * 10.0).floor() / 10.0;
-                    solidcraft_ui_text::format("joint.limit_range", &[("side", which), ("range", &num(range, &unit))])
+                    tr!("joint.limit_range", side = which, range = &num(range, &unit))
                 }
                 None => {
                     let (a, b) = (by["a"].as_str().unwrap_or_default(), by["b"].as_str().unwrap_or_default());
-                    solidcraft_ui_text::format("joint.limit_contact", &[("side", which), ("value", value), ("a", a), ("b", b)])
+                    tr!("joint.limit_contact", side = which, value = value, a = a, b = b)
                 }
             });
         }
@@ -1762,7 +2515,7 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
         .map(|o| format!("{} / {}", o["a"].as_str().unwrap_or_default(), o["b"].as_str().unwrap_or_default()))
         .collect();
     if !overlapping.is_empty() {
-        f.found_note = Some(solidcraft_ui_text::format("joint.limits_overlapping", &[("pairs", &overlapping.join(", "))]));
+        f.found_note = Some(tr!("joint.limits_overlapping", pairs = &overlapping.join(", ")));
     }
 }
 
@@ -1797,7 +2550,7 @@ fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
             }
             check_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p)
         }
-        _ => (json!({ "error": solidcraft_ui_text::tr("dialog.clearance_invalid") }), Vec::new()),
+        _ => (json!({ "error": tr!("dialog.clearance_invalid") }), Vec::new()),
     };
     if let Ok(mut slot) = check.reply.lock() {
         *slot = Some(reply);
@@ -1827,7 +2580,10 @@ fn overlap_meshes(st: &solidcraft_engine::doc::ModelState, r: &Value) -> Vec<Mes
     let pairs: Vec<_> =
         r["overlaps"].as_array().into_iter().flatten().filter_map(|hit| Some((st.body(hit["a"].as_str()?)?, st.body(hit["b"].as_str()?)?))).collect();
     kernel::map_with_local_pools(&pairs, usize::MAX, |&(a, b)| {
-        let Some(o) = kernel::boolean(&a.body, &b.body, kernel::BoolOp::Intersect)? else { return Ok(None) };
+        // SMLib's check of the shared part runs here, as the interference check that found it ran it.
+        let Some(o) = kernel::validating(kernel::Validation::EachStep, || kernel::boolean(&a.body, &b.body, kernel::BoolOp::Intersect)).0? else {
+            return Ok(None);
+        };
         o.mesh(&kernel::MeshTolerance::chord((o.size() * 2e-3).max(1e-3))).map(Some)
     })
     .into_iter()
@@ -1835,69 +2591,515 @@ fn overlap_meshes(st: &solidcraft_engine::doc::ModelState, r: &Value) -> Vec<Mes
     .collect()
 }
 
-fn interference_rows(app: &SolveApp, ui: &mut egui::Ui, r: &Value) {
-    let t = Tokens::get();
+fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
+    use solidcraft_panel_layout::form::{ResultGroup, ResultRow, ResultSeverity};
     if let Some(e) = r.get("error").and_then(Value::as_str) {
-        crate::ui_kit::status_line(ui, e, crate::ui_kit::StatusTone::Error);
+        host.show([Field::error_status("interference_error", e)]);
         return;
     }
-    let hits = r["overlaps"].as_array().cloned().unwrap_or_default();
-    form_row(ui, "Checked", |ui| {
-        ui.label(solidcraft_ui_text::format("dialog.bodies_count", &[("count", &r["bodies"].as_u64().unwrap_or(0).to_string())]));
-    });
-    let unchecked = r["unchecked"].as_array().cloned().unwrap_or_default();
-    let near = r["near"].as_array().cloned().unwrap_or_default();
-    let pair = |h: &Value| format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or(""));
+    host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
+    let list = |key: &str| r[key].as_array().map_or(&[][..], Vec::as_slice);
+    let (hits, unchecked, near) = (list("overlaps"), list("unchecked"), list("near"));
     if hits.is_empty() && unchecked.is_empty() {
-        crate::ui_kit::status_line(ui, "no interference", crate::ui_kit::StatusTone::Dim);
+        host.show([Field::hint("no_interference", solidcraft_ui_text::tr_label("no interference"))]);
     }
-    // Pairs closer than the clearance, nearest first.
-    if !near.is_empty() {
-        form_row(ui, "Too close", |ui| {
-            ui.label(RichText::new(solidcraft_ui_text::tr("ui.distance")).semibold().color(solidcraft_theme::Tokens::get().text));
-        });
-    }
-    for h in &near {
-        form_row(ui, &pair(h), |ui| {
-            ui.label(RichText::new(crate::prefs::show_mm(app, h["distance_mm"].as_f64().unwrap_or(0.0), 1)).color(t.warning));
-        });
-    }
-    // Each body's nearest neighbour.
-    let nearest = r["nearest"].as_object().cloned().unwrap_or_default();
-    if !nearest.is_empty() {
-        form_row(ui, "Nearest", |ui| {
-            ui.label(RichText::new(solidcraft_ui_text::tr("ui.distance")).semibold().color(solidcraft_theme::Tokens::get().text));
-        });
-    }
-    for (body, list) in &nearest {
-        let Some(n) = list.get(0) else { continue };
-        form_row(ui, &format!("{body} → {}", n["body"].as_str().unwrap_or("")), |ui| {
-            ui.label(crate::prefs::show_mm(app, n["distance_mm"].as_f64().unwrap_or(0.0), 1));
-        });
-    }
-    if hits.is_empty() && unchecked.is_empty() {
+    if hits.is_empty() && unchecked.is_empty() && near.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty()) {
         return;
     }
-    if !hits.is_empty() {
-        form_row(ui, "Interferes", |ui| {
-            ui.label(RichText::new(solidcraft_ui_text::tr_label("Volume")).semibold().color(solidcraft_theme::Tokens::get().text));
-        });
+    let mut groups = Vec::new();
+    for (key, heading, metric, field, power, severity) in [
+        ("near", "Too close", "Distance", "distance_mm", 1, ResultSeverity::Warning),
+        ("nearest", "Nearest", "Distance", "distance_mm", 1, ResultSeverity::Normal),
+        ("overlaps", "Interferes", "Volume", "volume_mm3", 3, ResultSeverity::Error),
+        ("unchecked", "dialog.could_not_be_checked", "", "", 0, ResultSeverity::Warning),
+    ] {
+        let pairs: Vec<_> = if key == "nearest" {
+            r[key]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(body, list)| {
+                    let n = list.get(0)?;
+                    Some((format!("{body} → {}", n["body"].as_str().unwrap_or("")), n))
+                })
+                .collect()
+        } else {
+            list(key).iter().map(|h| (format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or("")), h)).collect()
+        };
+        if pairs.is_empty() {
+            continue;
+        }
+        let heading = if metric.is_empty() {
+            solidcraft_ui_text::tr_by_id(heading).to_owned()
+        } else {
+            format!("{} · {}", solidcraft_ui_text::tr_label(heading), solidcraft_ui_text::tr_label(metric))
+        };
+        let rows = pairs
+            .into_iter()
+            .map(|(label, hit)| {
+                let value = if power == 0 {
+                    tr!("dialog.could_not_be_checked").to_owned()
+                } else {
+                    crate::prefs::show_mm(app, hit[field].as_f64().unwrap_or(0.0), power)
+                };
+                let help = hit["reason"].as_str().unwrap_or(&value).to_owned();
+                ResultRow { label, value, help }
+            })
+            .collect();
+        groups.push(ResultGroup { key: key.to_owned(), label: heading, severity, rows });
     }
-    for h in hits {
-        form_row(ui, &format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or("")), |ui| {
-            ui.label(RichText::new(crate::prefs::show_mm(app, h["volume_mm3"].as_f64().unwrap_or(0.0), 3)).color(t.error));
-        });
-    }
-    // Pairs the check could not work out: not clear, not known to interfere.
-    for u in unchecked {
-        form_row(ui, &format!("{} · {}", u["a"].as_str().unwrap_or(""), u["b"].as_str().unwrap_or("")), |ui| {
-            ui.label(RichText::new(solidcraft_ui_text::tr("dialog.could_not_be_checked")).color(t.warning))
-                .backing_on_hover_text(u["reason"].as_str().unwrap_or(""));
-        });
-    }
+    host.show([Field::control(
+        "interference_results",
+        Control::Results { id: "interference_results", columns: [tr!("ui.bodies"), solidcraft_ui_text::tr_label("Value")], groups },
+    )]);
 }
 
 // ---- commands ----
+
+pub(crate) fn alignment_side(k: &Kind, input: usize) -> Option<usize> {
+    let Kind::Assembly(Asm::Joint(f)) = k else { return None };
+    if f.as_built {
+        return None;
+    }
+    let side = input.checked_sub(f.alignment_base())?;
+    f.alignment_order.get(side).copied()
+}
+
+/// An unfinished offset is only a draft while its own editor holds the keyboard.
+pub(crate) fn pending_offset(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let Some(d) = app.dialog.as_ref() else { return false };
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    pending_offset_form(app, ctx, f)
+}
+
+const JOINT_OFFSETS: [(&str, &str); 3] = [("joint_offset_x", "Offset X"), ("joint_offset_y", "Offset Y"), ("joint_offset_z", "Offset Z")];
+
+fn pending_offset_form(app: &SolveApp, ctx: &egui::Context, f: &JointForm) -> bool {
+    unfinished_offset(app, f, |id| crate::tool_form::editing_value(ctx, id))
+}
+
+fn unfinished_offset(app: &SolveApp, f: &JointForm, editing: impl Fn(&str) -> bool) -> bool {
+    !f.as_built
+        && !f.keep_in_place
+        && JOINT_OFFSETS.iter().zip(&f.offset).any(|((id, _), text)| {
+            !text.trim().is_empty() && editing(id) && crate::length_input::eval(&app.session.doc, text, ValueKind::Length).is_err()
+        })
+}
+
+pub(crate) fn alignment_dialog(d: &Dialog) -> bool {
+    matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if !f.as_built)
+}
+
+fn alignment_primary_key(s: &Session, f: &JointForm, inputs: &[SelInput]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    (s.revision, f.editing, f.primary_order, f.between_faces).hash(&mut key);
+    for input in inputs.iter().take(f.alignment_base()) {
+        format!("{:?}{:?}", input.items, input.from_face).hash(&mut key);
+    }
+    key.finish()
+}
+
+fn alignment_primary_origin(s: &Session, f: &JointForm, inputs: &[SelInput], side: usize) -> Option<JointOrigin> {
+    if f.alignment_primary_key == Some(alignment_primary_key(s, f, inputs)) {
+        return f.alignment_primary_cache[side].clone();
+    }
+    resolve_primary_alignment_origin(s, f, inputs, side)
+}
+
+fn resolve_primary_alignment_origin(s: &Session, f: &JointForm, inputs: &[SelInput], side: usize) -> Option<JointOrigin> {
+    let row = f.primary_order[side];
+    let start = f.side_start(row);
+    if f.between_faces[row] {
+        if let Some(id) = f.editing
+            && let Some(saved) = f.between_sides[side].as_ref()
+            && (0..3).all(|k| inputs.get(start + k).and_then(|i| i.items.first()) == saved[k].as_ref())
+        {
+            let j = s.doc.assembly.joints.iter().find(|j| j.id == id)?;
+            return Some(if side == 0 { j.a.clone() } else { j.b.clone() });
+        }
+        let a = snap_of(s, inputs.get(start)?.items.first()?)?;
+        let b = snap_of(s, inputs.get(start + 1)?.items.first()?)?;
+        if a.param.get("face").is_none() || b.param.get("face").is_none() {
+            return None;
+        }
+        let mut param = json!({"faces": [a.param["face"], b.param["face"]]});
+        for key in ["occurrence", "path"] {
+            if let Some(value) = a.param.get(key) {
+                param[key] = value.clone();
+            }
+        }
+        if let Some(snap_input) = inputs.get(start + 2)
+            && let Some(pick) = snap_input.items.first()
+            && let Some(snap) = snap_input
+                .from_face
+                .iter()
+                .find(|(x, ..)| x == pick)
+                .and_then(|(_, kind, from)| face_tied(s, pick, *kind, from))
+                .or_else(|| snap_of(s, pick))
+        {
+            param["snap"] = snap.param;
+        }
+        return s.joint_origin_for_alignment(&param).ok();
+    }
+    let input = inputs.get(start)?;
+    let pick = input.items.first();
+    if let Some(id) = f.editing
+        && pick == f.sides[side].as_ref()
+    {
+        let j = s.doc.assembly.joints.iter().find(|j| j.id == id)?;
+        return Some(if side == 0 { j.a.clone() } else { j.b.clone() });
+    }
+    let pick = pick?;
+    let snap =
+        input.from_face.iter().find(|(x, ..)| x == pick).and_then(|(_, kind, from)| face_tied(s, pick, *kind, from)).or_else(|| snap_of(s, pick))?;
+    s.joint_origin_for_alignment(&snap.param).ok()
+}
+
+fn alignment_occurrences(s: &Session, f: &JointForm, inputs: &[SelInput]) -> Option<[u64; 2]> {
+    Some([alignment_primary_origin(s, f, inputs, 0)?.occurrence, alignment_primary_origin(s, f, inputs, 1)?.occurrence])
+}
+
+/// Prefer measured motion of the base solution. Explicit grounding (including rigidly
+/// grounded chains) also identifies the stationary side when an edited joint already sits
+/// in its solved pose. Never assume that the first picked origin is the moving component.
+pub(crate) fn resolve_alignment_order(s: &Session, d: &mut Dialog, interaction: Option<&crate::preview::JointInteraction>) {
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { return };
+    if f.as_built {
+        return;
+    }
+    let key = alignment_primary_key(s, f, &d.inputs);
+    if f.alignment_primary_key != Some(key) {
+        f.alignment_primary_cache = std::array::from_fn(|side| resolve_primary_alignment_origin(s, f, &d.inputs, side));
+        f.alignment_primary_key = Some(key);
+    }
+    let supported = (0..2).all(|side| {
+        alignment_primary_origin(s, f, &d.inputs, side).is_none_or(|o| {
+            matches!(o.snap, Snap::FaceCenter { .. } | Snap::CircleCenter { .. } | Snap::Plane { .. } | Snap::Axis { .. } | Snap::SketchPoint { .. })
+        })
+    });
+    f.alignment_origin_problem = (!supported).then_some("dialog.secondary_alignment_origins_required");
+    if !supported {
+        f.alignment_order_ready = false;
+        return;
+    }
+    let Some(origins) = alignment_occurrences(s, f, &d.inputs) else {
+        f.alignment_order_ready = false;
+        return;
+    };
+    let same = f.alignment_origins == Some(origins) && f.alignment_revision == s.revision;
+    if same && f.alignment_order_ready {
+        return;
+    }
+    let interaction = interaction.filter(|view| view.source_revision == s.revision).filter(|view| {
+        let joint =
+            if let Some(id) = f.editing { view.document.assembly.joints.iter().find(|j| j.id == id) } else { view.document.assembly.joints.last() };
+        joint.is_some_and(|j| [j.a.occurrence, j.b.occurrence] == origins)
+    });
+    let mut fixed = std::collections::BTreeSet::from([0]);
+    fixed.extend(s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id));
+    if let Some(view) = interaction {
+        fixed.extend(view.fixed_occurrences.iter().copied());
+    }
+    loop {
+        let size = fixed.len();
+        for o in &s.doc.occurrences {
+            if o.parent != 0 && fixed.contains(&o.parent) {
+                fixed.insert(o.id);
+            }
+        }
+        for j in s.doc.assembly.joints.iter().filter(|j| !j.suppressed && Some(j.id) != f.editing && j.kind == JointKind::Rigid) {
+            if fixed.contains(&j.a.occurrence) {
+                fixed.insert(j.b.occurrence);
+            }
+            if fixed.contains(&j.b.occurrence) {
+                fixed.insert(j.a.occurrence);
+            }
+        }
+        if size == fixed.len() {
+            break;
+        }
+    }
+    let anchored = origins.map(|o| fixed.contains(&o));
+    let order = match anchored {
+        [true, false] => Some([1, 0]),
+        [false, true] => Some([0, 1]),
+        _ => interaction.and_then(|view| {
+            let j = if let Some(id) = f.editing {
+                view.document.assembly.joints.iter().find(|j| j.id == id)
+            } else {
+                view.document.assembly.joints.last()
+            }?;
+            if [j.a.occurrence, j.b.occurrence] != origins {
+                return None;
+            }
+            let raw = s.model.state();
+            let frames = s.doc.body_frames_with_source(&raw);
+            let moved = origins.map(|o| {
+                frames.iter().any(|(body, _, _, path, _)| {
+                    path.first().copied().unwrap_or(0) == o && view.to_document.get(body).is_some_and(|m| !solidcraft_engine::doc::is_identity(m))
+                })
+            });
+            match moved {
+                [true, false] => Some([0, 1]),
+                [false, true] => Some([1, 0]),
+                _ => None,
+            }
+        }),
+    };
+    let Some(order) = order else {
+        f.alignment_order_ready = false;
+        return;
+    };
+    let base = f.alignment_base();
+    if order != f.alignment_order && d.inputs.len() > base + 1 {
+        let old_first = std::mem::take(&mut d.inputs[base].items);
+        d.inputs[base].items = std::mem::replace(&mut d.inputs[base + 1].items, old_first);
+    }
+    f.alignment_order = order;
+    f.alignment_order_ready = true;
+    f.alignment_origins = Some(origins);
+    f.alignment_revision = s.revision;
+}
+
+pub(crate) fn update_alignment_order(app: &mut SolveApp) {
+    let Some(mut d) = app.dialog.take() else { return };
+    resolve_alignment_order(&app.session, &mut d, app.preview.interaction.as_ref());
+    app.dialog = Some(d);
+}
+
+pub(crate) fn alignment_input_available(d: &Dialog, index: usize) -> bool {
+    if alignment_side(&d.kind, index).is_none() {
+        return true;
+    }
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    if !f.alignment_order_ready {
+        return false;
+    }
+    let base = f.alignment_base();
+    index == base || f.alignment[f.alignment_order[0]].is_some() || !sel_items(&d.inputs, base).is_empty()
+}
+
+pub(crate) fn alignment_hover_commands(app: &SolveApp, d: &Dialog) -> Option<Vec<(String, Value)>> {
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return None };
+    if !f.preview_alignment_on_hover || d.list_hover.is_some() {
+        return None;
+    }
+    let side = alignment_side(&d.kind, d.active)?;
+    // Highlight and snap markers are always available, but the first reference must be
+    // clicked before a counterpart can transiently change the assembled pose.
+    let other = 1 - side;
+    let row = f.alignment_order.iter().position(|s| *s == other)? + f.alignment_base();
+    if f.alignment[other].is_none() && sel_items(&d.inputs, row).is_empty() {
+        return None;
+    }
+    let hit = app.viewport.hover.as_ref()?;
+    let sel = d.candidate(&app.session, hit)?;
+    let mut candidate = d.clone();
+    candidate.inputs.get_mut(d.active)?.items = vec![sel];
+    crate::dialogs::apply_commands(app, &candidate).ok()
+}
+
+pub(crate) fn stored_alignment(k: &Kind, input: usize) -> Option<Value> {
+    let side = alignment_side(k, input)?;
+    let Kind::Assembly(Asm::Joint(f)) = k else { return None };
+    f.alignment.get(side)?.clone()
+}
+
+pub(crate) fn clear_alignment(k: &mut Kind, input: usize) {
+    let Some(side) = alignment_side(k, input) else { return };
+    if let Kind::Assembly(Asm::Joint(f)) = k {
+        f.alignment[side] = None;
+        f.reverse_alignment[side] = false;
+    }
+}
+
+/// Exact authored path, independent of the solved preview's body placement.
+fn alignment_occurrence(s: &Session, sel: &Sel) -> Option<u64> {
+    match sel {
+        Sel::Face { body, .. } | Sel::Edge { body, .. } => {
+            let model = s.model.state();
+            let frames = s.doc.body_frames_with_source(&model);
+            let (_, _, _, path, _) = frames.iter().find(|(name, ..)| name == body)?;
+            (path.len() <= 1).then(|| path.first().copied().unwrap_or(0))
+        }
+        Sel::ExternalSketchCurve { sketch, .. } => feature_occurrence(s, *sketch),
+        Sel::Axis { .. } | Sel::Plane { .. } => alignment_pick(s, sel, false).ok()?.get("occurrence")?.as_u64(),
+        _ => None,
+    }
+}
+
+fn feature_occurrence(s: &Session, feature: u64) -> Option<u64> {
+    let component = s.doc.feature(feature)?.component;
+    if component == 0 {
+        return Some(0);
+    }
+    let mut occurrences = s.doc.occurrences.iter().filter(|o| o.component == component);
+    let first = occurrences.next()?;
+    (first.parent == 0 && occurrences.next().is_none()).then_some(first.id)
+}
+
+/// Reject a wrong component before hover, Select Other or a click can replace an input.
+/// The engine independently validates persisted references and programmatic commands.
+pub(crate) fn alignment_accepts(s: &Session, d: &Dialog, sel: &Sel) -> bool {
+    let Some(side) = alignment_side(&d.kind, d.active) else { return true };
+    if !alignment_input_available(d, d.active) {
+        return false;
+    }
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    let expected = alignment_primary_origin(s, f, &d.inputs, side).map(|o| o.occurrence);
+    expected.is_some() && alignment_occurrence(s, sel) == expected && alignment_projection_valid(s, d, sel, side)
+}
+
+fn primary_alignment_frame(s: &Session, d: &Dialog, side: usize) -> Option<(Vec3, Vec3)> {
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return None };
+    let mut origin = alignment_primary_origin(s, f, &d.inputs, side)?;
+    if let Snap::FaceCenter { x, .. } | Snap::CircleCenter { x, .. } | Snap::Plane { x, .. } | Snap::Axis { x, .. } | Snap::SketchPoint { x, .. } =
+        &mut origin.snap
+    {
+        *x = None;
+    }
+    let frame = solidcraft_engine::doc::joints::resolve_origin(&s.doc, &s.model.state(), &origin).ok()?;
+    let placement = if origin.occurrence == 0 { solidcraft_engine::doc::IDENTITY } else { s.occurrence_placement(&[origin.occurrence]).ok()?.world };
+    Some((
+        solidcraft_engine::doc::apply_point(&placement, Vec3::new(frame[3][0], frame[3][1], frame[3][2])),
+        solidcraft_engine::doc::apply_vector(&placement, Vec3::new(frame[2][0], frame[2][1], frame[2][2])),
+    ))
+}
+
+/// Acceptance uses the command's exact reference resolution, including ownership and projection.
+fn alignment_projection_valid(s: &Session, d: &Dialog, sel: &Sel, side: usize) -> bool {
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    let Some(origin) = alignment_primary_origin(s, f, &d.inputs, side) else { return false };
+    alignment_pick(s, sel, matches!(sel, Sel::Edge { .. })).is_ok_and(|alignment| s.joint_alignment_frame(origin, &alignment).is_ok())
+}
+
+/// Persist exact topology or feature identity, never a direction fitted from a display mesh.
+fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String> {
+    let model = s.model.state();
+    let feature_ref = |feature: u64, reference: Value| -> Result<Value, String> {
+        Ok(json!({"reference":reference,"occurrence":feature_occurrence(s, feature).ok_or("alignment feature occurrence is ambiguous or nested")?}))
+    };
+    match sel {
+        Sel::Face { body, index, .. } | Sel::Edge { body, index, .. } => {
+            let frames = s.doc.body_frames_with_source(&model);
+            let (_, source, _, path, _) = frames.iter().find(|(name, ..)| name == body).ok_or("alignment occurrence no longer exists")?;
+            if path.len() > 1 {
+                return Err("secondary alignment on nested occurrence paths is not supported yet".into());
+            }
+            let b = model.body(source).ok_or("alignment body no longer exists")?;
+            let names = solidcraft_engine::doc::naming::face_names(b);
+            let face_name = |i: usize| -> Result<String, String> {
+                names
+                    .get(i)
+                    .filter(|n| !n.is_empty() && solidcraft_engine::doc::naming::face_name_exact(b, i))
+                    .cloned()
+                    .ok_or_else(|| "alignment face has no exact persistent name".into())
+            };
+            let mut value = if matches!(sel, Sel::Edge { .. }) {
+                let record = b.body.record();
+                let edge = record.edges.get(*index).ok_or("alignment edge no longer exists")?;
+                let faces: std::collections::BTreeSet<usize> = edge.uses.iter().map(|u| u.face as usize).collect();
+                let edge_name = || -> Result<String, String> {
+                    let mut names = faces.iter().map(|i| face_name(*i)).collect::<Result<Vec<_>, _>>()?;
+                    names.sort();
+                    if names.len() < 2 {
+                        return Err("alignment edge needs unique incident faces".into());
+                    }
+                    Ok(names.join("|"))
+                };
+                match &edge.curve {
+                    solidcore_record::brep::Curve::Circle { .. } => {
+                        let cylinders: Vec<_> = faces
+                            .iter()
+                            .copied()
+                            .filter(|i| {
+                                matches!(
+                                    solidcraft_engine::kernel::face_surface(&b.body, *i),
+                                    Some(solidcraft_engine::kernel::FaceSurface::Cylinder { .. })
+                                )
+                            })
+                            .collect();
+                        match cylinders.as_slice() {
+                            [cylinder] if center => {
+                                let ends: Vec<_> = faces.iter().copied().filter(|i| i != cylinder).collect();
+                                let [end] = ends.as_slice() else { return Err("circle center needs a unique end face".into()) };
+                                json!({"reference":{"type":"circle_center","name":face_name(*cylinder)?,"end":face_name(*end)?}})
+                            }
+                            [cylinder] => json!({"reference":{"type":"cylinder","name":face_name(*cylinder)?}}),
+                            [] => json!({"reference":{"type":"edge","name":edge_name()?}}),
+                            _ => return Err("select a circular rim with one cylindrical wall and one end face".into()),
+                        }
+                    }
+                    solidcore_record::brep::Curve::Line { .. } => json!({"reference":{"type":"edge","name":edge_name()?}}),
+                    _ => return Err("alignment edge must be an exact line or circle".into()),
+                }
+            } else {
+                match solidcraft_engine::kernel::face_surface(&b.body, *index) {
+                    Some(solidcraft_engine::kernel::FaceSurface::Plane { .. }) => json!({"face":face_name(*index)?}),
+                    Some(solidcraft_engine::kernel::FaceSurface::Cylinder { .. }) if !center => {
+                        json!({"reference":{"type":"cylinder","name":face_name(*index)?}})
+                    }
+                    _ => return Err("select a planar face or cylindrical axis, or a circular rim for Center".into()),
+                }
+            };
+            value["occurrence"] = json!(path.first().copied().unwrap_or(0));
+            Ok(value)
+        }
+        Sel::ExternalSketchCurve { sketch, id } => feature_ref(*sketch, json!({"type":"sketch_line","sketch":sketch,"curve":id})),
+        Sel::Axis { name } | Sel::Plane { name } => {
+            let axis = matches!(sel, Sel::Axis { .. });
+            if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
+                let [occurrence] = datum.path.as_slice() else {
+                    return Err("secondary alignment on nested occurrence paths is not supported yet".into());
+                };
+                let placed = s.doc.occurrences.iter().find(|o| o.id == *occurrence).ok_or("alignment occurrence no longer exists")?;
+                if placed.parent != 0 {
+                    return Err("secondary alignment on nested occurrence paths is not supported yet".into());
+                }
+                let item = datum.item.name();
+                let matching = if axis { matches!(item, "X" | "Y" | "Z") } else { matches!(item, "XY" | "XZ" | "YZ") };
+                if !matching {
+                    return Err("select a planar face, cylindrical axis, exact edge, sketch line, axis or plane".into());
+                }
+                let reference = if axis { json!({"type":"origin_axis","axis":item}) } else { json!({"type":"origin_plane","plane":item}) };
+                return Ok(json!({"reference":reference,"occurrence":occurrence}));
+            }
+            let origin = if axis { matches!(name.as_str(), "X" | "Y" | "Z") } else { matches!(name.as_str(), "XY" | "XZ" | "YZ") };
+            if origin {
+                let reference = if axis { json!({"type":"origin_axis","axis":name}) } else { json!({"type":"origin_plane","plane":name}) };
+                return Ok(json!({"reference":reference,"occurrence":0}));
+            }
+            let mut found = model.construct.iter().filter(|c| c.name == *name);
+            let construction = found.next().ok_or("alignment construction no longer exists")?;
+            if found.next().is_some() {
+                return Err("alignment construction name is ambiguous".into());
+            }
+            feature_ref(construction.feature, json!({"type":if axis { "construction" } else { "construction_plane" },"feature":construction.feature}))
+        }
+        _ => Err("select a planar face, cylindrical axis, exact edge, sketch line, axis or plane".into()),
+    }
+}
+
+fn alignment_params(s: &Session, f: &JointForm, inputs: &[SelInput]) -> Result<[Option<Value>; 2], String> {
+    let mut out = [None, None];
+    if f.as_built {
+        return Ok(out);
+    }
+    let base = f.alignment_base();
+    for (side, slot) in out.iter_mut().enumerate() {
+        let row = f.alignment_order.iter().position(|s| *s == side).ok_or("invalid alignment order")?;
+        let picked = sel_items(inputs, row + base).first();
+        *slot = match picked {
+            Some(sel) => Some(alignment_pick(s, sel, matches!(sel, Sel::Edge { .. }))?),
+            None => f.alignment[side].clone(),
+        };
+        if let Some(value) = slot {
+            value["reverse"] = json!(f.reverse_alignment[side]);
+        }
+    }
+    Ok(out)
+}
 
 /// The body a pick is on.
 pub(crate) fn body_of(sel: &Sel) -> Option<&str> {
@@ -1912,10 +3114,24 @@ pub(crate) fn body_of(sel: &Sel) -> Option<&str> {
 /// quiet, and no option seems to do anything (#1239). With it, the bodies Create Components from
 /// Bodies would part (none when that would not help). The usual case is every pick on one
 /// component: a STEP file with several parts often brings them as bodies of one component.
-fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Option<(String, Vec<String>)> {
+fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput], offset_draft: bool) -> Option<(String, Vec<String>)> {
     let Asm::Joint(f) = k else { return None };
-    let picks: Vec<&Sel> =
-        if f.as_built { sel_items(inputs, 0).iter().collect() } else { (0..2).filter_map(|i| sel_items(inputs, i).first()).collect() };
+    let picks: Vec<&Sel> = if f.as_built {
+        sel_items(inputs, 0).iter().collect()
+    } else {
+        (0..2)
+            .filter_map(|row| {
+                let start = f.side_start(row);
+                if f.between_faces[row] {
+                    // Require both faces before checking cross-component problems on this side.
+                    sel_items(inputs, start + 1).first()?;
+                    sel_items(inputs, start).first()
+                } else {
+                    sel_items(inputs, start).first()
+                }
+            })
+            .collect()
+    };
     if f.editing.is_some() || picks.len() < 2 {
         return None;
     }
@@ -1930,30 +3146,187 @@ fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Option<(String
     let doc = &app.session.doc;
     let occs: Vec<Option<u64>> =
         bodies.iter().map(|b| placement_of_body(&app.session, b).map(|path| solidcraft_engine::doc::joints::origin_anchor(doc, &path).0)).collect();
+    // As-built: one component picked whole is one side, and the second is still to come (#21842).
+    let whole =
+        f.as_built && f.whole_components.iter().any(|w| w.bodies.iter().all(|b| bodies.contains(b)) && bodies.iter().all(|b| w.bodies.contains(b)));
+    if whole {
+        return None;
+    }
     // Only every pick naming a body makes the one-component case a problem: a datum plane or axis
     // side names its placement's origin, not a body, so a datum of one part against a face of
     // another is still a two-part joint.
     if picks.iter().all(|p| body_of(p).is_some()) && occs.first().is_some_and(|first| first.is_some() && occs.iter().all(|o| o == first)) {
         return Some(match bodies.as_slice() {
-            [body] => (solidcraft_ui_text::format("joint.one_body", &[("body", body.as_str())]), Vec::new()),
-            _ => (solidcraft_ui_text::format("joint.one_component", &[("bodies", &bodies.join(", "))]), bodies),
+            [body] => (tr!("joint.one_body", body = body.as_str()), Vec::new()),
+            _ => (tr!("joint.one_component", bodies = &bodies.join(", ")), bodies),
         });
+    }
+    // Keep the structural pick warnings above. Do not evaluate draft offsets
+    // solely to draw a warning; OK still uses the ordinary command validation.
+    if offset_draft {
+        return None;
     }
     commands(app, k, inputs).err().map(|e| (e, Vec::new()))
 }
 
-/// The occurrences of picked bodies (deduplicated, in pick order).
-fn occurrences(s: &Session, items: &[Sel]) -> Vec<u64> {
+/// Both of a new joint's picked parts are grounded: what the dialog says, and the part its
+/// Unground button frees (the second pick).
+#[derive(Debug, PartialEq)]
+pub(crate) struct GroundedSides {
+    pub why: String,
+    pub occurrence: u64,
+    pub name: String,
+}
+
+/// The Joint dialog's note when both picks are on parts that can't move (#12867): grounded
+/// parts, or the root's own bodies, which never move. A joint between them moves neither. `None`
+/// while editing, before both sides are picked, or when either side is on a part that can move.
+pub(crate) fn grounded_sides(app: &SolveApp, f: &JointForm, inputs: &[SelInput]) -> Option<GroundedSides> {
+    if f.editing.is_some() {
+        return None;
+    }
+    let doc = &app.session.doc;
+    let mut occs: Vec<u64> = Vec::new();
+    if f.as_built {
+        // The components as OK counts them: a component picked whole is one.
+        occs = occurrences(&app.session, sel_items(inputs, 0), &f.whole_components);
+    } else {
+        for pick in (0..2).filter_map(|row| sel_items(inputs, f.side_start(row)).first()) {
+            let occ = side_occurrence(&app.session, pick)?;
+            if !occs.contains(&occ) {
+                occs.push(occ);
+            }
+        }
+    }
+    let [a, b] = occs.as_slice() else { return None };
+    let grounded = |o: u64| doc.occurrences.iter().find(|x| x.id == o && x.grounded);
+    let joint = if f.name.trim().is_empty() { default_joint_name(doc, f.joint_kind()) } else { f.name.trim().to_string() };
+    // The Unground button frees the second part, or the one that isn't the root.
+    let (why, free) = match (*a, *b) {
+        (0, o) | (o, 0) => {
+            let free = grounded(o)?;
+            (tr!("joint.moves_neither_root", joint = &joint, occurrence = &free.name), free)
+        }
+        (a, b) => {
+            let (oa, ob) = (grounded(a)?, grounded(b)?);
+            (tr!("joint.moves_neither", joint = &joint, a = &oa.name, b = &ob.name), ob)
+        }
+    };
+    Some(GroundedSides { why, occurrence: free.id, name: free.name.clone() })
+}
+
+/// The occurrence a joint side picked on `pick` holds (0: the root). A face, edge, vertex or body
+/// is held through the placement it was picked on; a component's plane or axis names its
+/// occurrence as the joint command does ([`snap_of`]). `None` for a pick no part owns here.
+fn side_occurrence(s: &Session, pick: &Sel) -> Option<u64> {
+    match pick {
+        Sel::Plane { .. } | Sel::Axis { .. } => snap_of(s, pick)?.param.get("occurrence")?.as_u64(),
+        _ => placement_of_body(s, body_of(pick)?).map(|path| solidcraft_engine::doc::joints::origin_anchor(&s.doc, &path).0),
+    }
+}
+
+/// The components picked whole in As-built and Rigid Group, the windows that count them so.
+fn whole_picks(k: &Asm) -> Option<&Vec<WholeComponent>> {
+    match k {
+        Asm::Joint(f) if f.as_built => Some(&f.whole_components),
+        Asm::RigidGroup { whole_components } => Some(whole_components),
+        _ => None,
+    }
+}
+
+/// As-built, Rigid Group: the component placed at `path` was picked whole, as these bodies. Kept
+/// while Components holds them all.
+pub(crate) fn picked_whole_component(d: &mut Dialog, path: &[u64], bodies: &[String]) {
+    let held = d.inputs.first().is_some_and(|i| bodies.iter().all(|b| i.items.contains(&Sel::Body { name: b.clone() })));
+    let whole_components = match &mut d.kind {
+        Kind::Assembly(Asm::Joint(f)) if f.as_built => &mut f.whole_components,
+        Kind::Assembly(Asm::RigidGroup { whole_components }) => whole_components,
+        _ => return,
+    };
+    let whole = WholeComponent { path: path.to_vec(), bodies: bodies.to_vec() };
+    if held && !bodies.is_empty() && !whole_components.contains(&whole) {
+        whole_components.push(whole);
+    }
+}
+
+/// As-built, Rigid Group: the row of a component inside one picked whole, or around one, adds that
+/// component as one of its own, where a second click on a row otherwise takes its bodies out again.
+pub(crate) fn row_adds_nested_whole(d: &Dialog, path: &[u64]) -> bool {
+    let Kind::Assembly(k) = &d.kind else { return false };
+    whole_picks(k)
+        .is_some_and(|whole| whole.iter().any(|w| path.starts_with(&w.path) || w.path.starts_with(path)) && !whole.iter().any(|w| w.path == path))
+}
+
+/// As-built without exactly two components in Components: they are still being picked, or one
+/// is to be taken out (OK takes exactly two).
+pub(crate) fn as_built_wants_components(s: &Session, d: &Dialog) -> bool {
+    matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if f.as_built && occurrences(s, sel_items(&d.inputs, 0), &f.whole_components).len() != 2)
+}
+
+/// The occurrences of picked bodies (deduplicated, in pick order). A body of a component picked
+/// whole counts as that component, also when a sub-component places it; where several whole picks
+/// hold it (a component and its sub-component), as each of them, in the order they were picked.
+fn occurrences(s: &Session, items: &[Sel], whole: &[WholeComponent]) -> Vec<u64> {
     let mut out = Vec::new();
     for x in items {
-        if let Sel::Body { name } = x
-            && let Some(o) = occurrence_of_body(s, name)
-            && !out.contains(&o)
-        {
-            out.push(o);
+        let Sel::Body { name } = x else { continue };
+        let mut held: Vec<u64> = whole.iter().filter(|w| w.bodies.contains(name)).filter_map(|w| w.path.last().copied()).collect();
+        if held.is_empty() {
+            held.extend(occurrence_of_body(s, name));
+        }
+        for o in held {
+            if !out.contains(&o) {
+                out.push(o);
+            }
         }
     }
     out
+}
+
+/// Pack successive picks from the same placement into one transfer. A world label for
+/// another placement needs both its definition name and the placement that was picked.
+fn new_component_moves(s: &Session, bodies: Vec<String>) -> Result<Vec<(String, Value)>, String> {
+    if bodies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let model = s.model.state();
+    let placements: HashMap<_, _> = if bodies.iter().any(|name| model.body(name).is_none()) {
+        s.doc
+            .body_frames_with_source(&model)
+            .into_iter()
+            .filter_map(|(world, source, _, path, _)| (world != source && !path.is_empty()).then_some((world, (source, path))))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut seen = HashSet::new();
+    let mut groups: Vec<(Option<Vec<u64>>, Vec<String>)> = Vec::new();
+    for picked in bodies {
+        let (body, path) = match placements.get(&picked) {
+            Some((name, path)) => (name.clone(), Some(path.clone())),
+            None => (picked, None),
+        };
+        if !seen.insert(body.clone()) {
+            return Err(tr!("ui.new_component_one_placement_per_body").into());
+        }
+        if let Some((from, names)) = groups.last_mut()
+            && *from == path
+        {
+            names.push(body);
+        } else {
+            groups.push((path, vec![body]));
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(path, names)| {
+            let mut params = json!({ "bodies": names, "component": s.doc.next_id.max(1) });
+            if let Some(path) = path {
+                params["from_path"] = json!(path);
+            }
+            ("component.move_bodies".into(), params)
+        })
+        .collect())
 }
 
 /// The commands the dialog's OK runs.
@@ -1970,47 +3343,98 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         Asm::FromBodies => {
             let bodies = sel_items(inputs, 0).body_names();
             if bodies.is_empty() {
-                return Err(solidcraft_ui_text::tr("ui.components_from_bodies_required").into());
+                return Err(tr!("ui.components_from_bodies_required").into());
             }
             cmd("component.from_bodies", json!({ "bodies": bodies }))
         }
         Asm::NewComponent { name, activate } => {
             let bodies: Vec<String> = sel_items(inputs, 0).body_names();
-            if bodies.is_empty() {
-                let mut p = json!({ "activate": activate });
-                if !name.trim().is_empty() {
-                    p["name"] = json!(name.trim());
-                }
-                cmd("component.create", p)
-            } else {
-                cmd("component.from_bodies", json!({ "bodies": bodies }))
+            let mut p = json!({ "activate": activate });
+            if !name.trim().is_empty() {
+                p["name"] = json!(name.trim());
             }
+            let mut out = cmd("component.create", p);
+            // `run_new_component` sends the moves with the id the create returned (#21840).
+            out.extend(new_component_moves(s, bodies)?);
+            out
         }
         Asm::Joint(f) => {
+            let alignment = alignment_params(s, f, inputs)?;
             let kind = TYPES.get(f.kind).copied().unwrap_or("rigid");
             let jk = f.joint_kind();
             let custom_name = f.name.trim();
             let limits: Vec<Value> =
                 f.limits.iter().take(jk.dofs().len()).map(|(on, lo, hi)| if *on { json!([lo, hi]) } else { Value::Null }).collect();
             if let Some(id) = f.editing {
-                let mut p = json!({"joint": id, "type": kind, "flip": f.flip, "offset": f.offset[2]});
-                if f.lateral_offsets(&app.session.doc) {
-                    p["offset_x"] = json!(eval(&f.offset[0], ValueKind::Length)?);
-                    p["offset_y"] = json!(eval(&f.offset[1], ValueKind::Length)?);
-                }
+                let mut p = json!({"joint": id, "type": kind});
+                let xy = if f.keep_in_place {
+                    p["keep_in_place"] = json!(true);
+                    None
+                } else {
+                    p["flip"] = json!(f.flip);
+                    p["offset"] = json!(f.offset[2]);
+                    let lateral = f.lateral_offsets(&app.session.doc);
+                    let xy = if lateral { Some([eval(&f.offset[0], ValueKind::Length)?, eval(&f.offset[1], ValueKind::Length)?]) } else { None };
+                    if lateral && f.offset_shown.is_none() {
+                        // Side A's frame wasn't found when the dialog opened: the offsets show as kept.
+                        p["offset_x"] = if f.offset[0].trim().is_empty() { json!(0.0) } else { json!(f.offset[0]) };
+                        p["offset_y"] = if f.offset[1].trim().is_empty() { json!(0.0) } else { json!(f.offset[1]) };
+                    }
+                    // The angle only when the user changed it: a side moved without it turns B as joint.create would.
+                    if f.angle != f.angle_shown {
+                        p["angle"] = json!(f.angle);
+                    }
+                    xy
+                };
                 if !custom_name.is_empty() {
                     p["name"] = json!(custom_name);
                 }
-                // The angle only when the user changed it: a side moved without it turns B as joint.create would.
-                if f.angle != f.angle_shown {
-                    p["angle"] = json!(f.angle);
-                }
                 // A side picked again moves the joint's attachment there; one left as it was keeps its origin.
                 for (i, key) in ["a", "b"].into_iter().enumerate() {
-                    let picked = sel_items(inputs, i).first();
-                    if picked != f.sides[i].as_ref() {
-                        let what = if i == 0 { "component 1's joint origin" } else { "component 2's joint origin" };
-                        p[key] = snap(i, what)?.param;
+                    let start = f.side_start(i);
+                    if f.between_faces[i] {
+                        let unchanged = f.between_sides[i]
+                            .as_ref()
+                            .is_some_and(|saved| (0..3).all(|k| inputs.get(start + k).and_then(|inp| inp.items.first()) == saved[k].as_ref()));
+                        if !unchanged {
+                            p[key] = between_faces_param(app, inputs, start)?;
+                        }
+                    } else {
+                        let picked = sel_items(inputs, start).first();
+                        if f.between_sides[i].is_some() || picked != f.sides[i].as_ref() {
+                            let what = if i == 0 { "component 1's joint origin" } else { "component 2's joint origin" };
+                            p[key] = snap(start, what)?.param;
+                        }
+                    }
+                }
+                let old = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or("joint no longer exists")?;
+                for (i, (key, origin)) in [("a_alignment", &old.a), ("b_alignment", &old.b)].into_iter().enumerate() {
+                    if alignment[i].is_some()
+                        || matches!(
+                            &origin.snap,
+                            Snap::FaceCenter { x: Some(XRef::Planar { .. } | XRef::Reference { .. }), .. }
+                                | Snap::CircleCenter { x: Some(XRef::Planar { .. } | XRef::Reference { .. }), .. }
+                                | Snap::Plane { x: Some(XRef::Planar { .. } | XRef::Reference { .. }), .. }
+                                | Snap::Axis { x: Some(XRef::Planar { .. } | XRef::Reference { .. }), .. }
+                                | Snap::SketchPoint { x: Some(XRef::Planar { .. } | XRef::Reference { .. }), .. }
+                        )
+                    {
+                        p[key] = alignment[i].clone().unwrap_or(Value::Null);
+                    }
+                }
+                if !f.keep_in_place
+                    && let (Some([x, y]), Some(shown)) = (xy, &f.offset_shown)
+                {
+                    // Offset X and Y go along world axes; the joint keeps them along A's frame
+                    // (#23822). Left as shown on a joint that turns no other way, they aren't sent,
+                    // so the joint keeps its own offsets and their expressions exactly.
+                    let turns = ["a", "b", "angle", "a_alignment", "b_alignment"].iter().any(|k| p.get(k).is_some())
+                        || f.flip != old.flip
+                        || f.joint_kind() != old.kind;
+                    if turns || [&f.offset[0], &f.offset[1]] != [&shown[0], &shown[1]] {
+                        let m = offset_map(&solved_a_frame(s, "joint.edit", &p, Some(id))?, 1.0)?;
+                        let [ox, oy] = frame_offsets(&m, [&f.offset[0], &f.offset[1]], [x, y]);
+                        (p["offset_x"], p["offset_y"]) = (ox, oy);
                     }
                 }
                 let mut out = cmd("joint.edit", p);
@@ -2021,10 +3445,25 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     };
                     out.push(("joint.limits".into(), p));
                 }
+                let saved = app.session.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.dynamics.as_slice()).unwrap_or_default();
+                for (i, row) in f.dynamics.iter().enumerate().take(jk.dofs().len()) {
+                    if row.iter().all(|x| x.trim().is_empty()) && !saved.get(i).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    let mut p = json!({"joint": id, "index": i});
+                    for (key, text) in ["effort", "velocity", "damping", "friction"].into_iter().zip(row) {
+                        if !text.trim().is_empty() {
+                            let x = text.trim().parse::<f64>().ok().filter(|x| x.is_finite());
+                            let x = x.ok_or_else(|| format!("{}: {text}", solidcraft_ui_text::tr_label("Not a number")))?;
+                            p[key] = json!(x);
+                        }
+                    }
+                    out.push(("joint.dynamics".into(), p));
+                }
                 return Ok(out);
             }
             if f.as_built {
-                let occs = occurrences(s, sel_items(inputs, 0));
+                let occs = occurrences(s, sel_items(inputs, 0), &f.whole_components);
                 if occs.len() != 2 {
                     return Err("select two components".into());
                 }
@@ -2037,55 +3476,88 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                 }
                 return Ok(cmd("joint.as_built", p));
             }
-            let (a, b) = (snap(0, "component 1's joint origin")?, snap(1, "component 2's joint origin")?);
+            let side_snap = |row: usize, what: &str| -> Result<SnapPt, String> {
+                let start = f.side_start(row);
+                if f.between_faces[row] {
+                    let param = between_faces_param(app, inputs, start)?;
+                    Ok(between_faces_snap_pt(app, &param).unwrap_or(SnapPt { at: Vec3::ZERO, z: Vec3::Z, kind: SnapKind::FaceCenter, param }))
+                } else {
+                    snap(start, what)
+                }
+            };
+            let (a, b) = (side_snap(f.primary_order[0], "component 1's joint origin")?, side_snap(f.primary_order[1], "component 2's joint origin")?);
             let placed = |x: &SnapPt| (x.param.get("occurrence").cloned(), x.param.get("path").cloned());
             if a.param.get("occurrence").is_some() && placed(&a) == placed(&b) {
                 return Err("the two origins are on the same component".into());
             }
             let (x, y) = (eval(&f.offset[0], ValueKind::Length)?, eval(&f.offset[1], ValueKind::Length)?);
-            let a_param = if x.abs() > 1e-12 || y.abs() > 1e-12 { offset_frame(&a) } else { a.param };
+            if (x.abs() > 1e-12 || y.abs() > 1e-12) && alignment.iter().any(Option::is_some) {
+                return Err("Secondary alignment needs Offset X and Offset Y to be zero".into());
+            }
             // Picked origins mate by default (the engine's default: B's z opposite A's, faces
             // meet face to face, a pin goes into its hole); the dialog's Flip is the command's
-            // `flip`, which turns B the other way.
-            let mut p = json!({"type": kind, "a": a_param, "b": b.param, "flip": f.flip,
-                "offset_x": x, "offset_y": y, "offset": f.offset[2], "angle": f.angle, "limits": limits});
+            // `flip`, which turns B the other way. Component 1's origin stays on what was picked,
+            // so it follows that face or edge.
+            let mut p = json!({"type": kind, "a": a.param, "b": b.param, "flip": f.flip,
+                "offset_x": 0.0, "offset_y": 0.0, "offset": f.offset[2], "angle": f.angle, "limits": limits});
             if !custom_name.is_empty() {
                 p["name"] = json!(custom_name);
             }
+            for (i, key) in ["a_alignment", "b_alignment"].into_iter().enumerate() {
+                if let Some(value) = &alignment[i] {
+                    p[key] = value.clone();
+                }
+            }
+            if !plain_zero(&f.offset[0]) || !plain_zero(&f.offset[1]) {
+                // Offset X and Y go along world axes; the joint keeps them along A's frame (#23822).
+                let sign = if f.primary_order[0] == 0 { 1.0 } else { -1.0 };
+                let m = offset_map(&solved_a_frame(s, "joint.create", &p, None)?, sign)?;
+                let [ox, oy] = frame_offsets(&m, [&f.offset[0], &f.offset[1]], [x, y]);
+                (p["offset_x"], p["offset_y"]) = (ox, oy);
+            }
             cmd("joint.create", p)
         }
-        Asm::JointOrigin { name, .. } => {
-            let mut p = snap(0, "a snap")?.param;
+        Asm::JointOrigin { name, frame, between_faces, .. } => {
+            let mut p = if *between_faces { between_faces_param(app, inputs, 0)? } else { snap(0, "a snap")?.param };
             if !name.trim().is_empty() {
                 p["name"] = json!(name.trim());
             }
+            if *frame {
+                p["export_frame"] = json!(true);
+            }
             cmd("joint.origin", p)
         }
-        Asm::RigidGroup => {
+        Asm::RigidGroup { whole_components } => {
             let items = sel_items(inputs, 0);
-            let occs = occurrences(s, items);
+            let occs = occurrences(s, items, whole_components);
             if occs.len() < 2 {
-                if occs.len() == 1 && items.len() > 1 && items.iter().all(|x| matches!(x, Sel::Body { .. })) {
-                    return Err(solidcraft_ui_text::format(
+                // A component picked whole is one component, not bodies to separate.
+                if occs.len() == 1 && whole_components.is_empty() && items.len() > 1 && items.iter().all(|x| matches!(x, Sel::Body { .. })) {
+                    return Err(tr!(
                         "joint.rigid_group_one_component",
-                        &[("count", &items.len().to_string()), ("command", solidcraft_ui_text::tr("cmd.component_from_bodies"))],
+                        count = &items.len().to_string(),
+                        command = solidcraft_ui_text::tr_by_id("cmd.component_from_bodies")
                     ));
                 }
-                return Err(solidcraft_ui_text::tr("joint.rigid_group_select_components").into());
+                return Err(tr!("joint.rigid_group_select_components").into());
             }
             cmd("joint.rigid_group", json!({ "occurrences": occs }))
         }
         Asm::Drive { joint, values, .. } => {
-            let j = s.doc.assembly.joints.get(*joint).ok_or("no joint that moves yet")?;
-            // A rigid joint has nothing to drive: the dialog says why and offers Edit Joint (#6981).
-            if j.kind == JointKind::Rigid {
-                return Err(solidcraft_ui_text::format("drive.rigid", &[("joint", &j.name)]));
+            let list = drivable(s);
+            let j = s.doc.assembly.joints.get(*joint).ok_or_else(|| drive_empty_message(s).to_string())?;
+            // A rigid, suppressed, or 0-DOF joint has nothing to drive: the dialog says why (#6981).
+            if !list.contains(joint) {
+                return Err(drive_blocked_message(j));
             }
             cmd("joint.drive", json!({"joint": j.id, "values": values}))
         }
-        Asm::MotionLink { a, b, ia, ib, ratio, offset, editing } => {
+        Asm::MotionLink { a, b, ia, ib, ratio, offset, editing, .. } => {
             let js = &s.doc.assembly.joints;
             let (Some(ja), Some(jb)) = (js.get(*a), js.get(*b)) else { return Err("needs two joints".into()) };
+            if ja.id == jb.id {
+                return Err("link two different joints".into());
+            }
             // The offset as typed: the engine reads it in Joint 2's units (deg or mm), and the
             // ratio in Joint 2's units per Joint 1's.
             let ratio = eval(ratio, ValueKind::Unitless)?;
@@ -2179,8 +3651,10 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
             c == "joint.drive" && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() || r["unconnected"].is_string())
         })
         .map(|(_, r)| r.clone());
-    // A constraint's reply: how free its part is with the constraint the preview shows.
-    let placed = cmds.iter().zip(&preview.replies).find(|((c, _), _)| c.starts_with("assembly.constraint.")).map(|(_, r)| r.clone());
+    // Keep the placement report for Constrain's freedom line. Its round-part Center mode
+    // creates a line-on-plane joint rather than a planar constraint.
+    let placed =
+        cmds.iter().zip(&preview.replies).find(|((c, _), _)| c.starts_with("assembly.constraint.") || c == "joint.create").map(|(_, r)| r.clone());
     let plugin_view = cmds.iter().zip(&preview.replies).rev().find(|((c, _), _)| c == "plugin.run").and_then(|(_, reply)| reply.get("view")).cloned();
     let before = preview.before.clone();
     let shown_after: Vec<_> = preview.after.sketches.iter().filter(|sketch| preview.shown_sketches.contains(&sketch.feature)).cloned().collect();
@@ -2195,7 +3669,35 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     } else {
         colors
     };
-    Some(build_world_preview(preview, colors).map(|mut built| {
+    let joint_motion = cmds.iter().all(|(id, _)| id.starts_with("joint."));
+    Some(build_world_scene(&preview, colors, joint_motion).map(|mut built| {
+        if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
+            let raw = s.model.state();
+            let before_frames = s.doc.body_frames_with_source(&raw);
+            let mut to_document = std::collections::HashMap::new();
+            for (name, _, _, _, frame) in preview.doc.body_frames_with_source(&raw) {
+                if let Some((_, _, _, _, before)) = before_frames.iter().find(|(old, ..)| old == &name)
+                    && let Ok(inverse) = solidcraft_kernel::affine::inverse(&frame)
+                    && let Ok(mapping) = solidcraft_kernel::affine::then(&inverse, before)
+                {
+                    to_document.insert(name, mapping);
+                }
+            }
+            let fixed_occurrences = cmds
+                .iter()
+                .zip(&preview.replies)
+                .find(|((id, _), _)| matches!(id.as_str(), "joint.create" | "joint.edit"))
+                .and_then(|(_, reply)| reply["fixed"].as_array())
+                .map(|items| items.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
+            built.interaction = Some(crate::preview::JointInteraction {
+                source_revision: s.revision,
+                fixed_occurrences,
+                document: preview.doc.clone(),
+                state: preview.after.clone(),
+                to_document,
+            });
+        }
         built.stopped = stopped;
         built.placed = placed;
         built.plugin_view = plugin_view;
@@ -2215,8 +3717,14 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
 
 /// Draw a placed model before and after an assembly edit using the common preview scene.
 pub(crate) fn build_world_preview(preview: solidcraft_engine::Preview, colors: Colors) -> Result<Built, String> {
-    let (before, after) = (preview.before, preview.after);
-    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::preview::build(&before, &after, colors)));
+    build_world_scene(&preview, colors, false)
+}
+
+fn build_world_scene(preview: &solidcraft_engine::Preview, colors: Colors, joint_motion: bool) -> Result<Built, String> {
+    let (before, after) = (&preview.before, &preview.after);
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if joint_motion { crate::preview::build_motion(before, after, colors) } else { crate::preview::build(before, after, colors) }
+    }));
     match built {
         Ok(mut b) => {
             if !colors.ghost {
@@ -2224,7 +3732,7 @@ pub(crate) fn build_world_preview(preview: solidcraft_engine::Preview, colors: C
             }
             b.bounds = after.bodies.iter().fold(Aabb3::EMPTY, |acc, x| acc.union(&x.mesh().bounds()));
             // The joints the preview posed: what a reader of the pose sees the preview show.
-            b.joints = preview.joints;
+            b.joints = preview.joints.clone();
             Ok(b)
         }
         Err(_) => Err("the preview failed".into()),
@@ -2236,7 +3744,7 @@ pub(crate) fn build_world_preview(preview: solidcraft_engine::Preview, colors: C
 /// joined to nothing grounded moves nothing, and says which part that is.
 pub fn drive_stop(reply: &Value) -> Option<String> {
     if let Some(part) = reply.get("unconnected").and_then(Value::as_str) {
-        return Some(solidcraft_ui_text::format("drive.unconnected", &[("part", part)]));
+        return Some(tr!("drive.unconnected", part = part));
     }
     // The values come as joint.list gives them: degrees and millimetres.
     let at: Vec<String> = reply
@@ -2250,16 +3758,37 @@ pub fn drive_stop(reply: &Value) -> Option<String> {
     let at = at.join(", ");
     let name = |v: &Value| v.as_str().unwrap_or_default().to_string();
     if let Some(l) = reply.get("stopped_by_loop").filter(|v| v.is_object()) {
-        return Some(solidcraft_ui_text::format("drive.stopped_by_loop", &[("value", &at), ("joint", &name(&l["joint"]))]));
+        return Some(tr!("drive.stopped_by_loop", value = &at, joint = &name(&l["joint"])));
     }
     let c = reply.get("stopped_by_contact").filter(|v| v.is_object())?;
-    Some(solidcraft_ui_text::format("drive.stopped_by_contact", &[("value", &at), ("a", &name(&c["a"])), ("b", &name(&c["b"]))]))
+    Some(tr!("drive.stopped_by_contact", value = &at, a = &name(&c["a"]), b = &name(&c["b"])))
 }
 
 // ---- overlay ----
 
 /// Snap glyphs under the cursor and at the picked origins; the overlap of an interference.
 pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    // Offset X and Y go along side A's solved plane (Perpendicular and Angle joints turn it away
+    // from Component 2's); the arrows show the same axes.
+    let a_normal = matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if !f.as_built).then(|| solved_a_normal(app, d)).flatten();
+    let aligning = alignment_side(&d.kind, d.active).is_some();
+    let center = matches!(&d.kind, Kind::Assembly(Asm::Constrain(f)) if f.center);
+    let between_origin = matches!(&d.kind, Kind::Assembly(Asm::JointOrigin { between_faces: true, .. }));
+    let joint_between = match &d.kind {
+        Kind::Assembly(Asm::Joint(f)) => f.between_faces,
+        _ => [false, false],
+    };
+    let planar_pair = center || between_origin || joint_between.iter().any(|b| *b);
+    let accepting = d.inputs.get(d.active).is_some_and(|i| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES) || aligning;
+    let under = app.viewport.hover.as_ref().and_then(|h| d.candidate(&app.session, h)).filter(|_| accepting);
+    let center_frame = under
+        .as_ref()
+        .filter(|sel| {
+            matches!(sel, Sel::Edge { .. })
+                && alignment_pick(&app.session, sel, true).is_ok_and(|reference| reference["reference"]["type"] == "circle_center")
+        })
+        .and_then(|_| alignment_side(&d.kind, d.active))
+        .and_then(|side| primary_alignment_frame(&app.session, d, side));
     let t = Tokens::get();
     let Kind::Assembly(k) = &mut d.kind else { return };
     if let Asm::Interference { overlaps, .. } = k {
@@ -2294,8 +3823,30 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     if let Asm::Trace(f) = k {
         trace::overlay(painter, proj, f);
     }
-    // A joint and a constraint name their two picks; a joint origin and a trace have one.
-    let two = matches!(k, Asm::Joint(_) | Asm::Constrain(_));
+    // A joint and an ordinary constraint name their two picks. In Center or Between Two Faces,
+    // a side's wall picks share a colour, and the resolved midplane origin is shown once both
+    // faces are picked.
+    let two = !planar_pair && matches!(k, Asm::Joint(_) | Asm::Constrain(_));
+    let offsets_shown = matches!(k, Asm::Joint(f) if !f.as_built && f.between_faces == [false, false] && f.lateral_offsets(&app.session.doc));
+    let side_0_end = match k {
+        Asm::Joint(f) => f.side_len(0),
+        _ if center => 2,
+        _ => 1,
+    };
+    let midplane_glyphs: Vec<(SnapPt, Color32)> = match k {
+        Asm::JointOrigin { between_faces: true, .. } => {
+            between_faces_param(app, &d.inputs, 0).ok().and_then(|p| between_faces_snap_pt(app, &p)).map(|s| vec![(s, t.accent)]).unwrap_or_default()
+        }
+        Asm::Joint(f) => (0..2)
+            .filter(|row| f.between_faces[*row])
+            .filter_map(|row| {
+                let p = between_faces_param(app, &d.inputs, f.side_start(row)).ok()?;
+                let s = between_faces_snap_pt(app, &p)?;
+                Some((s, if row == 0 { t.accent } else { t.warning }))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let hover = match k {
         Asm::Joint(f) => Some(&mut f.hover),
         Asm::JointOrigin { hover, .. } => Some(hover),
@@ -2309,21 +3860,33 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         .inputs
         .iter()
         .enumerate()
-        .filter(|(_, i)| i.accept == SNAPS)
-        .filter_map(|(n, i)| i.items.first().and_then(|x| snap_in(app, i, x)).map(|s| (s, if n == 0 { t.accent } else { t.warning })))
+        .filter(|(_, i)| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES)
+        .filter_map(|(n, i)| {
+            let color = if between_origin || n < side_0_end { t.accent } else { t.warning };
+            i.items.first().and_then(|x| snap_in(app, i, x).map(|snap| (placed_snap(app, x, snap), color)))
+        })
         .collect();
     for (n, (s, c)) in picked.iter().enumerate() {
         let tag = format!("Component {}", n + 1);
         glyph(painter, proj, s, *c, app.cam.half_height(), two.then_some(tag.as_str()));
     }
+    if offsets_shown
+        && let [_, (component_2, _)] = picked.as_slice()
+        && let Some(axes) = offset_axes(a_normal.unwrap_or(component_2.z))
+    {
+        offset_arrows(painter, proj, component_2.at, axes, app.cam.half_height());
+    }
+    for (s, c) in &midplane_glyphs {
+        glyph(painter, proj, s, *c, app.cam.half_height(), None);
+    }
     // The snap under the cursor (found again only when the hovered item changes).
-    let accepting = d.inputs.get(d.active).is_some_and(|i| i.accept == SNAPS);
-    let under = app.viewport.hover.as_ref().and_then(crate::viewport::hit_sel).filter(|_| accepting).map(|s| woken_pick(app, accepting, s));
+
     match under {
         Some(sel) => {
-            let fresh = !matches!(hover, Some((s, _)) if *s == sel);
+            let fresh = aligning || app.preview.interaction.is_some() || !matches!(hover, Some((s, _)) if *s == sel);
             if fresh {
-                *hover = Some((sel.clone(), snap_hovered(app, &sel)));
+                let snap = if aligning { alignment_marker(app, &sel, center_frame) } else { snap_hovered(app, &sel) };
+                *hover = Some((sel.clone(), snap));
             }
             if let Some((_, Some(s))) = hover.as_ref() {
                 glyph(painter, proj, s, t.hover_profile_edge, app.cam.half_height(), Some(snap_tag(s)));
@@ -2333,13 +3896,104 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     }
 }
 
-/// A snap: the plane square to its z as a disc about the point, its kind's marker at the point and
-/// the z axis as an arrow.
+/// Convert a raw viewport hover to the pose used by persisted primary picks.
+fn authored_hover(app: &SolveApp, sel: &Sel) -> Sel {
+    let mut authored = sel.clone();
+    if app.preview.active
+        && !app.preview.rolled_back
+        && let Some(interaction) = &app.preview.interaction
+    {
+        match &mut authored {
+            Sel::Face { body, point, .. } | Sel::Edge { body, point, .. } | Sel::Vertex { body, point } => {
+                if let Some(frame) = interaction.to_document.get(body) {
+                    *point = solidcraft_engine::doc::apply_point(frame, *point);
+                }
+            }
+            _ => {}
+        }
+    }
+    authored
+}
+
+fn alignment_marker(app: &SolveApp, sel: &Sel, center_frame: Option<(Vec3, Vec3)>) -> Option<SnapPt> {
+    let authored = authored_hover(app, sel);
+    let mut snap = snap_of(&app.session, &authored).or_else(|| {
+        let Sel::ExternalSketchCurve { sketch, id } = &authored else { return None };
+        let state = app.session.model.state();
+        let ss = state.sketch(*sketch)?;
+        let curve = ss.sketch.curves.get(ss.sketch.curve_index(id)?)?;
+        let solidcraft_engine::sketch::CurveKind::Line { a, b } = curve.kind else { return None };
+        let (a, b) = (ss.plane.to_world(ss.sketch.point(a)?), ss.plane.to_world(ss.sketch.point(b)?));
+        let occurrence = feature_occurrence(&app.session, *sketch)?;
+        let frame = solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, occurrence);
+        Some(SnapPt {
+            at: solidcraft_engine::doc::apply_point(&frame, (a + b) * 0.5),
+            z: solidcraft_engine::doc::apply_vector(&frame, b - a).normalized()?,
+            kind: SnapKind::EdgeMid,
+            param: json!({}),
+        })
+    })?;
+    if let Some((origin, z)) = center_frame
+        && let Some(frame) = solidcraft_engine::doc::joints::frame_of(origin, z, Some(snap.at - origin))
+    {
+        snap.z = Vec3::new(frame[0][0], frame[0][1], frame[0][2]);
+    }
+    Some(placed_snap(app, &authored, snap))
+}
+
+fn placed_snap(app: &SolveApp, sel: &Sel, mut snap: SnapPt) -> SnapPt {
+    if app.preview.active
+        && !app.preview.rolled_back
+        && let Some(interaction) = &app.preview.interaction
+    {
+        let frame = body_of(sel)
+            .and_then(|body| interaction.to_document.get(body))
+            .and_then(|frame| solidcraft_kernel::affine::inverse(frame).ok())
+            .or_else(|| {
+                let occurrence = alignment_occurrence(&app.session, sel)?;
+                let before = solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, occurrence);
+                let after = solidcraft_engine::doc::joints::occurrence_world(&interaction.document, occurrence);
+                let inverse = solidcraft_kernel::affine::inverse(&before).ok()?;
+                solidcraft_kernel::affine::then(&inverse, &after).ok()
+            });
+        if let Some(frame) = frame {
+            snap.at = solidcraft_engine::doc::apply_point(&frame, snap.at);
+            snap.z = solidcraft_engine::doc::apply_vector(&frame, snap.z);
+        }
+    }
+    snap
+}
+
+/// A snap: its kind's marker at the point and the z axis as an arrow.
 fn glyph(painter: &egui::Painter, proj: &Proj, s: &SnapPt, col: Color32, half_height: f64, tag: Option<&str>) {
     let Some(c) = proj.to_screen(s.at) else { return };
     let len = half_height * 2.0 * 0.06;
     plane_disc(painter, proj, s.at, s.z, len * 0.5, col);
     crate::icons::markers::snap(painter, c, proj.to_screen(s.at + s.z * len), s.kind, col, tag);
+}
+
+/// Side A's solved normal for the joint the dialog would make or edit (as OK sends it, without
+/// lateral offsets); `None` while its picks make none.
+fn solved_a_normal(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
+    let (cmd, p) = crate::dialogs::apply_commands(app, d).ok()?.into_iter().next()?;
+    if cmd != "joint.create" && cmd != "joint.edit" {
+        return None;
+    }
+    let a = solved_a_frame(&app.session, &cmd, &p, p.get("joint").and_then(Value::as_u64)).ok()?;
+    Some(Vec3::new(a[2][0], a[2][1], a[2][2]))
+}
+
+/// Which way Offset X and Offset Y move Component 1: arrows in the X and Y axis colours along
+/// `axes` from Component 2's origin `at` (#23822).
+fn offset_arrows(painter: &egui::Painter, proj: &Proj, at: Vec3, axes: [Vec3; 2], half_height: f64) {
+    let t = Tokens::get();
+    let Some(from) = proj.to_screen(at) else { return };
+    let len = half_height * 2.0 * 0.06 * 1.5;
+    for (dir, col) in axes.into_iter().zip([t.axis_x, t.axis_y]) {
+        let Some(to) = proj.to_screen(at + dir * len) else { continue };
+        painter.arrow(from, to - from, Stroke::new(3.5, t.icons.marker_halo));
+        painter.arrow(from, to - from, Stroke::new(1.5, col));
+    }
 }
 
 /// The plane a joint origin's z stands square to, as a circle of radius `r` about its point, so
@@ -2375,32 +4029,52 @@ pub(crate) fn snap_name(k: SnapKind) -> &'static str {
 
 // ---- timeline and browser ----
 
+/// How a joint row shows a joint: its icon and tooltip. A constraint shows its rule's own icon and
+/// "Mate constraint" (the rule, not the joint kind it is kept as); any other joint, its kind.
+pub(crate) fn joint_look(kind: JointKind, constraint: Option<Constraint>) -> (&'static str, String) {
+    match constraint {
+        Some(c) => (crate::dialogs_constrain::rule_icon(c), tr!("constrain.row_tip", rule = crate::dialogs_constrain::label(c))),
+        None => ("joint", format!("{kind:?} joint")),
+    }
+}
+
+/// The dialog a joint row's double-click and its menu's Edit open: Constrain on a constraint (to
+/// change its rule), Edit Joint on any other joint.
+pub fn open_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
+    let tagged = app.session.doc.assembly.joints.iter().any(|j| j.id == id && j.constraint.is_some());
+    if tagged { crate::dialogs_constrain::edit_constraint(app, id) } else { edit_joint(app, id) }
+}
+
 /// A joint's menu (timeline and browser): Edit, Drive, Suppress, Delete.
-fn joint_menu(
+pub(crate) fn joint_menu_items(app: &SolveApp, (id, kind, suppressed): (u64, JointKind, bool)) -> Vec<crate::ui_kit::Item> {
+    use crate::ui_kit::Item;
+    let tagged = app.session.doc.assembly.joints.iter().any(|j| j.id == id && j.constraint.is_some());
+    let edit = if tagged { tr!("cmd.assembly_constraint_edit") } else { solidcraft_ui_text::tr_label("Edit Joint") };
+    let mut items = vec![Item::action("joint_menu.edit", edit, "edit")];
+    if kind != JointKind::Rigid {
+        items.push(Item::action("joint_menu.drive", solidcraft_ui_text::tr_label("Drive Joint"), "joint"));
+    }
+    items.extend([
+        Item::action("joint_menu.suppress", solidcraft_ui_text::tr_label(if suppressed { "Unsuppress" } else { "Suppress" }), "suppress"),
+        Item::sep(),
+        Item::action("joint_menu.delete", solidcraft_ui_text::tr_label("Delete"), "delete"),
+    ]);
+    items
+}
+
+pub(crate) fn run_joint_menu_item(
     app: &SolveApp,
-    ui: &mut egui::Ui,
-    (id, kind, suppressed): (u64, JointKind, bool),
+    picked: &crate::ui_kit::Item,
+    (id, suppressed): (u64, bool),
     open: &mut Option<Dialog>,
     run: &mut Option<(&'static str, Value)>,
 ) {
-    if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Edit Joint"), crate::ui_kit::Button::Normal).clicked() {
-        *open = edit_joint(app, id);
-        ui.close();
-    }
-    if kind != JointKind::Rigid && crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Drive Joint"), crate::ui_kit::Button::Normal).clicked() {
-        *open = drive_joint(app, id);
-        ui.close();
-    }
-    if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label(if suppressed { "Unsuppress" } else { "Suppress" }), crate::ui_kit::Button::Normal)
-        .clicked()
-    {
-        *run = Some(("joint.edit", json!({"joint": id, "suppressed": !suppressed})));
-        ui.close();
-    }
-    ui.separator();
-    if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Delete"), crate::ui_kit::Button::Normal).clicked() {
-        *run = Some(("selection.delete", json!({ "joints": [id] })));
-        ui.close();
+    match picked.id.as_str() {
+        "joint_menu.edit" => *open = open_joint(app, id),
+        "joint_menu.drive" => *open = drive_joint(app, id),
+        "joint_menu.suppress" => *run = Some(("joint.edit", json!({"joint": id, "suppressed": !suppressed}))),
+        "joint_menu.delete" => *run = Some(("selection.delete", json!({"joints": [id]}))),
+        _ => {}
     }
 }
 
@@ -2581,14 +4255,19 @@ pub(crate) fn joint_chips(app: &mut SolveApp, ui: &mut egui::Ui, p: &egui::Paint
         }
         let resp = resp.backing_on_hover_text(format!("{name}  ({kind:?} joint)\nDouble-click to edit · right-click for more"));
         if resp.double_clicked() {
-            open = edit_joint(app, id);
+            open = open_joint(app, id);
         } else if resp.clicked() {
             pick_joint(app, id, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
         if resp.secondary_clicked() && !app.tree.picked_joints.contains(&id) {
             pick_joint(app, id, false);
         }
-        crate::ui_kit::Menu::context(&resp, |ui| joint_menu(app, ui, (id, kind, suppressed), &mut open, &mut run));
+        if crate::ui_kit::Menu::context_active(&resp) {
+            let items = joint_menu_items(app, (id, kind, suppressed));
+            if let Some(picked) = crate::ui_kit::Menu::context_items(&resp, &items) {
+                run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+            }
+        }
         x += 32.0;
     }
     if let Some((c, prm)) = run {
@@ -2672,14 +4351,19 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
         );
         let response = response.backing_on_hover_text(format!("{name}  ({kind:?} joint)\nDouble-click to edit · right-click for more"));
         if response.double_clicked() {
-            open = edit_joint(app, id);
+            open = open_joint(app, id);
         } else if response.clicked() {
             pick_joint(app, id, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
         if response.secondary_clicked() && !app.tree.picked_joints.contains(&id) {
             pick_joint(app, id, false);
         }
-        crate::ui_kit::Menu::context(&response, |ui| joint_menu(app, ui, (id, kind, suppressed), &mut open, &mut run));
+        if crate::ui_kit::Menu::context_active(&response) {
+            let items = joint_menu_items(app, (id, kind, suppressed));
+            if let Some(picked) = crate::ui_kit::Menu::context_items(&response, &items) {
+                run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+            }
+        }
     }
     if let Some((command, params)) = run {
         if command == "selection.delete" {
@@ -2698,8 +4382,8 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
 /// edits, drives, suppresses or deletes). Returns the joint whose row is under the pointer.
 pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, depth: usize) -> Option<u64> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
-    let mut joints: Vec<(u64, String, JointKind, bool)> =
-        app.session.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone(), j.kind, j.suppressed)).collect();
+    let mut joints: Vec<(u64, String, JointKind, bool, Option<Constraint>)> =
+        app.session.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone(), j.kind, j.suppressed, j.constraint)).collect();
     app.tree.picked_joints.retain(|p| joints.iter().any(|j| j.0 == *p));
     // A search keeps the joints that match (the folder's eye stays the folder's own).
     let searching = app.tree.search.on();
@@ -2739,18 +4423,19 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     }
     let mut dialog: Option<Dialog> = None;
     let mut hovered = None;
-    for (id, name, kind, suppressed) in joints {
+    for (id, name, kind, suppressed, constraint) in joints {
         let visible = app.session.joint_visible(id);
         let selected = app.tree.picked_joints.contains(&id);
         let joint_key = format!("joint:{id}");
         let emphasis = app.tree.search.hits().and_then(|h| h.span(&name));
+        let (icon, tip) = joint_look(kind, constraint);
         let r = node_row(
             rows,
             Spec { key: &joint_key, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
-                icon: "joint",
+                icon,
                 label: &name,
                 name: true,
                 rename: true,
@@ -2761,7 +4446,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             },
         );
         if let Some(resp) = &r.resp {
-            resp.clone().backing_on_hover_text(format!("{kind:?} joint"));
+            resp.clone().backing_on_hover_text(tip);
         }
         if r.hovered {
             hovered = Some(id);
@@ -2775,7 +4460,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
         } else if r.double {
-            dialog = edit_joint(app, id);
+            dialog = open_joint(app, id);
         }
         crate::browser::inline_rename(app, rows.ui(), r.name_at(), &name);
         // The same menus as the rest of the browser.
@@ -2873,15 +4558,15 @@ fn link_tip(s: &Session, l: &solidcraft_engine::doc::joints::MotionLink) -> Opti
         }
     }
     if !min.is_finite() || !max.is_finite() {
-        return Some(solidcraft_ui_text::tr("browser.link.no_profile").to_string());
+        return Some(tr!("browser.link.no_profile").to_string());
     }
     let (min, max) = (show(min), show(max));
     Some(format!(
         "{} {}…{} {unit} ({} {})",
-        solidcraft_ui_text::tr("browser.link.lift"),
+        tr!("browser.link.lift"),
         crate::dialogs_coupling::trim(min),
         crate::dialogs_coupling::trim(max),
-        solidcraft_ui_text::tr("browser.link.rise"),
+        tr!("browser.link.rise"),
         crate::dialogs_coupling::trim(max - min)
     ))
 }
@@ -2975,13 +4660,14 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
         let visible = app.session.joint_visible(id);
         let selected = app.tree.picked_joints.contains(&id);
         let joint_key = format!("{key}/joint:{id}");
+        let (icon, tip) = joint_look(j.kind, j.constraint);
         let r = node_row(
             rows,
             Spec { key: &joint_key, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
-                icon: "joint",
+                icon,
                 label: &j.name,
                 secondary: &j.other,
                 name: true,
@@ -2994,7 +4680,7 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
             hovered = Some(id);
         }
         if let Some(resp) = &r.resp {
-            resp.clone().backing_on_hover_text(format!("{:?} joint", j.kind));
+            resp.clone().backing_on_hover_text(tip);
         }
         if r.eye {
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
@@ -3002,7 +4688,7 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
             pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
         if r.double {
-            dialog = edit_joint(app, id);
+            dialog = open_joint(app, id);
         }
         if let Some(at) = r.secondary {
             if !app.tree.picked_joints.contains(&id) {
@@ -3024,6 +4710,8 @@ pub(crate) struct PlacementJoint {
     pub id: u64,
     pub name: String,
     pub kind: JointKind,
+    /// The rule it was made as, for a constraint.
+    pub constraint: Option<Constraint>,
     pub suppressed: bool,
     /// The name of the placement the joint joins this one to (empty when there is none).
     pub other: String,
@@ -3058,7 +4746,14 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> std::collect
     let name_of = |o: u64| names.get(&o).map(|n| (*n).to_string()).unwrap_or_default();
     let mut by: std::collections::HashMap<u64, Vec<PlacementJoint>> = std::collections::HashMap::new();
     for j in &doc.assembly.joints {
-        let joint = |other: u64| PlacementJoint { id: j.id, name: j.name.clone(), kind: j.kind, suppressed: j.suppressed, other: name_of(other) };
+        let joint = |other: u64| PlacementJoint {
+            id: j.id,
+            name: j.name.clone(),
+            kind: j.kind,
+            constraint: j.constraint,
+            suppressed: j.suppressed,
+            other: name_of(other),
+        };
         by.entry(j.a.occurrence).or_default().push(joint(j.b.occurrence));
         if j.b.occurrence != j.a.occurrence {
             by.entry(j.b.occurrence).or_default().push(joint(j.a.occurrence));
@@ -3070,47 +4765,6 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> std::collect
 #[cfg(test)]
 #[path = "dialogs_assembly_tests.rs"]
 mod tests;
-
-thread_local! {
-    /// Named joint origins in the world, for the design state they were found in.
-    static ORIGINS: std::cell::RefCell<Option<(String, Vec<(String, solidcraft_engine::doc::Mat)>)>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Where the view shows the occurrences moved from where the design has them (in their parents):
-/// moves not captured yet, and a joint drag's frame over them (#6325).
-fn shown_moves(s: &Session) -> std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat> {
-    let mut moves = s.pending_moves.clone();
-    moves.extend(s.drag_moves().iter().map(|(o, m)| (*o, *m)));
-    moves
-}
-
-/// Named joint origins in the world: on their occurrence's component, so they move with it
-/// (joint drives, free moves not captured yet, a joint drag's frame, Capture Position).
-pub fn origins_world(s: &Session) -> Vec<(String, solidcraft_engine::doc::Mat)> {
-    if s.doc.assembly.origins.is_empty() {
-        return Vec::new();
-    }
-    let moves = shown_moves(s);
-    let key = format!("{}:{:?}", s.revision, moves);
-    if let Some(v) = ORIGINS.with(|o| o.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
-        return v;
-    }
-    let doc: std::borrow::Cow<solidcraft_engine::doc::Document> = if moves.is_empty() {
-        std::borrow::Cow::Borrowed(&*s.doc)
-    } else {
-        let mut d = (*s.doc).clone();
-        for o in &mut d.occurrences {
-            if let Some(m) = moves.get(&o.id) {
-                o.transform = *m;
-            }
-        }
-        std::borrow::Cow::Owned(d)
-    };
-    let st = s.model.state();
-    let v: Vec<_> = doc.assembly.origins.iter().filter_map(|o| doc.origin_world(&st, &o.origin).ok().map(|m| (o.name.clone(), m))).collect();
-    ORIGINS.with(|o| *o.borrow_mut() = Some((key, v.clone())));
-    v
-}
 
 /// Is a named joint origin's triad drawn: its occurrence shown (with its parents), and the
 /// Joints folder shown in the design and on that placement. Hidden hardware keeps no triad.
@@ -3148,39 +4802,6 @@ pub fn origins(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
-thread_local! {
-    /// Joint frames in the world (joint id → A's frame), for the design state they were found in.
-    static JOINT_FRAMES: std::cell::RefCell<Option<(String, Vec<(u64, solidcraft_engine::doc::Mat)>)>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Each joint's frame in the world (where its glyph sits): the frame of its first origin, on
-/// its occurrence as placed (including moves not captured yet).
-pub fn joint_frames_world(s: &Session) -> Vec<(u64, solidcraft_engine::doc::Mat)> {
-    if s.doc.assembly.joints.is_empty() {
-        return Vec::new();
-    }
-    let moves = shown_moves(s);
-    let key = format!("{}:{:?}", s.revision, moves);
-    if let Some(v) = JOINT_FRAMES.with(|o| o.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
-        return v;
-    }
-    let doc: std::borrow::Cow<solidcraft_engine::doc::Document> = if moves.is_empty() {
-        std::borrow::Cow::Borrowed(&*s.doc)
-    } else {
-        let mut d = (*s.doc).clone();
-        for o in &mut d.occurrences {
-            if let Some(m) = moves.get(&o.id) {
-                o.transform = *m;
-            }
-        }
-        std::borrow::Cow::Owned(d)
-    };
-    let st = s.model.state();
-    let v: Vec<_> = doc.assembly.joints.iter().filter_map(|j| doc.origin_world(&st, &j.a).ok().map(|m| (j.id, j.offset_frame_a(m)))).collect();
-    JOINT_FRAMES.with(|o| *o.borrow_mut() = Some((key, v.clone())));
-    v
-}
-
 /// The joints whose glyph the viewport draws, and whether each is highlighted. A hidden joint
 /// isn't drawn (it still constrains and moves the parts), except while it is picked in the
 /// browser: then it shows highlighted until the pick goes away.
@@ -3188,11 +4809,13 @@ pub fn drawn_joints(app: &SolveApp) -> Vec<(u64, bool)> {
     // `Session::joint_drawn` for each joint, with the Joints folder looked up once: it was looked
     // up again for every joint of the design at every frame.
     let folder_shown = !app.session.folder_hidden("c0/joints");
+    let inactive = app.session.doc.inactive_pattern_occurrences();
     app.session
         .doc
         .assembly
         .joints
         .iter()
+        .filter(|j| !j.uses_any_occurrence(&inactive))
         .filter_map(|j| {
             let picked = app.tree.picked_joints.contains(&j.id);
             (picked || (folder_shown && app.session.joint_visible(j.id))).then_some((j.id, picked))
@@ -3319,7 +4942,7 @@ pub(crate) fn joint_glyph_at(plan: &[JointGlyph], pos: Pos2) -> Option<u64> {
 /// axis explain themselves (#6404).
 pub(crate) fn joint_glyph_tip(app: &SolveApp, id: u64) -> Option<String> {
     let j = app.session.doc.assembly.joints.iter().find(|j| j.id == id)?;
-    let kind = app.tr(kind_label(j.kind));
+    let kind = app.tr_by_id(kind_label(j.kind));
     // A name that already says the type ("Rigid 7") is enough on its own.
     Some(if j.name.to_lowercase().contains(&kind.to_lowercase()) { j.name.clone() } else { format!("{} ({kind})", j.name) })
 }
@@ -3331,7 +4954,8 @@ pub(crate) fn joint_glyph_tip(app: &SolveApp, id: u64) -> Option<String> {
 /// type, the same size wherever it sits ([`crate::joint_symbols::badge_shapes`]): joints that
 /// don't let their parts move draw quiet, a joint with a limit has a mark on its rim, and a picked
 /// joint's badge is larger and filled.
-/// Glyphs are never picked in the viewport; hovering one names the joint and its type.
+/// Clicking a glyph picks its joint before the face, edge or vertex under it, and a right-click
+/// opens the joint's menu; hovering one names the joint and its type.
 pub fn joint_glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let plan = joint_glyph_plan(app, proj);
     if plan.is_empty() {
@@ -3389,10 +5013,12 @@ pub fn joint_glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
-/// A joint glyph's core stroke and, while it is picked or its browser row is hovered, the
-/// lighter rim under it: the colours and widths a selected or hovered body's edges use.
+/// A joint glyph's core stroke and, while it is picked or hovered (its browser row or the glyph
+/// itself), the lighter rim under it: the colours and widths a selected or hovered body's edges
+/// use.
 pub(crate) fn glyph_strokes(app: &SolveApp, id: u64, picked: bool, suppressed: bool) -> (Stroke, Option<Stroke>) {
-    lit_strokes(&Tokens::get(), picked, app.viewport.hover_joint == Some(id), suppressed)
+    let hovered = app.viewport.hover_joint == Some(id) || app.viewport.hover_glyph == Some(id);
+    lit_strokes(&Tokens::get(), picked, hovered, suppressed)
 }
 
 /// [`glyph_strokes`] from a joint's state alone: picked, it takes the selection's core and rim,

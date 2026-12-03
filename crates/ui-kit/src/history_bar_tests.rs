@@ -278,6 +278,26 @@ fn dragging_a_chip_edge_beside_the_marker_reorders_the_chip() {
     }
 }
 
+/// The model follows the marker while it is dragged, as in the 2D timeline (#24323): one Seek per
+/// slot it crosses, none again while a slow rebuild has not moved it yet, none again on release.
+#[test]
+fn dragging_the_marker_seeks_each_slot_it_crosses_once() {
+    let mut rig = Rig::new(&["A", "B", "C", "D"], 4);
+    let marker = rig.marker();
+    let gap_before = |rig: &Rig, name: &str| rig.at(name) - vec2(16.0, 0.0);
+    rig.frame(vec![Event::PointerMoved(marker)]);
+    assert_eq!(rig.press(marker, PointerButton::Primary, true, Modifiers::NONE), vec![]);
+    assert_eq!(rig.frame(vec![Event::PointerMoved(marker + vec2(0.0, 10.0))]), vec![], "still at its own slot");
+    let c = gap_before(&rig, "test:C");
+    assert_eq!(rig.frame(vec![Event::PointerMoved(c)]), vec![Action::Seek { slot: 2, before: true }]);
+    assert_eq!(rig.frame(vec![Event::PointerMoved(c + vec2(1.0, 0.0))]), vec![], "the rebuild has not moved the marker yet");
+    rig.bar.marker = 2;
+    rig.frame(Vec::new());
+    let b = gap_before(&rig, "test:B");
+    assert_eq!(rig.frame(vec![Event::PointerMoved(b)]), vec![Action::Seek { slot: 1, before: true }]);
+    assert_eq!(rig.press(b, PointerButton::Primary, false, Modifiers::NONE), vec![], "the drop repeats nothing");
+}
+
 #[test]
 fn dropping_the_marker_before_a_wide_open_group_keeps_its_slot() {
     struct Groups;
@@ -491,6 +511,70 @@ fn a_folded_chip_of_the_apps_own_takes_its_slots_and_the_marker_inside_it_goes_a
     assert!(folded.x < marker.x && marker.x < d.x, "the marker inside a folded chip is drawn after it");
     assert_eq!(rig.drag(a, folded), vec![Action::Reorder { step: 1, slot: 1, before: true }], "a drop on a folded chip lands before it");
     assert_eq!(rig.drag(d, folded - vec2(20.0, 0.0)), vec![Action::Reorder { step: 4, slot: 1, before: true }]);
+}
+
+/// An open chip's first slot is a drop's place both before its tray and after the chip: left of
+/// the chip the bar goes before the tray, on the chip or after it, before its first step (#18471).
+#[test]
+fn an_open_chips_first_slot_is_before_its_tray_or_after_the_chip() {
+    // Marker places: slot 0 (before step A) at 0, slot 1 at 30 before a tray whose chip spans
+    // 36..96 and holds step B (its slot shares the place before the tray), the end at 132.
+    let (xs, end) = ([0.0, 30.0], 132.0);
+    let heads = [Head { slot: 1, chip: (36.0, 96.0), inside: 98.0 }];
+    assert_eq!(slot_at(&xs, &[], &heads, &[], end, 31.0), (1, 30.0), "just before the tray");
+    assert_eq!(slot_at(&xs, &[], &heads, &[], end, 40.0), (1, 98.0), "on the chip's left end: after it");
+    assert_eq!(slot_at(&xs, &[], &heads, &[], end, 97.0), (1, 98.0), "between the chip and its step");
+    assert_eq!(slot_at(&xs, &[], &heads, &[], end, 10.0), (0, 0.0), "before A");
+    assert_eq!(slot_at(&xs, &[], &[], &[], end, 70.0), (1, 30.0), "no open chip: before the tray");
+    // The chip's first slot opens another one: a tray from 100 whose chip spans 104..150, then B
+    // (its slot still at 30). On the outer chip the bar goes right after it, before the inner
+    // tray, not past it.
+    let (xs, end) = ([0.0, 30.0], 184.0);
+    let heads = [Head { slot: 1, chip: (36.0, 96.0), inside: 98.0 }, Head { slot: 1, chip: (104.0, 150.0), inside: 152.0 }];
+    assert_eq!(slot_at(&xs, &[], &heads, &[], end, 60.0), (1, 98.0), "on the outer chip: before the inner tray");
+    assert_eq!(slot_at(&xs, &[], &heads, &[], end, 120.0), (1, 152.0), "on the inner chip: before B");
+}
+
+/// An open chip's last slot is a drop's place both inside its tray, right of the last step it
+/// holds, and after the tray: on the last step's right half or in the tray's edge the drop is
+/// inside, past the tray's edge it is after it; where two trays end together, between their
+/// edges it is inside the outer one only (#24332).
+#[test]
+fn an_open_chips_last_slot_is_inside_its_tray_or_after_it() {
+    // Marker places: slot 0 (before step A) at 0, slot 1 (before step B, the tray's last) at 30,
+    // slot 2 after the tray at 104 (its right edge at 100), the end at 140. B spans 32..96.
+    let (xs, end) = ([0.0, 30.0, 104.0], 140.0);
+    let tails = [Tail { slot: 2, inside: 98.0, right: 100.0 }];
+    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 80.0), (2, 98.0), "on B's right half: inside, after it");
+    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 100.0), (2, 98.0), "on the tray's edge: inside");
+    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 102.0), (2, 104.0), "past the tray's edge: after the tray");
+    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 50.0), (1, 30.0), "on B's left half: before B");
+    assert_eq!(slot_at(&xs, &[], &[], &[], end, 80.0), (2, 104.0), "no open chip: after B");
+    // Two trays end after B: the inner one's edge at 100, the outer one's at 104, slot 2 at 108.
+    let (xs, end) = ([0.0, 30.0, 108.0], 140.0);
+    let tails = [Tail { slot: 2, inside: 98.0, right: 100.0 }, Tail { slot: 2, inside: 102.0, right: 104.0 }];
+    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 99.0), (2, 98.0), "in the inner tray's edge");
+    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 103.0), (2, 102.0), "between the edges: inside the outer tray");
+    assert_eq!(slot_at(&xs, &[], &[], &tails, end, 107.0), (2, 108.0), "past both: after them");
+    // The marker at slot 2 (after the tray, 102..114): a drop inside the tray keeps the bar there.
+    let marker = Rect::from_min_max(pos2(102.0, 5.0), pos2(114.0, 35.0));
+    let tails = [Tail { slot: 2, inside: 98.0, right: 100.0 }];
+    assert_eq!(bar_x(2, 98.0, 80.0, Some(marker), &[], &tails), 98.0, "inside the tray, before the marker");
+    assert_eq!(bar_x(2, 104.0, 110.0, Some(marker), &[], &tails), 116.0, "after the tray: beside the marker");
+}
+
+/// The drop bar at the marker's slot goes beside the marker, unless the drop is on or past an
+/// open chip whose first slot that is: then it is inside its tray, and the bar shows it there.
+#[test]
+fn the_drop_bar_at_the_marker_before_an_open_chip_shows_a_drop_on_the_chip_inside_it() {
+    // The marker at slot 1 spans 24..36 (centred at 30, before the tray), the chip spans 36..96.
+    let marker = Rect::from_min_max(pos2(24.0, 5.0), pos2(36.0, 35.0));
+    let heads = [Head { slot: 1, chip: (36.0, 96.0), inside: 98.0 }];
+    assert_eq!(bar_x(1, 98.0, 60.0, Some(marker), &heads, &[]), 98.0, "on the chip: inside, after it");
+    assert_eq!(bar_x(1, 98.0, 97.0, Some(marker), &heads, &[]), 98.0, "past the chip: inside");
+    assert_eq!(bar_x(1, 30.0, 31.0, Some(marker), &heads, &[]), 38.0, "right of the marker's centre: after it");
+    assert_eq!(bar_x(1, 30.0, 26.0, Some(marker), &heads, &[]), 22.0, "left of the marker's centre: before it");
+    assert_eq!(bar_x(1, 98.0, 60.0, None, &heads, &[]), 98.0, "the marker elsewhere");
 }
 
 #[test]
@@ -766,4 +850,28 @@ fn scrolled_to_its_end_the_strip_shows_the_marker_after_the_last_step() {
         rig.frame(Vec::new());
         assert_eq!(rig.at("test:Step 39"), last, "moving the marker must not clamp the horizontal scroll position");
     }
+}
+
+#[test]
+fn an_unrelated_shared_menu_keeps_offscreen_history_virtualized() {
+    let rig = Rig::new(&many(2000), 2000);
+    let (_, before) = rig.output(Vec::new(), Modifiers::NONE);
+    let mut menu = rig.ctx.run_ui(
+        RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0))), focused: true, ..Default::default() },
+        |ui| {
+            crate::Menu::popup(
+                ui.ctx(),
+                egui::Id::unique("unrelated-menu"),
+                crate::MenuAnchor::Point(pos2(10.0, 10.0)),
+                &[crate::Item::action("save", "Save", "")],
+                false,
+            );
+        },
+    );
+    menu.textures_delta.clear();
+    assert!(crate::Menu::any_open(&rig.ctx));
+    QUIET_READS.with(|reads| reads.set(0));
+    let (_, during) = rig.output(Vec::new(), Modifiers::NONE);
+    assert_eq!(chips_painted(&rig, &during), chips_painted(&rig, &before));
+    assert_eq!(QUIET_READS.with(Cell::get), 1);
 }

@@ -13,20 +13,46 @@ writes nothing, and it sends nothing about the policy anywhere.
 
 The Windows installer (`solidcraft-windows-x64.msi`, also arm64 and x86) installs for all users.
 `msiexec /i solidcraft-windows-x64.msi /qn` installs it without questions, so a deployment tool
-can run it.
+can run it. People without administrator rights can install it just for themselves instead
+([Getting started](getting-started.md#installing-on-windows)); policies under
+`HKLM\Software\Policies\SolidCraft` apply to that copy too.
 
 ## The policies
 
 | Policy | Registry value | Type | Values |
 |---|---|---|---|
 | Check for updates | `CheckForUpdates` | `REG_DWORD` | `1`: checks at start and once a day, and people cannot turn them off. `0`: no checks at all, as with `SOLIDCRAFT_UPDATE_CHECK=0` ([Updates and privacy](updates.md)). |
+| Hours between update checks | `UpdateCheckInterval` | `REG_DWORD` | `1` to `168`: how many hours an open SolidCraft waits between automatic update checks (an hour to a week). The check at start stays. Not set, or a number outside that range: every 24 hours. After a failed check it still retries after an hour, and after a GitHub rate limit it still waits as long as GitHub says. GitHub allows 60 anonymous requests an hour per IP address, shared by every computer behind it. SolidCraft 0.54 or later. |
 | Anonymous usage statistics | `UsageStatistics` | `REG_DWORD` | `0`: SolidCraft sends no usage statistics, keeps none to send later and shows no notice about them, and people cannot turn them on. `1`: each person chooses. SolidCraft 0.46 or later; what is sent is in [Privacy](https://github.com/tangency-labs/solidcraft/blob/main/docs/privacy.md). |
 | Organization name | `OrganizationName` | `REG_SZ` | The name shown as **Managed by** and the name, up to 64 characters on one line. It changes no setting. |
+| Update feed | `UpdateFeedUrl` | `REG_SZ` | An `https://` address, up to 2048 characters on one line, that SolidCraft asks for the latest release instead of GitHub. See [Your own update feed](#your-own-update-feed). An address that is not https, has a user name or password, or is too long counts as not configured. SolidCraft 0.54 or later. |
 | Units of new designs | `DefaultUnits` | `REG_SZ` | `mm`, `cm`, `m`, `in` or `ft` (Preferences, Design). Designs that already exist keep their units. SolidCraft 0.46 or later. |
+| Interface font | `InterfaceFont` | `REG_SZ` | the name of a font family installed on the computer, such as `Segoe UI`: the interface font, which people cannot change or replace with a font file; a family the computer does not have leaves the built-in font showing, and a file path counts as not configured. SolidCraft 0.51 or later. |
 | Interface language | `Language` | `REG_SZ` | `system` to follow the operating system, or the code of a language SolidCraft has, such as `en`, `de`, `fr`, `pt-BR` or `zh-TW` (Preferences, General, Language lists them). SolidCraft 0.46 or later. |
 | Reopen designs at start | `ReopenDesigns` | `REG_DWORD` | `1`: reopens the designs that were open when SolidCraft closed. `0`: does not, for example on shared computers. SolidCraft 0.46 or later. |
 | Show the Discord button | `ShowDiscordButton` | `REG_DWORD` | `1`: the application bar shows it and people cannot hide it. `0`: hidden. The Help menu keeps the link. SolidCraft 0.46 or later. |
 | Show the Donate button | `ShowDonateButton` | `REG_DWORD` | `1`: the application bar shows it and people cannot hide it. `0`: hidden. The Help menu keeps the link. SolidCraft 0.46 or later. |
+| Show AI features | `AiFeatures` | `REG_DWORD` | `1`: the Assistant button, shortcut, menu entry and chat panel show. `0`: no AI features, and SolidCraft looks for or starts no AI agent. SolidCraft 0.46 or later. |
+| Show the Assistant button | `AiToolbarButton` | `REG_DWORD` | `1`: the application bar shows it and people cannot hide it. `0`: hidden; the shortcut and View menu stay. SolidCraft 0.46 or later. |
+| AI agent permissions | `AiPermissions` | `REG_SZ` | `ask` (every change asks first), `edits` (modelling runs, files and destructive actions ask) or `all` (nothing asks). An agent's own permissions and the **Always allowed** answers don't apply while it is set. SolidCraft 0.46 or later. |
+| Changes per message | `AgentTurnLimit` | `REG_DWORD` | `1` to `200`: the most changes an agent in the chat makes for one message. `0`: no limit. SolidCraft 0.46 or later. |
+| Let AI agents connect | `AgentControl` | `REG_DWORD` | `1`: the control channel (MCP, this computer only) is on. `0`: SolidCraft opens no port for agents, not even one named with `--control` or `SOLIDCRAFT_CONTROL_PORT`. SolidCraft 0.46 or later. |
+| Allow Open with EasyPrint | `AllowEasyPrint` | `REG_DWORD` | `0`: SolidCraft offers no EasyPrint and sends no model to Printables, whoever asks. `1` or not set: people can use it after agreeing once. SolidCraft 0.46 or later. |
+| Allow problem reports | `AllowProblemReports` | `REG_DWORD` | `0`: no problem report opens or is sent, to SolidCraft's ticket server or GitHub. Help, About SolidCraft, **Copy diagnostic information** still copies the details. `1` or not set: people can send reports. SolidCraft 0.46 or later. |
+| Add SolidCraft to AI apps | `ConnectAiApps` | `REG_DWORD` | `1`: SolidCraft adds its MCP server to the AI apps on the computer at start. `0`: it adds none and takes out the entries it added. SolidCraft 0.46 or later. |
+| Show labels on the toolbar | `RibbonLabels` | `REG_DWORD` | `1`: the toolbar shows a label under each button. `0`: icons only (Preferences, Layout, Window, Toolbar). SolidCraft 0.51 or later. |
+| Show the status bar | `StatusBar` | `REG_DWORD` | `1`: the status bar shows and people cannot hide it. `0`: hidden (Preferences, Layout, Window, Status bar). SolidCraft 0.51 or later. |
+| Workspace layout | `Layout` | `REG_SZ` | `floating` (panels float over the model) or `compact` (panels docked around it): the workspace layout, which people cannot change (Preferences, Layout, Window, Panel style). SolidCraft 0.51 or later. |
+| Export hidden edges as dashed lines | `DxfDashedHiddenLines` | `REG_DWORD` | `1`: File, Export Current View as DXF writes hidden edges as dashed lines. `0`: it leaves them out. The export dialog shows the choice as set by the organization. SolidCraft 0.51 or later. |
+| Zero point of DXF view exports | `DxfOrigin` | `REG_SZ` | `target` (the point the camera looks at) or `origin` (the model's origin): where File, Export Current View as DXF puts the drawing's 0,0. SolidCraft 0.51 or later. |
+| Curve tolerance of DXF view exports | `DxfTolerance` | `REG_SZ` | a number of millimetres from `0.001` to `1`, such as `0.01`: how far the segments File, Export Current View as DXF writes for a curve may stray from it, which people cannot change. A macOS profile or the JSON file may give it as a number. SolidCraft 0.51 or later. |
+| Mesh export format | `MeshExportFormat` | `REG_SZ` | `stl`, `3mf` or `3mf-tagged` (3MF with face tags): the format File, Save As Mesh and Send to Slicer write; Export STL and Export 3MF open the dialog with it too. SolidCraft 0.51 or later. |
+| Mesh export quality | `MeshExportQuality` | `REG_SZ` | `standard`, `fine` or `finest`: how closely a saved mesh follows curved faces. SolidCraft 0.51 or later. |
+| Saved model compression | `SavedModelCompression` | `REG_SZ` | `fastest`, `balanced` or `smallest`: how hard a save from the window compresses the saved model, which people cannot change in Preferences (General, Files). A design that has a level of its own, and a save that names a `cache_level`, keep theirs. SolidCraft 0.54 or later. |
+| Slicer | `Slicer` | `REG_SZ` | `prusa`, `bambu`, `orca`, `cura`, `superslicer`, `creality`, `elegoo`, `anycubic`, `ideamaker`, `lychee`, `qidi`, `chitubox`, `creatware`, `slic3r` or `easyprint` (EasyPrint, in the browser): the slicer File, Send to Slicer uses, which people cannot change; when it is not installed, Send to Slicer says no slicer was found. Open in EasyPrint uses it too. SolidCraft 0.51 or later. |
+| Theme | `Theme` | `REG_SZ` | `dark`, `light` or the id of a built-in theme, such as `nord`, `high-contrast` or `solarized-light` (the file names in [`crates/look/themes`](https://github.com/tangency-labs/solidcraft/tree/main/crates/look/themes)): the interface theme, which people cannot change, import over or follow from a file; it does not switch between day and night. SolidCraft 0.51 or later. |
+| Theme file | `ThemeFile` | `REG_SZ` | The full path of a SolidCraft theme file (`.json`) everyone follows, up to 4096 characters on one line. See [A theme for everyone](#a-theme-for-everyone). SolidCraft 0.51 or later. |
+| Settings profile | `SettingsProfile` | `REG_SZ` | The full path of a settings profile file (`solidcraft-profile/1`, written by `settings.profile.export`), up to 4096 characters on one line, that gives each new person your preferred settings. See [A settings profile for new people](#a-settings-profile-for-new-people). SolidCraft 0.54 or later. |
 
 On Windows the values live in the key `Software\Policies\SolidCraft`:
 
@@ -73,6 +99,7 @@ reg add HKLM\Software\Policies\SolidCraft /v CheckForUpdates /t REG_DWORD /d 0 /
 reg add HKLM\Software\Policies\SolidCraft /v OrganizationName /t REG_SZ /d "Example Corp" /f
 reg add HKLM\Software\Policies\SolidCraft /v DefaultUnits /t REG_SZ /d in /f
 reg add HKLM\Software\Policies\SolidCraft /v ShowDonateButton /t REG_DWORD /d 0 /f
+reg add HKLM\Software\Policies\SolidCraft /v AiPermissions /t REG_SZ /d ask /f
 ```
 
 ## macOS
@@ -98,6 +125,22 @@ Make it owned by root and not writable by others (`chmod 644`): a file anyone ma
 ignored. A Flatpak or Snap sees its own `/etc`, not the computer's, so use the distribution's
 package (deb, rpm, AppImage or the FreeBSD package) where you need the policy to apply.
 
+## Keeping data inside the organization
+
+These are the features that send something from SolidCraft to a server outside your
+organization, and the policy that turns each off:
+
+| What leaves the computer | Where it goes | Policy |
+|---|---|---|
+| Update checks | GitHub's `api.github.com`, or your own update feed | `CheckForUpdates` = `0`, or `UpdateFeedUrl` to ask your own server |
+| Anonymous usage statistics | SolidCraft's metrics server (`metrics.solidcraft.io`, [Privacy](https://github.com/tangency-labs/solidcraft/blob/main/docs/privacy.md)) | `UsageStatistics` = `0` |
+| What a person asks an AI agent, and what the agent sees | The AI provider the agent uses | `AiFeatures` = `0`, `AgentControl` = `0`, `ConnectAiApps` = `0` |
+| Problem reports, with what the person ticks | SolidCraft's ticket server, or GitHub | `AllowProblemReports` = `0` |
+| A model sent to Open with EasyPrint | Printables | `AllowEasyPrint` = `0` |
+
+Linked designs and fonts on network locations are read from your own file servers
+(Preferences, General, Network locations).
+
 ## Check that a policy applies
 
 While any policy is set, the application bar shows a briefcase and **Managed by** with the
@@ -107,14 +150,104 @@ opens Preferences, General. Preferences and About show the same line.
 
 In Preferences, each setting a policy sets is greyed out, shows the organization's choice, and
 says **Set by your organization**: Updates, Language, Saving and Community on the General page,
-and Units of new designs on the Design page. With `CheckForUpdates` set to `0`, **Check now** is
+Units of new designs on the Design page, and the AI settings above on the Assistant page. With
+`AiPermissions` set, the Assistant page also says that each agent's own permissions and the
+**Always allowed** answers don't apply. With `CheckForUpdates` set to `0`, **Check now** is
 unavailable too. A Donate or Discord button the policy shows has no way to hide it: its × says
 **Set by your organization** instead.
 
 An agent or a script sees the same through the control channel: the reply of `ui.prefs` has a
-`policy` object that lists the locked settings, their values in force (`settings`) and the
-organization's name. The settings themselves report each person's own stored choice, and a
+`policy` object that lists the locked settings, their values in force (`settings`), the
+features turned off (`off`: `easyprint`, `problem_reports`) and the organization's name. The settings themselves report each person's own stored choice, and a
 request that changes a locked setting is refused ([control protocol](https://github.com/tangency-labs/solidcraft/blob/main/docs/control-protocol.md)).
+
+## Your own update feed
+
+`UpdateFeedUrl` points update checks at a server you run, for networks that block
+`api.github.com`, for organizations that approve each release before it is offered, and to keep
+a whole fleet off GitHub's shared rate limit. macOS takes the key `UpdateFeedUrl` as a `string`;
+Linux and FreeBSD take it in `policy.json` as a string.
+
+The address must answer a plain `GET` over https with JSON in the shape of GitHub's
+`releases/latest`. This is the least it needs:
+
+```json
+{
+  "tag_name": "v0.54.1",
+  "prerelease": false,
+  "draft": false,
+  "assets": [
+    { "name": "SHA256SUMS.txt", "browser_download_url": "https://updates.example.org/solidcraft/0.54.1/SHA256SUMS.txt" },
+    { "name": "solidcraft-linux-x86_64.AppImage", "browser_download_url": "https://updates.example.org/solidcraft/0.54.1/solidcraft-linux-x86_64.AppImage", "size": 41234567 }
+  ]
+}
+```
+
+- `tag_name` is a version, with or without the `v`. A release marked `prerelease` or `draft` is
+  not offered. `name`, `body` (the release notes, Markdown) and `html_url` are used when
+  present, and are optional.
+- Each asset has the file name SolidCraft's releases use (`solidcraft-windows-x64.msi`,
+  `solidcraft-linux-x86_64.AppImage`, ...) and an `https://` `browser_download_url`. The
+  packages may be on any https server, the feed's or another. Assets that are not https are
+  ignored.
+- The list must include `SHA256SUMS.txt`; a feed without it counts as failed. Builds that carry
+  an update signing key also need `SHA256SUMS.txt.minisig` in the list: a feed without it is
+  still accepted for the check, but **Update now** refuses to install from it.
+- Whatever server a package comes from, **Update now** checks it against that `SHA256SUMS.txt`,
+  and the signature where the build has a key, exactly as for GitHub: a package that does not
+  match is deleted and nothing changes.
+
+If the feed cannot be reached, answers with anything but `200`, is not JSON of this shape, or
+lacks assets, that check fails, the same as any other failed check, and SolidCraft's log has one
+line saying the feed failed. GitHub is never asked while `UpdateFeedUrl` is set. The next check
+tries the feed again. With `UpdateFeedUrl`
+not set, SolidCraft asks GitHub as before. `CheckForUpdates` = `0` still turns every check off,
+the feed's included.
+
+**Update now** asks the feed again. If the feed answers, its release is what gets installed (a
+rolled-back feed wins over the release the window showed). If the feed fails, the install fails
+with a plain message and nothing changes; GitHub is never asked.
+
+## A theme for everyone
+
+`ThemeFile` gives everyone your organization's colours. Make the theme in SolidCraft
+(Preferences, Interface, Theme: change a theme's colours and export it), then put the file where
+every computer can read it and people cannot change it, for example
+`C:\ProgramData\ACME\solidcraft-theme.json`, `/etc/solidcraft/acme-theme.json` or a read-only
+network share, and set `ThemeFile` to its full path.
+
+SolidCraft then follows that file, as **Follow a theme file** in Preferences does: its colours
+replace the chosen theme, and when you replace the file, every running SolidCraft shows the new
+colours within a second. People cannot stop following it or follow another file, and the
+`--theme-file` option doesn't apply. The theme picker still records a person's choice, which
+comes back when the policy is removed.
+
+If the file is missing, cannot be read or is not a theme file, SolidCraft keeps the last theme
+that loaded (the person's own at start) and Preferences, Interface says why the file was not
+applied. A path that is empty, longer than 4096 characters or has a line break counts as not set.
+The browser version of SolidCraft reads no policy.
+
+## A settings profile for new people
+
+`SettingsProfile` deploys personal preferences that have no policy of their own, such as the
+toolbar buttons, the Donate and Discord buttons, shortcuts and the theme. Set them up in
+SolidCraft, save them as a settings profile (Preferences, General, Settings profiles) and export
+it with `settings.profile.export` (or its Export button). Put the file where every computer can
+read it, for example `C:\ProgramData\ACME\solidcraft-profile.json`,
+`/etc/solidcraft/profile.json` or a network share, and set `SettingsProfile` to its full path.
+
+- **It applies once.** SolidCraft applies the profile the first time a person starts it with no
+  saved settings. It locks nothing: people can change every setting afterwards, and what they
+  changed is never overwritten. A changed profile file is not applied again to people who have
+  already started SolidCraft; it reaches new people only.
+- **Mandatory policies win.** A setting that another policy sets (for example `ShowDonateButton`
+  or `Layout`) keeps the policy's value, whatever the profile says.
+- **Not usable means not set.** A path that is empty, relative, longer than 4096 characters or has
+  a line break, a file that is missing or cannot be read, and a file that is not a settings
+  profile each count as not set. SolidCraft writes one line to its log and starts with the usual
+  defaults.
+- A profile carries the Donate and Discord buttons as ordinary preferences, but not the usage
+  statistics choice: use the `UsageStatistics` policy for that.
 
 ## A policy is not a launcher
 

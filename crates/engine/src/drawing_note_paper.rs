@@ -12,6 +12,8 @@
 //! a leader ([`label_group`]).
 
 use solidcore_record::Vec2;
+use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::note::{Note, Resolved};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::HAlign;
@@ -55,10 +57,18 @@ pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, letterin
     OnPaper { group: Group { object: note.id, kind: ObjectKind::Note, items }, fonts: text.fonts, why, pending: text.pending, layout }
 }
 
-/// Where the ends `r` points at that are found are on paper through `frame` (centred on its view): its
-/// anchor's, then its branches', in order. A note's leaders end there, on the sheet and in its layout.
-pub fn note_tips(r: &Resolved, frame: &ViewFrame) -> Vec<Vec2> {
-    std::iter::once(&r.anchor).chain(&r.branches).filter_map(|end| end.point).map(|p| frame.to_paper(p)).collect()
+/// Where the ends `note` of `d`, read as `r`, points at that are found are on paper through `frame`
+/// (centred on its view): its anchor's, then its branches', in order. A hardware callout on a flat
+/// pattern view ends first on its hole's centre in the flat. A note's leaders end there, on the sheet
+/// and in its layout; `cmd` names the command that asks.
+pub fn note_tips(s: &crate::Session, d: &Drawing, note: &Note, r: &Resolved, frame: &ViewFrame, cmd: &str) -> Vec<Vec2> {
+    let mut tips: Vec<Vec2> = std::iter::once(&r.anchor).chain(&r.branches).filter_map(|end| end.point).map(|p| frame.to_paper(p)).collect();
+    if r.anchor.status == Status::Ok
+        && let Some(at) = crate::drawing_hardware_callout::flat_tip(s, d, note, cmd)
+    {
+        tips.insert(0, frame.paper_map().apply(at));
+    }
+    tips
 }
 
 /// A leader's points as `items` ([`Leader::items`]) draw its line, its landing's end included, from

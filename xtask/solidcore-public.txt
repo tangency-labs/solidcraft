@@ -7,6 +7,7 @@ solidcore-tess
 solidcore-record
 # STEP import and export, until its build is kernel primitives under an ops recipe (RFC 0003, 1.6).
 solidcore-step
-# FreeCAD and Rhino import (crates/io only): CADIR read into records through solidcore-step's assembly stage, until that
-# stage is reached through an ops recipe as STEP import will be (RFC 0003, 1.6).
+# CADIR read and write (crates/cadmpeg only, the cadmpeg boundary of RFC 0021 §3.2, which `cargo xtask layers` lets
+# through the adapter rule and the kernel-coupling ratchet): CADIR read into records through solidcore-step's
+# assembly stage, and records written into CADIR.
 solidcore-cadir

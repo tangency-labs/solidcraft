@@ -66,11 +66,12 @@ pub fn is_identity(m: &Mat) -> bool {
     m.iter().flatten().zip(IDENTITY.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-12)
 }
 
+pub(crate) use solidcraft_kernel::affine::linear_determinant;
+
 /// Inverse of an affine transform.
 pub fn mat_inverse(m: &Mat) -> Option<Mat> {
     let a = |r: usize, c: usize| m[c][r];
-    let det = a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1)) - a(0, 1) * (a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0))
-        + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0));
+    let det = linear_determinant(m);
     if det.abs() < 1e-14 || !det.is_finite() {
         return None;
     }
@@ -102,21 +103,133 @@ pub fn mat_inverse(m: &Mat) -> Option<Mat> {
     Some(out)
 }
 
-/// Whether `m` is a placement an occurrence may have: finite, a rotation (orthonormal axes, not
-/// mirrored) and a translation within 1e9 mm, its last column `0, 0, 0, 1`. Every placement is
-/// checked against this where it enters the document (a design file, a command, an import).
+/// How far the three axes of `m` are from orthonormal: the largest of each axis length's distance
+/// from 1 and each pair's cosine. Infinite when anything is not finite or an axis has no length.
+/// The one measure behind [`is_placement`] and [`is_turn`].
+pub fn rotation_deviation(m: &Mat) -> f64 {
+    // The rows' first three entries are the axes; plain sums over the entries, checking numbers.
+    let times = |i: usize, j: usize| m[i][0] * m[j][0] + m[i][1] * m[j][1] + m[i][2] * m[j][2];
+    if !m.iter().flatten().all(|v| v.is_finite()) {
+        return f64::INFINITY;
+    }
+    let lengths = [times(0, 0).sqrt(), times(1, 1).sqrt(), times(2, 2).sqrt()];
+    if lengths.iter().any(|l| !l.is_finite() || *l <= 0.0) {
+        return f64::INFINITY;
+    }
+    let mut worst = lengths.iter().map(|l| (l - 1.0).abs()).fold(0.0, f64::max);
+    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+        worst = worst.max((times(i, j) / (lengths[i] * lengths[j])).abs());
+    }
+    worst
+}
+
+/// The most [`rotation_deviation`] a rotation may have and still be taken: float noise a saved
+/// design or a composed frame carries. Placements and box turns share it.
+pub const ROTATION_TOLERANCE: f64 = 1e-5;
+
+/// Below this deviation a rotation is exact for every purpose and is left as it is.
+const ROTATION_EXACT: f64 = 1e-13;
+
+/// Whether `m` is a placement an occurrence may have: finite, a rotation (orthonormal axes within
+/// [`ROTATION_TOLERANCE`], not mirrored) and a translation within 1e9 mm, its last column
+/// `0, 0, 0, 1`. Every placement is checked against this where it enters the document (a design
+/// file, a command, an import).
 pub fn is_placement(m: &Mat) -> bool {
     let axis = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
-    let (x, y, z) = (axis(0), axis(1), axis(2));
     m.iter().flatten().all(|v| v.is_finite())
         && m[3][..3].iter().all(|v| v.abs() <= 1e9)
-        && [x, y, z].iter().all(|v| (v.dot(*v) - 1.0).abs() < 1e-6)
-        && x.dot(y).abs() < 1e-6
-        && x.dot(z).abs() < 1e-6
-        && y.dot(z).abs() < 1e-6
-        && x.cross(y).dot(z) > 0.0
+        && rotation_deviation(m) < ROTATION_TOLERANCE
+        && axis(0).cross(axis(1)).dot(axis(2)) > 0.0
         && [m[0][3], m[1][3], m[2][3]].iter().all(|v| v.abs() < 1e-9)
         && (m[3][3] - 1.0).abs() < 1e-9
+}
+
+/// Whether `m` can be a box's `turn`: a placement with no translation, so a proper rotation
+/// (orthonormal axes, determinant +1, finite) within [`ROTATION_TOLERANCE`].
+pub fn is_turn(m: &Mat) -> bool {
+    is_placement(m) && m[3][..3].iter().all(|v| v.abs() < 1e-9)
+}
+
+/// The rotation nearest to the linear part of `m` (its polar factor, by the Newton iteration
+/// `R <- (R + R^-T) / 2`), with no translation. A matrix within [`ROTATION_EXACT`] of one is
+/// returned as it is. `None` when `m` is singular or not finite. The result is orthogonal; its
+/// determinant has `m`'s sign, so a mirror stays one.
+pub fn nearest_rotation(m: &Mat) -> Option<Mat> {
+    if rotation_deviation(m) < ROTATION_EXACT && m[3][..3].iter().all(|v| v.abs() < 1e-9) {
+        let mut out = *m;
+        out[3] = [0.0, 0.0, 0.0, 1.0];
+        return Some(out);
+    }
+    let mut r = [[0.0; 3]; 3];
+    for (i, row) in r.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = m[i][j];
+        }
+    }
+    for _ in 0..100 {
+        let inverse = inverse3(&r)?;
+        let mut change = 0.0_f64;
+        let mut next = r;
+        for (i, row) in next.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                // Element (i, j) of the inverse transpose is `inverse[j][i]`.
+                *v = 0.5 * (r[i][j] + inverse[j][i]);
+                change = change.max((*v - r[i][j]).abs());
+            }
+        }
+        r = next;
+        if !r.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        if change < 1e-15 {
+            break;
+        }
+    }
+    let mut out = IDENTITY;
+    for (i, row) in r.iter().enumerate() {
+        out[i] = [row[0], row[1], row[2], 0.0];
+    }
+    Some(out)
+}
+
+/// The inverse of a 3 x 3 matrix; `None` when it is singular or not finite.
+fn inverse3(a: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let cofactor = |r: usize, c: usize| {
+        let (r0, r1) = ((r + 1) % 3, (r + 2) % 3);
+        let (c0, c1) = ((c + 1) % 3, (c + 2) % 3);
+        a[r0][c0] * a[r1][c1] - a[r0][c1] * a[r1][c0]
+    };
+    let det = a[0][0] * cofactor(0, 0) + a[0][1] * cofactor(0, 1) + a[0][2] * cofactor(0, 2);
+    if !det.is_finite() || det == 0.0 {
+        return None;
+    }
+    let mut out = [[0.0; 3]; 3];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = cofactor(j, i) / det;
+        }
+    }
+    Some(out)
+}
+
+const TURN_MESSAGE: &str =
+    "a box's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
+
+/// Takes a box's `turn` where a feature enters the document: a rotation within the tolerance is
+/// replaced by the nearest exact one; anything else (a scale, a mirror, a shear, NaN, a
+/// translation) is refused in words that name `turn`.
+pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
+    let FeatureKind::Box { turn: Some(t), .. } = kind else { return Ok(()) };
+    if !is_turn(t) {
+        return Err(DocError::Invalid(TURN_MESSAGE.into()));
+    }
+    *t = nearest_rotation(t).filter(is_turn).ok_or_else(|| DocError::Invalid(TURN_MESSAGE.into()))?;
+    Ok(())
+}
+
+/// Refuses a box whose `turn` is not a rotation, without changing it (see [`normalise_box_turn`]).
+pub fn check_box_turn(kind: &FeatureKind) -> Result<()> {
+    normalise_box_turn(&mut kind.clone())
 }
 
 /// Capture a sketch's foreign construction plane in its author's frame. A new choice replaces
@@ -205,6 +318,21 @@ pub fn rigid(translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Mat {
     m
 }
 
+/// Which coordinate frame an occurrence move reads its translation and rotation in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveSpace {
+    #[default]
+    Local,
+    World,
+}
+
+impl MoveSpace {
+    pub fn is_local(&self) -> bool {
+        *self == MoveSpace::Local
+    }
+}
+
 /// A placement of a component inside a parent component.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Occurrence {
@@ -216,6 +344,10 @@ pub struct Occurrence {
     pub name: String,
     #[serde(default = "identity")]
     pub transform: Mat,
+    /// Baseline transform before timeline `CapturePosition` features are applied.
+    /// `None` in legacy designs and before any `CapturePosition` applies to this occurrence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_transform: Option<Mat>,
     /// Grounded occurrences don't move.
     #[serde(default)]
     pub grounded: bool,
@@ -227,6 +359,17 @@ pub struct Occurrence {
     /// occurrence follows when they change (oldest first; none in older designs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expressed_moves: Vec<ExpressedMove>,
+}
+
+impl Occurrence {
+    /// Keep `base_transform` consistent when a direct `capture: true` command or joint solve
+    /// moves this occurrence from `old_resolved` to `new_resolved`.
+    pub fn adjust_base_for_direct_move(&mut self, old_resolved: &Mat, new_resolved: &Mat) {
+        if let Some(base) = self.base_transform {
+            self.base_transform =
+                mat_inverse(old_resolved).map(|inv| mat_mul(&base, &mat_mul(&inv, new_resolved))).filter(is_placement).or(Some(*new_resolved));
+        }
+    }
 }
 
 fn identity() -> Mat {
@@ -375,7 +518,7 @@ impl ExpressedMove {
         // The primitive refuses only a number that is not finite: `now.origin` is bounded by `eval`
         // and `rotation` is a rigid matrix the commands checked, so for a stored move it does not
         // fail. Were it to, no extra move (the turn's own part is gone) is the safe reading.
-        let kept = solidcore_ops::affine::pivot_displacement(&self.rotation, [o.x, o.y, o.z]).map_or(Vec3::ZERO, |k| Vec3::new(k[0], k[1], k[2]));
+        let kept = solidcraft_kernel::affine::pivot_displacement(&self.rotation, [o.x, o.y, o.z]).map_or(Vec3::ZERO, |k| Vec3::new(k[0], k[1], k[2]));
         apply_vector(&self.frame, d(now.translate, self.at) + kept)
     }
 
@@ -402,7 +545,8 @@ impl ExpressedMove {
 pub const MAX_PLACEMENT_DEPTH: usize = 64;
 pub const MAX_PLACEMENTS: usize = 100_000;
 
-fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
+/// `p` moved by `m` (as [`FeatureKind::transform_geometry`] moves a feature's planes).
+pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
     match p {
         PlaneRef::Custom { plane } => *plane = map_plane(m, plane).unwrap_or(*plane),
         PlaneRef::Placed { origin, x_dir, y_dir } => {
@@ -460,34 +604,58 @@ fn map_geo_ref(m: &Mat, g: &mut crate::construct::GeoRef) {
 /// Map a point given as expressions by `m`: numbers stay numbers; a coordinate that is an
 /// expression stays one (`m · (x, y, z) + t`, written out), so it still follows its parameters.
 pub fn map_point_expr(m: &Mat, p: &mut crate::PointExpr) {
+    map_exprs(m, p, " mm");
+}
+
+/// [`map_point_expr`] for coordinates read with `unit` after a bare number (" mm" for lengths, ""
+/// for the unitless components of a direction).
+///
+/// A length's constant under 1e-12 mm is rounding left by the matrix and is dropped. A
+/// direction has no scale of its own (it is normalized when evaluated), so its constant is
+/// dropped only when it is that small next to the numbers it came from: an axis whose only
+/// number is 1e-20 keeps it (#18822).
+fn map_exprs(m: &Mat, p: &mut crate::PointExpr, unit: &str) {
     let num = |e: &crate::Expr| e.trim().parse::<f64>().ok().filter(|v| v.is_finite());
     if let [Some(x), Some(y), Some(z)] = [num(&p[0]), num(&p[1]), num(&p[2])] {
         *p = crate::point_expr(apply_point(m, Vec3::new(x, y, z)));
         return;
     }
+    let direction = unit.is_empty();
+    let scale = if direction { p.iter().filter_map(num).fold(0.0_f64, |a, v| a.max(v.abs())) } else { 1.0 };
     let old = p.clone();
     for (row, out) in p.iter_mut().enumerate() {
         let mut constant = m[3][row];
         let mut terms: Vec<String> = Vec::new();
         for (col, e) in old.iter().enumerate() {
             let c = m[col][row];
-            if c.abs() < 1e-12 {
-                continue;
-            }
             match num(e) {
-                Some(v) => constant += c * v,
+                // A direction's numbers count at any size; a length's below the cutoff are noise.
+                Some(v) if direction || c.abs() >= 1e-12 => constant += c * v,
+                Some(_) => {}
+                None if c.abs() < 1e-12 => {}
                 None if (c - 1.0).abs() < 1e-12 => terms.push(format!("({e})")),
                 None => terms.push(format!("{c} * ({e})")),
             }
         }
+        let kept = constant != 0.0 && constant.abs() >= 1e-12 * scale;
+        // A direction's number is written short (`1e-20`, not 20 zeros), and its rounding
+        // noise is 0 whether or not an expression is left beside it.
+        let text = |v: f64| if direction { short_number(if kept { v } else { 0.0 }) } else { format!("{v}") };
         let mut e = terms.join(" + ");
         if terms.is_empty() {
-            e = format!("{constant} mm");
-        } else if constant.abs() >= 1e-12 {
-            e = format!("{e} {} {} mm", if constant < 0.0 { '-' } else { '+' }, constant.abs());
+            e = format!("{}{unit}", text(constant));
+        } else if kept {
+            e = format!("{e} {} {}{unit}", if constant < 0.0 { '-' } else { '+' }, text(constant.abs()));
         }
         *out = e.into();
     }
+}
+
+/// `v` as an expression reads it back exactly: plainly when that is short, else with an
+/// exponent (`1e-300`).
+fn short_number(v: f64) -> String {
+    let plain = format!("{v}");
+    if plain.len() <= 24 { plain } else { format!("{v:e}") }
 }
 
 /// Map a displacement given as length expressions, retaining its parameter dependencies.
@@ -498,9 +666,20 @@ pub fn map_vector_expr(m: &Mat, v: &mut crate::PointExpr) {
     map_point_expr(&rotation, v);
 }
 
+/// Map a direction given as unitless expressions (a primitive's axis) by `m`'s rotation, keeping
+/// its parameter dependencies; the frame's translation doesn't move it.
+pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
+    let mut rotation = *m;
+    rotation[3] = [0.0, 0.0, 0.0, 1.0];
+    map_exprs(&rotation, d, "");
+}
+
 impl FeatureKind {
     /// Map the feature's world geometry (points, directions, explicit planes) by `m`.
     pub fn transform_geometry(&mut self, m: &Mat) {
+        if matches!(self, FeatureKind::CapturePosition { .. }) {
+            return;
+        }
         use crate::feature_geometry::Geo;
         use crate::walk::Walk;
         self.walk_geometry_mut(&mut |g| match g {
@@ -509,9 +688,58 @@ impl FeatureKind {
             Geo::Plane(p) => map_plane_ref(m, p),
             Geo::Construct(r) => map_geo_ref(m, r),
             Geo::Placement(e) => map_point_expr(m, e),
+            Geo::DirExpr(d) => map_dir_expr(m, d),
             // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
             Geo::Pinned(_) | Geo::Profiles(..) => {}
         });
+        // A box has no axis to turn: its own rotation carries the turn of the frame it moves
+        // to, about its moved corner.
+        if let FeatureKind::Box { corner, length, centred, turn, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            let mut rotation = *m;
+            rotation[3] = [0.0, 0.0, 0.0, 1.0];
+            // The product is stored as the nearest exact rotation (or reflection), so noise in
+            // the frames a box is moved by never builds up in its turn.
+            let product = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+            let turned = nearest_rotation(&product).unwrap_or(product);
+            if linear_determinant(m) > 0.0 {
+                *turn = if is_identity(&turned) { None } else { Some(turned) };
+            } else {
+                // A reflection maps the box (its corner `P`, edges `R·u` for `u` in `[0, s]`) to the
+                // set `M(P) + A·R·u`. `A·R` has determinant -1, which a turn cannot store. Flip the
+                // box's own x axis: `R' = A·R·diag(-1, 1, 1)` is a proper rotation, and the same
+                // set is `Q + R'·u'` for `u'` in `[0, s]` with `Q = M(P) + s_x·(A·R)·e_x`.
+                // A centred box is symmetric about its centre `M(P)`, so `Q = M(P)`.
+                if !*centred {
+                    let along = turned[0];
+                    for (axis, e) in corner.iter_mut().enumerate() {
+                        let c = along[axis];
+                        if c.abs() < 1e-12 {
+                            continue;
+                        }
+                        let num = |e: &crate::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                        *e = match (num(e), num(length)) {
+                            (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
+                            _ => crate::Expr::new(format!("({e}) + {c} * ({length})")),
+                        };
+                    }
+                }
+                let mut flipped = turned;
+                flipped[0] = [-turned[0][0], -turned[0][1], -turned[0][2], 0.0];
+                *turn = if is_identity(&flipped) { None } else { Some(flipped) };
+            }
+        }
+        // A transform copied or transferred with its body carries its displacement as a
+        // vector, not a position. Reflecting its rotation reverses the sense of its axis.
+        if let FeatureKind::TransformFace { translate, rotate_axis, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            map_vector_expr(m, translate);
+            if linear_determinant(m) < 0.0 {
+                rotate_axis.0 = -rotate_axis.0;
+            }
+        }
     }
 }
 
@@ -531,7 +759,151 @@ pub(crate) fn transform_through<'a>(component: u64, first: impl Fn(u64) -> Optio
     m
 }
 
+const MAX_COMPONENT_PATTERN_DEPTH: usize = 16;
+
 impl Document {
+    /// Classify whether `features` (on a `FeatureKind::Pattern` with empty `bodies` and
+    /// `components`) forms a chained component pattern.
+    ///
+    /// Returns `Ok(true)` when every referenced feature is an earlier component pattern (direct or
+    /// chained), `Ok(false)` when none is, and `Err(DocError::Invalid)` if component patterns are
+    /// mixed with solid/body features, reference themselves in a cycle, exceed the nesting bound,
+    /// or appear at/after `before_index`.
+    pub fn classify_pattern_features(&self, features: &[crate::FeatureId], before_index: Option<usize>) -> crate::Result<bool> {
+        let mut visiting = Vec::new();
+        self.classify_pattern_features_inner(features, before_index, &mut visiting, 0)
+    }
+
+    fn classify_pattern_features_inner(
+        &self,
+        features: &[crate::FeatureId],
+        before_index: Option<usize>,
+        visiting: &mut Vec<u64>,
+        depth: usize,
+    ) -> crate::Result<bool> {
+        if features.is_empty() {
+            return Ok(false);
+        }
+        if depth >= MAX_COMPONENT_PATTERN_DEPTH {
+            return Err(crate::DocError::Invalid(format!("component patterns nest at most {MAX_COMPONENT_PATTERN_DEPTH} deep")));
+        }
+        let mut any_comp = false;
+        let mut any_non_comp = false;
+        for id in features {
+            if visiting.contains(&id.0) {
+                return Err(crate::DocError::Invalid("component patterns cannot reference themselves in a cycle".into()));
+            }
+            let Some(idx) = self.features.iter().position(|f| f.id == id.0) else {
+                any_non_comp = true;
+                continue;
+            };
+            let is_comp = match &self.features[idx].kind {
+                crate::FeatureKind::Pattern { components, .. } if !components.is_empty() => true,
+                crate::FeatureKind::Pattern { features: inner, bodies, .. } if bodies.is_empty() && !inner.is_empty() => {
+                    visiting.push(id.0);
+                    let res = self.classify_pattern_features_inner(inner, Some(idx), visiting, depth + 1);
+                    visiting.pop();
+                    res?
+                }
+                _ => false,
+            };
+            if is_comp {
+                if before_index.is_some_and(|limit| idx >= limit) {
+                    return Err(crate::DocError::Invalid("component pattern must reference earlier pattern features in the timeline".into()));
+                }
+                any_comp = true;
+            } else {
+                any_non_comp = true;
+            }
+        }
+        if any_comp && any_non_comp {
+            return Err(crate::DocError::Invalid("component pattern features cannot be mixed with solid or body features in `features`".into()));
+        }
+        Ok(any_comp)
+    }
+
+    /// Validate whether `feature_id` is a component pattern (direct or chained).
+    pub fn validate_component_pattern(&self, feature_id: u64) -> crate::Result<bool> {
+        let Some(idx) = self.features.iter().position(|f| f.id == feature_id) else {
+            return Ok(false);
+        };
+        match &self.features[idx].kind {
+            crate::FeatureKind::Pattern { components, .. } if !components.is_empty() => Ok(true),
+            crate::FeatureKind::Pattern { features, bodies, .. } if bodies.is_empty() && !features.is_empty() => {
+                let mut visiting = vec![feature_id];
+                self.classify_pattern_features_inner(features, Some(idx), &mut visiting, 0)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether `feature_id` is a component pattern (direct or chained).
+    pub fn is_component_pattern(&self, feature_id: u64) -> bool {
+        self.validate_component_pattern(feature_id).unwrap_or(false)
+    }
+
+    /// The occurrences of inactive component patterns. They remain in the design so their
+    /// identity and assembly references survive suppression and history rollback.
+    pub fn inactive_pattern_occurrences(&self) -> std::collections::BTreeSet<u64> {
+        if self.occurrences.is_empty() {
+            return std::collections::BTreeSet::new();
+        }
+        let marker = self.marker.unwrap_or(self.features.len());
+        self.features
+            .iter()
+            .enumerate()
+            .filter(|(index, feature)| *index >= marker || feature.suppressed)
+            .filter_map(|(_, feature)| match &feature.kind {
+                crate::FeatureKind::Pattern { occurrences, .. } => Some(occurrences),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// Active component-pattern copies mapped to their seed occurrence id.
+    /// Each copy's placement is owned by its active `FeatureKind::Pattern` feature relative to
+    /// the first placement of its component (`reconcile_component_patterns`).
+    pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
+        if self.occurrences.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        let marker = self.marker.unwrap_or(self.features.len());
+        let mut by_id = std::collections::HashMap::with_capacity(self.occurrences.len());
+        let mut first_of = std::collections::HashMap::new();
+        for o in &self.occurrences {
+            by_id.insert(o.id, o.component);
+            first_of.entry(o.component).or_insert(o.id);
+        }
+        let mut out = std::collections::BTreeMap::new();
+        for (index, feature) in self.features.iter().enumerate() {
+            if index >= marker || feature.suppressed {
+                continue;
+            }
+            let crate::FeatureKind::Pattern { occurrences, .. } = &feature.kind else {
+                continue;
+            };
+            if !self.is_component_pattern(feature.id) {
+                continue;
+            }
+            for &copy_id in occurrences {
+                let Some(&comp) = by_id.get(&copy_id) else { continue };
+                let Some(&seed_id) = first_of.get(&comp) else { continue };
+                if seed_id != copy_id {
+                    out.entry(copy_id).or_insert(seed_id);
+                }
+            }
+        }
+        out
+    }
+
+    /// Occurrences available at the current history position, in document order.
+    pub fn active_occurrences(&self) -> impl Iterator<Item = &Occurrence> {
+        let inactive = self.inactive_pattern_occurrences();
+        self.occurrences.iter().filter(move |o| !inactive.contains(&o.id))
+    }
+
     /// The first occurrence of a component (its placement for authoring).
     pub fn occurrence_of(&self, component: u64) -> Option<&crate::Occurrence> {
         self.occurrences.iter().find(|o| o.component == component)
@@ -605,15 +977,29 @@ impl Document {
     }
 
     /// One placement: the component the occurrence `path` from the root leads to (the root for
-    /// an empty path) and its world transform. `None` when the path no longer exists.
+    /// an empty path) and its world transform, as the world shows it ([`Self::placements`]).
+    /// `None` when the path does not currently place it.
     pub fn path_placement(&self, path: &[u64]) -> Option<(u64, Mat)> {
+        if !path.is_empty() {
+            let inactive = self.inactive_pattern_occurrences();
+            if path.iter().any(|id| inactive.contains(id)) {
+                return None;
+            }
+        }
+        self.stored_path_placement(path)
+    }
+
+    /// A stored placement, including a temporarily inactive pattern copy, for references
+    /// that should survive history rollback.
+    pub fn stored_path_placement(&self, path: &[u64]) -> Option<(u64, Mat)> {
         if path.len() > MAX_PLACEMENT_DEPTH + 1 {
             return None;
         }
+        let poses = crate::joints::placed::Poses::of(self);
         let (mut m, mut c) = (IDENTITY, 0);
-        for id in path {
+        for (i, id) in path.iter().enumerate() {
             let o = self.occurrences.iter().find(|o| o.id == *id && o.parent == c)?;
-            m = mat_mul(&m, &o.transform);
+            m = mat_mul(&m, &poses.as_ref().map_or(o.transform, |p| p.local(path.get(..=i).unwrap_or_default(), o)));
             c = o.component;
         }
         Some((c, m))
@@ -625,29 +1011,43 @@ impl Document {
         self.path_placement(path).and_then(|(c, m)| (c == component).then_some(m))
     }
 
-    /// Every placement of each component: (component, occurrence path ids, world transform).
+    /// Every placement of each component: (component, occurrence path ids, world transform),
+    /// as the world shows it. An occurrence inside a flexible occurrence of a linked subassembly
+    /// is where that occurrence has its own copy of it (`Assembly::poses`), which can differ
+    /// from one such occurrence to the next. Evaluation does not follow those poses: a feature
+    /// that reads another component reads it where its design has it.
     /// A branch stops past [`MAX_PLACEMENT_DEPTH`] levels, the walk past [`MAX_PLACEMENTS`] placements.
     pub fn placements(&self) -> Vec<(u64, Vec<u64>, Mat)> {
-        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|o| o.transform)
+        let poses = crate::joints::placed::Poses::of(self);
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|path, o| poses.as_ref().map_or(o.transform, |p| p.local(path, o)))
+    }
+
+    /// [`Self::placements`] with every occurrence where the design has it: without the poses
+    /// flexible occurrences of linked subassemblies have. What evaluation places bodies by, so
+    /// that what a feature builds does not depend on where a joint stands.
+    pub fn placements_as_designed(&self) -> Vec<(u64, Vec<u64>, Mat)> {
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|_, o| o.transform)
     }
 
     /// [`Document::placements`] with some occurrences' transforms (in their parents) replaced:
     /// moves not captured yet, or a joint drag's frame, drawn without copying the design.
     pub fn placements_moved(&self, moves: &std::collections::BTreeMap<u64, Mat>) -> Vec<(u64, Vec<u64>, Mat)> {
-        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|o| moves.get(&o.id).copied().unwrap_or(o.transform))
+        let poses = crate::joints::placed::Poses::of(self);
+        crate::occurrence_tree::OccurrenceTree::new(self)
+            .placements_with(|path, o| moves.get(&o.id).copied().unwrap_or_else(|| poses.as_ref().map_or(o.transform, |p| p.local(path, o))))
     }
 
     /// Every placement inside `component`, `component` itself first: (component, occurrence
     /// path ids from `component`, transform into `component`'s frame). Limited as
     /// [`Document::placements`] is.
     pub fn placements_within(&self, component: u64) -> Vec<(u64, Vec<u64>, Mat)> {
-        crate::occurrence_tree::OccurrenceTree::new(self).placements_from(component, |o| o.transform)
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_from(component, |_, o| o.transform)
     }
 
     /// [`Document::placements_within`], or `None` when the walk stopped at a limit before it
     /// reached every placement.
     pub fn all_placements_within(&self, component: u64) -> Option<Vec<(u64, Vec<u64>, Mat)>> {
-        let (placements, complete) = crate::occurrence_tree::OccurrenceTree::new(self).walk_from(component, |o| o.transform);
+        let (placements, complete) = crate::occurrence_tree::OccurrenceTree::new(self).walk_from(component, |_, o| o.transform);
         complete.then_some(placements)
     }
 
@@ -656,7 +1056,7 @@ impl Document {
     /// holds may have occurrences it never walked; the walk is whole when none does.
     pub fn placements_complete(&self) -> bool {
         let mut children = std::collections::HashMap::<u64, usize>::new();
-        for o in &self.occurrences {
+        for o in self.active_occurrences() {
             *children.entry(o.parent).or_default() += 1;
         }
         let walk = self.placements();
@@ -670,7 +1070,7 @@ impl Document {
     /// for totals that must cover all of it (physical properties).
     pub fn placements_below(&self, component: u64, path: &[u64], world: Mat) -> crate::Result<Vec<(u64, Vec<u64>, Mat)>> {
         let mut children: std::collections::HashMap<u64, Vec<&Occurrence>> = std::collections::HashMap::new();
-        for o in &self.occurrences {
+        for o in self.active_occurrences() {
             children.entry(o.parent).or_default().push(o);
         }
         let mut out = vec![(component, path.to_vec(), world)];
@@ -682,7 +1082,9 @@ impl Document {
                 }
                 let mut child = path.clone();
                 child.push(o.id);
-                let w = mat_mul(&world, &o.transform);
+                // As the world shows it: a flexible occurrence of a linked subassembly has its own
+                // copy of where the occurrences inside it are.
+                let w = mat_mul(&world, &self.posed_local(&child, o));
                 out.push((o.component, child.clone(), w));
                 stack.push((o.component, child, w));
             }
@@ -702,8 +1104,12 @@ impl Document {
         let mut out = Vec::new();
         let owners = self.model_body_components(st);
         let names = WorldNames::new(self, st);
+        let mut by_component: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
+        for (b, owner) in st.bodies.iter().zip(&owners) {
+            by_component.entry(*owner).or_default().push(b);
+        }
         for (comp, path, m) in self.placements() {
-            for (b, _) in st.bodies.iter().zip(&owners).filter(|(_, owner)| **owner == comp) {
+            for b in by_component.get(&comp).into_iter().flatten().copied() {
                 let name = names.name(&b.name, comp, &path);
                 let w = match self.model_body_offset(b) {
                     Some(o) => mat_mul(&m, o),
@@ -740,20 +1146,7 @@ impl Document {
 
     /// Is `a` inside `b` (or `b` itself)?
     pub fn component_within(&self, a: u64, b: u64) -> bool {
-        let mut c = a;
-        for _ in 0..1000 {
-            if c == b {
-                return true;
-            }
-            if c == 0 {
-                return false;
-            }
-            match self.components.iter().find(|x| x.id == c) {
-                Some(x) => c = x.parent,
-                None => return false,
-            }
-        }
-        false
+        created_within(a, b, |c| self.components.iter().find(|x| x.id == c).map(|x| x.parent))
     }
 
     /// The virtual components that hold something, by id: a feature (a sketch, a body's, a moved
@@ -792,21 +1185,14 @@ impl Document {
         if self.component_within(parent, component) {
             return true;
         }
-        let tree = crate::occurrence_tree::OccurrenceTree::new(self);
-        let mut stack = vec![component];
-        let mut seen = std::collections::BTreeSet::new();
-        while let Some(c) = stack.pop() {
-            if !seen.insert(c) || seen.len() > MAX_PLACEMENTS {
-                continue;
-            }
-            for o in tree.children(c) {
-                if o.component == parent {
-                    return true;
-                }
-                stack.push(o.component);
-            }
+        // Only a component that has an occurrence can be placed in another (the root has none in
+        // a sound design).
+        if self.occurrences.iter().all(|o| o.component != parent) {
+            return false;
         }
-        false
+        let tree = crate::occurrence_tree::OccurrenceTree::new(self);
+        let tree = &tree;
+        placed_within(parent, component, move |c| tree.children(c).iter().map(|o| o.component))
     }
 
     /// The occurrences whose expressed moves ([`ExpressedMove`]) work out to something else than
@@ -871,7 +1257,7 @@ impl Document {
         if self.inside_component(parent, component) {
             return Err(DocError::Invalid("a component can't contain itself".into()));
         }
-        if self.occurrences.len() >= 100_000 {
+        if self.occurrences.len() >= MAX_OCCURRENCES {
             return Err(DocError::Invalid("too many occurrences".into()));
         }
         if !is_placement(&transform) {
@@ -880,26 +1266,378 @@ impl Document {
         let id = self.next_id.max(1);
         self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
         let cname = self.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
-        // The next number, or, when an occurrence already has that name (one before it was
-        // deleted, or of another component of that name), the first number none has (#9738).
         let next = self.occurrences.iter().filter(|o| o.component == component).count() + 1;
-        let free = |k: &usize| {
-            let name = format!("{cname}:{k}");
-            !self.occurrences.iter().any(|o| o.name == name)
-        };
-        let k = std::iter::once(next).chain(1..).find(free).unwrap_or(next);
+        // The numbers the names `{cname}:{k}` take, from one look through the names. No number
+        // asked is more than one past the count of occurrences, as there are no more names.
+        let mut taken = vec![false; self.occurrences.len() + 2];
+        for o in &self.occurrences {
+            let k = o.name.strip_prefix(cname.as_str()).and_then(|rest| rest.strip_prefix(':')).and_then(decimal);
+            if let Some(slot) = k.and_then(|k| taken.get_mut(k)) {
+                *slot = true;
+            }
+        }
+        let k = occurrence_number(next, 1, |k| taken.get(k).is_some_and(|t| *t));
         self.occurrences.push(crate::Occurrence {
             id,
             component,
             parent,
             name: format!("{cname}:{k}"),
             transform,
+            base_transform: None,
             grounded: false,
             expressed_moves: Vec::new(),
             bom_type: None,
         });
         Ok(id)
     }
+
+    /// Give each component that has no occurrence one, in the component it was created in, at
+    /// the identity. Older designs may lack them. This is what calling [`Self::add_occurrence`]
+    /// for each in turn does, with the same names, ids and errors, but what each call would look
+    /// for in the whole design (the component, what is placed in each component, the names taken
+    /// and how many occurrences the component has) is gathered once and kept up to date. Looking
+    /// through the whole design for each component, and through the names for each number
+    /// tried until it met that name, took hours on a design of 10 000 components and 90 000 occurrences.
+    pub(crate) fn place_unplaced_components(&mut self) -> Result<()> {
+        use std::collections::{HashMap, HashSet};
+        let mut counts: HashMap<u64, usize> = HashMap::new();
+        for o in &self.occurrences {
+            *counts.entry(o.component).or_default() += 1;
+        }
+        let unplaced: Vec<(u64, u64)> = self.components.iter().filter(|c| !counts.contains_key(&c.id)).map(|c| (c.id, c.parent)).collect();
+        if unplaced.is_empty() {
+            return Ok(());
+        }
+        let (components, occurrences, next_id) = (&self.components, &mut self.occurrences, &mut self.next_id);
+        // The first component with each id, which a search of them finds.
+        let mut by_id: HashMap<u64, &crate::Component> = HashMap::new();
+        for c in components {
+            by_id.entry(c.id).or_insert(c);
+        }
+        let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut names: HashSet<String> = HashSet::new();
+        for o in occurrences.iter() {
+            children.entry(o.parent).or_default().push(o.component);
+            names.insert(o.name.clone());
+        }
+        // Per component name, a number below which every `{name}:{k}` is taken. Names are only
+        // added here, so it only grows, and each search for a free number starts there.
+        let mut free_from: HashMap<String, usize> = HashMap::new();
+        for (component, parent) in unplaced {
+            let Some(c) = by_id.get(&component).filter(|_| component != 0) else {
+                return Err(DocError::Unknown(format!("component {component}")));
+            };
+            // As in `inside_component`, only a component that has an occurrence can be placed in
+            // another.
+            let placed = &children;
+            if created_within(parent, component, |x| by_id.get(&x).map(|x| x.parent))
+                || (counts.contains_key(&parent) && placed_within(parent, component, move |x| placed.get(&x).into_iter().flatten().copied()))
+            {
+                return Err(DocError::Invalid("a component can't contain itself".into()));
+            }
+            if occurrences.len() >= MAX_OCCURRENCES {
+                return Err(DocError::Invalid("too many occurrences".into()));
+            }
+            // The identity is a rigid motion, so the placement needs no check.
+            let id = (*next_id).max(1);
+            *next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+            let count = counts.entry(component).or_default();
+            let next = *count + 1;
+            *count = next;
+            let from = free_from.get(c.name.as_str()).copied().unwrap_or(1);
+            let k = occurrence_number(next, from, |k| names.contains(&format!("{}:{k}", c.name)));
+            if k != next {
+                free_from.insert(c.name.clone(), k + 1);
+            }
+            let name = format!("{}:{k}", c.name);
+            names.insert(name.clone());
+            children.entry(parent).or_default().push(component);
+            occurrences.push(crate::Occurrence {
+                id,
+                component,
+                parent,
+                name,
+                transform: IDENTITY,
+                base_transform: None,
+                grounded: false,
+                expressed_moves: Vec::new(),
+                bom_type: None,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The most occurrences a design holds.
+pub(crate) const MAX_OCCURRENCES: usize = 100_000;
+
+/// Is `a` inside `b` (or `b` itself), following each component up to the one it was created in?
+/// `parent_of` gives that parent, `None` for an unknown component. The walk stops after 1000
+/// steps.
+fn created_within(a: u64, b: u64, parent_of: impl Fn(u64) -> Option<u64>) -> bool {
+    let mut c = a;
+    for _ in 0..1000 {
+        if c == b {
+            return true;
+        }
+        if c == 0 {
+            return false;
+        }
+        match parent_of(c) {
+            Some(parent) => c = parent,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Is `parent` placed in `component` at any depth? `children` gives the components of the
+/// occurrences placed in a component, in document order. The walk looks inside at most
+/// [`MAX_PLACEMENTS`] components.
+fn placed_within<I: IntoIterator<Item = u64>>(parent: u64, component: u64, children: impl Fn(u64) -> I) -> bool {
+    let mut stack = vec![component];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(c) = stack.pop() {
+        if !seen.insert(c) || seen.len() > MAX_PLACEMENTS {
+            continue;
+        }
+        for child in children(c) {
+            if child == parent {
+                return true;
+            }
+            stack.push(child);
+        }
+    }
+    false
+}
+
+/// The number `k` in the name `{component name}:{k}` of a new occurrence of a component that has
+/// `next - 1` occurrences. It is `next`, or, when an occurrence already has that name (one before
+/// it was deleted, or of another component of that name), the first number none has (#9738).
+/// `taken` tells whether an occurrence has the name with a number, and every number below `from`
+/// must be taken.
+fn occurrence_number(next: usize, from: usize, taken: impl Fn(usize) -> bool) -> usize {
+    std::iter::once(next).chain(from..).find(|&k| !taken(k)).unwrap_or(next)
+}
+
+/// The number `s` spells as `format!` writes one (digits without a leading zero), if it does.
+fn decimal(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+impl Document {
+    /// Whether this document uses timeline `CapturePosition` features, occurrence `base_transform`s,
+    /// or joint `base_values`.
+    pub fn has_capture_position_timeline(&self) -> bool {
+        self.occurrences.iter().any(|o| o.base_transform.is_some())
+            || self.assembly.joints.iter().any(|j| j.base_values.is_some())
+            || self.features.iter().any(|f| matches!(f.kind, FeatureKind::CapturePosition { .. }))
+    }
+
+    /// Compute the new local transforms for every occurrence moved by one `CapturePosition` step
+    /// without mutating `self` (atomic: if any move fails, nothing changes).
+    pub fn compute_capture_position_step(
+        &self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        moves: &[crate::CapturedOccurrenceMove],
+    ) -> Result<Vec<(usize, Mat)>> {
+        if moves.len() > MAX_PLACEMENTS {
+            return Err(DocError::Invalid("too many captured occurrence moves".into()));
+        }
+        let mut transforms: Vec<Mat> = self.occurrences.iter().map(|o| o.transform).collect();
+        let mut by_id = std::collections::HashMap::with_capacity(self.occurrences.len());
+        let mut first_of = std::collections::HashMap::with_capacity(self.occurrences.len());
+        for (idx, occ) in self.occurrences.iter().enumerate() {
+            by_id.entry(occ.id).or_insert(idx);
+            first_of.entry(occ.component).or_insert(idx);
+        }
+        let mut changed: std::collections::BTreeMap<usize, Mat> = std::collections::BTreeMap::new();
+        for m in moves {
+            let delta = m.eval_delta(vals)?;
+            let Some(&idx) = by_id.get(&m.occurrence) else { continue };
+            let Some(occ) = self.occurrences.get(idx) else { continue };
+            let cur = transforms.get(idx).copied().unwrap_or(IDENTITY);
+            let local_delta = if m.space == MoveSpace::Local || occ.parent == 0 {
+                delta
+            } else {
+                let parent_world = m
+                    .path
+                    .as_deref()
+                    .and_then(|path| path_parent_world(&self.occurrences, &transforms, path, occ.id, occ.parent))
+                    .unwrap_or_else(|| transform_through_slice(occ.parent, &self.occurrences, &transforms, &first_of));
+                let inv = mat_inverse(&parent_world).ok_or_else(|| DocError::Invalid("parent placement is singular".into()))?;
+                mat_mul(&mat_mul(&inv, &delta), &parent_world)
+            };
+            let next = mat_mul(&local_delta, &cur);
+            if !is_placement(&next) {
+                return Err(DocError::Invalid("captured move placement is out of range".into()));
+            }
+            if let Some(slot) = transforms.get_mut(idx) {
+                *slot = next;
+            }
+            changed.insert(idx, next);
+        }
+        Ok(changed.into_iter().collect())
+    }
+
+    /// Apply one `CapturePosition` step to `self.occurrences` atomically.
+    pub fn apply_capture_position_step(
+        &mut self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        moves: &[crate::CapturedOccurrenceMove],
+    ) -> Result<()> {
+        let updates = self.compute_capture_position_step(vals, moves)?;
+        for (idx, next) in updates {
+            if let Some(occ) = self.occurrences.get_mut(idx) {
+                occ.transform = next;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replay `base_transform` plus active (`!suppressed && i < marker`) `CapturePosition` steps in
+    /// timeline order and return `(resolved_occurrence_transforms, resolved_joints)`.
+    pub fn replay_occurrence_transforms(
+        &self,
+    ) -> Result<(std::collections::BTreeMap<u64, Mat>, std::collections::BTreeMap<u64, crate::CapturedJoint>)> {
+        let (vals, _) = self.param_values();
+        let mut working = self.clone();
+        for o in &mut working.occurrences {
+            if let Some(base) = o.base_transform {
+                o.transform = base;
+            }
+        }
+        let mut joints = std::collections::BTreeMap::new();
+        let marker = working.marker.unwrap_or(usize::MAX);
+        for (i, f) in self.features.iter().enumerate() {
+            if i >= marker || f.suppressed {
+                continue;
+            }
+            if let FeatureKind::CapturePosition { moves, joints: step_joints } = &f.kind {
+                working.apply_capture_position_step(&vals, moves)?;
+                for cj in step_joints {
+                    let resolved = eval_captured_joint(&working, &vals, cj)?;
+                    joints.insert(resolved.joint, resolved);
+                }
+            }
+        }
+        let occs = working.occurrences.into_iter().map(|o| (o.id, o.transform)).collect();
+        Ok((occs, joints))
+    }
+}
+
+fn transform_through_slice(component: u64, occurrences: &[Occurrence], transforms: &[Mat], first_of: &std::collections::HashMap<u64, usize>) -> Mat {
+    let mut m = IDENTITY;
+    let mut c = component;
+    for _ in 0..MAX_PLACEMENT_DEPTH {
+        if c == 0 {
+            break;
+        }
+        let Some(&idx) = first_of.get(&c) else { break };
+        let Some(o) = occurrences.get(idx) else { break };
+        let Some(t) = transforms.get(idx) else { break };
+        m = mat_mul(t, &m);
+        c = o.parent;
+    }
+    m
+}
+
+fn path_parent_world(occurrences: &[Occurrence], transforms: &[Mat], path: &[u64], occ_id: u64, occ_parent: u64) -> Option<Mat> {
+    if path.len() > MAX_PLACEMENT_DEPTH + 1 {
+        return None;
+    }
+    let (&last, prefix) = path.split_last()?;
+    if last != occ_id {
+        return None;
+    }
+    let (mut m, mut c) = (IDENTITY, 0);
+    for id in prefix {
+        let (idx, o) = occurrences.iter().enumerate().find(|(_, o)| o.id == *id && o.parent == c)?;
+        let t = transforms.get(idx)?;
+        m = mat_mul(&m, t);
+        c = o.component;
+    }
+    (c == occ_parent).then_some(m)
+}
+
+impl crate::CapturedOccurrenceMove {
+    /// Evaluate this move's rigid delta matrix against `vals`.
+    pub fn eval_delta(&self, vals: &std::collections::BTreeMap<String, crate::expr::Value>) -> Result<Mat> {
+        let t = crate::eval::point(vals, &self.translate)?;
+        if let Some(rot) = self.rotation {
+            if !is_placement(&rot) || rot[3][..3].iter().any(|v| v.abs() >= 1e-9) {
+                return Err(DocError::Invalid("invalid captured move rotation".into()));
+            }
+            let mut m = rot;
+            m[3] = [t.x, t.y, t.z, 1.0];
+            if !is_placement(&m) {
+                return Err(DocError::Invalid("captured move placement is out of range".into()));
+            }
+            return Ok(m);
+        }
+        let origin = match &self.origin {
+            Some(o) => crate::eval::point(vals, o)?,
+            None => Vec3::ZERO,
+        };
+        let angle = match &self.angle {
+            Some(a) => crate::eval::val(vals, a, crate::expr::Kind::Angle)?,
+            None => 0.0,
+        };
+        if !angle.is_finite() {
+            return Err(DocError::Invalid("captured move angle must be finite".into()));
+        }
+        let axis = match self.rotate_axis {
+            Some([x, y, z]) => {
+                let v = Vec3::new(x, y, z);
+                if !v.is_finite() || (angle != 0.0 && v.x * v.x + v.y * v.y + v.z * v.z == 0.0) {
+                    return Err(DocError::Invalid("captured move rotation axis must be finite and nonzero".into()));
+                }
+                v
+            }
+            None => Vec3::Z,
+        };
+        let m = rigid(t, origin, axis, angle);
+        if !is_placement(&m) {
+            return Err(DocError::Invalid("captured move placement is out of range".into()));
+        }
+        Ok(m)
+    }
+}
+
+/// Evaluate any parameter expressions on a [`crate::CapturedJoint`] against `vals`, updating its
+/// resolved DOF values while leaving non-expressed DOFs unchanged.
+pub fn eval_captured_joint(
+    doc: &Document,
+    vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+    cj: &crate::CapturedJoint,
+) -> Result<crate::CapturedJoint> {
+    let mut out = cj.clone();
+    if !cj.exprs.is_empty()
+        && let Some(joint) = doc.assembly.joints.iter().find(|j| j.id == cj.joint)
+    {
+        let dofs = joint.kind.dofs();
+        for (i, e) in cj.exprs.iter().enumerate().take(dofs.len()) {
+            let Some(e) = e.as_deref() else { continue };
+            let kind = if joint.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+            let v = crate::eval::val(vals, e, kind)?;
+            if !v.is_finite() || v.abs() >= 1e9 {
+                return Err(DocError::Invalid(format!("captured joint {} expression `{e}` is out of range", joint.name)));
+            }
+            if out.values.len() <= i {
+                out.values.resize(i + 1, 0.0);
+            }
+            if let Some(slot) = out.values.get_mut(i) {
+                *slot = v;
+            }
+        }
+    }
+    if out.values.iter().any(|v| !v.is_finite() || v.abs() >= 1e9) {
+        return Err(DocError::Invalid(format!("captured joint {} value is out of range", cj.joint)));
+    }
+    Ok(out)
 }
 
 /// The names of a design's placed bodies ([`Document::world_body_name`]), with what naming one
