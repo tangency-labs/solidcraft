@@ -31,11 +31,11 @@ on:
     paths:
       - "crates/kernel/**"
       - "crates/geom/**"
-      - "solidcore/crates/solidcore-ops/src/isolated/**"
+      - "crates/smlib/**"
       - "crates/io/src/**"
       - "crates/doc/src/**"
-      - "crates/feature-sheet-metal/**"
-      - "crates/feature-plastic/**"
+      - "crates/develop/**"
+      - "crates/features-plastic/**"
       - "crates/engine/src/**"
       - "tests/kernel-cases/**"
       # The vendored kernel: a change here runs every area (tests/kernel-cases/PATHS-ALL).

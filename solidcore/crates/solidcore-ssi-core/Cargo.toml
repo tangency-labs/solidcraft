@@ -1,0 +1,14 @@
+[package]
+name = "solidcore-ssi-core"
+description = "Surface/surface intersection of rational B-spline patches, tangencies included, aimed at every case of jyviko's SSI corpus"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+# The transcendental functions, `solidcore::math::det`.
+solidcore = { path = "../solidcore" }
+
+[lints]
+workspace = true
