@@ -3,7 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -147,5 +148,27 @@ fn a_model_folder_holds_the_body_the_decal_and_the_files_naming_them() {
     let e = s.execute("file.export_sdf", &json!({"path": file.to_string_lossy()})).unwrap_err().to_string();
     assert!(e.contains("folder"), "{e}");
     assert_eq!(std::fs::read(&file).unwrap(), b"x");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Non-kinematic SDF export places a component's decal on every active occurrence of that
+/// component (#25030).
+#[test]
+fn an_sdf_model_exports_a_components_decal_on_every_occurrence() {
+    use image::ImageEncoder;
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Cell"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Body"}));
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&[200u8; 4 * 8], 4, 2, image::ExtendedColorType::Rgba8).unwrap();
+    let data = crate::tests::image_file(&png);
+    run(&mut s, "canvas.decal", json!({"path": data, "face": [5, 5, 10], "width": 6, "opacity": 1.0, "name": "Badge"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": "Cell", "translate": [30, 0, 0]}));
+
+    let d = temp("sdf_multi_occ_decal");
+    let folder = d.join("Pack");
+    let r = run(&mut s, "file.export_sdf", json!({"path": folder.to_string_lossy(), "name": "Pack"}));
+    assert_eq!((r["bodies"].as_u64(), r["decals"].as_u64()), (Some(2), Some(2)), "{r}");
     let _ = std::fs::remove_dir_all(&d);
 }

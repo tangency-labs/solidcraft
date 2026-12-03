@@ -1039,6 +1039,7 @@ mod checkbox_in_use {
                 }
                 for name in ["config", "appearance", "preferences", "menu"] {
                     let ctx = crate::fonts::test_context();
+                    ctx.enable_accesskit();
                     ctx.set_pixels_per_point(ppp);
                     ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
                     let mut app = crate::SolveApp::new(Default::default(), Default::default());
@@ -1060,7 +1061,7 @@ mod checkbox_in_use {
                     if name == "preferences" {
                         // Find the redesigned Layout checkbox by its current visible label.
                         crate::prefs::open_at(&mut app, crate::prefs::PAGE_LAYOUT);
-                        app.prefs_window.shell.filter = app.tr("prefs.layout_page.active_commands").to_string();
+                        app.prefs_window.shell.filter = app.tr_by_id("prefs.layout_page.active_commands").to_string();
                     }
                     let mut textures = HashMap::new();
                     let mut final_output = None;
@@ -1076,6 +1077,24 @@ mod checkbox_in_use {
                     }
                     let output = final_output.unwrap();
                     let boxes = checkbox_shapes(&output);
+                    if name == "menu" {
+                        // Shared menu choices use a check glyph in their row, rather than a
+                        // form checkbox square. Their actual checked state remains accessible.
+                        assert!(boxes.is_empty(), "menu choices do not paint form checkbox controls");
+                        let label = app.tr_label("Select bodies (a face picks its body)");
+                        let node = output
+                            .platform_output
+                            .accesskit_update
+                            .as_ref()
+                            .unwrap()
+                            .nodes
+                            .iter()
+                            .find(|(_, node)| node.label() == Some(label) && node.role() == egui::accesskit::Role::CheckBox)
+                            .map(|(_, node)| node)
+                            .expect("the actual shared Select bodies menu choice");
+                        assert_eq!(node.toggled(), Some(egui::accesskit::Toggled::True));
+                        continue;
+                    }
                     assert!(boxes.len() >= if matches!(name, "config" | "appearance") { 2 } else { 1 }, "{name}: missing actual checkbox controls");
                     let mut ticks = 0;
                     for (square, shapes) in boxes {
@@ -1448,9 +1467,16 @@ fn host_name_guard_finds_tab_names_and_command_ids_but_skips_tests() {
 const KIT_MESSAGE_PREFIXES: &[&str] = &["color.", "navbar.custom.", "search.", "ui."];
 
 /// The message ids (`area.thing`) of SolidCraft's English catalog outside the kit's vocabulary:
-/// labels the kit must take from the host as data.
+/// labels the kit must take from the host as data. The shared catalogue's ids
+/// (`crates/ui-text/locales/en.json`, the words of the kit's Preferences pages) are the kit's own:
+/// every host gets them with the kit.
 fn host_message_ids() -> std::collections::BTreeSet<String> {
-    all_message_ids().into_iter().filter(|key| !KIT_MESSAGE_PREFIXES.iter().any(|prefix| key.starts_with(prefix))).collect()
+    let shared: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(solidcraft_ui_text::SHARED_ENGLISH).expect("the shared English catalogue is a JSON object");
+    all_message_ids()
+        .into_iter()
+        .filter(|key| !KIT_MESSAGE_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) && !shared.contains_key(key))
+        .collect()
 }
 
 #[test]
@@ -1492,8 +1518,8 @@ fn message_id_guard_finds_host_ids_but_skips_kit_vocabulary_and_tests() {
     let names = host_message_ids();
     assert!(names.contains("prefs.blur_off") && !names.contains("ui.undo") && !names.contains("Invert"));
     let source = r#"
-        fn host() -> &'static str { solidcraft_ui_text::tr("prefs.blur_off") }
-        fn kit() -> &'static str { solidcraft_ui_text::tr("ui.undo") }
+        fn host() -> &'static str { solidcraft_ui_text::tr_by_id("prefs.blur_off") }
+        fn kit() -> &'static str { solidcraft_ui_text::tr_by_id("ui.undo") }
         fn handle() -> String { format!("prefs:blur_cost:{}", "ai.prefs.pointer_preview_hidden") }
         #[cfg(test)]
         mod tests { fn sample() -> &'static str { "sketch_text.bold" } }

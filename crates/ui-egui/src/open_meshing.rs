@@ -173,6 +173,14 @@ pub(crate) fn note_framed(app: &mut SolveApp) {
     }
 }
 
+/// The camera was set for the design being meshed (its remembered view): the open no longer
+/// frames the meshes when they are ready.
+pub(crate) fn keep_camera(app: &mut SolveApp) {
+    if let Some(m) = app.open_meshing.as_mut() {
+        m.framed = None;
+    }
+}
+
 /// How far the meshing is: bodies done, and of how many.
 pub(crate) fn progress(app: &SolveApp) -> Option<(usize, usize)> {
     app.open_meshing.as_ref().filter(|m| !m.complete).map(|m| (m.done.load(Ordering::Acquire).min(m.world.bodies.len()), m.world.bodies.len()))
@@ -298,6 +306,9 @@ pub(crate) fn still_world(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::d
 pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     // A joint drag drawn by moving its bodies shows the world it began on, they moved on the GPU.
     if let Some(w) = crate::viewport::joint_motions::world(app) {
+        return w;
+    }
+    if let Some(w) = crate::dialogs_motion::preview_world(app) {
         return w;
     }
     let world = session_world(&app.session);

@@ -9,10 +9,12 @@ use solidcore_record::cell_grid::CellGridSpec;
 /// The most cells one grid cuts. The cut still takes time that grows faster than the cell count
 /// (release, i7-8809G, square cells through a 3 mm plate: 256 cells 6 s, 506 cells 22 s, 992 cells
 /// 83 s), so a large grid is slow but finishes. The tool holds one shell per cell and the kernel's
-/// record takes at most 1024 shells, so a bigger grid fails whatever the time: 1482 cells ended in
-/// "shell count". The cap stays under that limit, so the refusal names the count and the cap.
+/// record used to take at most 1024 shells, so a bigger grid failed whatever the time: 1482 cells
+/// ended in "shell count" (#20398). That cap now covers only records that come from outside the
+/// kernel (#23997), so the time is the reason here; the cap stays under the old limit, so the
+/// refusal still names the count and the cap.
 pub const MAX_CUT_CELLS: usize = 1000;
-const _: () = assert!(MAX_CUT_CELLS < solidcore_record::brep::MAX_SHELLS, "one shell per cell must fit the record");
+const _: () = assert!(MAX_CUT_CELLS < solidcore_record::brep::MAX_SHELLS, "one shell per cell, and under the count the refusal names");
 
 /// Past this many cells the cut takes noticeable time, and the feature says so.
 pub const SLOW_CUT_CELLS: usize = 100;
@@ -55,6 +57,9 @@ pub(crate) fn tools(
         clip,
         keepout_clip,
         snap_inset,
+        seed,
+        irregularity,
+        corner_radius,
         margin,
         depth,
         through_all,
@@ -132,6 +137,24 @@ pub(crate) fn tools(
                 n as u32
             }
             None => 0,
+        },
+        seed: match seed {
+            Some(e) => {
+                let n = val(vals, e, Kind::Unitless)?;
+                if !(n.is_finite() && n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&n)) {
+                    return Err(DocError::Invalid(format!("the seed is a whole number from 0 to {}, not {n}", u32::MAX)));
+                }
+                n as u32
+            }
+            None => defaults.seed,
+        },
+        irregularity: match irregularity {
+            Some(e) => val(vals, e, Kind::Unitless)?,
+            None => defaults.irregularity,
+        },
+        corner_radius: match corner_radius {
+            Some(e) => val(vals, e, Kind::Length)?,
+            None => defaults.corner_radius,
         },
         margin: match margin {
             Some(e) => val(vals, e, Kind::Length)?,

@@ -258,7 +258,7 @@
 {"case":"gen0168","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[64.51123666355042,96.08154828275808],"status":[0.0]}}
 {"case":"gen0169","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[0.0,0.0],"status":[0.0]}}
 {"case":"gen0170","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":{"blocks":[["-inf","inf","-inf"]],"n":20},"status":[0.0]}}
-{"case":"gen0171","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[5.4039647342726484e-15,4.247497509329116],"status":[0.0]}}
+{"case":"gen0171","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[0.0,4.247497509329116],"status":[0.0]}}
 {"case":"gen0172","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":{"blocks":[[14418.320773088124,14460.3487906428,45472.59652094248]],"n":57},"status":[0.0]}}
 {"case":"gen0173","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":{"blocks":[[14053.312878198441,14058.912473513767,42338.399349897576]],"n":21},"status":[0.0]}}
 {"case":"gen0174","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[4.5438121588518765,0.5115154646011835,3.893444220414818,1.0,137.70033844038952,1.0],"status":[0.0]}}
@@ -306,7 +306,7 @@
 {"case":"gen0216","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[-5.634058630388584,5.364031688619042,0.19109087433119235,0.002105226515070528,-0.0031135740562559513,0.005030955004575509,-0.043100656469652505,-0.029142279315485003,0.0,0.0,0.0,0.0],"status":[0.0]}}
 {"case":"gen0217","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":{"blocks":[["-inf","inf","-inf"]],"n":209}}}
 {"case":"gen0218","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":{"blocks":[["-inf","inf","-inf"]],"n":229}}}
-{"case":"gen0219","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[5.4384393007994464e-14,0.6891551488847212],"status":[0.0]}}
+{"case":"gen0219","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[0.0,0.6891551488847212],"status":[0.0]}}
 {"case":"gen0220","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":{"blocks":[[14004.233257256563,14309.919893934957,57370.51725526323]],"n":50},"status":[0.0]}}
 {"case":"gen0221","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[1.0,0.0],"status":[0.0]}}
 {"case":"gen0222","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[1.53435884114175,-0.31105127931873416,1.6723372586107692],"status":[0.0]}}
@@ -523,7 +523,7 @@
 {"case":"gen0433","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":{"blocks":[[14035.85928468635,14069.103019922324,42086.18185513708]],"n":26},"status":[0.0]}}
 {"case":"gen0434","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":{"blocks":[[14052.513856075087,14078.834925277404,42380.175819615964]],"n":27},"status":[0.0]}}
 {"case":"gen0435","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":{"blocks":[["-inf","inf","-inf"]],"n":203}}}
-{"case":"gen0436","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[1.0118009489537107e-15,1.797055921200299],"status":[0.0]}}
+{"case":"gen0436","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[0.0,1.797055921200299],"status":[0.0]}}
 {"case":"gen0437","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[0.3884716884654378,2.923716484354393,-1.1000832412841655],"status":[0.0]}}
 {"case":"gen0438","deferred":null,"error":null,"ints":{},"topology":null,"values":{"out":{"blocks":[["NaN","NaN","NaN"]],"n":24},"status":[0.0]}}
 {"case":"gen0439","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[0.0],"out":[-4.772666013962317,3.377252862387458,-2.1026658300473335,-0.010586252214888452,-0.0029027919921837016,-0.01137212501201693,-0.020779910868203452,-0.01489923915896273,0.023147016876424953,0.0,0.0,0.0],"status":[0.0]}}

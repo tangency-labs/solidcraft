@@ -48,7 +48,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
-use solidcore::topology::brep::p3::brep_copy;
+use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
+use solidcore::topology::proto_topology::p1::CopyBrepMap;
+use solidcore::EntityRef;
 use solidcore::{Brep, SolidError};
 
 use crate::body::Body;
@@ -59,24 +61,25 @@ use crate::{Error, ErrorClass, FailureCode, Result};
 static IDLE: Mutex<Vec<Kernel>> = Mutex::new(Vec::new());
 static FIXES: Mutex<Option<UpstreamFixes>> = Mutex::new(None);
 
-/// The recertify memo the application's kernels share, so that a certificate one pool's
-/// kernel finished serves every other kernel too (a hit returns what recertifying the same
-/// blend again returns, so sharing it changes no answer, only the work). `None` until the
-/// application names it ([`set_recertify_memo`]): the session's own kernels then each keep
-/// their own, as before.
-/// The recertify memo's type, at the seam: the application's wrapper names it through
-/// this crate, not through solidcore's internals (`cargo xtask layers`).
-pub use solidcore::surface::procedural_blend::convert::RecertifyMemo;
+/// The memos the application's kernels share ([`SharedMemos`]: the blends recertified, the
+/// loop area signs certified, the neighbourhoods a check found clean), so that what one
+/// pool's kernel worked out serves every other kernel too (a hit returns what working it out
+/// again returns, so sharing them changes no answer, only the work). A check runs on
+/// whichever of the session's kernels is free, after the operation that made its body ran
+/// on another, so without them a check meets only what its own kernel happened to see.
+/// `None` until the application names them ([`set_shared_memos`]): the session's own
+/// kernels then each keep their own, as before.
+/// Their type, at the seam: the application's wrapper names it through this crate, not
+/// through solidcore's internals (`cargo xtask layers`).
+pub use solidcore::kernel::SharedMemos;
 
-static SHARED_RECERTIFY_MEMO: Mutex<Option<Arc<Mutex<RecertifyMemo>>>> = Mutex::new(None);
+static SHARED_MEMOS: Mutex<Option<SharedMemos>> = Mutex::new(None);
 
-/// Names the recertify memo this session's kernels share ([`fresh`] injects it into every
-/// kernel the pool makes). The application calls it once, beside [`set_fixes`], with the
-/// memo its own kernel pool shares.
-pub fn set_recertify_memo(m: Arc<Mutex<RecertifyMemo>>) {
-    *SHARED_RECERTIFY_MEMO
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(m);
+/// Names the memos this session's kernels share ([`fresh`] gives them to every kernel the
+/// pool makes). The application calls it once, beside [`set_fixes`], with the memos its
+/// own kernel pool shares.
+pub fn set_shared_memos(m: SharedMemos) {
+    *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(m);
 }
 
 /// A failed call, as the failure callback sees it. More fields come (the call's arguments,
@@ -175,6 +178,33 @@ pub fn set_thread_fixes<'a>(
     Ok(())
 }
 
+/// Runs `f` with this thread's calls on "Certify geometry" `on` (solidcore's
+/// `Kernel::certify_geometry`), restoring the thread's own setting afterwards, also when `f`
+/// panics. A thread outside it certifies (every proof, as before the setting): the application
+/// names the setting around the work of a design whose setting is off, nothing else does.
+pub fn certifying<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CERTIFY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CERTIFY.with(|c| c.replace(on)));
+    f()
+}
+
+/// Sets this thread's "Certify geometry" for its calls from now on ([`certifying`] for a scope),
+/// giving the setting before, for the caller to put back.
+pub fn set_thread_certify(on: bool) -> bool {
+    CERTIFY.with(|c| c.replace(on))
+}
+
+/// Whether this thread's calls certify their geometry ([`certifying`]; `true` outside it).
+#[must_use]
+pub fn certifies() -> bool {
+    CERTIFY.with(Cell::get)
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
@@ -220,12 +250,12 @@ pub(crate) fn counted<T>(counter: Counter, f: impl FnOnce() -> T) -> (T, u64) {
 fn fresh() -> Kernel {
     let mut k = Kernel::new(&KernelOptions::default());
     k.fixes = current_fixes();
-    if let Some(m) = SHARED_RECERTIFY_MEMO
+    if let Some(m) = SHARED_MEMOS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
     {
-        k.recertify_memo = Arc::clone(m);
+        k.share_memos(m);
     }
     k
 }
@@ -327,6 +357,7 @@ where
         let fixes = k.fixes;
         let cancel = k.cancel.clone();
         let memoize = k.memoize_curve_caches;
+        let certify = k.certify_geometry;
         let call = CURRENT.with(Cell::get);
         #[cfg(test)]
         let counter_fn = COUNTED.with(Cell::get).map(|(counter, _)| counter);
@@ -368,6 +399,7 @@ where
                     wk.fixes = fixes;
                     wk.cancel.clone_from(&cancel);
                     wk.memoize_curve_caches = memoize;
+                    wk.certify_geometry = certify;
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
                     run_loop(&mut wk);
@@ -447,6 +479,8 @@ struct Empty(Option<(u64, u64)>);
 thread_local! {
     /// This thread's own fixes, when it named some ([`set_thread_fixes`]).
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
+    /// This thread's "Certify geometry" ([`certifying`]).
+    static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -619,7 +653,7 @@ pub fn take_failure_code() -> Option<FailureCode> {
 }
 
 /// How a call's value reads: whether it is a refusal, for the calls whose answer can carry one.
-pub(crate) trait Answer {
+pub trait Answer {
     /// The refusal this value carries, if it is one.
     fn refusal(&self) -> Option<Error> {
         None
@@ -655,7 +689,7 @@ impl<T> Answer for Option<T> {}
 ///
 /// # Errors
 /// As [`run_on`].
-pub(crate) fn run<T: Answer>(
+pub fn run<T: Answer>(
     call: &'static str,
     f: impl FnOnce(&mut Kernel) -> solidcore::Result<T>,
 ) -> Result<T> {
@@ -677,7 +711,7 @@ fn message(p: &(dyn std::any::Any + Send)) -> String {
 /// # Errors
 /// [`Error::Reentered`] from inside a kernel call or the failure callback; the kernel's error
 /// as [`status`] types it; [`Error::Internal`] for a panic.
-pub(crate) fn run_on<T: Answer>(
+pub fn run_on<T: Answer>(
     call: &'static str,
     inputs: Inputs<'_>,
     f: impl FnOnce(&mut Kernel) -> solidcore::Result<T>,
@@ -724,6 +758,7 @@ fn run_with<T: Answer>(
     let mut k = take();
     start_clean(&mut k);
     k.fixes = current_fixes();
+    k.certify_geometry = certifies();
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = crate::fuel::limit(call).map(CancelToken::with_fuel);
@@ -940,7 +975,7 @@ pub(crate) fn answer<T>(r: solidcore::Result<T>) -> solidcore::Result<Option<T>>
 /// [`Error::Unsupported`] up front, the body untouched, for a body the kernel cannot snapshot
 /// (its refusal, [`Brep::with_rollback`]); [`Error::Internal`] for a body an earlier panic left
 /// unfinished; those of [`run_on`].
-pub(crate) fn with_body<T: Answer>(
+pub fn with_body<T: Answer>(
     call: &'static str,
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
@@ -957,6 +992,44 @@ pub(crate) fn with_body<T: Answer>(
         let r = catch_unwind(AssertUnwindSafe(|| {
             b.with_rollback(
                 |br| f(k, br),
+                |result| {
+                    committed = kept(result);
+                    committed
+                },
+            )
+        }));
+        if !committed || r.is_err() {
+            k.blend_face_log = log_before;
+        }
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    })
+}
+
+/// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
+/// structure the body keeps for ray fires ([`crate::body::RayCache`]), which this call leaves
+/// in place where [`with_body`]'s mutable access drops it. Everything else is [`with_body`]'s:
+/// the snapshot taken first and put back on a refusal, a failure, a cancellation or a panic,
+/// the proof and the template dropped, a failure reported as any call's is.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn with_body_rays<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep, &mut Option<crate::body::RayCache>) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let mut b = body.lock();
+        let (brep, rays) = b.for_rays();
+        let log_before = k.blend_face_log.clone();
+        let mut committed = false;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            brep.with_rollback(
+                |br| f(k, br, rays),
                 |result| {
                     committed = kept(result);
                     committed
@@ -1055,7 +1128,7 @@ pub(crate) fn read_locked<T>(body: &Body, f: impl FnOnce(&crate::body::BodyGuard
 ///
 /// # Errors
 /// As [`with_body`]; those of the kernel's copy.
-pub(crate) fn measure_body<T: Answer>(
+pub fn measure_body<T: Answer>(
     call: &'static str,
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
@@ -1069,6 +1142,28 @@ pub(crate) fn measure_body<T: Answer>(
         drop(b);
         let mut copy = copy.unwrap_or_else(|p| resume_unwind(p))?;
         f(k, &mut copy)
+    })
+}
+
+/// [`measure_body`] on a copy that maps the body's entities to their copies
+/// ([`brep_copy_mapped`]): `f` gets the map from each of the body's entities to its copy.
+///
+/// # Errors
+/// Those of [`measure_body`].
+pub(crate) fn measure_body_mapped<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep, &CopyBrepMap<EntityRef>) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let b = body.lock();
+        let copy = catch_unwind(AssertUnwindSafe(|| brep_copy_mapped(k, &b)));
+        drop(b);
+        let (mut copy, map) = copy.unwrap_or_else(|p| resume_unwind(p))?;
+        f(k, &mut copy, &map)
     })
 }
 

@@ -5,8 +5,9 @@
 use std::collections::HashMap;
 
 use super::*;
+use solidcore::math::det;
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Curve as BCurve, Frame, Surface as BSurface};
+use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface};
 
 /// The box's corner `c`: bit 0 is x (10 mm), bit 1 y (20 mm), bit 2 z (30 mm).
 fn corner(c: usize) -> [f64; 3] {
@@ -87,6 +88,108 @@ fn a_box_assembled_from_its_parts_is_a_closed_solid_record() {
     origins.sort_unstable();
     assert_eq!(origins, vec![0, 1, 2, 3, 4, 5]);
     assert!(solid.turned.is_empty(), "no face disagrees with its loops: {:?}", solid.turned);
+}
+
+/// Each record edge is named by the origin it was added with (the box's `8 * low + high`
+/// corner), each once.
+#[test]
+fn every_edge_of_the_box_is_named_by_its_origin() {
+    let (solid, _) = assembled_box().unwrap();
+    let mut origins: Vec<u64> = solid.edge_origin.iter().map(|o| o.expect("an edge added, not made")).collect();
+    origins.sort_unstable();
+    let mut want: Vec<u64> = FACES
+        .iter()
+        .flat_map(|(c, _, _)| (0..4).map(move |k| (c[k].min(c[(k + 1) % 4]), c[k].max(c[(k + 1) % 4]))))
+        .map(|(a, z)| a as u64 * 8 + z as u64)
+        .collect();
+    want.sort_unstable();
+    want.dedup();
+    assert_eq!(origins, want);
+}
+
+/// The box with its top face (corners 4, 5, 7, 6 at z = 30) on a spline patch 40 mm square about
+/// the face's centre c = (5, 10, 30), turned 30° about z and quadratic in u, its middle row of
+/// control points 1 mm on along â: `p = c + s(u) â + 40 (v - 1/2) b̂`,
+/// `s(u) = 40 u - 20 + 2 u (1 - u)`. No edge of the face runs along a line of its parameters,
+/// no straight edge is a straight line in them, and there is no kernel to fit a pcurve. Where
+/// `given`, each top use's pcurve is given as the straight (u, v) line between its ends (`off`
+/// from them in u), which lies off its edge by at most a quarter of the 1 mm bulge.
+fn box_with_spline_top(given: bool, off: f64) -> R<Solid> {
+    let (sin, cos) = det::sin_cos(std::f64::consts::FRAC_PI_6);
+    let (a, b) = ([cos, sin], [-sin, cos]);
+    let c = [5.0, 10.0];
+    // u where s(u) = t: the root in [0, 1] of -2u² + 42u - (20 + t).
+    let u_of = |t: f64| (42.0 - (42.0f64 * 42.0 - 8.0 * (20.0 + t)).sqrt()) / 4.0;
+    let uv = |p: [f64; 3]| {
+        let d = [p[0] - c[0], p[1] - c[1]];
+        [u_of(d[0] * a[0] + d[1] * a[1]) + off, 0.5 + (d[0] * b[0] + d[1] * b[1]) / 40.0]
+    };
+    let at = |s: f64, v: f64| [c[0] + s * a[0] + 40.0 * (v - 0.5) * b[0], c[1] + s * a[1] + 40.0 * (v - 0.5) * b[1], 30.0];
+    let mut asm = Assembly::new(1e-6, None);
+    let mut vertices = Vec::new();
+    for c in 0..8 {
+        vertices.push(asm.add_vertex(corner(c))?);
+    }
+    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut faces = Vec::new();
+    for (f, (corners, u_axis, v_axis)) in FACES.into_iter().enumerate() {
+        let (mut uses, mut pcurves) = (Vec::new(), Vec::new());
+        for k in 0..4 {
+            let (i, j) = (corners[k], corners[(k + 1) % 4]);
+            let key = (i.min(j), i.max(j));
+            let (p, q) = (corner(key.0), corner(key.1));
+            let e = match edges.get(&key) {
+                Some(e) => *e,
+                None => {
+                    let (e, _) = asm.add_edge(
+                        key.0 as u64 * 8 + key.1 as u64,
+                        BCurve::Line { start: p, end: q },
+                        [0.0, 1.0],
+                        [vertices[key.0], vertices[key.1]],
+                    )?;
+                    edges.insert(key, e);
+                    e
+                }
+            };
+            uses.push((e, i == key.0));
+            pcurves.push(Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(p), uv(q)] }));
+        }
+        let face = if f == 1 {
+            // Control rows at s = -20, 1 (the quadratic's middle: s(1/2) = 1/2 = (-20 + 2·1 + 20) / 4), 20.
+            let surface = BSurface::Spline {
+                u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                v_knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![vec![at(-20.0, 0.0), at(-20.0, 1.0)], vec![at(1.0, 0.0), at(1.0, 1.0)], vec![at(20.0, 0.0), at(20.0, 1.0)]],
+            };
+            if given {
+                asm.add_face_with_pcurves(f as u64, surface, vec![Bound::Edges(uses)], Some(0), true, vec![pcurves])?
+            } else {
+                asm.add_face(f as u64, surface, vec![Bound::Edges(uses)], Some(0), true)?
+            }
+        } else {
+            asm.add_face(f as u64, BSurface::Plane { origin: corner(corners[0]), u_axis, v_axis }, vec![Bound::Edges(uses)], Some(0), true)?
+        };
+        faces.push((face, true));
+    }
+    asm.finish(0, "box".into(), vec![faces], Kind::Solid)
+}
+
+/// A spline face's pcurves given by its producer are its record's where the face has none in
+/// closed form and no kernel is there to fit them, and without them the face is refused. Each
+/// edge's tolerance covers its given pcurve's gap, up to a quarter of the 1 mm bulge (as a file's
+/// pcurves are covered). Given off their edges by 0.1 in u (4 mm, past the 1 mm an edge's
+/// tolerance may grow to), the record's check refuses them.
+#[test]
+fn a_spline_face_takes_the_pcurves_its_producer_gives() {
+    assert!(box_with_spline_top(false, 0.0).is_err(), "no pcurves on the top without a kernel to fit them");
+    let solid = box_with_spline_top(true, 0.0).unwrap();
+    let brep = &solid.brep;
+    assert_eq!((brep.faces.len(), brep.edges.len(), brep.vertices.len()), (6, 12, 8));
+    let top = solid.face_origin.iter().position(|o| *o == 1).unwrap();
+    assert!(matches!(brep.faces[top].surface, BSurface::Spline { .. }));
+    let worst = brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    assert!(worst <= 0.25 * 1.5 + 1e-6, "the most tolerance an edge takes, {worst} mm");
+    assert!(box_with_spline_top(true, 0.1).is_err(), "pcurves off their edges");
 }
 
 /// The top face's cubic edge lies off its plane only between the 16 even gap samples (#11652).
@@ -365,7 +468,7 @@ fn box_with(f: usize, definition: &SweptSurface, own: bool) -> R<(Solid, BSurfac
 #[test]
 fn an_ellipse_swept_across_its_parameter_origin_bounds_only_its_face() {
     let (a, b, h) = (10.0, 6.0, 5.0);
-    let s = (std::f64::consts::PI / 3.0).sin();
+    let s = det::sin(std::f64::consts::PI / 3.0);
     for up in [true, false] {
         let mut asm = Assembly::new(1e-6, None);
         let v: Vec<u32> =
@@ -414,7 +517,7 @@ fn an_ellipse_swept_across_its_parameter_origin_bounds_only_its_face() {
         let solid = asm.finish(0, "segment".into(), vec![vec![(bottom, true), (top, true), (flat, true), side]], Kind::Solid).unwrap();
         assert_eq!((solid.brep.faces.len(), solid.brep.edges.len(), solid.brep.vertices.len()), (4, 6, 4), "up: {up}");
         let theta = 2.0 * std::f64::consts::FRAC_PI_3;
-        let expected = b / a * 0.5 * a * a * (theta - theta.sin()) * h;
+        let expected = b / a * 0.5 * a * a * (theta - det::sin(theta)) * h;
         let got = volume(&solid);
         assert!((got - expected).abs() < 1e-6 * expected, "up: {up}: {got} vs {expected}");
     }
@@ -534,7 +637,7 @@ fn parabola_and_hyperbola_edges_lie_on_their_conics() {
     let c = hyperbola_curve(o, z, x, r, [t0, t1]);
     let eval = crate::kernel::CurveEval::new(&c).unwrap();
     for t in [t0, t1] {
-        let want = Vec3::new(1.0 + r[0] * f64::cosh(t), 2.0 + r[1] * f64::sinh(t), 3.0);
+        let want = Vec3::new(1.0 + r[0] * det::cosh(t), 2.0 + r[1] * det::sinh(t), 3.0);
         assert!(eval.point(t).unwrap().dist(want) < 1e-9, "hyperbola at {t}");
     }
 }
@@ -583,7 +686,7 @@ fn half_cylinder() -> BSurface {
 /// A bicubic patch with a single interior knot along each direction, its points off any plane.
 fn bicubic() -> BSurface {
     let points =
-        (0..5).map(|i| (0..5).map(|j| [f64::from(i), f64::from(j), (f64::from(i) * 0.7).sin() + (f64::from(j) * 1.3).cos()]).collect()).collect();
+        (0..5).map(|i| (0..5).map(|j| [f64::from(i), f64::from(j), det::sin(f64::from(i) * 0.7) + det::cos(f64::from(j) * 1.3)]).collect()).collect();
     let knots = vec![0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0];
     BSurface::Spline { u_knots: knots.clone(), v_knots: knots, points }
 }
@@ -719,7 +822,7 @@ fn an_arc_wholly_past_the_quarter_line_its_faces_form_ends_on_takes_its_closed_f
     let (r, h, tol) = (10.0, 5.0, 1e-3);
     let delta = 0.8 * tol / r;
     let mut asm = Assembly::new(tol, None);
-    let rim = |a: f64, z: f64| [r * a.cos(), r * a.sin(), z];
+    let rim = |a: f64, z: f64| [r * det::cos(a), r * det::sin(a), z];
     let half = std::f64::consts::FRAC_PI_2;
     let (cb, ct) = (asm.add_vertex([0.0; 3]).unwrap(), asm.add_vertex([0.0, 0.0, h]).unwrap());
     let mut at = |a: f64, z: f64| asm.add_vertex(rim(a, z)).unwrap();
@@ -744,7 +847,7 @@ fn an_arc_wholly_past_the_quarter_line_its_faces_form_ends_on_takes_its_closed_f
     let (ta, tb) = (arc(10, h, [-delta, 0.0], [tm, t0]), arc(11, h, [0.0, half], [t0, tq]));
     let cylinder = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r };
     let plane = |origin: [f64; 3], u_axis: [f64; 3], v_axis: [f64; 3]| BSurface::Plane { origin, u_axis, v_axis };
-    let d = [(-delta).cos(), (-delta).sin(), 0.0];
+    let d = [det::cos(-delta), det::sin(-delta), 0.0];
     let faces = [
         (cylinder, vec![(ba, true), (bb, true), (up_q, true), (tb, false), (ta, false), (up_m, false)]),
         (plane([0.0; 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]), vec![(b_q, true), (bb, false), (ba, false), (b_m, false)]),
@@ -785,6 +888,54 @@ fn whole_cylinder() -> BSurface {
         v_knots: vec![0.0, 0.0, 1.0, 1.0],
         homogeneous,
     }
+}
+
+/// [`whole_cylinder`] of radius `r`.
+fn whole_cylinder_of(r: f64) -> BSurface {
+    match whole_cylinder() {
+        BSurface::RationalSpline { u_knots, v_knots, homogeneous } => {
+            let homogeneous = homogeneous.into_iter().map(|row| row.into_iter().map(|[x, y, z, w]| [r * x, r * y, z, w]).collect()).collect();
+            BSurface::RationalSpline { u_knots, v_knots, homogeneous }
+        }
+        other => other,
+    }
+}
+
+/// Seating a trim that lies a sliver across a closed patch's seam is edited only under an enclosed
+/// bound: the unit cylinder's trim 2e-3 across its seam (a period of 4) moves its surface by about
+/// 2.83e-3 mm, which the bound holds and is accepted against 5e-2; the cylinder 50 times wider moves
+/// 50 times as far over the same sliver (0.14 mm), its partials make the bound past 5e-2, and the
+/// trim is declined; so is a trim past the sliver, one not finite, a weight that is not positive
+/// and a surface that is not a spline.
+#[test]
+fn a_trim_is_seated_only_under_an_enclosed_bound_within_the_tolerance() {
+    let trim = |x: f64| Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[x, 0.1], [x, 0.9]] };
+    let shift = |surface: &BSurface, pcurve: &Curve2, which: Option<bool>| {
+        let eval = SurfaceEval::new(surface).unwrap();
+        let dom = eval.domain();
+        let (Some(period), Some((lo, hi))) = (dom.period[0], dom.range[0]) else { panic!("{dom:?}") };
+        assert_eq!((period, lo, hi), (4.0, 0.0, 4.0));
+        seating_shift(&eval, 0, [lo, hi], period, pcurve, which, 0.0)
+    };
+    // The move of the surface for 2e-3 of u at the seam: a quarter turn is one unit of u, and the
+    // rational arc runs sqrt(2) per unit of u at its ends (a bit over 1.4), so 2.83e-3 mm.
+    let moved = 2e-3 * 1.4;
+    let narrow = shift(&whole_cylinder(), &trim(-2e-3), None).expect("a bound");
+    assert!(narrow >= moved && narrow < 5e-2, "{narrow}");
+    // The same from the other side of the line, and with only the end that moves counted.
+    assert!(shift(&whole_cylinder(), &trim(2e-3), None).is_some_and(|s| s >= moved && s < 5e-2));
+    assert!(shift(&whole_cylinder(), &trim(-2e-3), Some(true)).is_some_and(|s| s >= moved && s < 5e-2));
+    let wide = shift(&whole_cylinder_of(50.0), &trim(-2e-3), None).expect("a bound");
+    assert!(wide >= 50.0 * moved && wide > 5e-2, "{wide}");
+    // A trim past the sliver (4e-3), or not finite, is not bounded.
+    assert!(shift(&whole_cylinder(), &trim(-5e-3), None).is_none());
+    assert!(shift(&whole_cylinder(), &trim(f64::NAN), None).is_none());
+    let rational = Curve2::RationalSpline { knots: vec![0.0, 0.0, 1.0, 1.0], homogeneous: vec![[-2e-3, 0.1, 1.0], [-2e-3, -0.9, -1.0]] };
+    assert!(shift(&whole_cylinder(), &rational, None).is_none());
+    // A surface that is not a spline is not decided: its trim stays where it is.
+    let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let eval = SurfaceEval::new(&plane).unwrap();
+    assert!(seating_shift(&eval, 0, [0.0, 4.0], 4.0, &trim(-2e-3), None, 0.0).is_none());
 }
 
 /// A closed patch started elsewhere is the same surface: from its new start to the old seam at
@@ -981,6 +1132,249 @@ fn a_face_narrower_than_the_tolerance_that_cannot_be_read_is_left_out_its_sides_
     assert_eq!(both.brep.faces.len(), 7, "{:?}", both.notes);
     assert!(!both.face_origin.contains(&6) && both.face_origin.contains(&7), "{:?}", both.face_origin);
     assert!(both.notes.iter().any(|n| n.contains("1 faces narrower than")), "{:?}", both.notes);
+}
+
+/// The box with its corner 0 cut off by a triangle of side `size` (mm) between the ends of the three
+/// edges there: corner 0 is three vertices, 8 on the edge along x, 9 along y and 10 along z, and
+/// the box's three faces at the corner each meet the triangle along one edge.
+fn box_with_a_corner_cut(size: f64) -> R<Solid> {
+    let mut asm = Assembly::new(1e-6, None);
+    let point = |v: usize| {
+        let mut p = corner(0);
+        match v {
+            0..8 => return corner(v),
+            8 => p[0] += size,
+            9 => p[1] += size,
+            _ => p[2] += size,
+        }
+        p
+    };
+    let mut vertices = Vec::new();
+    for v in 0..11 {
+        vertices.push(asm.add_vertex(point(v))?);
+    }
+    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut edge = |asm: &mut Assembly<'_>, a: usize, z: usize| -> R<(u32, bool)> {
+        let key = (a.min(z), a.max(z));
+        let e = match edges.get(&key) {
+            Some(e) => *e,
+            None => {
+                let line = BCurve::Line { start: point(key.0), end: point(key.1) };
+                let (e, _) = asm.add_edge(key.0 as u64 * 16 + key.1 as u64, line, [0.0, 1.0], [vertices[key.0], vertices[key.1]])?;
+                edges.insert(key, e);
+                e
+            }
+        };
+        Ok((e, a < z))
+    };
+    // The triangle's plane faces out of the corner: x + y + z = const, its axes at right angles
+    // with their cross product (-1, -1, -1) / sqrt 3.
+    let (s6, s2) = (6f64.sqrt(), 2f64.sqrt());
+    let (u, v) = ([1.0 / s6, 1.0 / s6, -2.0 / s6], [1.0 / s2, -1.0 / s2, 0.0]);
+    // Each face's corners counter-clockwise about its outward normal, and its plane's axes.
+    let faces: Vec<(Vec<usize>, [f64; 3], [f64; 3])> = vec![
+        (vec![8, 9, 2, 3, 1], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        (vec![4, 5, 7, 6], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        (vec![8, 1, 5, 4, 10], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        (vec![2, 6, 7, 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        (vec![10, 4, 6, 2, 9], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        (vec![1, 3, 7, 5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        // The triangle, last: file face #6.
+        (vec![9, 8, 10], u, v),
+    ];
+    let mut shell = Vec::new();
+    for (f, (corners, u_axis, v_axis)) in faces.into_iter().enumerate() {
+        let mut uses = Vec::new();
+        for k in 0..corners.len() {
+            uses.push(edge(&mut asm, corners[k], corners[(k + 1) % corners.len()])?);
+        }
+        let plane = BSurface::Plane { origin: point(corners[0]), u_axis, v_axis };
+        shell.push((asm.add_face(f as u64, plane, vec![Bound::Edges(uses)], Some(0), true)?, true));
+    }
+    asm.finish(0, "box".into(), vec![shell], Kind::Solid)
+}
+
+/// The box with a face of no size on its edge from corner 0 to corner 1: vertices 8 and 9 lie on
+/// that edge 0.1 and 0.2 µm from corner 0, the bottom face runs from corner 1 to 9 and on to 0,
+/// the y = 0 face from 0 to 8, 9 and on to 1, and the face between, on the bottom's plane, runs
+/// from 0 to 9, back to 8 and to 0: three edges no longer than the tolerance, none of them a line
+/// of one point, round a loop that encloses no (u, v) area.
+fn box_with_a_dot() -> R<Solid> {
+    let mut asm = Assembly::new(1e-6, None);
+    let point = |v: usize| match v {
+        0..8 => corner(v),
+        8 => [1e-7, 0.0, 0.0],
+        _ => [2e-7, 0.0, 0.0],
+    };
+    let mut vertices = Vec::new();
+    for v in 0..10 {
+        vertices.push(asm.add_vertex(point(v))?);
+    }
+    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut edge = |asm: &mut Assembly<'_>, a: usize, z: usize| -> R<(u32, bool)> {
+        let key = (a.min(z), a.max(z));
+        let e = match edges.get(&key) {
+            Some(e) => *e,
+            None => {
+                let line = BCurve::Line { start: point(key.0), end: point(key.1) };
+                let (e, _) = asm.add_edge(key.0 as u64 * 16 + key.1 as u64, line, [0.0, 1.0], [vertices[key.0], vertices[key.1]])?;
+                edges.insert(key, e);
+                e
+            }
+        };
+        Ok((e, a < z))
+    };
+    // Each face's corners counter-clockwise about its outward normal, and its plane's axes.
+    let faces: Vec<(Vec<usize>, [f64; 3], [f64; 3])> = vec![
+        (vec![0, 2, 3, 1, 9], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        (vec![4, 5, 7, 6], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        (vec![0, 8, 9, 1, 5, 4], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        (vec![2, 6, 7, 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        (vec![0, 4, 6, 2], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        (vec![1, 3, 7, 5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        // The face of no size, last: file face #6.
+        (vec![0, 9, 8], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+    let mut shell = Vec::new();
+    for (f, (corners, u_axis, v_axis)) in faces.into_iter().enumerate() {
+        let mut uses = Vec::new();
+        for k in 0..corners.len() {
+            uses.push(edge(&mut asm, corners[k], corners[(k + 1) % corners.len()])?);
+        }
+        let plane = BSurface::Plane { origin: point(corners[0]), u_axis, v_axis };
+        shell.push((asm.add_face(f as u64, plane, vec![Bound::Edges(uses)], Some(0), true)?, true));
+    }
+    asm.finish(0, "box".into(), vec![shell], Kind::Solid)
+}
+
+/// A face of no size between its neighbours (three edges of 0.1 and 0.2 µm along one line, a loop
+/// of no area in its own parameters: the read refuses it for that and names it) is left out, its
+/// vertices made one, so the faces beside it meet where it was: the box is the box, and the note
+/// names the face. One a micrometre wide is a face the part has, and stays. A face whose edges
+/// are lines of one point is not reached: the faces beside it are refused first, their pcurves
+/// refusing those lines, and the body with them, as before.
+#[test]
+fn a_face_of_no_size_that_cannot_be_read_is_left_out_and_named() {
+    let solid = box_with_a_dot().unwrap();
+    let brep = &solid.brep;
+    assert_eq!((brep.faces.len(), brep.edges.len(), brep.vertices.len()), (6, 12, 8), "{:?}", solid.notes);
+    assert!(!solid.sheet);
+    for e in &brep.edges {
+        assert_eq!(e.uses.len(), 2, "every edge bounds two faces");
+    }
+    assert!(!solid.face_origin.contains(&6), "{:?}", solid.face_origin);
+    assert!(solid.notes.iter().any(|n| n.contains("1 faces narrower than") && n.contains("face #6")), "{:?}", solid.notes);
+    assert!((volume(&solid) - 6000.0).abs() < 1e-3, "{}", volume(&solid));
+
+    let kept = box_with_a_corner_cut(1e-3).unwrap();
+    assert_eq!((kept.brep.faces.len(), kept.brep.edges.len(), kept.brep.vertices.len()), (7, 15, 10));
+    assert!(!kept.notes.iter().any(|n| n.contains("narrower than")), "{:?}", kept.notes);
+
+    let refused = box_with_a_corner_cut(0.0).unwrap_err();
+    assert!(refused.contains("collapsed line"), "{refused}");
+}
+
+/// The box whose bottom face's edges 0 to 1 and 1 to 3 (an L along y = 0 and x = 10) have a face of
+/// no width beside them: vertex 8 lies on the edge from 0 to 1 and 9 on the one from 1 to 3, each
+/// 0.1 µm from the end of the L, the y = 0 face runs from 0 to 8 and on to 1 and the x = 10 face
+/// from 1 to 9 and on to 3, and the face between is the L out and back along those lines, two
+/// pairs of long edges 0.1 µm apart at most ((0, 1) with (1, 8), (1, 3) with (1, 9)) and two
+/// edges of 0.1 µm ((0, 8), (3, 9)), none a line of one point, round a loop of no (u, v) area.
+fn box_with_an_l_sliver() -> R<Solid> {
+    let mut asm = Assembly::new(1e-6, None);
+    let point = |v: usize| match v {
+        0..8 => corner(v),
+        8 => [1e-7, 0.0, 0.0],
+        _ => [10.0, 20.0 - 1e-7, 0.0],
+    };
+    let mut vertices = Vec::new();
+    for v in 0..10 {
+        vertices.push(asm.add_vertex(point(v))?);
+    }
+    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut edge = |asm: &mut Assembly<'_>, a: usize, z: usize| -> R<(u32, bool)> {
+        let key = (a.min(z), a.max(z));
+        let e = match edges.get(&key) {
+            Some(e) => *e,
+            None => {
+                let line = BCurve::Line { start: point(key.0), end: point(key.1) };
+                let (e, _) = asm.add_edge(key.0 as u64 * 16 + key.1 as u64, line, [0.0, 1.0], [vertices[key.0], vertices[key.1]])?;
+                edges.insert(key, e);
+                e
+            }
+        };
+        Ok((e, a < z))
+    };
+    let faces: Vec<(Vec<usize>, [f64; 3], [f64; 3])> = vec![
+        (vec![0, 2, 3, 1], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        (vec![4, 5, 7, 6], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        (vec![0, 8, 1, 5, 4], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        (vec![2, 6, 7, 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        (vec![0, 4, 6, 2], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        (vec![1, 9, 3, 7, 5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        // The face of no width, last: file face #6.
+        (vec![0, 1, 3, 9, 1, 8], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+    let mut shell = Vec::new();
+    for (f, (corners, u_axis, v_axis)) in faces.into_iter().enumerate() {
+        let mut uses = Vec::new();
+        for k in 0..corners.len() {
+            uses.push(edge(&mut asm, corners[k], corners[(k + 1) % corners.len()])?);
+        }
+        let plane = BSurface::Plane { origin: point(corners[0]), u_axis, v_axis };
+        shell.push((asm.add_face(f as u64, plane, vec![Bound::Edges(uses)], Some(0), true)?, true));
+    }
+    asm.finish(0, "box".into(), vec![shell], Kind::Solid)
+}
+
+/// A face of two pairs of coincident long edges and no width (an L out and back) that cannot be
+/// read is left out, each pair made one edge, so the faces beside it meet along the L: the box is
+/// the box, and the note names the face.
+#[test]
+fn a_face_of_two_pairs_of_coincident_edges_that_cannot_be_read_is_left_out_and_named() {
+    let solid = box_with_an_l_sliver().unwrap();
+    let brep = &solid.brep;
+    assert_eq!((brep.faces.len(), brep.edges.len(), brep.vertices.len()), (6, 12, 8), "{:?}", solid.notes);
+    assert!(!solid.sheet);
+    for e in &brep.edges {
+        assert_eq!(e.uses.len(), 2, "every edge bounds two faces");
+    }
+    assert!(!solid.face_origin.contains(&6), "{:?}", solid.face_origin);
+    assert!(solid.notes.iter().any(|n| n.contains("1 faces narrower than") && n.contains("face #6")), "{:?}", solid.notes);
+    assert!((volume(&solid) - 6000.0).abs() < 1e-3, "{}", volume(&solid));
+}
+
+/// A face that runs twice the same way round one triangle on twin edges is not a sliver, though
+/// its long edges pair up, are each used by one other face and coincide: the two of a pair run the
+/// same way round its loop, not opposite ways, so it is no line out and back.
+#[test]
+fn a_face_that_runs_twice_the_same_way_round_a_triangle_is_not_a_sliver() {
+    let mut asm = Assembly::new(1e-6, None);
+    let pts = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let mut vertices = Vec::new();
+    for p in pts {
+        vertices.push(asm.add_vertex(p).unwrap());
+    }
+    // Two edges to each side of the triangle (a twin), the side k from corner k to corner k + 1.
+    let mut sides = [[0u32; 3]; 2];
+    for (twin, row) in sides.iter_mut().enumerate() {
+        for (k, slot) in row.iter_mut().enumerate() {
+            let (a, z) = (k, (k + 1) % 3);
+            let line = BCurve::Line { start: pts[a], end: pts[z] };
+            *slot = asm.add_edge((twin * 3 + k) as u64, line, [0.0, 1.0], [vertices[a], vertices[z]]).unwrap().0;
+        }
+    }
+    let up = BSurface::Plane { origin: pts[0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let down = BSurface::Plane { origin: pts[0], u_axis: [0.0, 1.0, 0.0], v_axis: [1.0, 0.0, 0.0] };
+    // The face: the triangle twice round, each time on the other twin's edges.
+    let twice: Vec<(u32, bool)> = sides.iter().flat_map(|row| row.iter().map(|e| (*e, true))).collect();
+    asm.add_face(0, up, vec![Bound::Edges(twice)], Some(0), true).unwrap();
+    // Each twin's triangle once the other way round, each edge so used by one other face.
+    for (twin, row) in sides.iter().enumerate() {
+        let back: Vec<(u32, bool)> = row.iter().rev().map(|e| (*e, false)).collect();
+        asm.add_face(1 + twin as u64, down.clone(), vec![Bound::Edges(back)], Some(0), true).unwrap();
+    }
+    assert!(!asm.has_slivers().unwrap());
 }
 
 /// A degree-1 spline whose control polygon runs out 1 mm and back within the first 1/64 of its
@@ -1232,4 +1626,90 @@ fn nested_loops_of_nearly_one_size_are_told_apart_whatever_their_parameterisatio
     assert_eq!(largest_loop(&[Some(inner), Some(outer)]), Some(1));
     // Two loops the bounds can't tell apart leave the choice to the file.
     assert_eq!(largest_loop(&[Some((100.0, 1.0)), Some((100.5, 1.0))]), None);
+}
+
+/// A flat C-shaped ring thinner than the sag of the chords that sample its long outer arc: arcs
+/// of radius 8.72 and 8.69 over 323 degrees, the outer one edge and the inner one four. Sixteen
+/// chords on the outer arc fall inside the inner circle, so a polygon of the loop runs the other
+/// way round; the loop as written runs counter-clockwise about the plane's normal.
+#[test]
+fn a_thin_ring_with_one_long_outer_arc_is_not_turned_over() {
+    let (inner, outer) = (8.6866, 8.7187);
+    let (from, to) = (108.4_f64.to_radians(), 431.6_f64.to_radians());
+    let at = |r: f64, a: f64| {
+        let (sin, cos) = det::sin_cos(a);
+        [r * cos, r * sin, 0.0]
+    };
+    let circle = |radius: f64| BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius };
+    let mut asm = Assembly::new(1e-5, None);
+    let o0 = asm.add_vertex(at(outer, from)).unwrap();
+    let o1 = asm.add_vertex(at(outer, to)).unwrap();
+    let angles: Vec<f64> = (0..=4).map(|k| from + (to - from) * f64::from(k) / 4.0).collect();
+    let on_inner: Vec<u32> = angles.iter().map(|&a| asm.add_vertex(at(inner, a)).unwrap()).collect();
+    let line = |a: [f64; 3], b: [f64; 3]| BCurve::Line { start: a, end: b };
+    let mut uses = vec![(asm.add_edge(1, circle(outer), [from, to], [o0, o1]).unwrap().0, true)];
+    uses.push((asm.add_edge(2, line(at(outer, to), at(inner, to)), [0.0, 1.0], [o1, on_inner[4]]).unwrap().0, true));
+    for k in (0..4).rev() {
+        let arc = asm.add_edge(3 + k as u64, circle(inner), [angles[k], angles[k + 1]], [on_inner[k], on_inner[k + 1]]).unwrap().0;
+        uses.push((arc, false));
+    }
+    uses.push((asm.add_edge(7, line(at(inner, from), at(outer, from)), [0.0, 1.0], [on_inner[0], o0]).unwrap().0, true));
+    let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let face = asm.add_face(1, plane, vec![Bound::Edges(uses)], Some(0), true).unwrap();
+    let solid = asm.finish(0, "ring".into(), vec![vec![(face, true)]], Kind::Open { voids: false, outer: true }).unwrap();
+    assert_eq!(solid.brep.faces.len(), 1);
+    assert!(solid.turned.is_empty(), "the face keeps its side: {:?}", solid.turned);
+}
+
+/// A ball of radius 10 about the origin cut flat at x = 6 (#25090), its flat face holed by a
+/// polygon of `sides` chords of the circle of radius 2 about the flat's centre: the sphere face is
+/// all of the sphere but the cap past the cut, its one loop the cut's circle run clockwise about
+/// the sphere's outward normal, and the flat runs that circle counter-clockwise about its own, so
+/// it settles the loop's way round. Returns the assembly and the sphere face, the two faces in
+/// one shell with their own sides.
+fn ball_cut_flat(sides: usize) -> (Assembly<'static>, usize) {
+    let mut asm = Assembly::new(1e-6, None);
+    let rim = asm.add_vertex([6.0, 8.0, 0.0]).unwrap();
+    let cut = BCurve::Circle { frame: Frame { origin: [6.0, 0.0, 0.0], x_axis: [0.0, 1.0, 0.0], y_axis: [0.0, 0.0, 1.0] }, radius: 8.0 };
+    let (circle, along) = asm.add_edge(1, cut, [0.0, std::f64::consts::TAU], [rim, rim]).unwrap();
+    // The hole runs clockwise about the flat's normal (+x): its angle in (y, z) falls.
+    let at = |k: usize| {
+        let (sin, cos) = det::sin_cos(-std::f64::consts::TAU * k as f64 / sides as f64);
+        [6.0, 2.0 * cos, 2.0 * sin]
+    };
+    let corners: Vec<u32> = (0..sides).map(|k| asm.add_vertex(at(k)).unwrap()).collect();
+    let hole: Vec<(u32, bool)> = (0..sides)
+        .map(|k| {
+            let line = BCurve::Line { start: at(k), end: at((k + 1) % sides) };
+            let (e, along) = asm.add_edge(2 + k as u64, line, [0.0, 1.0], [corners[k], corners[(k + 1) % sides]]).unwrap();
+            (e, along)
+        })
+        .collect();
+    let sphere = BSurface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 };
+    let ball = asm.add_face(1, sphere, vec![Bound::Edges(vec![(circle, !along)])], Some(0), true).unwrap();
+    let plane = BSurface::Plane { origin: [6.0, 0.0, 0.0], u_axis: [0.0, 1.0, 0.0], v_axis: [0.0, 0.0, 1.0] };
+    asm.add_face(2, plane, vec![Bound::Edges(vec![(circle, along)]), Bound::Edges(hole)], Some(0), true).unwrap();
+    (asm, ball as usize)
+}
+
+/// The check that a flat settles the loop's way round only decides whether a face is completed,
+/// so a flat whose exact pcurves can't be made leaves the face as read instead of failing the
+/// pass (#25133). The pcurve maker takes at most 100 000 edge uses on a face (`MAX_USES` in
+/// `solidcore::eval::pcurve`); a hole of 100 001 sides puts the flat past it, and its pcurves
+/// come back `TooLarge`. A flat with a bound on an edge the assembly doesn't have settles
+/// nothing either. The same ball with a square hole is completed, so the check is reached.
+#[test]
+fn a_ball_cut_flat_whose_flat_has_no_pcurves_is_left_as_read() {
+    let shells = vec![vec![(0, true), (1, true)]];
+    let (mut asm, _) = ball_cut_flat(4);
+    assert_eq!(asm.complete_outsides(&shells), Ok(1), "a square hole: the flat settles the loop");
+    let (mut asm, ball) = ball_cut_flat(4);
+    asm.faces[1].loops.push(Bound::Edges(vec![(u32::MAX, true)]));
+    let before = (asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone());
+    assert_eq!(asm.complete_outsides(&shells), Ok(0), "an edge missing on the flat: nothing completed, nothing refused");
+    assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
+    let (mut asm, ball) = ball_cut_flat(100_001);
+    let before = (asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone());
+    assert_eq!(asm.complete_outsides(&shells), Ok(0), "no pcurves on the flat: nothing completed, nothing refused");
+    assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
 }
