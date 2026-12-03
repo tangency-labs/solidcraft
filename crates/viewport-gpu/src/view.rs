@@ -1578,10 +1578,31 @@ pub struct GpuImage {
     /// Bottom-left, bottom-right, top-right, top-left of the image.
     pub corners: [[f32; 3]; 4],
     pub opacity: f32,
+    /// The part of the image drawn, as triangles in image coordinates (`[s, t]`, 0 to 1 from the
+    /// bottom-left corner along the bottom and up the left edge): a decal's face, without a
+    /// hole cut after it (#25562). `None`: the whole quad.
+    pub region: Option<Arc<Vec<[[f32; 2]; 3]>>>,
 }
 
 /// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32).
 const IMG_SIZE: usize = 24;
+
+/// An image's triangles as vertices ([`IMG_SIZE`] bytes each): its whole quad, or the triangles
+/// of its region, each corner `[s, t]` placed at `bl + s (br - bl) + t (tl - bl)` and showing
+/// the picture's pixel there.
+fn image_vertices(img: &GpuImage) -> Vec<u8> {
+    const QUAD: [[[f32; 2]; 3]; 2] = [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]]];
+    let tris: &[[[f32; 2]; 3]] = img.region.as_deref().map_or(&QUAD[..], Vec::as_slice);
+    let [bl, br, _, tl] = img.corners;
+    let mut bytes = Vec::with_capacity(tris.len() * 3 * IMG_SIZE);
+    for [s, t] in tris.iter().flatten() {
+        let at = |k: usize| bl[k] + s * (br[k] - bl[k]) + t * (tl[k] - bl[k]);
+        for v in [at(0), at(1), at(2), *s, 1.0 - t, img.opacity] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    bytes
+}
 
 /// Ambient occlusion samples per shaded pixel in a still picture (the shader's most).
 pub const AO_SAMPLES: u32 = 32;
@@ -5269,6 +5290,13 @@ pub fn frame_key(cb: &Frame) -> u64 {
         img.size.hash(&mut h);
         img.corners.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
         img.opacity.to_bits().hash(&mut h);
+        match &img.region {
+            Some(r) => {
+                r.len().hash(&mut h);
+                r.iter().flatten().flatten().for_each(|v| v.to_bits().hash(&mut h));
+            }
+            None => usize::MAX.hash(&mut h),
+        }
     }
     clouds::hash_clouds(&cb.clouds, &mut h);
     match &cb.access {
@@ -5588,13 +5616,9 @@ impl Renderer {
                 });
                 res.textures.insert(img.id, (img.version, bind));
             }
-            let c = img.corners;
-            let uv = [[0.0_f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-            let mut bytes = Vec::with_capacity(6 * IMG_SIZE);
-            for k in [0, 1, 2, 0, 2, 3] {
-                for v in c[k].iter().chain(&uv[k]).chain(std::iter::once(&img.opacity)) {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
+            let bytes = image_vertices(img);
+            if bytes.is_empty() {
+                continue;
             }
             if let Some(b) = upload(device, "sc_image_quad", &bytes, IMG_SIZE) {
                 res.quads.push((img.id, b));
@@ -7604,7 +7628,33 @@ mod tests {
     }
 
     fn image(version: u64) -> super::GpuImage {
-        super::GpuImage { id: 1, version, size: [2, 2], rgba: std::sync::Arc::new(vec![0; 16]), corners: [[0.0; 3]; 4], opacity: 1.0 }
+        super::GpuImage { id: 1, version, size: [2, 2], rgba: std::sync::Arc::new(vec![0; 16]), corners: [[0.0; 3]; 4], opacity: 1.0, region: None }
+    }
+
+    /// An image draws its whole quad, or only the triangles of its region, each corner `[s, t]`
+    /// placed on the quad and showing the picture's pixel there (#25562).
+    #[test]
+    fn an_image_draws_its_quad_or_only_its_region() {
+        let floats = |bytes: Vec<u8>| -> Vec<[f32; 6]> {
+            bytes
+                .chunks_exact(super::IMG_SIZE)
+                .map(|v| std::array::from_fn(|k| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]])))
+                .collect()
+        };
+        let mut img = image(1);
+        img.corners = [[0.0, 0.0, 5.0], [20.0, 0.0, 5.0], [20.0, 10.0, 5.0], [0.0, 10.0, 5.0]];
+        let quad = floats(super::image_vertices(&img));
+        assert_eq!(quad.len(), 6, "two triangles");
+        assert!(quad.contains(&[20.0, 10.0, 5.0, 1.0, 0.0, 1.0]), "the top-right corner shows the picture's top-right pixel");
+
+        img.region = Some(std::sync::Arc::new(vec![[[0.5, 0.5], [1.0, 0.5], [0.5, 1.0]]]));
+        img.opacity = 0.5;
+        assert_eq!(
+            floats(super::image_vertices(&img)),
+            [[10.0, 5.0, 5.0, 0.5, 0.5, 0.5], [20.0, 5.0, 5.0, 1.0, 0.5, 0.5], [10.0, 10.0, 5.0, 0.5, 0.0, 0.5]]
+        );
+        img.region = Some(std::sync::Arc::new(Vec::new()));
+        assert!(super::image_vertices(&img).is_empty(), "a decal whose face is gone from under it draws nothing");
     }
 
     fn access(version: u64) -> super::AccessMap {
@@ -7662,6 +7712,14 @@ mod tests {
         ] {
             assert_ne!(base, changed, "{what} must draw again");
         }
+        // A decal's part drawn changes when a hole is cut in its face (#25562).
+        let one = key(|f| f.images.push(image(1)));
+        let cut = key(|f| {
+            let mut i = image(1);
+            i.region = Some(std::sync::Arc::new(vec![[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]]));
+            f.images.push(i);
+        });
+        assert_ne!(one, cut, "image region must draw again");
         // The comparison a frame makes: only a frame drawn into a texture has a picture to blit,
         // and only the picture with the same content is shown again.
         assert!(super::can_reuse(true, Some(base), base));
