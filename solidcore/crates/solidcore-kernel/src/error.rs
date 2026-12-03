@@ -1859,6 +1859,7 @@ impl SolidError {
             | Self::RoundRefused { .. }
             | Self::Failed(_) => true,
             Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
