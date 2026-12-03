@@ -1813,6 +1813,40 @@ fn draft_of_a_round_ended_pocket() {
     assert!(rel(v, 80.0 * 60.0 * 25.0 - pocket) < 1e-4, "{v} vs {}", 80.0 * 60.0 * 25.0 - pocket);
 }
 
+/// #25712: drafting walls extruded from near-180° sketch arcs whose ends are ~1e-11 mm off their
+/// circles must succeed (not fail `AnalyticSupport::build` with unequal arc-length knots).
+#[test]
+fn draft_of_arc_slightly_past_semicircle() {
+    use solidcore_record::Seg2;
+    let p1 = Vec2::new(5.0, -10.0);
+    let p2 = Vec2::new(5.0, 10.0);
+    let p3 = Vec2::new(-4.999999999993383, 9.99999999998583);
+    let p4 = Vec2::new(-4.999999999988708, -10.00000000002003);
+    let c1 = Vec2::new(0.0, 10.0);
+    let c2 = Vec2::new(0.0, -10.0);
+    let a1_start = (p2 - c1).y.atan2((p2 - c1).x);
+    let a1_end = (p3 - c1).y.atan2((p3 - c1).x);
+    let a1_sweep = (a1_end - a1_start).rem_euclid(std::f64::consts::TAU);
+    let a2_start = (p4 - c2).y.atan2((p4 - c2).x);
+    let a2_end = (p1 - c2).y.atan2((p1 - c2).x);
+    let a2_sweep = (a2_end - a2_start).rem_euclid(std::f64::consts::TAU);
+    let a1 = Seg2::Arc { center: c1, radius: p2.dist(c1), start: a1_start, sweep: a1_sweep };
+    let a2 = Seg2::Arc { center: c2, radius: p4.dist(c2), start: a2_start, sweep: a2_sweep };
+    let segs = vec![Seg2::Line { a: a2.end(), b: a1.start() }, a1, Seg2::Line { a: a1.end(), b: a2.start() }, a2];
+    let pad = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], -4.0, 4.0).unwrap().pop().unwrap();
+    let walls = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(-5.0, 0.0, 0.0), Vec3::new(0.0, 15.0, 0.0), Vec3::new(0.0, -15.0, 0.0)];
+    let d = draft(&pad, &walls, &Plane::XY.offset(-4.0), Vec3::Z, 1f64.to_radians()).unwrap();
+    assert!(d.validity().is_empty(), "{:?}", d.validity());
+    let v = measure(&d).unwrap().volume;
+    // Closed-form volume of a 10 × 20 mm stadium slot (L = 20, R = 5) extruded h = 8 mm and
+    // drafted inward by θ = 1° from the bottom face (t = tan 1°):
+    // ∫_0^h [2 L (R - z t) + π (R - z t)^2] dz = 2 L h (R - h t / 2) + π h (R^2 - R h t + h^2 t^2 / 3)
+    // ≈ 2188.592 mm³.
+    let (h, r, l, t) = (8.0_f64, 5.0_f64, 20.0_f64, 1.0_f64.to_radians().tan());
+    let want = 2.0 * l * h * (r - 0.5 * h * t) + std::f64::consts::PI * h * (r * r - r * h * t + h * h * t * t / 3.0);
+    assert!((v - want).abs() < 1e-3, "got {v}, want {want}");
+}
+
 /// Rounded edges elsewhere on the body don't stop a draft: only the faces round the drafted
 /// walls' corners must be walls or caps, the rest keep their surfaces and edges.
 #[test]

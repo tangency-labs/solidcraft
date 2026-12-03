@@ -1490,6 +1490,9 @@ pub struct ModelState {
     /// its sketch plane and the interval along the plane's normal it ran over. A pocket it leaves
     /// is as deep as the extrude ran from the panel's face (see `sheet_surface_cuts`).
     cut_extents: BTreeMap<u64, (Plane, (f64, f64))>,
+    /// How far each Hole feature moved its start along the axis onto the first face ahead of the
+    /// position it was given (by feature id): absent when the start stayed.
+    hole_start_moved: BTreeMap<u64, f64>,
     /// Each sheet-metal Fold that ran, as it resolved against its sheet (by feature id): the sheet
     /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
     /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
@@ -1588,6 +1591,7 @@ impl ModelState {
             legacy_picks,
             cut_extents,
             fold_runs,
+            hole_start_moved,
             dogbones,
             tab_slots,
         } = self;
@@ -1614,6 +1618,7 @@ impl ModelState {
             legacy_picks: legacy_picks.clone(),
             cut_extents: cut_extents.clone(),
             fold_runs: fold_runs.clone(),
+            hole_start_moved: hole_start_moved.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
         }
@@ -2463,6 +2468,19 @@ pub struct FeatureResult {
 }
 
 impl FeatureResult {
+    /// Distance in mm the hole's start moved from its position to the entry face, if it moved.
+    pub fn hole_start_distance(&self) -> Option<f64> {
+        if self.skipped || self.error.is_some() {
+            return None;
+        }
+        self.state.hole_start_moved.get(&self.id).copied()
+    }
+
+    /// Informational message for a hole whose start moved to the first face.
+    pub fn hole_start_note(&self) -> Option<String> {
+        self.hole_start_distance().map(|d| format!("Start moved {} mm to the first face along the axis.", show_mm(d)))
+    }
+
     /// A name pin or an adopted sketch solution keeps the geometry that the import slots describe.
     fn refingerprint(&mut self, fingerprint: u64, layouts: &mut BTreeMap<u64, ImportLayout>) {
         if let Some(layout) = layouts.get_mut(&self.id)
@@ -11722,6 +11740,29 @@ fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], mir
     })
 }
 
+/// The direction of a hole marked `mirror_outward` whose start `p` is in the air (a free
+/// position): saved before an explicit direction was kept, a direction that leaves the face behind
+/// the start was mirrored into it, so the hole goes in at the same angle. The face is the first one
+/// the axis meets looking back from the start; any other hole keeps its direction as given.
+fn hole_dir_from_behind(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> Vec3 {
+    if !hole_mirrors_outward(f) {
+        return dir;
+    }
+    let Some(unit) = crate::unit_direction(dir) else { return dir };
+    let scope = hole_drill_scope(f);
+    let mut nearest: Option<Vec3> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(scope, b)) {
+        if let Ok(Some(hit)) = b.body.fire_ray(p, -unit)
+            && nearest.is_none_or(|q| hit.point.dist(p) < q.dist(p))
+        {
+            nearest = Some(hit.point);
+        }
+    }
+    // A face the kernel can't give a normal for keeps the direction as saved: a hole that was
+    // built before this change is never refused by it.
+    nearest.and_then(|on_face| hole_dir_into_face(st, on_face, dir, scope, true).ok()).unwrap_or(dir)
+}
+
 /// Exact outward normals of the faces within `tol` of `p` on the bodies in `scope` (every
 /// non-mesh body when `scope` is empty). `None` when no
 /// such face is that close. A face with no normal at the spot (an apex, a pole) adds none: the
@@ -13180,30 +13221,347 @@ fn hole_drill_scope(f: &Feature) -> &[String] {
 /// component under the opening (#17358). A body the hole cuts further along the axis still takes
 /// it. When the hole cuts every body, or none, every body counts.
 pub fn hole_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> Vec3 {
+    if matches!(f.kind, FeatureKind::Hole { from_position: true, .. }) {
+        return p;
+    }
+    hole_surface_start(st, f, p, dir).0
+}
+
+/// Where a hole placed at a free position (`position_in_component`) starts: the one rule every
+/// path shares (create, `timeline.edit`, `timeline.redefine`, parameter changes, rebuilds and the
+/// copies of a pattern or mirror). A start on a face stays; one in the air moves along the axis
+/// to the first face the axis enters the body by, and says so ([`FreeStart::Snapped`]); one inside
+/// a body, or whose axis enters none, stays where it was put and says why ([`FreeStart::Stays`]),
+/// never moves silently. Decided on the bodies' exact faces and measured on them (never the
+/// display mesh). Only the bodies the hole cuts count; a hole cutting none stays.
+fn hole_free_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> FreeStart {
+    let scope: Vec<_> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
+    if scope.is_empty() {
+        return FreeStart::On;
+    }
+    free_start_in(st, &scope, p, dir)
+}
+
+/// The least cosine between a hole's axis and a face's inward normal at which the axis counts as
+/// entering the material there; less is a graze.
+const ENTRY_COS: f64 = 1e-6;
+
+/// Why a start inside a body stays where it was put.
+const START_INSIDE: &str = "the hole's start is inside the body, not on a face: it starts where it was placed";
+
+/// How far from a face's boundary a point still counts as on the edge, in mm: a fixed band, not
+/// scaled by the body, used only to say how an axis that does not enter the body meets it.
+const HOLE_EDGE_BAND: f64 = 1e-4;
+
+/// How far past a point where the axis meets the body without entering it the axis is looked at
+/// again (to name the edge or face it runs on, or to find where it meets the body next), in mm:
+/// ten edge bands, fixed, never scaled by the body.
+const PAST_CONTACT: f64 = 10.0 * HOLE_EDGE_BAND;
+
+/// How far inside the material a start may lie from a curved face (a cylinder, cone, sphere,
+/// torus or freeform face) that bends round the material there, convex, and still count as on
+/// it, in mm: a pick on such a face's display mesh lies on a facet, a chord up to the mesh's sag
+/// inside the exact surface, and starts on the exact surface instead. Beside a face that bends
+/// away from the material (a bore, the inner side of a torus) the chords lie in the air, so the
+/// band does not apply there. 0.025 mm is just over the 0.02345 mm sag of a Ø40 cylinder's display
+/// facets, the finest picks the band has to take, and far under any wall or feature a hole is
+/// placed against. It is fixed: never scaled by the part's size or its display tolerance, so a
+/// start 0.5 mm inside a curved face is in the material on a 10 mm part and on a 5 m one alike,
+/// and a larger part's deeper facets are not a licence to move a start further. A start moved
+/// onto the face by more than [`START_MOVE_NOTED`] says so in the hole's note.
+const CURVED_FACE_BAND: f64 = 0.025;
+
+/// A start that moves further than this onto a face (in mm, the model's linear tolerance) says
+/// how far in the hole's note; less is the same place.
+const START_MOVE_NOTED: f64 = 1e-6;
+
+/// What [`hole_free_start`] decides.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FreeStart {
+    /// The start is on a face (or no body is there to move it to): it stays, with nothing to say.
+    On,
+    /// The axis enters a body here, ahead of the position: the start moves there.
+    Snapped(Vec3),
+    /// The start stays at the position, with the reason it is not on a face.
+    Stays(&'static str),
+}
+
+impl FreeStart {
+    fn at(self, p: Vec3) -> Vec3 {
+        match self {
+            FreeStart::Snapped(q) => q,
+            FreeStart::On | FreeStart::Stays(_) => p,
+        }
+    }
+
+    fn problem(self) -> Option<&'static str> {
+        match self {
+            FreeStart::Stays(why) => Some(why),
+            FreeStart::On | FreeStart::Snapped(_) => None,
+        }
+    }
+}
+
+/// [`hole_free_start`] among the bodies named in `scope` (all with none named). Every decision is
+/// the exact B-rep's: the start's class (solidcore's point classification at the body's
+/// tolerance), the first place the axis meets each body (its exact ray fire, which also meets a
+/// sphere's pole or a cone's apex, where no face normal is), and whether the axis enters the
+/// material there: inside a face by the face's outward normal; on an edge, at a corner or where
+/// no normal is, by the class of the point a fixed [`PAST_CONTACT`] further along the axis,
+/// whatever the size of the body (a thin sheet entered at its edge is entered on a long sheet
+/// too).
+fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeStart {
+    let Some(unit) = crate::unit_direction(dir) else { return FreeStart::On };
+    let mut inside = false;
+    let mut best: Option<Vec3> = None;
+    let (mut edge, mut grazed) = (None, false);
+    for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
+        let Ok(bounds) = b.body.exact_bounds() else { continue };
+        if !line_meets_box(p, dir, &bounds.inflated(b.body.record().tolerance.max(HOLE_EDGE_BAND))) {
+            continue;
+        }
+        match b.body.classify_point(p) {
+            Ok(kernel::PointClass::OnBoundary) => return FreeStart::On,
+            Ok(kernel::PointClass::Inside) => {
+                inside = true;
+                continue;
+            }
+            Ok(kernel::PointClass::Outside) => {
+                if over_a_mouth(&b.body, p) {
+                    return FreeStart::On;
+                }
+            }
+            Err(_) => continue,
+        }
+        let mut from = p;
+        for _ in 0..8 {
+            let (q, normal) = match b.body.fire_ray(from, unit) {
+                Ok(Some(hit)) => (hit.point, Some(hit.normal)),
+                Ok(None) => break,
+                // No face normal where the ray meets the body (a sphere's pole, a cone's apex):
+                // the meeting itself, exactly.
+                Err(_) => match b.body.ray_meeting(from, unit) {
+                    Ok(Some((q, _))) => (q, None),
+                    _ => break,
+                },
+            };
+            let on_edge = faces_at(&b.body, q) > 1;
+            let further = q + unit * PAST_CONTACT;
+            // Inside one face the axis enters the material where the face's outward normal turns
+            // against it (a face it runs along or touches, a tangent contact, is no entry). On an
+            // edge or a corner, or where the face has no normal, it enters where the material
+            // holds the axis just past the meeting: solidcore classifies that point, a fixed
+            // [`PAST_CONTACT`] on, not a length scaled by the body.
+            let enters = match normal.filter(|_| !on_edge) {
+                Some(n) => solidcraft_kernel::affine::distance_along([0.0; 3], [n.x, n.y, n.z], [unit.x, unit.y, unit.z]) < -ENTRY_COS,
+                None => matches!(b.body.classify_point(further), Ok(kernel::PointClass::Inside)),
+            };
+            if enters {
+                if best.is_none_or(|bq| q.dist(p) < bq.dist(p)) {
+                    best = Some(q);
+                }
+                break;
+            }
+            // It meets the body at `q` without entering it. On an edge or a corner, what holds
+            // the axis just past it says how: an edge it runs along, a face it runs on (a touch),
+            // or nothing (it met the body at that one point).
+            if on_edge {
+                match faces_at(&b.body, further) {
+                    0 => edge = Some(edge.unwrap_or(false)),
+                    1 => grazed = true,
+                    _ => edge = Some(true),
+                }
+                break;
+            }
+            // On one face, a touch: the far side of it is still air, so look on past it.
+            grazed = true;
+            from = further;
+        }
+    }
+    if inside {
+        return FreeStart::Stays(START_INSIDE);
+    }
+    // A start a hair above the face behind it, its axis pointing away, is on that face: a body
+    // further ahead is not the one it starts on (#25033). A face ahead as near counts as well.
+    if best.is_none_or(|q| q.dist(p) > BEHIND_BAND)
+        && let Some(q) = face_just_behind(st, scope, p, unit)
+    {
+        return FreeStart::Snapped(q);
+    }
+    match best {
+        Some(q) => FreeStart::Snapped(q),
+        None if edge == Some(true) => FreeStart::Stays("the hole's axis runs along an edge of the body: it starts where it was placed"),
+        None if edge == Some(false) => {
+            FreeStart::Stays("the hole's axis meets the body only at one point, on an edge or a corner: it starts where it was placed")
+        }
+        None if grazed => FreeStart::Stays("the hole's axis only touches the body's surface: it starts where it was placed"),
+        // An axis that leaves the body, from a start a hair above the face behind it, starts on
+        // that face: the hole keeps its direction and removes nothing (#25033), as it does from a
+        // start on the face.
+        None => match face_just_behind(st, scope, p, unit) {
+            Some(q) => FreeStart::Snapped(q),
+            None => FreeStart::Stays("the hole's axis meets no face of the body: it starts where it was placed"),
+        },
+    }
+}
+
+/// How far above a face a start in the air still counts as lying on it when its axis points away
+/// from the face, in mm: fixed, never scaled by the body, so a start 0.1 mm over a 10 mm part and
+/// over a 5 m one alike is in the air. A start of this kind is one nobody meant to place off the
+/// face: a pick on a display facet lies up to the mesh's sag (0.02345 mm for a Ø40 cylinder, see
+/// [`CURVED_FACE_BAND`]) off the exact face, and a position typed to two decimals of a millimetre
+/// is 0.01 mm off it at most, as the face's plane is. 0.025 mm covers both, and is far under any
+/// wall or feature a hole is placed against. It is its own constant, not [`CURVED_FACE_BAND`]: the
+/// two are the same length for different reasons and move apart if either reason does.
+const BEHIND_BAND: f64 = 0.025;
+
+/// Where the axis, looked at backwards from the air start `p`, meets the nearest face of the
+/// bodies in `scope` within [`BEHIND_BAND`]: the face a hole pointing away from it leaves. Exact
+/// (solidcore's ray fire), never the display mesh.
+fn face_just_behind(st: &ModelState, scope: &[String], p: Vec3, unit: Vec3) -> Option<Vec3> {
+    let mut best: Option<Vec3> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(scope, b)) {
+        if let Ok(Some(hit)) = b.body.fire_ray(p, -unit)
+            && hit.point.dist(p) <= BEHIND_BAND
+            && best.is_none_or(|q| hit.point.dist(p) < q.dist(p))
+        {
+            best = Some(hit.point);
+        }
+    }
+    best
+}
+
+/// Whether `p`, in the air, lies in the plane of a flat face of `body` (within the body's own
+/// tolerance) and inside that face's OUTER trim loop: over an opening in the face (a pocket's
+/// mouth) it is on the face's plane, where a hole placed there starts. Not past the face's edge
+/// (the notch of an L-shaped face). Exact: solidcore's outline query, no mesh.
+fn over_a_mouth(body: &Body, p: Vec3) -> bool {
+    if body.is_mesh() {
+        return false;
+    }
+    let tol = body.record().tolerance.max(1e-9);
+    (0..body.face_count()).any(|face| {
+        body.planar_face(face).is_some_and(|plane| plane.height(p).abs() <= tol)
+            && matches!(body.point_within_face_outline(face, p, tol), Ok(Some(_)))
+    })
+}
+
+/// How many of the body's exact trimmed faces lie within [`HOLE_EDGE_BAND`] of `q` (more than one
+/// on an edge or a corner), measured by solidcore, no mesh; none where the kernel cannot tell.
+fn faces_at(body: &Body, q: Vec3) -> usize {
+    body.faces_within(q, HOLE_EDGE_BAND).map_or(0, |faces| faces.len())
+}
+
+/// Whether `p` lies on a face of a body, for a hole placed there, decided on the bodies' exact
+/// faces (no display mesh):
+/// - on the boundary, by solidcore's point classification at the body's own tolerance;
+/// - in the air, only in the plane of a planar face (within that tolerance) inside the face's
+///   outer boundary, over an opening in it (the mouth of a bore a counterbore is centred on) but
+///   not past its edge (the notch of an L-shaped face), as solidcore classifies it against the
+///   face's outer trim loop; nowhere else, at any distance or body size: a start in the air is
+///   in the air;
+/// - inside the material, within [`CURVED_FACE_BAND`] of a curved face (never more than the
+///   face's own radius) that bends round the material where `p` is nearest it
+///   ([`bends_round_the_material`]): a pick on that face's display facets, whose chords lie
+///   inside the material of a convex face, starts on the face's exact surface and says how far
+///   it moved. The band is a fixed length, the same for every part size. Inside a planar face,
+///   which has no display sag, and beside a face that bends away from the material somewhere
+///   there (a bore, the inner side of a torus), whose facet chords lie in the air across that
+///   bend, a pick on the facets is not in the material, so a start there is, as by a plane.
+pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
+    if !p.is_finite() {
+        return false;
+    }
+    st.bodies.iter().any(|b| {
+        if b.body.is_mesh() {
+            return matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary));
+        }
+        let tol = b.body.record().tolerance.max(1e-9);
+        if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(tol).contains(p)) {
+            return false;
+        }
+        match b.body.classify_point(p) {
+            Ok(kernel::PointClass::OnBoundary) => true,
+            Ok(kernel::PointClass::Outside) => over_a_mouth(&b.body, p),
+            Ok(kernel::PointClass::Inside) => b.body.faces_within(p, CURVED_FACE_BAND).unwrap_or_default().iter().any(|&(face, d)| {
+                let near = match kernel::face_surface(&b.body, face) {
+                    Some(kernel::FaceSurface::Plane { .. }) => false,
+                    Some(kernel::FaceSurface::Cylinder { radius, .. } | kernel::FaceSurface::Sphere { radius, .. }) => d <= radius,
+                    Some(kernel::FaceSurface::Torus { minor, .. }) => d <= minor,
+                    Some(kernel::FaceSurface::Cone { .. }) => true,
+                    None => b.body.planar_face(face).is_none(),
+                };
+                near && bends_round_the_material(&b.body, face, p)
+            }),
+            Err(_) => false,
+        }
+    })
+}
+
+/// Whether face `face` bends round the material at its point nearest `p` (within
+/// [`CURVED_FACE_BAND`]): convex there, so a chord between two of its points, a display facet,
+/// lies inside the material and never in the air. Exact: the face's principal curvatures at
+/// that point, signed by its outward normal ([`Body::face_principal_curvatures_at`]), one bent
+/// round the material and neither bent away from it; the straight direction of a cylinder or a
+/// cone has no sag either way. A bore (concave), the inner side of a torus (a saddle), a flat
+/// point, and a face with no curvature or normal there, do not. The other principal curvature
+/// may read the rounding of an exact zero, at most [`CURVATURE_ROUNDING`] of the larger.
+fn bends_round_the_material(body: &Body, face: usize, p: Vec3) -> bool {
+    let Ok(Some(foot)) = body.point_lies_on_face(face, p, CURVED_FACE_BAND) else { return false };
+    matches!(body.face_principal_curvatures_at(face, foot), Ok(Some([k1, k2])) if k1 > 0.0 && k2 >= -CURVATURE_ROUNDING * k1)
+}
+
+/// The relative rounding of a principal curvature that is exactly zero (the straight direction
+/// of a cylinder's or cone's side), as a fraction of the other: far under any real bend.
+const CURVATURE_ROUNDING: f64 = 1e-9;
+
+/// The surface start and whether it was moved to a face ahead of the given point. A correction
+/// from a picked display facet to its exact face does not count as moving the hole.
+fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3, bool) {
+    if matches!(f.kind, FeatureKind::Hole { position_in_component: true, .. }) {
+        let start = hole_free_start(st, f, p, dir);
+        return (start.at(p), matches!(start, FreeStart::Snapped(_)));
+    }
     let scope = hole_drill_scope(f);
     // A spot already on a named solid's face stays there. Prove that before asking a
     // nearby reference mesh to classify the spot or intersect the drill axis.
     if !scope.is_empty() && st.bodies.iter().any(|b| b.body.is_mesh()) && on_a_brep_face(st, p, scope) {
-        return p;
+        return (p, false);
+    }
+    // A start in the plane of a flat face, inside its outer loop, is on that face even over an
+    // opening in it (a pocket's mouth): it starts there, not on the floor below (#23613).
+    if p.is_finite()
+        && hole_targets(st, f).iter().any(|b| matches!(b.body.classify_point(p), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p))
+    {
+        return (p, false);
     }
     let (anywhere, on_boundary) = hole_on_surface_hit(st, p, dir, &[], true);
     // `hole_on_surface_hit` marks `on_boundary` when `p` lies on a body's boundary (already
     // snapped along `dir` onto that face's exact surface), and hands `p` itself back when it meets
-    // no body at all.
+    // no body at all. Neither is a move to a face ahead: the snap is a correction of where the
+    // spot sits on the face it is on.
     if on_boundary || anywhere == p {
-        return anywhere;
+        return (anywhere, false);
     }
     // A point within a body's chord tolerance of a face (a pick on its display mesh) starts on
     // that face, where the axis meets its exact surface (#20741).
-    if let Some(q) = brep_face_start(st, p, dir) {
-        return q;
+    if let Some((q, planar)) = brep_face_start(st, p, dir) {
+        // A planar face has no display sag. A forward adjustment there moves a real start.
+        return (q, planar && ahead_of(p, dir, q));
     }
     let targets = hole_targets(st, f);
-    if targets.len() == st.bodies.len() {
-        return anywhere;
-    }
-    let scope: Vec<String> = targets.iter().map(|b| b.name.clone()).collect();
-    hole_on_surface(st, p, dir, &scope)
+    let at = if targets.len() == st.bodies.len() {
+        anywhere
+    } else {
+        let scope: Vec<String> = targets.iter().map(|b| b.name.clone()).collect();
+        hole_on_surface(st, p, dir, &scope)
+    };
+    (at, ahead_of(p, dir, at))
+}
+
+/// Whether `q` lies ahead of `p` along `dir` (solidcore measures it).
+fn ahead_of(p: Vec3, dir: Vec3, q: Vec3) -> bool {
+    solidcraft_kernel::affine::distance_along([p.x, p.y, p.z], [dir.x, dir.y, dir.z], [q.x, q.y, q.z]) > 0.0
 }
 
 /// Whether `p` lies on a face of a B-rep body, within the body's chord tolerance
@@ -13219,31 +13577,33 @@ fn on_a_brep_face(st: &ModelState, p: Vec3, scope: &[String]) -> bool {
 
 /// Where a hole at `p` along `dir` starts when `p` lies on a face of a B-rep body within the
 /// body's chord tolerance ([`ModelBody::display_tol`], so the face's mesh is within reach, as a
-/// pick on the display mesh is), `None` when it lies on none. solidcore decides that on the face's
+/// pick on the display mesh is), and never less than [`CURVED_FACE_BAND`] (so every start
+/// [`on_a_face_exactly`] counts as on a curved face is within reach), `None` when it lies on none. solidcore decides that on the face's
 /// surface and trim ([`solidcraft_kernel::Body::point_lies_on_face`]; the mesh only names the
 /// faces to ask), and the start is where the axis meets that face's exact surface within the same
 /// reach ([`solidcraft_kernel::Body::face_line_hit`]), never the facet under `p`, which lies up to
 /// the display sag inside a curved face (#20741). Of several such faces (near an edge) the meeting
 /// nearest `p` wins; an axis that meets none of them so near (one grazing the face) keeps `p`.
-fn brep_face_start(st: &ModelState, p: Vec3, dir: Vec3) -> Option<Vec3> {
-    let reach = st.bodies.iter().map(ModelBody::display_tol).fold(0.0, f64::max);
+/// Also returns whether the exact hit lies on a planar face.
+fn brep_face_start(st: &ModelState, p: Vec3, dir: Vec3) -> Option<(Vec3, bool)> {
+    let reach = st.bodies.iter().map(ModelBody::display_tol).fold(CURVED_FACE_BAND, f64::max);
     let mut on = false;
-    let mut best: Option<Vec3> = None;
+    let mut best: Option<(Vec3, bool)> = None;
     for (_, i, face, _) in faces_near(st, p, reach, &[]) {
         let Some(b) = st.bodies.get(i) else { continue };
-        let tol = b.display_tol();
+        let tol = b.display_tol().max(CURVED_FACE_BAND);
         let Ok(Some(foot)) = b.body.point_lies_on_face(face as usize, p, tol) else { continue };
         on = true;
         // How far the meeting may lie from `p` is bounded across the surface (the same gap the
         // membership test allows), not along an oblique axis.
         if let Ok(Some(q)) = b.body.face_line_hit(face as usize, p, dir)
             && solidcraft_kernel::Body::distance_across_surface(p, foot, q) <= tol
-            && best.is_none_or(|bq| q.dist(p) < bq.dist(p))
+            && best.is_none_or(|(bq, _)| q.dist(p) < bq.dist(p))
         {
-            best = Some(q);
+            best = Some((q, b.body.planar_face(face as usize).is_some()));
         }
     }
-    on.then(|| best.unwrap_or(p))
+    on.then(|| best.unwrap_or((p, false)))
 }
 
 fn in_hole_scope(scope: &[String], b: &ModelBody) -> bool {
@@ -13308,8 +13668,18 @@ pub(crate) fn hole_point_role(id: &str) -> String {
 /// Where a hole feature drills (each on the surface) and in which direction: at its sketch
 /// points perpendicular to the sketch (into the material), else at its position. A point gone
 /// from the sketch drops only its own hole ([`hole_points_gone`]); with none left it fails.
-pub(crate) fn hole_spots<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &'a Feature) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
-    let FeatureKind::Hole { position, at, direction, points, .. } = &f.kind else { return Err(DocError::Invalid("not a hole".into())) };
+pub(crate) fn hole_spots<'a>(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &'a Feature,
+) -> Result<(Vec<HoleSpot<'a>>, Vec3, StartReport)> {
+    let FeatureKind::Hole { position, at, direction, points, from_position, position_in_component, to, references, .. } = &f.kind else {
+        return Err(DocError::Invalid("not a hole".into()));
+    };
+    if *from_position && (to.is_some() || points.is_some() || !references.is_empty()) {
+        return Err(DocError::Invalid("from_position needs a position without to, sketch points or reference edges".into()));
+    }
     let (mut spots, dir) = match points {
         Some(sp) if !sp.single => {
             let ss =
@@ -13324,10 +13694,38 @@ pub(crate) fn hole_spots<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st:
         }
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
-            let at = hole_start(st, f, single_hole_position(vals, st, position, at, points)?, dir);
+            let p = single_hole_position(vals, st, position, at, points)?;
+            if *from_position {
+                // The start is the position, in the air by intent; only one inside the material
+                // (a sealed void nobody can see) is said, as for a free start in a component.
+                let problem = hole_free_start(st, f, p, dir).problem().filter(|why| *why == START_INSIDE).map(str::to_owned);
+                return Ok((vec![HoleSpot { at: p, point: None }], dir, StartReport { problem, ..StartReport::default() }));
+            }
+            // A hole saved before a direction was kept mirrors an away-pointing one into the face
+            // behind its start: decided from the start as placed, before the start moves onto it.
+            let dir = if *position_in_component { hole_dir_from_behind(st, f, p, dir) } else { dir };
+            // Why a free start stays off the faces, said by every path that evaluates the hole.
+            let problem = (*position_in_component && points.is_none()).then(|| hole_free_start(st, f, p, dir).problem()).flatten().map(str::to_owned);
+            let (at, ahead) = hole_surface_start(st, f, p, dir);
             let at = with_references(vals, st, f, at, dir, true)?;
-            let dir = hole_dir_into_face(st, at, dir, hole_drill_scope(f), hole_mirrors_outward(f))?;
-            return Ok((vec![HoleSpot { at: hole_start(st, f, at, dir), point: None }], dir));
+            let dir = if *position_in_component { dir } else { hole_dir_into_face(st, at, dir, hole_drill_scope(f), hole_mirrors_outward(f))? };
+            let (start, advanced) = hole_surface_start(st, f, at, dir);
+            let moved = if points.is_none() && references.is_empty() {
+                let authored = match doc.feature(f.id).map(|f| &f.kind) {
+                    Some(FeatureKind::Hole { position, at: None, .. }) => position.0,
+                    _ => p,
+                };
+                // Named face tracking may have already moved a literal position. Report it
+                // only when that new start is also the first face ahead of the authored point.
+                let (entry, snapped) = if authored == p { (start, ahead || advanced) } else { hole_surface_start(st, f, authored, dir) };
+                // A start corrected onto the face it is on (a pick on a display facet) moved too,
+                // and says how far once that is more than the model's tolerance.
+                let corrected = start.dist(authored) > START_MOVE_NOTED;
+                ((snapped || corrected) && entry.dist(start) <= 1e-6).then(|| start.dist(authored))
+            } else {
+                None
+            };
+            return Ok((vec![HoleSpot { at: start, point: None }], dir, StartReport { moved, problem, shallow: 0 }));
         }
     };
     if spots.is_empty() || spots.len() > 10_000 {
@@ -13337,7 +13735,18 @@ pub(crate) fn hole_spots<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st:
     for spot in &mut spots {
         spot.at = hole_on_surface_in(st, spot.at, dir, hole_scope(f), from_inside);
     }
-    Ok((spots, dir))
+    Ok((spots, dir, StartReport::default()))
+}
+
+/// What a hole's evaluation says about where it starts, beyond the geometry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct StartReport {
+    /// How far the start moved along the axis onto the first face.
+    moved: Option<f64>,
+    /// Why a free start stays off every face (inside a body, on an edge, past the part).
+    problem: Option<String>,
+    /// How many spots have a depth too small to cut anything.
+    shallow: usize,
 }
 
 /// Whether a hole's spots that lie inside a body move back to its surface: not for the points
@@ -13448,7 +13857,9 @@ fn hole_spots_raw<'a>(
     f: &'a Feature,
     placed_in: Option<&ModelState>,
 ) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
-    let FeatureKind::Hole { position, at, direction, points, .. } = &f.kind else { return Err(DocError::Invalid("not a hole".into())) };
+    let FeatureKind::Hole { position, at, direction, points, from_position, .. } = &f.kind else {
+        return Err(DocError::Invalid("not a hole".into()));
+    };
     match points {
         Some(sp) if !sp.single => {
             let ss = st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", sp.sketch)))?;
@@ -13460,6 +13871,9 @@ fn hole_spots_raw<'a>(
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
             let p = single_hole_position(vals, st, position, at, points)?;
+            if *from_position {
+                return Ok((vec![HoleSpot { at: p, point: None }], dir));
+            }
             // In the model the hole was placed in, the reference edges are found as the hole found
             // them, from its spot on the face: a later feature may have rounded or cut one of them
             // since, and its name finds no edge now (#24660). Otherwise, in the model now, the
@@ -13650,21 +14064,37 @@ fn hole_diameter(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, sa
 }
 
 /// The cutting tools of a hole feature at every spot, each with its exact geometry when it is a
-/// straight cylinder (see [`hole_tools_and_prisms`]).
-fn hole_feature_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<HoleTool>> {
-    let FeatureKind::Hole { diameter, depth, hole, to, far, .. } = &f.kind else { return Err(DocError::Invalid("not a hole".into())) };
+/// straight cylinder (see [`hole_tools_reaching`]). Any snap is measured in the frame of
+/// the cutting tools, against the bodies where the hole meets them.
+fn hole_feature_tools(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    report: &mut StartReport,
+) -> Result<Vec<HoleTool>> {
+    let FeatureKind::Hole { diameter, depth, hole, to, far, from_position, .. } = &f.kind else {
+        return Err(DocError::Invalid("not a hole".into()));
+    };
     let diameter = hole_diameter(doc, vals, f, diameter)?;
     // A hole at sketch points is drilled in its sketch's frame: the bodies it cuts are met where
     // they are shown, so a body of another, moved component is drilled only where the hole
     // reaches it there (#17623).
     let shown = targets_as_shown(st, f, &[])?;
     let st: &ModelState = &shown;
-    let (spots, dir) = hole_spots(doc, vals, st, f)?;
+    let (spots, dir, found) = hole_spots(doc, vals, st, f)?;
+    *report = found;
     if spots.is_empty() || spots.len() > 10_000 {
         return Err(DocError::Invalid("a hole needs 1…10000 points".into()));
     }
-    let kept_inside = !hole_from_inside(doc, f);
+    // A free start inside a body stays there, and its tools start there too: no run-on above it,
+    // which would cut the material over it.
+    let kept_inside = !hole_from_inside(doc, f) || report.problem.is_some();
+    let starts_inside = report.problem.as_deref() == Some(START_INSIDE);
+    let shallow = val(vals, &diameter, Kind::Length)? / 2.0 * 1e-6;
     let mesh_scope = hole_mesh_scope(st, hole_drill_scope(f));
+    let bodies = if *from_position { hole_targets(st, f) } else { Vec::new() };
+    let targets: Vec<String> = if depth.is_none() { bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
     // A hole measured from its position counts its depths from the entry face all the same (#21556).
     let shifts = hole_measure_shifts(vals, st, f, &spots, dir)?;
     // The bodies the hole cuts: the only ones a far-side seat can come out of (#17908).
@@ -13673,6 +14103,9 @@ fn hole_feature_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &Model
     let mut tools = Vec::new();
     for (i, spot) in spots.into_iter().enumerate() {
         let shift = shifts.get(i).copied().unwrap_or(0.0);
+        if bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| matches!(b.body.classify_point(spot.at), Ok(kernel::PointClass::OnBoundary))) {
+            return Err(DocError::Invalid("the hole's position is already on a face. Omit from_position".into()));
+        }
         let depth = hole_depth_to(st, &spot.at, dir, &to.map(Vec3::from), depth)?;
         let depth = match (depth, to.is_none()) {
             (Some(d), true) => Some(hole_depth_shifted(vals, &d, shift, "depth")?),
@@ -13680,8 +14113,15 @@ fn hole_feature_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &Model
         };
         let hole = &hole_kind_shifted(vals, hole, shift)?;
         let prefix = spot.point.map(hole_point_role);
+        let free = from_position.then_some(targets.as_slice());
+        let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope, free, starts_inside)?;
+        // A depth under the kernel's resolution cuts nothing, whatever the tools' run-on above the
+        // face: judged on the hole itself (its radius), never on the size of the bodies about it.
+        if depth.is_some() && reach.bottom.abs() <= shallow {
+            report.shallow += 1;
+        }
         tools.extend(
-            hole_tools_and_prisms(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope)?
+            hole_tools_reaching(vals, st, &spot.at, dir, &diameter, &depth, hole, far.map(|f| f.seat), &reach)?
                 .into_iter()
                 .map(|(tool, prism)| HoleTool { traced: tool.with_part_prefix(prefix.as_deref()), prism, point_role: prefix.clone() }),
         );
@@ -13923,30 +14363,6 @@ fn along_an_axis(n: Vec3) -> bool {
     [n.x, n.y, n.z].iter().filter(|c| **c != 0.0).count() == 1
 }
 
-/// The cutting tools of one hole at `position`, drilling along `dir` (`kept_inside`: see
-/// [`hole_reach`]), each with its exact geometry when it drills a straight cylinder along the axis
-/// (a plain hole, a counterbore, a drill point left in the air past a through hole; where material
-/// above the face was left out of its run-on, the cylinder it still holds whole below that
-/// material), so sheet metal can keep it as a flat cut-out or pocket. Each tool's faces are named
-/// by the part of the
-/// hole it cuts (`bore`, `cbore`, `csink`: `F7:cbore:base` is a counterbore's floor).
-#[allow(clippy::too_many_arguments)]
-fn hole_tools_and_prisms(
-    vals: &BTreeMap<String, Value>,
-    st: &ModelState,
-    position: &Vec3,
-    dir: Vec3,
-    diameter: &str,
-    depth: &Option<crate::Expr>,
-    hole: &HoleKind,
-    far: Option<FarSeat<'_>>,
-    kept_inside: bool,
-    mesh_scope: &[String],
-) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
-    let reach = hole_reach(vals, st, position, dir, diameter, depth, hole, far, kept_inside, mesh_scope)?;
-    hole_tools_reaching(vals, st, position, dir, diameter, depth, hole, far.map(|f| f.seat), &reach)
-}
-
 /// What a hole's tools at one spot take from the model there, not from the hole's numbers: the
 /// reach `size` ([`hole_axis_size`]), how far the tools run on above the face (`top`) and the
 /// material nearer than that (`above`, cut out of them, each with the height of its lowest point),
@@ -13960,6 +14376,7 @@ struct HoleReach {
     above: Vec<(Body, f64)>,
     full_run_on: bool,
     exits: bool,
+    bottom: f64,
     bore_end: f64,
     /// Where a far-side seat goes (#17908), when the hole has one.
     far: Option<FarReach>,
@@ -13988,6 +14405,7 @@ impl HoleReach {
             && self.size == other.size
             && self.top == other.top
             && self.exits == other.exits
+            && self.bottom == other.bottom
             && self.bore_end == other.bore_end
             // A copy through a thicker or thinner wall has its far seat elsewhere.
             && match (&self.far, &other.far) {
@@ -14000,6 +14418,9 @@ impl HoleReach {
 
 /// The [`HoleReach`] of a hole at `position`, drilling along `dir`; `kept_inside` when the spot
 /// may stay inside the part (a sketch on a plane through it, #11538), which then starts there.
+/// `from_position` (`Some`) when the tools start at `position` itself, with no run-on above it:
+/// a through hole then reaches past the bodies it names, the given ones. `starts_inside` when a
+/// free start stays inside a body: its tools start there too, with no run-on above it.
 #[allow(clippy::too_many_arguments)]
 fn hole_reach(
     vals: &BTreeMap<String, Value>,
@@ -14012,6 +14433,8 @@ fn hole_reach(
     far: Option<FarSeat<'_>>,
     kept_inside: bool,
     mesh_scope: &[String],
+    from_position: Option<&[String]>,
+    starts_inside: bool,
 ) -> Result<HoleReach> {
     let r = val(vals, diameter, Kind::Length)? / 2.0;
     if !(r > 1e-6) {
@@ -14040,13 +14463,23 @@ fn hole_reach(
     let wide = if wide.is_finite() { wide } else { r };
     // The entry face may slant or curve across the axis: it then rises above the entry point within
     // the tools' reach, and the tools must start clear of all of it, or a wedge or lip of it is
-    // left over the mouth (#20045, #10696).
-    let rise = if inside { 0.0 } else { entry_face_rise(st, position, &plane, wide) };
-    let column_top = top + rise;
-    let (top, above) = hole_run_on_clearing(st, &plane, wide, column_top, rise);
-    let bottom = match depth {
-        Some(d) => -val(vals, d, Kind::Length)?,
-        None => -(size * 2.0 + 1.0),
+    // left over the mouth (#20045, #10696). A free start's tools begin at the start itself, with no
+    // run-on above it.
+    let (column_top, rise, top, above) = if from_position.is_some() || starts_inside {
+        (0.0, 0.0, 0.0, Vec::new())
+    } else {
+        let rise = if inside { 0.0 } else { entry_face_rise(st, position, &plane, wide) };
+        let column_top = top + rise;
+        let (top, above) = hole_run_on_clearing(st, &plane, wide, column_top, rise);
+        (column_top, rise, top, above)
+    };
+    let bottom = match (depth, from_position) {
+        (Some(d), _) => -val(vals, d, Kind::Length)?,
+        (None, Some(targets)) => {
+            let (ahead, _) = through_all_side_reaches(st, &plane, 0.0, targets)?;
+            -(ahead * 1.02 + 1.0)
+        }
+        (None, None) => -(size * 2.0 + 1.0),
     };
     if bottom >= 0.0 {
         return Err(DocError::Invalid("hole depth must be positive".into()));
@@ -14065,7 +14498,7 @@ fn hole_reach(
     // Its bore runs on past the exit face as it does above the entry, never to the material
     // beyond: a floor ending on that face, which is rarely square to the axis to the last 1e-5 rad,
     // crossed it and the cut left half of it across the exit (#17873).
-    let bore_end = match exits.then(|| Plane::from_normal(at(bottom), dir)).flatten() {
+    let bore_end = match (exits && from_position.is_none()).then(|| Plane::from_normal(at(bottom), dir)).flatten() {
         Some(exit) => match hole_run_on(st, &exit, r, (size * 0.01).max(0.1)) {
             (run, near) if near.is_empty() => bottom - run,
             _ => bottom,
@@ -14107,7 +14540,7 @@ fn hole_reach(
         }
         _ => None,
     };
-    Ok(HoleReach { size, top, rise, above, full_run_on: top == column_top, exits, bore_end, far })
+    Ok(HoleReach { size, top, rise, above, full_run_on: top == column_top, exits, bottom, bore_end, far })
 }
 
 /// A hole's far-side seat (#17908) as [`hole_reach`] takes it: the seat, and the bodies the hole
@@ -14180,7 +14613,13 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
     best
 }
 
-/// [`hole_tools_and_prisms`] with the hole's [`HoleReach`] at `position` already found.
+/// The cutting tools of one hole at `position`, drilling along `dir`, with its [`HoleReach`]
+/// already found, each with its exact geometry when it drills a straight cylinder along the axis
+/// (a plain hole, a counterbore, a drill point left in the air past a through hole; where material
+/// above the face was left out of its run-on, the cylinder it still holds whole below that
+/// material), so sheet metal can keep it as a flat cut-out or pocket. Each tool's faces are named
+/// by the part of the hole it cuts (`bore`, `cbore`, `csink`: `F7:cbore:base` is a counterbore's
+/// floor).
 #[allow(clippy::too_many_arguments)]
 fn hole_tools_reaching(
     vals: &BTreeMap<String, Value>,
@@ -14195,13 +14634,9 @@ fn hole_tools_reaching(
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
     #[cfg(test)]
     cost_tests::count(|c| c.hole_tools += 1);
-    let HoleReach { size, top, rise, ref above, full_run_on, exits, bore_end, far: ref far_reach } = *reach;
+    let HoleReach { size, top, rise, ref above, full_run_on, exits, bottom, bore_end, far: ref far_reach } = *reach;
     let r = val(vals, diameter, Kind::Length)? / 2.0;
     let plane = Plane::from_normal(*position, -dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-    let bottom = match depth {
-        Some(d) => -val(vals, d, Kind::Length)?,
-        None => -(size * 2.0 + 1.0),
-    };
     // Each tool's circle seam at its own angle, so seams don't line up between tools.
     let seam = std::cell::Cell::new(0.0);
     let disc = |rad: f64| {
@@ -14301,7 +14736,10 @@ fn hole_tools_reaching(
             let z_rim = 0.0 - hc;
             let up = -dir;
             let rp = Plane::new(*position, up.any_perp(), up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-            let pts = [Vec2::new(rc, z_rim), Vec2::new(r_end, z_rim - len), Vec2::new(0.0, z_rim - len), Vec2::new(0.0, top), Vec2::new(rc, top)];
+            let mut pts = vec![Vec2::new(rc, z_rim), Vec2::new(r_end, z_rim - len), Vec2::new(0.0, z_rim - len), Vec2::new(0.0, top)];
+            if top > z_rim {
+                pts.push(Vec2::new(rc, top));
+            }
             let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
             tools.extend(
                 kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
@@ -15020,6 +15458,55 @@ fn join_apart_tools(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     Ok(out)
 }
 
+/// Whether an extrude's tools are being built again with the hairline slivers beside its
+/// profiles ([`with_slivers`]), and whether it found any.
+struct SliverRetry {
+    wanted: std::cell::Cell<bool>,
+    taken: std::cell::Cell<bool>,
+}
+
+thread_local! {
+    static SLIVERS: SliverRetry = const { SliverRetry { wanted: std::cell::Cell::new(false), taken: std::cell::Cell::new(false) } };
+}
+
+/// An extrude that failed in the kernel, built again with the hairline slivers lying along its
+/// picked profiles taken along ([`solidcraft_sketch::with_slivers_between`], #11924). A circle and
+/// an arc drawn almost on it split the regions beside them into halves with slivers a micron
+/// wide between; picked without them, the extrude would leave walls that thin, which the
+/// kernel refuses ("SMLib failed (status 1005)", "not a closed solid"). Only after a failure,
+/// so a design that builds keeps its result. `None` when that does not apply (not a plain
+/// extrude, a failure outside the kernel, a cancelled evaluation, no sliver beside the
+/// profiles): the first failure then stands.
+#[allow(clippy::too_many_arguments)]
+fn with_slivers(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    constructor: &mut Option<ExtrudeConstructor>,
+    to_body: &mut Vec<String>,
+    warning: &mut Option<String>,
+    failure: &DocError,
+) -> Option<Result<Vec<Traced>>> {
+    if !matches!(&f.kind, FeatureKind::Extrude { thin: None, .. })
+        || !matches!(failure, DocError::Kernel(_))
+        || kernel::watch::cancelled()
+        || crate::progress::cancelled()
+    {
+        return None;
+    }
+    SLIVERS.with(|s| {
+        s.wanted.set(true);
+        s.taken.set(false);
+    });
+    let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning);
+    let taken = SLIVERS.with(|s| {
+        s.wanted.set(false);
+        s.taken.replace(false)
+    });
+    taken.then_some(tools)
+}
+
 /// The tool bodies a feature adds or removes (extrude, revolve, primitives), in the current state.
 /// `to_body` is the bodies the To Object extents run to (an extrude: one per side), when found.
 #[allow(clippy::too_many_arguments)]
@@ -15045,6 +15532,17 @@ fn feature_tools_with_constructor(
             )?;
             let regions = match thin {
                 Some(thin) => thin_regions(vals, &ss, thin)?,
+                None if SLIVERS.with(|s| s.wanted.get()) => {
+                    let picked = select_profiles(&ss, profiles)?;
+                    let all: Vec<Region2> = ss.profiles.iter().map(|p| p.region.clone()).collect();
+                    let with = solidcraft_sketch::with_slivers_between(&all, &picked);
+                    if with.len() == picked.len() {
+                        // No sliver to take along: the first failure stands ([`with_slivers`]).
+                        return Err(DocError::Invalid("no hairline sliver beside the profiles".into()));
+                    }
+                    SLIVERS.with(|s| s.taken.set(true));
+                    solidcraft_sketch::merge_regions(&with)
+                }
                 None => solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?),
             };
             // A thin wall's sides are named by the curves they run beside.
@@ -16554,7 +17052,9 @@ fn feature_tools_with_constructor(
                 val(vals, height, Kind::Length)?,
             )?])
         }
-        FeatureKind::Hole { .. } => Ok(hole_feature_tools(doc, vals, st, f)?.into_iter().map(|tool| tool.traced).collect()),
+        FeatureKind::Hole { .. } => {
+            Ok(hole_feature_tools(doc, vals, st, f, &mut StartReport::default())?.into_iter().map(|tool| tool.traced).collect())
+        }
         // A pattern's or mirror's copy of a Combine combines a copy of its tools.
         FeatureKind::Combine { .. } => combine_copy_tools(doc, vals, f, st),
         _ => Err(DocError::Invalid(format!("{} cannot be patterned or mirrored yet", f.name))),
@@ -19754,7 +20254,9 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
     // Cylindrical emboss resolves its named face in the selected body's frame
     // and certifies an analytic anchor; mesh projection here would undo that.
     let explicit_emboss = matches!(&f.kind, FeatureKind::Emboss { face: Some(_), .. });
-    if explicit_emboss || !f.face_names.iter().any(|n| !n.is_empty()) {
+    let explicit_hole_start =
+        matches!(&f.kind, FeatureKind::Hole { from_position: true, .. } | FeatureKind::Hole { position_in_component: true, .. });
+    if explicit_emboss || explicit_hole_start || !f.face_names.iter().any(|n| !n.is_empty()) {
         return Ok(None);
     }
     let mut g = f.clone();
@@ -20517,7 +21019,7 @@ fn replay_planned(
                     let shifted = hole_kind_shifted(vals, hole, shift)?;
                     let hole = &shifted;
                     reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
-                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope)?;
+                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope, None, false)?;
                     let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
                         Some(b) => {
                             let to_here = translation(at - b.at);
@@ -23559,7 +24061,13 @@ fn eval_feature_kind(
             refuse_ambiguous_targets(doc, st, f, targets)?;
             let mut constructor = None;
             let mut to_body = Vec::new();
-            let tools = feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning)?;
+            let tools = match feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning) {
+                Ok(tools) => tools,
+                Err(e) => match with_slivers(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
+                    Some(tools) => tools?,
+                    None => return Err(e),
+                },
+            };
             // #9969: a cut whose tool lies clear of the body (a profile drawn beside it, a
             // distance that stops short, the wrong direction) reported success and changed
             // nothing. Say so, as a hole does (#10701): the bodies are compared before and after,
@@ -23652,7 +24160,7 @@ fn eval_feature_kind(
             st.tab_slots.insert(f.id, report);
             Ok(())
         }
-        FeatureKind::Hole { thread, thread_depth, thread_class, modeled, ease_out, depth, to, .. } => {
+        FeatureKind::Hole { thread, thread_depth, thread_class, modeled, ease_out, depth, to, position_in_component, .. } => {
             if st.bodies.is_empty() {
                 return Err(empty_boolean_targets(doc, st, f, &[], f.participants.is_empty()));
             }
@@ -23683,7 +24191,17 @@ fn eval_feature_kind(
             if thread_depth.is_some_and(|d| !d.is_finite() || d <= 0.0) {
                 return Err(DocError::Invalid("thread depth must be finite and positive".into()));
             }
-            let (spots, dir) = hole_spots(doc, vals, st, f)?;
+            if *position_in_component && thread.is_some() && hole_targets(st, f).iter().any(|b| tool_frame(&b.name).is_some()) {
+                return Err(DocError::Invalid("a free-position tapped hole needs its targets in the hole's component frame".into()));
+            }
+            let mut report = StartReport::default();
+            let (spots, dir, found) = if *position_in_component {
+                hole_spots(doc, vals, targets_as_shown(st, f, &[])?.as_ref(), f)?
+            } else {
+                hole_spots(doc, vals, st, f)?
+            };
+            report.moved = found.moved;
+            report.problem = found.problem;
             let points_gone = hole_points_gone(st, f);
             if !points_gone.is_empty() {
                 append_warning(
@@ -23709,7 +24227,7 @@ fn eval_feature_kind(
             } else {
                 Vec::new()
             };
-            let tools = hole_feature_tools(doc, vals, st, f)?;
+            let tools = hole_feature_tools(doc, vals, st, f, &mut report)?;
             // A drill square through a flat panel of a sheet made from surfaces the hole cuts goes
             // into its outline, and one along the panel into its rim is a bore of it.
             let handled = if st.surface_sheets.is_empty() { Vec::new() } else { more::surface_hole_cut(f, st, &tools)? };
@@ -23720,7 +24238,7 @@ fn eval_feature_kind(
                 // A hole moved off the material (a changed position, parameter or sketch point)
                 // cuts nothing: it says so, as a pattern does of its copies (#10701). Also catch
                 // a hole whose tool merely touches a face from the empty side and removes nothing.
-                let missed = tools.iter().filter(|tool| hole_misses(st, f, &tool.body)).count();
+                let missed = tools.iter().filter(|tool| hole_misses(st, f, &tool.body)).count().max(report.shallow);
                 let total = tools.len();
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
                 let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
@@ -23747,6 +24265,17 @@ fn eval_feature_kind(
                 }
             } else {
                 apply_beside_sheet_cut(doc, st, f, tools, Operation::Cut, &[], &handled)?;
+            }
+            match report.moved {
+                Some(d) => {
+                    st.hole_start_moved.insert(f.id, d);
+                }
+                None => {
+                    st.hole_start_moved.remove(&f.id);
+                }
+            }
+            if let Some(why) = &report.problem {
+                append_warning(warning, why.clone());
             }
             // A tapped hole that removed nothing (a direction pointing away from the part, a spot
             // off the material) has no wall to thread: it is told so by the warning above, as the
@@ -25948,7 +26477,7 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
         | FeatureKind::Coil { operation, .. } => *operation != Operation::NewBody,
-        FeatureKind::CellGrid { .. } => true,
+        FeatureKind::CellGrid { .. } | FeatureKind::Hole { position_in_component: true, .. } => true,
         _ => false,
     }
 }
@@ -25956,7 +26485,8 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
 /// The component whose frame a feature's drawn tools are made in: its own for a feature with
 /// drawn tools (see [`drawn_tools_change_bodies`]), and its sketch's for a hole at sketch points,
 /// whose points are kept in that sketch's frame (#17623), and for a rib (#17655). `None` for every other feature: a hole
-/// at a picked position is kept in the frame of the body it was picked on.
+/// at a picked position is kept in the frame of the body it was picked on. A free position is in
+/// the hole feature's own frame.
 fn tools_component(doc: &Document, f: &Feature) -> Option<u64> {
     match &f.kind {
         FeatureKind::Hole { points: Some(sp), .. } => doc.feature(sp.sketch.0).map(|s| s.component),

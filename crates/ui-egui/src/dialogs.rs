@@ -9307,6 +9307,8 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
         Kind::Move { .. } => return crate::dialogs_move::commands(app, d),
         Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } => {
             let folder = crate::hole_folder::active(d);
+            let position_start = d.extra.get("from_position").and_then(Value::as_bool);
+            let keep_position = position_start.is_some() && !opts.multiple && matches!(sels(d, 0), [Sel::Face { body, .. }] if body.is_empty());
             if !folder {
                 need(0, if opts.multiple { "sketch points" } else { "a face position" })?;
             }
@@ -9362,7 +9364,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     taken.extend(crate::viewport::grouped_selection(s, x));
                     let kept = d.extra.get("position_exprs").filter(|k| face_point(x).is_some_and(|p| p == k["point"])).map(|k| k["at"].clone());
                     // A place snapped to a sketch point keeps the point, so the hole follows it (#2110).
-                    let snapped = if kept.is_none() { single_hole_point(app, d, x) } else { None };
+                    let snapped = if kept.is_none() && !keep_position { single_hole_point(app, d, x) } else { None };
                     places.extend(face_point(x).map(|p| match snapped {
                         Some((sk, id)) => json!({"sketch": sk, "points": [id], "single": true}),
                         None => json!({ "position": kept.unwrap_or(p) }),
@@ -9398,6 +9400,12 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     params["diameter"] = json!(drill);
                 }
                 params["type"] = json!(ty);
+                if let Some(from_position) = position_start {
+                    params["from_position"] = json!(from_position && keep_position);
+                }
+                if keep_position && let Some(direction) = d.extra.get("direction") {
+                    params["direction"] = direction.clone();
+                }
                 if to_object_on(&d.inputs) {
                     params["to"] = to_object_point(&d.inputs).ok_or("select the object to drill to")?;
                 } else if !opts.all {
@@ -11223,6 +11231,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             ease_out,
             to,
             references,
+            from_position,
+            position_in_component,
             // The Class row's; a size without one keeps it through an edit (`timeline.redefine`).
             thread_class,
             // Not a dialog option, and dropped by the edit: the edited hole's modelled thread is
@@ -11240,6 +11250,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             far,
         } => {
             let mut d = start("solid.hole")?;
+            let free_start = *from_position || *position_in_component;
+            let frame = if *position_in_component { feature_frame(s, f.component) } else { solidcraft_engine::doc::IDENTITY };
+            if free_start {
+                d.extra.insert("from_position".into(), json!(from_position));
+            }
             let mut k = hole_defaults(s);
             if let Kind::Hole { diameter: dia, depth: dep, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &mut k {
                 *dia = diameter.to_string();
@@ -11342,36 +11357,59 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     }
                 }
                 None => {
-                    // Evaluation projects the stored point onto the face along the drill
-                    // direction when the body moves; seed the Face pick there too (#10689).
-                    // Keep `position_exprs.point` as the stored value so expressions stay only
-                    // when the pick is still that point (a moved face drops them for numbers).
-                    let on_face = solidcraft_engine::doc::hole_start(
-                        &crate::open_meshing::session_world(s),
-                        &f,
-                        position.0,
-                        axis_now(s, &pt_expr(direction)).unwrap_or(-Vec3::Z),
-                    );
+                    let original = solidcraft_engine::doc::apply_point(&frame, position.0);
+                    let pick = if free_start {
+                        Sel::Face { body: String::new(), index: 0, point: original }
+                    } else {
+                        // Evaluation projects the stored point onto the face along the drill
+                        // direction when the body moves; seed the Face pick there too (#10689).
+                        // Keep `position_exprs.point` as the stored value so expressions stay only
+                        // when the pick is still that point (a moved face drops them for numbers).
+                        let on_face = solidcraft_engine::doc::hole_start(
+                            &crate::open_meshing::session_world(s),
+                            &f,
+                            position.0,
+                            axis_now(s, &pt_expr(direction)).unwrap_or(-Vec3::Z),
+                        );
+                        face_sel(s, on_face).unwrap_or(Sel::Face { body: String::new(), index: 0, point: on_face })
+                    };
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
                         inp.multi = false;
-                        inp.items = vec![face_sel(s, on_face).unwrap_or(Sel::Face { body: String::new(), index: 0, point: on_face })];
+                        inp.items = vec![pick];
                     }
-                    d.extra.insert("direction".into(), pt_expr(direction));
+                    // A free position's direction is kept in the feature's component frame.
+                    let mut direction = direction.clone();
+                    if frame != solidcraft_engine::doc::IDENTITY {
+                        solidcraft_engine::doc::map_dir_expr(&frame, &mut direction);
+                    }
+                    d.extra.insert("direction".into(), pt_expr(&direction));
                     // A position given as expressions (#1678) is sent again while the pick
                     // stays where the hole is; a new pick places it by the point picked.
                     if let Some(exprs) = at {
+                        let mut exprs = exprs.clone();
+                        if frame != solidcraft_engine::doc::IDENTITY {
+                            solidcraft_engine::doc::map_point_expr(&frame, &mut exprs);
+                        }
                         let exprs: Vec<&str> = exprs.iter().map(|e| e.as_str()).collect();
-                        d.extra.insert("position_exprs".into(), json!({"at": exprs, "point": pt3(position.0)}));
+                        d.extra.insert("position_exprs".into(), json!({"at": exprs, "point": pt3(original)}));
                     }
                     crate::hole_refs::restore(s, &mut d, references, &f.edge_names, app.preferences.length_decimals);
                 }
             }
-            if to.is_some() {
+            if let Some(to) = to {
                 if let Kind::Hole { opts, .. } = &mut d.kind {
                     opts.all = false;
                 }
-                with_to_object(&mut d, s, to.map(Vec3::from));
+                if *position_in_component {
+                    set_to_object(&mut d.inputs, &mut d.active, true);
+                    if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TO_OBJECT) {
+                        let point = solidcraft_engine::doc::apply_point(&frame, to.0);
+                        input.items = vec![Sel::Vertex { body: String::new(), point }];
+                    }
+                } else {
+                    with_to_object(&mut d, s, Some(to.0));
+                }
             }
             // A hole at every point of a sketch.
             if points.as_ref().is_some_and(|sp| sp.ids.is_empty()) {
@@ -13629,6 +13667,31 @@ mod refused_ok_tests {
         let vol = h.app.session.execute("inspect.measure", &json!({})).unwrap();
         let volume = vol["total"]["volume_mm3"].as_f64().expect("volume");
         assert!((volume - 9486.90).abs() < 0.1, "Ø6 hole on the moved face: {volume}");
+    }
+
+    #[test]
+    fn editing_a_hole_keeps_its_explicit_start_in_the_air() {
+        let mut h = Harness::new();
+        steps(
+            &mut h,
+            &[
+                json!({"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10}}}),
+                json!({"call": "engine.execute", "params": {
+                    "command": "solid.hole", "params": {"name": "Bore", "position": [20, 15, 16],
+                    "from_position": true, "direction": [0, 0, -1], "diameter": 4, "depth": 8}
+                }}),
+                json!({"call": "ui.editFeature", "params": {"feature": "Bore"}}),
+            ],
+        );
+        set_depth(&mut h, "9");
+        h.frames(2);
+        assert_eq!(shown(&mut h), None);
+        steps(&mut h, &[json!({"key": "Enter"})]);
+        assert!(h.app.dialog.is_none());
+        let cut = 3.0 * std::f64::consts::PI * 2.0_f64.powi(2);
+        let vol = h.app.session.execute("inspect.measure", &json!({})).unwrap();
+        let volume = vol["total"]["volume_mm3"].as_f64().expect("volume");
+        assert!((volume - (12_000.0 - cut)).abs() < 1e-3, "bore cuts 3 mm into the plate: {volume}");
     }
 }
 
