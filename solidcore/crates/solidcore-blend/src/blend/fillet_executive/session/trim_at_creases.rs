@@ -3341,9 +3341,8 @@ mod tests {
     #[test]
     fn an_unfenced_blend_reaches_every_face_from_its_first_seed() {
         let mut k = Kernel::default();
-        let b =
-            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0)
-                .unwrap();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0)
+            .unwrap();
         let seed = b.edges().ids().next().unwrap();
         let mut front = edge::faces(&b, seed, None).unwrap();
         let mut gone: BTreeSet<_> = front.iter().copied().collect();
