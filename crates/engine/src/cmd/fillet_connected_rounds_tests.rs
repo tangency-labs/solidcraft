@@ -364,3 +364,68 @@ fn bottom_notch_edges_fillet_at_matching_radius_between_outline_fillets() {
     let after = volume(&mut s);
     assert!(after < before, "expected fillet material removal: {after} < {before}");
 }
+
+/// #26082: cutting a target with a tab whose rounded rod tongue carries an exact-round cylinder
+/// support rotated 90° from the recogniser's x-axis must certify on boolean re-import and match
+/// its `solid.mirror` image's volume and topology.
+#[test]
+fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
+    let build_and_cut = |use_mirror: bool| -> (f64, u64, bool) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 4.6, "width": 6.4, "height": 3.0, "corner": [16.5, 5.55, 0.0], "body_name": "Tab"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 1.7, "width": 0.85, "height": 1.7, "corner": [17.95, 4.7, 0.9], "operation": "join", "targets": ["Tab"]}),
+        );
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({
+                "edges": [[19.65, 5.125, 2.6], [17.95, 5.125, 2.6], [17.95, 5.125, 0.9], [19.65, 5.125, 0.9]],
+                "radius": "0.85 mm",
+                "body": "Tab",
+            }),
+        );
+        run(&mut s, "solid.fillet", json!({"edges": [[18.8, 4.7, 2.6]], "radius": "0.85 mm", "body": "Tab"}));
+        let tool_name = if use_mirror {
+            let mirrored = run(&mut s, "solid.mirror", json!({"bodies": ["Tab"], "plane": "XZ", "operation": "new_body"}));
+            mirrored["created_bodies"][0].as_str().unwrap().to_owned()
+        } else {
+            "Tab".to_owned()
+        };
+        run(&mut s, "solid.cylinder", json!({"radius": 14.0, "height": 4.0, "body_name": "Disc"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ear"}));
+        run(
+            &mut s,
+            "sketch.line",
+            json!({
+                "points": [
+                    [8.018636363540313, 11.476126126411692],
+                    [16.5, 5.55],
+                    [21.1, 5.55],
+                    [21.1, -5.55],
+                    [16.5, -5.55],
+                    [8.018636363540313, -11.476126126411692],
+                ],
+                "closed": true,
+            }),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Ear", "profiles": [0], "operation": "join", "targets": ["Disc"], "distance": "4 mm"}));
+        run(&mut s, "solid.combine", json!({"target": "Disc", "tools": [tool_name], "operation": "cut", "keep_tools": true}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}));
+        let body = &m["bodies"][0];
+        (body["volume_mm3"].as_f64().unwrap(), body["faces"].as_u64().unwrap(), body["closed"].as_bool().unwrap())
+    };
+
+    solidcraft_kernel::rigor::following_designs(|| {
+        let (vol, faces, closed) = build_and_cut(false);
+        let (mir_vol, mir_faces, mir_closed) = build_and_cut(true);
+        assert!(closed, "cut result must be closed");
+        assert!(mir_closed, "mirrored cut result must be closed");
+        assert_eq!(faces, 12, "cut result face count (mirrored had {mir_faces})");
+        assert!((vol - 2858.306).abs() < 1e-2, "expected ~2858.306 mm³, got {vol}");
+        assert!((vol - mir_vol).abs() < 1e-4, "original volume {vol} must match mirrored volume {mir_vol}");
+    });
+}

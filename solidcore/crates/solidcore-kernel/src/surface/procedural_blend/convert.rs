@@ -2272,6 +2272,7 @@ mod tests {
     /// A placement the patch does not lie on contributes no surface.
     #[test]
     fn a_one_degree_cone_keeps_the_axis_it_was_built_with() {
+        use crate::nurbs::knots::Side;
         use crate::surface::cone::Cone;
         use crate::surface::surface::Surface;
         let k = Kernel::default();
@@ -2386,6 +2387,51 @@ mod tests {
         };
         assert!((placement.origin() - cyl_origin).length() < 1e-9);
         assert!((radius - 28.5).abs() < 1e-9);
+
+        // SolidCraft #26082: a cylinder whose sweep starts 90° from its placement's x-axis
+        // must round-trip with consistent STEP points and NURBS normals (not 90° out of phase).
+        let rot_origin = Point3::new(18.8, 5.55, 1.75);
+        let rot_x = Point3::new(0.0, 0.0, 1.0);
+        let rot_y = Point3::new(1.0, 0.0, 0.0);
+        let rot_z = rot_x.cross(rot_y);
+        let mut rot_cyl = Cone::new_cylinder_bounded(
+            rot_origin, rot_x, rot_y, 0.85, 90.0, 270.0, 3.0, false, false, false,
+        );
+        rot_cyl.make_nurb(&k).unwrap();
+        let rot_surf = Surface::from(rot_cyl);
+        let rec = nurbs_record(&k, &rot_surf, 1, true).unwrap();
+        let SupportRecord::Nurbs {
+            kind: SupportKindRecord::Cylinder,
+            form,
+            revolution: Some(revolution),
+            ..
+        } = rec
+        else {
+            panic!("quarter-rotated cylinder was not stored with its revolution record");
+        };
+        let back = surface_of_support(
+            &k,
+            SupportKindRecord::Cylinder,
+            surface_of(&form).unwrap(),
+            Some(&revolution),
+            None,
+        )
+        .unwrap();
+        let dom = surface_of(&form).unwrap().natural_uv_domain();
+        for fu in [0.1, 0.5, 0.9] {
+            let uv = dom.evaluate(fu, 0.5);
+            let pt = back.evaluate_point(&k, uv).unwrap();
+            let n = back
+                .evaluate_normal(&k, uv, Side::Right, Side::Right)
+                .unwrap();
+            let radial = (pt - rot_origin) - rot_z * (pt - rot_origin).dot(rot_z);
+            let unit_radial = radial / radial.length();
+            assert!(
+                n.dot(unit_radial).abs() > 0.999_999,
+                "quarter-rotated cylinder normal disagrees with point: dot={}",
+                n.dot(unit_radial)
+            );
+        }
     }
 
     /// SolidCraft #24772: a wide planar patch (such as a ±2000 or asymmetric [1000, 5000] sheet
