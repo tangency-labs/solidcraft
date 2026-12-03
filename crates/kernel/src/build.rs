@@ -1303,6 +1303,25 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         let (_, _, loops, first) = loft_start(sections, None, Pins::default())?;
         return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit);
     }
+    // A loft through runs of one curve that its rails cannot follow is built piece by piece, as
+    // before #17014, rather than refused: T-3530's two-rail loft between a flat ellipse and one
+    // tilted 25 degrees built so, and through runs its rail "turns back". If that fails too, the
+    // first refusal stands.
+    match loft_railed(sections, joins, rails, fit, shape) {
+        Err(e) if joins.is_some() && shape.is_plain() && retry_piece_by_piece(&e) => loft_railed(sections, None, rails, fit, shape).map_err(|_| e),
+        built => built,
+    }
+}
+
+/// Whether a loft through runs of one curve (#17014) that failed with `e` along its guide rails
+/// is tried again with every piece a curve of its own, as designs saved before it built: a
+/// refusal or a failure of the construction, not a size limit or an internal error.
+pub(crate) fn retry_piece_by_piece(e: &KernelError) -> bool {
+    matches!(e, KernelError::Invalid(_) | KernelError::Failed(_))
+}
+
+/// [`loft_with_rails_by`] along one or two `rails`.
+fn loft_railed(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
     // Where each rail meets each section as given, for the matching: the rails turn the pairing of
     // smooth sections (#16528). A rail that misses a section is refused where the stations are
     // made, with the message it always had.
